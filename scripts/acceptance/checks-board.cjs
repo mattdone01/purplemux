@@ -107,7 +107,8 @@ const screenshotBoard = async (inst, dir) => {
         await cdp.send('Network.setCookie', { name, value, domain: 'localhost', path: '/', httpOnly: true }, sessionId);
         await cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
         await cdp.send('Page.enable', {}, sessionId);
-        await cdp.send('Page.navigate', { url: `http://localhost:${inst.state.port}/mission-control` }, sessionId);
+        // The pulse rows live on the previous board since MC-1 (#103) made Answers the default view.
+        await cdp.send('Page.navigate', { url: `http://localhost:${inst.state.port}/mission-control?view=legacy-board` }, sessionId);
         await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
         const rows = (await cdp.send('Runtime.evaluate', { expression: "document.querySelectorAll('[data-pulse-row]').length", returnByValue: true }, sessionId)).result.value;
         const { cssContentSize } = await cdp.send('Page.getLayoutMetrics', {}, sessionId);
