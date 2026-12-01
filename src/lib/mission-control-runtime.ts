@@ -23,6 +23,7 @@ import {
   type IMissionDiscoveryInput,
   type IMissionDiscoveryRun,
   type IMissionDiscoveryWorkspace,
+  type IMissionSnapshotOptions,
   type MissionControlStore,
 } from '@/lib/mission-control-store';
 import type {
@@ -590,9 +591,9 @@ export class MissionControlRuntime {
     }
   }
 
-  async snapshot(workspaceId?: string): Promise<IMissionSnapshot> {
+  async snapshot(workspaceId?: string, options?: IMissionSnapshotOptions): Promise<IMissionSnapshot> {
     const views = await this.deps.workspaceViews();
-    return this.deps.getStore().snapshot(views, workspaceId);
+    return options ? this.deps.getStore().snapshot(views, workspaceId, options) : this.deps.getStore().snapshot(views, workspaceId);
   }
 
   async bootstrap(input: { bootstrapId: string; reconcile: boolean }): Promise<IMissionBootstrap> {
@@ -978,6 +979,13 @@ export const rebindMissionRunsToOrchestrator = (
 
 export const getMissionSnapshot = (workspaceId?: string): Promise<IMissionSnapshot> =>
   getMissionControlRuntime().snapshot(workspaceId);
+
+/** The most closed items the owner's snapshot carries (ADR-0051 §1); older ones are read through history. */
+export const OWNER_SNAPSHOT_CLOSED_LIMIT = 20;
+
+/** The owner's slim snapshot (ADR-0051 §1): every open item and the 20 newest closed ones. The CLI read stays whole. */
+export const getMissionOwnerSnapshot = (): Promise<IMissionSnapshot> =>
+  getMissionControlRuntime().snapshot(undefined, { closedLimit: OWNER_SNAPSHOT_CLOSED_LIMIT });
 
 export const runMissionControlBootstrap = (input: {
   bootstrapId: string;

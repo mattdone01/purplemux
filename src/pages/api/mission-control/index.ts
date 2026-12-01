@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getMissionSnapshot } from '@/lib/mission-control-runtime';
+import { getMissionOwnerSnapshot } from '@/lib/mission-control-runtime';
 import { requireMissionHuman, sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
@@ -10,7 +10,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
   try {
     await requireMissionHuman(req);
-    return res.status(200).json(await getMissionSnapshot());
+    return res.status(200).json(await getMissionOwnerSnapshot());
   } catch (error) {
     sendMissionError(res, error);
   }
