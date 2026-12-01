@@ -19,8 +19,14 @@ import type { IGithubBoard, IGithubBoardResponse, IGithubList, IGithubRepoBoard,
 const log = createLogger('github-board');
 
 export const REFRESH_MS = 10 * 60_000;
-/** A read that failed for a reason other than a rate limit runs again this soon. */
+/**
+ * A read that failed for a reason other than a rate limit runs again this soon; each failure in a row doubles the
+ * wait, up to REFRESH_MS (review r1, finding 2).
+ */
 export const FAILED_RETRY_MS = 2 * 60_000;
+
+/** The wait after the n-th failed read in a row (n >= 1). */
+export const failureBackoffMs = (failures: number): number => Math.min(REFRESH_MS, FAILED_RETRY_MS * 2 ** Math.max(0, failures - 1));
 
 export interface IGithubConfig {
   watched: string[];
@@ -103,6 +109,7 @@ export class GithubBoardService {
   private lastError: TLastError | null = null;
   private nextReadAt: number | null = null;
   private inflight: Promise<void> | null = null;
+  private failures = 0;
 
   constructor(private readonly deps: IGithubBoardDeps = defaultDeps) {}
 
@@ -126,12 +133,28 @@ export class GithubBoardService {
     return this.nextReadAt ?? this.deps.now();
   }
 
+  /** A rate limit GitHub named and that has not passed: no read runs before it, whoever asks. */
+  private heldUntil(): number | null {
+    const error = this.lastError;
+    return error?.code === 'rate-limited' && error.retryAt !== null && error.retryAt > this.deps.now() ? error.retryAt : null;
+  }
+
   refresh(): Promise<void> {
-    if (!this.inflight) this.inflight = this.read().finally(() => { this.inflight = null; });
+    if (this.inflight) return this.inflight;
+    if (this.heldUntil() !== null) return Promise.resolve();
+    this.inflight = this.read().finally(() => { this.inflight = null; });
     return this.inflight;
   }
 
-  /** A read that sees the current watched list: after the one in flight (which read the old list), or now. */
+  /** The poller's read: only when due, so a read a watch change started does not run twice. */
+  refreshIfDue(): Promise<void> {
+    return this.dueAt() <= this.deps.now() ? this.refresh() : Promise.resolve();
+  }
+
+  /**
+   * A read that sees the current watched list: after the one in flight (which read the old list), or now. A rate-limit
+   * hold still holds it: the poller reads the new list when the hold ends.
+   */
   readAgain(): Promise<void> {
     const running = this.inflight;
     return running ? running.then(() => this.refresh()) : this.refresh();
@@ -141,7 +164,8 @@ export class GithubBoardService {
     const started = this.deps.now();
     const fail = (error: { code: string; message: string; retryAt: number | null }) => {
       this.lastError = { ...error, at: started };
-      this.nextReadAt = error.retryAt ?? started + FAILED_RETRY_MS;
+      this.failures += 1;
+      this.nextReadAt = error.retryAt ?? started + failureBackoffMs(this.failures);
       log.warn(`GitHub board read failed (${error.code}): ${error.message}`);
     };
     let config: IGithubConfig;
@@ -167,6 +191,7 @@ export class GithubBoardService {
     }
     this.cache = { version: 1, readAt: started, ownerLogin: config.ownerLogin, watched: config.watched, parsed };
     this.lastError = null;
+    this.failures = 0;
     this.nextReadAt = started + REFRESH_MS;
     await this.write(this.cache);
   }
@@ -192,7 +217,8 @@ export class GithubBoardService {
     const watchedSet = new Set(config.watched.map((r) => r.toLowerCase()));
     const cachedRepos = new Map((cache?.parsed.repos ?? []).map((r) => [r.repo.toLowerCase(), r]));
     const notRead = (repo: string): IGithubRepoBoard => ({
-      repo, state: 'not-read', readAt: null, openIssues: null, openPrs: null, issuesInProgress: null, windows: null, milestones: null, milestonesMore: 0,
+      repo, state: 'not-read', readAt: null, issuesEnabled: null, openIssues: null, openPrs: null, issuesInProgress: null, issuesInProgressAtLeast: false,
+      windows: null, milestones: null, milestonesMore: 0,
       reason: cache ? `added after the last read (${aedtTime(cache.readAt)}); the next read includes it`
         : this.lastError ? `the read of GitHub failed: ${this.lastError.message}` : 'the first read of GitHub has not finished',
     });
@@ -251,7 +277,7 @@ export const startGithubBoardPoller = (): void => {
   };
   const tick = async () => {
     try {
-      await service.refresh();
+      await service.refreshIfDue();
     } catch (err) {
       log.warn(`GitHub board read threw: ${err instanceof Error ? err.message : err}`);
     }

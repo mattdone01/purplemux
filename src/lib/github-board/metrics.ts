@@ -15,18 +15,27 @@ export const IDLE_MIN_MS = DAY_MS;
 /** A pull request idle longer than this is flagged red. */
 export const IDLE_FLAG_MS = 3 * DAY_MS;
 
-export const median = (values: readonly number[]): number | null => {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-};
+/** One sampled item: its value and how many items of its slice it stands for. */
+export interface IWeighted {
+  value: number;
+  weight: number;
+}
 
-/** Nearest-rank percentile: the item at rank ceil(q n). */
-export const percentile = (values: readonly number[], q: number): number | null => {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length, Math.max(1, Math.ceil(q * sorted.length))) - 1];
+/**
+ * The weighted q-quantile: the smallest value whose cumulative weight reaches q of the total. With equal weights it
+ * is the nearest-rank percentile (the lower middle item for the median of an even count).
+ */
+export const weightedQuantile = (items: readonly IWeighted[], q: number): number | null => {
+  const kept = items.filter((item) => item.weight > 0);
+  if (!kept.length) return null;
+  const sorted = [...kept].sort((a, b) => a.value - b.value);
+  const target = q * sorted.reduce((sum, item) => sum + item.weight, 0);
+  let cumulative = 0;
+  for (const item of sorted) {
+    cumulative += item.weight;
+    if (cumulative >= target - 1e-9) return item.value;
+  }
+  return sorted[sorted.length - 1].value;
 };
 
 export interface ISpan {
@@ -34,10 +43,33 @@ export interface ISpan {
   end: number;
 }
 
-/** The sample's spans that ended in the window; `ofTotal` is what GitHub counted in the same window. */
-export const durationStat = (spans: readonly ISpan[], since: number, ofTotal: number): IGithubDurationStat => {
-  const durations = spans.filter((span) => span.end >= since).map((span) => Math.max(0, span.end - span.start));
-  return { sampleSize: durations.length, ofTotal, medianMs: median(durations), p90Ms: percentile(durations, 0.9) };
+/**
+ * The duration sample is stratified (MC-1 review r1, finding 1): each window is cut into slices by the time the item
+ * ended (merged or closed), each slice is read with its own small sample, and each sampled item stands for
+ * count / sampled items of its slice. The newest items alone would describe the last day of a busy repository.
+ * Bounds are days before now, newest first; the 24 h, 7 d and 30 d windows each end on a bound.
+ */
+export const SLICE_BOUNDS_DAYS: readonly number[] = [0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30];
+
+export interface ISlice {
+  /** Days before now the slice ends at (newer edge) and starts at (older edge). */
+  toDaysAgo: number;
+  fromDaysAgo: number;
+  /** Items GitHub counted in the slice. */
+  count: number;
+  /** The sampled items. */
+  spans: ISpan[];
+}
+
+export const slicesInWindow = (slices: readonly ISlice[], window: TGithubWindow): ISlice[] =>
+  slices.filter((slice) => slice.fromDaysAgo * DAY_MS <= WINDOW_MS[window] + 1);
+
+/** The weighted median and p90 of a window's slices; `ofTotal` is what GitHub counted in the window. */
+export const durationStat = (slices: readonly ISlice[], ofTotal: number): IGithubDurationStat => {
+  const items: IWeighted[] = slices.flatMap((slice) => slice.spans.map((span) => ({
+    value: Math.max(0, span.end - span.start), weight: slice.count / slice.spans.length,
+  })));
+  return { sampleSize: items.length, ofTotal, medianMs: weightedQuantile(items, 0.5), p90Ms: weightedQuantile(items, 0.9) };
 };
 
 export interface IWindowCounts {
@@ -49,8 +81,9 @@ export interface IWindowCounts {
 }
 
 export interface IWindowSamples {
-  merged: readonly ISpan[];
-  closedIssues: readonly ISpan[];
+  /** Every slice read; the window keeps its own. */
+  merged: readonly ISlice[];
+  closedIssues: readonly ISlice[];
 }
 
 export const windowMetrics = (window: TGithubWindow, now: number, counts: IWindowCounts, samples: IWindowSamples): IGithubWindowMetrics => {
@@ -62,8 +95,8 @@ export const windowMetrics = (window: TGithubWindow, now: number, counts: IWindo
     openCloseRatio: counts.issuesClosed > 0 ? counts.issuesOpened / counts.issuesClosed : null,
     netChange: counts.issuesOpened - counts.issuesClosed,
     redFlag: counts.issuesOpened > counts.issuesClosed,
-    timeToMerge: durationStat(samples.merged, since, counts.prsMerged),
-    timeToCloseIssue: durationStat(samples.closedIssues, since, counts.issuesClosed),
+    timeToMerge: durationStat(slicesInWindow(samples.merged, window), counts.prsMerged),
+    timeToCloseIssue: durationStat(slicesInWindow(samples.closedIssues, window), counts.issuesClosed),
   };
 };
 

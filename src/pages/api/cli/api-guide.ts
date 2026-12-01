@@ -1199,7 +1199,8 @@ tab that is its workspace's enabled orchestrator (cooperative authority, not a b
 Keys in use:
   github.watch.repos
                The repositories the Mission Control GitHub board reads (MC-1): owner/name, comma-separated,
-               1..12, each at most once. Unset means NomuPay/treasury-management, NomuPay/engineering,
+               each at most once, at most 12, and the whole list must fit one fleet value (256 characters:
+               about 10 names of typical length; the board refuses a longer list with its length). Unset means NomuPay/treasury-management, NomuPay/engineering,
                mattdone01/purplemux, mattdone01/purplemux-mobile. The board's add and remove write it from
                the signed-in session (POST /api/mission-control/github-board); the admin token or an enabled
                orchestrator may also set it. A malformed name is 400 config-invalid.
@@ -1915,7 +1916,7 @@ POST /api/mission-control/github-board     (human session, same origin)
   Board (times Unix ms): { "readAt" | null, "readAs" | null, "ownerLogin", "watched", "readCovers",
     "repos": [{ "repo", "state": "data" | "refused" | "failed" | "not-read", "reason" | null, "readAt" | null,
                 "openIssues" | null, "openPrs" | null, "issuesInProgress" | null, "windows" | null,
-                "milestones" | null, "milestonesMore" }],
+                "issuesEnabled" | null, "issuesInProgressAtLeast", "milestones" | null, "milestonesMore" }],
     "totals" | null, "totalsReason" | null, "totalsExclude": [repo],
     "waitingForMe": { "data": { "prs": list, "issues": list } | null, "reason" | null },
     "noActivity": { "data": list | null, "reason" | null }, "daily": { "data": [{ "dayStart", "opened", "closed" }] | null, "reason" | null },
@@ -1925,10 +1926,14 @@ POST /api/mission-control/github-board     (human session, same origin)
     "timeToMerge" | "timeToCloseIssue": { "sampleSize", "ofTotal", "medianMs" | null, "p90Ms" | null } }
   list: { "rows": [{ "repo", "number", "title", "url", "kind": "pr" | "issue", "createdAt", "updatedAt",
     "reasons": ["review-requested" | "assigned"] }], "total" | null, "truncated" }
-  A repository the gh account cannot read is "refused" with GitHub's words, never zeros. Issues in
-  progress: open issues with a linked pull request, or labelled in-progress, in progress or wip. The
-  duration percentiles come from the 100 most recently updated merged pull requests (closed issues)
-  of 30 days per repository; sampleSize says how many fell in the window. "No activity": open pull
+  A repository the gh account cannot read is "refused" with GitHub's words, never zeros. A repository
+  with issues turned off has "issuesEnabled": false and no issue figures. Issues in progress: open
+  issues labelled in-progress, in progress or wip, or with an open linked pull request (the first 50
+  linked issues are checked; past them "issuesInProgressAtLeast" is true). The duration percentiles are
+  stratified: each window is cut into slices by the time the item merged (closed), at 0, 1, 4, 7, 11.6,
+  16.2, 20.8, 25.4 and 30 days back; each slice reads up to 30 items, and each item weighs its slice's
+  count / sampled items, across repositories too. sampleSize is the items read in the window, ofTotal
+  what GitHub counted. "No activity": open pull
   requests not updated for 24 h, oldest first. POST errors: 400 config-invalid (a malformed name, a
   repository already watched or not watched, the last one, the list full), 409 version conflict.
 

@@ -8,7 +8,7 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import PortfolioBoard from '@/components/features/mission-control/portfolio-board';
 import GithubBoard from '@/components/features/mission-control/github-board';
 import OwnerBoard from '@/components/features/mission-control/owner-board';
-import { boardItemOf, boardViewOf } from '@/components/features/mission-control/board-model';
+import { boardItemOf, boardViewOf, navViewOf } from '@/components/features/mission-control/board-model';
 import type { TBoardView } from '@/components/features/mission-control/board-model';
 import { getPageShellWithTitlebarLayout } from '@/components/layout/page-shell';
 import MissionControlDashboard, {
@@ -279,15 +279,15 @@ const MissionControlPage = () => {
           <nav aria-label="Mission Control views" className="flex gap-1">
             {VIEWS.map((entry) => (
               <Link key={entry.view} href={`/mission-control?view=${entry.view}`} shallow
-                className={buttonVariants({ size: 'sm', variant: !legacyOpen && view === entry.view ? 'secondary' : 'ghost' })}
-                aria-current={!legacyOpen && view === entry.view ? 'page' : undefined}
+                className={buttonVariants({ size: 'sm', variant: !legacyOpen && navViewOf(view) === entry.view ? 'secondary' : 'ghost' })}
+                aria-current={!legacyOpen && navViewOf(view) === entry.view ? 'page' : undefined}
                 onClick={() => setLegacyOpen(false)} data-view-link={entry.view}>
                 {entry.label}
               </Link>
             ))}
           </nav>
           <Button size="sm" variant="ghost" onClick={() => setLegacyOpen((open) => !open)}>
-            {legacyOpen ? 'Back to the board' : 'Mission records'}
+            {legacyOpen ? 'Close Mission records' : 'Mission records'}
           </Button>
         </div>
         {content}

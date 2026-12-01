@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FAILED_RETRY_MS, GithubBoardService, REFRESH_MS } from '@/lib/github-board/service';
+import { FAILED_RETRY_MS, GithubBoardService, REFRESH_MS, failureBackoffMs } from '@/lib/github-board/service';
 import type { IGithubBoardDeps } from '@/lib/github-board/service';
 import type { TGhResult } from '@/lib/gh-api';
 
@@ -66,7 +66,7 @@ describe('GithubBoardService', () => {
   it('a read runs the batches in order, serves the figures with readAt, and writes the cache file', async () => {
     const service = new GithubBoardService(deps);
     await service.refresh();
-    expect(run).toHaveBeenCalledTimes(3);
+    expect(run).toHaveBeenCalledTimes(4);
     const { board, watchVersion } = await service.board();
     expect(watchVersion).toBe(0);
     expect(board).toMatchObject({ readAt: NOW, readAs: 'mattdone-ai', ownerLogin: 'mattdone01', lastError: null, nextReadAt: NOW + REFRESH_MS, servedAt: NOW });
@@ -157,9 +157,58 @@ describe('GithubBoardService', () => {
     expect(board.noActivity.data!.rows).toEqual([]);
   });
 
+  it('a rate limit holds every read until GitHub\'s time, the read a watch change asks for included (review r1, finding 2)', async () => {
+    const service = new GithubBoardService(deps);
+    run.mockResolvedValueOnce({ ok: false, code: 'rate-limited', message: 'API rate limit exceeded', retryAt: NOW + 30 * MIN });
+    await service.refresh();
+    expect(run).toHaveBeenCalledTimes(1);
+    now = NOW + 5 * MIN;
+    await service.readAgain();
+    await service.refresh();
+    expect(run).toHaveBeenCalledTimes(1);
+    now = NOW + 30 * MIN + 1;
+    await service.readAgain();
+    expect(run).toHaveBeenCalledTimes(5);
+    expect((await service.board()).board.lastError).toBeNull();
+  });
+
+  it('the poller reads only when due, so the read a watch change ran is not run again at the old due time', async () => {
+    const service = new GithubBoardService(deps);
+    await service.refreshIfDue();
+    expect(run).toHaveBeenCalledTimes(4);
+    now = NOW + 3 * MIN;
+    await service.readAgain();
+    expect(run).toHaveBeenCalledTimes(8);
+    now = NOW + REFRESH_MS;
+    await service.refreshIfDue();
+    expect(run).toHaveBeenCalledTimes(8);
+    now = NOW + 3 * MIN + REFRESH_MS;
+    await service.refreshIfDue();
+    expect(run).toHaveBeenCalledTimes(12);
+  });
+
+  it('failures in a row back off: 2, 4, 8 min, then at most the 10 min read interval; a good read resets it', async () => {
+    expect([1, 2, 3, 4, 9].map(failureBackoffMs)).toEqual([2 * MIN, 4 * MIN, 8 * MIN, REFRESH_MS, REFRESH_MS]);
+    const service = new GithubBoardService(deps);
+    run.mockResolvedValue({ ok: false, code: 'timeout', message: 'gh timed out' });
+    await service.refresh();
+    expect(service.dueAt()).toBe(NOW + 2 * MIN);
+    now = NOW + 2 * MIN;
+    await service.refresh();
+    expect(service.dueAt()).toBe(NOW + 6 * MIN);
+    run.mockImplementation(async (query: string) => fakeGithub(['mattdone01/purplemux-mobile'])(query));
+    now = NOW + 6 * MIN;
+    await service.refresh();
+    expect(service.dueAt()).toBe(NOW + 6 * MIN + REFRESH_MS);
+    run.mockResolvedValueOnce({ ok: false, code: 'timeout', message: 'gh timed out' });
+    now = NOW + 6 * MIN + REFRESH_MS;
+    await service.refresh();
+    expect(service.dueAt()).toBe(now + 2 * MIN);
+  });
+
   it('one read at a time: a second refresh while one runs joins it', async () => {
     const service = new GithubBoardService(deps);
     await Promise.all([service.refresh(), service.refresh()]);
-    expect(run).toHaveBeenCalledTimes(3);
+    expect(run).toHaveBeenCalledTimes(4);
   });
 });

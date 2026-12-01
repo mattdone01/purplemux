@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GithubReadError, parseBoardAnswers } from '@/lib/github-board/parse';
 import type { IGraphqlAnswer } from '@/lib/github-board/parse';
+import { SLICE_BOUNDS_DAYS } from '@/lib/github-board/metrics';
 import { COUNT_METRICS, buildBoardQueries } from '@/lib/github-board/query';
 import { GITHUB_WINDOWS } from '@/types/github-board';
 
@@ -20,9 +21,20 @@ const row = (repo: string, number: number, kind: 'PullRequest' | 'Issue', create
   createdAt: iso(createdAt), updatedAt: iso(updatedAt), repository: { nameWithOwner: repo },
 });
 
-const repoProbe = (repo: string, milestones: unknown[] = [], totalCount = milestones.length) => ({
-  nameWithOwner: repo, issues: { totalCount: 166 }, pullRequests: { totalCount: 42 }, milestones: { totalCount, nodes: milestones },
+const repoProbe = (repo: string, milestones: unknown[] = [], totalCount = milestones.length, hasIssuesEnabled = true) => ({
+  nameWithOwner: repo, hasIssuesEnabled, issues: { totalCount: 166 }, pullRequests: { totalCount: 42 }, milestones: { totalCount, nodes: milestones },
 });
+
+/** One duration sample per slice: [count, durations]; each item ends one hour into its slice (slice i ends at bound i). */
+const slices = (alias: string, kind: 'sm' | 'sc', bySlice: Record<number, [number, number[]]> = {}) => Object.fromEntries(
+  SLICE_BOUNDS_DAYS.slice(0, -1).map((toDays, i) => {
+    const [count, durations] = bySlice[i] ?? [0, []];
+    const end = NOW - toDays * DAY - HOUR;
+    const field = kind === 'sm' ? 'mergedAt' : 'closedAt';
+    return [`${alias}_${kind}${i}`, { issueCount: count, nodes: durations.map((d) => ({ createdAt: iso(end - d), [field]: iso(end) })) }];
+  }));
+
+const linked = (labels: string[], states: string[]) => ({ labels: { nodes: labels.map((name) => ({ name })) }, closedByPullRequestsReferences: { nodes: states.map((state) => ({ state })) } });
 
 const answers = (over: Record<string, unknown> = {}, errors: IGraphqlAnswer['errors'] = []): IGraphqlAnswer[] => {
   const data: Record<string, unknown> = {
@@ -34,20 +46,18 @@ const answers = (over: Record<string, unknown> = {}, errors: IGraphqlAnswer['err
         openIssues: { totalCount: 0 }, closedIssues: { totalCount: 0 }, openPrs: { totalCount: 0 }, closedPrs: { totalCount: 0 } },
     ], 7),
     r1: null,
-    r2: repoProbe('mattdone01/purplemux'),
+    r2: repoProbe('mattdone01/purplemux', [], 0, false),
     ...counts('r0', { '24h': { io: 28, ic: 22, po: 176, pm: 169, pu: 10 }, '7d': { io: 329, ic: 265 }, '30d': { io: 1083, ic: 917 } }),
     ...counts('r1', { '24h': {}, '7d': {}, '30d': {} }),
     ...counts('r2', { '24h': { io: 2, ic: 0, pm: 1 }, '7d': { io: 5, ic: 10 }, '30d': { io: 9, ic: 20 } }),
-    r0_ipl: { issueCount: 3 }, r0_ipb: { issueCount: 102 }, r1_ipl: { issueCount: 0 }, r1_ipb: { issueCount: 0 }, r2_ipl: { issueCount: 1 }, r2_ipb: { issueCount: 0 },
-    r0_sm: { issueCount: 2611, nodes: [
-      { createdAt: iso(NOW - 3 * HOUR), mergedAt: iso(NOW - HOUR) },
-      { createdAt: iso(NOW - 5 * HOUR), mergedAt: iso(NOW - HOUR) },
-      { createdAt: iso(NOW - 3 * DAY), mergedAt: iso(NOW - 2 * DAY) },
-    ] },
-    r0_sc: { issueCount: 917, nodes: [{ createdAt: iso(NOW - 10 * DAY), closedAt: iso(NOW - 2 * HOUR) }] },
-    r1_sm: { issueCount: 0, nodes: [] }, r1_sc: { issueCount: 0, nodes: [] },
-    r2_sm: { issueCount: 1, nodes: [{ createdAt: iso(NOW - 7 * HOUR), mergedAt: iso(NOW - 3 * HOUR) }] },
-    r2_sc: { issueCount: 0, nodes: [] },
+    r0_ipb: { issueCount: 102 },
+    r0_ipl: { issueCount: 3, nodes: [linked(['team:delta', 'In Progress'], ['OPEN']), linked([], ['MERGED']), linked(['team:alpha'], ['MERGED', 'OPEN'])] },
+    r1_ipb: { issueCount: 0 }, r1_ipl: { issueCount: 0, nodes: [] },
+    r2_ipb: { issueCount: 0 }, r2_ipl: { issueCount: 0, nodes: [] },
+    ...slices('r0', 'sm', { 0: [169, [2 * HOUR, 4 * HOUR]], 1: [400, [HOUR]] }),
+    ...slices('r0', 'sc', { 0: [22, [10 * DAY - 2 * HOUR]] }),
+    ...slices('r1', 'sm'), ...slices('r1', 'sc'),
+    ...slices('r2', 'sm', { 0: [1, [4 * HOUR]] }), ...slices('r2', 'sc'),
     w_rr: { issueCount: 1, nodes: [row('mattdone01/purplemux', 98, 'PullRequest', NOW - 2 * DAY, NOW - HOUR)] },
     w_pa: { issueCount: 2, nodes: [
       row('mattdone01/purplemux', 98, 'PullRequest', NOW - 2 * DAY, NOW - HOUR),
@@ -80,14 +90,33 @@ describe('parseBoardAnswers', () => {
 
   it('a readable repository carries its counts per window, the red flag and the durations', () => {
     const tm = board.repos[0];
-    expect(tm).toMatchObject({ state: 'data', reason: null, openIssues: 166, openPrs: 42, issuesInProgress: 105, readAt: NOW });
+    expect(tm).toMatchObject({ state: 'data', reason: null, issuesEnabled: true, openIssues: 166, openPrs: 42, issuesInProgress: 103, issuesInProgressAtLeast: false, readAt: NOW });
     const week = tm.windows!.find((w) => w.window === '7d')!;
     expect(week).toMatchObject({ issuesOpened: 329, issuesClosed: 265, redFlag: true, netChange: 64 });
     const day = tm.windows!.find((w) => w.window === '24h')!;
     expect(day).toMatchObject({ prsOpened: 176, prsMerged: 169, prsClosedUnmerged: 10 });
-    expect(day.timeToMerge).toEqual({ sampleSize: 2, ofTotal: 169, medianMs: 3 * HOUR, p90Ms: 4 * HOUR });
+    expect(day.timeToMerge).toEqual({ sampleSize: 2, ofTotal: 169, medianMs: 2 * HOUR, p90Ms: 4 * HOUR });
     expect(day.timeToCloseIssue).toEqual({ sampleSize: 1, ofTotal: 22, medianMs: 10 * DAY - 2 * HOUR, p90Ms: 10 * DAY - 2 * HOUR });
-    expect(week.timeToMerge.sampleSize).toBe(3);
+    // The 400 merges of the 1-4 day slice weigh 400 against the last day's 169: the week's median is theirs.
+    expect(week.timeToMerge).toMatchObject({ sampleSize: 3, medianMs: HOUR, p90Ms: 4 * HOUR });
+  });
+
+  it('a repository whose newest items cover less than a day does not set the 30 d median (review r1, finding 1)', () => {
+    // 169 merges in the last day took 2-4 h; 350 in each older slice took 1 h. The newest 100 alone said 3 h.
+    const older = Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((i) => [i, [350, Array(30).fill(HOUR)] as [number, number[]]]));
+    const b = parseBoardAnswers(answers(slices('r0', 'sm', { 0: [169, [2 * HOUR, 4 * HOUR, 3 * HOUR]], ...older })), plan);
+    const month = b.repos[0].windows!.find((w) => w.window === '30d')!;
+    expect(month.timeToMerge).toMatchObject({ sampleSize: 213, medianMs: HOUR });
+    expect(b.repos[0].windows!.find((w) => w.window === '24h')!.timeToMerge.medianMs).toBe(3 * HOUR);
+  });
+
+  it('in progress: labelled issues, plus linked ones with an open pull request and no such label; past the read it is a lower bound', () => {
+    const b = parseBoardAnswers(answers({ r0_ipl: { issueCount: 80, nodes: [linked([], ['OPEN'])] } }), plan);
+    expect(b.repos[0]).toMatchObject({ issuesInProgress: 103, issuesInProgressAtLeast: true });
+  });
+
+  it('a repository with issues turned off has no issue figures, never 0', () => {
+    expect(board.repos[2]).toMatchObject({ repo: 'mattdone01/purplemux', state: 'data', issuesEnabled: false, openIssues: null, issuesInProgress: null, openPrs: 42 });
   });
 
   it('milestones: open and closed count issues and pull requests, % done, overdue only when past due with work open', () => {
@@ -97,10 +126,12 @@ describe('parseBoardAnswers', () => {
     expect(board.repos[0].milestonesMore).toBe(5);
   });
 
-  it('totals sum the readable repositories and pool their samples', () => {
+  it('totals sum the readable repositories and weigh each sampled item by its own slice\'s count, across repositories', () => {
     const day = board.totals!.find((w) => w.window === '24h')!;
     expect(day).toMatchObject({ issuesOpened: 30, issuesClosed: 22, prsMerged: 170, redFlag: true });
+    // 2 h and 4 h stand for 84.5 merges each, purplemux's 4 h for 1: the 85th of 170 is 4 h.
     expect(day.timeToMerge).toMatchObject({ sampleSize: 3, ofTotal: 170, medianMs: 4 * HOUR });
+    expect(board.totals!.find((w) => w.window === '7d')!.timeToMerge).toMatchObject({ sampleSize: 4, medianMs: HOUR });
     const month = board.totals!.find((w) => w.window === '30d')!;
     expect(month).toMatchObject({ issuesOpened: 1092, issuesClosed: 937, netChange: 155 });
   });

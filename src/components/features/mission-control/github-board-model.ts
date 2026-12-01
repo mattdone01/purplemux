@@ -63,8 +63,19 @@ export const readAgeText = (board: Pick<IGithubBoard, 'readAt' | 'lastError' | '
 export const windowOf = (windows: IGithubWindowMetrics[] | null, window: TGithubWindow): IGithubWindowMetrics | null =>
   windows?.find((w) => w.window === window) ?? null;
 
-/** The readable repositories' in-progress counts summed; null when no repository is readable. */
-export const inProgressTotal = (repos: readonly IGithubRepoBoard[]): number | null => {
+/**
+ * The readable repositories' in-progress counts summed, as text: `≥ N` when one repository's count is a lower bound;
+ * null when no repository with issues turned on was read.
+ */
+export const inProgressTotal = (repos: readonly IGithubRepoBoard[]): string | null => {
   const read = repos.filter((r) => r.state === 'data' && r.issuesInProgress !== null);
-  return read.length ? read.reduce((sum, r) => sum + (r.issuesInProgress ?? 0), 0) : null;
+  if (!read.length) return null;
+  const sum = read.reduce((total, r) => total + (r.issuesInProgress ?? 0), 0);
+  return read.some((r) => r.issuesInProgressAtLeast) ? `≥ ${sum}` : String(sum);
+};
+
+/** One repository's in-progress cell: the count, `≥ N` for a lower bound, or a dash when there is none. */
+export const inProgressText = (repo: IGithubRepoBoard): string => {
+  if (repo.issuesInProgress === null) return '—';
+  return repo.issuesInProgressAtLeast ? `≥ ${repo.issuesInProgress}` : String(repo.issuesInProgress);
 };

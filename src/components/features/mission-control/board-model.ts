@@ -19,6 +19,9 @@ export const boardViewOf = (query: { view?: string | string[]; item?: string | s
   return (BOARD_VIEWS as readonly string[]).includes(view ?? '') ? view as TBoardView : 'answers';
 };
 
+/** The nav entry a view sits under: the previous board under Board. */
+export const navViewOf = (view: TBoardView): TBoardView => (view === 'legacy-board' ? 'board' : view);
+
 export const boardItemOf = (query: { item?: string | string[] }): string | null => {
   const item = Array.isArray(query.item) ? query.item[0] : query.item;
   return item || null;

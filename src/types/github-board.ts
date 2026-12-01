@@ -55,10 +55,14 @@ export interface IGithubRepoBoard {
   /** Why the repository has no figures (refused, failed, not read yet); null with data. */
   reason: string | null;
   readAt: number | null;
+  /** GitHub's `hasIssuesEnabled`; false: the issue figures are absent, never 0. Null with no read. */
+  issuesEnabled: boolean | null;
   openIssues: number | null;
   openPrs: number | null;
-  /** Open issues with a linked pull request, or an in-progress label (see `IN_PROGRESS_RULE`). */
+  /** Open issues labelled in progress, or with an open linked pull request (see `IN_PROGRESS_RULE`). */
   issuesInProgress: number | null;
+  /** More linked issues than were checked: `issuesInProgress` is a lower bound. */
+  issuesInProgressAtLeast: boolean;
   windows: IGithubWindowMetrics[] | null;
   milestones: IGithubMilestone[] | null;
   /** Open milestones beyond the ones read. */

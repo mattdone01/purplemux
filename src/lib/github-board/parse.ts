@@ -1,6 +1,6 @@
-import { windowMetrics } from '@/lib/github-board/metrics';
-import type { ISpan, IWindowCounts } from '@/lib/github-board/metrics';
-import { COUNT_METRICS } from '@/lib/github-board/query';
+import { SLICE_BOUNDS_DAYS, windowMetrics } from '@/lib/github-board/metrics';
+import type { ISlice, ISpan, IWindowCounts } from '@/lib/github-board/metrics';
+import { COUNT_METRICS, IN_PROGRESS_LABELS } from '@/lib/github-board/query';
 import type { IBoardPlan, TCountMetric } from '@/lib/github-board/query';
 import { GITHUB_WINDOWS } from '@/types/github-board';
 import type {
@@ -70,6 +70,29 @@ const spans = (data: Record<string, unknown>, alias: string, endField: string): 
     return start !== null && end !== null ? [{ start, end }] : [];
   });
 
+/** Each slice of one kind (`sm` merged, `sc` closed): what GitHub counted in it and the items sampled. */
+const slicesOf = (data: Record<string, unknown>, alias: string, kind: 'sm' | 'sc', endField: string): ISlice[] =>
+  SLICE_BOUNDS_DAYS.slice(0, -1).map((toDaysAgo, i) => ({
+    toDaysAgo, fromDaysAgo: SLICE_BOUNDS_DAYS[i + 1], count: issueCount(data, `${alias}_${kind}${i}`), spans: spans(data, `${alias}_${kind}${i}`, endField),
+  }));
+
+/**
+ * Open issues in progress: the ones labelled in progress (counted by GitHub), plus the linked ones with an open pull
+ * request and no such label. Past LINKED_SIZE linked issues the rest are not checked: the count is a lower bound.
+ */
+const inProgressOf = (data: Record<string, unknown>, alias: string): { count: number; atLeast: boolean } => {
+  const labelled = issueCount(data, `${alias}_ipb`);
+  const linked = nodesOf(data, alias + '_ipl');
+  const labels = new Set(IN_PROGRESS_LABELS);
+  const extra = linked.filter((node) => {
+    const names = isRecord(node.labels) && Array.isArray(node.labels.nodes) ? node.labels.nodes.filter(isRecord).map((l) => String(l.name ?? '').toLowerCase()) : [];
+    const refs = isRecord(node.closedByPullRequestsReferences) && Array.isArray(node.closedByPullRequestsReferences.nodes)
+      ? node.closedByPullRequestsReferences.nodes.filter(isRecord) : [];
+    return !names.some((name) => labels.has(name)) && refs.some((ref) => ref.state === 'OPEN');
+  }).length;
+  return { count: labelled + extra, atLeast: issueCount(data, `${alias}_ipl`) > linked.length };
+};
+
 const milestoneOf = (node: Record<string, unknown>, now: number, what: string): IGithubMilestone => {
   const open = total(node, 'openIssues', what) + total(node, 'openPrs', what);
   const closed = total(node, 'closedIssues', what) + total(node, 'closedPrs', what);
@@ -84,12 +107,13 @@ const milestoneOf = (node: Record<string, unknown>, now: number, what: string): 
 interface IRepoRead {
   board: IGithubRepoBoard;
   counts: Record<string, IWindowCounts> | null;
-  merged: ISpan[];
-  closedIssues: ISpan[];
+  merged: ISlice[];
+  closedIssues: ISlice[];
 }
 
 const emptyRepo = (repo: string, state: IGithubRepoBoard['state'], reason: string): IGithubRepoBoard => ({
-  repo, state, reason, readAt: null, openIssues: null, openPrs: null, issuesInProgress: null, windows: null, milestones: null, milestonesMore: 0,
+  repo, state, reason, readAt: null, issuesEnabled: null, openIssues: null, openPrs: null, issuesInProgress: null, issuesInProgressAtLeast: false,
+  windows: null, milestones: null, milestonesMore: 0,
 });
 
 const countsOf = (data: Record<string, unknown>, alias: string): Record<string, IWindowCounts> => {
@@ -112,16 +136,19 @@ const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias:
   try {
     const probe = at(data, alias);
     const counts = countsOf(data, alias);
-    const merged = spans(data, `${alias}_sm`, 'mergedAt');
-    const closedIssues = spans(data, `${alias}_sc`, 'closedAt');
+    const merged = slicesOf(data, alias, 'sm', 'mergedAt');
+    const closedIssues = slicesOf(data, alias, 'sc', 'closedAt');
+    const issuesEnabled = probe.hasIssuesEnabled !== false;
+    const inProgress = issuesEnabled ? inProgressOf(data, alias) : null;
     const milestones = probe.milestones;
     const milestoneNodes = isRecord(milestones) && Array.isArray(milestones.nodes) ? milestones.nodes.filter(isRecord) : null;
     if (!milestoneNodes || !isRecord(milestones)) throw new Missing(`GitHub sent no milestones for ${repo}`);
     const board: IGithubRepoBoard = {
-      repo, state: 'data', reason: null, readAt: plan.now,
-      openIssues: total(probe, 'issues', `${repo} open issues`),
+      repo, state: 'data', reason: null, readAt: plan.now, issuesEnabled,
+      openIssues: issuesEnabled ? total(probe, 'issues', `${repo} open issues`) : null,
       openPrs: total(probe, 'pullRequests', `${repo} open pull requests`),
-      issuesInProgress: issueCount(data, `${alias}_ipl`) + issueCount(data, `${alias}_ipb`),
+      issuesInProgress: inProgress?.count ?? null,
+      issuesInProgressAtLeast: inProgress?.atLeast ?? false,
       windows: GITHUB_WINDOWS.map((w) => windowMetrics(w, plan.now, counts[w], { merged, closedIssues })),
       milestones: milestoneNodes.map((node) => milestoneOf(node, plan.now, `${repo} milestone`)),
       milestonesMore: Math.max(0, num(milestones.totalCount, `${repo} milestones`) - milestoneNodes.length),

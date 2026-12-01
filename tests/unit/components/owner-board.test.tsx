@@ -283,6 +283,8 @@ describe('Mission Control views (AC 1, AC 6)', () => {
     expect(board).toContain('href="/mission-control?view=legacy-board"');
     const legacy = page({ view: 'legacy-board' }, data);
     expect(legacy).toContain('data-owner-board');
+    expect(legacy).toMatch(/aria-current="page"[^>]*data-view-link="board"/);
+    expect(legacy).toContain('Mission records');
     expect(legacy).toContain('href="/mission-control?view=board"');
   });
 

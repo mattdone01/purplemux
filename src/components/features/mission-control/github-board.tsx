@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { aedtTime, ageText } from '@/components/features/mission-control/board-model';
 import {
-  aedtDay, durationStatText, durationText, flowText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
+  aedtDay, durationStatText, durationText, flowText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
   windowLabel, windowOf,
 } from '@/components/features/mission-control/github-board-model';
 import { IDLE_FLAG_MS, idleOf } from '@/lib/github-board/metrics';
@@ -65,13 +65,13 @@ const Tile = ({ label, children, tone = 'neutral', id }: { label: string; childr
   </div>
 );
 
-const FlowTiles = ({ metrics, inProgress }: { metrics: IGithubWindowMetrics; inProgress: number | null }) => (
+const FlowTiles = ({ metrics, inProgress }: { metrics: IGithubWindowMetrics; inProgress: string | null }) => (
   <div className="grid gap-2 min-[600px]:grid-cols-2 xl:grid-cols-3">
     <Tile id="issue-flow" label={metrics.redFlag ? 'Red flag: more issues opened than closed' : 'Issues opened vs closed'} tone={metrics.redFlag ? 'red' : 'neutral'}>
       {flowText(metrics)}<span className="text-muted-foreground"> · net {netText(metrics.netChange)}</span>
     </Tile>
     <Tile id="in-progress" label="Issues in progress (open now)">
-      {inProgress === null ? 'not available: no repository read' : inProgress}
+      {inProgress === null ? 'not available: no repository with issues was read' : inProgress}
       <span className="block text-xs text-muted-foreground">{IN_PROGRESS_RULE}</span>
     </Tile>
     <Tile id="prs" label="Pull requests">
@@ -109,11 +109,17 @@ const RepoRow = ({ repo, selectedWindow, onRemove, pending }: { repo: IGithubRep
   return (
     <tr className="border-t align-top tabular-nums" data-gh-repo={repo.repo} data-gh-repo-state={repo.state}>
       <td className="py-2 pr-3">{name}</td>
-      <td className={cn('py-2 pr-3', m.redFlag && 'text-ui-red')} data-gh-red-flag={m.redFlag ? '' : undefined}>
-        {m.redFlag && <AlertTriangle className="mr-1 inline h-3.5 w-3.5" aria-label="red flag" />}{flowText(m)}
-      </td>
-      <td className="py-2 pr-3">{netText(m.netChange)}</td>
-      <td className="py-2 pr-3">{repo.issuesInProgress ?? '—'}</td>
+      {repo.issuesEnabled === false ? (
+        <td colSpan={3} className="py-2 pr-3 text-muted-foreground" data-gh-issues-off>Issues are turned off on GitHub</td>
+      ) : (
+        <>
+          <td className={cn('py-2 pr-3', m.redFlag && 'text-ui-red')} data-gh-red-flag={m.redFlag ? '' : undefined}>
+            {m.redFlag && <AlertTriangle className="mr-1 inline h-3.5 w-3.5" aria-label="red flag" />}{flowText(m)}
+          </td>
+          <td className="py-2 pr-3">{netText(m.netChange)}</td>
+          <td className="py-2 pr-3">{inProgressText(repo)}</td>
+        </>
+      )}
       <td className="py-2 pr-3">{m.prsOpened} / {m.prsMerged} / {m.prsClosedUnmerged}</td>
       <td className="py-2 pr-3">{m.timeToMerge.medianMs === null ? '—' : durationText(m.timeToMerge.medianMs)}</td>
       <td className="py-2 pr-3">{repo.openIssues ?? '—'} / {repo.openPrs ?? '—'}</td>
@@ -352,6 +358,7 @@ export const GithubBoardContent = (props: IGithubBoardContentProps) => {
   }
   const { board } = response;
   const totals = windowOf(board.totals, selectedWindow);
+  const issuesOff = board.repos.filter((repo) => repo.issuesEnabled === false).map((repo) => repo.repo);
   return (
     <div className="space-y-5" data-github-board="">
       <Header board={board} />
@@ -369,7 +376,10 @@ export const GithubBoardContent = (props: IGithubBoardContentProps) => {
         ))}
       </div>
       <Section id="flow" title={`All watched repositories · ${windowLabel(selectedWindow).toLowerCase()}`}
-        note={board.totalsExclude.length ? `not counted: ${board.totalsExclude.join(', ')}` : undefined}>
+        note={[
+          board.totalsExclude.length ? `not counted: ${board.totalsExclude.join(', ')}` : null,
+          issuesOff.length ? `issues turned off: ${issuesOff.join(', ')}` : null,
+        ].filter(Boolean).join(' · ') || undefined}>
         {totals ? <FlowTiles metrics={totals} inProgress={inProgressTotal(board.repos)} /> : <NotAvailable reason={board.totalsReason} />}
       </Section>
       <Section id="repos" title="Per repository" note="issues opened vs closed · net · in progress · PRs opened / merged / closed unmerged · median merge · open issues / PRs">
@@ -403,7 +413,7 @@ export const GithubBoardContent = (props: IGithubBoardContentProps) => {
         <Milestones repos={board.repos} />
       </Section>
       <p className="flex items-center gap-1 text-xs text-muted-foreground">
-        <ExternalLink className="h-3.5 w-3.5" aria-hidden />Counts come from GitHub search; durations from the 100 most recently updated merged pull requests (closed issues) of 30 days per repository.
+        <ExternalLink className="h-3.5 w-3.5" aria-hidden />Counts come from GitHub search. Durations come from a stratified sample: up to 30 merged pull requests (closed issues) per day range of each repository, each weighted by the count GitHub gives for its range.
       </p>
       {previous}
     </div>

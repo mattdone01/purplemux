@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import GithubBoard, { GITHUB_BOARD_REFRESH_MS, GITHUB_BOARD_URL, GithubBoardContent, niceMax } from '@/components/features/mission-control/github-board';
 import type { IGithubBoardContentProps } from '@/components/features/mission-control/github-board';
 import {
-  aedtDay, durationStatText, durationText, inProgressTotal, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
+  aedtDay, durationStatText, durationText, inProgressText, inProgressTotal, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
 } from '@/components/features/mission-control/github-board-model';
 import { windowMetrics } from '@/lib/github-board/metrics';
 import type { IGithubBoard, IGithubBoardResponse, IGithubItemRow, IGithubRepoBoard } from '@/types/github-board';
@@ -17,10 +17,11 @@ const NOW = Date.UTC(2026, 11, 1, 22, 45);
 
 const windows = (opened: number, closed: number) => (['24h', '7d', '30d'] as const).map((w) => windowMetrics(w, NOW, {
   issuesOpened: opened, issuesClosed: closed, prsOpened: 12, prsMerged: 10, prsClosedUnmerged: 1,
-}, { merged: [{ start: NOW - 5 * HOUR, end: NOW - HOUR }], closedIssues: [] }));
+}, { merged: [{ toDaysAgo: 0, fromDaysAgo: 1, count: 10, spans: [{ start: NOW - 5 * HOUR, end: NOW - HOUR }] }], closedIssues: [] }));
 
 const repo = (over: Partial<IGithubRepoBoard> = {}): IGithubRepoBoard => ({
-  repo: 'NomuPay/treasury-management', state: 'data', reason: null, readAt: NOW, openIssues: 166, openPrs: 42, issuesInProgress: 105,
+  repo: 'NomuPay/treasury-management', state: 'data', reason: null, readAt: NOW, issuesEnabled: true, openIssues: 166, openPrs: 42,
+  issuesInProgress: 105, issuesInProgressAtLeast: false,
   windows: windows(329, 265), milestonesMore: 0,
   milestones: [{ title: 'QA validation', url: 'https://github.com/NomuPay/treasury-management/milestone/5', dueOn: NOW - DAY, open: 18, closed: 42, percentDone: 70, overdue: true }],
   ...over,
@@ -36,7 +37,8 @@ const boardOf = (over: Partial<IGithubBoard> = {}): IGithubBoard => ({
   watched: ['NomuPay/treasury-management', 'mattdone01/purplemux-mobile'],
   readCovers: ['NomuPay/treasury-management', 'mattdone01/purplemux-mobile'],
   repos: [repo(), {
-    repo: 'mattdone01/purplemux-mobile', state: 'refused', readAt: null, openIssues: null, openPrs: null, issuesInProgress: null, windows: null,
+    repo: 'mattdone01/purplemux-mobile', state: 'refused', readAt: null, issuesEnabled: null, openIssues: null, openPrs: null, issuesInProgress: null,
+    issuesInProgressAtLeast: false, windows: null,
     milestones: null, milestonesMore: 0, reason: 'mattdone-ai cannot read mattdone01/purplemux-mobile: GitHub answered "Could not resolve" (missing, private, or no access)',
   }],
   totals: windows(329, 265), totalsReason: null, totalsExclude: ['mattdone01/purplemux-mobile'],
@@ -87,9 +89,13 @@ describe('GitHub board words', () => {
     expect(aedtDay(NOW)).toBe('Wed 2 Dec');
   });
 
-  it('in progress sums the readable repositories, and is not available when none is', () => {
-    expect(inProgressTotal([repo(), repo({ issuesInProgress: 4 })])).toBe(109);
+  it('in progress sums the readable repositories, says ≥ for a lower bound, and is not available when none is', () => {
+    expect(inProgressTotal([repo(), repo({ issuesInProgress: 4 })])).toBe('109');
+    expect(inProgressTotal([repo(), repo({ issuesInProgress: 4, issuesInProgressAtLeast: true })])).toBe('≥ 109');
     expect(inProgressTotal([repo({ state: 'refused', issuesInProgress: null })])).toBeNull();
+    expect(inProgressTotal([repo({ issuesEnabled: false, issuesInProgress: null })])).toBeNull();
+    expect(inProgressText(repo({ issuesInProgress: 7, issuesInProgressAtLeast: true }))).toBe('≥ 7');
+    expect(inProgressText(repo({ issuesInProgress: null }))).toBe('—');
   });
 
   it('the y axis tops at 1, 2 or 5 times a power of ten', () => {
@@ -132,7 +138,7 @@ describe('the GitHub board view', () => {
 
   it('the tiles: in progress with its rule, pull requests, and durations with the sample size', () => {
     const t = text(render());
-    expect(t).toContain('Issues in progress (open now) 105 open issues with a linked pull request, or labelled in-progress, in progress or wip');
+    expect(t).toContain('Issues in progress (open now) 105 open issues labelled in-progress, in progress or wip, or with an open linked pull request');
     expect(t).toContain('12 opened · 10 merged · 1 closed unmerged');
     expect(t).toContain('median 4h 00m · p90 4h 00m (sample 1 of 10)');
     expect(t).toContain('not counted: mattdone01/purplemux-mobile');
@@ -146,6 +152,16 @@ describe('the GitHub board view', () => {
     expect(text(cells)).toContain('Not readable: mattdone-ai cannot read mattdone01/purplemux-mobile: GitHub answered "Could not resolve" (missing, private, or no access)');
     expect(cells).not.toMatch(/>0</);
     expect(cells).toContain('aria-label="Stop watching mattdone01/purplemux-mobile"');
+  });
+
+  it('a repository with issues turned off says so in place of its issue figures, and the totals name it (review r1, finding 4)', () => {
+    const off = repo({ repo: 'mattdone01/purplemux', issuesEnabled: false, openIssues: null, issuesInProgress: null, milestones: [], windows: windows(0, 0) });
+    const html = render({ response: { board: boardOf({ repos: [repo(), off] }), watchVersion: 3 } });
+    const row = html.slice(html.indexOf('data-gh-repo="mattdone01/purplemux"'));
+    const cells = row.slice(0, row.indexOf('</tr>'));
+    expect(text(cells)).toContain('Issues are turned off on GitHub');
+    expect(text(cells)).not.toContain('0 opened vs 0 closed');
+    expect(text(html)).toContain('issues turned off: mattdone01/purplemux');
   });
 
   it('a repository row reads the selected window', () => {

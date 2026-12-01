@@ -1,31 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import {
-  IDLE_FLAG_MS, IDLE_MIN_MS, aedtDayStarts, durationStat, idleOf, median, percentile, ratioText, windowMetrics, windowSince,
+  IDLE_FLAG_MS, IDLE_MIN_MS, SLICE_BOUNDS_DAYS, aedtDayStarts, durationStat, idleOf, ratioText, slicesInWindow, weightedQuantile, windowMetrics,
+  windowSince,
 } from '@/lib/github-board/metrics';
+import type { ISlice } from '@/lib/github-board/metrics';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const NOW = Date.UTC(2026, 11, 1, 22, 45);
 
-describe('percentiles', () => {
-  it('median: the middle item, or the mean of the two middle items; null for no items', () => {
-    expect(median([])).toBeNull();
-    expect(median([5])).toBe(5);
-    expect(median([9, 1, 5])).toBe(5);
-    expect(median([4, 1, 3, 2])).toBe(2.5);
+describe('weighted quantiles', () => {
+  const equal = (values: number[]) => values.map((value) => ({ value, weight: 1 }));
+
+  it('equal weights give the nearest rank: the lower middle for an even median, rank ceil(0.9 n) for p90; none is null', () => {
+    expect(weightedQuantile([], 0.5)).toBeNull();
+    expect(weightedQuantile(equal([5]), 0.9)).toBe(5);
+    expect(weightedQuantile(equal([9, 1, 5]), 0.5)).toBe(5);
+    expect(weightedQuantile(equal([4, 1, 3, 2]), 0.5)).toBe(2);
+    expect(weightedQuantile(equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 0.9)).toBe(9);
   });
 
-  it('p90 is the nearest rank: ceil(0.9 n)', () => {
-    expect(percentile([], 0.9)).toBeNull();
-    expect(percentile([7], 0.9)).toBe(7);
-    expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9)).toBe(9);
-    expect(percentile([10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11], 0.9)).toBe(10);
+  it('a heavy item moves the quantile to itself; a zero weight counts for nothing', () => {
+    expect(weightedQuantile([{ value: 1, weight: 1 }, { value: 10, weight: 9 }], 0.5)).toBe(10);
+    expect(weightedQuantile([{ value: 1, weight: 0 }, { value: 10, weight: 1 }], 0.5)).toBe(10);
   });
 });
 
 describe('a window\'s issue flow', () => {
   const base = { issuesOpened: 0, issuesClosed: 0, prsOpened: 1, prsMerged: 1, prsClosedUnmerged: 0 };
-  const sample = { merged: [], closedIssues: [] };
+  const sample = { merged: [] as ISlice[], closedIssues: [] as ISlice[] };
 
   it('329 opened vs 265 closed is a red flag at 1.24× with net +64', () => {
     const m = windowMetrics('7d', NOW, { ...base, issuesOpened: 329, issuesClosed: 265 }, sample);
@@ -56,21 +59,36 @@ describe('a window\'s issue flow', () => {
   });
 });
 
-describe('time to merge and time to close, from a sample', () => {
-  it('keeps the sample items that ended inside the window and names the sample size and the total', () => {
-    const items = [
-      { start: NOW - 3 * HOUR, end: NOW - HOUR },        // 2 h, in 24h
-      { start: NOW - 10 * HOUR, end: NOW - 2 * HOUR },   // 8 h, in 24h
-      { start: NOW - 3 * DAY, end: NOW - 2 * DAY },      // 24 h, in 7d only
-      { start: NOW - 40 * DAY, end: NOW - 31 * DAY },    // outside 30d
-    ];
-    expect(durationStat(items, NOW - DAY, 5)).toEqual({ sampleSize: 2, ofTotal: 5, medianMs: 5 * HOUR, p90Ms: 8 * HOUR });
-    expect(durationStat(items, NOW - 7 * DAY, 3)).toMatchObject({ sampleSize: 3, medianMs: 8 * HOUR, p90Ms: 24 * HOUR });
-    expect(durationStat([], NOW - DAY, 0)).toEqual({ sampleSize: 0, ofTotal: 0, medianMs: null, p90Ms: null });
+describe('time to merge and time to close, from a stratified sample (review r1, finding 1)', () => {
+  const slice = (i: number, count: number, durations: number[]): ISlice => ({
+    toDaysAgo: SLICE_BOUNDS_DAYS[i], fromDaysAgo: SLICE_BOUNDS_DAYS[i + 1], count,
+    spans: durations.map((d, k) => ({ start: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 - d, end: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 })),
   });
 
-  it('an item that ended before it started (clock skew) counts as zero, never negative', () => {
-    expect(durationStat([{ start: NOW, end: NOW - HOUR }], NOW - DAY, 1).medianMs).toBe(0);
+  it('eight slices: the 24 h, 7 d and 30 d windows each end on a bound', () => {
+    expect(SLICE_BOUNDS_DAYS).toEqual([0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30]);
+    const all = SLICE_BOUNDS_DAYS.slice(0, -1).map((_, i) => slice(i, 1, [HOUR]));
+    expect(slicesInWindow(all, '24h')).toHaveLength(1);
+    expect(slicesInWindow(all, '7d')).toHaveLength(3);
+    expect(slicesInWindow(all, '30d')).toHaveLength(8);
+  });
+
+  it('a busy last day does not set the 30 d median: each slice weighs what GitHub counted in it', () => {
+    // 170 merges in the last day took 2 h; 350 in each older slice took 1 h. The newest 100 alone would say 2 h.
+    const slices = [slice(0, 170, Array(30).fill(2 * HOUR)), ...[1, 2, 3, 4, 5, 6, 7].map((i) => slice(i, 350, Array(30).fill(HOUR)))];
+    expect(durationStat(slicesInWindow(slices, '24h'), 170)).toEqual({ sampleSize: 30, ofTotal: 170, medianMs: 2 * HOUR, p90Ms: 2 * HOUR });
+    expect(durationStat(slicesInWindow(slices, '30d'), 2620)).toEqual({ sampleSize: 240, ofTotal: 2620, medianMs: HOUR, p90Ms: HOUR });
+  });
+
+  it('a repository with few items is read whole and weighs its own count, not its sample size', () => {
+    const busy = slice(0, 1000, Array(30).fill(HOUR));
+    const quiet = slice(0, 5, Array(5).fill(10 * HOUR));
+    expect(durationStat([busy, quiet], 1005)).toMatchObject({ sampleSize: 35, medianMs: HOUR, p90Ms: HOUR });
+  });
+
+  it('no item is none; an item that ended before it started counts as zero, never negative', () => {
+    expect(durationStat([], 0)).toEqual({ sampleSize: 0, ofTotal: 0, medianMs: null, p90Ms: null });
+    expect(durationStat([{ toDaysAgo: 0, fromDaysAgo: 1, count: 1, spans: [{ start: NOW, end: NOW - HOUR }] }], 1).medianMs).toBe(0);
   });
 });
 
