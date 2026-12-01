@@ -68,6 +68,13 @@ export interface IGhRepoState {
   read: TRepoRead | null;
 }
 
+/** A repo whose lists read this cycle, with the runs those lists showed active. */
+interface IListedRepo {
+  repo: string;
+  state: IGhRepoState;
+  seen: Set<number>;
+}
+
 export interface IGhReaderDeps {
   gh: (args: string[]) => Promise<TGhResult>;
   now: () => number;
@@ -246,11 +253,19 @@ export class GhActionsReader {
     run.jobsKey = key;
   }
 
-  private async refreshRepo(repo: string, budget: { jobs: number; runs: number }): Promise<void> {
-    const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
-    this.repos.set(repoKey(repo), state);
+  private fail(state: IGhRepoState, err: unknown): void {
+    const failure = err instanceof GhReadFailure ? err : new GhReadFailure(false, `answer not readable: ${(err as Error).message}`);
+    if (failure.retryAt !== null) {
+      this.holdUntil = failure.retryAt;
+      this.holdReason = failure.message;
+    }
+    state.read = { state: failure.refused ? 'refused' : 'failed', reason: failure.message, at: this.deps.now() };
+  }
+
+  /** Steps 1 and 2 for one repo: its new and active runs. Null when the repo is skipped or failed. */
+  private async listRepo(repo: string, state: IGhRepoState): Promise<Set<number> | null> {
     const now = this.deps.now();
-    if (state.read?.state === 'refused' && now - state.read.at < REFUSED_RETRY_MS) return;
+    if (state.read?.state === 'refused' && now - state.read.at < REFUSED_RETRY_MS) return null;
     try {
       // 1. New runs: the last 24 h on the first read, else since the newest seen. A listing cut short leaves a gap:
       //    coverage restarts at the oldest run it reached, and older runs are dropped.
@@ -270,48 +285,42 @@ export class GhActionsReader {
         this.remember(state, runs);
         runs.forEach((run) => seen.add(run.id));
       }
-      // 3. A run not completed and in neither list (pending, waiting, requested, or just finished) is read itself, the
-      //    one checked longest ago first: runs that wait for an approval for days must not take every read (r2, N1).
-      //    A 404 on one run means the run is gone: it is dropped, and the repo still reads (r2, N2).
-      const recent = now - RELIST_OVERLAP_MS;
-      const unchecked = [...state.runs.values()]
-        .filter((run) => !isCompleted(run) && !seen.has(run.id) && run.createdAt < recent)
-        .sort((a, b) => (a.checkedAt ?? -Infinity) - (b.checkedAt ?? -Infinity) || a.createdAt - b.createdAt);
-      for (const run of unchecked) {
-        if (budget.runs <= 0 || this.lowBudget()) break;
-        budget.runs -= 1;
-        try {
-          this.remember(state, [parseRun(await this.call(`repos/${repo}/actions/runs/${run.id}`))]);
-        } catch (err) {
-          if (!isRunGone(err)) throw err;
-          state.runs.delete(run.id);
-        }
-      }
-      // 4. Jobs of every run whose update is not read yet: active runs first, then completed ones, newest first.
-      const stale = [...state.runs.values()].filter(jobsStale)
-        .sort((a, b) => Number(isCompleted(a)) - Number(isCompleted(b)) || b.createdAt - a.createdAt);
-      for (const run of stale) {
-        if (budget.jobs <= 0 || this.lowBudget()) break;
-        budget.jobs -= 1;
-        try {
-          await this.readJobs(repo, run);
-        } catch (err) {
-          if (!isRunGone(err)) throw err;
-          state.runs.delete(run.id);
-        }
-      }
-      // A completed run leaves after 8 days; a run GitHub never completes leaves after 30.
-      for (const [id, run] of state.runs) {
-        if (run.createdAt < now - WEEK_MS - DAY_MS && (isCompleted(run) || run.createdAt < now - 30 * DAY_MS)) state.runs.delete(id);
-      }
-      state.read = { state: 'read', at: this.deps.now() };
+      return seen;
     } catch (err) {
-      const failure = err instanceof GhReadFailure ? err : new GhReadFailure(false, `answer not readable: ${(err as Error).message}`);
-      if (failure.retryAt !== null) {
-        this.holdUntil = failure.retryAt;
-        this.holdReason = failure.message;
+      this.fail(state, err);
+      return null;
+    }
+  }
+
+  /**
+   * Steps 3 and 4 spend one budget across every repo that listed, in one order across repos, so a repo early in the
+   * list cannot starve a later one (review r3, N1x). A 404 on one run means the run is gone: it is dropped, and the
+   * repo still reads (r2, N2). Any other failure marks that repo failed and stops its reads this cycle.
+   */
+  private async readAcross(
+    listed: readonly IListedRepo[],
+    failed: Set<IGhRepoState>,
+    pick: (entry: IListedRepo) => IGhRun[],
+    order: (a: IGhRun, b: IGhRun) => number,
+    budget: number,
+    read: (repo: string, state: IGhRepoState, run: IGhRun) => Promise<void>,
+  ): Promise<void> {
+    const queue = listed.flatMap((entry) => pick(entry).map((run) => ({ ...entry, run }))).sort((a, b) => order(a.run, b.run));
+    let left = budget;
+    for (const { repo, state, run } of queue) {
+      if (left <= 0 || this.lowBudget() || this.holdUntil !== null) break;
+      if (failed.has(state)) continue;
+      left -= 1;
+      try {
+        await read(repo, state, run);
+      } catch (err) {
+        if (isRunGone(err)) {
+          state.runs.delete(run.id);
+        } else {
+          this.fail(state, err);
+          failed.add(state);
+        }
       }
-      state.read = { state: failure.refused ? 'refused' : 'failed', reason: failure.message, at: this.deps.now() };
     }
   }
 
@@ -328,10 +337,41 @@ export class GhActionsReader {
       return;
     }
     this.holdUntil = null;
-    const budget = { jobs: JOB_READS_PER_CYCLE, runs: RUN_READS_PER_CYCLE };
+    // 1-2. Each repo's new and active runs.
+    const listed: IListedRepo[] = [];
     for (const repo of repos) {
       if (this.holdUntil !== null) break;
-      await this.refreshRepo(repo, budget);
+      const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
+      this.repos.set(repoKey(repo), state);
+      const seen = await this.listRepo(repo, state);
+      if (seen) listed.push({ repo, state, seen });
+    }
+    const failed = new Set<IGhRepoState>();
+    // 3. A run not completed and in neither list (pending, waiting, requested, or just finished) is read itself: the one
+    //    checked longest ago first, across every repo, so runs that wait for days cannot take every read (r2 N1, r3 N1x).
+    const recent = now - RELIST_OVERLAP_MS;
+    await this.readAcross(
+      listed, failed,
+      ({ state, seen }) => [...state.runs.values()].filter((run) => !isCompleted(run) && !seen.has(run.id) && run.createdAt < recent),
+      (a, b) => (a.checkedAt ?? -Infinity) - (b.checkedAt ?? -Infinity) || a.createdAt - b.createdAt,
+      RUN_READS_PER_CYCLE,
+      async (repo, state, run) => { this.remember(state, [parseRun(await this.call(`repos/${repo}/actions/runs/${run.id}`))]); },
+    );
+    // 4. Jobs of every run whose update is not read yet, across every repo: active runs first, then the newest.
+    await this.readAcross(
+      listed, failed,
+      ({ state }) => [...state.runs.values()].filter(jobsStale),
+      (a, b) => Number(isCompleted(a)) - Number(isCompleted(b)) || b.createdAt - a.createdAt,
+      JOB_READS_PER_CYCLE,
+      async (repo, _state, run) => { await this.readJobs(repo, run); },
+    );
+    for (const { state } of listed) {
+      if (failed.has(state)) continue;
+      // A completed run leaves after 8 days; a run GitHub never completes leaves after 30.
+      for (const [id, run] of state.runs) {
+        if (run.createdAt < now - WEEK_MS - DAY_MS && (isCompleted(run) || run.createdAt < now - 30 * DAY_MS)) state.runs.delete(id);
+      }
+      state.read = { state: 'read', at: this.deps.now() };
     }
     if (this.holdUntil !== null) {
       for (const repo of repos) {
