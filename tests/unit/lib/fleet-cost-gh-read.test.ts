@@ -314,6 +314,39 @@ describe('GhActionsReader', () => {
     expect(reader.view(R).repos[0].runsWithJobs7d).toBe(0);
   });
 
+  it('r3 N1x: waiting runs in the first repo do not starve a finished run in a later repo', async () => {
+    const waiting = Array.from({ length: 10 }, (_, i): IFakeRun => ({
+      id: 100 + i, created: NOW - 5 * HOUR + i * MIN, updated: NOW - 5 * HOUR + i * MIN, status: 'waiting', attempt: 1, jobs: [],
+    }));
+    const pool: IFakeRun = {
+      id: 500, created: NOW - 3 * HOUR, updated: NOW - 3 * HOUR, status: 'in_progress', attempt: 1,
+      jobs: [{ labels: ['v2-ci-ec2'], status: 'in_progress', started: NOW - 3 * HOUR, completed: null }],
+    };
+    const b: IFakeRun[] = [pool];
+    const { gh } = fakeGh({ 'o/a': waiting, 'o/b': b });
+    const repos = ['o/a', 'o/b'];
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    let next = 1_000;
+    const cycle = async () => {
+      b.push(done(next, now - MIN)); // newer runs in o/b move its relist window past the pool run
+      next += 1;
+      await reader.refresh(repos);
+      now += 2 * MIN;
+    };
+    await cycle();
+    await cycle();
+    // The pool run completes after it left o/b's relist window: only a direct read can see that.
+    Object.assign(pool, {
+      status: 'completed', updated: now,
+      jobs: [{ labels: ['v2-ci-ec2'], status: 'completed', started: NOW - 3 * HOUR, completed: NOW - 3 * HOUR + 30 * MIN }],
+    });
+    for (let i = 0; i < 3; i += 1) await cycle();
+    expect(reader.stateOf('o/b')!.runs.get(500)!.status).toBe('completed');
+    expect(minutesOf(reader, repos, 'v2-ci-ec2')).toBe(30);
+    expect(reader.view(repos).repos.map((repo) => repo.state)).toEqual(['read', 'read']);
+  });
+
   it('r2 N2: a deleted run (404 on the run) is dropped and the repo still reads', async () => {
     const pending: IFakeRun = { id: 9, created: NOW - HOUR, updated: NOW - HOUR, status: 'pending', attempt: 1, jobs: [] };
     const runs = [pending, done(1, NOW - 2 * HOUR)];
