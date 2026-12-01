@@ -276,7 +276,7 @@ describe('Mission Control views (AC 1, AC 6)', () => {
     expect(html).not.toContain('data-github-board');
     expect(html).toMatch(/aria-current="page"[^>]*data-view-link="answers"/);
     const links = [...html.matchAll(/data-view-link="([a-z-]+)"/g)].map((m) => m[1]);
-    expect(links).toEqual(['answers', 'board', 'portfolio']);
+    expect(links).toEqual(['answers', 'board', 'portfolio', 'fleet']);
     const board = page({ view: 'board' }, data);
     expect(board).toContain('data-github-board');
     expect(board).not.toContain('data-owner-board');
@@ -286,6 +286,9 @@ describe('Mission Control views (AC 1, AC 6)', () => {
     expect(legacy).toMatch(/aria-current="page"[^>]*data-view-link="board"/);
     expect(legacy).toContain('Mission records');
     expect(legacy).toContain('href="/mission-control?view=board"');
+    const fleet = page({ view: 'fleet' }, data);
+    expect(fleet).toContain('data-fleet-state="loading"');
+    expect(fleet).toMatch(/aria-current="page"[^>]*data-view-link="fleet"/);
   });
 
   it('the flow panel and the burndown live in the board\'s flow section and the spend tile in seats; no other view shows them', () => {
