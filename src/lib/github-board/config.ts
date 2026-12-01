@@ -1,4 +1,4 @@
-import { FLEET_VALUE_MAX } from '@/lib/fleet-config-store';
+import { FLEET_VALUE_MAX } from '@/lib/fleet-config-limits';
 
 // The board's two fleet-config keys (ADR-0019 pattern; MC-1). `github.watch.repos` is a comma-separated list of
 // owner/name; unset means the default list. `github.owner.login` is whose waiting work "Waiting for me" lists.

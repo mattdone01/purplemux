@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { FLEET_VALUE_MAX } from '@/lib/fleet-config-limits';
 import type {
   IFleetConfigChange,
   IFleetConfigSetter,
@@ -27,7 +28,7 @@ export class FleetConfigFileError extends Error {
 
 // A workspace id (`ws-` + nanoid) carries upper case and `_` and may close a key (`tabs.cap-per-workspace.<id>`).
 export const FLEET_KEY = /^[a-z][A-Za-z0-9._-]{1,63}$/;
-export const FLEET_VALUE_MAX = 256;
+export { FLEET_VALUE_MAX };
 export const FLEET_HISTORY_MAX = 200;
 
 export const emptyFleetConfig = (): IFleetConfigState => ({ values: {}, versions: {}, history: [] });
