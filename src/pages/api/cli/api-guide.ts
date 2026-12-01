@@ -2312,12 +2312,18 @@ GET /api/cli/mission-control/items/<itemOrCommentId>/thread?workspaceId=WS   (pu
   workspace orchestrator, else it is held "no-live-target" and tried every 60 s for 24 h. Its inbox line:
   "[purplemux mission <commentId>] the owner replied on a Mission Control item at <time> — read the item
   and its whole thread: purplemux mission thread <commentId> -w WS". A comment never changes the item's state.
+  If the notice then drops (the tab closed, the notice went stale) or is held for its refusal budget or as
+  "target-not-agent", the reply is routed again inside its 24 h window, another live tab first. A paste that
+  may have run ("stranded-in-composer", "transport-uncertain:") stays held. After 24 h a hold reads
+  "retry-window-ended"; the owner's "Send again" starts a new window.
 
 POST /api/cli/mission-control/items/<itemOrCommentId>/comments?workspaceId=WS   (purplemux mission comment)
   WS's own workspace token only. Body (64 kb): { "submissionId", "text" (0..8000; empty only with a file),
   "attachmentIds"?: [<=10 ids this workspace uploaded and no answer or comment links] }. 201 { "comment",
   "replayed": false }; the same submissionId and content 200 { "replayed": true }; other content 409 conflict.
-  The actor is "<WS>/<tabId>". An agent reply is not delivered to a tab; it shows as unread to the owner.
+  The actor is "<WS>/<tabId>". An agent reply is not delivered to a tab; it shows as unread to the owner,
+  and each new reply (not a replay) sends one notification:alert of kind "mission-reply": "itemId" the item,
+  "title" the item title, "body" the reply's first line (ADR-0051 §4). It goes to the web and the phone (FCM).
 
 POST /api/cli/mission-control/attachments?workspaceId=WS   (raw body; header X-Pmux-Filename, URI-encoded)
   WS's own workspace token only. 201 { "id", "filename", "size", "mime", "createdAt", "url", "path" }.
@@ -2333,16 +2339,22 @@ GET /api/cli/mission-control/attachments/<id>?workspaceId=WS   (purplemux missio
 Owner (human session) routes, for the web page and the phone; mutations need the same origin:
   GET  /api/mission-control                     every open item, answered items still in delivery, and the
                                                 20 newest closed items; adds "historyTotal", "unreadReplyItems",
-                                                and each item's "thread": { "comments", "attachments",
-                                                "unreadReplies", "lastCommentAt" }.
+                                                "answeredTotal", "acknowledgedUnresolvedTotal" (whole-store counts
+                                                of the lists the cut shortens: show "N of M"), and each item's
+                                                "thread": { "comments", "attachments", "unreadReplies",
+                                                "lastCommentAt" }.
   GET  /api/mission-control/history?q=&state=closed|all|open|answered|resolved|cancelled&workspaceId=&before=&limit=1..50
-                                                newest updatedAt first; q matches title, context, decision,
+                                                newest updatedAt first; q matches the id, title, context,
+                                                decision, whyNow, option labels, descriptions and consequences,
                                                 answer text and thread text. 200 { "schemaVersion": 1, "rows":
                                                 [{ "id", "title", "state", "workspaceId", "workspaceName", "askedAt",
                                                 "answeredAt", "updatedAt", "answerSummary", "replyCount",
                                                 "attachmentCount", "unreadReplies" }], "nextCursor" | null, "total" }
   GET  /api/mission-control/items/<id>          the item detail above, without host paths
   POST /api/mission-control/items/<id>/comments { "submissionId", "text", "attachmentIds"? }: the owner's reply
+  POST /api/mission-control/items/<id>/comments/<commentId>/resend
+                                                "Send again" on a held owner reply: back to routing with a new
+                                                24 h window; 200 { "comment", "changed" }; not held: changed false
   POST /api/mission-control/items/<id>/read     { "at"? }: the owner read the thread; 200 { "readAt" }
   POST /api/mission-control/items/<id>/answers  gains optional "attachmentIds" (<=10 owner uploads)
   POST /api/mission-control/attachments         raw owner upload, the same limits and refusals

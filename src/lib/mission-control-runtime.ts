@@ -531,6 +531,7 @@ const defaultDeps: IMissionRuntimeDeps = {
     },
     orchestratorTabId: async (workspaceId) => (await resolveMissionOrchestratorTarget(workspaceId))?.tabId ?? null,
     enqueue: enqueueNotice,
+    withdraw: withdrawNotice,
   }),
 };
 
@@ -884,7 +885,7 @@ export class MissionControlRuntime {
     }
     const items = new Map(all.filter((item) => item.kind === 'mission').map((item) => [item.id, item]));
     try {
-      this.deps.comments?.sync(items);
+      await this.deps.comments?.sync(items);
     } catch (error) {
       log.error({ err: error }, 'Mission Control comment sync failed');
     }

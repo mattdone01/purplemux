@@ -26,6 +26,17 @@ The owner, 1 Dec 2026: the questions and answers are the section the owner uses 
 - New additive fields:
   - `historyTotal: number`: the count of closed items in the store (all of them, not only the 20 returned).
   - `unreadReplyItems: number`: the count of items, returned or not, with an agent reply that the owner did not read.
+  - `answeredTotal: number`: the count of items in state `answered`, returned or not (review r1, finding 2).
+  - `acknowledgedUnresolvedTotal: number`: the count of `answered` items whose delivery is `acknowledged`, returned or
+    not: the phone's "Acknowledged, awaiting resolution" list (review r1, finding 2).
+- Lists the cut shortens, and the total that goes with each (lead ruling on review r1 finding 2: the owner rarely looks
+  back and wants less loaded, so the cut stays):
+  - closed items of any state → `historyTotal`;
+  - `answered` items, the web "Mission records" view's "Answer delivery" list → `answeredTotal`;
+  - "Acknowledged, awaiting resolution" (answered, delivery acknowledged, not resolved) → `acknowledgedUnresolvedTotal`.
+    This list is cut too: on the live store of 1 Dec it held 699 items, and the slim snapshot returns 12 of them.
+  A client shows a cut list as "N of M" with a way to History, never N as the whole. An older server sends no total;
+  the client then shows N alone. The in-motion answered items (delivery not acknowledged) are never cut.
 - Each returned item gains an additive `thread: IMissionThreadSummary` (below).
 - Workspace counts (`openItems`, `awaitingAcknowledgement`) are computed over the whole store, as before.
 - The CLI route `GET /api/cli/mission-control` is NOT slimmed: `purplemux mission answers --all` keeps its history.
@@ -44,8 +55,10 @@ Query: `q` (search text, at most 200 chars), `state` (`closed` default, `all`, `
 `cancelled`), `workspaceId` (optional), `before` (opaque cursor from the previous page), `limit` (1..50, default 20).
 
 - Order: `updatedAt` descending, then `id` descending. The cursor encodes the last row's `(updatedAt, id)`.
-- Search: a case-insensitive substring match (SQLite `LIKE` with `\` escape) over the question (title, context,
-  decision and the rest of `question_json`), the text of every answer to the item, and the text of every comment.
+- Search: a case-insensitive substring match (SQLite `LIKE` with `\` escape) over the item id, the question's
+  title, context, decision and whyNow, each option's label, description and consequence (so the label of a chosen
+  option matches), the text of every answer to the item, and the text of every comment. Other `question_json` fields
+  are not searched.
   Decision: `LIKE`, not FTS5. The store holds thousands of items, not millions; `LIKE` needs no index kept in step by
   triggers and finds a substring inside a word (an id, a PR number), which FTS5 tokens do not.
 - Candidate items are not in history unless `state=all`.
@@ -129,9 +142,39 @@ interface IMissionCommentDelivery {
 3. The inbox's paste-time preflight types the line only while the comment still waits on that notice and the tab is
    live. The worker maps the inbox outcome onto the comment: `delivered`, or `held` with the inbox's reason.
 
+**4.3 A failed notice (amended by review r1, finding 1).** A notice can fail after the worker queued it. The asking tab
+closes, the notice goes stale, the tab refuses it 30 times, or the tab turns out not to be an agent. The worker then
+acts on the inbox outcome:
+- Back to routing (`pending`, reason `rerouted:<inbox reason>`), inside the comment's 24 h window: a notice the inbox
+  dropped, for any reason; a hold for the refusal budget (`… (N refusals)`) or for 24 h undelivered; a hold
+  `target-not-agent`. The next pass routes it again and tries the tab that failed last. That tab is chosen
+  only when no other target is live (a busy asker with no orchestrator). A held notice is withdrawn from the inbox, and
+  its preflight refuses it in any case, because the comment no longer waits on it.
+- Final, `held` with the inbox's reason: a paste that may have run (`stranded-in-composer`, `transport-uncertain:`), a
+  notice the inbox lost (`inbox-item-missing`), and any failure after the window. A second notice could type twice.
+- A failed enqueue is held `inbox-enqueue-failed:<error>` and tried again every 60 s inside the window.
+- When the window ends, a hold that still has a next attempt stops: its reason becomes `retry-window-ended`.
+  The page says that nothing tries the comment again.
+- **Send again:** `POST /api/mission-control/items/<id>/comments/<commentId>/resend` (human, same origin) → 200
+  `{ comment, changed }`. A `held` comment goes back to `pending` with a new 24 h window, no avoided tab, and reason
+  `resent-by-owner`, and a delivery pass starts. Idempotent: a comment that is not held is answered unchanged with
+  `changed: false`. A comment of another item → 404. An agent reply has no delivery → 409 `conflict`. The page shows
+  "Send again" on every held owner comment.
+
 **Agent reply:** `POST /api/cli/mission-control/items/<id>/comments?workspaceId=<ws>` (CLI token; the item must be in a
 workspace the token reaches), body `{ submissionId, text, attachmentIds? }`, same idempotency. The author is `agent`;
 the actor is the token's `<ws>/<tab>`. An agent reply is not delivered to a tab; it marks the item unread for the owner.
+
+**Device alert for an agent reply (MOB-3 review).** Each new agent reply sends one device alert of kind
+`mission-reply`, through the same alert and push path as `attention-opened` (WebSocket `notification:alert`, and FCM):
+- `itemId`: the item's id. This is the same optional `IAlert` field that `attention-opened` uses, and FCM carries it as
+  `data.itemId`.
+- `title`: the item's title, cut at a word to 100 characters; `Mission Control: new reply` when the title is empty.
+- `body`: the reply's first non-empty line, cut at a word to 100 characters. An attachment-only reply gives `The agent
+  replied with an attachment.`
+- `tabId`: the replying tab when the CLI token names one, else the workspace's orchestrator.
+- An owner comment sends no alert. A replayed agent comment (the same `submissionId`) sends no second alert.
+- The web shows the alert as a toast. Its "Open the reply" action opens the item's page.
 
 **Agent read:** `GET /api/cli/mission-control/items/<itemOrCommentId>/thread?workspaceId=<ws>` → `IMissionItemDetail`
 where each attachment also carries `path` (absolute host path). A comment id resolves to its item.
@@ -181,5 +224,7 @@ on its item and on the Answers nav entry.
 ## Consequences
 - The poll payload is bounded by the open items plus 20 closed items.
 - An older phone that reads the slim snapshot sees only the 20 recent closed items; it parses the response unchanged.
+  Its "Acknowledged, awaiting resolution" count shows the returned rows only until it reads
+  `acknowledgedUnresolvedTotal` (MOB-3).
 - A comment is a pointer the agent pulls; no comment text is typed into a tab.
 - Attachments are durable until removed by hand; orphans are pruned after 7 days.

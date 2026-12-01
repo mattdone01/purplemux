@@ -54,6 +54,11 @@ const ALLOWED: Record<string, IAllowedType> = {
 /** The extensions a picker may offer, in one place for the web composer. */
 export const MISSION_ATTACHMENT_EXTENSIONS = Object.keys(ALLOWED);
 
+const CONTROL_CHARACTERS = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}]`, 'g');
+
+/** The name without C0, DEL or C1 control characters. */
+export const stripControlCharacters = (name: string): string => name.replace(CONTROL_CHARACTERS, '');
+
 const extensionOf = (filename: string): string => path.extname(filename).slice(1).toLowerCase();
 
 /** A name that is safe on disk: path parts, control characters and shell-hostile characters are replaced. */
@@ -71,7 +76,8 @@ export interface ICheckedAttachment {
 
 /** Check one upload; throws MissionAttachmentRefusal with the reason. */
 export const checkMissionAttachment = (rawName: string | undefined, data: Buffer): ICheckedAttachment => {
-  const filename = (rawName ?? '').trim();
+  // Control characters (a newline, an escape) never reach the stored name: `mission thread` prints it to a terminal.
+  const filename = stripControlCharacters(rawName ?? '').trim();
   if (!filename || filename === '.' || filename === '..') throw new MissionAttachmentRefusal('name-missing', 400);
   if (data.length === 0) throw new MissionAttachmentRefusal('empty', 400);
   if (data.length > MISSION_ATTACHMENT_MAX_BYTES) throw new MissionAttachmentRefusal('too-large', 413);

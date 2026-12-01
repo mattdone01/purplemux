@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { enqueueInState } from '@/lib/inbox-store';
+import { dropForTabInState, enqueueInState, withdrawInState } from '@/lib/inbox-store';
 import { renderInboxLine, InboxFieldError } from '@/lib/inbox-templates';
 import { MissionCommentDelivery, type TCommentTargetState } from '@/lib/mission-comment-delivery';
 import { MissionControlStore } from '@/lib/mission-control-store';
@@ -43,10 +43,16 @@ const world = (store: MissionControlStore, live: Record<string, TCommentTargetSt
   let inbox: IInboxState = { items: [] };
   let clock = Date.now();
   let seq = 0;
+  let enqueueFails = false;
   const enqueue = vi.fn(async (request: Parameters<typeof enqueueInState>[1]) => {
+    if (enqueueFails) throw new Error('inbox file locked');
     const result = enqueueInState(inbox, request, clock, () => `i-${++seq}`);
     inbox = result.state;
     return { item: result.item, created: result.created };
+  });
+  const withdraw = vi.fn(async (id: string, reason: string) => {
+    inbox = withdrawInState(inbox, id, reason, clock);
+    return true;
   });
   const delivery = new MissionCommentDelivery({
     thread: () => store.thread,
@@ -54,10 +60,18 @@ const world = (store: MissionControlStore, live: Record<string, TCommentTargetSt
     observe: async (_ws, tabId) => live[tabId] ?? 'not-live',
     orchestratorTabId: async () => orchestrator,
     enqueue: enqueue as never,
+    withdraw,
   });
   return {
     delivery,
     enqueue,
+    withdraw,
+    failEnqueue: (fails: boolean) => {
+      enqueueFails = fails;
+    },
+    closeTab: (tabId: string) => {
+      inbox = dropForTabInState(inbox, 'ws-a', tabId, 'target-tab-closed', clock).state;
+    },
     items: () => inbox.items,
     setItem: (id: string, patch: Partial<IInboxItem>) => {
       inbox = { items: inbox.items.map((item) => (item.id === id ? { ...item, ...patch } : item)) };
@@ -133,13 +147,16 @@ describe('owner comment delivery (ADR-0051 §4)', () => {
     const second = comment(store, 'o-2');
     await w.delivery.handOff();
     const [one, two] = w.items();
-    w.delivery.sync(w.map());
+    await w.delivery.sync(w.map());
     expect(store.thread.comment(first.id, false)?.delivery?.state).toBe('queued');
     w.setItem(one.id, { state: 'delivered', deliveredAt: 1_800_000_000_500 });
-    w.setItem(two.id, { state: 'held', heldReason: 'refusal-budget' });
-    w.delivery.sync(w.map());
+    w.setItem(two.id, { state: 'held', heldReason: 'stranded-in-composer' });
+    await w.delivery.sync(w.map());
     expect(store.thread.comment(first.id, false)?.delivery).toMatchObject({ state: 'delivered', deliveredAt: 1_800_000_000_500 });
-    expect(store.thread.comment(second.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'refusal-budget' });
+    // A paste that may have run is never re-routed by itself: a second notice could type twice.
+    expect(store.thread.comment(second.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'stranded-in-composer' });
+    await w.delivery.handOff();
+    expect(w.items()).toHaveLength(2);
     store.close();
   });
 
@@ -148,7 +165,7 @@ describe('owner comment delivery (ADR-0051 §4)', () => {
     const w = world(store, { 'tab-asker': 'live' });
     const posted = comment(store);
     await w.delivery.handOff();
-    w.delivery.sync(new Map());
+    await w.delivery.sync(new Map());
     expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'inbox-item-missing' });
     store.close();
   });
@@ -171,6 +188,119 @@ describe('owner comment delivery (ADR-0051 §4)', () => {
     expect(store.thread.comment(posted.id, false)?.delivery?.state).toBe('pending');
     await w.delivery.handOff();
     expect(w.items().at(-1)?.targetTabId).toBe('tab-orch');
+    store.close();
+  });
+
+  it('re-routes to the orchestrator when the asking tab closes while the notice is queued (review r1, finding 1)', async () => {
+    const store = newStore();
+    const live: Record<string, TCommentTargetState> = { 'tab-asker': 'live', 'tab-orch': 'live' };
+    const w = world(store, live);
+    const posted = comment(store);
+    await w.delivery.handOff();
+    expect(w.items()[0].targetTabId).toBe('tab-asker');
+
+    live['tab-asker'] = 'not-live';
+    w.closeTab('tab-asker');
+    await w.delivery.sync(w.map());
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'pending', reason: 'rerouted:inbox-dropped:target-tab-closed' });
+    await w.delivery.handOff();
+    expect(w.items()).toHaveLength(2);
+    expect(w.items()[1]).toMatchObject({ targetTabId: 'tab-orch', state: 'queued' });
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'queued', route: 'orchestrator', tabId: 'tab-orch' });
+    store.close();
+  });
+
+  it('re-routes after a refusal-budget hold to another live tab, and withdraws the held notice', async () => {
+    const store = newStore();
+    const w = world(store, { 'tab-asker': 'live', 'tab-orch': 'live' });
+    const posted = comment(store);
+    await w.delivery.handOff();
+    const [held] = w.items();
+    w.setItem(held.id, { state: 'held', heldReason: 'busy (30 refusals)' });
+    await w.delivery.sync(w.map());
+    expect(w.withdraw).toHaveBeenCalledWith(held.id, 'mission-comment-rerouted');
+    expect(w.items()[0].state).toBe('dropped');
+    await w.delivery.handOff();
+    // The asker is live but failed: the orchestrator goes first.
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'queued', route: 'orchestrator' });
+    store.close();
+  });
+
+  it('re-routes a target-not-agent hold, and comes back to the failed tab only when no other tab is live', async () => {
+    const store = newStore();
+    const w = world(store, { 'tab-asker': 'live' }, null);
+    const posted = comment(store);
+    await w.delivery.handOff();
+    w.setItem(w.items()[0].id, { state: 'held', heldReason: 'target-not-agent' });
+    await w.delivery.sync(w.map());
+    await w.delivery.handOff();
+    expect(w.items()).toHaveLength(2);
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'queued', route: 'asker', tabId: 'tab-asker' });
+    store.close();
+  });
+
+  it('keeps a transport-uncertain hold, and a failed notice past the 24 h window, held', async () => {
+    const store = newStore();
+    const w = world(store, { 'tab-asker': 'live', 'tab-orch': 'live' });
+    const uncertain = comment(store, 'o-1');
+    const late = comment(store, 'o-2');
+    await w.delivery.handOff();
+    const [one, two] = w.items();
+    w.setItem(one.id, { state: 'held', heldReason: 'transport-uncertain:paste threw' });
+    w.advance(86_400_000 + 1_000);
+    w.setItem(two.id, { state: 'dropped', droppedReason: 'expired' });
+    await w.delivery.sync(w.map());
+    expect(store.thread.comment(uncertain.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'transport-uncertain:paste threw' });
+    expect(store.thread.comment(late.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'inbox-dropped:expired' });
+    await w.delivery.handOff();
+    expect(w.items()).toHaveLength(2);
+    store.close();
+  });
+
+  it('ends the retry promise after 24 h: a no-live-target hold becomes retry-window-ended', async () => {
+    const store = newStore();
+    const w = world(store, {}, null);
+    const posted = comment(store);
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery?.reason).toBe('no-live-target');
+    w.advance(86_400_000 + 1_000);
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'retry-window-ended' });
+    store.close();
+  });
+
+  it('retries a failed enqueue after 60 s', async () => {
+    const store = newStore();
+    const w = world(store, { 'tab-asker': 'live' });
+    const posted = comment(store);
+    w.failEnqueue(true);
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'held', reason: 'inbox-enqueue-failed:inbox file locked' });
+    w.failEnqueue(false);
+    w.advance(60_000);
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'queued', route: 'asker' });
+    store.close();
+  });
+
+  it('Send again re-routes any held comment with a new window, and changes nothing on a comment that is not held', async () => {
+    const store = newStore();
+    const live: Record<string, TCommentTargetState> = {};
+    const w = world(store, live, null);
+    const posted = comment(store);
+    await w.delivery.handOff();
+    w.advance(86_400_000 + 1_000);
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery?.reason).toBe('retry-window-ended');
+
+    live['tab-asker'] = 'live';
+    const resent = store.thread.resendComment(posted.id, Date.now() + 86_400_000);
+    expect(resent).toMatchObject({ changed: true, comment: { delivery: { state: 'pending', reason: 'resent-by-owner' } } });
+    expect(store.thread.resendComment(posted.id, Date.now())).toMatchObject({ changed: false, comment: { delivery: { state: 'pending' } } });
+    await w.delivery.handOff();
+    expect(store.thread.comment(posted.id, false)?.delivery).toMatchObject({ state: 'queued', route: 'asker' });
+    expect(store.thread.resendComment(posted.id, Date.now())).toMatchObject({ changed: false, comment: { delivery: { state: 'queued' } } });
+    expect(store.thread.resendComment('no-such-comment', Date.now())).toBeNull();
     store.close();
   });
 

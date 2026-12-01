@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent, ReactNode } from 'react';
 import Link from 'next/link';
 import useSWR from 'swr';
@@ -107,7 +107,18 @@ export const AttachmentList = ({ attachments }: { attachments: IMissionAttachmen
   );
 };
 
-export const ThreadComments = ({ comments }: { comments: IMissionComment[] }) => {
+/** Per held comment: a "Send again" in flight, or the reason it failed. */
+export type TResendState = Readonly<Record<string, { pending: boolean; error: string | null }>>;
+
+export const ThreadComments = ({
+  comments,
+  onResend,
+  resend = {},
+}: {
+  comments: IMissionComment[];
+  onResend?: (commentId: string) => void;
+  resend?: TResendState;
+}) => {
   if (!comments.length) return <p className="text-sm text-muted-foreground" data-thread-empty>No replies yet.</p>;
   return (
     <ol className="space-y-3" data-thread>
@@ -123,6 +134,15 @@ export const ThreadComments = ({ comments }: { comments: IMissionComment[] }) =>
             {comment.text && <p className="mt-1.5 whitespace-pre-wrap break-words text-sm">{comment.text}</p>}
             <div className="mt-2"><AttachmentList attachments={comment.attachments} /></div>
             {delivery && <p className="mt-1.5 text-xs text-muted-foreground" data-comment-delivery={comment.delivery?.state}>{delivery}</p>}
+            {comment.delivery?.state === 'held' && onResend && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={resend[comment.id]?.pending}
+                  onClick={() => onResend(comment.id)} data-comment-resend={comment.id}>
+                  <RefreshCw className="h-3.5 w-3.5" />{resend[comment.id]?.pending ? 'Sending…' : 'Send again'}
+                </Button>
+                {resend[comment.id]?.error && <span role="alert" className="text-xs text-ui-red">{resend[comment.id]?.error}</span>}
+              </div>
+            )}
           </li>
         );
       })}
@@ -251,12 +271,16 @@ export const MissionItemView = ({
   answerSlot,
   composer,
   onRetry,
+  onResend,
+  resend,
 }: {
   itemId: string;
   state: TReadState<IMissionItemDetail>;
   answerSlot?: ReactNode;
   composer: ReactNode;
   onRetry: () => void;
+  onResend?: (commentId: string) => void;
+  resend?: TResendState;
 }) => {
   const back = (
     <Link href="/mission-control?view=answers" shallow className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
@@ -324,7 +348,7 @@ export const MissionItemView = ({
         </Section>
       )}
       <Section title={`Thread${comments.length ? ` (${comments.length})` : ''}`}>
-        <ThreadComments comments={comments} />
+        <ThreadComments comments={comments} onResend={onResend} resend={resend} />
       </Section>
       {composer}
     </article>
@@ -333,6 +357,28 @@ export const MissionItemView = ({
 
 const DETAIL_POLL_MS = 5_000;
 
+/**
+ * The read mark for what the page shows: the newest agent reply's time, so a reply that arrives between the poll and
+ * the read call stays unread (review r1, finding 8). Null when the page shows no agent reply.
+ */
+export const readMarkOf = (comments: ReadonlyArray<Pick<IMissionComment, 'author' | 'createdAt'>>): number | null =>
+  comments.reduce<number | null>((newest, comment) => (comment.author === 'agent' && (newest === null || comment.createdAt > newest) ? comment.createdAt : newest), null);
+
+/** The owner's "Send again" on a held comment; the server's reason on a failure. */
+export const resendComment = async (itemId: string, commentId: string, fetcher: typeof fetch = fetch): Promise<string | null> => {
+  try {
+    const response = await fetcher(
+      `/api/mission-control/items/${encodeURIComponent(itemId)}/comments/${encodeURIComponent(commentId)}/resend`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: '{}' },
+    );
+    if (response.ok) return null;
+    const body = await response.json().catch(() => ({})) as { error?: string };
+    return `Not sent again: ${body.error || `HTTP ${response.status}`}.`;
+  } catch (error) {
+    return `Not sent again: ${error instanceof Error ? error.message : 'network error'}.`;
+  }
+};
+
 /** The item page: polls the detail every 5 s, and marks the thread read while an agent reply is unread. */
 export const MissionItemPage = ({ itemId, answerSlot }: { itemId: string; answerSlot?: ReactNode }) => {
   const url = `/api/mission-control/items/${encodeURIComponent(itemId)}`;
@@ -340,15 +386,25 @@ export const MissionItemPage = ({ itemId, answerSlot }: { itemId: string; answer
     refreshInterval: DETAIL_POLL_MS, refreshWhenHidden: false, revalidateOnFocus: true, keepPreviousData: true,
   });
   const unread = detail.data ? unreadRepliesOf(detail.data.item) : 0;
+  const readMark = detail.data ? readMarkOf(detail.data.comments) : null;
   useEffect(() => {
-    if (unread === 0) return;
+    if (unread === 0 || readMark === null) return;
     void fetch(`${url}/read`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({}),
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ at: readMark }),
     }).catch(() => undefined);
-  }, [unread, url]);
+  }, [unread, readMark, url]);
+  const [resend, setResend] = useState<TResendState>({});
+  const { mutate } = detail;
+  const onResend = useCallback((commentId: string) => {
+    setResend((current) => ({ ...current, [commentId]: { pending: true, error: null } }));
+    void resendComment(itemId, commentId).then(async (error) => {
+      if (!error) await mutate();
+      setResend((current) => ({ ...current, [commentId]: { pending: false, error } }));
+    });
+  }, [itemId, mutate]);
   return (
     <MissionItemView itemId={itemId} state={readStateOf(detail.data, detail.error)} answerSlot={answerSlot}
       composer={<ThreadComposer itemId={itemId} onSent={() => void detail.mutate()} />}
-      onRetry={() => void detail.mutate()} />
+      onRetry={() => void detail.mutate()} onResend={onResend} resend={resend} />
   );
 };

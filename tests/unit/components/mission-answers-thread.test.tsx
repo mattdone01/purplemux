@@ -16,7 +16,9 @@ import {
   MissionItemView,
   MissionReadError,
   ThreadComposer,
+  readMarkOf,
   readStateOf,
+  resendComment,
 } from '@/components/features/mission-control/mission-thread';
 import { MissionHistoryView, historyStateOf } from '@/components/features/mission-control/mission-history';
 import { RecentSection, ThreadLink } from '@/components/features/mission-control/mission-control-needs-you';
@@ -25,6 +27,7 @@ import {
   addDraftFiles,
   canSendDraft,
   getThreadDraft,
+  keptAfterSend,
   removeDraftFile,
   resetThreadDrafts,
   retryDraftFile,
@@ -102,10 +105,22 @@ describe('answers model', () => {
       .toBe('Waiting for the agent tab (the workspace orchestrator)');
     expect(commentDeliveryText({ state: 'held', route: null, tabId: null, reason: 'no-live-target', deliveredAt: null }))
       .toBe('Not delivered: no agent tab is running in the workspace; it tries again every minute for 24 hours');
-    expect(commentDeliveryText({ state: 'held', route: null, tabId: null, reason: 'inbox-dropped:x', deliveredAt: null }))
+    expect(commentDeliveryText({ state: 'held', route: null, tabId: null, reason: 'inbox-dropped:expired', deliveredAt: null }))
+      .toBe('Not delivered: the agent inbox gave up on it after 24 hours');
+    expect(commentDeliveryText({ state: 'held', route: null, tabId: null, reason: 'busy (30 refusals)', deliveredAt: null }))
       .toBe('Not delivered: the agent inbox held it');
     expect(commentDeliveryText({ state: 'weird' as never, route: null, tabId: null, reason: null, deliveredAt: null }))
       .toBe('Delivery state not in the label map');
+  });
+
+  it('says whether a held comment is still tried, by the reason the server keeps (review r1, finding 6)', () => {
+    const held = (reason: string) => commentDeliveryText({ state: 'held', route: null, tabId: null, reason, deliveredAt: null });
+    expect(held('retry-window-ended')).toBe('Not delivered: no agent tab took it within 24 hours; nothing tries again until you send it again');
+    expect(held('inbox-enqueue-failed:locked')).toBe('Not delivered: the agent inbox did not take the notice; it tries again every minute for 24 hours');
+    expect(held('transport-uncertain:paste threw')).toContain('it is not known whether the notice reached the agent');
+    expect(held('stranded-in-composer')).toContain('may sit unsent in the agent\'s input box');
+    expect(held('inbox-item-missing')).toBe('Not delivered: the delivery notice was lost; send it again to be sure');
+    expect(held('constructor')).toBe('Not delivered: the agent inbox held it');
   });
 
   it('keeps the 20 newest closed items for Recent', () => {
@@ -194,6 +209,38 @@ describe('the item page states', () => {
     expect(html).toContain('No replies yet.');
   });
 
+  it('offers Send again on a held owner comment only, with its in-flight and failed states', () => {
+    const heldComment = comment({ id: 'c-held', delivery: { state: 'held', route: null, tabId: null, reason: 'retry-window-ended', deliveredAt: null } });
+    const state = { kind: 'data' as const, refreshError: null, data: detail({ comments: [heldComment, comment({ id: 'c-ok' })] }) };
+    const page = (resend = {}) => render(<MissionItemView itemId="item-a" state={state} composer={null} onRetry={() => undefined}
+      onResend={() => undefined} resend={resend} />);
+    const idle = page();
+    expect(idle).toContain('data-comment-resend="c-held"');
+    expect(idle).not.toContain('data-comment-resend="c-ok"');
+    expect(idle).toContain('Send again');
+    expect(page({ 'c-held': { pending: true, error: null } })).toContain('Sending…');
+    expect(page({ 'c-held': { pending: false, error: 'Not sent again: HTTP 503.' } })).toContain('Not sent again: HTTP 503.');
+    // Without a handler (a read-only view) there is no button.
+    expect(render(<MissionItemView itemId="item-a" state={state} composer={null} onRetry={() => undefined} />)).not.toContain('data-comment-resend');
+  });
+
+  it('marks read up to the newest agent reply shown, never the server clock (review r1, finding 8)', () => {
+    expect(readMarkOf([])).toBeNull();
+    expect(readMarkOf([comment({ createdAt: AT + 9 })])).toBeNull();
+    expect(readMarkOf([
+      comment({ id: 'a', author: 'agent', createdAt: AT + 5 }), comment({ id: 'b', author: 'agent', createdAt: AT + 7 }), comment({ id: 'c', createdAt: AT + 9 }),
+    ])).toBe(AT + 7);
+  });
+
+  it('sends a held comment again through the resend route, and words a failure', async () => {
+    const fetcher = vi.fn(async () => response(200, { changed: true }));
+    expect(await resendComment('item a', 'c/1', fetcher as never)).toBeNull();
+    expect(fetcher).toHaveBeenCalledWith('/api/mission-control/items/item%20a/comments/c%2F1/resend', expect.objectContaining({ method: 'POST' }));
+    expect(await resendComment('item-a', 'c-1', (async () => response(409, { error: 'an agent reply is not delivered' })) as never))
+      .toBe('Not sent again: an agent reply is not delivered.');
+    expect(await resendComment('item-a', 'c-1', (async () => { throw new Error('offline'); }) as never)).toBe('Not sent again: offline.');
+  });
+
   it('puts the answer card of an open item in place of the answer', () => {
     const html = view({ kind: 'data', refreshError: null, data: detail({ item: item({ state: 'open', answerId: null }), answers: [] }) }, <div data-answer-card-slot />);
     expect(html).toContain('data-answer-card-slot');
@@ -227,6 +274,24 @@ describe('the reply composer keeps its draft', () => {
     const after = getThreadDraft('item-a');
     expect(after).toMatchObject({ text: '', files: [], status: 'idle' });
     expect(after.submissionId).not.toBe(before.submissionId);
+  });
+
+  it('keeps what the owner typed or attached while the send was in flight (review r1, finding 3)', async () => {
+    setThreadDraftText('item-a', 'First point.');
+    let release: (value: Response) => void = () => undefined;
+    const sending = sendThreadDraft('item-a', () => new Promise<Response>((resolve) => { release = resolve; }));
+    setThreadDraftText('item-a', 'First point. And a second one');
+    await addDraftFiles('item-a', [new File(['x'], 'late.png', { type: 'image/png' })], async () => ({ ok: true, attachment: png }));
+    const sentId = getThreadDraft('item-a').submissionId;
+    release(response(201, { comment: comment(), replayed: false }));
+    await sending;
+    const after = getThreadDraft('item-a');
+    expect(after).toMatchObject({ text: 'And a second one', status: 'idle', files: [expect.objectContaining({ name: 'late.png', state: 'ready' })] });
+    expect(after.submissionId).not.toBe(sentId);
+
+    // Text changed in the middle is kept whole for the owner to edit.
+    expect(keptAfterSend({ ...after, text: 'abc', files: [] }, { ...after, text: 'xbc', files: [] }).text).toBe('xbc');
+    expect(keptAfterSend({ ...after, text: 'abc', files: [] }, { ...after, text: 'abc', files: [] }).text).toBe('');
   });
 
   it('keeps the text after a failed send; a resend keeps the id, an edit takes a new one', async () => {

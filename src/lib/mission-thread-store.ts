@@ -32,6 +32,10 @@ export const ORPHAN_ATTACHMENT_MS = 7 * 86_400_000;
 export const COMMENT_RETRY_MS = 60_000;
 export const COMMENT_RETRY_WINDOW_MS = 86_400_000;
 export const NO_LIVE_TARGET = 'no-live-target';
+/** A held comment whose 24 h retry window ended: nothing tries it again until the owner sends it again. */
+export const RETRY_WINDOW_ENDED = 'retry-window-ended';
+/** The reason an owner's "Send again" leaves on the comment while it waits for its new handoff. */
+export const RESENT_BY_OWNER = 'resent-by-owner';
 
 const EMPTY_SUMMARY: IMissionThreadSummary = { comments: 0, attachments: 0, unreadReplies: 0, lastCommentAt: null };
 
@@ -52,6 +56,10 @@ interface ICommentRow {
   inbox_item_id: string | null;
   next_attempt_at: number | null;
   delivered_at: number | null;
+  /** The tab whose notice failed: the next handoff prefers any other live target (review r1, finding 1). */
+  avoid_tab_id: string | null;
+  /** Start of the 24 h retry window: the comment's creation, or the owner's last "Send again". */
+  retry_since: number | null;
 }
 
 interface IAttachmentRow {
@@ -93,6 +101,18 @@ export interface IStoredAttachment extends IMissionAttachment {
 export interface ICommentToDeliver {
   comment: IMissionComment;
   askerTabId: string | null;
+  /** The tab whose notice last failed; a live other target goes first. */
+  avoidTabId: string | null;
+}
+
+/** An owner comment that waits on an inbox notice. */
+export interface IQueuedComment {
+  id: string;
+  inboxItemId: string;
+  tabId: string | null;
+  workspaceId: string;
+  /** Start of the retry window (creation, or the last "Send again"). */
+  retrySince: number;
 }
 
 export interface ICommentDeliveryPatch {
@@ -103,6 +123,7 @@ export interface ICommentDeliveryPatch {
   inboxItemId?: string | null;
   nextAttemptAt?: number | null;
   deliveredAt?: number | null;
+  avoidTabId?: string | null;
 }
 
 export const attachmentUrl = (id: string): string => `/api/mission-control/attachments/${encodeURIComponent(id)}`;
@@ -218,6 +239,10 @@ export class MissionThreadStore {
       CREATE INDEX IF NOT EXISTS mission_attachments_comment_idx ON mission_attachments(comment_id);
       CREATE TABLE IF NOT EXISTS mission_item_reads (item_id TEXT PRIMARY KEY, read_at INTEGER NOT NULL);
     `);
+    // A table made before review r1 gains the re-route columns; an old row's window starts at its creation.
+    const columns = (this.database.prepare('PRAGMA table_info(mission_item_comments)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!columns.includes('avoid_tab_id')) this.database.exec('ALTER TABLE mission_item_comments ADD COLUMN avoid_tab_id TEXT');
+    if (!columns.includes('retry_since')) this.database.exec('ALTER TABLE mission_item_comments ADD COLUMN retry_since INTEGER');
   }
 
   // ----- attachments -----
@@ -313,10 +338,11 @@ export class MissionThreadStore {
     const id = randomUUID();
     this.database.prepare(`INSERT INTO mission_item_comments
       (id, submission_id, request_hash, item_id, workspace_id, author, actor, text, created_at,
-       delivery_state, delivery_route, delivery_tab_id, delivery_reason, inbox_item_id, next_attempt_at, delivered_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL)`)
+       delivery_state, delivery_route, delivery_tab_id, delivery_reason, inbox_item_id, next_attempt_at, delivered_at,
+       avoid_tab_id, retry_since)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, ?)`)
       .run(id, request.submissionId, requestHash, item.id, item.workspaceId, author, actor, request.text, now,
-        author === 'owner' ? 'pending' : null, author === 'owner' ? now : null);
+        author === 'owner' ? 'pending' : null, author === 'owner' ? now : null, author === 'owner' ? now : null);
     this.linkAttachments({ commentId: id }, item.id, item.workspaceId, author, request.attachmentIds);
     if (author === 'owner') this.markRead(item.id, now);
     return { comment: this.comment(id, false) as IMissionComment, replayed: false };
@@ -408,9 +434,13 @@ export class MissionThreadStore {
           OR json_extract(i.question_json, '$.context') LIKE ? ESCAPE '\\'
           OR json_extract(i.question_json, '$.decision') LIKE ? ESCAPE '\\'
           OR json_extract(i.question_json, '$.whyNow') LIKE ? ESCAPE '\\'
+          OR EXISTS (SELECT 1 FROM json_each(i.question_json, '$.options') o
+            WHERE json_extract(o.value, '$.label') LIKE ? ESCAPE '\\'
+              OR json_extract(o.value, '$.description') LIKE ? ESCAPE '\\'
+              OR json_extract(o.value, '$.consequence') LIKE ? ESCAPE '\\')
           OR EXISTS (SELECT 1 FROM answers a WHERE a.item_id = i.id AND json_extract(a.request_json, '$.text') LIKE ? ESCAPE '\\')
           OR EXISTS (SELECT 1 FROM mission_item_comments c WHERE c.item_id = i.id AND c.text LIKE ? ESCAPE '\\'))`);
-        args.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+        args.push(...Array.from({ length: 10 }, () => pattern));
       }
       const total = Number(this.database.prepare(`SELECT COUNT(*) FROM attention_items i WHERE ${where.join(' AND ')}`).pluck().get(...args));
       const pageWhere = [...where];
@@ -460,21 +490,45 @@ export class MissionThreadStore {
 
   // ----- comment delivery -----
 
-  /** Owner comments due for a handoff: `pending`, or held for want of a live tab and inside the 24 h retry window. */
+  /**
+   * Owner comments due for a handoff: `pending`, or held with a next attempt that is due, inside the 24 h retry window.
+   * A hold with no next attempt (an uncertain paste, a lost notice, an ended window) waits for the owner's "Send again".
+   */
   commentsToDeliver = (now: number, limit: number): ICommentToDeliver[] => {
     const rows = this.database.prepare(`SELECT * FROM mission_item_comments
       WHERE author = 'owner' AND (delivery_state = 'pending'
-        OR (delivery_state = 'held' AND delivery_reason = ? AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? AND created_at > ?))
-      ORDER BY created_at, rowid LIMIT ?`).all(NO_LIVE_TARGET, now, now - COMMENT_RETRY_WINDOW_MS, limit) as ICommentRow[];
-    return rows.map((row) => ({ comment: this.commentFromRow(row, false), askerTabId: this.askerTabOf(row.item_id) }));
+        OR (delivery_state = 'held' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? AND COALESCE(retry_since, created_at) > ?))
+      ORDER BY created_at, rowid LIMIT ?`).all(now, now - COMMENT_RETRY_WINDOW_MS, limit) as ICommentRow[];
+    return rows.map((row) => ({ comment: this.commentFromRow(row, false), askerTabId: this.askerTabOf(row.item_id), avoidTabId: row.avoid_tab_id }));
   };
 
+  /** Holds whose 24 h window ended stop promising a retry: their reason becomes `retry-window-ended`. Returns the count. */
+  endExpiredRetries = (now: number): number => this.database.prepare(`UPDATE mission_item_comments
+      SET delivery_reason = ?, next_attempt_at = NULL
+      WHERE author = 'owner' AND delivery_state = 'held' AND next_attempt_at IS NOT NULL AND COALESCE(retry_since, created_at) <= ?`)
+    .run(RETRY_WINDOW_ENDED, now - COMMENT_RETRY_WINDOW_MS).changes;
+
   /** Owner comments that wait on an inbox notice. */
-  queuedComments = (): Array<{ id: string; inboxItemId: string; tabId: string | null; workspaceId: string }> =>
-    (this.database.prepare(`SELECT id, inbox_item_id, delivery_tab_id, workspace_id FROM mission_item_comments
-      WHERE delivery_state = 'queued' AND inbox_item_id IS NOT NULL`).all() as Array<{
-      id: string; inbox_item_id: string; delivery_tab_id: string | null; workspace_id: string;
-    }>).map((row) => ({ id: row.id, inboxItemId: row.inbox_item_id, tabId: row.delivery_tab_id, workspaceId: row.workspace_id }));
+  queuedComments = (): IQueuedComment[] =>
+    (this.database.prepare(`SELECT id, inbox_item_id, delivery_tab_id, workspace_id, COALESCE(retry_since, created_at) AS retry_since
+      FROM mission_item_comments WHERE delivery_state = 'queued' AND inbox_item_id IS NOT NULL`).all() as Array<{
+      id: string; inbox_item_id: string; delivery_tab_id: string | null; workspace_id: string; retry_since: number;
+    }>).map((row) => ({ id: row.id, inboxItemId: row.inbox_item_id, tabId: row.delivery_tab_id, workspaceId: row.workspace_id, retrySince: row.retry_since }));
+
+  /**
+   * The owner's "Send again" on a held comment (review r1, finding 1): back to `pending` with a new 24 h window and no
+   * avoided tab, so the next pass routes it as new. Idempotent: a comment that is not held is left as it is.
+   * Null for an unknown comment, or one with no delivery (an agent reply).
+   */
+  resendComment = (id: string, now: number): { comment: IMissionComment; changed: boolean } | null => this.database.transaction(() => {
+    const row = this.database.prepare('SELECT * FROM mission_item_comments WHERE id = ?').get(id) as ICommentRow | undefined;
+    if (!row || row.delivery_state === null) return null;
+    if (row.delivery_state !== 'held') return { comment: this.commentFromRow(row, false), changed: false };
+    this.database.prepare(`UPDATE mission_item_comments SET delivery_state = 'pending', delivery_route = NULL, delivery_tab_id = NULL,
+        delivery_reason = ?, inbox_item_id = NULL, next_attempt_at = NULL, avoid_tab_id = NULL, retry_since = ?
+      WHERE id = ? AND delivery_state = 'held'`).run(RESENT_BY_OWNER, now, id);
+    return { comment: this.comment(id, false) as IMissionComment, changed: true };
+  })();
 
   /** Write a delivery outcome; `expectState` makes it a compare-and-set. False when the row moved first. */
   setCommentDelivery = (id: string, patch: ICommentDeliveryPatch, expectState?: TMissionCommentDeliveryState): boolean => {
@@ -484,10 +538,12 @@ export class MissionThreadStore {
     const value = <K extends keyof ICommentDeliveryPatch>(key: K, fallback: ICommentDeliveryPatch[K]) =>
       Object.hasOwn(patch, key) ? patch[key] : fallback;
     return this.database.prepare(`UPDATE mission_item_comments SET delivery_state = ?, delivery_route = ?, delivery_tab_id = ?,
-        delivery_reason = ?, inbox_item_id = ?, next_attempt_at = ?, delivered_at = ? WHERE id = ? AND delivery_state = ?`)
+        delivery_reason = ?, inbox_item_id = ?, next_attempt_at = ?, delivered_at = ?, avoid_tab_id = ?
+      WHERE id = ? AND delivery_state = ?`)
       .run(patch.state, value('route', current.delivery_route), value('tabId', current.delivery_tab_id),
         value('reason', current.delivery_reason), value('inboxItemId', current.inbox_item_id),
-        value('nextAttemptAt', current.next_attempt_at), value('deliveredAt', current.delivered_at), id, current.delivery_state).changes === 1;
+        value('nextAttemptAt', current.next_attempt_at), value('deliveredAt', current.delivered_at),
+        value('avoidTabId', current.avoid_tab_id), id, current.delivery_state).changes === 1;
   };
 
   /** The tab that asked the item: its recorded opener, else its run's bound tab; null when neither is recorded. */

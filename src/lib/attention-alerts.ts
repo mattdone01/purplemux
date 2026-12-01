@@ -206,7 +206,8 @@ export const dispatchAttentionOpenedAlerts = async (
 const toAlertProvider = (id: string | undefined): TAlertProviderId =>
   id === 'codex' || id === 'grok' ? id : 'claude';
 
-const realDeps = (): IAttentionAlertDeps => ({
+/** The server's own lookups and its alert and push path; `mission-reply` alerts use them too. */
+export const attentionAlertDeps = (): IAttentionAlertDeps => ({
   workspace: async (workspaceId) => (await (await import('@/lib/workspace-store')).getWorkspaceById(workspaceId)) ?? null,
   findTab: async (workspaceId, tabId) => (await (await import('@/lib/cli-utils')).findTab(workspaceId, tabId))?.tab ?? null,
   providerOf: async (tab) => toAlertProvider((await import('@/lib/providers/registry')).getProviderByPanelType(tab.panelType)?.id),
@@ -221,7 +222,7 @@ export const attentionAlertState = (): IAttentionAlertState => {
 };
 
 /** Called without await from the events route: the response never waits on a notification channel. */
-export const alertOpenedAttention = (input: IAttentionAlertInput, deps: IAttentionAlertDeps = realDeps()): Promise<TAlertDraft[]> =>
+export const alertOpenedAttention = (input: IAttentionAlertInput, deps: IAttentionAlertDeps = attentionAlertDeps()): Promise<TAlertDraft[]> =>
   dispatchAttentionOpenedAlerts(input, deps, attentionAlertState()).catch((err) => {
     log.warn(`attention-opened alerts failed: ${err instanceof Error ? err.message : String(err)}`);
     return [];

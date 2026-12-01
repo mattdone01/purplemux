@@ -580,6 +580,16 @@ export interface IMissionSnapshot {
   historyTotal?: number;
   /** ADR-0051 §1, the human route only: items, returned or not, with an agent reply the owner did not read. */
   unreadReplyItems?: number;
+  /**
+   * ADR-0051 §1, the human route only: every item in state `answered`, returned or not. The slim snapshot returns the
+   * answered items in motion and only some of the rest, so a client shows "N of answeredTotal", never N as the whole.
+   */
+  answeredTotal?: number;
+  /**
+   * ADR-0051 §1, the human route only: every answered item whose delivery the agent acknowledged ("Acknowledged,
+   * awaiting resolution"), returned or not. The slim snapshot cuts this list too (review r1, finding 2).
+   */
+  acknowledgedUnresolvedTotal?: number;
 }
 
 export interface IMissionEventsResponse {

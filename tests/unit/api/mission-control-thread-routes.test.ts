@@ -11,6 +11,7 @@ import type { TMissionProducerEvent } from '@/types/mission-control';
 const holder = vi.hoisted(() => ({ store: null as unknown as MissionControlStore }));
 const runtime = vi.hoisted(() => ({ tick: vi.fn(async () => undefined) }));
 const scope = vi.hoisted(() => ({ resolveCliScope: vi.fn(), canAccessWorkspace: vi.fn() }));
+const replyAlerts = vi.hoisted(() => ({ alertMissionReply: vi.fn(async () => null) }));
 
 vi.mock('@/lib/mission-control-store', async (original) => ({
   ...(await original<typeof import('@/lib/mission-control-store')>()),
@@ -21,6 +22,7 @@ vi.mock('@/lib/workspace-store', () => ({
   getWorkspaces: async () => ({ workspaces: [{ id: 'ws-a', name: 'Alpha' }], groups: [] }),
 }));
 vi.mock('@/lib/workspace-token', () => ({ resolveCliScope: scope.resolveCliScope }));
+vi.mock('@/lib/mission-reply-alerts', () => replyAlerts);
 vi.mock('@/lib/cli-utils', async (original) => ({
   ...(await original<typeof import('@/lib/cli-utils')>()),
   canAccessWorkspace: scope.canAccessWorkspace,
@@ -60,6 +62,7 @@ beforeEach(async () => {
   scope.resolveCliScope.mockReturnValue({ type: 'workspace', workspaceId: 'ws-a', tabId: 'tab-asker' });
   scope.canAccessWorkspace.mockImplementation(async (s: { workspaceId?: string }, ws: string) => s.workspaceId === ws);
   runtime.tick.mockClear();
+  replyAlerts.alertMissionReply.mockClear();
 });
 
 afterEach(() => {
@@ -143,6 +146,27 @@ describe('owner routes (ADR-0051)', () => {
     expect(missing.statusCode).toBe(404);
   });
 
+  it('sends a held comment again, idempotently, and refuses an agent reply or a comment of another item', async () => {
+    const posted = holder.store.addComment('item-a', { submissionId: 'c-9', text: 'Please confirm', attachmentIds: [] }, 'owner', 'owner').comment;
+    const route = '@/pages/api/mission-control/items/[itemId]/comments/[commentId]/resend';
+    const notHeld = await call(route, { method: 'POST', query: { itemId: 'item-a', commentId: posted.id }, headers: humanMutation() });
+    expect(notHeld).toMatchObject({ statusCode: 200, body: { changed: false, comment: { delivery: { state: 'pending' } } } });
+    expect(runtime.tick).not.toHaveBeenCalled();
+
+    holder.store.thread.setCommentDelivery(posted.id, { state: 'held', reason: 'retry-window-ended', nextAttemptAt: null });
+    const crossSite = await call(route, { method: 'POST', query: { itemId: 'item-a', commentId: posted.id }, headers: human({ 'sec-fetch-site': 'cross-site' }) });
+    expect(crossSite.statusCode).toBe(403);
+    const resent = await call(route, { method: 'POST', query: { itemId: 'item-a', commentId: posted.id }, headers: humanMutation() });
+    expect(resent).toMatchObject({ statusCode: 200, body: { changed: true, comment: { delivery: { state: 'pending', reason: 'resent-by-owner' } } } });
+    expect(runtime.tick).toHaveBeenCalledTimes(1);
+
+    const wrongItem = await call(route, { method: 'POST', query: { itemId: 'item-b', commentId: posted.id }, headers: humanMutation() });
+    expect(wrongItem.statusCode).toBe(404);
+    const reply = holder.store.addComment('item-a', { submissionId: 'a-9', text: 'done', attachmentIds: [] }, 'agent', 'ws-a/tab-asker').comment;
+    const agent = await call(route, { method: 'POST', query: { itemId: 'item-a', commentId: reply.id }, headers: humanMutation() });
+    expect(agent.statusCode).toBe(409);
+  });
+
   it('marks an item read, never in the future', async () => {
     const route = '@/pages/api/mission-control/items/[itemId]/read';
     const result = await call(route, { method: 'POST', query: { itemId: 'item-a' }, headers: humanMutation(), body: { at: Date.now() + 3_600_000 } });
@@ -186,6 +210,29 @@ describe('owner routes (ADR-0051)', () => {
     expect(await upload(Buffer.from([0x61, 0x00]), 'notes.txt')).toMatchObject({ statusCode: 400, body: { reason: 'content-mismatch' } });
     expect(await upload(Buffer.alloc(0), 'empty.txt')).toMatchObject({ statusCode: 400, body: { reason: 'empty' } });
     expect(await upload(PNG, '')).toMatchObject({ statusCode: 400, body: { reason: 'name-missing' } });
+  });
+
+  it('answers a chunked upload past 25 MB with the too-large reason, not a reset socket', async () => {
+    const chunked = await call('@/pages/api/mission-control/attachments/index', {
+      method: 'POST', headers: humanMutation({ 'x-pmux-filename': 'big.png' }), raw: Buffer.concat([PNG, Buffer.alloc(25 * 1024 * 1024)]),
+    });
+    expect(chunked).toMatchObject({ statusCode: 413, body: { code: 'invalid-request', reason: 'too-large' }, headers: { Connection: 'close' } });
+  });
+
+  it('ends only the response when the file read fails after the stat', async () => {
+    const { serveMissionAttachment } = await import('@/lib/mission-thread-service');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'purplemux-serve-'));
+    scratch.push(directory);
+    const sink = new PassThrough();
+    const res = Object.assign(sink, { status: () => res, setHeader: () => res }) as unknown as NextApiResponse;
+    const closed = new Promise<void>((resolve) => sink.on('close', () => resolve()));
+    // A directory passes the stat and fails the read (EISDIR): the error must not escape as an uncaught one.
+    serveMissionAttachment(res, {
+      id: 'att-1', filename: 'x.pdf', size: 1, mime: 'application/pdf', createdAt: 1, url: '/x', path: directory,
+      uploader: 'owner', workspaceId: null, itemId: null,
+    });
+    await closed;
+    expect(sink.destroyed).toBe(true);
   });
 
   it('refuses an upload from another origin', async () => {
@@ -239,6 +286,20 @@ describe('CLI routes (ADR-0051)', () => {
     expect(reply.statusCode).toBe(201);
     expect(reply.body).toMatchObject({ comment: { author: 'agent', actor: 'ws-a/tab-asker', delivery: null } });
     expect(holder.store.thread.unreadReplyItemCount()).toBe(1);
+    // One `mission-reply` device alert per new agent reply (ADR-0051 §4); a replay sends none.
+    expect(replyAlerts.alertMissionReply).toHaveBeenCalledTimes(1);
+    expect(replyAlerts.alertMissionReply).toHaveBeenCalledWith({
+      item: { id: 'item-a', workspaceId: 'ws-a', title: 'Send the note to Priya' },
+      comment: expect.objectContaining({ author: 'agent', text: 'Priya replied' }),
+      created: true,
+      tabId: 'tab-asker',
+    });
+    const replay = await call('@/pages/api/cli/mission-control/items/[itemId]/comments', {
+      method: 'POST', query: { itemId: 'item-a', workspaceId: 'ws-a' }, headers: { 'x-pmux-token': 't' },
+      body: { submissionId: 'a-1', text: 'Priya replied', attachmentIds: [file.id] },
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replyAlerts.alertMissionReply).toHaveBeenLastCalledWith(expect.objectContaining({ created: false }));
 
     scope.resolveCliScope.mockReturnValue({ type: 'admin' });
     const admin = await call('@/pages/api/cli/mission-control/items/[itemId]/comments', {
