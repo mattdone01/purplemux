@@ -49,6 +49,11 @@ export interface IGhRun {
   jobs: IGhJob[] | null;
   /** The `updated_at` and attempt the jobs were read at. */
   jobsKey: string | null;
+  /**
+   * When GitHub last told the reader this run's status (a list or a direct read); null before that in this process.
+   * Direct reads go to the run checked longest ago first, so runs that wait for days cannot starve the rest (review r2, N1).
+   */
+  checkedAt: number | null;
 }
 
 type TRepoRead = { state: 'read'; at: number } | { state: 'refused' | 'failed'; reason: string; at: number };
@@ -79,6 +84,12 @@ const ms = (value: unknown): number | null => {
 const iso = (n: number): string => new Date(n).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 const jobsKeyOf = (run: Pick<IGhRun, 'updatedAt' | 'attempt'>): string => `${run.updatedAt ?? 'none'}#${run.attempt}`;
+
+/** A run whose jobs are not read for its current update: never read, or out of date (review r2, N1). */
+const jobsStale = (run: IGhRun): boolean => run.jobsKey !== jobsKeyOf(run);
+
+/** GitHub repo names do not depend on letter case: one state per repo, whatever the spelling (review r2, N3). */
+const repoKey = (repo: string): string => repo.toLowerCase();
 
 export interface IListedRun {
   id: number;
@@ -136,14 +147,17 @@ export const parseJobs = (body: string, runId: number): { jobs: IGhJob[]; total:
 };
 
 class GhReadFailure extends Error {
-  constructor(readonly refused: boolean, message: string, readonly retryAt: number | null = null) {
+  constructor(readonly refused: boolean, message: string, readonly retryAt: number | null = null, readonly notFound = false) {
     super(message);
   }
 }
 
+/** A 404 on one run or its jobs: the run is gone (deleted), not the repo refused (review r2, N2). */
+const isRunGone = (err: unknown): boolean => err instanceof GhReadFailure && err.notFound;
+
 const describeFailure = (result: Extract<TGhResult, { ok: false }>): GhReadFailure => {
   switch (result.code) {
-    case 'http-404': return new GhReadFailure(true, 'not readable by the agent account (HTTP 404)');
+    case 'http-404': return new GhReadFailure(true, 'not readable by the agent account (HTTP 404)', null, true);
     case 'http-403': return new GhReadFailure(true, `refused for the agent account (HTTP 403): ${result.message}`);
     case 'auth': return new GhReadFailure(true, `gh is not signed in: ${result.message}`);
     case 'rate-limited': return new GhReadFailure(false, `rate limited until ${result.retryAt ? iso(result.retryAt) : 'unknown'}`, result.retryAt ?? null);
@@ -159,7 +173,7 @@ export interface IGhReaderView {
   repos: IGhRepoRow[];
   /** The jobs of the repos that read; each carries whether its repo is public. */
   jobs: IGhJob[];
-  /** Runs in the 7-day window, in the repos that read, whose jobs are not read yet. */
+  /** Runs in the 7-day window, in the repos that read, whose jobs are not read for their current update. */
   unreadRuns: number;
   /** The latest `coverSince` of the repos that read: a window that starts before it is covered only since then. */
   coverSince: number | null;
@@ -175,11 +189,11 @@ export class GhActionsReader {
   constructor(private readonly deps: IGhReaderDeps) {}
 
   stateOf(repo: string): IGhRepoState | undefined {
-    return this.repos.get(repo);
+    return this.repos.get(repoKey(repo));
   }
 
   restore(repo: string, state: IGhRepoState): void {
-    this.repos.set(repo, { ...state, read: null });
+    this.repos.set(repoKey(repo), { ...state, read: null });
   }
 
   private async call(path: string, params: Record<string, string> = {}): Promise<string> {
@@ -195,12 +209,13 @@ export class GhActionsReader {
   }
 
   private remember(state: IGhRepoState, runs: readonly IListedRun[]): void {
+    const checkedAt = this.deps.now();
     for (const listed of runs) {
       if (listed.private !== null) state.private = listed.private;
       const known = state.runs.get(listed.id);
       const run: IGhRun = {
         id: listed.id, createdAt: listed.createdAt, updatedAt: listed.updatedAt, status: listed.status, attempt: listed.attempt,
-        jobs: known?.jobs ?? null, jobsKey: known?.jobsKey ?? null,
+        jobs: known?.jobs ?? null, jobsKey: known?.jobsKey ?? null, checkedAt,
       };
       state.runs.set(listed.id, run);
       if (state.newestSeen === null || listed.createdAt > state.newestSeen) state.newestSeen = listed.createdAt;
@@ -232,8 +247,8 @@ export class GhActionsReader {
   }
 
   private async refreshRepo(repo: string, budget: { jobs: number; runs: number }): Promise<void> {
-    const state = this.repos.get(repo) ?? emptyRepo();
-    this.repos.set(repo, state);
+    const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
+    this.repos.set(repoKey(repo), state);
     const now = this.deps.now();
     if (state.read?.state === 'refused' && now - state.read.at < REFUSED_RETRY_MS) return;
     try {
@@ -255,21 +270,35 @@ export class GhActionsReader {
         this.remember(state, runs);
         runs.forEach((run) => seen.add(run.id));
       }
-      // 3. A run not completed and in neither list (pending, waiting, requested, or just finished) is read itself.
+      // 3. A run not completed and in neither list (pending, waiting, requested, or just finished) is read itself, the
+      //    one checked longest ago first: runs that wait for an approval for days must not take every read (r2, N1).
+      //    A 404 on one run means the run is gone: it is dropped, and the repo still reads (r2, N2).
       const recent = now - RELIST_OVERLAP_MS;
-      for (const run of [...state.runs.values()]) {
-        if (isCompleted(run) || seen.has(run.id) || run.createdAt >= recent) continue;
+      const unchecked = [...state.runs.values()]
+        .filter((run) => !isCompleted(run) && !seen.has(run.id) && run.createdAt < recent)
+        .sort((a, b) => (a.checkedAt ?? -Infinity) - (b.checkedAt ?? -Infinity) || a.createdAt - b.createdAt);
+      for (const run of unchecked) {
         if (budget.runs <= 0 || this.lowBudget()) break;
         budget.runs -= 1;
-        this.remember(state, [parseRun(await this.call(`repos/${repo}/actions/runs/${run.id}`))]);
+        try {
+          this.remember(state, [parseRun(await this.call(`repos/${repo}/actions/runs/${run.id}`))]);
+        } catch (err) {
+          if (!isRunGone(err)) throw err;
+          state.runs.delete(run.id);
+        }
       }
       // 4. Jobs of every run whose update is not read yet: active runs first, then completed ones, newest first.
-      const stale = [...state.runs.values()].filter((run) => run.jobsKey !== jobsKeyOf(run))
+      const stale = [...state.runs.values()].filter(jobsStale)
         .sort((a, b) => Number(isCompleted(a)) - Number(isCompleted(b)) || b.createdAt - a.createdAt);
       for (const run of stale) {
         if (budget.jobs <= 0 || this.lowBudget()) break;
         budget.jobs -= 1;
-        await this.readJobs(repo, run);
+        try {
+          await this.readJobs(repo, run);
+        } catch (err) {
+          if (!isRunGone(err)) throw err;
+          state.runs.delete(run.id);
+        }
       }
       // A completed run leaves after 8 days; a run GitHub never completes leaves after 30.
       for (const [id, run] of state.runs) {
@@ -287,13 +316,14 @@ export class GhActionsReader {
   }
 
   async refresh(repos: readonly string[]): Promise<void> {
-    for (const known of [...this.repos.keys()]) if (!repos.includes(known)) this.repos.delete(known);
+    const keys = new Set(repos.map(repoKey));
+    for (const known of [...this.repos.keys()]) if (!keys.has(known)) this.repos.delete(known);
     const now = this.deps.now();
     if (this.holdUntil !== null && now < this.holdUntil) {
       for (const repo of repos) {
-        const state = this.repos.get(repo) ?? emptyRepo();
+        const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
         state.read = { state: 'failed', reason: this.holdReason ?? 'rate limited', at: now };
-        this.repos.set(repo, state);
+        this.repos.set(repoKey(repo), state);
       }
       return;
     }
@@ -305,8 +335,8 @@ export class GhActionsReader {
     }
     if (this.holdUntil !== null) {
       for (const repo of repos) {
-        const state = this.repos.get(repo) ?? emptyRepo();
-        this.repos.set(repo, state);
+        const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
+        this.repos.set(repoKey(repo), state);
         if (state.read?.state !== 'refused') state.read = { state: 'failed', reason: this.holdReason ?? 'rate limited', at: this.deps.now() };
       }
     }
@@ -319,10 +349,11 @@ export class GhActionsReader {
     let unreadRuns = 0;
     let coverSince: number | null = null;
     for (const repo of repos) {
-      const state = this.repos.get(repo);
+      const state = this.repos.get(repoKey(repo));
       const read = state?.read ?? null;
       const runs = state ? [...state.runs.values()].filter((run) => run.createdAt >= weekStart) : [];
-      const unread = runs.filter((run) => run.jobs === null).length;
+      // Jobs out of date count too: a run that changed since its jobs were read may hold minutes not counted (r2, N1).
+      const unread = runs.filter(jobsStale).length;
       rows.push({
         repo,
         state: read === null ? 'failed' : read.state,
@@ -378,7 +409,7 @@ export const parseGhCache = (body: string): Map<string, IGhRepoState> => {
     const runs = new Map<number, IGhRun>();
     for (const [id, createdAt, updatedAt, status, attempt, jobsKey, jobs] of v.runs as TRunTuple[]) {
       runs.set(id, {
-        id, createdAt, updatedAt, status, attempt, jobsKey,
+        id, createdAt, updatedAt, status, attempt, jobsKey, checkedAt: null,
         jobs: jobs === null ? null : jobs.map(([labels, jobStatus, startedAt, completedAt]) => ({
           runId: id, labels, status: jobStatus, createdAt: null, startedAt, completedAt, publicRepo: false,
         })),
