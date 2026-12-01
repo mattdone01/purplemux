@@ -264,23 +264,36 @@ describe('FlowPanel through the SWR cache', () => {
   });
 });
 
-describe('the default Mission Control view', () => {
-  it('mounts the flow panel inside the board\'s flow section, not beside the answer list (story 12 AC 6)', () => {
-    const router = { pathname: '/mission-control', asPath: '/mission-control', query: {}, push: async () => true } as unknown as NextRouter;
+describe('where Mission Control mounts the flow panel', () => {
+  // MC-1 made Answers the default view and moved the previous board, with its flow section, to ?view=legacy-board.
+  const render = (query: Record<string, string>) => {
+    const asPath = query.view ? `/mission-control?view=${query.view}` : '/mission-control';
+    const router = { pathname: '/mission-control', asPath, query, push: async () => true } as unknown as NextRouter;
     const board = (generatedAt: number) => ({ boards: [{ ...deriveConstraint(null, null, null, null, generatedAt), workspaceId: 'ws-a',
       stuckTotal: 0, needsYou: [], experiments: null, ageMs: 0, staleSince: null }] });
-    const html = renderToStaticMarkup(
+    return renderToStaticMarkup(
       <SWRConfig value={{ provider: () => new Map() as never, fallback: {
         [FLOW_LIST_URL]: list(), [flowDetailUrl('ws-a')]: detail(), [BOARD_URL]: board(NOW), [PULSE_URL]: { pulses: [] },
       } }}>
         <RouterContext.Provider value={router}><MissionControlPage /></RouterContext.Provider>
       </SWRConfig>,
     );
+  };
+
+  it('mounts the flow panel inside the previous board\'s flow section, not beside the answer list (story 12 AC 6)', () => {
+    const html = render({ view: 'legacy-board' });
     const flowSection = html.indexOf('data-board-section="flow"');
     const flow = html.indexOf('aria-label="Flow"');
     expect(flowSection).toBeGreaterThan(-1);
     expect(flow).toBeGreaterThan(flowSection);
     expect(flow).toBeLessThan(html.indexOf('data-board-section="experiments"'));
     expect(html).not.toContain('id="needs-you-heading"');
+  });
+
+  it('the default view (Answers) does not mount the flow panel beside the answer list', () => {
+    const html = render({});
+    expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*data-view-link="answers"/);
+    expect(html).not.toContain('aria-label="Flow"');
+    expect(html).not.toContain('data-board-section="flow"');
   });
 });
