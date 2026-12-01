@@ -67,9 +67,11 @@ describe('the GraphQL read', () => {
 
   it('batches the searches: at most SEARCHES_PER_REQUEST a request, the viewer and the probes in the first', () => {
     expect(SEARCHES_PER_REQUEST).toBe(36);
-    // 2 repositories × (15 counts + 2 in-progress + 8 slices × 2 samples) + 4 lists + 60 days = 130 searches: 4 requests.
-    expect(all.size).toBe(130);
-    expect(queries).toHaveLength(4);
+    // 2 repositories × (15 counts + 2 in-progress + 60 half-day slices × 2 samples) + 4 lists + 60 days = 338
+    // searches: 10 requests (MC-1b). Four repositories are 612 searches, 17 requests.
+    expect(all.size).toBe(338);
+    expect(queries).toHaveLength(10);
+    expect(buildBoardQueries({ repos: [...REPOS, 'NomuPay/engineering', 'mattdone01/purplemux'], ownerLogin: 'mattdone01', now: NOW }).queries).toHaveLength(17);
     for (const q of queries) {
       expect(q.startsWith('query { ')).toBe(true);
       expect(searches(q).size).toBeLessThanOrEqual(SEARCHES_PER_REQUEST);
@@ -109,16 +111,18 @@ describe('the GraphQL read', () => {
     expect(IN_PROGRESS_RULE).toBe('open issues labelled in-progress, in progress or wip, or with an open linked pull request');
   });
 
-  it('samples durations in eight slices that tile the 30 days with no gap and no overlap (review r1, finding 1)', () => {
+  it('samples durations in one slice per 12 hours, 60 slices that tile the 30 days with no gap and no overlap (MC-1b)', () => {
     const ranges = sliceRanges(NOW);
-    expect(ranges).toHaveLength(8);
-    expect(ranges[0]).toEqual({ from: searchStamp(NOW - 86_400_000), to: searchStamp(NOW) });
-    expect(ranges[7].from).toBe(searchStamp(NOW - 30 * 86_400_000));
+    expect(ranges).toHaveLength(60);
+    expect(SLICE_SAMPLE_SIZE).toBe(9);
+    expect(ranges[0]).toEqual({ from: searchStamp(NOW - 43_200_000), to: searchStamp(NOW) });
+    expect(ranges[1]).toEqual({ from: searchStamp(NOW - 86_400_000), to: searchStamp(NOW - 43_200_000 - 1000) });
+    expect(ranges[59].from).toBe(searchStamp(NOW - 30 * 86_400_000));
     for (let i = 0; i + 1 < ranges.length; i++) expect(Date.parse(ranges[i + 1].to) + 1000).toBe(Date.parse(ranges[i].from));
     expect(all.get('r0_sm2')).toBe(`repo:NomuPay/treasury-management is:pr is:merged merged:${ranges[2].from}..${ranges[2].to} sort:updated-desc`);
-    expect(all.get('r0_sc7')).toBe(`repo:NomuPay/treasury-management is:issue is:closed closed:${ranges[7].from}..${ranges[7].to} sort:updated-desc`);
+    expect(all.get('r0_sc59')).toBe(`repo:NomuPay/treasury-management is:issue is:closed closed:${ranges[59].from}..${ranges[59].to} sort:updated-desc`);
+    expect(all.has('r0_sm60')).toBe(false);
     expect(query).toContain(`r0_sm0: search(type: ISSUE, query: ${JSON.stringify(all.get('r0_sm0'))}, first: ${SLICE_SAMPLE_SIZE})`);
-    expect(SLICE_SAMPLE_SIZE).toBe(30);
     expect(all.has('r0_sm')).toBe(false);
   });
 

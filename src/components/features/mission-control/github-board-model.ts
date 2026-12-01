@@ -36,9 +36,19 @@ export const durationStatText = (stat: IGithubDurationStat): string => {
   return `median ${durationText(stat.medianMs)} · p90 ${durationText(stat.p90Ms)} (sample ${stat.sampleSize} of ${stat.ofTotal})`;
 };
 
-export const flowText = (m: IGithubWindowMetrics): string => ratioText(m);
+export const ISSUES_OFF_TEXT = 'not available: no repository read has issues turned on';
 
-export const netText = (net: number): string => (net > 0 ? `+${net}` : String(net));
+/** The opened-vs-closed line; null counts (issues turned off everywhere read) are not available, never 0. */
+export const flowText = (m: IGithubWindowMetrics): string =>
+  (m.issuesOpened === null || m.issuesClosed === null ? ISSUES_OFF_TEXT : ratioText(m));
+
+export const netText = (net: number | null): string => {
+  if (net === null) return '—';
+  return net > 0 ? `+${net}` : String(net);
+};
+
+/** The time-to-close line; null when the issue counts are absent (issues turned off). */
+export const closeTimeText = (stat: IGithubDurationStat | null): string => (stat === null ? ISSUES_OFF_TEXT : durationStatText(stat));
 
 /** `Tue 2 Dec`: a milestone's due day in AEDT. */
 export const aedtDay = (ms: number): string => aedtTime(ms).split(' ').slice(0, 3).join(' ');
