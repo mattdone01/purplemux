@@ -1197,6 +1197,14 @@ line of text, at most 256 characters, parsed by the reader. Writes need the admi
 tab that is its workspace's enabled orchestrator (cooperative authority, not a boundary).
 
 Keys in use:
+  github.watch.repos
+               The repositories the Mission Control GitHub board reads (MC-1): owner/name, comma-separated,
+               1..12, each at most once. Unset means NomuPay/treasury-management, NomuPay/engineering,
+               mattdone01/purplemux, mattdone01/purplemux-mobile. The board's add and remove write it from
+               the signed-in session (POST /api/mission-control/github-board); the admin token or an enabled
+               orchestrator may also set it. A malformed name is 400 config-invalid.
+  github.owner.login
+               Whose waiting work the board's "Waiting for me" lists: a GitHub login. Unset means mattdone01.
   gate.slots   The host gate slot cap. skills gate.sh reads it after --slots and
                $GATE_HOST_SLOTS, before its default 3 (story 25). Change it with
                \`purplemux config set gate.slots <n>\` and tell nobody.
@@ -1892,6 +1900,37 @@ GET /api/cli/workspaces/<workspaceId>/effects?days=N   (purplemux effects show [
   "midTurn", "pending", "closed", "unmeasured", "candidate", "candidateReason", "notMeasured" }] }. Every component the code can send
   is listed, so one that reached no tab shows 0. A row with notMeasured (a reason) carries null counts, never 0: a
   phone-only flag rule, a flag delivered before its rule was recorded, or a window before the first recorded turn.
+
+## GitHub board (Mission Control, MC-1)
+
+GET  /api/mission-control/github-board     (human session) → { "board": {...}, "watchVersion": n }
+GET  /api/cli/github-board                 (any CLI token; the same body)
+POST /api/mission-control/github-board     (human session, same origin)
+     { "action": "add" | "remove", "repo": "owner/name", "expectedVersion"?: n } → the GET body
+  The server reads GitHub every 10 min through \`gh api graphql\` as the host's gh account, in a few
+  batched requests of first: 0 searches (about 1 GraphQL point each), and caches the last good read in
+  memory and in ~/.purplemux/github-board.json, so a restart serves it at once with its readAt.
+  A failed read keeps the last answer and sets "lastError" { code, message, at, retryAt | null };
+  a rate limit waits for GitHub's reset. A change to the watched list reads GitHub again at once.
+  Board (times Unix ms): { "readAt" | null, "readAs" | null, "ownerLogin", "watched", "readCovers",
+    "repos": [{ "repo", "state": "data" | "refused" | "failed" | "not-read", "reason" | null, "readAt" | null,
+                "openIssues" | null, "openPrs" | null, "issuesInProgress" | null, "windows" | null,
+                "milestones" | null, "milestonesMore" }],
+    "totals" | null, "totalsReason" | null, "totalsExclude": [repo],
+    "waitingForMe": { "data": { "prs": list, "issues": list } | null, "reason" | null },
+    "noActivity": { "data": list | null, "reason" | null }, "daily": { "data": [{ "dayStart", "opened", "closed" }] | null, "reason" | null },
+    "lastError" | null, "nextReadAt" | null, "servedAt" }
+  window: { "window": "24h" | "7d" | "30d", "since", "issuesOpened", "issuesClosed", "openCloseRatio" | null,
+    "netChange", "redFlag" (opened > closed), "prsOpened", "prsMerged", "prsClosedUnmerged",
+    "timeToMerge" | "timeToCloseIssue": { "sampleSize", "ofTotal", "medianMs" | null, "p90Ms" | null } }
+  list: { "rows": [{ "repo", "number", "title", "url", "kind": "pr" | "issue", "createdAt", "updatedAt",
+    "reasons": ["review-requested" | "assigned"] }], "total" | null, "truncated" }
+  A repository the gh account cannot read is "refused" with GitHub's words, never zeros. Issues in
+  progress: open issues with a linked pull request, or labelled in-progress, in progress or wip. The
+  duration percentiles come from the 100 most recently updated merged pull requests (closed issues)
+  of 30 days per repository; sampleSize says how many fell in the window. "No activity": open pull
+  requests not updated for 24 h, oldest first. POST errors: 400 config-invalid (a malformed name, a
+  repository already watched or not watched, the last one, the list full), 409 version conflict.
 
 ## Board: the constraint finder (ADR-0034)
 

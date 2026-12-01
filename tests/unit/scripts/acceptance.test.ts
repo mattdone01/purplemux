@@ -820,13 +820,16 @@ process.exit(1);
 describe('checks-mission-control-page.cjs', () => {
   const wave7 = createRequire(import.meta.url)(path.join(ROOT, 'scripts/acceptance/checks-mission-control-page.cjs'));
 
-  it('tells the board view from the answers view, and neither from a page with both or none', () => {
+  it('tells the answers view, the GitHub board and the previous board apart, and none from a page with two or none (MC-1)', () => {
     const section = '<section aria-labelledby="needs-you-heading"><div id="needs-you-heading"></div></section>';
-    const board = '<div class="space-y-5" data-owner-board="">';
+    const board = '<div class="space-y-5" data-github-board="">';
+    const legacy = '<div class="space-y-5" data-owner-board="">';
     expect(wave7.pageView(`<title>Mission Control · PurpleMux</title>${board}`).view).toBe('board');
+    expect(wave7.pageView(legacy).view).toBe('legacy-board');
     expect(wave7.pageView(section).view).toBe('answers');
     expect(wave7.pageView(`${board}${section}`).view).toBe('unknown');
-    expect(wave7.pageView('<h1>Portfolio board</h1>')).toMatchObject({ needsYou: -1, board: -1, view: 'unknown' });
+    expect(wave7.pageView(`${board}${legacy}`).view).toBe('unknown');
+    expect(wave7.pageView('<h1>Portfolio board</h1>')).toMatchObject({ needsYou: -1, board: -1, legacyBoard: -1, view: 'unknown' });
   });
 });
 

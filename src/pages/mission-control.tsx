@@ -6,6 +6,7 @@ import type { GetServerSideProps } from 'next';
 import { AlertCircle } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import PortfolioBoard from '@/components/features/mission-control/portfolio-board';
+import GithubBoard from '@/components/features/mission-control/github-board';
 import OwnerBoard from '@/components/features/mission-control/owner-board';
 import { boardItemOf, boardViewOf } from '@/components/features/mission-control/board-model';
 import type { TBoardView } from '@/components/features/mission-control/board-model';
@@ -51,8 +52,8 @@ const isAttentionItem = (value: IMissionError['current']): value is IMissionAtte
   Boolean(value && 'kind' in value && 'options' in value);
 
 const VIEWS: Array<{ view: TBoardView; label: string }> = [
-  { view: 'board', label: 'Board' },
   { view: 'answers', label: 'Answers' },
+  { view: 'board', label: 'Board' },
   { view: 'portfolio', label: 'Portfolio' },
 ];
 
@@ -211,6 +212,15 @@ const MissionControlPage = () => {
   if (!legacyOpen && view === 'board') {
     content = (
       <div className="mx-auto w-full max-w-[1440px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <GithubBoard />
+      </div>
+    );
+  } else if (!legacyOpen && view === 'legacy-board') {
+    content = (
+      <div className="mx-auto w-full max-w-[1440px] space-y-3 px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <p className="text-xs text-muted-foreground">
+          Previous board. <Link href="/mission-control?view=board" shallow className="underline-offset-2 hover:underline">Back to the GitHub board</Link>
+        </p>
         <OwnerBoard />
       </div>
     );

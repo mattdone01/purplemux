@@ -62,12 +62,14 @@ const render = (props: Partial<Parameters<typeof OwnerBoardContent>[0]> = {}) =>
 );
 
 describe('board model', () => {
-  it('?view=board is the default; ?item= opens the answers view on that item', () => {
-    expect(boardViewOf({})).toBe('board');
+  it('answers is the default (MC-1); ?view=board is the GitHub board, ?view=legacy-board this board; ?item= opens answers', () => {
+    expect(boardViewOf({})).toBe('answers');
     expect(boardViewOf({ view: 'board' })).toBe('board');
+    expect(boardViewOf({ view: 'legacy-board' })).toBe('legacy-board');
     expect(boardViewOf({ view: 'answers' })).toBe('answers');
     expect(boardViewOf({ view: 'portfolio' })).toBe('portfolio');
-    expect(boardViewOf({ view: 'constructor' })).toBe('board');
+    expect(boardViewOf({ view: 'constructor' })).toBe('answers');
+    expect(boardViewOf({ view: ['board', 'answers'] })).toBe('board');
     expect(boardViewOf({ item: 'mc-1' })).toBe('answers');
     expect(boardItemOf({ item: ['mc-1', 'mc-2'] })).toBe('mc-1');
   });
@@ -267,23 +269,32 @@ describe('Mission Control views (AC 1, AC 6)', () => {
     [FLOW_LIST_URL]: { workspaces: [], errors: [{ workspaceId: 'ws-a', error: 'flow-unreadable' }] },
   };
 
-  it('the default view is the board; the answer list is one tap away', () => {
+  it('the default view is Answers, first in the nav; the GitHub board is one tap away and the previous board behind it (MC-1)', () => {
     const html = page({}, data);
-    expect(html).toContain('data-owner-board');
-    expect(html).not.toContain('id="needs-you-heading"');
-    expect(html).toContain('href="/mission-control?view=answers"');
-    expect(html).toMatch(/aria-current="page"[^>]*data-view-link="board"/);
+    expect(html).toContain('id="needs-you-heading"');
+    expect(html).not.toContain('data-owner-board');
+    expect(html).not.toContain('data-github-board');
+    expect(html).toMatch(/aria-current="page"[^>]*data-view-link="answers"/);
+    const links = [...html.matchAll(/data-view-link="([a-z-]+)"/g)].map((m) => m[1]);
+    expect(links).toEqual(['answers', 'board', 'portfolio']);
+    const board = page({ view: 'board' }, data);
+    expect(board).toContain('data-github-board');
+    expect(board).not.toContain('data-owner-board');
+    expect(board).toContain('href="/mission-control?view=legacy-board"');
+    const legacy = page({ view: 'legacy-board' }, data);
+    expect(legacy).toContain('data-owner-board');
+    expect(legacy).toContain('href="/mission-control?view=board"');
   });
 
   it('the flow panel and the burndown live in the board\'s flow section and the spend tile in seats; no other view shows them', () => {
-    const html = page({}, data);
+    const html = page({ view: 'legacy-board' }, data);
     const flow = html.slice(html.indexOf('data-board-section="flow"'), html.indexOf('data-board-section="experiments"'));
     expect(flow).toContain('aria-label="Flow"');
     expect(flow).toContain('Flow record not measured: no flow record published.');
     expect(flow).toMatch(/[Bb]urndown/);
     const seats = html.slice(html.indexOf('data-board-section="seats"'), html.indexOf('data-board-section="pool"'));
     expect(seats).toMatch(/[Ss]pend/);
-    for (const view of ['answers', 'portfolio']) {
+    for (const view of ['answers', 'portfolio', 'board']) {
       const other = page({ view }, { [FLOW_LIST_URL]: data[FLOW_LIST_URL] });
       expect(other).not.toContain('aria-label="Flow"');
       expect(other).not.toMatch(/[Bb]urndown/);

@@ -1,19 +1,23 @@
 'use strict';
 // Wave-7 acceptance checks: the Mission Control page through the candidate's production build. A
-// signed-in human gets the owner board as the default view (story 12 AC 1), the Needs you answer
-// list one tap away at ?view=answers, and the snapshot route that list reads answers.
+// signed-in human gets the Needs you answer list as the default view (MC-1, owner 1 Dec 2026; story 12
+// AC 1 made the owner board the default before), the GitHub board one tap away at ?view=board, the
+// previous owner board at ?view=legacy-board, and the snapshot route the answer list reads answers.
 //
 // `wave7(inst, helpers)` returns results in checks.cjs's shape: { status, id, what, measured?, expected? }.
 
 const NEEDS_YOU = 'id="needs-you-heading"';
-const BOARD = 'data-owner-board';
+const BOARD = 'data-github-board';
+const LEGACY_BOARD = 'data-owner-board';
 
-/** Which view the served HTML renders: the owner board, the Needs you list, or neither; -1 when absent. */
+/** Which view the served HTML renders: exactly one of the three markers, else unknown; -1 when absent. */
 const pageView = (html) => {
   const text = String(html);
   const needsYou = text.indexOf(NEEDS_YOU);
   const board = text.indexOf(BOARD);
-  return { needsYou, board, view: board >= 0 && needsYou < 0 ? 'board' : needsYou >= 0 && board < 0 ? 'answers' : 'unknown' };
+  const legacyBoard = text.indexOf(LEGACY_BOARD);
+  const found = [['answers', needsYou], ['board', board], ['legacy-board', legacyBoard]].filter(([, at]) => at >= 0);
+  return { needsYou, board, legacyBoard, view: found.length === 1 ? found[0][0] : 'unknown' };
 };
 
 const wave7 = async (inst) => {
@@ -33,17 +37,24 @@ const checks = async (inst, results) => {
 
   const page = await inst.human('GET', '/mission-control');
   const shown = pageView(page.body);
-  check('mission-control-board-default', 'the default Mission Control page is the owner board, with no answer list beside it',
-    page.status === 200 && shown.view === 'board',
-    `status ${page.status}; ${BOARD} at ${shown.board}, ${NEEDS_YOU} at ${shown.needsYou}`,
-    `200 with ${BOARD} and no ${NEEDS_YOU}`);
+  check('mission-control-answers-default', 'the default Mission Control page is the Needs you answer list, with no board beside it',
+    page.status === 200 && shown.view === 'answers',
+    `status ${page.status}; ${NEEDS_YOU} at ${shown.needsYou}, ${BOARD} at ${shown.board}, ${LEGACY_BOARD} at ${shown.legacyBoard}`,
+    `200 with ${NEEDS_YOU} and no board`);
 
-  const answers = await inst.human('GET', '/mission-control?view=answers');
-  const listed = pageView(answers.body);
-  check('mission-control-needs-you-view', 'the Needs you answer list is one tap away at ?view=answers',
-    answers.status === 200 && listed.view === 'answers',
-    `status ${answers.status}; ${NEEDS_YOU} at ${listed.needsYou}, ${BOARD} at ${listed.board}`,
-    `200 with ${NEEDS_YOU} and no ${BOARD}`);
+  const board = await inst.human('GET', '/mission-control?view=board');
+  const listed = pageView(board.body);
+  check('mission-control-github-board-view', 'the GitHub board is one tap away at ?view=board',
+    board.status === 200 && listed.view === 'board',
+    `status ${board.status}; ${BOARD} at ${listed.board}, ${NEEDS_YOU} at ${listed.needsYou}, ${LEGACY_BOARD} at ${listed.legacyBoard}`,
+    `200 with ${BOARD} alone`);
+
+  const legacy = await inst.human('GET', '/mission-control?view=legacy-board');
+  const previous = pageView(legacy.body);
+  check('mission-control-legacy-board-view', 'the previous owner board stays at ?view=legacy-board',
+    legacy.status === 200 && previous.view === 'legacy-board',
+    `status ${legacy.status}; ${LEGACY_BOARD} at ${previous.legacyBoard}, ${BOARD} at ${previous.board}, ${NEEDS_YOU} at ${previous.needsYou}`,
+    `200 with ${LEGACY_BOARD} alone`);
 
   const snapshot = await inst.human('GET', '/api/mission-control');
   check('mission-control-needs-you-snapshot', 'the snapshot route the Needs you section reads serves items to a signed-in human',

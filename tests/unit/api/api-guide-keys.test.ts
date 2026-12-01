@@ -8,6 +8,7 @@ import { AUTO_ANSWER_KEY } from '@/lib/mission-control-auto-answer';
 import { QUESTION_MIN_VERSION_KEY } from '@/lib/mission-question-config';
 import { REMOTE_CALLBACK_ALLOW_HOSTS_KEY, REMOTE_CALLBACK_URL_KEY, REMOTE_HOSTS_KEY, REMOTE_TAILNET_SUFFIX_KEY } from '@/lib/remote-host';
 import { TAB_CAP_KEY } from '@/lib/tab-cap';
+import { GITHUB_OWNER_LOGIN_KEY, GITHUB_WATCH_REPOS_KEY } from '@/lib/github-board/config';
 import { IDLE_NUDGE_CONFIG_KEY, WAIT_BACKSTOP_CONFIG_KEY } from '@/lib/turn-end';
 import { ROTATE_AT_CONFIG_KEY } from '@/lib/context-lifecycle';
 import { CURATOR_KEYS } from '@/lib/curator-service';
@@ -46,6 +47,8 @@ const SERVER_KEYS = [
   ...Object.values(CURATOR_KEYS),
   TURN_END_SOURCE_CONFIG_KEY,
   STOP_PAYLOAD_CONFIG_KEY,
+  GITHUB_WATCH_REPOS_KEY,
+  GITHUB_OWNER_LOGIN_KEY,
 ];
 
 const keysInUse = async (): Promise<string> => {
