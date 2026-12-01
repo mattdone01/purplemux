@@ -47,9 +47,14 @@ export interface ISpan {
  * The duration sample is stratified (MC-1 review r1, finding 1): each window is cut into slices by the time the item
  * ended (merged or closed), each slice is read with its own small sample, and each sampled item stands for
  * count / sampled items of its slice. The newest items alone would describe the last day of a busy repository.
- * Bounds are days before now, newest first; the 24 h, 7 d and 30 d windows each end on a bound.
+ * Bounds are days before now, newest first: one slice per 12 hours. A slice's sample is its newest items by update,
+ * and a pull request's update follows its merge (median 0 min, p90 7 min after), so a sample describes the hours just
+ * before its slice's newer edge. Measured against all 2620 merged pull requests of treasury-management in 30 d
+ * (MC-1b, 1 Dec 2026; true median 82 min, p90 354 min): 8 long slices read 70 min; 24 h slices read 73 min with a p90
+ * of 514 min, because each read the same hours of the day; 12 h slices read 82 min and 401 min, inside the spread of
+ * a random sample of the same size. The 24 h, 7 d and 30 d windows each end on a bound.
  */
-export const SLICE_BOUNDS_DAYS: readonly number[] = [0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30];
+export const SLICE_BOUNDS_DAYS: readonly number[] = Array.from({ length: 61 }, (_, half) => half / 2);
 
 export interface ISlice {
   /** Days before now the slice ends at (newer edge) and starts at (older edge). */
@@ -73,8 +78,9 @@ export const durationStat = (slices: readonly ISlice[], ofTotal: number): IGithu
 };
 
 export interface IWindowCounts {
-  issuesOpened: number;
-  issuesClosed: number;
+  /** Null: the repository has issues turned off, or no repository in a total has them on. */
+  issuesOpened: number | null;
+  issuesClosed: number | null;
   prsOpened: number;
   prsMerged: number;
   prsClosedUnmerged: number;
@@ -86,22 +92,27 @@ export interface IWindowSamples {
   closedIssues: readonly ISlice[];
 }
 
+/** The ratio, net change and red flag; all null when the issue counts are absent (issues turned off). */
+const issueFlow = (opened: number | null, closed: number | null): Pick<IGithubWindowMetrics, 'openCloseRatio' | 'netChange' | 'redFlag'> => {
+  if (opened === null || closed === null) return { openCloseRatio: null, netChange: null, redFlag: null };
+  return { openCloseRatio: closed > 0 ? opened / closed : null, netChange: opened - closed, redFlag: opened > closed };
+};
+
 export const windowMetrics = (window: TGithubWindow, now: number, counts: IWindowCounts, samples: IWindowSamples): IGithubWindowMetrics => {
   const since = windowSince(window, now);
   return {
     window,
     since,
     ...counts,
-    openCloseRatio: counts.issuesClosed > 0 ? counts.issuesOpened / counts.issuesClosed : null,
-    netChange: counts.issuesOpened - counts.issuesClosed,
-    redFlag: counts.issuesOpened > counts.issuesClosed,
+    ...issueFlow(counts.issuesOpened, counts.issuesClosed),
     timeToMerge: durationStat(slicesInWindow(samples.merged, window), counts.prsMerged),
-    timeToCloseIssue: durationStat(slicesInWindow(samples.closedIssues, window), counts.issuesClosed),
+    timeToCloseIssue: counts.issuesClosed === null ? null : durationStat(slicesInWindow(samples.closedIssues, window), counts.issuesClosed),
   };
 };
 
-/** `329 opened vs 265 closed — 1.24×`. */
+/** `329 opened vs 265 closed — 1.24×`; issues turned off say so. */
 export const ratioText = (m: Pick<IGithubWindowMetrics, 'issuesOpened' | 'issuesClosed' | 'openCloseRatio'>): string => {
+  if (m.issuesOpened === null || m.issuesClosed === null) return 'issues are turned off';
   const head = `${m.issuesOpened} opened vs ${m.issuesClosed} closed`;
   if (m.openCloseRatio !== null) return `${head} — ${m.openCloseRatio.toFixed(2)}×`;
   return `${head} — ${m.issuesOpened > 0 ? 'none closed' : 'no movement'}`;

@@ -1921,18 +1921,22 @@ POST /api/mission-control/github-board     (human session, same origin)
     "waitingForMe": { "data": { "prs": list, "issues": list } | null, "reason" | null },
     "noActivity": { "data": list | null, "reason" | null }, "daily": { "data": [{ "dayStart", "opened", "closed" }] | null, "reason" | null },
     "lastError" | null, "nextReadAt" | null, "servedAt" }
-  window: { "window": "24h" | "7d" | "30d", "since", "issuesOpened", "issuesClosed", "openCloseRatio" | null,
-    "netChange", "redFlag" (opened > closed), "prsOpened", "prsMerged", "prsClosedUnmerged",
-    "timeToMerge" | "timeToCloseIssue": { "sampleSize", "ofTotal", "medianMs" | null, "p90Ms" | null } }
+  window: { "window": "24h" | "7d" | "30d", "since", "issuesOpened" | null, "issuesClosed" | null,
+    "openCloseRatio" | null, "netChange" | null, "redFlag" (opened > closed) | null, "prsOpened", "prsMerged",
+    "prsClosedUnmerged", "timeToMerge": stat, "timeToCloseIssue": stat | null }
+  stat: { "sampleSize", "ofTotal", "medianMs" | null, "p90Ms" | null }
   list: { "rows": [{ "repo", "number", "title", "url", "kind": "pr" | "issue", "createdAt", "updatedAt",
     "reasons": ["review-requested" | "assigned"] }], "total" | null, "truncated" }
   A repository the gh account cannot read is "refused" with GitHub's words, never zeros. A repository
-  with issues turned off has "issuesEnabled": false and no issue figures. Issues in progress: open
+  with issues turned off has "issuesEnabled": false, and every issue field of its windows (the counts,
+  ratio, net change, red flag and time to close) is null, never 0 or false; the totals sum the issue
+  figures of the repositories with issues on, and are null when none was read. Issues in progress: open
   issues labelled in-progress, in progress or wip, or with an open linked pull request (the first 50
   linked issues are checked; past them "issuesInProgressAtLeast" is true). The duration percentiles are
-  stratified: each window is cut into slices by the time the item merged (closed), at 0, 1, 4, 7, 11.6,
-  16.2, 20.8, 25.4 and 30 days back; each slice reads up to 30 items, and each item weighs its slice's
-  count / sampled items, across repositories too. sampleSize is the items read in the window, ofTotal
+  stratified: each window is cut into one slice per 12 hours (0 to 30 days back) by the time the item
+  merged (closed); each slice reads its 9 most recently updated items, and each item weighs its slice's
+  count / sampled items, across repositories too. A read of the 4 default repositories is 17 requests
+  of at most 36 searches, run in sequence (1 GraphQL point each). sampleSize is the items read in the window, ofTotal
   what GitHub counted. "No activity": open pull
   requests not updated for 24 h, oldest first. POST errors: 400 config-invalid (a malformed name, a
   repository already watched or not watched, the last one, the list full), 409 version conflict.

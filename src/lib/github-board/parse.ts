@@ -135,10 +135,12 @@ const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias:
   if (searchError) return failed(emptyRepo(repo, 'failed', `GitHub could not answer one of its searches (${searchError.path![0]}): ${searchError.message}`));
   try {
     const probe = at(data, alias);
-    const counts = countsOf(data, alias);
-    const merged = slicesOf(data, alias, 'sm', 'mergedAt');
-    const closedIssues = slicesOf(data, alias, 'sc', 'closedAt');
     const issuesEnabled = probe.hasIssuesEnabled !== false;
+    const read = countsOf(data, alias);
+    // A repository with issues turned off answers 0 to every issue search: absent, not zero (MC-1b).
+    const counts = issuesEnabled ? read : Object.fromEntries(Object.entries(read).map(([w, c]) => [w, { ...c, issuesOpened: null, issuesClosed: null }]));
+    const merged = slicesOf(data, alias, 'sm', 'mergedAt');
+    const closedIssues = issuesEnabled ? slicesOf(data, alias, 'sc', 'closedAt') : [];
     const inProgress = issuesEnabled ? inProgressOf(data, alias) : null;
     const milestones = probe.milestones;
     const milestoneNodes = isRecord(milestones) && Array.isArray(milestones.nodes) ? milestones.nodes.filter(isRecord) : null;
@@ -160,11 +162,17 @@ const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias:
   }
 };
 
+/** The repositories summed; the issue counts of those with issues on only, null when none has them on. */
 const sumCounts = (reads: IRepoRead[], window: string): IWindowCounts => {
-  const sum: IWindowCounts = { issuesOpened: 0, issuesClosed: 0, prsOpened: 0, prsMerged: 0, prsClosedUnmerged: 0 };
+  const add = (a: number | null, b: number | null): number | null => (b === null ? a : (a ?? 0) + b);
+  const sum: IWindowCounts = { issuesOpened: null, issuesClosed: null, prsOpened: 0, prsMerged: 0, prsClosedUnmerged: 0 };
   for (const read of reads) {
     const c = read.counts![window];
-    for (const key of Object.keys(sum) as (keyof IWindowCounts)[]) sum[key] += c[key];
+    sum.issuesOpened = add(sum.issuesOpened, c.issuesOpened);
+    sum.issuesClosed = add(sum.issuesClosed, c.issuesClosed);
+    sum.prsOpened += c.prsOpened;
+    sum.prsMerged += c.prsMerged;
+    sum.prsClosedUnmerged += c.prsClosedUnmerged;
   }
   return sum;
 };

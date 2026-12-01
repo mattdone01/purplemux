@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildBoardQueries } from '@/lib/github-board/query';
 import { FAILED_RETRY_MS, GithubBoardService, REFRESH_MS, failureBackoffMs } from '@/lib/github-board/service';
 import type { IGithubBoardDeps } from '@/lib/github-board/service';
 import type { TGhResult } from '@/lib/gh-api';
@@ -13,6 +14,8 @@ vi.mock('@/lib/logger', () => {
 
 const NOW = Date.UTC(2026, 11, 1, 22, 45);
 const MIN = 60_000;
+/** Requests in one read of the two test repositories (10 with 12 h slices); the query tests pin the layout. */
+const BATCHES = buildBoardQueries({ repos: ['NomuPay/treasury-management', 'mattdone01/purplemux-mobile'], ownerLogin: 'mattdone01', now: NOW }).queries.length;
 
 /** A GitHub that answers every alias in the query: counts 1, empty rows, a NOT_FOUND for the repositories in `refused`. */
 const fakeGithub = (refused: string[] = []) => (query: string): TGhResult => {
@@ -66,7 +69,8 @@ describe('GithubBoardService', () => {
   it('a read runs the batches in order, serves the figures with readAt, and writes the cache file', async () => {
     const service = new GithubBoardService(deps);
     await service.refresh();
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(BATCHES).toBe(10);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
     const { board, watchVersion } = await service.board();
     expect(watchVersion).toBe(0);
     expect(board).toMatchObject({ readAt: NOW, readAs: 'mattdone-ai', ownerLogin: 'mattdone01', lastError: null, nextReadAt: NOW + REFRESH_MS, servedAt: NOW });
@@ -168,23 +172,23 @@ describe('GithubBoardService', () => {
     expect(run).toHaveBeenCalledTimes(1);
     now = NOW + 30 * MIN + 1;
     await service.readAgain();
-    expect(run).toHaveBeenCalledTimes(5);
+    expect(run).toHaveBeenCalledTimes(1 + BATCHES);
     expect((await service.board()).board.lastError).toBeNull();
   });
 
   it('the poller reads only when due, so the read a watch change ran is not run again at the old due time', async () => {
     const service = new GithubBoardService(deps);
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
     now = NOW + 3 * MIN;
     await service.readAgain();
-    expect(run).toHaveBeenCalledTimes(8);
+    expect(run).toHaveBeenCalledTimes(2 * BATCHES);
     now = NOW + REFRESH_MS;
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(8);
+    expect(run).toHaveBeenCalledTimes(2 * BATCHES);
     now = NOW + 3 * MIN + REFRESH_MS;
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(12);
+    expect(run).toHaveBeenCalledTimes(3 * BATCHES);
   });
 
   it('failures in a row back off: 2, 4, 8 min, then at most the 10 min read interval; a good read resets it', async () => {
@@ -209,6 +213,6 @@ describe('GithubBoardService', () => {
   it('one read at a time: a second refresh while one runs joins it', async () => {
     const service = new GithubBoardService(deps);
     await Promise.all([service.refresh(), service.refresh()]);
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
   });
 });

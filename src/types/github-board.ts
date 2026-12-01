@@ -21,18 +21,19 @@ export interface IGithubDurationStat {
 export interface IGithubWindowMetrics {
   window: TGithubWindow;
   since: number;
-  issuesOpened: number;
-  issuesClosed: number;
+  /** The issue figures are null for a repository with issues turned off (MC-1b), and in totals with no such repository. */
+  issuesOpened: number | null;
+  issuesClosed: number | null;
   /** opened / closed; null when no issue closed (the red flag still says so when any opened). */
   openCloseRatio: number | null;
-  netChange: number;
+  netChange: number | null;
   /** More issues opened than closed in the window. */
-  redFlag: boolean;
+  redFlag: boolean | null;
   prsOpened: number;
   prsMerged: number;
   prsClosedUnmerged: number;
   timeToMerge: IGithubDurationStat;
-  timeToCloseIssue: IGithubDurationStat;
+  timeToCloseIssue: IGithubDurationStat | null;
 }
 
 export interface IGithubMilestone {
