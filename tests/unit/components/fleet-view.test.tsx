@@ -35,28 +35,35 @@ const view = (overrides: Partial<IFleetCostView> = {}): IFleetCostView => ({
   github: {
     state: 'read', readAt: NOW - 60_000,
     repos: [
-      { repo: 'NomuPay/treasury-management', state: 'read', reason: null, readAt: NOW, runs7d: 2500, runsWithJobs7d: 900, listedSince: NOW - 3 * 24 * HOUR, listComplete: false },
-      { repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)', readAt: NOW, runs7d: 0, runsWithJobs7d: 0, listedSince: null, listComplete: false },
+      { repo: 'NomuPay/treasury-management', state: 'read', reason: null, readAt: NOW, runs7d: 2500, runsWithJobs7d: 2500, coverSince: NOW - 8 * 24 * HOUR, publicRepo: false },
+      { repo: 'mattdone01/purplemux', state: 'read', reason: null, readAt: NOW, runs7d: 12, runsWithJobs7d: 12, coverSince: NOW - 8 * 24 * HOUR, publicRepo: true },
+      { repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)', readAt: NOW, runs7d: 0, runsWithJobs7d: 0, coverSince: null, publicRepo: false },
     ],
     labels: [
-      { label: 'ubuntu-latest-8-core', selfHosted: false, inProgress: 2, queued: 1, minutes24h: 300, minutes7d: 2000, usd24h: { usd: 6.6, why: null }, usd7d: { usd: 44, why: null } },
-      { label: 'v2-ci-ec2', selfHosted: true, inProgress: 3, queued: 0, minutes24h: 900, minutes7d: 6000, usd24h: { usd: null, why: 'self-hosted' }, usd7d: { usd: null, why: 'self-hosted' } },
+      { label: 'ubuntu-latest-8-core', selfHosted: false, inProgress: 2, queued: 1, minutes24h: 300, minutes7d: 2000, freeMinutes7d: 0, usd24h: { usd: 6.6, why: null }, usd7d: { usd: 44, why: null } },
+      { label: 'ubuntu-latest', selfHosted: false, inProgress: 0, queued: 0, minutes24h: 10, minutes7d: 40, freeMinutes7d: 40, usd24h: { usd: 0, why: null }, usd7d: { usd: 0, why: null } },
+      { label: 'v2-ci-ec2', selfHosted: true, inProgress: 3, queued: 0, minutes24h: 900, minutes7d: 6000, freeMinutes7d: 0, usd24h: { usd: null, why: 'self-hosted' }, usd7d: { usd: null, why: 'self-hosted' } },
     ],
     poolJobsActive: 3,
+    poolJobsWhy: null,
+    coverage: {
+      since24h: null, since7d: null, unreadRuns: 0,
+      excluded: [{ repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)' }],
+    },
     totals: { usd24h: { usd: 6.6, why: null }, usd7d: { usd: 44, why: null } },
-    basis: { usdPerMinute: { 'ubuntu-latest-8-core': 0.022 }, poolLabels: ['v2-ci-ec2'] },
+    basis: { usdPerMinute: { 'ubuntu-latest-8-core': 0.022 }, poolLabels: ['v2-ci-ec2'], freeOnPublic: ['ubuntu-latest'] },
   },
   agents: {
     state: 'read', readAt: NOW,
     hosts: [
       {
-        host: 'mdserver1', local: true, tabs: 4, busy: 3, idle: 1, unknown: 0,
-        groups: [{ providerId: 'claude', model: 'claude-opus-5-5', effort: 'high', busy: 3, idle: 1, unknown: 0 }],
+        host: 'mdserver1', local: true, tabs: 4, busy: 3, idle: 1, notRunning: 2,
+        groups: [{ providerId: 'claude', model: 'claude-opus-5-5', effort: 'high', busy: 3, idle: 1 }],
         metrics: { state: 'measured', threads: 32, load1: 5.25, memTotalBytes: 64 * 1024 ** 3, memAvailableBytes: 24 * 1024 ** 3, readAt: NOW },
       },
       {
-        host: 'ai-server', local: false, tabs: 1, busy: 0, idle: 0, unknown: 1,
-        groups: [{ providerId: 'codex', model: null, effort: null, busy: 0, idle: 0, unknown: 1 }],
+        host: 'ai-server', local: false, tabs: 1, busy: 0, idle: 1, notRunning: 0,
+        groups: [{ providerId: 'codex', model: null, effort: null, busy: 0, idle: 1 }],
         metrics: { state: 'not-measured', reason: 'read failed (ssh timeout)' },
       },
     ],
@@ -111,8 +118,9 @@ describe('fleet view: states', () => {
 describe('fleet view: data', () => {
   it('heads the page with boxes, $/h, $ today and tabs on machines', () => {
     const html = render();
-    expect(html).toContain('1 runner box up · ~$2.07/h · ~$4.30 today · 5 agent tabs on 2 machines');
+    expect(html).toContain('1 runner box up · ~$2.07/h · ~$4.30 today · 5 live agent tabs on 2 machines');
     expect(html).toContain('data-fleet-headline="ok"');
+    expect(html).not.toContain('data-headline-why');
   });
 
   it('turns the headline red with each alert and its reason', () => {
@@ -125,9 +133,11 @@ describe('fleet view: data', () => {
     expect(html).toContain('Idle spend: 3 boxes up with no pool job queued or running for at least 31 min');
   });
 
-  it('says why a headline figure is missing', () => {
-    const html = render({ view: view({ headline: { boxesUp: null, usdPerHour: { usd: null, why: 'x' }, usdToday: { usd: null, why: 'x' }, agentTabs: null, machines: null, alerts: [] } }) });
+  it('r1 nit: says why a headline figure is missing, once', () => {
+    const why = 'ec2:DescribeInstances denied for agent-read-dev';
+    const html = render({ view: view({ headline: { boxesUp: null, usdPerHour: { usd: null, why }, usdToday: { usd: null, why }, agentTabs: null, machines: null, alerts: [] } }) });
     expect(html).toContain('runner boxes: not available · $/h not available · today not available · agent tabs: not available');
+    expect(html.split(`Not available: ${why}`)).toHaveLength(2);
   });
 
   it('shows each box with its labels, AEDT launch time and hours up, and the estimates and their basis', () => {
@@ -146,19 +156,54 @@ describe('fleet view: data', () => {
     expect(html).toContain('m7i.8xlarge $2.016/h');
   });
 
-  it('shows a refused repo as a refusal row kept out of the totals, and the coverage of a repo still listing', () => {
+  it('shows a refused repo as a refusal row, and the totals say they are partial and name it', () => {
     const html = render();
     expect(html).toContain('data-repo-state="refused"');
     expect(html).toContain('not readable — not readable by the agent account (HTTP 404); not in the totals');
-    expect(html).toContain('2500 runs listed in 7 days so far (still listing back), jobs read for 900');
-    expect(html).toContain('~$6.60 in 24 h · ~$44.00 in 7 days');
+    expect(html).toContain('Partial: excludes mattdone01/purplemux-mobile (not readable).');
+    expect(html).toContain('2500 runs tracked since Tue 24 Nov 10:00 AEDT, jobs read for 2500');
+    expect(html).toContain('Hosted runners: ~$6.60 in 24 h · ~$44.00 in 7 days');
+    expect(html).toContain('Pool jobs queued or running now: 3.');
     expect(html).toContain('in the pool');
   });
 
-  it('shows agent tabs per machine, and "not measured" for a host with no metrics', () => {
+  it('r1 F6: shows a public repo\'s free minutes', () => {
+    const html = render();
+    expect(html).toContain('40 min free (public repo)');
+    expect(html).toContain('12 runs tracked since Tue 24 Nov 10:00 AEDT, jobs read for 12 · public');
+  });
+
+  it('r1 F2: says "since" when a window is not covered yet, and "at least" while runs are unread', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const since = NOW - 3 * HOUR;
+    const html = render({ view: view({ github: { ...base, coverage: { ...base.coverage, since7d: since, unreadRuns: 7 } } }) });
+    expect(html).toContain('at least ~$6.60 in 24 h');
+    expect(html).toContain('at least ~$44.00 since Wed 2 Dec 07:00 AEDT (the in 7 days window is not covered yet)');
+    expect(html).toContain('Jobs of 7 runs not read yet: the minutes and $ are a lower bound.');
+  });
+
+  it('r1 F3: says the pool jobs are not known, and why', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const html = render({ view: view({ github: { ...base, poolJobsActive: null, poolJobsWhy: 'NomuPay/treasury-management not read: gh did not answer in time' } }) });
+    expect(html).toContain('Pool jobs queued or running: not known — NomuPay/treasury-management not read: gh did not answer in time. The idle rule waits for them.');
+  });
+
+  it('r1 nit: a table cell with no estimate says why', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const why = 'no per-minute price for windows-11-arm (set cost.gh.price.windows-11-arm)';
+    const labels = [{ label: 'windows-11-arm', selfHosted: false, inProgress: 0, queued: 0, minutes24h: 5, minutes7d: 5, freeMinutes7d: 0, usd24h: { usd: null, why }, usd7d: { usd: null, why } }];
+    const html = render({ view: view({ github: { ...base, labels, totals: { usd24h: { usd: null, why }, usd7d: { usd: null, why } } } }) });
+    expect(html).toContain(`not available: ${why}`);
+    expect(html).toContain(`in 24 h: not available: ${why}`);
+  });
+
+  it('shows live agent tabs per machine, exited ones apart, and "not measured" for a host with no metrics', () => {
     const html = render();
     expect(html).toContain('mdserver1 (this server)');
-    expect(html).toContain('4 agent tabs · 3 busy · 1 idle');
+    expect(html).toContain('4 live agent tabs · 3 busy · 1 idle · 2 exited or state unknown (not counted)');
     expect(html).toContain('load 5.3 on 32 threads · 40 GB of 64 GB memory used');
     expect(html).toContain('Claude · claude-opus-5-5 · high effort: 4 (3 busy)');
     expect(html).toContain('CPU and memory: not measured — read failed (ssh timeout)');

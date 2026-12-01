@@ -111,7 +111,8 @@ describe('pool estimate', () => {
 });
 
 const job = (overrides: Partial<IGhJob> = {}): IGhJob => ({
-  runId: 1, labels: ['ubuntu-24.04'], status: 'completed', createdAt: NOW - HOUR, startedAt: NOW - HOUR, completedAt: NOW - HOUR + 90_000, ...overrides,
+  runId: 1, labels: ['ubuntu-24.04'], status: 'completed', createdAt: NOW - HOUR, startedAt: NOW - HOUR, completedAt: NOW - HOUR + 90_000,
+  publicRepo: false, ...overrides,
 });
 
 describe('GitHub job minutes', () => {
@@ -147,9 +148,28 @@ describe('GitHub job minutes', () => {
   });
 
   it('leaves an unpriced hosted label, and the total, not estimated', () => {
-    const rows = labelRows([job({ labels: ['windows-latest'] }), job()], config, NOW);
-    expect(rows.find((row) => row.label === 'windows-latest')!.usd7d).toEqual({ usd: null, why: expect.stringContaining('cost.gh.price.windows-latest') });
+    const rows = labelRows([job({ labels: ['windows-11-arm'] }), job()], config, NOW);
+    expect(rows.find((row) => row.label === 'windows-11-arm')!.usd7d).toEqual({ usd: null, why: expect.stringContaining('cost.gh.price.windows-11-arm') });
     expect(hostedTotal(rows, 'usd7d').usd).toBeNull();
+  });
+
+  it('r1 F6: a public repo\'s standard runner is free, and its minutes say so', () => {
+    const rows = labelRows([job({ publicRepo: true }), job({ publicRepo: true, labels: ['ubuntu-latest-8-core'] })], config, NOW);
+    expect(rows.find((row) => row.label === 'ubuntu-24.04')).toMatchObject({ minutes7d: 2, freeMinutes7d: 2, usd7d: { usd: 0, why: null } });
+    // A larger runner is billed on a public repo too.
+    expect(rows.find((row) => row.label === 'ubuntu-latest-8-core')).toMatchObject({ freeMinutes7d: 0, usd7d: { usd: 0.04 } });
+  });
+
+  it('r1 F6: macOS and Windows have a default price, so a release does not blank the total', () => {
+    const rows = labelRows([job({ labels: ['macos-14'] }), job({ labels: ['windows-latest'] })], config, NOW);
+    expect(rows.find((row) => row.label === 'macos-14')!.usd7d).toEqual({ usd: 0.12, why: null });
+    expect(rows.find((row) => row.label === 'windows-latest')!.usd7d).toEqual({ usd: 0.02, why: null });
+    expect(hostedTotal(rows, 'usd7d')).toEqual({ usd: 0.14, why: null });
+  });
+
+  it('r1 F6: an unpriced label on a public repo\'s free runner does not blank the total', () => {
+    const rows = labelRows([job({ publicRepo: true, labels: ['macos-14'] })], config, NOW);
+    expect(hostedTotal(rows, 'usd7d')).toEqual({ usd: 0, why: null });
   });
 });
 
