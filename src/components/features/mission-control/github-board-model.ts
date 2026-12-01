@@ -28,17 +28,25 @@ export const readErrorLabel = (code: string): string => own(ERROR_LABELS, code) 
 /** `3h 05m`; a duration under a minute is `<1m`. */
 export const durationText = (ms: number): string => (ms < 60_000 ? '<1m' : ageText(ms));
 
-/** `median 3h 05m · p90 9h 10m (sample 42 of 169)`, or why there is no figure. */
+/** `median 3h 05m · p90 9h 10m (exact: all 169)`, or `none in the window`. */
 export const durationStatText = (stat: IGithubDurationStat): string => {
-  if (stat.medianMs === null || stat.p90Ms === null) {
-    return stat.ofTotal === 0 ? 'none in the window' : `not available: no sampled item in the window (${stat.ofTotal} counted)`;
-  }
-  return `median ${durationText(stat.medianMs)} · p90 ${durationText(stat.p90Ms)} (sample ${stat.sampleSize} of ${stat.ofTotal})`;
+  if (stat.medianMs === null || stat.p90Ms === null) return 'none in the window';
+  return `median ${durationText(stat.medianMs)} · p90 ${durationText(stat.p90Ms)} (exact: all ${stat.count})`;
 };
 
-export const flowText = (m: IGithubWindowMetrics): string => ratioText(m);
+export const ISSUES_OFF_TEXT = 'not available: no repository read has issues turned on';
 
-export const netText = (net: number): string => (net > 0 ? `+${net}` : String(net));
+/** The opened-vs-closed line; null counts (issues turned off everywhere read) are not available, never 0. */
+export const flowText = (m: IGithubWindowMetrics): string =>
+  (m.issuesOpened === null || m.issuesClosed === null ? ISSUES_OFF_TEXT : ratioText(m));
+
+export const netText = (net: number | null): string => {
+  if (net === null) return '—';
+  return net > 0 ? `+${net}` : String(net);
+};
+
+/** The time-to-close line; null when the issue counts are absent (issues turned off). */
+export const closeTimeText = (stat: IGithubDurationStat | null): string => (stat === null ? ISSUES_OFF_TEXT : durationStatText(stat));
 
 /** `Tue 2 Dec`: a milestone's due day in AEDT. */
 export const aedtDay = (ms: number): string => aedtTime(ms).split(' ').slice(0, 3).join(' ');
