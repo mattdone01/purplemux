@@ -6,9 +6,9 @@ import type { IPulse, IPulseHour, TPulseSourceId, TPulseStallState } from '@/typ
 
 const MINUTE_MS = 60_000;
 
-export type TBoardView = 'answers' | 'board' | 'portfolio' | 'legacy-board';
+export type TBoardView = 'answers' | 'board' | 'portfolio' | 'legacy-board' | 'fleet';
 
-const BOARD_VIEWS: readonly TBoardView[] = ['answers', 'board', 'portfolio', 'legacy-board'];
+const BOARD_VIEWS: readonly TBoardView[] = ['answers', 'board', 'portfolio', 'legacy-board', 'fleet'];
 
 /**
  * The Answers view is the default (owner, 1 Dec 2026, MC-1): "probably the section I use the most". `?view=board` is

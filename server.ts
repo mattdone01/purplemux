@@ -28,6 +28,7 @@ import { startFlagAlerts, stopFlagAlerts } from './src/lib/flag-alerts';
 import { startLedgerRetention, stopLedgerRetention } from './src/lib/ledger-retention';
 import { startPoolPoller, stopPoolPoller } from './src/lib/pool-read';
 import { startGithubBoardPoller, stopGithubBoardPoller } from './src/lib/github-board/service';
+import { startFleetCostPoller, stopFleetCostPoller } from './src/lib/fleet-cost/fleet-cost-service';
 import { startCurator, stopCurator } from './src/lib/curator-service';
 import { ensureHookSettings, removePortFile } from './src/lib/hook-settings';
 import { dispatchHook } from './src/lib/hook-dispatch';
@@ -131,6 +132,7 @@ const shutdownWs = async () => {
   stopLedgerRetention();
   stopPoolPoller();
   stopGithubBoardPoller();
+  stopFleetCostPoller();
   stopCurator();
   await stopWatches();
   await stopNotes();
@@ -436,6 +438,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   startPoolPoller();
   // The Mission Control GitHub board: the last read from its cache file now, then a read every 10 min (MC-1).
   startGithubBoardPoller();
+  // Mission Control's fleet & cost view: the runner pool and the GitHub jobs, read now and then every 2 min (MC-2).
+  startFleetCostPoller();
   // The local curator: the shadow clock, a health probe a minute, the kodit check every 6 h (ADR-0038).
   await startCurator();
   // The inbox's first tick waits for the first boot drain of the hook spool (at most
