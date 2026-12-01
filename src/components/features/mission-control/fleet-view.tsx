@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import useSWR from 'swr';
@@ -11,7 +12,7 @@ import {
 import { formatTokenCount } from '@/lib/claude-tokens';
 import { cn } from '@/lib/utils';
 import type {
-  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IRunnerPoolView, TFleetSection,
+  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IMoney, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 
 // Mission Control's fleet & cost view (MC-2): what runs, on how many machines, and what it costs. Read only.
@@ -54,11 +55,14 @@ export const HeadlineStrip = ({ headline }: { headline: IFleetHeadline }) => {
     headline.usdToday.usd === null ? 'today not available' : `~${usd(headline.usdToday.usd)} today`,
     headline.agentTabs === null || headline.machines === null
       ? 'agent tabs: not available'
-      : `${headline.agentTabs} agent tab${headline.agentTabs === 1 ? '' : 's'} on ${headline.machines} machine${headline.machines === 1 ? '' : 's'}`,
+      : `${headline.agentTabs} live agent tab${headline.agentTabs === 1 ? '' : 's'} on ${headline.machines} machine${headline.machines === 1 ? '' : 's'}`,
   ];
+  // Each missing figure says why, once (review r1, nit 7).
+  const whys = [...new Set([headline.usdPerHour.why, headline.usdToday.why].filter((why): why is string => why !== null))];
   return (
     <div className={cn('rounded-lg border p-3 text-sm', red ? 'border-ui-red/40 bg-ui-red/10 text-ui-red' : 'bg-card/50')} data-fleet-headline={red ? 'red' : 'ok'}>
       <p className="font-semibold tabular-nums">{parts.join(' · ')}</p>
+      {whys.map((why) => <p key={why} className="mt-1 text-xs" data-headline-why>Not available: {why}</p>)}
       {headline.alerts.map((alert) => (
         <p key={alert.alert} className="mt-1 flex items-center gap-1" data-fleet-alert={alert.alert}>
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />{alertLabel(alert.alert)}: {alert.reason}
@@ -81,7 +85,7 @@ export const PoolSection = ({ pool, idleSince, now }: { pool: IRunnerPoolView; i
         <p className={cn(t.overCap && 'font-semibold text-ui-red')} data-pool-count>
           {t.running} running now · {t.inService} in service against the cap of {t.cap}{t.overCap ? ' (over the cap)' : ''}
         </p>
-        <p>Box-hours: {hoursText(t.boxHoursToday)} today (AEDT) · {hoursText(t.boxHours7d)} in 7 days</p>
+        <p>Box-hours: {hoursText(t.boxHoursToday)} today (Sydney time) · {hoursText(t.boxHours7d)} in 7 days</p>
         <p>Now: {moneyText(t.usdPerHourNow)}/h · today: {moneyText(t.usdToday)}</p>
         <p>At the current count: {moneyText(t.projectedUsdPerDay)}/day · {moneyText(t.projectedUsdPerMonth)}/month</p>
         {idleSince !== null && <p className="text-ui-amber" data-pool-idle>No pool job queued or running for at least {ageText(now - idleSince)}.</p>}
@@ -120,44 +124,79 @@ export const PoolSection = ({ pool, idleSince, now }: { pool: IRunnerPoolView; i
   );
 };
 
-export const GithubSection = ({ github }: { github: IGhHostedView }) => (
-  <div className="space-y-3">
-    <p className="text-sm">Hosted runners: {moneyText(github.totals.usd24h)} in 24 h · {moneyText(github.totals.usd7d)} in 7 days</p>
-    {github.labels.length === 0 ? <Muted>No job in the readable repos in the last 7 days.</Muted> : (
-      <div className="overflow-x-auto">
-        <table className="w-full text-xs tabular-nums">
-          <thead><tr><Head>Runner label</Head><Head>Running</Head><Head>Queued</Head><Head>Minutes 24 h</Head><Head>Minutes 7 d</Head><Head>Est. 24 h</Head><Head>Est. 7 d</Head></tr></thead>
-          <tbody>
-            {github.labels.map((row) => (
-              <tr key={row.label} className="border-t" data-label={row.label}>
-                <Cell><span className="font-mono">{row.label}</span>{row.selfHosted && <span className="block text-muted-foreground">self-hosted pool</span>}</Cell>
-                <Cell>{row.inProgress}</Cell>
-                <Cell>{row.queued}</Cell>
-                <Cell>{row.minutes24h}</Cell>
-                <Cell>{row.minutes7d}</Cell>
-                <Cell>{row.usd24h.usd === null ? (row.selfHosted ? 'in the pool' : 'not available') : `~${usd(row.usd24h.usd)}`}</Cell>
-                <Cell>{row.usd7d.usd === null ? (row.selfHosted ? 'in the pool' : 'not available') : `~${usd(row.usd7d.usd)}`}</Cell>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    )}
-    <ul className="space-y-0.5 text-xs">
-      {github.repos.map((repo) => (
-        <li key={repo.repo} className={cn(repo.state === 'refused' ? 'text-ui-amber' : repo.state === 'failed' ? 'text-ui-red' : 'text-muted-foreground')} data-repo={repo.repo} data-repo-state={repo.state}>
-          <span className="font-mono">{repo.repo}</span>: {repo.state === 'read'
-            ? `${repo.runs7d} runs listed in 7 days${repo.listComplete ? '' : ' so far (still listing back)'}, jobs read for ${repo.runsWithJobs7d}`
-            : `${repo.state === 'refused' ? 'not readable' : 'read failed'} — ${repo.reason}; not in the totals`}
-        </li>
-      ))}
-    </ul>
-    <p className="text-xs text-muted-foreground">
-      Estimate: each job rounded up to the minute, at {Object.entries(github.basis.usdPerMinute).map(([label, price]) => `${label} $${price}/min`).join(', ')}
-      {' '}(GitHub list prices). Included minutes and discounts are not readable (the billing API refuses the agent account), so this is before them.
-    </p>
-  </div>
-);
+const rowMoney = (money: IMoney, selfHosted: boolean): string => {
+  if (money.usd !== null) return `~${usd(money.usd)}`;
+  return selfHosted ? 'in the pool' : `not available: ${money.why ?? 'no reason given'}`;
+};
+
+/** A hosted total with its coverage: "at least" while runs are unread, "since" when the window is not covered yet. */
+export const hostedFigure = (money: IMoney, window: string, since: number | null, unreadRuns: number): string => {
+  if (money.usd === null) return `${window}: not available: ${money.why ?? 'no reason given'}`;
+  const scope = since === null ? window : `since ${aedtTime(since)} (the ${window} window is not covered yet)`;
+  return `${unreadRuns > 0 ? 'at least ' : ''}~${usd(money.usd)} ${scope}`;
+};
+
+export const GithubSection = ({ github }: { github: IGhHostedView }) => {
+  const c = github.coverage;
+  return (
+    <div className="space-y-3">
+      <p className="text-sm" data-hosted-totals>
+        Hosted runners: {hostedFigure(github.totals.usd24h, 'in 24 h', c.since24h, c.unreadRuns)} · {hostedFigure(github.totals.usd7d, 'in 7 days', c.since7d, c.unreadRuns)}
+      </p>
+      {c.unreadRuns > 0 && (
+        <p className="text-xs text-ui-amber" data-hosted-unread>Jobs of {c.unreadRuns} run{c.unreadRuns === 1 ? '' : 's'} not read yet: the minutes and $ are a lower bound.</p>
+      )}
+      {c.excluded.length > 0 && (
+        <p className="text-xs text-ui-amber" data-hosted-partial>
+          Partial: excludes {c.excluded.map((repo) => `${repo.repo} (${repo.state === 'refused' ? 'not readable' : 'read failed'})`).join(', ')}.
+        </p>
+      )}
+      <p className="text-xs text-muted-foreground" data-pool-jobs>
+        {github.poolJobsActive === null
+          ? `Pool jobs queued or running: not known — ${github.poolJobsWhy ?? 'no reason given'}. The idle rule waits for them.`
+          : `Pool jobs queued or running now: ${github.poolJobsActive}.`}
+      </p>
+      {github.labels.length === 0 ? <Muted>No job in the readable repos in the covered window.</Muted> : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs tabular-nums">
+            <thead><tr><Head>Runner label</Head><Head>Running</Head><Head>Queued</Head><Head>Minutes 24 h</Head><Head>Minutes 7 d</Head><Head>Est. 24 h</Head><Head>Est. 7 d</Head></tr></thead>
+            <tbody>
+              {github.labels.map((row) => (
+                <tr key={row.label} className="border-t" data-label={row.label}>
+                  <Cell>
+                    <span className="font-mono">{row.label}</span>
+                    {row.selfHosted && <span className="block text-muted-foreground">self-hosted pool</span>}
+                    {row.freeMinutes7d > 0 && <span className="block text-muted-foreground">{row.freeMinutes7d} min free (public repo)</span>}
+                  </Cell>
+                  <Cell>{row.inProgress}</Cell>
+                  <Cell>{row.queued}</Cell>
+                  <Cell>{row.minutes24h}</Cell>
+                  <Cell>{row.minutes7d}</Cell>
+                  <Cell>{rowMoney(row.usd24h, row.selfHosted)}</Cell>
+                  <Cell>{rowMoney(row.usd7d, row.selfHosted)}</Cell>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <ul className="space-y-0.5 text-xs">
+        {github.repos.map((repo) => (
+          <li key={repo.repo} className={cn(repo.state === 'refused' ? 'text-ui-amber' : repo.state === 'failed' ? 'text-ui-red' : 'text-muted-foreground')} data-repo={repo.repo} data-repo-state={repo.state}>
+            <span className="font-mono">{repo.repo}</span>: {repo.state === 'read'
+              ? `${repo.runs7d} runs tracked${repo.coverSince === null ? '' : ` since ${aedtTime(repo.coverSince)}`}, jobs read for ${repo.runsWithJobs7d}${repo.publicRepo ? ' · public' : ''}`
+              : `${repo.state === 'refused' ? 'not readable' : 'read failed'} — ${repo.reason}; not in the totals`}
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-muted-foreground">
+        Estimate: each job rounded up to the minute, at {Object.entries(github.basis.usdPerMinute).map(([label, price]) => `${label} $${price}/min`).join(', ')}
+        {' '}(GitHub list prices); standard runners on a public repo are free. Included minutes and discounts are not readable
+        (the billing API refuses the agent account), so this is before them.
+      </p>
+    </div>
+  );
+};
 
 const metricsText = (host: IAgentHostRow): string => {
   if (host.metrics.state === 'not-measured') return `CPU and memory: not measured — ${host.metrics.reason}`;
@@ -170,12 +209,12 @@ export const AgentsSection = ({ hosts }: { hosts: IAgentHostRow[] }) => (
     {hosts.map((host) => (
       <div key={host.host} className="space-y-1 rounded-md border p-2 text-sm" data-host={host.host}>
         <p className="font-medium">{host.host}{host.local ? ' (this server)' : ''}</p>
-        <p>{host.tabs} agent tab{host.tabs === 1 ? '' : 's'} · {host.busy} busy · {host.idle} idle{host.unknown ? ` · ${host.unknown} state unknown` : ''}</p>
+        <p>{host.tabs} live agent tab{host.tabs === 1 ? '' : 's'} · {host.busy} busy · {host.idle} idle{host.notRunning ? ` · ${host.notRunning} exited or state unknown (not counted)` : ''}</p>
         <p className={cn('text-xs', host.metrics.state === 'measured' ? 'text-muted-foreground' : 'text-ui-amber')} data-host-metrics={host.metrics.state}>{metricsText(host)}</p>
         <ul className="text-xs text-muted-foreground">
           {host.groups.map((group) => (
             <li key={`${group.providerId}-${group.model}-${group.effort}`}>
-              {providerLabel(group.providerId)} · {modelLabel(group.model)} · {effortLabel(group.effort)}: {group.busy + group.idle + group.unknown} ({group.busy} busy)
+              {providerLabel(group.providerId)} · {modelLabel(group.model)} · {effortLabel(group.effort)}: {group.busy + group.idle} ({group.busy} busy)
             </li>
           ))}
         </ul>
@@ -250,11 +289,20 @@ const FleetView = () => {
   const { data, error, isLoading, mutate } = useSWR<IFleetCostView>(FLEET_URL, readFleet, {
     refreshInterval: FLEET_REFRESH_MS, refreshWhenHidden: false, revalidateOnFocus: true,
   });
-  const retry = () => {
-    void mutate(readFleet(`${FLEET_URL}?refresh=1`), { revalidate: false });
+  // A Retry that fails shows its own error: SWR's mutate does not set the hook's error (review r1, nit 7).
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const retry = async () => {
+    try {
+      const fresh = await readFleet(`${FLEET_URL}?refresh=1`);
+      setRetryError(null);
+      await mutate(fresh, { revalidate: false });
+    } catch (err) {
+      setRetryError(`Retry failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
+  const shown = retryError ?? (error ? (error as Error).message : null);
   return (
-    <FleetViewContent view={data} loading={isLoading} error={error ? (error as Error).message : null} now={data?.generatedAt ?? 0} onRetry={retry} />
+    <FleetViewContent view={data} loading={isLoading} error={shown} now={data?.generatedAt ?? 0} onRetry={() => { void retry(); }} />
   );
 };
 

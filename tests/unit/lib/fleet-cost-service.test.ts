@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseFleetCostConfig } from '@/lib/fleet-cost/config';
-import { BILLED_READ_INTERVAL_MS, FleetCostService, type IFleetCostDeps } from '@/lib/fleet-cost/fleet-cost-service';
+import {
+  BILLED_READ_INTERVAL_MS, BILLED_RETRY_MS, FleetCostService, reposOf, type IFleetCostDeps,
+} from '@/lib/fleet-cost/fleet-cost-service';
 import type { TAwsRunner } from '@/lib/fleet-cost/aws-read';
 import type { TGhResult } from '@/lib/gh-api';
 import type { IFleetConfigState } from '@/types/fleet-config';
@@ -11,12 +13,16 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 const CE_DENIED = 'An error occurred (AccessDeniedException): User: arn:aws:sts::449591255807:assumed-role/agent-run-dev/x is not authorized to perform: ce:GetCostAndUsage';
 
-const config = (() => {
+const configWith = (values: Record<string, string>) => {
   const state: IFleetConfigState = {
-    values: { 'github.watch.repos': { value: 'o/r', version: 1, setAt: 0, setBy: { workspaceId: null, tabId: null, admin: true } } }, versions: {}, history: [],
+    values: Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { value, version: 1, setAt: 0, setBy: { workspaceId: null, tabId: null, admin: true } }])),
+    versions: {}, history: [],
   };
   return parseFleetCostConfig(state);
-})();
+};
+
+/** Watched o/r and o/s; the pool's jobs run in o/r. */
+const config = configWith({ 'github.watch.repos': 'o/r,o/s', 'cost.gh.pool-repos': 'o/r' });
 
 const instances = (n: number) => JSON.stringify({ Reservations: [{ Instances: Array.from({ length: n }, (_, i) => ({
   InstanceId: `i-${i}`, InstanceType: 'm7i.8xlarge', State: { Name: 'running' }, LaunchTime: iso(NOW - 60 * MIN),
@@ -25,8 +31,14 @@ const instances = (n: number) => JSON.stringify({ Reservations: [{ Instances: Ar
 
 const okAws = (boxes: number): TAwsRunner => async (args) => (args[0] === 'ec2' ? { ok: true, stdout: instances(boxes) } : { ok: false, stderr: CE_DENIED });
 
-/** A repo with no runs: every list answers empty. */
+/** Every repo answers with no runs. */
 const quietGh = async (): Promise<TGhResult> => ({ ok: true, stdout: JSON.stringify({ total_count: 0, workflow_runs: [] }) });
+
+/** Each repo answers as `answers` says: a result, or quiet. */
+const ghBy = (answers: Record<string, TGhResult>) => async (args: string[]): Promise<TGhResult> => {
+  const repo = args[3].split('/').slice(1, 3).join('/');
+  return answers[repo] ?? quietGh();
+};
 
 const deps = (overrides: Partial<IFleetCostDeps> = {}): IFleetCostDeps & { clock: { now: number } } => {
   const clock = { now: NOW };
@@ -46,7 +58,15 @@ const deps = (overrides: Partial<IFleetCostDeps> = {}): IFleetCostDeps & { clock
   };
 };
 
+const RATE_LIMITED: TGhResult = { ok: false, code: 'rate-limited', message: 'limit', retryAt: NOW + 5 * MIN };
+const TIMEOUT: TGhResult = { ok: false, code: 'timeout', message: 'killed' };
+const NOT_FOUND: TGhResult = { ok: false, code: 'http-404', message: 'HTTP 404' };
+
 describe('FleetCostService', () => {
+  it('reads the watched repos and the pool repos', () => {
+    expect(reposOf(configWith({ 'github.watch.repos': 'o/a' }))).toEqual(['o/a', 'NomuPay/treasury-management']);
+  });
+
   it('serves pending sections before the first read', async () => {
     const view = await new FleetCostService(deps()).view();
     expect(view.pool).toEqual({ state: 'pending' });
@@ -69,7 +89,7 @@ describe('FleetCostService', () => {
     expect(view.ai).toMatchObject({ state: 'read', todayUsd: 12.5 });
   });
 
-  it('asks Cost Explorer at most once a day', async () => {
+  it('asks Cost Explorer at most once a day after a refusal', async () => {
     const aws = vi.fn(okAws(1));
     const d = deps({ aws });
     const service = new FleetCostService(d);
@@ -78,6 +98,16 @@ describe('FleetCostService', () => {
     await service.refresh();
     expect(aws.mock.calls.filter(([args]) => args[0] === 'ce')).toHaveLength(1);
     d.clock.now += BILLED_READ_INTERVAL_MS;
+    await service.refresh();
+    expect(aws.mock.calls.filter(([args]) => args[0] === 'ce')).toHaveLength(2);
+  });
+
+  it('r1 nit: asks Cost Explorer again after an hour when the read failed, not a day', async () => {
+    const aws = vi.fn<TAwsRunner>(async (args) => (args[0] === 'ec2' ? { ok: true, stdout: instances(1) } : { ok: false, stderr: '', timedOut: true }));
+    const d = deps({ aws });
+    const service = new FleetCostService(d);
+    await service.refresh();
+    d.clock.now += BILLED_RETRY_MS;
     await service.refresh();
     expect(aws.mock.calls.filter(([args]) => args[0] === 'ce')).toHaveLength(2);
   });
@@ -99,9 +129,52 @@ describe('FleetCostService', () => {
   });
 
   it('shows GitHub as refused when every repo refuses', async () => {
-    const service = new FleetCostService(deps({ gh: async () => ({ ok: false, code: 'http-404', message: 'HTTP 404' }) }));
+    const service = new FleetCostService(deps({ gh: async () => NOT_FOUND }));
     await service.refresh();
-    expect((await service.view()).github).toEqual({ state: 'refused', reason: 'o/r: not readable by the agent account (HTTP 404)', readAt: NOW });
+    const github = (await service.view()).github;
+    expect(github.state).toBe('refused');
+  });
+
+  it('r1 F3 (P4): every repo rate-limited is a failed section with the reason, never ~$0.00', async () => {
+    const service = new FleetCostService(deps({ gh: async () => RATE_LIMITED }));
+    await service.refresh();
+    const github = (await service.view()).github;
+    expect(github).toMatchObject({ state: 'failed', reason: expect.stringContaining('rate limited until') });
+  });
+
+  it('r1 F3: one refused and the rest failed is a failed section, never ~$0.00', async () => {
+    const service = new FleetCostService(deps({ gh: ghBy({ 'o/r': TIMEOUT, 'o/s': NOT_FOUND }) }));
+    await service.refresh();
+    const github = (await service.view()).github;
+    expect(github.state).toBe('failed');
+  });
+
+  it('r1 F3: one repo failed: the totals say partial and name it, and the pool jobs are not known when it is a pool repo', async () => {
+    const service = new FleetCostService(deps({ gh: ghBy({ 'o/r': TIMEOUT }) }));
+    await service.refresh();
+    const github = (await service.view()).github;
+    expect(github.state).toBe('read');
+    if (github.state !== 'read') return;
+    expect(github.coverage.excluded).toEqual([{ repo: 'o/r', state: 'failed', reason: 'gh did not answer in time' }]);
+    expect(github.poolJobsActive).toBeNull();
+    expect(github.poolJobsWhy).toBe('o/r not read: gh did not answer in time');
+  });
+
+  it('r1 F3: a failed pool repo leaves the idle clock unknown, so no false idle-spend red', async () => {
+    const d = deps({ gh: ghBy({ 'o/r': TIMEOUT }) });
+    const service = new FleetCostService(d);
+    await service.refresh();
+    d.clock.now += 31 * MIN;
+    await service.refresh();
+    const view = await service.view();
+    expect(view.idleSince).toBeNull();
+    expect(view.headline.alerts).toEqual([]);
+  });
+
+  it('a refused watched repo that is not a pool repo does not stop the idle clock', async () => {
+    const service = new FleetCostService(deps({ gh: ghBy({ 'o/s': NOT_FOUND }) }));
+    await service.refresh();
+    expect((await service.view()).idleSince).toBe(NOW);
   });
 
   it('shows an unreadable fleet config as a failure of both reads', async () => {
@@ -124,10 +197,15 @@ describe('FleetCostService', () => {
     expect(view.headline.alerts).toEqual([{ alert: 'idle-spend', reason: '3 boxes up with no pool job queued or running for at least 31 min' }]);
   });
 
-  it('keeps the idle clock unknown when no repo reads', async () => {
-    const service = new FleetCostService(deps({ gh: async () => ({ ok: false, code: 'timeout', message: 'killed' }) }));
-    await service.refresh();
-    expect((await service.view()).idleSince).toBeNull();
+  it('r1 F4: the headline counts live agent tabs only', async () => {
+    const service = new FleetCostService(deps({
+      agentTabs: async () => [
+        { host: null, providerId: 'claude', model: null, effort: null, cliState: 'busy' },
+        { host: null, providerId: 'claude', model: null, effort: null, cliState: 'inactive' },
+        { host: 'ai-server', providerId: 'codex', model: null, effort: null, cliState: 'inactive' },
+      ],
+    }));
+    expect((await service.view()).headline).toMatchObject({ agentTabs: 1, machines: 1 });
   });
 
   it('shows a failed agent or AI read as a failure with the reason', async () => {
@@ -146,5 +224,15 @@ describe('FleetCostService', () => {
     const service = new FleetCostService(deps({ aws }));
     await Promise.all([service.refresh(), service.refresh()]);
     expect(aws.mock.calls.filter(([args]) => args[0] === 'ec2')).toHaveLength(1);
+  });
+
+  it('r1 nit: writes the cache only when it changed', async () => {
+    const saveGhCache = vi.fn(async () => {});
+    const d = deps({ saveGhCache });
+    const service = new FleetCostService(d);
+    await service.refresh();
+    d.clock.now += 2 * MIN;
+    await service.refresh();
+    expect(saveGhCache).toHaveBeenCalledTimes(1);
   });
 });

@@ -2,6 +2,7 @@ import { toast } from 'sonner';
 import { t } from '@/lib/i18n';
 import type { TPanelType } from '@/types/terminal';
 import type { TCliState } from '@/types/timeline';
+import { isAgentRunning } from '@/lib/agent-running';
 import {
   agentDisplayName,
   isAgentPanelType,
@@ -13,8 +14,7 @@ export const isAgentPanel = (
   panelType: TPanelType | undefined,
 ): panelType is TAgentPanelType => isAgentPanelType(panelType);
 
-export const isAgentRunning = (cliState: TCliState | undefined): boolean =>
-  cliState !== undefined && cliState !== 'inactive' && cliState !== 'unknown';
+export { isAgentRunning };
 
 export const getAgentPanelTypeFromProvider = panelTypeForProviderId;
 
