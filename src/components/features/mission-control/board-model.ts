@@ -6,12 +6,12 @@ import type { IPulse, IPulseHour, TPulseSourceId, TPulseStallState } from '@/typ
 
 const MINUTE_MS = 60_000;
 
-export type TBoardView = 'board' | 'answers' | 'portfolio';
+export type TBoardView = 'board' | 'answers' | 'portfolio' | 'history';
 
-/** `?view=board` is the default; `?item=<id>` opens the answers view on that item's card. */
+/** `?view=board` is the default; `?item=<id>` opens the answers view on that item's page; `?view=history` is ADR-0051's. */
 export const boardViewOf = (query: { view?: string | string[]; item?: string | string[] }): TBoardView => {
   const view = Array.isArray(query.view) ? query.view[0] : query.view;
-  if (view === 'answers' || view === 'portfolio') return view;
+  if (view === 'answers' || view === 'portfolio' || view === 'history') return view;
   if (view === undefined && (Array.isArray(query.item) ? query.item[0] : query.item)) return 'answers';
   return 'board';
 };

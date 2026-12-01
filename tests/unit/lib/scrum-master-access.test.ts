@@ -50,8 +50,8 @@ vi.mock('@/lib/grant-store', () => ({ grantsSnapshot: () => ({ grants: [] }),
     state.grantTarget === target && grantee.tabId === 'tab-grantee' ? { id: 'g-legacy' } : null,
   findActiveOwnerGrant: () => null }));
 vi.mock('@/lib/portfolio-service', () => ({ getPortfolioSnapshotForSelection: vi.fn(async (selection: unknown) => ({ selection })) }));
-vi.mock('@/lib/mission-control-runtime', () => ({ getMissionSnapshot: async () => ({ schemaVersion: 1, cursor: 0 }) }));
-vi.mock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => ({ humanInboxPolicy: () => ({ version: 1 }) }) }));
+vi.mock('@/lib/mission-control-runtime', () => ({ getMissionSnapshot: async () => ({ schemaVersion: 1, cursor: 0, answers: [] }) }));
+vi.mock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => ({ humanInboxPolicy: () => ({ version: 1 }), thread: { attachmentsOfAnswers: () => new Map() } }) }));
 vi.mock('@/lib/caller', () => ({ resolveCaller: async () => state.scope && state.scope.type === 'workspace'
   ? { scope: state.scope, workspaceId: state.scope.workspaceId, tabId: state.scope.tabId ?? null,
     verified: state.scope.tabVerified === true } : null }));

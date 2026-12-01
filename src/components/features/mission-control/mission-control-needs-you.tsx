@@ -1,6 +1,15 @@
 import { useEffect } from 'react';
 import type { ReactNode } from 'react';
-import { AlertCircle, RefreshCw, TriangleAlert } from 'lucide-react';
+import Link from 'next/link';
+import { AlertCircle, History, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react';
+import { aedtTime } from '@/components/features/mission-control/board-model';
+import {
+  historyPageUrl,
+  itemPageUrl,
+  itemStateLabel,
+  recentClosedItems,
+  unreadRepliesOf,
+} from '@/components/features/mission-control/answers-model';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import MissionControlAnswerCard, { FollowedByNote, MissionControlAutoAnswerCard } from '@/components/features/mission-control/mission-control-answer-card';
@@ -121,6 +130,58 @@ export const AutoAnsweredSection = ({
   );
 };
 
+/** A thread link with its reply count and the unread badge; nothing for an item with no reply yet. */
+export const ThreadLink = ({ item }: { item: IMissionAttentionItem }) => {
+  const comments = item.thread?.comments ?? 0;
+  const unread = unreadRepliesOf(item);
+  return (
+    <Link href={itemPageUrl(item.id)} shallow className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+      data-thread-link={item.id}>
+      <MessageSquare className="h-3.5 w-3.5" />
+      {comments > 0 ? `Thread (${comments})` : 'Open the thread'}
+      {unread > 0 && <span className="rounded bg-ui-blue/15 px-1.5 py-0.5 text-ui-blue" data-unread={unread}>{unread} new</span>}
+    </Link>
+  );
+};
+
+/**
+ * ADR-0051 §7: the closed items the slim snapshot carries (at most 20), newest first, each opening its item page, then
+ * the link to History. An older server sends every item and no `historyTotal`: the link shows no count.
+ */
+export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
+  const recent = recentClosedItems(snapshot);
+  const name = (workspaceId: string) => snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;
+  return (
+    <div className="min-w-0 space-y-3" data-recent-section>
+      <SectionHeading title="Recent" count={recent.length} description="The last answered, resolved or cancelled items. Open one to read or add to its thread." />
+      {recent.length === 0 ? (
+        <EmptyPanel>No closed items yet.</EmptyPanel>
+      ) : (
+        <ul className="space-y-2">
+          {recent.map((item) => (
+            <li key={item.id} data-recent-item={item.id}>
+              <Link href={itemPageUrl(item.id)} shallow className="block min-w-0 rounded-lg border p-3 hover:bg-muted/40">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(item.state)}</span>
+                  <span>{name(item.workspaceId)}</span>
+                  <span>{aedtTime(item.updatedAt)}</span>
+                  {(item.thread?.comments ?? 0) > 0 && <span className="inline-flex items-center gap-1"><MessageSquare className="h-3 w-3" />{item.thread?.comments}</span>}
+                  {unreadRepliesOf(item) > 0 && <span className="rounded bg-ui-blue/15 px-1.5 py-0.5 text-ui-blue" data-unread={unreadRepliesOf(item)}>{unreadRepliesOf(item)} new</span>}
+                </div>
+                <p className="mt-1 break-words text-sm font-medium">{item.title}</p>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Link href={historyPageUrl()} shallow className="inline-flex items-center gap-1.5 text-sm text-ui-blue hover:underline" data-history-link>
+        <History className="h-4 w-4" />
+        {snapshot.historyTotal === undefined ? 'History' : `History (${snapshot.historyTotal})`}
+      </Link>
+    </div>
+  );
+};
+
 interface INeedsYouHandlers {
   drafts: Record<string, IMissionDraft>;
   onDraftChange: (item: IMissionAttentionItem, patch: IMissionDraftPatch) => void;
@@ -202,6 +263,7 @@ const NeedsYouList = ({
                         onAdoptCurrent={() => onAdoptCurrent(item.id)}
                         onSubmit={() => onSubmit(item)}
                       />
+                      <div className="mt-1.5"><ThreadLink item={item} /></div>
                     </div>
                   );
                 })}
@@ -211,6 +273,7 @@ const NeedsYouList = ({
         </div>
       ))}
       <AutoAnsweredSection entries={snapshot.autoAnswered} workspaces={snapshot.workspaces} />
+      <RecentSection snapshot={snapshot} />
     </>
   );
 };

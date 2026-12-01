@@ -9,6 +9,8 @@ const store = vi.hoisted(() => ({
   // The events route reads the touched items' states before applying (story 33 R2).
   itemStates: vi.fn(() => new Map()),
   humanInboxPolicy: vi.fn(),
+  // ADR-0051: the CLI snapshot adds each answer attachment's host path.
+  thread: { attachmentsOfAnswers: vi.fn(() => new Map()) },
 }));
 const runtime = vi.hoisted(() => ({
   getMissionSnapshot: vi.fn(),
@@ -47,7 +49,7 @@ const fakeResponse = () => {
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
-  runtime.getMissionSnapshot.mockResolvedValue({ schemaVersion: 1, cursor: 0 });
+  runtime.getMissionSnapshot.mockResolvedValue({ schemaVersion: 1, cursor: 0, answers: [] });
   store.submitAnswer.mockReturnValue({ replayed: false, answer: { id: 'answer-a' } });
   store.applyEvents.mockReturnValue({ events: [], cursor: 0, replayed: false });
   store.unreplayedEventIds.mockImplementation((events) => new Set(events.map((event: { eventId: string }) => event.eventId)));
