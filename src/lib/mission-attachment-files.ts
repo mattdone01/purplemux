@@ -97,11 +97,18 @@ const monthDir = (at: number): string => {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 };
 
-/** Write the bytes to `<root>/<yyyy-mm>/<id>-<safe name>` and return the absolute path. */
+/**
+ * Write the bytes to `<root>/<yyyy-mm>/<id>-<safe name>` and return the absolute path.
+ *
+ * Next routes import this module, so Turbopack traces its file operations. `root` is an argument, and an argument-built
+ * `path.join` took the whole project into `.next/standalone` (`scripts/post-build.js` refused the build, MC-3 rebase on
+ * 8f174caf). The files are runtime data under `~/.purplemux`, never project files, so each join carries Next's own
+ * `turbopackIgnore` marker, as `next/dist/server/next.js` does for its runtime paths.
+ */
 export const writeAttachmentFile = (root: string, id: string, filename: string, data: Buffer, at: number): string => {
-  const directory = path.join(root, monthDir(at));
+  const directory = path.join(/* turbopackIgnore: true */ root, monthDir(at));
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const target = path.join(directory, `${id}-${safeAttachmentName(filename)}`);
+  const target = path.join(/* turbopackIgnore: true */ directory, `${id}-${safeAttachmentName(filename)}`);
   const temporary = `${target}.part`;
   fs.writeFileSync(temporary, data, { mode: 0o600 });
   fs.renameSync(temporary, target);
