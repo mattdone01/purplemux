@@ -987,7 +987,107 @@ const cmdMission = async (args) => {
     return out(body);
   }
   if (sub === 'ask') return missionAsk(rest, wsId);
-  die('usage: mission snapshot|bootstrap|events|answers|ack|ask -w WS [options]');
+  if (sub === 'thread') return missionThread(rest, wsId);
+  if (sub === 'comment') return missionComment(rest, wsId);
+  if (sub === 'attachment') return missionAttachment(rest, wsId);
+  die('usage: mission snapshot|bootstrap|events|answers|ack|ask|thread|comment|attachment -w WS [options]');
+};
+
+// ADR-0051 §6: the thread of an item, its reply, and its files. The first word after the subcommand is the id.
+const missionPositional = (rest, what) => {
+  const valueFlags = new Set(['-w', '--workspace', '--text-file', '--attach', '-o', '--output', '--submission-id']);
+  for (let i = 0; i < rest.length; i++) {
+    if (valueFlags.has(rest[i])) { i++; continue; }
+    if (!rest[i].startsWith('-')) return rest[i];
+  }
+  return die(`${what} is required`);
+};
+
+const missionTime = (ms) => (typeof ms === 'number' ? new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') : 'not recorded');
+
+const missionFileLines = (attachments, indent) => (Array.isArray(attachments) ? attachments : [])
+  .map((file) => `${indent}attachment: ${file.filename} (${file.mime}, ${file.size} bytes) ${file.path || file.url}`);
+
+/** The thread as text an agent reads: question, answer, every comment oldest first, each file with its host path. */
+const missionThreadText = (detail, wsId) => {
+  const { item } = detail;
+  const labels = new Map((item.options || []).map((option) => [option.id, option.label]));
+  const lines = [
+    `Mission Control item ${item.id} [${item.state}] in ${detail.workspaceName || item.workspaceId}`,
+    `Asked: ${missionTime(item.createdAt)}`,
+    `Question: ${item.title}`,
+  ];
+  if (item.decision) lines.push(`Decision: ${item.decision}`);
+  if (item.context) lines.push('Context:', ...String(item.context).split('\n').map((line) => `  ${line}`));
+  if (detail.answers.length === 0) lines.push('Answer: none');
+  for (const answer of detail.answers) {
+    const picked = (answer.optionIds || []).map((id) => labels.get(id) || id);
+    const parts = [...picked, ...(answer.text ? [answer.text] : []), ...(answer.actionCompleted ? ['action completed'] : [])];
+    lines.push(`Answer by ${answer.actor} at ${missionTime(answer.createdAt)}: ${parts.join(' — ') || '(empty)'}`, ...missionFileLines(answer.attachments, '  '));
+  }
+  if (item.resolution) lines.push(`Resolution: ${item.resolution}`);
+  lines.push(detail.comments.length ? `Thread (${detail.comments.length}, oldest first):` : 'Thread: no replies');
+  for (const comment of detail.comments) {
+    const who = comment.author === 'owner' ? 'owner' : `agent ${comment.actor}`;
+    lines.push(`  [${missionTime(comment.createdAt)}] ${who}:`, ...String(comment.text || '').split('\n').map((line) => `    ${line}`),
+      ...missionFileLines(comment.attachments, '    '));
+  }
+  lines.push(`Reply: purplemux mission comment ${item.id} -w ${wsId} --text-file FILE [--attach PATH]`);
+  return lines.join('\n') + '\n';
+};
+
+const missionThread = async (rest, wsId) => {
+  const id = missionPositional(rest, 'an item id or a comment id');
+  const { body } = await api('GET', `/api/cli/mission-control/items/${encodeURIComponent(id)}/thread?workspaceId=${encodeURIComponent(wsId)}`);
+  if (rest.includes('--json')) return out(body);
+  process.stdout.write(missionThreadText(body, wsId));
+};
+
+const missionUpload = async (wsId, file) => {
+  let data;
+  try { data = fs.readFileSync(file); } catch (err) { return die(`--attach: cannot read ${file}: ${err.code || err.message}`); }
+  const target = `/api/cli/mission-control/attachments?workspaceId=${encodeURIComponent(wsId)}`;
+  const resp = await request('POST', target, {
+    headers: headersFor(target, {
+      'Content-Type': 'application/octet-stream',
+      'X-Pmux-Filename': encodeURIComponent(require('path').basename(file)),
+    }, undefined, 'POST'),
+    body: data,
+  });
+  failIfRouteAbsent(resp, target);
+  const body = isJson(resp) ? await readBody('POST', target, resp, 'json') : null;
+  if (!resp.ok) {
+    if (body && body.reason) return fail(null, `--attach ${file}: ${body.error} (${body.reason})`);
+    return failFromResponse(resp, body);
+  }
+  return body;
+};
+
+const missionComment = async (rest, wsId) => {
+  const id = missionPositional(rest, 'an item id');
+  const textFile = flagValue(rest, '--text-file');
+  const attach = flagValues(rest, '--attach');
+  if (!textFile && attach.length === 0) die('mission comment needs --text-file FILE (- for stdin) or --attach PATH');
+  let text = '';
+  if (textFile) {
+    try { text = textFile === '-' ? await readStdin() : fs.readFileSync(textFile, 'utf8'); } catch (err) { die(`--text-file: cannot read ${textFile}: ${err.code || err.message}`); }
+  }
+  const files = [];
+  for (const file of attach) files.push(await missionUpload(wsId, file));
+  const submissionId = flagValue(rest, '--submission-id') || `cli-${require('crypto').randomUUID()}`;
+  const { body } = await api('POST', `/api/cli/mission-control/items/${encodeURIComponent(id)}/comments?workspaceId=${encodeURIComponent(wsId)}`,
+    { submissionId, text: text.trim(), attachmentIds: files.map((file) => file.id) });
+  return out(body);
+};
+
+const missionAttachment = async (rest, wsId) => {
+  const id = missionPositional(rest, 'an attachment id');
+  const output = flagValue(rest, '-o') || flagValue(rest, '--output');
+  if (!output) die('mission attachment needs -o FILE');
+  const resp = await apiRaw('GET', `/api/cli/mission-control/attachments/${encodeURIComponent(id)}?workspaceId=${encodeURIComponent(wsId)}`);
+  const data = Buffer.from(await resp.arrayBuffer());
+  fs.writeFileSync(output, data, { mode: 0o600 });
+  return out({ id, path: require('path').resolve(output), size: data.length });
 };
 
 // `mc ask` (ADR-0037 §3): the server's question check before the post, so an unreadable
@@ -4173,6 +4273,14 @@ Commands:
                                            each open bound run with its revision, bound tab and binding generation
                                            (a handoff, recovery or replacement of the orchestrator moves the binding)
   mission answers -w WS [--run ID] [--all] Read unacknowledged answers for current answered items, each with its ackCommand; --all includes history
+  mission thread ID -w WS [--json]       Print an item's question, answer and whole reply thread, oldest first, each
+                                           attachment with its host path (ADR-0051). ID is an item id or the comment
+                                           id a "the owner replied" notice names
+  mission comment ID -w WS --text-file F [--attach PATH]... [--submission-id S]
+                                           Reply on an item's thread, open or closed (F may be -). Each --attach
+                                           uploads one file (pdf, txt, md, csv, png, jpg, webp, heic, zip; 25 MB max).
+                                           The owner sees the reply as unread; nothing is typed into a tab
+  mission attachment ID -w WS -o FILE      Download an attachment of this workspace (a remote tab cannot read the path)
   mission ack -w WS --run ID --answer ID --generation N --revision N --event-id ID --producer-at MS
                                            Acknowledge one persisted answer after reading and applying it
   mc ask -w WS --json @DRAFT [--follows-up ID] [--fix]

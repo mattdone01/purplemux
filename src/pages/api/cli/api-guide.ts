@@ -2296,7 +2296,57 @@ GET /api/cli/mission-control?workspaceId=WS
   Returns the workspace-scoped durable Mission Control snapshot, including answers
   and delivery status. The response also includes humanInboxPolicy with the count and
   ordinary-turn guidance for legacy candidates that still need orchestrator review.
-  Read access follows the existing workspace/allowedPeers rules.
+  Read access follows the existing workspace/allowedPeers rules. Each answer carries
+  "attachments": [{ "id", "filename", "size", "mime", "createdAt", "url", "path" }] (ADR-0051);
+  "path" is the file on the server host. This read is never slimmed: it holds every item.
+
+## Mission Control answers thread and attachments (ADR-0051)
+
+GET /api/cli/mission-control/items/<itemOrCommentId>/thread?workspaceId=WS   (purplemux mission thread ID -w WS)
+  Read access on WS. A comment id resolves to its item; an item of another workspace is 404.
+  200 { "schemaVersion": 1, "item", "answers": [...], "deliveries": [...], "comments": [{ "id", "itemId",
+  "workspaceId", "author": "owner" | "agent", "actor", "text", "attachments": [...with "path"], "createdAt",
+  "delivery": { "state": "pending" | "queued" | "delivered" | "held", "route": "asker" | "orchestrator" | null,
+  "tabId", "reason", "deliveredAt" } | null }], "workspaceName" | null, "readAt" | null }.
+  An owner reply on any item, open or closed, reaches the asking tab when it is a live agent, else the
+  workspace orchestrator, else it is held "no-live-target" and tried every 60 s for 24 h. Its inbox line:
+  "[purplemux mission <commentId>] the owner replied on a Mission Control item at <time> — read the item
+  and its whole thread: purplemux mission thread <commentId> -w WS". A comment never changes the item's state.
+
+POST /api/cli/mission-control/items/<itemOrCommentId>/comments?workspaceId=WS   (purplemux mission comment)
+  WS's own workspace token only. Body (64 kb): { "submissionId", "text" (0..8000; empty only with a file),
+  "attachmentIds"?: [<=10 ids this workspace uploaded and no answer or comment links] }. 201 { "comment",
+  "replayed": false }; the same submissionId and content 200 { "replayed": true }; other content 409 conflict.
+  The actor is "<WS>/<tabId>". An agent reply is not delivered to a tab; it shows as unread to the owner.
+
+POST /api/cli/mission-control/attachments?workspaceId=WS   (raw body; header X-Pmux-Filename, URI-encoded)
+  WS's own workspace token only. 201 { "id", "filename", "size", "mime", "createdAt", "url", "path" }.
+  Allowed: pdf, txt, md, csv, png, jpg, jpeg, webp, heic, zip, 25 MB at most, the first bytes matching the
+  extension. Refusal { "error", "code": "invalid-request", "reason" }: 413 too-large; 400 empty,
+  type-not-allowed, content-mismatch, name-missing. Stored under ~/.purplemux/mission-attachments/<yyyy-mm>/
+  with no TTL; an upload that nothing links is pruned 7 days after it.
+
+GET /api/cli/mission-control/attachments/<id>?workspaceId=WS   (purplemux mission attachment ID -w WS -o FILE)
+  Read access on WS; only a file linked into WS or uploaded by WS (else 404). Content-Type is the stored mime,
+  X-Content-Type-Options: nosniff, Content-Disposition inline for png/jpg/webp and attachment otherwise.
+
+Owner (human session) routes, for the web page and the phone; mutations need the same origin:
+  GET  /api/mission-control                     every open item, answered items still in delivery, and the
+                                                20 newest closed items; adds "historyTotal", "unreadReplyItems",
+                                                and each item's "thread": { "comments", "attachments",
+                                                "unreadReplies", "lastCommentAt" }.
+  GET  /api/mission-control/history?q=&state=closed|all|open|answered|resolved|cancelled&workspaceId=&before=&limit=1..50
+                                                newest updatedAt first; q matches title, context, decision,
+                                                answer text and thread text. 200 { "schemaVersion": 1, "rows":
+                                                [{ "id", "title", "state", "workspaceId", "workspaceName", "askedAt",
+                                                "answeredAt", "updatedAt", "answerSummary", "replyCount",
+                                                "attachmentCount", "unreadReplies" }], "nextCursor" | null, "total" }
+  GET  /api/mission-control/items/<id>          the item detail above, without host paths
+  POST /api/mission-control/items/<id>/comments { "submissionId", "text", "attachmentIds"? }: the owner's reply
+  POST /api/mission-control/items/<id>/read     { "at"? }: the owner read the thread; 200 { "readAt" }
+  POST /api/mission-control/items/<id>/answers  gains optional "attachmentIds" (<=10 owner uploads)
+  POST /api/mission-control/attachments         raw owner upload, the same limits and refusals
+  GET  /api/mission-control/attachments/<id>    the file
 
 POST /api/cli/mission-control/events?workspaceId=WS
   Requires WS's own workspace token; the global token and allowedPeers cannot write.
