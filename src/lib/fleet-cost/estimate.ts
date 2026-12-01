@@ -1,5 +1,5 @@
 import type { IFleetCostConfig } from '@/lib/fleet-cost/config';
-import { HOURS_PER_MONTH } from '@/lib/fleet-cost/config';
+import { HOURS_PER_MONTH, STANDARD_FREE_ON_PUBLIC } from '@/lib/fleet-cost/config';
 import type {
   IFleetHeadline, IGhLabelRow, IMoney, IRunnerBox, IRunnerPoolTotals, TFleetAlert,
 } from '@/types/fleet-cost';
@@ -108,6 +108,8 @@ export interface IGhJob {
   createdAt: number | null;
   startedAt: number | null;
   completedAt: number | null;
+  /** The job's repo is public: its standard GitHub-hosted runners are free. */
+  publicRepo: boolean;
 }
 
 /** GitHub bills each job rounded up to the whole minute; a job that never ran (no start, or no end yet) is 0. */
@@ -125,17 +127,27 @@ export const isSelfHosted = (job: IGhJob, poolLabels: readonly string[]): boolea
 const ACTIVE = new Set(['in_progress']);
 const WAITING = new Set(['queued', 'waiting', 'pending', 'requested']);
 
-/** A job ends in the window when it completed in it; minutes count against the day the job ended. */
+/** A job queued or running now. */
+export const isJobActive = (job: IGhJob): boolean => ACTIVE.has(job.status) || WAITING.has(job.status);
+
+/** A public repo's job on a standard runner costs nothing (GitHub's pricing page). */
+export const isFreeJob = (job: IGhJob): boolean => job.publicRepo && STANDARD_FREE_ON_PUBLIC.includes(jobLabel(job));
+
+interface ILabelAcc extends IGhLabelRow {
+  billable24h: number;
+  billable7d: number;
+}
+
+/** A job ends in the window when it completed in it; minutes count against the window the job ended in. */
 export const labelRows = (jobs: readonly IGhJob[], config: IFleetCostConfig, now: number): IGhLabelRow[] => {
-  const rows = new Map<string, IGhLabelRow & { unpriced: boolean }>();
+  const rows = new Map<string, ILabelAcc>();
   for (const job of jobs) {
     const label = jobLabel(job);
-    const selfHosted = isSelfHosted(job, config.poolLabels);
     let row = rows.get(label);
     if (!row) {
       row = {
-        label, selfHosted, inProgress: 0, queued: 0, minutes24h: 0, minutes7d: 0,
-        usd24h: money(0), usd7d: money(0), unpriced: !selfHosted && !Object.hasOwn(config.ghUsdPerMinute, label),
+        label, selfHosted: isSelfHosted(job, config.poolLabels), inProgress: 0, queued: 0, minutes24h: 0, minutes7d: 0, freeMinutes7d: 0,
+        usd24h: money(0), usd7d: money(0), billable24h: 0, billable7d: 0,
       };
       rows.set(label, row);
     }
@@ -143,20 +155,28 @@ export const labelRows = (jobs: readonly IGhJob[], config: IFleetCostConfig, now
     else if (WAITING.has(job.status)) row.queued += 1;
     if (job.completedAt === null) continue;
     const minutes = jobMinutes(job);
-    if (job.completedAt > now - DAY_MS) row.minutes24h += minutes;
-    if (job.completedAt > now - 7 * DAY_MS) row.minutes7d += minutes;
+    const free = isFreeJob(job);
+    if (job.completedAt > now - DAY_MS) {
+      row.minutes24h += minutes;
+      if (!free) row.billable24h += minutes;
+    }
+    if (job.completedAt > now - 7 * DAY_MS) {
+      row.minutes7d += minutes;
+      if (free) row.freeMinutes7d += minutes;
+      else row.billable7d += minutes;
+    }
   }
-  return [...rows.values()].map(({ unpriced, ...row }) => {
+  return [...rows.values()].map(({ billable24h, billable7d, ...row }): IGhLabelRow => {
     if (row.selfHosted) {
       const why = 'self-hosted: its cost is the EC2 pool above';
       return { ...row, usd24h: noMoney(why), usd7d: noMoney(why) };
     }
-    if (unpriced) {
-      const why = `no per-minute price for ${row.label} (set cost.gh.price.${row.label})`;
-      return { ...row, usd24h: noMoney(why), usd7d: noMoney(why) };
-    }
-    const rate = config.ghUsdPerMinute[row.label];
-    return { ...row, usd24h: money(row.minutes24h * rate), usd7d: money(row.minutes7d * rate) };
+    const priced = Object.hasOwn(config.ghUsdPerMinute, row.label);
+    const cost = (billable: number): IMoney => {
+      if (billable === 0) return money(0);
+      return priced ? money(billable * config.ghUsdPerMinute[row.label]) : noMoney(`no per-minute price for ${row.label} (set cost.gh.price.${row.label})`);
+    };
+    return { ...row, usd24h: cost(billable24h), usd7d: cost(billable7d) };
   }).sort((a, b) => b.minutes7d - a.minutes7d || a.label.localeCompare(b.label));
 };
 
@@ -170,7 +190,7 @@ export const hostedTotal = (rows: readonly IGhLabelRow[], key: 'usd24h' | 'usd7d
 
 /**
  * The idle clock: when the pool was first seen with boxes up and no pool job queued or running. `poolJobsActive` null
- * (the jobs could not be read) leaves the clock unknown. The clock starts at the first read that saw it, so a server
+ * (a pool repo's jobs could not be read) leaves the clock unknown. The clock starts at the first read that saw it, so a server
  * restart restarts it: the face says "for at least".
  */
 export const nextIdleSince = (previous: number | null, boxesUp: number | null, poolJobsActive: number | null, now: number): number | null => {

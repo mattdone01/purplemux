@@ -76,6 +76,8 @@ export interface IGhLabelRow {
   queued: number;
   minutes24h: number;
   minutes7d: number;
+  /** Of minutes7d, the minutes on a public repo's standard runner: free. */
+  freeMinutes7d: number;
   usd24h: IMoney;
   usd7d: IMoney;
 }
@@ -85,21 +87,34 @@ export interface IGhRepoRow {
   state: 'read' | 'refused' | 'failed';
   reason: string | null;
   readAt: number | null;
-  /** Runs created in the last 7 days that the reader listed, and of those whose jobs it has read. */
+  /** Runs created in the last 7 days that the reader tracks, and of those whose jobs it has read. */
   runs7d: number;
   runsWithJobs7d: number;
-  /** The oldest run creation time listed so far; the 7-day list is complete once it reaches 7 days back. */
-  listedSince: number | null;
-  listComplete: boolean;
+  /** The oldest run creation time tracked without a gap; null before the first read. */
+  coverSince: number | null;
+  publicRepo: boolean;
+}
+
+/** How much of a window the hosted figures cover. */
+export interface IGhCoverage {
+  /** The window is covered only since then (the tracker started later); null: the whole window is covered. */
+  since24h: number | null;
+  since7d: number | null;
+  /** Runs in the window whose jobs are not read yet: the figures are a lower bound. */
+  unreadRuns: number;
+  /** Watched repos left out of the figures, with why. */
+  excluded: Array<{ repo: string; state: 'refused' | 'failed'; reason: string }>;
 }
 
 export interface IGhHostedView {
   repos: IGhRepoRow[];
   labels: IGhLabelRow[];
-  /** Pool-label jobs queued or in progress now, across the readable repos; null when no repo read. */
+  /** Pool-label jobs queued or in progress now in the pool repos; null when a pool repo did not read. */
   poolJobsActive: number | null;
+  poolJobsWhy: string | null;
+  coverage: IGhCoverage;
   totals: { usd24h: IMoney; usd7d: IMoney };
-  basis: { usdPerMinute: Record<string, number>; poolLabels: string[] };
+  basis: { usdPerMinute: Record<string, number>; poolLabels: string[]; freeOnPublic: string[] };
 }
 
 export interface IAgentTabGroup {
@@ -108,16 +123,17 @@ export interface IAgentTabGroup {
   effort: string | null;
   busy: number;
   idle: number;
-  unknown: number;
 }
 
 export interface IAgentHostRow {
   host: string;
   local: boolean;
+  /** Live agent tabs: the agent process runs (`isAgentRunning`). */
   tabs: number;
   busy: number;
   idle: number;
-  unknown: number;
+  /** Agent tabs whose agent exited, or whose state is not known: not counted as live. */
+  notRunning: number;
   groups: IAgentTabGroup[];
   metrics: { state: 'measured'; threads: number; load1: number; memTotalBytes: number; memAvailableBytes: number; readAt: number }
     | { state: 'not-measured'; reason: string };

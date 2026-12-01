@@ -14,6 +14,7 @@ export const COST_KEYS = {
   gp3UsdPerGbMonth: 'cost.aws.gp3-usd-per-gb-month',
   ghPricePrefix: 'cost.gh.price.',
   ghPoolLabels: 'cost.gh.pool-labels',
+  ghPoolRepos: 'cost.gh.pool-repos',
 } as const;
 
 /**
@@ -39,16 +40,39 @@ export const HOURS_PER_MONTH = 730;
 
 /**
  * GitHub-hosted runner list prices, USD per minute. Source: https://docs.github.com/en/billing/reference/actions-runner-pricing,
- * read 2026-12-01: Linux 2-core x64 $0.006, Linux 8-core x64 $0.022. `ubuntu-latest-8-core` is the organization's
- * larger-runner label; it is priced as Linux 8-core x64 (an inference from its name). The org's included minutes are
- * not readable (the billing API answers 403 to the agent account), so the estimate is the list price before them.
+ * read 2026-12-01: Linux 2-core x64 $0.006, Linux 8-core x64 $0.022, Windows 2-core $0.010, macOS 3- or 4-core $0.062.
+ * `ubuntu-latest-8-core` is the organization's larger-runner label; it is priced as Linux 8-core x64 (an inference from
+ * its name). The org's included minutes are not readable (the billing API answers 403 to the agent account), so the
+ * estimate is the list price before them.
  */
 export const DEFAULT_GH_USD_PER_MINUTE: Readonly<Record<string, number>> = {
   'ubuntu-latest': 0.006,
   'ubuntu-24.04': 0.006,
   'ubuntu-22.04': 0.006,
   'ubuntu-latest-8-core': 0.022,
+  'windows-latest': 0.010,
+  'windows-2025': 0.010,
+  'windows-2022': 0.010,
+  'macos-latest': 0.062,
+  'macos-15': 0.062,
+  'macos-14': 0.062,
+  'macos-13': 0.062,
 };
+
+/**
+ * The standard GitHub-hosted labels: free on a public repository. The same pricing page: "Larger runners are not free
+ * for public repositories" (standard runners are), read 2026-12-01. A larger-runner label is never in this list.
+ */
+export const STANDARD_FREE_ON_PUBLIC: readonly string[] = [
+  'ubuntu-latest', 'ubuntu-24.04', 'ubuntu-22.04', 'windows-latest', 'windows-2025', 'windows-2022',
+  'macos-latest', 'macos-15', 'macos-14', 'macos-13',
+];
+
+/**
+ * The repos whose jobs run on the pool: launch.sh registers each box's runners to NomuPay/treasury-management (tag
+ * `repo`). The idle rule needs every one of them read; they are read even when they are not watched.
+ */
+export const DEFAULT_POOL_REPOS: readonly string[] = ['NomuPay/treasury-management'];
 
 /** The scaler's own labels (runner-pool `scaler/index.py`: TESTS, SMALL, QUEUE). Their cost is the EC2 pool's. */
 export const DEFAULT_POOL_LABELS: readonly string[] = ['v2-ci-ec2', 'v2-ci-ec2-small', 'v2-ci-ec2-queue'];
@@ -63,6 +87,7 @@ export interface IFleetCostConfig {
   ghRepos: string[];
   ghUsdPerMinute: Record<string, number>;
   poolLabels: string[];
+  poolRepos: string[];
   warnings: string[];
 }
 
@@ -110,6 +135,7 @@ export const parseFleetCostConfig = (state: IFleetConfigState): IFleetCostConfig
     return fallback;
   };
   const labels = raw(state, COST_KEYS.ghPoolLabels);
+  const poolRepos = raw(state, COST_KEYS.ghPoolRepos);
   return {
     awsProfile: name(COST_KEYS.awsProfile, 'mdone-aws-nomupay-dev'),
     awsRegion: name(COST_KEYS.awsRegion, 'ap-southeast-1'),
@@ -120,6 +146,7 @@ export const parseFleetCostConfig = (state: IFleetConfigState): IFleetCostConfig
     ghRepos: parseWatchedRepos(raw(state, GITHUB_WATCH_REPOS_KEY)),
     ghUsdPerMinute: prices(state, COST_KEYS.ghPricePrefix, DEFAULT_GH_USD_PER_MINUTE, warnings),
     poolLabels: labels === null ? [...DEFAULT_POOL_LABELS] : list(labels),
+    poolRepos: poolRepos === null ? [...DEFAULT_POOL_REPOS] : parseWatchedRepos(poolRepos),
     warnings,
   };
 };
