@@ -1,5 +1,5 @@
 // The GitHub flow board (Mission Control, ticket MC-1): what the watched repositories did in a window, read by the
-// server from GitHub's GraphQL search in one request and served with the time it was read. Every figure is a number
+// server from GitHub's GraphQL API and served with the time it was read. Every figure is a number
 // GitHub answered or null with the reason it is absent; a repository the agent account cannot read is a refusal row,
 // never a row of zeros.
 
@@ -7,13 +7,11 @@ export type TGithubWindow = '24h' | '7d' | '30d';
 
 export const GITHUB_WINDOWS: readonly TGithubWindow[] = ['24h', '7d', '30d'];
 
-/** One sample of durations (ms), with how many items GitHub counted and how many the sample holds. */
+/** The exact durations (ms) of every item that ended in the window: no sample (MC-1b review r3). */
 export interface IGithubDurationStat {
-  /** Items in the sample that fall in the window. */
-  sampleSize: number;
-  /** Items GitHub counted in the window (the sample is at most this). */
-  ofTotal: number;
-  /** null when the sample is empty. */
+  /** Items that ended (merged, closed) in the window: every one of them is measured. */
+  count: number;
+  /** Nearest rank; null when no item ended in the window. */
   medianMs: number | null;
   p90Ms: number | null;
 }
@@ -21,18 +19,19 @@ export interface IGithubDurationStat {
 export interface IGithubWindowMetrics {
   window: TGithubWindow;
   since: number;
-  issuesOpened: number;
-  issuesClosed: number;
+  /** The issue figures are null for a repository with issues turned off (MC-1b), and in totals with no such repository. */
+  issuesOpened: number | null;
+  issuesClosed: number | null;
   /** opened / closed; null when no issue closed (the red flag still says so when any opened). */
   openCloseRatio: number | null;
-  netChange: number;
+  netChange: number | null;
   /** More issues opened than closed in the window. */
-  redFlag: boolean;
+  redFlag: boolean | null;
   prsOpened: number;
   prsMerged: number;
   prsClosedUnmerged: number;
   timeToMerge: IGithubDurationStat;
-  timeToCloseIssue: IGithubDurationStat;
+  timeToCloseIssue: IGithubDurationStat | null;
 }
 
 export interface IGithubMilestone {

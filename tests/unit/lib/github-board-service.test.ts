@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildBoardQueries } from '@/lib/github-board/query';
 import { FAILED_RETRY_MS, GithubBoardService, REFRESH_MS, failureBackoffMs } from '@/lib/github-board/service';
 import type { IGithubBoardDeps } from '@/lib/github-board/service';
 import type { TGhResult } from '@/lib/gh-api';
@@ -13,6 +14,20 @@ vi.mock('@/lib/logger', () => {
 
 const NOW = Date.UTC(2026, 11, 1, 22, 45);
 const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const TM = 'NomuPay/treasury-management';
+/** Search requests in one read of the two test repositories; the query tests pin the layout. */
+const SEARCHES = buildBoardQueries({ repos: [TM, 'mattdone01/purplemux-mobile'], ownerLogin: 'mattdone01', now: NOW }).queries.length;
+/** A read: the searches, then one page request for treasury-management's merged and closed lists (the other is refused). */
+const BATCHES = SEARCHES + 1;
+
+interface IPageItem { number: number; createdAt: number; endedAt: number; updatedAt: number }
+/** The exact read's pages GitHub serves, by `repo|merged` or `repo|closed`, newest update first. */
+let pages: Record<string, IPageItem[][]> = {};
+const iso = (ms: number) => new Date(ms).toISOString();
+const isPage = (query: string) => /c\d+: repository\(/.test(query);
+const pageCalls = (calls: string[][]) => calls.filter(([q]) => isPage(q)).length;
 
 /** A GitHub that answers every alias in the query: counts 1, empty rows, a NOT_FOUND for the repositories in `refused`. */
 const fakeGithub = (refused: string[] = []) => (query: string): TGhResult => {
@@ -31,6 +46,16 @@ const fakeGithub = (refused: string[] = []) => (query: string): TGhResult => {
   for (const m of query.matchAll(/(\w+): search\(type: ISSUE, query: "(?:[^"\\]|\\.)*", first: (\d+)\)/g)) {
     data[m[1]] = m[2] === '0' ? { issueCount: 1 } : { issueCount: 0, nodes: [] };
   }
+  for (const m of query.matchAll(/(c\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\) \{ (pullRequests|issues)\([^)]*?(?:after: "p(\d+)")?\)/g)) {
+    const kind = m[4] === 'pullRequests' ? 'merged' : 'closed';
+    const list = pages[`${m[2]}/${m[3]}|${kind}`] ?? [];
+    const index = m[5] ? Number(m[5]) : 0;
+    const end = kind === 'merged' ? 'mergedAt' : 'closedAt';
+    data[m[1]] = { [m[4]]: {
+      pageInfo: { hasNextPage: index + 1 < list.length, endCursor: index + 1 < list.length ? `p${index + 1}` : null },
+      nodes: (list[index] ?? []).map((i) => ({ number: i.number, createdAt: iso(i.createdAt), [end]: iso(i.endedAt), updatedAt: iso(i.updatedAt) })),
+    } };
+  }
   const body = JSON.stringify({ data, ...(errors.length ? { errors } : {}) });
   return errors.length ? { ok: false, code: 'http-404', message: 'gh: Could not resolve', body } : { ok: true, stdout: body };
 };
@@ -41,13 +66,19 @@ describe('GithubBoardService', () => {
   let config: { watched: string[]; ownerLogin: string; watchVersion: number };
   let run: ReturnType<typeof vi.fn<(query: string) => Promise<TGhResult>>>;
   let deps: IGithubBoardDeps;
+  let sleeps: number[];
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-gh-board-'));
     now = NOW;
     config = { watched: ['NomuPay/treasury-management', 'mattdone01/purplemux-mobile'], ownerLogin: 'mattdone01', watchVersion: 0 };
     run = vi.fn<(query: string) => Promise<TGhResult>>(async (query: string) => fakeGithub(['mattdone01/purplemux-mobile'])(query));
-    deps = { runGraphql: run, now: () => now, readConfig: async () => config, cacheFile: () => path.join(dir, 'github-board.json') };
+    sleeps = [];
+    pages = {};
+    deps = {
+      runGraphql: run, now: () => now, readConfig: async () => config, cacheFile: () => path.join(dir, 'github-board.json'),
+      sleep: async (ms) => { sleeps.push(ms); now += ms; },
+    };
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -66,7 +97,9 @@ describe('GithubBoardService', () => {
   it('a read runs the batches in order, serves the figures with readAt, and writes the cache file', async () => {
     const service = new GithubBoardService(deps);
     await service.refresh();
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(SEARCHES).toBe(3);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
+    expect(pageCalls(run.mock.calls)).toBe(1);
     const { board, watchVersion } = await service.board();
     expect(watchVersion).toBe(0);
     expect(board).toMatchObject({ readAt: NOW, readAs: 'mattdone-ai', ownerLogin: 'mattdone01', lastError: null, nextReadAt: NOW + REFRESH_MS, servedAt: NOW });
@@ -74,7 +107,7 @@ describe('GithubBoardService', () => {
     expect(board.repos[1]).toMatchObject({ state: 'refused' });
     expect(board.totalsExclude).toEqual(['mattdone01/purplemux-mobile']);
     const file = JSON.parse(fs.readFileSync(path.join(dir, 'github-board.json'), 'utf-8'));
-    expect(file).toMatchObject({ version: 1, readAt: NOW, watched: config.watched });
+    expect(file).toMatchObject({ version: 2, readAt: NOW, watched: config.watched, ended: { 'nomupay/treasury-management': { merged: { items: [], fullReadAt: NOW } } } });
   });
 
   it('a restart serves the last read from the file with its age, and reads again when it is due', async () => {
@@ -168,23 +201,23 @@ describe('GithubBoardService', () => {
     expect(run).toHaveBeenCalledTimes(1);
     now = NOW + 30 * MIN + 1;
     await service.readAgain();
-    expect(run).toHaveBeenCalledTimes(5);
+    expect(run).toHaveBeenCalledTimes(1 + BATCHES);
     expect((await service.board()).board.lastError).toBeNull();
   });
 
   it('the poller reads only when due, so the read a watch change ran is not run again at the old due time', async () => {
     const service = new GithubBoardService(deps);
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
     now = NOW + 3 * MIN;
     await service.readAgain();
-    expect(run).toHaveBeenCalledTimes(8);
+    expect(run).toHaveBeenCalledTimes(2 * BATCHES);
     now = NOW + REFRESH_MS;
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(8);
+    expect(run).toHaveBeenCalledTimes(2 * BATCHES);
     now = NOW + 3 * MIN + REFRESH_MS;
     await service.refreshIfDue();
-    expect(run).toHaveBeenCalledTimes(12);
+    expect(run).toHaveBeenCalledTimes(3 * BATCHES);
   });
 
   it('failures in a row back off: 2, 4, 8 min, then at most the 10 min read interval; a good read resets it', async () => {
@@ -209,6 +242,104 @@ describe('GithubBoardService', () => {
   it('one read at a time: a second refresh while one runs joins it', async () => {
     const service = new GithubBoardService(deps);
     await Promise.all([service.refresh(), service.refresh()]);
-    expect(run).toHaveBeenCalledTimes(4);
+    expect(run).toHaveBeenCalledTimes(BATCHES);
+  });
+
+  describe('the exact read (MC-1b review r3)', () => {
+    const merged = (number: number, endedAgo: number, took: number, updatedAt = NOW - endedAgo): IPageItem =>
+      ({ number, createdAt: NOW - endedAgo - took, endedAt: NOW - endedAgo, updatedAt });
+    const monthOf = async (service: GithubBoardService) => (await service.board()).board.repos[0].windows!.find((w) => w.window === '30d')!;
+
+    beforeEach(() => {
+      pages = { [`${TM}|merged`]: [[merged(1, HOUR, 10 * MIN), merged(2, 2 * HOUR, 20 * MIN)], [merged(3, 5 * DAY, 30 * MIN), merged(4, 6 * DAY, 40 * MIN)]] };
+    });
+
+    it('the first read pages every list whole: the counts and the durations are exact', async () => {
+      const service = new GithubBoardService(deps);
+      await service.refresh();
+      expect(pageCalls(run.mock.calls)).toBe(2);
+      expect(await monthOf(service)).toMatchObject({ prsMerged: 4, timeToMerge: { count: 4, medianMs: 20 * MIN, p90Ms: 40 * MIN } });
+    });
+
+    it('a later read pages only what is newer, and a pull request updated again replaces itself: no double count', async () => {
+      const service = new GithubBoardService(deps);
+      await service.refresh();
+      const before = pageCalls(run.mock.calls);
+      now = NOW + REFRESH_MS;
+      // Number 5 merged since; number 2 got a comment after its merge; number 1 is older than the newest update held.
+      pages[`${TM}|merged`] = [[merged(5, -5 * MIN, 50 * MIN), merged(2, 2 * HOUR, 20 * MIN, NOW + 6 * MIN), merged(1, HOUR, 10 * MIN, NOW - 3 * HOUR)],
+        [merged(3, 5 * DAY, 30 * MIN), merged(4, 6 * DAY, 40 * MIN)]];
+      await service.refresh();
+      expect(pageCalls(run.mock.calls) - before).toBe(1);
+      expect(await monthOf(service)).toMatchObject({ prsMerged: 5, timeToMerge: { count: 5, medianMs: 30 * MIN, p90Ms: 50 * MIN } });
+    });
+
+    it('a restart reads the held lists from the cache file, so its next read is incremental too', async () => {
+      await new GithubBoardService(deps).refresh();
+      now = NOW + REFRESH_MS;
+      const restarted = new GithubBoardService(deps);
+      await restarted.load();
+      run.mockClear();
+      await restarted.refresh();
+      expect(pageCalls(run.mock.calls)).toBe(1);
+      expect((await monthOf(restarted)).prsMerged).toBe(4);
+    });
+
+    it('a cache file from before the exact read (version 1) is served, and the next read pages every list whole', async () => {
+      await new GithubBoardService(deps).refresh();
+      const file = path.join(dir, 'github-board.json');
+      const v1 = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      delete v1.ended;
+      fs.writeFileSync(file, JSON.stringify({ ...v1, version: 1 }));
+      const restarted = new GithubBoardService(deps);
+      await restarted.load();
+      expect((await restarted.board()).board.readAt).toBe(NOW);
+      run.mockClear();
+      now = NOW + REFRESH_MS;
+      await restarted.refresh();
+      expect(pageCalls(run.mock.calls)).toBe(2);
+    });
+
+    it('pacing: after each request the next waits at least as long as it took, so GitHub time is at most half the read', async () => {
+      const took: number[] = [];
+      run.mockImplementation(async (query: string) => {
+        const ms = 1_000 + 700 * took.length;
+        took.push(ms);
+        now += ms;
+        return fakeGithub(['mattdone01/purplemux-mobile'])(query);
+      });
+      const service = new GithubBoardService(deps);
+      await service.refresh();
+      expect(took).toHaveLength(SEARCHES + 2);
+      expect(sleeps).toEqual(took.slice(0, -1));
+      const wall = now - NOW;
+      expect(took.reduce((a, b) => a + b, 0)).toBe(wall - sleeps.reduce((a, b) => a + b, 0));
+      expect(sleeps.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(took.reduce((a, b) => a + b, 0) - took[took.length - 1]);
+    });
+
+    it('a rate limit on a page holds the read, keeps the last board, and commits nothing of the pages read', async () => {
+      const service = new GithubBoardService(deps);
+      await service.refresh();
+      now = NOW + REFRESH_MS;
+      pages[`${TM}|merged`] = [[merged(5, -5 * MIN, 50 * MIN), merged(1, HOUR, 10 * MIN, NOW - 3 * HOUR)]];
+      run.mockImplementation(async (query: string) => (isPage(query)
+        ? { ok: false, code: 'rate-limited', message: 'API rate limit exceeded', retryAt: NOW + REFRESH_MS + 30 * MIN }
+        : fakeGithub(['mattdone01/purplemux-mobile'])(query)));
+      await service.refresh();
+      const { board } = await service.board();
+      expect(board).toMatchObject({ readAt: NOW, lastError: { code: 'rate-limited' }, nextReadAt: NOW + REFRESH_MS + 30 * MIN });
+      expect((await monthOf(service)).prsMerged).toBe(4);
+    });
+
+    it('a page GitHub cannot answer fails the read with the reason; the last board stays', async () => {
+      const service = new GithubBoardService(deps);
+      await service.refresh();
+      now = NOW + REFRESH_MS;
+      run.mockImplementation(async (query: string) => (isPage(query)
+        ? { ok: true, stdout: JSON.stringify({ data: { c0: null, c1: null }, errors: [{ path: ['c0'], message: 'Something went wrong' }] }) }
+        : fakeGithub(['mattdone01/purplemux-mobile'])(query)));
+      await service.refresh();
+      expect((await service.board()).board.lastError).toMatchObject({ code: 'other', message: 'GitHub could not answer the merged pull requests of NomuPay/treasury-management: Something went wrong' });
+    });
   });
 });

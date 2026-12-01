@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import GithubBoard, { GITHUB_BOARD_REFRESH_MS, GITHUB_BOARD_URL, GithubBoardContent, niceMax } from '@/components/features/mission-control/github-board';
 import type { IGithubBoardContentProps } from '@/components/features/mission-control/github-board';
 import {
-  aedtDay, durationStatText, durationText, inProgressText, inProgressTotal, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
+  aedtDay, closeTimeText, durationStatText, durationText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
 } from '@/components/features/mission-control/github-board-model';
 import { windowMetrics } from '@/lib/github-board/metrics';
 import type { IGithubBoard, IGithubBoardResponse, IGithubItemRow, IGithubRepoBoard } from '@/types/github-board';
@@ -15,9 +15,13 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const NOW = Date.UTC(2026, 11, 1, 22, 45);
 
-const windows = (opened: number, closed: number) => (['24h', '7d', '30d'] as const).map((w) => windowMetrics(w, NOW, {
-  issuesOpened: opened, issuesClosed: closed, prsOpened: 12, prsMerged: 10, prsClosedUnmerged: 1,
-}, { merged: [{ toDaysAgo: 0, fromDaysAgo: 1, count: 10, spans: [{ start: NOW - 5 * HOUR, end: NOW - HOUR }] }], closedIssues: [] }));
+/** `count` items that ended an hour ago and took `took` each. */
+const ended = (count: number, took: number) => Array.from({ length: count }, (_, k) => ({ start: NOW - HOUR - k - took, end: NOW - HOUR - k }));
+
+/** Each window: 12 opened and 1 closed unmerged pull requests, 10 merged in 4 h each; issues as given (null: turned off). */
+const windows = (opened: number | null, closed: number | null) => (['24h', '7d', '30d'] as const).map((w) => windowMetrics(w, NOW, {
+  issuesOpened: opened, prsOpened: 12, prsClosedUnmerged: 1,
+}, { merged: ended(10, 4 * HOUR), closed: closed === null ? null : ended(closed, HOUR) }));
 
 const repo = (over: Partial<IGithubRepoBoard> = {}): IGithubRepoBoard => ({
   repo: 'NomuPay/treasury-management', state: 'data', reason: null, readAt: NOW, issuesEnabled: true, openIssues: 166, openPrs: 42,
@@ -71,12 +75,11 @@ describe('GitHub board words', () => {
     expect(readErrorLabel('hasOwnProperty')).toBe('the read failed');
   });
 
-  it('durations say the sample; an empty sample says why, never 0', () => {
+  it('durations say they are exact and how many they cover; none in the window says so, never 0', () => {
     expect(durationText(30_000)).toBe('<1m');
     expect(durationText(3 * HOUR + 5 * 60_000)).toBe('3h 05m');
-    expect(durationStatText({ sampleSize: 42, ofTotal: 169, medianMs: 3 * HOUR, p90Ms: 9 * HOUR })).toBe('median 3h 00m · p90 9h 00m (sample 42 of 169)');
-    expect(durationStatText({ sampleSize: 0, ofTotal: 0, medianMs: null, p90Ms: null })).toBe('none in the window');
-    expect(durationStatText({ sampleSize: 0, ofTotal: 7, medianMs: null, p90Ms: null })).toBe('not available: no sampled item in the window (7 counted)');
+    expect(durationStatText({ count: 169, medianMs: 3 * HOUR, p90Ms: 9 * HOUR })).toBe('median 3h 00m · p90 9h 00m (exact: all 169)');
+    expect(durationStatText({ count: 0, medianMs: null, p90Ms: null })).toBe('none in the window');
   });
 
   it('the read age: in progress, read with its age in AEDT, stale after a failed read, failed before any read', () => {
@@ -136,11 +139,12 @@ describe('the GitHub board view', () => {
     expect(text(calm)).toContain('3 opened vs 5 closed — 0.60× · net -2');
   });
 
-  it('the tiles: in progress with its rule, pull requests, and durations with the sample size', () => {
+  it('the tiles: in progress with its rule, pull requests, and the exact durations with their count', () => {
     const t = text(render());
     expect(t).toContain('Issues in progress (open now) 105 open issues labelled in-progress, in progress or wip, or with an open linked pull request');
     expect(t).toContain('12 opened · 10 merged · 1 closed unmerged');
-    expect(t).toContain('median 4h 00m · p90 4h 00m (sample 1 of 10)');
+    expect(t).toContain('median 4h 00m · p90 4h 00m (exact: all 10)');
+    expect(t).not.toContain('sample');
     expect(t).toContain('not counted: mattdone01/purplemux-mobile');
   });
 
@@ -155,7 +159,7 @@ describe('the GitHub board view', () => {
   });
 
   it('a repository with issues turned off says so in place of its issue figures, and the totals name it (review r1, finding 4)', () => {
-    const off = repo({ repo: 'mattdone01/purplemux', issuesEnabled: false, openIssues: null, issuesInProgress: null, milestones: [], windows: windows(0, 0) });
+    const off = repo({ repo: 'mattdone01/purplemux', issuesEnabled: false, openIssues: null, issuesInProgress: null, milestones: [], windows: windows(null, null) });
     const html = render({ response: { board: boardOf({ repos: [repo(), off] }), watchVersion: 3 } });
     const row = html.slice(html.indexOf('data-gh-repo="mattdone01/purplemux"'));
     const cells = row.slice(0, row.indexOf('</tr>'));
@@ -164,8 +168,22 @@ describe('the GitHub board view', () => {
     expect(text(html)).toContain('issues turned off: mattdone01/purplemux');
   });
 
+  it('totals with null issue figures (no repository read has issues on) say not available, never 0 or a flag (MC-1b)', () => {
+    const off = repo({ repo: 'mattdone01/purplemux', issuesEnabled: false, openIssues: null, issuesInProgress: null, milestones: [], windows: windows(null, null) });
+    const html = render({ response: { board: boardOf({ repos: [off], totals: windows(null, null) }), watchVersion: 3 } });
+    expect(html).toMatch(/data-gh-tile="issue-flow" data-tone="neutral"/);
+    const flow = text(html.slice(html.indexOf('data-gh-tile="issue-flow"'), html.indexOf('data-gh-tile="in-progress"')));
+    expect(flow).toContain('Issues opened vs closed not available: no repository read has issues turned on');
+    expect(flow).not.toContain('net');
+    const close = text(html.slice(html.indexOf('data-gh-tile="close-time"')));
+    expect(close).toContain('Time to close an issue not available: no repository read has issues turned on');
+    expect(text(html)).not.toContain('0 opened');
+    expect(netText(null)).toBe('—');
+    expect(closeTimeText(null)).toBe('not available: no repository read has issues turned on');
+  });
+
   it('a repository row reads the selected window', () => {
-    const day = render({ selectedWindow: '24h', response: { board: boardOf({ repos: [repo({ windows: [windowMetrics('24h', NOW, { issuesOpened: 1, issuesClosed: 4, prsOpened: 0, prsMerged: 0, prsClosedUnmerged: 0 }, { merged: [], closedIssues: [] }), ...windows(9, 1).slice(1)] })] }), watchVersion: 0 } });
+    const day = render({ selectedWindow: '24h', response: { board: boardOf({ repos: [repo({ windows: [windowMetrics('24h', NOW, { issuesOpened: 1, prsOpened: 0, prsClosedUnmerged: 0 }, { merged: [], closed: ended(4, HOUR) }), ...windows(9, 1).slice(1)] })] }), watchVersion: 0 } });
     expect(text(day)).toContain('1 opened vs 4 closed — 0.25×');
     expect(day).toMatch(/aria-pressed="true"[^>]*data-gh-window="24h"/);
   });

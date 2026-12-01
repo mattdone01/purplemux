@@ -4,7 +4,7 @@ import {
   checkWatchedReposValue, parseWatchedRepos, removeWatchedRepo,
 } from '@/lib/github-board/config';
 import {
-  IN_PROGRESS_RULE, LINKED_SIZE, LIST_SIZE, SEARCHES_PER_REQUEST, SLICE_SAMPLE_SIZE, buildBoardQueries, searchStamp, sliceRanges,
+  IN_PROGRESS_RULE, LINKED_SIZE, LIST_SIZE, SEARCHES_PER_REQUEST, buildBoardQueries, searchStamp,
 } from '@/lib/github-board/query';
 
 const NOW = Date.UTC(2026, 11, 1, 22, 45, 17, 456);
@@ -67,9 +67,11 @@ describe('the GraphQL read', () => {
 
   it('batches the searches: at most SEARCHES_PER_REQUEST a request, the viewer and the probes in the first', () => {
     expect(SEARCHES_PER_REQUEST).toBe(36);
-    // 2 repositories × (15 counts + 2 in-progress + 8 slices × 2 samples) + 4 lists + 60 days = 130 searches: 4 requests.
-    expect(all.size).toBe(130);
-    expect(queries).toHaveLength(4);
+    // 2 repositories × (9 counts + 2 in-progress) + 4 lists + 60 days = 86 searches: 3 requests. Four repositories are
+    // 108 searches, still 3 requests. Durations are not searched: exact.ts pages them (MC-1b review r3).
+    expect(all.size).toBe(86);
+    expect(queries).toHaveLength(3);
+    expect(buildBoardQueries({ repos: [...REPOS, 'NomuPay/engineering', 'mattdone01/purplemux'], ownerLogin: 'mattdone01', now: NOW }).queries).toHaveLength(3);
     for (const q of queries) {
       expect(q.startsWith('query { ')).toBe(true);
       expect(searches(q).size).toBeLessThanOrEqual(SEARCHES_PER_REQUEST);
@@ -91,14 +93,13 @@ describe('the GraphQL read', () => {
     expect(plan.repos).toEqual([{ alias: 'r0', repo: REPOS[0] }, { alias: 'r1', repo: REPOS[1] }]);
   });
 
-  it('counts every window of every repository with first: 0, so counts cost no nodes', () => {
+  it('counts every window of every repository with first: 0; merged and closed are counted by the exact read, not searched', () => {
     const since7 = searchStamp(NOW - 7 * 86_400_000);
     expect(all.get('r0_io_7d')).toBe(`repo:NomuPay/treasury-management is:issue created:>=${since7}`);
-    expect(all.get('r0_ic_7d')).toBe(`repo:NomuPay/treasury-management is:issue is:closed closed:>=${since7}`);
     expect(all.get('r0_po_7d')).toBe(`repo:NomuPay/treasury-management is:pr created:>=${since7}`);
-    expect(all.get('r0_pm_7d')).toBe(`repo:NomuPay/treasury-management is:pr is:merged merged:>=${since7}`);
     expect(all.get('r0_pu_7d')).toBe(`repo:NomuPay/treasury-management is:pr is:closed is:unmerged closed:>=${since7}`);
-    for (const w of ['24h', '7d', '30d']) for (const m of ['io', 'ic', 'po', 'pm', 'pu']) for (const r of ['r0', 'r1']) expect(all.has(`${r}_${m}_${w}`)).toBe(true);
+    for (const w of ['24h', '7d', '30d']) for (const m of ['io', 'po', 'pu']) for (const r of ['r0', 'r1']) expect(all.has(`${r}_${m}_${w}`)).toBe(true);
+    expect([...all.keys()].filter((alias) => /_(ic|pm)_|_s[mc]\d/.test(alias))).toEqual([]);
     expect(query).toMatch(/r0_io_24h: search\(type: ISSUE, query: "[^"]*", first: 0\) \{ issueCount \}/);
   });
 
@@ -107,19 +108,6 @@ describe('the GraphQL read', () => {
     expect(all.get('r0_ipl')).toBe('repo:NomuPay/treasury-management is:issue is:open linked:pr');
     expect(query).toContain(`r0_ipl: search(type: ISSUE, query: ${JSON.stringify(all.get('r0_ipl'))}, first: ${LINKED_SIZE}) { issueCount nodes { ... on Issue { labels(first: 10) { nodes { name } } closedByPullRequestsReferences(first: 5) { nodes { state } } } } }`);
     expect(IN_PROGRESS_RULE).toBe('open issues labelled in-progress, in progress or wip, or with an open linked pull request');
-  });
-
-  it('samples durations in eight slices that tile the 30 days with no gap and no overlap (review r1, finding 1)', () => {
-    const ranges = sliceRanges(NOW);
-    expect(ranges).toHaveLength(8);
-    expect(ranges[0]).toEqual({ from: searchStamp(NOW - 86_400_000), to: searchStamp(NOW) });
-    expect(ranges[7].from).toBe(searchStamp(NOW - 30 * 86_400_000));
-    for (let i = 0; i + 1 < ranges.length; i++) expect(Date.parse(ranges[i + 1].to) + 1000).toBe(Date.parse(ranges[i].from));
-    expect(all.get('r0_sm2')).toBe(`repo:NomuPay/treasury-management is:pr is:merged merged:${ranges[2].from}..${ranges[2].to} sort:updated-desc`);
-    expect(all.get('r0_sc7')).toBe(`repo:NomuPay/treasury-management is:issue is:closed closed:${ranges[7].from}..${ranges[7].to} sort:updated-desc`);
-    expect(query).toContain(`r0_sm0: search(type: ISSUE, query: ${JSON.stringify(all.get('r0_sm0'))}, first: ${SLICE_SAMPLE_SIZE})`);
-    expect(SLICE_SAMPLE_SIZE).toBe(30);
-    expect(all.has('r0_sm')).toBe(false);
   });
 
   it('the owner lists and the idle list span every watched repository in one search each', () => {

@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { aedtTime, ageText } from '@/components/features/mission-control/board-model';
 import {
-  aedtDay, durationStatText, durationText, flowText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
+  aedtDay, closeTimeText, durationStatText, durationText, flowText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
   windowLabel, windowOf,
 } from '@/components/features/mission-control/github-board-model';
 import { IDLE_FLAG_MS, idleOf } from '@/lib/github-board/metrics';
@@ -68,7 +68,7 @@ const Tile = ({ label, children, tone = 'neutral', id }: { label: string; childr
 const FlowTiles = ({ metrics, inProgress }: { metrics: IGithubWindowMetrics; inProgress: string | null }) => (
   <div className="grid gap-2 min-[600px]:grid-cols-2 xl:grid-cols-3">
     <Tile id="issue-flow" label={metrics.redFlag ? 'Red flag: more issues opened than closed' : 'Issues opened vs closed'} tone={metrics.redFlag ? 'red' : 'neutral'}>
-      {flowText(metrics)}<span className="text-muted-foreground"> · net {netText(metrics.netChange)}</span>
+      {flowText(metrics)}{metrics.netChange !== null && <span className="text-muted-foreground"> · net {netText(metrics.netChange)}</span>}
     </Tile>
     <Tile id="in-progress" label="Issues in progress (open now)">
       {inProgress === null ? 'not available: no repository with issues was read' : inProgress}
@@ -78,7 +78,7 @@ const FlowTiles = ({ metrics, inProgress }: { metrics: IGithubWindowMetrics; inP
       {metrics.prsOpened} opened · {metrics.prsMerged} merged · {metrics.prsClosedUnmerged} closed unmerged
     </Tile>
     <Tile id="merge-time" label="Time to merge">{durationStatText(metrics.timeToMerge)}</Tile>
-    <Tile id="close-time" label="Time to close an issue">{durationStatText(metrics.timeToCloseIssue)}</Tile>
+    <Tile id="close-time" label="Time to close an issue">{closeTimeText(metrics.timeToCloseIssue)}</Tile>
   </div>
 );
 
@@ -413,7 +413,7 @@ export const GithubBoardContent = (props: IGithubBoardContentProps) => {
         <Milestones repos={board.repos} />
       </Section>
       <p className="flex items-center gap-1 text-xs text-muted-foreground">
-        <ExternalLink className="h-3.5 w-3.5" aria-hidden />Counts come from GitHub search. Durations come from a stratified sample: up to 30 merged pull requests (closed issues) per day range of each repository, each weighted by the count GitHub gives for its range.
+        <ExternalLink className="h-3.5 w-3.5" aria-hidden />Opened and closed-unmerged counts come from GitHub search. Merged and closed counts, and their times, are exact: every merged pull request and closed issue of the last 30 days is read.
       </p>
       {previous}
     </div>
