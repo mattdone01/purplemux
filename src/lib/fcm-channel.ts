@@ -9,7 +9,7 @@ import {
   removeFcmSubscription,
 } from '@/lib/push-subscriptions';
 import type { IFcmSubscriptionRecord } from '@/lib/push-subscriptions';
-import type { IAlert } from '@/types/status';
+import type { IAlert, TAlertKind } from '@/types/status';
 
 const log = createLogger('alerts');
 
@@ -50,6 +50,12 @@ export interface IFcmChannelDeps {
  * Play services itself, which drops the app's alert kinds, inline actions and
  * deep link. Every value is a string because that is all an FCM data map holds.
  */
+/**
+ * The kinds the owner waits on: Android delivers them at once on an idle phone. `mission-reply` joined in MC-3 review
+ * r2: an agent's reply on a Mission Control item is an answer the owner asked for.
+ */
+const HIGH_PRIORITY_KINDS: ReadonlySet<TAlertKind> = new Set<TAlertKind>(['needs-input', 'attention-opened', 'mission-reply']);
+
 export const buildFcmMessage = (alert: IAlert, ctx: IAlertContext, token: string): IFcmMessage => {
   const data: Record<string, string> = {
     id: alert.id,
@@ -82,7 +88,7 @@ export const buildFcmMessage = (alert: IAlert, ctx: IAlertContext, token: string
     message: {
       token,
       data,
-      android: { priority: alert.kind === 'needs-input' || alert.kind === 'attention-opened' ? 'high' : 'normal' },
+      android: { priority: HIGH_PRIORITY_KINDS.has(alert.kind) ? 'high' : 'normal' },
     },
   };
 };

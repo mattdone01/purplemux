@@ -364,6 +364,18 @@ const DETAIL_POLL_MS = 5_000;
 export const readMarkOf = (comments: ReadonlyArray<Pick<IMissionComment, 'author' | 'createdAt'>>): number | null =>
   comments.reduce<number | null>((newest, comment) => (comment.author === 'agent' && (newest === null || comment.createdAt > newest) ? comment.createdAt : newest), null);
 
+/**
+ * The read call the item page makes while an agent reply is unread: `{ at }` is the newest agent reply it shows, so a
+ * reply that arrives after the poll stays unread. Null when nothing is unread or no agent reply is shown.
+ */
+export const pendingReadMark = (detail: Pick<IMissionItemDetail, 'item' | 'comments'> | undefined): number | null =>
+  (!detail || unreadRepliesOf(detail.item) === 0 ? null : readMarkOf(detail.comments));
+
+export const readMarkRequest = (itemId: string, at: number): { url: string; init: RequestInit } => ({
+  url: `/api/mission-control/items/${encodeURIComponent(itemId)}/read`,
+  init: { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ at }) },
+});
+
 /** The owner's "Send again" on a held comment; the server's reason on a failure. */
 export const resendComment = async (itemId: string, commentId: string, fetcher: typeof fetch = fetch): Promise<string | null> => {
   try {
@@ -385,14 +397,13 @@ export const MissionItemPage = ({ itemId, answerSlot }: { itemId: string; answer
   const detail = useSWR<IMissionItemDetail>(url, readMissionJson, {
     refreshInterval: DETAIL_POLL_MS, refreshWhenHidden: false, revalidateOnFocus: true, keepPreviousData: true,
   });
-  const unread = detail.data ? unreadRepliesOf(detail.data.item) : 0;
-  const readMark = detail.data ? readMarkOf(detail.data.comments) : null;
+  // A poll that brings no new reply keeps the same mark, so the effect sends nothing again.
+  const readMark = pendingReadMark(detail.data);
   useEffect(() => {
-    if (unread === 0 || readMark === null) return;
-    void fetch(`${url}/read`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ at: readMark }),
-    }).catch(() => undefined);
-  }, [unread, readMark, url]);
+    if (readMark === null) return;
+    const request = readMarkRequest(itemId, readMark);
+    void fetch(request.url, request.init).catch(() => undefined);
+  }, [itemId, readMark]);
   const [resend, setResend] = useState<TResendState>({});
   const { mutate } = detail;
   const onResend = useCallback((commentId: string) => {

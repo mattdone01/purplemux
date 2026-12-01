@@ -16,7 +16,9 @@ import {
   MissionItemView,
   MissionReadError,
   ThreadComposer,
+  pendingReadMark,
   readMarkOf,
+  readMarkRequest,
   readStateOf,
   resendComment,
 } from '@/components/features/mission-control/mission-thread';
@@ -232,6 +234,19 @@ describe('the item page states', () => {
     ])).toBe(AT + 7);
   });
 
+  it('makes the item page post { at: readMark } while a reply is unread, and nothing otherwise (review r2, item 3)', () => {
+    const replies = [comment({ id: 'a', author: 'agent', createdAt: AT + 5 }), comment({ id: 'b', author: 'agent', createdAt: AT + 7 })];
+    const unread = detail({ item: item({ thread: { comments: 2, attachments: 0, unreadReplies: 1, lastCommentAt: AT + 7 } }), comments: replies });
+    const mark = pendingReadMark(unread);
+    expect(mark).toBe(AT + 7);
+    const request = readMarkRequest('item a', mark as number);
+    expect(request.url).toBe('/api/mission-control/items/item%20a/read');
+    expect(request.init.method).toBe('POST');
+    expect(JSON.parse(String(request.init.body))).toEqual({ at: AT + 7 });
+    expect(pendingReadMark(detail({ comments: replies }))).toBeNull();
+    expect(pendingReadMark(undefined)).toBeNull();
+  });
+
   it('sends a held comment again through the resend route, and words a failure', async () => {
     const fetcher = vi.fn(async () => response(200, { changed: true }));
     expect(await resendComment('item a', 'c/1', fetcher as never)).toBeNull();
@@ -292,6 +307,30 @@ describe('the reply composer keeps its draft', () => {
     // Text changed in the middle is kept whole for the owner to edit.
     expect(keptAfterSend({ ...after, text: 'abc', files: [] }, { ...after, text: 'xbc', files: [] }).text).toBe('xbc');
     expect(keptAfterSend({ ...after, text: 'abc', files: [] }, { ...after, text: 'abc', files: [] }).text).toBe('');
+  });
+
+  it('after a failed send, uses the sent id only while the draft is the sent content (review r2, item 2)', async () => {
+    setThreadDraftText('item-a', 'First');
+    const sentId = getThreadDraft('item-a').submissionId;
+    let release: (value: Response) => void = () => undefined;
+    const sending = sendThreadDraft('item-a', () => new Promise<Response>((resolve) => { release = resolve; }));
+    setThreadDraftText('item-a', 'First, then more');
+    release(response(503, { error: 'Mission Control storage unavailable' }));
+    await sending;
+    // Typed during the failed send: the draft differs from what was sent, so it may not reuse the sent id.
+    const afterFailure = getThreadDraft('item-a');
+    expect(afterFailure).toMatchObject({ status: 'error', text: 'First, then more', lastSent: { submissionId: sentId, text: 'First' } });
+    expect(afterFailure.submissionId).not.toBe(sentId);
+    const freshId = afterFailure.submissionId;
+    setThreadDraftText('item-a', 'First, then more!');
+    expect(getThreadDraft('item-a').submissionId).toBe(freshId);
+    // Back to the sent content: the sent id again, so a resend replays rather than doubles.
+    setThreadDraftText('item-a', '  First ');
+    expect(getThreadDraft('item-a').submissionId).toBe(sentId);
+    const post = vi.fn(async () => response(200, { comment: comment(), replayed: true }));
+    await sendThreadDraft('item-a', post);
+    expect(post).toHaveBeenCalledWith('item-a', { submissionId: sentId, text: 'First', attachmentIds: [] });
+    expect(getThreadDraft('item-a').lastSent).toBeNull();
   });
 
   it('keeps the text after a failed send; a resend keeps the id, an edit takes a new one', async () => {

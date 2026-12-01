@@ -29,7 +29,37 @@ export interface IThreadDraft {
   files: IDraftFile[];
   status: 'idle' | 'sending' | 'error';
   error: string | null;
+  /** The content and id of the last send that failed: it may have reached the server (review r2, item 2). */
+  lastSent: ISentContent | null;
 }
+
+export interface ISentContent {
+  submissionId: string;
+  text: string;
+  attachmentIds: string[];
+}
+
+/** What a send of this draft would post: the trimmed text and the ready files' ids, in order. */
+const contentOf = (draft: Pick<IThreadDraft, 'text' | 'files'>): Omit<ISentContent, 'submissionId'> => ({
+  text: draft.text.trim(),
+  attachmentIds: draft.files.flatMap((file) => (file.attachment ? [file.attachment.id] : [])),
+});
+
+const sameContent = (left: Omit<ISentContent, 'submissionId'>, right: Omit<ISentContent, 'submissionId'>): boolean =>
+  left.text === right.text && left.attachmentIds.length === right.attachmentIds.length
+  && left.attachmentIds.every((id, index) => id === right.attachmentIds[index]);
+
+/**
+ * The server holds one content per submission id, and a failed send may have reached it. So after a failed send, the
+ * draft uses the failed send's id only while its content is the content sent: a resend of it is then a safe replay.
+ * Any other content takes a new id, so it never meets a 409 for the earlier content (review r2, item 2).
+ */
+export const settleSubmission = (draft: IThreadDraft): IThreadDraft => {
+  const sent = draft.lastSent;
+  if (!sent) return draft;
+  if (sameContent(contentOf(draft), sent)) return draft.submissionId === sent.submissionId ? draft : { ...draft, submissionId: sent.submissionId };
+  return draft.submissionId === sent.submissionId ? { ...draft, submissionId: createMissionSubmissionId() } : draft;
+};
 
 const STORAGE_PREFIX = 'pmux:mission-thread-draft:';
 const drafts = new Map<string, IThreadDraft>();
@@ -46,7 +76,7 @@ const storage = (): Storage | null => {
   }
 };
 
-const emptyDraft = (): IThreadDraft => ({ text: '', submissionId: createMissionSubmissionId(), files: [], status: 'idle', error: null });
+const emptyDraft = (): IThreadDraft => ({ text: '', submissionId: createMissionSubmissionId(), files: [], status: 'idle', error: null, lastSent: null });
 
 const restore = (itemId: string): IThreadDraft => {
   const raw = storage()?.getItem(`${STORAGE_PREFIX}${itemId}`);
@@ -72,7 +102,7 @@ export const getThreadDraft = (itemId: string): IThreadDraft => {
 };
 
 const setDraft = (itemId: string, update: (draft: IThreadDraft) => IThreadDraft): IThreadDraft => {
-  const next = update(getThreadDraft(itemId));
+  const next = settleSubmission(update(getThreadDraft(itemId)));
   drafts.set(itemId, next);
   const saved = storage();
   if (saved) {
@@ -91,12 +121,8 @@ const subscribe = (listener: () => void): (() => void) => {
 export const useThreadDraft = (itemId: string): IThreadDraft =>
   useSyncExternalStore(subscribe, () => getThreadDraft(itemId), () => getThreadDraft(itemId));
 
-/**
- * A change of content after a failed send takes a new submission id: the server holds one content per id, and the
- * failed send may have reached it. A resend with no change keeps the id, so a send that did arrive is not doubled.
- */
-const edited = (draft: IThreadDraft): Pick<IThreadDraft, 'submissionId' | 'status' | 'error'> => ({
-  submissionId: draft.status === 'error' ? createMissionSubmissionId() : draft.submissionId,
+/** An edit clears a failed send's message; the submission id follows the content (`settleSubmission`). */
+const edited = (draft: IThreadDraft): Pick<IThreadDraft, 'status' | 'error'> => ({
   status: draft.status === 'sending' ? 'sending' : 'idle',
   error: null,
 });
@@ -225,11 +251,7 @@ export const sendThreadDraft = async (itemId: string, post: TPostComment = postC
   const draft = getThreadDraft(itemId);
   if (!canSendDraft(draft)) return null;
   setDraft(itemId, (current) => ({ ...current, status: 'sending', error: null }));
-  const body = {
-    submissionId: draft.submissionId,
-    text: draft.text.trim(),
-    attachmentIds: draft.files.flatMap((file) => (file.attachment ? [file.attachment.id] : [])),
-  };
+  const body: ISentContent = { submissionId: draft.submissionId, ...contentOf(draft) };
   try {
     const response = await post(itemId, body);
     const served = await response.json().catch(() => null) as (IMissionCommentResponse & { error?: string }) | null;
@@ -240,8 +262,10 @@ export const sendThreadDraft = async (itemId: string, post: TPostComment = postC
     setDraft(itemId, (current) => keptAfterSend(draft, current));
     return served;
   } catch (error) {
+    // The draft may have changed during the send: `settleSubmission` gives it a new id unless it is still the sent content.
     setDraft(itemId, (current) => ({
       ...current,
+      lastSent: body,
       status: 'error',
       error: `The reply was not sent: ${error instanceof Error ? error.message : 'network error'}. Your text is kept; send again.`,
     }));

@@ -175,6 +175,8 @@ the actor is the token's `<ws>/<tab>`. An agent reply is not delivered to a tab;
 - `tabId`: the replying tab when the CLI token names one, else the workspace's orchestrator.
 - An owner comment sends no alert. A replayed agent comment (the same `submissionId`) sends no second alert.
 - The web shows the alert as a toast. Its "Open the reply" action opens the item's page.
+- FCM sends it at Android priority `high`, as `needs-input` and `attention-opened`: the owner waits on the reply, and an
+  idle phone does not hold it back (review r2).
 
 **Agent read:** `GET /api/cli/mission-control/items/<itemOrCommentId>/thread?workspaceId=<ws>` → `IMissionItemDetail`
 where each attachment also carries `path` (absolute host path). A comment id resolves to its item.
@@ -219,7 +221,9 @@ interface IMissionAttachment {
 `?view=answers`: open questions, then "Recent" (the closed items of the slim snapshot), then a link to
 `?view=history`. `?view=history`: search, state filter, 20 per page, "Older". `?item=<id>`: the item page with question,
 answer, thread and a composer (attach button, drag and drop, paste of an image). An unread agent reply shows a badge
-on its item and on the Answers nav entry.
+on its item and on the Answers nav entry. The composer's submission id follows its content (review r2): after a failed send the
+draft reuses the failed send's id only while it holds the same text and files, so a resend replays and never doubles,
+and other content takes a new id. The item page marks read with `{ at }`, the newest agent reply it shows.
 
 ## Consequences
 - The poll payload is bounded by the open items plus 20 closed items.
