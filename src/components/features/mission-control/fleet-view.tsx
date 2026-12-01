@@ -285,24 +285,52 @@ const readFleet = async (url: string): Promise<IFleetCostView> => {
   return response.json() as Promise<IFleetCostView>;
 };
 
+/** A Retry that failed, and the answer that was on the page when it failed. */
+export interface IRetryFailure {
+  message: string;
+  over: IFleetCostView | undefined;
+}
+
+/**
+ * One Retry: read now and put the answer in SWR's cache, or say why not. SWR's `mutate` does not set the hook's error,
+ * so a failed Retry carries its own (review r1, nit 7).
+ */
+export const retryFleet = async (
+  read: () => Promise<IFleetCostView>,
+  put: (fresh: IFleetCostView) => Promise<unknown>,
+  over: IFleetCostView | undefined,
+): Promise<IRetryFailure | null> => {
+  try {
+    await put(await read());
+    return null;
+  } catch (err) {
+    return { message: `Retry failed: ${err instanceof Error ? err.message : String(err)}`, over };
+  }
+};
+
+/**
+ * The error line: a failed Retry shows only while the answer it failed over is still the one on the page. Fresh data
+ * from SWR's own refresh clears it (review r2, N4); then SWR's error, if any, shows.
+ */
+export const shownFleetError = (failure: IRetryFailure | null, data: IFleetCostView | undefined, error: unknown): string | null => {
+  if (failure && failure.over === data) return failure.message;
+  if (!error) return null;
+  return error instanceof Error ? error.message : String(error);
+};
+
 const FleetView = () => {
   const { data, error, isLoading, mutate } = useSWR<IFleetCostView>(FLEET_URL, readFleet, {
     refreshInterval: FLEET_REFRESH_MS, refreshWhenHidden: false, revalidateOnFocus: true,
   });
-  // A Retry that fails shows its own error: SWR's mutate does not set the hook's error (review r1, nit 7).
-  const [retryError, setRetryError] = useState<string | null>(null);
+  const [retryFailure, setRetryFailure] = useState<IRetryFailure | null>(null);
   const retry = async () => {
-    try {
-      const fresh = await readFleet(`${FLEET_URL}?refresh=1`);
-      setRetryError(null);
-      await mutate(fresh, { revalidate: false });
-    } catch (err) {
-      setRetryError(`Retry failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    setRetryFailure(await retryFleet(() => readFleet(`${FLEET_URL}?refresh=1`), (fresh) => mutate(fresh, { revalidate: false }), data));
   };
-  const shown = retryError ?? (error ? (error as Error).message : null);
   return (
-    <FleetViewContent view={data} loading={isLoading} error={shown} now={data?.generatedAt ?? 0} onRetry={() => { void retry(); }} />
+    <FleetViewContent
+      view={data} loading={isLoading} error={shownFleetError(retryFailure, data, error)} now={data?.generatedAt ?? 0}
+      onRetry={() => { void retry(); }}
+    />
   );
 };
 
