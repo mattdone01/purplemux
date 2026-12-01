@@ -56,7 +56,11 @@ export type TGhResult =
    * `retryAt`, epoch ms on this host's clock, only on `rate-limited`: when the read may run again, bounded by
    * {@link boundRetryAt}. `retryHeader` is the raw header it came from; `retryClamped` says the header asked for more.
    */
-  | { ok: false; code: TWatchFailure; message: string; rate?: IGhRate; retryAt?: number; retryHeader?: string; retryClamped?: boolean };
+  | {
+    ok: false; code: TWatchFailure; message: string; rate?: IGhRate; retryAt?: number; retryHeader?: string; retryClamped?: boolean;
+    /** The answer's body when gh printed one: a GraphQL partial answer exits 1 and still carries `data` (MC-1). */
+    body?: string;
+  };
 
 export interface IGhAnswer {
   status: number | null;
@@ -179,6 +183,7 @@ export const runGhApi = (args: string[], now: () => number = Date.now): Promise<
       resolve({
         ok: false, code, message, ...(rate ? { rate } : {}),
         ...(retry ? { retryAt: retry.at, retryHeader: retry.header, retryClamped: retry.clamped } : {}),
+        ...(answer.status !== null && answer.body ? { body: answer.body } : {}),
       });
     });
   });

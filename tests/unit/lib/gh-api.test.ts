@@ -174,6 +174,20 @@ describe('runGhApi through a fake gh', () => {
     expect(r).toMatchObject({ ok: false, code: 'rate-limited', retryAt: RESET_S * 1000, rate: { remaining: 0, resource: 'core' } });
   });
 
+  it('a GraphQL partial answer exits 1 and keeps its body, so the data GitHub sent is not lost (MC-1)', async () => {
+    const body = '{"data":{"r0":null,"r1":{"nameWithOwner":"o/b"}},"errors":[{"type":"NOT_FOUND","path":["r0"],"message":"Could not resolve"}]}';
+    fakeGh(answer(200, budget(4800, 'graphql'), body), 'gh: Could not resolve', 1);
+    const r = await runGhApi(['api', 'graphql', '-f', 'query=x'], () => NOW);
+    expect(r).toMatchObject({ ok: false, code: 'http-404', body });
+  });
+
+  it('a failure with no HTTP answer carries no body', async () => {
+    fakeGh('', 'error connecting to api.github.com', 1);
+    const r = await runGhApi(['api', 'graphql', '-f', 'query=x'], () => NOW);
+    expect(r).toMatchObject({ ok: false, code: 'other' });
+    expect(r).not.toHaveProperty('body');
+  });
+
   it('another 403 stays http-403 and carries no retry time', async () => {
     fakeGh(answer(403, budget(4000), '{"message":"Resource not accessible by integration"}'), 'gh: Resource not accessible by integration (HTTP 403)', 1);
     const r = await runGhApi(['api', 'repos/o/r/pulls/1'], () => NOW);

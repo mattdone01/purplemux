@@ -15,6 +15,7 @@ import {
   unsetValue,
   valueOf,
 } from '@/lib/fleet-config-store';
+import { GITHUB_OWNER_LOGIN_KEY, GITHUB_WATCH_REPOS_KEY, checkOwnerLoginValue, checkWatchedReposValue } from '@/lib/github-board/config';
 import { LEDGER_ALARM_KEYS, parseRouteTable, parseThresholdValue } from '@/lib/ledger-alarms';
 import { CHAIN_HOLDS_PREFIX, chainHoldsPathError } from '@/lib/chain-down-quiet';
 import { LEDGER_WAIT_REASONS } from '@/lib/ledger';
@@ -287,6 +288,16 @@ const checkDeliverySwitchValue = (key: string, value: string): void => {
   if (value.trim() !== 'on' && value.trim() !== 'off') throw new FleetConfigError('config-invalid', `${key} must be on or off, got ${JSON.stringify(value)}`);
 };
 
+/** The GitHub board's keys (MC-1): a list of owner/name, and a GitHub login. */
+const checkGithubValue = (key: string, value: string): void => {
+  try {
+    if (key === GITHUB_WATCH_REPOS_KEY) checkWatchedReposValue(value);
+    if (key === GITHUB_OWNER_LOGIN_KEY) checkOwnerLoginValue(value);
+  } catch (err) {
+    throw new FleetConfigError('config-invalid', err instanceof Error ? err.message : String(err));
+  }
+};
+
 /** The alarm keys (ADR-HFL-03 decision 1): a route table parses whole; a threshold names a producer reason and holds minutes or `off`. */
 const checkLedgerValue = (key: string, value: string): void => {
   if (key.startsWith(CHAIN_HOLDS_PREFIX)) {
@@ -497,6 +508,7 @@ const setChecked = async (
     checkStandupValue(key, value);
     checkTurnEndValue(key, value);
     checkDeliverySwitchValue(key, value);
+    checkGithubValue(key, value);
     return setValue(s, { key, value, expectedVersion, ...(writer.reason ? { reason: writer.reason } : {}) }, writer.setter, authority.now());
   });
   const stored = valueOf(state, key)!;

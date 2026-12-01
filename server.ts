@@ -27,6 +27,7 @@ import { startConstraintFinder, stopConstraintFinder } from './src/lib/constrain
 import { startFlagAlerts, stopFlagAlerts } from './src/lib/flag-alerts';
 import { startLedgerRetention, stopLedgerRetention } from './src/lib/ledger-retention';
 import { startPoolPoller, stopPoolPoller } from './src/lib/pool-read';
+import { startGithubBoardPoller, stopGithubBoardPoller } from './src/lib/github-board/service';
 import { startCurator, stopCurator } from './src/lib/curator-service';
 import { ensureHookSettings, removePortFile } from './src/lib/hook-settings';
 import { dispatchHook } from './src/lib/hook-dispatch';
@@ -129,6 +130,7 @@ const shutdownWs = async () => {
   await stopSpend();
   stopLedgerRetention();
   stopPoolPoller();
+  stopGithubBoardPoller();
   stopCurator();
   await stopWatches();
   await stopNotes();
@@ -432,6 +434,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   startLedgerRetention();
   // The pool read model: one ssh read of each remote host now, then every 30 s (ADR-0039).
   startPoolPoller();
+  // The Mission Control GitHub board: the last read from its cache file now, then a read every 10 min (MC-1).
+  startGithubBoardPoller();
   // The local curator: the shadow clock, a health probe a minute, the kodit check every 6 h (ADR-0038).
   await startCurator();
   // The inbox's first tick waits for the first boot drain of the hook spool (at most

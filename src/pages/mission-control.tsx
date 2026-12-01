@@ -6,8 +6,9 @@ import type { GetServerSideProps } from 'next';
 import { AlertCircle } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import PortfolioBoard from '@/components/features/mission-control/portfolio-board';
+import GithubBoard from '@/components/features/mission-control/github-board';
 import OwnerBoard from '@/components/features/mission-control/owner-board';
-import { boardItemOf, boardViewOf } from '@/components/features/mission-control/board-model';
+import { boardItemOf, boardViewOf, navViewOf } from '@/components/features/mission-control/board-model';
 import type { TBoardView } from '@/components/features/mission-control/board-model';
 import { getPageShellWithTitlebarLayout } from '@/components/layout/page-shell';
 import MissionControlDashboard, {
@@ -51,8 +52,8 @@ const isAttentionItem = (value: IMissionError['current']): value is IMissionAtte
   Boolean(value && 'kind' in value && 'options' in value);
 
 const VIEWS: Array<{ view: TBoardView; label: string }> = [
-  { view: 'board', label: 'Board' },
   { view: 'answers', label: 'Answers' },
+  { view: 'board', label: 'Board' },
   { view: 'portfolio', label: 'Portfolio' },
 ];
 
@@ -211,6 +212,15 @@ const MissionControlPage = () => {
   if (!legacyOpen && view === 'board') {
     content = (
       <div className="mx-auto w-full max-w-[1440px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <GithubBoard />
+      </div>
+    );
+  } else if (!legacyOpen && view === 'legacy-board') {
+    content = (
+      <div className="mx-auto w-full max-w-[1440px] space-y-3 px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <p className="text-xs text-muted-foreground">
+          Previous board. <Link href="/mission-control?view=board" shallow className="underline-offset-2 hover:underline">Back to the GitHub board</Link>
+        </p>
         <OwnerBoard />
       </div>
     );
@@ -269,15 +279,15 @@ const MissionControlPage = () => {
           <nav aria-label="Mission Control views" className="flex gap-1">
             {VIEWS.map((entry) => (
               <Link key={entry.view} href={`/mission-control?view=${entry.view}`} shallow
-                className={buttonVariants({ size: 'sm', variant: !legacyOpen && view === entry.view ? 'secondary' : 'ghost' })}
-                aria-current={!legacyOpen && view === entry.view ? 'page' : undefined}
+                className={buttonVariants({ size: 'sm', variant: !legacyOpen && navViewOf(view) === entry.view ? 'secondary' : 'ghost' })}
+                aria-current={!legacyOpen && navViewOf(view) === entry.view ? 'page' : undefined}
                 onClick={() => setLegacyOpen(false)} data-view-link={entry.view}>
                 {entry.label}
               </Link>
             ))}
           </nav>
           <Button size="sm" variant="ghost" onClick={() => setLegacyOpen((open) => !open)}>
-            {legacyOpen ? 'Back to the board' : 'Mission records'}
+            {legacyOpen ? 'Close Mission records' : 'Mission records'}
           </Button>
         </div>
         {content}
