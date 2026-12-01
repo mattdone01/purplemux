@@ -8,6 +8,7 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import PortfolioBoard from '@/components/features/mission-control/portfolio-board';
 import GithubBoard from '@/components/features/mission-control/github-board';
 import OwnerBoard from '@/components/features/mission-control/owner-board';
+import FleetView from '@/components/features/mission-control/fleet-view';
 import { boardItemOf, boardViewOf, navViewOf } from '@/components/features/mission-control/board-model';
 import type { TBoardView } from '@/components/features/mission-control/board-model';
 import { getPageShellWithTitlebarLayout } from '@/components/layout/page-shell';
@@ -55,6 +56,7 @@ const VIEWS: Array<{ view: TBoardView; label: string }> = [
   { view: 'answers', label: 'Answers' },
   { view: 'board', label: 'Board' },
   { view: 'portfolio', label: 'Portfolio' },
+  { view: 'fleet', label: 'Fleet & cost' },
 ];
 
 const MissionControlPage = () => {
@@ -226,6 +228,12 @@ const MissionControlPage = () => {
     );
   } else if (!legacyOpen && view === 'portfolio') {
     content = <PortfolioBoard />;
+  } else if (!legacyOpen && view === 'fleet') {
+    content = (
+      <div className="mx-auto w-full max-w-[1440px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <FleetView />
+      </div>
+    );
   } else if (!legacyOpen) {
     content = (
       <div className="mx-auto w-full max-w-[1440px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
