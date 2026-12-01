@@ -205,8 +205,21 @@ const postComment: TPostComment = (itemId, body) => fetch(`/api/mission-control/
 });
 
 /**
- * Send the draft. On success the draft empties and takes a new submission id; on failure the text and the files stay
- * with the reason, and the same submission id makes a resend safe.
+ * What stays in the composer after a send succeeds (review r1, finding 3): what the owner typed or attached while the
+ * send was in flight. Text typed after the sent text keeps only the new part; text otherwise changed is kept whole for
+ * the owner to edit. Either way it takes a new submission id, since the sent one now names the sent content.
+ */
+export const keptAfterSend = (sent: IThreadDraft, current: IThreadDraft): IThreadDraft => {
+  const sentKeys = new Set(sent.files.map((file) => file.key));
+  const files = current.files.filter((file) => !sentKeys.has(file.key));
+  let text = '';
+  if (current.text !== sent.text) text = current.text.startsWith(sent.text) ? current.text.slice(sent.text.length).trimStart() : current.text;
+  return { ...emptyDraft(), text, files };
+};
+
+/**
+ * Send the draft. On success the draft keeps only what was typed or attached during the send, with a new submission
+ * id; on failure the text and the files stay with the reason, and the same submission id makes a resend safe.
  */
 export const sendThreadDraft = async (itemId: string, post: TPostComment = postComment): Promise<IMissionCommentResponse | null> => {
   const draft = getThreadDraft(itemId);
@@ -224,7 +237,7 @@ export const sendThreadDraft = async (itemId: string, post: TPostComment = postC
       throw new Error(served?.error ?? `HTTP ${response.status}`);
     }
     for (const file of draft.files) fileBodies.delete(file.key);
-    setDraft(itemId, () => emptyDraft());
+    setDraft(itemId, (current) => keptAfterSend(draft, current));
     return served;
   } catch (error) {
     setDraft(itemId, (current) => ({

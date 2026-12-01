@@ -354,6 +354,24 @@ describe('Mission Control dashboard', () => {
     expect(html).not.toContain('<details open');
   });
 
+  it('shows a cut answered list as "N of M" with a link to History, and N alone when nothing is cut (ADR-0051 §1)', () => {
+    const dashboard = (data: IMissionSnapshot) => renderToStaticMarkup(
+      <MissionControlDashboard snapshot={data} drafts={{}} refreshing={false} bootstrapPending={false} bootstrapError={null}
+        onRefresh={() => {}} onOpenWorkspace={() => {}} onBootstrap={() => {}} />,
+    );
+    const data = snapshot();
+    const answered = data.items.filter((item) => item.state === 'answered').length;
+    expect(answered).toBeGreaterThan(0);
+    const cut = dashboard({ ...data, answeredTotal: answered + 698 });
+    expect(cut).toContain(`${answered} of ${answered + 698}`);
+    expect(cut).toContain('data-answered-cut');
+    expect(cut).toContain('href="/mission-control?view=history"');
+    const whole = dashboard({ ...data, answeredTotal: answered });
+    expect(whole).not.toContain('data-answered-cut');
+    expect(whole).not.toContain(`${answered} of `);
+    expect(dashboard(data)).not.toContain('data-answered-cut');
+  });
+
   it('shows a delivery or bootstrap waiting in the inbox as waiting, and a held one with its inbox reason (story 12)', () => {
     const render = (data: ReturnType<typeof snapshot>) => renderToStaticMarkup(
       <MissionControlDashboard

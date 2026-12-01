@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MissionAttachmentRefusal, checkMissionAttachment } from '@/lib/mission-attachment-files';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { MissionControlStore } from '@/lib/mission-control-store';
 import {
@@ -130,6 +131,11 @@ describe('slim snapshot (ADR-0051 §1)', () => {
     expect(new Set(slim.answers.map((entry) => entry.itemId))).toEqual(new Set(closed.map((item) => item.id)));
     expect(slim.historyTotal).toBe(25);
     expect(slim.unreadReplyItems).toBe(0);
+    // The cut lists carry their whole count, so no client shows 20 as all (review r1, finding 2).
+    expect(slim.answeredTotal).toBe(25);
+    expect(slim.acknowledgedUnresolvedTotal).toBe(25);
+    expect(full.answeredTotal).toBeUndefined();
+    expect(full.acknowledgedUnresolvedTotal).toBeUndefined();
     store.close();
   });
 
@@ -156,6 +162,9 @@ describe('slim snapshot (ADR-0051 §1)', () => {
     expect(slim.items.map((item) => item.id).sort()).toEqual(['done-1', 'done-2', 'in-motion']);
     expect(slim.answers.map((entry) => entry.itemId)).toEqual(['in-motion']);
     expect(slim.historyTotal).toBe(4);
+    // One answered item, still in motion: counted as answered, not as acknowledged.
+    expect(slim.answeredTotal).toBe(1);
+    expect(slim.acknowledgedUnresolvedTotal).toBe(0);
     store.close();
   });
 
@@ -212,6 +221,26 @@ describe('history (ADR-0051 §2)', () => {
     expect(ids('ACME')).toEqual(['by-context']);
     expect(ids('priya')).toEqual(['by-answer', 'by-thread']);
     expect(store.thread.history(query({ q: 'priya' }), noName).total).toBe(2);
+    store.close();
+  });
+
+  it('finds an item by the label, description or consequence of its options, so a chosen option matches', () => {
+    const store = newStore();
+    const event: TMissionProducerEvent = {
+      eventId: 'event-open-options', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 0,
+      producerAt: 1_700_000_000_100, bindingGeneration: 1, type: 'attention.opened',
+      payload: {
+        itemId: 'options', ...question('Plain title'), humanReview,
+        options: [{ id: 'gradual', label: 'Use the Wise corridor', description: 'Cheaper by 40 bps' }, { id: 'direct', label: 'Direct' }],
+      },
+    };
+    store.applyEvents([event], new Map([[event.eventId, reviewAuthority]]));
+    answer(store, 'options');
+    open(store, 'other');
+    cancel(store, 'other');
+    const ids = (q: string) => store.thread.history(query({ q }), noName).rows.map((row) => row.id);
+    expect(ids('wise corridor')).toEqual(['options']);
+    expect(ids('40 bps')).toEqual(['options']);
     store.close();
   });
 
@@ -364,6 +393,12 @@ describe('the reply thread (ADR-0051 §4)', () => {
 });
 
 describe('attachments (ADR-0051 §5)', () => {
+  it('strips control characters from the stored file name (review r1, nit 9)', () => {
+    const checked = checkMissionAttachment(`report\n\u001b[31m\u0085.pdf`, Buffer.from('%PDF-1.7 body'));
+    expect(checked.filename).toBe('report[31m.pdf');
+    expect(() => checkMissionAttachment('\n\t', Buffer.from('%PDF-1.7'))).toThrowError(MissionAttachmentRefusal);
+  });
+
   it('links owner uploads to an answer and serves them on the answer, the snapshot and the detail', () => {
     const store = newStore();
     open(store, 'item-a');

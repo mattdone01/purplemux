@@ -1140,6 +1140,9 @@ export class MissionControlStore {
         });
       }
       const slim = options.closedLimit === undefined ? null : slimItems(items, deliveryByAnswer, options.closedLimit);
+      const answeredItems = slim ? items.filter((item) => item.state === 'answered') : [];
+      const acknowledgedUnresolved = answeredItems
+        .filter((item) => item.answerId && deliveryByAnswer.get(item.answerId)?.state === 'acknowledged').length;
       const servedItems = slim ?? items;
       const servedIds = new Set(servedItems.map((item) => item.id));
       const servedAnswers = slim ? answers.filter((answer) => servedIds.has(answer.itemId)) : answers;
@@ -1164,7 +1167,12 @@ export class MissionControlStore {
         pendingBootstrapEntries,
         answersByClass,
         autoAnswered,
-        ...(slim ? { historyTotal: this.thread.closedItemCount(), unreadReplyItems: this.thread.unreadReplyItemCount() } : {}),
+        ...(slim ? {
+          historyTotal: this.thread.closedItemCount(),
+          unreadReplyItems: this.thread.unreadReplyItemCount(),
+          answeredTotal: answeredItems.length,
+          acknowledgedUnresolvedTotal: acknowledgedUnresolved,
+        } : {}),
       };
     });
     return read();

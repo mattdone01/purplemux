@@ -275,7 +275,7 @@ export interface IOrchestrationNudgeMessage {
   nudge: IOrchestrationNudge;
 }
 
-export type TAlertKind = 'needs-input' | 'review' | 'standup-needs-human' | 'orchestrator-stalled' | 'orchestrator-missing' | 'work-stalled' | 'bg-job-died' | 'bg-job-unknown' | 'bg-host-unreachable' | 'flag' | 'attention-opened' | 'needs-decision';
+export type TAlertKind = 'needs-input' | 'review' | 'standup-needs-human' | 'orchestrator-stalled' | 'orchestrator-missing' | 'work-stalled' | 'bg-job-died' | 'bg-job-unknown' | 'bg-host-unreachable' | 'flag' | 'attention-opened' | 'needs-decision' | 'mission-reply';
 
 export type TAlertProviderId = 'claude' | 'codex' | 'grok';
 
@@ -294,7 +294,10 @@ export interface IAlert {
   at: number;
   /** Kind `flag` only (ADR-0032): the raised fleet or flow flag. */
   flag?: IAlertFlag;
-  /** Kind `attention-opened` only: the Mission Control item that was opened for the human. */
+  /**
+   * Kinds `attention-opened` (the item opened for the human) and `mission-reply` (the item an agent replied on,
+   * ADR-0051 §4): the Mission Control item the alert opens.
+   */
   itemId?: string;
   /**
    * Kind `attention-opened` only (story 33, ADR-HFL-11 decision 6): what a notification needs to

@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import fs from 'fs';
+import { pipeline } from 'stream';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
   MISSION_ATTACHMENT_MAX_BYTES,
@@ -58,7 +59,14 @@ export const resolveMissionItemId = (itemOrCommentId: string): string | null => 
 
 export const queryString = (value: string | string[] | undefined): string | undefined => (Array.isArray(value) ? value[0] : value);
 
-/** Read a raw body up to the attachment cap; past it, refuse `too-large` without reading the rest. */
+/** Past the cap, the rest of a body is read and thrown away up to this many bytes, so the 413 reaches the client. */
+const DISCARD_LIMIT_BYTES = 4 * MISSION_ATTACHMENT_MAX_BYTES;
+
+/**
+ * Read a raw body up to the attachment cap. Past it (a chunked body with no `content-length`), refuse `too-large` at
+ * once and throw the rest away without keeping it, so the client gets the 413 and its reason, not a reset socket. Only
+ * a body far past the cap closes the connection.
+ */
 export const readAttachmentBody = (req: NextApiRequest): Promise<Buffer> => new Promise((resolve, reject) => {
   const declared = Number(req.headers['content-length']);
   if (Number.isFinite(declared) && declared > MISSION_ATTACHMENT_MAX_BYTES) {
@@ -69,12 +77,15 @@ export const readAttachmentBody = (req: NextApiRequest): Promise<Buffer> => new 
   let total = 0;
   let refused = false;
   req.on('data', (chunk: Buffer) => {
-    if (refused) return;
     total += chunk.length;
+    if (refused) {
+      if (total > DISCARD_LIMIT_BYTES) req.destroy();
+      return;
+    }
     if (total > MISSION_ATTACHMENT_MAX_BYTES) {
       refused = true;
+      chunks.length = 0;
       reject(new MissionAttachmentRefusal('too-large', 413));
-      req.destroy();
       return;
     }
     chunks.push(chunk);
@@ -126,6 +137,8 @@ export const saveMissionAttachment = (
 /** Answer an attachment refusal with its reason; every other error goes to the caller. */
 export const sendAttachmentRefusal = (res: NextApiResponse, error: unknown): boolean => {
   if (!(error instanceof MissionAttachmentRefusal)) return false;
+  // A refused body may still be arriving: the connection closes after this answer instead of serving another request.
+  if (error.status === 413) res.setHeader('Connection', 'close');
   res.status(error.status).json({ error: error.message, code: 'invalid-request', reason: error.reason });
   return true;
 };
@@ -147,5 +160,8 @@ export const serveMissionAttachment = (res: NextApiResponse, stored: IStoredAtta
   res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox");
   res.setHeader('Content-Disposition', `${disposition}; filename*=UTF-8''${encodeURIComponent(stored.filename)}`);
   res.status(200);
-  fs.createReadStream(stored.path).pipe(res);
+  // A read that fails mid-stream (the file went away after the stat) ends this response only, never the process.
+  pipeline(fs.createReadStream(stored.path), res, (error) => {
+    if (error) log.warn({ err: error, attachmentId: stored.id }, 'mission attachment stream failed');
+  });
 };

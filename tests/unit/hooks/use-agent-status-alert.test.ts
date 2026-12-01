@@ -2,9 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { INotificationAlertMessage } from '@/types/status';
 
 const warning = vi.hoisted(() => vi.fn());
+const info = vi.hoisted(() => vi.fn());
 const push = vi.hoisted(() => vi.fn(async () => true));
 
-vi.mock('sonner', () => ({ toast: { warning } }));
+vi.mock('sonner', () => ({ toast: { warning, info } }));
 vi.mock('next/router', () => ({ default: { push } }));
 
 import { showNotificationAlert } from '@/hooks/use-agent-status';
@@ -12,6 +13,7 @@ import { showNotificationAlert } from '@/hooks/use-agent-status';
 describe('status socket alerts', () => {
   beforeEach(() => {
     warning.mockReset();
+    info.mockReset();
     push.mockClear();
   });
 
@@ -103,5 +105,21 @@ describe('status socket alerts', () => {
     warning.mockReset();
     showNotificationAlert({ type: 'notification:alert', alert: { ...base, kind: 'a-future-kind' as never } });
     expect(warning).not.toHaveBeenCalled();
+  });
+
+  it('shows a mission-reply alert with a link that opens the item page (ADR-0051 §4)', () => {
+    showNotificationAlert({
+      type: 'notification:alert',
+      alert: {
+        id: 'alert-reply', seq: 9, kind: 'mission-reply', tabId: 'worker', workspaceId: 'ws-1', workspaceName: 'Payments',
+        tabName: 'worker', providerId: 'claude', isOrchestrator: false, title: 'Send the note', body: 'Priya approved.', at: 50,
+        itemId: 'item a',
+      },
+    });
+    expect(warning).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith('Send the note · Payments', expect.objectContaining({ id: 'alert-reply', description: 'Priya approved.' }));
+    const options = info.mock.calls[0][1] as { action: { onClick: () => void } };
+    options.action.onClick();
+    expect(push).toHaveBeenCalledWith('/mission-control?view=answers&item=item%20a');
   });
 });

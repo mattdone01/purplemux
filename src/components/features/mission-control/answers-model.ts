@@ -48,9 +48,15 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
   orchestrator: 'the workspace orchestrator',
 };
 
+/** Keyed by the reason's leading token (before the first `:`). Each says whether anything still tries again. */
 const HELD_REASONS: Readonly<Record<string, string>> = {
   'no-live-target': 'no agent tab is running in the workspace; it tries again every minute for 24 hours',
-  'inbox-item-missing': 'the delivery notice was lost',
+  'inbox-enqueue-failed': 'the agent inbox did not take the notice; it tries again every minute for 24 hours',
+  'retry-window-ended': 'no agent tab took it within 24 hours; nothing tries again until you send it again',
+  'inbox-item-missing': 'the delivery notice was lost; send it again to be sure',
+  'stranded-in-composer': 'the notice may sit unsent in the agent\'s input box; send it again only if the agent did not see it',
+  'transport-uncertain': 'it is not known whether the notice reached the agent; send it again only if the agent did not see it',
+  'inbox-dropped': 'the agent inbox gave up on it after 24 hours',
 };
 
 /** One sentence for a comment's delivery; null on an agent reply, which is never delivered. */
@@ -59,7 +65,7 @@ export const commentDeliveryText = (delivery: IMissionCommentDelivery | null): s
   const word = own(DELIVERY_LABELS, delivery.state) ?? 'Delivery state not in the label map';
   const route = delivery.route ? own(ROUTE_LABELS, delivery.route) : null;
   if (delivery.state === 'held') {
-    const reason = delivery.reason ? own(HELD_REASONS, delivery.reason) ?? 'the agent inbox held it' : 'no reason was recorded';
+    const reason = delivery.reason ? own(HELD_REASONS, delivery.reason.split(':')[0]) ?? 'the agent inbox held it' : 'no reason was recorded';
     return `${word}: ${reason}`;
   }
   return route ? `${word} (${route})` : word;
@@ -77,6 +83,15 @@ export const unreadRepliesOf = (item: { thread?: { unreadReplies: number } }): n
 export const itemPageUrl = (itemId: string): string => `/mission-control?view=answers&item=${encodeURIComponent(itemId)}`;
 
 export const historyPageUrl = (): string => '/mission-control?view=history';
+
+/**
+ * A list count for a list the slim snapshot may cut (ADR-0051 §1): "N of M" when the server's total is larger, so a
+ * cut list never reads as the whole; N alone when they agree, or from an older server that sends no total.
+ */
+export const cutCountText = (shown: number, total: number | undefined): string =>
+  total !== undefined && total > shown ? `${shown} of ${total}` : `${shown}`;
+
+export const isCutList = (shown: number, total: number | undefined): boolean => total !== undefined && total > shown;
 
 export const historyRequestUrl = (params: { q: string; state: TMissionHistoryState; before: string | null }): string => {
   const search = new URLSearchParams({ state: params.state, limit: '20' });
