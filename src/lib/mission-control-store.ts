@@ -16,6 +16,8 @@ import type {
   IMissionBinding,
   IMissionBootstrap,
   IMissionBootstrapEntry,
+  IMissionCommentRequest,
+  IMissionCommentResponse,
   IMissionDelivery,
   IMissionEvent,
   IMissionEventsResponse,
@@ -25,6 +27,7 @@ import type {
   IMissionFollowsUp,
   IMissionFollowUpRefusal,
   IMissionHumanInboxPolicy,
+  IMissionItemDetail,
   IMissionQuestion,
   IMissionQuestionChanges,
   IMissionRun,
@@ -40,8 +43,10 @@ import type {
   TMissionItemState,
   TMissionRebindCause,
   TSoProposalState,
+  TMissionCommentAuthor,
 } from '@/types/mission-control';
 import { AUTO_ANSWERED_LIMIT } from '@/types/mission-control';
+import { MissionThreadStore, attachmentView } from '@/lib/mission-thread-store';
 import {
   isMissionControlError,
   MissionControlError,
@@ -609,11 +614,38 @@ const bootstrapEntryFromRow = (row: IBootstrapEntryRow): IMissionBootstrapEntry 
   updatedAt: row.updated_at,
 });
 
+/**
+ * The slim snapshot's items (ADR-0051 §1): every open and candidate item, every answered item whose delivery is not
+ * acknowledged, and the newest `closedLimit` other closed items. `items` is newest `updatedAt` first.
+ */
+const slimItems = (
+  items: IMissionAttentionItem[],
+  deliveryByAnswer: Map<string, IMissionDelivery>,
+  closedLimit: number,
+): IMissionAttentionItem[] => {
+  let closed = 0;
+  return items.filter((item) => {
+    if (item.state === 'open' || item.state === 'candidate') return true;
+    const delivery = item.state === 'answered' && item.answerId ? deliveryByAnswer.get(item.answerId) : undefined;
+    if (delivery && delivery.state !== 'acknowledged') return true;
+    closed += 1;
+    return closed <= closedLimit;
+  });
+};
+
 const isSqliteFailure = (error: unknown): boolean =>
   error instanceof Error && (error.name.startsWith('Sqlite') || error.message.startsWith('database'));
 
+/** The snapshot read's options (ADR-0051 §1). */
+export interface IMissionSnapshotOptions {
+  /** Return only this many closed items (newest first) besides the open, candidate and in-motion ones. */
+  closedLimit?: number;
+}
+
 export class MissionControlStore {
   private readonly database: Database.Database;
+  /** The reply thread, attachments, read marks and history (ADR-0051). */
+  readonly thread: MissionThreadStore;
 
   constructor(databasePath = DEFAULT_DB_PATH) {
     fs.mkdirSync(path.dirname(databasePath), { recursive: true, mode: 0o700 });
@@ -631,6 +663,7 @@ export class MissionControlStore {
     this.ensureSoProposalTable();
     this.ensureLinkTable();
     this.ensureNeedsDecisionLineTable();
+    this.thread = new MissionThreadStore(this.database);
   }
 
   /**
@@ -996,7 +1029,7 @@ export class MissionControlStore {
     return eventFromRow(this.database.prepare('SELECT * FROM events WHERE id = ?').get(event.id) as IEventRow);
   };
 
-  snapshot = (workspaces: IMissionWorkspaceView[] = [], workspaceId?: string): IMissionSnapshot => {
+  snapshot = (workspaces: IMissionWorkspaceView[] = [], workspaceId?: string, options: IMissionSnapshotOptions = {}): IMissionSnapshot => {
     const read = this.database.transaction((): IMissionSnapshot => {
       const where = workspaceId ? ' WHERE workspace_id = ?' : '';
       const args = workspaceId ? [workspaceId] : [];
@@ -1106,23 +1139,78 @@ export class MissionControlStore {
           evidence,
         });
       }
+      const slim = options.closedLimit === undefined ? null : slimItems(items, deliveryByAnswer, options.closedLimit);
+      const servedItems = slim ?? items;
+      const servedIds = new Set(servedItems.map((item) => item.id));
+      const servedAnswers = slim ? answers.filter((answer) => servedIds.has(answer.itemId)) : answers;
+      const servedAnswerIds = new Set(servedAnswers.map((answer) => answer.id));
+      const servedDeliveries = slim ? deliveries.filter((delivery) => servedAnswerIds.has(delivery.answerId)) : deliveries;
+      const summaries = this.thread.summaries([...servedIds]);
+      const answerFiles = this.thread.attachmentsOfAnswers([...servedAnswerIds]);
       return {
         schemaVersion: 1,
         cursor,
         generatedAt,
         workspaces: merged,
         runs,
-        items,
-        answers,
-        deliveries,
+        items: servedItems.map((item) => ({ ...item, thread: summaries.get(item.id) })),
+        answers: servedAnswers.map((answer) => ({
+          ...answer,
+          attachments: (answerFiles.get(answer.id) ?? []).map((stored) => attachmentView(stored, false)),
+        })),
+        deliveries: servedDeliveries,
         recentEvents,
         bootstrap,
         pendingBootstrapEntries,
         answersByClass,
         autoAnswered,
+        ...(slim ? { historyTotal: this.thread.closedItemCount(), unreadReplyItems: this.thread.unreadReplyItemCount() } : {}),
       };
     });
     return read();
+  };
+
+  /** One item with its answers, deliveries and thread (ADR-0051 §3); null for an unknown item. `withPath`: a CLI read. */
+  itemDetail = (itemId: string, withPath: boolean): Omit<IMissionItemDetail, 'workspaceName'> | null =>
+    this.database.transaction(() => {
+      const row = this.itemRow(itemId);
+      if (!row) return null;
+      const answerRows = this.database.prepare('SELECT * FROM answers WHERE item_id = ? ORDER BY created_at, rowid').all(itemId) as IAnswerRow[];
+      const files = this.thread.attachmentsOfAnswers(answerRows.map((answer) => answer.id));
+      const deliveries = (this.database.prepare(`SELECT d.* FROM deliveries d JOIN answers a ON a.id = d.answer_id
+        WHERE a.item_id = ? ORDER BY d.updated_at`).all(itemId) as IDeliveryRow[]).map(deliveryFromRow);
+      return {
+        schemaVersion: 1 as const,
+        item: { ...this.item(row), thread: this.thread.summaries([itemId]).get(itemId) },
+        answers: answerRows.map((answer) => ({
+          ...answerFromRow(answer),
+          attachments: (files.get(answer.id) ?? []).map((stored) => attachmentView(stored, withPath)),
+        })),
+        deliveries,
+        comments: this.thread.comments(itemId, withPath),
+        readAt: this.thread.readAt(itemId),
+      };
+    })();
+
+  /** Record one comment on an existing item of any state (ADR-0051 §4). */
+  addComment = (
+    itemId: string,
+    request: IMissionCommentRequest,
+    author: TMissionCommentAuthor,
+    actor: string,
+    now = Date.now(),
+  ): IMissionCommentResponse => {
+    try {
+      return this.database.transaction(() => {
+        const row = this.itemRow(itemId);
+        if (!row) throw new MissionControlError(404, 'not-found', `attention item ${itemId} not found`);
+        return this.thread.addComment({ id: row.id, workspaceId: row.workspace_id }, request, author, actor, now);
+      })();
+    } catch (error) {
+      if (isMissionControlError(error)) throw error;
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
   };
 
   /**
@@ -2047,6 +2135,7 @@ export class MissionControlStore {
     const refusal = answerRefusal(item, request);
     if (refusal) invalidMissionRequest(refusal);
     const answerId = this.recordAnswer(item, request, requestHash, actor, Date.now(), {});
+    this.thread.linkAttachments({ answerId }, item.id, item.workspaceId, 'owner', request.attachmentIds ?? []);
     return this.answerResponse(this.database.prepare('SELECT * FROM answers WHERE id=?').get(answerId) as IAnswerRow, false);
   });
 
@@ -2154,7 +2243,14 @@ export class MissionControlStore {
     const delivery = this.database.prepare('SELECT * FROM deliveries WHERE answer_id=?').get(answerRow.id) as IDeliveryRow | undefined;
     if (!item || !delivery) throw new Error('stored answer is incomplete');
     const cursor = Number((this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS cursor FROM events').get() as { cursor: number }).cursor);
-    return { answer: answerFromRow(answerRow), item: this.item(item), delivery: deliveryFromRow(delivery), cursor, replayed };
+    const files = this.thread.attachmentsOfAnswers([answerRow.id]).get(answerRow.id) ?? [];
+    return {
+      answer: { ...answerFromRow(answerRow), attachments: files.map((stored) => attachmentView(stored, false)) },
+      item: this.item(item),
+      delivery: deliveryFromRow(delivery),
+      cursor,
+      replayed,
+    };
   };
 
   listDueDeliveries = (now: number, limit: number): IMissionDelivery[] =>

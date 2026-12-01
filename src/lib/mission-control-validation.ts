@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type {
   IMissionAnswerRequest,
+  IMissionCommentRequest,
+  IMissionHistoryQuery,
   IMissionEventDefect,
   IMissionEventLint,
   TMissionProducerEvent,
@@ -77,6 +79,8 @@ const answerSchema = z.object({
   actionCompleted: z.boolean(),
   /** Where the owner answered (story 33): recorded, outside the content hash; absent from older clients. */
   source: z.enum(['web', 'phone', 'notification']).optional(),
+  /** Uploaded files (ADR-0051 §5); absent or empty when none. */
+  attachmentIds: z.array(id).max(10).optional(),
 }).strict().superRefine((value, context) => {
   if (new Set(value.optionIds).size !== value.optionIds.length) {
     context.addIssue({ code: 'custom', message: 'duplicate option selections' });
@@ -204,11 +208,51 @@ export const parseMissionEvents = (input: unknown, options: { questionMinVersion
   parseMissionEventBatch(input, options).events;
 
 export const parseMissionAnswer = (input: unknown): IMissionAnswerRequest => {
-  const answer = parse(answerSchema, input);
-  if (answer.submissionId.startsWith(RESERVED_SUBMISSION_ID_PREFIX)) {
+  const parsed = parse(answerSchema, input);
+  if (parsed.submissionId.startsWith(RESERVED_SUBMISSION_ID_PREFIX)) {
     throw new MissionControlError(400, 'invalid-request', 'submission ID uses a reserved namespace');
   }
-  return answer;
+  // An empty list is no list: the stored request, and so its content hash, stays as an older client's.
+  const { attachmentIds, ...answer } = parsed;
+  return attachmentIds?.length ? { ...answer, attachmentIds } : answer;
+};
+
+const commentSchema = z.object({
+  submissionId: id,
+  text: z.string().trim().max(8000),
+  attachmentIds: z.array(id).max(10).optional(),
+}).strict().superRefine((value, context) => {
+  if (!value.text && !value.attachmentIds?.length) {
+    context.addIssue({ code: 'custom', message: 'a comment needs text or an attachment' });
+  }
+});
+
+/** A reply on an item's thread (ADR-0051 §4). */
+export const parseMissionComment = (input: unknown): IMissionCommentRequest => {
+  const comment = parse(commentSchema, input);
+  return { submissionId: comment.submissionId, text: comment.text, attachmentIds: comment.attachmentIds ?? [] };
+};
+
+const historySchema = z.object({
+  q: z.string().trim().max(200).optional(),
+  state: z.enum(['closed', 'all', 'open', 'answered', 'resolved', 'cancelled']).optional(),
+  workspaceId: id.optional(),
+  before: z.string().trim().min(1).max(512).optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional(),
+}).strip();
+
+/** The history query (ADR-0051 §2). Unknown parameters are ignored, as on every other GET. */
+export const parseMissionHistoryQuery = (query: Record<string, string | string[] | undefined>): IMissionHistoryQuery => {
+  const first = Object.fromEntries(Object.entries(query).map(([key, value]) => [key, Array.isArray(value) ? value[0] : value])
+    .filter(([, value]) => value !== undefined && value !== ''));
+  const parsed = parse(historySchema, first);
+  return {
+    q: parsed.q ?? '',
+    state: parsed.state ?? 'closed',
+    workspaceId: parsed.workspaceId ?? null,
+    before: parsed.before ?? null,
+    limit: parsed.limit ?? 20,
+  };
 };
 
 export const parseMissionCursor = (value: unknown, fallback: number): number => {
