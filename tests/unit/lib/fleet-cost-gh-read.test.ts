@@ -13,7 +13,10 @@ interface IFakeJob { labels: string[]; status: string; started: number | null; c
 interface IFakeRun { id: number; created: number; updated: number; status: string; attempt: number; jobs: IFakeJob[] }
 
 /** A fake `gh api` over runs per repo, honouring `created`, `status`, `page`, a run read and a jobs read. */
-const fakeGh = (repos: Record<string, IFakeRun[]>, options: { refuse?: Record<string, TGhResult>; rate?: IGhRate; private?: boolean } = {}) => {
+const fakeGh = (
+  repos: Record<string, IFakeRun[]>,
+  options: { refuse?: Record<string, TGhResult>; rate?: IGhRate; private?: boolean; gone?: Set<number> } = {},
+) => {
   const calls: string[] = [];
   const gh = async (args: string[]): Promise<TGhResult> => {
     const path = args[3];
@@ -21,6 +24,9 @@ const fakeGh = (repos: Record<string, IFakeRun[]>, options: { refuse?: Record<st
     const params = Object.fromEntries(args.slice(4).filter((_, i) => i % 2 === 1).map((kv) => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)]));
     const repo = path.split('/').slice(1, 3).join('/');
     if (options.refuse?.[repo]) return options.refuse[repo];
+    // A deleted run: GitHub answers 404 to the run and to its jobs.
+    const runId = /actions\/runs\/(\d+)/.exec(path);
+    if (runId && options.gone?.has(Number(runId[1]))) return { ok: false, code: 'http-404', message: 'HTTP 404: Not Found' };
     const rate = options.rate ? { rate: options.rate } : {};
     const runs = repos[repo] ?? [];
     const runBody = (run: IFakeRun) => ({
@@ -248,6 +254,105 @@ describe('GhActionsReader', () => {
     expect(reader.view(['o/b']).repos[0]).toMatchObject({ state: 'failed', reason: 'not read yet' });
     await reader.refresh(['o/b']);
     expect(reader.view(['o/b']).repos[0]).toMatchObject({ state: 'failed', reason: 'gh did not answer in time' });
+  });
+
+  it('r2 N1: runs that wait for days do not starve a finished pool run of its direct read', async () => {
+    // Ten runs wait for an environment approval: they are in neither list, so each takes a direct read every cycle.
+    const waiting = Array.from({ length: 10 }, (_, i): IFakeRun => ({
+      id: 100 + i, created: NOW - 5 * HOUR + i * MIN, updated: NOW - 5 * HOUR + i * MIN, status: 'waiting', attempt: 1, jobs: [],
+    }));
+    const runs: IFakeRun[] = [...waiting];
+    const { gh } = fakeGh({ 'o/r': runs });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(R);
+    // A pool run starts after them, so it is tracked after them.
+    const pool: IFakeRun = {
+      id: 500, created: NOW + MIN, updated: NOW + MIN, status: 'in_progress', attempt: 1,
+      jobs: [{ labels: ['v2-ci-ec2'], status: 'in_progress', started: NOW + MIN, completed: null }],
+    };
+    runs.push(pool);
+    let next = 1_000;
+    const cycle = async () => {
+      now += 2 * MIN;
+      runs.push(done(next, now - MIN)); // newer runs move the relist window past the pool run
+      next += 1;
+      await reader.refresh(R);
+    };
+    while (now < NOW + 20 * MIN) await cycle();
+    expect(reader.stateOf('o/r')!.runs.get(500)!.status).toBe('in_progress');
+    // It completes after it left the relist window: only a direct read can see that.
+    Object.assign(pool, {
+      status: 'completed', updated: NOW + 20 * MIN,
+      jobs: [{ labels: ['v2-ci-ec2'], status: 'completed', started: NOW + MIN, completed: NOW + 19 * MIN }],
+    });
+    for (let i = 0; i < 3; i += 1) await cycle();
+    expect(reader.stateOf('o/r')!.runs.get(500)!.status).toBe('completed');
+    expect(minutesOf(reader, R, 'v2-ci-ec2')).toBe(18);
+    expect(reader.view(R).jobs.filter((job) => job.labels.includes('v2-ci-ec2') && job.status !== 'completed')).toEqual([]);
+  });
+
+  it('r2 N1: a run whose jobs are out of date counts as unread, so the totals say "at least"', async () => {
+    const run = done(5, NOW - 3 * HOUR);
+    const inner = fakeGh({ 'o/r': [run] });
+    const low: IGhRate = { resource: 'core', limit: 5000, remaining: 100, used: 4900, resetAt: NOW + HOUR, resetEpochS: 0 };
+    let lowBudget = false;
+    const gh = async (args: string[]): Promise<TGhResult> => {
+      const result = await inner.gh(args);
+      return lowBudget ? { ...result, rate: low } : result;
+    };
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(R);
+    expect(reader.view(R).unreadRuns).toBe(0);
+    // A re-run starts while the budget is low: the lists see it, its jobs are not read.
+    Object.assign(run, { status: 'in_progress', attempt: 2, updated: now + MIN });
+    lowBudget = true;
+    now += 2 * MIN;
+    await reader.refresh(R);
+    expect(reader.view(R)).toMatchObject({ unreadRuns: 1 });
+    expect(reader.view(R).repos[0].runsWithJobs7d).toBe(0);
+  });
+
+  it('r2 N2: a deleted run (404 on the run) is dropped and the repo still reads', async () => {
+    const pending: IFakeRun = { id: 9, created: NOW - HOUR, updated: NOW - HOUR, status: 'pending', attempt: 1, jobs: [] };
+    const runs = [pending, done(1, NOW - 2 * HOUR)];
+    const gone = new Set<number>();
+    const { gh } = fakeGh({ 'o/r': runs }, { gone });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(R);
+    expect(reader.stateOf('o/r')!.runs.has(9)).toBe(true);
+    // A person deletes the pending run.
+    runs.splice(0, 1);
+    gone.add(9);
+    now += 2 * MIN;
+    await reader.refresh(R);
+    expect(reader.view(R).repos[0]).toMatchObject({ state: 'read', reason: null });
+    expect(reader.stateOf('o/r')!.runs.has(9)).toBe(false);
+    expect(minutesOf(reader, R, 'ubuntu-24.04')).toBe(3);
+  });
+
+  it('r2 N2: a 404 on one run\'s jobs drops that run, not the repo', async () => {
+    const { gh } = fakeGh({ 'o/r': [done(1, NOW - 2 * HOUR), done(2, NOW - HOUR)] }, { gone: new Set([2]) });
+    const reader = new GhActionsReader({ gh, now: () => NOW });
+    await reader.refresh(R);
+    expect(reader.view(R).repos[0]).toMatchObject({ state: 'read', reason: null, runs7d: 1, runsWithJobs7d: 1 });
+    expect(reader.view(R).unreadRuns).toBe(0);
+  });
+
+  it('r2 N3: one state per repo whatever the letter case', async () => {
+    const { gh, calls } = fakeGh({ 'NomuPay/x': [done(1, NOW - HOUR)] });
+    const reader = new GhActionsReader({ gh, now: () => NOW });
+    await reader.refresh(['NomuPay/x']);
+    expect(reader.view(['nomupay/x']).repos[0]).toMatchObject({ repo: 'nomupay/x', state: 'read', runs7d: 1 });
+    expect(reader.stateOf('nomupay/X')).toBe(reader.stateOf('NomuPay/x'));
+    // A later refresh with another spelling keeps the state, and reads no job twice.
+    const jobReads = calls.filter((path) => path.endsWith('/jobs')).length;
+    await reader.refresh(['NomuPay/x', 'nomupay/x']);
+    expect(reader.view(['NomuPay/x'])).toMatchObject({ unreadRuns: 0 });
+    expect(reader.view(['NomuPay/x']).repos[0].runs7d).toBe(1);
+    expect(calls.filter((path) => path.endsWith('/jobs')).length).toBe(jobReads);
   });
 
   it('drops a malformed cache body whole', () => {

@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
-import { FleetViewContent } from '@/components/features/mission-control/fleet-view';
+import { describe, expect, it, vi } from 'vitest';
+import { FleetViewContent, retryFleet, shownFleetError } from '@/components/features/mission-control/fleet-view';
 import {
   alertLabel, boxStateLabel, effortLabel, moneyText, providerLabel, roleLabel, tierLabel,
 } from '@/components/features/mission-control/fleet-model';
@@ -92,6 +92,30 @@ describe('fleet view: states', () => {
     const html = render({ error: 'timeout' });
     expect(html).toContain('data-fleet-state="data"');
     expect(html).toContain('Live refresh failed: timeout. Showing the last answer.');
+  });
+
+  it('r2 N4: a failed Retry shows its error until SWR brings fresh data, then the error clears', async () => {
+    const old = view();
+    const put = vi.fn(async () => {});
+    const failure = await retryFleet(async () => { throw new Error('HTTP 502'); }, put, old);
+    expect(put).not.toHaveBeenCalled();
+    expect(failure).toEqual({ message: 'Retry failed: HTTP 502', over: old });
+    // Over the same answer, the Retry's error shows.
+    expect(render({ view: old, error: shownFleetError(failure, old, undefined) })).toContain('Live refresh failed: Retry failed: HTTP 502.');
+    // SWR's own refresh succeeds: fresh data, and the stale Retry error is gone.
+    const fresh = view({ generatedAt: NOW + 60_000 });
+    expect(shownFleetError(failure, fresh, undefined)).toBeNull();
+    expect(render({ view: fresh, error: shownFleetError(failure, fresh, undefined) })).not.toContain('Live refresh failed');
+    // A later SWR failure still shows its own error.
+    expect(shownFleetError(failure, fresh, new Error('timeout'))).toBe('timeout');
+  });
+
+  it('r2 N4: a Retry that reads puts the answer in the cache and leaves no error', async () => {
+    const fresh = view({ generatedAt: NOW + 60_000 });
+    const put = vi.fn(async () => {});
+    expect(await retryFleet(async () => fresh, put, view())).toBeNull();
+    expect(put).toHaveBeenCalledWith(fresh);
+    expect(shownFleetError(null, fresh, undefined)).toBeNull();
   });
 
   it('shows a section not read yet as such, never as zeros', () => {

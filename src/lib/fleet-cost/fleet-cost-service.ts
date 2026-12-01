@@ -27,8 +27,19 @@ export const BILLED_READ_INTERVAL_MS = 24 * 3_600_000;
 /** A Cost Explorer read that failed (not refused) is asked again after an hour, not a day. */
 export const BILLED_RETRY_MS = 3_600_000;
 
-/** Every repo the reader reads: the watched list and the pool repos. */
-export const reposOf = (config: IFleetCostConfig): string[] => [...new Set([...config.ghRepos, ...config.poolRepos])];
+/**
+ * Every repo the reader reads: the watched list and the pool repos, once each whatever the letter case (the first
+ * spelling stays), as MC-1's `parseWatchedRepos` dedupes (review r2, N3).
+ */
+export const reposOf = (config: IFleetCostConfig): string[] => {
+  const seen = new Set<string>();
+  return [...config.ghRepos, ...config.poolRepos].filter((repo) => {
+    const key = repo.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
 
 export interface IFleetCostDeps {
   now: () => number;

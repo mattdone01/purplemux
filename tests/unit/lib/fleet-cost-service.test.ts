@@ -67,6 +67,18 @@ describe('FleetCostService', () => {
     expect(reposOf(configWith({ 'github.watch.repos': 'o/a' }))).toEqual(['o/a', 'NomuPay/treasury-management']);
   });
 
+  it('r2 N3: reads a repo once whatever its letter case, and the pool jobs still find it', async () => {
+    const mixed = configWith({ 'github.watch.repos': 'nomupay/treasury-management' });
+    expect(reposOf(mixed)).toEqual(['nomupay/treasury-management']);
+    const service = new FleetCostService(deps({ config: async () => mixed }));
+    await service.refresh();
+    const github = (await service.view()).github;
+    expect(github.state).toBe('read');
+    if (github.state !== 'read') return;
+    expect(github.repos.map((repo) => repo.repo)).toEqual(['nomupay/treasury-management']);
+    expect(github.poolJobsActive).toBe(0);
+  });
+
   it('serves pending sections before the first read', async () => {
     const view = await new FleetCostService(deps()).view();
     expect(view.pool).toEqual({ state: 'pending' });
