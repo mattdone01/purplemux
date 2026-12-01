@@ -65,19 +65,21 @@ describe('time to merge and time to close, from a stratified sample (review r1, 
     spans: durations.map((d, k) => ({ start: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 - d, end: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 })),
   });
 
-  it('eight slices: the 24 h, 7 d and 30 d windows each end on a bound', () => {
-    expect(SLICE_BOUNDS_DAYS).toEqual([0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30]);
+  it('one slice per 12 hours (MC-1b): the 24 h, 7 d and 30 d windows each end on a bound', () => {
+    expect(SLICE_BOUNDS_DAYS).toEqual(Array.from({ length: 61 }, (_, half) => half / 2));
     const all = SLICE_BOUNDS_DAYS.slice(0, -1).map((_, i) => slice(i, 1, [HOUR]));
-    expect(slicesInWindow(all, '24h')).toHaveLength(1);
-    expect(slicesInWindow(all, '7d')).toHaveLength(3);
-    expect(slicesInWindow(all, '30d')).toHaveLength(8);
+    expect(slicesInWindow(all, '24h')).toHaveLength(2);
+    expect(slicesInWindow(all, '7d')).toHaveLength(14);
+    expect(slicesInWindow(all, '30d')).toHaveLength(60);
   });
 
   it('a busy last day does not set the 30 d median: each slice weighs what GitHub counted in it', () => {
-    // 170 merges in the last day took 2 h; 350 in each older slice took 1 h. The newest 100 alone would say 2 h.
-    const slices = [slice(0, 170, Array(30).fill(2 * HOUR)), ...[1, 2, 3, 4, 5, 6, 7].map((i) => slice(i, 350, Array(30).fill(HOUR)))];
-    expect(durationStat(slicesInWindow(slices, '24h'), 170)).toEqual({ sampleSize: 30, ofTotal: 170, medianMs: 2 * HOUR, p90Ms: 2 * HOUR });
-    expect(durationStat(slicesInWindow(slices, '30d'), 2620)).toEqual({ sampleSize: 240, ofTotal: 2620, medianMs: HOUR, p90Ms: HOUR });
+    // 170 merges in the last day took 2 h (85 in each half); 42 or 43 in each older half day took 1 h. The newest 100
+    // alone would say 2 h.
+    const slices = [slice(0, 85, Array(9).fill(2 * HOUR)), slice(1, 85, Array(9).fill(2 * HOUR)),
+      ...Array.from({ length: 58 }, (_, k) => slice(k + 2, k % 2 ? 42 : 43, Array(9).fill(HOUR)))];
+    expect(durationStat(slicesInWindow(slices, '24h'), 170)).toEqual({ sampleSize: 18, ofTotal: 170, medianMs: 2 * HOUR, p90Ms: 2 * HOUR });
+    expect(durationStat(slicesInWindow(slices, '30d'), 2635)).toEqual({ sampleSize: 540, ofTotal: 2635, medianMs: HOUR, p90Ms: HOUR });
   });
 
   it('a repository with few items is read whole and weighs its own count, not its sample size', () => {

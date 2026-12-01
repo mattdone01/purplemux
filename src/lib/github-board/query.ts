@@ -1,9 +1,9 @@
 import { GITHUB_LOGIN, isRepoName } from '@/lib/github-board/config';
 import { SLICE_BOUNDS_DAYS, aedtDayStarts, windowSince } from '@/lib/github-board/metrics';
-
-const DAY_MS = 86_400_000;
 import { GITHUB_WINDOWS } from '@/types/github-board';
 import type { TGithubWindow } from '@/types/github-board';
+
+const DAY_MS = 86_400_000;
 
 // The board's GraphQL read (MC-1). Every count is a `search(type: ISSUE){ issueCount }` alias with first: 0, so all
 // repositories and all windows cost a few requests against the GraphQL budget (1 point each, measured), not one each
@@ -13,17 +13,21 @@ import type { TGithubWindow } from '@/types/github-board';
 // refusal apart: GitHub answers a search of a repository the account cannot read with 0, not an error.
 
 /**
- * Merged pull requests (closed issues) read per slice for the duration percentiles: the windows are cut into the
- * slices of SLICE_BOUNDS_DAYS, and each sampled item weighs its slice's count (review r1, finding 1).
+ * Merged pull requests (closed issues) read per slice for the duration percentiles: the windows are cut into one slice
+ * per 12 hours (SLICE_BOUNDS_DAYS, which holds the measurement), and each sampled item weighs its slice's count (review
+ * r1, finding 1; MC-1b).
  */
-export const SLICE_SAMPLE_SIZE = 30;
+export const SLICE_SAMPLE_SIZE = 9;
 /** Open issues with a linked pull request read per repository to see whether one of the pull requests is open. */
 export const LINKED_SIZE = 50;
 /** Rows read for each owner list and the idle list. */
 export const LIST_SIZE = 50;
 /** Open milestones read per repository. */
 export const MILESTONE_SIZE = 20;
-/** Searches in one request: about 3 s at GitHub's measured 80 ms a search, well inside its 10 s limit. */
+/**
+ * Searches in one request. Measured batches of 36 took up to 7.0 s (1 Dec 2026), so this is the ceiling under GitHub's
+ * 10 s limit, not a comfortable margin: do not raise it without a new measurement.
+ */
 export const SEARCHES_PER_REQUEST = 36;
 /** Days in the daily series. */
 export const DAILY_DAYS = 30;

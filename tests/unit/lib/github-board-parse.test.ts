@@ -25,7 +25,7 @@ const repoProbe = (repo: string, milestones: unknown[] = [], totalCount = milest
   nameWithOwner: repo, hasIssuesEnabled, issues: { totalCount: 166 }, pullRequests: { totalCount: 42 }, milestones: { totalCount, nodes: milestones },
 });
 
-/** One duration sample per slice: [count, durations]; each item ends one hour into its slice (slice i ends at bound i). */
+/** One duration sample per slice: [count, durations]; each item ends one hour into its slice (slice i ends at bound i, i / 2 days back). */
 const slices = (alias: string, kind: 'sm' | 'sc', bySlice: Record<number, [number, number[]]> = {}) => Object.fromEntries(
   SLICE_BOUNDS_DAYS.slice(0, -1).map((toDays, i) => {
     const [count, durations] = bySlice[i] ?? [0, []];
@@ -54,7 +54,7 @@ const answers = (over: Record<string, unknown> = {}, errors: IGraphqlAnswer['err
     r0_ipl: { issueCount: 3, nodes: [linked(['team:delta', 'In Progress'], ['OPEN']), linked([], ['MERGED']), linked(['team:alpha'], ['MERGED', 'OPEN'])] },
     r1_ipb: { issueCount: 0 }, r1_ipl: { issueCount: 0, nodes: [] },
     r2_ipb: { issueCount: 0 }, r2_ipl: { issueCount: 0, nodes: [] },
-    ...slices('r0', 'sm', { 0: [169, [2 * HOUR, 4 * HOUR]], 1: [400, [HOUR]] }),
+    ...slices('r0', 'sm', { 0: [169, [2 * HOUR, 4 * HOUR]], 2: [400, [HOUR]] }),
     ...slices('r0', 'sc', { 0: [22, [10 * DAY - 2 * HOUR]] }),
     ...slices('r1', 'sm'), ...slices('r1', 'sc'),
     ...slices('r2', 'sm', { 0: [1, [4 * HOUR]] }), ...slices('r2', 'sc'),
@@ -97,13 +97,14 @@ describe('parseBoardAnswers', () => {
     expect(day).toMatchObject({ prsOpened: 176, prsMerged: 169, prsClosedUnmerged: 10 });
     expect(day.timeToMerge).toEqual({ sampleSize: 2, ofTotal: 169, medianMs: 2 * HOUR, p90Ms: 4 * HOUR });
     expect(day.timeToCloseIssue).toEqual({ sampleSize: 1, ofTotal: 22, medianMs: 10 * DAY - 2 * HOUR, p90Ms: 10 * DAY - 2 * HOUR });
-    // The 400 merges of the 1-4 day slice weigh 400 against the last day's 169: the week's median is theirs.
+    // The 400 merges of the 1-1.5 day slice weigh 400 against the last day's 169: the week's median is theirs.
     expect(week.timeToMerge).toMatchObject({ sampleSize: 3, medianMs: HOUR, p90Ms: 4 * HOUR });
   });
 
   it('a repository whose newest items cover less than a day does not set the 30 d median (review r1, finding 1)', () => {
-    // 169 merges in the last day took 2-4 h; 350 in each older slice took 1 h. The newest 100 alone said 3 h.
-    const older = Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((i) => [i, [350, Array(30).fill(HOUR)] as [number, number[]]]));
+    // 169 merges in the last 12 h took 2-4 h; 350 in each of the 7 half days after the first day took 1 h. The newest
+    // 100 alone said 3 h.
+    const older = Object.fromEntries([2, 3, 4, 5, 6, 7, 8].map((i) => [i, [350, Array(30).fill(HOUR)] as [number, number[]]]));
     const b = parseBoardAnswers(answers(slices('r0', 'sm', { 0: [169, [2 * HOUR, 4 * HOUR, 3 * HOUR]], ...older })), plan);
     const month = b.repos[0].windows!.find((w) => w.window === '30d')!;
     expect(month.timeToMerge).toMatchObject({ sampleSize: 213, medianMs: HOUR });
@@ -119,6 +120,24 @@ describe('parseBoardAnswers', () => {
     expect(board.repos[2]).toMatchObject({ repo: 'mattdone01/purplemux', state: 'data', issuesEnabled: false, openIssues: null, issuesInProgress: null, openPrs: 42 });
   });
 
+  it('a repository with issues turned off serves null for every issue field of every window, in the JSON too (MC-1b)', () => {
+    const b = parseBoardAnswers(answers(slices('r2', 'sc', { 0: [3, [HOUR]] })), plan);
+    for (const w of b.repos[2].windows!) {
+      expect(w).toMatchObject({ issuesOpened: null, issuesClosed: null, openCloseRatio: null, netChange: null, redFlag: null, timeToCloseIssue: null });
+      expect(w.timeToMerge.ofTotal).toBeGreaterThanOrEqual(0);
+    }
+    const json = JSON.parse(JSON.stringify(b.repos[2].windows![0]));
+    expect(json).toMatchObject({ issuesOpened: null, issuesClosed: null, netChange: null, redFlag: null, timeToCloseIssue: null });
+    // Its closed-issue samples do not reach the totals' time to close.
+    expect(b.totals!.find((w) => w.window === '24h')!.timeToCloseIssue).toMatchObject({ sampleSize: 1, ofTotal: 22 });
+  });
+
+  it('totals with no readable repository that has issues on serve null issue figures, not 0', () => {
+    const b = parseBoardAnswers(answers({ r0: null }, [{ type: 'NOT_FOUND', path: ['r0'], message: 'Could not resolve' }]), plan);
+    expect(b.repos.map((r) => r.state)).toEqual(['refused', 'refused', 'data']);
+    expect(b.totals!.find((w) => w.window === '7d')).toMatchObject({ issuesOpened: null, issuesClosed: null, redFlag: null, netChange: null, timeToCloseIssue: null, prsMerged: 0 });
+  });
+
   it('milestones: open and closed count issues and pull requests, % done, overdue only when past due with work open', () => {
     const [qa, later] = board.repos[0].milestones!;
     expect(qa).toEqual({ title: 'QA validation', url: 'https://github.com/NomuPay/treasury-management/milestone/5', dueOn: NOW - DAY, open: 18, closed: 42, percentDone: 70, overdue: true });
@@ -128,12 +147,13 @@ describe('parseBoardAnswers', () => {
 
   it('totals sum the readable repositories and weigh each sampled item by its own slice\'s count, across repositories', () => {
     const day = board.totals!.find((w) => w.window === '24h')!;
-    expect(day).toMatchObject({ issuesOpened: 30, issuesClosed: 22, prsMerged: 170, redFlag: true });
+    // purplemux has issues turned off: its issue searches (2 opened) are left out of the issue totals (MC-1b).
+    expect(day).toMatchObject({ issuesOpened: 28, issuesClosed: 22, prsMerged: 170, redFlag: true });
     // 2 h and 4 h stand for 84.5 merges each, purplemux's 4 h for 1: the 85th of 170 is 4 h.
     expect(day.timeToMerge).toMatchObject({ sampleSize: 3, ofTotal: 170, medianMs: 4 * HOUR });
     expect(board.totals!.find((w) => w.window === '7d')!.timeToMerge).toMatchObject({ sampleSize: 4, medianMs: HOUR });
     const month = board.totals!.find((w) => w.window === '30d')!;
-    expect(month).toMatchObject({ issuesOpened: 1092, issuesClosed: 937, netChange: 155 });
+    expect(month).toMatchObject({ issuesOpened: 1083, issuesClosed: 917, netChange: 166 });
   });
 
   it('waiting for me: one row per pull request with every reason; issues apart; a cut list says so', () => {
