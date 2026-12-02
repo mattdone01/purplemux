@@ -1,4 +1,3 @@
-import { GithubReadError } from '@/lib/github-board/errors';
 import type { IEnded, ISpan } from '@/lib/github-board/metrics';
 
 // The exact read of what ended in the last 30 days (MC-1b review r3): every merged pull request and every closed
@@ -20,7 +19,7 @@ export const FULL_READ_MS = 24 * 3_600_000;
 /** An incremental read reads back this far past the newest update it holds. */
 export const OVERLAP_MS = 60_000;
 export const KEEP_MS = 30 * 24 * 3_600_000;
-/** Pages of one connection in one read; past this the read fails and says so, never a cut figure. */
+/** Pages of one connection in one read; past this the list fails and says so, never a cut figure. */
 export const MAX_PAGES = 100;
 
 export type TEndedKind = 'merged' | 'closed';
@@ -42,8 +41,9 @@ export interface IEndedSet {
 }
 
 export interface IRepoEnded {
-  merged: IEndedSet;
-  /** null when the repository has issues turned off. */
+  /** null until a read of the list finishes. */
+  merged: IEndedSet | null;
+  /** null when the repository has issues turned off, or until a read of the list finishes. */
   closed: IEndedSet | null;
 }
 
@@ -61,6 +61,8 @@ export interface IEndedCursor {
   pages: number;
   items: IEndedItem[];
   done: boolean;
+  /** Why this list failed; a failed list is done, and fails only its own repository (review r4). */
+  error: string | null;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -71,7 +73,7 @@ const cursorFor = (repo: string, kind: TEndedKind, held: IEndedSet | null, now: 
   const windowStart = now - KEEP_MS;
   const full = !held || now - held.fullReadAt >= FULL_READ_MS || held.newestUpdate === null;
   const stopAt = full ? windowStart : Math.max(windowStart, held!.newestUpdate! - OVERLAP_MS);
-  return { repo, kind, full, stopAt, after: null, pages: 0, items: [], done: false };
+  return { repo, kind, full, stopAt, after: null, pages: 0, items: [], done: false, error: null };
 };
 
 /** One cursor per connection to read: merged for every readable repository, closed only where issues are on. */
@@ -103,46 +105,65 @@ const time = (value: unknown): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
+/** The next page of one list from its answer; throws ListError with the reason the list fails. */
+class ListError extends Error {}
+
+const applyPage = (cursor: IEndedCursor, connection: unknown, what: string): void => {
+  if (!isRecord(connection) || !Array.isArray(connection.nodes) || !isRecord(connection.pageInfo)) throw new ListError(`GitHub sent no page of ${what}`);
+  const page: IEndedItem[] = [];
+  let older = false;
+  for (const node of connection.nodes.filter(isRecord)) {
+    const createdAt = time(node.createdAt);
+    const endedAt = time(node[CONNECTION[cursor.kind].end]);
+    const updatedAt = time(node.updatedAt);
+    if (typeof node.number !== 'number' || createdAt === null || endedAt === null || updatedAt === null) {
+      throw new ListError(`GitHub sent an item of ${what} without its number or times`);
+    }
+    if (updatedAt < cursor.stopAt) {
+      older = true;
+      continue;
+    }
+    page.push({ number: node.number, createdAt, endedAt, updatedAt });
+  }
+  cursor.items.push(...page);
+  cursor.pages += 1;
+  const next = connection.pageInfo.hasNextPage === true && typeof connection.pageInfo.endCursor === 'string' ? connection.pageInfo.endCursor : null;
+  if (older || next === null) {
+    cursor.done = true;
+    return;
+  }
+  if (cursor.pages >= MAX_PAGES) throw new ListError(`${what} run past ${MAX_PAGES * PAGE_SIZE} items updated in 30 days; the board reads at most that`);
+  cursor.after = next;
+};
+
 /**
- * Apply one answer to the cursors it was asked for (in order). An error on a connection, or an answer the board cannot
- * read, fails the whole read: a figure is exact or it is not served.
+ * Apply one answer to the cursors it was asked for (in order). An error on one connection, or a page the board cannot
+ * read, fails that list only: it is done with its reason, and only its repository's row fails (review r4). A figure is
+ * exact or it is not served.
  */
 export const applyPages = (cursors: IEndedCursor[], answer: { data: Record<string, unknown> | null; errors?: { path?: (string | number)[]; message: string }[] }): void => {
   cursors.forEach((cursor, i) => {
     const alias = `c${i}`;
     const what = `the ${cursor.kind === 'merged' ? 'merged pull requests' : 'closed issues'} of ${cursor.repo}`;
-    const error = (answer.errors ?? []).find((e) => e.path?.[0] === alias);
-    if (error) throw new GithubReadError(`GitHub could not answer ${what}: ${error.message}`);
-    const repository = answer.data && Object.hasOwn(answer.data, alias) ? answer.data[alias] : null;
-    const connection = isRecord(repository) ? repository[CONNECTION[cursor.kind].field] : null;
-    if (!isRecord(connection) || !Array.isArray(connection.nodes) || !isRecord(connection.pageInfo)) {
-      throw new GithubReadError(`GitHub sent no page of ${what}`);
-    }
-    let older = false;
-    for (const node of connection.nodes.filter(isRecord)) {
-      const createdAt = time(node.createdAt);
-      const endedAt = time(node[CONNECTION[cursor.kind].end]);
-      const updatedAt = time(node.updatedAt);
-      if (typeof node.number !== 'number' || createdAt === null || endedAt === null || updatedAt === null) {
-        throw new GithubReadError(`GitHub sent an item of ${what} without its number or times`);
-      }
-      if (updatedAt < cursor.stopAt) {
-        older = true;
-        continue;
-      }
-      cursor.items.push({ number: node.number, createdAt, endedAt, updatedAt });
-    }
-    cursor.pages += 1;
-    const next = connection.pageInfo.hasNextPage === true && typeof connection.pageInfo.endCursor === 'string' ? connection.pageInfo.endCursor : null;
-    if (older || next === null) {
+    try {
+      const error = (answer.errors ?? []).find((e) => e.path?.[0] === alias);
+      if (error) throw new ListError(`GitHub could not answer ${what}: ${error.message}`);
+      const repository = answer.data && Object.hasOwn(answer.data, alias) ? answer.data[alias] : null;
+      applyPage(cursor, isRecord(repository) ? repository[CONNECTION[cursor.kind].field] : null, what);
+    } catch (err) {
+      if (!(err instanceof ListError)) throw err;
+      cursor.error = err.message;
       cursor.done = true;
-      return;
+      cursor.items = [];
     }
-    if (cursor.pages >= MAX_PAGES) {
-      throw new GithubReadError(`${what} run past ${MAX_PAGES * PAGE_SIZE} items updated in 30 days; the board reads at most that`);
-    }
-    cursor.after = next;
   });
+};
+
+/** Why each repository's exact read failed, by repository name in lower case: the first failed list's reason. */
+export const listFailures = (cursors: readonly IEndedCursor[]): Map<string, string> => {
+  const failures = new Map<string, string>();
+  for (const cursor of cursors) if (cursor.error !== null && !failures.has(keyOf(cursor.repo))) failures.set(keyOf(cursor.repo), cursor.error);
+  return failures;
 };
 
 const setOf = (cursor: IEndedCursor, held: IEndedSet | null, now: number): IEndedSet => {
@@ -154,30 +175,37 @@ const setOf = (cursor: IEndedCursor, held: IEndedSet | null, now: number): IEnde
   return { items, newestUpdate: updates.length ? Math.max(...updates) : null, fullReadAt: cursor.full ? now : held!.fullReadAt };
 };
 
-/** The store after a read: one entry per repository read, from its finished cursors; repositories not read are dropped. */
-export const mergeEnded = (store: TEndedStore, cursors: readonly IEndedCursor[], now: number): TEndedStore => {
-  const next: TEndedStore = {};
+/**
+ * The store after a read. A list that finished replaces what was held for it; a list that failed, or that a failed
+ * request left unfinished, keeps what was held, so a retry does not read again what finished (review r4). `dropOthers`
+ * (a read that finished) drops the repositories this read did not cover; a failed read keeps them.
+ */
+export const mergeEnded = (store: TEndedStore, cursors: readonly IEndedCursor[], now: number, dropOthers: boolean): TEndedStore => {
+  // A repository this read covered gets a new entry; closed stays null when this read had no closed list (issues off).
+  const covered = new Map<string, IRepoEnded>();
   for (const cursor of cursors) {
-    if (!cursor.done) throw new GithubReadError(`the read of ${cursor.repo} ${cursor.kind} did not finish`);
     const key = keyOf(cursor.repo);
     const held = Object.hasOwn(store, key) ? store[key] : null;
-    const set = setOf(cursor, cursor.kind === 'merged' ? held?.merged ?? null : held?.closed ?? null, now);
-    const entry = next[key] ?? { merged: set, closed: null };
+    const heldSet = cursor.kind === 'merged' ? held?.merged ?? null : held?.closed ?? null;
+    const set = cursor.done && cursor.error === null ? setOf(cursor, heldSet, now) : heldSet;
+    const entry = covered.get(key) ?? { merged: held?.merged ?? null, closed: null };
     if (cursor.kind === 'merged') entry.merged = set;
     else entry.closed = set;
-    next[key] = entry;
+    covered.set(key, entry);
   }
+  const next: TEndedStore = dropOthers ? {} : { ...store };
+  for (const [key, entry] of covered) next[key] = entry;
   return next;
 };
 
 const spansOf = (set: IEndedSet): ISpan[] => set.items.map((item) => ({ start: item.createdAt, end: item.endedAt }));
 
-/** A repository's ended items as spans for the maths; null when the store holds none for it. */
+/** A repository's ended items as spans for the maths; null when the store holds no finished merged list for it. */
 export const endedOf = (store: TEndedStore, repo: string): IEnded | null => {
   const key = keyOf(repo);
-  if (!Object.hasOwn(store, key)) return null;
+  if (!Object.hasOwn(store, key) || !store[key].merged) return null;
   const entry = store[key];
-  return { merged: spansOf(entry.merged), closed: entry.closed ? spansOf(entry.closed) : null };
+  return { merged: spansOf(entry.merged!), closed: entry.closed ? spansOf(entry.closed) : null };
 };
 
 const isItem = (v: unknown): v is IEndedItem => isRecord(v) && [v.number, v.createdAt, v.endedAt, v.updatedAt].every((n) => typeof n === 'number' && Number.isFinite(n));
@@ -190,7 +218,9 @@ export const storeFrom = (v: unknown): TEndedStore => {
   if (!isRecord(v)) return {};
   const out: TEndedStore = {};
   for (const [key, entry] of Object.entries(v)) {
-    if (isRecord(entry) && isSet(entry.merged) && (entry.closed === null || isSet(entry.closed))) out[key] = { merged: entry.merged, closed: entry.closed };
+    if (isRecord(entry) && (entry.merged === null || isSet(entry.merged)) && (entry.closed === null || isSet(entry.closed))) {
+      out[key] = { merged: entry.merged, closed: entry.closed };
+    }
   }
   return out;
 };

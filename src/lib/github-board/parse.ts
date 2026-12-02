@@ -110,6 +110,7 @@ const countsOf = (data: Record<string, unknown>, alias: string): Record<string, 
 
 const readRepo = (
   data: Record<string, unknown>, errors: IGraphqlError[], alias: string, repo: string, plan: IBoardPlan, readAs: string, ended: IEnded | null,
+  listFailure: string | null,
 ): IRepoRead => {
   const failed = (board: IGithubRepoBoard): IRepoRead => ({ board, counts: null, merged: [], closed: null });
   const probeError = errors.find((e) => e.path?.[0] === alias);
@@ -122,6 +123,8 @@ const readRepo = (
   }
   const searchError = errors.find((e) => typeof e.path?.[0] === 'string' && (e.path[0] as string).startsWith(`${alias}_`));
   if (searchError) return failed(emptyRepo(repo, 'failed', `GitHub could not answer one of its searches (${searchError.path![0]}): ${searchError.message}`));
+  // One of its exact lists failed: this repository's row says why; the others are served (review r4).
+  if (listFailure !== null) return failed(emptyRepo(repo, 'failed', listFailure));
   try {
     const probe = at(data, alias);
     const issuesEnabled = probe.hasIssuesEnabled !== false;
@@ -241,12 +244,14 @@ export const readableRepos = (answers: readonly IGraphqlAnswer[], plan: IBoardPl
   });
 };
 
-export const parseBoardAnswers = (answers: readonly IGraphqlAnswer[], plan: IBoardPlan, endedOf: (repo: string) => IEnded | null): TParsedBoard => {
+export const parseBoardAnswers = (
+  answers: readonly IGraphqlAnswer[], plan: IBoardPlan, endedOf: (repo: string) => IEnded | null, listFailure: (repo: string) => string | null = () => null,
+): TParsedBoard => {
   const { data, errors } = joinAnswers(answers);
   const viewer = data.viewer;
   const readAs = isRecord(viewer) && typeof viewer.login === 'string' ? viewer.login : 'the agent account';
 
-  const reads = plan.repos.map(({ alias, repo }) => readRepo(data, errors, alias, repo, plan, readAs, endedOf(repo)));
+  const reads = plan.repos.map(({ alias, repo }) => readRepo(data, errors, alias, repo, plan, readAs, endedOf(repo), listFailure(repo)));
   const readable = reads.filter((read) => read.board.state === 'data');
   const ended = sumEnded(readable);
   const totals: IGithubWindowMetrics[] | null = readable.length

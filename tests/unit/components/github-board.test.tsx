@@ -6,10 +6,10 @@ import { describe, expect, it } from 'vitest';
 import GithubBoard, { GITHUB_BOARD_REFRESH_MS, GITHUB_BOARD_URL, GithubBoardContent, niceMax } from '@/components/features/mission-control/github-board';
 import type { IGithubBoardContentProps } from '@/components/features/mission-control/github-board';
 import {
-  aedtDay, closeTimeText, durationStatText, durationText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
+  OLD_STAT_TEXT, aedtDay, closeTimeText, durationStatText, durationText, inProgressText, medianCellText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel, windowLabel,
 } from '@/components/features/mission-control/github-board-model';
 import { windowMetrics } from '@/lib/github-board/metrics';
-import type { IGithubBoard, IGithubBoardResponse, IGithubItemRow, IGithubRepoBoard } from '@/types/github-board';
+import type { IGithubBoard, IGithubBoardResponse, IGithubDurationStat, IGithubItemRow, IGithubRepoBoard, IGithubWindowMetrics } from '@/types/github-board';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -80,6 +80,18 @@ describe('GitHub board words', () => {
     expect(durationText(3 * HOUR + 5 * 60_000)).toBe('3h 05m');
     expect(durationStatText({ count: 169, medianMs: 3 * HOUR, p90Ms: 9 * HOUR })).toBe('median 3h 00m · p90 9h 00m (exact: all 169)');
     expect(durationStatText({ count: 0, medianMs: null, p90Ms: null })).toBe('none in the window');
+  });
+
+  it('a stat from a version 1 cache file (sampled: no count) is not available, never "exact: all undefined" (review r4)', () => {
+    const v1 = { sampleSize: 18, ofTotal: 173, medianMs: 3 * HOUR, p90Ms: 9 * HOUR } as unknown as IGithubDurationStat;
+    expect(durationStatText(v1)).toBe(OLD_STAT_TEXT);
+    expect(OLD_STAT_TEXT).toBe('not available: from a read before exact durations; the next read replaces it');
+    expect(medianCellText(v1)).toBe('—');
+    expect(medianCellText({ count: 3, medianMs: HOUR, p90Ms: HOUR })).toBe('1h 00m');
+    const old = (w: IGithubWindowMetrics): IGithubWindowMetrics => ({ ...w, timeToMerge: v1, timeToCloseIssue: v1 });
+    const t = text(render({ response: { board: boardOf({ repos: [repo({ windows: windows(329, 265).map(old) })], totals: windows(329, 265).map(old) }), watchVersion: 3 } }));
+    expect(t).not.toContain('undefined');
+    expect(t).toContain(OLD_STAT_TEXT);
   });
 
   it('the read age: in progress, read with its age in AEDT, stale after a failed read, failed before any read', () => {

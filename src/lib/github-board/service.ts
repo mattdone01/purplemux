@@ -5,7 +5,7 @@ import { aedtTime } from '@/components/features/mission-control/board-model';
 import { runGhApi } from '@/lib/gh-api';
 import type { TGhResult } from '@/lib/gh-api';
 import { GITHUB_OWNER_LOGIN_KEY, GITHUB_WATCH_REPOS_KEY, parseOwnerLogin, parseWatchedRepos } from '@/lib/github-board/config';
-import { CONNECTIONS_PER_REQUEST, applyPages, endedOf, mergeEnded, pageRequest, planEndedRead, storeFrom } from '@/lib/github-board/exact';
+import { CONNECTIONS_PER_REQUEST, applyPages, endedOf, listFailures, mergeEnded, pageRequest, planEndedRead, storeFrom } from '@/lib/github-board/exact';
 import type { TEndedStore } from '@/lib/github-board/exact';
 import { GithubReadError, parseBoardAnswers, readableRepos } from '@/lib/github-board/parse';
 import type { IGraphqlAnswer, TParsedBoard } from '@/lib/github-board/parse';
@@ -133,7 +133,8 @@ export class GithubBoardService {
       if (isCache(parsed)) {
         this.cache = parsed;
         this.ended = storeFrom(parsed.ended);
-        this.nextReadAt = parsed.readAt + REFRESH_MS;
+        // A version 1 file holds sampled durations: serve it, and read at once so they last only one read (review r4).
+        this.nextReadAt = parsed.version === 1 ? this.deps.now() : parsed.readAt + REFRESH_MS;
       } else {
         log.warn(`${this.deps.cacheFile()} is not a GitHub board; it is ignored until the next read replaces it`);
       }
@@ -204,13 +205,19 @@ export class GithubBoardService {
       for (let open = cursors.filter((c) => !c.done); open.length; open = cursors.filter((c) => !c.done)) {
         const asked = open.slice(0, CONNECTIONS_PER_REQUEST);
         const outcome = answerOf(await run.request(pageRequest(asked)));
-        if ('error' in outcome) return fail(outcome.error);
+        if ('error' in outcome) {
+          // Keep what finished, so the retry reads only what did not (review r4); it is saved with the next good read.
+          this.ended = mergeEnded(this.ended, cursors, started, false);
+          return fail(outcome.error);
+        }
         applyPages(asked, outcome.answer);
       }
-      ended = mergeEnded(this.ended, cursors, started);
-      parsed = parseBoardAnswers(answers, plan, (repo) => endedOf(ended, repo));
+      ended = mergeEnded(this.ended, cursors, started, true);
+      const failures = listFailures(cursors);
+      parsed = parseBoardAnswers(answers, plan, (repo) => endedOf(ended, repo), (repo) => failures.get(repo.toLowerCase()) ?? null);
       log.info(`read GitHub: ${run.count()} requests, ${Math.round(run.spentMs() / 1000)} s of requests, `
-        + `${Math.round((this.deps.now() - started) / 1000)} s in all; ${cursors.filter((c) => c.full).length} of ${cursors.length} lists read whole`);
+        + `${Math.round((this.deps.now() - started) / 1000)} s in all; ${cursors.filter((c) => c.full).length} of ${cursors.length} lists read whole`
+        + `${failures.size ? `; failed: ${[...failures.values()].join('; ')}` : ''}`);
     } catch (err) {
       if (err instanceof GithubReadError) return fail({ code: 'other', message: err.message, retryAt: null });
       throw err;

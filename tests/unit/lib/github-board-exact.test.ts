@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { GithubReadError } from '@/lib/github-board/errors';
 import {
-  FULL_READ_MS, KEEP_MS, MAX_PAGES, OVERLAP_MS, PAGE_SIZE, applyPages, endedOf, mergeEnded, pageRequest, planEndedRead, storeFrom,
+  FULL_READ_MS, KEEP_MS, MAX_PAGES, OVERLAP_MS, PAGE_SIZE, applyPages, endedOf, listFailures, mergeEnded, pageRequest, planEndedRead, storeFrom,
 } from '@/lib/github-board/exact';
 import type { IEndedCursor, IEndedItem, TEndedStore } from '@/lib/github-board/exact';
 
@@ -84,18 +83,34 @@ describe('reading pages', () => {
     expect(cursors[0].done).toBe(true);
   });
 
-  it('an error on a connection, a page with no nodes, or an item with no times fails the read: a figure is exact or absent', () => {
-    expect(() => applyPages(fresh(), { data: { c0: null }, errors: [{ path: ['c0'], message: 'Something went wrong' }] }))
-      .toThrow(new GithubReadError('GitHub could not answer the merged pull requests of a/b: Something went wrong'));
-    expect(() => applyPages(fresh(), { data: { c0: { pullRequests: null } } })).toThrow('GitHub sent no page of the merged pull requests of a/b');
-    expect(() => applyPages(fresh(), { data: { c0: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1, createdAt: 'x' }] } } } }))
-      .toThrow('GitHub sent an item of the merged pull requests of a/b without its number or times');
+  it('an error on a connection, a page with no nodes, or an item with no times fails that list only, with the reason (review r4)', () => {
+    const failOf = (answer: Parameters<typeof applyPages>[1]) => {
+      const cursors = fresh();
+      applyPages(cursors, answer);
+      return cursors[0];
+    };
+    expect(failOf({ data: { c0: null }, errors: [{ path: ['c0'], message: 'Something went wrong' }] }))
+      .toMatchObject({ done: true, items: [], error: 'GitHub could not answer the merged pull requests of a/b: Something went wrong' });
+    expect(failOf({ data: { c0: { pullRequests: null } } }).error).toBe('GitHub sent no page of the merged pull requests of a/b');
+    expect(failOf({ data: { c0: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1, createdAt: 'x' }] } } } }).error)
+      .toBe('GitHub sent an item of the merged pull requests of a/b without its number or times');
   });
 
-  it('a connection past MAX_PAGES pages fails the read and says so, never a cut figure', () => {
+  it('one list failing leaves the other lists of the same request read (review r4)', () => {
+    const cursors = planEndedRead([{ repo: 'a/b', issuesEnabled: false }, { repo: 'c/d', issuesEnabled: false }], {}, NOW);
+    applyPages(cursors, { data: { c0: null, c1: page('merged', [item(7, HOUR)], null) }, errors: [{ path: ['c0'], message: 'timed out' }] });
+    expect(cursors.map((c) => [c.repo, c.done, c.error, c.items.length])).toEqual([
+      ['a/b', true, 'GitHub could not answer the merged pull requests of a/b: timed out', 0], ['c/d', true, null, 1],
+    ]);
+    expect(listFailures(cursors)).toEqual(new Map([['a/b', 'GitHub could not answer the merged pull requests of a/b: timed out']]));
+  });
+
+  it('a connection past MAX_PAGES pages fails its list and says so, never a cut figure', () => {
     const cursors = fresh();
     cursors[0].pages = MAX_PAGES - 1;
-    expect(() => applyPages(cursors, { data: { c0: page('merged', [item(1, HOUR)], 'more') } })).toThrow(`run past ${MAX_PAGES * PAGE_SIZE} items`);
+    applyPages(cursors, { data: { c0: page('merged', [item(1, HOUR)], 'more') } });
+    expect(cursors[0]).toMatchObject({ done: true, items: [] });
+    expect(cursors[0].error).toContain(`run past ${MAX_PAGES * PAGE_SIZE} items`);
   });
 });
 
@@ -103,13 +118,13 @@ describe('merging a read into the store', () => {
   const read = (store: TEndedStore, pages: IEndedItem[][], now = NOW) => {
     const cursors = planEndedRead([{ repo: 'A/B', issuesEnabled: false }], store, now);
     pages.forEach((items, i) => applyPages(cursors, { data: { c0: page('merged', items, i + 1 < pages.length ? `p${i + 1}` : null) } }));
-    return mergeEnded(store, cursors, now);
+    return mergeEnded(store, cursors, now, true);
   };
 
   it('a full read keeps what ended in the 30 days, with its newest update and when it was read', () => {
     const store = read({}, [[item(1, HOUR), item(2, 2 * DAY)], [item(3, 29 * DAY)]]);
     expect(store['a/b'].merged).toMatchObject({ newestUpdate: NOW - HOUR, fullReadAt: NOW });
-    expect(store['a/b'].merged.items.map((i) => i.number)).toEqual([1, 2, 3]);
+    expect(store['a/b'].merged!.items.map((i) => i.number)).toEqual([1, 2, 3]);
     expect(store['a/b'].closed).toBeNull();
   });
 
@@ -124,8 +139,8 @@ describe('merging a read into the store', () => {
       { ...item(2, 3 * HOUR), updatedAt: NOW + 10 * 60_000 },
       { ...item(1, 2 * HOUR), updatedAt: NOW - 3 * HOUR },
     ], 'more') } });
-    const next = mergeEnded(first, cursors, later);
-    expect(next['a/b'].merged.items.map((i) => i.number).sort()).toEqual([1, 2, 3]);
+    const next = mergeEnded(first, cursors, later, true);
+    expect(next['a/b'].merged!.items.map((i) => i.number).sort()).toEqual([1, 2, 3]);
     expect(next['a/b'].merged).toMatchObject({ newestUpdate: NOW + 30 * 60_000, fullReadAt: NOW });
     expect(endedOf(next, 'A/B')!.merged).toHaveLength(3);
   });
@@ -135,8 +150,32 @@ describe('merging a read into the store', () => {
     const cursors = planEndedRead([{ repo: 'a/b', issuesEnabled: false }], first, NOW + 2 * HOUR);
     expect(cursors[0].full).toBe(false);
     applyPages(cursors, { data: { c0: page('merged', [], null) } });
-    expect(mergeEnded(first, cursors, NOW + 2 * HOUR)['a/b'].merged.items.map((i) => i.number)).toEqual([2]);
-    expect(mergeEnded({ ...first, 'x/y': first['a/b'] }, [], NOW)).toEqual({});
+    expect(mergeEnded(first, cursors, NOW + 2 * HOUR, true)['a/b'].merged!.items.map((i) => i.number)).toEqual([2]);
+    expect(mergeEnded({ ...first, 'x/y': first['a/b'] }, [], NOW, true)).toEqual({});
+  });
+
+  it('a list that failed keeps what was held for it, and the lists that finished are kept (review r4)', () => {
+    const held = read({}, [[item(1, HOUR)]]);
+    const cursors = planEndedRead([{ repo: 'a/b', issuesEnabled: true }], held, NOW + HOUR);
+    // merged fails; closed (first read of it) finishes.
+    applyPages(cursors, { data: { c0: null, c1: page('closed', [item(9, HOUR)], null) }, errors: [{ path: ['c0'], message: 'timed out' }] });
+    const next = mergeEnded(held, cursors, NOW + HOUR, true);
+    expect(next['a/b'].merged).toEqual(held['a/b'].merged);
+    expect(next['a/b'].closed!.items.map((i) => i.number)).toEqual([9]);
+  });
+
+  it('a request that failed mid-read keeps the lists that finished, and the repositories it did not reach (review r4)', () => {
+    const other = read({}, [[item(5, HOUR)]]);
+    const cursors = planEndedRead([{ repo: 'a/b', issuesEnabled: false }, { repo: 'c/d', issuesEnabled: false }], {}, NOW);
+    applyPages(cursors.slice(0, 1), { data: { c0: page('merged', [item(1, HOUR)], null) } });
+    // c/d's list never finished: the request for it failed.
+    const kept = mergeEnded({ 'x/y': other['a/b'] }, cursors, NOW, false);
+    expect(Object.keys(kept).sort()).toEqual(['a/b', 'c/d', 'x/y']);
+    expect(kept['a/b'].merged).toMatchObject({ fullReadAt: NOW, items: [{ number: 1 }] });
+    expect(kept['c/d'].merged).toBeNull();
+    expect(endedOf(kept, 'c/d')).toBeNull();
+    // The retry reads a/b only past its newest update, and c/d whole.
+    expect(planEndedRead([{ repo: 'a/b', issuesEnabled: false }, { repo: 'c/d', issuesEnabled: false }], kept, NOW + 60_000).map((c) => c.full)).toEqual([false, true]);
   });
 
   it('a store read back from the cache file keeps only what has the right shape; anything else is empty', () => {

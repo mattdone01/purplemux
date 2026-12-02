@@ -28,11 +28,24 @@ export const readErrorLabel = (code: string): string => own(ERROR_LABELS, code) 
 /** `3h 05m`; a duration under a minute is `<1m`. */
 export const durationText = (ms: number): string => (ms < 60_000 ? '<1m' : ageText(ms));
 
-/** `median 3h 05m · p90 9h 10m (exact: all 169)`, or `none in the window`. */
+/**
+ * A stat that does not carry the exact read's count: a board cached before it (a version 1 file still holds the
+ * sampled shape until the read that starts at load replaces it). Its figures are not served (MC-1b review r4).
+ */
+const isExact = (stat: IGithubDurationStat): boolean => typeof stat.count === 'number' && Number.isFinite(stat.count);
+
+export const OLD_STAT_TEXT = 'not available: from a read before exact durations; the next read replaces it';
+
+/** `median 3h 05m · p90 9h 10m (exact: all 169)`, `none in the window`, or not available for an old stat. */
 export const durationStatText = (stat: IGithubDurationStat): string => {
+  if (!isExact(stat)) return OLD_STAT_TEXT;
   if (stat.medianMs === null || stat.p90Ms === null) return 'none in the window';
   return `median ${durationText(stat.medianMs)} · p90 ${durationText(stat.p90Ms)} (exact: all ${stat.count})`;
 };
+
+/** A repository row's median cell: a dash when there is none, or when the stat is from a read before exact durations. */
+export const medianCellText = (stat: IGithubDurationStat): string =>
+  (!isExact(stat) || stat.medianMs === null ? '—' : durationText(stat.medianMs));
 
 export const ISSUES_OFF_TEXT = 'not available: no repository read has issues turned on';
 

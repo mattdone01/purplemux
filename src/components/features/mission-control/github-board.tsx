@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { aedtTime, ageText } from '@/components/features/mission-control/board-model';
 import {
-  aedtDay, closeTimeText, durationStatText, durationText, flowText, inProgressText, inProgressTotal, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
+  aedtDay, closeTimeText, durationStatText, flowText, inProgressText, inProgressTotal, medianCellText, netText, readAgeText, readErrorLabel, repoStateLabel, waitReasonLabel,
   windowLabel, windowOf,
 } from '@/components/features/mission-control/github-board-model';
 import { IDLE_FLAG_MS, idleOf } from '@/lib/github-board/metrics';
@@ -121,7 +121,7 @@ const RepoRow = ({ repo, selectedWindow, onRemove, pending }: { repo: IGithubRep
         </>
       )}
       <td className="py-2 pr-3">{m.prsOpened} / {m.prsMerged} / {m.prsClosedUnmerged}</td>
-      <td className="py-2 pr-3">{m.timeToMerge.medianMs === null ? '—' : durationText(m.timeToMerge.medianMs)}</td>
+      <td className="py-2 pr-3">{medianCellText(m.timeToMerge)}</td>
       <td className="py-2 pr-3">{repo.openIssues ?? '—'} / {repo.openPrs ?? '—'}</td>
       <td className="py-2 text-right">{remove}</td>
     </tr>

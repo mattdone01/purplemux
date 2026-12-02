@@ -116,6 +116,15 @@ describe('parseBoardAnswers', () => {
     expect(noClosed.repos[0]).toMatchObject({ state: 'failed', reason: 'the exact read of the issues NomuPay/treasury-management closed did not run' });
   });
 
+  it('a list of the exact read that failed fails its repository with the reason; the others stay, and totals leave it out (review r4)', () => {
+    const reason = 'GitHub could not answer the merged pull requests of NomuPay/treasury-management: Something went wrong';
+    const b = parseBoardAnswers(answers(), plan, endedOf(), (repo) => (repo === 'NomuPay/treasury-management' ? reason : null));
+    expect(b.repos[0]).toMatchObject({ state: 'failed', windows: null, reason });
+    expect(b.repos[2]).toMatchObject({ repo: 'mattdone01/purplemux', state: 'data' });
+    expect(b.totalsExclude).toEqual(['NomuPay/treasury-management', 'mattdone01/purplemux-mobile']);
+    expect(b.totals).not.toBeNull();
+  });
+
   it('the repositories to page: those GitHub answered, with whether their issues are on; not a refused or failed one', () => {
     expect(readableRepos(answers(), plan)).toEqual([
       { repo: 'NomuPay/treasury-management', issuesEnabled: true }, { repo: 'mattdone01/purplemux', issuesEnabled: false },
