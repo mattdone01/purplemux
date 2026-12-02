@@ -6,21 +6,26 @@ import type { IPulse, IPulseHour, TPulseSourceId, TPulseStallState } from '@/typ
 
 const MINUTE_MS = 60_000;
 
-export type TBoardView = 'answers' | 'board' | 'portfolio' | 'legacy-board' | 'fleet';
+export type TBoardView = 'answers' | 'board' | 'portfolio' | 'legacy-board' | 'fleet' | 'history';
 
-const BOARD_VIEWS: readonly TBoardView[] = ['answers', 'board', 'portfolio', 'legacy-board', 'fleet'];
+const BOARD_VIEWS: readonly TBoardView[] = ['answers', 'board', 'portfolio', 'legacy-board', 'fleet', 'history'];
 
 /**
  * The Answers view is the default (owner, 1 Dec 2026, MC-1): "probably the section I use the most". `?view=board` is
- * the GitHub flow board; `?view=legacy-board` the previous owner board; an unknown view reads as the default.
+ * the GitHub flow board; `?view=legacy-board` the previous owner board; `?view=history` the Answers history
+ * (ADR-0051); `?item=<id>` opens the item page in the Answers view. An unknown view reads as the default.
  */
 export const boardViewOf = (query: { view?: string | string[]; item?: string | string[] }): TBoardView => {
   const view = Array.isArray(query.view) ? query.view[0] : query.view;
   return (BOARD_VIEWS as readonly string[]).includes(view ?? '') ? view as TBoardView : 'answers';
 };
 
-/** The nav entry a view sits under: the previous board under Board. */
-export const navViewOf = (view: TBoardView): TBoardView => (view === 'legacy-board' ? 'board' : view);
+/** The nav entry a view sits under: the previous board under Board, the history under Answers. */
+export const navViewOf = (view: TBoardView): TBoardView => {
+  if (view === 'legacy-board') return 'board';
+  if (view === 'history') return 'answers';
+  return view;
+};
 
 export const boardItemOf = (query: { item?: string | string[] }): string | null => {
   const item = Array.isArray(query.item) ? query.item[0] : query.item;

@@ -102,6 +102,8 @@ export interface IAlertSource {
   itemTitle?: string | null;
   /** Kind `attention-opened` only: the question summary a notification answers from (story 33). */
   question?: IAlertQuestion | null;
+  /** Kind `mission-reply` only: the agent's reply; its first line is the alert body (ADR-0051 §4). */
+  replyText?: string | null;
 }
 
 export type TAlertDraft = Omit<IAlert, 'id' | 'seq'>;
@@ -138,8 +140,17 @@ const titleFor = (kind: TAlertKind): string => {
     case 'attention-opened': return 'Mission Control: answer needed';
     // A NEEDS-DECISION line no Mission Control item could take, and no orchestrator can act on (ADR-0041 §2).
     case 'needs-decision': return 'Decision needed: no Mission Control item';
+    case 'mission-reply': return 'Mission Control: new reply';
   }
 };
+
+/** A `mission-reply` alert is titled with its item's title (ADR-0051 §4); every other kind with its fixed title. */
+const alertTitle = (source: IAlertSource): string =>
+  source.kind === 'mission-reply' ? cutAtWord(source.itemTitle?.trim() || titleFor(source.kind), MAX_BODY) : titleFor(source.kind);
+
+/** The reply's first non-empty line; an attachment-only reply says so. */
+const firstLineOf = (text: string | null | undefined): string | null =>
+  (text ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? null;
 
 const bodyFor = (source: IAlertSource): string => {
   switch (source.kind) {
@@ -163,6 +174,8 @@ const bodyFor = (source: IAlertSource): string => {
       return cutBody(source.itemTitle?.trim() || source.workspaceName || source.tabName || source.tabId);
     case 'needs-decision':
       return cutAtWord(source.detail || source.tabName || source.tabId, NEEDS_DECISION_MAX_BODY);
+    case 'mission-reply':
+      return cutAtWord(firstLineOf(source.replyText) ?? 'The agent replied with an attachment.', MAX_BODY);
   }
 };
 
@@ -174,10 +187,10 @@ export const alertFor = (source: IAlertSource): TAlertDraft => ({
   tabName: source.tabName,
   providerId: source.providerId,
   isOrchestrator: source.isOrchestrator,
-  title: titleFor(source.kind),
+  title: alertTitle(source),
   body: bodyFor(source),
   at: source.at,
   ...(source.kind === 'flag' && source.flag ? { flag: { ...source.flag } } : {}),
-  ...(source.kind === 'attention-opened' && source.itemId ? { itemId: source.itemId } : {}),
+  ...((source.kind === 'attention-opened' || source.kind === 'mission-reply') && source.itemId ? { itemId: source.itemId } : {}),
   ...(source.kind === 'attention-opened' && source.question ? { question: source.question } : {}),
 });

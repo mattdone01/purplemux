@@ -4,25 +4,29 @@ import Link from 'next/link';
 import { useRouter } from 'next/router';
 import type { GetServerSideProps } from 'next';
 import { AlertCircle } from 'lucide-react';
-import { Button, buttonVariants } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 import PortfolioBoard from '@/components/features/mission-control/portfolio-board';
 import GithubBoard from '@/components/features/mission-control/github-board';
 import OwnerBoard from '@/components/features/mission-control/owner-board';
 import FleetView from '@/components/features/mission-control/fleet-view';
-import { boardItemOf, boardViewOf, navViewOf } from '@/components/features/mission-control/board-model';
-import type { TBoardView } from '@/components/features/mission-control/board-model';
+import { boardItemOf, boardViewOf } from '@/components/features/mission-control/board-model';
 import { getPageShellWithTitlebarLayout } from '@/components/layout/page-shell';
 import MissionControlDashboard, {
   MissionControlDashboardSkeleton,
   MissionControlErrorState,
 } from '@/components/features/mission-control/mission-control-dashboard';
 import MissionControlNeedsYou from '@/components/features/mission-control/mission-control-needs-you';
+import MissionControlAnswerCard from '@/components/features/mission-control/mission-control-answer-card';
+import MissionHistoryPage from '@/components/features/mission-control/mission-history';
+import MissionViewNav from '@/components/features/mission-control/mission-view-nav';
+import { MissionItemPage } from '@/components/features/mission-control/mission-thread';
 import {
   adoptCurrentMissionItem,
   createMissionDraft,
   createMissionSubmissionId,
   editMissionDraft,
   isMissionDraftEmpty,
+  isMissionHumanInboxItem,
   missionDraftRequest,
   rebaseMissionDraft,
   reconcileMissionDraftWithItem,
@@ -52,12 +56,6 @@ const parseError = async (response: Response): Promise<IMissionError> => {
 const isAttentionItem = (value: IMissionError['current']): value is IMissionAttentionItem =>
   Boolean(value && 'kind' in value && 'options' in value);
 
-const VIEWS: Array<{ view: TBoardView; label: string }> = [
-  { view: 'answers', label: 'Answers' },
-  { view: 'board', label: 'Board' },
-  { view: 'portfolio', label: 'Portfolio' },
-  { view: 'fleet', label: 'Fleet & cost' },
-];
 
 const MissionControlPage = () => {
   const router = useRouter();
@@ -234,6 +232,29 @@ const MissionControlPage = () => {
         <FleetView />
       </div>
     );
+  } else if (!legacyOpen && view === 'history') {
+    content = (
+      <div className="mx-auto w-full max-w-[960px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <MissionHistoryPage />
+      </div>
+    );
+  } else if (!legacyOpen && focusItemId) {
+    // ADR-0051 §7: the item page, for an item in any state. An open item the owner answers keeps its answer card.
+    const openItem = snapshot?.items.find((item) => item.id === focusItemId && isMissionHumanInboxItem(item));
+    const answerSlot = openItem ? (
+      <MissionControlAnswerCard
+        draft={drafts[openItem.id] ?? createMissionDraft(openItem)}
+        workspaceName={snapshot?.workspaces.find((workspace) => workspace.workspaceId === openItem.workspaceId)?.name ?? openItem.workspaceId}
+        onChange={(patch) => handleDraftChange(openItem, patch)}
+        onAdoptCurrent={() => handleAdoptCurrent(openItem.id)}
+        onSubmit={() => void handleSubmit(openItem)}
+      />
+    ) : undefined;
+    content = (
+      <div className="mx-auto w-full max-w-[960px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
+        <MissionItemPage key={focusItemId} itemId={focusItemId} answerSlot={answerSlot} />
+      </div>
+    );
   } else if (!legacyOpen) {
     content = (
       <div className="mx-auto w-full max-w-[1440px] px-3 pt-5 pb-8 sm:px-5 lg:px-8">
@@ -284,16 +305,7 @@ const MissionControlPage = () => {
       <Head><title>{view === 'portfolio' ? 'Portfolio board' : 'Mission Control'} · PurpleMux</title></Head>
       <main className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-2 px-3 pt-3 sm:px-5 lg:px-8">
-          <nav aria-label="Mission Control views" className="flex gap-1">
-            {VIEWS.map((entry) => (
-              <Link key={entry.view} href={`/mission-control?view=${entry.view}`} shallow
-                className={buttonVariants({ size: 'sm', variant: !legacyOpen && navViewOf(view) === entry.view ? 'secondary' : 'ghost' })}
-                aria-current={!legacyOpen && navViewOf(view) === entry.view ? 'page' : undefined}
-                onClick={() => setLegacyOpen(false)} data-view-link={entry.view}>
-                {entry.label}
-              </Link>
-            ))}
-          </nav>
+          <MissionViewNav view={view} legacyOpen={legacyOpen} unreadReplyItems={snapshot?.unreadReplyItems} onSelect={() => setLegacyOpen(false)} />
           <Button size="sm" variant="ghost" onClick={() => setLegacyOpen((open) => !open)}>
             {legacyOpen ? 'Close Mission records' : 'Mission records'}
           </Button>

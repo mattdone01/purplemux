@@ -144,9 +144,13 @@ describe('Needs you on the Mission Control answers view', () => {
     expect(html).toMatch(/Needs you<\/h2><span[^>]*>3<\/span>/);
     expect(html).toContain('Only the owner can accept the product risk.');
     expect(html).toContain('Staged rollout');
-    for (const hidden of ['Candidate only', 'Orchestrator handles this', 'Already answered']) {
+    for (const hidden of ['Candidate only', 'Orchestrator handles this']) {
       expect(html).not.toContain(hidden);
     }
+    // ADR-0051 §7: an answered item is no card to answer; it shows once, under Recent.
+    expect(html).not.toContain('data-mission-item="answered"');
+    expect(html).toContain('data-recent-item="answered"');
+    expect(html.split('Already answered')).toHaveLength(2);
     const order = ['Acme-ledger oldest question', 'Pay older question', 'Pay newer question'].map((title) => html.indexOf(title));
     expect(order.every((position) => position > -1)).toBe(true);
     expect(order).toEqual([...order].sort((left, right) => left - right));

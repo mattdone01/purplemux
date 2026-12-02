@@ -226,6 +226,8 @@ describe('buildFcmMessage', () => {
   it('asks for high priority only when the alert needs the human\'s input', () => {
     expect(buildFcmMessage(alert('needs-input'), {}, 't').message.android.priority).toBe('high');
     expect(buildFcmMessage(alert('attention-opened'), {}, 't').message.android.priority).toBe('high');
+    // An agent's reply the owner waits on is not held back on an idle phone (MC-3 review r2).
+    expect(buildFcmMessage(alert('mission-reply'), {}, 't').message.android.priority).toBe('high');
     expect(buildFcmMessage(alert('review'), {}, 't').message.android.priority).toBe('normal');
     expect(buildFcmMessage(alert('work-stalled'), {}, 't').message.android.priority).toBe('normal');
   });

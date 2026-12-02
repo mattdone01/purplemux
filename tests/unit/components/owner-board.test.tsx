@@ -307,9 +307,16 @@ describe('Mission Control views (AC 1, AC 6)', () => {
     }
   });
 
-  it('?item=<id> opens the answers view', () => {
+  it('?item=<id> opens the item page in the answers view (ADR-0051 §7)', () => {
     const html = page({ item: 'mc-1' });
-    expect(html).toContain('id="needs-you-heading"');
+    expect(html).toContain('data-item-page="mc-1"');
+    expect(html).toMatch(/aria-current="page"[^>]*data-view-link="answers"/);
+  });
+
+  it('?view=history opens History and marks Answers in the nav', () => {
+    expect(boardViewOf({ view: 'history' })).toBe('history');
+    const html = page({ view: 'history' });
+    expect(html).toContain('data-history-page');
     expect(html).toMatch(/aria-current="page"[^>]*data-view-link="answers"/);
   });
 

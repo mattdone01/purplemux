@@ -38,6 +38,12 @@
   "autoAnswer": null,
   "lint": [],
   "changes": null,
+  "thread": {
+    "comments": 0,
+    "attachments": 0,
+    "unreadReplies": 0,
+    "lastCommentAt": null
+  },
   "createdAt": 1762124400000,
   "updatedAt": 1762135200000,
   "formatVersion": 2,

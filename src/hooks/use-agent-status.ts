@@ -12,6 +12,7 @@ import { useLayoutStore } from '@/hooks/use-layout';
 import { formatTabTitle } from '@/lib/tab-title';
 import { collectAllTabs } from '@/lib/layout-tree';
 import type { ILastEvent, INotificationAlertMessage, TStatusServerMessage } from '@/types/status';
+import { itemPageUrl } from '@/components/features/mission-control/answers-model';
 
 const RECONNECT_BASE = 1_000;
 const RECONNECT_MAX = 30_000;
@@ -50,6 +51,16 @@ export const showNotificationAlert = ({ alert }: INotificationAlertMessage): voi
       id: alert.id,
       description: alert.body,
       action: { label: 'Mission Control', onClick: () => void Router.push(MISSION_CONTROL_PATH) },
+    });
+    return;
+  }
+  // An agent replied on a Mission Control item (ADR-0051 §4): the toast opens that item's page.
+  if (alert.kind === 'mission-reply') {
+    const target = alert.itemId ? itemPageUrl(alert.itemId) : MISSION_CONTROL_PATH;
+    toast.info(alert.workspaceName ? `${alert.title} · ${alert.workspaceName}` : alert.title, {
+      id: alert.id,
+      description: alert.body,
+      action: { label: 'Open the reply', onClick: () => void Router.push(target) },
     });
     return;
   }

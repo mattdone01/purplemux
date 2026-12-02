@@ -135,7 +135,9 @@ export interface IDeployFields { deployId: string; restartAt: number; inMinutes:
  */
 export type IMissionFields =
   | { event?: 'answer'; answerId: string; workspaceId: string; readyAt: number }
-  | { event: 'bootstrap'; bootstrapKey: string; workspaceId: string };
+  | { event: 'bootstrap'; bootstrapKey: string; workspaceId: string }
+  /** ADR-0051 §4: the owner replied on an item's thread; the comment id is server-made, the item id is not typed. */
+  | { event: 'comment'; commentId: string; workspaceId: string; repliedAt: number };
 export interface IResumeFields { resumeId: string }
 /**
  * The header of a queued `tab send` (ADR-0050): server-made fields only. The body is typed below it, unchanged, and only
@@ -235,6 +237,11 @@ const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
     if (f.event === 'bootstrap') {
       const key = field('bootstrapKey', f.bootstrapKey, 'missionId');
       return { recordId: key, line: `[purplemux mission ${key}] Mission Control asks this orchestrator to reconcile — read: purplemux mission bootstrap -w ${field('workspaceId', f.workspaceId, 'workspaceId')}` };
+    }
+    if (f.event === 'comment') {
+      const commentId = field('commentId', f.commentId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      return { recordId: commentId, line: `[purplemux mission ${commentId}] the owner replied on a Mission Control item at ${time('repliedAt', f.repliedAt)} — read the item and its whole thread: purplemux mission thread ${commentId} -w ${ws}` };
     }
     if (f.event !== undefined && f.event !== 'answer') throw new InboxFieldError('inbox field event is not a mission event');
     const id = field('answerId', f.answerId, 'missionId');

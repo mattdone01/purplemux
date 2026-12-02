@@ -11,6 +11,7 @@ import { verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle
 import { getChildPids } from '@/lib/process-utils';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
+import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
 import { backOffRemoteHost, getAllPanesInfo, remoteHostBackedOff } from '@/lib/tmux';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
@@ -22,6 +23,7 @@ import {
   type IMissionDiscoveryInput,
   type IMissionDiscoveryRun,
   type IMissionDiscoveryWorkspace,
+  type IMissionSnapshotOptions,
   type MissionControlStore,
 } from '@/lib/mission-control-store';
 import type {
@@ -91,6 +93,8 @@ export interface IMissionRuntimeDeps {
   inbox: IMissionInbox;
   setInterval: (callback: () => void, ms: number) => ReturnType<typeof setInterval>;
   clearInterval: (timer: ReturnType<typeof setInterval>) => void;
+  /** Owner comments on an item's thread (ADR-0051 §4). Absent: no comment is delivered. */
+  comments?: MissionCommentDelivery;
 }
 
 /**
@@ -518,6 +522,17 @@ const defaultDeps: IMissionRuntimeDeps = {
   },
   setInterval: (callback, ms) => setInterval(callback, ms),
   clearInterval: (timer) => clearInterval(timer),
+  comments: new MissionCommentDelivery({
+    thread: () => getMissionControlStore().thread,
+    now: () => Date.now(),
+    observe: async (workspaceId, tabId) => {
+      const observed = await observeMissionTarget(workspaceId, tabId);
+      return observed.state === 'unknown' ? { unknown: observed.reason } : observed.state;
+    },
+    orchestratorTabId: async (workspaceId) => (await resolveMissionOrchestratorTarget(workspaceId))?.tabId ?? null,
+    enqueue: enqueueNotice,
+    withdraw: withdrawNotice,
+  }),
 };
 
 const heldFromItem = (item: IInboxItem | undefined): string | null => {
@@ -577,9 +592,9 @@ export class MissionControlRuntime {
     }
   }
 
-  async snapshot(workspaceId?: string): Promise<IMissionSnapshot> {
+  async snapshot(workspaceId?: string, options?: IMissionSnapshotOptions): Promise<IMissionSnapshot> {
     const views = await this.deps.workspaceViews();
-    return this.deps.getStore().snapshot(views, workspaceId);
+    return options ? this.deps.getStore().snapshot(views, workspaceId, options) : this.deps.getStore().snapshot(views, workspaceId);
   }
 
   async bootstrap(input: { bootstrapId: string; reconcile: boolean }): Promise<IMissionBootstrap> {
@@ -694,6 +709,10 @@ export class MissionControlRuntime {
     for (const pending of store.listQueuedBootstrapEntries(BOOTSTRAP_LIMIT)) {
       await this.handOffBootstrap(store, pending);
     }
+    // Contained: a failed comment pass never stops answer deliveries.
+    await this.deps.comments?.handOff().catch((error) => {
+      log.error({ err: error }, 'Mission Control comment delivery pass failed');
+    });
   }
 
   /** Claim a due answer delivery, queue its one-line notice, and leave the row waiting on the item. */
@@ -793,6 +812,9 @@ export class MissionControlRuntime {
    * last the row is claimed to `dispatching` and re-validated. `ok` means claimed for this paste.
    */
   async preflight(item: IInboxItem): Promise<{ ok: true } | { ok: false; reason: string; retry?: boolean }> {
+    if (isCommentNotice(item)) {
+      return this.deps.comments ? this.deps.comments.preflight(item) : { ok: false, reason: 'mission-record-not-waiting' };
+    }
     const store = this.deps.getStore();
     const marker = markerFor(item.id);
     const handoffs = store.listInboxHandoffs();
@@ -862,6 +884,11 @@ export class MissionControlRuntime {
       return false;
     }
     const items = new Map(all.filter((item) => item.kind === 'mission').map((item) => [item.id, item]));
+    try {
+      await this.deps.comments?.sync(items);
+    } catch (error) {
+      log.error({ err: error }, 'Mission Control comment sync failed');
+    }
 
     // Pastes the preflight allowed: settle once the inbox recorded the outcome.
     for (const [itemId, claim] of [...this.claims]) {
@@ -911,7 +938,8 @@ export class MissionControlRuntime {
       ...handoffs.bootstrapEntries.map((row) => markedItem(row.entry.reason)),
       ...this.claims.keys(),
     ].filter((id): id is string => id !== null));
-    const orphans = [...items.values()].filter((item) => item.state === 'queued' && !referenced.has(item.id));
+    // A comment notice is the comment worker's own (ADR-0051 §4): its sync settles it.
+    const orphans = [...items.values()].filter((item) => item.state === 'queued' && !referenced.has(item.id) && !isCommentNotice(item));
     if (orphans.length === 0) return true;
     const snapshot = store.snapshot();
     for (const item of orphans) {
@@ -952,6 +980,13 @@ export const rebindMissionRunsToOrchestrator = (
 
 export const getMissionSnapshot = (workspaceId?: string): Promise<IMissionSnapshot> =>
   getMissionControlRuntime().snapshot(workspaceId);
+
+/** The most closed items the owner's snapshot carries (ADR-0051 §1); older ones are read through history. */
+export const OWNER_SNAPSHOT_CLOSED_LIMIT = 20;
+
+/** The owner's slim snapshot (ADR-0051 §1): every open item and the 20 newest closed ones. The CLI read stays whole. */
+export const getMissionOwnerSnapshot = (): Promise<IMissionSnapshot> =>
+  getMissionControlRuntime().snapshot(undefined, { closedLimit: OWNER_SNAPSHOT_CLOSED_LIMIT });
 
 export const runMissionControlBootstrap = (input: {
   bootstrapId: string;

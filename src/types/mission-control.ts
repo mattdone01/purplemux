@@ -241,8 +241,112 @@ export interface IMissionAttentionItem extends Omit<IMissionQuestion, 'evidence'
   followsUp: IMissionFollowsUp | null;
   /** The item that follows this item up (ADR-0037 amendment D2); null when none. */
   followedBy: IMissionFollowedBy | null;
+  /** The reply thread's counts (ADR-0051 §1). Absent from an older server. */
+  thread?: IMissionThreadSummary;
   createdAt: number;
   updatedAt: number;
+}
+
+/** The counts of an item's reply thread (ADR-0051 §1). */
+export interface IMissionThreadSummary {
+  comments: number;
+  attachments: number;
+  /** Agent comments created after the owner's last read of the item. */
+  unreadReplies: number;
+  lastCommentAt: number | null;
+}
+
+/** A durable file on an answer or a comment (ADR-0051 §5). */
+export interface IMissionAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mime: string;
+  createdAt: number;
+  url: string;
+  /** CLI reads only: the absolute path on the server host. */
+  path?: string;
+}
+
+export type TMissionCommentAuthor = 'owner' | 'agent';
+export type TMissionCommentDeliveryState = 'pending' | 'queued' | 'delivered' | 'held';
+export type TMissionCommentRoute = 'asker' | 'orchestrator';
+
+export interface IMissionCommentDelivery {
+  state: TMissionCommentDeliveryState;
+  route: TMissionCommentRoute | null;
+  tabId: string | null;
+  reason: string | null;
+  deliveredAt: number | null;
+}
+
+/** One reply on an item's thread (ADR-0051 §4). */
+export interface IMissionComment {
+  id: string;
+  itemId: string;
+  workspaceId: string;
+  author: TMissionCommentAuthor;
+  actor: string;
+  text: string;
+  attachments: IMissionAttachment[];
+  createdAt: number;
+  /** Null on an agent comment: it is not delivered to a tab. */
+  delivery: IMissionCommentDelivery | null;
+}
+
+export interface IMissionCommentRequest {
+  submissionId: string;
+  text: string;
+  attachmentIds: string[];
+}
+
+export interface IMissionCommentResponse {
+  comment: IMissionComment;
+  replayed: boolean;
+}
+
+/** `GET /api/mission-control/items/<id>` (ADR-0051 §3). */
+export interface IMissionItemDetail {
+  schemaVersion: 1;
+  item: IMissionAttentionItem;
+  answers: IMissionAnswer[];
+  deliveries: IMissionDelivery[];
+  comments: IMissionComment[];
+  workspaceName: string | null;
+  readAt: number | null;
+}
+
+export type TMissionHistoryState = 'closed' | 'all' | 'open' | 'answered' | 'resolved' | 'cancelled';
+
+export interface IMissionHistoryQuery {
+  q: string;
+  state: TMissionHistoryState;
+  workspaceId: string | null;
+  before: string | null;
+  limit: number;
+}
+
+export interface IMissionHistoryRow {
+  id: string;
+  title: string;
+  state: TMissionItemState;
+  workspaceId: string;
+  workspaceName: string | null;
+  askedAt: number;
+  answeredAt: number | null;
+  updatedAt: number;
+  answerSummary: string | null;
+  replyCount: number;
+  attachmentCount: number;
+  unreadReplies: number;
+}
+
+/** `GET /api/mission-control/history` (ADR-0051 §2). */
+export interface IMissionHistoryResponse {
+  schemaVersion: 1;
+  rows: IMissionHistoryRow[];
+  nextCursor: string | null;
+  total: number;
 }
 
 /** One step back along a follow-up chain (ADR-0037 amendment D2, rule 5). */
@@ -303,6 +407,8 @@ export interface IMissionAnswerRequest {
   actionCompleted: boolean;
   /** Recorded in the stored request, outside its content hash; absent from an older client. */
   source?: TMissionAnswerSource;
+  /** Uploaded files this answer carries (ADR-0051 §5); absent when none. */
+  attachmentIds?: string[];
 }
 
 export interface IMissionAnswer extends Omit<IMissionAnswerRequest, 'source'> {
@@ -316,6 +422,8 @@ export interface IMissionAnswer extends Omit<IMissionAnswerRequest, 'source'> {
   itemId: string;
   actor: string;
   createdAt: number;
+  /** The files linked to this answer (ADR-0051 §5); absent from an older server. */
+  attachments?: IMissionAttachment[];
 }
 
 export interface IMissionDelivery {
@@ -468,6 +576,20 @@ export interface IMissionSnapshot {
   answersByClass?: IMissionAnswerClassCount[];
   /** ADR-0031: the rule's answers of the last 7 days, newest first, at most 100; absent from an older server. */
   autoAnswered?: IMissionAutoAnsweredItem[];
+  /** ADR-0051 §1, the human route only: every closed item in the store; the snapshot returns at most 20 of them. */
+  historyTotal?: number;
+  /** ADR-0051 §1, the human route only: items, returned or not, with an agent reply the owner did not read. */
+  unreadReplyItems?: number;
+  /**
+   * ADR-0051 §1, the human route only: every item in state `answered`, returned or not. The slim snapshot returns the
+   * answered items in motion and only some of the rest, so a client shows "N of answeredTotal", never N as the whole.
+   */
+  answeredTotal?: number;
+  /**
+   * ADR-0051 §1, the human route only: every answered item whose delivery the agent acknowledged ("Acknowledged,
+   * awaiting resolution"), returned or not. The slim snapshot cuts this list too (review r1, finding 2).
+   */
+  acknowledgedUnresolvedTotal?: number;
 }
 
 export interface IMissionEventsResponse {

@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils';
 import CoordinationPanel from '@/components/features/mission-control/coordination-panel';
 import { MissionControlDeliveryCard } from '@/components/features/mission-control/mission-control-answer-card';
 import { EmptyPanel, SectionHeading } from '@/components/features/mission-control/mission-control-needs-you';
+import { cutCountText, historyPageUrl, isCutList } from '@/components/features/mission-control/answers-model';
 import {
   formatMissionAge,
   isMissionHumanInboxItem,
@@ -451,9 +452,15 @@ const MissionControlDashboard = ({
           <div id="answer-delivery-heading">
             <SectionHeading
               title="Answer delivery"
-              count={answeredItems.length}
+              count={cutCountText(answeredItems.length, snapshot.answeredTotal)}
               description="Saved, delivered, and acknowledged are separate states."
             />
+            {isCutList(answeredItems.length, snapshot.answeredTotal) && (
+              <p className="mt-1 text-xs text-muted-foreground" data-answered-cut>
+                Showing the answers still in delivery and the newest others.{' '}
+                <a href={historyPageUrl()} className="underline underline-offset-2 hover:text-foreground">See all in History</a>
+              </p>
+            )}
           </div>
           <div className="grid min-w-0 gap-3 lg:grid-cols-2">
             {answeredItems.map((item) => {
