@@ -1,94 +1,92 @@
 import { describe, expect, it } from 'vitest';
 import {
-  IDLE_FLAG_MS, IDLE_MIN_MS, SLICE_BOUNDS_DAYS, aedtDayStarts, durationStat, idleOf, ratioText, slicesInWindow, weightedQuantile, windowMetrics,
-  windowSince,
+  IDLE_FLAG_MS, IDLE_MIN_MS, aedtDayStarts, durationStat, idleOf, quantile, ratioText, spansInWindow, windowMetrics, windowSince,
 } from '@/lib/github-board/metrics';
-import type { ISlice } from '@/lib/github-board/metrics';
+import type { IEnded, ISpan } from '@/lib/github-board/metrics';
 
 const HOUR = 3_600_000;
+const MIN = 60_000;
 const DAY = 24 * HOUR;
 const NOW = Date.UTC(2026, 11, 1, 22, 45);
 
-describe('weighted quantiles', () => {
-  const equal = (values: number[]) => values.map((value) => ({ value, weight: 1 }));
+/** n items that ended `endedAgo` before now and took `took` each. */
+const items = (n: number, took: number, endedAgo = HOUR): ISpan[] => Array.from({ length: n }, (_, k) => ({ start: NOW - endedAgo - k - took, end: NOW - endedAgo - k }));
 
-  it('equal weights give the nearest rank: the lower middle for an even median, rank ceil(0.9 n) for p90; none is null', () => {
-    expect(weightedQuantile([], 0.5)).toBeNull();
-    expect(weightedQuantile(equal([5]), 0.9)).toBe(5);
-    expect(weightedQuantile(equal([9, 1, 5]), 0.5)).toBe(5);
-    expect(weightedQuantile(equal([4, 1, 3, 2]), 0.5)).toBe(2);
-    expect(weightedQuantile(equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 0.9)).toBe(9);
-  });
-
-  it('a heavy item moves the quantile to itself; a zero weight counts for nothing', () => {
-    expect(weightedQuantile([{ value: 1, weight: 1 }, { value: 10, weight: 9 }], 0.5)).toBe(10);
-    expect(weightedQuantile([{ value: 1, weight: 0 }, { value: 10, weight: 1 }], 0.5)).toBe(10);
+describe('the nearest-rank quantile (MC-1b review r3: exact, no weights)', () => {
+  it('the lower middle for an even median, rank ceil(0.9 n) for p90, 0.9 x 10 at rank 9 not 10; none is null', () => {
+    expect(quantile([], 0.5)).toBeNull();
+    expect(quantile([5], 0.9)).toBe(5);
+    expect(quantile([1, 5, 9], 0.5)).toBe(5);
+    expect(quantile([1, 2, 3, 4], 0.5)).toBe(2);
+    expect(quantile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9)).toBe(9);
+    expect(quantile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 0.9)).toBe(10);
   });
 });
 
 describe('a window\'s issue flow', () => {
-  const base = { issuesOpened: 0, issuesClosed: 0, prsOpened: 1, prsMerged: 1, prsClosedUnmerged: 0 };
-  const sample = { merged: [] as ISlice[], closedIssues: [] as ISlice[] };
+  const counts = { issuesOpened: 0, prsOpened: 1, prsClosedUnmerged: 0 };
+  const ended = (closed: number): IEnded => ({ merged: [], closed: items(closed, HOUR) });
 
   it('329 opened vs 265 closed is a red flag at 1.24× with net +64', () => {
-    const m = windowMetrics('7d', NOW, { ...base, issuesOpened: 329, issuesClosed: 265 }, sample);
-    expect(m).toMatchObject({ openCloseRatio: 329 / 265, netChange: 64, redFlag: true, since: NOW - 7 * DAY });
+    const m = windowMetrics('7d', NOW, { ...counts, issuesOpened: 329 }, ended(265));
+    expect(m).toMatchObject({ issuesClosed: 265, openCloseRatio: 329 / 265, netChange: 64, redFlag: true, since: NOW - 7 * DAY });
     expect(ratioText(m)).toBe('329 opened vs 265 closed — 1.24×');
   });
 
   it('more closed than opened is no flag and a negative net change', () => {
-    const m = windowMetrics('24h', NOW, { ...base, issuesOpened: 3, issuesClosed: 5 }, sample);
+    const m = windowMetrics('24h', NOW, { ...counts, issuesOpened: 3 }, ended(5));
     expect(m).toMatchObject({ openCloseRatio: 0.6, netChange: -2, redFlag: false });
     expect(ratioText(m)).toBe('3 opened vs 5 closed — 0.60×');
   });
 
   it('opened with none closed is a red flag with no ratio, never a division by zero', () => {
-    const m = windowMetrics('24h', NOW, { ...base, issuesOpened: 4, issuesClosed: 0 }, sample);
+    const m = windowMetrics('24h', NOW, { ...counts, issuesOpened: 4 }, ended(0));
     expect(m).toMatchObject({ openCloseRatio: null, redFlag: true, netChange: 4 });
     expect(ratioText(m)).toBe('4 opened vs 0 closed — none closed');
   });
 
   it('none opened and none closed is no flag and no ratio', () => {
-    const m = windowMetrics('30d', NOW, base, sample);
+    const m = windowMetrics('30d', NOW, counts, ended(0));
     expect(m).toMatchObject({ openCloseRatio: null, redFlag: false, netChange: 0 });
     expect(ratioText(m)).toBe('0 opened vs 0 closed — no movement');
   });
 
   it('equal counts are not a red flag (the flag is opened > closed)', () => {
-    expect(windowMetrics('7d', NOW, { ...base, issuesOpened: 5, issuesClosed: 5 }, sample).redFlag).toBe(false);
+    expect(windowMetrics('7d', NOW, { ...counts, issuesOpened: 5 }, ended(5)).redFlag).toBe(false);
+  });
+
+  it('issues turned off: every issue field is null, never 0 or false', () => {
+    const m = windowMetrics('7d', NOW, { ...counts, issuesOpened: null }, { merged: [], closed: null });
+    expect(m).toMatchObject({ issuesOpened: null, issuesClosed: null, openCloseRatio: null, netChange: null, redFlag: null, timeToCloseIssue: null });
   });
 });
 
-describe('time to merge and time to close, from a stratified sample (review r1, finding 1)', () => {
-  const slice = (i: number, count: number, durations: number[]): ISlice => ({
-    toDaysAgo: SLICE_BOUNDS_DAYS[i], fromDaysAgo: SLICE_BOUNDS_DAYS[i + 1], count,
-    spans: durations.map((d, k) => ({ start: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 - d, end: NOW - SLICE_BOUNDS_DAYS[i] * DAY - k * 1000 })),
+describe('time to merge and time to close: every item, exact (MC-1b review r3)', () => {
+  it('a hand-computed truth: 10 merges in the window, median the 5th, p90 the 9th; the count is the merged count', () => {
+    // Took 10, 20, …, 100 min, ended 1 h ago; one more ended 31 days ago and is not in the 30 d window.
+    const merged: ISpan[] = [...[10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map((m, k) => ({ start: NOW - HOUR - k - m * MIN, end: NOW - HOUR - k })),
+      { start: NOW - 32 * DAY, end: NOW - 31 * DAY }];
+    const m = windowMetrics('30d', NOW, { issuesOpened: 0, prsOpened: 0, prsClosedUnmerged: 0 }, { merged, closed: [] });
+    expect(m.prsMerged).toBe(10);
+    expect(m.timeToMerge).toEqual({ count: 10, medianMs: 50 * MIN, p90Ms: 90 * MIN });
   });
 
-  it('eight slices: the 24 h, 7 d and 30 d windows each end on a bound', () => {
-    expect(SLICE_BOUNDS_DAYS).toEqual([0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30]);
-    const all = SLICE_BOUNDS_DAYS.slice(0, -1).map((_, i) => slice(i, 1, [HOUR]));
-    expect(slicesInWindow(all, '24h')).toHaveLength(1);
-    expect(slicesInWindow(all, '7d')).toHaveLength(3);
-    expect(slicesInWindow(all, '30d')).toHaveLength(8);
+  it('each window keeps the items that ended inside it: a busy last day sets the 24 h figure, not the 30 d one', () => {
+    const ended: IEnded = { merged: [...items(170, 2 * HOUR, HOUR), ...items(2465, HOUR, 3 * DAY)], closed: [] };
+    const counts = { issuesOpened: 0, prsOpened: 0, prsClosedUnmerged: 0 };
+    expect(windowMetrics('24h', NOW, counts, ended).timeToMerge).toEqual({ count: 170, medianMs: 2 * HOUR, p90Ms: 2 * HOUR });
+    expect(windowMetrics('30d', NOW, counts, ended).timeToMerge).toEqual({ count: 2635, medianMs: HOUR, p90Ms: HOUR });
   });
 
-  it('a busy last day does not set the 30 d median: each slice weighs what GitHub counted in it', () => {
-    // 170 merges in the last day took 2 h; 350 in each older slice took 1 h. The newest 100 alone would say 2 h.
-    const slices = [slice(0, 170, Array(30).fill(2 * HOUR)), ...[1, 2, 3, 4, 5, 6, 7].map((i) => slice(i, 350, Array(30).fill(HOUR)))];
-    expect(durationStat(slicesInWindow(slices, '24h'), 170)).toEqual({ sampleSize: 30, ofTotal: 170, medianMs: 2 * HOUR, p90Ms: 2 * HOUR });
-    expect(durationStat(slicesInWindow(slices, '30d'), 2620)).toEqual({ sampleSize: 240, ofTotal: 2620, medianMs: HOUR, p90Ms: HOUR });
-  });
-
-  it('a repository with few items is read whole and weighs its own count, not its sample size', () => {
-    const busy = slice(0, 1000, Array(30).fill(HOUR));
-    const quiet = slice(0, 5, Array(5).fill(10 * HOUR));
-    expect(durationStat([busy, quiet], 1005)).toMatchObject({ sampleSize: 35, medianMs: HOUR, p90Ms: HOUR });
+  it('the window boundary: an item that ended exactly at its start is in, one ms earlier is out, one after now is out', () => {
+    const since = windowSince('30d', NOW);
+    const spans: ISpan[] = [{ start: since - HOUR, end: since }, { start: since - HOUR, end: since - 1 }, { start: NOW, end: NOW + 1 }];
+    expect(spansInWindow(spans, '30d', NOW)).toEqual([spans[0]]);
   });
 
   it('no item is none; an item that ended before it started counts as zero, never negative', () => {
-    expect(durationStat([], 0)).toEqual({ sampleSize: 0, ofTotal: 0, medianMs: null, p90Ms: null });
-    expect(durationStat([{ toDaysAgo: 0, fromDaysAgo: 1, count: 1, spans: [{ start: NOW, end: NOW - HOUR }] }], 1).medianMs).toBe(0);
+    expect(durationStat([])).toEqual({ count: 0, medianMs: null, p90Ms: null });
+    expect(durationStat([{ start: NOW, end: NOW - HOUR }]).medianMs).toBe(0);
   });
 });
 

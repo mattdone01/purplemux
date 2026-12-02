@@ -1,5 +1,6 @@
-import { SLICE_BOUNDS_DAYS, windowMetrics } from '@/lib/github-board/metrics';
-import type { ISlice, ISpan, IWindowCounts } from '@/lib/github-board/metrics';
+import { GithubReadError } from '@/lib/github-board/errors';
+import { windowMetrics } from '@/lib/github-board/metrics';
+import type { IEnded, ISpan, IWindowCounts } from '@/lib/github-board/metrics';
 import { COUNT_METRICS, IN_PROGRESS_LABELS } from '@/lib/github-board/query';
 import type { IBoardPlan, TCountMetric } from '@/lib/github-board/query';
 import { GITHUB_WINDOWS } from '@/types/github-board';
@@ -23,8 +24,7 @@ export interface IGraphqlAnswer {
   errors?: IGraphqlError[];
 }
 
-/** The read as a whole failed: nothing on the board can come from it. */
-export class GithubReadError extends Error {}
+export { GithubReadError };
 
 export type TParsedBoard = Pick<IGithubBoard, 'readAs' | 'repos' | 'totals' | 'totalsExclude' | 'waitingForMe' | 'noActivity' | 'daily'>;
 
@@ -63,19 +63,6 @@ const nodesOf = (data: Record<string, unknown>, alias: string): Record<string, u
   return nodes.filter(isRecord);
 };
 
-const spans = (data: Record<string, unknown>, alias: string, endField: string): ISpan[] =>
-  nodesOf(data, alias).flatMap((node) => {
-    const start = time(node.createdAt);
-    const end = time(node[endField]);
-    return start !== null && end !== null ? [{ start, end }] : [];
-  });
-
-/** Each slice of one kind (`sm` merged, `sc` closed): what GitHub counted in it and the items sampled. */
-const slicesOf = (data: Record<string, unknown>, alias: string, kind: 'sm' | 'sc', endField: string): ISlice[] =>
-  SLICE_BOUNDS_DAYS.slice(0, -1).map((toDaysAgo, i) => ({
-    toDaysAgo, fromDaysAgo: SLICE_BOUNDS_DAYS[i + 1], count: issueCount(data, `${alias}_${kind}${i}`), spans: spans(data, `${alias}_${kind}${i}`, endField),
-  }));
-
 /**
  * Open issues in progress: the ones labelled in progress (counted by GitHub), plus the linked ones with an open pull
  * request and no such label. Past LINKED_SIZE linked issues the rest are not checked: the count is a lower bound.
@@ -107,8 +94,8 @@ const milestoneOf = (node: Record<string, unknown>, now: number, what: string): 
 interface IRepoRead {
   board: IGithubRepoBoard;
   counts: Record<string, IWindowCounts> | null;
-  merged: ISlice[];
-  closedIssues: ISlice[];
+  merged: ISpan[];
+  closed: ISpan[] | null;
 }
 
 const emptyRepo = (repo: string, state: IGithubRepoBoard['state'], reason: string): IGithubRepoBoard => ({
@@ -117,12 +104,15 @@ const emptyRepo = (repo: string, state: IGithubRepoBoard['state'], reason: strin
 });
 
 const countsOf = (data: Record<string, unknown>, alias: string): Record<string, IWindowCounts> => {
-  const field: Record<TCountMetric, keyof IWindowCounts> = { io: 'issuesOpened', ic: 'issuesClosed', po: 'prsOpened', pm: 'prsMerged', pu: 'prsClosedUnmerged' };
+  const field: Record<TCountMetric, keyof IWindowCounts> = { io: 'issuesOpened', po: 'prsOpened', pu: 'prsClosedUnmerged' };
   return Object.fromEntries(GITHUB_WINDOWS.map((w) => [w, Object.fromEntries(COUNT_METRICS.map((m) => [field[m], issueCount(data, `${alias}_${m}_${w}`)])) as unknown as IWindowCounts]));
 };
 
-const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias: string, repo: string, plan: IBoardPlan, readAs: string): IRepoRead => {
-  const failed = (board: IGithubRepoBoard): IRepoRead => ({ board, counts: null, merged: [], closedIssues: [] });
+const readRepo = (
+  data: Record<string, unknown>, errors: IGraphqlError[], alias: string, repo: string, plan: IBoardPlan, readAs: string, ended: IEnded | null,
+  listFailure: string | null,
+): IRepoRead => {
+  const failed = (board: IGithubRepoBoard): IRepoRead => ({ board, counts: null, merged: [], closed: null });
   const probeError = errors.find((e) => e.path?.[0] === alias);
   if (probeError) {
     if (probeError.type === 'FORBIDDEN') return failed(emptyRepo(repo, 'refused', `GitHub refused ${readAs} a read of ${repo}: ${probeError.message}`));
@@ -133,12 +123,18 @@ const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias:
   }
   const searchError = errors.find((e) => typeof e.path?.[0] === 'string' && (e.path[0] as string).startsWith(`${alias}_`));
   if (searchError) return failed(emptyRepo(repo, 'failed', `GitHub could not answer one of its searches (${searchError.path![0]}): ${searchError.message}`));
+  // One of its exact lists failed: this repository's row says why; the others are served (review r4).
+  if (listFailure !== null) return failed(emptyRepo(repo, 'failed', listFailure));
   try {
     const probe = at(data, alias);
-    const counts = countsOf(data, alias);
-    const merged = slicesOf(data, alias, 'sm', 'mergedAt');
-    const closedIssues = slicesOf(data, alias, 'sc', 'closedAt');
     const issuesEnabled = probe.hasIssuesEnabled !== false;
+    const read = countsOf(data, alias);
+    // A repository with issues turned off answers 0 to every issue search: absent, not zero (MC-1b).
+    const counts = issuesEnabled ? read : Object.fromEntries(Object.entries(read).map(([w, c]) => [w, { ...c, issuesOpened: null }]));
+    if (!ended) throw new Missing(`the exact read of what ${repo} merged and closed did not run`);
+    const merged = [...ended.merged];
+    const closed = issuesEnabled && ended.closed ? [...ended.closed] : null;
+    if (issuesEnabled && !closed) throw new Missing(`the exact read of the issues ${repo} closed did not run`);
     const inProgress = issuesEnabled ? inProgressOf(data, alias) : null;
     const milestones = probe.milestones;
     const milestoneNodes = isRecord(milestones) && Array.isArray(milestones.nodes) ? milestones.nodes.filter(isRecord) : null;
@@ -149,24 +145,33 @@ const readRepo = (data: Record<string, unknown>, errors: IGraphqlError[], alias:
       openPrs: total(probe, 'pullRequests', `${repo} open pull requests`),
       issuesInProgress: inProgress?.count ?? null,
       issuesInProgressAtLeast: inProgress?.atLeast ?? false,
-      windows: GITHUB_WINDOWS.map((w) => windowMetrics(w, plan.now, counts[w], { merged, closedIssues })),
+      windows: GITHUB_WINDOWS.map((w) => windowMetrics(w, plan.now, counts[w], { merged, closed })),
       milestones: milestoneNodes.map((node) => milestoneOf(node, plan.now, `${repo} milestone`)),
       milestonesMore: Math.max(0, num(milestones.totalCount, `${repo} milestones`) - milestoneNodes.length),
     };
-    return { board, counts, merged, closedIssues };
+    return { board, counts, merged, closed };
   } catch (err) {
     if (err instanceof Missing) return failed(emptyRepo(repo, 'failed', err.message));
     throw err;
   }
 };
 
+/** The repositories summed; the issue counts of those with issues on only, null when none has them on. */
 const sumCounts = (reads: IRepoRead[], window: string): IWindowCounts => {
-  const sum: IWindowCounts = { issuesOpened: 0, issuesClosed: 0, prsOpened: 0, prsMerged: 0, prsClosedUnmerged: 0 };
+  const sum: IWindowCounts = { issuesOpened: null, prsOpened: 0, prsClosedUnmerged: 0 };
   for (const read of reads) {
     const c = read.counts![window];
-    for (const key of Object.keys(sum) as (keyof IWindowCounts)[]) sum[key] += c[key];
+    if (c.issuesOpened !== null) sum.issuesOpened = (sum.issuesOpened ?? 0) + c.issuesOpened;
+    sum.prsOpened += c.prsOpened;
+    sum.prsClosedUnmerged += c.prsClosedUnmerged;
   }
   return sum;
+};
+
+/** The ended items of every repository summed; closed only from those with issues on, null when none has them on. */
+const sumEnded = (reads: IRepoRead[]): IEnded => {
+  const withIssues = reads.filter((read) => read.closed !== null);
+  return { merged: reads.flatMap((read) => read.merged), closed: withIssues.length ? withIssues.flatMap((read) => read.closed!) : null };
 };
 
 const rowOf = (node: Record<string, unknown>, reasons: TGithubWaitReason[]): IGithubItemRow | null => {
@@ -212,7 +217,8 @@ const section = <T,>(errors: IGraphqlError[], match: (alias: string) => boolean,
 };
 
 
-export const parseBoardAnswers = (answers: readonly IGraphqlAnswer[], plan: IBoardPlan): TParsedBoard => {
+/** The answers of every request as one: an error that names no alias, or an answer with no data, fails the read. */
+const joinAnswers = (answers: readonly IGraphqlAnswer[]): { data: Record<string, unknown>; errors: IGraphqlError[] } => {
   const data: Record<string, unknown> = {};
   const errors: IGraphqlError[] = [];
   for (const answer of answers) {
@@ -222,15 +228,34 @@ export const parseBoardAnswers = (answers: readonly IGraphqlAnswer[], plan: IBoa
     Object.assign(data, answer.data);
     errors.push(...(answer.errors ?? []));
   }
+  return { data, errors };
+};
+
+/**
+ * The repositories the exact read should page: each one whose probe and searches GitHub answered, with whether its
+ * issues are on. A refused or failed repository is not paged; its row says why.
+ */
+export const readableRepos = (answers: readonly IGraphqlAnswer[], plan: IBoardPlan): { repo: string; issuesEnabled: boolean }[] => {
+  const { data, errors } = joinAnswers(answers);
+  return plan.repos.flatMap(({ alias, repo }) => {
+    const errored = errors.some((e) => e.path?.[0] === alias || (typeof e.path?.[0] === 'string' && (e.path[0] as string).startsWith(`${alias}_`)));
+    const probe = Object.hasOwn(data, alias) ? data[alias] : null;
+    return errored || !isRecord(probe) ? [] : [{ repo, issuesEnabled: probe.hasIssuesEnabled !== false }];
+  });
+};
+
+export const parseBoardAnswers = (
+  answers: readonly IGraphqlAnswer[], plan: IBoardPlan, endedOf: (repo: string) => IEnded | null, listFailure: (repo: string) => string | null = () => null,
+): TParsedBoard => {
+  const { data, errors } = joinAnswers(answers);
   const viewer = data.viewer;
   const readAs = isRecord(viewer) && typeof viewer.login === 'string' ? viewer.login : 'the agent account';
 
-  const reads = plan.repos.map(({ alias, repo }) => readRepo(data, errors, alias, repo, plan, readAs));
+  const reads = plan.repos.map(({ alias, repo }) => readRepo(data, errors, alias, repo, plan, readAs, endedOf(repo), listFailure(repo)));
   const readable = reads.filter((read) => read.board.state === 'data');
-  const merged = readable.flatMap((read) => read.merged);
-  const closedIssues = readable.flatMap((read) => read.closedIssues);
+  const ended = sumEnded(readable);
   const totals: IGithubWindowMetrics[] | null = readable.length
-    ? GITHUB_WINDOWS.map((w) => windowMetrics(w, plan.now, sumCounts(readable, w), { merged, closedIssues }))
+    ? GITHUB_WINDOWS.map((w) => windowMetrics(w, plan.now, sumCounts(readable, w), ended))
     : null;
 
   return {

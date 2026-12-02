@@ -1,7 +1,7 @@
 import type { IGithubDurationStat, IGithubWindowMetrics, TGithubWindow } from '@/types/github-board';
 
-// The board's maths (MC-1), pure: the open/close ratio and its red flag, time-to-merge and time-to-close from a
-// sample, idle time, and the AEDT days the daily series counts in.
+// The board's maths (MC-1), pure: the open/close ratio and its red flag, the exact time-to-merge and time-to-close of
+// every item that ended in a window, idle time, and the AEDT days the daily series counts in.
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -15,93 +15,79 @@ export const IDLE_MIN_MS = DAY_MS;
 /** A pull request idle longer than this is flagged red. */
 export const IDLE_FLAG_MS = 3 * DAY_MS;
 
-/** One sampled item: its value and how many items of its slice it stands for. */
-export interface IWeighted {
-  value: number;
-  weight: number;
-}
-
-/**
- * The weighted q-quantile: the smallest value whose cumulative weight reaches q of the total. With equal weights it
- * is the nearest-rank percentile (the lower middle item for the median of an even count).
- */
-export const weightedQuantile = (items: readonly IWeighted[], q: number): number | null => {
-  const kept = items.filter((item) => item.weight > 0);
-  if (!kept.length) return null;
-  const sorted = [...kept].sort((a, b) => a.value - b.value);
-  const target = q * sorted.reduce((sum, item) => sum + item.weight, 0);
-  let cumulative = 0;
-  for (const item of sorted) {
-    cumulative += item.weight;
-    if (cumulative >= target - 1e-9) return item.value;
-  }
-  return sorted[sorted.length - 1].value;
-};
-
+/** One item that ended in the last 30 days: when it was created and when it merged (closed). */
 export interface ISpan {
   start: number;
   end: number;
 }
 
 /**
- * The duration sample is stratified (MC-1 review r1, finding 1): each window is cut into slices by the time the item
- * ended (merged or closed), each slice is read with its own small sample, and each sampled item stands for
- * count / sampled items of its slice. The newest items alone would describe the last day of a busy repository.
- * Bounds are days before now, newest first; the 24 h, 7 d and 30 d windows each end on a bound.
+ * The nearest-rank q-quantile of ascending values: the value at rank ceil(q n), the lower middle item for the median
+ * of an even count. Rounding q n to 9 places keeps 0.9 × 10 at rank 9, not 10. None is null.
  */
-export const SLICE_BOUNDS_DAYS: readonly number[] = [0, 1, 4, 7, 11.6, 16.2, 20.8, 25.4, 30];
-
-export interface ISlice {
-  /** Days before now the slice ends at (newer edge) and starts at (older edge). */
-  toDaysAgo: number;
-  fromDaysAgo: number;
-  /** Items GitHub counted in the slice. */
-  count: number;
-  /** The sampled items. */
-  spans: ISpan[];
-}
-
-export const slicesInWindow = (slices: readonly ISlice[], window: TGithubWindow): ISlice[] =>
-  slices.filter((slice) => slice.fromDaysAgo * DAY_MS <= WINDOW_MS[window] + 1);
-
-/** The weighted median and p90 of a window's slices; `ofTotal` is what GitHub counted in the window. */
-export const durationStat = (slices: readonly ISlice[], ofTotal: number): IGithubDurationStat => {
-  const items: IWeighted[] = slices.flatMap((slice) => slice.spans.map((span) => ({
-    value: Math.max(0, span.end - span.start), weight: slice.count / slice.spans.length,
-  })));
-  return { sampleSize: items.length, ofTotal, medianMs: weightedQuantile(items, 0.5), p90Ms: weightedQuantile(items, 0.9) };
+export const quantile = (ascending: readonly number[], q: number): number | null => {
+  if (!ascending.length) return null;
+  const rank = Math.ceil(Math.round(q * ascending.length * 1e9) / 1e9);
+  return ascending[Math.min(ascending.length, Math.max(1, rank)) - 1];
 };
 
+/** The items that ended inside the window: since <= end <= now. */
+export const spansInWindow = (spans: readonly ISpan[], window: TGithubWindow, now: number): ISpan[] => {
+  const since = windowSince(window, now);
+  return spans.filter((span) => span.end >= since && span.end <= now);
+};
+
+/** The exact median and p90 of every item given; an item that ended before it started counts as zero. */
+export const durationStat = (spans: readonly ISpan[]): IGithubDurationStat => {
+  const ascending = spans.map((span) => Math.max(0, span.end - span.start)).sort((a, b) => a - b);
+  return { count: ascending.length, medianMs: quantile(ascending, 0.5), p90Ms: quantile(ascending, 0.9) };
+};
+
+/** The counts GitHub search gives for a window; merged and closed come from the exact read (IEnded). */
 export interface IWindowCounts {
-  issuesOpened: number;
-  issuesClosed: number;
+  /** Null: the repository has issues turned off, or no repository in a total has them on. */
+  issuesOpened: number | null;
   prsOpened: number;
-  prsMerged: number;
   prsClosedUnmerged: number;
 }
 
-export interface IWindowSamples {
-  /** Every slice read; the window keeps its own. */
-  merged: readonly ISlice[];
-  closedIssues: readonly ISlice[];
+/** Every item that ended in the last 30 days, read whole; closed is null when issues are turned off. */
+export interface IEnded {
+  merged: readonly ISpan[];
+  closed: readonly ISpan[] | null;
 }
 
-export const windowMetrics = (window: TGithubWindow, now: number, counts: IWindowCounts, samples: IWindowSamples): IGithubWindowMetrics => {
-  const since = windowSince(window, now);
+/** The ratio, net change and red flag; all null when the issue counts are absent (issues turned off). */
+const issueFlow = (opened: number | null, closed: number | null): Pick<IGithubWindowMetrics, 'openCloseRatio' | 'netChange' | 'redFlag'> => {
+  if (opened === null || closed === null) return { openCloseRatio: null, netChange: null, redFlag: null };
+  return { openCloseRatio: closed > 0 ? opened / closed : null, netChange: opened - closed, redFlag: opened > closed };
+};
+
+/**
+ * A window's figures. The merged and closed counts are the items of the exact read that ended in the window, so a count
+ * and its durations always agree; the issue figures are null when either issue input is absent.
+ */
+export const windowMetrics = (window: TGithubWindow, now: number, counts: IWindowCounts, ended: IEnded): IGithubWindowMetrics => {
+  const merged = spansInWindow(ended.merged, window, now);
+  const closed = ended.closed === null || counts.issuesOpened === null ? null : spansInWindow(ended.closed, window, now);
+  const issuesOpened = closed === null ? null : counts.issuesOpened;
   return {
     window,
-    since,
-    ...counts,
-    openCloseRatio: counts.issuesClosed > 0 ? counts.issuesOpened / counts.issuesClosed : null,
-    netChange: counts.issuesOpened - counts.issuesClosed,
-    redFlag: counts.issuesOpened > counts.issuesClosed,
-    timeToMerge: durationStat(slicesInWindow(samples.merged, window), counts.prsMerged),
-    timeToCloseIssue: durationStat(slicesInWindow(samples.closedIssues, window), counts.issuesClosed),
+    since: windowSince(window, now),
+    issuesOpened,
+    issuesClosed: closed === null ? null : closed.length,
+    ...issueFlow(issuesOpened, closed === null ? null : closed.length),
+    prsOpened: counts.prsOpened,
+    prsMerged: merged.length,
+    prsClosedUnmerged: counts.prsClosedUnmerged,
+    timeToMerge: durationStat(merged),
+    timeToCloseIssue: closed === null ? null : durationStat(closed),
   };
 };
 
-/** `329 opened vs 265 closed — 1.24×`. */
+/** `329 opened vs 265 closed — 1.24×`; issues turned off say so. */
 export const ratioText = (m: Pick<IGithubWindowMetrics, 'issuesOpened' | 'issuesClosed' | 'openCloseRatio'>): string => {
+  if (m.issuesOpened === null || m.issuesClosed === null) return 'issues are turned off';
   const head = `${m.issuesOpened} opened vs ${m.issuesClosed} closed`;
   if (m.openCloseRatio !== null) return `${head} — ${m.openCloseRatio.toFixed(2)}×`;
   return `${head} — ${m.issuesOpened > 0 ? 'none closed' : 'no movement'}`;
