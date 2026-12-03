@@ -990,6 +990,12 @@ note's receipt: routing status/reason, authorized sender/recipient, and its own 
 last refusal, held reason, and composer delivery time. It never includes the recipient's inbox.
 Queued notices are revalidated immediately before paste; terminal, legacy-policy-blocked, or stale
 recipient notices are dropped.
+A coordinator (its workspace's enabled orchestrator) gets one window-governed line per 10 minutes. When
+more than one recipient note line waits for it, the window types ONE line in their place (G2):
+  [purplemux notes] <n> notes wait for you behind the coordinator window: run purplemux note list --open
+  --to-me, then note show ID and note ack ID for each
+Each counted line passed its own revalidation, and each is delivered by that one line; a line refused
+there is not counted and waits for its own turn. A note's notices to its own sender are not counted.
 
 With fleet config notes.send-queue-receipt on (NR-1, ADR-0013 amendment), the receipt in the send answer,
 note show and note list --from-me also carries, while the notice waits to be typed:

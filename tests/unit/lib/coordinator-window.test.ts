@@ -280,7 +280,7 @@ describe('the inbox under a coordinator window (ruling, changes 2, 5, 6)', () =>
 // G2 fault b (measured 3 Dec): a new Scrum Master with 13 notes queued was two hours behind, one note per window. The
 // next window types ONE line that counts the queued notes and names the pull command.
 describe('the coordinator backlog line (G2 fault b)', () => {
-  const note = (world: { state: IInboxState; clock: number }, n: number, event = 'delivered') => {
+  const note = (world: { state: IInboxState; clock: number }, n: number, event: 'delivered' | 'unacked' = 'delivered') => {
     const noteId = `n-bk${String(n).padStart(6, '0')}`;
     const result = enqueueInState(world.state, {
       kind: 'note', targetWorkspaceId: WS, targetTabId: C, dedupeKey: `note:${noteId}:${event}:${C}`,
