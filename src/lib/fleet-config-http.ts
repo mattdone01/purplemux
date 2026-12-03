@@ -22,7 +22,6 @@ import { LEDGER_WAIT_REASONS } from '@/lib/ledger';
 import { leaseAuthority } from '@/lib/lease-http';
 import { createLogger } from '@/lib/logger';
 import { ownerGateValueRefusal } from '@/lib/mission-owner-gate';
-import { ROLE_NAME_MODE_KEY, roleNameModeRefusal } from '@/lib/role-holders';
 import { DELIVERY_SWITCH_KEYS, DELIVERY_SWITCH_PREFIXES } from '@/lib/delivery-switches';
 import { allowKeyTabId, checkAllowConfigValue, isAllowConfigKey } from '@/lib/tab-allowlist';
 import { POOL_MODE_KEY, POOL_TAB_PLACE_MODES, TAB_PLACE_KEY, isPoolMode, isPoolNumberKey, isTabPlaceMode, poolNumberRefusal } from '@/lib/pool';
@@ -33,6 +32,7 @@ import {
   isValidBareHostName, isValidRemoteHostName, isValidTailnetSuffix, parseCallbackAllowHosts, parseRemoteHosts, scrumMasterCallbackRefusal,
 } from '@/lib/remote-host';
 import { REMOTE_TIMEOUT_DEFAULT_MS, REMOTE_TIMEOUT_KEY, REMOTE_TIMEOUT_MAX_MS, remoteTimeoutRefusal } from '@/lib/remote-timeouts';
+import { ROLE_NAME_MODE_KEY, roleNameModeRefusal } from '@/lib/role-holders';
 
 const log = createLogger('fleet-config');
 
