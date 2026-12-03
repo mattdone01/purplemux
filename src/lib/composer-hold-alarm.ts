@@ -1,4 +1,4 @@
-import { paneAsSeen } from '@/lib/composer-readiness';
+import { paneAsSeen, readComposer } from '@/lib/composer-readiness';
 import { createLogger } from '@/lib/logger';
 import type { TPanelType } from '@/types/terminal';
 
@@ -25,9 +25,16 @@ const RULE = /^[ \t]*─{8,}[ \t]*$/;
 /** Claude Code's footer under the input box: a mode line, not a prompt. */
 const FOOTER = /^[ \t]*(?:⏵|\?[ \t]+for shortcuts)/;
 
-/** The last line a person sees on the pane, escapes, rules and footer removed; null when nothing was captured. */
+/** What a composer that holds typed text reads as: a person's draft is never copied into an alarm. */
+export const TYPED_COMPOSER_TEXT = '(text typed in the composer; not copied)';
+
+/**
+ * The last line a person sees on the pane, escapes, rules and footer removed; null when nothing was captured. A
+ * composer that holds typed text reads {@link TYPED_COMPOSER_TEXT}: it may be a person's draft.
+ */
 export const promptTextOf = (panelType: TPanelType | undefined, captured: string | null): string | null => {
   if (!captured) return null;
+  if (readComposer(panelType, captured) === 'text') return TYPED_COMPOSER_TEXT;
   const lines = paneAsSeen(panelType, captured).split('\n').map((line) => line.replace(/[\p{C}]/gu, '').trim());
   const last = [...lines].reverse().find((line) => line !== '' && !RULE.test(line) && !FOOTER.test(line));
   if (!last) return null;
@@ -81,11 +88,18 @@ export interface IComposerHoldAlarm extends IComposerHoldFiring {
   stranded: number;
 }
 
+/** What held the screen, in words: a label per refusal, and a neutral word for any other. */
+const HELD_BY: Readonly<Record<string, string>> = {
+  'interactive-prompt-active': 'an option list',
+  'composer-not-empty': 'a prompt or text in place of an empty composer',
+};
+const heldBy = (reason: string): string => (Object.hasOwn(HELD_BY, reason) ? HELD_BY[reason] : 'a screen that is not an empty composer');
+
 export const composerHoldAlarmText = (alarm: IComposerHoldAlarm): string => {
   const name = alarm.tabName ? `${alarm.tabName} (${alarm.workspaceId}/${alarm.tabId})` : `${alarm.workspaceId}/${alarm.tabId}`;
-  const prompt = alarm.prompt ? JSON.stringify(alarm.prompt) : '(prompt text not readable)';
+  const prompt = alarm.prompt ? (alarm.prompt === TYPED_COMPOSER_TEXT ? alarm.prompt : JSON.stringify(alarm.prompt)) : '(prompt text not readable)';
   const minutes = Math.round(alarm.heldForMs / 60_000);
-  return `[purplemux alarm] the composer of ${name} is held by a prompt for ${minutes} min: ${prompt}; `
+  return `[purplemux alarm] the composer of ${name} is held by ${heldBy(alarm.reason)} for ${minutes} min: ${prompt}; `
     + `${alarm.stranded} line${alarm.stranded === 1 ? '' : 's'} stranded behind it. A person must answer the prompt in that tab; purplemux does not dismiss it.`;
 };
 

@@ -3,6 +3,7 @@ import {
   COMPOSER_HOLD_ALARM_MS,
   ComposerHoldTracker,
   composerHoldAlarmText,
+  TYPED_COMPOSER_TEXT,
   promptTextOf,
   raiseComposerHoldAlarm,
   type IComposerHoldAlarm,
@@ -20,9 +21,16 @@ const FEEDBACK = 'output\n\n  Feedback draft ready\n  1 to review · 2 to send �
 describe('promptTextOf', () => {
   it('reads the last line a person sees, without rules, the footer or escapes', () => {
     expect(promptTextOf('claude-code', FEEDBACK)).toBe('1 to review · 2 to send · 0 to dismiss');
-    const framed = `output\n${'─'.repeat(20)}\n❯ draft text\n${'─'.repeat(20)}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n`;
-    expect(promptTextOf('claude-code', framed)).toBe('❯ draft text');
+    const footer = `output\n${'─'.repeat(20)}\n❯ \n${'─'.repeat(20)}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Feedback: 1 to review · 2 to send · 0 to dismiss\n`;
+    expect(promptTextOf('claude-code', footer)).toBe('Feedback: 1 to review · 2 to send · 0 to dismiss');
     expect(promptTextOf('claude-code', '\x1b[1mDo you want to proceed?\x1b[0m\n❯ 1. Yes\n  2. No\n')).toBe('2. No');
+  });
+
+  it("never copies a person's draft: a composer that holds typed text reads as typed text", () => {
+    const draft = `output\n${'─'.repeat(20)}\n❯ my private draft\n${'─'.repeat(20)}\n  ⏵⏵ bypass permissions on\n`;
+    expect(promptTextOf('claude-code', draft)).toBe(TYPED_COMPOSER_TEXT);
+    expect(composerHoldAlarmText({ workspaceId: WS, tabId: TAB, tabName: null, heldForMs: 5 * MIN, reason: 'composer-not-empty', prompt: TYPED_COMPOSER_TEXT, stranded: 2 }))
+      .not.toContain('my private draft');
   });
 
   it('is null for no capture, and cuts a long line to 120 characters', () => {
@@ -86,10 +94,12 @@ describe('raiseComposerHoldAlarm', () => {
 
   it('names the tab, the prompt text, how long and the stranded count, and says nobody dismisses it', () => {
     expect(composerHoldAlarmText(alarm)).toBe(
-      '[purplemux alarm] the composer of scrum-master-2 (ws-1/tab-sm) is held by a prompt for 7 min: "1 to review · 2 to send · 0 to dismiss"; '
+      '[purplemux alarm] the composer of scrum-master-2 (ws-1/tab-sm) is held by an option list for 7 min: "1 to review · 2 to send · 0 to dismiss"; '
       + '7 lines stranded behind it. A person must answer the prompt in that tab; purplemux does not dismiss it.',
     );
     expect(composerHoldAlarmText({ ...alarm, prompt: null, stranded: 1 })).toContain('(prompt text not readable); 1 line stranded');
+    expect(composerHoldAlarmText({ ...alarm, reason: 'composer-not-empty' })).toContain('held by a prompt or text in place of an empty composer for');
+    expect(composerHoldAlarmText({ ...alarm, reason: 'something-new' })).toContain('held by a screen that is not an empty composer for');
   });
 
   it("goes to the tab's orchestrator as one urgent alarm line", async () => {

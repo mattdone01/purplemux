@@ -910,11 +910,13 @@ stays first in its tab's queue, so notices behind it arrive in order. Closing th
 its queued and held items. Delivered, dropped and held items are kept 7 days.
 A composer held by a prompt (G2): when a tab's deliveries read a held screen (an option list or prompt,
 or a composer line that holds text or none: interactive-prompt-active, composer-not-empty) for 5 minutes,
-the inbox raises ONE alarm for that hold: an urgent "[purplemux alarm] the composer of <tab> is held by a
-prompt for N min: "<the last line on screen>"; <n> lines stranded behind it …" line to the workspace's
+the inbox raises ONE alarm for that hold: an urgent "[purplemux alarm] the composer of <tab> is held by <an
+option list | a prompt or text in place of an empty composer> for N min: "<the last line on screen>"; <n>
+lines stranded behind it …" line to the workspace's
 enabled orchestrator, or a push to the owner's devices when there is none, when the held tab is the
 orchestrator, or when the line cannot be routed. A delivery, a window deferral or a busy agent ends the
-hold; the next hold alarms again. purplemux never answers or dismisses the prompt.
+hold; the next hold alarms again. purplemux never answers or dismisses the prompt. Text typed in the
+composer (a person's draft) is never copied into the alarm: it reads "(text typed in the composer; not copied)".
 
 GET /api/cli/inbox?workspaceId=WS[&all=1]   (CLI: inbox list -w WS [--all] [--counts])
   Read scope. Queued and held items targeting WS's tabs; all=1 adds delivered and dropped. counts covers
