@@ -21,6 +21,7 @@ import { CHAIN_HOLDS_PREFIX, chainHoldsPathError } from '@/lib/chain-down-quiet'
 import { LEDGER_WAIT_REASONS } from '@/lib/ledger';
 import { leaseAuthority } from '@/lib/lease-http';
 import { createLogger } from '@/lib/logger';
+import { ownerGateValueRefusal } from '@/lib/mission-owner-gate';
 import { DELIVERY_SWITCH_KEYS, DELIVERY_SWITCH_PREFIXES } from '@/lib/delivery-switches';
 import { POOL_MODE_KEY, POOL_TAB_PLACE_MODES, TAB_PLACE_KEY, isPoolMode, isPoolNumberKey, isTabPlaceMode, poolNumberRefusal } from '@/lib/pool';
 import { currentScrumMasterSelection, sameSelection, scrumMasterSnapshot, type IScrumMasterSnapshot } from '@/lib/scrum-master-access';
@@ -288,6 +289,12 @@ const checkDeliverySwitchValue = (key: string, value: string): void => {
   if (value.trim() !== 'on' && value.trim() !== 'off') throw new FleetConfigError('config-invalid', `${key} must be on or off, got ${JSON.stringify(value)}`);
 };
 
+/** The owner gate's two keys (rule 5): `mission.opener.mode` off, warn or block; `mission.opener.owner-chat` ws-.../tab-.... */
+const checkOwnerGateValue = (key: string, value: string): void => {
+  const refusal = ownerGateValueRefusal(key, value);
+  if (refusal) throw new FleetConfigError('config-invalid', refusal);
+};
+
 /** The GitHub board's keys (MC-1): a list of owner/name, and a GitHub login. */
 const checkGithubValue = (key: string, value: string): void => {
   try {
@@ -509,6 +516,7 @@ const setChecked = async (
     checkTurnEndValue(key, value);
     checkDeliverySwitchValue(key, value);
     checkGithubValue(key, value);
+    checkOwnerGateValue(key, value);
     return setValue(s, { key, value, expectedVersion, ...(writer.reason ? { reason: writer.reason } : {}) }, writer.setter, authority.now());
   });
   const stored = valueOf(state, key)!;

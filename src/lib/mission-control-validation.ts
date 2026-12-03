@@ -148,7 +148,7 @@ const checkQuestions = (events: TParsedEvent[], minVersion: 1 | 2): IMissionEven
   const lint: IMissionEventLint[] = [];
   const checked = events.map((event) => {
     if (event.type !== 'attention.opened' && event.type !== 'attention.updated') return event;
-    const { itemId, humanReview: review, followsUp, ...question } = event.payload as typeof event.payload & { followsUp?: string };
+    const { itemId, humanReview: review, followsUp, ownerItem, ...question } = event.payload as typeof event.payload & { followsUp?: string; ownerItem?: unknown };
     // AC 3 refuses a NEW v1 question; an update of a v1 item stays v1 with lint (the store refuses a v2 -> v1 downgrade).
     const verdict = validateMissionQuestion(question, event.type === 'attention.opened' ? minVersion : 1);
     if (!verdict.ok) {
@@ -162,7 +162,14 @@ const checkQuestions = (events: TParsedEvent[], minVersion: 1 | 2): IMissionEven
       ...(event.type === 'attention.opened' ? actionReviewLint(verdict.question, review) : []),
     ];
     if (findings.length) lint.push({ eventId: event.eventId, itemId, findings });
-    return { ...event, payload: { itemId, ...verdict.question, ...(review ? { humanReview: review } : {}), ...(followsUp !== undefined ? { followsUp } : {}) } };
+    return {
+      ...event,
+      payload: {
+        itemId, ...verdict.question, ...(review ? { humanReview: review } : {}), ...(followsUp !== undefined ? { followsUp } : {}),
+        // The owner gate's own field (rule 5): checked by the gate, in its mode, never by the question validator.
+        ...(ownerItem !== undefined ? { ownerItem } : {}),
+      },
+    };
   });
   if (defects.length) {
     const refused = new Set(defects.map((entry) => entry.eventId)).size;

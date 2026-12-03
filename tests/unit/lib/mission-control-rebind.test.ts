@@ -130,6 +130,99 @@ describe('Mission Control follows an orchestrator change', () => {
     expect(w.store.snapshot().items[0]).toMatchObject({ state: 'open', humanReview: { binding: { ...successor, generation: 2 } } });
   });
 
+  // Fault c (measured 3 Dec): after a handoff, an ask with the old generation was refused with no way to learn the new
+  // one but a snapshot read, and every item kept the old orchestrator as its reviewer.
+  const reviewOf = (tabId: string, humanNeed: 'decision' | 'none' = 'decision') => (humanNeed === 'none'
+    ? { humanNeed, handling: 'Handled in the workspace.', reviewerTabId: tabId }
+    : { humanNeed, humanReason: 'Only the owner decides the rollout.', handling: 'Checked the runbook.', reviewerTabId: tabId });
+  const openReviewed = (w: ReturnType<typeof world>, itemId: string, humanNeed: 'decision' | 'none' = 'decision') => {
+    const event: TMissionProducerEvent = {
+      eventId: `event-open-${itemId}`, schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 0,
+      producerAt: START + 1, bindingGeneration: 1, type: 'attention.opened', payload: { itemId, ...question, humanReview: reviewOf(incumbent.tabId, humanNeed) },
+    };
+    w.store.applyEvents([event], new Map([[event.eventId, { resolvedIdentity: incumbent, configuredOrchestratorTabId: incumbent.tabId }]]));
+  };
+  const itemOf = (w: ReturnType<typeof world>, itemId: string) => w.store.snapshot().items.find((item) => item.id === itemId)!;
+
+  it('fault c: an ask with the old generation after a handoff is refused naming the new generation and the new orchestrator', async () => {
+    const w = world();
+    startRun(w.store);
+    w.identities.set(successor.tabId, successor);
+    await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff');
+
+    const stale: TMissionProducerEvent = {
+      eventId: 'event-old-ask', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 0,
+      producerAt: START + 1, bindingGeneration: 1, type: 'attention.opened',
+      payload: { itemId: 'item-late', ...question, humanReview: reviewOf(incumbent.tabId) },
+    };
+    let refusal: unknown;
+    try {
+      w.store.applyEvents([stale]);
+    } catch (err) {
+      refusal = err;
+    }
+    expect(refusal).toMatchObject({
+      status: 409, code: 'conflict',
+      message: 'stale or unbound orchestrator generation: the event carries generation 1; run run-a is at generation 2, bound to orchestrator tab-next',
+      current: { id: 'run-a', binding: { tabId: 'tab-next', generation: 2 } },
+    });
+  });
+
+  it('fault c: an unbound run says so and names the generation the event carried', () => {
+    const w = world();
+    startRun(w.store);
+    const db = (w.store as unknown as { database: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).database;
+    db.prepare('UPDATE runs SET binding_json = NULL WHERE id = ?').run('run-a');
+    const event: TMissionProducerEvent = {
+      eventId: 'event-unbound', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 0,
+      producerAt: START + 1, bindingGeneration: 1, type: 'attention.opened', payload: { itemId: 'item-x', ...question },
+    };
+    expect(() => w.store.applyEvents([event])).toThrowError(
+      'stale or unbound orchestrator generation: run run-a is not bound to an orchestrator (the event carries generation 1); resume it with run.resumed');
+  });
+
+  it('fault c: a handoff moves the reviewer of every open and candidate item to the new orchestrator, one audited event each', async () => {
+    const w = world();
+    startRun(w.store);
+    openReviewed(w, 'item-open');
+    openReviewed(w, 'item-candidate', 'none');
+    const before = { open: itemOf(w, 'item-open'), candidate: itemOf(w, 'item-candidate') };
+    expect(before.open.state).toBe('open');
+    expect(before.candidate.state).toBe('candidate');
+    w.identities.set(successor.tabId, successor);
+
+    const events = await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff');
+
+    for (const id of ['item-open', 'item-candidate']) {
+      const item = itemOf(w, id);
+      expect(item.humanReview).toMatchObject({ reviewerTabId: 'tab-next', binding: { ...incumbent, generation: 1 } });
+      expect(item.revision).toBe(id === 'item-open' ? before.open.revision : before.candidate.revision);
+    }
+    const moved = w.store.eventsAfter(0, 200).events.filter((event) => event.type === 'attention.reviewer-moved');
+    expect(moved).toHaveLength(2);
+    expect(moved.map((event) => event.payload)).toEqual(expect.arrayContaining(['item-open', 'item-candidate'].map((itemId) => ({
+      itemId, cause: 'handoff', fromTabId: 'tab-old', toTabId: 'tab-next', generation: 2, actor: 'system:orchestration',
+    }))));
+    expect(events.map((event) => event.type)).toEqual(['run.rebound', 'attention.reviewer-moved', 'attention.reviewer-moved']);
+
+    expect(await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff')).toEqual([]);
+    expect(w.store.eventsAfter(0, 200).events.filter((event) => event.type === 'attention.reviewer-moved')).toHaveLength(2);
+  });
+
+  it('fault c: a closed item keeps the reviewer it had', async () => {
+    const w = world();
+    startRun(w.store);
+    openReviewed(w, 'item-closed');
+    const cancel: TMissionProducerEvent = {
+      eventId: 'event-cancel', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 1,
+      producerAt: START + 2, bindingGeneration: 1, type: 'attention.cancelled', payload: { itemId: 'item-closed', reason: 'handled' },
+    };
+    w.store.applyEvents([cancel]);
+    w.identities.set(successor.tabId, successor);
+    await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff');
+    expect(itemOf(w, 'item-closed').humanReview).toMatchObject({ reviewerTabId: 'tab-old' });
+  });
+
   it('a repeated handoff to the same tab does not bump the generation again', async () => {
     const w = world();
     startRun(w.store);

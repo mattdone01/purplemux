@@ -122,6 +122,8 @@ const EXIT_HINT = Object.freeze({
 const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'invalid-request': EXIT.USAGE,
   conflict: EXIT.CONFLICT,
+  // Rule 5: Mission Control's owner gate in block mode refused the item (sender, kind, act, proof, record or party).
+  'owner-gate-refused': EXIT.CONFLICT,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
@@ -1109,9 +1111,39 @@ const missionAsk = async (rest, wsId) => {
     }
     event.payload = { ...event.payload, followsUp };
   }
+  const ownerItem = ownerItemFlags(rest);
+  if (ownerItem) {
+    if (event.payload.ownerItem !== undefined && JSON.stringify(event.payload.ownerItem) !== JSON.stringify(ownerItem)) {
+      die(`the owner-item flags differ from the draft's ownerItem ${JSON.stringify(event.payload.ownerItem)}; keep one`);
+    }
+    event.payload = { ...event.payload, ownerItem };
+  }
   const body = await postAsk(event, wsId, rest.includes('--fix'));
   for (const entry of body.followedUps || (body.followedUp ? [body.followedUp] : [])) process.stderr.write(`${followedUpLine(entry)}\n`);
+  for (const finding of body.ownerGate || []) process.stderr.write(`owner gate (warn mode; block refuses this): ${finding.message}\n`);
   return out(body);
+};
+
+// Rule 5: an item for the owner is an act (--act KIND --proof TEXT) or a question (--record ID), with --party NAME
+// when it concerns an outside party. The server's owner gate checks it; the flags only build the draft's ownerItem.
+const OWNER_ACT_KINDS = ['sign-in', 'credential', 'press', 'send-to-party', 'money-release', 'irreversible'];
+const ownerItemFlags = (rest) => {
+  const act = flagValue(rest, '--act');
+  const proof = flagValue(rest, '--proof');
+  const record = flagValue(rest, '--record');
+  const party = flagValue(rest, '--party');
+  for (const flag of ['--act', '--proof', '--record', '--party']) {
+    if (rest.includes(flag) && !flagValue(rest, flag)) die(`${flag} needs a value`);
+  }
+  if (!act && !proof && !record && !party) return null;
+  if (act && record) die('an owner item is an act (--act KIND --proof TEXT) or a question (--record ID), not both');
+  if (act || proof) {
+    if (!act || !proof) die('an act needs both --act KIND and --proof TEXT');
+    if (!OWNER_ACT_KINDS.includes(act)) die(`--act must be one of ${OWNER_ACT_KINDS.join(', ')}, got ${JSON.stringify(act)}`);
+    return { kind: 'act', act, proof, ...(party ? { party } : {}) };
+  }
+  if (!record) die('--party names the outside party of an act or a question: add --act KIND --proof TEXT, or --record ID');
+  return { kind: 'question', record, ...(party ? { party } : {}) };
 };
 
 // The answer the follow-up acknowledged (ADR-0037 amendment D2, rule 4), on one line.
@@ -1136,9 +1168,15 @@ const reshapeAsk = async (event, question, query) => {
   const { body: reshape } = await api('POST', `/api/cli/mission-control/questions/reshape?${query}`, { question });
   if (reshape.outcome === 'reshaped') {
     process.stderr.write(`--fix: the curator reshaped the draft (prompt ${reshape.promptVersion}); the original is kept in question_json.source\n`);
-    const { itemId, humanReview, followsUp } = event.payload;
-    // --fix keeps the fields beside the question (ADR-0037 amendment D2, rule 2).
-    return { ...event, payload: { itemId, ...(humanReview ? { humanReview } : {}), ...(followsUp !== undefined ? { followsUp } : {}), ...reshape.question } };
+    const { itemId, humanReview, followsUp, ownerItem } = event.payload;
+    // --fix keeps the fields beside the question (ADR-0037 amendment D2, rule 2), the owner item too (rule 5).
+    return {
+      ...event,
+      payload: {
+        itemId, ...(humanReview ? { humanReview } : {}), ...(followsUp !== undefined ? { followsUp } : {}),
+        ...(ownerItem !== undefined ? { ownerItem } : {}), ...reshape.question,
+      },
+    };
   }
   const text = Object.hasOwn(RESHAPE_OUTCOME_TEXT, reshape.outcome) ? RESHAPE_OUTCOME_TEXT[reshape.outcome](reshape) : 'the curator answered an outcome this CLI does not know';
   process.stderr.write(`--fix: ${text}\n`);
@@ -1147,7 +1185,8 @@ const reshapeAsk = async (event, question, query) => {
 
 // The question check, then the event: what `mc ask` does with a draft, and what `curator spot-check open` posts.
 const postAsk = async (event, wsId, fix) => {
-  const { itemId, humanReview, followsUp, ...question } = event.payload;
+  // The owner item (rule 5) is not a question field: the gate checks it when the event posts.
+  const { itemId, humanReview, followsUp, ownerItem: _ownerItem, ...question } = event.payload;
   const query = `workspaceId=${encodeURIComponent(wsId)}`;
   // The review rides beside the question so the check names a missing class (story 36, D6); it is not a question field.
   // So does a follow-up, with the ids the store checks it against (ADR-0037 amendment D2, rule 2).
@@ -4296,6 +4335,18 @@ Commands:
                                            the same write; it prints "follows up ID: the owner answered ..." and refuses
                                            an unanswered (exit 3), followed-up (exit 3), foreign (exit 3) or unknown
                                            (exit 7) target with nothing posted. "mc" is "mission".
+     [--act KIND --proof TEXT | --record ID] [--party NAME]
+                                           Rule 5: an item for the owner is an act or a question, stated as the
+                                           draft's ownerItem. --act sign-in|credential|press|send-to-party|
+                                           money-release|irreversible with --proof (a ticket step, link or log line
+                                           that shows it done); --record is a party record (absolute .md path on the
+                                           server host) whose last line ends "needs the owner"; --party names the
+                                           outside party (required by send-to-party; one open item per party). The
+                                           owner gate (fleet config mission.opener.mode off|warn|block, default warn;
+                                           mission.opener.owner-chat <ws>/<tab>) takes an item for the owner only
+                                           from that tab. warn: each refusal prints "owner gate (warn mode ...)" to
+                                           stderr and the item opens. block: exit 3 owner-gate-refused, nothing posted,
+                                           each line naming what was measured and what was expected
   portfolio board --workspaces WS,WS       Scoped release blockers for the explicitly selected workspaces (current manager tab and read grants)
   portfolio report -w WS --json '{...}'    Current orchestrator reports a revisioned blocker; see API guide for schema
   portfolio applied -w WS --json '{...}'   Current orchestrator records application of a routed note, not blocker resolution
@@ -4447,7 +4498,9 @@ Commands:
                                            names the tailnet: http(s)://<name>.<remote.tailnet-suffix>:<port> or
                                            http(s)://<100.64.0.0/10 address>:<port> (ADR-0047), and
                                            remote.timeout-ms.<host> for a host on remote.hosts, whole ms
-                                           5000..120000 (ADR-0047 amendment)
+                                           5000..120000 (ADR-0047 amendment). Mission Control's owner gate (rule 5,
+                                           admin token): mission.opener.mode off|warn|block (unset: warn) and
+                                           mission.opener.owner-chat <workspaceId>/<tabId>, the owner's chat
   config unset KEY [--expect-version N] [--reason TEXT]
                                            Remove a value (same authority); exit 7 when unset
   config history [KEY] [--json]            The last 200 changes: when, key, old -> new, version, who

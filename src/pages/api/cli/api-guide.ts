@@ -143,6 +143,8 @@ to an exit code through one table:
      7  not found (standing orders, ADR-0041)    so-not-found                               —
      3  refused by state (proposal, ADR-0041)    so-proposal-refused (reason duplicate,     after the state changes
                                                  open-proposal or no-orchestrator-run)
+     3  refused (Mission Control, rule 5)        owner-gate-refused                         after the item is fixed or sent
+                                                                                            from the owner's chat
      2  usage error (steer and send, story 14)   steer-reason-invalid,                      fix the command
                                                  terminal-not-command-line
      2  usage error (typed events, ADR-0043)     event-invalid,                             fix the command
@@ -2496,9 +2498,15 @@ POST /api/cli/mission-control/events?workspaceId=WS
   { "cause": "handoff" | "recover" | "replace" | "heal", "previousBinding", "binding",
     "actor": "system:orchestration" }. "heal" is the same rebind applied at server start to a
   run whose bound tab left the workspace. Events from the previous generation then return 409
-  (stale or unbound orchestrator generation). The new orchestrator reads its run ID, revision
-  and binding generation with \`purplemux mission bootstrap -w WS\` or the snapshot, and uses
-  them on its next event. The rebind waits until the new orchestrator's agent session is
+  "stale or unbound orchestrator generation: the event carries generation <old>; run <id> is at
+  generation <new>, bound to orchestrator <tab>" (the body's "current" is the run). The new
+  orchestrator uses that generation, or reads its run ID, revision and binding generation with
+  \`purplemux mission bootstrap -w WS\` or the snapshot, on its next event. The rebind also moves
+  the reviewer of each open or candidate item of the run to the new orchestrator: its
+  humanReview.reviewerTabId names the new tab (the review's binding stays the one it was made
+  under, and the item revision does not change), and the event log gains one
+  "attention.reviewer-moved" event per item with payload { "itemId", "cause", "fromTabId",
+  "toTabId", "generation", "actor": "system:orchestration" }. The rebind waits until the new orchestrator's agent session is
   known; until then the run keeps its previous binding. Repeating the handoff or recovery for
   the orchestrator already in place changes no revision and re-asserts the binding of a run
   left on another tab; when the run is already bound it changes nothing. Answers not yet
@@ -2506,6 +2514,34 @@ POST /api/cli/mission-control/events?workspaceId=WS
   held and is read with \`purplemux mission answers -w WS\`. An unbound provisional run is
   still bound by run.resumed.
   Clients must treat an event type they do not know as an opaque audit row.
+
+  Owner gate (changeover plan of 3 Dec, rule 5):
+  An item for the owner (an attention.opened that opens with a humanNeed other than "none", or
+  an attention.updated that promotes a candidate to open) is checked by the owner gate. Fleet
+  config, admin token only: mission.opener.mode = off | warn | block (unset: warn), and
+  mission.opener.owner-chat = <workspaceId>/<tabId>, the owner's chat. The rules:
+  1. sender: the request's tab is the owner's chat (a tab of another workspace never is; the
+     admin token is no tab).
+  2. kind: the payload carries ownerItem, beside the question as humanReview is:
+     {"kind":"act","act":"sign-in|credential|press|send-to-party|money-release|irreversible",
+      "proof":"<a ticket step, a link or a log line that shows it done>","party":"<outside party>"}
+     or {"kind":"question","record":"<absolute .md path of a party record on the server host>",
+      "party":"<outside party>"}. "party" is optional, except on act send-to-party. An item with
+     no ownerItem is "not classed".
+  3. record: the party record is a readable .md file (1 MiB max) whose last non-empty line ends
+     "needs the owner" (or "needs the owner: <the yes or no question>").
+  4. party: one open (or candidate) item for each outside party, across the fleet; a second is
+     refused naming the open one (case and spacing of the name are ignored).
+  warn: the item opens, the response carries "ownerGate": [{ "rule", "itemId", "eventId",
+  "measured", "expected", "message", "openItemId"? }], and the server logs each finding.
+  block: 403 { "error": "REFUSED item <id>: <rule> (<measured>; expected <expected>); ...",
+  "code": "owner-gate-refused", "ownerGate": [...], "current": <the open item of the party> }
+  and the batch writes nothing. A NEEDS-DECISION end line is checked on rule 1 only: in block
+  mode a line from any tab but the owner's chat opens no item, sends no owner push and no
+  "open it yourself" note, and the tab is told what was measured and expected
+  ("item-not-opened: owner-gate-refused"); in warn mode the would-refuse is logged. The
+  server's own producers (a standing-order proposal, a curator-filed order) are not gated.
+  \`purplemux mc ask --act KIND --proof TEXT | --record ID [--party NAME]\` builds ownerItem.
 
 Question format v2 (ADR-0037):
   attention.opened and attention.updated carry a question. A question with "formatVersion": 2 is

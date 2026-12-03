@@ -6,7 +6,41 @@ import {
 } from '@/lib/mission-control-store';
 import { NEEDS_DECISION_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX, parseMissionEventBatch } from '@/lib/mission-control-validation';
 import { readQuestionMinVersion } from '@/lib/mission-question-config';
+import { createLogger } from '@/lib/logger';
+import {
+  ownerItemRecord, readOwnerGateConfig, readPartyRecord, type IOwnerGateSender, type IPartyRecordVerdict,
+} from '@/lib/mission-owner-gate';
+import type { IMissionOwnerGateContext } from '@/lib/mission-control-store';
 import { getWorkspaceById } from '@/lib/workspace-store';
+
+const log = createLogger('mission-control-events');
+
+/**
+ * The owner gate's context of each attention event, with its party record read here (a file read is async; the store's
+ * transaction is not). An empty map when the gate is off or not asked for.
+ */
+const ownerGateContexts = async (
+  events: ReadonlyArray<{ eventId: string; type: string; payload: unknown }>,
+  gate: { sender: IOwnerGateSender | null } | undefined,
+): Promise<Map<string, IMissionOwnerGateContext>> => {
+  const contexts = new Map<string, IMissionOwnerGateContext>();
+  const attention = events.filter((event) => event.type === 'attention.opened' || event.type === 'attention.updated');
+  if (!gate || attention.length === 0) return contexts;
+  const config = await readOwnerGateConfig();
+  if (config.mode === 'off') return contexts;
+  const records = new Map<string, Promise<IPartyRecordVerdict>>();
+  await Promise.all(attention.map(async (event) => {
+    const record = ownerItemRecord((event.payload as { ownerItem?: unknown }).ownerItem);
+    if (record && !records.has(record)) records.set(record, readPartyRecord(record));
+    contexts.set(event.eventId, {
+      mode: config.mode as IMissionOwnerGateContext['mode'],
+      ownerChat: config.ownerChat,
+      sender: gate.sender,
+      ...(record ? { record: await records.get(record)! } : {}),
+    });
+  }));
+  return contexts;
+};
 
 /**
  * One batch of Mission Control producer events for one workspace: the validator (question format
@@ -22,6 +56,12 @@ export const applyMissionEventBatch = async (
     serverPrefix?: string;
     soProposals?: ReadonlyMap<string, TMissionSoProposalInput>;
     ndLines?: ReadonlyMap<string, IMissionNeedsDecisionLineInput>;
+    /**
+     * The owner gate (rule 5) for a tab's own events: the sender is the request's tab. Absent for a server producer's
+     * events (a standing-order proposal, a curator-filed order): the server opens those under their own rules, and the
+     * NEEDS-DECISION opener checks its sender itself.
+     */
+    ownerGate?: { sender: IOwnerGateSender | null };
   } = {},
 ) => {
   const questionMinVersion = await readQuestionMinVersion();
@@ -51,6 +91,7 @@ export const applyMissionEventBatch = async (
   const configuredOrchestratorTabId = needsReviewAuthority
     ? (await getWorkspaceById(workspaceId))?.orchestration?.orchestratorTabId ?? null
     : null;
+  const gates = await ownerGateContexts(events.filter((event) => unreplayed.has(event.eventId)), options.ownerGate);
   const authorities = new Map<string, IMissionEventAuthority>();
   for (const event of events) {
     if (!unreplayed.has(event.eventId)) continue;
@@ -58,6 +99,7 @@ export const applyMissionEventBatch = async (
       resolvedIdentity: identities.get(event.eventId) ?? null,
       configuredOrchestratorTabId,
       opener: event.type === 'attention.opened' ? opener : null,
+      ownerGate: gates.get(event.eventId) ?? null,
     });
   }
   // The alert rule needs each touched item's state before this batch (story 33: candidate -> open alerts
@@ -69,6 +111,10 @@ export const applyMissionEventBatch = async (
   // A NEEDS-DECISION line record rides only the server opener's own events (story PM-2).
   const ndLines = options.serverPrefix === NEEDS_DECISION_EVENT_PREFIX && options.ndLines ? options.ndLines : undefined;
   const applied = store.applyEvents(events, authorities, { questionMinVersion, soProposals, ndLines });
+  // Warn mode (rule 5): each refusal the gate would make in block mode is logged here and returned to the sender.
+  for (const finding of applied.ownerGate ?? []) {
+    log.warn({ workspaceId, itemId: finding.itemId, rule: finding.rule, sender: options.ownerGate?.sender ?? null }, `owner gate (warn, would refuse): ${finding.message}`);
+  }
   // An item that first becomes owner-visible alerts once (ADR-0032 channels), a server-opened one too; a replayed event never does.
   void alertOpenedAttention({ events: applied.events, fresh: unreplayed, openerTabId: opener?.tabId ?? null, previousStates });
   // An ask the owner must approve or decide, a server-opened NEEDS-DECISION one too, is matched against the standing

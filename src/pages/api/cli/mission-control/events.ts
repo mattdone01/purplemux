@@ -35,7 +35,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       && caller.identity !== 'none'
       ? { tabId: caller.tabId, identity: caller.identity }
       : null;
-    return res.status(200).json(await applyMissionEventBatch(workspaceId, body?.events, opener));
+    // The owner gate (rule 5): the sender is the request's own tab, whatever kind of event it sends.
+    const sender = !caller.admin && caller.tabId && caller.workspaceId === workspaceId
+      ? { workspaceId, tabId: caller.tabId, identity: caller.identity }
+      : { workspaceId, tabId: null, identity: caller.admin ? 'admin' : null };
+    return res.status(200).json(await applyMissionEventBatch(workspaceId, body?.events, opener, { ownerGate: { sender } }));
   } catch (error) {
     sendMissionError(res, error);
   }

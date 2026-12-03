@@ -207,6 +207,8 @@ describe('Mission Control agent authorization', () => {
       resolvedIdentity: { tabId: 'tab-a', providerId: 'codex', sessionId: 'session-a', runtimeGeneration: 'runtime-a' },
       configuredOrchestratorTabId: 'tab-a',
       opener: null,
+      // Rule 5: the owner gate rides every attention event of the route; unset config reads warn with no owner chat.
+      ownerGate: { mode: 'warn', ownerChat: null, sender: { workspaceId: 'ws-a', tabId: null, identity: null } },
     });
     expect(state.body).toMatchObject({ humanInboxPolicy: { version: 1, legacyReviewPending: 0 } });
   });

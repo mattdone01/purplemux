@@ -5,6 +5,7 @@ import type {
   IMissionItemOpener, IMissionNeedsDecisionLineInput, IMissionNeedsDecisionTabItem, IMissionOpenRunBinding,
 } from '@/lib/mission-control-store';
 import { NEEDS_DECISION_EVENT_PREFIX } from '@/lib/mission-control-validation';
+import { senderFinding, type IOwnerGateConfig, type IOwnerGateFinding } from '@/lib/mission-owner-gate';
 import {
   buildNeedsDecisionQuestion, isNeedsDecisionLine, needsDecisionAsks, needsDecisionIsNew, needsDecisionText, withoutNewMark,
 } from '@/lib/needs-decision';
@@ -95,6 +96,11 @@ export type TNeedsDecisionOutcome =
   | { opened: false; reason: 'not-needs-decision' }
   /** The line asks nothing: no `?` after the marker (D28). No item, no push, no orchestrator note to open one. */
   | { opened: false; reason: 'no-question' }
+  /**
+   * The owner gate in block mode (rule 5): only the owner's chat opens an item for the owner. No item, no push and no
+   * note to the orchestrator to open it: the gate refuses the item, not the route.
+   */
+  | { opened: false; reason: 'owner-gate-refused'; itemId: string; finding: IOwnerGateFinding }
   /** `itemId` is the id the server would have used: the orchestrator is told to open that one (confirm C4, F1 (i)). */
   | { opened: false; reason: TNeedsDecisionNoItemReason; itemId: string; detail?: string };
 
@@ -112,6 +118,8 @@ export interface INeedsDecisionDeps {
   itemsOfTab: (workspaceId: string, tabId: string, lineKey: string, since: number) => IMissionNeedsDecisionTabItem[];
   /** Record a line key for an item outside an event: a reservation for a handed-out id, or a race record (story PM-2). */
   recordLine: (workspaceId: string, tabId: string, lineKey: string, textKey: string, itemId: string, markedNew: boolean) => void;
+  /** The owner gate's mode and owner chat (rule 5); absent: the gate is off. */
+  ownerGate?: () => Promise<Pick<IOwnerGateConfig, 'mode' | 'ownerChat'>>;
   apply: (
     workspaceId: string, events: unknown[], opener: IMissionItemOpener,
     options: { serverPrefix: string; ndLines?: ReadonlyMap<string, IMissionNeedsDecisionLineInput> },
@@ -396,6 +404,17 @@ const openItem = async (
   // The same question, still open from any opener: the worker's repeat, or the orchestrator's item from the note.
   const same = deps.openItemsWithIdPrefix(stop.workspaceId, `nd-${lineKey}`).at(-1);
   if (same) return { opened: false, reason: 'already-open', itemId: same };
+  // The owner gate (rule 5), before any route that reaches the owner: in block mode a refused line takes no fallback and
+  // the tab is told why; in warn mode the refusal it would make is logged and the line takes its route as before.
+  const gate = deps.ownerGate ? await deps.ownerGate() : null;
+  const finding = gate && gate.mode !== 'off'
+    ? senderFinding(gate, { workspaceId: stop.workspaceId, tabId: stop.tabId, identity: 'hook' }, itemId)
+    : null;
+  if (finding && gate?.mode === 'block') {
+    log.warn({ workspaceId: stop.workspaceId, tabId: stop.tabId, itemId }, `NEEDS-DECISION owner gate (block): ${finding.message}`);
+    return { opened: false, reason: 'owner-gate-refused', itemId, finding };
+  }
+  if (finding) log.warn({ workspaceId: stop.workspaceId, tabId: stop.tabId, itemId }, `NEEDS-DECISION owner gate (warn, would refuse): ${finding.message}`);
   const orchestratorTabId = await deps.orchestratorTabId(stop.workspaceId);
   if (!orchestratorTabId) return { opened: false, reason: 'no-orchestrator', itemId };
   const run = deps.openRuns(stop.workspaceId).find((r) => r.binding.tabId === orchestratorTabId);
@@ -437,6 +456,8 @@ const openItem = async (
 /** What the asking tab itself is told of its line (story 36, D1); `fate` says what the server did instead. */
 export type TNeedsDecisionAskerNotice =
   | { kind: 'item'; state: 'opened' | 'already-open'; itemId: string; openIds?: string[]; newHeldBy?: INeedsDecisionNewHold }
+  /** The owner gate refused the line (rule 5, block mode): what it measured beside what it expected. */
+  | { kind: 'owner-gate-refused'; itemId: string; finding: IOwnerGateFinding }
   /** A `[new]` line held: the tab's `[new]` question `itemId` is still open (PM-2 round 2); `question` is its decision. */
   | { kind: 'held'; itemId: string; question: string }
   /** The tab's open item now asks its line (story PM-2, D50); `replaced` is the decision it asked before. */
@@ -506,6 +527,8 @@ export const needsDecisionItemNotice = (outcome: TNeedsDecisionOutcome, askerIsO
       return { kind: 'item', state: 'already-open', itemId: outcome.itemId, ...(outcome.openIds ? { openIds: outcome.openIds } : {}), ...hold };
     case 'revised':
       return { kind: 'revised', itemId: outcome.itemId, replaced: outcome.replaced, ...hold };
+    case 'owner-gate-refused':
+      return { kind: 'owner-gate-refused', itemId: outcome.itemId, finding: outcome.finding };
     case 'answered':
       return {
         kind: 'answered', itemId: outcome.itemId, answer: outcome.answer, differs: outcome.differs, question: outcome.question, askerIsOrchestrator,
@@ -519,6 +542,10 @@ export const needsDecisionItemNotice = (outcome: TNeedsDecisionOutcome, askerIsO
 export const needsDecisionAskerNotice = (notice: TNeedsDecisionAskerNotice): string => {
   if (notice.kind === 'no-question') {
     return '[needs-decision] item-not-opened: no-question. Your NEEDS-DECISION line holds no question mark after the marker, so the server opened no Mission Control item and told no one. If you need a decision, end on one line: NEEDS-DECISION: <question>? (a) <option> (b) <option>.';
+  }
+  if (notice.kind === 'owner-gate-refused') {
+    const { measured, expected } = notice.finding;
+    return `[needs-decision] item-not-opened: owner-gate-refused. Your NEEDS-DECISION line opened no Mission Control item, and nobody was told: only the owner's chat opens an item for the owner (rule 5). Measured: ${measured}. Expected: ${expected}. Take the question to your lead or a party; the owner's chat asks the owner. Its id would be ${notice.itemId}.`;
   }
   if (notice.kind === 'item') {
     const state = notice.state === 'opened' ? 'opened for the owner by the server' : 'already open for the owner';
@@ -577,6 +604,7 @@ export const needsDecisionDeps = async (): Promise<INeedsDecisionDeps> => {
     itemsOfTab: (workspaceId, tabId, lineKey, since) => getMissionControlStore().needsDecisionItemsOfTab(workspaceId, tabId, lineKey, since),
     recordLine: (workspaceId, tabId, lineKey, textKey, itemId, markedNew) =>
       getMissionControlStore().recordNeedsDecisionLine(workspaceId, tabId, lineKey, textKey, itemId, markedNew, Date.now()),
+    ownerGate: async () => (await import('@/lib/mission-owner-gate')).readOwnerGateConfig(),
     apply: (workspaceId, events, opener, options) => applyMissionEventBatch(workspaceId, events, opener, options),
   };
 };
