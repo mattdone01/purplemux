@@ -1011,6 +1011,12 @@ const cmdMission = async (args) => {
       const { body } = await api('GET', endpoint);
       const answers = body.answers.filter((answer) => !runId || answer.runId === runId);
       if (rest.includes('--unresolved')) {
+        // An older server serves no receipt, so "acknowledged and not closed" cannot be read: refuse, never an empty list.
+        const missing = answers.filter((answer) => !answer.receipt).length;
+        if (missing > 0) {
+          fail('routes-absent', `the server predates receipts: ${missing} of ${answers.length} answers carry no receipt `
+            + `(expected one on each); --unresolved needs a purplemux ${SERVER_LABEL} with mc-receipts`);
+        }
         const items = new Map(body.items.filter((item) => item.state === 'answered').map((item) => [item.id, item]));
         return out({
           workspaceId: wsId,
@@ -1129,8 +1135,14 @@ const cmdMission = async (args) => {
     if (!untilText || !tool) die('--until YYYY-MM-DD|ISO and --tool NAME are required');
     const until = missionUntil(untilText);
     if (until === null) die(`--until is ${JSON.stringify(untilText)}: give a date YYYY-MM-DD (23:59 AEDT of that day) or an ISO time with its zone`);
-    const eventId = `mission-pin-${answerId}-${shortHash(JSON.stringify([until, tool, reason]))}`.slice(0, 128);
-    const event = { ...missionEnvelope(wsId, run, item, eventId, answer.createdAt), type: 'answer.pinned', payload: { answerId, until, tool, ...(reason === null ? {} : { reason }) } };
+    // The id carries the current pin state (the latest pin or unpin), as unpin's does: pin, unpin, then the same pin
+    // is a new pin, never a silent replay of the first (review R1 r1, finding 4). A re-run before a change replays.
+    const pin = answer.receipt && answer.receipt.pin;
+    const unpinnedAt = pin ? (pin.unpinnedAt ?? null) : null;
+    const pinState = pin ? `${pin.at}-${unpinnedAt === null ? 'live' : unpinnedAt}` : 'none';
+    const eventId = `mission-pin-${answerId}-${shortHash(JSON.stringify([until, tool, reason, pinState]))}`.slice(0, 128);
+    const producerAt = pin ? (unpinnedAt ?? pin.at) : answer.createdAt;
+    const event = { ...missionEnvelope(wsId, run, item, eventId, producerAt), type: 'answer.pinned', payload: { answerId, until, tool, ...(reason === null ? {} : { reason }) } };
     return out(await missionPost(wsId, event));
   }
   if (sub === 'resolve') {
@@ -4533,7 +4545,8 @@ Commands:
                                            Read unacknowledged answers for current answered items, each with its
                                            receipt and ackCommand; your read, when your tab receives the answer, stamps
                                            it received (once). --all includes history; --unresolved lists acknowledged
-                                           answers not closed, oldest first. Neither stamps
+                                           answers not closed, oldest first (a server before receipts: exit 6, never an
+                                           empty list). Neither stamps
   mission thread ID -w WS [--json]       Print an item's question, answer and whole reply thread, oldest first, each
                                            attachment with its host path (ADR-0051). ID is an item id or the comment
                                            id a "the owner replied" notice names
@@ -4549,8 +4562,9 @@ Commands:
                                            no --receipt, "receipt owed:" prints once per answer (mission.receipt.mode
                                            off|warn|block, default warn; block refuses it). --event-id is optional
   mission pin -w WS --answer ID --until YYYY-MM-DD|ISO --tool NAME [--reason TEXT]
-                                           Hold an acknowledged answer for a tool, at most 14 days (a bare date is 23:59
-                                           AEDT); it reads pinned, not overdue. A new pin replaces the old
+                                           Hold an acknowledged answer for a tool, until at most 14 days from now (a bare
+                                           date is 23:59 AEDT that day, so the 14th day's date passes only before 23:59
+                                           now); it reads pinned, not overdue. A new pin replaces the old
   mission unpin -w WS --answer ID          End the answer's live pin
   mission resolve -w WS --item ID --resolution TEXT
                                            Resolve an answered, acknowledged item when the work is done

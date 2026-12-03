@@ -115,6 +115,14 @@ const itemFields = (itemId = 'item-a') => {
   raw.close();
   return { row, changes };
 };
+/** The answer's mark rows as stored, oldest first (review R1 r1, finding 9: the row itself, not the served receipt). */
+const marksOf = (answerId: string) => {
+  const raw = new Database(file, { readonly: true });
+  const rows = raw.prepare('SELECT event_id, kind, closed_as, tab_id, at FROM mission_answer_marks WHERE answer_id = ? ORDER BY at, rowid')
+    .all(answerId) as Array<{ event_id: string; kind: string; closed_as: string | null; tab_id: string | null; at: number }>;
+  raw.close();
+  return rows;
+};
 const refusal = (work: () => unknown): MissionControlError => {
   try {
     work();
@@ -219,10 +227,28 @@ describe('the ack and its receipt (design §2; Owner desk ask 3)', () => {
     expect(refusal(() => as(ORCH, ack(answerId, 'ack-1', 'something else'))).code).toBe('conflict');
   });
 
-  it('records no tab for the admin token', () => {
+  it('names the admin token as such, never as a tab not recorded (review R1 r1, finding 5)', () => {
     const answerId = seedAnswer();
     as({ tabId: null, identity: 'admin' }, ack(answerId, 'ack-1', 'received'));
-    expect(receipt(answerId)).toMatchObject({ receivedBy: null, acknowledgedBy: null, receipts: [{ text: 'received', tabId: null }] });
+    const admin = { tabId: null, tabName: null, identity: 'admin' };
+    expect(receipt(answerId)).toMatchObject({ receivedBy: admin, acknowledgedBy: admin, receipts: [{ text: 'received', tabId: null }] });
+  });
+
+  it('credits only the acknowledging ack: a receipt after an ack from before this epic names no tab (finding 5)', () => {
+    const answerId = seedAnswer();
+    // An ack from before the marks table: the delivery is acknowledged and no ack mark exists.
+    const raw = new Database(file);
+    raw.prepare("UPDATE deliveries SET state='acknowledged', acknowledged_at=?, updated_at=? WHERE answer_id=?").run(T0 + MIN, T0 + MIN, answerId);
+    raw.close();
+    vi.setSystemTime(T0 + 5 * MIN);
+    as(ORCH, ack(answerId, 'ack-late', 'received; applying it'));
+    expect(receipt(answerId)).toMatchObject({
+      receivedAt: T0 + MIN,
+      receivedVia: 'ack',
+      receivedBy: null,
+      acknowledgedBy: null,
+      receipts: [{ text: 'received; applying it', at: T0 + 5 * MIN, tabId: 'tab-orch' }],
+    });
   });
 });
 
@@ -288,11 +314,15 @@ describe('the close: resolvedAt for resolve, cancel and follow-up', () => {
     vi.setSystemTime(T0 + 10 * MIN);
     as(ORCH, { ...envelope('resolve-a', 2), type: 'attention.resolved', payload: { itemId: 'item-a', resolution: 'Applied' } });
     expect(receipt(resolved)).toMatchObject({ state: 'done', closedAs: 'resolved', resolvedAt: T0 + 10 * MIN });
+    expect(marksOf(resolved).filter((mark) => mark.kind === 'closed'))
+      .toEqual([{ event_id: `closed:${resolved}`, kind: 'closed', closed_as: 'resolved', tab_id: null, at: T0 + 10 * MIN }]);
 
     const cancelled = seedAnswer('item-b');
     vi.setSystemTime(T0 + 20 * MIN);
     as(ORCH, { ...envelope('cancel-b', 2), type: 'attention.cancelled', payload: { itemId: 'item-b', reason: 'Superseded' } });
     expect(receipt(cancelled)).toMatchObject({ state: 'closed', closedAs: 'cancelled', resolvedAt: T0 + 20 * MIN });
+    expect(marksOf(cancelled))
+      .toEqual([{ event_id: `closed:${cancelled}`, kind: 'closed', closed_as: 'cancelled', tab_id: null, at: T0 + 20 * MIN }]);
 
     const followed = seedAnswer('item-c');
     vi.setSystemTime(T0 + 30 * MIN);
@@ -301,6 +331,33 @@ describe('the close: resolvedAt for resolve, cancel and follow-up', () => {
     };
     store.applyEvents([follower], new Map([[follower.eventId, reviewAuthority]]));
     expect(receipt(followed)).toMatchObject({ state: 'done', closedAs: 'followed-up', resolvedAt: T0 + 30 * MIN, acknowledgedAt: T0 + 30 * MIN });
+    expect(marksOf(followed).filter((mark) => mark.kind === 'closed'))
+      .toEqual([{ event_id: `closed:${followed}`, kind: 'closed', closed_as: 'followed-up', tab_id: null, at: T0 + 30 * MIN }]);
+  });
+
+  it('an agent event id never takes a server mark key: `closed:` and `read:` ids still close and stamp (finding 8)', () => {
+    const answerId = seedAnswer();
+    // The agent names its ack with the very keys the server writes for the close and the receiver read.
+    as(ORCH, ack(answerId, `closed:${answerId}`, 'received'));
+    vi.setSystemTime(T0 + MIN);
+    as(ORCH, ack(answerId, `read:${answerId}:tab-orch`, 'second line'));
+    vi.setSystemTime(T0 + 2 * MIN);
+    as(ORCH, { ...envelope('resolve-a', 2), type: 'attention.resolved', payload: { itemId: 'item-a', resolution: 'Applied' } });
+    expect(marksOf(answerId).map((mark) => [mark.event_id, mark.kind])).toEqual([
+      [`event:closed:${answerId}`, 'ack'],
+      [`event:read:${answerId}:tab-orch`, 'ack'],
+      [`closed:${answerId}`, 'closed'],
+    ]);
+    expect(receipt(answerId)).toMatchObject({ state: 'done', closedAs: 'resolved', resolvedAt: T0 + 2 * MIN });
+  });
+
+  it('a receiver read still stamps after an agent used its key as an event id (finding 8)', () => {
+    const a = seedAnswer('item-a');
+    const b = seedAnswer('item-b');
+    as(ORCH, ack(b, `read:${a}:tab-orch`, 'received'));
+    store.pendingAnswers('ws-a', { reader: { tabId: 'tab-orch', tabName: 'Orchestrator', identity: 'launch', receiverRunIds: new Set(['run-a']) } });
+    expect(marksOf(a).map((mark) => [mark.event_id, mark.kind])).toEqual([[`read:${a}:tab-orch`, 'read']]);
+    expect(receipt(a)).toMatchObject({ state: 'received', receivedVia: 'read' });
   });
 });
 
@@ -378,7 +435,13 @@ describe('the served state over time and the totals', () => {
     const slim = store.snapshot([], undefined, { closedLimit: 20 });
     expect(receipt(b)?.state).toBe('overdue');
     expect(receipt(c)?.state).toBe('pinned');
-    expect(slim).toMatchObject({ notReceivedTotal: 1, overdueTotal: 1, pinnedTotal: 1, acknowledgedUnresolvedTotal: 1 });
+    // acknowledgedUnresolvedTotal keeps its ADR-0051 meaning (pinned included: b and c); the faces' pinned-excluded
+    // count is receivedNotDoneTotal (b only). Review R1 r1, finding 3.
+    expect(slim).toMatchObject({
+      notReceivedTotal: 1, overdueTotal: 1, pinnedTotal: 1, acknowledgedUnresolvedTotal: 2, receivedNotDoneTotal: 1,
+    });
+    expect(store.snapshot()).toMatchObject({ receivedNotDoneTotal: 1, pinnedTotal: 1 });
+    expect(store.snapshot()).not.toHaveProperty('acknowledgedUnresolvedTotal');
     expect(store.itemDetail('item-c', false)?.answers[0].receipt?.state).toBe('pinned');
   });
 

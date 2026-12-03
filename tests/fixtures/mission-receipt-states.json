@@ -316,7 +316,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 09:35 AEDT by Orchestrator (tab-orch)",
+      "label": "Received 09:35 AEDT by Orchestrator (tab-orch) · no receipt yet",
       "tone": "green"
     },
     {
@@ -346,7 +346,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 09:40 AEDT by a tab not recorded",
+      "label": "Received 09:40 AEDT by a tab not recorded · no receipt yet",
       "tone": "green"
     },
     {
@@ -384,7 +384,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 09:40 AEDT by tab-orch",
+      "label": "Received 09:40 AEDT by tab-orch · no receipt yet",
       "tone": "green"
     },
     {
@@ -422,7 +422,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 10:00 AEDT by Orchestrator (tab-orch)",
+      "label": "Received 10:00 AEDT by Orchestrator (tab-orch) · no receipt yet",
       "tone": "green"
     },
     {
@@ -757,7 +757,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 08:00 AEDT by Orchestrator (tab-orch)",
+      "label": "Received 08:00 AEDT by Orchestrator (tab-orch) · no receipt yet",
       "tone": "green"
     },
     {
@@ -1008,6 +1008,206 @@
       "state": "escalated",
       "label": "State not in the label map",
       "tone": "dashed"
+    },
+    {
+      "name": "closed: with a record by the Owner desk, never late",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796337000000,
+        "closedAs": "record",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Held answer closed at start: the seat ended"
+      },
+      "state": "closed",
+      "label": "Closed with a record 09:30 AEDT by the Owner desk: Held answer closed at start: the seat ended",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: its workspace was deleted",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796252400000,
+        "closedAs": "workspace-deleted",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Workspace Payments deleted"
+      },
+      "state": "closed",
+      "label": "Closed: workspace Payments deleted Thu 3 Dec",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: a deleted workspace whose name is not known",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796252400000,
+        "closedAs": "workspace-deleted",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": null,
+        "resolution": null
+      },
+      "state": "closed",
+      "label": "Closed: its workspace was deleted Thu 3 Dec",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: a close token this build does not know reads as closed, never late",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796252400000,
+        "closedAs": "merged-elsewhere",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Superseded"
+      },
+      "state": "closed",
+      "label": "Closed without done: Superseded",
+      "tone": "neutral"
+    },
+    {
+      "name": "received: acknowledged by the admin token",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": null,
+        "receivedAt": 1796337600000,
+        "receivedBy": {
+          "tabId": null,
+          "tabName": null,
+          "identity": "admin"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": {
+          "tabId": null,
+          "tabName": null,
+          "identity": "admin"
+        },
+        "receipts": [
+          {
+            "text": "applied by hand",
+            "at": 1796337600000,
+            "tabId": null
+          }
+        ],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:40 AEDT by the admin token",
+      "tone": "green"
+    },
+    {
+      "name": "received: a receipt after an ack from before this epic credits no tab",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": null,
+        "receivedAt": 1796337600000,
+        "receivedBy": null,
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": null,
+        "receipts": [
+          {
+            "text": "later receipt",
+            "at": 1796338200000,
+            "tabId": "tab-orch"
+          }
+        ],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:40 AEDT by a tab not recorded",
+      "tone": "green"
     }
   ]
 }

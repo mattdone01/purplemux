@@ -44,7 +44,8 @@ export const pinEndedAt = (pin: Pick<IMissionAnswerPin, 'until' | 'unpinnedAt'> 
 /** The served state (design §1): the first rule that matches wins. */
 export const receiptState = (stamps: TReceiptStamps, now: number): TMissionReceiptState => {
   if (stamps.closedAs === 'resolved' || stamps.closedAs === 'followed-up') return 'done';
-  if (stamps.closedAs === 'cancelled') return 'closed';
+  // Any other close (cancelled, record, workspace-deleted, or a token a later release adds) is closed, never late.
+  if (stamps.closedAs !== null) return 'closed';
   const acknowledged = stamps.acknowledgedAt !== null;
   if (acknowledged && isPinLive(stamps.pin, now)) return 'pinned';
   if (stamps.receivedAt !== null) {
@@ -83,8 +84,10 @@ export const isRedReceiptState = (state: string): boolean => state === 'late' ||
 /** `Thu 3 Dec`: the owner's date. */
 export const aedtDate = (ms: number): string => aedtTime(ms).split(' ').slice(0, 3).join(' ');
 
+/** Who read or acknowledged: a tab, the admin token, or (an ack before this epic) a tab not recorded. */
 const tabText = (tab: IMissionReceiptTab | null): string => {
   if (tab === null) return 'a tab not recorded';
+  if (tab.tabId === null) return tab.identity === 'admin' ? 'the admin token' : 'a tab not recorded';
   return tab.tabName ? `${tab.tabName} (${tab.tabId})` : tab.tabId;
 };
 
@@ -120,6 +123,19 @@ export interface IReceiptLabelContext {
   resolution: string | null;
 }
 
+/** The words of a close that is not a resolve (design §5, §8); an unknown close reads as a close without done. */
+const closedLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLabelContext, now: number): string => {
+  const at = receipt.resolvedAt ?? now;
+  const withText = (head: string, text: string | null): string => (text ? `${head}: ${text}` : head);
+  switch (receipt.closedAs) {
+    case 'record': return withText(`Closed with a record ${aedtClock(at)} by the Owner desk`, context.resolution);
+    case 'workspace-deleted': return context.workspaceName
+      ? `Closed: workspace ${context.workspaceName} deleted ${aedtDate(at)}`
+      : `Closed: its workspace was deleted ${aedtDate(at)}`;
+    default: return withText('Closed without done', context.resolution);
+  }
+};
+
 /** The label map (design §5), at the face's own clock. An unknown served state reads as a word, never the token. */
 export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLabelContext, now: number): IReceiptLabel => {
   const state = receiptStateAt(receipt, now);
@@ -133,9 +149,12 @@ export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLa
       case 'no-receiver': return `Not received: no live orchestrator in ${context.workspaceName ?? 'this workspace'}`;
       case 'received': {
         const at = aedtClock(receipt.receivedAt as number);
-        return receipt.receivedVia === 'read' && receipt.acknowledgedAt === null
-          ? `Read ${at} by ${tabText(receipt.receivedBy)} · no receipt yet`
-          : `Received ${at} by ${tabText(receipt.receivedBy)}`;
+        if (receipt.receivedVia === 'read' && receipt.acknowledgedAt === null) {
+          return `Read ${at} by ${tabText(receipt.receivedBy)} · no receipt yet`;
+        }
+        // Received, then silence: an ack with no receipt text shows the gap (review R1 r1, finding 6).
+        const silent = receipt.acknowledgedAt !== null && receipt.receipts.length === 0;
+        return `Received ${at} by ${tabText(receipt.receivedBy)}${silent ? ' · no receipt yet' : ''}`;
       }
       case 'overdue': {
         const days = Math.max(1, Math.floor((now - (receipt.receivedAt as number)) / DAY_MS));
@@ -150,7 +169,7 @@ export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLa
         return `Pin for ${pin.tool} ended ${aedtDate(pinEndedAt(pin, now) as number)}; not done`;
       }
       case 'done': return withText(`Done ${aedtClock(receipt.resolvedAt ?? now)}`, context.resolution);
-      case 'closed': return withText('Closed without done', context.resolution);
+      case 'closed': return closedLabel(receipt, context, now);
       default: return 'State not in the label map';
     }
   })();

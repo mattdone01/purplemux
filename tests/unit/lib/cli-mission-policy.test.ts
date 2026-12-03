@@ -250,6 +250,21 @@ describe('mission answers reads the server\'s pending view (mc-receipts §2)', (
     expect(rows.map((row) => row.id)).toEqual(['answer-1', 'answer-2']);
     expect(rows[0].resolveCommand).toBe('purplemux mission resolve -w ws-one --item item-a --resolution "<what was done>"');
   });
+
+  it('--unresolved on a server before receipts exits 6, never a false empty list (review R1 r1, finding 7)', async () => {
+    const older = {
+      humanInboxPolicy, deliveries: [], runs: [],
+      items: [{ id: 'item-a', state: 'answered', answerId: 'answer-1' }],
+      answers: [{ id: 'answer-1', itemId: 'item-a', runId: 'run-a', createdAt: 1 }],
+    };
+    const result = await runRouted(['answers', '-w', 'ws-one', '--unresolved'], () => ({ body: older }));
+    expect(result.code).toBe(6);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('the server predates receipts: 1 of 1 answers carry no receipt (expected one on each)');
+    // --all still reads the older server: it never needed a receipt.
+    const all = await runRouted(['answers', '-w', 'ws-one', '--all'], () => ({ body: older }));
+    expect(all.code).toBe(0);
+  });
 });
 
 describe('mission ack --receipt (design §2; Owner desk ask 3)', () => {
@@ -309,7 +324,7 @@ describe('mission pin, unpin and resolve compose the event from the snapshot', (
   it('pins until 23:59 AEDT of a bare date, with the run, revision and generation the snapshot holds', async () => {
     const result = await runRouted(['pin', '-w', 'ws-one', '--answer', 'answer-1', '--until', '2026-12-05', '--tool', 'release-tool', '--reason', 'waits for payment 1'], routes);
     expect(posted(result)).toMatchObject({
-      type: 'answer.pinned', runId: 'run-a', expectedRevision: 5, bindingGeneration: 3, producerAt: 1_700_000_000_500,
+      type: 'answer.pinned', runId: 'run-a', expectedRevision: 5, bindingGeneration: 3, producerAt: 1_700_000_001_000,
       payload: { answerId: 'answer-1', until: Date.UTC(2026, 11, 5, 12, 59), tool: 'release-tool', reason: 'waits for payment 1' },
     });
   });
@@ -331,6 +346,23 @@ describe('mission pin, unpin and resolve compose the event from the snapshot', (
   it('unpins the live pin under an id the pin names', async () => {
     const result = await runRouted(['unpin', '-w', 'ws-one', '--answer', 'answer-1'], routes);
     expect(posted(result)).toMatchObject({ eventId: 'mission-unpin-answer-1-1700000001000', type: 'answer.unpinned', payload: { answerId: 'answer-1' } });
+  });
+
+  it('pin, unpin, then the same pin is a new event; a re-run with nothing between replays (review R1 r1, finding 4)', async () => {
+    const pinArgs = ['pin', '-w', 'ws-one', '--answer', 'answer-1', '--until', '2026-12-05', '--tool', 'release-tool'];
+    const withPin = (pin: Record<string, unknown> | null) => (method: string) => (method === 'GET'
+      ? { body: { ...snapshot, answers: [{ ...snapshot.answers[0], receipt: { pin } }] } }
+      : { body: { events: [], cursor: 1, replayed: false } });
+    const first = posted(await runRouted(pinArgs, withPin(null)));
+    const again = posted(await runRouted(pinArgs, withPin(null)));
+    expect(again.eventId).toBe(first.eventId);
+    expect(first.producerAt).toBe(1_700_000_000_500);
+    const live = { at: 1_700_000_001_000, unpinnedAt: null };
+    const afterPin = posted(await runRouted(pinArgs, withPin(live)));
+    expect(afterPin.eventId).not.toBe(first.eventId);
+    const afterUnpin = posted(await runRouted(pinArgs, withPin({ ...live, unpinnedAt: 1_700_000_002_000 })));
+    expect(new Set([first.eventId, afterPin.eventId, afterUnpin.eventId]).size).toBe(3);
+    expect(afterUnpin.producerAt).toBe(1_700_000_002_000);
   });
 
   it('resolves an item at its revision', async () => {

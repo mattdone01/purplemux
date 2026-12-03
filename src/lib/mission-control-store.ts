@@ -718,8 +718,11 @@ interface IStepRow {
   reason: string | null;
 }
 
-const markTab = (mark: IMarkRow | undefined): IMissionReceiptTab | null =>
-  (mark?.tab_id ? { tabId: mark.tab_id, tabName: mark.tab_name, identity: mark.identity } : null);
+/** The tab of a mark; the admin token (no tab) is named as such; null when the mark records no tab. */
+const markTab = (mark: IMarkRow | undefined): IMissionReceiptTab | null => {
+  if (mark?.tab_id) return { tabId: mark.tab_id, tabName: mark.tab_name, identity: mark.identity };
+  return mark?.identity === 'admin' ? { tabId: null, tabName: null, identity: 'admin' } : null;
+};
 
 /** The latest pin, ended by a later unpin; null when the answer was never pinned. */
 const pinOf = (marks: readonly IMarkRow[]): IMissionAnswerPin | null =>
@@ -744,7 +747,10 @@ const receiptOf = (
   now: number,
 ): IMissionAnswerReceipt => {
   const acknowledgedAt = delivery?.state === 'acknowledged' ? delivery.acknowledged_at : null;
-  const firstAck = marks.find((mark) => mark.kind === 'ack');
+  // Only the mark the acknowledging ack wrote names who acknowledged: an ack from before the marks table has none, and
+  // a later receipt is not that ack (review R1 r1, finding 5).
+  const firstAck = acknowledgedAt === null ? undefined
+    : marks.find((mark) => mark.kind === 'ack' && mark.at === acknowledgedAt);
   const firstRead = marks.find((mark) => mark.kind === 'read');
   const viaRead = firstRead !== undefined && (acknowledgedAt === null || firstRead.at <= acknowledgedAt);
   const receivedAt = viaRead ? firstRead.at : acknowledgedAt;
@@ -911,6 +917,10 @@ export class MissionControlStore {
       .run(`closed:${answerId}`, answerId, item.id, item.workspace_id, closedAs, at);
   };
 
+  /**
+   * An agent's mark (ack, pin, unpin), keyed `event:<event id>`. The server's own keys (`read:`, `closed:`) never start
+   * so, so an event id an agent chose can never take a server mark's key (review R1 r1, finding 8).
+   */
   private writeMark = (
     eventId: string,
     answer: { answerId: string; itemId: string; workspaceId: string },
@@ -920,7 +930,7 @@ export class MissionControlStore {
   ): void => {
     this.database.prepare(`INSERT OR IGNORE INTO mission_answer_marks
       (event_id,answer_id,item_id,workspace_id,kind,text,until_at,tool,closed_as,tab_id,tab_name,identity,at) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?)`)
-      .run(eventId, answer.answerId, answer.itemId, answer.workspaceId, kind, fields.text ?? null, fields.untilAt ?? null,
+      .run(`event:${eventId}`, answer.answerId, answer.itemId, answer.workspaceId, kind, fields.text ?? null, fields.untilAt ?? null,
         fields.tool ?? null, fields.caller?.tabId ?? null, fields.caller?.tabId ? fields.caller.tabName ?? null : null,
         fields.caller?.identity ?? null, at);
   };
@@ -1450,13 +1460,12 @@ export class MissionControlStore {
       }
       const slim = options.closedLimit === undefined ? null : slimItems(items, deliveryByAnswer, options.closedLimit);
       const answeredItems = slim ? items.filter((item) => item.state === 'answered') : [];
-      // mc-receipts: a pinned answer waits on its tool on purpose, so it is counted as pinned, not as unresolved.
       const acknowledgedUnresolved = answeredItems
-        .filter((item) => item.answerId && deliveryByAnswer.get(item.answerId)?.state === 'acknowledged'
-          && receipts.get(item.answerId)?.state !== 'pinned').length;
-      const currentStates = items.filter((item) => item.state === 'answered' && item.answerId)
-        .map((item) => receipts.get(item.answerId as string)?.state);
-      const countOf = (...states: string[]): number => currentStates.filter((state) => state !== undefined && states.includes(state)).length;
+        .filter((item) => item.answerId && deliveryByAnswer.get(item.answerId)?.state === 'acknowledged').length;
+      const currentReceipts = items.filter((item) => item.state === 'answered' && item.answerId)
+        .map((item) => receipts.get(item.answerId as string))
+        .filter((receipt): receipt is IMissionAnswerReceipt => receipt !== undefined);
+      const countOf = (...states: string[]): number => currentReceipts.filter((receipt) => states.includes(receipt.state)).length;
       const servedItems = slim ?? items;
       const servedIds = new Set(servedItems.map((item) => item.id));
       const servedAnswers = slim ? answers.filter((answer) => servedIds.has(answer.itemId)) : answers;
@@ -1484,6 +1493,9 @@ export class MissionControlStore {
         notReceivedTotal: countOf('late', 'no-receiver'),
         overdueTotal: countOf('overdue', 'pin-ended'),
         pinnedTotal: countOf('pinned'),
+        // The faces' "Received, not done": received (read or acknowledged), with no live pin. acknowledgedUnresolvedTotal
+        // keeps its ADR-0051 meaning (pinned included), which the installed phone reads (review R1 r1, finding 3).
+        receivedNotDoneTotal: currentReceipts.filter((receipt) => receipt.receivedAt !== null && receipt.state !== 'pinned').length,
         ...(slim ? {
           historyTotal: this.thread.closedItemCount(),
           unreadReplyItems: this.thread.unreadReplyItemCount(),

@@ -2416,12 +2416,16 @@ GET /api/cli/mission-control?workspaceId=WS
     "answeredAt", "deliveredAt", "receivedAt", "receivedBy": { "tabId", "tabName", "identity" } | null,
     "receivedVia": "read" | "ack" | null, "acknowledgedAt", "acknowledgedBy": {...} | null,
     "receipts": [{ "text", "at", "tabId" }], "pin": { "until", "tool", "reason", "at", "tabId", "unpinnedAt" } | null,
-    "resolvedAt", "closedAs": "resolved" | "followed-up" | "cancelled" | null,
+    "resolvedAt", "closedAs": "resolved" | "followed-up" | "cancelled" | "record" | "workspace-deleted" | null,
     "receiver": { "tabId" | null, "reason" }, "steps": [...] }
-  A stamp not yet set is null; an ack from before receipts names no tab (receivedBy null). Red is
-  "late" (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h
-  ago, not done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal
-  (overdue + pin-ended), pinnedTotal. Clients must treat a state they do not know as unknown.
+  A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
+  only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
+  "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
+  (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
+  done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
+  pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
+  done"). acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
+  Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
   The pending view: each answer of an answered item whose delivery is not acknowledged, newest
@@ -2477,7 +2481,8 @@ Owner (human session) routes, for the web page and the phone; mutations need the
   GET  /api/mission-control                     every open item, answered items still in delivery, and the
                                                 20 newest closed items; adds "historyTotal", "unreadReplyItems",
                                                 "answeredTotal", "acknowledgedUnresolvedTotal" (whole-store counts
-                                                of the lists the cut shortens: show "N of M"), and each item's
+                                                of the lists the cut shortens: show "N of M"; the second counts
+                                                pinned answers too), and each item's
                                                 "thread": { "comments", "attachments", "unreadReplies",
                                                 "lastCommentAt" }.
   GET  /api/mission-control/history?q=&state=closed|all|open|answered|resolved|cancelled&workspaceId=&before=&limit=1..50

@@ -418,12 +418,19 @@ export type TMissionReceiptState =
 /** How an answer was first received: a pull-read of `mission answers` by its receiver, or an ack. */
 export type TMissionReceivedVia = 'read' | 'ack';
 
-/** How an answered item closed: resolved by its run, resolved by a follow-up item, or cancelled. */
-export type TMissionClosedAs = 'resolved' | 'followed-up' | 'cancelled';
+/**
+ * How an answered item closed: resolved by its run, resolved by a follow-up item, cancelled, closed with a record by the
+ * Owner desk, or closed by its workspace's delete (design §8). The state rule reads any close that is not a resolve as
+ * `closed`, so a token a later release adds is never red.
+ */
+export type TMissionClosedAs = 'resolved' | 'followed-up' | 'cancelled' | 'record' | 'workspace-deleted';
 
-/** A tab that read or acknowledged an answer; `identity` is the request credential's kind, null when not recorded. */
+/**
+ * Who read or acknowledged an answer. `identity` is the request credential's kind, null when not recorded. `tabId` is
+ * null only for the admin token (`identity` `admin`), which has no tab.
+ */
 export interface IMissionReceiptTab {
-  tabId: string;
+  tabId: string | null;
   tabName: string | null;
   identity: string | null;
 }
@@ -672,7 +679,8 @@ export interface IMissionSnapshot {
   answeredTotal?: number;
   /**
    * ADR-0051 §1, the human route only: every answered item whose delivery the agent acknowledged ("Acknowledged,
-   * awaiting resolution"), returned or not. The slim snapshot cuts this list too (review r1, finding 2).
+   * awaiting resolution"), returned or not, pinned answers included (mc-receipts keeps this meaning; the faces' pinned-
+   * excluded count is `receivedNotDoneTotal`). The slim snapshot cuts this list too (review r1, finding 2).
    */
   acknowledgedUnresolvedTotal?: number;
   /** mc-receipts: current owner-visible answers not received after 2 min (states late and no-receiver); absent from an older server. */
@@ -681,6 +689,11 @@ export interface IMissionSnapshot {
   overdueTotal?: number;
   /** mc-receipts: answers with a live pin. */
   pinnedTotal?: number;
+  /**
+   * mc-receipts: current answers received (read or acknowledged) with no live pin, the faces' "Received, not done".
+   * `acknowledgedUnresolvedTotal` keeps its ADR-0051 meaning and counts pinned answers too.
+   */
+  receivedNotDoneTotal?: number;
 }
 
 export interface IMissionEventsResponse {
