@@ -431,8 +431,9 @@ const killRemoteSession = async (host: string, name: string, opts: IKillSessionO
 };
 
 /**
- * Close a session on the host the caller names (null: this server's host), whatever the session-host register says:
- * the orphan reap (G3) closes a session of a deleted workspace, whose host the register has already forgotten.
+ * Close a session for the orphan reap (G3). A named host: the reap script runs there, whatever the session-host
+ * register says (a deleted workspace's sessions are already forgotten by it). Null: `killSession`, which still asks
+ * the register; a session the register names no host for (every session of a deleted workspace) closes on this host.
  */
 export const killSessionOnHost = async (host: string | null, name: string, opts: IKillSessionOptions = {}): Promise<IReapResult | null> =>
   (host ? killRemoteSession(host, name, opts) : killSession(name, opts));

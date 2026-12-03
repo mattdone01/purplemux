@@ -13,6 +13,7 @@ import {
   reapLocalOrphans,
   reapRefusal,
   sessionReapRefusal,
+  sessionRefusalReason,
   suspectsOf,
   viewOrphan,
   type IOrphanEntry,
@@ -25,14 +26,16 @@ import {
   type IOwnedTab,
   type TOrphanRefusal,
   type TOrphanTree,
+  type TWorkspaceRecords,
 } from '@/lib/tab-orphans';
+import { readWorkspaceDeletionsStrict } from '@/lib/workspace-deletions';
 import { defaultReaperDeps } from '@/lib/tab-reaper';
 import {
   getDescendantPids, getTmuxServerPid, getTmuxSocketPath, killSessionOnHost, readLocalTree, reapRemoteOrphans, scanRemoteOrphans,
 } from '@/lib/tmux';
 import { tabIdFromSessionName } from '@/lib/workspace-sessions';
 import { workspaceIdFromSessionName } from '@/lib/workspace-home';
-import { getWorkspaces } from '@/lib/workspace-store';
+import { getWorkspaces, readWorkspaceIdsStrict } from '@/lib/workspace-store';
 import type { ILayoutData } from '@/types/terminal';
 
 /** The name `--host` and every report give this server's own host. */
@@ -50,11 +53,26 @@ export class OrphanSweepError extends Error {
 export interface IOwnership {
   tabs: Map<string, IOwnedTab>;
   workspaces: number;
-  /** Every workspace the store lists: a session whose name marks one of them is never reaped. */
-  workspaceIds: Set<string>;
+  /**
+   * The store's ids and the recorded deletes, read strictly (G3 r1 #2): a session is closed only when a recorded
+   * delete names its workspace and the store does not list it.
+   */
+  records: TWorkspaceRecords;
   /** Workspaces whose layout file does not exist: their tabs, if any run, are unknown. */
   missingLayouts: string[];
 }
+
+const printableError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** The strict reads a session reap needs; a failure is kept as the reason, never read as an empty store. */
+const readWorkspaceRecords = async (): Promise<TWorkspaceRecords> => {
+  try {
+    const [live, deletions] = await Promise.all([readWorkspaceIdsStrict(), readWorkspaceDeletionsStrict()]);
+    return { readable: true, live: new Set(live), deleted: new Set(deletions.map((d) => d.id)) };
+  } catch (err) {
+    return { readable: false, reason: printableError(err) };
+  }
+};
 
 /**
  * Every tab of every layout. A layout that exists but cannot be read throws: read as empty, its tabs would all be
@@ -86,7 +104,7 @@ export const readOwnership = async (): Promise<IOwnership> => {
     if (!layout?.root) continue;
     for (const tab of collectAllTabs(layout.root)) tabs.set(tab.id, { workspaceId: ws.id, sessionName: tab.sessionName, host: tab.host ?? null });
   }
-  return { tabs, workspaces: workspaces.length, workspaceIds: new Set(workspaces.map((ws) => ws.id)), missingLayouts };
+  return { tabs, workspaces: workspaces.length, records: await readWorkspaceRecords(), missingLayouts };
 };
 
 /** The local host, then each host of remote.hosts that owns a tab; or the one host named. */
@@ -145,7 +163,6 @@ export interface IOrphanHostEntries {
 /** Whether the caller may reap this entry: (ii) belongs to its tab's workspace, (i) to no workspace. */
 export type TMayReap = (entry: IOrphanEntry) => Promise<boolean> | boolean;
 
-const printableError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /**
  * Close the unowned sessions whose workspace no longer exists (G3, fault d), each through the tab reaper with the tab
@@ -168,10 +185,11 @@ const reapSessions = async (
     const workspaceId = orphanWorkspace(entry);
     const tabId = tabIdFromSessionName(session);
     const base = { session: viewOrphan(entry).session ?? '', workspaceId, tabId };
-    const refusal = sessionReapRefusal(entry.session, facts.tree, workspaceId, ownership.workspaceIds)
+    const refusal = sessionReapRefusal(entry.session, facts.tree, workspaceId, ownership.records)
       ?? ((await mayReap(entry)) ? null : 'forbidden');
     if (refusal) {
-      outcomes.push({ ...base, outcome: 'refused', refusal });
+      const reason = sessionRefusalReason(refusal, workspaceId, ownership.records);
+      outcomes.push({ ...base, outcome: 'refused', refusal, ...(reason ? { reason } : {}) });
       continue;
     }
     let outcome: IOrphanSessionReapOutcome;

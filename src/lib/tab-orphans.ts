@@ -165,24 +165,43 @@ export const classifyOrphans = (host: string | null, facts: IOrphanHostFacts, ow
 
 export type TOrphanRefusal =
   | 'not-reapable' | 'tree-unreadable' | 'held-by-session' | 'too-young' | 'layout-missing' | 'protected' | 'identity-changed' | 'forbidden'
-  | 'workspace-live';
+  | 'workspace-live' | 'workspace-unrecorded' | 'store-unreadable';
+
+/**
+ * What a session reap reads of the workspaces (G3 r1 #2): the store's ids and the recorded deletes, both read
+ * strictly. `unreadable` names the read that failed; then no session is closed.
+ */
+export type TWorkspaceRecords =
+  | { readable: true; live: ReadonlySet<string>; deleted: ReadonlySet<string> }
+  | { readable: false; reason: string };
 
 /**
  * Why `--reap` leaves an unowned session alone, or null (G3, fault d). Only a session whose name marks a workspace
- * that no longer exists is closed: a session of a live workspace may be a tab its layout is about to adopt, and a
- * name that marks no workspace is not this server's to judge.
+ * that a recorded delete removed is closed: a session of a live workspace may be a tab its layout is about to adopt; a
+ * workspace the store merely does not list may be a store that failed to read (r1 #2); a name that marks no
+ * workspace is not this server's to judge.
  */
 export const sessionReapRefusal = (
   session: IOrphanSessionFact,
   tree: TOrphanTree,
   workspaceId: string | null,
-  liveWorkspaceIds: ReadonlySet<string>,
+  records: TWorkspaceRecords,
 ): TOrphanRefusal | null => {
   if (workspaceId === null) return 'not-reapable';
-  if (liveWorkspaceIds.has(workspaceId)) return 'workspace-live';
+  if (!records.readable) return 'store-unreadable';
+  if (records.live.has(workspaceId)) return 'workspace-live';
+  if (!records.deleted.has(workspaceId)) return 'workspace-unrecorded';
   if (!tree.complete) return 'tree-unreadable';
   if (session.ageMs < ORPHAN_MIN_AGE_MS) return 'too-young';
   return null;
+};
+
+/** The sentence a session refusal carries beside its token: what was read and what a reap needs. */
+export const sessionRefusalReason = (refusal: TOrphanRefusal, workspaceId: string | null, records: TWorkspaceRecords): string | undefined => {
+  if (refusal === 'store-unreadable' && !records.readable) return `the workspace records could not be read (${records.reason}); no session is closed`;
+  if (refusal === 'workspace-unrecorded') return `${workspaceId} is not in the workspace store and no recorded delete names it; only a recorded delete's session is closed`;
+  if (refusal === 'workspace-live') return `${workspaceId} is in the workspace store`;
+  return undefined;
 };
 
 /** One unowned session `--reap` judged: closed through the tab reaper, or refused. */
@@ -193,6 +212,8 @@ export interface IOrphanSessionReapOutcome {
   /** `unknown`: the close threw (a remote host stopped answering); the session may still run. */
   outcome: 'closed' | 'survivor' | 'refused' | 'unknown';
   refusal?: TOrphanRefusal;
+  /** A refusal's sentence: what was read and what a reap needs. */
+  reason?: string;
   /** The processes the tab reaper ended with the session, and those it could not. */
   killed?: number[];
   survivors?: number[];

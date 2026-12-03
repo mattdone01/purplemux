@@ -9,6 +9,9 @@ const state = vi.hoisted(() => ({
   workspaces: [] as Array<{ id: string }>,
   facts: { tree: { complete: true }, sessions: [], processes: [] } as IOrphanHostFacts | 'unavailable',
   jobs: [] as Array<{ pid: number; host?: string | null }>,
+  /** Recorded workspace deletes (G3 r1 #2); `unreadable` makes the strict reads throw. */
+  deleted: [] as string[],
+  unreadable: null as string | null,
 }));
 const tmux = vi.hoisted(() => ({
   scanRemoteOrphans: vi.fn(async (_host: string, _url: string): Promise<IOrphanHostFacts | 'unavailable'> => state.facts),
@@ -22,7 +25,16 @@ const tmux = vi.hoisted(() => ({
 }));
 const audit = vi.hoisted(() => ({ appendCoordinationAudit: vi.fn(async (_entry: Record<string, unknown>) => true) }));
 
-vi.mock('@/lib/workspace-store', () => ({ getWorkspaces: vi.fn(async () => ({ workspaces: state.workspaces })) }));
+vi.mock('@/lib/workspace-store', () => ({
+  getWorkspaces: vi.fn(async () => ({ workspaces: state.workspaces })),
+  readWorkspaceIdsStrict: vi.fn(async () => {
+    if (state.unreadable) throw new Error(state.unreadable);
+    return state.workspaces.map((w) => w.id);
+  }),
+}));
+vi.mock('@/lib/workspace-deletions', () => ({
+  readWorkspaceDeletionsStrict: vi.fn(async () => state.deleted.map((id) => ({ id, name: id, deletedAt: 1 }))),
+}));
 vi.mock('@/lib/layout-store', () => ({ resolveLayoutFile: (wsId: string) => path.join(state.dir, wsId, 'layout.json') }));
 vi.mock('@/lib/remote-host', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/remote-host')>()),
@@ -65,6 +77,8 @@ beforeEach(async () => {
   state.dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-orphan-service-'));
   state.workspaces = [{ id: 'ws-test1' }, { id: 'ws-test2' }];
   state.jobs = [];
+  state.deleted = [];
+  state.unreadable = null;
   await writeLayout('ws-test1', layoutWith([
     { id: 'tab-aaaa', sessionName: 'pt-ws-test1-pane-p1-tab-aaaa', host: 'host-a' },
     { id: 'tab-dddd', sessionName: 'pt-ws-test1-pane-p1-tab-dddd' },
@@ -221,6 +235,7 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
   const LIVE = 'pt-ws-test2-pane-q2-tab-live1';
   beforeEach(async () => {
     await writeLayout('ws-test2', layoutWith([]));
+    state.deleted = ['ws-lxdAlh'];
     state.facts = {
       tree: { complete: true },
       sessions: [
@@ -251,7 +266,7 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
     expect(tmux.killSessionOnHost).toHaveBeenCalledWith('host-a', DEAD, { tabId: 'tab-emuZG_' });
     expect(hosts[0].reapedSessions).toEqual([
       { session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'closed', killed: [401], survivors: [] },
-      { session: LIVE, workspaceId: 'ws-test2', tabId: 'tab-live1', outcome: 'refused', refusal: 'workspace-live' },
+      { session: LIVE, workspaceId: 'ws-test2', tabId: 'tab-live1', outcome: 'refused', refusal: 'workspace-live', reason: 'ws-test2 is in the workspace store' },
     ]);
     // The shell went with its session: never refused held-by-session, never signalled again on its own.
     expect(hosts[0].reaped).toEqual([
@@ -281,12 +296,36 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
   });
 
   it('a session of a live workspace is never closed, even when its layout lists no tab of it', async () => {
+    // A recorded delete of a workspace the store lists again: live wins.
     state.workspaces = [{ id: 'ws-test1' }, { id: 'ws-test2' }, { id: 'ws-lxdAlh' }];
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
     expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
     expect(hosts[0].reapedSessions?.map((r) => [r.workspaceId, r.outcome, r.refusal])).toEqual([
       ['ws-lxdAlh', 'refused', 'workspace-live'], ['ws-test2', 'refused', 'workspace-live'],
+    ]);
+  });
+
+  it('a workspace the store does not list and no recorded delete names is refused with the reason, never closed (r1 #2)', async () => {
+    state.deleted = [];
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
+    expect(hosts[0].reapedSessions?.[0]).toEqual({
+      session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'refused', refusal: 'workspace-unrecorded',
+      reason: 'ws-lxdAlh is not in the workspace store and no recorded delete names it; only a recorded delete\'s session is closed',
+    });
+    expect(hosts[0].reaped?.find((r) => r.pid === 401)?.refusal).toBe('held-by-session');
+  });
+
+  it('a store that cannot be read closes no session, though a recorded delete names it (r1 #2)', async () => {
+    state.unreadable = '/home/x/.purplemux/workspaces.json is not valid JSON';
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
+    expect(hosts[0].reapedSessions?.map((r) => [r.refusal, r.reason])).toEqual([
+      ['store-unreadable', 'the workspace records could not be read (/home/x/.purplemux/workspaces.json is not valid JSON); no session is closed'],
+      ['store-unreadable', 'the workspace records could not be read (/home/x/.purplemux/workspaces.json is not valid JSON); no session is closed'],
     ]);
   });
 

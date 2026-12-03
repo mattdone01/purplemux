@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const deps = vi.hoisted(() => ({ read: vi.fn(), initialize: vi.fn(), workspace: vi.fn() }));
 vi.mock('@/lib/workspace-layout-read', () => ({ readWorkspaceLayout: deps.read }));
-vi.mock('@/lib/layout-store', () => ({ getLayout: deps.initialize, patchLayout: vi.fn() }));
+vi.mock('@/lib/layout-store', () => ({ getLayout: deps.initialize, patchLayout: vi.fn(), WorkspaceNotListedError: class extends Error {} }));
 vi.mock('@/lib/workspace-store', () => ({ getWorkspaceById: deps.workspace, getActiveWorkspaceId: vi.fn() }));
 vi.mock('@/lib/workspace-token', () => ({ resolveCliScope: () => ({ type: 'admin' }) }));
 

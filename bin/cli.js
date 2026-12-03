@@ -2661,7 +2661,8 @@ const cmdTabOrphans = async (args) => {
     for (const s of Array.isArray(h.reapedSessions) ? h.reapedSessions : []) {
       const pids = Array.isArray(s.killed) && s.killed.length ? ` killed ${s.killed.join(',')}` : '';
       const left = Array.isArray(s.survivors) && s.survivors.length ? ` survivors ${s.survivors.join(',')}` : '';
-      lines.push(`  ${s.outcome} session ${s.session}${s.workspaceId ? ` workspace ${s.workspaceId}` : ''}${pids}${left}${s.refusal ? ` (${s.refusal})` : ''}`);
+      const why = s.refusal ? ` (${s.refusal}${s.reason ? `: ${s.reason}` : ''})` : '';
+      lines.push(`  ${s.outcome} session ${s.session}${s.workspaceId ? ` workspace ${s.workspaceId}` : ''}${pids}${left}${why}`);
     }
     for (const r of Array.isArray(h.reaped) ? h.reaped : []) {
       lines.push(`  ${r.outcome} pid ${r.pid} ${r.comm} ${r.kind}${r.tabId ? ` tab ${r.tabId}` : ''}${r.refusal ? ` (${r.refusal})` : ''}`);
@@ -4149,9 +4150,10 @@ Commands:
                                            session no layout owns) and unmarked-agent (an agent with no
                                            PMUX_TAB_ID, started by this server). --reap signals unowned-tab and
                                            duplicate-agent (SIGTERM, 3 s, SIGKILL; audited) and refuses a
-                                           process a live pane holds; it also closes an unowned session whose
-                                           workspace no longer exists, with the processes it holds, through the
-                                           tab reaper (never a live workspace's); a workspace token only.
+                                           process a live pane holds; it also closes an unowned session of a
+                                           recorded workspace delete, with the processes it holds, through the
+                                           tab reaper (never a live or unrecorded workspace's); a workspace
+                                           token only.
                                            --host local|H
   tab probe set -w WS TAB_ID --cmd CMD --stale-after SECS
                                            Register a liveness probe on a tab's delegated work. The watchdog runs

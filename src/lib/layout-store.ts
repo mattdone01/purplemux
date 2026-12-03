@@ -170,13 +170,18 @@ export const writeLayoutFile = async (data: ILayoutData, filePath: string): Prom
   }
 };
 
-export const removeLayoutFile = async (wsId: string): Promise<void> => {
-  const previous = hasKnownTabs(wsId) ? null : await readLayoutFile(resolveLayoutFile(wsId));
-  await fs.rm(resolveLayoutDir(wsId), { recursive: true, force: true });
-  clearLayoutCache(wsId);
-  observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
-  broadcastSync({ type: 'layout', workspaceId: wsId });
-};
+/**
+ * Under the layout lock (G3): a `getLayout` that checked the store before a delete wrote it has finished, layout and
+ * session made, before the directory goes; the delete's session sweep then closes that session.
+ */
+export const removeLayoutFile = async (wsId: string): Promise<void> =>
+  withLock(async () => {
+    const previous = hasKnownTabs(wsId) ? null : await readLayoutFile(resolveLayoutFile(wsId));
+    await fs.rm(resolveLayoutDir(wsId), { recursive: true, force: true });
+    clearLayoutCache(wsId);
+    observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
+    broadcastSync({ type: 'layout', workspaceId: wsId });
+  });
 
 export const clearLayoutCache = (wsId: string): void => {
   const filePath = resolveLayoutFile(wsId);
@@ -289,8 +294,32 @@ export const createDefaultLayout = async (wsId: string, cwd: string, options?: I
   };
 };
 
+/**
+ * A layout asked for a workspace the store does not list (G3, fault d). Measured 3 Dec: a UI `GET /api/layout` that
+ * arrived after a delete made a new default layout and session for the deleted workspace, a session no tab owns.
+ */
+export class WorkspaceNotListedError extends Error {
+  readonly code = 'workspace-not-found' as const;
+  constructor(readonly workspaceId: string) {
+    super(`workspace ${workspaceId} is not in the workspace store; no layout or session is made for it`);
+    this.name = 'WorkspaceNotListedError';
+  }
+}
+
+/** Whether the workspace store lists the workspace, read strictly: an unreadable store throws, never answers no. */
+const isListedWorkspace = async (wsId: string): Promise<boolean> => {
+  const { readWorkspaceIdsStrict } = await import('@/lib/workspace-store');
+  return (await readWorkspaceIdsStrict()).includes(wsId);
+};
+
+/**
+ * The workspace's layout; a missing one is made with a default tab and its session. A workspace the store does not
+ * list is refused (WorkspaceNotListedError), whether or not a layout file is left: no layout and no session is made
+ * for it.
+ */
 export const getLayout = async (wsId: string, defaultCwd?: string): Promise<ILayoutData> =>
   withLock(async () => {
+    if (!(await isListedWorkspace(wsId))) throw new WorkspaceNotListedError(wsId);
     const filePath = resolveLayoutFile(wsId);
     const existing = await readLayoutFile(filePath);
     if (existing) return existing;

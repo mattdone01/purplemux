@@ -590,10 +590,14 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   workspace that no longer exists (G3): through the tab reaper, with the tab id its name ends with,
   so the processes that carry that PMUX_TAB_ID end with it; a process the session held is then
   reported with the session's outcome ("killed" when the reaper listed it, else "session-closed"),
-  never refused held-by-session. A session is refused when its workspace exists ("workspace-live",
-  even if no layout tab owns it), when its name marks no workspace ("not-reapable"), when the pane
-  tree was not read whole ("tree-unreadable") or when it is younger than 60 s ("too-young"). Each
-  close appends one "tab-orphan-session-reap" line. Process refusals: every target on a host whose pane tree could not be
+  never refused held-by-session. Only a recorded delete's session is closed: workspace delete
+  appends { id, name, deletedAt } to ~/.purplemux/workspace-deletions.json, and the reap reads it and
+  the workspace store strictly. A session is refused, with a "reason" sentence where one applies,
+  when its workspace is in the store ("workspace-live", even if no layout tab owns it), when no
+  recorded delete names it ("workspace-unrecorded"), when the store or the record cannot be read
+  ("store-unreadable"), when its name marks no workspace ("not-reapable"), when the pane tree was
+  not read whole ("tree-unreadable") or when it is younger than 60 s ("too-young"). Each close
+  appends one "tab-orphan-session-reap" line. Process refusals: every target on a host whose pane tree could not be
   read whole: a tmux failure or timeout (only tmux's own "no server" is absence, and only while no
   tmux process of the user still names the socket: "socket gone, server alive"), an unreadable
   process table, the walk's bound, or a process under the tmux server that no pane holds
@@ -610,7 +614,7 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
               "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown"
                             | "session-closed", "refusal"? }],
               "reapedSessions"?: [{ "session", "workspaceId", "tabId", "outcome": "closed" | "survivor" | "refused"
-                            | "unknown", "refusal"?, "killed"?: [pid], "survivors"?: [pid] }] }] }
+                            | "unknown", "refusal"?, "reason"?, "killed"?: [pid], "survivors"?: [pid] }] }] }
   400 { "code": "remote-host-invalid" } (exit 2) for a host outside remote.hosts. 409 { "code":
   "conflict" } (exit 3) when a layout cannot be read, or a reap finds no workspace. The watchdog
   runs the list once an hour and sends each enabled orchestrator one "orphan-sweep" line.

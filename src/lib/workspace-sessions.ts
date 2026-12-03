@@ -2,8 +2,9 @@ import { workspaceIdFromSessionName } from '@/lib/workspace-home';
 import type { IReapResult } from '@/lib/tab-reaper';
 
 // The tmux sessions a workspace's name still marks (G3, fault d). A workspace delete closes the tabs its layout
-// lists; a session whose tab left the layout without its session (measured 3 Dec: one of the deleted Beta and one of
-// the deleted Dev-check workspace) is closed here too, by name, through the tab reaper.
+// lists; a session no tab of that layout held is closed here too, by name, through the tab reaper. Measured 3 Dec:
+// a UI layout fetch that came after the delete of Beta and of Dev-check made a new default tab and session for each
+// (getLayout now refuses a workspace the store does not list; this sweep is the backstop for one that raced it).
 
 const TAB_ID = /^tab-[A-Za-z0-9_-]{1,64}$/;
 

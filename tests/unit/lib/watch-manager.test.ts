@@ -920,10 +920,22 @@ describe('each tab a share of the host GitHub cap (G3)', () => {
     expect(logs.warn).toEqual([expect.stringContaining(`watch share gate (warn): would refuse: this tab holds ${WATCH_GITHUB_TAB_SHARE} GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}`)]);
   });
 
-  it('off: no refusal and no log; the host cap and the tab cap still hold', async () => {
+  it('off: no share refusal and no log; the tab cap and the host cap still hold', async () => {
     const m = managerIn('off');
-    for (let i = 0; i < WATCH_GITHUB_TAB_SHARE + 2; i++) await m.create(B, { kind: 'pr', target: `o/r#${i + 1}`, until: 'merged' });
-    expect(f.state.watches).toHaveLength(WATCH_GITHUB_TAB_SHARE + 2);
+    // The tab cap: a tab past its GitHub share takes GitHub watches up to WATCH_TAB_CAP, and the next is refused.
+    for (let i = 0; i < WATCH_TAB_CAP; i++) await m.create(B, { kind: 'pr', target: `o/r#${i + 1}`, until: 'merged' });
+    expect(f.state.watches).toHaveLength(WATCH_TAB_CAP);
+    const tabCap = await m.create(B, { kind: 'pr', target: 'o/r#999', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect((tabCap as WatchError).message).toBe(`this tab holds ${WATCH_TAB_CAP} watches; the cap is ${WATCH_TAB_CAP}`);
+    // The host cap: another tab fills the host to WATCH_GITHUB_CAP, and a third tab with none is refused.
+    f.live.add('ws-o/tab-o');
+    for (let i = 0; i < WATCH_GITHUB_CAP - WATCH_TAB_CAP; i++) {
+      await m.create(caller('ws-o', 'tab-o'), { kind: 'pr', target: `o/r#${500 + i}`, until: 'merged' });
+    }
+    expect(f.state.watches).toHaveLength(WATCH_GITHUB_CAP);
+    const hostCap = await m.create(caller('ws-a', 'tab-a'), { kind: 'pr', target: 'o/r#998', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect((hostCap as WatchError).code).toBe('watch-cap');
+    expect((hostCap as WatchError).message).toContain(`the host is at its GitHub watch cap: this tab holds 0 GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}, and the host holds ${WATCH_GITHUB_CAP} of ${WATCH_GITHUB_CAP}`);
     expect(logs.warn).toEqual([]);
   });
 
