@@ -14,6 +14,7 @@ import {
   windowHeads,
   withdrawInState,
 } from '@/lib/inbox-store';
+import { renderNoteBacklogLine } from '@/lib/inbox-templates';
 import { claimMessageInState, holdClaimedMessagesInState, isUntypedMessage, refuseUntypedMessagesInState, unclaimMessageInState } from '@/lib/inbox-messages';
 import { createLogger } from '@/lib/logger';
 import { classifyWake } from '@/lib/wake-class';
@@ -86,7 +87,8 @@ export interface IInboxDispatcherDeps {
 }
 
 type TAttempt = (
-  | { outcome: 'delivered' }
+  /** `line`: the line typed when it is not the item's own; `covers`: other items that line delivered (G2 fault b). */
+  | { outcome: 'delivered'; line?: string; covers?: readonly string[] }
   | { outcome: 'refused'; reason: string }
   | { outcome: 'held'; reason: string }
   | { outcome: 'dropped'; reason: string }
@@ -197,7 +199,7 @@ export class InboxDispatcher {
     try {
       await this.deps.mutate((state) => {
         switch (attempt.outcome) {
-          case 'delivered': return { state: deliverInState(state, item.id, now), value: null };
+          case 'delivered': return { state: [item.id, ...(attempt.covers ?? [])].reduce((next, id) => deliverInState(next, id, now), state), value: null };
           case 'held': return { state: holdInState(state, item.id, attempt.reason, now), value: null };
           case 'dropped': return { state: dropForTabInState(state, item.targetWorkspaceId, item.targetTabId, attempt.reason, now).state, value: null };
           case 'refused': return { state: refuseInState(state, item.id, attempt.reason, now), value: null };
@@ -213,9 +215,9 @@ export class InboxDispatcher {
       await attempt.settle?.();
     }
     if (attempt.outcome === 'delivered') {
-      log.info({ id: item.id, kind: item.kind, tabId: item.targetTabId }, 'inbox delivered');
+      log.info({ id: item.id, kind: item.kind, tabId: item.targetTabId, ...(attempt.covers?.length ? { covers: attempt.covers } : {}) }, 'inbox delivered');
       try {
-        this.deps.recordDelivered?.(item);
+        this.deps.recordDelivered?.(attempt.line ? { ...item, line: attempt.line } : item);
       } catch (err) {
         log.warn(`inbox delivery of ${item.id} not recorded: ${err instanceof Error ? err.message : err}`);
       }
@@ -339,6 +341,9 @@ export class InboxDispatcher {
           value: state.items.find((i) => i.id === item.id)?.state === item.state,
         }));
         if (!stillWaiting) return { outcome: 'withdrawn' };
+        // G2 fault b: the other recipient notes queued for a coordinator are counted in one line, checked first so the
+        // head's preflight is the one that holds its lock through the record.
+        const covers = window ? await this.backlogCovers(item) : [];
         if (PREFLIGHT_KINDS.has(item.kind)) {
           const preflight = preflights().get(item.kind);
           // No owner listening yet (a boot before its runtime started): wait, within the bound.
@@ -352,21 +357,51 @@ export class InboxDispatcher {
           if (!verdict.ok) return { outcome: verdict.retry ? 'refused' : 'rejected', reason: `preflight:${verdict.reason}` };
           settle = verdict.settle;
         }
+        const line = covers.length ? renderNoteBacklogLine(countNotes([item, ...covers])) : item.line;
         try {
-          await this.deps.deliver(current.sessionName, item.line);
+          await this.deps.deliver(current.sessionName, line);
         } catch (err) {
           return { outcome: 'held', reason: `transport-uncertain:${err instanceof Error ? err.message : String(err)}` };
         }
         // Typed: the coordinator's next window counts from now, inside the lock the digest also takes.
         window?.claim(item.targetWorkspaceId, item.targetTabId);
         // No caller reads `submitted` here, so a stranded paste is held, never retried blind.
-        const pending = await this.deps.isPending(current.sessionName, item.line).catch(() => false);
-        return pending ? { outcome: 'held', reason: 'stranded-in-composer' } : { outcome: 'delivered' };
+        const pending = await this.deps.isPending(current.sessionName, line).catch(() => false);
+        if (pending) return { outcome: 'held', reason: 'stranded-in-composer' };
+        return covers.length ? { outcome: 'delivered', line, covers: covers.map((c) => c.id) } : { outcome: 'delivered' };
       });
     } catch (err) {
       result = { outcome: 'refused', reason: `dispatch-error:${err instanceof Error ? err.message : String(err)}` };
     }
     return settle ? { ...result, settle } : result;
+  }
+
+  /**
+   * G2 fault b: the other recipient note lines queued for the same coordinator tab, each passed by its own preflight.
+   * Each preflight is settled at once: a note acked between this check and the record is a delivered line it no
+   * longer needs, and the notes service reads an acked note's line as nothing. A refused one is left for its own turn.
+   */
+  private async backlogCovers(item: IInboxItem): Promise<IInboxItem[]> {
+    if (!isRecipientNoteNotice(item)) return [];
+    const preflight = preflights().get('note');
+    if (!preflight) return [];
+    const queued = await this.deps.mutate((state) => ({
+      state,
+      value: state.items.filter((other) => other.id !== item.id && other.state === 'queued' && isRecipientNoteNotice(other)
+        && other.targetWorkspaceId === item.targetWorkspaceId && other.targetTabId === item.targetTabId),
+    }));
+    const covers: IInboxItem[] = [];
+    for (const other of queued) {
+      try {
+        const verdict = await preflight(other);
+        if (!verdict.ok) continue;
+        await verdict.settle?.();
+        covers.push(other);
+      } catch {
+        // A preflight that throws leaves the note for its own attempt.
+      }
+    }
+    return covers;
   }
 
   /** The window that governs this item's target: a coordinator, and a kind that does not skip it. */
@@ -386,6 +421,14 @@ export class InboxDispatcher {
     });
   }
 }
+
+/** A note line to its recipient (`delivered` or `reminder`), not a notice to a note's own sender. */
+const RECIPIENT_NOTE_KEY = /^note:(n-[A-Za-z0-9_-]{4,32}):(?:delivered|reminder):/;
+const isRecipientNoteNotice = (item: IInboxItem): boolean => item.kind === 'note' && RECIPIENT_NOTE_KEY.test(item.dedupeKey);
+
+/** How many notes the items name: a note's line and its reminder count once. */
+const countNotes = (items: readonly IInboxItem[]): number =>
+  new Set(items.map((i) => RECIPIENT_NOTE_KEY.exec(i.dedupeKey)?.[1] ?? i.id)).size;
 
 /** The states a message is typed in: a notice's, and a plain `busy` (ADR-0050). */
 const isMessageReadyState = (status: IClientTabStatusEntry | undefined): boolean =>

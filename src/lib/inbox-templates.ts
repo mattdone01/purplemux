@@ -280,4 +280,13 @@ export const renderNotePointerLine = (f: INoteFields): string => {
   return `[purplemux note ${id}] from ${from} at ${at}${what}: run purplemux note show ${id} now, then purplemux note ack ${id}`;
 };
 
+/**
+ * G2 fault b: the one line a coordinator's window types for notes that queued behind it, in place of one note per
+ * window. A count and the pull command only: the notes' own fields stay behind `note show`.
+ */
+export const renderNoteBacklogLine = (count: number): string => {
+  if (!Number.isSafeInteger(count) || count < 1) throw new InboxFieldError('a note backlog counts at least one note');
+  return `[purplemux notes] ${count} note${count === 1 ? '' : 's'} wait${count === 1 ? 's' : ''} for you behind the coordinator window: run purplemux note list --open --to-me, then note show ID and note ack ID for each`;
+};
+
 export const INBOX_KINDS = Object.keys(TEMPLATES) as TInboxKind[];
