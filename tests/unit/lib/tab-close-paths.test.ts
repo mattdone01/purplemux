@@ -200,6 +200,31 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
     expect(await readWorkspaceDeletionsStrict()).toEqual([]);
   });
 
+  it('a deletion record that does not parse refuses the delete before any tab dies (r2 #1)', async () => {
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, 'proj-badrecord');
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir);
+    await fs.writeFile(path.join(mockHome.value, '.purplemux', 'workspace-deletions.json'), '{ broken');
+    tmux.killSession.mockClear();
+    await expect(workspaces.deleteWorkspace(ws.id)).rejects.toMatchObject({ code: 'workspace-store-unreadable' });
+    expect(tmux.killSession).not.toHaveBeenCalled();
+    expect((await workspaces.getWorkspaces()).workspaces.map((w) => w.id)).toContain(ws.id);
+  });
+
+  it('createPane makes no session for a deleted workspace (r2 #2)', async () => {
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, 'proj-pane');
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir);
+    expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
+    const tmuxMock = await import('@/lib/tmux');
+    vi.mocked(tmuxMock.createSession).mockClear();
+    const store = await import('@/lib/layout-store');
+    await expect(store.createPane(ws.id, dir)).rejects.toMatchObject({ code: 'workspace-not-found', workspaceId: ws.id });
+    expect(tmuxMock.createSession).not.toHaveBeenCalled();
+  });
+
   it('a store that cannot be read (not absent) refuses a create too', async () => {
     const workspaces = await import('@/lib/workspace-store');
     const dir = path.join(mockHome.value, 'proj-eacces');

@@ -337,6 +337,8 @@ export const getLayout = async (wsId: string, defaultCwd?: string): Promise<ILay
   });
 
 export const createPane = async (wsId: string, cwd?: string): Promise<{ paneId: string; tab: ITab }> => {
+  // A UI view left open on a deleted workspace makes no session for it (G3 r2 #2).
+  if (!(await isListedWorkspace(wsId))) throw new WorkspaceNotListedError(wsId);
   const paneId = generatePaneId();
   const tabId = generateTabId();
   const sessionName = workspaceSessionName(wsId, paneId, tabId);

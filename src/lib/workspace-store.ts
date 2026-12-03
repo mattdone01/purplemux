@@ -32,7 +32,7 @@ import {
 } from '@/lib/path-safety';
 import { removeWorkspaceClaudeHome } from '@/lib/workspace-home';
 import { closeWorkspaceSessions } from '@/lib/workspace-sessions';
-import { recordWorkspaceDeletion } from '@/lib/workspace-deletions';
+import { readWorkspaceDeletionsStrict, recordWorkspaceDeletion } from '@/lib/workspace-deletions';
 import { revokeWorkspaceToken } from '@/lib/workspace-token';
 import { revokeWorkspaceTabTokens } from '@/lib/tab-token';
 import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevision, type TOrchestrationPatch } from '@/lib/orchestration-contract';
@@ -540,6 +540,10 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
     const data = await readWorkspacesForWrite();
     const idx = data.workspaces.findIndex((w) => w.id === workspaceId);
     if (idx === -1) return false;
+    // The deletion record is read before any tab dies (G3 r2 #1): a bad record refuses the delete, tabs untouched.
+    await readWorkspaceDeletionsStrict().catch((err: unknown) => {
+      throw new WorkspaceStoreUnreadableError(`${err instanceof Error ? err.message : err}; the delete is refused, nothing changed`);
+    });
 
     const ws = data.workspaces[idx];
 
