@@ -236,6 +236,16 @@ export const firstReceiptAt = (note: INote): number | null => {
 /** The recipient pulled the note itself (show, list or ack). */
 export const pulled = (note: INote): boolean => !!note.receivedAt;
 
+/**
+ * The recipient read the body (show) or applied the note (ack): its pointer line has nothing left to say. A `list`
+ * receipt shows the subject only, so the note keeps its one pointer line (design §1).
+ */
+export const bodyRead = (note: INote): boolean => note.receivedVia === 'show' || note.receivedVia === 'ack';
+
+/** The acking tab is the tab the note is routed to: only then is the ack also its receipt (review R2a r1, 2). */
+const isRoutedTab = (note: INote, by: { workspaceId: string; tabId: string | null }): by is { workspaceId: string; tabId: string } =>
+  !!by.tabId && !!note.deliveredTo && note.deliveredTo.workspaceId === by.workspaceId && note.deliveredTo.tabId === by.tabId;
+
 /** The routed tab reading its own note: not the sender, the admin token or a token with no tab (design §1, notes). */
 export const isRecipientRead = (note: INote, caller: { workspaceId: string | null; tabId: string | null; admin: boolean }): boolean =>
   !caller.admin && !!caller.workspaceId && !!caller.tabId && note.state === 'delivered' && note.deliveredTo !== null
@@ -243,7 +253,8 @@ export const isRecipientRead = (note: INote, caller: { workspaceId: string | nul
   && !(note.from.workspaceId === caller.workspaceId && note.from.tabId === caller.tabId);
 
 export const acked = (note: INote, by: { workspaceId: string; tabId: string | null }, comment: string | null, now: number): INote => ({
-  ...(by.tabId && !note.receivedAt ? received(note, { workspaceId: by.workspaceId, tabId: by.tabId }, 'ack', now) : note),
+  // `ackedBy` records who applied it; only the routed tab's ack is also its receipt.
+  ...(!note.receivedAt && isRoutedTab(note, by) ? received(note, by, 'ack', now) : note),
   state: 'acked',
   ackedAt: now,
   ackedBy: by,

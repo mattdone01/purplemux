@@ -33,6 +33,7 @@ import {
   newNoteId,
   policyBlocked,
   prune,
+  bodyRead,
   pulled,
   reachedComposer,
   received,
@@ -126,7 +127,7 @@ export interface INotesDeps {
    * no gate. `refuse` blocks the note `allow-list-refused`; `warn` is logged by the gate and the note routes.
    */
   allowGate?: (input: { tabId: string; text: string; from: INoteAllowSender }) => Promise<TAllowVerdict>;
-  /** mc-receipts R2: the role sources (`role-holders.ts`). Absent: a note to a role bounces `target-role-unheld`. */
+  /** mc-receipts R2: the role sources (`role-holders.ts`). Absent, or a source that throws: a role note is not routed (an error). */
   roles?: IRoleHolderDeps;
   /** mc-receipts R2: `note.role-name.mode`, read at call time. Absent, or a read that throws: warn. */
   roleNameMode?: () => Promise<TRoleNameMode>;
@@ -262,6 +263,23 @@ const isToMe = (n: INote, caller: ICaller): boolean => {
 /** A viewer outside the notice's target workspace (NR-1). The admin token and a human session see every inbox already. */
 const isForeignViewer = (viewer: ICaller | null, item: IInboxItem): boolean =>
   viewer !== null && !viewer.admin && viewer.workspaceId !== item.targetWorkspaceId;
+
+/** Raised when a role's source cannot be read: an error for the routing reads, never "nobody holds it". */
+export class RoleSourceUnreadable extends Error {}
+
+/**
+ * The role's holder for routing (review R2a r1, 1). An unreadable source is not a decision: it throws, so the pass
+ * leaves the note as it is (the per-note catch in tickOnce, as for an epic or orchestrator read that fails), the
+ * preflight refuses the line for a retry, and a send stores nothing. `resolveRole` stays never-throws for `role show`.
+ */
+const routingRoleHolder = async (
+  roles: IRoleHolderDeps | undefined, role: TNoteRole, workspaceId: string | null,
+): Promise<{ workspaceId: string; tabId: string } | TRoleUnheld> => {
+  if (!roles) throw new RoleSourceUnreadable(`role ${role}: no role sources on this server`);
+  const holder = await roleHolderTab(roles, role, workspaceId);
+  if ('status' in holder && holder.reason === 'source-unreadable') throw new RoleSourceUnreadable(`role ${role}: ${holder.detail}`);
+  return holder;
+};
 
 export class NotesService {
   private operationTail: Promise<void> = Promise.resolve();
@@ -845,11 +863,7 @@ export class NotesService {
       tabState,
       roleHolder: (role, workspaceId) => {
         const key = `${role}/${workspaceId ?? ''}`;
-        if (!roles.has(key)) {
-          roles.set(key, d.roles
-            ? roleHolderTab(d.roles, role, workspaceId)
-            : Promise.resolve({ role, status: 'unheld', reason: 'source-unreadable', detail: 'no role sources', source: '', workspaceId }));
-        }
+        if (!roles.has(key)) roles.set(key, routingRoleHolder(d.roles, role, workspaceId));
         return roles.get(key)!;
       },
       inboxItem: async (id) => {
@@ -1055,7 +1069,7 @@ export class NotesService {
       if (ownerItem) {
         // Armed, not open: a note the recipient read but never acked must not block the sender for 14 days, and a
         // bounced one (no recipient yet) arms nothing. The 60 s spacing bounds what reaches one tab when they route.
-        const armed = state.notes.filter((n) => n.ownerItem && n.state === 'delivered' && n.deliveredAt === null && !pulled(n) && !pointerSpent(n)
+        const armed = state.notes.filter((n) => n.ownerItem && n.state === 'delivered' && n.deliveredAt === null && !bodyRead(n) && !pointerSpent(n)
           && n.from.workspaceId === note.from.workspaceId && n.from.tabId === note.from.tabId).length;
         if (armed >= OWNER_ITEMS_ARMED_PER_SENDER) {
           throw new NoteError('note-cap', `owner-item-cap: this sender already has ${armed} owner items not yet in a composer`
@@ -1321,7 +1335,7 @@ export class NotesService {
     if (note.deliveredAt !== null || item?.state === 'delivered') {
       throw new NoteError('forbidden', `note ${note.id} already reached its recipient's composer`);
     }
-    if (pulled(note)) {
+    if (bodyRead(note)) {
       throw new NoteError('forbidden', `note ${note.id} was already read by its recipient (${note.receivedVia}); no pointer is needed`);
     }
     // A notice held stranded or transport-uncertain was typed once already: a pointer would type the note twice.
@@ -1502,7 +1516,7 @@ export class NotesService {
     const byTarget = new Map<string, INote[]>();
     const armedIds = new Set<string>();
     for (const note of [...notes].sort((a, b) => a.createdAt - b.createdAt)) {
-      if (!note.ownerItem || note.state !== 'delivered' || !note.deliveredTo || note.deliveredAt !== null || pulled(note) || pointerSpent(note)) continue;
+      if (!note.ownerItem || note.state !== 'delivered' || !note.deliveredTo || note.deliveredAt !== null || bodyRead(note) || pointerSpent(note)) continue;
       if (note.deliveredTo.workspaceId === note.from.workspaceId) continue;
       const item = note.inboxItemId ? items.get(note.inboxItemId) : undefined;
       if (!item || !(item.state === 'queued' || isRecoverableHold(item, now))) continue;
@@ -1538,7 +1552,7 @@ export class NotesService {
     if (!note.ownerItem) return 'not-owner-item';
     if (note.state !== 'delivered' || !note.deliveredTo) return `note-${note.state}`;
     if (note.deliveredAt !== null) return 'in-composer';
-    if (pulled(note)) return 'received';
+    if (bodyRead(note)) return 'body-read';
     if (pointerSpent(note)) return 'pointer-spent';
     const item = note.inboxItemId ? await r.inboxItem(note.inboxItemId) : null;
     if (!item || !(item.state === 'queued' || isRecoverableHold(item, this.deps.now()))) {

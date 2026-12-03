@@ -1783,7 +1783,7 @@ const noteRecipientLine = (note) => {
 
 // mc-receipts (design §1): the stamps of the notes you sent, one row each, on stderr; stdout keeps the JSON.
 const NOTE_STAMP_HEAD = ['NOTE', 'SENT', 'RECEIVED', 'APPLIED', 'SUBJECT'];
-const stampAt = (ms) => (isTime(ms) ? clockZ(ms) : '—');
+const stampAt = (ms) => (isTime(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')}Z` : '—');
 const noteStampRows = (notes) => notes.map((n) => {
   const st = n && n.stamps && typeof n.stamps === 'object' ? n.stamps : {};
   const by = st.receivedBy ? `${st.receivedBy.workspaceId}/${st.receivedBy.tabId}` : null;
@@ -4622,11 +4622,11 @@ Commands:
                                            "stamps": sentAt, deliveredAt (the paste), receivedAt/By/Via (the routed
                                            tab's first show, list or ack), appliedAt/By and receipt (the ack). A list
                                            by the routed tab stamps each returned note received. --from-me also prints
-                                           NOTE SENT RECEIVED APPLIED SUBJECT rows (UTC) on stderr
+                                           NOTE SENT RECEIVED APPLIED SUBJECT rows (UTC date and time) on stderr
   note show ID                             The note and its body (recipient or sender workspace, admin, or the Portfolio
                                            Scrum Master for a workspace in its selection, ADR-0047; else exit 3; 7 unknown).
                                            The routed tab's first show stamps it received (via show), and its line, if
-                                           still queued, is not typed (note-already-read)
+                                           still queued, is not typed (note-already-read), nor a pointer line
   note ack ID [--comment TEXT]             Acknowledge a local note in your workspace, or a cross-workspace note as
                                            its verified currently routed coordinator, or the tab that holds the role a
                                            note was sent to (else exit 3). Stamps applied, and received if not yet

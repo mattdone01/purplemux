@@ -5,6 +5,8 @@ import { renderInboxLine } from '@/lib/inbox-templates';
 import { NoteError, NOTE_REMIND_MS, NOTE_SENDER_NOTICE_MS, NOTE_UNDELIVERED_NOTICE_MS } from '@/lib/notes-store';
 import { NotesService, type INotesDeps } from '@/lib/notes-service';
 import type { IRoleHolderDeps, TRoleNameMode } from '@/lib/role-holders';
+import type { INotePointPort } from '@/lib/note-pointer';
+import type { TAllowVerdict } from '@/lib/tab-allowlist';
 import type { IInboxItem } from '@/types/inbox';
 import type { INotesState } from '@/types/note';
 
@@ -47,12 +49,19 @@ class Fleet {
   sent: Array<IEnqueueRequest<'note'> & { line: string; id: string }> = [];
   writes = 0;
   failWrites = 0;
+  /** The portfolio selection cannot be read (review R2a r1, 1). */
+  seatUnreadable = false;
+  allowRefused = new Set<string>();
+  pointed: Array<{ workspaceId: string; tabId: string }> = [];
   private seq = 0;
 
   roles(): IRoleHolderDeps {
     return {
       ownerChatValue: async () => this.ownerChat,
-      scrumMasterSeat: async () => this.seat,
+      scrumMasterSeat: async () => {
+        if (this.seatUnreadable) throw new Error('portfolio store locked');
+        return this.seat;
+      },
       orchestration: async (ws) => ({ exists: this.workspaces.has(ws), tabId: this.workspaces.get(ws)?.orchestrator ?? null }),
       workspaceName: async (ws) => { this.nameReads += 1; return this.workspaces.get(ws)?.name ?? null; },
       tabName: async (_ws, tab) => tab,
@@ -105,6 +114,12 @@ class Fleet {
       },
       inboxItems: async () => [...this.inbox.values()],
       roles: this.roles(),
+      allowGate: async ({ tabId }) => (this.allowRefused.has(tabId)
+        ? { outcome: 'refuse', refusal: { error: `${tabId} takes only its allow-list; allowed: owner=*` } } as unknown as TAllowVerdict
+        : { outcome: 'pass' }),
+      pointPort: async () => ({
+        withTarget: async (workspaceId: string, tabId: string) => { this.pointed.push({ workspaceId, tabId }); return null; },
+      }) as unknown as INotePointPort,
       roleNameMode: async () => { this.modeReads += 1; return this.mode; },
     };
   }
@@ -375,13 +390,87 @@ describe('the received stamp (design §1, addition 2)', () => {
     expect(f.note(sent.id)).toMatchObject({ deliveredTo: { tabId: 'tab-seat' }, receivedAt: null, receivedBy: null, receivedVia: null });
   });
 
-  it('an owner item the recipient already read takes no pointer', async () => {
+  it('an owner item whose body the recipient read (show) takes no pointer, by note point or by the server', async () => {
     const sent = await svc.send(LEAD, { toWorkspace: 'ws-SpQPPj', subject: 's', body: 'b', ownerItem: true });
-    await svc.list(SM, { toMe: true });
-    const port = { withTarget: async () => { throw new Error('not reached'); } } as unknown as Parameters<NotesService['point']>[2];
+    await svc.show(SM, sent.id);
+    f.pointed = [];
+    const port = { withTarget: async () => { throw new Error('not reached'); } } as unknown as INotePointPort;
     const pointing = svc.point(LEAD, sent.id, port);
     await expectCode(pointing, 'forbidden');
-    await expect(pointing).rejects.toThrow(/already read by its recipient \(list\)/);
+    await expect(pointing).rejects.toThrow(/already read by its recipient \(show\)/);
+    await svc.pointOwnerItems();
+    expect(f.pointed).toEqual([]);
+  });
+
+  it('a list receipt keeps the one pointer line: note point and the server still point (design §1; review R2a r1, 5)', async () => {
+    const sent = await svc.send(LEAD, { toWorkspace: 'ws-SpQPPj', subject: 's', body: 'b', ownerItem: true });
+    await svc.list(SM, { toMe: true });
+    expect(f.note(sent.id).receivedVia).toBe('list');
+    f.pointed = [];
+    await svc.pointOwnerItems();
+    expect(f.pointed).toEqual([{ workspaceId: 'ws-SpQPPj', tabId: 'tab-dBMEnw' }]);
+    const reached: string[] = [];
+    const port = { withTarget: async (_ws: string, tab: string) => { reached.push(tab); return null; } } as unknown as INotePointPort;
+    await expectCode(svc.point(LEAD, sent.id, port), 'tab-not-found');
+    expect(reached).toEqual(['tab-dBMEnw']);
+  });
+
+  it('an unreadable role source is not "nobody holds it": the note, its stamp and its line stay, and nothing bounces (review R2a r1, 1)', async () => {
+    const sent = await svc.send(LEAD, { toRole: 'scrum-master', subject: 's', body: 'b' });
+    await svc.list(SM, { toMe: true });
+    const before = f.note(sent.id);
+    const lines = f.sent.length;
+    f.seatUnreadable = true;
+    f.now = T0 + MIN;
+    await svc.tick();
+    await svc.tick();
+    expect(f.note(sent.id)).toEqual(before);
+    expect(f.note(sent.id)).toMatchObject({ state: 'delivered', receivedVia: 'list', deliveredTo: { tabId: 'tab-dBMEnw' } });
+    expect(f.sent.length).toBe(lines);
+    expect(f.sent.some((s) => s.fields.event === 'bounced')).toBe(false);
+    expect(f.inbox.get(sent.inboxItemId!)!.state).toBe('queued');
+    // The paste preflight refuses with an error (the inbox retries it), never a bounce.
+    await expect(svc.preflight(f.inbox.get(sent.inboxItemId!)!)).rejects.toThrow(/portfolio store locked/);
+    // A send stores nothing while the source is unreadable.
+    const notes = f.state.notes.length;
+    await expect(svc.send(LEAD, { toRole: 'scrum-master', subject: 's2', body: 'b' })).rejects.toThrow(/portfolio store locked/);
+    expect(f.state.notes.length).toBe(notes);
+    // The source is back: the note stays where it was, typed once.
+    f.seatUnreadable = false;
+    await svc.tick();
+    expect(f.note(sent.id)).toMatchObject({ state: 'delivered', receivedVia: 'list', inboxItemId: sent.inboxItemId });
+    expect(f.sent.filter((s) => s.fields.event === 'delivered' && s.fields.noteId === sent.id)).toHaveLength(1);
+  });
+
+  it('an ack by a tab the note was not routed to applies it and does not receive it (review R2a r1, 2)', async () => {
+    f.live.add('ws-L-ii_b/tab-wk2');
+    const sent = await svc.send(WORKER, { toRole: 'orchestrator', roleWorkspace: 'ws-L-ii_b', subject: 's', body: 'b' });
+    expect(sent.deliveredTo).toEqual({ workspaceId: 'ws-L-ii_b', tabId: 'tab-nQ-J-V' });
+    const done = await svc.ack(caller('ws-L-ii_b', 'tab-wk2'), sent.id, 'applied: by another tab');
+    expect(done.stamps).toMatchObject({ receivedAt: null, receivedBy: null, receivedVia: null,
+      appliedAt: T0, appliedBy: { workspaceId: 'ws-L-ii_b', tabId: 'tab-wk2' } });
+  });
+
+  it('the sender\'s queued undelivered line is refused at the paste once the recipient read the note (review R2a r1, 3)', async () => {
+    const sent = await svc.send(LEAD, { toRole: 'scrum-master', subject: 's', body: 'b' });
+    f.now = T0 + NOTE_UNDELIVERED_NOTICE_MS;
+    await svc.tick();
+    const line = f.sent.find((s) => s.fields.event === 'undelivered' && s.fields.noteId === sent.id)!;
+    expect(line).toMatchObject({ targetWorkspaceId: 'ws-L-ii_b', targetTabId: 'tab-nQ-J-V' });
+    const item = f.inbox.get(line.id)!;
+    const before = await svc.preflight(item);
+    expect(before.ok).toBe(true);
+    if (before.ok) before.settle();
+    await svc.list(SM, { toMe: true });
+    await expect(svc.preflight(item)).resolves.toEqual({ ok: false, reason: 'note-terminal:delivered' });
+  });
+
+  it('a role note whose holder has a block-mode allow-list is policyblocked (G2; review R2a r1, 4)', async () => {
+    f.allowRefused.add('tab-dBMEnw');
+    const sent = await svc.send(LEAD, { toRole: 'scrum-master', subject: 's', body: 'b' });
+    expect(sent).toMatchObject({ state: 'undeliverable', routingStatus: 'policyblocked',
+      routingReason: 'allow-list-refused: tab-dBMEnw takes only its allow-list; allowed: owner=*' });
+    expect(f.sent.some((s) => s.targetTabId === 'tab-dBMEnw')).toBe(false);
   });
 
   it('a note sent to itself is not received by its own read', async () => {

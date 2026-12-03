@@ -119,9 +119,9 @@ describe('purplemux roles and note stamps (mc-receipts R2)', { timeout: 30_000 }
     expect(JSON.parse(stdout)).toEqual({ notes });
     const lines = stderr.trimEnd().split('\n');
     expect(lines[0]).toMatch(/^NOTE\s+SENT\s+RECEIVED\s+APPLIED\s+SUBJECT$/);
-    expect(lines[1]).toMatch(/^n-aaaa1\s+22:27Z\s+22:28Z by ws-SpQPPj\/tab-dBMEnw \(list\)\s+—\s+receipts design$/);
-    expect(lines[2]).toMatch(/^n-aaaa2\s+22:27Z\s+22:29Z by ws-SpQPPj\/tab-dBMEnw \(ack\)\s+22:29Z: applied: deployed\s+gates$/);
-    expect(lines[3]).toMatch(/^n-aaaa3\s+22:27Z\s+—\s+—\s+not read$/);
+    expect(lines[1]).toMatch(/^n-aaaa1\s+2026-12-03 22:27Z\s+2026-12-03 22:28Z by ws-SpQPPj\/tab-dBMEnw \(list\)\s+—\s+receipts design$/);
+    expect(lines[2]).toMatch(/^n-aaaa2\s+2026-12-03 22:27Z\s+2026-12-03 22:29Z by ws-SpQPPj\/tab-dBMEnw \(ack\)\s+2026-12-03 22:29Z: applied: deployed\s+gates$/);
+    expect(lines[3]).toMatch(/^n-aaaa3\s+2026-12-03 22:27Z\s+—\s+—\s+not read$/);
     const plain = await cli(['note', 'list', '--to-me']);
     expect(plain.stderr).toBe('');
   });

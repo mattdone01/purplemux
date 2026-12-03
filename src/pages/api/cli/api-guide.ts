@@ -1141,7 +1141,11 @@ failed write is logged and taken again at the next read. A re-route clears the s
 changes three things: the sender's 15-min "undelivered" line goes only to a note neither pasted nor received (a
 received note keeps the 60-min "unacked" line); the recipient's 30-min reminder counts from the first of the paste
 and the receipt; a note received through note show drops its still-queued line at the paste preflight
-(note-already-read; a list receipt keeps the line) and takes no pointer. state and delivery keep their meaning.
+(note-already-read) and takes no pointer line; a list receipt keeps both (a list shows the subject, not the
+body). An ack stamps received only when the acking tab is the routed tab; ackedBy still names who applied it.
+A role source that cannot be read (the fleet config or the portfolio store) is an error, never "nobody holds
+the role": the routing pass leaves the note, its stamp and its line as they are, the paste preflight refuses the
+line for a retry, and a send stores nothing (500 note-internal). state and delivery keep their meaning.
 
 GET /api/cli/roles[?role=ROLE][&workspaceId=WS]   (CLI: role show [ROLE] [-w WS] [--json])
   Any resolved caller. Response: { "roles": [ { "role", "status": "held", "holder": { "workspaceId",

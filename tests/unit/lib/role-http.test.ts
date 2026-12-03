@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ICaller } from '@/lib/caller';
-import { answerRoleAddress, answerRoleShow } from '@/lib/role-http';
+import type { IAddressLookupDeps } from '@/lib/address-lookup';
+import { answerRoleAddress, answerRoleAddressLookup, answerRoleShow } from '@/lib/role-http';
 import type { IRoleHolderDeps } from '@/lib/role-holders';
 
 // mc-receipts R2: `role show` and `tab address --role` over the M11 fleet (design §2).
@@ -76,5 +77,33 @@ describe('tab address --role', () => {
 
   it('needs a role', async () => {
     expect((await answerRoleAddress(deps(), vi.fn(), caller, {})).body).toMatchObject({ code: 'role-invalid' });
+  });
+});
+
+describe('the roles/address route answer through the real lookupAddress (review R2a r1, 4)', () => {
+  const lookupDeps = (mode: 'warn' | 'block'): IAddressLookupDeps => ({
+    addressOn: async () => true,
+    leadPairOn: async () => true,
+    findTab: async (_ws, tabId) => ({ id: tabId, sessionName: `s-${tabId}`, name: tabId, order: 0, panelType: 'claude-code' }),
+    hasSession: async () => true,
+    isWorkspaceOrchestrator: async () => true,
+    scrumMasterMayMutate: async () => false,
+    liveStatus: () => null,
+    socketExists: async () => true,
+    pidAlive: () => true,
+    audit: vi.fn(async () => true),
+    allowGateOf: async () => ({ mode, raw: 'owner=*', entries: [{ sender: 'owner', line: '*' }] as never }),
+  });
+
+  it('a holder with a block-mode allow-list answers 403 allow-list-refused, with the role beside it', async () => {
+    const answer = await answerRoleAddressLookup(deps(), lookupDeps('block'), caller, { role: 'scrum-master' });
+    expect(answer).toMatchObject({ status: 403, body: { code: 'allow-list-refused', tabId: 'tab-dBMEnw', mode: 'block', allowed: 'owner=*',
+      role: 'scrum-master', source: 'portfolio-selection' } });
+  });
+
+  it('the same holder in warn mode passes the allow-list wall (the next wall answers)', async () => {
+    const answer = await answerRoleAddressLookup(deps(), lookupDeps('warn'), caller, { role: 'scrum-master' });
+    expect(answer.body.code).not.toBe('allow-list-refused');
+    expect(answer.body.role).toBe('scrum-master');
   });
 });

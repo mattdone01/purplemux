@@ -1,3 +1,4 @@
+import { lookupAddress, type IAddressLookupDeps } from '@/lib/address-lookup';
 import type { ICaller } from '@/lib/caller';
 import { ROLES, isRole, resolveRole, type IRoleHolderDeps, type TRole, type TRoleResolution } from '@/lib/role-holders';
 
@@ -60,3 +61,8 @@ export const answerRoleAddress = async (
   const answer = await lookup({ workspaceId: r.holder.workspaceId, tabId: r.holder.tabId });
   return { status: answer.status, body: { ...answer.body, role, source: r.source, holder: r.holder } };
 };
+
+/** The route's answer: the role's holder through the real `lookupAddress`, so every `tab address` wall (G2 included) holds. */
+export const answerRoleAddressLookup = (
+  roleDeps: IRoleHolderDeps, lookupDeps: IAddressLookupDeps, caller: ICaller, query: { role?: unknown; workspaceId?: unknown },
+): Promise<IRoleAnswer> => answerRoleAddress(roleDeps, (target) => lookupAddress(lookupDeps, caller, target), caller, query);
