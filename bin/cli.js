@@ -959,6 +959,7 @@ const cmdMission = async (args) => {
     try { parsed = JSON.parse(raw); } catch { die("mission events must be valid JSON — pass --json '{\"events\":[...]}' or pipe JSON on stdin"); }
     const data = Array.isArray(parsed) ? { events: parsed } : parsed;
     const { body } = await api('POST', `/api/cli/mission-control/events?workspaceId=${encodeURIComponent(wsId)}`, data);
+    writeCandidateNotes(body);
     return out(body);
   }
   if (sub === 'ack') {
@@ -1113,7 +1114,13 @@ const missionAsk = async (rest, wsId) => {
   }
   const body = await postAsk(event, wsId, rest.includes('--fix'));
   for (const entry of body.followedUps || (body.followedUp ? [body.followedUp] : [])) process.stderr.write(`${followedUpLine(entry)}\n`);
+  writeCandidateNotes(body);
   return out(body);
+};
+
+// G2: an item that opened as a candidate is one the owner cannot see yet; the opener reads that at once, on stderr.
+const writeCandidateNotes = (body) => {
+  for (const entry of Array.isArray(body?.ownerCannotSee) ? body.ownerCannotSee : []) process.stderr.write(`${entry.note}\n`);
 };
 
 // The answer the follow-up acknowledged (ADR-0037 amendment D2, rule 4), on one line.

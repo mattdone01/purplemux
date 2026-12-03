@@ -1,7 +1,9 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
 import { checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
+import { HELD_SCREEN_REASONS, promptTextOf, type ComposerHoldTracker, type IComposerHoldAlarm, type TComposerHoldReading } from '@/lib/composer-hold-alarm';
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
 import {
+  awaitsDelivery,
   deferInState,
   deliverInState,
   dropForTabInState,
@@ -84,12 +86,17 @@ export interface IInboxDispatcherDeps {
   pressEnter?: (sessionName: string) => Promise<void>;
   /** The fleet switch `tab-send.queue` (ADR-0050); off, every queued message is refused `queue-off`. Absent: on. */
   messageQueueEnabled?: () => Promise<boolean>;
+  /** G2 fault a: how long each tab's deliveries have read a held screen. Absent: no alarm. */
+  composerHold?: ComposerHoldTracker;
+  /** G2 fault a: raise the one alarm of a hold (the tab's orchestrator, else the owner push route). Best effort. */
+  alarmComposerHeld?: (alarm: IComposerHoldAlarm) => Promise<unknown>;
 }
 
 type TAttempt = (
   /** `line`: the line typed when it is not the item's own; `covers`: other items that line delivered (G2 fault b). */
   | { outcome: 'delivered'; line?: string; covers?: readonly string[] }
-  | { outcome: 'refused'; reason: string }
+  /** `prompt`: the last line the screen showed, when the refusal is a held screen (G2 fault a). */
+  | { outcome: 'refused'; reason: string; prompt?: string | null }
   | { outcome: 'held'; reason: string }
   | { outcome: 'dropped'; reason: string }
   | { outcome: 'rejected'; reason: string }
@@ -223,6 +230,39 @@ export class InboxDispatcher {
       }
     }
     else if (attempt.outcome !== 'refused' && attempt.outcome !== 'withdrawn' && attempt.outcome !== 'deferred') log.info({ id: item.id, tabId: item.targetTabId, ...attempt }, `inbox ${attempt.outcome}`);
+    await this.observeHold(item, attempt);
+  }
+
+  /**
+   * G2 fault a: a held screen counts toward the tab's hold; a delivery, a window deferral (the screen read ready) or an
+   * agent that moved on (`composer-not-ready:*`) ends it; any other outcome read no screen and changes nothing.
+   */
+  private async observeHold(item: IInboxItem, attempt: TAttempt): Promise<void> {
+    const tracker = this.deps.composerHold;
+    if (!tracker) return;
+    let reading: TComposerHoldReading | null = null;
+    if (attempt.outcome === 'refused' && HELD_SCREEN_REASONS.has(attempt.reason)) {
+      reading = { heldScreen: true, reason: attempt.reason, prompt: attempt.prompt ?? null };
+    } else if (attempt.outcome === 'delivered' || attempt.outcome === 'deferred'
+      || (attempt.outcome === 'refused' && attempt.reason.startsWith(STATE_REFUSAL))) {
+      reading = { heldScreen: false };
+    }
+    if (!reading) return;
+    const firing = tracker.observe(item.targetWorkspaceId, item.targetTabId, reading);
+    if (!firing) return;
+    try {
+      const now = this.deps.now();
+      const stranded = await this.deps.mutate((state) => ({
+        state,
+        value: state.items.filter((i) => i.targetWorkspaceId === item.targetWorkspaceId && i.targetTabId === item.targetTabId && awaitsDelivery(i, now)).length,
+      }));
+      const tab = await this.deps.findTab(item.targetWorkspaceId, item.targetTabId).catch(() => null);
+      await this.deps.alarmComposerHeld?.({
+        ...firing, workspaceId: item.targetWorkspaceId, tabId: item.targetTabId, tabName: tab?.name || null, stranded,
+      });
+    } catch (err) {
+      log.warn(`composer-held alarm for ${item.targetTabId} failed: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   private async missing(item: IInboxItem): Promise<TAttempt> {
@@ -269,8 +309,9 @@ export class InboxDispatcher {
         const status = this.deps.status(item.targetTabId);
         const refusal = messageStateRefusal(status);
         if (refusal) return { outcome: 'refused', reason: refusal };
-        const screen = readComposerScreen(current.panelType, await this.deps.capture(current.sessionName).catch(() => null));
-        if (!screen.ok) return { outcome: 'refused', reason: screen.reason };
+        const captured = await this.deps.capture(current.sessionName).catch(() => null);
+        const screen = readComposerScreen(current.panelType, captured);
+        if (!screen.ok) return { outcome: 'refused', reason: screen.reason, ...heldPrompt(screen.reason, current.panelType, captured) };
         const claimed = await this.deps.mutate((state) => {
           const result = claimMessageInState(state, item.id, this.deps.now());
           return { state: result.state, value: result.claimed };
@@ -317,13 +358,14 @@ export class InboxDispatcher {
         const policy = await checkPolicy();
         if (!policy.ok) return { outcome: 'refused', reason: `policy:${policy.error ?? 'refused'}` };
         if (this.deps.halted(item.targetTabId)) return { outcome: 'refused', reason: 'usage-limit-halt' };
+        let captured: string | null = null;
         const readiness = await checkComposerReady({
           panelType: current.panelType,
           status: this.deps.status(item.targetTabId),
           waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
-          capture: () => this.deps.capture(current.sessionName),
+          capture: async () => (captured = await this.deps.capture(current.sessionName)),
         });
-        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason };
+        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...heldPrompt(readiness.reason, current.panelType, captured) };
         // F6 change 3: a coordinator's window, after readiness and before the still-queued check and the preflight, so
         // a deferral claims nothing (a mission row, a note lock) and spends no refusal budget (design ruling, change 2).
         const window = await this.governingWindow(item);
@@ -422,6 +464,10 @@ export class InboxDispatcher {
   }
 }
 
+/** The prompt text of a held-screen refusal (G2 fault a); nothing for any other refusal. */
+const heldPrompt = (reason: string, panelType: ITab['panelType'], captured: string | null): { prompt?: string | null } =>
+  (HELD_SCREEN_REASONS.has(reason) ? { prompt: promptTextOf(panelType, captured) } : {});
+
 /** A note line to its recipient (`delivered` or `reminder`), not a notice to a note's own sender. */
 const RECIPIENT_NOTE_KEY = /^note:(n-[A-Za-z0-9_-]{4,32}):(?:delivered|reminder):/;
 const isRecipientNoteNotice = (item: IInboxItem): boolean => item.kind === 'note' && RECIPIENT_NOTE_KEY.test(item.dedupeKey);
@@ -465,6 +511,7 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
+  const { ComposerHoldTracker, defaultComposerHoldRouteDeps, raiseComposerHoldAlarm } = await import('@/lib/composer-hold-alarm');
   const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { capturePaneAtWidth }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
     import('@/lib/tmux'),
@@ -510,6 +557,8 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     window: getCoordinatorWindow,
     pressEnter,
     messageQueueEnabled: messageQueueOn,
+    composerHold: new ComposerHoldTracker({ now: () => Date.now() }),
+    alarmComposerHeld: (alarm) => raiseComposerHoldAlarm(alarm, defaultComposerHoldRouteDeps()),
   };
 };
 

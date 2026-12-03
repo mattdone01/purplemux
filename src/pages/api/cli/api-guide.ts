@@ -908,6 +908,13 @@ with an empty composer and no prompt or option list on screen. A refusal backs o
 probed again every 5 min, and sooner when its tab ends a turn, until 24 h after it was queued. It
 stays first in its tab's queue, so notices behind it arrive in order. Closing the target tab drops
 its queued and held items. Delivered, dropped and held items are kept 7 days.
+A composer held by a prompt (G2): when a tab's deliveries read a held screen (an option list or prompt,
+or a composer line that holds text or none: interactive-prompt-active, composer-not-empty) for 5 minutes,
+the inbox raises ONE alarm for that hold: an urgent "[purplemux alarm] the composer of <tab> is held by a
+prompt for N min: "<the last line on screen>"; <n> lines stranded behind it …" line to the workspace's
+enabled orchestrator, or a push to the owner's devices when there is none, when the held tab is the
+orchestrator, or when the line cannot be routed. A delivery, a window deferral or a busy agent ends the
+hold; the next hold alarms again. purplemux never answers or dismisses the prompt.
 
 GET /api/cli/inbox?workspaceId=WS[&all=1]   (CLI: inbox list -w WS [--all] [--counts])
   Read scope. Queued and held items targeting WS's tabs; all=1 adds delivered and dropped. counts covers
@@ -2405,7 +2412,11 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Requires WS's own workspace token; the global token and allowedPeers cannot write.
   Body: { "events": [TMissionProducerEvent, ...] } (1..25 events, one atomic transaction)
   Response: { "events": [IMissionEvent, ...], "cursor": N, "replayed": boolean,
-              "humanInboxPolicy": { "version": 1, "legacyReviewPending": N, "guidance"?: string } }
+              "humanInboxPolicy": { "version": 1, "legacyReviewPending": N, "guidance"?: string },
+              "ownerCannotSee"?: [{ "itemId", "state": "candidate", "reason", "note" }] }
+  ownerCannotSee (G2): each item this batch opened as a candidate. The owner cannot see a candidate: it
+  reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a
+  humanReview that names a human need). mission ask and mission events print each note on stderr.
 
   Start a run:
   {"events":[{"eventId":"evt-start-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",

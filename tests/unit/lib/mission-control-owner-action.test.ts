@@ -198,3 +198,26 @@ describe('an explicit human review naming the orchestrator is an asserted proces
     expect(store.snapshot().items.find((item) => item.id === 'item-stale-review')).toBeUndefined();
   });
 });
+
+// G2 fault a: two candidates waited unreleased while their opener believed the owner saw them. A candidate tells its
+// opener at once that the owner cannot see it yet; an open item says nothing.
+describe('a candidate tells its opener the owner cannot see it (G2)', () => {
+  it("an item a worker opens is a candidate, and the answer says the owner cannot see it yet", async () => {
+    await startRun();
+    const result = await applyMissionEventBatch('ws-a', [openAction('ev-cand', 'item-cand')], { tabId: 'tab-worker', identity: 'launch' });
+    expect(itemOf('item-cand').state).toBe('candidate');
+    expect(result.ownerCannotSee).toEqual([{
+      itemId: 'item-cand',
+      state: 'candidate',
+      reason: 'workspace-issue',
+      note: "item-cand is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need).",
+    }]);
+  });
+
+  it('an item that opens to the owner carries no such note', async () => {
+    await startRun();
+    const result = await applyMissionEventBatch('ws-a', [openAction('ev-open', 'item-open')], { tabId: 'tab-orch', identity: 'launch' });
+    expect(itemOf('item-open').state).toBe('open');
+    expect(result).not.toHaveProperty('ownerCannotSee');
+  });
+});

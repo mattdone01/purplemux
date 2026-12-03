@@ -543,3 +543,66 @@ describe('per-kind paste-time preflight (story 12, consult ruling A′)', () => 
     expect(first).not.toHaveBeenCalled();
   });
 });
+
+// G2 fault a: a prompt that holds the composer past N minutes raises one alarm, not one per retry.
+describe('a composer held by a prompt (G2 fault a)', () => {
+  const FEEDBACK_PANE = 'output\n\n  Feedback draft ready\n  1 to review · 2 to send · 0 to dismiss\n';
+
+  const held = async () => {
+    const { ComposerHoldTracker } = await import('@/lib/composer-hold-alarm');
+    const ctx = setup({ pane: FEEDBACK_PANE });
+    const alarms: unknown[] = [];
+    const dispatcher = new InboxDispatcher({
+      ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps,
+      composerHold: new ComposerHoldTracker({ now: () => ctx.world.clock }),
+      alarmComposerHeld: async (alarm) => { alarms.push(alarm); },
+    });
+    return { ...ctx, dispatcher, alarms };
+  };
+
+  it('fires once past 5 minutes with the prompt text and the stranded count, through every retry', async () => {
+    const { world, dispatcher, enqueue, enqueueWatch, alarms, deliver } = await held();
+    enqueue('k1');
+    enqueueWatch('k2');
+    for (let second = 0; second <= 30 * 60; second += 20) {
+      world.clock = T0 + second * 1000;
+      await dispatcher.tick();
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    expect(alarms).toEqual([{
+      workspaceId: 'ws-1', tabId: 'tab-w', tabName: 'w', stranded: 2, reason: 'composer-not-empty',
+      prompt: '1 to review · 2 to send · 0 to dismiss', heldForMs: expect.any(Number),
+    }]);
+    expect((alarms[0] as { heldForMs: number }).heldForMs).toBeGreaterThanOrEqual(5 * 60_000);
+  });
+
+  it('a delivery ends the hold: a later hold raises its own alarm', async () => {
+    const { world, dispatcher, enqueue, alarms } = await held();
+    enqueue('k1');
+    const run = async (from: number, minutes: number) => {
+      for (let second = 0; second <= minutes * 60; second += 20) {
+        world.clock = from + second * 1000;
+        await dispatcher.tick();
+      }
+    };
+    await run(T0, 10);
+    expect(alarms).toHaveLength(1);
+    world.pane = EMPTY_CLAUDE;
+    await run(T0 + 11 * 60_000, 30);
+    world.pane = FEEDBACK_PANE;
+    enqueue('k3', 'r-k3abcd');
+    await run(T0 + 50 * 60_000, 10);
+    expect(alarms).toHaveLength(2);
+  });
+
+  it('an agent that is only busy raises nothing', async () => {
+    const { world, dispatcher, enqueue, alarms } = await held();
+    world.cliState = 'busy';
+    enqueue('k1');
+    for (let second = 0; second <= 30 * 60; second += 20) {
+      world.clock = T0 + second * 1000;
+      await dispatcher.tick();
+    }
+    expect(alarms).toEqual([]);
+  });
+});

@@ -44,6 +44,11 @@ const live = vi.hoisted(() => ({
 const fleet = vi.hoisted(() => ({ values: {} as Record<string, string>, unreadable: false }));
 const dispatchPolicy = vi.hoisted(() => vi.fn(async () => ({ ok: true }) as { ok: boolean; error?: string }));
 
+// The queue races here are timed on the inbox store's I/O; the allow-list (G2, its own tests) answers at once.
+vi.mock('@/lib/tab-allowlist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tab-allowlist')>();
+  return { ...actual, gateSend: async () => ({ outcome: 'pass' as const }) };
+});
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };

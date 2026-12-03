@@ -82,5 +82,27 @@ export const applyMissionEventBatch = async (
   if (withdrawn.length) {
     void import('@/lib/so-proposal-service').then((m) => withdrawn.forEach((itemId) => m.settleProposalSoon(itemId))).catch(() => undefined);
   }
-  return { ...applied, humanInboxPolicy: store.humanInboxPolicy(workspaceId), lint };
+  // G2 fault a: an item this batch opened as a candidate is told to its opener at once: the owner cannot see it yet.
+  const opened = fresh.flatMap((event) => (event.type === 'attention.opened' ? [event.payload.itemId] : []));
+  const ownerCannotSee = candidateNotes(store, opened);
+  return { ...applied, humanInboxPolicy: store.humanInboxPolicy(workspaceId), lint, ...(ownerCannotSee.length ? { ownerCannotSee } : {}) };
+};
+
+/** One note per candidate item: the opener reads that the owner cannot see it, and what makes it visible. */
+export interface IMissionCandidateNote {
+  itemId: string;
+  state: 'candidate';
+  reason: string | null;
+  note: string;
+}
+
+const candidateNotes = (store: ReturnType<typeof getMissionControlStore>, itemIds: readonly string[]): IMissionCandidateNote[] => {
+  if (!itemIds.length) return [];
+  const states = store.itemStates(itemIds);
+  return itemIds.filter((id) => states.get(id) === 'candidate').map((itemId) => ({
+    itemId,
+    state: 'candidate' as const,
+    reason: store.attentionItem(itemId)?.candidateReason ?? null,
+    note: `${itemId} is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need).`,
+  }));
 };
