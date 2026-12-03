@@ -241,6 +241,7 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'address-disabled': EXIT.CONFLICT,
   'address-not-lead-pair': EXIT.CONFLICT,
   'address-audit-failed': EXIT.CONFLICT,
+  'allow-list-refused': EXIT.CONFLICT,
 }));
 
 // Where the class alone does not tell the caller what happened.
@@ -265,6 +266,7 @@ const CODE_HINT = Object.freeze(Object.assign(Object.create(null), {
   'pool-ask-cancelled': 'this ask token was cancelled by `pool release --ask` — the late ask takes nothing; ask again with a fresh token',
   'pool-ask-mismatch': 'the lease was not taken by this ask token — nothing was released; release only the lease your own ask took',
   'message-queue-full': '20 messages already wait for this tab — wait for them to be delivered (purplemux inbox show ID), or replace one with --supersede KEY',
+  'allow-list-refused': "the target tab takes only its allow-list (see its tab status); nothing was typed — do not resend: send a listed line, or raise it with the tab's owner",
 }));
 
 const exitFor = (code) => (code && Object.hasOwn(CODE_EXIT, code) ? CODE_EXIT[code] : EXIT.UNEXPECTED);
@@ -2547,6 +2549,33 @@ const cmdTabAddress = async (args) => {
   out(body);
 };
 
+// G2: a tab's allow-list is the fleet key tab-send.allow.<TAB_ID> (ADR-0019): the admin token or the tab itself writes
+// it, and `tab status` shows it with the gate mode (tab-send.allow-mode: off | warn | block, default warn).
+const TAB_ALLOW_USAGE = 'usage: tab allow -w WS TAB_ID [--set LIST | --clear] [--reason TEXT]';
+const cmdTabAllow = async (args) => {
+  requireEnv();
+  const rest = stripFlags(args, ['--workspace', '-w', '--set', '--reason']).filter((a) => a !== '--clear');
+  const tabId = rest[0];
+  if (!tabId || rest.length !== 1) die(TAB_ALLOW_USAGE);
+  const list = flagValue(args, '--set');
+  const clear = args.includes('--clear');
+  if (list !== null && list !== undefined && clear) die(`--set and --clear are exclusive; ${TAB_ALLOW_USAGE}`);
+  if (list === '') die('--set needs LIST: SENDER=LINE[,SENDER=LINE...] or none');
+  const reason = flagValue(args, '--reason');
+  const key = `tab-send.allow.${tabId}`;
+  if (list) {
+    const { body } = await api('PUT', `/api/cli/fleet-config/${encodeURIComponent(key)}`, { value: list, ...(reason ? { reason } : {}) });
+    return out(body);
+  }
+  if (clear) {
+    const { body } = await api('DELETE', `/api/cli/fleet-config/${encodeURIComponent(key)}`, reason ? { reason } : {});
+    return out(body);
+  }
+  const wsId = resolveWsForTab(args);
+  const { body } = await api('GET', `/api/cli/tabs/${tabId}/status?workspaceId=${encodeURIComponent(wsId)}`);
+  return out({ tabId, allowList: body.allowList ?? null });
+};
+
 const cmdTabStatus = async (args) => {
   requireEnv();
   const rest = stripFlags(args, ['--workspace', '-w']);
@@ -4120,7 +4149,20 @@ Commands:
                                            --raw types the text as is (a heredoc). Flags go before the
                                            content; every word from the content on is sent as is, and --
                                            ends the flags
-  tab status -w WS TAB_ID                  Tab status (includes registered probes + background jobs)
+                                           A tab with an allow-list takes only its listed lines (G2): in block
+                                           mode any other send exits 3 (allow-list-refused) with the sender and
+                                           first line measured beside the list; nothing is typed
+  tab allow -w WS TAB_ID                   Show the tab's allow-list and the gate mode (G2: "your chat is not a
+            [--set LIST | --clear]         relay"). LIST is none, or SENDER=LINE entries split by commas: SENDER
+            [--reason TEXT]                is WS/TAB, WS/* or a role (owner, admin, orchestrator, scrum-master);
+                                           LINE is a prefix of the first line (1..40 characters) or *. Example:
+                                           ws-pay1/tab-lead=STOP:,owner=*. A tab sets its own list with its own
+                                           token; the admin token sets any. The list governs tab send and a
+                                           note's subject; purplemux's own notices (Mission Control answers,
+                                           standing orders, watch, deploy, alarms, turn-end lines) pass.
+                                           Mode: config set tab-send.allow-mode off|warn|block (default warn:
+                                           a refusal is logged and the send goes through)
+  tab status -w WS TAB_ID                  Tab status (includes registered probes + background jobs, and allowList)
   tab result -w WS TAB_ID                  Capture tab pane content. Dim text the agent shows on its composer line
              [--no-suggestions | --raw]    (a suggestion, never typed) reads "[suggestion] <text>" and is also in
                                            "suggestion"; --no-suggestions drops it; --raw keeps every escape
@@ -4610,6 +4652,7 @@ const main = async () => {
         case 'count': return cmdTabCount(rest);
         case 'send': return cmdTabSend(rest);
         case 'address': return cmdTabAddress(rest);
+        case 'allow': return cmdTabAllow(rest);
         case 'steer': return cmdTabSteer(rest);
         case 'status': return cmdTabStatus(rest);
         case 'result': return cmdTabResult(rest);

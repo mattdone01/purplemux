@@ -25,6 +25,11 @@ vi.mock('@/lib/providers', () => ({
 vi.mock('@/lib/liveness-manager', () => ({ getLivenessManager: () => liveness }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => statusManager }));
 vi.mock('@/lib/tab-token', () => ({ tabIdentityOf: vi.fn(() => 'hook') }));
+const allowValues = vi.hoisted(() => ({ values: {} as Record<string, string> }));
+vi.mock('@/lib/tab-allowlist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tab-allowlist')>();
+  return { ...actual, defaultAllowGateDeps: () => ({ read: async (key: string) => allowValues.values[key] ?? null, isOrchestrator: async () => false, isScrumMaster: async () => false }) };
+});
 
 interface IFakeResponse {
   statusCode: number;
@@ -81,6 +86,7 @@ describe('GET /api/cli/tabs/[tabId]/status', () => {
     });
     liveness.statusForTab.mockResolvedValue({ probes: [], backgroundJobs: [] });
     statusManager.getAllForClient.mockReturnValue({});
+    allowValues.values = {};
   });
 
   const get = async () => {
@@ -123,6 +129,14 @@ describe('GET /api/cli/tabs/[tabId]/status', () => {
     });
     statusManager.getAllForClient.mockReturnValue({ 'tab-1': { cliState: 'idle', agentSessionId: null, startupPrompt: null } });
     expect((await get()).body).not.toHaveProperty('startupPromptLabel');
+  });
+
+  it('reports the allow-list and the gate mode (G2): none set, then a list in block mode, alive or not', async () => {
+    expect((await get()).body).toMatchObject({ allowList: { mode: 'warn', list: null, entries: null } });
+    allowValues.values = { 'tab-send.allow-mode': 'block', 'tab-send.allow.tab-1': 'ws-pay1/tab-lead=STOP:,owner=*' };
+    expect((await get()).body).toMatchObject({ allowList: { mode: 'block', list: 'ws-pay1/tab-lead=STOP:,owner=*', entries: 2 } });
+    tmux.hasSession.mockResolvedValue(false);
+    expect((await get()).body).toMatchObject({ alive: false, allowList: { mode: 'block', entries: 2 } });
   });
 
   it('reports the tab\'s identity (story 36)', async () => {

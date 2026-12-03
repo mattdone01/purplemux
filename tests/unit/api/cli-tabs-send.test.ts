@@ -83,6 +83,24 @@ vi.mock('@/lib/remote-timeouts', async (importOriginal) => {
   };
 });
 
+// G2: the allow-list reads these values; the caller is the sending tab.
+const allow = vi.hoisted(() => ({
+  values: {} as Record<string, string>,
+  caller: null as null | { admin: boolean; workspaceId: string | null; tabId: string | null },
+  orchestrators: new Set<string>(),
+}));
+vi.mock('@/lib/caller', () => ({ resolveCaller: async () => allow.caller }));
+vi.mock('@/lib/tab-allowlist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tab-allowlist')>();
+  return {
+    ...actual,
+    defaultAllowGateDeps: () => ({
+      read: async (key: string) => allow.values[key] ?? null,
+      isOrchestrator: async (_ws: string, tabId: string) => allow.orchestrators.has(tabId),
+      isScrumMaster: async () => false,
+    }),
+  };
+});
 vi.mock('@/lib/tmux', () => Object.assign(tmux, { hasSessionOrUnreachable: tmux.hasSession }));
 vi.mock('@/lib/agent-prompt-delivery', () => delivery);
 vi.mock('@/lib/cli-utils', () => cliUtils);
@@ -171,6 +189,9 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
     live.hookOnSubmit = true;
     fleet.values = {};
     fleet.unreadable = false;
+    allow.values = {};
+    allow.caller = null;
+    allow.orchestrators = new Set();
     delivery.deliverPrompt.mockImplementation(async () => {
       const before = live.evidence[TAB_ID];
       if (!live.hookOnSubmit || !before) return;
@@ -731,6 +752,72 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
       expect(response.statusCode).toBe(400);
       expect(response.body).toEqual({ error: 'raw: saw the string "yes"; expected true or false', code: 'invalid-request' });
       expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+    });
+  });
+  // G2: an allow-list on the target tab. The owner's chat takes `STOP:` from the Payment 1 lead and nothing else.
+  describe('the allow-list (G2)', () => {
+    const lead = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-lead' };
+    const listed = (mode?: string) => {
+      allow.values = { [`tab-send.allow.${TAB_ID}`]: 'ws-pay1/tab-lead=STOP:', ...(mode ? { 'tab-send.allow-mode': mode } : {}) };
+    };
+
+    it('block: an allowed sender with an allowed line is typed', async () => {
+      listed('block');
+      allow.caller = lead;
+      const response = await call({ content: 'STOP: hold payment 1' });
+      expect(response.statusCode).toBe(200);
+      expect(delivery.deliverPrompt).toHaveBeenCalledWith(SESSION_NAME, 'STOP: hold payment 1');
+    });
+
+    it('block: an allowed sender with another line is refused with what was measured and the list, and nothing is typed', async () => {
+      listed('block');
+      allow.caller = lead;
+      allow.orchestrators = new Set(['tab-lead']);
+      const response = await call({ content: 'status: all green' });
+      expect(response.statusCode).toBe(403);
+      expect(response.body).toEqual({
+        error: `${TAB_ID} takes only its allow-list: sender ws-pay1/tab-lead (orchestrator), first line "status:"; allowed: ws-pay1/tab-lead=STOP:`,
+        code: 'allow-list-refused',
+        class: 'tab-send',
+        tabId: TAB_ID,
+        mode: 'block',
+        measured: { sender: 'ws-pay1/tab-lead (orchestrator)', lineKind: 'status:' },
+        allowed: 'ws-pay1/tab-lead=STOP:',
+      });
+      expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+    });
+
+    it('block: another sender is refused, and a digest-class send is refused before it reaches the digest', async () => {
+      listed('block');
+      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat' };
+      const typed = await call({ content: 'STOP: me too' });
+      expect(typed.statusCode).toBe(403);
+      expect(typed.body).toMatchObject({ measured: { sender: 'ws-pay1/tab-seat', lineKind: 'STOP:' } });
+      const digest = await call({ content: 'SCOPE -> ORCH (cc worker): slice 4 contract filed' });
+      expect(digest.statusCode).toBe(403);
+      expect(tabEvents.route).not.toHaveBeenCalled();
+      expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+    });
+
+    it('warn (the default): a send off the list is logged as the refusal it would make, and typed', async () => {
+      listed();
+      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat' };
+      const response = await call({ content: 'hello owner' });
+      expect(response.statusCode).toBe(200);
+      expect(delivery.deliverPrompt).toHaveBeenCalledWith(SESSION_NAME, 'hello owner');
+      expect(logs.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'allow-list-refused', mode: 'warn', outcome: 'warn', measured: { sender: 'ws-pay1/tab-seat', lineKind: 'hello' } }),
+        'allow-list would refuse a send (warn mode)',
+      );
+    });
+
+    it('off, or a tab with no list, types every send', async () => {
+      listed('off');
+      allow.caller = { admin: false, workspaceId: 'ws-x', tabId: 'tab-x' };
+      expect((await call({ content: 'one' })).statusCode).toBe(200);
+      allow.values = { 'tab-send.allow-mode': 'block' };
+      expect((await call({ content: 'two' })).statusCode).toBe(200);
+      expect(delivery.deliverPrompt).toHaveBeenCalledTimes(2);
     });
   });
 });

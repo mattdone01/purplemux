@@ -96,6 +96,8 @@ export interface INote {
   pointer?: INotePointerStamp | null;
   /** The sender's supersede key (ADR-0050): a newer note of the same sender, route and key refuses this one unacked. */
   supersedeKey?: string;
+  /** A server-originated note (`sendSystemLocal`): purplemux's own class, which no tab allow-list governs (G2). */
+  system?: true;
   /** The newer note that superseded this one: it is `undeliverable`, final, and no longer open. */
   supersededBy?: string;
 }

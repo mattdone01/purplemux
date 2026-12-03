@@ -1554,3 +1554,67 @@ describe('note supersede and the delivery field (ADR-0050)', () => {
     expect((await svc.show(B, pending.id)).note).toMatchObject({ state: 'acked', delivery: 'delivered' });
   });
 });
+
+// G2: a note to a tab with an allow-list is judged on its sender and its subject, the note's first line.
+describe('notes and the recipient allow-list (G2)', () => {
+  const list = 'ws-2/tab-worker=STOP:';
+  let f: Fakes;
+  let mode: 'warn' | 'block';
+  const service = async (): Promise<NotesService> => {
+    const { gateSend, senderOfNote } = await import('@/lib/tab-allowlist');
+    const roles = { isOrchestrator: async () => false, isScrumMaster: async () => false };
+    const values: Record<string, string> = { 'tab-send.allow.tab-b': list };
+    return new NotesService({
+      ...f.deps(),
+      allowGate: ({ tabId, text, from }) => gateSend(
+        { read: async (key) => (key === 'tab-send.allow-mode' ? mode : values[key] ?? null) },
+        { cls: 'note', tabId, text, sender: () => senderOfNote(roles, from) },
+      ),
+    });
+  };
+
+  beforeEach(() => {
+    f = new Fakes();
+    mode = 'block';
+  });
+
+  it('block: a listed sender with a listed subject routes', async () => {
+    const note = await (await service()).send(W, { toWorkspace: 'ws-2', subject: 'STOP: hold the merge queue', body: 'b' });
+    expect(note).toMatchObject({ routingStatus: 'routed', deliveredTo: { workspaceId: 'ws-2', tabId: 'tab-b' } });
+    expect(f.sent).toHaveLength(1);
+  });
+
+  it('block: a listed sender with another subject is blocked, and the sender reads what was measured and the list', async () => {
+    const note = await (await service()).send(W, { toWorkspace: 'ws-2', subject: 'review my PR', body: 'b' });
+    expect(note).toMatchObject({
+      routingStatus: 'policyblocked',
+      routingReason: `allow-list-refused: tab-b takes only its allow-list: sender ws-2/tab-worker, first line "review"; allowed: ${list}`,
+    });
+    expect(f.sent).toEqual([]);
+  });
+
+  it('block: another sender is blocked; a human session reads as the owner role', async () => {
+    const svc = await service();
+    f.live.add('ws-2/tab-other');
+    const other = await svc.send(caller('ws-2', 'tab-other'), { toWorkspace: 'ws-2', subject: 'STOP: me too', body: 'b' });
+    expect(other).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('sender ws-2/tab-other') });
+    const human = await svc.sendHuman('owner-session', 'ws-2', { subject: 'Pause merges', body: 'b' });
+    expect(human).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('sender owner,') });
+  });
+
+  it("purplemux's own system note is not governed", async () => {
+    const note = await (await service()).sendSystemLocal('ws-2', { subject: 'Portfolio checkpoint', body: 'b' });
+    expect(note).toMatchObject({ routingStatus: 'routed', deliveredTo: { workspaceId: 'ws-2', tabId: 'tab-b' } });
+  });
+
+  it('warn: a note off the list routes', async () => {
+    mode = 'warn';
+    const note = await (await service()).send(W, { toWorkspace: 'ws-2', subject: 'review my PR', body: 'b' });
+    expect(note).toMatchObject({ routingStatus: 'routed' });
+  });
+
+  it('a gate that throws refuses nothing', async () => {
+    const svc = new NotesService({ ...f.deps(), allowGate: async () => { throw new Error('store down'); } });
+    expect(await svc.send(W, { toWorkspace: 'ws-2', subject: 'x', body: 'b' })).toMatchObject({ routingStatus: 'routed' });
+  });
+});

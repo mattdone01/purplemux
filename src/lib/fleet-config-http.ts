@@ -22,6 +22,7 @@ import { LEDGER_WAIT_REASONS } from '@/lib/ledger';
 import { leaseAuthority } from '@/lib/lease-http';
 import { createLogger } from '@/lib/logger';
 import { DELIVERY_SWITCH_KEYS, DELIVERY_SWITCH_PREFIXES } from '@/lib/delivery-switches';
+import { allowKeyTabId, checkAllowConfigValue, isAllowConfigKey } from '@/lib/tab-allowlist';
 import { POOL_MODE_KEY, POOL_TAB_PLACE_MODES, TAB_PLACE_KEY, isPoolMode, isPoolNumberKey, isTabPlaceMode, poolNumberRefusal } from '@/lib/pool';
 import { currentScrumMasterSelection, sameSelection, scrumMasterSnapshot, type IScrumMasterSnapshot } from '@/lib/scrum-master-access';
 import type { IFleetConfigChange, IFleetConfigSetter, IFleetConfigState, IFleetConfigValue } from '@/types/fleet-config';
@@ -284,6 +285,8 @@ const checkTurnEndValue = (key: string, value: string): void => {
 /** The delivery switches (ADR-0050): admin token only, `on` or `off`; unset means on. */
 const checkDeliverySwitchValue = (key: string, value: string): void => {
   if (!DELIVERY_SWITCH_PREFIXES.some((prefix) => key === prefix || key.startsWith(`${prefix}.`))) return;
+  // G2: a tab's allow-list and the gate mode live under the same prefix and parse by their own grammar.
+  if (isAllowConfigKey(key)) return checkAllowConfigValue(key, value);
   if (!DELIVERY_SWITCH_KEYS.includes(key)) throw new FleetConfigError('config-invalid', `${key} is not a key: ${DELIVERY_SWITCH_KEYS.join(' or ')}`);
   if (value.trim() !== 'on' && value.trim() !== 'off') throw new FleetConfigError('config-invalid', `${key} must be on or off, got ${JSON.stringify(value)}`);
 };
@@ -334,6 +337,8 @@ const checkLedgerValue = (key: string, value: string): void => {
 const requireWriter = async (caller: ICaller, authority: IFleetConfigAuthority, key: string, body: Record<string, unknown>): Promise<IWriter> => {
   const reason = checkReason(body.reason);
   if (caller.admin) return { setter: setterOf(caller), reason, scrumMaster: null };
+  // G2: a tab writes its own allow-list with its own launch-bound token; every other list is the admin token's.
+  if (caller.verified && caller.tabId && allowKeyTabId(key) === caller.tabId) return { setter: setterOf(caller), reason, scrumMaster: null };
   if (ADMIN_ONLY_KEYS.test(key)) {
     const form = scrumMasterKey(key);
     const snapshot = authority.scrumMaster ? await authority.scrumMaster(caller) : null;

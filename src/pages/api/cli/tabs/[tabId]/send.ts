@@ -27,6 +27,7 @@ import { messageQueueOn } from '@/lib/delivery-switches';
 import { InboxError, readInboxState } from '@/lib/inbox-store';
 import { MESSAGE_TTL_DEFAULT_MIN, MESSAGE_TTL_MAX_MIN, SUPERSEDE_KEY, enqueueMessage, hasQueuedMessageFor, messageRequestFor } from '@/lib/inbox-messages';
 import type { TDeliveryState } from '@/types/inbox';
+import { defaultAllowGateDeps, gateSend, senderOfCaller } from '@/lib/tab-allowlist';
 
 const log = createLogger('tab-send');
 
@@ -128,6 +129,14 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
       .status(400)
       .json({ error: `waitMs must be an integer between 0 and ${MAX_SEND_READY_TIMEOUT_MS}` });
   }
+
+  // G2: the target tab's allow-list, before any path (digest, queue, typed). A refusal names the sender and the first
+  // line it measured beside the list it checked; warn mode logs the same and lets the send through.
+  const allowDeps = defaultAllowGateDeps();
+  const allow = await gateSend(allowDeps, {
+    cls: 'tab-send', tabId, text: content, sender: async () => senderOfCaller(allowDeps, await resolveCaller(req)),
+  });
+  if (allow.outcome === 'refuse') return res.status(403).json(allow.refusal);
 
   // A copy (this tab on the cc list, not a `->` recipient) or a "no reply needed" message waits for an agent
   // tab's next digest (ADR-0035, architect ruling 09-C1); a shell or browser tab has no digest, so it gets the

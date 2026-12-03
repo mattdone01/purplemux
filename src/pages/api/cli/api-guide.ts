@@ -164,6 +164,9 @@ to an exit code through one table:
                                                  address-stale, address-other-host,         queues); between
                                                  address-class-mismatch, address-disabled,  workspaces, a note
                                                  address-not-lead-pair, address-audit-failed
+     3  refused (tab send, G2 allow-list)        allow-list-refused (the target tab's list  no: send a listed line,
+                                                 names neither the sender nor the line;     or ask the tab's owner
+                                                 nothing typed)
 
 The CLI writes the code and its class to stderr, e.g.
   error: tab-not-found (permanent — the tab is closed; do not retry) — Tab not found
@@ -624,6 +627,12 @@ POST /api/cli/tabs/<tabId>/send?workspaceId=WS
   adds "delivery": "delivered" | "held". A text that starts with "<cross-session-message from=" is read by
   the status hook as a message from another session, so its prompt-submit proves nothing: the send answers
   notSubmitted (exit 1) although it was typed. Do not start a send with that wrapper.
+  G2 allow-list, before every path: a tab with the fleet key tab-send.allow.<tabId> takes only a send whose
+  sender and first line are on it. In mode block (tab-send.allow-mode) any other send answers
+  403 { "error", "code": "allow-list-refused", "class": "tab-send", "tabId", "mode",
+        "measured": { "sender": "WS/TAB (roles)", "lineKind": "<first word>" }, "allowed": "<the list>" }
+  (exit 3), nothing typed or queued. In mode warn (the default) the server logs that refusal and the send
+  goes on; off, or a tab with no list, gates nothing. See tab-send.allow.<tabId> under fleet config.
   Send text to the tab and press Enter. Typed into Claude Code, bracketed paste elsewhere.
   For an agent tab (claude-code / codex-cli / grok-cli) the send waits until the tab can
   accept a turn, up to waitMs (default 60000). A booting agent swallows the Enter after a
@@ -725,7 +734,11 @@ POST /api/cli/tabs/<tabId>/steer?workspaceId=WS
 
 GET /api/cli/tabs/<tabId>/status?workspaceId=WS
   Response: { "tabId", "workspaceId", "alive", "command", "cliState", "agentProviderId", "agentSessionId", "claudeSessionId",
-              "probes": [...], "backgroundJobs": [...], "turnEnd": {...} | null, "identity" }
+              "probes": [...], "backgroundJobs": [...], "turnEnd": {...} | null,
+              "allowList": { "mode": "off" | "warn" | "block", "list": string | null, "entries": number | null,
+                             "unreadable"?: string }, "identity" }
+  allowList (G2): the tab's allow-list as a send reads it now; list null means no list (nothing is gated).
+  "unreadable" names why the gate passes everything (an unreadable store, or a list that no longer parses).
   cliState "startup-prompt": the agent waits at a Claude Code startup dialog that no hook reports
   (folder trust, external CLAUDE.md imports); the row then also carries "startupPrompt"
   ("folder-trust" | "external-imports" | null), "startupPromptLabel" (words for a person) and
@@ -1229,6 +1242,21 @@ Keys in use:
                each message not yet typed (queued, or held with no claim) queue-off, which blanks its body;
                set it off first when rolling back. An unreadable store reads off at the route and on at
                the inbox tick. Admin token only.
+  tab-send.allow.<tabId>
+               The tab's allow-list (G2, "your chat is not a relay"): none, or SENDER=LINE entries split by
+               commas. SENDER is WS/TAB, WS/* or a role the server knows: owner (a human session's note),
+               admin (the admin token), orchestrator (its workspace's enabled orchestrator), scrum-master
+               (the Portfolio Scrum Master's tab). LINE is a prefix of the first line, 1..40 characters,
+               or *. It governs tab send (the content's first line) and a note's recipient line (the note's
+               subject); a refused note is policyblocked "allow-list-refused: …" and its sender reads that
+               reason. purplemux's own notices pass: Mission Control answers, standing orders, resume,
+               watch, deploy, alarms, a note's notices to its sender, server notes and turn-end lines.
+               Written by the admin token, or by the tab itself with its launch-bound token
+               (purplemux tab allow TAB_ID --set LIST | --clear). Example: ws-pay1/tab-lead=STOP:,owner=*.
+  tab-send.allow-mode
+               off, warn (unset) or block (G2). warn logs each refusal the list would make and lets the send
+               through; block refuses it. An unreadable store, or a list that no longer parses, gates
+               nothing in any mode. Admin token only.
   tab-address  tab-address.lead-pair
                on (unset) or off (ADR-0050). tab-address off refuses every tab address lookup
                (address-disabled); tab-address.lead-pair off refuses only the lookup between two
