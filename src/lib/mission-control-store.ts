@@ -32,6 +32,7 @@ import type {
   IMissionQuestionChanges,
   IMissionRun,
   IMissionRunReboundPayload,
+  IMissionReviewerMovedPayload,
   IMissionSnapshot,
   IMissionSoProposalRecord,
   IMissionSoProposalView,
@@ -54,6 +55,22 @@ import {
   missionConflict,
 } from '@/lib/mission-control-errors';
 import { ATTENTION_CLASS_KEYS, MISSION_AUTO_ANSWER_ACTOR, attentionClassKey } from '@/lib/attention-class';
+import {
+  ownerGateMessage,
+  ownerItemFindings,
+  partyFinding,
+  partyKey,
+  recordFinding,
+  senderFinding,
+  type IOwnerChatBinding,
+  type IOwnerGateFinding,
+  ownerItemParty,
+  withFallback,
+  type IOwnerGateSender,
+  type IPartyRecordVerdict,
+  type TOwnerItemInput,
+  type TOwnerGateMode,
+} from '@/lib/mission-owner-gate';
 import {
   answerRefusal,
   defect,
@@ -131,6 +148,8 @@ export interface IMissionApplyEventsResult {
   followedUp?: IMissionFollowedUp;
   /** A batch with two or more follow-ups carries them here instead of `followedUp` (consult ruling, story hfl2-01). */
   followedUps?: IMissionFollowedUp[];
+  /** The owner gate's refusals in warn mode: each item opened, and in block mode it would have been refused. */
+  ownerGate?: IOwnerGateFinding[];
 }
 
 /** What a follow-up names and carries, for the store's check (ADR-0037 amendment D2, edge cases). */
@@ -161,6 +180,31 @@ export interface IMissionEventAuthority {
    * orchestrator", and then still requires the opener's live identity to match the run's binding.
    */
   opener?: IMissionItemOpener | null;
+  /**
+   * The owner gate of an item for the owner (rule 5): absent when the gate is off or the producer is the server's own.
+   * Checked where the item would open for the owner: an `attention.opened` that opens, or an update that promotes.
+   */
+  ownerGate?: IMissionOwnerGateContext | null;
+}
+
+/** What the owner gate needs of one event: the mode, the bound owner chat, the sender and the party record's verdict. */
+export interface IMissionOwnerGateContext {
+  mode: Exclude<TOwnerGateMode, 'off'>;
+  ownerChat: IOwnerChatBinding | null;
+  sender: IOwnerGateSender | null;
+  /** The party record's verdict, read before the transaction; absent when the item names no record. */
+  record?: IPartyRecordVerdict;
+  /** Set when the fleet config could not be read (review r1, finding 7): each finding says so. */
+  fallback?: string | null;
+}
+
+/** What the gate checked of one item, for the item's owner-gate record. */
+interface IOwnerGateCheck {
+  context: IMissionOwnerGateContext;
+  raw: unknown;
+  ownerItem: TOwnerItemInput | null;
+  party: string | null;
+  findings: IOwnerGateFinding[];
 }
 
 export type TMissionOpenerIdentity = 'launch' | 'hook' | 'session';
@@ -663,6 +707,7 @@ export class MissionControlStore {
     this.ensureSoProposalTable();
     this.ensureLinkTable();
     this.ensureNeedsDecisionLineTable();
+    this.ensureOwnerItemTable();
     this.thread = new MissionThreadStore(this.database);
   }
 
@@ -795,6 +840,22 @@ export class MissionControlStore {
         item_id TEXT NOT NULL, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
         changes_json TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (item_id, revision)
       );
+    `);
+  };
+
+  /**
+   * The owner gate's record of each item it checked (rule 5): the kind, act, proof, record and outside party as the
+   * payload stated them, the sender, the mode and the findings. An unversioned side table, as the openers are.
+   * `party_key` counts one open item per outside party.
+   */
+  private ensureOwnerItemTable = (): void => {
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS mission_owner_items (
+        item_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT, act TEXT, proof TEXT, record TEXT,
+        party TEXT, party_key TEXT, sender_workspace_id TEXT, sender_tab_id TEXT, mode TEXT NOT NULL,
+        findings_json TEXT NOT NULL, event_id TEXT NOT NULL, at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS mission_owner_items_party_idx ON mission_owner_items(party_key);
     `);
   };
 
@@ -1515,6 +1576,7 @@ export class MissionControlStore {
   ): IMissionApplyEventsResult => {
     const transaction = this.database.transaction(() => {
       const committed: IMissionEvent[] = [];
+      const gateWarnings: IOwnerGateFinding[] = [];
       let allReplayed = true;
       for (const event of events) {
         const requestHash = contentHash(event);
@@ -1530,7 +1592,7 @@ export class MissionControlStore {
           ? suppliedAuthority
           : { resolvedIdentity: suppliedAuthority, configuredOrchestratorTabId: null };
         committed.push(this.applyOneEvent(event, requestHash, authority, options.questionMinVersion ?? 1, options.soProposals?.get(event.eventId) ?? null,
-          options.ndLines?.get(event.eventId) ?? null));
+          options.ndLines?.get(event.eventId) ?? null, gateWarnings));
       }
       const cursor = Number((this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS cursor FROM events').get() as { cursor: number }).cursor);
       // A replay rebuilds the same answer from the stored link, so the asker reads it either way.
@@ -1542,6 +1604,7 @@ export class MissionControlStore {
         cursor,
         replayed: allReplayed,
         ...(followedUps.length === 1 ? { followedUp: followedUps[0] } : followedUps.length > 1 ? { followedUps } : {}),
+        ...(gateWarnings.length ? { ownerGate: gateWarnings } : {}),
       };
     });
     try {
@@ -1560,6 +1623,7 @@ export class MissionControlStore {
     questionMinVersion: 1 | 2,
     soProposal: TMissionSoProposalInput | null = null,
     ndLine: IMissionNeedsDecisionLineInput | null = null,
+    gateWarnings: IOwnerGateFinding[] = [],
   ): IMissionEvent => {
     const now = Date.now();
     const resolvedIdentity = authority.resolvedIdentity;
@@ -1618,7 +1682,10 @@ export class MissionControlStore {
           WHERE run_id=? AND state='queued'`).run(now, run.id);
       }
       this.confirmBootstrap(run.id, now);
-      return this.insertEvent(event, run.id, revision, now, requestHash);
+      const resumed = this.insertEvent(event, run.id, revision, now, requestHash);
+      // A resume moves the binding as a rebind does, so the open items follow it (review r1, finding 6).
+      this.moveOpenReviewers(run.id, run.workspaceId, binding, 'resume', now);
+      return resumed;
     }
 
     if (event.type === 'progress.updated' || event.type === 'run.finished') {
@@ -1673,7 +1740,7 @@ export class MissionControlStore {
         invalidMissionRequest(`a ${SO_PROPOSAL_ITEM_PREFIX} item opens only with its proposal record, and a record only with that item`);
       }
       // `followsUp` is not a question field (ADR-0037 amendment D2, rule 1): it never reaches question_json or the hash.
-      const { itemId: ignored, humanReview: reviewInput, followsUp, ...question } = event.payload;
+      const { itemId: ignored, humanReview: reviewInput, followsUp, ownerItem, ...question } = event.payload;
       void ignored;
       const target = followsUp === undefined ? null : this.requireFollowUp({
         workspaceId: event.workspaceId, runId: event.runId, itemId, followsUp, humanReview: reviewInput,
@@ -1683,6 +1750,7 @@ export class MissionControlStore {
         : question.kind === 'action' ? this.orchestratorActionReview(event, run, authority, now, question) : null;
       const state = humanReview && humanReview.humanNeed !== 'none' ? 'open' : 'candidate';
       const candidateReason: TMissionCandidateReason | null = state === 'candidate' ? 'workspace-issue' : null;
+      const gate = state === 'open' ? this.checkOwnerGate(event, itemId, ownerItem, authority.ownerGate, gateWarnings, event.workspaceId) : null;
       this.database.prepare(`INSERT INTO attention_items
         (id,workspace_id,run_id,revision,state,question_json,evidence_json,answer_id,resolution,created_at,updated_at,source_key,human_review_json,candidate_reason)
         VALUES (?,?,?,1,?,?,?,NULL,NULL,?,?,NULL,?,?)`)
@@ -1694,6 +1762,7 @@ export class MissionControlStore {
           .run(itemId, event.workspaceId, authority.opener.tabId, authority.opener.identity, event.eventId, now);
       }
       if (ndLine) this.writeNeedsDecisionLine(event.workspaceId, itemId, 1, ndLine, authority.opener?.tabId ?? null, now);
+      if (gate) this.writeOwnerItem(event, itemId, gate, now);
       if (soProposal) {
         this.database.prepare(`INSERT INTO mission_so_proposals
           (item_id,workspace_id,proposer_tab_id,text,scope,check_name,cites,state,answer_id,order_id,reason,created_at,decided_at)
@@ -1714,7 +1783,7 @@ export class MissionControlStore {
 
     if (event.type === 'attention.updated') {
       if (!['open', 'candidate'].includes(item.state)) missionConflict('only open or candidate items can be updated', item);
-      const { itemId: ignored, humanReview: reviewInput, ...question } = event.payload;
+      const { itemId: ignored, humanReview: reviewInput, ownerItem, ...question } = event.payload;
       void ignored;
       const previous = JSON.parse(itemRow.question_json) as TMissionStoredQuestion;
       this.requireQuestionFormat(event.eventId, item.id, previous, question, questionMinVersion);
@@ -1737,6 +1806,14 @@ export class MissionControlStore {
       } else if (item.state === 'candidate' && changed && item.humanReview?.humanNeed === 'none') {
         humanReview = null;
       }
+      // A promotion opens the item for the owner: the gate checks it as it checks an item that opens. Any update of an
+      // item already open that leaves it open changes what the owner reads (its question, or at least its evidence,
+      // which names this event), so its sender is checked too (review r1, 1b). A move back to candidate takes the item
+      // off the owner's list, so it is not gated (review r2, 1).
+      const gate = item.state === 'candidate' && state === 'open'
+        ? this.checkOwnerGate(event, item.id, ownerItem, authority.ownerGate, gateWarnings, event.workspaceId)
+        : null;
+      if (item.state === 'open' && state === 'open') this.checkOwnerSender(event, item.id, authority.ownerGate, gateWarnings);
       const revision = item.revision + 1;
       const changes = diffMissionQuestions(previous, question, item.revision, revision);
       this.database.prepare(`UPDATE attention_items SET revision=?, state=?, question_json=?, evidence_json=?,
@@ -1746,6 +1823,7 @@ export class MissionControlStore {
       this.database.prepare('INSERT OR REPLACE INTO mission_item_changes (item_id,workspace_id,revision,changes_json,at) VALUES (?,?,?,?,?)')
         .run(item.id, item.workspaceId, revision, toJson(changes), now);
       if (ndLine) this.writeNeedsDecisionLine(event.workspaceId, item.id, revision, ndLine, this.needsDecisionTabOf(item.id), now);
+      if (gate) this.writeOwnerItem(event, item.id, gate, now);
       this.confirmBootstrap(run.id, now);
       return this.insertEvent(event, item.id, revision, now, requestHash,
         { ...this.attentionEventPayload(event.payload, state, candidateReason, humanReview), changes });
@@ -1949,6 +2027,7 @@ export class MissionControlStore {
         this.database.prepare('UPDATE runs SET revision=?, binding_json=?, updated_at=? WHERE id=?')
           .run(revision, toJson(binding), now, row.id);
         this.transferPendingDeliveries(row.id, binding, now);
+        const moved = this.moveOpenReviewers(row.id, row.workspace_id, binding, input.cause, now);
         const payload: IMissionRunReboundPayload = { cause: input.cause, previousBinding, binding, actor: 'system:orchestration' };
         events.push(this.insertServerEvent({
           id: `system:rebind:${createHash('sha256').update(row.id).digest('hex').slice(0, 32)}:${binding.generation}`,
@@ -1959,6 +2038,7 @@ export class MissionControlStore {
           type: 'run.rebound',
           payload,
         }, now));
+        events.push(...moved);
       }
       return events;
     });
@@ -1969,6 +2049,104 @@ export class MissionControlStore {
       if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
       throw error;
     }
+  };
+
+  /**
+   * Fault c (3 Dec): the open and candidate items of a rebound run name the new orchestrator as their reviewer, each
+   * move recorded as an `attention.reviewer-moved` event. The item's revision stays: an answer in flight still applies,
+   * and the review's `binding` stays the binding the review was made under.
+   */
+  private moveOpenReviewers = (
+    runId: string, workspaceId: string, binding: IMissionBinding, cause: IMissionReviewerMovedPayload['cause'], now: number,
+  ): IMissionEvent[] => {
+    const rows = this.database.prepare(`SELECT * FROM attention_items
+      WHERE run_id=? AND state IN ('open','candidate') AND human_review_json IS NOT NULL ORDER BY id`).all(runId) as IItemRow[];
+    const moved: IMissionEvent[] = [];
+    for (const row of rows) {
+      const review = JSON.parse(row.human_review_json as string) as TMissionHumanReview;
+      if (review.reviewerTabId === binding.tabId) continue;
+      this.database.prepare('UPDATE attention_items SET human_review_json=?, updated_at=MAX(?, updated_at+1) WHERE id=?')
+        .run(toJson({ ...review, reviewerTabId: binding.tabId }), now, row.id);
+      const payload: IMissionReviewerMovedPayload = {
+        itemId: row.id, cause, fromTabId: review.reviewerTabId, toTabId: binding.tabId, generation: binding.generation, actor: 'system:orchestration',
+      };
+      moved.push(this.insertServerEvent({
+        id: `system:reviewer:${createHash('sha256').update(row.id).digest('hex').slice(0, 32)}:${binding.generation}`,
+        workspaceId,
+        runId,
+        entityId: row.id,
+        revision: row.revision,
+        type: 'attention.reviewer-moved',
+        payload,
+      }, now));
+    }
+    return moved;
+  };
+
+  /** The open (or candidate) item that the owner gate counted for this outside party, other than `itemId`. */
+  private openOwnerItemForParty = (key: string, itemId: string): IItemRow | undefined =>
+    this.database.prepare(`SELECT a.* FROM mission_owner_items o JOIN attention_items a ON a.id = o.item_id
+      WHERE o.party_key = ? AND o.item_id <> ? AND a.state IN ('open','candidate') ORDER BY o.at DESC, o.item_id LIMIT 1`)
+      .get(key, itemId) as IItemRow | undefined;
+
+  /**
+   * The owner gate (rule 5) on an item that would open for the owner. Null when the gate does not run for this event
+   * (off, or a server producer). In block mode any finding refuses the event, and with it the batch; in warn mode the
+   * findings ride the result and the item opens.
+   */
+  private checkOwnerGate = (
+    event: { eventId: string },
+    itemId: string,
+    rawOwnerItem: unknown,
+    context: IMissionOwnerGateContext | null | undefined,
+    warnings: IOwnerGateFinding[],
+    workspaceId: string,
+  ): IOwnerGateCheck | null => {
+    if (!context) return null;
+    const parsed = ownerItemFindings(rawOwnerItem, itemId);
+    const findings = [senderFinding(context, context.sender, itemId), ...parsed.findings];
+    if (parsed.ownerItem?.kind === 'question') findings.push(recordFinding(itemId, parsed.ownerItem.record, context.record));
+    const party = ownerItemParty(rawOwnerItem);
+    const open = party ? this.openOwnerItemForParty(partyKey(party), itemId) : undefined;
+    if (party) findings.push(partyFinding(itemId, party, open ? { itemId: open.id, state: open.state, workspaceId: open.workspace_id } : null));
+    // The party rule is fleet-wide, but another workspace's item never rides the refusal: its id and workspace only
+    // (review r1, finding 4).
+    const current = open && open.workspace_id === workspaceId ? this.item(open) : undefined;
+    const stamped = this.settleGate(event, findings, context, warnings, current);
+    return { context, raw: rawOwnerItem, ownerItem: parsed.ownerItem, party, findings: stamped };
+  };
+
+  /** The sender rule alone, for a change to an item already open for the owner (review r1, finding 1b). */
+  private checkOwnerSender = (
+    event: { eventId: string }, itemId: string, context: IMissionOwnerGateContext | null | undefined, warnings: IOwnerGateFinding[],
+  ): void => {
+    if (!context) return;
+    this.settleGate(event, [senderFinding(context, context.sender, itemId)], context, warnings);
+  };
+
+  /** Block refuses on any finding; warn collects them. Each finding names its event, and the fallback config if any. */
+  private settleGate = (
+    event: { eventId: string }, findings: Array<IOwnerGateFinding | null>, context: IMissionOwnerGateContext, warnings: IOwnerGateFinding[],
+    current?: IMissionAttentionItem,
+  ): IOwnerGateFinding[] => {
+    const stamped = withFallback(findings.filter((f): f is IOwnerGateFinding => f !== null).map((f) => ({ ...f, eventId: event.eventId })), context.fallback);
+    if (stamped.length && context.mode === 'block') {
+      throw new MissionControlError(403, 'owner-gate-refused', ownerGateMessage(stamped), current, { ownerGate: stamped });
+    }
+    warnings.push(...stamped);
+    return stamped;
+  };
+
+  private writeOwnerItem = (event: { eventId: string; workspaceId: string }, itemId: string, gate: IOwnerGateCheck, now: number): void => {
+    const owner = gate.ownerItem;
+    const rawKind = gate.raw && typeof gate.raw === 'object' ? (gate.raw as { kind?: unknown }).kind : undefined;
+    const kind = owner?.kind ?? (typeof rawKind === 'string' ? rawKind.slice(0, 32) : null);
+    this.database.prepare(`INSERT OR REPLACE INTO mission_owner_items
+      (item_id,workspace_id,kind,act,proof,record,party,party_key,sender_workspace_id,sender_tab_id,mode,findings_json,event_id,at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(itemId, event.workspaceId, kind, owner?.kind === 'act' ? owner.act : null, owner?.kind === 'act' ? owner.proof : null,
+        owner?.kind === 'question' ? owner.record : null, gate.party, gate.party ? partyKey(gate.party) : null,
+        gate.context.sender?.workspaceId ?? null, gate.context.sender?.tabId ?? null, gate.context.mode, toJson(gate.findings), event.eventId, now);
   };
 
   private confirmBootstrap = (runId: string, now: number): void => {
@@ -2110,8 +2288,17 @@ export class MissionControlStore {
     },
   });
 
+  /**
+   * Fault c (3 Dec): the refusal names the run's current generation and orchestrator tab, so a session that asks with
+   * the generation it held before a handoff learns the new one from the refusal, not from a snapshot read.
+   */
   private requireBindingGeneration = (event: TMissionProducerEvent, run: IMissionRun): void => {
-    if (!run.binding || event.bindingGeneration !== run.binding.generation) missionConflict('stale or unbound orchestrator generation', run);
+    const binding = run.binding;
+    if (!binding) {
+      missionConflict(`stale or unbound orchestrator generation: run ${run.id} is not bound to an orchestrator (the event carries generation ${event.bindingGeneration}); resume it with run.resumed`, run);
+    } else if (event.bindingGeneration !== binding.generation) {
+      missionConflict(`stale or unbound orchestrator generation: the event carries generation ${event.bindingGeneration}; run ${run.id} is at generation ${binding.generation}, bound to orchestrator ${binding.tabId}`, run);
+    }
   };
 
   private requireRunRevisionAndGeneration = (event: TMissionProducerEvent, run: IMissionRun): void => {

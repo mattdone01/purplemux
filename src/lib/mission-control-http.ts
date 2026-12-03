@@ -67,6 +67,7 @@ export const sendMissionError = (res: NextApiResponse, error: unknown): void => 
       ...(error.detail?.defects ? { defects: error.detail.defects } : {}),
       ...(error.detail?.changes ? { changes: error.detail.changes } : {}),
       ...(error.detail?.followsUp ? { followsUp: error.detail.followsUp } : {}),
+      ...(error.detail?.ownerGate ? { ownerGate: error.detail.ownerGate } : {}),
     });
     return;
   }

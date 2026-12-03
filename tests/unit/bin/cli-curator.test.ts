@@ -180,44 +180,26 @@ describe('purplemux curator (ADR-0038)', { timeout: 30_000 }, () => {
     expect(older.stdout).not.toContain('kodit check');
   });
 
-  it('spot-check open drafts the item and posts it as the bound run\'s attention.opened, with the owner review', async () => {
-    routes['GET /api/cli/mission-control'] = () => ({ status: 200, body: { runs: [
-      { id: 'run-1', workspaceId: 'ws-a', state: 'running', revision: 7, binding: { tabId: 'tab-o', generation: 3 } },
-    ] } });
-    routes['POST /api/cli/curator/spot-check'] = (req) => ((req.body as { commit?: string }).commit
-      ? { status: 200, body: { committed: true } }
-      : { status: 200, body: {
-        itemId: 'curator-spot-check-2026-11-06', perClass: { 'standing-order': 6 }, skippedSecret: 2,
-        question: { formatVersion: 2, kind: 'question', title: 't', decision: 'Which of these 30 message labels are wrong?', answerType: 'multi', options: [] },
-      } });
-    routes['POST /api/cli/mission-control/questions/check'] = () => ({ status: 200, body: { ok: true, lint: [], minVersion: 1 } });
-    routes['POST /api/cli/mission-control/events'] = () => ({ status: 200, body: { applied: 1 } });
+  it('spot-check open asks the server to draw, open and record the item in one request (G1 r1 finding 5)', async () => {
+    routes['POST /api/cli/curator/spot-check'] = () => ({ status: 200, body: {
+      itemId: 'curator-spot-check-owner-2026-11-06', runId: 'run-1', perClass: { 'standing-order': 6 }, skippedSecret: 2,
+      posted: { applied: 1 }, committed: { committed: true },
+    } });
     const res = await cli(['spot-check', 'open', '-w', 'ws-a']);
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain('drawn per class: standing-order 6 · skipped as credential-like: 2');
-    const posted = requests.find((r) => r.url.startsWith('/api/cli/mission-control/events'))!.body as { events: Array<Record<string, unknown>> };
-    expect(posted.events[0]).toMatchObject({
-      type: 'attention.opened', eventId: 'curator:curator-spot-check-2026-11-06', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-1',
-      expectedRevision: 0, bindingGeneration: 3,
-      payload: { itemId: 'curator-spot-check-2026-11-06', answerType: 'multi', humanReview: { humanNeed: 'decision', reviewerTabId: 'tab-o' } },
-    });
-    const order = requests.map((r) => `${r.method} ${r.url.split('?')[0]}${(r.body as { commit?: string } | null)?.commit ? ' commit' : ''}`);
-    expect(order).toEqual(['GET /api/cli/mission-control', 'POST /api/cli/curator/spot-check', 'POST /api/cli/mission-control/questions/check',
-      'POST /api/cli/mission-control/events', 'POST /api/cli/curator/spot-check commit']);
-    expect(requests[1].body).toEqual({ task: 'classify-owner-message', workspaceId: 'ws-a' });
+    expect(JSON.parse(res.stdout)).toEqual({ posted: { applied: 1 }, committed: { committed: true } });
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual(['POST /api/cli/curator/spot-check']);
+    expect(requests[0].body).toEqual({ task: 'classify-owner-message', workspaceId: 'ws-a', open: true });
+    // No tab-posted event: the CLI never reaches the events route, so the owner gate's sender rule never sees it.
+    expect(requests.some((r) => r.url.startsWith('/api/cli/mission-control'))).toBe(false);
   });
 
-  it('spot-check open writes no map when the post fails: no commit is sent', async () => {
-    routes['GET /api/cli/mission-control'] = () => ({ status: 200, body: { runs: [
-      { id: 'run-1', workspaceId: 'ws-a', state: 'running', revision: 7, binding: { tabId: 'tab-o', generation: 3 } },
-    ] } });
-    routes['POST /api/cli/curator/spot-check'] = () => ({ status: 200, body: { itemId: 'i', perClass: {}, skippedSecret: 0, question: { formatVersion: 2 } } });
-    routes['POST /api/cli/mission-control/questions/check'] = () => ({ status: 200, body: { ok: true, lint: [], minVersion: 1 } });
-    routes['POST /api/cli/mission-control/events'] = () => ({ status: 409, body: { code: 'revision-conflict', error: 'stale revision' } });
-    const res = await cli(['spot-check', 'open', '-w', 'ws-a', '--task', 'match-standing-order']);
-    expect(res.code).not.toBe(0);
-    expect(requests.filter((r) => (r.body as { commit?: string } | null)?.commit)).toEqual([]);
-    expect(requests[1].body).toEqual({ task: 'match-standing-order', workspaceId: 'ws-a' });
+  it('spot-check open --run passes the run; a Mission Control refusal exits with its code', async () => {
+    routes['POST /api/cli/curator/spot-check'] = () => ({ status: 409, body: { code: 'conflict', error: 'stale attention revision' } });
+    const res = await cli(['spot-check', 'open', '-w', 'ws-a', '--task', 'match-standing-order', '--run', 'run-2']);
+    expect(res.code).toBe(3);
+    expect(requests[0].body).toEqual({ task: 'match-standing-order', workspaceId: 'ws-a', open: true, runId: 'run-2' });
   });
 
   it('label-queue prints ids only; label-import sends the file', async () => {
@@ -230,10 +212,10 @@ describe('purplemux curator (ADR-0038)', { timeout: 30_000 }, () => {
     expect(requests.at(-1)!.body).toEqual({ task: 'flag-owner-question', labels: [{ id: 'ws-a/s/u1', label: 'not-a-question' }] });
   });
 
-  it('spot-check open with no single bound run names the runs and sends nothing else', async () => {
-    routes['GET /api/cli/mission-control'] = () => ({ status: 200, body: { runs: [] } });
+  it('spot-check open with no single bound run: the server names the runs, exit 3', async () => {
+    routes['POST /api/cli/curator/spot-check'] = () => ({ status: 409, body: { code: 'curator-refused', error: '--run must name one bound run of ws-a: none is bound' } });
     const res = await cli(['spot-check', 'open', '-w', 'ws-a']);
-    expect(res.code).toBe(2);
+    expect(res.code).toBe(3);
     expect(res.stderr).toContain('--run must name one bound run of ws-a: none is bound');
     expect(requests).toHaveLength(1);
   });

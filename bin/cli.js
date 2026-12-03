@@ -122,6 +122,8 @@ const EXIT_HINT = Object.freeze({
 const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'invalid-request': EXIT.USAGE,
   conflict: EXIT.CONFLICT,
+  // Rule 5: Mission Control's owner gate in block mode refused the item (sender, kind, act, proof, record or party).
+  'owner-gate-refused': EXIT.CONFLICT,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
@@ -221,6 +223,7 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'pool-ask-mismatch': EXIT.CONFLICT,
   'curator-task-invalid': EXIT.USAGE,
   'curator-workspace-invalid': EXIT.USAGE,
+  'curator-run-invalid': EXIT.USAGE,
   'curator-gate-refused': EXIT.CONFLICT,
   'curator-unavailable': EXIT.CONFLICT,
   'curator-refused': EXIT.CONFLICT,
@@ -1109,9 +1112,29 @@ const missionAsk = async (rest, wsId) => {
     }
     event.payload = { ...event.payload, followsUp };
   }
+  const ownerItem = ownerItemFlags(rest);
+  if (ownerItem) {
+    if (event.payload.ownerItem !== undefined && JSON.stringify(event.payload.ownerItem) !== JSON.stringify(ownerItem)) {
+      die(`the owner-item flags differ from the draft's ownerItem ${JSON.stringify(event.payload.ownerItem)}; keep one`);
+    }
+    event.payload = { ...event.payload, ownerItem };
+  }
   const body = await postAsk(event, wsId, rest.includes('--fix'));
   for (const entry of body.followedUps || (body.followedUp ? [body.followedUp] : [])) process.stderr.write(`${followedUpLine(entry)}\n`);
+  for (const finding of body.ownerGate || []) process.stderr.write(`owner gate (warn mode; block refuses this): ${finding.message}\n`);
   return out(body);
+};
+
+// Rule 5: the owner-item flags build the draft's ownerItem (bin/mission-owner-item.js); the server's owner gate checks it.
+const ownerItemFlags = (rest) => {
+  for (const flag of ['--act', '--proof', '--record', '--party']) {
+    if (rest.includes(flag) && !flagValue(rest, flag)) die(`${flag} needs a value`);
+  }
+  const built = ownerItemOf({
+    act: flagValue(rest, '--act'), proof: flagValue(rest, '--proof'), record: flagValue(rest, '--record'), party: flagValue(rest, '--party'),
+  });
+  if (built.error) die(built.error);
+  return built.ownerItem;
 };
 
 // The answer the follow-up acknowledged (ADR-0037 amendment D2, rule 4), on one line.
@@ -1136,18 +1159,25 @@ const reshapeAsk = async (event, question, query) => {
   const { body: reshape } = await api('POST', `/api/cli/mission-control/questions/reshape?${query}`, { question });
   if (reshape.outcome === 'reshaped') {
     process.stderr.write(`--fix: the curator reshaped the draft (prompt ${reshape.promptVersion}); the original is kept in question_json.source\n`);
-    const { itemId, humanReview, followsUp } = event.payload;
-    // --fix keeps the fields beside the question (ADR-0037 amendment D2, rule 2).
-    return { ...event, payload: { itemId, ...(humanReview ? { humanReview } : {}), ...(followsUp !== undefined ? { followsUp } : {}), ...reshape.question } };
+    const { itemId, humanReview, followsUp, ownerItem } = event.payload;
+    // --fix keeps the fields beside the question (ADR-0037 amendment D2, rule 2), the owner item too (rule 5).
+    return {
+      ...event,
+      payload: {
+        itemId, ...(humanReview ? { humanReview } : {}), ...(followsUp !== undefined ? { followsUp } : {}),
+        ...(ownerItem !== undefined ? { ownerItem } : {}), ...reshape.question,
+      },
+    };
   }
   const text = Object.hasOwn(RESHAPE_OUTCOME_TEXT, reshape.outcome) ? RESHAPE_OUTCOME_TEXT[reshape.outcome](reshape) : 'the curator answered an outcome this CLI does not know';
   process.stderr.write(`--fix: ${text}\n`);
   return null;
 };
 
-// The question check, then the event: what `mc ask` does with a draft, and what `curator spot-check open` posts.
+// The question check, then the event: what `mc ask` does with a draft.
 const postAsk = async (event, wsId, fix) => {
-  const { itemId, humanReview, followsUp, ...question } = event.payload;
+  // The owner item (rule 5) is not a question field: the gate checks it when the event posts.
+  const { itemId, humanReview, followsUp, ownerItem: _ownerItem, ...question } = event.payload;
   const query = `workspaceId=${encodeURIComponent(wsId)}`;
   // The review rides beside the question so the check names a missing class (story 36, D6); it is not a question field.
   // So does a follow-up, with the ids the store checks it against (ADR-0037 amendment D2, rule 2).
@@ -3533,7 +3563,7 @@ const CURATOR_USAGE = 'usage: curator status [--json] | eval --task T [--split h
   + ' | label-queue --task T [--json] | label-import --task T --file F | spot-check open -w WS [--task T] [--run RUN] | spot-check show [--task T] [--json]'
   + ' | reshape-pairs | judge-import --file F [--judge NAME] | message -w WS ID';
 const CURATOR_EVAL_POLL_MS = 5000;
-const { spotCheckEvent } = require('./curator-spot-check-event.js');
+const { ownerItemOf } = require('./mission-owner-item.js');
 const CURATOR_SPLITS = ['holdout', 'train', 'all'];
 
 const curatorTask = (rest, fallback) => {
@@ -3648,17 +3678,12 @@ const curatorSpotCheckOpen = async (rest) => {
   const wsId = missionWorkspace(rest);
   const task = curatorTask(rest, 'classify-owner-message');
   requireEnv();
-  const { body: snapshot } = await api('GET', `/api/cli/mission-control?workspaceId=${encodeURIComponent(wsId)}`);
-  const runs = missionBoundRuns(snapshot, wsId);
   const runId = flagValue(rest, '--run');
-  const run = runId ? runs.find((r) => r.runId === runId) : runs.length === 1 ? runs[0] : null;
-  if (!run) die(`--run must name one bound run of ${wsId}: ${runs.map((r) => r.runId).join(', ') || 'none is bound'}`);
-  const { body: draft } = await api('POST', '/api/cli/curator/spot-check', { task, workspaceId: wsId });
-  process.stderr.write(`drawn per class: ${Object.entries(draft.perClass).map(([k, v]) => `${k} ${v}`).join(', ')} · skipped as credential-like: ${draft.skippedSecret}\n`);
-  // A new item is revision 0 (review r1 F1); the number map is recorded only once the item exists.
-  const posted = await postAsk(spotCheckEvent({ draft, run, workspaceId: wsId, task, now: Date.now() }), wsId, false);
-  const { body: committed } = await api('POST', '/api/cli/curator/spot-check', { task, workspaceId: wsId, commit: draft.itemId });
-  return out({ posted, committed });
+  // The server draws, opens the item as its own producer and records the number map (G1 r1 finding 5): the owner
+  // gate exempts the server's spot check by its event prefix, which no tab can post.
+  const { body } = await api('POST', '/api/cli/curator/spot-check', { task, workspaceId: wsId, open: true, ...(runId ? { runId } : {}) });
+  process.stderr.write(`drawn per class: ${Object.entries(body.perClass).map(([k, v]) => `${k} ${v}`).join(', ')} · skipped as credential-like: ${body.skippedSecret}\n`);
+  return out({ posted: body.posted, committed: body.committed });
 };
 
 const curatorLabelImport = async (rest) => {
@@ -4306,6 +4331,21 @@ Commands:
                                            the same write; it prints "follows up ID: the owner answered ..." and refuses
                                            an unanswered (exit 3), followed-up (exit 3), foreign (exit 3) or unknown
                                            (exit 7) target with nothing posted. "mc" is "mission".
+     [--act KIND --proof TEXT | --record PATH] [--party NAME]
+                                           Rule 5: an item for the owner is an act or a question, stated as the
+                                           draft's ownerItem. --act sign-in|credential|press|send-to-party|
+                                           money-release|irreversible with --proof (a ticket step, link or log line
+                                           that shows it done); --record is a party record: an absolute .md path
+                                           under mission.opener.records-root on the server host, no symbolic link,
+                                           whose last non-empty line is the marker "Status: needs the owner" (or
+                                           "Outcome: needs the owner"); --party names the outside party (required by
+                                           send-to-party; one open item per party, fleet-wide). The owner gate (fleet
+                                           config mission.opener.mode off|warn|block, default warn;
+                                           mission.opener.owner-chat <ws>/<tab>) takes an item for the owner, and any
+                                           update of one already open, only from that tab with its launch identity.
+                                           warn: each refusal prints "owner gate (warn mode ...)" to stderr and the
+                                           item opens. block: exit 3 owner-gate-refused, nothing posted, each line
+                                           naming what was measured and what was expected
   portfolio board --workspaces WS,WS       Scoped release blockers for the explicitly selected workspaces (current manager tab and read grants)
   portfolio report -w WS --json '{...}'    Current orchestrator reports a revisioned blocker; see API guide for schema
   portfolio applied -w WS --json '{...}'   Current orchestrator records application of a routed note, not blocker resolution
@@ -4340,7 +4380,8 @@ Commands:
                                            The blind label pass: queue the live prompt's shadow calls (ids only);
                                            import their gold labels (admin)
   curator spot-check open -w WS [--task T] [--run RUN] | spot-check show [--task T] [--json]
-                                           Open the owner's spot check as one Mission Control item; read it
+                                           Open the owner's spot check as one Mission Control item (the server
+                                           opens it as its own producer); read it
   curator reshape-pairs | judge-import --file F [--judge NAME]
                                            The reshape gate's judge (story 23): print the last evaluation's
                                            original and reshaped drafts with their sha256 to stdout (admin);
@@ -4457,7 +4498,10 @@ Commands:
                                            names the tailnet: http(s)://<name>.<remote.tailnet-suffix>:<port> or
                                            http(s)://<100.64.0.0/10 address>:<port> (ADR-0047), and
                                            remote.timeout-ms.<host> for a host on remote.hosts, whole ms
-                                           5000..120000 (ADR-0047 amendment)
+                                           5000..120000 (ADR-0047 amendment). Mission Control's owner gate (rule 5,
+                                           admin token): mission.opener.mode off|warn|block (unset: warn),
+                                           mission.opener.owner-chat <workspaceId>/<tabId>, the owner's chat, and
+                                           mission.opener.records-root <absolute directory>, where party records live
   config unset KEY [--expect-version N] [--reason TEXT]
                                            Remove a value (same authority); exit 7 when unset
   config history [KEY] [--json]            The last 200 changes: when, key, old -> new, version, who
