@@ -2477,7 +2477,10 @@ POST /api/cli/mission-control/events?workspaceId=WS
               "ownerCannotSee"?: [{ "itemId", "state": "candidate", "reason", "note" }] }
   ownerCannotSee (G2): each item this batch opened as a candidate. The owner cannot see a candidate: it
   reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a
-  humanReview that names a human need). mission ask and mission events print each note on stderr.
+  humanReview that names a human need). When mission.opener.mode is block, that promotion must also pass the
+  owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) and carry an owner item
+  (an act with its proof, or a question with a party record that needs the owner), else it is refused
+  owner-gate-refused. The note says so. mission ask and mission events print each note on stderr.
 
   Start a run:
   {"events":[{"eventId":"evt-start-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",

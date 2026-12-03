@@ -135,6 +135,12 @@ export const applyMissionEventBatch = async (
   return { ...applied, humanInboxPolicy: store.humanInboxPolicy(workspaceId), lint, ...(ownerCannotSee.length ? { ownerCannotSee } : {}) };
 };
 
+/**
+ * G2 r3 (G1's rule 5): in block mode a candidate's promotion passes the owner gate too, so the note says what that gate
+ * asks. A fixed sentence: it names the mode it applies in, and the gate's own refusal names what was missing.
+ */
+export const CANDIDATE_GATE_NOTE = "When mission.opener.mode is block, that promotion must also pass the owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) and carry an owner item (an act with its proof, or a question with a party record that needs the owner), else it is refused owner-gate-refused.";
+
 /** One note per candidate item: the opener reads that the owner cannot see it, and what makes it visible. */
 export interface IMissionCandidateNote {
   itemId: string;
@@ -150,6 +156,6 @@ const candidateNotes = (store: ReturnType<typeof getMissionControlStore>, itemId
     itemId,
     state: 'candidate' as const,
     reason: store.attentionItem(itemId)?.candidateReason ?? null,
-    note: `${itemId} is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need).`,
+    note: `${itemId} is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need). ${CANDIDATE_GATE_NOTE}`,
   }));
 };

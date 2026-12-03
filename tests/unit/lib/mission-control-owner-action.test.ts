@@ -210,7 +210,9 @@ describe('a candidate tells its opener the owner cannot see it (G2)', () => {
       itemId: 'item-cand',
       state: 'candidate',
       reason: 'workspace-issue',
-      note: "item-cand is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need).",
+      note: "item-cand is a candidate: the owner cannot see it yet. It reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a humanReview that names a human need). "
+        + "When mission.opener.mode is block, that promotion must also pass the owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) "
+        + "and carry an owner item (an act with its proof, or a question with a party record that needs the owner), else it is refused owner-gate-refused.",
     }]);
   });
 
