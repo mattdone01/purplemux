@@ -167,6 +167,11 @@ to an exit code through one table:
                                                  address-stale, address-other-host,         queues); between
                                                  address-class-mismatch, address-disabled,  workspaces, a note
                                                  address-not-lead-pair, address-audit-failed
+     3  refused (note send, mc-receipts R2)      note-role-name (the workspace's name       no: use --to-role
+                                                 claims a role it does not hold; block)
+     3  refused (tab address --role, R2)         role-unheld (nobody holds the role)        after a holder is set;
+                                                                                            or note send --to-role
+     2  usage error (role show, R2)              role-invalid                               fix the command
      3  refused (send, steer, address: G2)       allow-list-refused (the target tab's list  no: send a listed line,
                                                  names neither the sender nor the line, or  or ask the tab's owner
                                                  the tab has a list in block mode for an
@@ -992,7 +997,8 @@ epic sends require the verified current source orchestrator, or the verified tab
 owner grant (admission "owner", with its grantId; it routes like an orchestrator's note, and each
 send is audited as owner-note). Admission is persisted across source orchestrator handover and
 survives a later revoke of the owner grant. With no target orchestrator the note is "undeliverable" with a reason and
-never falls back to a worker. When a note bounces (target-epic-unowned or target-coordinator-unavailable, at the send
+never falls back to a worker. When a note bounces (target-epic-unowned, target-coordinator-unavailable, target-role-unheld
+or target-role-holder-not-live, at the send
 or later), the sender's live tab gets one line at once, "[purplemux note n-…] you sent it at <time>; it bounced
 (<reason>): …", and one line in its digest; the note waits for a recipient until it expires. The recipient's tab
 receives only the inbox's fixed line "[purplemux note n-…] from <ws>/<tab> at <time> — purplemux note
@@ -1059,12 +1065,15 @@ closed window:
 and nothing otherwise.
 
 POST /api/cli/notes
-  Any resolved caller. Body: { "toEpic"? , "toWorkspace"? (exactly one), "subject" (≤ 120, control
+  Any resolved caller. Body: { "toEpic"? , "toWorkspace"? , "toRole"? (exactly one of the three), "roleWorkspace"?
+  (with toRole orchestrator only, required there), "subject" (≤ 120, control
   characters removed), "body" (≤ 16 KiB UTF-8), "fromEpic"? (only the holder of epic:<slug>),
   "ownerItem"? (exactly true; the verified current orchestrator only; anything else 400 note-invalid) }.
   Response: { "note": INoteView } (an owner item adds "ownerPointer": "armed" or "inactive:<why>"). 413 note-too-large (exit 2), 400 note-target-missing / note-invalid
   (exit 2), 403 forbidden (exit 3) for a fromEpic the caller does not hold or a cross-workspace
-  sender that is neither the verified current source orchestrator nor the owner-granted tab.
+  sender that is neither the verified current source orchestrator nor the owner-granted tab. 409 note-role-name
+  (exit 3): note.role-name.mode block (above). A role note adds "recipient"; a name trap in warn adds
+  "roleNameWarning".
 
 GET /api/cli/notes[?open=1][&toMe=1][&fromMe=1][&epic=SLUG]
   Notes the caller's workspace sent or receives (admin: all), without bodies.
@@ -1079,7 +1088,8 @@ GET /api/cli/notes/<id>
 
 POST /api/cli/notes/<id>/ack
   Same-workspace notes: the recipient workspace. Cross-workspace and legacy unknown-source notes:
-  the verified currently routed recipient coordinator. Body: { "comment"? (≤ 500) }.
+  the verified currently routed recipient coordinator; a cross-workspace note to a role: the verified tab that
+  holds the role now, which it is routed to. The ack stamps applied, and received (via ack) when not yet. Body: { "comment"? (≤ 500) }.
   Nothing is typed to the sender (F6); one log row is recorded in the sender tab's ledger (above). The
   comment itself is pulled with note show.
   Response: { "note" } in state "acked". 404 note-not-found (exit 7); 403 forbidden (exit 3),
@@ -1104,6 +1114,46 @@ POST /api/cli/notes/<id>/point   (CLI: note point ID; G7)
   409 session-not-running (exit 4); 409 note-point-not-ready (exit 5); 409 note-point-too-soon or
   note-point-spent (exit 3); 200 with notSubmitted "typed-not-submitted" or "not-verified" (exit 1: the
   line may sit in that composer; it is never typed again; inspect the tab).
+
+### Notes to a role, and the received stamp (mc-receipts R2)
+
+A name is a label, never an address. --to-role ROLE sends to the tab that holds the role now, read from the
+role's one source (no source reads a workspace or tab name): owner-chat = fleet key mission.opener.owner-chat;
+scrum-master = the manager tab of the current portfolio selection (ADR-0045); orchestrator = the enabled
+orchestrator of roleWorkspace (CLI -w WS, default your own). The holder is read again at every routing pass and
+at the paste, so a new selection before the paste moves the note (its queued line is dropped
+note-recipient-changed and the note routes to the new holder). The holder takes the note itself, in another
+workspace too; the sender needs the same admission as for --to-workspace (local in its own workspace, else the
+verified current orchestrator or the owner-granted tab). The holder acks it. Nobody holds the role: the note
+bounces target-role-unheld ("nobody holds the role"); a holder tab that is not live: target-role-holder-not-live.
+Either waits for a holder until it expires. The send answer adds
+  "recipient": { "role", "status": "held", "workspaceId", "workspaceName", "tabId", "tabName", "live", "source" }
+             | { "role", "status": "unheld", "reason", "detail", "source" }
+and the CLI prints it as one stderr line. A --to-workspace whose name claims a role the workspace does not hold
+answers "roleNameWarning" (note.role-name.mode, Fleet config); the CLI prints "warning: <text>".
+
+Every note view carries "stamps": { "sentAt", "deliveredAt" (the paste into the composer), "receivedAt",
+"receivedBy" { workspaceId, tabId }, "receivedVia" (show | list | ack), "appliedAt", "appliedBy", "receipt"
+(the ack comment) }. Received is the first of: the routed tab's note show of the note, a note list by the
+routed tab that returned it, or its ack. A read by the sender, the admin token, a token with no tab, another tab,
+or the Scrum Master's oversight read stamps nothing; only the first read writes. A stamp never fails the read: a
+failed write is logged and taken again at the next read. A re-route clears the stamp with deliveredAt. Received
+changes three things: the sender's 15-min "undelivered" line goes only to a note neither pasted nor received (a
+received note keeps the 60-min "unacked" line); the recipient's 30-min reminder counts from the first of the paste
+and the receipt; a note received through note show drops its still-queued line at the paste preflight
+(note-already-read; a list receipt keeps the line) and takes no pointer. state and delivery keep their meaning.
+
+GET /api/cli/roles[?role=ROLE][&workspaceId=WS]   (CLI: role show [ROLE] [-w WS] [--json])
+  Any resolved caller. Response: { "roles": [ { "role", "status": "held", "holder": { "workspaceId",
+  "workspaceName", "tabId", "tabName", "live" (true | false | null: not known) }, "source" } | { "role",
+  "status": "unheld", "reason", "detail", "source", "workspaceId" } ] }. Reasons: owner-chat-unset,
+  owner-chat-invalid, no-portfolio-selection, workspace-required, workspace-not-found, orchestration-off,
+  source-unreadable. 400 role-invalid (exit 2) for an unknown role or a malformed workspace id.
+
+GET /api/cli/roles/address?role=ROLE[&workspaceId=WS]   (CLI: tab address --role ROLE [-w WS])
+  The SendMessage address of the role's holder, through GET /api/cli/tabs/<tabId>/address's walls and audit;
+  every answer adds "role", "source" and "holder". Nobody holds the role: 409 role-unheld (exit 3) with
+  "reason" and a hint to use note send --to-role. 400 role-invalid (exit 2).
 
 ## Typed worker events (ADR-0043)
 
@@ -1319,6 +1369,11 @@ Keys in use:
                off, warn (unset) or block (G2). warn logs each refusal the list would make and lets the send
                through; block refuses it. An unreadable store, or a list that no longer parses, gates
                nothing in any mode. Admin token only.
+  note.role-name.mode
+               off, warn (unset) or block (mc-receipts R2). A note --to-workspace WS whose name holds a role
+               word (scrum master, owner, orchestrator; case, spaces, hyphens folded) while WS does not hold
+               that role: warn sends it and answers "roleNameWarning"; block refuses it 409 note-role-name;
+               off checks nothing. Admin token only; no other note.* key exists.
   tab-address  tab-address.lead-pair
                on (unset) or off (ADR-0050). tab-address off refuses every tab address lookup
                (address-disabled); tab-address.lead-pair off refuses only the lookup between two

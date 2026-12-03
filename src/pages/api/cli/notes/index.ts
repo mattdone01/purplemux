@@ -6,7 +6,8 @@ import { getNotesService } from '@/lib/notes-service';
 const flag = (value: unknown): boolean => value === '1' || value === 'true';
 
 /**
- * POST — send a local note, or a coordinator-authorized cross-workspace note;
+ * POST — send a local note, or a coordinator-authorized cross-workspace note, to an epic, a workspace or a role
+ * (mc-receipts R2: `toRole` owner-chat | scrum-master | orchestrator, with `roleWorkspace` for orchestrator);
  * GET — the notes the caller's workspace sent or receives, without bodies (ADR-0013).
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
@@ -23,6 +24,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       const note = await service.send(caller, {
         toEpic: body.toEpic,
         toWorkspace: body.toWorkspace,
+        toRole: body.toRole,
+        roleWorkspace: body.roleWorkspace,
         subject: body.subject,
         body: body.body,
         fromEpic: body.fromEpic,

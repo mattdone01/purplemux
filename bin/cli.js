@@ -156,6 +156,10 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'note-invalid': EXIT.USAGE,
   'lease-held': EXIT.CONFLICT,
   'note-cap': EXIT.CONFLICT,
+  // mc-receipts R2: a --to-workspace whose name claims a role it does not hold (block mode); a role nobody holds.
+  'note-role-name': EXIT.CONFLICT,
+  'role-unheld': EXIT.CONFLICT,
+  'role-invalid': EXIT.USAGE,
   'note-point-too-soon': EXIT.CONFLICT,
   'note-point-spent': EXIT.CONFLICT,
   'note-point-not-ready': EXIT.NOT_READY,
@@ -1735,9 +1739,13 @@ const inboxCountLines = (counts) => {
 
 // Notes (ADR-0013): a body the recipient pulls; only the inbox's fixed line is typed.
 const NOTE_BODY_MAX_BYTES = 16 * 1024;
-const NOTE_USAGE = 'usage: note send (--to-epic SLUG | --to-workspace WS) --subject TEXT (-f FILE | -f -) [--from-epic SLUG] [--owner-item] [--supersede KEY]'
+const NOTE_USAGE = 'usage: note send (--to-epic SLUG | --to-workspace WS | --to-role ROLE [-w WS]) --subject TEXT (-f FILE | -f -)'
+  + ' [--from-epic SLUG] [--owner-item] [--supersede KEY]'
   + ' | note list [--open] [--to-me] [--from-me] [--epic SLUG] | note show ID | note ack ID [--comment TEXT] | note point ID';
-const NOTE_VALUE_FLAGS = ['--to-epic', '--to-workspace', '--subject', '--file', '-f', '--from-epic', '--epic', '--comment', '--supersede'];
+const NOTE_VALUE_FLAGS = ['--to-epic', '--to-workspace', '--to-role', '-w', '--workspace', '--subject', '--file', '-f', '--from-epic', '--epic',
+  '--comment', '--supersede'];
+// mc-receipts R2: a role is resolved by the server from its one source, never from a workspace name.
+const ROLES = ['owner-chat', 'scrum-master', 'orchestrator'];
 // ADR-0050: a newer note or message of the same sender, target and key replaces an older one not yet read.
 const SUPERSEDE_KEY = /^[A-Za-z0-9._:-]{1,64}$/;
 const NOTE_BOOL_FLAGS = ['--open', '--to-me', '--from-me', '--owner-item'];
@@ -1761,6 +1769,34 @@ const noteQueueLine = (note) => {
   return `note ${note.id} waits at ${q.targetWorkspaceId}/${q.targetTabId}: ${parts.join(', ')}`;
 };
 
+// mc-receipts R2: who holds the role the note went to, and where that was read; one stderr line.
+const noteRecipientLine = (note) => {
+  const r = note && note.recipient;
+  if (!r || typeof r !== 'object') return null;
+  if (r.status === 'held') {
+    const name = r.workspaceName || r.tabName;
+    return `note ${note.id} to ${r.role}: ${r.workspaceId}/${r.tabId}${name ? ` (${name})` : ''}${r.live === false ? ', not live' : ''}`
+      + ` — source ${r.source}`;
+  }
+  return `note ${note.id} to ${r.role}: nobody holds it (${r.reason}: ${r.detail}); the note waits for a holder until it expires`;
+};
+
+// mc-receipts (design §1): the stamps of the notes you sent, one row each, on stderr; stdout keeps the JSON.
+const NOTE_STAMP_HEAD = ['NOTE', 'SENT', 'RECEIVED', 'APPLIED', 'SUBJECT'];
+const stampAt = (ms) => (isTime(ms) ? clockZ(ms) : '—');
+const noteStampRows = (notes) => notes.map((n) => {
+  const st = n && n.stamps && typeof n.stamps === 'object' ? n.stamps : {};
+  const by = st.receivedBy ? `${st.receivedBy.workspaceId}/${st.receivedBy.tabId}` : null;
+  const received = isTime(st.receivedAt) ? `${stampAt(st.receivedAt)} by ${by || '?'} (${st.receivedVia || '?'})` : '—';
+  const applied = isTime(st.appliedAt) ? `${stampAt(st.appliedAt)}${st.receipt ? `: ${st.receipt}` : ''}` : '—';
+  return [String(n.id), stampAt(st.sentAt), received, applied, String(n.subject || '')];
+});
+const formatTable = (head, rows) => {
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (r) => r.map((cell, i) => (i === r.length - 1 ? cell : cell.padEnd(widths[i]))).join('  ');
+  return [line(head), ...rows.map(line)].join('\n');
+};
+
 const noteId = (rest) => {
   const positional = stripBooleanFlags(stripFlags(rest, NOTE_VALUE_FLAGS), NOTE_BOOL_FLAGS);
   if (positional.length !== 1 || !NOTE_ID.test(positional[0])) die(`exactly one note id (n-…) is required — ${NOTE_USAGE}`);
@@ -1774,7 +1810,15 @@ const cmdNote = async (args) => {
     case 'send': {
       const toEpic = flagValue(rest, '--to-epic');
       const toWorkspace = flagValue(rest, '--to-workspace');
-      if ((toEpic === null) === (toWorkspace === null)) die(`exactly one of --to-epic or --to-workspace is required — ${NOTE_USAGE}`);
+      const toRole = flagValue(rest, '--to-role');
+      if ([toEpic, toWorkspace, toRole].filter((v) => v !== null).length !== 1) {
+        die(`exactly one of --to-epic, --to-workspace or --to-role is required — ${NOTE_USAGE}`);
+      }
+      const roleWsFlag = flagValue(rest, '-w') || flagValue(rest, '--workspace');
+      if (toRole !== null && !ROLES.includes(toRole)) die(`--to-role: saw ${JSON.stringify(toRole)}; expected ${ROLES.join(', ')}`);
+      if (roleWsFlag && toRole !== 'orchestrator') die(`-w WS goes with --to-role orchestrator alone — ${NOTE_USAGE}`);
+      const roleWorkspace = toRole === 'orchestrator' ? roleWsFlag || process.env.PMUX_WORKSPACE_ID || null : null;
+      if (toRole === 'orchestrator' && !roleWorkspace) die('--to-role orchestrator needs -w WS (or PMUX_WORKSPACE_ID)');
       const subject = flagValue(rest, '--subject');
       if (!subject) die(`--subject is required — ${NOTE_USAGE}`);
       const file = flagValue(rest, '--file') || flagValue(rest, '-f');
@@ -1785,6 +1829,8 @@ const cmdNote = async (args) => {
       const data = { subject, body };
       if (toEpic !== null) data.toEpic = toEpic;
       if (toWorkspace !== null) data.toWorkspace = toWorkspace;
+      if (toRole !== null) data.toRole = toRole;
+      if (roleWorkspace !== null) data.roleWorkspace = roleWorkspace;
       const fromEpic = flagValue(rest, '--from-epic');
       if (fromEpic !== null) data.fromEpic = fromEpic;
       if (rest.includes('--owner-item')) data.ownerItem = true;
@@ -1798,6 +1844,10 @@ const cmdNote = async (args) => {
       out(resp);
       const waits = noteQueueLine(resp && resp.note);
       if (waits) process.stderr.write(`${waits}\n`);
+      const recipient = noteRecipientLine(resp && resp.note);
+      if (recipient) process.stderr.write(`${recipient}\n`);
+      const warning = resp && resp.note && resp.note.roleNameWarning;
+      if (typeof warning === 'string' && warning) process.stderr.write(`warning: ${warning}\n`);
       return undefined;
     }
     case 'list': {
@@ -1812,7 +1862,11 @@ const cmdNote = async (args) => {
       requireEnv();
       const query = qs.toString();
       const { body } = await api('GET', `/api/cli/notes${query ? `?${query}` : ''}`);
-      return out(body);
+      out(body);
+      if (rest.includes('--from-me') && Array.isArray(body && body.notes) && body.notes.length) {
+        process.stderr.write(`${formatTable(NOTE_STAMP_HEAD, noteStampRows(body.notes))}\n`);
+      }
+      return undefined;
     }
     case 'show': {
       const id = noteId(rest);
@@ -1839,6 +1893,37 @@ const cmdNote = async (args) => {
     default:
       die(NOTE_USAGE);
   }
+};
+
+// mc-receipts R2 (design §2): who holds each role and where that was read. A name is a label, never an address.
+const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator] [-w WS] [--json]';
+const cmdRole = async (args) => {
+  const sub = args[0];
+  const rest = args.slice(1);
+  if (sub !== 'show') die(ROLE_USAGE);
+  const positional = stripBooleanFlags(stripFlags(rest, ['-w', '--workspace']), ['--json']);
+  if (positional.length > 1) die(`unexpected argument: ${positional[1]} — ${ROLE_USAGE}`);
+  const role = positional[0] || null;
+  if (role !== null && !ROLES.includes(role)) die(`saw role ${JSON.stringify(role)}; expected ${ROLES.join(', ')} — ${ROLE_USAGE}`);
+  const wsId = flagValue(rest, '-w') || flagValue(rest, '--workspace') || process.env.PMUX_WORKSPACE_ID || null;
+  requireEnv();
+  const qs = new URLSearchParams();
+  if (role) qs.set('role', role);
+  if (wsId) qs.set('workspaceId', wsId);
+  const query = qs.toString();
+  const { body } = await api('GET', `/api/cli/roles${query ? `?${query}` : ''}`);
+  if (rest.includes('--json')) return out(body);
+  for (const r of Array.isArray(body && body.roles) ? body.roles : []) {
+    if (r.status === 'held' && r.holder) {
+      const h = r.holder;
+      const names = [h.workspaceName, h.tabName].filter(Boolean).join(' / ');
+      const live = h.live === true ? 'live' : h.live === false ? 'not live' : 'liveness unknown';
+      process.stdout.write(`${r.role}: ${h.workspaceId}/${h.tabId}${names ? ` (${names})` : ''}, ${live} — source ${r.source}\n`);
+    } else {
+      process.stdout.write(`${r.role}: nobody (${r.reason}: ${r.detail}) — source ${r.source}\n`);
+    }
+  }
+  return undefined;
 };
 
 // Typed worker events (ADR-0043): the server checks the evidence, then delivers the event as a note.
@@ -2577,11 +2662,21 @@ const cmdTabSend = async (args) => {
 // guard, or between two workspaces' orchestrators. Every refusal prints its fallback.
 const cmdTabAddress = async (args) => {
   requireEnv();
-  const rest = stripFlags(args, ['--workspace', '-w']);
+  const rest = stripFlags(args, ['--workspace', '-w', '--role']);
   const wsId = flagValue(args, '--workspace') || flagValue(args, '-w') || process.env.PMUX_WORKSPACE_ID || null;
+  const role = flagValue(args, '--role');
+  // mc-receipts R2: the address of the tab that holds a role now, never of a tab picked by its workspace's name.
+  if (role !== null) {
+    if (rest.length) die('usage: tab address --role ROLE [-w WS] (no TAB_ID with --role)');
+    if (!ROLES.includes(role)) die(`--role: saw ${JSON.stringify(role)}; expected ${ROLES.join(', ')}`);
+    const qs = new URLSearchParams({ role });
+    if (wsId) qs.set('workspaceId', wsId);
+    const { body } = await api('GET', `/api/cli/roles/address?${qs}`);
+    return out(body);
+  }
   if (!wsId) die('--workspace is required (or PMUX_WORKSPACE_ID)');
   const tabId = rest[0];
-  if (!tabId || rest.length !== 1) die('usage: tab address [-w WS] TAB_ID');
+  if (!tabId || rest.length !== 1) die('usage: tab address [-w WS] TAB_ID | tab address --role ROLE [-w WS]');
   const { body } = await api('GET', `/api/cli/tabs/${tabId}/address?workspaceId=${encodeURIComponent(wsId)}`);
   out(body);
 };
@@ -4142,6 +4237,9 @@ Commands:
                   [--clear] [--on MARKERS] restores the workspace orchestrator. Cleared when TARGET closes.
                                            --on MARKERS (alone or with a target) forwards only those end lines,
                                            e.g. --on DONE,BLOCKED,NEEDS-DECISION; --on all lifts the filter
+  tab address --role ROLE [-w WS]          The address of the tab that holds ROLE now (role show), through the same
+                                           walls and audit; nobody holds it: exit 3 role-unheld (use note send
+                                           --to-role, which waits for a holder)
   tab address [-w WS] TAB_ID               A Claude tab's SendMessage address (ADR-0050): {address: "uds:...",
                                            permissionMode, registeredAt, lastSeenAt}, for a tab of your own
                                            workspace (or the selected Scrum Master's), or from one workspace's
@@ -4497,8 +4595,17 @@ Commands:
                                            the Portfolio Scrum Master's verified tab for a workspace in its selection,
                                            with --reason, audited, ADR-0047).
                                            Exit 3 inbox-not-held, 7 inbox-not-found
-  note send (--to-epic SLUG | --to-workspace WS) --subject TEXT (-f FILE | -f -) [--from-epic SLUG] [--owner-item]
+  note send (--to-epic SLUG | --to-workspace WS | --to-role ROLE [-w WS]) --subject TEXT (-f FILE | -f -)
+           [--from-epic SLUG] [--owner-item]
            [--supersede KEY]               Refuse your older unacked note to the same route with the same KEY (ADR-0050)
+                                           --to-role owner-chat | scrum-master | orchestrator [-w WS] (mc-receipts):
+                                           the server reads the holder from the role's one source (role show) at each
+                                           routing and paste, never from a name; stderr names the holder and source,
+                                           or "nobody holds it" (the note bounces target-role-unheld and waits).
+                                           --to-workspace WS whose name holds a role word (scrum master, owner,
+                                           orchestrator) that WS does not hold: note.role-name.mode warn (default)
+                                           sends and prints "warning: ... use --to-role ..."; block exits 3
+                                           note-role-name and sends nothing
                                            A local note to the live epic holder, or a cross-workspace note between
                                            verified current orchestrators; body <= 16 KiB (exit 2). Only a fixed line is typed
                                            into the recipient; it pulls the body. --from-epic needs that epic lease (3).
@@ -4511,11 +4618,18 @@ Commands:
                                            behind: notices ahead, a busy target, a closed coordinator window
   note list [--open] [--to-me] [--from-me] [--epic SLUG]
                                            Notes your workspace sent or receives (no bodies; fromLabel names the sender,
-                                           e.g. "owner (WS/TAB)"). Run --open --to-me at turn start
+                                           e.g. "owner (WS/TAB)"). Run --open --to-me at turn start. Each note carries
+                                           "stamps": sentAt, deliveredAt (the paste), receivedAt/By/Via (the routed
+                                           tab's first show, list or ack), appliedAt/By and receipt (the ack). A list
+                                           by the routed tab stamps each returned note received. --from-me also prints
+                                           NOTE SENT RECEIVED APPLIED SUBJECT rows (UTC) on stderr
   note show ID                             The note and its body (recipient or sender workspace, admin, or the Portfolio
-                                           Scrum Master for a workspace in its selection, ADR-0047; else exit 3; 7 unknown)
+                                           Scrum Master for a workspace in its selection, ADR-0047; else exit 3; 7 unknown).
+                                           The routed tab's first show stamps it received (via show), and its line, if
+                                           still queued, is not typed (note-already-read)
   note ack ID [--comment TEXT]             Acknowledge a local note in your workspace, or a cross-workspace note as
-                                           its verified currently routed coordinator (else exit 3)
+                                           its verified currently routed coordinator, or the tab that holds the role a
+                                           note was sent to (else exit 3). Stamps applied, and received if not yet
   note point ID                            The verified current orchestrator types one fixed line for its own routed,
                                            undelivered note into the recipient orchestrator, busy included: the note id
                                            and "run note show". No text, no target choice. Exit 3 forbidden, too soon
@@ -4524,6 +4638,11 @@ Commands:
                                            composer, or other text beside the typed line: composer-not-clean, nothing
                                            submitted or cleared), 7 unknown note. Enter is pressed only when the box
                                            holds exactly the line; else exit 1 not-verified (no receipt)
+  role show [ROLE] [-w WS] [--json]        Who holds each role and its one source (mc-receipts): owner-chat (fleet key
+                                           mission.opener.owner-chat), scrum-master (the portfolio selection's manager
+                                           tab), orchestrator (WS's enabled orchestrator; default your workspace). No
+                                           source reads a workspace or tab name. A role nobody holds prints "nobody"
+                                           and its reason. Exit 2 role-invalid
   event send --type review-ready|landed|blocked-on --to-epic SLUG (--json PAYLOAD | -f FILE | -f -)
                                            A verified worker tab announces a result inside its scope (ADR-0043). The
                                            server checks the evidence, then delivers it as a note to the epic's
@@ -4702,6 +4821,8 @@ const main = async () => {
       return cmdInbox(args.slice(1));
     case 'note':
       return cmdNote(args.slice(1));
+    case 'role':
+      return cmdRole(args.slice(1));
     case 'event':
       return cmdEvent(args.slice(1));
     case 'done':
