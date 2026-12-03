@@ -34,7 +34,21 @@ vi.mock('@/lib/coordination-audit', () => audit);
 vi.mock('@/lib/agent-dispatch-policy', () => ({
   withAgentDispatchLock: async (_ws: string, _tab: ITab, work: (check: () => Promise<unknown>) => Promise<unknown>) => work(policy),
 }));
-vi.mock('@/lib/logger', () => ({ createLogger: () => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn() }) }));
+const logs = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn() }));
+vi.mock('@/lib/logger', () => ({ createLogger: () => logs }));
+// G2: the allow-list reads these fleet values; the orchestrator set names the role.
+const allow = vi.hoisted(() => ({ values: {} as Record<string, string>, orchestrators: new Set<string>() }));
+vi.mock('@/lib/tab-allowlist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tab-allowlist')>();
+  return {
+    ...actual,
+    defaultAllowGateDeps: () => ({
+      read: async (key: string) => allow.values[key] ?? null,
+      isOrchestrator: async (_ws: string, tabId: string) => allow.orchestrators.has(tabId),
+      isScrumMaster: async () => false,
+    }),
+  };
+});
 
 const tab = (id: string, panelType: TPanelType | undefined, name = id): ITab => ({
   id, name, order: 0, sessionName: `pt-${WS}-pane-1-${id}`, ...(panelType ? { panelType } : {}),
@@ -77,6 +91,60 @@ describe('POST /api/cli/tabs/[tabId]/steer (story 14)', { timeout: 15_000 }, () 
     tmux.sendEscape.mockResolvedValue(undefined);
     policy.mockResolvedValue({ ok: true });
     callers.resolveCaller.mockResolvedValue(null);
+    allow.values = {};
+    allow.orchestrators = new Set();
+  });
+
+  // G2 (review r1, item 1): the target's allow-list judges a steer exactly as it judges a send.
+  describe('the allow-list (G2)', () => {
+    const listed = (mode?: string) => {
+      allow.values = { [`tab-send.allow.${TARGET}`]: `${WS}/tab-sm=STOP:`, ...(mode ? { 'tab-send.allow-mode': mode } : {}) };
+    };
+
+    it('block: a listed sender with a listed line steers', async () => {
+      listed('block');
+      callers.resolveCaller.mockResolvedValue(tabCaller('tab-sm'));
+      expect(await call({ content: 'STOP: hold the run', interrupt: true, reason: 'owner said stop' })).toEqual({ status: 200, body: { status: 'steered', interrupted: true } });
+      expect(delivery.deliverPrompt).toHaveBeenCalledWith(`pt-${WS}-pane-1-${TARGET}`, 'STOP: hold the run');
+    });
+
+    it('block: another sender, another line or an unproven identity answers 403 with what was measured; nothing is typed or interrupted', async () => {
+      listed('block');
+      for (const [who, content, identity] of [
+        [tabCaller('tab-codex'), 'STOP: me too', 'launch'],
+        [tabCaller('tab-sm'), 'rebase now', 'launch'],
+        [tabCaller('tab-sm', 'session'), 'STOP: named by session', 'session'],
+        [null, 'STOP: no tab', 'none'],
+      ] as const) {
+        callers.resolveCaller.mockResolvedValue(who);
+        const result = await call({ content });
+        expect(result.status).toBe(403);
+        expect(result.body).toMatchObject({ code: 'allow-list-refused', class: 'tab-send', tabId: TARGET, mode: 'block', measured: { identity }, allowed: `${WS}/tab-sm=STOP:` });
+      }
+      expect(tmux.sendEscape).not.toHaveBeenCalled();
+      expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+      expect(audit.appendCoordinationAudit).not.toHaveBeenCalled();
+    });
+
+    it('warn (the default): a steer off the list is logged as the refusal it would make, and steered', async () => {
+      listed();
+      callers.resolveCaller.mockResolvedValue(tabCaller('tab-codex'));
+      expect(await call({ content: 'stop editing' })).toEqual({ status: 200, body: { status: 'steered', interrupted: false } });
+      expect(delivery.deliverPrompt).toHaveBeenCalledWith(`pt-${WS}-pane-1-${TARGET}`, 'stop editing');
+      expect(logs.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'allow-list-refused', mode: 'warn', outcome: 'warn', measured: expect.objectContaining({ sender: `${WS}/tab-codex`, lineKind: 'stop' }) }),
+        'allow-list would refuse a send (warn mode)',
+      );
+    });
+
+    it('off, or a tab with no list, steers as before', async () => {
+      listed('off');
+      callers.resolveCaller.mockResolvedValue(tabCaller('tab-codex'));
+      expect((await call({ content: 'one' })).status).toBe(200);
+      allow.values = { 'tab-send.allow-mode': 'block' };
+      expect((await call({ content: 'two' })).status).toBe(200);
+      expect(delivery.deliverPrompt).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('AC1: an agent caller does not interrupt by default', () => {

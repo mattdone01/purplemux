@@ -86,7 +86,7 @@ vi.mock('@/lib/remote-timeouts', async (importOriginal) => {
 // G2: the allow-list reads these values; the caller is the sending tab.
 const allow = vi.hoisted(() => ({
   values: {} as Record<string, string>,
-  caller: null as null | { admin: boolean; workspaceId: string | null; tabId: string | null },
+  caller: null as null | { admin: boolean; workspaceId: string | null; tabId: string | null; identity: 'launch' | 'hook' | 'session' | 'none' },
   orchestrators: new Set<string>(),
 }));
 vi.mock('@/lib/caller', () => ({ resolveCaller: async () => allow.caller }));
@@ -756,7 +756,7 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
   });
   // G2: an allow-list on the target tab. The owner's chat takes `STOP:` from the Payment 1 lead and nothing else.
   describe('the allow-list (G2)', () => {
-    const lead = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-lead' };
+    const lead = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-lead', identity: 'launch' as const };
     const listed = (mode?: string) => {
       allow.values = { [`tab-send.allow.${TAB_ID}`]: 'ws-pay1/tab-lead=STOP:', ...(mode ? { 'tab-send.allow-mode': mode } : {}) };
     };
@@ -776,12 +776,12 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
       const response = await call({ content: 'status: all green' });
       expect(response.statusCode).toBe(403);
       expect(response.body).toEqual({
-        error: `${TAB_ID} takes only its allow-list: sender ws-pay1/tab-lead (orchestrator), first line "status:"; allowed: ws-pay1/tab-lead=STOP:`,
+        error: `${TAB_ID} takes only its allow-list: sender ws-pay1/tab-lead (orchestrator) (identity launch), first line "status:"; allowed: ws-pay1/tab-lead=STOP:`,
         code: 'allow-list-refused',
         class: 'tab-send',
         tabId: TAB_ID,
         mode: 'block',
-        measured: { sender: 'ws-pay1/tab-lead (orchestrator)', lineKind: 'status:' },
+        measured: { sender: 'ws-pay1/tab-lead (orchestrator)', identity: 'launch', lineKind: 'status:' },
         allowed: 'ws-pay1/tab-lead=STOP:',
       });
       expect(delivery.deliverPrompt).not.toHaveBeenCalled();
@@ -789,10 +789,10 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
 
     it('block: another sender is refused, and a digest-class send is refused before it reaches the digest', async () => {
       listed('block');
-      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat' };
+      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat', identity: 'launch' };
       const typed = await call({ content: 'STOP: me too' });
       expect(typed.statusCode).toBe(403);
-      expect(typed.body).toMatchObject({ measured: { sender: 'ws-pay1/tab-seat', lineKind: 'STOP:' } });
+      expect(typed.body).toMatchObject({ measured: { sender: 'ws-pay1/tab-seat', identity: 'launch', lineKind: 'STOP:' } });
       const digest = await call({ content: 'SCOPE -> ORCH (cc worker): slice 4 contract filed' });
       expect(digest.statusCode).toBe(403);
       expect(tabEvents.route).not.toHaveBeenCalled();
@@ -801,19 +801,32 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
 
     it('warn (the default): a send off the list is logged as the refusal it would make, and typed', async () => {
       listed();
-      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat' };
+      allow.caller = { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-seat', identity: 'launch' };
       const response = await call({ content: 'hello owner' });
       expect(response.statusCode).toBe(200);
       expect(delivery.deliverPrompt).toHaveBeenCalledWith(SESSION_NAME, 'hello owner');
       expect(logs.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ code: 'allow-list-refused', mode: 'warn', outcome: 'warn', measured: { sender: 'ws-pay1/tab-seat', lineKind: 'hello' } }),
+        expect.objectContaining({ code: 'allow-list-refused', mode: 'warn', outcome: 'warn', measured: { sender: 'ws-pay1/tab-seat', identity: 'launch', lineKind: 'hello' } }),
         'allow-list would refuse a send (warn mode)',
       );
     });
 
+    // Review r1, items 2 and 3, through the route.
+    it('block: the listed lead passes behind a fleet header; a seat that names the lead by session is refused', async () => {
+      listed('block');
+      allow.caller = lead;
+      expect((await call({ content: 'pay1-lead -> owner: STOP: hold payment 1' })).statusCode).toBe(200);
+      expect(delivery.deliverPrompt).toHaveBeenCalledWith(SESSION_NAME, 'pay1-lead -> owner: STOP: hold payment 1');
+      allow.caller = { ...lead, identity: 'session' };
+      const named = await call({ content: 'STOP: hold payment 1' });
+      expect(named.statusCode).toBe(403);
+      expect(named.body).toMatchObject({ measured: { sender: 'ws-pay1/tab-lead', identity: 'session', lineKind: 'STOP:' } });
+      expect(delivery.deliverPrompt).toHaveBeenCalledTimes(1);
+    });
+
     it('off, or a tab with no list, types every send', async () => {
       listed('off');
-      allow.caller = { admin: false, workspaceId: 'ws-x', tabId: 'tab-x' };
+      allow.caller = { admin: false, workspaceId: 'ws-x', tabId: 'tab-x', identity: 'launch' };
       expect((await call({ content: 'one' })).statusCode).toBe(200);
       allow.values = { 'tab-send.allow-mode': 'block' };
       expect((await call({ content: 'two' })).statusCode).toBe(200);

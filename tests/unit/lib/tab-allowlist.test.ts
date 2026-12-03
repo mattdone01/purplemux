@@ -12,14 +12,16 @@ import {
   parseAllowList,
   readAllowGate,
   rolesOf,
+  senderOfCaller,
+  senderOfNote,
   type IAllowGateState,
   type IAllowSender,
 } from '@/lib/tab-allowlist';
 
 // G2: an allow-list on a tab. The owner's chat takes `STOP:` from the Payment 1 lead and nothing else from a seat.
 
-const lead: IAllowSender = { workspaceId: 'ws-pay1', tabId: 'tab-lead', roles: ['orchestrator'] };
-const seat: IAllowSender = { workspaceId: 'ws-pay1', tabId: 'tab-seat', roles: [] };
+const lead: IAllowSender = { workspaceId: 'ws-pay1', tabId: 'tab-lead', roles: ['orchestrator'], identity: 'launch' };
+const seat: IAllowSender = { workspaceId: 'ws-pay1', tabId: 'tab-seat', roles: [], identity: 'launch' };
 const list = 'ws-pay1/tab-lead=STOP:';
 
 const gate = (mode: IAllowGateState['mode'], raw: string | null = list): IAllowGateState => {
@@ -79,12 +81,12 @@ describe('judgeAllowed, block mode', () => {
     expect(judge(gate('block'), lead, 'status: all green')).toEqual({
       outcome: 'refuse',
       refusal: {
-        error: 'tab-owner takes only its allow-list: sender ws-pay1/tab-lead (orchestrator), first line "status:"; allowed: ws-pay1/tab-lead=STOP:',
+        error: 'tab-owner takes only its allow-list: sender ws-pay1/tab-lead (orchestrator) (identity launch), first line "status:"; allowed: ws-pay1/tab-lead=STOP:',
         code: 'allow-list-refused',
         class: 'tab-send',
         tabId: 'tab-owner',
         mode: 'block',
-        measured: { sender: 'ws-pay1/tab-lead (orchestrator)', lineKind: 'status:' },
+        measured: { sender: 'ws-pay1/tab-lead (orchestrator)', identity: 'launch', lineKind: 'status:' },
         allowed: list,
       },
     });
@@ -92,7 +94,7 @@ describe('judgeAllowed, block mode', () => {
 
   it('refuses another sender with the allowed line', () => {
     const verdict = judge(gate('block'), seat, 'STOP: me too');
-    expect(verdict).toMatchObject({ outcome: 'refuse', refusal: { measured: { sender: 'ws-pay1/tab-seat', lineKind: 'STOP:' } } });
+    expect(verdict).toMatchObject({ outcome: 'refuse', refusal: { measured: { sender: 'ws-pay1/tab-seat', identity: 'launch', lineKind: 'STOP:' } } });
   });
 
   it('refuses a note by its subject, as the class note', () => {
@@ -102,11 +104,82 @@ describe('judgeAllowed, block mode', () => {
   it('passes a sender by its role and by its workspace', () => {
     expect(judge(gate('block', 'orchestrator=STOP:'), lead, 'STOP: now')).toEqual({ outcome: 'pass' });
     expect(judge(gate('block', 'ws-pay1/*=*'), seat, 'anything')).toEqual({ outcome: 'pass' });
-    expect(judge(gate('block', 'admin=*'), { workspaceId: null, tabId: null, roles: ['admin'] }, 'x')).toEqual({ outcome: 'pass' });
+    expect(judge(gate('block', 'admin=*'), { workspaceId: null, tabId: null, roles: ['admin'], identity: 'admin' }, 'x')).toEqual({ outcome: 'pass' });
+    expect(judge(gate('block', 'owner=*'), { workspaceId: null, tabId: null, roles: ['owner'], identity: 'owner' }, 'x')).toEqual({ outcome: 'pass' });
   });
 
   it('refuses everything under none, naming none as the list', () => {
     expect(judge(gate('block', 'none'), lead, 'STOP:')).toMatchObject({ outcome: 'refuse', refusal: { allowed: 'none' } });
+  });
+});
+
+// Review r1, item 2: the fleet's `FROM -> TO:` header (wake-class parseSendHeader) is skipped before the prefix.
+describe('a fleet header before the first line', () => {
+  it.each([
+    ['pay1-lead -> owner: STOP: hold payment 1'],
+    ['pay1-lead -> owner (cc SM, kit): STOP: hold payment 1'],
+    ['[pay1-lead -> owner]: STOP: hold payment 1'],
+    ['\n  pay1-lead -> owner: STOP: hold payment 1\nmore'],
+  ])('%j passes the listed lead and measures STOP:', (text) => {
+    expect(judge(gate('block'), lead, text)).toEqual({ outcome: 'pass' });
+    expect(firstLineKind(text)).toBe('STOP:');
+  });
+
+  it('measures the line after the header in a refusal, never the header name', () => {
+    expect(judge(gate('block'), lead, 'pay1-lead -> owner: status: green')).toMatchObject({
+      outcome: 'refuse', refusal: { measured: { lineKind: 'status:' }, error: expect.stringContaining('first line "status:"') },
+    });
+    expect(judge(gate('block'), seat, '[seat -> owner (cc lead)]: STOP: me too')).toMatchObject({ outcome: 'refuse', refusal: { measured: { lineKind: 'STOP:' } } });
+  });
+
+  it('leaves a line with no header as it is: a colon before any arrow is not a header', () => {
+    expect(firstLineKind('STOP: a -> b: c')).toBe('STOP:');
+    expect(judge(gate('block', 'ws-pay1/tab-lead=a'), lead, 'a -> b')).toEqual({ outcome: 'pass' });
+  });
+});
+
+// Review r1, item 3: a tab or role entry matches only a proven sender; an unproven one matches only `WS/*`.
+describe('the sender identity', () => {
+  const as = (identity: IAllowSender['identity'], roles: IAllowSender['roles'] = []): IAllowSender =>
+    ({ workspaceId: 'ws-pay1', tabId: 'tab-lead', roles, identity });
+
+  it.each(['session', 'hook', 'none'] as const)('a %s identity that names the listed tab is refused, and the refusal names it', (identity) => {
+    expect(judge(gate('block'), as(identity), 'STOP: hold')).toMatchObject({
+      outcome: 'refuse',
+      refusal: { measured: { identity }, error: expect.stringContaining(`(identity ${identity})`) },
+    });
+    expect(judge(gate('block', 'orchestrator=STOP:'), as(identity, ['orchestrator']), 'STOP: hold')).toMatchObject({ outcome: 'refuse' });
+  });
+
+  it('an unproven identity matches a WS/* entry; a launch identity matches all three kinds', () => {
+    expect(judge(gate('block', 'ws-pay1/*=STOP:'), as('session'), 'STOP: hold')).toEqual({ outcome: 'pass' });
+    expect(judge(gate('block', 'ws-pay1/*=STOP:'), as('hook'), 'STOP: hold')).toEqual({ outcome: 'pass' });
+    expect(judge(gate('block'), as('launch'), 'STOP: hold')).toEqual({ outcome: 'pass' });
+    expect(judge(gate('block', 'orchestrator=STOP:'), as('launch', ['orchestrator']), 'STOP: hold')).toEqual({ outcome: 'pass' });
+  });
+
+  const roleDeps = { isOrchestrator: vi.fn(async () => true), isScrumMaster: vi.fn(async () => false) };
+
+  it('senderOfCaller reads the roles of a launch identity only, and keeps the identity it saw', async () => {
+    expect(await senderOfCaller(roleDeps, { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-lead', identity: 'launch' }))
+      .toEqual({ workspaceId: 'ws-pay1', tabId: 'tab-lead', roles: ['orchestrator'], identity: 'launch' });
+    roleDeps.isOrchestrator.mockClear();
+    for (const identity of ['session', 'hook'] as const) {
+      expect(await senderOfCaller(roleDeps, { admin: false, workspaceId: 'ws-pay1', tabId: 'tab-lead', identity }))
+        .toEqual({ workspaceId: 'ws-pay1', tabId: 'tab-lead', roles: [], identity });
+    }
+    expect(roleDeps.isOrchestrator).not.toHaveBeenCalled();
+    expect(await senderOfCaller(roleDeps, { admin: true, workspaceId: null, tabId: null, identity: 'none' })).toMatchObject({ roles: ['admin'], identity: 'admin' });
+    expect(await senderOfCaller(roleDeps, null)).toEqual({ workspaceId: null, tabId: null, roles: [], identity: 'none' });
+  });
+
+  it('senderOfNote reads the identity recorded on the note', async () => {
+    expect(await senderOfNote(roleDeps, { workspaceId: 'ws-pay1', tabId: 'tab-lead', verified: true, identity: 'launch' })).toMatchObject({ identity: 'launch', roles: ['orchestrator'] });
+    expect(await senderOfNote(roleDeps, { workspaceId: 'ws-pay1', tabId: 'tab-lead', verified: false, identity: 'session' })).toMatchObject({ identity: 'session', roles: [] });
+    // A note from before story 36 carries no identity: verified reads launch, else none.
+    expect(await senderOfNote(roleDeps, { workspaceId: 'ws-pay1', tabId: 'tab-lead', verified: true })).toMatchObject({ identity: 'launch' });
+    expect(await senderOfNote(roleDeps, { workspaceId: 'ws-pay1', tabId: 'tab-lead', verified: false })).toMatchObject({ identity: 'none' });
+    expect(await senderOfNote(roleDeps, { workspaceId: null, tabId: null, humanActor: 'owner' })).toMatchObject({ identity: 'owner', roles: ['owner'] });
   });
 });
 

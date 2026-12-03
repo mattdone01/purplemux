@@ -1560,10 +1560,10 @@ describe('notes and the recipient allow-list (G2)', () => {
   const list = 'ws-2/tab-worker=STOP:';
   let f: Fakes;
   let mode: 'warn' | 'block';
+  let values: Record<string, string>;
   const service = async (): Promise<NotesService> => {
     const { gateSend, senderOfNote } = await import('@/lib/tab-allowlist');
     const roles = { isOrchestrator: async () => false, isScrumMaster: async () => false };
-    const values: Record<string, string> = { 'tab-send.allow.tab-b': list };
     return new NotesService({
       ...f.deps(),
       allowGate: ({ tabId, text, from }) => gateSend(
@@ -1576,6 +1576,7 @@ describe('notes and the recipient allow-list (G2)', () => {
   beforeEach(() => {
     f = new Fakes();
     mode = 'block';
+    values = { 'tab-send.allow.tab-b': list };
   });
 
   it('block: a listed sender with a listed subject routes', async () => {
@@ -1588,7 +1589,7 @@ describe('notes and the recipient allow-list (G2)', () => {
     const note = await (await service()).send(W, { toWorkspace: 'ws-2', subject: 'review my PR', body: 'b' });
     expect(note).toMatchObject({
       routingStatus: 'policyblocked',
-      routingReason: `allow-list-refused: tab-b takes only its allow-list: sender ws-2/tab-worker, first line "review"; allowed: ${list}`,
+      routingReason: `allow-list-refused: tab-b takes only its allow-list: sender ws-2/tab-worker (identity launch), first line "review"; allowed: ${list}`,
     });
     expect(f.sent).toEqual([]);
   });
@@ -1599,7 +1600,45 @@ describe('notes and the recipient allow-list (G2)', () => {
     const other = await svc.send(caller('ws-2', 'tab-other'), { toWorkspace: 'ws-2', subject: 'STOP: me too', body: 'b' });
     expect(other).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('sender ws-2/tab-other') });
     const human = await svc.sendHuman('owner-session', 'ws-2', { subject: 'Pause merges', body: 'b' });
-    expect(human).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('sender owner,') });
+    expect(human).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('sender owner (identity owner),') });
+  });
+
+  // Review r1, item 3: an unverified sender that names the listed tab matches only a WS/* entry.
+  it('block: an unverified sender that names the listed tab is blocked, and the reason names its identity', async () => {
+    const svc = await service();
+    const note = await svc.send(caller('ws-2', 'tab-worker', false), { toWorkspace: 'ws-2', subject: 'STOP: hold', body: 'b' });
+    expect(note).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('(identity none)') });
+  });
+
+  // Review r1, item 5: the list is judged again at the paste, as it stands then.
+  it('a list set after routing refuses the first line at its paste, and the note is policyblocked', async () => {
+    values = {};
+    const svc = await service();
+    const sent = await svc.send(W, { toWorkspace: 'ws-2', subject: 'review my PR', body: 'b' });
+    expect(sent).toMatchObject({ routingStatus: 'routed' });
+    values = { 'tab-send.allow.tab-b': list };
+    const item = f.inbox.get(f.note(sent.id).inboxItemId!)!;
+    await expect(svc.preflight(item)).resolves.toEqual({ ok: false, reason: expect.stringMatching(/^note-allow-list-refused: tab-b takes only its allow-list/) });
+    expect(f.note(sent.id)).toMatchObject({ routingStatus: 'policyblocked', routingReason: expect.stringContaining('allow-list-refused: tab-b') });
+  });
+
+  it("a list set after the line reached the recipient refuses the note's reminder; the note stays delivered", async () => {
+    values = {};
+    const svc = await service();
+    const sent = await svc.send(W, { toWorkspace: 'ws-2', subject: 'review my PR', body: 'b' });
+    f.deliverInbox(f.note(sent.id).inboxItemId!, f.now);
+    f.now += NOTE_REMIND_MS;
+    await svc.tick();
+    const reminder = f.inbox.get(f.note(sent.id).reminderItemId!)!;
+    expect(reminder.dedupeKey).toMatch(/:reminder:/);
+    values = { 'tab-send.allow.tab-b': list };
+    await expect(svc.preflight(reminder)).resolves.toEqual({ ok: false, reason: expect.stringContaining('note-allow-list-refused:') });
+    expect(f.note(sent.id).state).toBe('delivered');
+    // With no list, the same reminder passes.
+    values = {};
+    const verdict = await svc.preflight(reminder);
+    expect(verdict).toMatchObject({ ok: true });
+    if (verdict.ok) verdict.settle();
   });
 
   it("purplemux's own system note is not governed", async () => {

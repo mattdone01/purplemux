@@ -21,7 +21,8 @@ import { claimMessageInState, holdClaimedMessagesInState, isUntypedMessage, refu
 import { createLogger } from '@/lib/logger';
 import { classifyWake } from '@/lib/wake-class';
 import type { TAgentDispatchPolicyCheck } from '@/lib/agent-dispatch-policy';
-import type { IInboxItem, IInboxState, TInboxKind } from '@/types/inbox';
+import type { TAllowVerdict } from '@/lib/tab-allowlist';
+import type { IInboxItem, IInboxMessage, IInboxState, TInboxKind } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 
@@ -90,6 +91,11 @@ export interface IInboxDispatcherDeps {
   composerHold?: ComposerHoldTracker;
   /** G2 fault a: raise the one alarm of a hold (the tab's orchestrator, else the owner push route). Best effort. */
   alarmComposerHeld?: (alarm: IComposerHoldAlarm) => Promise<unknown>;
+  /**
+   * G2 (review r1, item 5): the target's allow-list, judged again on a queued message just before its claim, with the
+   * list and the mode in force then. Absent: nothing is judged here.
+   */
+  allowGate?: (item: IInboxItem & { message: IInboxMessage }) => Promise<TAllowVerdict>;
 }
 
 type TAttempt = (
@@ -234,8 +240,9 @@ export class InboxDispatcher {
   }
 
   /**
-   * G2 fault a: a held screen counts toward the tab's hold; a delivery, a window deferral (the screen read ready) or an
-   * agent that moved on (`composer-not-ready:*`) ends it; any other outcome read no screen and changes nothing.
+   * G2 fault a: a held refusal ({@link HELD_SCREEN_REASONS}) counts toward the tab's hold; a delivery, a window deferral
+   * (the screen read ready) or an agent that moved on (any other `composer-not-ready:*`) ends it; any other outcome read
+   * no screen and changes nothing. A hold with no held reading for 2N is stale and starts again.
    */
   private async observeHold(item: IInboxItem, attempt: TAttempt): Promise<void> {
     const tracker = this.deps.composerHold;
@@ -263,6 +270,16 @@ export class InboxDispatcher {
     } catch (err) {
       log.warn(`composer-held alarm for ${item.targetTabId} failed: ${err instanceof Error ? err.message : err}`);
     }
+  }
+
+  /**
+   * G2 fault a: the prompt text of a held refusal. A permission prompt or a `needs-input` state refuses before the pane
+   * is read, so the pane is read here for those; any other refusal reads nothing.
+   */
+  private async heldPrompt(reason: string, tab: ITab, captured: string | null): Promise<{ prompt?: string | null }> {
+    if (!HELD_SCREEN_REASONS.has(reason)) return {};
+    const screen = captured ?? await this.deps.capture(tab.sessionName).catch(() => null);
+    return { prompt: promptTextOf(tab.panelType, screen) };
   }
 
   private async missing(item: IInboxItem): Promise<TAttempt> {
@@ -308,10 +325,12 @@ export class InboxDispatcher {
         if (this.deps.halted(item.targetTabId)) return { outcome: 'refused', reason: 'usage-limit-halt' };
         const status = this.deps.status(item.targetTabId);
         const refusal = messageStateRefusal(status);
-        if (refusal) return { outcome: 'refused', reason: refusal };
+        if (refusal) return { outcome: 'refused', reason: refusal, ...(await this.heldPrompt(refusal, current, null)) };
         const captured = await this.deps.capture(current.sessionName).catch(() => null);
         const screen = readComposerScreen(current.panelType, captured);
-        if (!screen.ok) return { outcome: 'refused', reason: screen.reason, ...heldPrompt(screen.reason, current.panelType, captured) };
+        if (!screen.ok) return { outcome: 'refused', reason: screen.reason, ...(await this.heldPrompt(screen.reason, current, captured)) };
+        const listed = await this.allowRefusal(item, message);
+        if (listed) return { outcome: 'rejected', reason: listed };
         const claimed = await this.deps.mutate((state) => {
           const result = claimMessageInState(state, item.id, this.deps.now());
           return { state: result.state, value: result.claimed };
@@ -341,6 +360,22 @@ export class InboxDispatcher {
     }
   }
 
+  /**
+   * G2: a queued message is judged again before its claim, as the list and the mode stand now; a refusal withdraws it
+   * `allow-list-refused: <measured>; allowed: <list>`, which the sender reads with `inbox show`. A gate that throws
+   * refuses nothing (decision G2-D3).
+   */
+  private async allowRefusal(item: IInboxItem, message: IInboxMessage): Promise<string | null> {
+    if (!this.deps.allowGate) return null;
+    try {
+      const verdict = await this.deps.allowGate({ ...item, message });
+      return verdict.outcome === 'refuse' ? `allow-list-refused: ${verdict.refusal.error}` : null;
+    } catch (err) {
+      log.warn(`message ${item.id}: allow-list not applied: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
+  }
+
   private async attempt(item: IInboxItem): Promise<TAttempt> {
     if (item.kind === 'message') return this.attemptMessage(item);
     const found = await this.deps.findTab(item.targetWorkspaceId, item.targetTabId);
@@ -365,7 +400,7 @@ export class InboxDispatcher {
           waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
           capture: async () => (captured = await this.deps.capture(current.sessionName)),
         });
-        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...heldPrompt(readiness.reason, current.panelType, captured) };
+        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...(await this.heldPrompt(readiness.reason, current, captured)) };
         // F6 change 3: a coordinator's window, after readiness and before the still-queued check and the preflight, so
         // a deferral claims nothing (a mission row, a note lock) and spends no refusal budget (design ruling, change 2).
         const window = await this.governingWindow(item);
@@ -464,10 +499,6 @@ export class InboxDispatcher {
   }
 }
 
-/** The prompt text of a held-screen refusal (G2 fault a); nothing for any other refusal. */
-const heldPrompt = (reason: string, panelType: ITab['panelType'], captured: string | null): { prompt?: string | null } =>
-  (HELD_SCREEN_REASONS.has(reason) ? { prompt: promptTextOf(panelType, captured) } : {});
-
 /** A note line to its recipient (`delivered` or `reminder`), not a notice to a note's own sender. */
 const RECIPIENT_NOTE_KEY = /^note:(n-[A-Za-z0-9_-]{4,32}):(?:delivered|reminder):/;
 const isRecipientNoteNotice = (item: IInboxItem): boolean => item.kind === 'note' && RECIPIENT_NOTE_KEY.test(item.dedupeKey);
@@ -512,6 +543,7 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
   const { ComposerHoldTracker, defaultComposerHoldRouteDeps, raiseComposerHoldAlarm } = await import('@/lib/composer-hold-alarm');
+  const { defaultAllowGateDeps, gateSend, senderOfCaller } = await import('@/lib/tab-allowlist');
   const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { capturePaneAtWidth }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
     import('@/lib/tmux'),
@@ -559,6 +591,14 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     messageQueueEnabled: messageQueueOn,
     composerHold: new ComposerHoldTracker({ now: () => Date.now() }),
     alarmComposerHeld: (alarm) => raiseComposerHoldAlarm(alarm, defaultComposerHoldRouteDeps()),
+    allowGate: async (item) => {
+      const deps = defaultAllowGateDeps();
+      const { fromWorkspaceId, fromTabId, fromIdentity, body } = item.message;
+      return gateSend(deps, {
+        cls: 'tab-send', tabId: item.targetTabId, text: body,
+        sender: () => senderOfCaller(deps, { admin: false, workspaceId: fromWorkspaceId, tabId: fromTabId, identity: fromIdentity ?? 'none' }),
+      });
+    },
   };
 };
 

@@ -4117,9 +4117,10 @@ Commands:
                                            orchestrator to another's. Each lookup is audited. Refusals exit 3
                                            (address-unknown, address-stale, address-other-host, address-class-
                                            mismatch, address-not-claude, address-disabled, caller-unresolved,
-                                           address-not-lead-pair, forbidden) or 4 (tab-not-found, session-not-
-                                           running); each prints its fallback: tab send, which queues, or a note
-                                           between workspaces
+                                           address-not-lead-pair, allow-list-refused, forbidden) or 4 (tab-not-
+                                           found, session-not-running); each prints its fallback: tab send, which
+                                           queues, or a note between workspaces. A tab with an allow-list answers
+                                           no address in block mode (allow-list-refused): a socket would skip it
   tab steer -w WS TAB_ID CONTENT...        Send CONTENT as a mid-turn correction. From an agent tab (claude-code,
            [--interrupt --reason TEXT]     codex-cli, grok-cli) the default does NOT interrupt: the text waits for
            [--no-interrupt] [--raw]        the turn to end. --interrupt --reason TEXT stops the turn first (Escape);
@@ -4129,7 +4130,10 @@ Commands:
                                            interrupt writes one steer-interrupt audit line (the record). Into a
                                            terminal tab, text with more than one line exits 2
                                            (terminal-not-command-line) unless --raw. Flags go before the content;
-                                           every word from the content on is sent as is, and -- ends the flags
+                                           every word from the content on is sent as is, and -- ends the flags.
+                                           A tab with an allow-list judges a steer as it judges tab send (G2): in
+                                           block mode any other steer exits 3 (allow-list-refused); nothing is
+                                           typed and the turn is not interrupted
   tab send -w WS TAB_ID CONTENT...         Send input to a tab and press Enter. Waits up to 60s
                                            for an agent tab to be able to accept a turn; --wait-ms N (max
                                            240000) changes the budget, --no-wait answers immediately. On timeout nothing is
@@ -4164,9 +4168,14 @@ Commands:
             [--reason TEXT]                is WS/TAB, WS/* or a role (owner, admin, orchestrator, scrum-master);
                                            LINE is a prefix of the first line (1..40 characters) or *. Example:
                                            ws-pay1/tab-lead=STOP:,owner=*. A tab sets its own list with its own
-                                           token; the admin token sets any. The list governs tab send and a
-                                           note's subject; purplemux's own notices (Mission Control answers,
-                                           standing orders, watch, deploy, alarms, turn-end lines) pass.
+                                           token; the admin token sets any. The list governs tab send, tab steer,
+                                           tab address and a note's subject, at admission and again when a queued
+                                           line or a note's reminder is typed. A WS/TAB or role entry matches only
+                                           a launch-verified sender (or the admin token, or the owner's browser
+                                           session); a hook or session identity matches only WS/*. A leading
+                                           "FROM -> TO:" header is skipped before the prefix is matched.
+                                           purplemux's own notices (Mission Control answers, standing orders,
+                                           watch, deploy, alarms, turn-end lines) pass.
                                            Mode: config set tab-send.allow-mode off|warn|block (default warn:
                                            a refusal is logged and the send goes through)
   tab status -w WS TAB_ID                  Tab status (includes registered probes + background jobs, and allowList)

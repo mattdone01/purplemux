@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ICaller } from '@/lib/caller';
 import { lookupAddress, type IAddressLookupDeps } from '@/lib/address-lookup';
 import { addressOf, clearAddress, registerAddress, resetMessagingDirectory } from '@/lib/messaging-directory';
+import { parseAllowList, type IAllowGateState, type TAllowMode } from '@/lib/tab-allowlist';
 import type { ITab, TPanelType } from '@/types/terminal';
 import type { TCliState } from '@/types/timeline';
 
@@ -42,6 +43,7 @@ const setup = () => {
     addressOn: true,
     leadPairOn: true,
     connects: 0,
+    allow: new Map<string, IAllowGateState>(),
   };
   const audit = vi.fn(async (_entry: Record<string, unknown>) => true);
   const deps: IAddressLookupDeps = {
@@ -58,6 +60,7 @@ const setup = () => {
     socketExists: async (p) => world.sockets.has(p),
     pidAlive: (pid) => !world.deadPids.has(pid),
     audit,
+    allowGateOf: async (tabId) => world.allow.get(tabId) ?? { mode: 'warn', raw: null, entries: null },
   };
   const register = (ws: string, tab: string, pid: number, permissionMode: string | null = 'bypassPermissions', session: string | null = `sess-${tab}`) => {
     world.sockets.add(SOCK(pid));
@@ -265,6 +268,40 @@ describe('tab address (ADR-0050, S1)', () => {
       const { look, audit } = setup();
       expect(await look(caller('ws-A', 'tab-1'), '', 'tab-2')).toEqual({ status: 400, body: expect.objectContaining({ code: 'invalid-request' }) });
       expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'address-lookup', outcome: 'invalid-request' }));
+    });
+  });
+
+  // G2 (review r1, item 4): a socket reaches a listed tab around its allow-list.
+  describe('a target with an allow-list', () => {
+    const listed = (mode: TAllowMode, raw = 'ws-A/tab-lead=STOP:'): IAllowGateState => {
+      const parsed = parseAllowList(raw);
+      if (!parsed.ok) throw new Error(parsed.reason);
+      return { mode, raw, entries: parsed.entries };
+    };
+
+    it('block mode refuses the lookup 403 allow-list-refused, names the list and is audited', async () => {
+      const { world, register, look, audit } = setup();
+      register('ws-A', 'tab-2', 102);
+      world.allow.set('tab-2', listed('block'));
+      expect(await look(caller('ws-A', 'tab-1'), 'ws-A', 'tab-2')).toEqual({
+        status: 403,
+        body: {
+          error: 'tab-2 takes only its allow-list, and a SendMessage address would route around it; allowed: ws-A/tab-lead=STOP:',
+          code: 'allow-list-refused', tabId: 'tab-2', mode: 'block', allowed: 'ws-A/tab-lead=STOP:', hint: SEND_HINT,
+        },
+      });
+      expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'address-lookup', outcome: 'allow-list-refused' }));
+      // A listed sender is refused as well: the socket carries any line, not only the listed one.
+      expect(await look(caller('ws-A', 'tab-lead'), 'ws-A', 'tab-2')).toMatchObject({ status: 403, body: { code: 'allow-list-refused' } });
+    });
+
+    it('warn mode answers the address; mode off, no list or an unreadable list answer it too', async () => {
+      const { world, register, look } = setup();
+      register('ws-A', 'tab-2', 102);
+      for (const gate of [listed('warn'), listed('off'), { mode: 'block' as const, raw: 'garbage', entries: null, unreadable: 'x' }]) {
+        world.allow.set('tab-2', gate);
+        expect(await look(caller('ws-A', 'tab-1'), 'ws-A', 'tab-2')).toMatchObject({ status: 200, body: { address: `uds:${SOCK(102)}` } });
+      }
     });
   });
 

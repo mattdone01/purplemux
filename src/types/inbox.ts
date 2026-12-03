@@ -1,6 +1,8 @@
 // The tab inbox (ADR-0012): the one path a server-originated notice takes to an
 // agent's composer.
 
+import type { TCallerIdentity } from '@/types/identity';
+
 export type TInboxKind = 'note' | 'watch' | 'deploy' | 'mission' | 'resume' | 'message';
 
 export type TInboxState = 'queued' | 'delivered' | 'held' | 'dropped';
@@ -19,6 +21,11 @@ export interface IInboxMessage {
   fromWorkspaceId: string;
   /** Null for a workspace token that names no tab. */
   fromTabId: string | null;
+  /**
+   * How the server knew the sender at the send (G2, review r1 item 5): the allow-list judges the item again before the
+   * paste. Absent on a message queued before G2, which is judged as `none` (it matches only a `WS/*` entry).
+   */
+  fromIdentity?: TCallerIdentity;
   body: string;
   /** The tmux session the send resolved; a replaced session refuses the item `target-changed`. */
   targetSessionName: string;

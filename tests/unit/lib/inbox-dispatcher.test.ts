@@ -595,6 +595,35 @@ describe('a composer held by a prompt (G2 fault a)', () => {
     expect(alarms).toHaveLength(2);
   });
 
+  // Review r1, item 7: a permission prompt and a needs-input state strand lines as an option list does.
+  it.each([
+    ['a permission prompt', { permission: true }, 'native-prompt-active'],
+    ['a question that waits for input', { cliState: 'needs-input' }, 'composer-not-ready:needs-input'],
+  ] as const)('%s is a hold: one alarm past 5 minutes, with the line on screen', async (_label, state, reason) => {
+    const { world, dispatcher, enqueue, alarms, calls } = await held();
+    Object.assign(world, state);
+    world.pane = 'output\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n';
+    enqueue('k1');
+    for (let second = 0; second <= 30 * 60; second += 20) {
+      world.clock = T0 + second * 1000;
+      await dispatcher.tick();
+    }
+    expect(alarms).toEqual([expect.objectContaining({ reason, prompt: '2. No', stranded: 1 })]);
+    // The pane is read for the prompt text, since these states refuse before the screen check.
+    expect(calls).toContain('capture');
+  });
+
+  it('a needs-input state does not end a hold that an option list started', async () => {
+    const { world, dispatcher, enqueue, alarms } = await held();
+    enqueue('k1');
+    for (let second = 0; second <= 12 * 60; second += 20) {
+      world.clock = T0 + second * 1000;
+      world.cliState = second < 120 ? 'idle' : 'needs-input';
+      await dispatcher.tick();
+    }
+    expect(alarms).toHaveLength(1);
+  });
+
   it('an agent that is only busy raises nothing', async () => {
     const { world, dispatcher, enqueue, alarms } = await held();
     world.cliState = 'busy';

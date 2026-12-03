@@ -297,3 +297,50 @@ describe('inbox dispatcher: the kind message (ADR-0050)', () => {
     expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: 'queue-off' });
   });
 });
+
+// G2 (review r1, item 5): a queued message is judged again before its claim, with the list and the mode in force then.
+describe('inbox dispatcher: the allow-list at the paste (G2)', () => {
+  const withGate = (judge: NonNullable<IInboxDispatcherDeps['allowGate']>) => {
+    const ctx = setup({ cliState: 'busy' });
+    const dispatcher = new InboxDispatcher({ ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps, allowGate: judge });
+    return { ...ctx, dispatcher };
+  };
+
+  it('a list set after the message queued refuses it before anything is typed; the sender reads why', async () => {
+    const seen: unknown[] = [];
+    const { dispatcher, typed, enqueue, item } = withGate(async (queued) => {
+      seen.push({ body: queued.message.body, from: queued.message.fromTabId, identity: queued.message.fromIdentity });
+      return { outcome: 'refuse', refusal: { error: 'tab-1 takes only its allow-list: sender ws-A/tab-2 (identity launch), first line "please"; allowed: ws-A/tab-9=STOP:' } } as never;
+    });
+    enqueue('i-m1', { fromIdentity: 'launch' });
+    await dispatcher.tick();
+    expect(seen).toEqual([{ body: 'please rebase i-m1', from: 'tab-2', identity: 'launch' }]);
+    expect(typed).toEqual([]);
+    expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: expect.stringContaining('allow-list-refused: tab-1 takes only its allow-list') });
+    expect(deliveryOf(item('i-m1'))).toBe('refused');
+  });
+
+  it('a pass or a warn types the message; a gate that throws refuses nothing', async () => {
+    for (const judge of [
+      async () => ({ outcome: 'pass' }) as never,
+      async () => ({ outcome: 'warn', refusal: { error: 'x' } }) as never,
+      async () => { throw new Error('fleet config unreadable'); },
+    ] as NonNullable<IInboxDispatcherDeps['allowGate']>[]) {
+      const { dispatcher, typed, enqueue, item } = withGate(judge);
+      enqueue('i-m1');
+      await dispatcher.tick();
+      expect(typed).toHaveLength(1);
+      expect(item('i-m1')).toMatchObject({ state: 'delivered' });
+    }
+  });
+
+  it('is judged only at an empty composer: a held screen is refused for its own reason first', async () => {
+    const judge = vi.fn(async () => ({ outcome: 'refuse', refusal: { error: 'x' } }) as never);
+    const { world, dispatcher, enqueue, item } = withGate(judge);
+    world.pane = TYPED_CLAUDE;
+    enqueue('i-m1');
+    await dispatcher.tick();
+    expect(judge).not.toHaveBeenCalled();
+    expect(item('i-m1')).toMatchObject({ state: 'queued', lastRefusal: 'composer-not-empty' });
+  });
+});

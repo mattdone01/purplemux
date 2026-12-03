@@ -540,6 +540,19 @@ export class NotesService {
       if (!note.deliveredTo || note.deliveredTo.workspaceId !== recipient.workspaceId || note.deliveredTo.tabId !== recipient.tabId) {
         return reject('note-route-superseded');
       }
+      // G2 (review r1, item 5): the recipient's allow-list again, as it stands at the paste. A list set after the note
+      // was routed refuses its reminder; a first line not yet typed makes the note policyblocked, as at routing.
+      const refused = await this.allowRefusal(note, recipient.tabId);
+      if (refused) {
+        if (note.deliveredAt === null) {
+          await this.deps.mutate((state) => {
+            const current = state.notes.find((candidate) => candidate.id === note.id);
+            if (!current || current.state !== 'delivered') return { state, value: undefined };
+            return { state: replaceNote(state, policyBlocked(current, this.deps.now(), refused)), value: undefined };
+          });
+        }
+        return reject(`note-${refused}`);
+      }
       return { ok: true, settle: release };
     } catch (err) {
       release();

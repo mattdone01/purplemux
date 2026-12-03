@@ -62,6 +62,15 @@ export const parseSendHeader = (text: string): { to: string[]; cc: string[] } | 
 };
 
 /**
+ * The text with a leading fleet header removed (`FROM -> TO (cc X): rest` and `[FROM -> TO]: rest` read `rest`): the
+ * header that {@link parseSendHeader} matches. Text with no header is returned as it is.
+ */
+export const stripSendHeader = (text: string): string => {
+  const header = HEADER.exec(text);
+  return header ? text.slice(header[0].length).trimStart() : text;
+};
+
+/**
  * A header name names the tab: its whole name, one part of it (`kit` for `v2-kit`, `H-1` for `…-h1`), a prefix
  * of a part of at least 3 letters (`ORCH` for `v2-orchestrator`), or the initials of its parts (`SM` for
  * `v2-scrum-master`). A name that matches nothing leaves the message urgent.

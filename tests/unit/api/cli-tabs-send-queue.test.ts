@@ -31,7 +31,7 @@ const tmux = vi.hoisted(() => ({
 const delivery = vi.hoisted(() => ({ deliverPrompt: vi.fn(async (_session: string, _content: string) => {}) }));
 const cliUtils = vi.hoisted(() => ({
   findTab: vi.fn(),
-  authorizeWorkspaceInput: vi.fn(async (): Promise<{ type: string; workspaceId: string; tabId?: string } | null> => ({ type: 'workspace', workspaceId: 'ws-A' })),
+  authorizeWorkspaceInput: vi.fn(async (): Promise<{ type: string; workspaceId: string; tabId?: string; tabVerified?: boolean } | null> => ({ type: 'workspace', workspaceId: 'ws-A' })),
 }));
 const caller = vi.hoisted(() => ({
   value: { workspaceId: 'ws-A', tabId: 'tab-2' as string | null, admin: false } as { workspaceId: string; tabId: string | null; admin: boolean },
@@ -159,8 +159,16 @@ describe('POST /api/cli/tabs/[tabId]/send: the busy-tab queue (ADR-0050)', () =>
     const [item] = await items();
     expect(item).toMatchObject({
       id: (response.body as { messageId: string }).messageId, kind: 'message', state: 'queued', targetWorkspaceId: WS, targetTabId: TAB,
-      message: { fromWorkspaceId: WS, fromTabId: 'tab-2', body: 'please rebase onto main', targetSessionName: SESSION, claimedAt: null },
+      message: { fromWorkspaceId: WS, fromTabId: 'tab-2', fromIdentity: 'hook', body: 'please rebase onto main', targetSessionName: SESSION, claimedAt: null },
     });
+  });
+
+  // G2 (review r1, item 5): the item keeps how the server knew the sender, so the allow-list judges it again at the paste.
+  it('a queued message keeps the sender identity: launch for a launch-bound tab token', async () => {
+    cliUtils.authorizeWorkspaceInput.mockImplementation(async () => ({ type: 'workspace', workspaceId: WS, tabId: 'tab-2', tabVerified: true }));
+    expect((await call({ content: 'STOP: hold' })).statusCode).toBe(200);
+    const [item] = await items();
+    expect(item.message).toMatchObject({ fromTabId: 'tab-2', fromIdentity: 'launch' });
   });
 
   it('send-not-ready-by-deadline-queues: a tab not ready by waitMs is queued, not refused 409', async () => {

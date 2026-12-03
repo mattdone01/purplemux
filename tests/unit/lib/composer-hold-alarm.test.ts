@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   COMPOSER_HOLD_ALARM_MS,
+  COMPOSER_HOLD_STALE_GAP_MS,
   ComposerHoldTracker,
+  HELD_SCREEN_REASONS,
   composerHoldAlarmText,
   TYPED_COMPOSER_TEXT,
   promptTextOf,
@@ -76,6 +78,43 @@ describe('ComposerHoldTracker', () => {
     expect(hold.observe(WS, TAB, held)).toMatchObject({ heldForMs: 5 * MIN });
   });
 
+  // Review r1, item 6: the stranded lines were withdrawn or expired before a reading ended the hold.
+  it(`a hold with no held reading for ${COMPOSER_HOLD_STALE_GAP_MS / MIN} min is stale: the next hold counts N from its own start`, () => {
+    const { clock, hold } = tracker();
+    const held = { heldScreen: true as const, reason: 'interactive-prompt-active', prompt: 'x' };
+    hold.observe(WS, TAB, held);
+    clock.now = T0 + 2 * MIN;
+    expect(hold.observe(WS, TAB, held)).toBeNull();
+    // No reading for 3 h (its lines expired), then a new prompt: no alarm at once, and no inflated minutes.
+    clock.now = T0 + 3 * 60 * MIN;
+    expect(hold.observe(WS, TAB, held)).toBeNull();
+    clock.now = T0 + 3 * 60 * MIN + 5 * MIN;
+    expect(hold.observe(WS, TAB, held)).toEqual({ heldForMs: 5 * MIN, reason: 'interactive-prompt-active', prompt: 'x' });
+  });
+
+  it('a stale hold that alarmed does not hold back the next hold\'s alarm', () => {
+    const { clock, hold } = tracker();
+    const held = { heldScreen: true as const, reason: 'composer-not-empty', prompt: null };
+    hold.observe(WS, TAB, held);
+    clock.now = T0 + 5 * MIN;
+    expect(hold.observe(WS, TAB, held)).not.toBeNull();
+    clock.now = T0 + 60 * MIN;
+    expect(hold.observe(WS, TAB, held)).toBeNull();
+    clock.now = T0 + 65 * MIN;
+    expect(hold.observe(WS, TAB, held)).toMatchObject({ heldForMs: 5 * MIN });
+  });
+
+  it('the inbox backoff (attempts at 0, 10 s, 40 s, 160 s, then every 5 min) keeps one hold and alarms once', () => {
+    expect(COMPOSER_HOLD_STALE_GAP_MS).toBe(2 * COMPOSER_HOLD_ALARM_MS);
+    const { clock, hold } = tracker();
+    const held = { heldScreen: true as const, reason: 'native-prompt-active', prompt: null };
+    const fired = [0, 10, 40, 160, 462, 764, 1066].map((second) => {
+      clock.now = T0 + second * 1000;
+      return hold.observe(WS, TAB, held);
+    });
+    expect(fired.filter(Boolean)).toEqual([{ heldForMs: 462_000, reason: 'native-prompt-active', prompt: null }]);
+  });
+
   it('keeps each tab apart', () => {
     const { clock, hold } = tracker();
     const held = { heldScreen: true as const, reason: 'composer-not-empty', prompt: null };
@@ -83,6 +122,13 @@ describe('ComposerHoldTracker', () => {
     clock.now = T0 + 5 * MIN;
     expect(hold.observe(WS, 'tab-other', held)).toBeNull();
     expect(hold.observe(WS, TAB, held)).not.toBeNull();
+  });
+});
+
+// Review r1, item 7: a permission prompt and a question that waits for input strand lines as an option list does.
+describe('HELD_SCREEN_REASONS', () => {
+  it('counts an option list, a composer that is not empty, a permission prompt and needs-input, and no other state', () => {
+    expect([...HELD_SCREEN_REASONS].sort()).toEqual(['composer-not-empty', 'composer-not-ready:needs-input', 'interactive-prompt-active', 'native-prompt-active']);
   });
 });
 
@@ -99,6 +145,8 @@ describe('raiseComposerHoldAlarm', () => {
     );
     expect(composerHoldAlarmText({ ...alarm, prompt: null, stranded: 1 })).toContain('(prompt text not readable); 1 line stranded');
     expect(composerHoldAlarmText({ ...alarm, reason: 'composer-not-empty' })).toContain('held by a prompt or text in place of an empty composer for');
+    expect(composerHoldAlarmText({ ...alarm, reason: 'native-prompt-active' })).toContain('held by a permission prompt for');
+    expect(composerHoldAlarmText({ ...alarm, reason: 'composer-not-ready:needs-input' })).toContain('held by a question that waits for input for');
     expect(composerHoldAlarmText({ ...alarm, reason: 'something-new' })).toContain('held by a screen that is not an empty composer for');
   });
 

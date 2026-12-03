@@ -17,8 +17,24 @@ const log = createLogger('composer-hold');
  */
 export const COMPOSER_HOLD_ALARM_MS = 5 * 60_000;
 
-/** The screen refusals that mean the composer is held: an option list, or a composer line that holds text or none. */
-export const HELD_SCREEN_REASONS: ReadonlySet<string> = new Set(['interactive-prompt-active', 'composer-not-empty']);
+/**
+ * The refusals that mean the composer is held (review r1, item 7): an option list, a composer line that holds text or
+ * none, a native permission prompt, and a tab in `needs-input` (an AskUserQuestion or a subagent's prompt). Each one
+ * strands the tab's lines until a person answers it.
+ */
+export const HELD_SCREEN_REASONS: ReadonlySet<string> = new Set([
+  'interactive-prompt-active',
+  'composer-not-empty',
+  'native-prompt-active',
+  'composer-not-ready:needs-input',
+]);
+
+/**
+ * A hold whose last held reading is older than this is stale and starts again (review r1, item 6): its stranded lines
+ * were withdrawn or expired before a reading ended it. Twice N, not N: the inbox backs a line off by up to 5 min (= N)
+ * between attempts, so a gap of N alone would end a real hold of one stranded line at every attempt.
+ */
+export const COMPOSER_HOLD_STALE_GAP_MS = 2 * COMPOSER_HOLD_ALARM_MS;
 
 const PROMPT_MAX = 120;
 const RULE = /^[ \t]*─{8,}[ \t]*$/;
@@ -54,6 +70,8 @@ export interface IComposerHoldFiring {
 
 interface IHold {
   since: number;
+  /** The last held reading: a gap past {@link COMPOSER_HOLD_STALE_GAP_MS} since it starts a new hold. */
+  last: number;
   alarmed: boolean;
 }
 
@@ -61,7 +79,7 @@ interface IHold {
 export class ComposerHoldTracker {
   private readonly holds = new Map<string, IHold>();
 
-  constructor(private readonly deps: { now: () => number; thresholdMs?: number }) {}
+  constructor(private readonly deps: { now: () => number; thresholdMs?: number; staleGapMs?: number }) {}
 
   /** One delivery attempt's reading of the tab. Answers the alarm to raise, once per hold; else null. */
   observe(workspaceId: string, tabId: string, reading: TComposerHoldReading): IComposerHoldFiring | null {
@@ -71,7 +89,10 @@ export class ComposerHoldTracker {
       return null;
     }
     const now = this.deps.now();
-    const hold = this.holds.get(key) ?? { since: now, alarmed: false };
+    const known = this.holds.get(key);
+    const stale = !!known && now - known.last > (this.deps.staleGapMs ?? COMPOSER_HOLD_STALE_GAP_MS);
+    const hold = known && !stale ? known : { since: now, last: now, alarmed: false };
+    hold.last = now;
     this.holds.set(key, hold);
     const heldForMs = now - hold.since;
     if (hold.alarmed || heldForMs < (this.deps.thresholdMs ?? COMPOSER_HOLD_ALARM_MS)) return null;
@@ -92,6 +113,8 @@ export interface IComposerHoldAlarm extends IComposerHoldFiring {
 const HELD_BY: Readonly<Record<string, string>> = {
   'interactive-prompt-active': 'an option list',
   'composer-not-empty': 'a prompt or text in place of an empty composer',
+  'native-prompt-active': 'a permission prompt',
+  'composer-not-ready:needs-input': 'a question that waits for input',
 };
 const heldBy = (reason: string): string => (Object.hasOwn(HELD_BY, reason) ? HELD_BY[reason] : 'a screen that is not an empty composer');
 
