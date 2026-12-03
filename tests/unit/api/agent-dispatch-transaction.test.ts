@@ -52,6 +52,17 @@ vi.mock('@/lib/tmux', () => ({
   observeTabSessionsStrict: async () => mocks.tabSessions,
 }));
 vi.mock('@/lib/logger', () => ({ createLogger: () => ({ error: vi.fn(), warn: vi.fn() }) }));
+// G2: send and steer run the target's allow-list before the dispatch transaction. Its reads are explicit here: the real
+// ones read ~/.purplemux/fleet-config.json from disk, and that I/O moved the handler past the one-setImmediate `flush()`
+// these tests use to place it at the lock (CI on PR #111). `allow.read` resolves at once (no list) unless a test holds it.
+const allow = vi.hoisted(() => ({ read: async (_key: string): Promise<string | null> => null }));
+vi.mock('@/lib/tab-allowlist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tab-allowlist')>();
+  return {
+    ...actual,
+    defaultAllowGateDeps: () => ({ read: (key: string) => allow.read(key), isOrchestrator: async () => false, isScrumMaster: async () => false }),
+  };
+});
 
 import sendHandler from '@/pages/api/cli/tabs/[tabId]/send';
 import steerHandler from '@/pages/api/cli/tabs/[tabId]/steer';
@@ -100,6 +111,7 @@ const automate = (dispatcher: AutomatedPromptDispatcher, targetTabId = 'a-worker
 
 beforeEach(() => {
   vi.resetAllMocks();
+  allow.read = async () => null;
   mocks.crown = 'm-crown';
   mocks.tabSessions = { state: 'unknown', reason: 'tmux did not list sessions' };
   mocks.events = [];
@@ -338,6 +350,25 @@ describe('real dispatch callers share lifecycle transactions', () => {
     mocks.model.mockImplementation(async (value: ITab) => ({ ...status(value), status: 'unknown', reason: 'awaiting-first-turn' }));
     expect(await automate(dispatcher)).toMatchObject({ delivered: false, reason: 'model-policy' });
     expect(mocks.paste).toHaveBeenCalledOnce();
+  });
+
+  // G2 (CI on PR #111): the allow-list gate is wholly before the transaction. While its read is pending the handler has
+  // read no crown and holds no lock, so the crown read and the lock stay adjacent inside agent-dispatch-policy.
+  it.each([['send', sendHandler], ['steer', steerHandler]] as const)('%s: the allow-list gate reads no crown and holds no lock', async (_name, handler) => {
+    const gate = deferred();
+    const reads: string[] = [];
+    allow.read = async (key) => { reads.push(key); await gate.promise; return null; };
+    const delivery = call(handler);
+    await flush();
+    expect(reads).toContain('tab-send.allow.a-worker');
+    expect(mocks.workspace).not.toHaveBeenCalled();
+    expect(mocks.find).not.toHaveBeenCalled();
+    // The target's lifecycle lock is free: a PATCH completes while the gate waits.
+    expect(await patch()).toMatchObject({ status: 200 });
+    expect(mocks.paste).not.toHaveBeenCalled();
+    gate.resolve();
+    expect(await delivery).toMatchObject({ status: 409, body: { error: 'agent-model-mismatch' } });
+    expect(mocks.paste).not.toHaveBeenCalled();
   });
 
   it('keeps unrelated targets concurrent when orchestration is disabled', async () => {
