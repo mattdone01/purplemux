@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
-import { getLayout } from '@/lib/layout-store';
+import { WorkspaceNotListedError, getLayout } from '@/lib/layout-store';
 import { collectPanes, getFirstPaneId } from '@/lib/layout-tree';
 import { getWorkspaceById } from '@/lib/workspace-store';
 import { resolveCliScope, type TCliScope } from '@/lib/workspace-token';
@@ -215,8 +215,15 @@ export const findTab = async (
   return null;
 };
 
+/** The first pane of a listed workspace; null for a workspace the store does not list (no layout is made for it). */
 export const resolveFirstPaneId = async (workspaceId: string): Promise<string | null> => {
-  const layout = await getLayout(workspaceId);
+  let layout: Awaited<ReturnType<typeof getLayout>>;
+  try {
+    layout = await getLayout(workspaceId);
+  } catch (err) {
+    if (err instanceof WorkspaceNotListedError) return null;
+    throw err;
+  }
   const paneId = getFirstPaneId(layout.root);
   return paneId || null;
 };

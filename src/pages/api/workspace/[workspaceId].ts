@@ -1,6 +1,7 @@
 import { authorizeHumanMutation } from '@/lib/human-mutation';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
+  WorkspaceStoreUnreadableError,
   deleteWorkspace,
   renameWorkspace,
   setWorkspaceGroup,
@@ -23,6 +24,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       found = await deleteWorkspace(workspaceId);
     } catch (err) {
       if (err instanceof RemoteHostError) return res.status(503).json(remoteHostUnreachableBody(err));
+      // G3 r1 #2: a store that cannot be read is never rewritten; the delete is refused, nothing changed.
+      if (err instanceof WorkspaceStoreUnreadableError) return res.status(503).json({ error: err.message, code: err.code });
       throw err;
     }
     if (!found) {

@@ -2629,8 +2629,8 @@ const cmdTabRestart = async (args) => {
 };
 
 // The orphan sweep: processes and sessions no tab can reach (a marked process of a closed tab, an agent outside
-// its tab's pane, a session no layout owns, an agent with no tab marker). Lists by default; --reap signals only the
-// first two kinds, and never a process a live pane holds.
+// its tab's pane, a session no layout owns, an agent with no tab marker). Lists by default; --reap signals the
+// first two kinds, never a process a live pane holds, and closes a session of a deleted workspace (G3).
 const orphanLine = (o) => {
   const age = `age ${o.ageS}s`;
   if (o.kind === 'unowned-session') return `  ${o.kind} ${o.session} ${age}`;
@@ -2658,6 +2658,12 @@ const cmdTabOrphans = async (args) => {
     const unread = h.tree && h.tree.complete === false ? ` [pane tree unreadable: ${h.tree.reason}; nothing here is reaped]` : '';
     lines.push(`${h.host}: ${h.status === 'ok' ? `${orphans.length} orphan${orphans.length === 1 ? '' : 's'}` : h.status}${h.error ? ` (${h.error})` : ''}${unread}`);
     for (const o of orphans) lines.push(orphanLine(o));
+    for (const s of Array.isArray(h.reapedSessions) ? h.reapedSessions : []) {
+      const pids = Array.isArray(s.killed) && s.killed.length ? ` killed ${s.killed.join(',')}` : '';
+      const left = Array.isArray(s.survivors) && s.survivors.length ? ` survivors ${s.survivors.join(',')}` : '';
+      const why = s.refusal ? ` (${s.refusal}${s.reason ? `: ${s.reason}` : ''})` : '';
+      lines.push(`  ${s.outcome} session ${s.session}${s.workspaceId ? ` workspace ${s.workspaceId}` : ''}${pids}${left}${why}`);
+    }
     for (const r of Array.isArray(h.reaped) ? h.reaped : []) {
       lines.push(`  ${r.outcome} pid ${r.pid} ${r.comm} ${r.kind}${r.tabId ? ` tab ${r.tabId}` : ''}${r.refusal ? ` (${r.refusal})` : ''}`);
     }
@@ -4143,8 +4149,12 @@ Commands:
                                            (an agent of a layout tab outside its pane), unowned-session (a tmux
                                            session no layout owns) and unmarked-agent (an agent with no
                                            PMUX_TAB_ID, started by this server). --reap signals unowned-tab and
-                                           duplicate-agent only (SIGTERM, 3 s, SIGKILL; audited) and refuses a
-                                           process a live pane holds; a workspace token only. --host local|H
+                                           duplicate-agent (SIGTERM, 3 s, SIGKILL; audited) and refuses a
+                                           process a live pane holds; it also closes an unowned session of a
+                                           recorded workspace delete, with the processes it holds, through the
+                                           tab reaper (never a live or unrecorded workspace's); a workspace
+                                           token only.
+                                           --host local|H
   tab probe set -w WS TAB_ID --cmd CMD --stale-after SECS
                                            Register a liveness probe on a tab's delegated work. The watchdog runs
              [--interval SECS] [--label L] CMD (default every 60s); its last non-empty stdout line must be only a
@@ -4470,7 +4480,11 @@ Commands:
                                            120 s by default, a lease on each release) and sends ONE inbox line when
                                            it holds, then clears it. Expires (default 24h, max 7d) with a notice;
                                            3 failures in a row send one failing notice; a GitHub rate limit is no
-                                           failure: the watch waits for GitHub's reset. Host cap 60 GitHub watches
+                                           failure: the watch waits for GitHub's reset. A pr watch ends by itself
+                                           when its PR merges or closes, whatever its --until (one line: MERGED
+                                           with the sha, or CLOSED by the closer). Host cap 60 GitHub watches,
+                                           6 per tab (fleet watch.share-mode off|warn|block, default warn; the
+                                           refusal names this tab's count, its share and the host's count)
                                            (exit 3 watch-cap); 2 bad target/until; 7 unknown id on clear
   watch list [-w WS] [--json]              Watches of your workspace: owner tab (live/closed), age, expiry, last check,
                                            the last error text
