@@ -7,7 +7,10 @@ import { NOTE_BODY_MAX_BYTES, NOTE_SUBJECT_MAX } from '@/lib/human-actions';
 import { EPIC_SLUG } from '@/lib/lease-policy';
 import { noteFromWords } from '@/lib/inbox-templates';
 import type { IInboxItem, TDeliveryState } from '@/types/inbox';
-import type { INote, INoteAdmission, INoteParty, INotePointerStamp, INoteTarget, INotesState, INoteView, TNoteErrorCode, TNoteViewState } from '@/types/note';
+import type {
+  INote, INoteAdmission, INoteParty, INotePointerStamp, INoteStamps, INoteTarget, INotesState, INoteView, TNoteErrorCode, TNoteReceivedVia,
+  TNoteRole, TNoteViewState,
+} from '@/types/note';
 
 // Notes with acknowledgement (ADR-0013). Pure state transitions first, then the
 // one file store. Routing and delivery live in notes-service.ts.
@@ -53,6 +56,7 @@ export const isOpenNote = (note: Pick<INote, 'state' | 'supersededBy'>): boolean
 /** Open notes one sender may have at a time (queued, delivered or undeliverable). */
 export const NOTE_OPEN_PER_SENDER = 50;
 const WORKSPACE_ID = /^ws-[A-Za-z0-9_-]{1,32}$/;
+const NOTE_ROLES: readonly TNoteRole[] = ['owner-chat', 'scrum-master', 'orchestrator'];
 const NOTE_ID = /^n-[A-Za-z0-9_-]{4,32}$/;
 
 export const isNoteId = (value: unknown): value is string => typeof value === 'string' && NOTE_ID.test(value);
@@ -79,12 +83,29 @@ export const checkBody = (raw: unknown): string => {
   return raw;
 };
 
-/** Exactly one of an epic slug or a workspace id. */
-export const checkTarget = (toEpic: unknown, toWorkspace: unknown): INoteTarget => {
-  const epic = toEpic === undefined || toEpic === null || toEpic === '' ? null : toEpic;
-  const workspaceId = toWorkspace === undefined || toWorkspace === null || toWorkspace === '' ? null : toWorkspace;
-  if ((epic === null) === (workspaceId === null)) {
-    throw new NoteError('note-target-missing', 'exactly one of toEpic or toWorkspace is required');
+/** Exactly one of an epic slug, a workspace id or a role (mc-receipts R2); `roleWorkspace` goes with `orchestrator` alone. */
+export const checkTarget = (toEpic: unknown, toWorkspace: unknown, toRole?: unknown, roleWorkspace?: unknown): INoteTarget => {
+  const absent = (v: unknown) => v === undefined || v === null || v === '';
+  const epic = absent(toEpic) ? null : toEpic;
+  const workspaceId = absent(toWorkspace) ? null : toWorkspace;
+  const role = absent(toRole) ? null : toRole;
+  const named = [epic, workspaceId, role].filter((v) => v !== null).length;
+  if (named !== 1) {
+    throw new NoteError('note-target-missing', 'exactly one of toEpic, toWorkspace or toRole is required');
+  }
+  if (!absent(roleWorkspace) && role === null) throw new NoteError('note-target-missing', 'roleWorkspace goes with toRole orchestrator');
+  if (role !== null) {
+    if (typeof role !== 'string' || !(NOTE_ROLES as readonly string[]).includes(role)) {
+      throw new NoteError('note-target-missing', `toRole must be ${NOTE_ROLES.join(', ')}, got ${JSON.stringify(role)}`);
+    }
+    if (role !== 'orchestrator') {
+      if (!absent(roleWorkspace)) throw new NoteError('note-target-missing', `${role} is one holder for the fleet; roleWorkspace goes with orchestrator alone`);
+      return { epic: null, workspaceId: null, role: role as TNoteRole };
+    }
+    if (typeof roleWorkspace !== 'string' || !WORKSPACE_ID.test(roleWorkspace)) {
+      throw new NoteError('note-target-missing', `toRole orchestrator needs roleWorkspace, a workspace id, got ${JSON.stringify(roleWorkspace ?? null)}`);
+    }
+    return { epic: null, workspaceId: null, role: 'orchestrator', roleWorkspaceId: roleWorkspace };
   }
   // The lease grammar, so any holdable epic:<slug> is addressable.
   if (epic !== null && !isEpicSlug(epic)) throw new NoteError('note-target-missing', `toEpic must be an epic slug (${EPIC_SLUG.source}), got ${JSON.stringify(epic)}`);
@@ -128,6 +149,11 @@ export const createNote = (
 
 // ─── transitions (pure: each returns a new note) ──────────────────────────
 
+/** The received stamp belongs to one route, as `deliveredAt` does: a note stored before it keeps no field. */
+const noReceipt = (note: INote): Partial<INote> =>
+  (note.receivedAt === undefined && note.receivedBy === undefined && note.receivedVia === undefined
+    ? {} : { receivedAt: null, receivedBy: null, receivedVia: null });
+
 /**
  * A new delivery restarts the recipient's reminder clock (the recipient may be a different tab).
  * The sender's clock and its one notice belong to the note: a re-route keeps both (review round 2).
@@ -140,6 +166,7 @@ export const routed = (note: INote, to: { workspaceId: string; tabId: string }, 
   deliveredTo: to,
   routedAt: note.routedAt ?? now,
   deliveredAt: null,
+  ...noReceipt(note),
   inboxItemId,
   remindedAt: null,
   reminderItemId: null,
@@ -166,6 +193,7 @@ export const requeued = (note: INote, now: number): INote => ({
   deliveredTo: null,
   inboxItemId: null,
   deliveredAt: null,
+  ...noReceipt(note),
   remindedAt: null,
   reminderItemId: null,
   bounceNotifiedAt: null,
@@ -192,8 +220,41 @@ export const pointerStamped = (note: INote, stamp: INotePointerStamp): INote => 
 export const undeliveredNoticeMs = (note: INote): number =>
   (note.ownerItem ? OWNER_ITEM_UNDELIVERED_NOTICE_MS : NOTE_UNDELIVERED_NOTICE_MS);
 
+/**
+ * mc-receipts (design §1): the first read of the note by its routed tab. Only the first writes; a later read, or a note
+ * already received, comes back unchanged (the same object).
+ */
+export const received = (note: INote, by: { workspaceId: string; tabId: string }, via: TNoteReceivedVia, at: number): INote =>
+  (note.receivedAt ? note : { ...note, receivedAt: at, receivedBy: by, receivedVia: via });
+
+/** The recipient's first receipt: the first of the paste into its composer and its pull-read; null when neither. */
+export const firstReceiptAt = (note: INote): number | null => {
+  const times = [note.deliveredAt, note.receivedAt ?? null].filter((t): t is number => t !== null);
+  return times.length ? Math.min(...times) : null;
+};
+
+/** The recipient pulled the note itself (show, list or ack). */
+export const pulled = (note: INote): boolean => !!note.receivedAt;
+
+/**
+ * The recipient read the body (show) or applied the note (ack): its pointer line has nothing left to say. A `list`
+ * receipt shows the subject only, so the note keeps its one pointer line (design §1).
+ */
+export const bodyRead = (note: INote): boolean => note.receivedVia === 'show' || note.receivedVia === 'ack';
+
+/** The acking tab is the tab the note is routed to: only then is the ack also its receipt (review R2a r1, 2). */
+const isRoutedTab = (note: INote, by: { workspaceId: string; tabId: string | null }): by is { workspaceId: string; tabId: string } =>
+  !!by.tabId && !!note.deliveredTo && note.deliveredTo.workspaceId === by.workspaceId && note.deliveredTo.tabId === by.tabId;
+
+/** The routed tab reading its own note: not the sender, the admin token or a token with no tab (design §1, notes). */
+export const isRecipientRead = (note: INote, caller: { workspaceId: string | null; tabId: string | null; admin: boolean }): boolean =>
+  !caller.admin && !!caller.workspaceId && !!caller.tabId && note.state === 'delivered' && note.deliveredTo !== null
+  && note.deliveredTo.workspaceId === caller.workspaceId && note.deliveredTo.tabId === caller.tabId
+  && !(note.from.workspaceId === caller.workspaceId && note.from.tabId === caller.tabId);
+
 export const acked = (note: INote, by: { workspaceId: string; tabId: string | null }, comment: string | null, now: number): INote => ({
-  ...note,
+  // `ackedBy` records who applied it; only the routed tab's ack is also its receipt.
+  ...(!note.receivedAt && isRoutedTab(note, by) ? received(note, by, 'ack', now) : note),
   state: 'acked',
   ackedAt: now,
   ackedBy: by,
@@ -246,8 +307,23 @@ export const viewOf = (note: INote, notice: Pick<IInboxItem, 'state'> | null): I
     owner: note.admission?.mode === 'owner',
   });
   const state = presentedState(note, notice);
-  return { ...rest, state, delivery: noteDelivery(state), bodyBytes: Buffer.byteLength(body, 'utf8'), fromLabel };
+  return {
+    ...rest, state, delivery: noteDelivery(state), bodyBytes: Buffer.byteLength(body, 'utf8'), fromLabel,
+    stamps: stampsOf(note, notice),
+  };
 };
+
+/** mc-receipts (design §1): sent, delivered (the paste), received (the first pull or ack) and applied (the ack). */
+export const stampsOf = (note: INote, notice: Pick<IInboxItem, 'state'> & { deliveredAt?: number | null } | null): INoteStamps => ({
+  sentAt: note.createdAt,
+  deliveredAt: note.deliveredAt ?? (notice?.state === 'delivered' ? notice.deliveredAt ?? null : null),
+  receivedAt: note.receivedAt ?? null,
+  receivedBy: note.receivedBy ?? null,
+  receivedVia: note.receivedVia ?? null,
+  appliedAt: note.ackedAt,
+  appliedBy: note.ackedBy,
+  receipt: note.ackComment,
+});
 
 /** ADR-0050: queued and pending read queued; delivered and acked read delivered; undeliverable reads refused. */
 export const noteDelivery = (state: TNoteViewState): TDeliveryState => {

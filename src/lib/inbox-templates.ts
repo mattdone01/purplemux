@@ -66,6 +66,9 @@ const NOTE_EVENTS: readonly TNoteEvent[] = ['delivered', 'reminder', 'unacked', 
 export const NOTE_BOUNCE_REASONS = {
   'target-epic-unowned': 'nobody live holds its epic',
   'target-coordinator-unavailable': 'its target workspace has no live orchestrator',
+  // mc-receipts R2: a note sent --to-role.
+  'target-role-unheld': 'nobody holds the role',
+  'target-role-holder-not-live': 'the tab that holds the role is not live',
 } as const;
 export type TNoteBounceReason = keyof typeof NOTE_BOUNCE_REASONS;
 

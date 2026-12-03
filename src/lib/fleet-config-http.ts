@@ -32,6 +32,7 @@ import {
   isValidBareHostName, isValidRemoteHostName, isValidTailnetSuffix, parseCallbackAllowHosts, parseRemoteHosts, scrumMasterCallbackRefusal,
 } from '@/lib/remote-host';
 import { REMOTE_TIMEOUT_DEFAULT_MS, REMOTE_TIMEOUT_KEY, REMOTE_TIMEOUT_MAX_MS, remoteTimeoutRefusal } from '@/lib/remote-timeouts';
+import { ROLE_NAME_MODE_KEY, roleNameModeRefusal } from '@/lib/role-holders';
 
 const log = createLogger('fleet-config');
 
@@ -75,7 +76,7 @@ const setterOf = (caller: ICaller): IFleetConfigSetter => ({
  * not set for every other workspace (ADR-0027 ruling R2). `standup.` stays here: since F6 no such key is read,
  * and every write of one is refused.
  */
-export const ADMIN_ONLY_KEYS = /^(remote|tabs|attention|alerts|mission|pool|curator|standup|hook|turn-end|ledger\.chain-holds|tab-send)\.|^tab-address(\.|$)/;
+export const ADMIN_ONLY_KEYS = /^(remote|tabs|attention|alerts|mission|pool|curator|standup|hook|turn-end|ledger\.chain-holds|tab-send|note)\.|^tab-address(\.|$)/;
 
 const POOL_SLOTS_KEY = /^pool\.slots\.[a-z0-9._-]+\.(gate|build|mutation|browser|test-service|tab)$/;
 
@@ -295,6 +296,17 @@ const checkDeliverySwitchValue = (key: string, value: string): void => {
 /** The owner gate's two keys (rule 5): `mission.opener.mode` off, warn or block; `mission.opener.owner-chat` ws-.../tab-.... */
 const checkOwnerGateValue = (key: string, value: string): void => {
   const refusal = ownerGateValueRefusal(key, value);
+  if (refusal) throw new FleetConfigError('config-invalid', refusal);
+};
+
+/**
+ * mc-receipts R2: `note.role-name.mode` off, warn or block (unset = warn). The `note.` prefix is admin-only, and it holds
+ * no other key: a misspelt one is refused, not stored unread.
+ */
+const checkNoteValue = (key: string, value: string): void => {
+  if (!key.startsWith('note.')) return;
+  if (key !== ROLE_NAME_MODE_KEY) throw new FleetConfigError('config-invalid', `${key} is not a key: ${ROLE_NAME_MODE_KEY}`);
+  const refusal = roleNameModeRefusal(key, value);
   if (refusal) throw new FleetConfigError('config-invalid', refusal);
 };
 
@@ -522,6 +534,7 @@ const setChecked = async (
     checkDeliverySwitchValue(key, value);
     checkGithubValue(key, value);
     checkOwnerGateValue(key, value);
+    checkNoteValue(key, value);
     return setValue(s, { key, value, expectedVersion, ...(writer.reason ? { reason: writer.reason } : {}) }, writer.setter, authority.now());
   });
   const stored = valueOf(state, key)!;

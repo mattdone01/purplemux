@@ -3,6 +3,9 @@ import type { TCliState } from '@/types/timeline';
 import type { INoteEventRecord } from '@/types/worker-event';
 import type { TDeliveryState } from '@/types/inbox';
 
+/** A role a note may be addressed to (mc-receipts R2): `role-holders.ts` reads its holder from its one source. */
+export type TNoteRole = 'owner-chat' | 'scrum-master' | 'orchestrator';
+
 // Notes with acknowledgement (ADR-0013): a body the recipient pulls. Only the
 // inbox's fixed one-line notice is ever typed into the recipient's tab.
 
@@ -41,7 +44,17 @@ export interface INoteParty {
 export interface INoteTarget {
   epic: string | null;
   workspaceId: string | null;
+  /**
+   * mc-receipts R2: a role, resolved again at each routing and paste (as an epic is). Absent on every note not sent
+   * `--to-role`; then `epic` and `workspaceId` are null.
+   */
+  role?: TNoteRole;
+  /** The workspace an `orchestrator` role is read in; absent for the fleet-wide roles. */
+  roleWorkspaceId?: string;
 }
+
+/** How the recipient first received a note: a `note show`, a `note list` that returned it, or its ack. */
+export type TNoteReceivedVia = 'show' | 'list' | 'ack';
 
 export interface INote {
   /** `n-<nanoid>`. */
@@ -70,6 +83,14 @@ export interface INote {
   /** When the notice reached the recipient's composer (the inbox item delivered). */
   deliveredAt: number | null;
   inboxItemId: string | null;
+  /**
+   * mc-receipts (design §1, addition 2): the first pull-read of the note by its routed tab (`note show`, or a `note
+   * list` that returned it), or its ack. A line typed into the composer is `deliveredAt`, never this. A re-route clears
+   * it with `deliveredAt`. Absent on notes stored before it.
+   */
+  receivedAt?: number | null;
+  receivedBy?: { workspaceId: string; tabId: string } | null;
+  receivedVia?: TNoteReceivedVia | null;
   ackedAt: number | null;
   ackedBy: { workspaceId: string; tabId: string | null } | null;
   ackComment: string | null;
@@ -171,6 +192,21 @@ export interface INoteQueue {
  */
 export type TNoteViewState = TNoteState | 'pending' | 'held';
 
+/** mc-receipts (design §1): the four stamps of a note, one shape for every reader. Null: not yet. */
+export interface INoteStamps {
+  sentAt: number;
+  /** The line reached the recipient's composer (the paste). */
+  deliveredAt: number | null;
+  receivedAt: number | null;
+  receivedBy: { workspaceId: string; tabId: string } | null;
+  receivedVia: TNoteReceivedVia | null;
+  /** The ack: the recipient applied the note. */
+  appliedAt: number | null;
+  appliedBy: { workspaceId: string; tabId: string | null } | null;
+  /** The ack comment, the recipient's receipt text. */
+  receipt: string | null;
+}
+
 /** A note without its body: what `note list` returns. */
 export type INoteView = Omit<INote, 'body' | 'state'> & {
   state: TNoteViewState;
@@ -180,10 +216,13 @@ export type INoteView = Omit<INote, 'body' | 'state'> & {
   /** Server-made: the words after "from" in the note's inbox line, e.g. `owner (<ws>/<tab>)` (ADR-0029). */
   fromLabel: string;
   receipt?: INoteReceipt;
+  stamps: INoteStamps;
 };
 
 export type TNoteErrorCode = 'note-not-found' | 'note-too-large' | 'note-target-missing' | 'forbidden' | 'note-invalid' | 'note-cap'
   // `note point` (G7): the target tab is gone, its session is dead, it cannot take a line now, or a bound holds.
   | 'tab-not-found' | 'session-not-running' | 'note-point-not-ready' | 'note-point-too-soon'
   // PMUX-NOTE-DELIVERY: the note already took its one pointer line on this route.
-  | 'note-point-spent';
+  | 'note-point-spent'
+  // mc-receipts R2: `--to-workspace` names a workspace whose name claims a role it does not hold (block mode).
+  | 'note-role-name';

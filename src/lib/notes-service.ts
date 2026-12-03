@@ -25,13 +25,18 @@ import {
   cleanSubject,
   createNote,
   expired,
+  firstReceiptAt,
   isEpicSlug,
+  isRecipientRead,
   isNoteId,
   mutateNotes,
   newNoteId,
   policyBlocked,
   prune,
+  bodyRead,
+  pulled,
   reachedComposer,
+  received,
   pointerSpent,
   pointerStamped,
   readNotesState,
@@ -54,6 +59,11 @@ import type { TCliState } from '@/types/timeline';
 import { WorkerEventError } from '@/lib/worker-event-schema';
 import type { INoteAllowSender, TAllowVerdict } from '@/lib/tab-allowlist';
 import type { INoteEventRecord } from '@/types/worker-event';
+import {
+  DEFAULT_ROLE_NAME_MODE, resolveRole, roleHolderTab, roleNameMismatch, type IRoleHolderDeps, type TRoleNameMode,
+  type TRoleResolution, type TRoleUnheld,
+} from '@/lib/role-holders';
+import type { TNoteReceivedVia, TNoteRole } from '@/types/note';
 
 // Notes route directly inside one workspace and coordinator-to-coordinator
 // across workspaces (ADR-0013). Only the inbox's fixed line is typed; the body is pulled.
@@ -117,7 +127,20 @@ export interface INotesDeps {
    * no gate. `refuse` blocks the note `allow-list-refused`; `warn` is logged by the gate and the note routes.
    */
   allowGate?: (input: { tabId: string; text: string; from: INoteAllowSender }) => Promise<TAllowVerdict>;
+  /** mc-receipts R2: the role sources (`role-holders.ts`). Absent, or a source that throws: a role note is not routed (an error). */
+  roles?: IRoleHolderDeps;
+  /** mc-receipts R2: `note.role-name.mode`, read at call time. Absent, or a read that throws: warn. */
+  roleNameMode?: () => Promise<TRoleNameMode>;
 }
+
+/** The send answer of a note `--to-role` (design §2): who holds the role now and where that was read. */
+export type TNoteRecipient =
+  | { role: TNoteRole; status: 'held'; workspaceId: string; workspaceName: string | null; tabId: string; tabName: string | null;
+    live: boolean | null; source: string }
+  | { role: TNoteRole; status: 'unheld'; reason: string; detail: string; source: string };
+
+/** What `send` answers: the note's view, plus the owner pointer, the role recipient and the name-trap warning when they apply. */
+export type TSendAnswer = INoteView & { ownerPointer?: TOwnerPointerState; recipient?: TNoteRecipient; roleNameWarning?: string };
 
 /** NR-1: the send answer, `note show` and `note list --from-me` carry `receipt.queue` (ADR-0013 amendment). */
 export const SEND_QUEUE_RECEIPT_KEY = 'notes.send-queue-receipt';
@@ -183,6 +206,8 @@ interface IReads {
   orchestratorOf: (workspaceId: string) => Promise<string | null>;
   tabState: (workspaceId: string, tabId: string) => Promise<TTabState>;
   inboxItem: (id: string) => Promise<IInboxItem | null>;
+  /** mc-receipts R2: the role's holder tab (liveness not checked), resolved once per pass. */
+  roleHolder: (role: TNoteRole, workspaceId: string | null) => Promise<{ workspaceId: string; tabId: string } | TRoleUnheld>;
 }
 
 type TRecipientDecision =
@@ -193,6 +218,9 @@ type TRecipientDecision =
 export interface ISendInput {
   toEpic?: unknown;
   toWorkspace?: unknown;
+  /** mc-receipts R2: `owner-chat`, `scrum-master` or `orchestrator` (with `roleWorkspace`). */
+  toRole?: unknown;
+  roleWorkspace?: unknown;
   subject?: unknown;
   body?: unknown;
   fromEpic?: unknown;
@@ -236,6 +264,23 @@ const isToMe = (n: INote, caller: ICaller): boolean => {
 const isForeignViewer = (viewer: ICaller | null, item: IInboxItem): boolean =>
   viewer !== null && !viewer.admin && viewer.workspaceId !== item.targetWorkspaceId;
 
+/** Raised when a role's source cannot be read: an error for the routing reads, never "nobody holds it". */
+export class RoleSourceUnreadable extends Error {}
+
+/**
+ * The role's holder for routing (review R2a r1, 1). An unreadable source is not a decision: it throws, so the pass
+ * leaves the note as it is (the per-note catch in tickOnce, as for an epic or orchestrator read that fails), the
+ * preflight refuses the line for a retry, and a send stores nothing. `resolveRole` stays never-throws for `role show`.
+ */
+const routingRoleHolder = async (
+  roles: IRoleHolderDeps | undefined, role: TNoteRole, workspaceId: string | null,
+): Promise<{ workspaceId: string; tabId: string } | TRoleUnheld> => {
+  if (!roles) throw new RoleSourceUnreadable(`role ${role}: no role sources on this server`);
+  const holder = await roleHolderTab(roles, role, workspaceId);
+  if ('status' in holder && holder.reason === 'source-unreadable') throw new RoleSourceUnreadable(`role ${role}: ${holder.detail}`);
+  return holder;
+};
+
 export class NotesService {
   private operationTail: Promise<void> = Promise.resolve();
 
@@ -277,7 +322,18 @@ export class NotesService {
     }
     let targetWorkspaceId: string;
     let localRecipient: { workspaceId: string; tabId: string } | null = null;
-    if (note.to.epic) {
+    // mc-receipts R2: a role names one tab, read again here at every routing and paste. A name is never read.
+    let roleRecipient: { workspaceId: string; tabId: string } | null = null;
+    if (note.to.role) {
+      const holder = await r.roleHolder(note.to.role, note.to.roleWorkspaceId ?? null);
+      if ('status' in holder) return { status: 'undeliverable', reason: 'target-role-unheld' };
+      if ((await r.tabState(holder.workspaceId, holder.tabId)) !== 'live') {
+        return { status: 'undeliverable', reason: 'target-role-holder-not-live' };
+      }
+      targetWorkspaceId = holder.workspaceId;
+      localRecipient = holder;
+      roleRecipient = holder;
+    } else if (note.to.epic) {
       const holder = await r.epicHolder(note.to.epic);
       if (!holder) {
         return { status: 'undeliverable', reason: 'target-epic-unowned' };
@@ -321,6 +377,9 @@ export class NotesService {
         reason: note.admission ? 'cross-workspace-admission-required' : 'legacy-cross-workspace-admission-missing',
       };
     }
+    // The role's holder is the server's own address, not one the sender named: it takes the note itself, even in
+    // another workspace (the Scrum Master or the owner's chat need not be its workspace's orchestrator).
+    if (roleRecipient) return { status: 'routed', recipient: roleRecipient };
     const tabId = await r.orchestratorOf(targetWorkspaceId);
     return tabId
       ? { status: 'routed', recipient: { workspaceId: targetWorkspaceId, tabId } }
@@ -350,8 +409,10 @@ export class NotesService {
     return this.deps.enqueue(this.notice(note, to, event, listHint));
   }
 
-  private async admissionFor(caller: ICaller, to: { epic: string | null; workspaceId: string | null }, now: number, r: IReads): Promise<INoteAdmission> {
-    const targetWorkspaceId = to.workspaceId ?? (to.epic ? (await r.epicHolder(to.epic))?.workspaceId ?? null : null);
+  private async admissionFor(caller: ICaller, to: INote['to'], now: number, r: IReads): Promise<INoteAdmission> {
+    const targetWorkspaceId = to.workspaceId
+      ?? (to.epic ? (await r.epicHolder(to.epic))?.workspaceId ?? null : null)
+      ?? (to.role ? await this.roleWorkspace(to.role, to.roleWorkspaceId ?? null, r) : null);
     const sourceCoordinator = caller.workspaceId ? await r.orchestratorOf(caller.workspaceId) : null;
     if (caller.verified && caller.workspaceId && caller.tabId && sourceCoordinator === caller.tabId) {
       return {
@@ -379,8 +440,14 @@ export class NotesService {
       'forbidden',
       targetWorkspaceId
         ? 'cross-workspace notes require the verified, currently designated source coordinator or the owner-granted tab'
-        : 'an unresolved epic may be retained only by the verified, currently designated source coordinator or the owner-granted tab',
+        : `an unresolved ${to.role ? 'role' : 'epic'} may be retained only by the verified, currently designated source coordinator or the owner-granted tab`,
     );
+  }
+
+  /** The workspace of a role's holder now, or null when nobody holds it. */
+  private async roleWorkspace(role: TNoteRole, workspaceId: string | null, r: IReads): Promise<string | null> {
+    const holder = await r.roleHolder(role, workspaceId);
+    return 'status' in holder ? null : holder.workspaceId;
   }
 
   private routingStatus(note: INote): TNoteRoutingStatus {
@@ -512,7 +579,7 @@ export class NotesService {
           ? note.state === 'expired' || (isOpenNote(note) && this.deps.now() - note.createdAt >= NOTE_EXPIRE_MS)
           : event === 'bounced'
             ? isBounce(note)
-            : note.state === 'delivered' && (event === 'unacked' || note.deliveredAt === null);
+            : note.state === 'delivered' && (event === 'unacked' || (note.deliveredAt === null && !pulled(note)));
         if (!valid) return reject(`note-terminal:${note.state}`);
         if (item.targetWorkspaceId !== note.from.workspaceId || item.targetTabId !== note.from.tabId) {
           return reject('note-sender-changed');
@@ -522,6 +589,9 @@ export class NotesService {
       if (note.state !== 'delivered') return reject(`note-terminal:${note.state}`);
       const expectedItemId = event === 'reminder' ? note.reminderItemId : note.inboxItemId;
       if (expectedItemId !== item.id) return reject('note-notice-superseded');
+      // mc-receipts (design §1): the recipient read the body with `note show`, so its first line has nothing to say. A
+      // `list` receipt keeps the line: the list shows no body. The reminder stays: it asks for the ack.
+      if (event === 'delivered' && note.receivedVia === 'show') return reject('note-already-read');
       const decision = await this.recipientOf(note, this.reads());
       if (decision.status !== 'routed') {
         if (decision.status === 'policyblocked' && note.deliveredAt === null) {
@@ -685,7 +755,8 @@ export class NotesService {
     // Re-route only when the line never reached the recipient: an explicit drop (its tab closed),
     // or an item gone before it was delivered. The inbox prunes a DELIVERED item after 7 days;
     // that is not a drop, and re-routing it would deliver the note again.
-    if (note.deliveredAt === null && (item?.state === 'dropped' || !item)) return this.route(requeued(note, now), now, r);
+    // A line the recipient no longer needs (it read the note: `note-already-read`) is dropped too; that is no lost line.
+    if (note.deliveredAt === null && !pulled(note) && (item?.state === 'dropped' || !item)) return this.route(requeued(note, now), now, r);
     let next = note;
     if (item?.state === 'delivered' && next.deliveredAt === null) next = reachedComposer(next, item.deliveredAt ?? now);
     const decision = await this.recipientOf(next, r);
@@ -713,10 +784,12 @@ export class NotesService {
         ? undeliverable(waiting, now, decision.reason)
         : this.route(waiting, now, r);
     }
-    // The recipient's reminder counts from the line reaching its composer: a busy recipient is not
-    // reminded of a line it has not seen. recipientGone() above leaves only a live or unknown tab;
-    // an unknown one is tried again next pass, never marked as reminded.
-    if (next.deliveredTo && next.deliveredAt !== null && next.remindedAt === null && now - next.deliveredAt >= NOTE_REMIND_MS) {
+    // The recipient's reminder counts from its first receipt: the line reaching its composer, or its own pull-read
+    // (mc-receipts, design §1), whichever came first. A busy recipient is not reminded of a line it has not seen.
+    // recipientGone() above leaves only a live or unknown tab; an unknown one is tried again next pass, never marked as
+    // reminded.
+    const receiptAt = firstReceiptAt(next);
+    if (next.deliveredTo && receiptAt !== null && next.remindedAt === null && now - receiptAt >= NOTE_REMIND_MS) {
       // Not live here means unknown: the reminder waits, and the sender's clock below still runs
       // (review round 3: an unreadable recipient must not hold back the sender's escalation).
       let sent: string | null = null;
@@ -734,7 +807,8 @@ export class NotesService {
     // recipient that never reads the line, so it must not wait for the line to be read. G7: when the line has not
     // reached the recipient's composer it comes at 15 min (an owner item: 5 min), and the Scrum Master seat's digest
     // hears it too.
-    const undelivered = next.deliveredAt === null;
+    // mc-receipts: a note the recipient pulled has reached it, though its line never reached the composer.
+    const undelivered = next.deliveredAt === null && !pulled(next);
     const noticeAfter = undelivered ? undeliveredNoticeMs(next) : NOTE_SENDER_NOTICE_MS;
     if (next.senderNotifiedAt === null && next.routedAt !== null && now - next.routedAt >= noticeAfter) {
       let told: TSenderNotice;
@@ -765,6 +839,7 @@ export class NotesService {
     let inbox: Promise<Map<string, IInboxItem>> | null = null;
     const holders = new Map<string, Promise<{ workspaceId: string; tabId: string } | null>>();
     const orchestrators = new Map<string, Promise<string | null>>();
+    const roles = new Map<string, Promise<{ workspaceId: string; tabId: string } | TRoleUnheld>>();
     const tabState = async (workspaceId: string, tabId: string): Promise<TTabState> => {
       live ??= d.liveTabs();
       const snapshot = await live;
@@ -786,6 +861,11 @@ export class NotesService {
         return orchestrators.get(workspaceId)!;
       },
       tabState,
+      roleHolder: (role, workspaceId) => {
+        const key = `${role}/${workspaceId ?? ''}`;
+        if (!roles.has(key)) roles.set(key, routingRoleHolder(d.roles, role, workspaceId));
+        return roles.get(key)!;
+      },
       inboxItem: async (id) => {
         inbox ??= d.inboxItems().then((items) => new Map(items.map((i) => [i.id, i])));
         return (await inbox).get(id) ?? null;
@@ -852,12 +932,57 @@ export class NotesService {
 
   // ─── the CLI operations ─────────────────────────────────────────────────
 
-  async send(caller: ICaller, input: ISendInput): Promise<INoteView & { ownerPointer?: TOwnerPointerState }> {
-    return this.sendCore(caller, input);
+  async send(caller: ICaller, input: ISendInput): Promise<TSendAnswer> {
+    const to = checkTarget(input.toEpic, input.toWorkspace, input.toRole, input.roleWorkspace);
+    const roleNameWarning = to.workspaceId ? await this.roleNameTrap(caller, to.workspaceId) : null;
+    const answer = await this.sendCore(caller, input);
+    if (to.role) answer.recipient = await this.recipientAnswer(to.role, to.roleWorkspaceId ?? null);
+    if (roleNameWarning) answer.roleNameWarning = roleNameWarning;
+    return answer;
   }
 
-  private async sendCore(caller: ICaller | null, input: ISendInput, humanActor?: string, system = false): Promise<INoteView & { ownerPointer?: TOwnerPointerState }> {
-    const to = checkTarget(input.toEpic, input.toWorkspace);
+  /**
+   * The name trap (design §2, M11): `--to-workspace WS` whose name claims a role that WS does not hold. `block` refuses
+   * `note-role-name` (409) before anything is stored; `warn` logs it and the send answers `roleNameWarning`; `off`
+   * reads nothing. The text names the workspace and its name beside the real holder, and the address to use.
+   */
+  private async roleNameTrap(caller: ICaller, workspaceId: string): Promise<string | null> {
+    const roles = this.deps.roles;
+    if (!roles) return null;
+    let mode: TRoleNameMode;
+    try {
+      mode = this.deps.roleNameMode ? await this.deps.roleNameMode() : DEFAULT_ROLE_NAME_MODE;
+    } catch (err) {
+      log.warn(`note.role-name.mode unreadable, read as ${DEFAULT_ROLE_NAME_MODE}: ${err instanceof Error ? err.message : err}`);
+      mode = DEFAULT_ROLE_NAME_MODE;
+    }
+    if (mode === 'off') return null;
+    let name: string | null;
+    try {
+      name = await roles.workspaceName(workspaceId);
+    } catch (err) {
+      log.warn(`workspace ${workspaceId} name unreadable; the role-name check is skipped: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
+    const mismatch = await roleNameMismatch(roles, workspaceId, name);
+    if (!mismatch) return null;
+    log.warn({ mode, from: `${caller.workspaceId ?? 'admin'}/${caller.tabId ?? '-'}`, to: workspaceId, role: mismatch.role },
+      `role-name ${mode === 'block' ? 'refused' : 'would refuse'}: ${mismatch.message}`);
+    if (mode === 'block') throw new NoteError('note-role-name', mismatch.message);
+    return mismatch.message;
+  }
+
+  /** Who holds the role now, for the sender (design §2: "the send answer names the holder and source"). */
+  private async recipientAnswer(role: TNoteRole, workspaceId: string | null): Promise<TNoteRecipient> {
+    const r: TRoleResolution = this.deps.roles
+      ? await resolveRole(this.deps.roles, role, workspaceId)
+      : { role, status: 'unheld', reason: 'source-unreadable', detail: 'no role sources', source: '', workspaceId };
+    if (r.status === 'unheld') return { role, status: 'unheld', reason: r.reason, detail: r.detail, source: r.source };
+    return { role, status: 'held', ...r.holder, source: r.source };
+  }
+
+  private async sendCore(caller: ICaller | null, input: ISendInput, humanActor?: string, system = false): Promise<TSendAnswer> {
+    const to = checkTarget(input.toEpic, input.toWorkspace, input.toRole, input.roleWorkspace);
     const subject = cleanSubject(input.subject);
     const body = checkBody(input.body);
     if (input.ownerItem !== undefined && input.ownerItem !== true) {
@@ -882,8 +1007,8 @@ export class NotesService {
       }
       epic = input.fromEpic;
     }
-    if (to.workspaceId && !(await this.deps.workspaceExists(to.workspaceId))) {
-      throw new NoteError('note-target-missing', `no workspace ${to.workspaceId}`);
+    for (const ws of [to.workspaceId, to.roleWorkspaceId ?? null]) {
+      if (ws && !(await this.deps.workspaceExists(ws))) throw new NoteError('note-target-missing', `no workspace ${ws}`);
     }
     const now = this.deps.now();
     const reads = this.reads();
@@ -944,7 +1069,7 @@ export class NotesService {
       if (ownerItem) {
         // Armed, not open: a note the recipient read but never acked must not block the sender for 14 days, and a
         // bounced one (no recipient yet) arms nothing. The 60 s spacing bounds what reaches one tab when they route.
-        const armed = state.notes.filter((n) => n.ownerItem && n.state === 'delivered' && n.deliveredAt === null && !pointerSpent(n)
+        const armed = state.notes.filter((n) => n.ownerItem && n.state === 'delivered' && n.deliveredAt === null && !bodyRead(n) && !pointerSpent(n)
           && n.from.workspaceId === note.from.workspaceId && n.from.tabId === note.from.tabId).length;
         if (armed >= OWNER_ITEMS_ARMED_PER_SENDER) {
           throw new NoteError('note-cap', `owner-item-cap: this sender already has ${armed} owner items not yet in a composer`
@@ -1054,8 +1179,8 @@ export class NotesService {
    */
   async sendHuman(actor: string, targetWorkspaceId: string, input: ISendInput): Promise<INoteView> {
     if (!actor.trim()) throw new NoteError('forbidden', 'human actor is required');
-    return this.sendCore(null, { ...input, toWorkspace: targetWorkspaceId, toEpic: undefined,
-      fromEpic: undefined }, actor);
+    return this.sendCore(null, { ...input, toWorkspace: targetWorkspaceId, toEpic: undefined, toRole: undefined,
+      roleWorkspace: undefined, fromEpic: undefined }, actor);
   }
 
   /**
@@ -1075,7 +1200,8 @@ export class NotesService {
     return this.sendCore({
       scope: { type: 'workspace', workspaceId }, workspaceId, tabId: null, tabName: null,
       verified: false, identity: 'none', admin: false,
-    }, { ...input, toWorkspace: workspaceId, toEpic: undefined, fromEpic: undefined }, undefined, true);
+    }, { ...input, toWorkspace: workspaceId, toEpic: undefined, toRole: undefined, roleWorkspace: undefined, fromEpic: undefined },
+    undefined, true);
   }
 
   /**
@@ -1087,7 +1213,37 @@ export class NotesService {
     const note = await this.find(id);
     const inSelection = scrumMasterWorkspaces.some((ws) => ws === recipientWorkspace(note) || ws === note.from.workspaceId);
     if (!canShow(note, caller) && !inSelection) throw new NoteError('forbidden', `note ${note.id} belongs to other workspaces`);
-    return { note: (await this.views([note], caller, { queue: true }))[0], body: note.body };
+    const [read] = await this.stampReceived(caller, [note], 'show');
+    return { note: (await this.views([read], caller, { queue: true }))[0], body: read.body };
+  }
+
+  /**
+   * mc-receipts (design §1, addition 2): the routed tab's first read of each note stamps it received. A read by the
+   * sender, the admin token, a token with no tab or the Scrum Master's oversight stamps nothing, and a later read writes
+   * nothing. A stamp never fails the read: a failed write is logged, the read answers as read, and the next read takes
+   * the stamp again. Returns the notes as they now stand (stamped where the write went through).
+   */
+  private async stampReceived(caller: ICaller, notes: readonly INote[], via: TNoteReceivedVia): Promise<INote[]> {
+    const owed = new Set(notes.filter((n) => !n.receivedAt && isRecipientRead(n, caller)).map((n) => n.id));
+    if (owed.size === 0) return [...notes];
+    const by = { workspaceId: caller.workspaceId!, tabId: caller.tabId! };
+    try {
+      const stamped = await this.withOperation(() => this.deps.mutate((state) => {
+        const done = new Map<string, INote>();
+        let next = state;
+        for (const current of state.notes) {
+          if (!owed.has(current.id) || current.receivedAt || !isRecipientRead(current, caller)) continue;
+          const note = received(current, by, via, this.deps.now());
+          done.set(note.id, note);
+          next = replaceNote(next, note);
+        }
+        return { state: next, value: done };
+      }));
+      return notes.map((n) => stamped.get(n.id) ?? n);
+    } catch (err) {
+      log.warn(`note received stamp (${via}) not written for ${[...owed].join(', ')}: ${err instanceof Error ? err.message : err}`);
+      return [...notes];
+    }
   }
 
   async ack(caller: ICaller, id: unknown, comment: unknown): Promise<INoteView> {
@@ -1113,7 +1269,10 @@ export class NotesService {
         const reads = this.reads();
         const actualDelivery = note.deliveredAt !== null || item?.state === 'delivered';
         const decision = await this.recipientOf(note, reads, { requireActionDelivery: !actualDelivery });
-        const currentCoordinator = await reads.orchestratorOf(targetWorkspaceId);
+        // mc-receipts R2: a note to a role is acked by the tab that holds the role now, which it was routed to.
+        const currentCoordinator = note.to.role
+          ? (decision.status === 'routed' ? decision.recipient.tabId : null)
+          : await reads.orchestratorOf(targetWorkspaceId);
         const routeMatches = legacyDelivered
           ? currentCoordinator === note.deliveredTo!.tabId
           : decision.status === 'routed'
@@ -1175,6 +1334,9 @@ export class NotesService {
     const item = note.inboxItemId ? await r.inboxItem(note.inboxItemId) : null;
     if (note.deliveredAt !== null || item?.state === 'delivered') {
       throw new NoteError('forbidden', `note ${note.id} already reached its recipient's composer`);
+    }
+    if (bodyRead(note)) {
+      throw new NoteError('forbidden', `note ${note.id} was already read by its recipient (${note.receivedVia}); no pointer is needed`);
     }
     // A notice held stranded or transport-uncertain was typed once already: a pointer would type the note twice.
     if (item?.state === 'held' && !isRecoverableHold(item, this.deps.now())) {
@@ -1354,7 +1516,7 @@ export class NotesService {
     const byTarget = new Map<string, INote[]>();
     const armedIds = new Set<string>();
     for (const note of [...notes].sort((a, b) => a.createdAt - b.createdAt)) {
-      if (!note.ownerItem || note.state !== 'delivered' || !note.deliveredTo || note.deliveredAt !== null || pointerSpent(note)) continue;
+      if (!note.ownerItem || note.state !== 'delivered' || !note.deliveredTo || note.deliveredAt !== null || bodyRead(note) || pointerSpent(note)) continue;
       if (note.deliveredTo.workspaceId === note.from.workspaceId) continue;
       const item = note.inboxItemId ? items.get(note.inboxItemId) : undefined;
       if (!item || !(item.state === 'queued' || isRecoverableHold(item, now))) continue;
@@ -1390,6 +1552,7 @@ export class NotesService {
     if (!note.ownerItem) return 'not-owner-item';
     if (note.state !== 'delivered' || !note.deliveredTo) return `note-${note.state}`;
     if (note.deliveredAt !== null) return 'in-composer';
+    if (bodyRead(note)) return 'body-read';
     if (pointerSpent(note)) return 'pointer-spent';
     const item = note.inboxItemId ? await r.inboxItem(note.inboxItemId) : null;
     if (!item || !(item.state === 'queued' || isRecoverableHold(item, this.deps.now()))) {
@@ -1493,7 +1656,7 @@ export class NotesService {
       .filter((n) => !filter.toMe || caller.admin || isToMe(n, caller))
       .filter((n) => !filter.epic || n.to.epic === filter.epic || n.from.epic === filter.epic)
       .sort((a, b) => a.createdAt - b.createdAt);
-    return this.views(visible, caller, { queue: filter.fromMe === true });
+    return this.views(await this.stampReceived(caller, visible, 'list'), caller, { queue: filter.fromMe === true });
   }
 
   private async find(id: unknown): Promise<INote> {
@@ -1598,6 +1761,11 @@ const defaultDeps = async (): Promise<INotesDeps> => {
       ]);
       const event = ackedLogEvent(note);
       if (event) await getStatusManager().routeTabEvent(event);
+    },
+    roles: await (await import('@/lib/role-holders')).defaultRoleHolderDeps(),
+    roleNameMode: async () => {
+      const { parseRoleNameMode, ROLE_NAME_MODE_KEY } = await import('@/lib/role-holders');
+      return parseRoleNameMode(fleetConfig.valueOf(await fleetConfig.readFleetConfig(), ROLE_NAME_MODE_KEY)?.value ?? null);
     },
     alertBounced: async (note) => {
       const [{ getStatusManager }, { bouncedDigestEvent }] = await Promise.all([

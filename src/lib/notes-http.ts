@@ -19,6 +19,7 @@ const STATUS: Record<TNoteErrorCode, number> = {
   'note-point-not-ready': 409,
   'note-point-too-soon': 409,
   'note-point-spent': 409,
+  'note-role-name': 409,
 };
 
 /**
