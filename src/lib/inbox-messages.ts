@@ -2,6 +2,7 @@ import { InboxError, TRANSPORT_UNCERTAIN, mutateInbox, newInboxId } from '@/lib/
 export { blankSpentBodies } from '@/lib/inbox-store';
 import { renderInboxLine } from '@/lib/inbox-templates';
 import type { IInboxItem, IInboxMessage, IInboxState, TDeliveryState, TInboxItemView } from '@/types/inbox';
+import type { TCallerIdentity } from '@/types/identity';
 
 // The inbox kind `message` (ADR-0050): a `tab send` body queued for a busy Claude tab, its delivery states, its
 // supersede key, its TTL and its cap. Pure transitions; the I/O wrapper at the end runs them under the inbox lock.
@@ -20,6 +21,8 @@ export interface IMessageEnqueue {
   targetSessionName: string;
   fromWorkspaceId: string;
   fromTabId: string | null;
+  /** G2: how the server knew the sender, kept so the allow-list judges the item again before the paste. */
+  fromIdentity?: TCallerIdentity;
   body: string;
   supersedeKey: string | null;
   ttlMs: number;
@@ -68,6 +71,7 @@ export const enqueueMessageInState = (
   const message: IInboxMessage = {
     fromWorkspaceId: req.fromWorkspaceId,
     fromTabId: req.fromTabId,
+    ...(req.fromIdentity ? { fromIdentity: req.fromIdentity } : {}),
     body: req.body,
     targetSessionName: req.targetSessionName,
     supersedeKey: req.supersedeKey,
@@ -174,6 +178,7 @@ export const inboxItemView = (item: IInboxItem): TInboxItemView => {
 export const messageRequestFor = (input: {
   scope: { workspaceId: string };
   senderTabId: string | null;
+  senderIdentity?: TCallerIdentity;
   targetWorkspaceId: string;
   targetTabId: string;
   targetSessionName: string;
@@ -186,6 +191,7 @@ export const messageRequestFor = (input: {
   targetSessionName: input.targetSessionName,
   fromWorkspaceId: input.scope.workspaceId,
   fromTabId: input.senderTabId,
+  ...(input.senderIdentity ? { fromIdentity: input.senderIdentity } : {}),
   body: input.body,
   supersedeKey: input.supersedeKey,
   ttlMs: input.ttlMin * 60_000,

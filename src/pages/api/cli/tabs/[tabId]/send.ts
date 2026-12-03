@@ -27,6 +27,8 @@ import { messageQueueOn } from '@/lib/delivery-switches';
 import { InboxError, readInboxState } from '@/lib/inbox-store';
 import { MESSAGE_TTL_DEFAULT_MIN, MESSAGE_TTL_MAX_MIN, SUPERSEDE_KEY, enqueueMessage, hasQueuedMessageFor, messageRequestFor } from '@/lib/inbox-messages';
 import type { TDeliveryState } from '@/types/inbox';
+import type { TCallerIdentity } from '@/types/identity';
+import { defaultAllowGateDeps, gateSend, senderOfCaller } from '@/lib/tab-allowlist';
 
 const log = createLogger('tab-send');
 
@@ -129,6 +131,17 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
       .json({ error: `waitMs must be an integer between 0 and ${MAX_SEND_READY_TIMEOUT_MS}` });
   }
 
+  // G2: the target tab's allow-list, before any path (digest, queue, typed). A refusal names the sender and the first
+  // line it measured beside the list it checked; warn mode logs the same and lets the send through.
+  // The caller is resolved once, and only when a path needs it: the gate of a listed tab, or a queued message.
+  let callerRead: ReturnType<typeof resolveCaller> | null = null;
+  const caller = () => (callerRead ??= resolveCaller(req));
+  const allowDeps = defaultAllowGateDeps();
+  const allow = await gateSend(allowDeps, {
+    cls: 'tab-send', tabId, text: content, sender: async () => senderOfCaller(allowDeps, await caller()),
+  });
+  if (allow.outcome === 'refuse') return res.status(403).json(allow.refusal);
+
   // A copy (this tab on the cc list, not a `->` recipient) or a "no reply needed" message waits for an agent
   // tab's next digest (ADR-0035, architect ruling 09-C1); a shell or browser tab has no digest, so it gets the
   // message at once as before.
@@ -158,11 +171,20 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
   let switchOn: boolean | null = null;
   const queueable = async (panelType: string | undefined): Promise<boolean> =>
     mayQueue && panelType === 'claude-code' && (switchOn ??= await messageQueueOn(false));
+  // G2 (review r1, item 5): the identity goes with a queued item, so the allow-list judges it again before the paste. A
+  // tab token names it from the scope (as resolveCaller does); a session header is the caller's word.
+  const senderIdentity = async (): Promise<TCallerIdentity> => {
+    if (scope.tabId) return scope.tabVerified === true ? 'launch' : 'hook';
+    if (!senderTabId) return 'none';
+    const known = await caller().catch(() => null);
+    return known?.tabId === senderTabId ? known.identity : 'none';
+  };
   const queue = async (sessionName: string) => {
     try {
       const { item, superseded } = await enqueueMessage(messageRequestFor({
         scope,
         senderTabId,
+        senderIdentity: await senderIdentity(),
         targetWorkspaceId: workspaceId,
         targetTabId: tabId,
         targetSessionName: sessionName,

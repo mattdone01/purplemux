@@ -11,6 +11,7 @@ import { resolveTabCliState } from '@/lib/tab-send';
 import { RemoteHostError } from '@/lib/remote-host';
 import { startupPromptBody } from '@/lib/startup-prompt';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
+import { allowStatusOf, defaultAllowGateDeps, readAllowGate } from '@/lib/tab-allowlist';
 
 const remoteAgentProcess = async (tab: Parameters<typeof observeOrchestrationProcess>[0]): Promise<{ state: 'present' | 'absent' | 'unknown'; reason?: string }> => {
   const observed = await observeOrchestrationProcess(tab);
@@ -55,6 +56,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const turnEnd = live?.turnEnd ?? null;
   // The remote host that runs the tab (ADR-0022); absent for a local tab.
   const host = found.tab.host ? { host: found.tab.host } : {};
+  // G2: the tab's allow-list and the gate mode, as a send reads them now.
+  const allowList = allowStatusOf(await readAllowGate(defaultAllowGateDeps().read, tabId));
   if (!alive) {
     return res.status(200).json({
       tabId,
@@ -68,6 +71,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       probes,
       backgroundJobs,
       turnEnd,
+      allowList,
       identity: tabIdentityOf(workspaceId, tabId),
     });
   }
@@ -93,6 +97,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     probes,
     backgroundJobs,
     turnEnd,
+    allowList,
     identity: tabIdentityOf(workspaceId, tabId),
   });
 };

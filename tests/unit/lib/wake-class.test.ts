@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WAKE_CLASS_TABLE, classifyWake, headerNames, isNoReplyMessage, parseSendHeader, type TWakeKind } from '@/lib/wake-class';
+import { WAKE_CLASS_TABLE, classifyWake, headerNames, isNoReplyMessage, parseSendHeader, stripSendHeader, type TWakeKind } from '@/lib/wake-class';
 import type { TWakeClass } from '@/types/tab-events';
 
 describe('the wake-class table (AC 1)', () => {
@@ -110,6 +110,23 @@ describe('the wake-class table (AC 1)', () => {
     expect(parseSendHeader('SCOPE -> ORCH, v2-fold2 (cc kit, SM): x')).toEqual({ to: ['ORCH', 'v2-fold2'], cc: ['kit', 'SM'] });
     expect(parseSendHeader('[kit -> ORCH, cc SM]: x')).toEqual({ to: ['ORCH'], cc: ['SM'] });
     expect(parseSendHeader('no header here: x')).toBeNull();
+  });
+
+  it('strips exactly the header parseSendHeader matches (G2 allow-list, review r1 item 2)', () => {
+    expect(stripSendHeader('SCOPE -> ORCH, v2-fold2 (cc kit, SM): STOP: x')).toBe('STOP: x');
+    expect(stripSendHeader('[kit -> ORCH, cc SM]: STOP: x')).toBe('STOP: x');
+    expect(stripSendHeader('no header here: x')).toBe('no header here: x');
+    expect(stripSendHeader('STOP: a -> b: c')).toBe('STOP: a -> b: c');
+  });
+
+  it('reads a bracket header to its own ], with or without a colon after it (review r2, item 2)', () => {
+    expect(stripSendHeader('[pay1-lead -> owner] STOP: hold')).toBe('STOP: hold');
+    expect(stripSendHeader('[pay1-lead -> owner]: STOP: hold')).toBe('STOP: hold');
+    expect(stripSendHeader('[pay1-lead -> owner (cc SM)] STOP: hold')).toBe('STOP: hold');
+    expect(parseSendHeader('[pay1-lead -> owner] STOP: hold')).toEqual({ to: ['owner'], cc: [] });
+    expect(parseSendHeader('[kit -> ORCH (cc SM)] x: y')).toEqual({ to: ['ORCH'], cc: ['SM'] });
+    // A bracket with no arrow in it is not a bracket header; the colon form still reads after it.
+    expect(stripSendHeader('[note] a -> b: STOP: x')).toBe('STOP: x');
   });
 
   it('every kind of the table has a pinned class, and a kind outside it is urgent, never held', () => {

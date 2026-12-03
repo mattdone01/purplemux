@@ -52,6 +52,7 @@ import type { IInboxItem } from '@/types/inbox';
 import type { INote, INoteAdmission, INotePointerStamp, INoteQueue, INoteReceipt, INotesState, INoteView, TNoteRoutingStatus } from '@/types/note';
 import type { TCliState } from '@/types/timeline';
 import { WorkerEventError } from '@/lib/worker-event-schema';
+import type { INoteAllowSender, TAllowVerdict } from '@/lib/tab-allowlist';
 import type { INoteEventRecord } from '@/types/worker-event';
 
 // Notes route directly inside one workspace and coordinator-to-coordinator
@@ -111,6 +112,11 @@ export interface INotesDeps {
   flag?: (key: string) => Promise<boolean>;
   /** NR-1: the recipient tab's CLI state for the queue view; null when not known. */
   cliStateOf?: (workspaceId: string, tabId: string) => Promise<TCliState | null>;
+  /**
+   * G2: the recipient tab's allow-list, judged on the note's sender and its subject (the note's first line). Absent:
+   * no gate. `refuse` blocks the note `allow-list-refused`; `warn` is logged by the gate and the note routes.
+   */
+  allowGate?: (input: { tabId: string; text: string; from: INoteAllowSender }) => Promise<TAllowVerdict>;
 }
 
 /** NR-1: the send answer, `note show` and `note list --from-me` carry `receipt.queue` (ADR-0013 amendment). */
@@ -534,6 +540,19 @@ export class NotesService {
       if (!note.deliveredTo || note.deliveredTo.workspaceId !== recipient.workspaceId || note.deliveredTo.tabId !== recipient.tabId) {
         return reject('note-route-superseded');
       }
+      // G2 (review r1, item 5): the recipient's allow-list again, as it stands at the paste. A list set after the note
+      // was routed refuses its reminder; a first line not yet typed makes the note policyblocked, as at routing.
+      const refused = await this.allowRefusal(note, recipient.tabId);
+      if (refused) {
+        if (note.deliveredAt === null) {
+          await this.deps.mutate((state) => {
+            const current = state.notes.find((candidate) => candidate.id === note.id);
+            if (!current || current.state !== 'delivered') return { state, value: undefined };
+            return { state: replaceNote(state, policyBlocked(current, this.deps.now(), refused)), value: undefined };
+          });
+        }
+        return reject(`note-${refused}`);
+      }
       return { ok: true, settle: release };
     } catch (err) {
       release();
@@ -565,8 +584,25 @@ export class NotesService {
     const decision = await this.recipientOf(note, r);
     if (decision.status === 'policyblocked') return policyBlocked(note, now, decision.reason);
     if (decision.status === 'undeliverable') return undeliverable(note, now, decision.reason);
+    const refused = await this.allowRefusal(note, decision.recipient.tabId);
+    if (refused) return policyBlocked(note, now, refused);
     const { item } = await this.recipientNotice(note, decision.recipient, 'delivered');
     return routed(note, decision.recipient, item.id, now);
+  }
+
+  /**
+   * G2: the recipient's allow-list. The reason the sender reads names what was measured and the list it checked. A gate
+   * that throws refuses nothing: the gate never blocks on what it cannot read.
+   */
+  private async allowRefusal(note: INote, tabId: string): Promise<string | null> {
+    if (!this.deps.allowGate || note.system) return null;
+    try {
+      const verdict = await this.deps.allowGate({ tabId, text: note.subject, from: note.from });
+      return verdict.outcome === 'refuse' ? `allow-list-refused: ${verdict.refusal.error}` : null;
+    } catch (err) {
+      log.warn(`note ${note.id}: allow-list not applied: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
   }
 
   /**
@@ -820,7 +856,7 @@ export class NotesService {
     return this.sendCore(caller, input);
   }
 
-  private async sendCore(caller: ICaller | null, input: ISendInput, humanActor?: string): Promise<INoteView & { ownerPointer?: TOwnerPointerState }> {
+  private async sendCore(caller: ICaller | null, input: ISendInput, humanActor?: string, system = false): Promise<INoteView & { ownerPointer?: TOwnerPointerState }> {
     const to = checkTarget(input.toEpic, input.toWorkspace);
     const subject = cleanSubject(input.subject);
     const body = checkBody(input.body);
@@ -884,6 +920,7 @@ export class NotesService {
     if (externalKey) note.externalKey = externalKey;
     if (ownerItem) note.ownerItem = true;
     if (supersedeKey !== null) note.supersedeKey = supersedeKey;
+    if (system) note.system = true;
     let created = false;
     const sent = await this.withOperation(() => this.deps.mutate(async (state) => {
       const existing = externalKey ? state.notes.find((n) => n.id === note.id) : null;
@@ -1035,10 +1072,10 @@ export class NotesService {
 
   /** Server-originated evidence/checkpoint notices use the target workspace's durable note inbox. */
   async sendSystemLocal(workspaceId: string, input: ISendInput): Promise<INoteView> {
-    return this.send({
+    return this.sendCore({
       scope: { type: 'workspace', workspaceId }, workspaceId, tabId: null, tabName: null,
       verified: false, identity: 'none', admin: false,
-    }, { ...input, toWorkspace: workspaceId, toEpic: undefined, fromEpic: undefined });
+    }, { ...input, toWorkspace: workspaceId, toEpic: undefined, fromEpic: undefined }, undefined, true);
   }
 
   /**
@@ -1523,6 +1560,11 @@ const defaultDeps = async (): Promise<INotesDeps> => {
     flag: async (key) => fleetConfig.valueOf(await fleetConfig.readFleetConfig(), key)?.value === 'on',
     cliStateOf: async (_workspaceId, tabId) =>
       (await import('@/lib/status-manager')).getStatusManager().getAllForClient()[tabId]?.cliState ?? null,
+    allowGate: async ({ tabId, text, from }) => {
+      const { defaultAllowGateDeps, gateSend, senderOfNote } = await import('@/lib/tab-allowlist');
+      const deps = defaultAllowGateDeps();
+      return gateSend(deps, { cls: 'note', tabId, text, sender: () => senderOfNote(deps, from) });
+    },
     alertUndelivered: async (note, _now, senderTold) => {
       // The portfolio Scrum Master seat hears it as one digest line, as a pool flag does. Its own note needs no copy: it
       // is the sender, told already, or the recipient that has not read it.

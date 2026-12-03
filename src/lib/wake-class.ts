@@ -49,16 +49,33 @@ const URGENT_MARKER = /(?:^|^[^:\n]{0,160}:)\s*(?:DONE|BLOCKED|NEEDS-DECISION|RE
 const OWNER_RELAY = /\b(?:OWNER|answer)\b[^\n]{0,80}\bverbatim\b/i;
 /** The fleet's header: `FROM -> TO[, TO...] (cc COPY[, COPY...]): ...`, sometimes in brackets. */
 const HEADER = /^\[?([^:\n]{0,160}?)->([^:\n]{0,160}):/;
+/**
+ * The bracket form ends at its own `]`, with or without a colon after it (G2 review r2, item 2): in
+ * `[pay1-lead -> owner] STOP: hold` the header is `[pay1-lead -> owner]`, never `[pay1-lead -> owner] STOP:`.
+ */
+const BRACKET_HEADER = /^\[([^\]\n]{0,160}?)->([^\]\n]{0,160})\]:?/;
+
+/** The header match: a text that starts with `[` is read by its brackets first, else by its first colon. */
+const matchHeader = (text: string): RegExpExecArray | null => (text.startsWith('[') ? BRACKET_HEADER.exec(text) : null) ?? HEADER.exec(text);
 const TOKEN_SPLIT = /[\s,;()[\]]+/;
 const GENERIC_PART = /^(?:v\d+|w)$/;
 
 /** The header's `->` and `cc` lists, or null when the text carries none. */
 export const parseSendHeader = (text: string): { to: string[]; cc: string[] } | null => {
-  const header = HEADER.exec(text);
+  const header = matchHeader(text);
   if (!header) return null;
   const [toPart, ...ccParts] = header[2].split(/\bcc\b/i);
   const tokens = (part: string) => part.split(TOKEN_SPLIT).map((token) => token.trim()).filter(Boolean);
   return { to: tokens(toPart), cc: ccParts.flatMap(tokens) };
+};
+
+/**
+ * The text with a leading fleet header removed (`FROM -> TO (cc X): rest` and `[FROM -> TO]: rest` read `rest`): the
+ * header that {@link parseSendHeader} matches. Text with no header is returned as it is.
+ */
+export const stripSendHeader = (text: string): string => {
+  const header = matchHeader(text);
+  return header ? text.slice(header[0].length).trimStart() : text;
 };
 
 /**

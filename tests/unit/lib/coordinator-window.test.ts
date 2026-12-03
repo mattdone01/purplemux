@@ -277,6 +277,87 @@ describe('the inbox under a coordinator window (ruling, changes 2, 5, 6)', () =>
   });
 });
 
+// G2 fault b (measured 3 Dec): a new Scrum Master with 13 notes queued was two hours behind, one note per window. The
+// next window types ONE line that counts the queued notes and names the pull command.
+describe('the coordinator backlog line (G2 fault b)', () => {
+  const note = (world: { state: IInboxState; clock: number }, n: number, event: 'delivered' | 'unacked' = 'delivered') => {
+    const noteId = `n-bk${String(n).padStart(6, '0')}`;
+    const result = enqueueInState(world.state, {
+      kind: 'note', targetWorkspaceId: WS, targetTabId: C, dedupeKey: `note:${noteId}:${event}:${C}`,
+      fields: { noteId, fromWorkspaceId: 'ws-zz', fromTabId: 'tab-sm', sentAt: world.clock, event },
+    }, world.clock, () => `i-bk${n}-${event}`);
+    world.state = result.state;
+    return result.item;
+  };
+
+  let unregister: () => void = () => {};
+  afterEach(() => unregister());
+
+  it('13 notes queued behind the window: the next window types one line that counts them, and covers all 13', async () => {
+    const { world, window, dispatcher, typed, item } = inbox();
+    const preflight = vi.fn(async () => ({ ok: true as const }));
+    unregister = registerInboxPreflight('note', preflight);
+    window.claim(WS, C);
+    const items = Array.from({ length: 13 }, (_, i) => note(world, i + 1));
+    for (let minute = 1; minute < 10; minute++) {
+      world.clock = T0 + minute * MIN;
+      await dispatcher.tick();
+    }
+    expect(typed).toEqual([]);
+    world.clock = T0 + 10 * MIN;
+    await dispatcher.tick();
+    expect(typed).toEqual([
+      '[purplemux notes] 13 notes wait for you behind the coordinator window: run purplemux note list --open --to-me, then note show ID and note ack ID for each',
+    ]);
+    expect(items.map((i) => item(i.id).state)).toEqual(Array(13).fill('delivered'));
+    expect(preflight).toHaveBeenCalledTimes(13);
+    // One window taken, not 13: the next windowed item waits 10 min from this line.
+    const later = note(world, 99);
+    world.clock += 2_000;
+    await dispatcher.tick();
+    expect(item(later.id)).toMatchObject({ state: 'queued', notBefore: T0 + 20 * MIN });
+  });
+
+  it('one note alone keeps its own line', async () => {
+    const { world, dispatcher, typed } = inbox();
+    unregister = registerInboxPreflight('note', async () => ({ ok: true as const }));
+    note(world, 1);
+    await dispatcher.tick();
+    expect(typed).toEqual([expect.stringMatching(/^\[purplemux note n-bk000001\]/)]);
+  });
+
+  it('counts only notes its preflight passes; a refused one stays queued for its own attempt', async () => {
+    const { world, dispatcher, typed, item } = inbox();
+    unregister = registerInboxPreflight('note', async (i) => (i.id === 'i-bk2-delivered' ? { ok: false as const, reason: 'note-terminal:acked' } : { ok: true as const }));
+    note(world, 1);
+    note(world, 2);
+    note(world, 3);
+    await dispatcher.tick();
+    expect(typed).toEqual([expect.stringContaining('2 notes wait for you')]);
+    expect(item('i-bk1-delivered').state).toBe('delivered');
+    expect(item('i-bk3-delivered').state).toBe('delivered');
+    expect(item('i-bk2-delivered').state).toBe('queued');
+  });
+
+  it("a note's notice to its own sender is not counted as a note for the tab to pull", async () => {
+    const { world, dispatcher, typed } = inbox();
+    unregister = registerInboxPreflight('note', async () => ({ ok: true as const }));
+    note(world, 1);
+    note(world, 2, 'unacked');
+    await dispatcher.tick();
+    expect(typed).toEqual([expect.stringMatching(/^\[purplemux note n-bk000001\]/)]);
+  });
+
+  it('a worker tab keeps one line per note: the backlog line is for a coordinator', async () => {
+    const { world, dispatcher, typed } = inbox({ coordinator: false });
+    unregister = registerInboxPreflight('note', async () => ({ ok: true as const }));
+    note(world, 1);
+    note(world, 2);
+    await dispatcher.tick();
+    expect(typed).toEqual([expect.stringMatching(/^\[purplemux note n-bk000001\]/)]);
+  });
+});
+
 // ─── the digest router ─────────────────────────────────────────────────
 
 describe('the digest router under a coordinator window (ruling, changes 1, 4; adversarial 1, 3)', () => {

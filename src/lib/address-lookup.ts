@@ -1,7 +1,9 @@
 import fs from 'fs/promises';
 import type { ICaller } from '@/lib/caller';
 import { FOREIGN_MUTATION_HINT } from '@/lib/cli-error';
+import { createLogger } from '@/lib/logger';
 import { addressOf, clearAddress, socketPid, type IAddressEntry } from '@/lib/messaging-directory';
+import type { IAllowGateState } from '@/lib/tab-allowlist';
 import type { TCliScope } from '@/lib/workspace-token';
 import type { ITab } from '@/types/terminal';
 import type { TCliState } from '@/types/timeline';
@@ -10,6 +12,8 @@ import type { TCliState } from '@/types/timeline';
 // same caller passes the drive guard (its own workspace, or the selected Scrum Master), plus the lead-pair arm of the
 // owner's ruling of 20 Nov 2026: one workspace's orchestrator may look up another workspace's orchestrator. Any seat
 // can list socket paths itself, so the walls stay policy plus audit here, not enforcement.
+
+const log = createLogger('address-lookup');
 
 export const SEND_HINT = 'use `purplemux tab send`; it queues';
 export const NOTE_HINT = 'use `purplemux note send`; a note is the route between workspaces';
@@ -32,6 +36,8 @@ export interface IAddressLookupDeps {
   /** Read only: `kill(pid, 0)`. */
   pidAlive: (pid: number) => boolean;
   audit: (entry: Record<string, unknown>) => Promise<unknown>;
+  /** G2: the target tab's allow-list and the gate mode, read at lookup time. */
+  allowGateOf: (tabId: string) => Promise<IAllowGateState>;
 }
 
 export interface IAddressLookupAnswer {
@@ -99,6 +105,8 @@ const decide = async (
   const tab = await deps.findTab(target.workspaceId, target.tabId);
   if (!tab) return refusal(404, 'tab-not-found', 'Tab not found', tabId);
   if (tab.panelType !== 'claude-code') return refusal(409, 'address-not-claude', `tab ${tabId} is not a Claude tab; it has no SendMessage address`, tabId);
+  const listed = await allowListRefusal(deps, caller, target);
+  if (listed) return listed;
   if ((callerTab.host ?? null) !== (tab.host ?? null)) {
     return refusal(409, 'address-other-host', 'the caller and the target run on different hosts; a socket reaches its own host only', tabId);
   }
@@ -127,6 +135,23 @@ const decide = async (
       registeredAt: entry.registeredAt, lastSeenAt: entry.lastSeenAt,
     },
   };
+};
+
+/**
+ * G2 (review r1, item 4): a SendMessage socket reaches the tab without the allow-list, so a tab that has a list answers
+ * no address. In block mode the lookup is refused `allow-list-refused`; in warn mode the server logs it and answers;
+ * mode off, no list, or a list it cannot read (decision G2-D3) answers as before.
+ */
+const allowListRefusal = async (deps: IAddressLookupDeps, caller: ICaller, target: ITarget): Promise<IAddressLookupAnswer | null> => {
+  const gate = await deps.allowGateOf(target.tabId);
+  if (gate.mode === 'off' || gate.entries === null) return null;
+  const allowed = gate.raw ?? 'none';
+  const error = `${target.tabId} takes only its allow-list, and a SendMessage address would route around it; allowed: ${allowed}`;
+  if (gate.mode === 'warn') {
+    log.warn({ tabId: target.tabId, caller: `${caller.workspaceId}/${caller.tabId}`, allowed }, 'allow-list would refuse an address lookup (warn mode)');
+    return null;
+  }
+  return { status: 403, body: { error, code: 'allow-list-refused', tabId: target.tabId, mode: gate.mode, allowed, hint: SEND_HINT } };
 };
 
 /**
@@ -188,5 +213,9 @@ export const defaultAddressLookupDeps = async (): Promise<IAddressLookupDeps> =>
     socketExists: async (socketPath) => fs.stat(socketPath).then(() => true, () => false),
     pidAlive,
     audit: appendCoordinationAudit,
+    allowGateOf: async (tabId) => {
+      const { defaultAllowGateDeps, readAllowGate } = await import('@/lib/tab-allowlist');
+      return readAllowGate(defaultAllowGateDeps().read, tabId);
+    },
   };
 };

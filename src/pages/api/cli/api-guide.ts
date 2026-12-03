@@ -167,6 +167,10 @@ to an exit code through one table:
                                                  address-stale, address-other-host,         queues); between
                                                  address-class-mismatch, address-disabled,  workspaces, a note
                                                  address-not-lead-pair, address-audit-failed
+     3  refused (send, steer, address: G2)       allow-list-refused (the target tab's list  no: send a listed line,
+                                                 names neither the sender nor the line, or  or ask the tab's owner
+                                                 the tab has a list in block mode for an
+                                                 address; nothing typed)
 
 The CLI writes the code and its class to stderr, e.g.
   error: tab-not-found (permanent — the tab is closed; do not retry) — Tab not found
@@ -640,6 +644,17 @@ POST /api/cli/tabs/<tabId>/send?workspaceId=WS
   adds "delivery": "delivered" | "held". A text that starts with "<cross-session-message from=" is read by
   the status hook as a message from another session, so its prompt-submit proves nothing: the send answers
   notSubmitted (exit 1) although it was typed. Do not start a send with that wrapper.
+  G2 allow-list, before every path: a tab with the fleet key tab-send.allow.<tabId> takes only a send whose
+  sender and first line are on it. In mode block (tab-send.allow-mode) any other send answers
+  403 { "error", "code": "allow-list-refused", "class": "tab-send", "tabId", "mode",
+        "measured": { "sender": "WS/TAB (roles)", "identity": "launch" | "hook" | "session" | "none" | "admin"
+        | "owner", "lineKind": "<first word>" }, "allowed": "<the list>" }
+  (exit 3), nothing typed or queued. In mode warn (the default) the server logs that refusal and the send
+  goes on; off, or a tab with no list, gates nothing. See tab-send.allow.<tabId> under fleet config.
+  A queued message keeps its sender's identity and is judged again just before it is typed, with the list
+  and the mode in force then; a refusal withdraws it "allow-list-refused: …" (inbox show ID: refused), and
+  the sender tab gets one urgent line: "[purplemux message ID refused] your queued tab send to WS/TAB was not
+  typed: <what was measured>; allowed: <the list>. …". A sender that named no tab reads it with inbox show.
   Send text to the tab and press Enter. Typed into Claude Code, bracketed paste elsewhere.
   For an agent tab (claude-code / codex-cli / grok-cli) the send waits until the tab can
   accept a turn, up to waitMs (default 60000). A booting agent swallows the Enter after a
@@ -711,6 +726,9 @@ GET /api/cli/tabs/<tabId>/address?workspaceId=WS   (CLI: tab address [-w WS] TAB
   failed or refused lookup included; when that line cannot be written, an admitted lookup is refused 409
   address-audit-failed (exit 3). No message body ever reaches the server. After ENOENT on a SendMessage: one fresh lookup, one retry, then
   tab send.
+  G2: a target with an allow-list answers no address in mode block: 403 { "code": "allow-list-refused", "tabId",
+  "mode", "allowed", "hint" } (exit 3), since a socket would reach the tab around its list; warn mode logs the
+  lookup and answers it; off, no list, or a list it cannot read answers as before.
 
 POST /api/cli/tabs/<tabId>/steer?workspaceId=WS
   Body: { "content": "...", "interrupt"?: boolean, "reason"?: "1..500 chars", "raw"?: boolean }
@@ -737,11 +755,17 @@ POST /api/cli/tabs/<tabId>/steer?workspaceId=WS
     500 characters, or a reason without interrupt: true. Nothing is typed. The error text says what
     it saw and what it expected.
   400 { "code": "terminal-not-command-line", ... } (exit 2): as for send (D30).
+  403 allow-list-refused (exit 3): the target's allow-list judges a steer exactly as a send (G2), after
+    authorization and before anything is typed or interrupted; warn mode logs and steers.
   404 tab-not-found, 409 target-changed and session-not-running: as for send (exit 4).
 
 GET /api/cli/tabs/<tabId>/status?workspaceId=WS
   Response: { "tabId", "workspaceId", "alive", "command", "cliState", "agentProviderId", "agentSessionId", "claudeSessionId",
-              "probes": [...], "backgroundJobs": [...], "turnEnd": {...} | null, "identity" }
+              "probes": [...], "backgroundJobs": [...], "turnEnd": {...} | null,
+              "allowList": { "mode": "off" | "warn" | "block", "list": string | null, "entries": number | null,
+                             "unreadable"?: string }, "identity" }
+  allowList (G2): the tab's allow-list as a send reads it now; list null means no list (nothing is gated).
+  "unreadable" names why the gate passes everything (an unreadable store, or a list that no longer parses).
   cliState "startup-prompt": the agent waits at a Claude Code startup dialog that no hook reports
   (folder trust, external CLAUDE.md imports); the row then also carries "startupPrompt"
   ("folder-trust" | "external-imports" | null), "startupPromptLabel" (words for a person) and
@@ -911,6 +935,23 @@ with an empty composer and no prompt or option list on screen. A refusal backs o
 probed again every 5 min, and sooner when its tab ends a turn, until 24 h after it was queued. It
 stays first in its tab's queue, so notices behind it arrive in order. Closing the target tab drops
 its queued and held items. Delivered, dropped and held items are kept 7 days.
+A composer held by a prompt (G2): a hold STARTS at the first delivery attempt refused with one of these
+reasons: interactive-prompt-active (an option list), composer-not-empty (a prompt or text in place of an
+empty composer), native-prompt-active (a permission prompt) or composer-not-ready:needs-input (a question
+that waits for input, e.g. AskUserQuestion). Each later attempt refused with one of them continues the hold.
+When the hold reaches 5 minutes, the inbox raises ONE alarm for it: an urgent "[purplemux alarm] the composer
+of <tab> is held by <an option list | a prompt or text in place of an empty composer | a permission prompt |
+a question that waits for input> for N min: "<the last line on screen>"; <n> lines stranded behind it …" line
+to the workspace's enabled orchestrator, or a push to the owner's devices when there is none, when the held
+tab is the orchestrator, or when the line cannot be routed. A hold ENDS at a delivery, a window deferral, or
+an attempt refused with any other composer-not-ready:<state> (busy, compacting, startup-prompt: the agent
+moved on). A line refused native-prompt-active is tried again on the next tick after the permission request
+clears, ready or not, so that attempt ends the hold; a needs-input refusal is tried again when the tab is
+ready. Two short prompts a backoff apart are two holds. A hold whose last held attempt is more than 10
+minutes old (twice N; the inbox backs a line off by up to 5 minutes) ends as well, so a hold whose lines
+were withdrawn or expired never alarms late. Every other outcome leaves the hold as it is. The next hold
+alarms again. purplemux never answers or dismisses the prompt. Text typed in the composer (a person's draft) is never copied into the alarm: it reads "(text typed
+in the composer; not copied)".
 
 GET /api/cli/inbox?workspaceId=WS[&all=1]   (CLI: inbox list -w WS [--all] [--counts])
   Read scope. Queued and held items targeting WS's tabs; all=1 adds delivered and dropped. counts covers
@@ -993,6 +1034,12 @@ note's receipt: routing status/reason, authorized sender/recipient, and its own 
 last refusal, held reason, and composer delivery time. It never includes the recipient's inbox.
 Queued notices are revalidated immediately before paste; terminal, legacy-policy-blocked, or stale
 recipient notices are dropped.
+A coordinator (its workspace's enabled orchestrator) gets one window-governed line per 10 minutes. When
+more than one recipient note line waits for it, the window types ONE line in their place (G2):
+  [purplemux notes] <n> notes wait for you behind the coordinator window: run purplemux note list --open
+  --to-me, then note show ID and note ack ID for each
+Each counted line passed its own revalidation, and each is delivered by that one line; a line refused
+there is not counted and waits for its own turn. A note's notices to its own sender are not counted.
 
 With fleet config notes.send-queue-receipt on (NR-1, ADR-0013 amendment), the receipt in the send answer,
 note show and note list --from-me also carries, while the notice waits to be typed:
@@ -1252,6 +1299,26 @@ Keys in use:
                each message not yet typed (queued, or held with no claim) queue-off, which blanks its body;
                set it off first when rolling back. An unreadable store reads off at the route and on at
                the inbox tick. Admin token only.
+  tab-send.allow.<tabId>
+               The tab's allow-list (G2, "your chat is not a relay"): none, or SENDER=LINE entries split by
+               commas. SENDER is WS/TAB, WS/* or a role the server knows: owner (a human session's note),
+               admin (the admin token), orchestrator (its workspace's enabled orchestrator), scrum-master
+               (the Portfolio Scrum Master's tab). LINE is a prefix of the first line, 1..40 characters,
+               or *; a leading fleet header ("FROM -> TO (cc X):" or "[FROM -> TO]:") is skipped before the
+               prefix is matched and measured. A WS/TAB or role entry matches only a launch-verified sender
+               (or the admin token, or the owner's browser session); a hook or session identity is the
+               caller's word and matches only a WS/* entry. It governs tab send and tab steer (the
+               content's first line), tab address (refused in block mode) and a note's recipient line (the
+               note's subject); a refused note is policyblocked "allow-list-refused: …" and its sender reads
+               that reason. A queued message and a note's line or reminder are judged again just before
+               they are typed, with the list and the mode in force then. purplemux's own notices pass: Mission Control answers, standing orders, resume,
+               watch, deploy, alarms, a note's notices to its sender, server notes and turn-end lines.
+               Written by the admin token, or by the tab itself with its launch-bound token
+               (purplemux tab allow TAB_ID --set LIST | --clear). Example: ws-pay1/tab-lead=STOP:,owner=*.
+  tab-send.allow-mode
+               off, warn (unset) or block (G2). warn logs each refusal the list would make and lets the send
+               through; block refuses it. An unreadable store, or a list that no longer parses, gates
+               nothing in any mode. Admin token only.
   tab-address  tab-address.lead-pair
                on (unset) or off (ADR-0050). tab-address off refuses every tab address lookup
                (address-disabled); tab-address.lead-pair off refuses only the lookup between two
@@ -2406,7 +2473,14 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Requires WS's own workspace token; the global token and allowedPeers cannot write.
   Body: { "events": [TMissionProducerEvent, ...] } (1..25 events, one atomic transaction)
   Response: { "events": [IMissionEvent, ...], "cursor": N, "replayed": boolean,
-              "humanInboxPolicy": { "version": 1, "legacyReviewPending": N, "guidance"?: string } }
+              "humanInboxPolicy": { "version": 1, "legacyReviewPending": N, "guidance"?: string },
+              "ownerCannotSee"?: [{ "itemId", "state": "candidate", "reason", "note" }] }
+  ownerCannotSee (G2): each item this batch opened as a candidate. The owner cannot see a candidate: it
+  reaches the owner's Needs you list once the workspace's orchestrator reviews it (attention.updated with a
+  humanReview that names a human need). When mission.opener.mode is block, that promotion must also pass the
+  owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) and carry an owner item
+  (an act with its proof, or a question with a party record that needs the owner), else it is refused
+  owner-gate-refused. The note says so. mission ask and mission events print each note on stderr.
 
   Start a run:
   {"events":[{"eventId":"evt-start-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",

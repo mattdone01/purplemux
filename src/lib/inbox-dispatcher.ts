@@ -1,7 +1,9 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
 import { checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
+import { HELD_SCREEN_REASONS, promptTextOf, type ComposerHoldTracker, type IComposerHoldAlarm, type TComposerHoldReading } from '@/lib/composer-hold-alarm';
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
 import {
+  awaitsDelivery,
   deferInState,
   deliverInState,
   dropForTabInState,
@@ -14,11 +16,13 @@ import {
   windowHeads,
   withdrawInState,
 } from '@/lib/inbox-store';
+import { renderMessageRefusedLine, renderNoteBacklogLine } from '@/lib/inbox-templates';
 import { claimMessageInState, holdClaimedMessagesInState, isUntypedMessage, refuseUntypedMessagesInState, unclaimMessageInState } from '@/lib/inbox-messages';
 import { createLogger } from '@/lib/logger';
 import { classifyWake } from '@/lib/wake-class';
 import type { TAgentDispatchPolicyCheck } from '@/lib/agent-dispatch-policy';
-import type { IInboxItem, IInboxState, TInboxKind } from '@/types/inbox';
+import type { TAllowVerdict } from '@/lib/tab-allowlist';
+import type { IInboxItem, IInboxMessage, IInboxState, TInboxKind } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 
@@ -83,14 +87,31 @@ export interface IInboxDispatcherDeps {
   pressEnter?: (sessionName: string) => Promise<void>;
   /** The fleet switch `tab-send.queue` (ADR-0050); off, every queued message is refused `queue-off`. Absent: on. */
   messageQueueEnabled?: () => Promise<boolean>;
+  /** G2 fault a: how long each tab's deliveries have read a held screen. Absent: no alarm. */
+  composerHold?: ComposerHoldTracker;
+  /** G2 fault a: raise the one alarm of a hold (the tab's orchestrator, else the owner push route). Best effort. */
+  alarmComposerHeld?: (alarm: IComposerHoldAlarm) => Promise<unknown>;
+  /**
+   * G2 (review r1, item 5): the target's allow-list, judged again on a queued message just before its claim, with the
+   * list and the mode in force then. Absent: nothing is judged here.
+   */
+  allowGate?: (item: IInboxItem & { message: IInboxMessage }) => Promise<TAllowVerdict>;
+  /**
+   * G2 (review r2, item 1): one purplemux line to the sender tab of a message the allow-list refused at the paste, since
+   * its last answer was `queued`. Best effort: a failure is logged, and the item's state still says `refused`.
+   */
+  tellSender?: (notice: { workspaceId: string; tabId: string; messageId: string; text: string }) => Promise<unknown>;
 }
 
 type TAttempt = (
-  | { outcome: 'delivered' }
-  | { outcome: 'refused'; reason: string }
+  /** `line`: the line typed when it is not the item's own; `covers`: other items that line delivered (G2 fault b). */
+  | { outcome: 'delivered'; line?: string; covers?: readonly string[] }
+  /** `prompt`: the last line the screen showed, when the refusal is a held screen (G2 fault a). */
+  | { outcome: 'refused'; reason: string; prompt?: string | null }
   | { outcome: 'held'; reason: string }
   | { outcome: 'dropped'; reason: string }
-  | { outcome: 'rejected'; reason: string }
+  /** `tellSender`: the line its sender gets (G2: a message the allow-list refused at the paste). */
+  | { outcome: 'rejected'; reason: string; tellSender?: { workspaceId: string; tabId: string; text: string } }
   | { outcome: 'withdrawn' }
   | { outcome: 'deferred'; until: number; reason: string }
 ) & { settle?: () => void | Promise<void> };
@@ -99,6 +120,8 @@ type TAttempt = (
 const DIGEST_FIRST_RETRY_MS = 10_000;
 
 const STATE_REFUSAL = 'composer-not-ready:';
+/** A native permission prompt (or AskUserQuestion) held the tab: its own refusal, read from the tab's status. */
+const NATIVE_PROMPT = 'native-prompt-active';
 
 /**
  * Delivers queued notices (ADR-0012): per target tab, one at a time, oldest
@@ -125,7 +148,12 @@ export class InboxDispatcher {
    * a busy tab, and on a turn end after its last attempt: Claude Code submits typed text that waited at its turn end.
    */
   private wake = (item: IInboxItem): boolean => {
-    const turnEndAt = this.deps.status(item.targetTabId)?.turnEnd?.at;
+    const status = this.deps.status(item.targetTabId);
+    // G2 (review r2, item 3): a permission prompt that cleared is read again on the next tick, ready or not, as a
+    // needs-input refusal is. One attempt ends the hold (a delivery, or the state it reads now), so two short prompts
+    // a backoff apart are two holds, never one long one. The refusal it records stops this wake from firing again.
+    if (item.lastRefusal === NATIVE_PROMPT && status && !status.permissionRequest) return true;
+    const turnEndAt = status?.turnEnd?.at;
     const turnEndedSince = typeof turnEndAt === 'number' && turnEndAt > (item.lastAttemptAt ?? 0);
     if (item.kind === 'message') {
       if (!isMessageReadyState(this.deps.status(item.targetTabId))) return false;
@@ -197,7 +225,7 @@ export class InboxDispatcher {
     try {
       await this.deps.mutate((state) => {
         switch (attempt.outcome) {
-          case 'delivered': return { state: deliverInState(state, item.id, now), value: null };
+          case 'delivered': return { state: [item.id, ...(attempt.covers ?? [])].reduce((next, id) => deliverInState(next, id, now), state), value: null };
           case 'held': return { state: holdInState(state, item.id, attempt.reason, now), value: null };
           case 'dropped': return { state: dropForTabInState(state, item.targetWorkspaceId, item.targetTabId, attempt.reason, now).state, value: null };
           case 'refused': return { state: refuseInState(state, item.id, attempt.reason, now), value: null };
@@ -213,14 +241,68 @@ export class InboxDispatcher {
       await attempt.settle?.();
     }
     if (attempt.outcome === 'delivered') {
-      log.info({ id: item.id, kind: item.kind, tabId: item.targetTabId }, 'inbox delivered');
+      log.info({ id: item.id, kind: item.kind, tabId: item.targetTabId, ...(attempt.covers?.length ? { covers: attempt.covers } : {}) }, 'inbox delivered');
       try {
-        this.deps.recordDelivered?.(item);
+        this.deps.recordDelivered?.(attempt.line ? { ...item, line: attempt.line } : item);
       } catch (err) {
         log.warn(`inbox delivery of ${item.id} not recorded: ${err instanceof Error ? err.message : err}`);
       }
     }
     else if (attempt.outcome !== 'refused' && attempt.outcome !== 'withdrawn' && attempt.outcome !== 'deferred') log.info({ id: item.id, tabId: item.targetTabId, ...attempt }, `inbox ${attempt.outcome}`);
+    if (attempt.outcome === 'rejected' && attempt.tellSender) await this.tellSender(item, attempt.tellSender);
+    await this.observeHold(item, attempt);
+  }
+
+  /**
+   * G2 fault a: a held refusal ({@link HELD_SCREEN_REASONS}) counts toward the tab's hold; a delivery, a window deferral
+   * (the screen read ready) or an agent that moved on (any other `composer-not-ready:*`) ends it; any other outcome read
+   * no screen and changes nothing. A hold with no held reading for 2N is stale and starts again.
+   */
+  private async observeHold(item: IInboxItem, attempt: TAttempt): Promise<void> {
+    const tracker = this.deps.composerHold;
+    if (!tracker) return;
+    let reading: TComposerHoldReading | null = null;
+    if (attempt.outcome === 'refused' && HELD_SCREEN_REASONS.has(attempt.reason)) {
+      reading = { heldScreen: true, reason: attempt.reason, prompt: attempt.prompt ?? null };
+    } else if (attempt.outcome === 'delivered' || attempt.outcome === 'deferred'
+      || (attempt.outcome === 'refused' && attempt.reason.startsWith(STATE_REFUSAL))) {
+      reading = { heldScreen: false };
+    }
+    if (!reading) return;
+    const firing = tracker.observe(item.targetWorkspaceId, item.targetTabId, reading);
+    if (!firing) return;
+    try {
+      const now = this.deps.now();
+      const stranded = await this.deps.mutate((state) => ({
+        state,
+        value: state.items.filter((i) => i.targetWorkspaceId === item.targetWorkspaceId && i.targetTabId === item.targetTabId && awaitsDelivery(i, now)).length,
+      }));
+      const tab = await this.deps.findTab(item.targetWorkspaceId, item.targetTabId).catch(() => null);
+      await this.deps.alarmComposerHeld?.({
+        ...firing, workspaceId: item.targetWorkspaceId, tabId: item.targetTabId, tabName: tab?.name || null, stranded,
+      });
+    } catch (err) {
+      log.warn(`composer-held alarm for ${item.targetTabId} failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  /** G2 (review r2, item 1): the one line to the sender of a refused message, once: the item is withdrawn with it. */
+  private async tellSender(item: IInboxItem, notice: { workspaceId: string; tabId: string; text: string }): Promise<void> {
+    try {
+      await this.deps.tellSender?.({ ...notice, messageId: item.id });
+    } catch (err) {
+      log.warn(`message ${item.id}: sender ${notice.workspaceId}/${notice.tabId} not told of the refusal: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  /**
+   * G2 fault a: the prompt text of a held refusal. A permission prompt or a `needs-input` state refuses before the pane
+   * is read, so the pane is read here for those; any other refusal reads nothing.
+   */
+  private async heldPrompt(reason: string, tab: ITab, captured: string | null): Promise<{ prompt?: string | null }> {
+    if (!HELD_SCREEN_REASONS.has(reason)) return {};
+    const screen = captured ?? await this.deps.capture(tab.sessionName).catch(() => null);
+    return { prompt: promptTextOf(tab.panelType, screen) };
   }
 
   private async missing(item: IInboxItem): Promise<TAttempt> {
@@ -266,9 +348,20 @@ export class InboxDispatcher {
         if (this.deps.halted(item.targetTabId)) return { outcome: 'refused', reason: 'usage-limit-halt' };
         const status = this.deps.status(item.targetTabId);
         const refusal = messageStateRefusal(status);
-        if (refusal) return { outcome: 'refused', reason: refusal };
-        const screen = readComposerScreen(current.panelType, await this.deps.capture(current.sessionName).catch(() => null));
-        if (!screen.ok) return { outcome: 'refused', reason: screen.reason };
+        if (refusal) return { outcome: 'refused', reason: refusal, ...(await this.heldPrompt(refusal, current, null)) };
+        const captured = await this.deps.capture(current.sessionName).catch(() => null);
+        const screen = readComposerScreen(current.panelType, captured);
+        if (!screen.ok) return { outcome: 'refused', reason: screen.reason, ...(await this.heldPrompt(screen.reason, current, captured)) };
+        const listed = await this.allowRefusal(item, message);
+        if (listed) {
+          // The sender's last answer was `queued`: it hears the refusal once. A sender that named no tab has none to tell.
+          const tell = message.fromTabId ? {
+            workspaceId: message.fromWorkspaceId,
+            tabId: message.fromTabId,
+            text: renderMessageRefusedLine({ messageId: item.id, targetWorkspaceId: item.targetWorkspaceId, targetTabId: item.targetTabId, refusal: listed.refusal }),
+          } : undefined;
+          return { outcome: 'rejected', reason: listed.reason, ...(tell ? { tellSender: tell } : {}) };
+        }
         const claimed = await this.deps.mutate((state) => {
           const result = claimMessageInState(state, item.id, this.deps.now());
           return { state: result.state, value: result.claimed };
@@ -298,6 +391,22 @@ export class InboxDispatcher {
     }
   }
 
+  /**
+   * G2: a queued message is judged again before its claim, as the list and the mode stand now; a refusal withdraws it
+   * `allow-list-refused: <measured>; allowed: <list>`, which the sender reads with `inbox show`. A gate that throws
+   * refuses nothing (decision G2-D3).
+   */
+  private async allowRefusal(item: IInboxItem, message: IInboxMessage): Promise<{ reason: string; refusal: string } | null> {
+    if (!this.deps.allowGate) return null;
+    try {
+      const verdict = await this.deps.allowGate({ ...item, message });
+      return verdict.outcome === 'refuse' ? { reason: `allow-list-refused: ${verdict.refusal.error}`, refusal: verdict.refusal.error } : null;
+    } catch (err) {
+      log.warn(`message ${item.id}: allow-list not applied: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
+  }
+
   private async attempt(item: IInboxItem): Promise<TAttempt> {
     if (item.kind === 'message') return this.attemptMessage(item);
     const found = await this.deps.findTab(item.targetWorkspaceId, item.targetTabId);
@@ -315,13 +424,14 @@ export class InboxDispatcher {
         const policy = await checkPolicy();
         if (!policy.ok) return { outcome: 'refused', reason: `policy:${policy.error ?? 'refused'}` };
         if (this.deps.halted(item.targetTabId)) return { outcome: 'refused', reason: 'usage-limit-halt' };
+        let captured: string | null = null;
         const readiness = await checkComposerReady({
           panelType: current.panelType,
           status: this.deps.status(item.targetTabId),
           waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
-          capture: () => this.deps.capture(current.sessionName),
+          capture: async () => (captured = await this.deps.capture(current.sessionName)),
         });
-        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason };
+        if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...(await this.heldPrompt(readiness.reason, current, captured)) };
         // F6 change 3: a coordinator's window, after readiness and before the still-queued check and the preflight, so
         // a deferral claims nothing (a mission row, a note lock) and spends no refusal budget (design ruling, change 2).
         const window = await this.governingWindow(item);
@@ -339,6 +449,9 @@ export class InboxDispatcher {
           value: state.items.find((i) => i.id === item.id)?.state === item.state,
         }));
         if (!stillWaiting) return { outcome: 'withdrawn' };
+        // G2 fault b: the other recipient notes queued for a coordinator are counted in one line, checked first so the
+        // head's preflight is the one that holds its lock through the record.
+        const covers = window ? await this.backlogCovers(item) : [];
         if (PREFLIGHT_KINDS.has(item.kind)) {
           const preflight = preflights().get(item.kind);
           // No owner listening yet (a boot before its runtime started): wait, within the bound.
@@ -352,21 +465,51 @@ export class InboxDispatcher {
           if (!verdict.ok) return { outcome: verdict.retry ? 'refused' : 'rejected', reason: `preflight:${verdict.reason}` };
           settle = verdict.settle;
         }
+        const line = covers.length ? renderNoteBacklogLine(countNotes([item, ...covers])) : item.line;
         try {
-          await this.deps.deliver(current.sessionName, item.line);
+          await this.deps.deliver(current.sessionName, line);
         } catch (err) {
           return { outcome: 'held', reason: `transport-uncertain:${err instanceof Error ? err.message : String(err)}` };
         }
         // Typed: the coordinator's next window counts from now, inside the lock the digest also takes.
         window?.claim(item.targetWorkspaceId, item.targetTabId);
         // No caller reads `submitted` here, so a stranded paste is held, never retried blind.
-        const pending = await this.deps.isPending(current.sessionName, item.line).catch(() => false);
-        return pending ? { outcome: 'held', reason: 'stranded-in-composer' } : { outcome: 'delivered' };
+        const pending = await this.deps.isPending(current.sessionName, line).catch(() => false);
+        if (pending) return { outcome: 'held', reason: 'stranded-in-composer' };
+        return covers.length ? { outcome: 'delivered', line, covers: covers.map((c) => c.id) } : { outcome: 'delivered' };
       });
     } catch (err) {
       result = { outcome: 'refused', reason: `dispatch-error:${err instanceof Error ? err.message : String(err)}` };
     }
     return settle ? { ...result, settle } : result;
+  }
+
+  /**
+   * G2 fault b: the other recipient note lines queued for the same coordinator tab, each passed by its own preflight.
+   * Each preflight is settled at once: a note acked between this check and the record is a delivered line it no
+   * longer needs, and the notes service reads an acked note's line as nothing. A refused one is left for its own turn.
+   */
+  private async backlogCovers(item: IInboxItem): Promise<IInboxItem[]> {
+    if (!isRecipientNoteNotice(item)) return [];
+    const preflight = preflights().get('note');
+    if (!preflight) return [];
+    const queued = await this.deps.mutate((state) => ({
+      state,
+      value: state.items.filter((other) => other.id !== item.id && other.state === 'queued' && isRecipientNoteNotice(other)
+        && other.targetWorkspaceId === item.targetWorkspaceId && other.targetTabId === item.targetTabId),
+    }));
+    const covers: IInboxItem[] = [];
+    for (const other of queued) {
+      try {
+        const verdict = await preflight(other);
+        if (!verdict.ok) continue;
+        await verdict.settle?.();
+        covers.push(other);
+      } catch {
+        // A preflight that throws leaves the note for its own attempt.
+      }
+    }
+    return covers;
   }
 
   /** The window that governs this item's target: a coordinator, and a kind that does not skip it. */
@@ -387,6 +530,14 @@ export class InboxDispatcher {
   }
 }
 
+/** A note line to its recipient (`delivered` or `reminder`), not a notice to a note's own sender. */
+const RECIPIENT_NOTE_KEY = /^note:(n-[A-Za-z0-9_-]{4,32}):(?:delivered|reminder):/;
+const isRecipientNoteNotice = (item: IInboxItem): boolean => item.kind === 'note' && RECIPIENT_NOTE_KEY.test(item.dedupeKey);
+
+/** How many notes the items name: a note's line and its reminder count once. */
+const countNotes = (items: readonly IInboxItem[]): number =>
+  new Set(items.map((i) => RECIPIENT_NOTE_KEY.exec(i.dedupeKey)?.[1] ?? i.id)).size;
+
 /** The states a message is typed in: a notice's, and a plain `busy` (ADR-0050). */
 const isMessageReadyState = (status: IClientTabStatusEntry | undefined): boolean =>
   !!status && (status.cliState === 'idle' || status.cliState === 'ready-for-review' || status.cliState === 'busy');
@@ -394,7 +545,7 @@ const isMessageReadyState = (status: IClientTabStatusEntry | undefined): boolean
 /** Why a message may not be typed now, from the tab's status alone; null when only the screen remains to read. */
 const messageStateRefusal = (status: IClientTabStatusEntry | undefined): string | null => {
   if (!status) return 'status-unavailable';
-  if (status.permissionRequest) return 'native-prompt-active';
+  if (status.permissionRequest) return NATIVE_PROMPT;
   if (status.startupPrompt) return `${STATE_REFUSAL}startup-prompt`;
   if (typeof status.compactingSince === 'number') return `${STATE_REFUSAL}compacting`;
   if (!isMessageReadyState(status)) return `${STATE_REFUSAL}${status.cliState}`;
@@ -422,6 +573,8 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
+  const { ComposerHoldTracker, defaultComposerHoldRouteDeps, raiseComposerHoldAlarm } = await import('@/lib/composer-hold-alarm');
+  const { defaultAllowGateDeps, gateSend, senderOfCaller } = await import('@/lib/tab-allowlist');
   const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { capturePaneAtWidth }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
     import('@/lib/tmux'),
@@ -467,6 +620,17 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     window: getCoordinatorWindow,
     pressEnter,
     messageQueueEnabled: messageQueueOn,
+    composerHold: new ComposerHoldTracker({ now: () => Date.now() }),
+    alarmComposerHeld: (alarm) => raiseComposerHoldAlarm(alarm, defaultComposerHoldRouteDeps()),
+    tellSender: ({ workspaceId, tabId, text }) => getStatusManager().routeTabEvent({ workspaceId, tabId, kind: 'message-refused', text, class: 'urgent' }),
+    allowGate: async (item) => {
+      const deps = defaultAllowGateDeps();
+      const { fromWorkspaceId, fromTabId, fromIdentity, body } = item.message;
+      return gateSend(deps, {
+        cls: 'tab-send', tabId: item.targetTabId, text: body,
+        sender: () => senderOfCaller(deps, { admin: false, workspaceId: fromWorkspaceId, tabId: fromTabId, identity: fromIdentity ?? 'none' }),
+      });
+    },
   };
 };
 

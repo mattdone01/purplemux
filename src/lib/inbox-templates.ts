@@ -284,4 +284,22 @@ export const renderNotePointerLine = (f: INoteFields): string => {
   return `[purplemux note ${id}] from ${from} at ${at}${what}: run purplemux note show ${id} now, then purplemux note ack ${id}`;
 };
 
+/**
+ * G2 fault b: the one line a coordinator's window types for notes that queued behind it, in place of one note per
+ * window. A count and the pull command only: the notes' own fields stay behind `note show`.
+ */
+export const renderNoteBacklogLine = (count: number): string => {
+  if (!Number.isSafeInteger(count) || count < 1) throw new InboxFieldError('a note backlog counts at least one note');
+  return `[purplemux notes] ${count} note${count === 1 ? '' : 's'} wait${count === 1 ? 's' : ''} for you behind the coordinator window: run purplemux note list --open --to-me, then note show ID and note ack ID for each`;
+};
+
+/**
+ * G2 (review r2, item 1): the one line a sender gets when the allow-list refuses its queued message at the paste. The
+ * sender last read `queued`; the line names the message, the target and the refusal (what was measured, what is
+ * allowed). The refusal text is the server's own, never the message body.
+ */
+export const renderMessageRefusedLine = (input: { messageId: string; targetWorkspaceId: string; targetTabId: string; refusal: string }): string =>
+  `[purplemux message ${input.messageId} refused] your queued tab send to ${input.targetWorkspaceId}/${input.targetTabId} was not typed: `
+  + `${input.refusal}. Do not resend it unchanged: send a listed line, or raise it with the tab's owner (inbox show ${input.messageId})`;
+
 export const INBOX_KINDS = Object.keys(TEMPLATES) as TInboxKind[];

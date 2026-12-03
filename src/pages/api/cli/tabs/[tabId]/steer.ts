@@ -6,6 +6,7 @@ import { TAB_NOT_FOUND_BODY, targetChangedBody } from '@/lib/cli-error';
 import { STEER_NO_REASON, decideSteerInterrupt, resolveSteerCaller } from '@/lib/steer-policy';
 import { parseRawFlag, rawRefusalText, terminalInputRefusal } from '@/lib/terminal-command-line';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
+import { defaultAllowGateDeps, gateSend, senderOfCaller } from '@/lib/tab-allowlist';
 
 /**
  * Correct a worker mid-turn. Unlike `send`, which waits for the agent to accept a turn, a steer can
@@ -16,6 +17,9 @@ import { appendCoordinationAudit } from '@/lib/coordination-audit';
  * interrupts by default, as before. The classification is advisory: every steer that interrupts
  * writes one `steer-interrupt` audit line, which is the record. A terminal target refuses
  * multi-line text unless `raw: true` (D30, `@/lib/terminal-command-line`).
+ *
+ * G2 (review r1, item 1): the target's allow-list governs a steer exactly as it governs `send`, after authorization and
+ * before anything is typed or interrupted. A refusal answers 403 `allow-list-refused`; warn mode logs and steers.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method !== 'POST') {
@@ -39,6 +43,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (raw === null) return res.status(400).json({ error: rawRefusalText(body.raw), code: 'invalid-request' });
 
   const steerCaller = await resolveSteerCaller(req, res);
+  const allowDeps = defaultAllowGateDeps();
+  const allow = await gateSend(allowDeps, {
+    cls: 'tab-send', tabId, text: content, sender: () => senderOfCaller(allowDeps, steerCaller.caller),
+  });
+  if (allow.outcome === 'refuse') return res.status(403).json(allow.refusal);
   const decision = decideSteerInterrupt(body, steerCaller.kind);
   if (!decision.ok) return res.status(400).json({ error: decision.error, code: decision.code });
 
