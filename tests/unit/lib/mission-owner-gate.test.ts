@@ -3,8 +3,12 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const logged = vi.hoisted(() => ({ warn: [] as string[] }));
 vi.mock('@/lib/logger', () => {
-  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  const logger = {
+    trace: () => {}, debug: () => {}, info: () => {}, warn: (line: unknown) => { logged.warn.push(String(line)); }, error: () => {}, fatal: () => {},
+    child: () => logger,
+  };
   return { createLogger: () => logger };
 });
 import type { ICaller } from '@/lib/caller';
@@ -60,6 +64,8 @@ describe('the two fleet config values', () => {
       home = vi.spyOn(os, 'homedir').mockReturnValue(directory);
       delete (globalThis as Record<string, unknown>).__ptFleetConfigLock;
       delete (globalThis as Record<string, unknown>).__ptOwnerGateLastRead;
+      delete (globalThis as Record<string, unknown>).__ptOwnerGateFallbackLogged;
+      logged.warn = [];
     });
     const breakConfig = () => {
       fs.mkdirSync(path.join(directory, '.purplemux'), { recursive: true });
@@ -86,6 +92,19 @@ describe('the two fleet config values', () => {
         mode: 'warn', ownerChat: null, recordsRoot: null, problems: [config.fallback],
         fallback: expect.stringMatching(/could not be read .* and was never read since the server started; the owner gate runs at warn with no owner chat bound$/),
       });
+    });
+
+    it('a config that stays unreadable logs its fallback once per episode; a good read ends the episode', async () => {
+      const { putValue } = await import('@/lib/fleet-config-http');
+      breakConfig();
+      for (let i = 0; i < 5; i += 1) await readOwnerGateConfig();
+      expect(logged.warn.filter((line) => line.includes('could not be read'))).toHaveLength(1);
+      fs.rmSync(path.join(directory, '.purplemux', 'fleet-config.json'));
+      await putValue(admin, OWNER_GATE_MODE_KEY, { value: 'block' }, authority);
+      expect((await readOwnerGateConfig()).fallback).toBeNull();
+      breakConfig();
+      for (let i = 0; i < 3; i += 1) expect((await readOwnerGateConfig()).fallback).toContain('mode block');
+      expect(logged.warn.filter((line) => line.includes('could not be read'))).toHaveLength(2);
     });
 
     it('an unreadable fleet config after a block read keeps block, the chat and the root, and the fallback says so', async () => {

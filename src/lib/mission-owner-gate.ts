@@ -140,6 +140,7 @@ export const ownerGateValueRefusal = (key: string, value: string): string | null
 
 const g = globalThis as unknown as {
   __ptOwnerGateLogged?: Set<string>;
+  __ptOwnerGateFallbackLogged?: string;
   __ptOwnerGateLastRead?: Pick<IOwnerGateConfig, 'mode' | 'ownerChat' | 'recordsRoot'>;
 };
 const logOnce = (line: string): void => {
@@ -163,6 +164,7 @@ export const readOwnerGateConfig = async (): Promise<IOwnerGateConfig> => {
     const problems = [mode.problem, chat.problem, root.problem].filter((p): p is string => p !== null);
     problems.forEach(logOnce);
     g.__ptOwnerGateLastRead = { mode: mode.mode, ownerChat: chat.ownerChat, recordsRoot: root.recordsRoot };
+    delete g.__ptOwnerGateFallbackLogged;
     return { ...g.__ptOwnerGateLastRead, problems, fallback: null };
   } catch (err) {
     const why = `the fleet config could not be read (${err instanceof Error ? err.message : String(err)})`;
@@ -170,7 +172,12 @@ export const readOwnerGateConfig = async (): Promise<IOwnerGateConfig> => {
     const fallback = last
       ? `${why}; the owner gate keeps its last read values: mode ${last.mode}`
       : `${why} and was never read since the server started; the owner gate runs at ${DEFAULT_OWNER_GATE_MODE} with no owner chat bound`;
-    log.warn(fallback);
+    // Once per fallback episode (until a read succeeds) and per distinct line, so a config that stays unreadable does
+    // not flood the log (review r2, 3); every finding still carries the fallback text.
+    if (g.__ptOwnerGateFallbackLogged !== fallback) {
+      g.__ptOwnerGateFallbackLogged = fallback;
+      log.warn(fallback);
+    }
     return { ...(last ?? { mode: DEFAULT_OWNER_GATE_MODE, ownerChat: null, recordsRoot: null }), problems: [fallback], fallback };
   }
 };

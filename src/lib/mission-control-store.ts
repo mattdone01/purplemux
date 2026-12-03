@@ -1807,12 +1807,13 @@ export class MissionControlStore {
         humanReview = null;
       }
       // A promotion opens the item for the owner: the gate checks it as it checks an item that opens. Any update of an
-      // item already open changes what the owner reads (its question, or at least its evidence, which names this
-      // event), so its sender is checked too (review r1, 1b).
+      // item already open that leaves it open changes what the owner reads (its question, or at least its evidence,
+      // which names this event), so its sender is checked too (review r1, 1b). A move back to candidate takes the item
+      // off the owner's list, so it is not gated (review r2, 1).
       const gate = item.state === 'candidate' && state === 'open'
         ? this.checkOwnerGate(event, item.id, ownerItem, authority.ownerGate, gateWarnings, event.workspaceId)
         : null;
-      if (item.state === 'open') this.checkOwnerSender(event, item.id, authority.ownerGate, gateWarnings);
+      if (item.state === 'open' && state === 'open') this.checkOwnerSender(event, item.id, authority.ownerGate, gateWarnings);
       const revision = item.revision + 1;
       const changes = diffMissionQuestions(previous, question, item.revision, revision);
       this.database.prepare(`UPDATE attention_items SET revision=?, state=?, question_json=?, evidence_json=?,

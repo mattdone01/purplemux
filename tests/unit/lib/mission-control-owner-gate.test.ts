@@ -221,6 +221,14 @@ describe('the owner gate on items for the owner (rule 5)', () => {
       expect(byChat).not.toHaveProperty('ownerGate');
     });
 
+    it('a move of an open item back to candidate (humanNeed none) takes it off the owner\'s list: not gated (review r2, 1)', async () => {
+      await ask(open('ev-1', 'item-1', ACT), CHAT);
+      const demote = { ...update('ev-d', 'item-1', 1, 'Send the funding file?'), payload: { ...question('item-1'), humanReview: { humanNeed: 'none', handling: 'The orchestrator handles it.', reviewerTabId: 'tab-orch' } } } as unknown as TMissionProducerEvent;
+      const result = await ask(demote, SEAT);
+      expect(result).not.toHaveProperty('ownerGate');
+      expect(itemOf('item-1')).toMatchObject({ state: 'candidate', revision: 2 });
+    });
+
     it('an update of an open item that keeps the question still names this event as evidence: gated too', async () => {
       await ask(open('ev-1', 'item-1', ACT), CHAT);
       const same = update('ev-u', 'item-1', 1, 'Send the funding file?');
