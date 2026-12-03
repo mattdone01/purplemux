@@ -493,6 +493,20 @@ export interface IMissionRunReboundPayload {
   actor: 'system:orchestration';
 }
 
+/**
+ * Payload of the server-authored `attention.reviewer-moved` event (fault c, 3 Dec): a rebind moved an open item's
+ * reviewer to the new orchestrator. Producers cannot send this type.
+ */
+export interface IMissionReviewerMovedPayload {
+  itemId: string;
+  /** A rebind's cause, or `resume`: a `run.resumed` moved the binding (review r1, finding 6). */
+  cause: TMissionRebindCause | 'resume';
+  fromTabId: string;
+  toTabId: string;
+  generation: number;
+  actor: 'system:orchestration';
+}
+
 export interface IMissionEventBase {
   eventId: string;
   schemaVersion: 1;
@@ -508,8 +522,8 @@ export type TMissionProducerEvent = IMissionEventBase & (
   | { type: 'run.resumed'; payload: { tabId: string; transferPendingAnswers: boolean } }
   | { type: 'progress.updated'; payload: { objective?: string; epic?: IMissionEpic | null; phase?: string | null; state?: 'running' | 'waiting'; nextStep?: string | null; storyCounts?: IMissionRun['storyCounts']; closeoutPending?: boolean } }
   | { type: 'run.finished'; payload: { state: 'completed' | 'cancelled'; summary: string; closeoutPending: boolean } }
-  | { type: 'attention.opened'; payload: IMissionQuestion & IMissionAttentionClassInput & { itemId: string; humanReview?: TMissionHumanReviewInput; followsUp?: string } }
-  | { type: 'attention.updated'; payload: IMissionQuestion & IMissionAttentionClassInput & { itemId: string; humanReview?: TMissionHumanReviewInput } }
+  | { type: 'attention.opened'; payload: IMissionQuestion & IMissionAttentionClassInput & { itemId: string; humanReview?: TMissionHumanReviewInput; followsUp?: string; ownerItem?: unknown } }
+  | { type: 'attention.updated'; payload: IMissionQuestion & IMissionAttentionClassInput & { itemId: string; humanReview?: TMissionHumanReviewInput; ownerItem?: unknown } }
   | { type: 'attention.resolved'; payload: { itemId: string; resolution: string } }
   | { type: 'attention.cancelled'; payload: { itemId: string; reason: string } }
   | { type: 'answer.acknowledged'; payload: { answerId: string } }

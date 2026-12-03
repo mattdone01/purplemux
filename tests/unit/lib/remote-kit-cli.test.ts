@@ -16,7 +16,8 @@ import {
   remoteKitProbeLines,
 } from '@/lib/remote-kit';
 
-// Story 36: the remote kit shipped bin/cli.js alone, while cli.js requires ./curator-spot-check-event.js at load, so
+// Story 36: the remote kit shipped bin/cli.js alone, while cli.js requires a sibling module (then ./curator-spot-check-event.js,
+// now ./mission-owner-item.js) at load, so
 // every remote `purplemux` command (`note list` first) died with MODULE_NOT_FOUND.
 
 const BIN = path.resolve('bin');
@@ -31,7 +32,7 @@ describe('the remote kit\'s CLI modules (story 36)', () => {
 
   it('takes bin/cli.js and every local module it requires, transitively', async () => {
     const modules = await readRemoteCliModules(readBin);
-    expect(Object.keys(modules ?? {}).sort()).toEqual(['cli.js', 'curator-spot-check-event.js']);
+    expect(Object.keys(modules ?? {}).sort()).toEqual(['cli.js', 'mission-owner-item.js']);
     expect(await readRemoteCliModules(async (name) => (name === 'cli.js' ? readBin(name) : Promise.reject(new Error('ENOENT'))))).toBeNull();
     expect(await readRemoteCliModules(async () => Promise.reject(new Error('ENOENT')))).toBeNull();
   });
@@ -39,7 +40,7 @@ describe('the remote kit\'s CLI modules (story 36)', () => {
   it('writes each module under bin/, and the kit\'s CLI loads from a bare directory', async () => {
     const cli = await readRemoteCliModules(readBin);
     const files = remoteKitFiles({ tmuxConf: '', cli, prompt: null });
-    expect(files.map((file) => file.path)).toEqual(expect.arrayContaining(['bin/cli.js', 'bin/curator-spot-check-event.js', 'bin/purplemux']));
+    expect(files.map((file) => file.path)).toEqual(expect.arrayContaining(['bin/cli.js', 'bin/mission-owner-item.js', 'bin/purplemux']));
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-kit-cli-'));
     try {
       for (const file of files.filter((f) => f.path.startsWith('bin/'))) {
@@ -135,11 +136,11 @@ describe('the remote kit probe (harness-flow-loop-2 story 12)', () => {
   it.each(BOUNDS)('a module missing on the host (%s): exit 18 before the rest of the script, naming the module', async (bound) => {
     const scratch = await scratchKit(await readRemoteCliModules(readBin));
     try {
-      await fs.rm(path.join(scratch.kit, 'bin/curator-spot-check-event.js'));
+      await fs.rm(path.join(scratch.kit, 'bin/mission-owner-item.js'));
       const result = runProbe(scratch, bound);
       expect(result.status).toBe(REMOTE_KIT_BROKEN_EXIT);
       expect(result.stdout).toBe('');
-      expect(remoteKitProbeFailureLine(result.stderr)).toBe("Error: Cannot find module './curator-spot-check-event.js'");
+      expect(remoteKitProbeFailureLine(result.stderr)).toBe("Error: Cannot find module './mission-owner-item.js'");
     } finally {
       await fs.rm(scratch.home, { recursive: true, force: true });
     }
@@ -223,7 +224,7 @@ describe('the remote kit probe (harness-flow-loop-2 story 12)', () => {
     const probe = lines.findIndex((l) => l.startsWith('pmux_probe_rc=0;'));
     const lastProbe = lines.findIndex((l) => l.startsWith('case "$pmux_probe_rc" in'));
     expect(probe).toBe(lastPut + 1);
-    expect(lines[probe + 1]).toContain('pmux-kit-probe "$d" "$d/bin/cli.js" "$d/bin/curator-spot-check-event.js" </dev/null >/dev/null 2>"$pmux_probe_out"');
+    expect(lines[probe + 1]).toContain('pmux-kit-probe "$d" "$d/bin/cli.js" "$d/bin/mission-owner-item.js" </dev/null >/dev/null 2>"$pmux_probe_out"');
     expect(lastProbe).toBe(probe + 3);
     expect(lastProbe).toBeLessThan(lines.findIndex((l) => l.startsWith('if command -v python3')));
     expect(lastProbe).toBeLessThan(lines.findIndex((l) => l.includes("'new-session'")));
@@ -236,7 +237,7 @@ describe('the remote kit probe (harness-flow-loop-2 story 12)', () => {
     const cli = await readRemoteCliModules(readBin);
     const files = remoteKitFiles({ tmuxConf: 'set -g status off', cli, workspaceId: 'ws-r', prompt: 'p', tabEnv: { tabId: 't', content: 'PMUX_TAB_TOKEN=x' } });
     const script = buildRemoteKitProbeScript(files);
-    expect([...script.matchAll(/^put '([^']+)'/gm)].map((m) => m[1])).toEqual(['bin/cli.js', 'bin/curator-spot-check-event.js', 'bin/purplemux']);
+    expect([...script.matchAll(/^put '([^']+)'/gm)].map((m) => m[1])).toEqual(['bin/cli.js', 'bin/mission-owner-item.js', 'bin/purplemux']);
     expect(script).not.toMatch(/new-session|has-session|tmux|PMUX_TAB_TOKEN/);
     expect(() => buildRemoteKitProbeScript(remoteKitFiles({ tmuxConf: '', cli: null, prompt: null })))
       .toThrow("a remote kit probe needs the kit's CLI: missing=[bin/cli.js, bin/purplemux]");

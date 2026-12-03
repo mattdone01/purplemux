@@ -463,6 +463,40 @@ describe('stop classification (ADR-0018)', () => {
       expect(sentTo(paste, 'tmux-worker')[0]).toContain('owner push dispatched, delivery not confirmed');
     });
 
+    // Rule 5, block mode: only the owner's chat opens an item for the owner. A refused line takes neither fallback: the
+    // orchestrator is not told to open it and the owner gets no push; the asker hears what was measured and expected.
+    const GATE_FINDING = {
+      rule: 'sender' as const, itemId: ID, measured: 'sender worker in ws-1 (hook identity)',
+      expected: "the owner's chat tab-chat in ws-own (mission.opener.owner-chat)", message: 'REFUSED item',
+    };
+    const gateRefusal = `[needs-decision] item-not-opened: owner-gate-refused. Your NEEDS-DECISION line opened no Mission Control item, and nobody was told: only the owner's chat opens an item for the owner (rule 5). Measured: ${GATE_FINDING.measured}. Expected: ${GATE_FINDING.expected}. Take the question to your lead or a party; the owner's chat asks the owner. Its id would be ${ID}.`;
+
+    it('owner gate (block): the worker hears the refusal, the orchestrator hears it is not in Mission Control, and nobody opens or pushes it', async () => {
+      needsDecision.open.mockResolvedValueOnce({ opened: false, reason: 'owner-gate-refused', itemId: ID, finding: GATE_FINDING });
+      const { manager, paste } = await managerWithPaste();
+      const line = 'NEEDS-DECISION: Ship it?';
+      manager.registerTab('worker', worker('claude-code', await writeLines('claude/nd-gate.jsonl', [claudeEnd(`Ok.\n\n${line}`)])));
+      manager.updateTabFromHook('tmux-worker', 'stop');
+      await waitFor(() => expect(paste).toHaveBeenCalledTimes(2));
+      expect(sentTo(paste, 'tmux-worker')).toEqual([gateRefusal]);
+      const nudge = sentTo(paste, 'tmux-root')[0];
+      expect(nudge).toContain(`[no MC item: refused by the owner gate (only the owner's chat opens an item for the owner): ${GATE_FINDING.measured}; expected ${GATE_FINDING.expected}. The owner has not been told.]`);
+      expect(nudge).not.toContain('open it yourself');
+      expect(pushes()).toEqual([]);
+    });
+
+    it('owner gate (block): an orchestrator refused by the gate gets no owner push either', async () => {
+      const ws = { id: 'ws-1', name: 'ws', directories: [mockHome.value], orchestration: { enabled: true, orchestratorTabId: 'worker' } };
+      workspaceStore.getWorkspaceByIdCached.mockResolvedValue(ws);
+      needsDecision.open.mockResolvedValueOnce({ opened: false, reason: 'owner-gate-refused', itemId: ID, finding: GATE_FINDING });
+      const { manager, paste } = await managerWithPaste();
+      manager.registerTab('worker', worker('claude-code', await writeLines('claude/nd-gate2.jsonl', [claudeEnd('Ok.\n\nNEEDS-DECISION: Ship it?')])));
+      manager.updateTabFromHook('tmux-worker', 'stop');
+      await waitFor(() => expect(paste).toHaveBeenCalledTimes(1));
+      expect(paste).toHaveBeenCalledWith('tmux-worker', gateRefusal);
+      expect(pushes()).toEqual([]);
+    });
+
     const askerIsOrchestrator = () => {
       const ws = { id: 'ws-1', name: 'ws', directories: [mockHome.value], orchestration: { enabled: true, orchestratorTabId: 'worker' } };
       workspaceStore.getWorkspaceByIdCached.mockResolvedValue(ws);

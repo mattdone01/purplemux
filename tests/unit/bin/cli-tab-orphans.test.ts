@@ -91,6 +91,27 @@ describe('purplemux tab orphans', { timeout: 30_000 }, () => {
     expect(result.stdout).toContain('  refused pid 302 claude duplicate-agent tab tab-aaaa (held-by-session)');
   });
 
+  it('--reap prints each judged session of a deleted workspace before the processes (G3)', async () => {
+    reply = { status: 200, body: { hosts: [{ host: 'local', status: 'ok', orphans: [], reapedSessions: [
+      { session: 'pt-ws-lxdAlh-pane-q1-tab-emuZG_', workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'closed', killed: [401], survivors: [] },
+      { session: 'pt-ws-live-pane-q2-tab-x', workspaceId: 'ws-live', tabId: 'tab-x', outcome: 'refused', refusal: 'workspace-live' },
+      { session: 'pt-ws-gone-pane-q3-tab-y', workspaceId: 'ws-gone', tabId: 'tab-y', outcome: 'refused', refusal: 'workspace-unrecorded',
+        reason: 'ws-gone is not in the workspace store and no recorded delete names it' },
+    ], reaped: [
+      { pid: 401, comm: 'bash', tabId: 'tab-emuZG_', kind: 'unowned-tab', outcome: 'killed' },
+    ] }] } };
+    const result = await cli(['tab', 'orphans', '--reap']);
+    expect(result.code).toBe(0);
+    expect(result.stdout.split('\n')).toEqual([
+      'local: 0 orphans',
+      '  closed session pt-ws-lxdAlh-pane-q1-tab-emuZG_ workspace ws-lxdAlh killed 401',
+      '  refused session pt-ws-live-pane-q2-tab-x workspace ws-live (workspace-live)',
+      '  refused session pt-ws-gone-pane-q3-tab-y workspace ws-gone (workspace-unrecorded: ws-gone is not in the workspace store and no recorded delete names it)',
+      '  killed pid 401 bash unowned-tab tab tab-emuZG_',
+      '',
+    ]);
+  });
+
   it('a host whose pane tree was not read says so, and that nothing there is reaped', async () => {
     reply = { status: 200, body: { hosts: [{ host: 'host-a', status: 'ok', tree: { complete: false, reason: 'tmux failed' }, orphans: [] }] } };
     const result = await cli(['tab', 'orphans', '--host', 'host-a']);

@@ -270,6 +270,63 @@ describe('the server opens the item (story 14 AC 4)', () => {
     expect(await openNeedsDecisionItem(deps, stop({ line: 'DONE: fine' }))).toEqual({ opened: false, reason: 'not-needs-decision' });
   });
 
+  // Rule 5: the end line opens an item for the owner only from the owner's chat. Block refuses with no fallback; warn
+  // logs the would-refuse and the line takes its route as before; off checks nothing.
+  describe('the owner gate on the end line (rule 5)', () => {
+    const CHAT = { workspaceId: 'ws-a', tabId: 'tab-chat' };
+    const gated = async (mode: 'off' | 'warn' | 'block', ownerChat: typeof CHAT | null = CHAT) =>
+      ({ ...(await needsDecisionDeps()), ownerGate: async () => ({ mode, ownerChat }) });
+
+    it('block: a seat\'s line opens nothing, records no reservation, and says what it measured beside what it expected', async () => {
+      startRun();
+      const deps = await gated('block');
+      const recordLine = vi.fn();
+      const { itemId } = needsDecisionItemId(stop());
+      const outcome = await openNeedsDecisionItem({ ...deps, recordLine }, stop());
+      expect(outcome).toEqual({
+        opened: false, reason: 'owner-gate-refused', itemId,
+        finding: expect.objectContaining({
+          rule: 'sender', measured: 'sender tab-w in ws-a (transcript identity)', expected: "the owner's chat tab-chat in ws-a (mission.opener.owner-chat)",
+        }),
+      });
+      expect(items()).toEqual([]);
+      expect(recordLine).not.toHaveBeenCalled();
+      const notice = needsDecisionItemNotice(outcome, false)!;
+      expect(needsDecisionAskerNotice(notice)).toBe(`[needs-decision] item-not-opened: owner-gate-refused. Your NEEDS-DECISION line opened no Mission Control item, and nobody was told: only the owner's chat opens an item for the owner (rule 5). Measured: sender tab-w in ws-a (transcript identity). Expected: the owner's chat tab-chat in ws-a (mission.opener.owner-chat). Take the question to your lead or a party; the owner's chat asks the owner. Its id would be ${itemId}.`);
+    });
+
+    it('block: refused before the no-orchestrator fallback, so no route reaches the owner', async () => {
+      live.orchestratorTabId = null;
+      expect(await openNeedsDecisionItem(await gated('block'), stop())).toMatchObject({ opened: false, reason: 'owner-gate-refused' });
+    });
+
+    it('block: with no owner chat bound, every line is refused and the refusal says none is bound', async () => {
+      startRun();
+      expect(await openNeedsDecisionItem(await gated('block', null), stop({ tabId: 'tab-chat' }))).toMatchObject({
+        reason: 'owner-gate-refused', finding: { expected: "the owner's chat, and none is bound: set mission.opener.owner-chat to <workspaceId>/<tabId>" },
+      });
+    });
+
+    it('block: the owner chat\'s own line opens its item', async () => {
+      startRun();
+      expect(await openNeedsDecisionItem(await gated('block'), stop({ tabId: 'tab-chat' }))).toMatchObject({ opened: true, runId: 'run-a' });
+      expect(items()).toHaveLength(1);
+    });
+
+    it.each(['warn', 'off'] as const)('%s: a seat\'s line opens its item as before', async (mode) => {
+      startRun();
+      expect(await openNeedsDecisionItem(await gated(mode), stop())).toMatchObject({ opened: true, runId: 'run-a' });
+      expect(items()).toHaveLength(1);
+    });
+
+    it('block: a repeat of a line whose item is already open still names that item (the gate stops only a new item)', async () => {
+      startRun();
+      const first = await openNeedsDecisionItem(await gated('warn'), stop());
+      expect(await openNeedsDecisionItem(await gated('block'), stop({ stopSeq: 8 })))
+        .toEqual({ opened: false, reason: 'already-open', itemId: (first as { itemId: string }).itemId });
+    });
+  });
+
   it('states the fallback reason in the item when a reportsTo tab\'s question reaches the owner (D28 review r1, 1)', async () => {
     startRun();
     const reason = 'reports-to target unavailable: tab-lead is gone or halted, and no live orchestrator can take it';
@@ -648,6 +705,40 @@ describe('one item per question (story PM-2, D50 and D51)', () => {
     vi.useRealTimers();
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Review G1 r1, finding 1a: a revise changes the question of an item open for the owner, so the sender rule runs.
+  describe('the owner gate on a revise (review G1 r1, finding 1a)', () => {
+    const CHAT = { workspaceId: 'ws-a', tabId: 'tab-chat' };
+    const gated = async (mode: 'warn' | 'block', fallback: string | null = null) =>
+      ({ ...(await needsDecisionDeps()), ownerGate: async () => ({ mode, ownerChat: CHAT, fallback }) });
+
+    it('block: a seat\'s reword of its open item revises nothing, and says what it measured', async () => {
+      const first = await ask(LINE, {}, await gated('warn'));
+      const itemId = idOf(first);
+      const refused = await ask(REWORD, {}, await gated('block'));
+      expect(refused).toEqual({
+        opened: false, reason: 'owner-gate-refused', itemId,
+        finding: expect.objectContaining({ rule: 'sender', itemId, measured: 'sender tab-w in ws-a (transcript identity)' }),
+      });
+      expect(items()).toEqual([expect.objectContaining({ id: itemId, revision: 1 })]);
+    });
+
+    it('block under a fallback config: the refusal says the gate kept its last read values', async () => {
+      idOf(await ask(LINE, {}, await gated('warn')));
+      const refused = await ask(REWORD, {}, await gated('block', 'the fleet config could not be read (x); the owner gate keeps its last read values: mode block'));
+      expect(refused).toMatchObject({ reason: 'owner-gate-refused', finding: { message: expect.stringMatching(/\[the fleet config could not be read \(x\); .*mode block\]$/) } });
+    });
+
+    it('warn: the reword revises as before (the would-refuse is logged)', async () => {
+      const itemId = idOf(await ask(LINE, {}, await gated('warn')));
+      expect(await ask(REWORD, {}, await gated('warn'))).toMatchObject({ opened: false, reason: 'revised', itemId, revision: 2 });
+    });
+
+    it('block: the owner chat\'s own reword revises its item', async () => {
+      const itemId = idOf(await ask(LINE, { tabId: 'tab-chat' }, await gated('block')));
+      expect(await ask(REWORD, { tabId: 'tab-chat' }, await gated('block'))).toMatchObject({ opened: false, reason: 'revised', itemId, revision: 2 });
+    });
   });
 
   it('a reword while open revises the item: attention.updated with the new text and a revision bump; no second item', async () => {

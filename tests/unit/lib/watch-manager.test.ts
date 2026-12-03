@@ -3,7 +3,10 @@ import type { ICaller } from '@/lib/caller';
 import type { IEnqueueRequest } from '@/lib/inbox-store';
 import { renderInboxLine } from '@/lib/inbox-templates';
 import { RESUME_MARGIN_MS, RESUME_STAGGER_MS, WatchManager, classifyGhError, settleChecks, type IWatchDeps, type TGhResult } from '@/lib/watch-manager';
-import { WATCH_DEFAULT_TTL_S, WATCH_GITHUB_CAP, WATCH_TAB_CAP, WatchError, checkSpec, isDue } from '@/lib/watch-store';
+import {
+  WATCH_DEFAULT_TTL_S, WATCH_GITHUB_CAP, WATCH_GITHUB_TAB_SHARE, WATCH_TAB_CAP, WatchError, checkSpec, isDue, parseWatchShareMode,
+  type TWatchShareMode,
+} from '@/lib/watch-store';
 import type { IInboxItem } from '@/types/inbox';
 import type { IWatchesState } from '@/types/watch';
 
@@ -49,7 +52,7 @@ class Fakes {
    * merged PR reads MERGED. `checks` is the head's rollup: check runs as [status, conclusion], commit statuses, and
    * `next` a cursor when another page follows; `oid` is the commit the rollup belongs to (the head by default).
    */
-  pull(merged: boolean, state: string, head: string, checks?: { runs?: Array<[string, string | null]>; statuses?: string[]; next?: string; oid?: string }): TGhResult {
+  pull(merged: boolean, state: string, head: string, checks?: { runs?: Array<[string, string | null]>; statuses?: string[]; next?: string; oid?: string }, closer?: string | null): TGhResult {
     const nodes = [
       ...(checks?.runs ?? []).map(([status, conclusion]) => ({ __typename: 'CheckRun', status, conclusion })),
       ...(checks?.statuses ?? []).map((st) => ({ __typename: 'StatusContext', state: st })),
@@ -57,6 +60,7 @@ class Fakes {
     const rollup = checks ? { contexts: { pageInfo: { hasNextPage: checks.next !== undefined, endCursor: checks.next ?? null }, nodes } } : null;
     return { ok: true, stdout: JSON.stringify({ data: { repository: { pullRequest: {
       merged, state: merged ? 'MERGED' : state.toUpperCase(), headRefOid: head,
+      timelineItems: { nodes: closer === undefined ? [] : [{ actor: closer === null ? null : { login: closer } }] },
       commits: { nodes: [{ commit: { oid: checks?.oid ?? head, statusCheckRollup: rollup } }] },
     } } } }) };
   }
@@ -770,5 +774,177 @@ describe('watch spec and GitHub parsing', () => {
     expect(classifyGhError(e({}), 'gh: Resource not accessible by integration (HTTP 403)')).toBe('http-403');
     expect(classifyGhError(e({}), 'To get started with GitHub CLI, please run:  gh auth login')).toBe('auth');
     expect(classifyGhError(e({}), 'something else')).toBe('other');
+  });
+});
+
+describe('a pr watch ends when its PR merges or closes (G3)', () => {
+  let f: Fakes;
+  let m: WatchManager;
+  beforeEach(() => {
+    f = new Fakes();
+    m = new WatchManager(f.deps());
+  });
+  const tickAt = async (minutes: number) => {
+    f.now += minutes * MIN;
+    await m.tick();
+  };
+
+  it('a head-moved watch on a PR that merges ends with one MERGED line naming the sha, never waiting for expiry', async () => {
+    f.answer('number=11', f.pull(false, 'open', SHA_A), f.pull(true, 'closed', SHA_A));
+    const w = await m.create(B, { kind: 'pr', target: 'o/r#11', until: 'head-moved' });
+    await tickAt(2);
+    expect(f.sent.map((s) => s.line)).toEqual([`[purplemux watch ${w.id}] o/r#11 is MERGED (aaaaaaaa) — watch cleared`]);
+    expect(f.state.watches).toEqual([]);
+    await tickAt(5);
+    expect(f.sent).toHaveLength(1);
+  });
+
+  it('a head-moved watch on a PR closed without a merge ends with one CLOSED line naming the closer', async () => {
+    f.answer('number=12', f.pull(false, 'open', SHA_A), f.pull(false, 'closed', SHA_A, undefined, 'octo-cat'));
+    const w = await m.create(B, { kind: 'pr', target: 'o/r#12', until: 'head-moved' });
+    await tickAt(2);
+    expect(f.sent.map((s) => s.line)).toEqual([`[purplemux watch ${w.id}] o/r#12 is CLOSED without a merge by octo-cat (aaaaaaaa) — watch cleared`]);
+    expect(f.state.watches).toEqual([]);
+  });
+
+  it('a closed notice with no closer GitHub names (a deleted account) still ends the watch, naming the sha only', async () => {
+    f.answer('number=13', f.pull(false, 'open', SHA_A), f.pull(false, 'closed', SHA_A, undefined, null));
+    await m.create(B, { kind: 'pr', target: 'o/r#13', until: 'head-moved' });
+    await tickAt(2);
+    expect(f.sent.map((s) => s.line)).toEqual([expect.stringMatching(/o\/r#13 is CLOSED without a merge \(aaaaaaaa\) — watch cleared$/)]);
+  });
+
+  it('a closer that is no GitHub login is dropped, never typed', async () => {
+    f.answer('number=14', f.pull(false, 'open', SHA_A), f.pull(false, 'closed', SHA_A, undefined, 'evil; rm -rf /'));
+    await m.create(B, { kind: 'pr', target: 'o/r#14', until: 'closed' });
+    await tickAt(2);
+    expect(f.sent.map((s) => s.line)).toEqual([expect.stringMatching(/o\/r#14 is CLOSED without a merge \(aaaaaaaa\)/)]);
+  });
+
+  it('a merged watch names a bot closer on a close, and the existing closed watch says MERGED for a merge', async () => {
+    f.answer('number=15', f.pull(false, 'open', SHA_A), f.pull(false, 'closed', SHA_A, undefined, 'dependabot[bot]'));
+    await m.create(B, { kind: 'pr', target: 'o/r#15', until: 'merged' });
+    await tickAt(2);
+    expect(f.sent.map((s) => s.line)).toEqual([expect.stringContaining('o/r#15 is CLOSED without a merge by dependabot[bot] (aaaaaaaa)')]);
+  });
+
+  it('a checks-settled watch on a PR that merged ends MERGED, reads no further check page, and sends no settled line', async () => {
+    f.answer('number=16', f.pull(false, 'open', SHA_A),
+      f.pull(true, 'closed', SHA_A, { runs: [['IN_PROGRESS', null]], next: 'c1' }));
+    await m.create(B, { kind: 'pr', target: 'o/r#16', until: 'checks-settled' });
+    const before = f.ghCalls.length;
+    await tickAt(2);
+    expect(f.ghCalls.length - before).toBe(1);
+    expect(f.sent.map((s) => s.line)).toEqual([expect.stringContaining('o/r#16 is MERGED (aaaaaaaa) — watch cleared')]);
+    expect(f.state.watches).toEqual([]);
+  });
+
+  it('a head-moved watch made on a PR already merged is reported on the first pass', async () => {
+    f.answer('number=17', f.pull(true, 'closed', SHA_A));
+    const w = await m.create(B, { kind: 'pr', target: 'o/r#17', until: 'head-moved' });
+    expect(w.lastCheckedAt).toBeNull();
+    await m.tick();
+    expect(f.sent.map((s) => s.line)).toEqual([expect.stringContaining('o/r#17 is MERGED (aaaaaaaa)')]);
+  });
+
+  it('an open PR keeps its head-moved watch: only the condition or the end fires', async () => {
+    f.answer('number=18', f.pull(false, 'open', SHA_A));
+    await m.create(B, { kind: 'pr', target: 'o/r#18', until: 'head-moved' });
+    await tickAt(2);
+    await tickAt(2);
+    expect(f.sent).toEqual([]);
+    expect(f.state.watches).toHaveLength(1);
+  });
+
+  it('a watch held by a tab of a deleted workspace is released by the next full pass (the release exists: hydrate)', async () => {
+    f.answer('number=19', f.pull(false, 'open', SHA_A));
+    f.live.add('ws-gone/tab-g');
+    await m.create(caller('ws-gone', 'tab-g'), { kind: 'pr', target: 'o/r#19', until: 'merged' });
+    f.live.delete('ws-gone/tab-g');
+    await m.tick();
+    expect(f.state.watches).toEqual([]);
+    expect(f.sent).toEqual([]);
+  });
+});
+
+describe('each tab a share of the host GitHub cap (G3)', () => {
+  let f: Fakes;
+  const managerIn = (mode: TWatchShareMode) => new WatchManager({ ...f.deps(), shareMode: async () => mode });
+  beforeEach(() => {
+    f = new Fakes();
+    f.answer('number=', f.pull(false, 'open', SHA_A));
+    logs.warn.length = 0;
+  });
+  const fillFromOthers = async (m: WatchManager, n: number) => {
+    for (let i = 0; i < n; i++) {
+      f.live.add(`ws-o/tab-o${i}`);
+      await m.create(caller('ws-o', `tab-o${i}`), { kind: 'pr', target: `o/r#${1000 + i}`, until: 'merged' });
+    }
+  };
+
+  it('block: a tab at its share is refused with its count, its share and the host count; no GitHub read is spent', async () => {
+    const m = managerIn('block');
+    await fillFromOthers(m, 10);
+    for (let i = 0; i < WATCH_GITHUB_TAB_SHARE; i++) await m.create(B, { kind: 'pr', target: `o/r#${i + 1}`, until: 'merged' });
+    const calls = f.ghCalls.length;
+    const err = await m.create(B, { kind: 'pr', target: 'o/r#99', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(WatchError);
+    expect((err as WatchError).code).toBe('watch-cap');
+    expect((err as WatchError).message).toContain(`this tab holds ${WATCH_GITHUB_TAB_SHARE} GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}, and the host holds ${10 + WATCH_GITHUB_TAB_SHARE} of ${WATCH_GITHUB_CAP}`);
+    expect(f.ghCalls).toHaveLength(calls);
+    // A lease watch is no GitHub watch: the share does not count it.
+    expect(await code(m.create(B, { kind: 'lease', target: 'merge:x/y', until: 'free' }))).toBe('none');
+  });
+
+  it('block: a tab under its share passes while the host is one short of the cap', async () => {
+    const m = managerIn('block');
+    // 59 watches from tabs that each hold at most their share.
+    for (let i = 0; i < WATCH_GITHUB_CAP - 1; i++) {
+      const tab = `tab-h${Math.floor(i / WATCH_GITHUB_TAB_SHARE)}`;
+      f.live.add(`ws-h/${tab}`);
+      await m.create(caller('ws-h', tab), { kind: 'pr', target: `o/r#${2000 + i}`, until: 'merged' });
+    }
+    expect(f.state.watches).toHaveLength(WATCH_GITHUB_CAP - 1);
+    expect(await code(m.create(B, { kind: 'pr', target: 'o/r#1', until: 'merged' }))).toBe('none');
+    // The host cap still holds, and its refusal names the same three numbers.
+    const err = await m.create(caller('ws-a', 'tab-a'), { kind: 'pr', target: 'o/r#2', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect((err as WatchError).message).toContain(`the host is at its GitHub watch cap: this tab holds 0 GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}, and the host holds ${WATCH_GITHUB_CAP} of ${WATCH_GITHUB_CAP}`);
+  });
+
+  it('warn: the tab past its share gets the watch, and the log names the refusal block would make', async () => {
+    const m = managerIn('warn');
+    for (let i = 0; i < WATCH_GITHUB_TAB_SHARE; i++) await m.create(B, { kind: 'pr', target: `o/r#${i + 1}`, until: 'merged' });
+    expect(logs.warn).toEqual([]);
+    expect(await code(m.create(B, { kind: 'pr', target: 'o/r#99', until: 'merged' }))).toBe('none');
+    expect(f.state.watches).toHaveLength(WATCH_GITHUB_TAB_SHARE + 1);
+    expect(logs.warn).toEqual([expect.stringContaining(`watch share gate (warn): would refuse: this tab holds ${WATCH_GITHUB_TAB_SHARE} GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}`)]);
+  });
+
+  it('off: no share refusal and no log; the tab cap and the host cap still hold', async () => {
+    const m = managerIn('off');
+    // The tab cap: a tab past its GitHub share takes GitHub watches up to WATCH_TAB_CAP, and the next is refused.
+    for (let i = 0; i < WATCH_TAB_CAP; i++) await m.create(B, { kind: 'pr', target: `o/r#${i + 1}`, until: 'merged' });
+    expect(f.state.watches).toHaveLength(WATCH_TAB_CAP);
+    const tabCap = await m.create(B, { kind: 'pr', target: 'o/r#999', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect((tabCap as WatchError).message).toBe(`this tab holds ${WATCH_TAB_CAP} watches; the cap is ${WATCH_TAB_CAP}`);
+    // The host cap: another tab fills the host to WATCH_GITHUB_CAP, and a third tab with none is refused.
+    f.live.add('ws-o/tab-o');
+    for (let i = 0; i < WATCH_GITHUB_CAP - WATCH_TAB_CAP; i++) {
+      await m.create(caller('ws-o', 'tab-o'), { kind: 'pr', target: `o/r#${500 + i}`, until: 'merged' });
+    }
+    expect(f.state.watches).toHaveLength(WATCH_GITHUB_CAP);
+    const hostCap = await m.create(caller('ws-a', 'tab-a'), { kind: 'pr', target: 'o/r#998', until: 'merged' }).then(() => null, (e: unknown) => e);
+    expect((hostCap as WatchError).code).toBe('watch-cap');
+    expect((hostCap as WatchError).message).toContain(`the host is at its GitHub watch cap: this tab holds 0 GitHub watches, its share is ${WATCH_GITHUB_TAB_SHARE}, and the host holds ${WATCH_GITHUB_CAP} of ${WATCH_GITHUB_CAP}`);
+    expect(logs.warn).toEqual([]);
+  });
+
+  it('the mode is read from the fleet value: off, warn and block as given, anything else or absent is warn', () => {
+    expect(parseWatchShareMode('off')).toBe('off');
+    expect(parseWatchShareMode('block')).toBe('block');
+    expect(parseWatchShareMode('warn')).toBe('warn');
+    expect(parseWatchShareMode('BLOCK')).toBe('warn');
+    expect(parseWatchShareMode(null)).toBe('warn');
+    expect(parseWatchShareMode(undefined)).toBe('warn');
   });
 });

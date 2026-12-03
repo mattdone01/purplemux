@@ -1,3 +1,4 @@
+import type { IOwnerGateFinding } from '@/lib/mission-owner-gate';
 import type {
   IMissionAttentionItem,
   IMissionEventDefect,
@@ -15,6 +16,8 @@ export type TMissionErrorCode =
   | 'conflict'
   /** A second open item for one NEEDS-DECISION line (`nd-<lineKey>`, ADR-0041 §2): `current` is the open one. */
   | 'already-open'
+  /** The owner gate in block mode (rule 5): `detail.ownerGate` names each rule, what it measured and what it expected. */
+  | 'owner-gate-refused'
   | 'storage-unavailable';
 
 const MISSION_CONTROL_ERROR_BRAND = Symbol.for('purplemux.mission-control-error');
@@ -26,6 +29,7 @@ const ERROR_STATUS: Record<TMissionErrorCode, number> = {
   'not-found': 404,
   conflict: 409,
   'already-open': 409,
+  'owner-gate-refused': 403,
   'storage-unavailable': 503,
 };
 
@@ -54,6 +58,8 @@ export interface IMissionErrorDetail {
   changes?: IMissionQuestionChanges;
   /** Why a follow-up was refused (ADR-0037 amendment D2): the 409 body's `followsUp`. */
   followsUp?: IMissionFollowUpRefusal;
+  /** Each owner-gate rule the item broke (rule 5). */
+  ownerGate?: IOwnerGateFinding[];
 }
 
 export class MissionControlError extends Error {

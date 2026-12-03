@@ -31,6 +31,8 @@ import {
   type TDirectoryStat,
 } from '@/lib/path-safety';
 import { removeWorkspaceClaudeHome } from '@/lib/workspace-home';
+import { closeWorkspaceSessions } from '@/lib/workspace-sessions';
+import { readWorkspaceDeletionsStrict, recordWorkspaceDeletion } from '@/lib/workspace-deletions';
 import { revokeWorkspaceToken } from '@/lib/workspace-token';
 import { revokeWorkspaceTabTokens } from '@/lib/tab-token';
 import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevision, type TOrchestrationPatch } from '@/lib/orchestration-contract';
@@ -147,6 +149,32 @@ const readWorkspacesFile = async (): Promise<IWorkspacesData | null> => {
     } catch {}
     return null;
   }
+};
+
+/** The store could not be read or parsed: a write would start from an empty state and erase it (G3 r1 #2). */
+export class WorkspaceStoreUnreadableError extends Error {
+  readonly code = 'workspace-store-unreadable' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceStoreUnreadableError';
+  }
+}
+
+/**
+ * The store for a read-modify-write. A missing file is the empty state; any other read error, or a file that does not
+ * parse, throws WorkspaceStoreUnreadableError. `readWorkspacesFile` answers null for both, and a writer that took that
+ * null for an empty store would replace every workspace with the one it adds or keep none.
+ */
+const readWorkspacesForWrite = async (): Promise<IWorkspacesData> => {
+  try {
+    await fs.access(WORKSPACES_FILE);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyState();
+    throw new WorkspaceStoreUnreadableError(`${WORKSPACES_FILE} unreadable: ${err instanceof Error ? err.message : err}; nothing is written`);
+  }
+  const data = await readWorkspacesFile();
+  if (!data) throw new WorkspaceStoreUnreadableError(`${WORKSPACES_FILE} could not be read or parsed; nothing is written`);
+  return data;
 };
 
 /**
@@ -440,7 +468,7 @@ export const createWorkspace = async (
   options?: ICreateWorkspaceOptions,
 ): Promise<IWorkspace> =>
   withLock(async () => {
-    const data = (await readWorkspacesFile()) ?? emptyState();
+    const data = await readWorkspacesForWrite();
 
     const taken = options?.uniqueName && name?.trim() ? data.workspaces.find((w) => sameName(w.name, name)) : undefined;
     if (taken) {
@@ -508,9 +536,14 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
       throw err;
     }
     return withLock(async () => {
-    const data = (await readWorkspacesFile()) ?? emptyState();
+    // A store that cannot be read is never written from an empty state (G3 r1 #2): the delete is refused.
+    const data = await readWorkspacesForWrite();
     const idx = data.workspaces.findIndex((w) => w.id === workspaceId);
     if (idx === -1) return false;
+    // The deletion record is read before any tab dies (G3 r2 #1): a bad record refuses the delete, tabs untouched.
+    await readWorkspaceDeletionsStrict().catch((err: unknown) => {
+      throw new WorkspaceStoreUnreadableError(`${err instanceof Error ? err.message : err}; the delete is refused, nothing changed`);
+    });
 
     const ws = data.workspaces[idx];
 
@@ -529,13 +562,26 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
       }
     }
 
+    // The record first (G3 r1 #2): `tab orphans --reap` closes a session only of a recorded delete. A record whose
+    // store write then fails names a workspace the store still lists, which the reap refuses as live.
+    await recordWorkspaceDeletion({ id: workspaceId, name: ws.name, deletedAt: Date.now() });
+    data.workspaces.splice(idx, 1);
+    await writeWorkspacesFile(data);
+
+    // From here `getLayout` refuses the workspace; one that read the store earlier finishes before the layout goes.
     try {
       await removeLayoutFile(workspaceId);
     } catch {}
 
-    data.workspaces.splice(idx, 1);
+    // A session its name marks that no tab of the layout read above holds: one a `getLayout` made after that read
+    // (measured 3 Dec: a UI layout fetch made a new default tab and session for each deleted workspace), or a session
+    // whose tab otherwise left the layout. Closed through the reaper (G3, fault d).
+    const listed = new Set(layout ? collectAllTabs(layout.root).map((t) => t.sessionName) : []);
+    for (const close of await closeWorkspaceSessions(workspaceId, listed, { listSessions, killSession })) {
+      if (close.outcome === 'closed') log.info({ workspaceId, session: close.session, tabId: close.tabId }, 'workspace delete: closed a session no layout tab held');
+      else log.warn({ workspaceId, session: close.session, error: close.error }, 'workspace delete: a session no layout tab held could not be closed');
+    }
 
-    await writeWorkspacesFile(data);
     await removeWorkspaceClaudeHome(workspaceId).catch(() => {});
     await removeWorkspaceGrokHome(workspaceId).catch(() => {});
     revokeWorkspaceToken(workspaceId);
@@ -568,7 +614,7 @@ export const updateActive = async (updates: {
   sidebarWidth?: number;
 }): Promise<void> =>
   withLock(async () => {
-    const data = (await readWorkspacesFile()) ?? emptyState();
+    const data = await readWorkspacesForWrite();
     if (updates.activeWorkspaceId !== undefined) data.activeWorkspaceId = updates.activeWorkspaceId;
     if (updates.sidebarCollapsed !== undefined) data.sidebarCollapsed = updates.sidebarCollapsed;
     if (updates.sidebarWidth !== undefined) data.sidebarWidth = updates.sidebarWidth;
@@ -644,7 +690,7 @@ export interface IReorderItem {
 
 export const reorderWorkspaces = async (items: IReorderItem[]): Promise<boolean> =>
   withLock(async () => {
-    const data = (await readWorkspacesFile()) ?? emptyState();
+    const data = await readWorkspacesForWrite();
     const byId = new Map(data.workspaces.map((w) => [w.id, w]));
     const validGroupIds = new Set((data.groups ?? []).map((g) => g.id));
 
@@ -667,7 +713,7 @@ export const reorderWorkspaces = async (items: IReorderItem[]): Promise<boolean>
 
 export const createGroup = async (name: string): Promise<IWorkspaceGroup> =>
   withLock(async () => {
-    const data = (await readWorkspacesFile()) ?? emptyState();
+    const data = await readWorkspacesForWrite();
     const groups = ensureGroups(data);
     const trimmed = name.trim() || `Group ${groups.length + 1}`;
     const group: IWorkspaceGroup = {

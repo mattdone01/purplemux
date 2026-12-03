@@ -3,7 +3,7 @@ import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
 import { authorizeWorkspace } from '@/lib/cli-utils';
 import { authorizeHumanMutation } from '@/lib/human-mutation';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getLayout, patchLayout } from '@/lib/layout-store';
+import { WorkspaceNotListedError, getLayout, patchLayout } from '@/lib/layout-store';
 import { getActiveWorkspaceId, getWorkspaceById } from '@/lib/workspace-store';
 import { createLogger } from '@/lib/logger';
 
@@ -35,6 +35,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       const layout = await getLayout(wsId, ws?.directories[0]);
       return res.status(200).json(layout);
     } catch (err) {
+      // A deleted workspace's layout is never made again (G3, fault d).
+      if (err instanceof WorkspaceNotListedError) {
+        return res.status(404).json({ error: err.message, code: err.code, workspaceId: err.workspaceId });
+      }
       log.error(`GET failed: ${err instanceof Error ? err.message : err}`);
       return res.status(500).json({ error: 'Failed to load layout' });
     }

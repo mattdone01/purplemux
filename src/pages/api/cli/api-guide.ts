@@ -135,7 +135,8 @@ to an exit code through one table:
                                                                                             never for a gate.no-local-
                                                                                             fallback repository (ADR-0039 §6)
      2  usage error (curator, ADR-0038)          curator-task-invalid,                      fix the command
-                                                 curator-workspace-invalid
+                                                 curator-workspace-invalid,
+                                                 curator-run-invalid
      3  refused by state (curator, ADR-0038)     curator-gate-refused, curator-refused,     after the state changes
                                                  curator-unavailable
      2  usage error (standing orders, ADR-0041)  so-invalid, so-too-large                   fix the command, or strike an order
@@ -143,6 +144,8 @@ to an exit code through one table:
      7  not found (standing orders, ADR-0041)    so-not-found                               —
      3  refused by state (proposal, ADR-0041)    so-proposal-refused (reason duplicate,     after the state changes
                                                  open-proposal or no-orchestrator-run)
+     3  refused (Mission Control, rule 5)        owner-gate-refused                         after the item is fixed or sent
+                                                                                            from the owner's chat
      2  usage error (steer and send, story 14)   steer-reason-invalid,                      fix the command
                                                  terminal-not-command-line
      2  usage error (typed events, ADR-0043)     event-invalid,                             fix the command
@@ -588,9 +591,20 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   "unmarked-agent" (an agent with no PMUX_TAB_ID that carries this server's PMUX_URL or runs under its
   tmux server; in a pane a layout owns, every agent but that pane's own agent and its sub-agents). A marked process counts only when this server started it (its PMUX_URL, its socket
   in TMUX, or its tmux server above it). No environ value but the tab id and no argv is returned.
-  GET lists, for any caller. POST reaps the first two kinds only, from a workspace token (the global
+  GET lists, for any caller. POST reaps the first two kinds, from a workspace token (the global
   token gets 403 forbidden): an unowned-tab process, or a duplicate agent of a workspace the caller
-  may mutate (else refused "forbidden"). Refused: every target on a host whose pane tree could not be
+  may mutate (else refused "forbidden"). POST also closes an unowned session whose name marks a
+  workspace that no longer exists (G3): through the tab reaper, with the tab id its name ends with,
+  so the processes that carry that PMUX_TAB_ID end with it; a process the session held is then
+  reported with the session's outcome ("killed" when the reaper listed it, else "session-closed"),
+  never refused held-by-session. Only a recorded delete's session is closed: workspace delete
+  appends { id, name, deletedAt } to ~/.purplemux/workspace-deletions.json, and the reap reads it and
+  the workspace store strictly. A session is refused, with a "reason" sentence where one applies,
+  when its workspace is in the store ("workspace-live", even if no layout tab owns it), when no
+  recorded delete names it ("workspace-unrecorded"), when the store or the record cannot be read
+  ("store-unreadable"), when its name marks no workspace ("not-reapable"), when the pane tree was
+  not read whole ("tree-unreadable") or when it is younger than 60 s ("too-young"). Each close
+  appends one "tab-orphan-session-reap" line. Process refusals: every target on a host whose pane tree could not be
   read whole: a tmux failure or timeout (only tmux's own "no server" is absence, and only while no
   tmux process of the user still names the socket: "socket gone, server alive"), an unreadable
   process table, the walk's bound, or a process under the tmux server that no pane holds
@@ -600,12 +614,14 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   workspace's layout file is missing ("layout-missing"); a protected pid ("protected"); one whose
   start time changed ("identity-changed"). Each
   signalled process (SIGTERM, 3 s, SIGKILL) appends one "tab-orphan-reap" line to
-  ~/.purplemux/audit/coordination.jsonl. Sessions and unmarked agents are listed, never signalled.
+  ~/.purplemux/audit/coordination.jsonl. Other sessions and unmarked agents are listed, never signalled.
   Response: { "hosts": [{ "host", "status": "ok" | "unreachable" | "unavailable" (no /proc), "error"?,
               "tree"?: { "complete": true } | { "complete": false, "reason" },
               "orphans": [{ "kind", "pid"?, "ppid"?, "comm"?, "ageS", "cwd"?, "tabId"?, "session"? }],
-              "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown",
-                            "refusal"? }] }] }
+              "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown"
+                            | "session-closed", "refusal"? }],
+              "reapedSessions"?: [{ "session", "workspaceId", "tabId", "outcome": "closed" | "survivor" | "refused"
+                            | "unknown", "refusal"?, "reason"?, "killed"?: [pid], "survivors"?: [pid] }] }] }
   400 { "code": "remote-host-invalid" } (exit 2) for a host outside remote.hosts. 409 { "code":
   "conflict" } (exit 3) when a layout cannot be read, or a reap finds no workspace. The watchdog
   runs the list once an hour and sends each enabled orchestrator one "orphan-sweep" line.
@@ -1162,11 +1178,18 @@ never past 65 minutes and never a time already past (then 60 s), plus 5 s; the w
 resume 2 s apart in the order they were made (up to 60 s). Its lastError reads rate-limited, and
 no failing notice goes out. A GraphQL FORBIDDEN or SAML-enforcement error is http-403. A watch
 made during a rate limit is made with baselinePending: true; the first read after the reset
-takes its baseline (a head-moved or moved watch counts its move from that read). A
-merged watch on a PR closed without a merge reports CLOSED. Host caps: 60 GitHub watches and
+takes its baseline (a head-moved or moved watch counts its move from that read). Every pr watch
+ends when its PR merges or closes, whatever its --until (G3): one MERGED line with the head sha,
+or one CLOSED line naming the closer's GitHub login when GitHub names one; a pr watch made on a PR
+already merged or closed reports it on the first pass. Host caps: 60 GitHub watches and
 2,000 GitHub requests/h in all (one per check; a checks-settled watch with more than 100 checks
-reads one more page per 100) — 409 watch-cap, CLI exit 3; a tab holds at most 30 watches.
-Lines: "[purplemux watch w-…] OWNER/REPO#N is MERGED (sha) — watch cleared", "… head moved a -> b",
+reads one more page per 100) — 409 watch-cap, CLI exit 3; a tab holds at most 30 watches, and at
+most 6 GitHub watches, its share of the 60 (fleet watch.share-mode: block refuses, warn — the
+default — logs and makes the watch, off neither). Both GitHub refusals name the tab's count, its
+share and the host's count: "this tab holds N GitHub watches, its share is 6, and the host holds
+H of 60".
+Lines: "[purplemux watch w-…] OWNER/REPO#N is MERGED (sha) — watch cleared", "… is CLOSED without a
+merge by LOGIN (sha) — watch cleared" ("by LOGIN" only when GitHub names the closer), "… head moved a -> b",
 "… checks settled at sha: G green, R red", "… moved a -> b", "NAME is free", "… is failing:
 <token> …", "… expired without <until>". The label is shown by list, never typed.
 
@@ -1422,6 +1445,12 @@ Keys in use:
                point 6): workspace ids, comma-separated. Unset (the default) routes nowhere; every
                other workspace only logs. acme-ledger-v2's workspace stays out until v2 records its
                own row. Admin token only.
+  watch.share-mode
+               off, warn or block (G3): the share gate of GitHub watches. Each tab's share of the
+               host's 60 GitHub watches is 6. block refuses a tab's 7th GitHub watch (409 watch-cap,
+               naming the tab's count, its share and the host's count); warn (the default, and any
+               other stored value) makes the watch and logs one "watch share gate (warn): would
+               refuse:" line; off neither refuses nor logs. Read on every create.
   curator.min-interval-ms
                The least gap between two curator call starts, whole ms 0..600000 (default 0). The
                kodit rule's own 10 s limit (ADR-0038 §7) applies whichever is longer. Admin token
@@ -2150,11 +2179,17 @@ POST /api/cli/curator/label-queue  { task }   (purplemux curator label-queue --t
 POST /api/cli/curator/label-import  { task, labels: [{ id, label }] }   (curator label-import --task T --file F)
   Admin token only. Every id must be queued (else 409 curator-refused, nothing written); labels go
   to the set, the queued predictions to <task>.shadow.json. match-standing-order also takes exclude.
-POST /api/cli/curator/spot-check  { task, workspaceId[, commit: itemId] }   (curator spot-check open -w WS [--task T] [--run RUN])
+POST /api/cli/curator/spot-check  { task, workspaceId, open: true[, runId] }  (curator spot-check open -w WS [--task T] [--run RUN])
+POST /api/cli/curator/spot-check  { task, workspaceId[, commit: itemId] }
 GET  /api/cli/curator/spot-check?task=T                                     (curator spot-check show [--task T])
-  Admin, or a tab of WS. POST drafts the format-2 multi question and writes nothing; the CLI posts
-  it as the run's attention.opened at revision 0 with humanReview decision, then POST with commit
-  records the 1-N -> id map once Mission Control holds the item. A redraw is refused (409
+  Admin, or a tab of WS. POST with open: true is what the CLI sends: the server draws the format-2
+  multi question, opens it as the run's attention.opened at revision 0 with humanReview decision
+  under its own event prefix system:curator-spot-check: (the owner gate exempts that server
+  producer; on the events route a tab's event with that prefix or a curator-spot-check- item id is
+  400 invalid-request), then records the 1-N -> id map. runId names the bound run (default: the
+  workspace's only bound run; else 409 curator-refused naming the bound runs; a non-string runId is
+  400 curator-run-invalid). Without open, POST drafts and writes nothing, and POST with commit
+  records the map. A Mission Control refusal answers with its own code. A redraw is refused (409
   curator-refused) while the task's last item stands. The matcher's opens only once its pool passes
   everything else. Options: all-right | some-wrong (numbers) | cant-judge (numbers); both lists:
   "wrong: 3,7; unsure: 12". GET reads the answer: unanswered | unreadable (reason) | answered.
@@ -2567,16 +2602,74 @@ POST /api/cli/mission-control/events?workspaceId=WS
   { "cause": "handoff" | "recover" | "replace" | "heal", "previousBinding", "binding",
     "actor": "system:orchestration" }. "heal" is the same rebind applied at server start to a
   run whose bound tab left the workspace. Events from the previous generation then return 409
-  (stale or unbound orchestrator generation). The new orchestrator reads its run ID, revision
-  and binding generation with \`purplemux mission bootstrap -w WS\` or the snapshot, and uses
-  them on its next event. The rebind waits until the new orchestrator's agent session is
+  "stale or unbound orchestrator generation: the event carries generation <old>; run <id> is at
+  generation <new>, bound to orchestrator <tab>" (the body's "current" is the run). The new
+  orchestrator uses that generation, or reads its run ID, revision and binding generation with
+  \`purplemux mission bootstrap -w WS\` or the snapshot, on its next event. The rebind also moves
+  the reviewer of each open or candidate item of the run to the new orchestrator: its
+  humanReview.reviewerTabId names the new tab (the review's binding stays the one it was made
+  under, and the item revision does not change), and the event log gains one
+  "attention.reviewer-moved" event per item with payload { "itemId", "cause", "fromTabId",
+  "toTabId", "generation", "actor": "system:orchestration" }. The rebind waits until the new orchestrator's agent session is
   known; until then the run keeps its previous binding. Repeating the handoff or recovery for
   the orchestrator already in place changes no revision and re-asserts the binding of a run
   left on another tab; when the run is already bound it changes nothing. Answers not yet
   delivered follow the run to the new orchestrator; an answer whose paste was in flight stays
   held and is read with \`purplemux mission answers -w WS\`. An unbound provisional run is
-  still bound by run.resumed.
+  still bound by run.resumed. A run.resumed moves the reviewers too, as a rebind does: each open
+  or candidate item reviewed by another tab gains one "attention.reviewer-moved" event with
+  "cause": "resume" and the resumed generation.
   Clients must treat an event type they do not know as an opaque audit row.
+
+  Owner gate (changeover plan of 3 Dec, rule 5):
+  An item for the owner (an attention.opened that opens with a humanNeed other than "none", or
+  an attention.updated that promotes a candidate to open) is checked by the owner gate. Fleet
+  config, admin token only: mission.opener.mode = off | warn | block (unset: warn),
+  mission.opener.owner-chat = <workspaceId>/<tabId>, the owner's chat, and
+  mission.opener.records-root = <absolute directory>, the one directory party records live
+  under (unset: no question passes rule 3). The rules:
+  1. sender: the request's tab is the owner's chat (a tab of another workspace never is; the
+     admin token is no tab), and its credential is a launch identity: only a launch credential
+     proves the tab. The owner's chat tab with a hook, session or no identity is refused as
+     "the owner's chat is not proved", naming the identity seen and the one expected.
+  2. kind: the payload carries ownerItem, beside the question as humanReview is:
+     {"kind":"act","act":"sign-in|credential|press|send-to-party|money-release|irreversible",
+      "proof":"<a ticket step, a link or a log line that shows it done>","party":"<outside party>"}
+     or {"kind":"question","record":"<absolute .md path under mission.opener.records-root>",
+      "party":"<outside party>"}. "party" is optional, except on act send-to-party. An item with
+     no ownerItem is "not classed".
+  3. record: the party record is a regular .md file (1 MiB max) under the records root: not a
+     symbolic link, and its real path stays under the root's real path. A path outside the root
+     is refused before any read, and the refusal shows no file content. The record's last
+     non-empty line is the marker, matched whole and case ignored:
+       ^(status|outcome):\\s*needs the owner\\.?$
+     e.g. "Status: needs the owner" or "Outcome: needs the owner." A sentence that only contains
+     the words ("It no longer needs the owner.") is not the marker.
+  4. party: one open (or candidate) item for each outside party, across the fleet; a second is
+     refused naming the open one by id and workspace (case and spacing of the name are
+     ignored). The open item rides the refusal as "current" only when it is in the caller's
+     own workspace.
+  Any update of an item already open for the owner (its question, or its evidence, which every
+  update rewrites) is checked on rule 1, in block and in warn, from the events route and from a
+  NEEDS-DECISION reword (a revise) alike.
+  warn: the item opens, the response carries "ownerGate": [{ "rule", "itemId", "eventId",
+  "measured", "expected", "message", "openItemId"?, "openWorkspaceId"? }], and the server logs
+  each finding. block: 403 { "error": "REFUSED item <id>: <rule> (<measured>; expected
+  <expected>); ...", "code": "owner-gate-refused", "ownerGate": [...], "current"? } and the
+  batch writes nothing. If the fleet config cannot be read, the gate keeps the values of its
+  last successful read (a block stays block); with no earlier read since the server started
+  it runs at warn with no owner chat. Either way the log line and every refusal or
+  would-refuse message end with "[<why>; ...]", so the fallback is never silent.
+  A NEEDS-DECISION end line, and its reword of the tab's open item, is checked on rule 1 only.
+  Its sender is not a request credential: the server reads the stop from that tab's own
+  transcript, so the route passes and accepts only the identity "transcript". In block mode a
+  line from any tab but the owner's chat opens or revises no item, sends no owner push and no
+  "open it yourself" note, and the tab is told what was measured and expected
+  ("item-not-opened: owner-gate-refused"); in warn mode the would-refuse is logged. The
+  server's own producers (a standing-order proposal, a curator-filed order, the curator spot
+  check that \`purplemux curator spot-check open\` asks the server to open) are not gated: each
+  writes under an event prefix that no request may carry.
+  \`purplemux mc ask --act KIND --proof TEXT | --record PATH [--party NAME]\` builds ownerItem.
 
 Question format v2 (ADR-0037):
   attention.opened and attention.updated carry a question. A question with "formatVersion": 2 is

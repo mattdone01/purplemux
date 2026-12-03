@@ -20,6 +20,8 @@ const GRAMMAR = {
   resumeId: /^r-[A-Za-z0-9_-]{4,32}$/,
   messageId: /^i-[A-Za-z0-9_-]{1,32}$/,
   sha: /^[0-9a-f]{7,40}$/,
+  // A GitHub login (a bot's carries `[bot]`).
+  login: /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/,
   // Server-made only: a UUID (answer ids) or a deterministic `<prefix>-<32 hex>`.
   // Producer-chosen Mission Control item ids ("question-1") are text, not ids.
   missionId: /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{1,16}-[0-9a-f]{32})$/,
@@ -119,6 +121,8 @@ export interface IWatchFields {
   notice: TWatchNotice;
   sha?: string;
   fromSha?: string;
+  /** A closed notice: the GitHub login that closed the PR, when GitHub names one (G3). */
+  closer?: string;
   green?: number;
   red?: number;
   /** Successful checks only; neutral and skipped checks do not prove a CI dependency cleared. */
@@ -215,7 +219,7 @@ const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
     const cleared = ' — watch cleared';
     const text = {
       merged: () => `${target} is MERGED (${sha('sha')})${cleared}`,
-      closed: () => `${target} is CLOSED without a merge (${sha('sha')})${cleared}`,
+      closed: () => `${target} is CLOSED without a merge${f.closer === undefined ? '' : ` by ${field('closer', f.closer, 'login')}`} (${sha('sha')})${cleared}`,
       'head-moved': () => `${target} head moved ${sha('fromSha')} -> ${sha('sha')}${cleared}`,
       'checks-settled': () => `${target} checks settled at ${sha('sha')}: ${count('green', f.green)} green, ${count('red', f.red)} red${cleared}`,
       moved: () => `${target} moved ${sha('fromSha')} -> ${sha('sha')}${cleared}`,

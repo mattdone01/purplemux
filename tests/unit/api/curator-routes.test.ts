@@ -43,6 +43,7 @@ describe('curator routes', () => {
   });
 
   afterEach(async () => {
+    vi.doUnmock('@/lib/mission-control-store');
     vi.unstubAllGlobals();
     await drainRouteLocks();
     resetRouteGlobals();
@@ -107,6 +108,20 @@ describe('curator routes', () => {
       .toMatchObject({ status: 409, body: { code: 'curator-refused' } });
     expect(await callRoute(spot, { method: 'GET', headers: { 'x-pmux-token': tabA }, query: { task } }))
       .toMatchObject({ status: 200, body: { itemId: null, verdict: { state: 'unanswered' } } });
+  });
+
+  it('spot-check open: the server opens the item; a bad runId and an unbound workspace are refused before any draw', async () => {
+    // The store is stood in for: ws-a has no bound run. The opener itself runs on the real store in
+    // mission-control-owner-gate.test.ts.
+    vi.doMock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => ({ listOpenRunBindings: () => [] }) }));
+    const spot = await route('spot-check');
+    const task = 'classify-owner-message';
+    expect(await callRoute(spot, { method: 'POST', headers: { 'x-pmux-token': tabA }, body: { task, workspaceId: 'ws-b', open: true } }))
+      .toMatchObject({ status: 403, body: { code: 'forbidden' } });
+    expect(await callRoute(spot, { method: 'POST', headers: { 'x-pmux-token': tabA }, body: { task, workspaceId: 'ws-a', open: true, runId: 7 } }))
+      .toMatchObject({ status: 400, body: { code: 'curator-run-invalid' } });
+    expect(await callRoute(spot, { method: 'POST', headers: { 'x-pmux-token': tabA }, body: { task, workspaceId: 'ws-a', open: true } }))
+      .toMatchObject({ status: 409, body: { code: 'curator-refused', error: '--run must name one bound run of ws-a: none is bound' } });
   });
 
   it('label-import is the admin token\'s alone; label-queue answers ids only', async () => {

@@ -4216,6 +4216,14 @@ export class StatusManager {
       };
     }
     switch (outcome.reason) {
+      // Rule 5, block mode: only the owner's chat opens an item for the owner. No push and no "open it yourself": the
+      // orchestrator hears that the question is not in Mission Control, and the asker hears why.
+      case 'owner-gate-refused':
+        return {
+          note: ` [no MC item: refused by the owner gate (only the owner's chat opens an item for the owner): ${outcome.finding.measured}; expected ${outcome.finding.expected}. The owner has not been told.]`,
+          mustReach: false,
+          asker: itemNotice(false),
+        };
       case 'already-open':
         // PM-2 round 2: a held `[new]` line is a question outside Mission Control, so the orchestrator must hear it.
         if (outcome.heldNew) {
