@@ -32,7 +32,7 @@ describe('inbox templates (ADR-0012)', () => {
     ['note', '[purplemux note n-AbC123] from ws-fOvEfz/tab-csMTHf at 2026-09-26T06:00:00Z — purplemux note show n-AbC123, then purplemux note ack n-AbC123'],
     ['watch', '[purplemux watch w-9xYz01] Acme/acme-ledger-api#897 is MERGED (66f4647d) — watch cleared'],
     ['deploy', '[purplemux deploy d-abcd12] purplemux restarts at ~2026-09-26T06:00:00Z (in 10 min) — details: purplemux deploy status d-abcd12; reach a checkpoint; tabs survive, in-flight hook events do not'],
-    ['mission', '[purplemux mission 3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b] an answer is ready at 2026-09-26T06:00:00Z — purplemux mission answers -w ws-fOvEfz; ack it with the command shown there after applying it'],
+    ['mission', '[purplemux mission 3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b] an answer is ready at 2026-09-26T06:00:00Z — purplemux mission answers -w ws-fOvEfz; ack it now with --receipt "<what you will do>", then act; resolve it when done'],
     ['resume', '[purplemux resume r-abcd12] the last turn ended on an API error — continue from where it was cut off'],
   ] as Array<[TInboxKind, string]>)('renders the fixed %s line', (kind, line) => {
     expect(renderInboxLine(kind, VALID[kind] as never).line).toBe(line);

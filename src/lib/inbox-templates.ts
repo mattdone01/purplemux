@@ -249,7 +249,7 @@ const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
     }
     if (f.event !== undefined && f.event !== 'answer') throw new InboxFieldError('inbox field event is not a mission event');
     const id = field('answerId', f.answerId, 'missionId');
-    return { recordId: id, line: `[purplemux mission ${id}] an answer is ready at ${time('readyAt', f.readyAt)} — purplemux mission answers -w ${field('workspaceId', f.workspaceId, 'workspaceId')}; ack it with the command shown there after applying it` };
+    return { recordId: id, line: `[purplemux mission ${id}] an answer is ready at ${time('readyAt', f.readyAt)} — purplemux mission answers -w ${field('workspaceId', f.workspaceId, 'workspaceId')}; ack it now with --receipt "<what you will do>", then act; resolve it when done` };
   },
   // ADR-0018 amendment (story 26): the text is fixed; only the id varies.
   resume: (f) => {

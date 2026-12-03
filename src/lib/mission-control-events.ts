@@ -12,6 +12,10 @@ import {
 } from '@/lib/mission-owner-gate';
 import type { IMissionOwnerGateContext } from '@/lib/mission-control-store';
 import { getWorkspaceById } from '@/lib/workspace-store';
+import { readReceiptMode } from '@/lib/mission-receipt-config';
+import { RECEIPT_MODE_KEY, RECEIPT_PLACEHOLDER, receiptOwedText } from '@/lib/mission-receipts';
+import type { IMissionCallerTab, IMissionReceiptOwed } from '@/lib/mission-control-store';
+import type { TMissionProducerEvent } from '@/types/mission-control';
 
 const log = createLogger('mission-control-events');
 
@@ -63,6 +67,11 @@ export const applyMissionEventBatch = async (
      * NEEDS-DECISION opener checks its sender itself.
      */
     ownerGate?: { sender: IOwnerGateSender | null };
+    /**
+     * mc-receipts: the request's tab, recorded on each ack, receipt and pin mark; set by the events route only. Its
+     * presence puts the batch under `mission.receipt.mode`; a server producer is not gated.
+     */
+    caller?: IMissionCallerTab | null;
   } = {},
 ) => {
   const questionMinVersion = await readQuestionMinVersion();
@@ -93,6 +102,7 @@ export const applyMissionEventBatch = async (
     ? (await getWorkspaceById(workspaceId))?.orchestration?.orchestratorTabId ?? null
     : null;
   const gates = await ownerGateContexts(events.filter((event) => unreplayed.has(event.eventId)), options.ownerGate);
+  const receiptMode = options.caller !== undefined ? await receiptModeOf(events.filter((event) => unreplayed.has(event.eventId))) : 'off';
   const authorities = new Map<string, IMissionEventAuthority>();
   for (const event of events) {
     if (!unreplayed.has(event.eventId)) continue;
@@ -101,6 +111,7 @@ export const applyMissionEventBatch = async (
       configuredOrchestratorTabId,
       opener: event.type === 'attention.opened' ? opener : null,
       ownerGate: gates.get(event.eventId) ?? null,
+      caller: options.caller ?? null,
     });
   }
   // The alert rule needs each touched item's state before this batch (story 33: candidate -> open alerts
@@ -111,7 +122,13 @@ export const applyMissionEventBatch = async (
   const soProposals = options.serverPrefix && options.soProposals ? options.soProposals : undefined;
   // A NEEDS-DECISION line record rides only the server opener's own events (story PM-2).
   const ndLines = options.serverPrefix === NEEDS_DECISION_EVENT_PREFIX && options.ndLines ? options.ndLines : undefined;
-  const applied = store.applyEvents(events, authorities, { questionMinVersion, soProposals, ndLines });
+  const { receiptOwed, ...applied } = store.applyEvents(events, authorities, { questionMinVersion, soProposals, ndLines });
+  // Warn mode (mc-receipts §2): an answer first acknowledged with no receipt text is logged and told once.
+  const receiptWarning = receiptMode === 'warn' ? receiptWarnings(receiptOwed ?? []) : [];
+  for (const warning of receiptWarning) {
+    log.warn({ workspaceId, answerId: warning.answerId, itemId: warning.itemId, rule: 'receipt-missing', sender: options.caller ?? null },
+      `receipt-missing (warn): ${warning.message}`);
+  }
   // Warn mode (rule 5): each refusal the gate would make in block mode is logged here and returned to the sender.
   for (const finding of applied.ownerGate ?? []) {
     log.warn({ workspaceId, itemId: finding.itemId, rule: finding.rule, sender: options.ownerGate?.sender ?? null }, `owner gate (warn, would refuse): ${finding.message}`);
@@ -132,7 +149,38 @@ export const applyMissionEventBatch = async (
   // G2 fault a: an item this batch opened as a candidate is told to its opener at once: the owner cannot see it yet.
   const opened = fresh.flatMap((event) => (event.type === 'attention.opened' ? [event.payload.itemId] : []));
   const ownerCannotSee = candidateNotes(store, opened);
-  return { ...applied, humanInboxPolicy: store.humanInboxPolicy(workspaceId), lint, ...(ownerCannotSee.length ? { ownerCannotSee } : {}) };
+  return {
+    ...applied, humanInboxPolicy: store.humanInboxPolicy(workspaceId), lint,
+    ...(ownerCannotSee.length ? { ownerCannotSee } : {}),
+    ...(receiptWarning.length ? { receiptWarning } : {}),
+  };
+};
+
+/** One answer acknowledged with no receipt, as the events route answers it in warn mode. */
+export interface IMissionReceiptWarning extends IMissionReceiptOwed {
+  rule: 'receipt-missing';
+  message: string;
+}
+
+const receiptWarnings = (owed: readonly IMissionReceiptOwed[]): IMissionReceiptWarning[] =>
+  owed.map((entry) => ({ ...entry, rule: 'receipt-missing' as const, message: receiptOwedText(entry.answerId) }));
+
+/**
+ * The receipt mode of a tab's batch. In block mode a fresh ack with no receipt text is refused, and nothing is written:
+ * the refusal names what it measured beside what it expects.
+ */
+const receiptModeOf = async (fresh: readonly TMissionProducerEvent[]): Promise<'off' | 'warn' | 'block'> => {
+  const acks = fresh.filter((event): event is Extract<TMissionProducerEvent, { type: 'answer.acknowledged' }> => event.type === 'answer.acknowledged');
+  if (acks.length === 0) return 'off';
+  const mode = await readReceiptMode();
+  const bare = acks.filter((event) => event.payload.receipt === undefined);
+  if (mode === 'block' && bare.length) {
+    throw new MissionControlError(400, 'receipt-required',
+      `${RECEIPT_MODE_KEY} is block: the ack of answer ${bare.map((event) => event.payload.answerId).join(', ')} carries no receipt `
+      + `(measured: no receipt field; expected: one line of 1..500 characters). Ack again with --receipt "${RECEIPT_PLACEHOLDER}", `
+      + 'replacing the placeholder with what you will do');
+  }
+  return mode;
 };
 
 /**

@@ -1,0 +1,245 @@
+import { aedtClock, aedtTime } from '@/components/features/mission-control/board-model';
+import type {
+  IMissionAnswerPin,
+  IMissionAnswerReceipt,
+  IMissionReceiptTab,
+  TMissionReceiptState,
+} from '@/types/mission-control';
+
+// Mission Control receipts (epic mc-receipts, design §1, §5): the one state model of an answer and its words. Pure:
+// the server serves `receipt.state` from it, and the faces call it again at their own clock, so `waiting` turns into
+// `late` at answeredAt + 120 s between polls. The shared vectors are tests/fixtures/mission-receipt-states.json.
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
+
+/** Not received this long after the answer: red. */
+export const RECEIPT_LATE_MS = 120_000;
+/** Received this long ago and not done, with no live pin: amber. */
+export const RECEIPT_OVERDUE_MS = DAY_MS;
+/** A pin ends at most this far ahead (the chain-holds limit, HOLD_MAX_DAYS). */
+export const PIN_MAX_MS = 14 * DAY_MS;
+
+export const RECEIPT_STATES: readonly TMissionReceiptState[] = [
+  'done', 'closed', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',
+];
+
+export const isReceiptState = (value: unknown): value is TMissionReceiptState =>
+  typeof value === 'string' && (RECEIPT_STATES as readonly string[]).includes(value);
+
+/** What the state rule reads: the served receipt's stamps. */
+export type TReceiptStamps = Pick<IMissionAnswerReceipt,
+  'answeredAt' | 'receivedAt' | 'acknowledgedAt' | 'pin' | 'closedAs' | 'receiver'>;
+
+/** A pin is live until it is unpinned or its `until` passes. */
+export const isPinLive = (pin: Pick<IMissionAnswerPin, 'until' | 'unpinnedAt'> | null, now: number): boolean =>
+  pin !== null && pin.unpinnedAt === null && pin.until > now;
+
+/** When the last pin ended: its unpin, else its `until` once passed; null while live or when never pinned. */
+export const pinEndedAt = (pin: Pick<IMissionAnswerPin, 'until' | 'unpinnedAt'> | null, now: number): number | null => {
+  if (pin === null || isPinLive(pin, now)) return null;
+  return pin.unpinnedAt ?? pin.until;
+};
+
+/** The served state (design §1): the first rule that matches wins. */
+export const receiptState = (stamps: TReceiptStamps, now: number): TMissionReceiptState => {
+  if (stamps.closedAs === 'resolved' || stamps.closedAs === 'followed-up') return 'done';
+  if (stamps.closedAs === 'cancelled') return 'closed';
+  const acknowledged = stamps.acknowledgedAt !== null;
+  if (acknowledged && isPinLive(stamps.pin, now)) return 'pinned';
+  if (stamps.receivedAt !== null) {
+    if (now - stamps.receivedAt < RECEIPT_OVERDUE_MS) return 'received';
+    if (acknowledged && pinEndedAt(stamps.pin, now) !== null) return 'pin-ended';
+    return 'overdue';
+  }
+  if (now - stamps.answeredAt < RECEIPT_LATE_MS) return 'waiting';
+  return stamps.receiver.tabId === null ? 'no-receiver' : 'late';
+};
+
+/**
+ * The state a face shows at its own clock: a known served state is computed again from the stamps (the same rule, so
+ * `waiting` turns `late` between polls); a token this build does not know is kept, and reads as unknown.
+ */
+export const receiptStateAt = (receipt: Pick<IMissionAnswerReceipt, 'state'> & TReceiptStamps, now: number): string =>
+  (isReceiptState(receipt.state) ? receiptState(receipt, now) : String(receipt.state));
+
+export type TReceiptTone = 'neutral' | 'red' | 'green' | 'amber' | 'blue' | 'dashed';
+
+const TONES: Readonly<Record<TMissionReceiptState, TReceiptTone>> = {
+  waiting: 'neutral',
+  late: 'red',
+  'no-receiver': 'red',
+  received: 'green',
+  overdue: 'amber',
+  pinned: 'blue',
+  'pin-ended': 'amber',
+  done: 'green',
+  closed: 'neutral',
+};
+
+/** Red is `late` and `no-receiver` only (design §5). */
+export const isRedReceiptState = (state: string): boolean => state === 'late' || state === 'no-receiver';
+
+/** `Thu 3 Dec`: the owner's date. */
+export const aedtDate = (ms: number): string => aedtTime(ms).split(' ').slice(0, 3).join(' ');
+
+const tabText = (tab: IMissionReceiptTab | null): string => {
+  if (tab === null) return 'a tab not recorded';
+  return tab.tabName ? `${tab.tabName} (${tab.tabId})` : tab.tabId;
+};
+
+const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+/** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
+const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
+const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
+
+const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
+  const ran = receipt.steps.filter((step) => stepRan(step.outcome));
+  const lastOf = (match: (step: string) => boolean): number | null =>
+    ran.filter((step) => match(step.step)).reduce<number | null>((latest, step) => (latest === null || step.at > latest ? step.at : latest), null);
+  const reminder = lastOf(isReminderStep);
+  const alarm = lastOf((step) => step === 'alarm');
+  return [
+    `Not received after ${Math.max(0, Math.floor((now - receipt.answeredAt) / MINUTE_MS))} min`,
+    ...(reminder === null ? [] : [`reminder typed ${aedtClock(reminder)}`]),
+    ...(alarm === null ? [] : [`you were alerted ${aedtClock(alarm)}`]),
+  ].join(' · ');
+};
+
+/** What the owner's face says beside the answer: one text and one tone. */
+export interface IReceiptLabel {
+  state: string;
+  label: string;
+  tone: TReceiptTone;
+}
+
+/** The item fields a label names: the workspace for `no-receiver`, and the resolution or cancel reason. */
+export interface IReceiptLabelContext {
+  workspaceName: string | null;
+  resolution: string | null;
+}
+
+/** The label map (design §5), at the face's own clock. An unknown served state reads as a word, never the token. */
+export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLabelContext, now: number): IReceiptLabel => {
+  const state = receiptStateAt(receipt, now);
+  if (!isReceiptState(state)) return { state, label: 'State not in the label map', tone: 'dashed' };
+  const tone = TONES[state];
+  const withText = (head: string, text: string | null): string => (text ? `${head}: ${text}` : head);
+  const label = ((): string => {
+    switch (state) {
+      case 'waiting': return 'Sent · waiting for receipt';
+      case 'late': return lateParts(receipt, now);
+      case 'no-receiver': return `Not received: no live orchestrator in ${context.workspaceName ?? 'this workspace'}`;
+      case 'received': {
+        const at = aedtClock(receipt.receivedAt as number);
+        return receipt.receivedVia === 'read' && receipt.acknowledgedAt === null
+          ? `Read ${at} by ${tabText(receipt.receivedBy)} · no receipt yet`
+          : `Received ${at} by ${tabText(receipt.receivedBy)}`;
+      }
+      case 'overdue': {
+        const days = Math.max(1, Math.floor((now - (receipt.receivedAt as number)) / DAY_MS));
+        return `Received ${aedtDate(receipt.receivedAt as number)}, not done for ${plural(days, 'day')}`;
+      }
+      case 'pinned': {
+        const pin = receipt.pin as IMissionAnswerPin;
+        return withText(`Pinned until ${aedtDate(pin.until)} for ${pin.tool}`, pin.reason);
+      }
+      case 'pin-ended': {
+        const pin = receipt.pin as IMissionAnswerPin;
+        return `Pin for ${pin.tool} ended ${aedtDate(pinEndedAt(pin, now) as number)}; not done`;
+      }
+      case 'done': return withText(`Done ${aedtClock(receipt.resolvedAt ?? now)}`, context.resolution);
+      case 'closed': return withText('Closed without done', context.resolution);
+      default: return 'State not in the label map';
+    }
+  })();
+  return { state, label, tone };
+};
+
+// ─── the contract's grammar (design §2) ─────────────────────────────────
+
+/** The text the printed ackCommand carries in place of a receipt; the server refuses it. */
+export const RECEIPT_PLACEHOLDER = '<what you will do>';
+export const RECEIPT_MAX = 500;
+export const PIN_REASON_MAX = 200;
+export const PIN_TOOL_RE = /^[A-Za-z0-9._ -]{1,40}$/;
+
+// A control character: C0 (a line break is one), DEL and C1.
+const hasControl = (text: string): boolean => [...text].some((ch) => {
+  const code = ch.codePointAt(0) as number;
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+});
+
+/** One line of text, 1..max characters after trim; null when it passes, else what was measured beside what is allowed. */
+const lineRefusal = (name: string, raw: string, max: number): string | null => {
+  const text = raw.trim();
+  if (text.length === 0) return `${name} is empty after trim; it must hold 1..${max} characters`;
+  if (text.length > max) return `${name} is ${text.length} characters after trim; it must hold 1..${max}`;
+  if (hasControl(text)) return `${name} holds a control character or a line break; it must be one line of plain text`;
+  return null;
+};
+
+/** A receipt text (`ack --receipt`): one line, 1..500 characters after trim, never the placeholder. */
+export const receiptTextRefusal = (raw: string): string | null => {
+  const refusal = lineRefusal('receipt', raw, RECEIPT_MAX);
+  if (refusal) return refusal;
+  if (raw.trim() === RECEIPT_PLACEHOLDER) {
+    return `receipt is the placeholder ${JSON.stringify(RECEIPT_PLACEHOLDER)}; replace it with what you will do`;
+  }
+  return null;
+};
+
+/** A pin's tool and reason (design §2); the time bounds are `pinUntilRefusal`, which needs the server's clock. */
+export const pinFieldsRefusal = (tool: string, reason: string | undefined): string | null => {
+  if (!PIN_TOOL_RE.test(tool)) {
+    return `tool is ${JSON.stringify(tool)}; it must be 1..40 of A-Z a-z 0-9 . _ space -`;
+  }
+  return reason === undefined ? null : lineRefusal('reason', reason, PIN_REASON_MAX);
+};
+
+/** `now < until <= now + 14 d`. */
+export const pinUntilRefusal = (until: number, now: number): string | null => {
+  if (until <= now) return `until is ${new Date(until).toISOString()}, not after now (${new Date(now).toISOString()})`;
+  if (until > now + PIN_MAX_MS) {
+    return `until is ${new Date(until).toISOString()}, past the 14-day limit (${new Date(now + PIN_MAX_MS).toISOString()}); pin again later to renew`;
+  }
+  return null;
+};
+
+// ─── the receipt mode (design §2; COMMON: off | warn | block, default warn) ─
+
+export const RECEIPT_MODE_KEY = 'mission.receipt.mode';
+export const RECEIPT_MODES = ['off', 'warn', 'block'] as const;
+export type TReceiptMode = (typeof RECEIPT_MODES)[number];
+export const DEFAULT_RECEIPT_MODE: TReceiptMode = 'warn';
+
+export const parseReceiptMode = (raw: string | null): { mode: TReceiptMode; problem: string | null } => {
+  if (raw === null) return { mode: DEFAULT_RECEIPT_MODE, problem: null };
+  const text = raw.trim();
+  if ((RECEIPT_MODES as readonly string[]).includes(text)) return { mode: text as TReceiptMode, problem: null };
+  return { mode: DEFAULT_RECEIPT_MODE, problem: `${RECEIPT_MODE_KEY} is ${JSON.stringify(raw)}, not ${RECEIPT_MODES.join(', ')}; receipts run at ${DEFAULT_RECEIPT_MODE}` };
+};
+
+/** The fleet-config write check: null when the value is a mode. */
+export const receiptModeValueRefusal = (key: string, value: string): string | null =>
+  (key === RECEIPT_MODE_KEY && !(RECEIPT_MODES as readonly string[]).includes(value.trim())
+    ? `${key} must be ${RECEIPT_MODES.join(', ')}, got ${JSON.stringify(value)}`
+    : null);
+
+/** The line an ack with no receipt text gets once per answer (design §2 line 5; Owner desk ask 3). */
+export const receiptOwedText = (answerId: string): string =>
+  `answer ${answerId} is acknowledged with no receipt: the owner reads "no receipt yet". Send one now: the same ack with --receipt "${RECEIPT_PLACEHOLDER}" (replace the placeholder; the item does not change)`;
+
+/**
+ * Whether the reader of `mission answers` is the answer's receiver (design §3): the run's bound tab, or, when the run has
+ * no bound tab or that tab is not live, the workspace's orchestrator. A worker, the admin token and a tab-less token
+ * never are. The reader is live: it is reading.
+ */
+export const isAnswerReceiver = (input: {
+  readerTabId: string;
+  bindingTabId: string | null;
+  orchestratorTabId: string | null;
+  bindingLive: boolean;
+}): boolean => input.readerTabId === input.bindingTabId
+  || (input.readerTabId === input.orchestratorTabId && (input.bindingTabId === null || !input.bindingLive));

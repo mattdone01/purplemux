@@ -1,0 +1,1013 @@
+{
+  "about": "mc-receipts shared vectors (design §1, §5): the server and every face (web R3, phone R4) must give each case its state, label and tone. now is Fri 4 Dec 2026 10:00 AEDT. Hand-written; never regenerate from the code under test.",
+  "vectors": [
+    {
+      "name": "waiting: 60 s after the answer",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "waiting",
+        "answeredAt": 1796338740000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "waiting",
+      "label": "Sent · waiting for receipt",
+      "tone": "neutral"
+    },
+    {
+      "name": "waiting: 1 ms before the 120 s line",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "waiting",
+        "answeredAt": 1796338680001,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "waiting",
+      "label": "Sent · waiting for receipt",
+      "tone": "neutral"
+    },
+    {
+      "name": "late: at 120 s with a receiver and no step",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338680000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 2 min",
+      "tone": "red"
+    },
+    {
+      "name": "late: the reminder and the alarm ran; a skipped step is not shown",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "queued:inbox-1",
+            "reason": null,
+            "targetTabId": "tab-orch"
+          },
+          {
+            "step": "alarm",
+            "at": 1796338500000,
+            "outcome": "delivered:1796338500000",
+            "reason": null,
+            "targetTabId": null
+          },
+          {
+            "step": "repeat:1",
+            "at": 1796338680000,
+            "outcome": "skipped:receiver-busy",
+            "reason": "receiver-busy",
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · reminder typed 09:52 AEDT · you were alerted 09:55 AEDT",
+      "tone": "red"
+    },
+    {
+      "name": "no-receiver: 10 min, no receiver",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "no-receiver",
+        "answeredAt": 1796338200000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": null,
+          "reason": "no-binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "no-receiver",
+      "label": "Not received: no live orchestrator in Payments",
+      "tone": "red"
+    },
+    {
+      "name": "no-receiver: the workspace name is not known",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "no-receiver",
+        "answeredAt": 1796338200000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": null,
+          "reason": "no-binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": null,
+        "resolution": null
+      },
+      "state": "no-receiver",
+      "label": "Not received: no live orchestrator in this workspace",
+      "tone": "red"
+    },
+    {
+      "name": "received: read by the receiver, no ack",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796336940000,
+        "deliveredAt": null,
+        "receivedAt": 1796337000000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "read",
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Read 09:30 AEDT by Orchestrator (tab-orch) · no receipt yet",
+      "tone": "green"
+    },
+    {
+      "name": "received: acknowledged with a receipt",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": 1796337360000,
+        "receivedAt": 1796337600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [
+          {
+            "text": "received; applying the rollout",
+            "at": 1796337600000,
+            "tabId": "tab-orch"
+          }
+        ],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:40 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "received: read, then acknowledged",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": 1796337360000,
+        "receivedAt": 1796337300000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "read",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:35 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "received: an ack from before this epic names no tab",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": 1796337360000,
+        "receivedAt": 1796337600000,
+        "receivedBy": null,
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:40 AEDT by a tab not recorded",
+      "tone": "green"
+    },
+    {
+      "name": "received: a tab with no name reads as its id",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796337300000,
+        "deliveredAt": 1796337360000,
+        "receivedAt": 1796337600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": null,
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796337600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 09:40 AEDT by tab-orch",
+      "tone": "green"
+    },
+    {
+      "name": "received: 1 ms before 24 h",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796252100001,
+        "deliveredAt": 1796252160001,
+        "receivedAt": 1796252400001,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796252400001,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 10:00 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "overdue: at 24 h",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "overdue",
+        "answeredAt": 1796252100000,
+        "deliveredAt": 1796252160000,
+        "receivedAt": 1796252400000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796252400000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "overdue",
+      "label": "Received Thu 3 Dec, not done for 1 day",
+      "tone": "amber"
+    },
+    {
+      "name": "overdue: 3 days, no pin",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "overdue",
+        "answeredAt": 1796075700000,
+        "deliveredAt": 1796075760000,
+        "receivedAt": 1796076000000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796076000000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "overdue",
+      "label": "Received Tue 1 Dec, not done for 3 days",
+      "tone": "amber"
+    },
+    {
+      "name": "overdue: read 2 days ago and never acknowledged",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "overdue",
+        "answeredAt": 1796162400000,
+        "deliveredAt": null,
+        "receivedAt": 1796166000000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "read",
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "overdue",
+      "label": "Received Wed 2 Dec, not done for 2 days",
+      "tone": "amber"
+    },
+    {
+      "name": "pinned: a live pin with its reason",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "pinned",
+        "answeredAt": 1796079300000,
+        "deliveredAt": 1796079360000,
+        "receivedAt": 1796079600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796079600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796511600000,
+          "tool": "release-tool",
+          "reason": "holds the item until payment 1",
+          "at": 1796166000000,
+          "tabId": "tab-orch",
+          "unpinnedAt": null
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "pinned",
+      "label": "Pinned until Sun 6 Dec for release-tool: holds the item until payment 1",
+      "tone": "blue"
+    },
+    {
+      "name": "pinned: a live pin with no reason, inside 24 h",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "pinned",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331360000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796511600000,
+          "tool": "release-tool",
+          "reason": null,
+          "at": 1796335200000,
+          "tabId": "tab-orch",
+          "unpinnedAt": null
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "pinned",
+      "label": "Pinned until Sun 6 Dec for release-tool",
+      "tone": "blue"
+    },
+    {
+      "name": "pin-ended: the pin passed its until",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "pin-ended",
+        "answeredAt": 1796079300000,
+        "deliveredAt": 1796079360000,
+        "receivedAt": 1796079600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796079600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796252400000,
+          "tool": "release-tool",
+          "reason": "holds the item until payment 1",
+          "at": 1796166000000,
+          "tabId": "tab-orch",
+          "unpinnedAt": null
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "pin-ended",
+      "label": "Pin for release-tool ended Thu 3 Dec; not done",
+      "tone": "amber"
+    },
+    {
+      "name": "pin-ended: unpinned",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "pin-ended",
+        "answeredAt": 1796079300000,
+        "deliveredAt": 1796079360000,
+        "receivedAt": 1796079600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796079600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796511600000,
+          "tool": "release-tool",
+          "reason": "holds the item until payment 1",
+          "at": 1796166000000,
+          "tabId": "tab-orch",
+          "unpinnedAt": 1796166000000
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "pin-ended",
+      "label": "Pin for release-tool ended Wed 2 Dec; not done",
+      "tone": "amber"
+    },
+    {
+      "name": "received: unpinned inside 24 h",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331360000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796511600000,
+          "tool": "release-tool",
+          "reason": "holds the item until payment 1",
+          "at": 1796333400000,
+          "tabId": "tab-orch",
+          "unpinnedAt": 1796335200000
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 08:00 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "done: resolved",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "done",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331360000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796337900000,
+        "closedAs": "resolved",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Applied the gradual rollout"
+      },
+      "state": "done",
+      "label": "Done 09:45 AEDT: Applied the gradual rollout",
+      "tone": "green"
+    },
+    {
+      "name": "done: resolved by a follow-up",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "done",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331360000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796337900000,
+        "closedAs": "followed-up",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Followed up by item-b."
+      },
+      "state": "done",
+      "label": "Done 09:45 AEDT: Followed up by item-b.",
+      "tone": "green"
+    },
+    {
+      "name": "done: wins over a live pin",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "done",
+        "answeredAt": 1796079300000,
+        "deliveredAt": 1796079360000,
+        "receivedAt": 1796079600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796079600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": {
+          "until": 1796511600000,
+          "tool": "release-tool",
+          "reason": "holds the item until payment 1",
+          "at": 1796166000000,
+          "tabId": "tab-orch",
+          "unpinnedAt": null
+        },
+        "resolvedAt": 1796337900000,
+        "closedAs": "resolved",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "done",
+      "label": "Done 09:45 AEDT",
+      "tone": "green"
+    },
+    {
+      "name": "closed: cancelled after the answer",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331360000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796337900000,
+        "closedAs": "cancelled",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Superseded by the new plan"
+      },
+      "state": "closed",
+      "label": "Closed without done: Superseded by the new plan",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: cancelled before any receipt",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796328000000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796335200000,
+        "closedAs": "cancelled",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "closed",
+      "label": "Closed without done",
+      "tone": "neutral"
+    },
+    {
+      "name": "the face turns a served waiting into late at its own clock",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "waiting",
+        "answeredAt": 1796338620000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 3 min",
+      "tone": "red"
+    },
+    {
+      "name": "an unknown served token reads as a word",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "escalated",
+        "answeredAt": 1796338200000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "escalated",
+      "label": "State not in the label map",
+      "tone": "dashed"
+    }
+  ]
+}

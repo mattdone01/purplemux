@@ -411,9 +411,78 @@ export interface IMissionAnswerRequest {
   attachmentIds?: string[];
 }
 
+/** The served state of one answer's receipt (mc-receipts §1); first match wins, computed by `mission-receipts.ts`. */
+export type TMissionReceiptState =
+  | 'done' | 'closed' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
+
+/** How an answer was first received: a pull-read of `mission answers` by its receiver, or an ack. */
+export type TMissionReceivedVia = 'read' | 'ack';
+
+/** How an answered item closed: resolved by its run, resolved by a follow-up item, or cancelled. */
+export type TMissionClosedAs = 'resolved' | 'followed-up' | 'cancelled';
+
+/** A tab that read or acknowledged an answer; `identity` is the request credential's kind, null when not recorded. */
+export interface IMissionReceiptTab {
+  tabId: string;
+  tabName: string | null;
+  identity: string | null;
+}
+
+/** One receipt text an ack carried (`mission ack --receipt`). */
+export interface IMissionReceiptText {
+  text: string;
+  at: number;
+  tabId: string | null;
+}
+
+/** The latest pin of an answer; `unpinnedAt` is set by an unpin, and a pin also ends at `until`. */
+export interface IMissionAnswerPin {
+  until: number;
+  tool: string;
+  reason: string | null;
+  at: number;
+  tabId: string | null;
+  unpinnedAt: number | null;
+}
+
+/** One watchdog step (mc-receipts §3; written by R2). */
+export interface IMissionReceiptStep {
+  step: string;
+  at: number;
+  outcome: string;
+  reason: string | null;
+  targetTabId: string | null;
+}
+
+/** Who should receive the answer: the run's bound tab, or none. */
+export interface IMissionReceiptReceiver {
+  tabId: string | null;
+  reason: string;
+}
+
+/** The stamps of one answer (mc-receipts §1, §2). A stamp not yet set is null. */
+export interface IMissionAnswerReceipt {
+  state: TMissionReceiptState;
+  answeredAt: number;
+  deliveredAt: number | null;
+  receivedAt: number | null;
+  receivedBy: IMissionReceiptTab | null;
+  receivedVia: TMissionReceivedVia | null;
+  acknowledgedAt: number | null;
+  acknowledgedBy: IMissionReceiptTab | null;
+  receipts: IMissionReceiptText[];
+  pin: IMissionAnswerPin | null;
+  resolvedAt: number | null;
+  closedAs: TMissionClosedAs | null;
+  receiver: IMissionReceiptReceiver;
+  steps: IMissionReceiptStep[];
+}
+
 export interface IMissionAnswer extends Omit<IMissionAnswerRequest, 'source'> {
   /** Null: not recorded (an older client, an auto-answer, or a row from before story 33). */
   source: TMissionAnswerSource | null;
+  /** The answer's stamps and served state (mc-receipts); absent from an older server. */
+  receipt?: IMissionAnswerReceipt;
   /** The item revision the answer applied to; above `expectedRevision` when compatible revisions came between (ADR-0037 §4). */
   appliedRevision: number;
   id: string;
@@ -526,7 +595,9 @@ export type TMissionProducerEvent = IMissionEventBase & (
   | { type: 'attention.updated'; payload: IMissionQuestion & IMissionAttentionClassInput & { itemId: string; humanReview?: TMissionHumanReviewInput; ownerItem?: unknown } }
   | { type: 'attention.resolved'; payload: { itemId: string; resolution: string } }
   | { type: 'attention.cancelled'; payload: { itemId: string; reason: string } }
-  | { type: 'answer.acknowledged'; payload: { answerId: string } }
+  | { type: 'answer.acknowledged'; payload: { answerId: string; receipt?: string } }
+  | { type: 'answer.pinned'; payload: { answerId: string; until: number; tool: string; reason?: string } }
+  | { type: 'answer.unpinned'; payload: { answerId: string } }
 );
 
 export interface IMissionBootstrapEntry {
@@ -604,6 +675,12 @@ export interface IMissionSnapshot {
    * awaiting resolution"), returned or not. The slim snapshot cuts this list too (review r1, finding 2).
    */
   acknowledgedUnresolvedTotal?: number;
+  /** mc-receipts: current owner-visible answers not received after 2 min (states late and no-receiver); absent from an older server. */
+  notReceivedTotal?: number;
+  /** mc-receipts: answers received over 24 h ago, not done, with no live pin (states overdue and pin-ended). */
+  overdueTotal?: number;
+  /** mc-receipts: answers with a live pin. */
+  pinnedTotal?: number;
 }
 
 export interface IMissionEventsResponse {

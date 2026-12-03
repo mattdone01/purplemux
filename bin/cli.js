@@ -124,6 +124,10 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   conflict: EXIT.CONFLICT,
   // Rule 5: Mission Control's owner gate in block mode refused the item (sender, kind, act, proof, record or party).
   'owner-gate-refused': EXIT.CONFLICT,
+  // mc-receipts: a pin before the ack, an unpin with no live pin, an ack with no receipt in block mode.
+  'not-acknowledged': EXIT.CONFLICT,
+  'not-pinned': EXIT.CONFLICT,
+  'receipt-required': EXIT.USAGE,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
