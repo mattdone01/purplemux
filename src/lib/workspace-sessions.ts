@@ -1,0 +1,56 @@
+import { workspaceIdFromSessionName } from '@/lib/workspace-home';
+import type { IReapResult } from '@/lib/tab-reaper';
+
+// The tmux sessions a workspace's name still marks (G3, fault d). A workspace delete closes the tabs its layout
+// lists; a session whose tab left the layout without its session (measured 3 Dec: one of the deleted Beta and one of
+// the deleted Dev-check workspace) is closed here too, by name, through the tab reaper.
+
+const TAB_ID = /^tab-[A-Za-z0-9_-]{1,64}$/;
+
+/** The tab id a workspace session name ends with (`pt-<ws>-<pane>-tab-<id>`), or null. */
+export const tabIdFromSessionName = (name: string): string | null => {
+  const at = name.lastIndexOf('-tab-');
+  if (at < 0) return null;
+  const tabId = name.slice(at + 1);
+  return TAB_ID.test(tabId) ? tabId : null;
+};
+
+/** The sessions of `names` whose name marks this workspace: an exact workspace id, never a prefix. */
+export const sessionsOfWorkspace = (names: readonly string[], workspaceId: string): string[] =>
+  names.filter((name) => workspaceIdFromSessionName(name) === workspaceId);
+
+export interface IWorkspaceSessionDeps {
+  listSessions: () => Promise<string[]>;
+  killSession: (name: string, opts: { tabId?: string }) => Promise<IReapResult | null>;
+}
+
+export interface IWorkspaceSessionClose {
+  session: string;
+  tabId: string | null;
+  outcome: 'closed' | 'failed';
+  error?: string;
+}
+
+/**
+ * Close every local session the workspace's name marks, except those already closed (`skip`). A session whose name
+ * ends with a tab id is closed with that id, so the reaper also ends the processes that carry its PMUX_TAB_ID. A
+ * failure is reported per session, never thrown: the delete has already closed the layout's tabs.
+ */
+export const closeWorkspaceSessions = async (
+  workspaceId: string,
+  skip: ReadonlySet<string>,
+  deps: IWorkspaceSessionDeps,
+): Promise<IWorkspaceSessionClose[]> => {
+  const closes: IWorkspaceSessionClose[] = [];
+  for (const session of sessionsOfWorkspace(await deps.listSessions(), workspaceId)) {
+    if (skip.has(session)) continue;
+    const tabId = tabIdFromSessionName(session);
+    try {
+      await deps.killSession(session, tabId ? { tabId } : {});
+      closes.push({ session, tabId, outcome: 'closed' });
+    } catch (err) {
+      closes.push({ session, tabId, outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return closes;
+};

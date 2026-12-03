@@ -12,12 +12,14 @@ import {
   orphanReapAudit,
   reapLocalOrphans,
   reapRefusal,
+  sessionReapRefusal,
   suspectsOf,
   viewOrphan,
   type IOrphanEntry,
   type IOrphanHostFacts,
   type IOrphanReapOutcome,
   type IOrphanReapTarget,
+  type IOrphanSessionReapOutcome,
   type IOrphanSuspect,
   type IOrphanView,
   type IOwnedTab,
@@ -25,7 +27,10 @@ import {
   type TOrphanTree,
 } from '@/lib/tab-orphans';
 import { defaultReaperDeps } from '@/lib/tab-reaper';
-import { getDescendantPids, getTmuxServerPid, getTmuxSocketPath, readLocalTree, reapRemoteOrphans, scanRemoteOrphans } from '@/lib/tmux';
+import {
+  getDescendantPids, getTmuxServerPid, getTmuxSocketPath, killSessionOnHost, readLocalTree, reapRemoteOrphans, scanRemoteOrphans,
+} from '@/lib/tmux';
+import { tabIdFromSessionName } from '@/lib/workspace-sessions';
 import { workspaceIdFromSessionName } from '@/lib/workspace-home';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ILayoutData } from '@/types/terminal';
@@ -45,6 +50,8 @@ export class OrphanSweepError extends Error {
 export interface IOwnership {
   tabs: Map<string, IOwnedTab>;
   workspaces: number;
+  /** Every workspace the store lists: a session whose name marks one of them is never reaped. */
+  workspaceIds: Set<string>;
   /** Workspaces whose layout file does not exist: their tabs, if any run, are unknown. */
   missingLayouts: string[];
 }
@@ -79,7 +86,7 @@ export const readOwnership = async (): Promise<IOwnership> => {
     if (!layout?.root) continue;
     for (const tab of collectAllTabs(layout.root)) tabs.set(tab.id, { workspaceId: ws.id, sessionName: tab.sessionName, host: tab.host ?? null });
   }
-  return { tabs, workspaces: workspaces.length, missingLayouts };
+  return { tabs, workspaces: workspaces.length, workspaceIds: new Set(workspaces.map((ws) => ws.id)), missingLayouts };
 };
 
 /** The local host, then each host of remote.hosts that owns a tab; or the one host named. */
@@ -124,6 +131,8 @@ export interface IOrphanHostReport {
   error?: string;
   orphans: IOrphanView[];
   reaped?: IOrphanReapOutcome[];
+  /** With `--reap`: each unowned session judged, closed or refused (G3). */
+  reapedSessions?: IOrphanSessionReapOutcome[];
 }
 
 export interface IOrphanHostEntries {
@@ -138,13 +147,71 @@ export type TMayReap = (entry: IOrphanEntry) => Promise<boolean> | boolean;
 
 const printableError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/**
+ * Close the unowned sessions whose workspace no longer exists (G3, fault d), each through the tab reaper with the tab
+ * id its name ends with. Every session judged is reported; a closed one is audited.
+ */
+const reapSessions = async (
+  host: string,
+  facts: IOrphanHostFacts,
+  entries: readonly IOrphanEntry[],
+  ownership: IOwnership,
+  mayReap: TMayReap,
+): Promise<{ outcomes: IOrphanSessionReapOutcome[]; closed: Map<string, IOrphanSessionReapOutcome>; error?: string }> => {
+  const outcomes: IOrphanSessionReapOutcome[] = [];
+  /** Keyed by the raw session name, as a process fact's `heldBy` names it. */
+  const closed = new Map<string, IOrphanSessionReapOutcome>();
+  let error: string | undefined;
+  for (const entry of entries) {
+    if (entry.kind !== 'unowned-session') continue;
+    const session = entry.session.name;
+    const workspaceId = orphanWorkspace(entry);
+    const tabId = tabIdFromSessionName(session);
+    const base = { session: viewOrphan(entry).session ?? '', workspaceId, tabId };
+    const refusal = sessionReapRefusal(entry.session, facts.tree, workspaceId, ownership.workspaceIds)
+      ?? ((await mayReap(entry)) ? null : 'forbidden');
+    if (refusal) {
+      outcomes.push({ ...base, outcome: 'refused', refusal });
+      continue;
+    }
+    let outcome: IOrphanSessionReapOutcome;
+    try {
+      const reap = await killSessionOnHost(host === LOCAL_HOST ? null : host, session, tabId ? { tabId } : {});
+      const killed = reap?.killed.map((p) => p.pid) ?? [];
+      const survivors = reap?.survivors.map((p) => p.pid) ?? [];
+      outcome = { ...base, outcome: survivors.length > 0 ? 'survivor' : 'closed', killed, survivors };
+    } catch (err) {
+      error = printableError(err);
+      outcome = { ...base, outcome: 'unknown' };
+    }
+    outcomes.push(outcome);
+    if (outcome.outcome === 'closed' || outcome.outcome === 'survivor') closed.set(session, outcome);
+    await appendCoordinationAudit({ event: 'tab-orphan-session-reap', host, ...outcome });
+  }
+  return { outcomes, closed, ...(error ? { error } : {}) };
+};
+
+/** A process an unowned session held, whose session the reap closed: its outcome is the session's (G3). */
+const heldOutcome = (
+  entry: Extract<IOrphanEntry, { process: unknown }>,
+  closed: ReadonlyMap<string, IOrphanSessionReapOutcome>,
+): IOrphanReapOutcome | null => {
+  const p = entry.process;
+  const session = p.heldBy === null ? undefined : closed.get(p.heldBy);
+  if (!session) return null;
+  const outcome = session.survivors?.includes(p.pid) ? 'survivor' : session.killed?.includes(p.pid) ? 'killed' : 'session-closed';
+  return { pid: p.pid, comm: viewOrphan(entry).comm ?? '', tabId: p.tabId, kind: entry.kind, outcome };
+};
+
 const reapHost = async (
   host: string,
   facts: IOrphanHostFacts,
   entries: readonly IOrphanEntry[],
   ownership: IOwnership,
   mayReap: TMayReap,
-): Promise<{ outcomes: IOrphanReapOutcome[]; error?: string }> => {
+): Promise<{ outcomes: IOrphanReapOutcome[]; sessions: IOrphanSessionReapOutcome[]; error?: string }> => {
+  const sessionReap = await reapSessions(host, facts, entries, ownership, mayReap);
+  const { closed } = sessionReap;
   const outcomes: IOrphanReapOutcome[] = [];
   const targets: IOrphanReapTarget[] = [];
   const outcomeOf = (t: IOrphanReapTarget, outcome: IOrphanReapOutcome['outcome'], refusal?: TOrphanRefusal): IOrphanReapOutcome => ({
@@ -152,6 +219,11 @@ const reapHost = async (
   });
   for (const entry of entries) {
     if (entry.kind !== 'unowned-tab' && entry.kind !== 'duplicate-agent') continue;
+    const held = heldOutcome(entry, closed);
+    if (held) {
+      outcomes.push(held);
+      continue;
+    }
     const target = { entry };
     const refusal = reapRefusal(entry, facts.tree)
       ?? (entry.kind === 'unowned-tab' && ownership.missingLayouts.length > 0 ? 'layout-missing' : null)
@@ -159,8 +231,9 @@ const reapHost = async (
     if (refusal) outcomes.push(outcomeOf(target, 'refused', refusal));
     else targets.push(target);
   }
-  if (targets.length === 0) return { outcomes };
-  let error: string | undefined;
+  const sessions = sessionReap.outcomes;
+  if (targets.length === 0) return { outcomes, sessions, ...(sessionReap.error ? { error: sessionReap.error } : {}) };
+  let error: string | undefined = sessionReap.error;
   let signalled: IOrphanReapOutcome[];
   if (host === LOCAL_HOST) {
     signalled = await reapLocalOrphans(localScanDeps(), targets, facts.tree, () => readLocalTree());
@@ -184,7 +257,7 @@ const reapHost = async (
   for (const outcome of signalled) {
     if (outcome.outcome !== 'refused') await appendCoordinationAudit(orphanReapAudit(host, outcome));
   }
-  return { outcomes: [...outcomes, ...signalled], ...(error ? { error } : {}) };
+  return { outcomes: [...outcomes, ...signalled], sessions, ...(error ? { error } : {}) };
 };
 
 interface IHostSweep {
@@ -215,9 +288,10 @@ const scanAndClassify = async (
 const registeredJobs = async () => (await readAllLiveness()).jobs;
 
 /**
- * `purplemux tab orphans`: the four lists per host, and with `mayReap` the reap of kinds (i) and (ii). Unowned
- * sessions and unmarked agents are listed, never signalled. Each signalled process writes one
- * `tab-orphan-reap` audit line.
+ * `purplemux tab orphans`: the four lists per host, and with `mayReap` the reap of kinds (i) and (ii), and of an
+ * unowned session whose workspace no longer exists (G3: closed through the tab reaper, with the processes it holds).
+ * Other unowned sessions and unmarked agents are listed, never signalled. Each signalled process writes one
+ * `tab-orphan-reap` audit line; each closed session one `tab-orphan-session-reap` line.
  */
 export const sweepOrphans = async (opts: { host?: string; mayReap?: TMayReap } = {}): Promise<{ hosts: IOrphanHostReport[] }> => {
   const ownership = await readOwnership();
@@ -239,6 +313,7 @@ export const sweepOrphans = async (opts: { host?: string; mayReap?: TMayReap } =
     if (opts.mayReap && scan.facts) {
       const reap = await reapHost(host, scan.facts, scan.entries, ownership, opts.mayReap);
       report.reaped = reap.outcomes;
+      report.reapedSessions = reap.sessions;
       if (reap.error) report.error = reap.error;
     }
     reports.push(report);

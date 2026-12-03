@@ -79,8 +79,10 @@ describe('/api/cli/tabs/orphans', () => {
       { kind: 'duplicate-agent', process: fact(2, 'tab-aaaa'), workspaceId: 'ws-test1' },
       { kind: 'duplicate-agent', process: fact(3, 'tab-bbbb'), workspaceId: 'ws-test2' },
       { kind: 'unmarked-agent', process: fact(4, 'tab-cccc') },
+      // A session the sweep let through belongs to a deleted workspace (G3): it belongs to no workspace.
+      { kind: 'unowned-session', session: { name: 'pt-ws-gone-pane-p-tab-x', ageMs: 600_000 } },
     ];
-    expect(await Promise.all(entries.map((e) => mayReap!(e)))).toEqual([true, true, false, false]);
+    expect(await Promise.all(entries.map((e) => mayReap!(e)))).toEqual([true, true, false, false, true]);
     expect(sm.selectedScrumMasterMayMutate).toHaveBeenCalledWith(scope.value, 'ws-test2', '/api/cli/tabs/orphans');
   });
 

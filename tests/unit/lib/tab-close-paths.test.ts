@@ -9,7 +9,11 @@ import type { ILayoutData } from '@/types/terminal';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const REAP = { reaper: 'linux', envMarker: 'present', killed: [{ pid: 4242, comm: 'sleep', args: 'sleep 600' }], survivors: [] };
-const tmux = vi.hoisted(() => ({ killSession: vi.fn(), assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}) }));
+const tmux = vi.hoisted(() => ({
+  killSession: vi.fn(),
+  assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}),
+  listSessions: vi.fn(async (): Promise<string[]> => []),
+}));
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
@@ -24,7 +28,7 @@ vi.mock('@/lib/tmux', () => ({
   hasSession: vi.fn(async () => true),
   killSession: tmux.killSession,
   assertRemoteHostsAnswer: tmux.assertRemoteHostsAnswer,
-  listSessions: vi.fn(async () => []),
+  listSessions: tmux.listSessions,
   resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
   sendKeys: vi.fn(async () => {}),
   workspaceSessionName: (wsId: string, paneId: string, tabId: string) => `pt-${wsId}-${paneId}-${tabId}`,
@@ -119,6 +123,42 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
       ['s-a2', { tabId: 'tab-a2' }],
       ['s-b1', { tabId: 'tab-b1' }],
     ]));
+  });
+
+  it('deleteWorkspace also closes, through the reaper, a session its name marks that the layout no longer lists (G3)', async () => {
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, 'proj-orphan');
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir);
+    const other = await workspaces.createWorkspace(dir);
+    const store = await import('@/lib/layout-store');
+    await store.writeLayoutFile(layout(), store.resolveLayoutFile(ws.id));
+    tmux.listSessions.mockResolvedValueOnce([
+      's-a1',
+      `pt-${ws.id}-pane-x1-tab-emuZG_`,
+      `pt-${other.id}-pane-x2-tab-keepme`,
+    ]);
+    tmux.killSession.mockClear();
+    expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
+    const calls = tmux.killSession.mock.calls;
+    expect(calls).toContainEqual([`pt-${ws.id}-pane-x1-tab-emuZG_`, { tabId: 'tab-emuZG_' }]);
+    // A live workspace's session is never closed; a listed tab is closed once.
+    expect(calls.map((c) => c[0])).not.toContain(`pt-${other.id}-pane-x2-tab-keepme`);
+    expect(calls.filter((c) => c[0] === 's-a1')).toHaveLength(1);
+  });
+
+  it('a stray session that cannot be closed does not stop the delete', async () => {
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, 'proj-orphan-fail');
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir);
+    tmux.listSessions.mockResolvedValueOnce([`pt-${ws.id}-pane-x1-tab-stuck`]);
+    tmux.killSession.mockImplementation(async (name: string) => {
+      if (name.endsWith('tab-stuck')) throw new Error('tmux did not answer');
+      return REAP;
+    });
+    expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
+    expect((await workspaces.getWorkspaces()).workspaces.map((w) => w.id)).not.toContain(ws.id);
   });
 
   describe('a workspace with a remote tab (ADR-0022, review r1 B3)', () => {

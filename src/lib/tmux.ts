@@ -431,6 +431,13 @@ const killRemoteSession = async (host: string, name: string, opts: IKillSessionO
 };
 
 /**
+ * Close a session on the host the caller names (null: this server's host), whatever the session-host register says:
+ * the orphan reap (G3) closes a session of a deleted workspace, whose host the register has already forgotten.
+ */
+export const killSessionOnHost = async (host: string | null, name: string, opts: IKillSessionOptions = {}): Promise<IReapResult | null> =>
+  (host ? killRemoteSession(host, name, opts) : killSession(name, opts));
+
+/**
  * Kill a tab's tmux session. With a `tabId`, the tab's processes — every pane
  * descendant and every process carrying `PMUX_TAB_ID=<tabId>` — are reaped
  * first, while the environ scan still sees them; the result is returned and

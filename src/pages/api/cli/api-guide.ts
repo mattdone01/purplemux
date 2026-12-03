@@ -584,9 +584,16 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   "unmarked-agent" (an agent with no PMUX_TAB_ID that carries this server's PMUX_URL or runs under its
   tmux server; in a pane a layout owns, every agent but that pane's own agent and its sub-agents). A marked process counts only when this server started it (its PMUX_URL, its socket
   in TMUX, or its tmux server above it). No environ value but the tab id and no argv is returned.
-  GET lists, for any caller. POST reaps the first two kinds only, from a workspace token (the global
+  GET lists, for any caller. POST reaps the first two kinds, from a workspace token (the global
   token gets 403 forbidden): an unowned-tab process, or a duplicate agent of a workspace the caller
-  may mutate (else refused "forbidden"). Refused: every target on a host whose pane tree could not be
+  may mutate (else refused "forbidden"). POST also closes an unowned session whose name marks a
+  workspace that no longer exists (G3): through the tab reaper, with the tab id its name ends with,
+  so the processes that carry that PMUX_TAB_ID end with it; a process the session held is then
+  reported with the session's outcome ("killed" when the reaper listed it, else "session-closed"),
+  never refused held-by-session. A session is refused when its workspace exists ("workspace-live",
+  even if no layout tab owns it), when its name marks no workspace ("not-reapable"), when the pane
+  tree was not read whole ("tree-unreadable") or when it is younger than 60 s ("too-young"). Each
+  close appends one "tab-orphan-session-reap" line. Process refusals: every target on a host whose pane tree could not be
   read whole: a tmux failure or timeout (only tmux's own "no server" is absence, and only while no
   tmux process of the user still names the socket: "socket gone, server alive"), an unreadable
   process table, the walk's bound, or a process under the tmux server that no pane holds
@@ -596,12 +603,14 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   workspace's layout file is missing ("layout-missing"); a protected pid ("protected"); one whose
   start time changed ("identity-changed"). Each
   signalled process (SIGTERM, 3 s, SIGKILL) appends one "tab-orphan-reap" line to
-  ~/.purplemux/audit/coordination.jsonl. Sessions and unmarked agents are listed, never signalled.
+  ~/.purplemux/audit/coordination.jsonl. Other sessions and unmarked agents are listed, never signalled.
   Response: { "hosts": [{ "host", "status": "ok" | "unreachable" | "unavailable" (no /proc), "error"?,
               "tree"?: { "complete": true } | { "complete": false, "reason" },
               "orphans": [{ "kind", "pid"?, "ppid"?, "comm"?, "ageS", "cwd"?, "tabId"?, "session"? }],
-              "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown",
-                            "refusal"? }] }] }
+              "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown"
+                            | "session-closed", "refusal"? }],
+              "reapedSessions"?: [{ "session", "workspaceId", "tabId", "outcome": "closed" | "survivor" | "refused"
+                            | "unknown", "refusal"?, "killed"?: [pid], "survivors"?: [pid] }] }] }
   400 { "code": "remote-host-invalid" } (exit 2) for a host outside remote.hosts. 409 { "code":
   "conflict" } (exit 3) when a layout cannot be read, or a reap finds no workspace. The watchdog
   runs the list once an hour and sends each enabled orchestrator one "orphan-sweep" line.
@@ -1115,11 +1124,18 @@ never past 65 minutes and never a time already past (then 60 s), plus 5 s; the w
 resume 2 s apart in the order they were made (up to 60 s). Its lastError reads rate-limited, and
 no failing notice goes out. A GraphQL FORBIDDEN or SAML-enforcement error is http-403. A watch
 made during a rate limit is made with baselinePending: true; the first read after the reset
-takes its baseline (a head-moved or moved watch counts its move from that read). A
-merged watch on a PR closed without a merge reports CLOSED. Host caps: 60 GitHub watches and
+takes its baseline (a head-moved or moved watch counts its move from that read). Every pr watch
+ends when its PR merges or closes, whatever its --until (G3): one MERGED line with the head sha,
+or one CLOSED line naming the closer's GitHub login when GitHub names one; a pr watch made on a PR
+already merged or closed reports it on the first pass. Host caps: 60 GitHub watches and
 2,000 GitHub requests/h in all (one per check; a checks-settled watch with more than 100 checks
-reads one more page per 100) — 409 watch-cap, CLI exit 3; a tab holds at most 30 watches.
-Lines: "[purplemux watch w-…] OWNER/REPO#N is MERGED (sha) — watch cleared", "… head moved a -> b",
+reads one more page per 100) — 409 watch-cap, CLI exit 3; a tab holds at most 30 watches, and at
+most 6 GitHub watches, its share of the 60 (fleet watch.share-mode: block refuses, warn — the
+default — logs and makes the watch, off neither). Both GitHub refusals name the tab's count, its
+share and the host's count: "this tab holds N GitHub watches, its share is 6, and the host holds
+H of 60".
+Lines: "[purplemux watch w-…] OWNER/REPO#N is MERGED (sha) — watch cleared", "… is CLOSED without a
+merge by LOGIN (sha) — watch cleared" ("by LOGIN" only when GitHub names the closer), "… head moved a -> b",
 "… checks settled at sha: G green, R red", "… moved a -> b", "NAME is free", "… is failing:
 <token> …", "… expired without <until>". The label is shown by list, never typed.
 
@@ -1355,6 +1371,12 @@ Keys in use:
                point 6): workspace ids, comma-separated. Unset (the default) routes nowhere; every
                other workspace only logs. acme-ledger-v2's workspace stays out until v2 records its
                own row. Admin token only.
+  watch.share-mode
+               off, warn or block (G3): the share gate of GitHub watches. Each tab's share of the
+               host's 60 GitHub watches is 6. block refuses a tab's 7th GitHub watch (409 watch-cap,
+               naming the tab's count, its share and the host's count); warn (the default, and any
+               other stored value) makes the watch and logs one "watch share gate (warn): would
+               refuse:" line; off neither refuses nor logs. Read on every create.
   curator.min-interval-ms
                The least gap between two curator call starts, whole ms 0..600000 (default 0). The
                kodit rule's own 10 s limit (ADR-0038 §7) applies whichever is longer. Admin token

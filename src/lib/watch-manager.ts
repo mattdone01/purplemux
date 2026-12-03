@@ -12,6 +12,9 @@ import {
   checkCaps,
   checkSpec,
   createWatch,
+  parseWatchShareMode,
+  shareRefusal,
+  WATCH_SHARE_MODE_KEY,
   isDue,
   isGithub,
   isWatchId,
@@ -21,6 +24,7 @@ import {
   parseRef,
   readWatches,
   type IWatchSpec,
+  type TWatchShareMode,
 } from '@/lib/watch-store';
 import type { IInboxItem } from '@/types/inbox';
 import type { IWatch, IWatchesState, IWatchView, TWatchFailure } from '@/types/watch';
@@ -62,6 +66,8 @@ export interface IWatchDeps {
   onFired?: (watch: IWatch, fields: Record<string, unknown>) => Promise<void>;
   read: () => Promise<IWatchesState>;
   mutate: typeof mutateWatches;
+  /** The share gate's mode (fleet config `watch.share-mode`); absent reads as `block` in a test, `warn` at runtime. */
+  shareMode?: () => Promise<TWatchShareMode>;
 }
 
 type TFired = Omit<IWatchFields, 'watchId' | 'target'>;
@@ -84,9 +90,14 @@ const failOf = (r: TGhFailure): TOutcome => ({ type: 'fail', code: r.code, messa
  * The variables go as `-f` (a string) except the number: `-F` reads a value that starts with `@` as a file.
  */
 export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: $owner, name: $name) '
-  + '{ pullRequest(number: $number) { merged state headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup '
+  + '{ pullRequest(number: $number) { merged state headRefOid '
+  + 'timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { actor { login } } } } '
+  + 'commits(last: 1) { nodes { commit { oid statusCheckRollup '
   + '{ contexts(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { __typename '
   + '... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } } } } }';
+
+/** A GitHub login as the closed notice names it; anything else (a deleted account reads null) names no closer. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 
 /** A ref's commit in one GraphQL read; an annotated tag names its target commit, as REST `commits/<ref>` does. */
 export const REF_QUERY = 'query($owner: String!, $name: String!, $expression: String!) { repository(owner: $owner, name: $name) '
@@ -157,6 +168,20 @@ export const settleChecks = (runs: string, statuses: string): { settled: boolean
 };
 
 const SHA = /^[0-9a-f]{7,40}$/;
+
+/** The state of a pull request that every pr watch reads. */
+interface IPullState { merged: boolean; state: string; head: string; closer: string | null }
+
+/**
+ * A pull request that merged or closed ends every pr watch on it, whatever its `--until` (G3): the condition a
+ * head-moved or checks-settled watch waits for can no longer come, and a watch kept to its expiry holds a slot of the
+ * host's GitHub cap for nothing. Merged names the head sha; closed names the closer when GitHub names one.
+ */
+export const prEnded = (p: IPullState): TFired | null => {
+  if (p.merged) return { notice: 'merged', sha: p.head };
+  if (p.state !== 'closed') return null;
+  return { notice: 'closed', sha: p.head, ...(p.closer ? { closer: p.closer } : {}) };
+};
 
 /** An auth watch's baseline: the valid token it was created under, or null when it was raised on none. */
 export const authBaseline = (token: TSsoTokenState): string | null => (token.state === 'valid' ? `sso:${token.expiresAt}` : null);
@@ -242,12 +267,16 @@ export class WatchManager {
   // ─── reads ──────────────────────────────────────────────────────────────
 
   private async prPage(target: string, owner: string, cursor: string | null): Promise<
-    { ok: true; merged: boolean; state: string; head: string; checksHead: string | null; page: IRollupPage } | TGhFailure> {
+    ({ ok: true; checksHead: string | null; page: IRollupPage } & IPullState) | TGhFailure> {
     const pr = parsePr(target)!;
     const r = await this.gh(['api', 'graphql', '-f', `query=${PR_QUERY}`, '-f', `owner=${pr.owner}`, '-f', `name=${pr.repo}`,
       '-F', `number=${pr.number}`, ...(cursor ? ['-f', `cursor=${cursor}`] : [])], owner);
     if (!r.ok) return r;
-    let node: { merged?: unknown; state?: unknown; headRefOid?: unknown; commits?: { nodes?: Array<{ commit?: { oid?: unknown; statusCheckRollup?: unknown } }> } } | null | undefined;
+    let node: {
+      merged?: unknown; state?: unknown; headRefOid?: unknown;
+      timelineItems?: { nodes?: Array<{ actor?: { login?: unknown } | null } | null> };
+      commits?: { nodes?: Array<{ commit?: { oid?: unknown; statusCheckRollup?: unknown } }> };
+    } | null | undefined;
     try {
       node = (JSON.parse(r.stdout) as { data?: { repository?: { pullRequest?: typeof node } | null } }).data?.repository?.pullRequest;
     } catch {
@@ -258,19 +287,21 @@ export class WatchManager {
     if (typeof head !== 'string' || !SHA.test(head)) return { ok: false, code: 'other', message: 'the pull request has no head sha' };
     const commit = node.commits?.nodes?.[0]?.commit;
     const state = node.state === 'MERGED' || node.state === 'CLOSED' ? 'closed' : String(node.state ?? '').toLowerCase();
+    const login = node.timelineItems?.nodes?.[0]?.actor?.login;
     return {
       ok: true,
       merged: node.merged === true || node.state === 'MERGED',
       state,
       head,
+      closer: typeof login === 'string' && LOGIN.test(login) ? login : null,
       checksHead: typeof commit?.oid === 'string' ? commit.oid : null,
       page: rollupPage(commit?.statusCheckRollup ?? null),
     };
   }
 
-  private async pull(target: string, owner: string): Promise<{ ok: true; merged: boolean; state: string; head: string } | TGhFailure> {
+  private async pull(target: string, owner: string): Promise<({ ok: true } & IPullState) | TGhFailure> {
     const p = await this.prPage(target, owner, null);
-    return p.ok ? { ok: true, merged: p.merged, state: p.state, head: p.head } : p;
+    return p.ok ? { ok: true, merged: p.merged, state: p.state, head: p.head, closer: p.closer } : p;
   }
 
   /**
@@ -278,21 +309,24 @@ export class WatchManager {
    * head moved is reported as `moved`, and the caller waits for the next check.
    */
   private async pullWithChecks(target: string, owner: string): Promise<
-    { ok: true; moved: boolean; head: string; runs: string; statuses: string } | TGhFailure> {
+    { ok: true; moved: boolean; head: string; runs: string; statuses: string; ended: TFired | null } | TGhFailure> {
     let page = await this.prPage(target, owner, null);
     if (!page.ok) return page;
     const head = page.head;
+    // A PR that merged or closed ends the watch: its checks are not read past the first page.
+    const ended = prEnded(page);
+    if (ended) return { ok: true, moved: false, head, runs: '', statuses: '', ended };
     const runs: string[] = [];
     const statuses: string[] = [];
     for (;;) {
-      if (page.head !== head || page.checksHead !== head) return { ok: true, moved: true, head, runs: '', statuses: '' };
+      if (page.head !== head || page.checksHead !== head) return { ok: true, moved: true, head, runs: '', statuses: '', ended: null };
       runs.push(...page.page.runs);
       statuses.push(...page.page.statuses);
       if (!page.page.hasNextPage || !page.page.endCursor) break;
       page = await this.prPage(target, owner, page.page.endCursor);
       if (!page.ok) return page;
     }
-    return { ok: true, moved: false, head, runs: runs.map((l) => `${l}\n`).join(''), statuses: statuses.map((l) => `${l}\n`).join('') };
+    return { ok: true, moved: false, head, runs: runs.map((l) => `${l}\n`).join(''), statuses: statuses.map((l) => `${l}\n`).join(''), ended: null };
   }
 
   private async refSha(target: string, owner: string): Promise<{ ok: true; sha: string } | TGhFailure> {
@@ -336,6 +370,7 @@ export class WatchManager {
     if (w.until === 'checks-settled') {
       const c = await this.pullWithChecks(w.target, owner);
       if (!c.ok) return failOf(c);
+      if (c.ended) return { type: 'fire', fields: c.ended };
       const pending = w.baselinePending ? { baseline: c.head } : {};
       if (c.moved) return { type: 'wait', ...pending };
       const settled = settleChecks(c.runs, c.statuses);
@@ -347,18 +382,12 @@ export class WatchManager {
     }
     const p = await this.pull(w.target, owner);
     if (!p.ok) return failOf(p);
+    // Merged or closed ends every pr watch, whatever it waited for (G3); a PR closed without a merge will never
+    // satisfy `merged` (review round 1; the abandoned-blocker half of pft-1385).
+    const ended = prEnded(p);
+    if (ended) return { type: 'fire', fields: ended };
     if (w.baselinePending && w.until === 'head-moved') return { type: 'wait', baseline: p.head };
-    const pending = w.baselinePending ? { baseline: p.head } : {};
-    // A PR closed without a merge will never satisfy `merged`: say so rather than wait for expiry
-    // (review round 1; the abandoned-blocker half of pft-1385).
-    if (w.until === 'merged') {
-      if (p.merged) return { type: 'fire', fields: { notice: 'merged', sha: p.head } };
-      return p.state === 'closed' ? { type: 'fire', fields: { notice: 'closed', sha: p.head } } : { type: 'wait', ...pending };
-    }
-    if (w.until === 'closed') {
-      if (p.state !== 'closed') return { type: 'wait', ...pending };
-      return { type: 'fire', fields: { notice: p.merged ? 'merged' : 'closed', sha: p.head } };
-    }
+    if (w.until === 'merged' || w.until === 'closed') return { type: 'wait', ...(w.baselinePending ? { baseline: p.head } : {}) };
     return p.head !== w.baseline ? { type: 'fire', fields: { notice: 'head-moved', fromSha: w.baseline!, sha: p.head } } : { type: 'wait' };
   }
 
@@ -563,7 +592,8 @@ export class WatchManager {
     if (!r.ok && r.code === 'rate-limited') return { sha: null, holds: false, pendingUntil: this.githubPausedUntil };
     if (r.ok) {
       if (!('head' in r)) return { sha: r.sha, holds: false };
-      const holds = (spec.until === 'merged' || spec.until === 'closed') && (r.merged || r.state === 'closed');
+      // A PR already merged or closed ends any pr watch on it: the first pass reports it (G3).
+      const holds = prEnded(r) !== null;
       return { sha: r.head, holds };
     }
     if (r.code === 'http-404') throw new WatchError('watch-invalid', `${spec.target} does not exist or is not visible to the server's gh`);
@@ -586,7 +616,8 @@ export class WatchManager {
       }
     }
     // A cheap cap check before the GitHub read, then the binding one under the lock.
-    checkCaps(await this.deps.read(), spec, owner);
+    const shareMode = this.deps.shareMode ? await this.deps.shareMode() : 'block';
+    checkCaps(await this.deps.read(), spec, owner, shareMode);
     const baseline = await this.baseline(spec, `${owner.workspaceId}/${owner.tabId}`);
     const now = this.deps.now();
     const pending = baseline.pendingUntil !== undefined;
@@ -596,7 +627,10 @@ export class WatchManager {
         message: `GitHub was rate-limited at creation; the first read after ${isoTime(baseline.pendingUntil!)} takes the baseline` } }
       : made;
     await this.deps.mutate(async (state) => {
-      checkCaps(state, spec, owner);
+      checkCaps(state, spec, owner, shareMode);
+      // Warn mode (G3 beds the gate in): the refusal block would make is logged, and the watch is made.
+      const wouldRefuse = shareMode === 'warn' ? shareRefusal(state, spec, owner) : null;
+      if (wouldRefuse) log.warn({ workspaceId: owner.workspaceId, tabId: owner.tabId, target: spec.target, mode: shareMode }, `watch share gate (warn): would refuse: ${wouldRefuse}`);
       // The tab may have closed during the baseline read, and its removal already ran: a watch is
       // never added for a tab confirmed closed (final confirmation). An unreadable workspace is kept.
       const live = await this.deps.liveTabs();
@@ -685,6 +719,16 @@ export const defaultWatchDeps = async (): Promise<IWatchDeps> => {
     },
     read: readWatches,
     mutate: mutateWatches,
+    // A fleet config that cannot be read leaves the gate at its default: the read never blocks a watch.
+    shareMode: async () => {
+      try {
+        const { readFleetConfig, valueOf } = await import('@/lib/fleet-config-store');
+        return parseWatchShareMode(valueOf(await readFleetConfig(), WATCH_SHARE_MODE_KEY)?.value);
+      } catch (err) {
+        log.warn(`watch share gate: fleet config unreadable, mode ${parseWatchShareMode(null)}: ${err instanceof Error ? err.message : err}`);
+        return parseWatchShareMode(null);
+      }
+    },
   };
 };
 

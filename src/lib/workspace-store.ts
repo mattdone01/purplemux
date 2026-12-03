@@ -31,6 +31,7 @@ import {
   type TDirectoryStat,
 } from '@/lib/path-safety';
 import { removeWorkspaceClaudeHome } from '@/lib/workspace-home';
+import { closeWorkspaceSessions } from '@/lib/workspace-sessions';
 import { revokeWorkspaceToken } from '@/lib/workspace-token';
 import { revokeWorkspaceTabTokens } from '@/lib/tab-token';
 import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevision, type TOrchestrationPatch } from '@/lib/orchestration-contract';
@@ -527,6 +528,13 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
           if (err instanceof RemoteHostError) throw err;
         }
       }
+    }
+
+    // A session the workspace's name marks but its layout no longer lists (G3, fault d): closed through the reaper.
+    const listed = new Set(layout ? collectAllTabs(layout.root).map((t) => t.sessionName) : []);
+    for (const close of await closeWorkspaceSessions(workspaceId, listed, { listSessions, killSession })) {
+      if (close.outcome === 'closed') log.info({ workspaceId, session: close.session, tabId: close.tabId }, 'workspace delete: closed a session its layout did not list');
+      else log.warn({ workspaceId, session: close.session, error: close.error }, 'workspace delete: a session its layout did not list could not be closed');
     }
 
     try {

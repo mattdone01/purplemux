@@ -14,9 +14,11 @@ const hostOf = (raw: unknown): string | undefined | null => {
 
 /**
  * `purplemux tab orphans [--host H] [--reap]`. GET lists, for any caller. POST `{ reap: true }` reaps kinds
- * unowned-tab and duplicate-agent only, and only for a workspace token (ADR-0021: the global token mutates no
- * workspace): a duplicate agent of the caller's own workspace, or one the selected Scrum Master manages; an
- * unowned-tab process belongs to no workspace. Every other entry the caller may not reap is refused `forbidden`.
+ * unowned-tab and duplicate-agent, and an unowned session whose workspace no longer exists (G3), and only for a
+ * workspace token (ADR-0021: the global token mutates no workspace): a duplicate agent of the caller's own workspace,
+ * or one the selected Scrum Master manages; an unowned-tab process, and a session of a deleted workspace, belong to
+ * no workspace (the sweep refuses a session of a live workspace before it asks). Every other entry the caller may
+ * not reap is refused `forbidden`.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -40,7 +42,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       return res.status(403).json({ error: 'a reap runs from a workspace token; the global token mutates no workspace', code: 'forbidden' });
     }
     mayReap = async (entry) => {
-      if (entry.kind === 'unowned-tab') return true;
+      if (entry.kind === 'unowned-tab' || entry.kind === 'unowned-session') return true;
       if (entry.kind !== 'duplicate-agent' || !entry.workspaceId) return false;
       return isOwnWorkspace(scope, entry.workspaceId) || selectedScrumMasterMayMutate(scope, entry.workspaceId, req.url);
     };

@@ -15,6 +15,10 @@ const tmux = vi.hoisted(() => ({
   reapRemoteOrphans: vi.fn(async (_host: string, targets: ReadonlyArray<{ pid: number; start: string }>) => ({
     killed: targets.map((t) => t.pid), survivors: [] as number[], refused: [] as Array<{ pid: number; refusal: 'protected' }>,
   })),
+  killSessionOnHost: vi.fn(async (_host: string | null, _name: string, _opts: { tabId?: string }) => ({
+    reaper: 'remote' as const, envMarker: 'present' as const,
+    killed: [{ pid: 401, comm: 'bash', args: 'bash' }], survivors: [] as Array<{ pid: number; comm: string; args: string }>,
+  })),
 }));
 const audit = vi.hoisted(() => ({ appendCoordinationAudit: vi.fn(async (_entry: Record<string, unknown>) => true) }));
 
@@ -209,5 +213,105 @@ describe('findOrphanSuspects', () => {
     expect(await findOrphanSuspects('host-a')).toBeNull();
     tmux.scanRemoteOrphans.mockResolvedValueOnce('unavailable');
     expect(await findOrphanSuspects('host-a')).toBeNull();
+  });
+});
+
+describe('--reap closes a session whose workspace no longer exists (G3, fault d)', () => {
+  const DEAD = 'pt-ws-lxdAlh-pane-q1-tab-emuZG_';
+  const LIVE = 'pt-ws-test2-pane-q2-tab-live1';
+  beforeEach(async () => {
+    await writeLayout('ws-test2', layoutWith([]));
+    state.facts = {
+      tree: { complete: true },
+      sessions: [
+        { name: 'pt-ws-test1-pane-p1-tab-aaaa', ageMs: 600_000 },
+        { name: DEAD, ageMs: 600_000 },
+        { name: LIVE, ageMs: 600_000 },
+      ],
+      processes: [
+        // The measured shape: the deleted workspace's shell, held by its own session.
+        fact(401, { tabId: 'tab-emuZG_', agent: false, comm: 'bash', heldBy: DEAD, underServer: true }),
+        fact(402, { tabId: 'tab-live1', agent: false, comm: 'bash', heldBy: LIVE, underServer: true }),
+      ],
+    };
+  });
+
+  it('lists the deleted workspace\'s session and the shell it holds; a plain list closes nothing', async () => {
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a' });
+    expect(hosts[0].orphans.map((o) => `${o.kind}:${o.pid ?? o.session}`)).toEqual(
+      ['unowned-tab:401', 'unowned-tab:402', `unowned-session:${DEAD}`, `unowned-session:${LIVE}`]);
+    expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
+  });
+
+  it('closes it through the tab reaper with its tab id, reports the shell killed with it, and audits the close', async () => {
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(tmux.killSessionOnHost).toHaveBeenCalledTimes(1);
+    expect(tmux.killSessionOnHost).toHaveBeenCalledWith('host-a', DEAD, { tabId: 'tab-emuZG_' });
+    expect(hosts[0].reapedSessions).toEqual([
+      { session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'closed', killed: [401], survivors: [] },
+      { session: LIVE, workspaceId: 'ws-test2', tabId: 'tab-live1', outcome: 'refused', refusal: 'workspace-live' },
+    ]);
+    // The shell went with its session: never refused held-by-session, never signalled again on its own.
+    expect(hosts[0].reaped).toEqual([
+      { pid: 401, comm: 'bash', tabId: 'tab-emuZG_', kind: 'unowned-tab', outcome: 'killed' },
+      { pid: 402, comm: 'bash', tabId: 'tab-live1', kind: 'unowned-tab', outcome: 'refused', refusal: 'held-by-session' },
+    ]);
+    expect(tmux.reapRemoteOrphans).not.toHaveBeenCalled();
+    expect(audit.appendCoordinationAudit).toHaveBeenCalledWith({
+      event: 'tab-orphan-session-reap', host: 'host-a', session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_',
+      outcome: 'closed', killed: [401], survivors: [],
+    });
+  });
+
+  it('a process the session held that the reaper did not list is reported session-closed, not killed', async () => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [] });
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).toBe('session-closed');
+  });
+
+  it('on this server\'s host the close names no remote host', async () => {
+    const orphans = await import('@/lib/tab-orphans');
+    vi.mocked(orphans.collectLocalOrphanFacts).mockResolvedValueOnce(state.facts as IOrphanHostFacts);
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    await sweepOrphans({ host: 'local', mayReap: () => true });
+    expect(tmux.killSessionOnHost).toHaveBeenCalledWith(null, DEAD, { tabId: 'tab-emuZG_' });
+  });
+
+  it('a session of a live workspace is never closed, even when its layout lists no tab of it', async () => {
+    state.workspaces = [{ id: 'ws-test1' }, { id: 'ws-test2' }, { id: 'ws-lxdAlh' }];
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
+    expect(hosts[0].reapedSessions?.map((r) => [r.workspaceId, r.outcome, r.refusal])).toEqual([
+      ['ws-lxdAlh', 'refused', 'workspace-live'], ['ws-test2', 'refused', 'workspace-live'],
+    ]);
+  });
+
+  it('refuses a young session, a session on an unread pane tree, a name that marks no workspace, and one the caller may not reap', async () => {
+    const facts = state.facts as IOrphanHostFacts;
+    state.facts = { ...facts, sessions: [{ name: DEAD, ageMs: 5_000 }, { name: 'pt-loose-name', ageMs: 600_000 }] };
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    let { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.map((r) => [r.session, r.refusal])).toEqual([[DEAD, 'too-young'], ['pt-loose-name', 'not-reapable']]);
+    state.facts = { ...facts, tree: { complete: false, reason: 'tmux timed out' } };
+    ({ hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true }));
+    expect(hosts[0].reapedSessions?.find((r) => r.session === DEAD)?.refusal).toBe('tree-unreadable');
+    state.facts = facts;
+    ({ hosts } = await sweepOrphans({ host: 'host-a', mayReap: (e) => e.kind !== 'unowned-session' }));
+    expect(hosts[0].reapedSessions?.find((r) => r.session === DEAD)?.refusal).toBe('forbidden');
+    expect(tmux.killSessionOnHost).not.toHaveBeenCalled();
+  });
+
+  it('a close that throws is unknown, named in the host error, and audited', async () => {
+    tmux.killSessionOnHost.mockRejectedValueOnce(new Error('could not close it on host-a (timed out)'));
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toEqual({ session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'unknown' });
+    expect(hosts[0].error).toContain('timed out');
+    // Not closed: its shell keeps the ordinary refusal.
+    expect(hosts[0].reaped?.find((r) => r.pid === 401)?.refusal).toBe('held-by-session');
   });
 });

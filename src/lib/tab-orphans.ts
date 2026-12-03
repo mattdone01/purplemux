@@ -164,7 +164,39 @@ export const classifyOrphans = (host: string | null, facts: IOrphanHostFacts, ow
 };
 
 export type TOrphanRefusal =
-  | 'not-reapable' | 'tree-unreadable' | 'held-by-session' | 'too-young' | 'layout-missing' | 'protected' | 'identity-changed' | 'forbidden';
+  | 'not-reapable' | 'tree-unreadable' | 'held-by-session' | 'too-young' | 'layout-missing' | 'protected' | 'identity-changed' | 'forbidden'
+  | 'workspace-live';
+
+/**
+ * Why `--reap` leaves an unowned session alone, or null (G3, fault d). Only a session whose name marks a workspace
+ * that no longer exists is closed: a session of a live workspace may be a tab its layout is about to adopt, and a
+ * name that marks no workspace is not this server's to judge.
+ */
+export const sessionReapRefusal = (
+  session: IOrphanSessionFact,
+  tree: TOrphanTree,
+  workspaceId: string | null,
+  liveWorkspaceIds: ReadonlySet<string>,
+): TOrphanRefusal | null => {
+  if (workspaceId === null) return 'not-reapable';
+  if (liveWorkspaceIds.has(workspaceId)) return 'workspace-live';
+  if (!tree.complete) return 'tree-unreadable';
+  if (session.ageMs < ORPHAN_MIN_AGE_MS) return 'too-young';
+  return null;
+};
+
+/** One unowned session `--reap` judged: closed through the tab reaper, or refused. */
+export interface IOrphanSessionReapOutcome {
+  session: string;
+  workspaceId: string | null;
+  tabId: string | null;
+  /** `unknown`: the close threw (a remote host stopped answering); the session may still run. */
+  outcome: 'closed' | 'survivor' | 'refused' | 'unknown';
+  refusal?: TOrphanRefusal;
+  /** The processes the tab reaper ended with the session, and those it could not. */
+  killed?: number[];
+  survivors?: number[];
+}
 
 /**
  * Why `--reap` leaves this entry alone, or null. Only kinds (i) and (ii) are ever signalled, and only when the scan
@@ -421,8 +453,12 @@ export interface IOrphanReapOutcome {
   comm: string;
   tabId: string | null;
   kind: TOrphanKind;
-  /** `unknown`: a remote reap whose host stopped answering; a signal may have been sent. */
-  outcome: 'killed' | 'survivor' | 'refused' | 'unknown';
+  /**
+   * `unknown`: a remote reap whose host stopped answering; a signal may have been sent. `session-closed`: a process
+   * its unowned session held, whose session the reap closed (G3); the tab reaper did not list it, so its end is the
+   * session's end, not a signal of its own.
+   */
+  outcome: 'killed' | 'survivor' | 'refused' | 'unknown' | 'session-closed';
   refusal?: TOrphanRefusal;
 }
 

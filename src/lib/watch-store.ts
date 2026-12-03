@@ -45,6 +45,22 @@ export const WATCH_GITHUB_REQUESTS_PER_HOUR = 2_000;
 export const WATCH_BACKOFF_MAX = 8;
 /** Watches one tab may hold, of any kind. */
 export const WATCH_TAB_CAP = 30;
+/**
+ * GitHub watches one tab may hold: its share of {@link WATCH_GITHUB_CAP} (G3, decision in the branch record). A fixed
+ * share, not a fair share of the free slots: a fair share grows while a tab is alone and is never taken back, so the
+ * first tab could still fill the host. Six is one train of six PRs (the SDLC train limit) and sums to 54 of 60 over
+ * the nine tabs that held a GitHub watch on 3 Dec.
+ */
+export const WATCH_GITHUB_TAB_SHARE = 6;
+/** The fleet config key of the share gate's mode (ADR-0019): off, warn or block. Absent or unknown reads as warn. */
+export const WATCH_SHARE_MODE_KEY = 'watch.share-mode';
+export type TWatchShareMode = 'off' | 'warn' | 'block';
+export const WATCH_SHARE_MODES: readonly TWatchShareMode[] = ['off', 'warn', 'block'];
+export const DEFAULT_WATCH_SHARE_MODE: TWatchShareMode = 'warn';
+
+/** A fleet value as the share gate's mode; absent or an unknown word is the default, warn. */
+export const parseWatchShareMode = (raw: string | null | undefined): TWatchShareMode =>
+  (WATCH_SHARE_MODES as readonly string[]).includes(raw ?? '') ? raw as TWatchShareMode : DEFAULT_WATCH_SHARE_MODE;
 export const WATCH_FAILURES_BEFORE_NOTICE = 3;
 export const WATCH_LABEL_MAX = 80;
 
@@ -159,12 +175,48 @@ export const readsPerCheck = (w: Pick<IWatch, 'kind' | 'until'>): number => (isG
 export const requestsPerHour = (w: Pick<IWatch, 'kind' | 'until' | 'intervalS'>): number =>
   (isGithub(w) ? (readsPerCheck(w) * 3600) / w.intervalS : 0);
 
-/** The caps, counted on the state the new watch joins. */
-export const checkCaps = (state: IWatchesState, spec: IWatchSpec, owner: { workspaceId: string; tabId: string }): void => {
+/** What the GitHub caps measured for one tab: its count, its share and the host's count. */
+export interface IGithubCount { mine: number; share: number; host: number; cap: number }
+
+export const githubCount = (state: IWatchesState, owner: { workspaceId: string; tabId: string }): IGithubCount => {
+  const github = state.watches.filter(isGithub);
+  return {
+    mine: github.filter((w) => w.workspaceId === owner.workspaceId && w.tabId === owner.tabId).length,
+    share: WATCH_GITHUB_TAB_SHARE,
+    host: github.length,
+    cap: WATCH_GITHUB_CAP,
+  };
+};
+
+const countText = (c: IGithubCount): string =>
+  `this tab holds ${c.mine} GitHub watches, its share is ${c.share}, and the host holds ${c.host} of ${c.cap}`;
+
+/**
+ * The share gate's refusal for a new GitHub watch, or null: a tab at its share is refused while the host still has
+ * room. The caller applies the mode: block refuses, warn logs this text and lets the watch through.
+ */
+export const shareRefusal = (state: IWatchesState, spec: Pick<IWatchSpec, 'kind'>, owner: { workspaceId: string; tabId: string }): string | null => {
+  if (!isGithub(spec)) return null;
+  const c = githubCount(state, owner);
+  return c.mine >= c.share ? `${countText(c)} (clear one with purplemux watch clear; a pr watch ends by itself when its PR merges or closes)` : null;
+};
+
+/**
+ * The caps, counted on the state the new watch joins. The share gate is applied first, by its mode (`block` refuses
+ * here; `warn` and `off` leave it to the caller's log).
+ */
+export const checkCaps = (
+  state: IWatchesState,
+  spec: IWatchSpec,
+  owner: { workspaceId: string; tabId: string },
+  shareMode: TWatchShareMode = 'block',
+): void => {
   if (isGithub(spec)) {
-    const github = state.watches.filter(isGithub).length;
-    if (github >= WATCH_GITHUB_CAP) {
-      throw new WatchError('watch-cap', `the host holds ${github} GitHub watches; the cap is ${WATCH_GITHUB_CAP} (clear one with purplemux watch clear)`);
+    const share = shareMode === 'block' ? shareRefusal(state, spec, owner) : null;
+    if (share) throw new WatchError('watch-cap', share);
+    const c = githubCount(state, owner);
+    if (c.host >= WATCH_GITHUB_CAP) {
+      throw new WatchError('watch-cap', `the host is at its GitHub watch cap: ${countText(c)} (clear one with purplemux watch clear)`);
     }
     const rate = state.watches.reduce((sum, w) => sum + requestsPerHour(w), 0);
     const mine = requestsPerHour(spec);
