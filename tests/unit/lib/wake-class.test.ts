@@ -119,6 +119,16 @@ describe('the wake-class table (AC 1)', () => {
     expect(stripSendHeader('STOP: a -> b: c')).toBe('STOP: a -> b: c');
   });
 
+  it('reads a bracket header to its own ], with or without a colon after it (review r2, item 2)', () => {
+    expect(stripSendHeader('[pay1-lead -> owner] STOP: hold')).toBe('STOP: hold');
+    expect(stripSendHeader('[pay1-lead -> owner]: STOP: hold')).toBe('STOP: hold');
+    expect(stripSendHeader('[pay1-lead -> owner (cc SM)] STOP: hold')).toBe('STOP: hold');
+    expect(parseSendHeader('[pay1-lead -> owner] STOP: hold')).toEqual({ to: ['owner'], cc: [] });
+    expect(parseSendHeader('[kit -> ORCH (cc SM)] x: y')).toEqual({ to: ['ORCH'], cc: ['SM'] });
+    // A bracket with no arrow in it is not a bracket header; the colon form still reads after it.
+    expect(stripSendHeader('[note] a -> b: STOP: x')).toBe('STOP: x');
+  });
+
   it('every kind of the table has a pinned class, and a kind outside it is urgent, never held', () => {
     const pinned = new Set(['needs-input', 'off-scope', 'thrash', 'api-error', 'usage-limit', 'auth-failure', 'rate-limit', 'inactive', 'stalled', 'model-drift',
       'ready-for-review', 'turn-ended', 'idle-no-end-line', 'long-wait', 'stuck', 'probe-failed', 'mission', 'resume', 'message', 'watch',

@@ -300,11 +300,14 @@ describe('inbox dispatcher: the kind message (ADR-0050)', () => {
 
 // G2 (review r1, item 5): a queued message is judged again before its claim, with the list and the mode in force then.
 describe('inbox dispatcher: the allow-list at the paste (G2)', () => {
-  const withGate = (judge: NonNullable<IInboxDispatcherDeps['allowGate']>) => {
+  const withGate = (judge: NonNullable<IInboxDispatcherDeps['allowGate']>, tellSender: IInboxDispatcherDeps['tellSender'] = async () => {}) => {
     const ctx = setup({ cliState: 'busy' });
-    const dispatcher = new InboxDispatcher({ ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps, allowGate: judge });
-    return { ...ctx, dispatcher };
+    const told = vi.fn(tellSender);
+    const dispatcher = new InboxDispatcher({ ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps, allowGate: judge, tellSender: told });
+    return { ...ctx, dispatcher, told };
   };
+  const REFUSAL = 'tab-1 takes only its allow-list: sender ws-A/tab-2 (identity launch), first line "please"; allowed: ws-A/tab-9=STOP:';
+  const refuse = async () => ({ outcome: 'refuse', refusal: { error: REFUSAL } }) as never;
 
   it('a list set after the message queued refuses it before anything is typed; the sender reads why', async () => {
     const seen: unknown[] = [];
@@ -318,6 +321,49 @@ describe('inbox dispatcher: the allow-list at the paste (G2)', () => {
     expect(typed).toEqual([]);
     expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: expect.stringContaining('allow-list-refused: tab-1 takes only its allow-list') });
     expect(deliveryOf(item('i-m1'))).toBe('refused');
+  });
+
+  // Review r2, item 1: the sender last read `queued`; it hears the refusal once.
+  it('tells the sender tab once, with the message id, what was measured and what is allowed', async () => {
+    const { world, dispatcher, enqueue, item, told } = withGate(refuse);
+    enqueue('i-m1', { fromIdentity: 'launch' });
+    await dispatcher.tick();
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(told).toHaveBeenCalledWith({
+      workspaceId: 'ws-A', tabId: 'tab-2', messageId: 'i-m1',
+      text: `[purplemux message i-m1 refused] your queued tab send to ws-A/tab-1 was not typed: ${REFUSAL}. `
+        + "Do not resend it unchanged: send a listed line, or raise it with the tab's owner (inbox show i-m1)",
+    });
+    expect(told.mock.calls[0][0].text).not.toContain('please rebase');
+    expect(item('i-m1')).toMatchObject({ state: 'dropped' });
+    // The item is withdrawn: later ticks tell nobody again.
+    for (let i = 1; i <= 5; i++) {
+      world.clock = T0 + i * 60_000;
+      await dispatcher.tick();
+    }
+    expect(told).toHaveBeenCalledTimes(1);
+  });
+
+  it('a sender that named no tab is told nothing; a tell that fails leaves the refusal recorded', async () => {
+    const none = withGate(refuse);
+    none.enqueue('i-m1', { fromTabId: null });
+    await none.dispatcher.tick();
+    expect(none.told).not.toHaveBeenCalled();
+    expect(none.item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: `allow-list-refused: ${REFUSAL}` });
+    const failing = withGate(refuse, async () => { throw new Error('ledger down'); });
+    failing.enqueue('i-m2');
+    await failing.dispatcher.tick();
+    expect(failing.told).toHaveBeenCalledTimes(1);
+    expect(failing.item('i-m2')).toMatchObject({ state: 'dropped', droppedReason: `allow-list-refused: ${REFUSAL}` });
+  });
+
+  it('the older queue refusals tell nobody: a target changed is withdrawn as before', async () => {
+    const { world, dispatcher, enqueue, item, told } = withGate(refuse);
+    world.sessionName = 'pt-other-session';
+    enqueue('i-m1');
+    await dispatcher.tick();
+    expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: 'target-changed' });
+    expect(told).not.toHaveBeenCalled();
   });
 
   it('a pass or a warn types the message; a gate that throws refuses nothing', async () => {

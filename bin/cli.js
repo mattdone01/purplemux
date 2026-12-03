@@ -4170,7 +4170,8 @@ Commands:
                                            ws-pay1/tab-lead=STOP:,owner=*. A tab sets its own list with its own
                                            token; the admin token sets any. The list governs tab send, tab steer,
                                            tab address and a note's subject, at admission and again when a queued
-                                           line or a note's reminder is typed. A WS/TAB or role entry matches only
+                                           line or a note's reminder is typed (a refused queued line tells its
+                                           sender tab in one line). A WS/TAB or role entry matches only
                                            a launch-verified sender (or the admin token, or the owner's browser
                                            session); a hook or session identity matches only WS/*. A leading
                                            "FROM -> TO:" header is skipped before the prefix is matched.

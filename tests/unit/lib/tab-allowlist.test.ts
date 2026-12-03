@@ -119,6 +119,7 @@ describe('a fleet header before the first line', () => {
     ['pay1-lead -> owner: STOP: hold payment 1'],
     ['pay1-lead -> owner (cc SM, kit): STOP: hold payment 1'],
     ['[pay1-lead -> owner]: STOP: hold payment 1'],
+    ['[pay1-lead -> owner] STOP: hold payment 1'],
     ['\n  pay1-lead -> owner: STOP: hold payment 1\nmore'],
   ])('%j passes the listed lead and measures STOP:', (text) => {
     expect(judge(gate('block'), lead, text)).toEqual({ outcome: 'pass' });

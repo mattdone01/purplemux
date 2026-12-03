@@ -613,6 +613,49 @@ describe('a composer held by a prompt (G2 fault a)', () => {
     expect(calls).toContain('capture');
   });
 
+  // Review r2, item 3: a permission prompt that clears is read again at once, so two short prompts a backoff apart are
+  // two holds, never one 5-minute hold.
+  it('two short permission prompts 5 minutes apart raise no alarm; the cleared prompt is retried early', async () => {
+    const { world, dispatcher, enqueue, alarms, item } = await held();
+    world.pane = EMPTY_CLAUDE;
+    enqueue('k1');
+    world.permission = true;
+    await dispatcher.tick();
+    expect(item('i-k1')).toMatchObject({ lastRefusal: 'native-prompt-active' });
+    // The item has backed off to the longest step (as after earlier refusals): its next turn is 5 minutes away.
+    world.state = { items: world.state.items.map((i) => (i.id === 'i-k1' ? { ...i, attempts: 4, notBefore: T0 + 5 * 60_000 } : i)) };
+    // The prompt is answered 20 s later; the agent goes on working.
+    world.permission = false;
+    world.cliState = 'busy';
+    world.clock = T0 + 20_000;
+    await dispatcher.tick();
+    expect(item('i-k1')).toMatchObject({ lastRefusal: 'composer-not-ready:busy', lastAttemptAt: T0 + 20_000 });
+    // Later ticks before the backoff do not wake it again.
+    world.clock = T0 + 40_000;
+    await dispatcher.tick();
+    expect(item('i-k1').lastAttemptAt).toBe(T0 + 20_000);
+    // A second short prompt at 5 minutes: a new hold, so no alarm; it too clears early.
+    world.permission = true;
+    world.state = { items: world.state.items.map((i) => (i.id === 'i-k1' ? { ...i, notBefore: T0 + 5 * 60_000 } : i)) };
+    world.clock = T0 + 5 * 60_000;
+    await dispatcher.tick();
+    world.permission = false;
+    world.clock = T0 + 5 * 60_000 + 20_000;
+    await dispatcher.tick();
+    expect(alarms).toEqual([]);
+  });
+
+  it('one permission prompt held past 5 minutes still alarms once', async () => {
+    const { world, dispatcher, enqueue, alarms } = await held();
+    world.permission = true;
+    enqueue('k1');
+    for (let second = 0; second <= 12 * 60; second += 20) {
+      world.clock = T0 + second * 1000;
+      await dispatcher.tick();
+    }
+    expect(alarms).toEqual([expect.objectContaining({ reason: 'native-prompt-active' })]);
+  });
+
   it('a needs-input state does not end a hold that an option list started', async () => {
     const { world, dispatcher, enqueue, alarms } = await held();
     enqueue('k1');
