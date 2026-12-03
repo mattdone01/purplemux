@@ -135,7 +135,8 @@ to an exit code through one table:
                                                                                             never for a gate.no-local-
                                                                                             fallback repository (ADR-0039 §6)
      2  usage error (curator, ADR-0038)          curator-task-invalid,                      fix the command
-                                                 curator-workspace-invalid
+                                                 curator-workspace-invalid,
+                                                 curator-run-invalid
      3  refused by state (curator, ADR-0038)     curator-gate-refused, curator-refused,     after the state changes
                                                  curator-unavailable
      2  usage error (standing orders, ADR-0041)  so-invalid, so-too-large                   fix the command, or strike an order
@@ -2085,11 +2086,17 @@ POST /api/cli/curator/label-queue  { task }   (purplemux curator label-queue --t
 POST /api/cli/curator/label-import  { task, labels: [{ id, label }] }   (curator label-import --task T --file F)
   Admin token only. Every id must be queued (else 409 curator-refused, nothing written); labels go
   to the set, the queued predictions to <task>.shadow.json. match-standing-order also takes exclude.
-POST /api/cli/curator/spot-check  { task, workspaceId[, commit: itemId] }   (curator spot-check open -w WS [--task T] [--run RUN])
+POST /api/cli/curator/spot-check  { task, workspaceId, open: true[, runId] }  (curator spot-check open -w WS [--task T] [--run RUN])
+POST /api/cli/curator/spot-check  { task, workspaceId[, commit: itemId] }
 GET  /api/cli/curator/spot-check?task=T                                     (curator spot-check show [--task T])
-  Admin, or a tab of WS. POST drafts the format-2 multi question and writes nothing; the CLI posts
-  it as the run's attention.opened at revision 0 with humanReview decision, then POST with commit
-  records the 1-N -> id map once Mission Control holds the item. A redraw is refused (409
+  Admin, or a tab of WS. POST with open: true is what the CLI sends: the server draws the format-2
+  multi question, opens it as the run's attention.opened at revision 0 with humanReview decision
+  under its own event prefix system:curator-spot-check: (the owner gate exempts that server
+  producer; on the events route a tab's event with that prefix or a curator-spot-check- item id is
+  400 invalid-request), then records the 1-N -> id map. runId names the bound run (default: the
+  workspace's only bound run; else 409 curator-refused naming the bound runs; a non-string runId is
+  400 curator-run-invalid). Without open, POST drafts and writes nothing, and POST with commit
+  records the map. A Mission Control refusal answers with its own code. A redraw is refused (409
   curator-refused) while the task's last item stands. The matcher's opens only once its pool passes
   everything else. Options: all-right | some-wrong (numbers) | cant-judge (numbers); both lists:
   "wrong: 3,7; unsure: 12". GET reads the answer: unanswered | unreadable (reason) | answered.
@@ -2512,36 +2519,60 @@ POST /api/cli/mission-control/events?workspaceId=WS
   left on another tab; when the run is already bound it changes nothing. Answers not yet
   delivered follow the run to the new orchestrator; an answer whose paste was in flight stays
   held and is read with \`purplemux mission answers -w WS\`. An unbound provisional run is
-  still bound by run.resumed.
+  still bound by run.resumed. A run.resumed moves the reviewers too, as a rebind does: each open
+  or candidate item reviewed by another tab gains one "attention.reviewer-moved" event with
+  "cause": "resume" and the resumed generation.
   Clients must treat an event type they do not know as an opaque audit row.
 
   Owner gate (changeover plan of 3 Dec, rule 5):
   An item for the owner (an attention.opened that opens with a humanNeed other than "none", or
   an attention.updated that promotes a candidate to open) is checked by the owner gate. Fleet
-  config, admin token only: mission.opener.mode = off | warn | block (unset: warn), and
-  mission.opener.owner-chat = <workspaceId>/<tabId>, the owner's chat. The rules:
+  config, admin token only: mission.opener.mode = off | warn | block (unset: warn),
+  mission.opener.owner-chat = <workspaceId>/<tabId>, the owner's chat, and
+  mission.opener.records-root = <absolute directory>, the one directory party records live
+  under (unset: no question passes rule 3). The rules:
   1. sender: the request's tab is the owner's chat (a tab of another workspace never is; the
-     admin token is no tab).
+     admin token is no tab), and its credential is a launch identity: only a launch credential
+     proves the tab. The owner's chat tab with a hook, session or no identity is refused as
+     "the owner's chat is not proved", naming the identity seen and the one expected.
   2. kind: the payload carries ownerItem, beside the question as humanReview is:
      {"kind":"act","act":"sign-in|credential|press|send-to-party|money-release|irreversible",
       "proof":"<a ticket step, a link or a log line that shows it done>","party":"<outside party>"}
-     or {"kind":"question","record":"<absolute .md path of a party record on the server host>",
+     or {"kind":"question","record":"<absolute .md path under mission.opener.records-root>",
       "party":"<outside party>"}. "party" is optional, except on act send-to-party. An item with
      no ownerItem is "not classed".
-  3. record: the party record is a readable .md file (1 MiB max) whose last non-empty line ends
-     "needs the owner" (or "needs the owner: <the yes or no question>").
+  3. record: the party record is a regular .md file (1 MiB max) under the records root: not a
+     symbolic link, and its real path stays under the root's real path. A path outside the root
+     is refused before any read, and the refusal shows no file content. The record's last
+     non-empty line is the marker, matched whole and case ignored:
+       ^(status|outcome):\\s*needs the owner\\.?$
+     e.g. "Status: needs the owner" or "Outcome: needs the owner." A sentence that only contains
+     the words ("It no longer needs the owner.") is not the marker.
   4. party: one open (or candidate) item for each outside party, across the fleet; a second is
-     refused naming the open one (case and spacing of the name are ignored).
+     refused naming the open one by id and workspace (case and spacing of the name are
+     ignored). The open item rides the refusal as "current" only when it is in the caller's
+     own workspace.
+  Any update of an item already open for the owner (its question, or its evidence, which every
+  update rewrites) is checked on rule 1, in block and in warn, from the events route and from a
+  NEEDS-DECISION reword (a revise) alike.
   warn: the item opens, the response carries "ownerGate": [{ "rule", "itemId", "eventId",
-  "measured", "expected", "message", "openItemId"? }], and the server logs each finding.
-  block: 403 { "error": "REFUSED item <id>: <rule> (<measured>; expected <expected>); ...",
-  "code": "owner-gate-refused", "ownerGate": [...], "current": <the open item of the party> }
-  and the batch writes nothing. A NEEDS-DECISION end line is checked on rule 1 only: in block
-  mode a line from any tab but the owner's chat opens no item, sends no owner push and no
+  "measured", "expected", "message", "openItemId"?, "openWorkspaceId"? }], and the server logs
+  each finding. block: 403 { "error": "REFUSED item <id>: <rule> (<measured>; expected
+  <expected>); ...", "code": "owner-gate-refused", "ownerGate": [...], "current"? } and the
+  batch writes nothing. If the fleet config cannot be read, the gate keeps the values of its
+  last successful read (a block stays block); with no earlier read since the server started
+  it runs at warn with no owner chat. Either way the log line and every refusal or
+  would-refuse message end with "[<why>; ...]", so the fallback is never silent.
+  A NEEDS-DECISION end line, and its reword of the tab's open item, is checked on rule 1 only.
+  Its sender is not a request credential: the server reads the stop from that tab's own
+  transcript, so the route passes and accepts only the identity "transcript". In block mode a
+  line from any tab but the owner's chat opens or revises no item, sends no owner push and no
   "open it yourself" note, and the tab is told what was measured and expected
   ("item-not-opened: owner-gate-refused"); in warn mode the would-refuse is logged. The
-  server's own producers (a standing-order proposal, a curator-filed order) are not gated.
-  \`purplemux mc ask --act KIND --proof TEXT | --record ID [--party NAME]\` builds ownerItem.
+  server's own producers (a standing-order proposal, a curator-filed order, the curator spot
+  check that \`purplemux curator spot-check open\` asks the server to open) are not gated: each
+  writes under an event prefix that no request may carry.
+  \`purplemux mc ask --act KIND --proof TEXT | --record PATH [--party NAME]\` builds ownerItem.
 
 Question format v2 (ADR-0037):
   attention.opened and attention.updated carry a question. A question with "formatVersion": 2 is

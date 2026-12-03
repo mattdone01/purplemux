@@ -31,11 +31,12 @@ const ownerGateContexts = async (
   const records = new Map<string, Promise<IPartyRecordVerdict>>();
   await Promise.all(attention.map(async (event) => {
     const record = ownerItemRecord((event.payload as { ownerItem?: unknown }).ownerItem);
-    if (record && !records.has(record)) records.set(record, readPartyRecord(record));
+    if (record && !records.has(record)) records.set(record, readPartyRecord(record, config.recordsRoot));
     contexts.set(event.eventId, {
       mode: config.mode as IMissionOwnerGateContext['mode'],
       ownerChat: config.ownerChat,
       sender: gate.sender,
+      fallback: config.fallback,
       ...(record ? { record: await records.get(record)! } : {}),
     });
   }));

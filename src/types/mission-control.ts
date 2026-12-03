@@ -499,7 +499,8 @@ export interface IMissionRunReboundPayload {
  */
 export interface IMissionReviewerMovedPayload {
   itemId: string;
-  cause: TMissionRebindCause;
+  /** A rebind's cause, or `resume`: a `run.resumed` moved the binding (review r1, finding 6). */
+  cause: TMissionRebindCause | 'resume';
   fromTabId: string;
   toTabId: string;
   generation: number;

@@ -111,11 +111,18 @@ export const needsDecisionLinePrefix = (itemId: string): string | null => /^nd-[
 export const CURATOR_ORDER_EVENT_PREFIX = 'system:curator-so:';
 /** The server's fleet standing-order proposal item (ADR-0041 §1 amendment D7): only it may take one. */
 export const SO_PROPOSAL_EVENT_PREFIX = 'system:so-proposal:';
+/**
+ * The server's curator spot-check item (ADR-0038; review G1 r1, finding 5): the server opens it on the spot-check
+ * route from its own draft, so the owner gate's server-producer exemption is structural, and no tab opens one.
+ */
+export const CURATOR_SPOT_CHECK_EVENT_PREFIX = 'system:curator-spot-check:';
+/** The spot check's item id prefix (`SPOT_CHECK_ITEM_PREFIX` of curator-spot-check.ts; a test pins the two equal). */
+export const CURATOR_SPOT_CHECK_ITEM_PREFIX = 'curator-spot-check-';
 /** The `attention.resolved` the store writes when a follow-up resolves its target (ADR-0037 amendment D2): no request takes one. */
 export const FOLLOW_UP_EVENT_PREFIX = 'system:follow-up:';
 const RESERVED_EVENT_ID_PREFIXES = [
   'system:migration:', 'system:rebind:', 'answer:auto:', NEEDS_DECISION_EVENT_PREFIX, CURATOR_ORDER_EVENT_PREFIX, SO_PROPOSAL_EVENT_PREFIX,
-  FOLLOW_UP_EVENT_PREFIX,
+  FOLLOW_UP_EVENT_PREFIX, CURATOR_SPOT_CHECK_EVENT_PREFIX,
 ];
 export const FOLLOW_UP_UPDATE_REFUSAL = 'followsUp is set when an item opens; a link never changes';
 /**
@@ -128,6 +135,7 @@ export const SO_PROPOSAL_ITEM_PREFIX = 'so-proposal-';
 const RESERVED_ITEM_ID_PREFIXES: ReadonlyArray<{ itemPrefix: string; serverPrefix: string }> = [
   { itemPrefix: CURATOR_ORDER_ITEM_PREFIX, serverPrefix: CURATOR_ORDER_EVENT_PREFIX },
   { itemPrefix: SO_PROPOSAL_ITEM_PREFIX, serverPrefix: SO_PROPOSAL_EVENT_PREFIX },
+  { itemPrefix: CURATOR_SPOT_CHECK_ITEM_PREFIX, serverPrefix: CURATOR_SPOT_CHECK_EVENT_PREFIX },
 ];
 const RESERVED_SUBMISSION_ID_PREFIX = 'auto:';
 

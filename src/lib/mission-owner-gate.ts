@@ -1,3 +1,4 @@
+import { constants as fsConstants } from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
@@ -5,12 +6,19 @@ import { createLogger } from '@/lib/logger';
 
 // Mission Control's owner gate (changeover plan of 3 Dec, rule 5). An item for the owner is accepted only from the
 // owner's chat, and it is one of two kinds: an act the owner must do (its kind of act and its proof), or a question
-// that carries the id of a party record whose last line ends "needs the owner". One open item per outside party.
-// Every rule is bedded in at `warn` (the refusal is logged and returned, the item opens) before one value turns it to
-// `block`. The gate reads its two values from the fleet config at call time; `mission.` keys are admin-only.
+// that carries the id of a party record, under the records root, whose last line is the marker "Status: needs the
+// owner". One open item per outside party. Every rule is bedded in at `warn` (the refusal is logged and returned, the
+// item opens) before one value turns it to `block`. The gate reads its values from the fleet config at call time;
+// `mission.` keys are admin-only.
 
 export const OWNER_GATE_MODE_KEY = 'mission.opener.mode';
 export const OWNER_CHAT_KEY = 'mission.opener.owner-chat';
+export const RECORDS_ROOT_KEY = 'mission.opener.records-root';
+
+/** The identity of a sender the gate accepts as the owner's chat: only a `launch` credential proves the tab (ADR-0010). */
+export const OWNER_CHAT_IDENTITY = 'launch';
+/** The end-line route's sender: the server read the stop from that tab's own transcript; no request names it. */
+export const TRANSCRIPT_IDENTITY = 'transcript';
 
 export const OWNER_GATE_MODES = ['off', 'warn', 'block'] as const;
 export type TOwnerGateMode = (typeof OWNER_GATE_MODES)[number];
@@ -39,8 +47,15 @@ export interface IOwnerChatBinding {
 export interface IOwnerGateConfig {
   mode: TOwnerGateMode;
   ownerChat: IOwnerChatBinding | null;
+  /** The one directory party records live under (`mission.opener.records-root`); null when unset. */
+  recordsRoot: string | null;
   /** Why a value was not used as set (invalid or unreadable); each is logged once. */
   problems: string[];
+  /**
+   * Set when the fleet config could not be read: the values are the last ones read, or the defaults when none was.
+   * Every finding made under it says so.
+   */
+  fallback: string | null;
 }
 
 /** The `ownerItem` field of an item for the owner, beside the question, as `humanReview` is. */
@@ -48,7 +63,7 @@ export type TOwnerItemInput =
   | { kind: 'act'; act: TOwnerActKind; proof: string; party?: string }
   | { kind: 'question'; record: string; party?: string };
 
-export type TOwnerGateRule = 'sender' | 'kind' | 'act' | 'proof' | 'record' | 'party';
+export type TOwnerGateRule = 'sender' | 'identity' | 'kind' | 'act' | 'proof' | 'record' | 'party';
 
 /** One rule the item broke: what the gate measured beside what it expected. */
 export interface IOwnerGateFinding {
@@ -57,8 +72,9 @@ export interface IOwnerGateFinding {
   eventId?: string;
   measured: string;
   expected: string;
-  /** The open item of the same outside party (rule `party`). */
+  /** The open item of the same outside party (rule `party`), and its workspace. */
   openItemId?: string;
+  openWorkspaceId?: string;
   message: string;
 }
 
@@ -97,8 +113,20 @@ export const parseOwnerChat = (raw: string | null): { ownerChat: IOwnerChatBindi
   return { ownerChat: null, problem: `${OWNER_CHAT_KEY} is ${JSON.stringify(raw)}, not <workspaceId>/<tabId>; no owner chat is bound` };
 };
 
-/** The fleet config write check of the two keys: the same parse, so a stored value always reads back as set. */
+export const parseRecordsRoot = (raw: string | null): { recordsRoot: string | null; problem: string | null } => {
+  if (raw === null) return { recordsRoot: null, problem: null };
+  const text = raw.trim();
+  if (isRootPath(text)) return { recordsRoot: text, problem: null };
+  return { recordsRoot: null, problem: `${RECORDS_ROOT_KEY} is ${JSON.stringify(raw)}, not an absolute, normalized directory; no party record is accepted` };
+};
+
+const isRootPath = (text: string): boolean => path.isAbsolute(text) && path.normalize(text) === text && text !== path.sep && !text.endsWith(path.sep);
+
+/** The fleet config write check of the gate's keys: the same parse, so a stored value always reads back as set. */
 export const ownerGateValueRefusal = (key: string, value: string): string | null => {
+  if (key === RECORDS_ROOT_KEY) {
+    return isRootPath(value.trim()) ? null : `${key} must be an absolute, normalized directory other than /, got ${JSON.stringify(value)}`;
+  }
   if (key === OWNER_GATE_MODE_KEY) {
     return (OWNER_GATE_MODES as readonly string[]).includes(value.trim())
       ? null
@@ -110,7 +138,10 @@ export const ownerGateValueRefusal = (key: string, value: string): string | null
   return null;
 };
 
-const g = globalThis as unknown as { __ptOwnerGateLogged?: Set<string> };
+const g = globalThis as unknown as {
+  __ptOwnerGateLogged?: Set<string>;
+  __ptOwnerGateLastRead?: Pick<IOwnerGateConfig, 'mode' | 'ownerChat' | 'recordsRoot'>;
+};
 const logOnce = (line: string): void => {
   if (!g.__ptOwnerGateLogged) g.__ptOwnerGateLogged = new Set();
   if (g.__ptOwnerGateLogged.has(line)) return;
@@ -118,21 +149,35 @@ const logOnce = (line: string): void => {
   log.warn(line);
 };
 
-/** Never throws: an unreadable fleet config runs the gate at the default mode with no owner chat bound. */
+/**
+ * Never throws. An unreadable fleet config keeps the values of the last successful read (so a `block` stays `block`);
+ * with no earlier read, the gate runs at warn with no owner chat and no records root. Either way `fallback` says so,
+ * in the log and in every finding.
+ */
 export const readOwnerGateConfig = async (): Promise<IOwnerGateConfig> => {
   try {
     const state = await readFleetConfig();
     const mode = parseOwnerGateMode(valueOf(state, OWNER_GATE_MODE_KEY)?.value ?? null);
     const chat = parseOwnerChat(valueOf(state, OWNER_CHAT_KEY)?.value ?? null);
-    const problems = [mode.problem, chat.problem].filter((p): p is string => p !== null);
+    const root = parseRecordsRoot(valueOf(state, RECORDS_ROOT_KEY)?.value ?? null);
+    const problems = [mode.problem, chat.problem, root.problem].filter((p): p is string => p !== null);
     problems.forEach(logOnce);
-    return { mode: mode.mode, ownerChat: chat.ownerChat, problems };
+    g.__ptOwnerGateLastRead = { mode: mode.mode, ownerChat: chat.ownerChat, recordsRoot: root.recordsRoot };
+    return { ...g.__ptOwnerGateLastRead, problems, fallback: null };
   } catch (err) {
-    const problem = `the fleet config could not be read (${err instanceof Error ? err.message : String(err)}); the owner gate runs at ${DEFAULT_OWNER_GATE_MODE} with no owner chat bound`;
-    logOnce(problem);
-    return { mode: DEFAULT_OWNER_GATE_MODE, ownerChat: null, problems: [problem] };
+    const why = `the fleet config could not be read (${err instanceof Error ? err.message : String(err)})`;
+    const last = g.__ptOwnerGateLastRead;
+    const fallback = last
+      ? `${why}; the owner gate keeps its last read values: mode ${last.mode}`
+      : `${why} and was never read since the server started; the owner gate runs at ${DEFAULT_OWNER_GATE_MODE} with no owner chat bound`;
+    log.warn(fallback);
+    return { ...(last ?? { mode: DEFAULT_OWNER_GATE_MODE, ownerChat: null, recordsRoot: null }), problems: [fallback], fallback };
   }
 };
+
+/** Each finding made under a fallback config says so in its message. */
+export const withFallback = (findings: IOwnerGateFinding[], fallback: string | null | undefined): IOwnerGateFinding[] =>
+  (fallback ? findings.map((f) => ({ ...f, message: `${f.message} [${fallback}]` })) : findings);
 
 // ─── the rules ──────────────────────────────────────────────────────────
 
@@ -141,11 +186,22 @@ const describeSender = (sender: IOwnerGateSender | null): string => {
   return `${sender.tabId} in ${sender.workspaceId}${sender.identity ? ` (${sender.identity} identity)` : ''}`;
 };
 
+/**
+ * The owner's chat, proved: the right tab in the right workspace, named by an identity the route accepts. The events
+ * route accepts `launch` only (a `hook` or `session` identity is the caller's word, and a workspace token can name any
+ * session in `X-Pmux-Session`); the end-line route passes `transcript`, the stop the server read itself.
+ */
 export const senderFinding = (
   config: Pick<IOwnerGateConfig, 'ownerChat'>, sender: IOwnerGateSender | null, itemId: string,
+  accepted: string = OWNER_CHAT_IDENTITY,
 ): IOwnerGateFinding | null => {
   const chat = config.ownerChat;
-  if (chat && sender?.tabId === chat.tabId && sender.workspaceId === chat.workspaceId) return null;
+  if (chat && sender?.tabId === chat.tabId && sender.workspaceId === chat.workspaceId) {
+    if (sender.identity === accepted) return null;
+    const measured = `sender ${chat.tabId} in ${chat.workspaceId} with a ${sender.identity ?? 'missing'} identity`;
+    const expected = `a ${accepted} identity (only a ${accepted} credential proves the owner's chat)`;
+    return { rule: 'identity', itemId, measured, expected, message: `REFUSED item ${itemId}: the owner's chat is not proved (${measured}; expected ${expected})` };
+  }
   const measured = `sender ${describeSender(sender)}`;
   const expected = chat
     ? `the owner's chat ${chat.tabId} in ${chat.workspaceId} (${OWNER_CHAT_KEY})`
@@ -200,7 +256,7 @@ export const ownerItemFindings = (raw: unknown, itemId: string): { ownerItem: TO
     const record = trimmed(own(raw, 'record'));
     if (!record || record.length > OWNER_RECORD_MAX) {
       findings.push(finding('record', itemId, record ? `record of ${record.length} characters` : 'no record',
-        'record: the id (absolute .md path) of a party record whose last line ends "needs the owner"', 'the question has no party record'));
+        `record: the id (absolute .md path under ${RECORDS_ROOT_KEY}) of a party record whose last line is ${RECORD_MARKER_TEXT}`, 'the question has no party record'));
     }
     return findings.length ? { ownerItem: null, findings } : { ownerItem: { kind: 'question', record: record!, ...partyField }, findings };
   }
@@ -214,16 +270,19 @@ export const ownerItemFindings = (raw: unknown, itemId: string): { ownerItem: TO
 export const recordFinding = (itemId: string, record: string, verdict: IPartyRecordVerdict | undefined): IOwnerGateFinding | null => {
   if (verdict?.ok) return null;
   return finding('record', itemId, `record ${record}: ${verdict?.measured ?? 'not read'}`,
-    'a readable party record whose last line ends "needs the owner"', 'the party record does not end "needs the owner"');
+    `a party record under ${RECORDS_ROOT_KEY} whose last non-empty line is ${RECORD_MARKER_TEXT}`, 'the party record does not end with the marker');
 };
 
-/** One open item per outside party: `openItemId` is the open item of the same party, when there is one. */
-export const partyFinding = (itemId: string, party: string, open: { itemId: string; state: string } | null): IOwnerGateFinding | null => {
+/** One open item per outside party, fleet-wide: the finding names the open item and its workspace. */
+export const partyFinding = (
+  itemId: string, party: string, open: { itemId: string; state: string; workspaceId: string } | null,
+): IOwnerGateFinding | null => {
   if (!open) return null;
   return {
-    ...finding('party', itemId, `item ${open.itemId} (${open.state}) is open for party ${party}`, `no other open item for party ${party}`,
-      `an item for this outside party is already open: ${open.itemId}`),
+    ...finding('party', itemId, `item ${open.itemId} in ${open.workspaceId} (${open.state}) is open for party ${party}`,
+      `no other open item for party ${party}`, `an item for this outside party is already open: ${open.itemId} in ${open.workspaceId}`),
     openItemId: open.itemId,
+    openWorkspaceId: open.workspaceId,
   };
 };
 
@@ -235,36 +294,54 @@ export const ownerGateMessage = (findings: readonly IOwnerGateFinding[]): string
 
 // ─── the party record ───────────────────────────────────────────────────
 
-const NEEDS_THE_OWNER = /\bneeds the owner(?:\s*[:.]\s*.*)?$/i;
+/** The fixed marker a party record ends on: its last non-empty line, whole, case ignored (review r1, finding 3). */
+export const RECORD_MARKER = /^(status|outcome):\s*needs the owner\.?$/i;
+export const RECORD_MARKER_TEXT = '"Status: needs the owner" (or "Outcome: needs the owner")';
 
-/** The last non-empty line of the text ends "needs the owner", or "needs the owner: <the yes or no question>". */
+/** The last non-empty line of the text is the marker. A sentence that merely contains the words never is. */
 export const recordEndsNeedsOwner = (text: string): { ok: boolean; lastLine: string } => {
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const lastLine = lines.at(-1) ?? '';
-  return { ok: NEEDS_THE_OWNER.test(lastLine.replace(/[*_`]+/g, '').trim()), lastLine };
+  return { ok: RECORD_MARKER.test(lastLine), lastLine };
 };
 
 const shown = (line: string): string => (line.length > RECORD_LINE_SHOWN ? `${line.slice(0, RECORD_LINE_SHOWN - 1)}…` : line);
 
+export interface IPartyRecordIo {
+  lstat: (p: string) => Promise<{ isFile: () => boolean; isSymbolicLink: () => boolean; size: number }>;
+  realpath: (p: string) => Promise<string>;
+  readFile: (p: string) => Promise<string>;
+}
+
+const nodeIo: IPartyRecordIo = {
+  lstat: (p) => fsp.lstat(p),
+  realpath: (p) => fsp.realpath(p),
+  // O_NOFOLLOW: a record swapped for a link after the real-path check is refused (ELOOP), not followed.
+  readFile: (p) => fsp.readFile(p, { encoding: 'utf8', flag: fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW }),
+};
+
+const inside = (root: string, file: string): boolean => file.startsWith(`${root}${path.sep}`);
+
 /**
- * Read a party record: an absolute path to a `.md` file on this host, at most 1 MiB. Never throws: a refused or failed
- * read is a verdict that says why.
+ * Read a party record (review r1, finding 3): an absolute `.md` path under the records root, not a symbolic link,
+ * whose real path stays under the root's real path, at most 1 MiB. A path outside the root is refused before any read,
+ * and its refusal shows no file content. Never throws: a refused or failed read is a verdict that says why.
  */
-export const readPartyRecord = async (
-  record: string,
-  io: { stat: (p: string) => Promise<{ isFile: () => boolean; size: number }>; readFile: (p: string) => Promise<string> } = {
-    stat: (p) => fsp.stat(p),
-    readFile: (p) => fsp.readFile(p, 'utf8'),
-  },
-): Promise<IPartyRecordVerdict> => {
+export const readPartyRecord = async (record: string, recordsRoot: string | null, io: IPartyRecordIo = nodeIo): Promise<IPartyRecordVerdict> => {
+  if (!recordsRoot) return { ok: false, measured: `no records root is set (${RECORDS_ROOT_KEY})` };
   if (!path.isAbsolute(record) || path.normalize(record) !== record) return { ok: false, measured: 'not an absolute, normalized path' };
+  if (!inside(recordsRoot, record)) return { ok: false, measured: `outside the records root ${recordsRoot}` };
   if (path.extname(record).toLowerCase() !== '.md') return { ok: false, measured: 'not a .md file' };
   try {
-    const stat = await io.stat(record);
+    const stat = await io.lstat(record);
+    if (stat.isSymbolicLink()) return { ok: false, measured: 'a symbolic link, not a record' };
     if (!stat.isFile()) return { ok: false, measured: 'not a regular file' };
     if (stat.size > PARTY_RECORD_MAX_BYTES) return { ok: false, measured: `${stat.size} bytes, over ${PARTY_RECORD_MAX_BYTES}` };
-    const { ok, lastLine } = recordEndsNeedsOwner(await io.readFile(record));
-    return { ok, measured: lastLine ? `last line "${shown(lastLine)}"` : 'the record is empty' };
+    const [realRoot, realRecord] = await Promise.all([io.realpath(recordsRoot), io.realpath(record)]);
+    if (!inside(realRoot, realRecord)) return { ok: false, measured: `outside the records root ${recordsRoot} once its links are resolved` };
+    const { ok, lastLine } = recordEndsNeedsOwner(await io.readFile(realRecord));
+    if (!lastLine) return { ok: false, measured: 'the record is empty' };
+    return { ok, measured: ok ? `last line "${shown(lastLine)}"` : `last line "${shown(lastLine)}" is not the marker` };
   } catch (err) {
     const code = (err as { code?: unknown }).code;
     return { ok: false, measured: `cannot be read (${typeof code === 'string' ? code : err instanceof Error ? err.message : String(err)})` };

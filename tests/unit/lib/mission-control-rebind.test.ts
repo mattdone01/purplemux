@@ -209,6 +209,36 @@ describe('Mission Control follows an orchestrator change', () => {
     expect(w.store.eventsAfter(0, 200).events.filter((event) => event.type === 'attention.reviewer-moved')).toHaveLength(2);
   });
 
+  it('a run.resumed by another tab moves the reviewers too, with the same audit event and cause resume (review G1 r1, finding 6)', () => {
+    const w = world();
+    startRun(w.store);
+    openReviewed(w, 'item-open');
+    const run = w.run();
+    const resume: TMissionProducerEvent = {
+      eventId: 'event-resume', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: run.revision,
+      producerAt: START + 5, bindingGeneration: 1, type: 'run.resumed', payload: { tabId: successor.tabId, transferPendingAnswers: false },
+    };
+    w.store.applyEvents([resume], new Map([[resume.eventId, successor]]));
+    expect(w.store.eventsAfter(0, 200).events.some((event) => event.type === 'run.resumed')).toBe(true);
+    expect(w.run().binding).toEqual({ ...successor, generation: 2 });
+    expect(itemOf(w, 'item-open').humanReview).toMatchObject({ reviewerTabId: 'tab-next' });
+    expect(w.store.eventsAfter(0, 200).events.filter((event) => event.type === 'attention.reviewer-moved').map((event) => event.payload)).toEqual([{
+      itemId: 'item-open', cause: 'resume', fromTabId: 'tab-old', toTabId: 'tab-next', generation: 2, actor: 'system:orchestration',
+    }]);
+  });
+
+  it('a run.resumed by the reviewer itself moves nothing', () => {
+    const w = world();
+    startRun(w.store);
+    openReviewed(w, 'item-open');
+    const resume: TMissionProducerEvent = {
+      eventId: 'event-resume', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: w.run().revision,
+      producerAt: START + 5, bindingGeneration: 1, type: 'run.resumed', payload: { tabId: incumbent.tabId, transferPendingAnswers: false },
+    };
+    w.store.applyEvents([resume], new Map([[resume.eventId, incumbent]]));
+    expect(w.store.eventsAfter(0, 200).events.filter((event) => event.type === 'attention.reviewer-moved')).toEqual([]);
+  });
+
   it('fault c: a closed item keeps the reviewer it had', async () => {
     const w = world();
     startRun(w.store);

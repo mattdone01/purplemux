@@ -353,12 +353,12 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
 
   // Story 12: the kit's CLI runs once on the host before any session starts; a CLI that does not run refuses the create.
   it('a kit whose CLI does not run on the host refuses the create with remote-kit-broken, naming the module and the host, and removes the env file', async () => {
-    const stderr = "pmux-kit-probe: node:internal/modules/cjs/loader:1228\npmux-kit-probe:   throw err;\npmux-kit-probe: Error: Cannot find module './curator-spot-check-event.js'\npmux-kit-probe: Require stack:\n";
+    const stderr = "pmux-kit-probe: node:internal/modules/cjs/loader:1228\npmux-kit-probe:   throw err;\npmux-kit-probe: Error: Cannot find module './mission-owner-item.js'\npmux-kit-probe: Require stack:\n";
     replies.fn = (_cmd, args) => (args.at(-1) === 'sh -s' ? { code: 18, stderr } : { stdout: '' });
     const { createSession } = await import('@/lib/tmux');
     const creating = createSession(REMOTE, 80, 24, undefined, { workspaceId: 'ws-r', tabId: 'tab-remote1' });
-    await expect(creating).rejects.toMatchObject({ name: 'RemoteKitBrokenError', host: 'host-b', line: "Error: Cannot find module './curator-spot-check-event.js'" });
-    await expect(creating).rejects.toThrow("the CLI kit does not run on host-b (Error: Cannot find module './curator-spot-check-event.js'); no agent started");
+    await expect(creating).rejects.toMatchObject({ name: 'RemoteKitBrokenError', host: 'host-b', line: "Error: Cannot find module './mission-owner-item.js'" });
+    await expect(creating).rejects.toThrow("the CLI kit does not run on host-b (Error: Cannot find module './mission-owner-item.js'); no agent started");
     expect(calls.list).toHaveLength(2);
     expect(remoteCommand(calls.list[1])).toContain('rm -f "$HOME/.purplemux-remote/host-a/tabs/tab-remote1.env"');
   });
@@ -379,7 +379,7 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(calls.list).toHaveLength(1);
     expect(remoteCommand(calls.list[0])).toBe('sh -s');
     const script = calls.list[0].input ?? '';
-    expect([...script.matchAll(/^put '([^']+)'/gm)].map((m) => m[1])).toEqual(['bin/cli.js', 'bin/curator-spot-check-event.js', 'bin/purplemux']);
+    expect([...script.matchAll(/^put '([^']+)'/gm)].map((m) => m[1])).toEqual(['bin/cli.js', 'bin/mission-owner-item.js', 'bin/purplemux']);
     expect(script).toContain('d="$HOME/.purplemux-remote/host-a"');
     expect(script).toContain('timeout -k 1 4 sh -c ');
     expect(script).not.toMatch(/new-session|kill-session|tabs\//);
@@ -403,14 +403,14 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     const fsModule = (await import('fs/promises')).default;
     const realRead = fsModule.readFile.bind(fsModule);
     const read = vi.spyOn(fsModule, 'readFile').mockImplementation(((file: Parameters<typeof realRead>[0], ...rest: unknown[]) => (
-      String(file).endsWith('/bin/curator-spot-check-event.js')
+      String(file).endsWith('/bin/mission-owner-item.js')
         ? Promise.reject(Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }))
         : (realRead as (...a: unknown[]) => Promise<unknown>)(file, ...rest)
     )) as typeof fsModule.readFile);
     try {
       const { createSession } = await import('@/lib/tmux');
       const creating = createSession(REMOTE, 80, 24, undefined, { workspaceId: 'ws-r', tabId: 'tab-remote1' });
-      await expect(creating).rejects.toMatchObject({ name: 'RemoteKitBrokenError', host: 'host-b', line: 'this server could not read its CLI to ship it: bin/curator-spot-check-event.js: ENOENT' });
+      await expect(creating).rejects.toMatchObject({ name: 'RemoteKitBrokenError', host: 'host-b', line: 'this server could not read its CLI to ship it: bin/mission-owner-item.js: ENOENT' });
       expect(calls.list.filter((c) => c.cmd === 'ssh')).toEqual([]);
     } finally {
       read.mockRestore();

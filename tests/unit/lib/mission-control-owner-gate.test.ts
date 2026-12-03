@@ -34,7 +34,9 @@ vi.mock('@/lib/curator-service', () => ({ curatorOnMissionEvents: vi.fn() }));
 import { MissionControlStore } from '@/lib/mission-control-store';
 import { applyMissionEventBatch } from '@/lib/mission-control-events';
 import { putValue } from '@/lib/fleet-config-http';
-import { OWNER_CHAT_KEY, OWNER_GATE_MODE_KEY, type TOwnerGateMode } from '@/lib/mission-owner-gate';
+import { OWNER_CHAT_KEY, OWNER_GATE_MODE_KEY, RECORDS_ROOT_KEY, type TOwnerGateMode } from '@/lib/mission-owner-gate';
+import { openSpotCheckItem } from '@/lib/curator-spot-check-open';
+import { CURATOR_SPOT_CHECK_EVENT_PREFIX } from '@/lib/mission-control-validation';
 
 const identityOf = (tabId: string): Omit<IMissionBinding, 'generation'> =>
   ({ tabId, providerId: 'claude', sessionId: `session-${tabId}`, runtimeGeneration: `launch-${tabId}` });
@@ -45,6 +47,7 @@ const CHAT = { workspaceId: 'ws-a', tabId: 'tab-chat', identity: 'launch' };
 const SEAT = { workspaceId: 'ws-a', tabId: 'tab-seat', identity: 'launch' };
 
 let directory = '';
+let records = '';
 let home: ReturnType<typeof vi.spyOn>;
 let store: MissionControlStore;
 
@@ -52,10 +55,14 @@ beforeEach(async () => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-mc-owner-gate-'));
   home = vi.spyOn(os, 'homedir').mockReturnValue(directory);
   delete (globalThis as Record<string, unknown>).__ptFleetConfigLock;
+  delete (globalThis as Record<string, unknown>).__ptOwnerGateLastRead;
+  records = path.join(directory, 'records');
+  fs.mkdirSync(records);
   store = new MissionControlStore(path.join(directory, 'mission.sqlite'));
   live.store = store;
   live.identities = new Map([['tab-orch', identityOf('tab-orch')]]);
   await putValue(admin, OWNER_CHAT_KEY, { value: 'ws-a/tab-chat' }, configAuthority);
+  await putValue(admin, RECORDS_ROOT_KEY, { value: records }, configAuthority);
 });
 
 afterEach(() => {
@@ -68,7 +75,8 @@ const setMode = (mode: TOwnerGateMode) => putValue(admin, OWNER_GATE_MODE_KEY, {
 const base = (eventId: string, expectedRevision: number) => ({
   eventId, schemaVersion: 1 as const, workspaceId: 'ws-a', runId: 'run-a', expectedRevision, producerAt: 1_700_000_000_000, bindingGeneration: 1,
 });
-const startRun = () => applyMissionEventBatch('ws-a', [{ ...base('ev-start', 0), bindingGeneration: 0, type: 'run.started', payload: { objective: 'Pay merchant 1', tabId: 'tab-orch' } }],
+const startRun = (workspaceId = 'ws-a', runId = 'run-a') => applyMissionEventBatch(workspaceId,
+  [{ ...base(`ev-start-${workspaceId}`, 0), workspaceId, runId, bindingGeneration: 0, type: 'run.started', payload: { objective: 'Pay merchant 1', tabId: 'tab-orch' } }],
   { tabId: 'tab-orch', identity: 'launch' });
 const question = (itemId: string) => ({
   itemId, kind: 'question', title: 'Send the funding file?', context: 'The bank needs the file by noon.', storyIds: [],
@@ -79,8 +87,11 @@ const open = (eventId: string, itemId: string, ownerItem?: unknown): TMissionPro
   ...base(eventId, 0), type: 'attention.opened',
   payload: { ...question(itemId), humanReview: review, ...(ownerItem === undefined ? {} : { ownerItem }) },
 } as unknown as TMissionProducerEvent);
-const ask = (event: TMissionProducerEvent, sender: { workspaceId: string; tabId: string | null; identity?: string | null }) =>
-  applyMissionEventBatch('ws-a', [event], sender.tabId ? { tabId: sender.tabId, identity: 'launch' } : null, { ownerGate: { sender } });
+const ask = (event: TMissionProducerEvent, sender: { workspaceId: string; tabId: string | null; identity?: string | null }, workspaceId = 'ws-a') =>
+  applyMissionEventBatch(workspaceId, [event], sender.tabId ? { tabId: sender.tabId, identity: 'launch' } : null, { ownerGate: { sender } });
+const update = (eventId: string, itemId: string, revision: number, title: string): TMissionProducerEvent => ({
+  ...base(eventId, revision), type: 'attention.updated', payload: { ...question(itemId), title, humanReview: review },
+} as unknown as TMissionProducerEvent);
 const itemOf = (itemId: string) => store.snapshot().items.find((item) => item.id === itemId);
 const ownerRow = (itemId: string) => {
   const db = new Database(path.join(directory, 'mission.sqlite'), { readonly: true });
@@ -90,8 +101,8 @@ const ownerRow = (itemId: string) => {
     db.close();
   }
 };
-const record = (name: string, last: string): string => {
-  const file = path.join(directory, name);
+const record = (name: string, last: string, base = records): string => {
+  const file = path.join(base, name);
   fs.writeFileSync(file, `# Party on ticket #4112\n\nSME: the rules page is silent.\n${last}\n`);
   return file;
 };
@@ -111,10 +122,10 @@ describe('the owner gate on items for the owner (rule 5)', () => {
     });
   });
 
-  it('the owner chat opens a question whose party record ends "needs the owner"', async () => {
+  it('the owner chat opens a question whose party record ends on the marker', async () => {
     await setMode('block');
     await startRun();
-    const file = record('party-4112.md', 'needs the owner: may we send the file today, yes or no?');
+    const file = record('party-4112.md', 'Status: needs the owner');
     await ask(open('ev-1', 'item-1', { kind: 'question', record: file }), CHAT);
     expect(itemOf('item-1')?.state).toBe('open');
     expect(ownerRow('item-1')).toMatchObject({ kind: 'question', record: file, act: null, proof: null });
@@ -167,7 +178,65 @@ describe('the owner gate on items for the owner (rule 5)', () => {
       await expectRule(open('ev-1', 'item-1', { kind: 'question' }), CHAT, ['record']);
       const file = record('decided.md', 'Decision: send on Monday');
       const { message } = await expectRule(open('ev-2', 'item-2', { kind: 'question', record: file }), CHAT, ['record'], 'item-2');
-      expect(message).toContain(`record ${file}: last line "Decision: send on Monday"`);
+      expect(message).toContain(`record ${file}: last line "Decision: send on Monday" is not the marker`);
+    });
+
+    it('record: a sentence that negates the marker is not the marker', async () => {
+      const file = record('negated.md', 'It no longer needs the owner.');
+      await expectRule(open('ev-1', 'item-1', { kind: 'question', record: file }), CHAT, ['record']);
+    });
+
+    it('record: a record outside the records root is refused with no file content in the refusal', async () => {
+      const file = record('outside.md', 'TOKEN=abc\nStatus: needs the owner', directory);
+      const { message } = await expectRule(open('ev-1', 'item-1', { kind: 'question', record: file }), CHAT, ['record']);
+      expect(message).toContain(`record ${file}: outside the records root ${records}`);
+      expect(message).not.toContain('TOKEN');
+    });
+
+    it('record: a symbolic link in the root is refused', async () => {
+      const real = record('real.md', 'Status: needs the owner');
+      fs.symlinkSync(real, path.join(records, 'link.md'));
+      const { message } = await expectRule(open('ev-1', 'item-1', { kind: 'question', record: path.join(records, 'link.md') }), CHAT, ['record']);
+      expect(message).toContain('a symbolic link, not a record');
+    });
+
+    it('identity: the owner chat tab with a session identity is not proved; the refusal names the type seen and expected', async () => {
+      const { message } = await expectRule(open('ev-1', 'item-1', ACT), { ...CHAT, identity: 'session' }, ['identity']);
+      expect(message).toContain("the owner's chat is not proved (sender tab-chat in ws-a with a session identity; expected a launch identity");
+    });
+
+    it('a change to an open item by a seat goes through the sender rule; the owner chat may change it', async () => {
+      await ask(open('ev-1', 'item-1', ACT), CHAT);
+      if (mode === 'block') {
+        await expect(ask(update('ev-u', 'item-1', 1, 'Send the funding file today?'), SEAT)).rejects.toMatchObject({
+          status: 403, code: 'owner-gate-refused', detail: { ownerGate: [expect.objectContaining({ rule: 'sender', itemId: 'item-1', eventId: 'ev-u' })] },
+        });
+        expect(itemOf('item-1')).toMatchObject({ revision: 1, title: 'Send the funding file?' });
+      } else {
+        const result = await ask(update('ev-u', 'item-1', 1, 'Send the funding file today?'), SEAT);
+        expect(result.ownerGate).toEqual([expect.objectContaining({ rule: 'sender', itemId: 'item-1', eventId: 'ev-u' })]);
+        expect(itemOf('item-1')?.revision).toBe(2);
+      }
+      const byChat = await ask(update('ev-u2', 'item-1', itemOf('item-1')!.revision, 'Send it at noon?'), CHAT);
+      expect(byChat).not.toHaveProperty('ownerGate');
+    });
+
+    it('an update of an open item that keeps the question still names this event as evidence: gated too', async () => {
+      await ask(open('ev-1', 'item-1', ACT), CHAT);
+      const same = update('ev-u', 'item-1', 1, 'Send the funding file?');
+      if (mode === 'block') await expect(ask(same, SEAT)).rejects.toMatchObject({ code: 'owner-gate-refused' });
+      else expect((await ask(same, SEAT)).ownerGate?.map((f) => f.rule)).toEqual(['sender']);
+    });
+
+    it('party: an open item of another workspace is named by id and workspace, never attached', async () => {
+      await setMode('warn');
+      await startRun('ws-b', 'run-b');
+      await ask({ ...open('ev-b', 'item-b', ACT), workspaceId: 'ws-b', runId: 'run-b' } as TMissionProducerEvent, CHAT, 'ws-b');
+      expect(store.snapshot().items.find((item) => item.id === 'item-b')?.state).toBe('open');
+      await setMode(mode);
+      const second = await expectRule(open('ev-2', 'item-2', ACT), CHAT, ['party'], 'item-2');
+      expect(second.message).toContain('an item for this outside party is already open: item-b in ws-b');
+      if (mode === 'block') expect(second.current).toBeUndefined();
     });
 
     it('party: a second open item for the same outside party names the open one', async () => {
@@ -175,7 +244,7 @@ describe('the owner gate on items for the owner (rule 5)', () => {
       await ask(open('ev-1', 'item-1', ACT), CHAT);
       await setMode(mode);
       const second = await expectRule(open('ev-2', 'item-2', { ...ACT, party: ' banking  circle ' }), CHAT, ['party'], 'item-2');
-      expect(second.message).toContain('an item for this outside party is already open: item-1');
+      expect(second.message).toContain('an item for this outside party is already open: item-1 in ws-a');
       if (mode === 'block') expect(second.current).toMatchObject({ id: 'item-1' });
     });
 
@@ -238,6 +307,71 @@ describe('the owner gate on items for the owner (rule 5)', () => {
     await startRun();
     await applyMissionEventBatch('ws-a', [open('ev-1', 'item-1')], null);
     expect(itemOf('item-1')?.state).toBe('open');
+  });
+
+  describe('an unreadable fleet config (review r1, finding 7)', () => {
+    const breakConfig = () => fs.writeFileSync(path.join(directory, '.purplemux', 'fleet-config.json'), '{not json');
+
+    it('after a block read: still block, and the refusal says the gate kept its last read values', async () => {
+      await setMode('block');
+      await startRun();
+      await ask(open('ev-0', 'item-0', ACT), CHAT);
+      breakConfig();
+      await expect(ask(open('ev-1', 'item-1', { ...ACT, party: 'Other bank' }), SEAT)).rejects.toMatchObject({
+        status: 403, code: 'owner-gate-refused',
+        message: expect.stringMatching(/sender is not the owner's chat .*\[the fleet config could not be read .*; the owner gate keeps its last read values: mode block\]$/),
+      });
+      expect(itemOf('item-1')).toBeUndefined();
+    });
+
+    it('with no earlier read: warn, and the would-refuse text says so', async () => {
+      await startRun();
+      delete (globalThis as Record<string, unknown>).__ptOwnerGateLastRead;
+      breakConfig();
+      const result = await ask(open('ev-1', 'item-1', ACT), SEAT);
+      expect(itemOf('item-1')?.state).toBe('open');
+      expect(result.ownerGate?.[0].message).toMatch(/\[the fleet config could not be read .* was never read since the server started; the owner gate runs at warn with no owner chat bound\]$/);
+    });
+  });
+
+  describe('the curator spot check, opened by the server (review r1, finding 5)', () => {
+    const draft = { itemId: 'curator-spot-check-owner-2026-12-03', question: question('curator-spot-check-owner-2026-12-03'), perClass: { a: 1 }, skippedSecret: 0 };
+    const deps = () => ({
+      openRuns: (workspaceId: string) => store.listOpenRunBindings(workspaceId),
+      draft: vi.fn(async () => draft),
+      apply: (workspaceId: string, events: unknown[], options: { serverPrefix: string }) => applyMissionEventBatch(workspaceId, events, null, options),
+      commit: vi.fn(async () => ({ committed: true })),
+      now: () => 1_700_000_000_000,
+    });
+
+    it('opens its item in block mode with no owner chat involved, then records the map', async () => {
+      await setMode('block');
+      await startRun();
+      const d = deps();
+      const result = await openSpotCheckItem(d, 'classify-owner-message', 'ws-a');
+      expect(result).toMatchObject({ itemId: draft.itemId, runId: 'run-a', committed: { committed: true } });
+      expect(itemOf(draft.itemId)).toMatchObject({ state: 'open', humanReview: expect.objectContaining({ humanNeed: 'decision', reviewerTabId: 'tab-orch' }) });
+      expect(ownerRow(draft.itemId)).toBeUndefined();
+      expect(d.commit).toHaveBeenCalledWith('classify-owner-message', 'ws-a', draft.itemId);
+    });
+
+    it('no bound run, or an unknown run: refused before any draw', async () => {
+      const d = deps();
+      await expect(openSpotCheckItem(d, 'classify-owner-message', 'ws-a')).rejects.toThrow('--run must name one bound run of ws-a: none is bound');
+      await startRun();
+      await expect(openSpotCheckItem(d, 'classify-owner-message', 'ws-a', 'run-x')).rejects.toThrow('--run must name one bound run of ws-a: run-a');
+      expect(d.draft).not.toHaveBeenCalled();
+    });
+
+    it('a tab cannot post the server\'s prefix or open a spot-check item through the events route', async () => {
+      await setMode('warn');
+      await startRun();
+      await expect(ask(open(`${CURATOR_SPOT_CHECK_EVENT_PREFIX}x`, 'item-1', ACT), CHAT)).rejects.toMatchObject({ status: 400, message: 'event ID uses a reserved namespace' });
+      await expect(ask(open('ev-1', draft.itemId, ACT), CHAT)).rejects.toMatchObject({
+        status: 400, message: `item ID ${draft.itemId} uses a namespace only the server opens or revises`,
+      });
+      expect(itemOf(draft.itemId)).toBeUndefined();
+    });
   });
 
   it('ownerItem is not a question field: the stored question does not hold it', async () => {

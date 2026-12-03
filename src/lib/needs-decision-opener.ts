@@ -5,7 +5,9 @@ import type {
   IMissionItemOpener, IMissionNeedsDecisionLineInput, IMissionNeedsDecisionTabItem, IMissionOpenRunBinding,
 } from '@/lib/mission-control-store';
 import { NEEDS_DECISION_EVENT_PREFIX } from '@/lib/mission-control-validation';
-import { senderFinding, type IOwnerGateConfig, type IOwnerGateFinding } from '@/lib/mission-owner-gate';
+import {
+  TRANSCRIPT_IDENTITY, senderFinding, withFallback, type IOwnerGateConfig, type IOwnerGateFinding,
+} from '@/lib/mission-owner-gate';
 import {
   buildNeedsDecisionQuestion, isNeedsDecisionLine, needsDecisionAsks, needsDecisionIsNew, needsDecisionText, withoutNewMark,
 } from '@/lib/needs-decision';
@@ -119,7 +121,7 @@ export interface INeedsDecisionDeps {
   /** Record a line key for an item outside an event: a reservation for a handed-out id, or a race record (story PM-2). */
   recordLine: (workspaceId: string, tabId: string, lineKey: string, textKey: string, itemId: string, markedNew: boolean) => void;
   /** The owner gate's mode and owner chat (rule 5); absent: the gate is off. */
-  ownerGate?: () => Promise<Pick<IOwnerGateConfig, 'mode' | 'ownerChat'>>;
+  ownerGate?: () => Promise<Pick<IOwnerGateConfig, 'mode' | 'ownerChat'> & Partial<Pick<IOwnerGateConfig, 'fallback'>>>;
   apply: (
     workspaceId: string, events: unknown[], opener: IMissionItemOpener,
     options: { serverPrefix: string; ndLines?: ReadonlyMap<string, IMissionNeedsDecisionLineInput> },
@@ -351,6 +353,9 @@ const revise = async (
   deps: INeedsDecisionDeps, stop: INeedsDecisionStop, item: IMissionNeedsDecisionTabItem, ids: INeedsDecisionLineIds,
 ): Promise<TNeedsDecisionOutcome> => {
   const { lineKey, textKey } = ids;
+  // A revision re-asks the owner: the same sender rule as an open (review r1, finding 1a).
+  const refused = await ownerGateRefusal(deps, stop, item.id);
+  if (refused) return refused;
   const orchestratorTabId = await deps.orchestratorTabId(stop.workspaceId);
   const run = deps.openRuns(stop.workspaceId).find((candidate) => candidate.runId === item.runId);
   let failure: string;
@@ -397,6 +402,28 @@ const revise = async (
   return openItem(deps, stop, { ...ids, itemId }, false);
 };
 
+/**
+ * The owner gate (rule 5) on a line that would open or change an item for the owner, before any route that reaches the
+ * owner. The sender is the tab whose own transcript the server read the stop from. In block mode a refused line takes
+ * no fallback and the tab is told why; in warn mode the refusal it would make is logged and the line goes on.
+ */
+const ownerGateRefusal = async (
+  deps: INeedsDecisionDeps, stop: INeedsDecisionStop, itemId: string,
+): Promise<Extract<TNeedsDecisionOutcome, { reason: 'owner-gate-refused' }> | null> => {
+  const gate = deps.ownerGate ? await deps.ownerGate() : null;
+  if (!gate || gate.mode === 'off') return null;
+  const raw = senderFinding(gate, { workspaceId: stop.workspaceId, tabId: stop.tabId, identity: TRANSCRIPT_IDENTITY }, itemId, TRANSCRIPT_IDENTITY);
+  if (!raw) return null;
+  const [finding] = withFallback([raw], gate.fallback);
+  const where = { workspaceId: stop.workspaceId, tabId: stop.tabId, itemId };
+  if (gate.mode === 'block') {
+    log.warn(where, `NEEDS-DECISION owner gate (block): ${finding.message}`);
+    return { opened: false, reason: 'owner-gate-refused', itemId, finding };
+  }
+  log.warn(where, `NEEDS-DECISION owner gate (warn, would refuse): ${finding.message}`);
+  return null;
+};
+
 const openItem = async (
   deps: INeedsDecisionDeps, stop: INeedsDecisionStop, ids: INeedsDecisionLineIds, markedNew: boolean,
 ): Promise<TNeedsDecisionOutcome> => {
@@ -404,17 +431,8 @@ const openItem = async (
   // The same question, still open from any opener: the worker's repeat, or the orchestrator's item from the note.
   const same = deps.openItemsWithIdPrefix(stop.workspaceId, `nd-${lineKey}`).at(-1);
   if (same) return { opened: false, reason: 'already-open', itemId: same };
-  // The owner gate (rule 5), before any route that reaches the owner: in block mode a refused line takes no fallback and
-  // the tab is told why; in warn mode the refusal it would make is logged and the line takes its route as before.
-  const gate = deps.ownerGate ? await deps.ownerGate() : null;
-  const finding = gate && gate.mode !== 'off'
-    ? senderFinding(gate, { workspaceId: stop.workspaceId, tabId: stop.tabId, identity: 'hook' }, itemId)
-    : null;
-  if (finding && gate?.mode === 'block') {
-    log.warn({ workspaceId: stop.workspaceId, tabId: stop.tabId, itemId }, `NEEDS-DECISION owner gate (block): ${finding.message}`);
-    return { opened: false, reason: 'owner-gate-refused', itemId, finding };
-  }
-  if (finding) log.warn({ workspaceId: stop.workspaceId, tabId: stop.tabId, itemId }, `NEEDS-DECISION owner gate (warn, would refuse): ${finding.message}`);
+  const refused = await ownerGateRefusal(deps, stop, itemId);
+  if (refused) return refused;
   const orchestratorTabId = await deps.orchestratorTabId(stop.workspaceId);
   if (!orchestratorTabId) return { opened: false, reason: 'no-orchestrator', itemId };
   const run = deps.openRuns(stop.workspaceId).find((r) => r.binding.tabId === orchestratorTabId);

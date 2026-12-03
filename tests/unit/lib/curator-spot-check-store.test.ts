@@ -1,14 +1,14 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { createRequire } from 'module';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MissionControlStore } from '@/lib/mission-control-store';
-import { parseMissionEventBatch } from '@/lib/mission-control-validation';
+import { CURATOR_SPOT_CHECK_EVENT_PREFIX, parseMissionEventBatch } from '@/lib/mission-control-validation';
+import { spotCheckEvent } from '@/lib/curator-spot-check-open';
 import type { TMissionProducerEvent } from '@/types/mission-control';
 
-// Review r1 F1: the spot-check event the CLI posts, through the REAL Mission Control store: a new item at revision 0,
-// visible to the owner, and the number map written only after the store holds it.
+// Review r1 F1: the spot-check event the server opens (G1 r1 finding 5: no longer the CLI), through the REAL Mission
+// Control store: a new item at revision 0, visible to the owner, and the number map written only after the store holds it.
 
 const holder = vi.hoisted(() => ({ store: null as MissionControlStore | null }));
 vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
@@ -16,15 +16,11 @@ vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
   getMissionControlStore: () => holder.store,
 }));
 
-const { spotCheckEvent } = createRequire(import.meta.url)(path.resolve('bin/curator-spot-check-event.js')) as {
-  spotCheckEvent: (input: Record<string, unknown>) => TMissionProducerEvent;
-};
-
 const binding = { tabId: 'tab-orch', providerId: 'claude', sessionId: 'session-1', runtimeGeneration: 'launch-1' };
 let directory = '';
 let home: ReturnType<typeof vi.spyOn>;
 
-const authority = (event: TMissionProducerEvent) => new Map([[event.eventId, { resolvedIdentity: binding, configuredOrchestratorTabId: binding.tabId }]]);
+const authority = (event: { eventId: string }) => new Map([[event.eventId, { resolvedIdentity: binding, configuredOrchestratorTabId: binding.tabId }]]);
 
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-curator-spot-store-'));
@@ -58,9 +54,11 @@ describe('the spot-check item through the real store', () => {
     const draft = await service.draftSpotCheck('classify-owner-message', 'ws-a', Date.now());
     const run = holder.store!.snapshot().runs[0];
     expect(run.revision).toBeGreaterThan(0);
-    const event = spotCheckEvent({ draft, run: { runId: run.id, revision: run.revision, bindingGeneration: run.binding!.generation, tabId: binding.tabId }, workspaceId: 'ws-a', task: 'classify-owner-message', now: 2 });
+    const event = spotCheckEvent({ draft, run: { runId: run.id, bindingGeneration: run.binding!.generation, tabId: binding.tabId }, workspaceId: 'ws-a', task: 'classify-owner-message', now: 2 });
     expect(event.expectedRevision).toBe(0);
-    const { events } = parseMissionEventBatch([event], { questionMinVersion: 2 });
+    expect(event.eventId).toBe(`${CURATOR_SPOT_CHECK_EVENT_PREFIX}${draft.itemId}`);
+    expect(() => parseMissionEventBatch([event], { questionMinVersion: 2 })).toThrow('event ID uses a reserved namespace');
+    const { events } = parseMissionEventBatch([event], { questionMinVersion: 2, serverPrefix: CURATOR_SPOT_CHECK_EVENT_PREFIX });
     const mapFile = path.join(directory, '.purplemux/curator/eval/spot-check.classify-owner-message.json');
     expect(fs.existsSync(mapFile)).toBe(false);
     holder.store!.applyEvents(events, authority(event), { questionMinVersion: 2 });
@@ -78,7 +76,7 @@ describe('the spot-check item through the real store', () => {
       options: [{ id: 'a', label: 'A', recommended: false, needsText: false }, { id: 'b', label: 'B', recommended: false, needsText: false }], context: 'c', storyIds: [],
       blockingScope: 'none', canContinue: true } };
     const event = { ...spotCheckEvent({ draft, run: { runId: run.id, bindingGeneration: run.binding!.generation, tabId: binding.tabId }, workspaceId: 'ws-a', task: 'classify-owner-message', now: 2 }), expectedRevision: run.revision };
-    const { events } = parseMissionEventBatch([event], { questionMinVersion: 2 });
+    const { events } = parseMissionEventBatch([event], { questionMinVersion: 2, serverPrefix: CURATOR_SPOT_CHECK_EVENT_PREFIX });
     expect(() => holder.store!.applyEvents(events, authority(event), { questionMinVersion: 2 })).toThrow();
     expect(holder.store!.snapshot().items).toEqual([]);
   });
