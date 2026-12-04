@@ -2,7 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { bindings, memberUses, type IValueSpec } from './member-scan';
+import { bindings, memberUses } from './member-scan';
+import { tmuxSpec } from './tmux-module';
 
 // The S5d r1 gate, part 2 (consult ruling 2K): plain `hasSession` folds an unknown presence (an agent side or a host
 // that did not answer) into false. Only a reader that refuses, skips or answers 404 on false may use it. A site that
@@ -36,8 +37,6 @@ const PLAIN_READERS: Record<string, { uses: number; onFalse: string }> = {
   'src/pages/api/tmux/send-input.ts': { uses: 1, onFalse: '404' },
 };
 
-// './tmux': a module beside tmux.ts imports it by path (terminal-server.ts).
-const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux' || specifier === './tmux', inner: new Set(['default']) };
 
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -72,7 +71,7 @@ const destructures = (sf: ts.SourceFile): string[] => {
 
 /** Each use of plain `hasSession` from `@/lib/tmux` in `sf`, as `<file>:<line> <what>`. */
 const plainUsesOf = (sf: ts.SourceFile): string[] => {
-  const b = bindings(sf, TMUX);
+  const b = bindings(sf, tmuxSpec(sf.fileName));
   if (b.modules.length === 0) return [];
   // A module value that leaves a name (an argument of Promise.all) is read by `destructures`, not reported as a use.
   const uses = memberUses(sf, b, HAS_SESSION).filter((use) => !use.endsWith('a tmux value that leaves a member access'));
@@ -104,5 +103,12 @@ describe('plain hasSession readers (S5d r1 gate, part 2)', () => {
     expect(uses("import { hasSessionOrUnreachable, sessionPresence } from '@/lib/tmux';\nawait sessionPresence('a');")).toEqual([]);
     // A deps object's own hasSession, in a module that never loads tmux, is not a reader.
     expect(uses("const run = async (deps: { hasSession: (n: string) => Promise<boolean> }) => deps.hasSession('a');")).toEqual([]);
+  });
+
+  it('a relative tmux import is resolved against the importing file (#163 r1 N2)', () => {
+    const at = (file: string, specifier: string) => plainUsesOf(parse(file, `import { hasSession } from '${specifier}';\nawait hasSession('a');`));
+    expect(at('src/pages/index.ts', '../lib/tmux')).not.toEqual([]);
+    expect(at('src/lib/x.ts', './tmux')).not.toEqual([]);
+    expect(at('src/pages/index.ts', './tmux')).toEqual([]);
   });
 });
