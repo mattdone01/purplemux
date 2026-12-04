@@ -3,7 +3,7 @@
   "reconnecting": "重新连接中... ({count}/{max})",
   "lostAttachRunner": "代理运行器不可用。正在重试...",
   "lostAttachRemote": "远程主机没有响应。正在重试...",
-  "lostAttachSession": "终端丢失了会话。正在重试...",
+  "lostAttachSession": "终端与会话的连接已断开。正在重试...",
   "lostAttachUnknown": "重新连接中... 原因未知。",
   "maxConnections": "超过最大连接数",
   "ptyError": "终端启动失败",

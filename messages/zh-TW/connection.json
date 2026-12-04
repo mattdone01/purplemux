@@ -3,7 +3,7 @@
   "reconnecting": "重新連線中...（{count}/{max}）",
   "lostAttachRunner": "代理執行器無法使用。正在重試...",
   "lostAttachRemote": "遠端主機沒有回應。正在重試...",
-  "lostAttachSession": "終端機失去了工作階段。正在重試...",
+  "lostAttachSession": "終端機與工作階段的連線已中斷。正在重試...",
   "lostAttachUnknown": "重新連線中... 原因不明。",
   "maxConnections": "已超過最大連線數",
   "ptyError": "終端機啟動失敗",

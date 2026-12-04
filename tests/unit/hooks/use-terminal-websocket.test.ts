@@ -146,6 +146,27 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
     for (const [from, to] of [['const connect = useCallback(', 'const disconnect'], ['const reconnect = useCallback(', '}, [doConnect]);'], ['const handleVisibilityChange', 'document.addEventListener']]) {
       expect(between(from, to).match(/countsRef\.current = NO_RETRIES;/g)).toHaveLength(1);
     }
+    // #183 r1 (1): each event of the step is applied in exactly one place: the open in onopen, the first frame in case
+    // MSG_STDOUT, the close in onclose. A step anywhere else (a frame step at the open, a step in doConnect) ends or
+    // resets the run there, and its notice never shows.
+    const steps = [...hook.matchAll(/(?<!function )terminalSocketStep\(/g)].map((match) => {
+      const at = match.index ?? -1;
+      return { at, call: hook.slice(at, hook.indexOf(')', hook.indexOf('}', at)) + 1) };
+    });
+    const span = (from: string, to: string) => {
+      const start = hook.indexOf(from);
+      expect(start, from).toBeGreaterThan(0);
+      return { start, end: hook.indexOf(to, start) };
+    };
+    const places = [
+      { call: "terminalSocketStep(countsRef.current, { kind: 'open' })", in: span('ws.onopen = () => {', 'ws.onmessage') },
+      { call: "terminalSocketStep(countsRef.current, { kind: 'frame' })", in: span('case MSG_STDOUT:', 'break;') },
+      { call: "terminalSocketStep(countsRef.current, { kind: 'close', code: event.code })", in: span('ws.onclose = (event: CloseEvent) => {', 'ws.onerror') },
+    ];
+    expect(steps.map((step) => step.call)).toEqual(places.map((place) => place.call));
+    for (const [k, place] of places.entries()) {
+      expect(steps[k].at > place.in.start && steps[k].at < place.in.end, place.call).toBe(true);
+    }
     const sets = [...hook.matchAll(/countsRef\.current\s*=\s*([^;]+);/g)].map((m) => m[1]);
     expect(sets.every((value) => value === 'NO_RETRIES' || value === 'step.counts' || value.startsWith('terminalSocketStep('))).toBe(true);
     expect(hook).not.toMatch(/retryCountRef|restartRetryCountRef/);

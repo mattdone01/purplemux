@@ -95,7 +95,7 @@ describe('reconnectingMessage and the overlay', () => {
     const words: Record<TLostAttachReason, string> = {
       'runner-unavailable': 'The agent runner is not available. Retrying...',
       'remote-unreachable': 'The remote host does not answer. Retrying...',
-      'attach-lost': 'The terminal lost its session. Retrying...',
+      'attach-lost': 'The terminal lost its connection to the session. Retrying...',
       unknown: 'Reconnecting... The cause is not known.',
     };
     for (const reason of REASONS) {
@@ -104,8 +104,16 @@ describe('reconnectingMessage and the overlay', () => {
       expect(html, reason).not.toContain('(1/5)');
       for (const served of [RUNNER_UNAVAILABLE_REASON, REMOTE_HOST_UNREACHABLE_REASON, ATTACH_LOST_REASON]) expect(html).not.toContain(served);
     }
-    // connected: the overlay is hidden and says nothing of a notice
-    expect(render('runner-unavailable', 'connected')).not.toContain('terminal-reconnecting');
+  });
+
+  it('#183 r1 (4): the open of the next attach keeps the notice up until the first frame clears it; connected alone is hidden', () => {
+    const open = render('runner-unavailable', 'connected');
+    expect(open).toContain('data-testid="terminal-reconnecting">The agent runner is not available. Retrying...</span>');
+    expect(open).toContain('animate-delayed-fade-in-long');
+    expect(open).not.toContain('opacity-0');
+    const held = render(null, 'connected');
+    expect(held).not.toContain('terminal-reconnecting');
+    expect(held).toContain('opacity-0');
   });
 });
 
