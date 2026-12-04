@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import { readAgentProc } from '@/lib/agent-side';
 import type { IAgentProcFindRequest, IAgentProcMatch } from '@/lib/agent-side/types';
 import { agentProviderOf } from '@/lib/process-utils';
-import { parentPid, terminateProcesses, type ITabReaperDeps, type TEnvValues } from '@/lib/tab-reaper';
+import { parentPid, ProtectedSetUnreadError, readProtectedSet, terminateProcesses, type ITabReaperDeps, type TEnvValues } from '@/lib/tab-reaper';
 
 // The orphan sweep: what a close or a restart cannot reach because nothing attributes it to a tab, or because the
 // tab it names is gone. Four kinds, per host:
@@ -163,7 +163,7 @@ export const classifyOrphans = (host: string | null, facts: IOrphanHostFacts, ow
 
 export type TOrphanRefusal =
   | 'not-reapable' | 'tree-unreadable' | 'held-by-session' | 'too-young' | 'layout-missing' | 'protected' | 'identity-changed' | 'forbidden'
-  | 'workspace-live' | 'workspace-unrecorded' | 'store-unreadable';
+  | 'workspace-live' | 'workspace-unrecorded' | 'store-unreadable' | 'protected-set-unread';
 
 /**
  * What a session reap reads of the workspaces (G3 r1 #2): the store's ids and the recorded deletes, both read
@@ -404,7 +404,8 @@ const holdingReader = (deps: IOrphanScanDeps, serverPid: number | null, panes: r
  * The local host's facts, read through the agent side by `deps` (a fake /proc in tests). Null without /proc, or when
  * the side cannot list its processes. The server, its ancestors and descendants and the tmux server are never facts:
  * nothing here may ever be signalled. A tmux read that failed leaves the tree incomplete: every process is listed as
- * found, and none of them can be reaped.
+ * found, and none of them can be reaped. When the server's own descendants could not be listed it throws
+ * ProtectedSetUnreadError: they cannot be told from orphans (later_reap_protected_set).
  */
 export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILocalOrphanScope): Promise<IOrphanHostFacts | null> => {
   if (!(await deps.procAvailable())) return null;
@@ -417,7 +418,8 @@ export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILoc
   }
   const serverPid = scope.tree.readable ? scope.tree.serverPid : null;
   const panes = scope.tree.readable ? scope.tree.panes : [];
-  const excluded = new Set<number>([deps.selfPid, ...(await deps.protectedPids()), ...(await deps.serverDescendants())]);
+  const excluded = await readProtectedSet(deps);
+  if (excluded === null) throw new ProtectedSetUnreadError();
   if (serverPid) excluded.add(serverPid);
   const { holding, parentOf } = holdingReader(deps, serverPid, panes);
   const agents = new Map<number, Promise<boolean>>();
@@ -506,7 +508,12 @@ export const reapLocalOrphans = async (
     for (const target of candidates) refuse(target, 'tree-unreadable');
     return outcomes;
   }
-  const protectedSet = new Set<number>([deps.selfPid, ...(await deps.protectedPids()), ...(await deps.serverDescendants())]);
+  // An unknown protected set signals nothing (later_reap_protected_set): the sweep can run again.
+  const protectedSet = await readProtectedSet(deps);
+  if (protectedSet === null) {
+    for (const target of candidates) refuse(target, 'protected-set-unread');
+    return outcomes;
+  }
   if (tree.serverPid) protectedSet.add(tree.serverPid);
   const { holding } = holdingReader(deps, tree.serverPid, tree.panes);
   const chosen: Array<{ pid: number; comm: string; start: string; target: IOrphanReapTarget }> = [];

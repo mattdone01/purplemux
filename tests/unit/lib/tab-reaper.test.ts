@@ -228,6 +228,62 @@ describe('reapTabProcesses (fake /proc)', () => {
     expect(signals).toEqual([]);
   });
 
+  // later_reap_protected_set: a listing that failed is never an empty one.
+  describe('a listing that failed (later_reap_protected_set)', () => {
+    const marked = { 10: { environ: ['PMUX_TAB_ID=tab-t'] }, 11: {}, 20: { environ: ['PMUX_TAB_ID=tab-t'] } };
+
+    it('the server\'s own processes not listed: nothing is signalled, and the result says why', async () => {
+      const { deps, signals, alive } = fake({ procs: marked, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(signals).toEqual([]);
+      expect([...alive].sort()).toEqual([10, 11, 20]);
+      expect(result).toMatchObject({ reaper: 'linux', unread: 'protected-set', killed: [], survivors: [], unknown: [] });
+    });
+
+    it('the server\'s own processes not listed with keepProcesses: nothing is signalled either', async () => {
+      const { deps, signals } = fake({ procs: { 10: {}, 11: { pgid: 10 } }, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10, keepProcesses: true })).toMatchObject({ unread: 'protected-set', killed: [] });
+      expect(signals).toEqual([]);
+    });
+
+    it('the pane\'s processes not listed: the marked ones are reaped, and the result is never "all gone"', async () => {
+      const { deps, signals } = fake({ procs: marked });
+      deps.descendants = async () => null;
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(result).toMatchObject({ unread: 'targets', killed: [{ pid: 20 }], survivors: [] });
+      expect(signals).not.toContain('SIGTERM:11');
+    });
+
+    it.each([1, 2])('the marker scan not made (call %i): the pane\'s processes are reaped, and the result is never "all gone"', async (failing) => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      const find = deps.procFind;
+      let calls = 0;
+      deps.procFind = async (request) => {
+        calls += 1;
+        if (calls === failing) throw new Error('the side cannot list');
+        return find(request);
+      };
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(result.unread).toBe('targets');
+      expect(result.killed.map((p) => p.pid)).toContain(11);
+    });
+
+    it('every list read: no unread field', async () => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 })).not.toHaveProperty('unread');
+    });
+
+    it('a close whose reap signalled nothing because a listing failed still writes its audit line, with why', async () => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      const audit = vi.fn(async () => {});
+      await reapTabForClose(deps, audit, { tabId: 'tab-t', session: 's-t', sessionAlive: true, panePid: 10 });
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-reap', unread: 'protected-set', killed: [] }));
+    });
+  });
+
   it('lists a process that survives even SIGKILL as a survivor', async () => {
     const { deps } = fake({ procs: { 20: { environ: ['PMUX_TAB_ID=tab-t'] } } });
     deps.kill = () => {};

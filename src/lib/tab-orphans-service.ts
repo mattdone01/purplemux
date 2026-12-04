@@ -1,5 +1,6 @@
 import fs from 'fs/promises';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
+import { createLogger } from '@/lib/logger';
 import { collectAllTabs } from '@/lib/layout-tree';
 import { resolveLayoutFile } from '@/lib/layout-store';
 import { readAllLiveness } from '@/lib/liveness-store';
@@ -29,7 +30,7 @@ import {
   type TWorkspaceRecords,
 } from '@/lib/tab-orphans';
 import { readWorkspaceDeletionsStrict } from '@/lib/workspace-deletions';
-import { defaultReaperDeps } from '@/lib/tab-reaper';
+import { defaultReaperDeps, ProtectedSetUnreadError } from '@/lib/tab-reaper';
 import {
   getDescendantPids, getTmuxServerPid, getTmuxSocketPath, killSessionOnHost, readLocalTree, reapRemoteOrphans, scanRemoteOrphans,
 } from '@/lib/tmux';
@@ -37,6 +38,8 @@ import { tabIdFromSessionName } from '@/lib/workspace-sessions';
 import { workspaceIdFromSessionName } from '@/lib/workspace-home';
 import { getWorkspaces, readWorkspaceIdsStrict } from '@/lib/workspace-store';
 import type { ILayoutData } from '@/types/terminal';
+
+const log = createLogger('orphans');
 
 /** The name `--host` and every report give this server's own host. */
 export const LOCAL_HOST = 'local';
@@ -142,8 +145,12 @@ const scanHost = async (host: string): Promise<IOrphanHostFacts | null> => {
 
 export interface IOrphanHostReport {
   host: string;
-  /** `unavailable`: no /proc on this host; `unreachable`: the remote host did not answer. */
-  status: 'ok' | 'unreachable' | 'unavailable';
+  /**
+   * `unavailable`: no /proc on this host; `unreachable`: the remote host did not answer; `unread`: this server's own
+   * processes could not be listed, so none could be told from an orphan (later_reap_protected_set). Nothing is reaped
+   * on a host that is not `ok`.
+   */
+  status: 'ok' | 'unreachable' | 'unavailable' | 'unread';
   /** `ok` only: whether the pane tree was read whole. When it was not, nothing on the host is reaped. */
   tree?: TOrphanTree;
   error?: string;
@@ -296,6 +303,10 @@ const scanAndClassify = async (
   try {
     facts = await scanHost(host);
   } catch (err) {
+    if (err instanceof ProtectedSetUnreadError) {
+      log.warn({ host }, `orphan sweep: ${err.message}`);
+      return { status: 'unread', error: err.message, facts: null, entries: [] };
+    }
     return { status: 'unreachable', error: printableError(err), facts: null, entries: [] };
   }
   if (!facts) return { status: 'unavailable', facts: null, entries: [] };

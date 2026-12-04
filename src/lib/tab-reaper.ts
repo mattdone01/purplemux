@@ -50,6 +50,26 @@ export interface IReapResult {
   unknown: IReapedProcess[];
   /** A remote reap only: tmux on the host reported the session gone after the kill. */
   sessionGone?: boolean;
+  /**
+   * later_reap_protected_set: a list the reap needed could not be read. `protected-set`: the server's own descendants;
+   * nothing was signalled. `targets`: the pane's descendants or the marker scan; what the reap did list was reaped, and
+   * a process it did not list was not. Either way the result is never "all gone": the orphan sweep can reap the rest.
+   */
+  unread?: 'protected-set' | 'targets';
+}
+
+/** The log line of a reap whose list could not be read, by `IReapResult.unread`. */
+export const REAP_UNREAD_LOG: Record<NonNullable<IReapResult['unread']>, string> = {
+  'protected-set': 'tab reap skipped: the server\'s own processes could not be listed, so nothing of the tab was signalled',
+  targets: 'tab reap incomplete: a list of the tab\'s processes could not be read, and a process it did not list was not signalled',
+};
+
+/** The orphan scan's refusal when the server's own processes could not be listed: no process can be told from them. */
+export class ProtectedSetUnreadError extends Error {
+  constructor() {
+    super('the server\'s own processes could not be listed, so no process can be told from them: nothing was listed or reaped; run it again');
+    this.name = 'ProtectedSetUnreadError';
+  }
 }
 
 /** The values of some environ names of one process. */
@@ -66,7 +86,8 @@ export interface ITabReaperDeps {
   readEnv: (pid: number, names: readonly TAgentProcEnvName[]) => Promise<TEnvValues | null>;
   /** comm and args of the process that `start` names; null when it is gone or the pid names another process. */
   describe: (pid: number, start: string) => Promise<IReapedProcess | null>;
-  descendants: (pid: number) => Promise<number[]>;
+  /** Every descendant of `pid`; null when a list of children could not be read (never a part of the tree). */
+  descendants: (pid: number) => Promise<number[] | null>;
   /** The process group id, or null when the process is gone. */
   processGroup: (pid: number) => Promise<number | null>;
   /**
@@ -81,9 +102,10 @@ export interface ITabReaperDeps {
   protectedPids: () => Promise<number[]>;
   /**
    * The server's own descendants (terminal connections, tmux calls): never
-   * a tab's, even when the server runs inside that tab's shell under nohup.
+   * a tab's, even when the server runs inside that tab's shell under nohup. Null when they could not be listed: then
+   * no process may be signalled (readProtectedSet).
    */
-  serverDescendants: () => Promise<number[]>;
+  serverDescendants: () => Promise<number[] | null>;
   /** Sends a signal; it rejects (or throws) when the process is gone. S5b2: the agent side sends it (a runner in
    *  service-user mode, where the server's own kill gets EPERM). */
   kill: (pid: number, signal: TAgentSignal) => Promise<void> | void;
@@ -110,7 +132,7 @@ const ancestorsOf = async (pid: number): Promise<number[]> => {
 };
 
 export interface IDefaultReaperSources {
-  descendants: (pid: number) => Promise<number[]>;
+  descendants: (pid: number) => Promise<number[] | null>;
   /** The tmux server's pid, or null when it cannot be read. */
   tmuxServerPid: () => Promise<number | null>;
 }
@@ -152,6 +174,16 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
   selfPid: process.pid,
 });
 
+/**
+ * The pids no reap may signal: this server, its ancestors, the tmux server and the server's own descendants. Null when
+ * the descendants could not be listed: a reap or a sweep with an unknown protected set signals nothing
+ * (later_reap_protected_set).
+ */
+export const readProtectedSet = async (deps: ITabReaperDeps): Promise<Set<number> | null> => {
+  const [protectedPids, own] = [await deps.protectedPids(), await deps.serverDescendants()];
+  return own === null ? null : new Set<number>([deps.selfPid, ...protectedPids, ...own]);
+};
+
 /** A candidate: a pid, with the start time its scan read when the scan read one (a marked process). */
 interface ICandidate {
   pid: number;
@@ -161,14 +193,14 @@ interface ICandidate {
 /**
  * Every process of the agent side's uid whose environment carries this tab's marker, with the start time the scan read.
  * The side matches the entry and filters the owner, so no environ value reaches the server. A scan the side cannot
- * make finds nothing: the descendants and the pane group kill still run.
+ * make is null, never none: the descendants and the pane group kill still run, and the reap says it is incomplete.
  */
-const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<ICandidate[]> => {
+const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<ICandidate[] | null> => {
   let found: IAgentProcMatch[];
   try {
     found = await deps.procFind({ env: { name: 'PMUX_TAB_ID', value: tabId } });
   } catch {
-    return [];
+    return null;
   }
   return found.filter((match) => match.pid !== deps.selfPid).map((match) => ({ pid: match.pid, start: match.startTime }));
 };
@@ -313,18 +345,29 @@ export const reapTabProcesses = async (
     if (paneEnv) result.envMarker = hasTabId(paneEnv, opts.tabId) ? 'present' : 'absent';
   }
   const candidates: ICandidate[] = [];
+  let targetsUnread = false;
   if (opts.panePid !== null) {
-    for (const pid of await deps.descendants(opts.panePid)) {
+    const below = await deps.descendants(opts.panePid);
+    if (below === null) targetsUnread = true;
+    for (const pid of below ?? []) {
       // --keep-processes is today's behaviour: the pane's own process group only.
       if (opts.keepProcesses && (await deps.processGroup(pid)) !== opts.panePid) continue;
       candidates.push({ pid });
     }
   }
-  if (!opts.keepProcesses) candidates.push(...(await markedPids(deps, opts.tabId)));
+  if (!opts.keepProcesses) {
+    const marked = await markedPids(deps, opts.tabId);
+    if (marked === null) targetsUnread = true;
+    candidates.push(...(marked ?? []));
+  }
 
   // Read AFTER the candidates: a server child started between the two reads is
   // then in the protected set, never a candidate the protection missed.
-  const protectedSet = new Set<number>([deps.selfPid, ...(await deps.protectedPids()), ...(await deps.serverDescendants())]);
+  const protectedSet = await readProtectedSet(deps);
+  if (protectedSet === null) {
+    result.unread = 'protected-set';
+    return result;
+  }
   // The pane shell goes with the session.
   if (opts.panePid !== null) protectedSet.add(opts.panePid);
   const eligible = (pid: number) => Number.isInteger(pid) && pid > 1 && !protectedSet.has(pid);
@@ -341,7 +384,9 @@ export const reapTabProcesses = async (
 
   // Anything a target forked during the scan or the grace carries the marker too.
   if (!opts.keepProcesses) {
-    const late = await describeTargets(deps, (await markedPids(deps, opts.tabId)).filter(({ pid }) => eligible(pid)), targets);
+    const marked = await markedPids(deps, opts.tabId);
+    if (marked === null) targetsUnread = true;
+    const late = await describeTargets(deps, (marked ?? []).filter(({ pid }) => eligible(pid)), targets);
     for (const pid of late) await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
 
@@ -353,6 +398,7 @@ export const reapTabProcesses = async (
     else if (unknown.has(pid)) result.unknown.push(target.entry);
     else result.killed.push(target.entry);
   }
+  if (targetsUnread) result.unread = 'targets';
   return result;
 };
 
@@ -362,7 +408,7 @@ export interface IReapAudit {
 
 /**
  * The close step every close path runs (ADR-0016): reap the tab, and write
- * one `tab-reap` audit entry when anything was signalled.
+ * one `tab-reap` audit entry when anything was signalled or a list it needed could not be read.
  */
 export const reapTabForClose = async (
   deps: ITabReaperDeps,
@@ -370,7 +416,7 @@ export const reapTabForClose = async (
   opts: { tabId: string; session: string; sessionAlive: boolean; panePid: number | null; keepProcesses?: boolean },
 ): Promise<IReapResult> => {
   const reap = await reapTabProcesses(deps, { tabId: opts.tabId, panePid: opts.panePid, keepProcesses: opts.keepProcesses });
-  if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0) {
+  if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0 || reap.unread) {
     await audit({
       event: 'tab-reap',
       tabId: opts.tabId,
@@ -380,6 +426,7 @@ export const reapTabForClose = async (
       killed: reap.killed,
       survivors: reap.survivors,
       unknown: reap.unknown,
+      ...(reap.unread ? { unread: reap.unread } : {}),
     });
   }
   return reap;

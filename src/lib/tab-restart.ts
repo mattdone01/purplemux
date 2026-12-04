@@ -98,9 +98,12 @@ const busyWork = (tab: ITab): IAbandonedWork | null => {
   return cliState === 'busy' || launch || turn ? { cliState, launch, turn } : null;
 };
 
-/** The reap killed every tab-owned process and the session is gone; abandoned work also needs a proven reaper. */
+/**
+ * The reap killed every tab-owned process and the session is gone; abandoned work also needs a proven reaper. A reap
+ * whose list could not be read, or a target it cannot read, killed not known all (later_reap_protected_set).
+ */
 const reapConfirmed = async (tab: ITab, reap: IReapResult, abandoned: boolean): Promise<boolean> => {
-  if (reap.survivors.length > 0) return false;
+  if (reap.unread || reap.survivors.length > 0 || reap.unknown.length > 0) return false;
   if (abandoned && reap.reaper !== 'linux' && reap.reaper !== 'remote') return false;
   if (tab.host) return reap.reaper === 'remote' && reap.sessionGone === true;
   // Only tmux's own word confirms the session is gone: an unknown presence confirms nothing (S5d r1 gate).

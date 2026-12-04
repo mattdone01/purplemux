@@ -129,6 +129,16 @@ describe('sweepOrphans', () => {
     expect(tmux.reapRemoteOrphans).not.toHaveBeenCalled();
   });
 
+  it('a local scan whose protected set was not listed is reported unread with why, never empty, and reaps nothing', async () => {
+    const { ProtectedSetUnreadError } = await import('@/lib/tab-reaper');
+    const { collectLocalOrphanFacts } = await import('@/lib/tab-orphans');
+    vi.mocked(collectLocalOrphanFacts).mockRejectedValueOnce(new ProtectedSetUnreadError());
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'local', mayReap: () => true });
+    expect(hosts).toEqual([{ host: 'local', status: 'unread', error: new ProtectedSetUnreadError().message, orphans: [] }]);
+    expect(audit.appendCoordinationAudit).not.toHaveBeenCalled();
+  });
+
   it('a host outside remote.hosts is refused', async () => {
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     await expect(sweepOrphans({ host: 'host-z' })).rejects.toMatchObject({ code: 'remote-host-invalid' });

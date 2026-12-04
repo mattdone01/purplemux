@@ -21,9 +21,9 @@ import { ensureTabToken, type ITabIdentity } from '@/lib/tab-token';
 import { createLogger } from '@/lib/logger';
 import { isLinux } from '@/lib/platform';
 import { TMUX_SOCKET } from '@/lib/tmux-socket';
-import { getProcessArgs, readProcChildren, type TStrictRuntimeObservation } from '@/lib/process-utils';
+import { getProcessArgs, readChildPids, type TStrictRuntimeObservation } from '@/lib/process-utils';
 import { PASTE_END, PASTE_START, TYPED_CHUNK_GAP_MS, planTypedInput } from '@/lib/typed-input';
-import { defaultReaperDeps, reapTabForClose, type IReapResult } from '@/lib/tab-reaper';
+import { defaultReaperDeps, REAP_UNREAD_LOG, reapTabForClose, type IReapResult } from '@/lib/tab-reaper';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { defaultOrphanScanDeps, liveTmuxProcesses, type IOrphanHostFacts, type IPaneRoot, type TLocalTreeRead } from '@/lib/tab-orphans';
 import {
@@ -544,6 +544,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
       appendCoordinationAudit,
       { tabId: opts.tabId, session: name, sessionAlive: alive, panePid, keepProcesses: opts.keepProcesses },
     );
+    if (reap.unread) log.warn({ tabId: opts.tabId, unread: reap.unread }, REAP_UNREAD_LOG[reap.unread]);
     if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0) {
       log.info({
         tabId: opts.tabId, killed: reap.killed.map((p) => p.pid), survivors: reap.survivors.map((p) => p.pid),
@@ -1590,27 +1591,20 @@ export const capturePaneContentWithHistory = async (
   }
 };
 
-const getChildPidsOf = async (parentPids: number[]): Promise<number[]> => {
-  if (isLinux) {
-    const lists = await Promise.all(parentPids.map((pid) => readProcChildren(pid)));
-    if (lists.every((list) => list !== null)) return lists.flat() as number[];
-  }
-  try {
-    const { stdout } = await execFile('pgrep', ['-P', parentPids.join(',')], { timeout: CMD_TIMEOUT });
-    return stdout.trim().split('\n').map((s) => parseInt(s, 10)).filter((n) => !Number.isNaN(n));
-  } catch {
-    return [];
-  }
-};
-
-export const getDescendantPids = async (rootPid: number): Promise<number[]> => {
+/**
+ * Every descendant of `rootPid`, level by level; null when a list of children could not be read (later_reap_protected_set).
+ * A part of the tree is never the tree: a reap would take a process it missed for none, and the reaper's protected set
+ * (the server's own descendants) would miss one. A process that ends during the walk has no children ([]).
+ */
+export const getDescendantPids = async (rootPid: number): Promise<number[] | null> => {
+  const seen = new Set<number>([rootPid]);
   const all: number[] = [];
   let frontier = [rootPid];
   while (frontier.length > 0) {
-    const children = await getChildPidsOf(frontier);
-    if (children.length === 0) break;
-    all.push(...children);
-    frontier = children;
+    const lists = await Promise.all(frontier.map((pid) => readChildPids(pid)));
+    if (lists.some((list) => list === null)) return null;
+    frontier = (lists as number[][]).flat().filter((pid) => !seen.has(pid) && seen.add(pid));
+    all.push(...frontier);
   }
   return all;
 };
@@ -1635,8 +1629,10 @@ const getListeningPortsLinux = async (pids: number[]): Promise<number[]> => {
 };
 
 export const getListeningPorts = async (shellPid: number): Promise<number[]> => {
+  // A walk that could not be read shows no ports, as a failed `ss` does: the terminal status is a display only, and the
+  // next poll reads again. Nothing is signalled on it.
   const pids = await getDescendantPids(shellPid);
-  if (pids.length === 0) return [];
+  if (!pids || pids.length === 0) return [];
 
   if (isLinux) return getListeningPortsLinux(pids);
 
