@@ -114,6 +114,7 @@ const watchdogPass = async (): Promise<void> => {
       lines.push(request);
       return { item: { id: `inbox-${lines.length}` } as IInboxItem, created: true };
     },
+    inboxItems: async () => [],
     push: async () => {},
     workspaceName: async () => null,
     deletions: readWorkspaceDeletionsStrict,

@@ -1,4 +1,4 @@
-import type { IAgentExecError, IAgentFiles, IAgentSide } from '@/lib/agent-side/types';
+import type { IAgentExecError, IAgentFiles, IAgentSide, IAgentWatch } from '@/lib/agent-side/types';
 
 // The agent side when none is installed (S5d consult ruling (A)): every call fails with ENOAGENTSIDE. The server never
 // falls back to running a command in its own process; agent-side/boot.ts installs the local side in single-user mode,
@@ -25,12 +25,20 @@ const files: IAgentFiles = {
   createConfined: rejects,
 };
 
+/** A watch that never arms: its ready rejects ENOAGENTSIDE, and no handler runs. */
+const refusedWatch = (): IAgentWatch => {
+  const ready = rejects();
+  ready.catch(() => {});
+  return { ready, close: () => {} };
+};
+
 export const REFUSING_AGENT_SIDE: IAgentSide = {
   kind: 'none',
   exec: rejects,
   signal: rejects,
   process: throws,
   pty: throws,
+  watch: refusedWatch,
   files,
 };
 

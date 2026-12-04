@@ -26,6 +26,9 @@ import type {
   IAgentPtyRequest,
   IAgentSide,
   IAgentSignalRequest,
+  IAgentWatch,
+  IAgentWatchHandlers,
+  IAgentWatchRequest,
 } from '@/lib/agent-side/types';
 import { processOfStream, ptyOfStream, ServerStream, type TStreamKind } from '@/lib/agent-side/runner-streams';
 
@@ -472,5 +475,12 @@ export class RunnerAgentSide implements IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty {
     const live = this.live;
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
+  }
+
+  /** A watch through the runner comes with S5c-2 (it fires once on every arm, r2 B): until then `ready` rejects. */
+  watch(_request: IAgentWatchRequest, _handlers: IAgentWatchHandlers): IAgentWatch {
+    const ready = Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent watches through the runner come with S5c-2'));
+    ready.catch(() => {});
+    return { ready, close: () => {} };
   }
 }
