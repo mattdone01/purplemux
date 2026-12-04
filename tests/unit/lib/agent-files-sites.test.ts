@@ -220,7 +220,9 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
  * whole-file read and no tail read. Each entry holds exactly its fs read sites (r3 (1)).
  */
 const AGENT_READERS_WITH_METADATA: Record<string, TReads> = {
-  'src/lib/timeline-server.ts': [8, 'existsSync of a transcript path, for its watch'],
+  // #179 r1 (2): the subscribe asks the agent side whether a transcript exists; these stay for S5b2-2d: the expected
+  // transcript and its project folder while a session starts, the resume path, and a remote tab's copy (the server's).
+  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder'],
   'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names'],
 };
 

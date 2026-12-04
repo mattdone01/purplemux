@@ -18,7 +18,9 @@
 # is quiet and listed as such, and a list without lastEvent counts every busy tab) → back up ~/.purplemux state → pre-install the release's hook scripts
 # (they spool the events that fire while no server answers; ADR-0020) → point `current` at
 # the release, `previous` at the old one → restart → health gate → rollback on
-# failure. The script never types into a tab.
+# failure. An announced deploy that ends with no restart (refused, quiet timeout, interrupted, a failed reload) has the
+# server send each tab whose notice was delivered one closing line with the verdict (`deploy withdraw --no-restart`).
+# The script never types into a tab.
 #
 # Credential (token scoping): when deploy.deployer names the calling tab (PMUX_WORKSPACE_ID/PMUX_TAB_ID), every call
 # uses that tab's own PMUX_TAB_TOKEN, and the deploy lease is the tab's. Otherwise the script reads the admin token
@@ -117,6 +119,11 @@ LEASE_HELD=0
 CLI_DIR=""
 ANNOUNCE_ID=""
 ANNOUNCE_CLOSED=0
+# The announcement a no-restart end still owes its closing line, and whether a restart was tried. RESTART_TRIED is set
+# just before the first `systemctl restart`: from then on the restart ran, or it may have run (a failed restart is followed
+# by a rollback that restarts), so "no restart" would be false and no closing line is sent.
+CLOSED_ANNOUNCE_ID=""
+RESTART_TRIED=0
 total=0
 INTERRUPTED=0
 
@@ -175,14 +182,41 @@ close_announcement() {
   elif [[ "$withdrawn" != 0 ]]; then
     S_ANNOUNCED="$S_ANNOUNCED; $withdrawn still waiting, withdrawn"
   fi
+  CLOSED_ANNOUNCE_ID="$ANNOUNCE_ID"
   ANNOUNCE_ID=""
   ANNOUNCE_CLOSED=1
+}
+
+# The deploy announced a restart and ends with none (later_deploy_withdraw_notice): the server sends each tab whose
+# notice was delivered one closing line, so no seat waits for, or reports, a restart that never was. The line types the
+# verdict's kind, a server enum; the verdict itself is the detail `deploy status` shows. Runs while the lease is held.
+tell_no_restart() {
+  local verdict="$1" kind rc=0
+  [[ -n "$CLOSED_ANNOUNCE_ID" ]] || return 0
+  case "$verdict" in
+    "refused ("*) kind=refused ;;
+    quiet-timeout | lease-held | interrupted) kind="$verdict" ;;
+    # No restart was tried: a first install whose daemon-reload failed, then its rollback's daemon-reload too.
+    rollback-failed | rollback-unhealthy) kind=failed ;;
+    *) return 0 ;;
+  esac
+  auth_cli deploy withdraw "$CLOSED_ANNOUNCE_ID" --no-restart "$kind" --detail "$verdict" \
+    >"$WORK/no-restart.json" 2>"$WORK/no-restart.err" || rc=$?
+  if ((rc == 0)); then
+    S_ANNOUNCED="$S_ANNOUNCED; no restart, told $(helper field "$WORK/no-restart.json" told)"
+  elif ((rc == 6)) && grep -q 'routes-absent' "$WORK/no-restart.err"; then
+    S_ANNOUNCED="$S_ANNOUNCED; no restart, closing line unavailable (the running server predates it)"
+  else
+    S_ANNOUNCED="$S_ANNOUNCED; no restart, closing line failed (exit $rc)"
+  fi
+  CLOSED_ANNOUNCE_ID=""
 }
 
 finish() {
   local code="$1" verdict="$2"
   # A refusal or an interrupt ends the announcement too (the backstop of close_announcement).
   close_announcement
+  ((RESTART_TRIED)) || tell_no_restart "$verdict"
   if ((LEASE_HELD)); then
     if auth_cli lease release deploy:purplemux >"$WORK/lease-release.out" 2>&1; then
       S_LEASE="acquired, released"
@@ -838,6 +872,7 @@ health_gate() {
 restart_and_gate() {
   local pid_before
   pid_before="$(main_pid)"
+  RESTART_TRIED=1
   if ! "$SYSTEMCTL" --user restart "$SERVICE"; then
     HEALTH_RESULT="fail (systemctl --user restart $SERVICE exited non-zero)"
     return 1
