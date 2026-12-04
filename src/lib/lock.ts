@@ -229,13 +229,17 @@ const removeIfContent = async (file: string, expected: string): Promise<'removed
       await fsp.link(moved, file);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (isNoLink(err) && !(await fsp.access(file).then(() => true, () => false))) {
-        await fsp.rename(moved, file);
-        keepMoved = true;
-      } else if (code === 'EEXIST') {
+      if (code === 'EEXIST') {
+        // Another start made the file meanwhile: it stands, and the checked one is dropped. A lock is removed by content
+        // too (takeOverLock), so a dropped guard costs contention, never two owners (#173 r2).
         log.warn(`${file} was made again while another one was checked; the checked one is dropped`);
       } else {
-        throw err;
+        // No link(), or it failed (EIO, EMLINK): the checked file is never deleted. It goes back by rename only while the
+        // name is free. Node has no rename that refuses to overwrite, so a file made between the check and the rename is
+        // replaced: a limit of filesystems with no link(), bounded as above. Where the name is taken, it stays at `moved`.
+        keepMoved = true;
+        if (!(await fsp.access(file).then(() => true, () => false))) await fsp.rename(moved, file).catch(() => {});
+        if (!isNoLink(err)) log.warn(`${file} could not be put back with link() (${code}); it was renamed back, or stays at ${moved}`);
       }
     }
     return 'kept';
@@ -328,7 +332,8 @@ export const takeOverLock = async (staleRaw: string | null, data: ILockData): Pr
   }
   try {
     if ((await readLockRaw()) !== staleRaw) return false;
-    if (staleRaw !== null) await fsp.unlink(LOCK_FILE).catch(() => {});
+    // By content: only the record judged stale goes; a lock another start made meanwhile is put back (#173 r2).
+    if (staleRaw !== null && (await removeIfContent(LOCK_FILE, staleRaw)) === 'kept') return false;
     return await writeLockData(data);
   } finally {
     if ((await fsp.readFile(takeoverGuardFile(), 'utf-8').catch(() => null)) === content) {

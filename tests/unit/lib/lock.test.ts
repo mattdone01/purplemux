@@ -366,6 +366,80 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
     expect(await realReadFile(guardFile(), 'utf-8')).toBe(fresh);
   });
 
+  /** A dead writer's guard that turns into `fresh` (a live start's) after the clear read it: the check then mismatches. */
+  const guardSwappedWhileJudged = async (fresh: string) => {
+    await writeGuard({ pid: NO_SUCH_PID, startedAt: Date.now(), procStart: 'linux:1' });
+    const realReadFile = fs.readFile.bind(fs) as (file: string, encoding: BufferEncoding) => Promise<string>;
+    let swapped = false;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (file: string, encoding: BufferEncoding) => {
+      const raw = await realReadFile(file, encoding);
+      if (file === guardFile() && !swapped) {
+        swapped = true;
+        await fs.unlink(guardFile());
+        await fs.writeFile(guardFile(), fresh);
+      }
+      return raw;
+    }) as typeof fs.readFile);
+    return realReadFile;
+  };
+  const checkFiles = async () => (await fs.readdir(path.dirname(lockFile()))).filter((name) => name.endsWith('.check') || name.endsWith('.tmp'));
+
+  it('a link-back that meets EEXIST keeps the guard made meanwhile and drops the checked one: no throw, no takeover (#173 r2)', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const pid = await liveHolder();
+    const realReadFile = await guardSwappedWhileJudged(JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, guard: 'b' }));
+    const newest = JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, guard: 'c' });
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (String(from).endsWith('.check')) await fs.writeFile(guardFile(), newest);
+      return realLink(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4113))).toBe(false);
+    expect(await realReadFile(guardFile(), 'utf-8')).toBe(newest);
+    expect(await realReadFile(lockFile(), 'utf-8')).toBe(stale);
+    expect(await checkFiles()).toEqual([]);
+  });
+
+  it('a link-back that fails otherwise (EIO) never deletes the checked guard: it is renamed back (#173 r2)', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const pid = await liveHolder();
+    const fresh = JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, guard: 'b' });
+    const realReadFile = await guardSwappedWhileJudged(fresh);
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (String(from).endsWith('.check')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      return realLink(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4114))).toBe(false);
+    expect(await realReadFile(guardFile(), 'utf-8')).toBe(fresh);
+    expect(await checkFiles()).toEqual([]);
+  });
+
+  it('the stale lock is removed by content: a lock another start made since the re-read is put back, and this takeover yields (#173 r2)', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const winner = JSON.stringify(record(4115));
+    const realRename = fs.rename.bind(fs);
+    let swapped = false;
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (from === lockFile() && !swapped) {
+        swapped = true;
+        await fs.unlink(lockFile());
+        await fs.writeFile(lockFile(), winner);
+      }
+      return realRename(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4116))).toBe(false);
+    expect(swapped).toBe(true);
+    expect(await fs.readFile(lockFile(), 'utf-8')).toBe(winner);
+    expect(await checkFiles()).toEqual([]);
+  });
+
   it('a guard with no writer record (an older release) is cleared only once it is old', async () => {
     const { takeOverLock } = await import('@/lib/lock');
     const stale = await staleLock();
