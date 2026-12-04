@@ -1,7 +1,8 @@
 import { readFileSync } from 'fs';
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
-import { AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES, type IAgentStat } from '@/lib/agent-side/types';
+import { AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES, heldOf, type IAgentStat } from '@/lib/agent-side/types';
+import { createLogger } from '@/lib/logger';
 import { confinementReason, isPathConfinementError } from '@/lib/confine';
 import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
@@ -13,17 +14,20 @@ import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 // shared by the whole server (tab status, session parsing, static files). A read on an sshfs mount that hangs keeps its
 // worker blocked in the kernel even after the caller's deadline abandons the promise, so unbounded pulse reads on the
 // `_output` mount could pin every worker while host-b is unreachable. With an agent user the calls share the runner's
-// connection with the terminals and the timelines, and one past its queue is refused. So every call goes through a
-// process-wide limiter, a slot freed only when the call returns: at most 2 in flight under the `fuse.sshfs` mounts, with
-// a breaker per mount (after a timeout no new read is issued there until one probe `stat` of the mount returns), and at
-// most 4 anywhere else.
+// connection with the terminals and the timelines, and one past its queue is refused; the runner reads on its own
+// threads, and a read it runs on a hung mount holds one of them until it ends, whatever the server gave up on (#204 r1
+// (1)). So every call goes through a process-wide limiter, a slot freed only when the call is over on the agent side:
+// when it settles, or, for a runner call the server gave up on, when the runner answers it late or the connection ends
+// (`held`). At most 2 in flight under the `fuse.sshfs` mounts, with a breaker per mount (after a timeout no new read is
+// issued there until one probe `stat` of the mount returns; the probe needs a slot too), and at most 4 anywhere else.
 
 export const PULSE_FS_MAX_IN_FLIGHT = 2;
 /** The most calls in flight off the guarded mounts: what Node's threadpool ran at one time before the limit. */
 export const PULSE_FS_LOCAL_MAX_IN_FLIGHT = 4;
 /**
- * A call off the guarded mounts that is still queued after this is never issued. It is the deadline of a source's read
- * (PULSE_READ_DEADLINE_MS): no caller waits for it any more, so a slow side never gathers the calls of past refreshes.
+ * A call off the guarded mounts that is still queued after this is never issued. It equals a source's read deadline
+ * (PULSE_READ_DEADLINE_MS), which does not cancel the read: this bound, not the deadline, keeps a slow side from
+ * issuing the queued calls of past refreshes late.
  */
 export const PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS = 10_000;
 /** An issued call slower than this, timed from when it left the queue, opens its mount's breaker. */
@@ -63,11 +67,22 @@ export class MountBusyError extends PulseFsUnavailableError {
   }
 }
 
+/** Why no mount breaker guards a path: the mount table could not be read (#204 r1 (5)). Empty when it was read. */
+const mountTableNote = (): string => (state.mountsError === null ? '' : `; no mount breaker: the mount table could not be read (${state.mountsError})`);
+
 /** Every slot off the guarded mounts stayed busy for the whole queue timeout: the call was never issued. */
 export class LocalBusyError extends PulseFsUnavailableError {
   constructor() {
-    super(`project files busy: no read slot free in ${seconds(state.localQueueTimeoutMs)} s`);
+    super(`project files busy: no read slot free in ${seconds(state.localQueueTimeoutMs)} s${mountTableNote()}`);
     this.name = 'LocalBusyError';
+  }
+}
+
+/** An issued call off the guarded mounts gave no answer within the call timeout; its slot stays held until it ends. */
+export class LocalNotAnsweringError extends PulseFsUnavailableError {
+  constructor() {
+    super(`project files not answering in ${seconds(state.callTimeoutMs)} s${mountTableNote()}`);
+    this.name = 'LocalNotAnsweringError';
   }
 }
 
@@ -110,6 +125,8 @@ interface IPulseFsState {
   breakers: Map<string, IBreaker>;
   mounts: string[] | null;
   mountsReadAt: number;
+  /** The code of the last failed read of the mount table, or null when the last read worked. */
+  mountsError: string | null;
   readMounts: () => string;
   now: () => number;
   callTimeoutMs: number;
@@ -123,13 +140,14 @@ interface IPulseFsState {
 export const PULSE_FS_LOCAL = 'local';
 
 const readProcMounts = (): string => readFileSync('/proc/mounts', 'utf8');
+const log = createLogger('pulse-fs');
 
 const g = globalThis as unknown as { __ptPulseFs?: IPulseFsState };
 if (!g.__ptPulseFs) {
   g.__ptPulseFs = {
     guarded: { max: PULSE_FS_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
     local: { max: PULSE_FS_LOCAL_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
-    breakers: new Map(), mounts: null, mountsReadAt: 0, readMounts: readProcMounts, now: Date.now,
+    breakers: new Map(), mounts: null, mountsReadAt: 0, mountsError: null, readMounts: readProcMounts, now: Date.now,
     callTimeoutMs: PULSE_FS_CALL_TIMEOUT_MS, queueTimeoutMs: PULSE_FS_QUEUE_TIMEOUT_MS,
     localQueueTimeoutMs: PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS, issued: new Map(),
   };
@@ -148,8 +166,13 @@ const mounts = (): string[] => {
   if (state.mounts === null || now - state.mountsReadAt >= PULSE_FS_MOUNTS_TTL_MS) {
     try {
       state.mounts = parseSshfsMounts(state.readMounts());
-    } catch {
-      // Unreadable: keep the last list (none before the first read), retried at the next period.
+      state.mountsError = null;
+    } catch (err) {
+      // Unreadable: keep the last list (none before the first read), retried at the next period. Logged once per
+      // failure run, and named in the reason of a source whose read then fails off the guarded lane.
+      const code = failureCode(err);
+      if (state.mountsError === null) log.warn(`the mount table could not be read (${code}): no sshfs mount breaker until it is`);
+      state.mountsError = code;
       state.mounts ??= [];
     }
     state.mountsReadAt = now;
@@ -173,8 +196,6 @@ const breakerOf = (mount: string): IBreaker => {
   return breaker;
 };
 
-const TIMED_OUT = 'pulse fs call timed out';
-const timeoutError = (): Error => new Error(TIMED_OUT);
 const QUEUED = 'pulse fs queue timed out';
 
 /** Open the mount's breaker (once) and name it: every later read there is refused until a probe returns. */
@@ -212,23 +233,44 @@ const release = (lane: ILane): void => {
   next();
 };
 
-/** Issue `call` in a slot that `acquire` gave. The slot is held until the call itself settles, however long that takes. */
+/**
+ * Issue `call` in a slot that `acquire` gave. The slot is held until the call is over on the agent side: when it
+ * settles, or, if it failed with a `held` promise (a runner call the server gave up on), when that settles.
+ */
 const start = <T>(lane: ILane, key: string, call: () => Promise<T>): Promise<T> => {
   state.issued.set(key, (state.issued.get(key) ?? 0) + 1);
   const pending = call();
   const free = () => release(lane);
-  void pending.then(free, free);
+  void pending.then(free, (err: unknown) => {
+    const held = heldOf(err);
+    if (held) void held.then(free, free);
+    else free();
+  });
   return pending;
 };
 
-/** Run one call off the guarded mounts. Its caller's deadline bounds the wait (PULSE_READ_DEADLINE_MS). */
+/** The call, or past the call timeout `late()`; the call's slot stays held either way (start). */
+const withinCallTimeout = async <T>(pending: Promise<T>, late: () => Error): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(late()), state.callTimeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Run one call off the guarded mounts, within the queue timeout and then the call timeout (#204 r1 (5)). */
 const issueLocal = async <T>(call: () => Promise<T>): Promise<T> => {
   try {
     await acquire(state.local, state.localQueueTimeoutMs);
   } catch {
     throw new LocalBusyError();
   }
-  return start(state.local, PULSE_FS_LOCAL, call);
+  return withinCallTimeout(start(state.local, PULSE_FS_LOCAL, call), () => new LocalNotAnsweringError());
 };
 
 /**
@@ -242,20 +284,7 @@ const issue = async <T>(mount: string, call: () => Promise<T>): Promise<T> => {
     // Only the queue waited: the mount may be slow but healthy (a cold start), so it is busy, not "not answering" (F2).
     throw new MountBusyError(mount);
   }
-  const pending = start(state.guarded, mount, call);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(timeoutError()), state.callTimeoutMs);
-    timer.unref?.();
-  });
-  try {
-    return await Promise.race([pending, deadline]);
-  } catch (err) {
-    if (err instanceof Error && err.message === TIMED_OUT) throw notAnswering(mount);
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  return withinCallTimeout(start(state.guarded, mount, call), () => notAnswering(mount));
 };
 
 /** While a mount's breaker is open, one probe `stat` of the mount at a time; it closes the breaker when it returns. */
@@ -312,23 +341,44 @@ const withSource = async <T>(target: string, read: (source: ITranscriptSource) =
     if (!(err instanceof PulseReadError) || !isPathConfinementError(err.cause) || source.pin !== null) throw err;
     const real = await guarded(target, () => agentSide().files.realpath(path.resolve(target)));
     if (real === path.resolve(target)) throw err;
-    return guarded(target, () => read(agentFileSource(real)));
+    // The real file's lane: a link on a local path may lead under a guarded mount (#204 r1 (6)).
+    return guarded(real, () => read(agentFileSource(real)));
   }
 };
 
 const tooLarge = (target: string, size: number): Error =>
   Object.assign(new Error(`${target} is ${size} bytes, over ${PULSE_TEXT_MAX_BYTES}`), { code: AGENT_FILE_TOO_LARGE });
 
+/** The code of a whole read whose later part saw another size or mtime than its first: no one version was read. */
+export const PULSE_CHANGED_WHILE_READ = 'changed-while-read';
+const changedWhileRead = (target: string): Error =>
+  Object.assign(new Error(`${target} changed while it was read`), { code: PULSE_CHANGED_WHILE_READ });
+
+/**
+ * The whole file in tails of one pinned file (#204 r1 (2)): the first tail states the size, and a size past
+ * PULSE_TEXT_MAX_BYTES fails before any more is read; a later tail that sees another size or mtime, or no bytes, fails
+ * too (as mission-owner-gate's record read does). One call per 512 KiB.
+ */
+const wholeText = async (target: string, source: ITranscriptSource): Promise<string> => {
+  const first = await source.tail(0, Math.min(AGENT_TAIL_MAX_BYTES, PULSE_TEXT_MAX_BYTES + 1));
+  if (first.size > PULSE_TEXT_MAX_BYTES) throw tooLarge(target, first.size);
+  const parts = [first.data];
+  let end = first.end;
+  while (end < first.size) {
+    const next = await source.tail(end, Math.min(AGENT_TAIL_MAX_BYTES, first.size - end));
+    if (next.size !== first.size || next.mtimeMs !== first.mtimeMs || next.data.length === 0) throw changedWhileRead(target);
+    parts.push(next.data);
+    end = next.end;
+  }
+  return Buffer.concat(parts).toString('utf8');
+};
+
 export const pulseFs = {
   /** Links followed. */
   stat: (target: string): Promise<IAgentStat> => guarded(target, () => agentSide().files.stat(path.resolve(target))),
   list: (target: string) => guarded(target, () => agentSide().files.list(path.resolve(target))),
-  /** The whole file as text, read in tails of one pinned file; past PULSE_TEXT_MAX_BYTES it fails. */
-  readFile: (target: string): Promise<string> => withSource(target, async (source) => {
-    const size = await source.size();
-    if (size > PULSE_TEXT_MAX_BYTES) throw tooLarge(target, size);
-    return (await source.range(0)).data.toString('utf8');
-  }),
+  /** The whole file as text, one version of it; past PULSE_TEXT_MAX_BYTES it fails (wholeText). */
+  readFile: (target: string): Promise<string> => withSource(target, (source) => wholeText(target, source)),
   /** The last `bytes` of a file (at most AGENT_TAIL_MAX_BYTES), as text. */
   tail: (target: string, bytes: number): Promise<string> =>
     withSource(target, async (source) => (await source.tail('end', bytes)).data.toString('utf8')),
@@ -349,6 +399,7 @@ export const configurePulseFsForTests = (options: {
   state.now = options.now ?? Date.now;
   state.mounts = options.mounts ? options.mounts.map((mount) => path.resolve(mount)) : null;
   state.mountsReadAt = options.mounts ? Number.POSITIVE_INFINITY : 0;
+  state.mountsError = null;
   state.callTimeoutMs = options.callTimeoutMs ?? PULSE_FS_CALL_TIMEOUT_MS;
   state.queueTimeoutMs = options.queueTimeoutMs ?? options.callTimeoutMs ?? PULSE_FS_QUEUE_TIMEOUT_MS;
   state.localQueueTimeoutMs = options.localQueueTimeoutMs ?? PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS;
@@ -362,6 +413,7 @@ export const pulseFsLocalInFlight = (): number => state.local.inFlight;
 export const resetPulseFsForTests = (): void => {
   state.mounts = null;
   state.mountsReadAt = 0;
+  state.mountsError = null;
   state.readMounts = readProcMounts;
   state.now = Date.now;
   state.callTimeoutMs = PULSE_FS_CALL_TIMEOUT_MS;

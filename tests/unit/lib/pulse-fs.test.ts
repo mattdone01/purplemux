@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -8,11 +8,21 @@ import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentFiles } from '@/lib/agent-side/types';
 import { serverStateDir } from '@/lib/homes';
 import {
-  LocalBusyError, MountBusyError, MountNotAnsweringError, PULSE_FS_LOCAL, PULSE_FS_LOCAL_MAX_IN_FLIGHT, PULSE_FS_MAX_IN_FLIGHT,
+  LocalBusyError, LocalNotAnsweringError, MountBusyError, MountNotAnsweringError, PULSE_FS_LOCAL, PULSE_FS_LOCAL_MAX_IN_FLIGHT, PULSE_FS_MAX_IN_FLIGHT,
   PULSE_FS_MOUNTS_TTL_MS, PULSE_TEXT_MAX_BYTES, PulseReadError, configurePulseFsForTests, mountOf, orAbsent, parseSshfsMounts,
   pulseFs, pulseFsInFlight, pulseFsIssued, pulseFsLocalInFlight, resetPulseFsForTests,
 } from '@/lib/pulse-fs';
 import { clearVerdictCacheForTests, readGates } from '@/lib/pulse-sources';
+
+const warnings = vi.hoisted(() => [] as string[]);
+vi.mock('@/lib/logger', () => {
+  const logger = {
+    trace: () => {}, debug: () => {}, info: () => {}, error: () => {}, fatal: () => {},
+    warn: (message: string) => { warnings.push(message); },
+    child: () => logger,
+  };
+  return { createLogger: () => logger };
+});
 
 // Architect CONCERN C1 and S5b2-2d part 7c-1. The pulse reads the agents' project folders through the agent side. A read
 // that never returns must not take every slot with it: on the sshfs mount at most 2 are in flight, behind a breaker;
@@ -188,6 +198,62 @@ describe('the limit off the mounts (S5b2-2d part 7c-1)', () => {
     expect(await Promise.all(hung)).toEqual(hung.map(() => expect.objectContaining({ code: 'ENOENT' })));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(pulseFsLocalInFlight()).toBe(0);
+  });
+});
+
+describe('a call the agent side still holds (#204 r1 (1), (5), (6))', () => {
+  it('past the call timeout a local call fails "not answering"; its slot stays held until the call settles', async () => {
+    configurePulseFsForTests({ mounts: [mount], callTimeoutMs: 50 });
+    const hang = path.join(root, 'hang');
+    holdingSide((file) => file === hang);
+    const err = await pulseFs.stat(hang).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LocalNotAnsweringError);
+    expect((err as Error).message).toBe('project files not answering in 0.1 s');
+    expect(pulseFsLocalInFlight()).toBe(1);
+    releaseAll();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pulseFsLocalInFlight()).toBe(0);
+  });
+
+  it('a call that failed with `held` (a runner call given up on) keeps its slot until `held` settles', async () => {
+    configurePulseFsForTests({ mounts: [mount], callTimeoutMs: CALL_TIMEOUT_MS });
+    let end!: () => void;
+    const held = new Promise<void>((resolve) => { end = resolve; });
+    const before = agentSide();
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, stat: async () => { throw Object.assign(new Error('no answer from the runner'), { code: 'ETIMEDOUT', held }); } } });
+    try {
+      for (const target of [local, path.join(mount, 'x')]) {
+        expect(await pulseFs.stat(target).catch((e: unknown) => e)).toMatchObject({ name: 'PulseReadError', code: 'ETIMEDOUT' });
+      }
+      await tick();
+      expect([pulseFsLocalInFlight(), pulseFsInFlight()]).toEqual([1, 1]);
+      end();
+      await tick();
+      expect([pulseFsLocalInFlight(), pulseFsInFlight()]).toEqual([0, 0]);
+    } finally {
+      setAgentSide(before);
+    }
+  });
+
+  it('a mount table that cannot be read is logged once and named in a local lane failure', async () => {
+    warnings.length = 0;
+    configurePulseFsForTests({ readMounts: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); }, callTimeoutMs: 50 });
+    const hang = path.join(mount, 'hang');
+    holdingSide((file) => file === hang);
+    expect(mountOf(hang)).toBeNull();
+    expect(mountOf(hang)).toBeNull();
+    const err = await pulseFs.stat(hang).catch((e: unknown) => e);
+    expect((err as Error).message).toBe('project files not answering in 0.1 s; no mount breaker: the mount table could not be read (EACCES)');
+    expect(warnings).toEqual(['the mount table could not be read (EACCES): no sshfs mount breaker until it is']);
+  });
+
+  it('a read after a link runs in the lane of the real file: a local link into the mount uses the mount\'s slots', async () => {
+    configurePulseFsForTests({ mounts: [mount], callTimeoutMs: CALL_TIMEOUT_MS });
+    const real = path.join(mount, 'real.log');
+    fs.writeFileSync(real, 'one\ntwo\n');
+    fs.symlinkSync(real, path.join(root, 'link.log'));
+    expect(await pulseFs.tail(path.join(root, 'link.log'), 4)).toBe('two\n');
+    expect(pulseFsIssued().get(path.resolve(mount))).toBe(1);
   });
 });
 

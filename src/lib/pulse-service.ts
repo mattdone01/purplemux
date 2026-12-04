@@ -110,25 +110,41 @@ interface IScopeInputs {
   v2: Set<string>;
 }
 
-const gScope = globalThis as unknown as { __ptPulseScopeInputs?: { value: IScopeInputs | null } };
+const gScope = globalThis as unknown as { __ptPulseScopeInputs?: { value: IScopeInputs | null; running?: Promise<IScopeInputs> | null } };
 if (!gScope.__ptPulseScopeInputs) gScope.__ptPulseScopeInputs = { value: null };
 
-/** What every workspace's scope rests on, read once per cache period, not once per workspace. */
-const scopeInputs = async (deps: IPulseDeps, now: number, cached: boolean): Promise<IScopeInputs> => {
-  const held = gScope.__ptPulseScopeInputs!;
-  if (cached && held.value && now - held.value.at < PULSE_CACHE_MS) return held.value;
+const readScopeInputs = async (deps: IPulseDeps, now: number): Promise<IScopeInputs> => {
   const [workspaces, leases] = await Promise.all([deps.workspaces(), deps.epicLeases()]);
   const allDirectories = [...new Set(workspaces.flatMap((workspace) => workspace.directories))];
   const epics = new Map((await Promise.all([...new Set(leases.map((lease) => lease.slug))]
     .map((slug) => deps.epicInfo(slug, allDirectories)))).map((epic) => [epic.slug, epic]));
   const v2 = new Set((await Promise.all(allDirectories.map(async (dir) => ((await deps.hasV2(dir)) ? dir : null))))
     .filter((dir): dir is string => dir !== null));
-  const value = { at: now, workspaces, leases, epics, v2 };
-  if (cached) held.value = value;
-  return value;
+  return { at: now, workspaces, leases, epics, v2 };
 };
 
-/** The workspace's scope: its epic leases' records and repositories, or its own directories (round 2, F1). */
+/**
+ * What every workspace's scope rests on, read once per cache period, not once per workspace (#204 r1 (3)): a read that
+ * runs is shared by every workspace that asks meanwhile (the board asks for all of them at once). A read that fails is
+ * kept by no one, so the next ask reads again; one unreadable scope file then fails the scope of every workspace, as
+ * S5d asks (no workspace is shown a scope that was not read).
+ */
+const scopeInputs = async (deps: IPulseDeps, now: number, cached: boolean): Promise<IScopeInputs> => {
+  if (!cached) return readScopeInputs(deps, now);
+  const held = gScope.__ptPulseScopeInputs!;
+  if (held.value && now - held.value.at < PULSE_CACHE_MS) return held.value;
+  if (held.running) return held.running;
+  const running = readScopeInputs(deps, now);
+  held.running = running;
+  try {
+    const value = await running;
+    held.value = value;
+    return value;
+  } finally {
+    if (held.running === running) held.running = null;
+  }
+};
+
 export const readScope = async (workspaceId: string, deps: IPulseDeps, now: number = Date.now(), cached = false): Promise<IPulseScope> => {
   const { workspaces, leases, epics, v2 } = await scopeInputs(deps, now, cached);
   return resolvePulseScope(workspaceId, workspaces, leases, epics, v2);

@@ -49,7 +49,19 @@ export interface IAgentExecError extends Error {
   killed?: boolean;
   stdout?: string | Buffer;
   stderr?: string | Buffer;
+  /**
+   * Set on a call the server gave up on at its answer deadline (a runner's ETIMEDOUT): the runner still runs it, and
+   * holds one of its threads for it, until this settles, on the runner's late answer or at the end of the connection.
+   * A caller that bounds its own calls in flight keeps the call's slot until then (#204 r1 (1)).
+   */
+  held?: Promise<void>;
 }
+
+/** The `held` promise of an error (IAgentExecError.held), or null: the call is over on the agent side. */
+export const heldOf = (error: unknown): Promise<void> | null => {
+  const held = (error as { held?: unknown } | null)?.held;
+  return held instanceof Promise ? (held as Promise<void>) : null;
+};
 
 /** A child with piped stdio that the caller reads as it runs. */
 export interface IAgentProcessRequest {

@@ -562,6 +562,19 @@ describe('the server reader against a real git repository', () => {
   });
 });
 
+describe('a refusal that a runner sent (#204 r1 (4))', () => {
+  it('a FIFO refused over the runner (code and message only) reads as not a regular file', async () => {
+    const side = agentSide();
+    const sent = Object.assign(new Error('path refused: not-a-file'), { code: 'path-outside-root' });
+    setAgentSide({ ...side, files: { ...side.files, tail: async () => { throw sent; } } });
+    try {
+      await expect(fsEvidenceReader.readText('/w/gate.log', 100)).rejects.toThrow('/w/gate.log is not a regular file');
+    } finally {
+      setAgentSide(side);
+    }
+  });
+});
+
 describe('the evidence paths are resolved through the agent side (S5b2-2d part 7a)', () => {
   const withSide = async (change: (side: IAgentSide) => IAgentSide, body: () => Promise<void>): Promise<void> => {
     const side = agentSide();
