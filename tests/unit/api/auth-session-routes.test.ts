@@ -206,7 +206,8 @@ describe('POST /api/auth/login', () => {
       await login('127.0.0.77');
       await login('192.0.2.6');
       const refusals = events().filter((e) => e.kind === 'login-refused');
-      expect(refusals.map((e) => [e.remoteAddr, e.count])).toEqual([['192.0.2.6', 1], ['127.0.0.77', 1], ['127.0.0.1', 2]]);
+      // All loopback is one client: 127.0.0.77 adds to the 127.0.0.1 row.
+      expect(refusals.map((e) => [e.remoteAddr, e.count])).toEqual([['192.0.2.6', 1], ['127.0.0.1', 3]]);
     });
 
     it('allows loopback while the server listens on loopback alone, or when the config turns the refusal off', async () => {
