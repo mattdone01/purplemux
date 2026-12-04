@@ -124,7 +124,18 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
     expect(calls).toHaveLength(1);
     expect(calls[0]).toBeGreaterThan(start);
     expect(calls[0]).toBeLessThan(hook.indexOf('const getOrCreateClientId', start));
-    const sets = [...hook.matchAll(/countsRef\.current = ([^;]+);/g)].map((m) => m[1]);
+    // #167 r2: only the timer redials, after its delay; the counts start at zero only on a connect, a reconnect and a
+    // return to the page, never on a redial (doConnect), so the 31 s give-up stays.
+    expect(onclose.match(/[Cc]onnect(?:Ref\.current)?\(/g)).toHaveLength(1);
+    expect(between('retryTimerRef.current = setTimeout(() => {', '}, action.delay);')).toContain('doConnectRef.current(sessionNameRef.current, connectId);');
+    const resets = [...hook.matchAll(/countsRef\.current\s*=\s*NO_RETRIES;/g)].map((match) => match.index ?? -1);
+    expect(resets).toHaveLength(3);
+    const redial = [hook.indexOf('const doConnect = useCallback('), hook.indexOf('doConnectRef.current = doConnect')];
+    expect(resets.filter((at) => at > redial[0] && at < redial[1])).toEqual([]);
+    for (const [from, to] of [['const connect = useCallback(', 'const disconnect'], ['const reconnect = useCallback(', '}, [doConnect]);'], ['const handleVisibilityChange', 'document.addEventListener']]) {
+      expect(between(from, to).match(/countsRef\.current = NO_RETRIES;/g)).toHaveLength(1);
+    }
+    const sets = [...hook.matchAll(/countsRef\.current\s*=\s*([^;]+);/g)].map((m) => m[1]);
     expect(sets.every((value) => value === 'NO_RETRIES' || value === 'step.counts' || value.startsWith('terminalSocketStep('))).toBe(true);
     expect(hook).not.toMatch(/retryCountRef|restartRetryCountRef/);
   });
