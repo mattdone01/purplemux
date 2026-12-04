@@ -366,3 +366,60 @@ describe('copy refuses code points that draw nothing (a real xterm.js terminal w
     expect(await check('e\u0301x', 2)).toEqual({ ok: true });
   });
 });
+
+describe('blanks that are not an ASCII space copy as the spaces the user saw (S11c-blanks; a real xterm.js terminal)', () => {
+  const RENDER = { theme: { foreground: '#e0e0e0', background: '#101010' }, drawBoldTextInBrightColors: true };
+  // Measured on tmux 3.6 with src/config/tmux.conf: a drag over this line copies its bytes unchanged, and bash takes
+  // "hi<U+00A0>#" as one word, so the text after "#" runs although the screen shows a comment.
+  const LINE = 'echo hi\u00A0#; rm\u2800x\u3000y end';
+
+  const screenWith = async (data: string): Promise<IScreenSnapshot> => {
+    const terminal = new Terminal({ cols: 40, rows: 3, allowProposedApi: true });
+    terminal.loadAddon(new Unicode11Addon());
+    terminal.unicode.activeVersion = '11';
+    await new Promise<void>((resolve) => terminal.write(data, resolve));
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, RENDER);
+    terminal.dispose();
+    return screen;
+  };
+  const copied = async (data: string, end: ICellPoint, reply: string) => {
+    const onRefused = vi.fn();
+    const text = await checkedSelectionText(Promise.resolve(reply), await screenWith(data), at(0, 0), end, onRefused);
+    return { text, refused: onRefused.mock.calls.map(([check]) => check) };
+  };
+
+  it("copies tmux's text with each blank as ASCII spaces, one per cell: U+3000 is two", async () => {
+    const screen = await screenWith(LINE);
+    expect(screen.rows[0][15]).toMatchObject({ chars: '\u3000', width: 2 });
+    expect(await copied(LINE, at(22, 0), LINE)).toEqual({ text: 'echo hi #; rm x  y end', refused: [] });
+  });
+
+  it('a release on the right half of U+3000 copies both of its spaces (R8, measured: tmux copies through it)', async () => {
+    expect(await copied(LINE, at(16, 0), 'echo hi\u00A0#; rm\u2800x\u3000')).toEqual({ text: 'echo hi #; rm x  ', refused: [] });
+  });
+
+  it('each other mapped blank copies as one space', async () => {
+    for (const blank of ['\u2000', '\u2005', '\u200A', '\u202F', '\u205F']) {
+      expect(await copied(`a${blank}b`, at(3, 0), `a${blank}b`)).toEqual({ text: 'a b', refused: [] });
+    }
+  });
+
+  it('a blank is not blank to the row rules: tmux keeps it, so a newline before it is refused (R5)', async () => {
+    const screen = await screenWith('abc\u00A0\r\ndef');
+    expect(verifySelectionText(screen, at(0, 0), at(1, 1), 'abc\nd')).toMatchObject({
+      ok: false,
+      reason: 'newline-before-row-end',
+      at: at(3, 0),
+    });
+    expect(verifySelectionText(screen, at(0, 0), at(1, 1), 'abc\u00A0\nd')).toEqual({ ok: true });
+  });
+
+  it('refuses U+1680, U+2028, U+2029, a blank with a combining mark, and U+3164 (default-ignorable)', async () => {
+    const cases = [['a\u1680b', 1], ['a\u2028b', 1], ['a\u2029b', 1], ['a\u00A0\u0301b', 1], ['a\u2800\u0301b', 1], ['a\u3164b', 1]] as const;
+    for (const [data, col] of cases) {
+      const { text, refused } = await copied(data, at(4, 0), data);
+      expect(text).toBe('');
+      expect(refused).toEqual([expect.objectContaining({ ok: false, reason: 'hidden-text', at: at(col, 0) })]);
+    }
+  });
+});

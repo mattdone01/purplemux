@@ -22,7 +22,8 @@ import {
  *   copy starts inside the mouse-up that ended the drag, so the write follows the user's gesture.
  * - Copy verifies the selection: the server's text is copied only if it is the text of the rows
  *   shown between the press cell and the release cell (src/lib/terminal-selection-verify.ts), and
- *   every character of it was visible, in the theme the terminal draws with.
+ *   every character of it was visible, in the theme the terminal draws with. A blank that is not an
+ *   ASCII space (a no-break space, U+3000, the braille blank) is copied as the spaces it showed.
  *   Otherwise nothing is copied, and onCopyRefused gets what the check measured.
  *
  * `use-terminal.ts` calls this once per terminal and holds no clipboard write of its own.
