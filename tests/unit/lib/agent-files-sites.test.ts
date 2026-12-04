@@ -220,14 +220,14 @@ const AGENT_HOME_PART = 'S5b2-2d';
 /**
  * S5b2-2c: modules that read an agent file's bytes through the agent side and keep an fs metadata call on an agent path
  * (an existence check, a real path, a kind). They read no bytes with fs: no whole-file read and no tail read. Each entry
- * holds exactly its fs read sites (r3 (1)). Every site is S5b2-2d's (AGENT_HOME_PART, #179 re-check (e)), except one
- * whose path argument is named in the third field: a path of the server's own.
+ * holds exactly its fs read sites (r3 (1)). `tagged` of them are S5b2-2d's (AGENT_HOME_PART, #179 re-check (e)); the
+ * others read a path argument named in `serverPaths`, a path of the server's own. The set test counts both in the tree.
  */
-const AGENT_READERS_WITH_METADATA: Record<string, [sites: number, what: string, serverPaths: readonly string[]]> = {
+const AGENT_READERS_WITH_METADATA: Record<string, [sites: number, what: string, tagged: number, serverPaths: readonly string[]]> = {
   // #179 r1 (2): the subscribe asks the agent side whether a transcript exists. Left: the expected transcript and its
   // project folder while a session starts, and the resume path. A remote tab's copy is the server's.
-  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder', ['copy.jsonlPath']],
-  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names', []],
+  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder', 6, ['copy.jsonlPath']],
+  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names', 2, []],
 };
 
 /**
@@ -840,7 +840,7 @@ const declaredAgentHomePart = (): Record<string, number> => {
   const sites: Record<string, number> = {};
   const add = (file: string, count: number) => { if (count) sites[file] = (sites[file] ?? 0) + count; };
   for (const [file, [count]] of Object.entries(AGENT_HOME_READS_PENDING)) add(file, count);
-  for (const [file, [count, , serverPaths]] of Object.entries(AGENT_READERS_WITH_METADATA)) add(file, count - serverPaths.length);
+  for (const [file, [, , tagged]] of Object.entries(AGENT_READERS_WITH_METADATA)) add(file, tagged);
   for (const [file, [count]] of Object.entries(AGENT_HOME_HELPER_READS)) add(file, count);
   return sites;
 };
@@ -858,7 +858,7 @@ const measuredAgentHomePart = (): Record<string, number> => {
   const add = (file: string, count: number) => { if (count) sites[file] = (sites[file] ?? 0) + count; };
   for (const file of new Set([...scan.agentHomeNamers, ...Object.keys(AGENT_HOME_READS_PENDING), ...Object.keys(AGENT_READERS_WITH_METADATA)])) {
     if (reasoned.has(file)) continue;
-    const serverPaths = AGENT_READERS_WITH_METADATA[file]?.[2] ?? [];
+    const serverPaths = AGENT_READERS_WITH_METADATA[file]?.[3] ?? [];
     const servers = (scan.readPaths.get(file) ?? []).filter((read) => serverPaths.includes(read)).length;
     add(file, (scan.anyReads.get(file)?.length ?? 0) - servers);
   }
@@ -1094,6 +1094,7 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     ['a parameter the helper does not read', "import { real } from './helper'; real(agentHome(), '/srv');", REAL, []],
     ['a server path', "import { real } from './helper'; real('x', '/srv/x');", REAL, []],
     ['what another call makes of the path', "import { real } from './helper'; real('x', hash(agentHome()));", REAL, []],
+    ['what a method of another object makes of the path', "import { real } from './helper'; real('x', digest.of(agentHome()));", REAL, []],
     ['a name shadowed by a parameter', "import { real } from './helper'; const ROOT = agentHome(); const f = (ROOT) => real('x', ROOT);", REAL, []],
     ['a helper that reads nothing', "import { real } from './helper'; real('x', agentHome());", "export const real = (l, p) => path.resolve(p);", []],
   ])('the helper pass judges %s', (_why, caller, helper, found) => {
