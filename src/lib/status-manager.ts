@@ -10,7 +10,6 @@ import { captureRemotePanes, capturePaneContent, getAllPanesInfo, getListeningPo
 import { RemotePaneCaptures } from '@/lib/remote-pane-captures';
 import { sessionHostOf } from '@/lib/session-host';
 import { RemoteProofScheduler, type IRemoteProofRequest, type TRemoteProofWant } from '@/lib/remote-proof-scheduler';
-import { getChildPids } from '@/lib/process-utils';
 import { getProvider, getProviderByPanelType } from '@/lib/providers/registry';
 import { detectAnyActiveSession } from '@/lib/providers/session-scan';
 import type { IAgentProvider, IAgentRuntimeSnapshot, ITurnError, TSessionStartSource } from '@/lib/providers/types';
@@ -32,9 +31,10 @@ import { handoffRoots } from '@/lib/handoff-path';
 import { CODEX_SESSIONS_DIR, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
+import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { runtimeHandleFor, runtimeProviderId } from '@/lib/agent-runtime-handle';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionById, findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { cacheCodexRateLimitsFromJsonl } from '@/lib/codex-rate-limits-cache';
 import { parsePermissionOptions } from '@/lib/permission-prompt';
 import type { IPaneInfo } from '@/lib/tmux';
@@ -159,7 +159,7 @@ const remoteProofKey = (sessionName: string, paneInfo: IPaneInfo, launchedAt: nu
  * shell over a live agent) is proven on the host by the pane's process walk
  * before it can read as gone (vel-D61): only an answered absence is false.
  * `null` is "cannot tell": a host that the scan or the proof did not read (a
- * failure, a timeout, the backoff). No transition may act on it (review r3 B1).
+ * failure, a timeout, the backoff), or a local pane's processes unread. No transition may act on it (review r3 B1).
  */
 const agentRunningIn = async (
   paneInfo: IPaneInfo | undefined,
@@ -178,7 +178,9 @@ const agentRunningIn = async (
   }
   if (!paneInfo && localUnread) return null;
   if (!paneInfo || !paneInfo.pid) return false;
-  return provider.isAgentRunning(paneInfo.pid, await getChildPids(paneInfo.pid));
+  // Processes that could not be listed or read: cannot tell (S5b2-2d 4c).
+  const state = await provider.agentRunState(paneInfo.pid);
+  return state === 'unknown' ? null : state === 'running';
 };
 
 const log = createLogger('status');
@@ -1102,6 +1104,8 @@ export class StatusManager {
     const unknown: ITabMetadata = { ...empty, unreadable: true };
     // The cheap foreground check only: this read changes no state, so it spends no ssh process proof.
     const running = paneInfo?.host ? !!provider?.matchesProcess(paneInfo.command) : await agentRunningIn(paneInfo, provider);
+    // Whether the agent runs is unknown, so the known session stays (S5b2-2d 4c).
+    if (running === null) return unknown;
     if (!running || !paneInfo || !provider) return empty;
     // A remote tab's transcript is the local copy its hooks bound (ADR-0022); nothing else is local.
     if (paneInfo.host) {
@@ -1116,7 +1120,6 @@ export class StatusManager {
         return empty;
       }
     }
-    const childPids = await getChildPids(paneInfo.pid);
 
     if (tab) {
       const persistedJsonlPath = provider.readJsonlPath(tab);
@@ -1137,11 +1140,13 @@ export class StatusManager {
       // without re-detecting the process.
       const persistedSessionId = provider.readSessionId(tab);
       if (persistedSessionId) {
-        const storeJsonlPath = provider.id === CODEX_PROVIDER_ID
-          ? (await findCodexSessionById(persistedSessionId))?.jsonlPath ?? null
-          : provider.id === GROK_PROVIDER_ID
-            ? await resolveGrokJsonlPath(persistedSessionId)
-            : null;
+        let storeJsonlPath: string | null = null;
+        try {
+          if (provider.id === CODEX_PROVIDER_ID) storeJsonlPath = (await findCodexSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+          else if (provider.id === GROK_PROVIDER_ID) storeJsonlPath = (await findGrokSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+        } catch {
+          return unknown; // a store the agent side could not read: the known transcript stays
+        }
         const handle = runtimeHandleFor(provider.id, {
           jsonlPath: storeJsonlPath,
           sessionId: persistedSessionId,
@@ -1153,8 +1158,8 @@ export class StatusManager {
       }
     }
 
-    const session = await provider.detectActiveSession(paneInfo.pid, childPids);
-    if (session.status === 'unknown') return unknown;
+    const session = await provider.detectActiveSession(paneInfo.pid);
+    if (session.status === 'unknown' || session.unread !== undefined) return unknown;
     if (session.status !== 'running' || !session.jsonlPath) {
       return { lastAssistantSnippet: null, currentAction: null, jsonlPath: session.jsonlPath ?? null };
     }

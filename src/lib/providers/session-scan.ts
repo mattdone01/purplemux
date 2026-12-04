@@ -44,13 +44,3 @@ export const detectAnyActiveSession = async (
   if (unknown) return { provider: null, info: { ...NOT_RUNNING, status: 'unknown' } };
   return { provider: null, info: allNotInstalled ? NOT_INSTALLED : NOT_RUNNING };
 };
-
-export const isAnyAgentRunning = async (
-  panePid: number,
-  childPids?: number[],
-): Promise<boolean> => {
-  for (const provider of listProviders()) {
-    if (await provider.isAgentRunning(panePid, childPids)) return true;
-  }
-  return false;
-};

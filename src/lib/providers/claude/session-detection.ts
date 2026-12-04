@@ -147,9 +147,6 @@ export const claudeRunState = async (panePid: number, preloadedChildPids?: numbe
   return agentRunState({ pids: direct ?? [], complete: direct !== null }, (args) => args.includes('claude'));
 };
 
-export const isClaudeRunning = async (panePid: number, preloadedChildPids?: number[]): Promise<boolean> =>
-  await claudeRunState(panePid, preloadedChildPids) === 'running';
-
 /**
  * The session of one claude-home whose pid file names a process of the pane. UNREADABLE when none was found but a
  * listing, a pid file, a process's args or the transcript could not be read: the pane's session is then unknown.

@@ -50,13 +50,13 @@ vi.mock('@/lib/providers/codex', () => ({
     writeSummary: (tab: ITab, value: string | null) => { if (tab.agentState) tab.agentState.summary = value; },
   },
 }));
-vi.mock('@/lib/providers/codex/session-detection', () => ({ findCodexSessionById: mocks.findSession }));
+vi.mock('@/lib/providers/codex/session-detection', () => ({ findCodexSessionByIdOrFail: mocks.findSession }));
 vi.mock('@/lib/tmux', () => ({ getSessionPanePid: mocks.panePid }));
 vi.mock('@/lib/process-utils', () => ({
-  getChildPids: mocks.children,
+  readChildPids: mocks.children,
   getProcessArgv: mocks.argv,
   getProcessStartTimeMs: mocks.start,
-  isProcessRunning: mocks.running,
+  processState: mocks.running,
 }));
 vi.mock('@/lib/providers/codex/model-observation', () => ({ getCodexModelStatus: mocks.modelStatus }));
 
@@ -102,7 +102,7 @@ const installValidProcessTree = (generation: string, resume = true): void => {
       ? ['codex', ...(resume ? ['resume', SESSION_ID] : []), '--model', 'gpt-6-astra', '-c', 'model_reasoning_effort=high']
       : ['bash']);
   mocks.start.mockImplementation(async (pid: number) => pid * 1_000);
-  mocks.running.mockResolvedValue(true);
+  mocks.running.mockResolvedValue('running');
 };
 
 describe('Codex managed launch lifecycle', () => {
@@ -155,6 +155,12 @@ describe('Codex managed launch lifecycle', () => {
       vi.restoreAllMocks();
       await fsp.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('a resumed rollout the side cannot look up leaves no boundary, and the launch is still prepared', async () => {
+    mocks.findSession.mockRejectedValue(Object.assign(new Error('unreadable'), { code: 'EACCES' }));
+    expect(await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID })).toMatchObject({ ok: true, state: 'prepared' });
+    expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary).toBeNull();
   });
 
   it('persists an immutable prepared intent before resolving launcher arguments', async () => {
@@ -474,6 +480,73 @@ describe('Codex managed launch lifecycle', () => {
     expect(paneReads).toBe(2);
   });
 
+  describe('a process read that failed is "cannot tell" in the proof (S5b2-2d 4c)', () => {
+    const receipt = (generation: string) => ({ workspaceId: 'ws-test', tabId: 'tab-t', generation, launcherPid: 20, childPid: 30 });
+    const UNREAD = { ok: false, state: 'held', reason: 'process-identity-unavailable' };
+    const submitted = async () => {
+      const prepared = await beginCodexLaunch('ws-test', 'tab-t');
+      if (!prepared.ok) throw new Error('expected prepared launch');
+      installValidProcessTree(prepared.intent.generation, false);
+      await markCodexLaunchSubmitted('ws-test', 'tab-t', prepared.intent.generation);
+      return prepared.intent.generation;
+    };
+    /** `pid`'s children cannot be listed for its first `times` reads. */
+    const unlisted = (pid: number, times: number) => {
+      const reads = new Map<number, number>();
+      mocks.children.mockImplementation(async (parent: number) => {
+        const count = (reads.get(parent) ?? 0) + 1;
+        reads.set(parent, count);
+        if (parent === pid && count <= times) return null;
+        return parent === 10 ? [20] : parent === 20 ? [30] : [];
+      });
+    };
+
+    it.each([10, 20, 30])('the children of %i could not be listed once: asked again, and confirmed', async (pid) => {
+      const generation = await submitted();
+      unlisted(pid, 1);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
+    });
+
+    it.each([10, 20, 30])('the children of %i could not be listed at all: held as unread, never as a lineage mismatch', async (pid) => {
+      const generation = await submitted();
+      unlisted(pid, Infinity);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
+    });
+
+    it('a launcher whose direct children alone fail to list is unread too', async () => {
+      const generation = await submitted();
+      // The walk lists 20 first, then the proof lists it again for the direct child.
+      let reads = 0;
+      mocks.children.mockImplementation(async (pid: number) => {
+        if (pid === 20) return (reads += 1) % 2 === 0 ? null : [30];
+        return pid === 10 ? [20] : [];
+      });
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
+    });
+
+    it('a prior runtime whose state cannot be read never counts as gone; one that is gone does', async () => {
+      const first = await submitted();
+      expect(await confirmCodexLaunchReceipt(receipt(first))).toMatchObject({ ok: true });
+      // The relaunch runs as 21 and 31; the prior runtime is 20 and 30.
+      const relaunch = async (prior: string) => {
+        const prepared = await beginCodexLaunch('ws-test', 'tab-t');
+        if (!prepared.ok) throw new Error('expected prepared launch');
+        const { generation } = prepared.intent;
+        installValidProcessTree(generation, false);
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 21 ? argv(20) : pid === 31 ? argv(30) : ['bash']));
+        mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [21] : pid === 21 ? [31] : []));
+        mocks.running.mockImplementation(async (pid: number) => (pid === 20 || pid === 30 ? prior : 'running'));
+        await markCodexLaunchSubmitted('ws-test', 'tab-t', generation);
+        return confirmCodexLaunchReceipt({ ...receipt(generation), launcherPid: 21, childPid: 31 });
+      };
+      const active = structuredClone(mocks.tab!.codexLaunchRuntime!);
+      expect(await relaunch('unknown')).toEqual(UNREAD);
+      mocks.tab!.codexLaunchRuntime = active;
+      expect(await relaunch('gone')).toMatchObject({ ok: true, state: 'confirmed' });
+    });
+  });
+
   it('holds wrapper-only or ambiguous process proof and never binds the resume session', async () => {
     const originalSession = mocks.tab!.agentState!.sessionId;
     const prepared = await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID });
@@ -571,7 +644,7 @@ describe('Codex managed launch lifecycle', () => {
     });
     expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('active');
     // The process the spooled event came from has exited since.
-    mocks.running.mockResolvedValue(false);
+    mocks.running.mockResolvedValue('gone');
     vi.clearAllMocks();
 
     // A live hook of the same tab holds the target lock (28 Sep: each live

@@ -4,7 +4,7 @@ import { sessionPresence, createSession, getPaneCurrentCommand, getSessionPanePi
 import { getWorkspaces } from '@/lib/workspace-store';
 import { getProviderByPanelType, getProviderByProcessName } from '@/lib/providers';
 import type { IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
-import { getChildPids, getProcessArgs } from '@/lib/process-utils';
+import { getProcessArgs, readChildPids } from '@/lib/process-utils';
 import { createLogger } from '@/lib/logger';
 import { agentSide } from '@/lib/agent-side';
 import { confirmCodexLaunch, launchAgentInTab } from '@/lib/agent-launch';
@@ -98,10 +98,12 @@ const findAutoResumeTargets = async (): Promise<IAutoResumeTarget[]> => (await f
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-const fetchForegroundArgs = async (tmuxSession: string): Promise<string[] | undefined> => {
+/** The arguments of the pane's foreground process; null when its children could not be listed. */
+const fetchForegroundArgs = async (tmuxSession: string): Promise<string[] | undefined | null> => {
   const panePid = await getSessionPanePid(tmuxSession);
   if (!panePid) return undefined;
-  const childPids = await getChildPids(panePid);
+  const childPids = await readChildPids(panePid);
+  if (childPids === null) return null;
   for (const cpid of childPids) {
     const argsStr = await getProcessArgs(cpid);
     if (argsStr) return argsStr.split(/\s+/);
@@ -125,6 +127,11 @@ const sendResumeKeys = async (target: IAutoResumeTarget, targetLockHeld = false)
 
     if (!SAFE_SHELLS.has(command)) {
       const args = command === 'node' ? await fetchForegroundArgs(target.tmuxSession) : undefined;
+      // Something runs in the pane and what it is stays unknown: nothing is typed (#152, S5b2-2d 4c).
+      if (args === null) {
+        log.warn(`auto-resume skipped: the processes of ${target.tmuxSession} could not be listed`);
+        return { sent: false };
+      }
       const runningProvider = getProviderByProcessName(command, args);
       if (runningProvider && runningProvider.id === target.provider.id) {
         log.debug(`${target.provider.displayName} already running, skip: ${target.tmuxSession}`);

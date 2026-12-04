@@ -71,11 +71,6 @@ export const grokRunState = async (
   preloadedChildPids?: number[],
 ): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesGrokArgs);
 
-export const isGrokRunning = async (
-  panePid: number,
-  preloadedChildPids?: number[],
-): Promise<boolean> => await grokRunState(panePid, preloadedChildPids) === 'running';
-
 /**
  * The grok home a pane's agent runs under. `workspaceEnv` sets `GROK_HOME` to
  * exactly this path for a workspace pane (`tmux.ts`), so the tmux session name

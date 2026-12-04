@@ -282,11 +282,6 @@ export const codexRunState = async (
   preloadedChildPids?: number[],
 ): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesCodexArgs);
 
-export const isCodexRunning = async (
-  panePid: number,
-  preloadedChildPids?: number[],
-): Promise<boolean> => await codexRunState(panePid, preloadedChildPids) === 'running';
-
 export const detectActiveSession = async (
   panePid: number,
   preloadedChildPids?: number[],
