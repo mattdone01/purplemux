@@ -72,18 +72,31 @@ const REMOTE_INHERITED_KEYS = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'XDG_
 const TMUX_SIDE_SHELL = '"${SHELL:-/bin/sh}"';
 
 /**
+ * A single-quoted word with no backslash: each `'` is written `'"'"'`. sh, bash, zsh, fish and csh read it as the
+ * same word (fish reads a backslash before `'` or another backslash inside single quotes as an escape, so the
+ * `'\\''` form is not safe there).
+ */
+const plainQuote = (s: string): string => `'${s.replace(/'/g, `'"'"'`)}'`;
+
+/**
  * A local pane's command in service-user mode (later_S8a4_notes item 2, consult-S8a4-2-pane-env.md ruling (a)
  * amended). The agents' tmux runs it as the agents' user, so no value of the server's own env reaches it: the account
  * keys and the shell expand on the tmux side, as a remote pane's do (ADR-0022). PATH is the floor, TERM and COLORTERM
  * are forced, and the env file is a literal path (the runner writes it in the agent home, read from passwd).
+ *
+ * tmux runs the command through its default shell, the agents' login shell, which may be fish or csh (#170 r1 finding
+ * 1). So the command is one `/bin/sh -c '<command>'` word: its first words parse alike in every shell, and /bin/sh
+ * reads the `${SHELL:-/bin/sh}` form. Both quoting layers use `plainQuote`: no backslash anywhere.
  */
 const buildAgentUserLaunchCommand = (extraEnv: Record<string, string>, envFile?: string): string => {
   const inherited = REMOTE_INHERITED_KEYS.map((k) => `${k}="$${k}"`).join(' ');
   const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...extraEnv };
-  const envArgs = Object.entries(fixed).map(([k, v]) => `${k}=${shQuote(v)}`).join(' ');
+  const envArgs = Object.entries(fixed).map(([k, v]) => `${k}=${plainQuote(v)}`).join(' ');
   const head = `env -i TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" ${inherited} ${envArgs}`;
-  if (!envFile) return `${head} ${TMUX_SIDE_SHELL} -l`;
-  return `${head} sh -c ${shQuote(LOCAL_LOADER)} pmux-tab ${shQuote(envFile)} ${TMUX_SIDE_SHELL}`;
+  const command = envFile
+    ? `${head} sh -c ${plainQuote(LOCAL_LOADER)} pmux-tab ${plainQuote(envFile)} ${TMUX_SIDE_SHELL}`
+    : `${head} ${TMUX_SIDE_SHELL} -l`;
+  return `/bin/sh -c ${plainQuote(command)}`;
 };
 
 export const defaultShell = (): string =>

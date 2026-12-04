@@ -1,13 +1,12 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { createReadStream } from 'fs';
 import readline from 'readline';
 import { agentSide } from '@/lib/agent-side';
-import type { IAgentExecError } from '@/lib/agent-side/types';
 import { getShellPath } from '@/lib/preflight';
 import { getConfig, type TNoteSummaryProvider } from '@/lib/config-store';
 import { collectJsonlFiles } from './stats-cache';
+import { callCodexCli } from './codex-summary';
 import type { IDailyReportDay } from '@/types/stats';
 import { agentHome, serverHome } from '@/lib/homes';
 
@@ -287,42 +286,6 @@ const callClaudeCli = async (input: string, systemPrompt: string): Promise<strin
     return String(stdout).trim();
   } catch (error) {
     throw new Error(`claude -p failed: ${(error as Error).message}`);
-  }
-};
-
-const callCodexCli = async (input: string, systemPrompt: string): Promise<string> => {
-  const resolvedPath = await getShellPath();
-  const prompt = `${systemPrompt}\n\n${input}`;
-  const outputPath = path.join(
-    os.tmpdir(),
-    `purplemux-daily-report-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`,
-  );
-  try {
-    const { stdout } = await agentSide().exec({
-      file: 'codex',
-      args: [
-        'exec',
-        '--skip-git-repo-check',
-        '--ephemeral',
-        '--sandbox',
-        'read-only',
-        '-c',
-        'approval_policy="never"',
-        '-o',
-        outputPath,
-        prompt,
-      ],
-      timeoutMs: 120_000,
-      maxBuffer: 1024 * 1024,
-      env: { PATH: resolvedPath },
-    });
-    const output = await fs.readFile(outputPath, 'utf-8').catch(() => String(stdout));
-    return output.trim();
-  } catch (error) {
-    const stderr = String((error as IAgentExecError).stderr ?? '').trim();
-    throw new Error(`codex exec failed: ${(error as Error).message}${stderr ? `: ${stderr}` : ''}`);
-  } finally {
-    await fs.unlink(outputPath).catch(() => {});
   }
 };
 

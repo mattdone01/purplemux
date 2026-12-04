@@ -40,6 +40,64 @@ const EXTRA = { PMUX_TAB_ID: 'tab-A', PMUX_WORKSPACE_ID: 'ws-a' };
 
 const sentinelValues = Object.values(SENTINEL);
 
+/** The test's own copy of the backslash-free quoting: each `'` is `'"'"'`. */
+const plainQuote = (s: string): string => `'${s.replace(/'/g, `'"'"'`)}'`;
+
+/**
+ * A default shell that quotes as fish does (a backslash before `'` or `\` inside single quotes is an escape) and has
+ * no `${...}` form (#170 r1 finding 1). It splits `-c <string>` into words and execs them; `$NAME` expands.
+ */
+const FAKE_DEFAULT_SHELL = String.raw`#!/usr/bin/env python3
+import os, sys
+if len(sys.argv) != 3 or sys.argv[1] != '-c':
+    sys.exit('fake shell: only -c <string>')
+s = sys.argv[2]
+words, cur, inword, i = [], '', False, 0
+def name_at(j):
+    k = j
+    while k < len(s) and (s[k].isalnum() or s[k] == '_'):
+        k += 1
+    return s[j:k], k
+while i < len(s):
+    c = s[i]
+    if c == "'":
+        i, inword = i + 1, True
+        while s[i] != "'":
+            if s[i] == '\\' and s[i + 1] in "'\\":
+                i += 1
+            cur, i = cur + s[i], i + 1
+        i += 1
+    elif c == '"':
+        i, inword = i + 1, True
+        while s[i] != '"':
+            if s[i] == '$':
+                if s[i + 1] == '{':
+                    sys.exit('fake shell: the brace form is not one of this shell')
+                name, i = name_at(i + 1)
+                cur += os.environ.get(name, '')
+                continue
+            if s[i] == '\\':
+                i += 1
+            cur, i = cur + s[i], i + 1
+        i += 1
+    elif c == '$':
+        if s[i + 1] == '{':
+            sys.exit('fake shell: the brace form is not one of this shell')
+        name, i = name_at(i + 1)
+        cur, inword = cur + os.environ.get(name, ''), True
+    elif c == '\\':
+        cur, inword, i = cur + s[i + 1], True, i + 2
+    elif c == ' ':
+        if inword:
+            words.append(cur)
+        cur, inword, i = '', False, i + 1
+    else:
+        cur, inword, i = cur + c, True, i + 1
+if inword:
+    words.append(cur)
+os.execvp(words[0], words)
+`;
+
 describe('a local pane\'s command in service-user mode', () => {
   afterEach(() => vi.unstubAllEnvs());
 
@@ -47,37 +105,73 @@ describe('a local pane\'s command in service-user mode', () => {
     + 'LANG="$LANG" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PATH=\'/usr/bin:/bin:/usr/sbin:/sbin\' TERM=\'xterm-256color\' '
     + 'COLORTERM=\'truecolor\' PMUX_TAB_ID=\'tab-A\' PMUX_WORKSPACE_ID=\'ws-a\'';
 
-  it('without an env file: the account keys and the shell come from the tmux side', () => {
+  it('without an env file: one /bin/sh -c word; the account keys and the shell come from the tmux side', () => {
     vi.stubEnv('PMUX_AGENT_USER', 'agent');
     const command = buildShellLaunchCommand(EXTRA);
-    expect(command).toBe(`${head} "\${SHELL:-/bin/sh}" -l`);
+    expect(command).toBe(`/bin/sh -c ${plainQuote(`${head} "\${SHELL:-/bin/sh}" -l`)}`);
     for (const value of sentinelValues) expect(command).not.toContain(value);
+    expect(command).not.toContain('\\');
   });
 
   it('with an env file: the local loader, the file as a literal path, and the tmux side\'s $SHELL as $2', () => {
     vi.stubEnv('PMUX_AGENT_USER', 'agent');
     const command = buildShellLaunchCommand(EXTRA, ENV_FILE);
-    expect(command).toBe(`${head} sh -c ${shQuote(LOADER)} pmux-tab '${ENV_FILE}' "\${SHELL:-/bin/sh}"`);
+    const inner = `${head} sh -c ${plainQuote(LOADER)} pmux-tab '${ENV_FILE}' "\${SHELL:-/bin/sh}"`;
+    expect(command).toBe(`/bin/sh -c ${plainQuote(inner)}`);
     for (const value of sentinelValues) expect(command).not.toContain(value);
+    expect(command).not.toContain('\\');
   });
 });
 
-describe('the service-user command, run by sh as tmux runs it', () => {
+describe('the service-user command, run as tmux runs it: through the default shell', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  it('the pane gets the tmux side\'s HOME and shell, the tab env from its file, and the file is removed', () => {
+  const EXPECTED = 'args=-l home=/home/agent user=agent path=/usr/bin:/bin:/usr/sbin:/sbin term=xterm-256color '
+    + 'token=t-123 tab=tab-A odd=a\'b\\c"d tz=unset';
+
+  const runThrough = (defaultShell: (dir: string) => string) => {
     vi.stubEnv('PMUX_AGENT_USER', 'agent');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-env-'));
     try {
       const shell = path.join(dir, 'agent-shell');
-      fs.writeFileSync(shell, '#!/bin/sh\necho "args=$* home=$HOME user=$USER path=$PATH term=$TERM token=$PMUX_TAB_TOKEN tab=$PMUX_TAB_ID tz=${TZ-unset}"\n', { mode: 0o755 });
+      fs.writeFileSync(shell, '#!/bin/sh\nprintf \'%s\\n\' "args=$* home=$HOME user=$USER path=$PATH term=$TERM token=$PMUX_TAB_TOKEN tab=$PMUX_TAB_ID odd=$PMUX_ODD tz=${TZ-unset}"\n', { mode: 0o755 });
       const envFile = path.join(dir, 'tab-env');
       fs.writeFileSync(envFile, 'PMUX_TAB_TOKEN=t-123\n');
       const tmuxSide: NodeJS.ProcessEnv = { HOME: '/home/agent', USER: 'agent', LOGNAME: 'agent', SHELL: shell, PATH: '/usr/bin:/bin', TZ: 'agent-tz', NODE_ENV: 'test' };
-      const run = spawnSync('/bin/sh', ['-c', buildShellLaunchCommand(EXTRA, envFile)], { env: tmuxSide, encoding: 'utf-8' });
-      expect(run.stderr).toBe('');
-      expect(run.stdout.trim()).toBe('args=-l home=/home/agent user=agent path=/usr/bin:/bin:/usr/sbin:/sbin term=xterm-256color token=t-123 tab=tab-A tz=unset');
-      expect(fs.existsSync(envFile)).toBe(false);
+      const command = buildShellLaunchCommand({ ...EXTRA, PMUX_ODD: 'a\'b\\c"d' }, envFile);
+      const run = spawnSync(defaultShell(dir), ['-c', command], { env: tmuxSide, encoding: 'utf-8' });
+      return { run, removed: !fs.existsSync(envFile) };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const fake = (dir: string): string => {
+    const file = path.join(dir, 'fish-like');
+    fs.writeFileSync(file, FAKE_DEFAULT_SHELL, { mode: 0o755 });
+    return file;
+  };
+
+  it('a POSIX default shell: the pane gets the tmux side\'s HOME and shell, the tab env from its file, and the file is removed', () => {
+    const { run, removed } = runThrough(() => '/bin/sh');
+    expect(run.stderr).toBe('');
+    expect(run.stdout.trim()).toBe(EXPECTED);
+    expect(removed).toBe(true);
+  });
+
+  it('a default shell with no ${...} form and fish\'s quoting starts the same pane', () => {
+    const { run, removed } = runThrough(fake);
+    expect(run.stderr).toBe('');
+    expect(run.stdout.trim()).toBe(EXPECTED);
+    expect(removed).toBe(true);
+  });
+
+  it('that fake shell refuses the command unwrapped: the wrap is what makes it parse', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-env-'));
+    try {
+      const run = spawnSync(fake(dir), ['-c', `env -i HOME="$HOME" "\${SHELL:-/bin/sh}" -l`], { encoding: 'utf-8' });
+      expect(run.status).not.toBe(0);
+      expect(run.stderr).toContain('the brace form is not one of this shell');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

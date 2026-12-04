@@ -617,8 +617,10 @@ export const resolveExistingDir = async (preferred?: string): Promise<string> =>
     try {
       const stat = await agentSide().files.stat(candidate);
       if (stat.kind === 'dir') return candidate;
-    } catch {
-      // walk up
+    } catch (err) {
+      // An agent side that is down says nothing of the folder: no walk up, never the home (#170 r1 nit 4).
+      if (isAgentSideDown(err)) throw err;
+      // Else the folder is not there: walk up.
     }
     const parent = path.dirname(candidate);
     if (parent === candidate) return fallback();

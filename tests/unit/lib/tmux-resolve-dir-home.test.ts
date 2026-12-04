@@ -4,13 +4,14 @@ import { PRISTINE_ENV } from '@/lib/pristine-env';
 // later_S8a4_notes item (2): a tab cwd that no longer exists falls back to a home. The pane starts on the agent side,
 // so in service-user mode that home is the agents', never the server's own HOME.
 
-const state = vi.hoisted(() => ({ dirs: new Set<string>(), agentHome: (): string => '/home/agent' }));
+const state = vi.hoisted(() => ({ dirs: new Set<string>(), down: '', agentHome: (): string => '/home/agent' }));
 
 vi.mock('@/lib/agent-side', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/agent-side')>()),
   agentSide: () => ({
     files: {
       stat: async (p: string) => {
+        if (state.down) throw Object.assign(new Error('the agent side is down'), { code: state.down });
         if (!state.dirs.has(p)) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
         return { kind: 'dir' };
       },
@@ -28,6 +29,7 @@ const { resolveExistingDir } = await import('@/lib/tmux');
 describe('resolveExistingDir: the fallback home', () => {
   beforeEach(() => {
     state.dirs = new Set(['/', '/work']);
+    state.down = '';
     state.agentHome = () => '/home/agent';
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -54,6 +56,12 @@ describe('resolveExistingDir: the fallback home', () => {
     await expect(resolveExistingDir()).rejects.toThrow('names no user');
     // The home is read only when it is needed: an existing cwd still resolves.
     expect(await resolveExistingDir('/work/gone')).toBe('/work');
+  });
+
+  it.each(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST'])('an agent side that is down (%s) is no answer: it rethrows, never a home (#170 r1 nit 4)', async (code) => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    state.down = code;
+    await expect(resolveExistingDir('/work/x')).rejects.toMatchObject({ code });
   });
 
   it('in single-user mode the fallback is the server\'s HOME, as before', async () => {
