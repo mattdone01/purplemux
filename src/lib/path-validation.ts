@@ -1,7 +1,7 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_FILES, readRuleJudge } from '@/lib/agent-side/local-files';
-import type { IAgentFilePin, IAgentReadRule } from '@/lib/agent-side/types';
+import type { IAgentDirEntry, IAgentFilePin, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
 import { isSafeSegment, realOfDeepest } from '@/lib/confine';
 import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
 import { refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
@@ -112,7 +112,43 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
   if (!isWorkspaceTranscriptGrammar(parts)) return null;
-  return { root: dirs.workspaces, rel: parts, ...(user ? { home: agentHome() } : {}), ...refusals };
+  return workspaceRule(parts);
+};
+
+/** The rule of a workspace file named by `parts` below WORKSPACES_DIR: exactly that real path, with the refusals. */
+const workspaceRule = (parts: readonly string[]): IAgentReadRule => {
+  const user = agentUser();
+  const dirs = transcriptDirs();
+  return {
+    root: dirs.workspaces,
+    rel: parts,
+    ...(user ? { home: agentHome() } : {}),
+    denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
+    allowed: [dirs.remote, ...(user ? [] : [dirs.workspaces])],
+  };
+};
+
+/**
+ * Whether `parts` below WORKSPACES_DIR name a Claude subagent transcript: `<ws>/claude-home/projects/<project>/
+ * <session>/subagents/.../<name>.jsonl`, each part one safe name.
+ */
+const isWorkspaceSubagentGrammar = (parts: readonly string[]): boolean =>
+  parts.length >= 7 && parts.length <= 12 && parts.every((part) => isSafeSegment(part)) && parts[1] === 'claude-home'
+  && parts[2] === 'projects' && parts[5] === 'subagents' && parts[parts.length - 1].endsWith('.jsonl');
+
+/**
+ * The source of a Claude subagent transcript (S5b2-2c): `<projects>/<project>/<session>/subagents/**.jsonl`. The server
+ * lists these itself; a request never names one. Under a fixed root `transcriptSource` reads it; under a workspace
+ * claude-home the rule names exactly that file, as a workspace transcript's rule does. Any other path is refused.
+ */
+export const claudeSubagentSource = (file: string): ITranscriptSource => {
+  const resolved = path.resolve(file);
+  const dirs = transcriptDirs();
+  if (resolved.startsWith(dirs.workspaces + path.sep)) {
+    const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
+    if (isWorkspaceSubagentGrammar(parts)) return transcriptSourceWith(resolved, workspaceRule(parts), () => agentSide().files);
+  }
+  return transcriptSource(resolved);
 };
 
 /**
@@ -124,6 +160,60 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
   if (rule === null) return false;
   const resolved = path.resolve(filePath as string);
   return (await readRuleJudge(rule))(await realOfDeepest(resolved, path.parse(resolved).root));
+};
+
+/**
+ * The rule for one agent-home file that is not a transcript (S5b2-2c): exactly `file` (a link in its last part, or a
+ * folder swapped for a link, is refused), never in the server's state and, with an agent user, never in the server's
+ * home; in a single-user install the workspaces folder (the agents' claude-home and grok-home) stays readable, as
+ * `transcriptReadRule` allows it. `home`: the file's folder must also lie in the agent home.
+ */
+export const agentFileReadRule = (file: string, options: { home?: boolean } = {}): IAgentReadRule => {
+  const resolved = path.resolve(file);
+  const user = agentUser();
+  return {
+    root: path.dirname(resolved),
+    rel: [path.basename(resolved)],
+    ...(options.home ? { home: agentHome() } : {}),
+    denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
+    allowed: user ? [] : [transcriptDirs().workspaces],
+  };
+};
+
+/**
+ * The source that reads one agent-home file that is not a transcript (S5b2-2c), through the agent side's tail under
+ * `agentFileReadRule`: bounded reads, each judged on the opened descriptor and checked against the source's pin.
+ */
+export const agentFileSource = (file: string, options: { home?: boolean } = {}): ITranscriptSource =>
+  transcriptSourceWith(path.resolve(file), agentFileReadRule(file, options), () => agentSide().files);
+
+/** Whether an agent-side call failed because the path is not there (ENOENT, ENOTDIR). */
+export const isAbsentPath = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
+/**
+ * The entries of an agent-home folder, listed by the agent side (S5b2-2c): an absent folder has none; any other
+ * failure (a refusal, an agent side that is down) rejects, so a caller never reads it as an empty folder.
+ */
+export const agentDirEntries = async (dir: string): Promise<IAgentDirEntry[]> => {
+  try {
+    return await agentSide().files.list(path.resolve(dir));
+  } catch (error) {
+    if (isAbsentPath(error)) return [];
+    throw error;
+  }
+};
+
+/** The stat of an agent-home path through the agent side (links followed), or null when it is absent; else rejects. */
+export const agentStat = async (file: string): Promise<IAgentStat | null> => {
+  try {
+    return await agentSide().files.stat(path.resolve(file));
+  } catch (error) {
+    if (isAbsentPath(error)) return null;
+    throw error;
+  }
 };
 
 /**

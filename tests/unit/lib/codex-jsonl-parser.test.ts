@@ -13,7 +13,10 @@ describe('readCodexTimelineSessionStats', () => {
   });
 
   it('extracts tokens, model, context, and API cost from Codex token_count events', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-jsonl-'));
+    // Under the Codex sessions root: the parser reads through the agent side's tail, which refuses a file elsewhere.
+    const root = path.join(os.homedir(), '.codex', 'sessions');
+    await fs.mkdir(root, { recursive: true });
+    const dir = await fs.mkdtemp(path.join(root, 'purplemux-codex-jsonl-'));
     const sessionId = '55555555-5555-4555-8555-555555555555';
     const jsonlPath = path.join(dir, `rollout-2026-05-02T03-00-00-${sessionId}.jsonl`);
     const lines = [

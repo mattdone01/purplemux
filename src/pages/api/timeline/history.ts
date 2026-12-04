@@ -58,12 +58,18 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(resolveErrorStatus(resolution.error)).json({ error: resolution.error });
   }
 
-  const page = await readHistoryPage({
-    jsonlPath: resolution.session.jsonlPath,
-    provider: resolution.session.provider,
-    afterSeq: parsed.query.afterSeq,
-    limit: parsed.query.limit,
-  });
+  let page;
+  try {
+    page = await readHistoryPage({
+      jsonlPath: resolution.session.jsonlPath,
+      provider: resolution.session.provider,
+      afterSeq: parsed.query.afterSeq,
+      limit: parsed.query.limit,
+    });
+  } catch {
+    // The agent side could not read the transcript: unreadable, never an empty page or a missing session.
+    return res.status(503).json({ error: 'transcript-unreadable' });
+  }
   if (!page) return res.status(404).json({ error: 'session-not-found' });
 
   return res.status(200).json(page);
