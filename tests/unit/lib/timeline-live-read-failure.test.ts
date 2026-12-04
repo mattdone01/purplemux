@@ -33,6 +33,8 @@ const fx = vi.hoisted(() => ({
   unpinnedSettled: 0,
   /** Paths the server's own existsSync does not see: only the agent side reads them. */
   hidden: new Set<string>(),
+  /** Runs once, after the next tail settles. */
+  afterTail: null as (() => Promise<void>) | null,
 }));
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
@@ -109,6 +111,9 @@ const useFaultySide = () => {
       return await LOCAL_AGENT_FILES.tail(file, request);
     } finally {
       if (!pinnedRead(request)) fx.unpinnedSettled += 1;
+      const after = fx.afterTail;
+      fx.afterTail = null;
+      if (after) await after();
     }
   };
   setAgentSide({
@@ -203,12 +208,18 @@ const connect = async (settle = true) => {
 };
 
 const subscribe = (ws: FakeSocket, file: string) => ws.emit('message', Buffer.from(JSON.stringify({ type: 'timeline:subscribe', jsonlPath: file })));
+/** A subscribe whose promise settles when the server's message handler has finished with it. */
+const subscribeDone = (ws: FakeSocket, file: string) => {
+  const [handler] = ws.listeners('message') as Array<(raw: Buffer) => Promise<void>>;
+  return handler(Buffer.from(JSON.stringify({ type: 'timeline:subscribe', jsonlPath: file })));
+};
 
 afterEach(() => {
   fx.fault = null;
   fx.failWhen = () => true;
   fx.hold = null;
   fx.hidden.clear();
+  fx.afterTail = null;
   fx.host = null;
   setAgentSide(null);
   vi.restoreAllMocks();
@@ -298,6 +309,8 @@ describe('clients that join a watch while its first read runs (#179 r1 (1))', ()
     const hold = holdNext(pinnedRead);
     subscribe(a, file);
     await hold.taken;
+    const failed = registeredWatchers().get(file) as { source: { fork: () => unknown } };
+    const fork = vi.spyOn(failed.source, 'fork');
     const from = fx.unpinnedSettled;
     subscribe(b, file);
     await untilChecked(b, from);
@@ -309,6 +322,8 @@ describe('clients that join a watch while its first read runs (#179 r1 (1))', ()
     // B is held by a registered watch that is armed on the file, so the file's growth reaches it
     expect(registeredWatchers().has(file)).toBe(true);
     expect(openWatches(file)).toHaveLength(1);
+    // B never read through the watch that failed: it waited, then started a watch of its own
+    expect(fork).not.toHaveBeenCalled();
     await appendReaches(b, file, 'after the failed read');
     a.close();
     b.close();
@@ -352,11 +367,12 @@ describe('clients that join a watch while its first read runs (#179 r1 (1))', ()
     const file = await newFile();
     const a = await connect();
     const hold = holdNext(pinnedRead);
-    subscribe(a, file);
+    const done = subscribeDone(a, file);
     await hold.taken;
     a.close();
     hold.release(null);
-    await vi.waitFor(() => expect(registeredWatchers().has(file)).toBe(false));
+    await done;
+    expect(registeredWatchers().has(file)).toBe(false);
     expect(openWatches(file)).toEqual([]);
   });
 
@@ -400,6 +416,21 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     await vi.waitFor(() => expect(inits(ws)).toHaveLength(1));
     expect(hasEntry(ws, '"first"')).toBe(true);
     expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a file absent at the client\'s check is not written yet, even when it is there at the subscribe: never read unchecked', async () => {
+    useFaultySide();
+    const file = await newFile();
+    await fs.rm(file);
+    const ws = await connect();
+    // the check's read finds no file; the file is written before the subscribe goes on
+    fx.afterTail = () => fs.writeFile(file, line('u1', 'written after the check'));
+    await subscribeDone(ws, file);
+    expect(fsSync.existsSync(file)).toBe(true);
+    expect(inits(ws)).toEqual([expect.objectContaining({ entries: [], totalEntries: 0, jsonlPath: file })]);
+    expect(errors(ws)).toEqual([]);
+    expect(registeredWatchers().has(file)).toBe(false);
     ws.close();
   });
 
