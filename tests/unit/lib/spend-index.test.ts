@@ -224,6 +224,24 @@ describe('spend index', () => {
     expect(JSON.parse(await fs.readFile(indexFile(), 'utf-8')).files[file].pin).toMatchObject({ ino: String((await fs.stat(file)).ino) });
   });
 
+  it('an entry written before the pin whose file was put in place under another inode is read again from 0', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1' })]);
+    let index = await load();
+    await index.runSpendIndexPass();
+    const saved = JSON.parse(await fs.readFile(indexFile(), 'utf-8'));
+    delete saved.files[file].pin;
+    await fs.writeFile(indexFile(), JSON.stringify(saved));
+    resetGlobals();
+    index = await load();
+    const replacement = `${file}.new`;
+    await write(replacement, [assistant({ id: 'x1', input: 1000 }), assistant({ id: 'x2' })]);
+    await fs.rename(replacement, file);
+    expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
+    // the new file whole: a changed entry takes no pin before its read, so the ino check sees another file
+    expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 990 + LINE_TOKENS);
+  });
+
   it('an index whose pin breaks the pin grammar is damaged: moved aside and rebuilt', async () => {
     const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
     await write(file, [assistant({ id: 'm1' })]);
