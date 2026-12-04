@@ -138,9 +138,9 @@ install -m 755 "$KIT/fake-systemctl.sh" "$BIN/systemctl"
 install -m 755 "$KIT/curl-tap.sh" "$BIN/curl"
 install -m 755 "$KIT/stub-claude.cjs" "$BIN/claude"
 printf '#!/bin/sh\ntail -n 80 "%s/ledger/server.log"\n' "$S" >"$BIN/journalctl" && chmod 755 "$BIN/journalctl"
-# A pane's shell reads the scratch HOME's own start files, not the server's PATH: they put the stand-ins first, so the
-# pane's `claude` is the stub and its hooks' `curl` is the tap.
-printf 'export PATH="%s:$PATH"\n' "$BIN" >"$SH/.bashrc"
+# A pane's shell reads the scratch HOME's own start files, not the server's PATH: they put the stand-ins and node first,
+# so the pane's `claude` is the stub (a node script) and its hooks' `curl` is the tap.
+printf 'export PATH="%s:%s:$PATH"\n' "$BIN" "$(dirname "$NODE")" >"$SH/.bashrc"
 printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' >"$SH/.profile"
 
 # ---- never live: each path inside the scratch, the port not the live one ----
@@ -263,10 +263,13 @@ for i in $(seq 1 "$BUSY"); do
   if ((i <= BUSY / 2)); then tab "$WS" "busy-$i" busy; else tab "$WS_B" "busy-$i" busy; fi
 done
 
-# The fleet as the deploy sees it (GET /api/cli/tabs, the scratch server's own token on stdin, never printed): every
-# busy tab and the cut tab mid-turn, the waiting tab WAITING.
+# The fleet as the deploy sees it: both workspaces' tab lists, through the scratch CLI (the same shape as
+# GET /api/cli/tabs). Every busy tab and the cut tab mid-turn, the waiting tab WAITING.
 tabs_json() {
-  printf 'X-Pmux-Token: %s\n' "$(head -n 1 "$PH/cli-token")" | api -H @- "http://127.0.0.1:$PORT/api/cli/tabs" 2>/dev/null
+  cli tab list -w "$WS" >"$S/tmp/tabs-a.json" 2>/dev/null
+  cli tab list -w "$WS_B" >"$S/tmp/tabs-b.json" 2>/dev/null
+  node -e 'const fs=require("fs");const tabs=[];for(const f of process.argv.slice(1)){try{tabs.push(...(JSON.parse(fs.readFileSync(f,"utf8")).tabs||[]))}catch{}}process.stdout.write(JSON.stringify({tabs}))' \
+    "$S/tmp/tabs-a.json" "$S/tmp/tabs-b.json"
 }
 step "wait until the fleet is mid-turn"
 want=$((BUSY + 1))
