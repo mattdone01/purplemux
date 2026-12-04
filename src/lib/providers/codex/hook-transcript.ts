@@ -1,6 +1,7 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
+import { noteRootReal } from '@/lib/transcript-root-reals';
 
 /** The codes of a path that can have no real path: nothing there to resolve, a loop, or a name too long. Any other is unread. */
 const NO_REAL_PATH: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG']);
@@ -30,6 +31,7 @@ const resolvePlace = async (file: string): Promise<TTranscriptPlace> => {
   const { files } = agentSide();
   try {
     const root = await files.realpath(CODEX_SESSIONS_DIR);
+    noteRootReal(CODEX_SESSIONS_DIR, root);  // path-validation's words check reads it (S5b2-2d part 7c-2)
     const tail: string[] = [];
     let current = path.resolve(file);
     for (;;) {

@@ -11,6 +11,7 @@ import { processGrokHookPayload, shouldEmitGrokHookEvent } from '@/lib/providers
 import { grokHookEvent, parseGrokToolActivity } from '@/lib/providers/grok/hook-payload';
 import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import type { IAgentHookMetaPatch } from '@/lib/providers/types';
+import { isCodexJsonlPath, refreshCodexRootReal } from '@/lib/path-validation';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
@@ -171,9 +172,17 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // quiet while a subagent's prompt held the tab in needs-input and no longer does. None of this can
   // happen while Codex tabs launch with --yolo (dangerouslySkipPermissions, true on this host; the
   // Codex orchestrators record approval_policy "never"). A dialog-aware send guard is its own story.
+  // S5b2-2d part 7c-2: a transcript that is not under ~/.codex/sessions by the words or the real path known asks the
+  // agent side for the root's real path again, beside the rollout read and inside the same deadline, never after it.
+  const rootRefresh = typeof payload.transcript_path === 'string' && !isCodexJsonlPath(payload.transcript_path)
+    ? refreshCodexRootReal()
+    : null;
   let subagent: boolean;
   try {
-    subagent = await isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession));
+    [subagent] = await Promise.all([
+      isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession)),
+      rootRefresh,
+    ]);
   } catch (err) {
     if (!(err instanceof RolloutUnreadableError)) throw err;
     // Whose hook it is stays unknown (S5b2-2d 4b, consult ruling): applied, it could re-key the parent's tab; dropped, a

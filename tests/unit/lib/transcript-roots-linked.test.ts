@@ -6,7 +6,9 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // #147 review r1 (4): a Codex hook names its transcript by the real path through a linked ~/.codex, and the status
 // manager takes it so (S10 review r1 F7). The transcript checks take a fixed root's real path too, so the tab's status
-// does not blank; the rule still judges the opened file's real path against the root's real path.
+// does not blank; the rule still judges the opened file's real path against the root's real path. Since S5b2-2d part
+// 7c-2 the root's real path is the one the agent side resolved (transcript-root-reals.ts): the boot fills it, and a
+// transcript check that finds no rule asks again.
 
 const fx = vi.hoisted(() => ({ home: '' }));
 vi.mock('os', async (importOriginal) => {
@@ -17,7 +19,10 @@ vi.mock('os', async (importOriginal) => {
 const base = fsSync.realpathSync(fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-linked-root-')));
 fx.home = path.join(base, 'home');
 
-const { isAllowedJsonlPath, isAllowedJsonlPathReal, isCodexJsonlPath, transcriptSource } = await import('@/lib/path-validation');
+const { fillTranscriptRootReals, isAllowedJsonlPath, isAllowedJsonlPathReal, isCodexJsonlPath, transcriptReadRule, transcriptSource } =
+  await import('@/lib/path-validation');
+const { readBackgroundLedger } = await import('@/lib/providers/claude/background-ledger');
+const { resetRootReals } = await import('@/lib/transcript-root-reals');
 const { getProviderByPanelType } = await import('@/lib/providers');
 
 const record = (payload: unknown) => `${JSON.stringify({ timestamp: '2026-12-04T07:37:02.000Z', type: 'event_msg', payload })}\n`;
@@ -42,6 +47,8 @@ beforeEach(async () => {
   realPath = path.join(realCodex, day, 'rollout-a.jsonl');
   lexicalPath = path.join(fx.home, '.codex', day, 'rollout-a.jsonl');
   await fs.writeFile(realPath, CONTENT);
+  resetRootReals();
+  await fillTranscriptRootReals();
 });
 
 afterAll(() => fsSync.rmSync(base, { recursive: true, force: true }));
@@ -81,7 +88,50 @@ describe('a transcript named by its real path through a linked root (#147 review
   it('a root that is not a link adds nothing: its real path is the path itself', async () => {
     await fs.rm(path.join(fx.home, '.codex'));
     await fs.mkdir(path.join(fx.home, '.codex', 'sessions'), { recursive: true });
+    await fillTranscriptRootReals();
     expect(isAllowedJsonlPath(realPath)).toBe(false);
     expect(isAllowedJsonlPath(path.join(fx.home, '.codex', 'sessions', 'b.jsonl'))).toBe(true);
+  });
+
+  it('the rule\'s root stays the words root when the path is named by the root\'s real path (T1)', () => {
+    const words = path.join(fx.home, '.codex', 'sessions');
+    expect(transcriptReadRule(realPath)?.root).toBe(words);
+    expect(transcriptReadRule(lexicalPath)?.root).toBe(words);
+  });
+
+  it('a link moved after the fill is refused: the agent side judges the read against the root\'s real path now (T2)', async () => {
+    const moved = path.join(base, `codex-moved-${n}`);
+    await fs.mkdir(path.join(moved, 'sessions'), { recursive: true });
+    await fs.rm(path.join(fx.home, '.codex'));
+    await fs.symlink(moved, path.join(fx.home, '.codex'));
+    // the entry still names the old real path, so the path keeps a rule; no read under it is served
+    expect(isAllowedJsonlPath(realPath)).toBe(true);
+    await expect(transcriptSource(realPath).range(0)).rejects.toMatchObject({ name: 'PathConfinementError' });
+    expect(await isAllowedJsonlPathReal(realPath)).toBe(false);
+  });
+
+  it('a root whose real path is not known yet: the real path has no rule, and every read of it is refused, never empty (T3)', async () => {
+    resetRootReals();
+    expect(isAllowedJsonlPath(realPath)).toBe(false);
+    expect(isCodexJsonlPath(realPath)).toBe(false);
+    expect(transcriptReadRule(realPath)).toBeNull();
+    await expect(transcriptSource(realPath).range(0)).rejects.toMatchObject({ name: 'PathConfinementError' });
+    await expect(readBackgroundLedger(realPath)).rejects.toMatchObject({ name: 'PathConfinementError', reason: 'outside-root' });
+    // the words path needs no real path
+    expect((await transcriptSource(lexicalPath).range(0)).data.toString()).toBe(CONTENT);
+  });
+
+  it('a transcript check that finds no rule asks the agent side again, once, and then serves the real path', async () => {
+    resetRootReals();
+    expect(await isAllowedJsonlPathReal(realPath)).toBe(true);
+    expect(isAllowedJsonlPath(realPath)).toBe(true);
+    expect((await transcriptSource(realPath).range(0)).data.toString()).toBe(CONTENT);
+  });
+
+  it('a path below no root, or no transcript name, stays refused after the agent side is asked again', async () => {
+    const elsewhere = path.join(base, `elsewhere-again-${n}`, 'x.jsonl');
+    expect(await isAllowedJsonlPathReal(elsewhere)).toBe(false);
+    expect(await isAllowedJsonlPathReal(`${realPath}\u0000`)).toBe(false);
+    expect(await isAllowedJsonlPathReal(path.join(realCodex, 'sessions', 'notes.txt'))).toBe(false);
   });
 });

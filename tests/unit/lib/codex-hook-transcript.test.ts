@@ -41,6 +41,8 @@ const { codexTranscriptPlace, TRANSCRIPT_PLACE_TIMEOUT_MS } = await import('@/li
 const { ROLLOUT_READ_TIMEOUT_MS } = await import('@/lib/providers/codex/subagent-hook');
 const { HOOK_MAX_TIME_SECONDS } = await import('@/lib/hook-scripts');
 const { dispatchHook } = await import('@/lib/hook-dispatch');
+const { fillTranscriptRootReals, isCodexJsonlPath } = await import('@/lib/path-validation');
+const { knownRootRealPath, resetRootReals, ROOT_REAL_TIMEOUT_MS } = await import('@/lib/transcript-root-reals');
 
 const SID = '01a008c1-bb96-71d1-9769-b63ff478fd9f';
 const ROOT = path.join(os.homedir(), '.codex', 'sessions');
@@ -86,6 +88,14 @@ afterEach(() => {
 });
 
 describe('codexTranscriptPlace', () => {
+  it('notes the root\'s real path it resolves, for the synchronous checks (S5b2-2d 7c-2)', async () => {
+    setAgentSide(LOCAL_AGENT_SIDE);
+    resetRootReals();
+    expect(await codexTranscriptPlace(write(path.join(dir, 'noted.jsonl')))).toBe('inside');
+    expect(knownRootRealPath(ROOT)).toBe(fs.realpathSync(ROOT));
+    resetRootReals();
+  });
+
   it('a file, and a file not written yet in a folder not made yet, are inside', async () => {
     expect(await codexTranscriptPlace(write(path.join(dir, 'a.jsonl')))).toBe('inside');
     expect(await codexTranscriptPlace(path.join(dir, '12', '04', 'new.jsonl'))).toBe('inside');
@@ -153,6 +163,52 @@ describe('codexTranscriptPlace', () => {
 });
 
 describe('a codex hook binds its transcript', () => {
+  it('the first live hook after a linked ~/.codex appears binds its real path, inside the hook\'s deadline (T6, S5b2-2d 7c-2)', async () => {
+    // The root refresh runs beside the rollout read and waits no longer than it: it never adds a stage to the hook.
+    expect(ROOT_REAL_TIMEOUT_MS).toBeLessThanOrEqual(ROLLOUT_READ_TIMEOUT_MS);
+    const codexHome = path.dirname(ROOT);
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-codex-real-'));
+    fs.rmSync(codexHome, { recursive: true, force: true });
+    try {
+      setAgentSide(LOCAL_AGENT_SIDE);
+      resetRootReals();
+      await fillTranscriptRootReals(); // the boot: no ~/.codex yet
+      fs.symlinkSync(real, codexHome);
+      const transcript = write(path.join(real, 'sessions', `rollout-${SID}.jsonl`));
+      expect(isCodexJsonlPath(transcript)).toBe(false);
+      const started = Date.now();
+      expect(await boundPath(transcript)).toBe(transcript);
+      expect(Date.now() - started).toBeLessThan(1_500);
+      expect(isCodexJsonlPath(transcript)).toBe(true);
+    } finally {
+      fs.rmSync(codexHome, { force: true });
+      fs.rmSync(real, { recursive: true, force: true });
+      fs.mkdirSync(ROOT, { recursive: true });
+      resetRootReals();
+    }
+  });
+
+  it('a root refresh that does not come in time keeps the hook inside its deadline, and the words path still binds', async () => {
+    const file = write(path.join(dir, `rollout-${SID}.jsonl`));
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      files: Object.assign(Object.create(LOCAL_AGENT_FILES), {
+        realpath: (asked: string) => (asked === ROOT ? new Promise(() => {}) : LOCAL_AGENT_FILES.realpath(asked)),
+      }),
+    });
+    resetRootReals();
+    const started = Date.now();
+    // a path under the words root asks nothing again
+    expect(await boundPath(file)).toBe(file);
+    expect(Date.now() - started).toBeLessThan(ROOT_REAL_TIMEOUT_MS);
+    status.applyAgentHookMeta.mockClear();
+    // a path under no root known asks, and the hung answer ends at the refresh's own limit
+    write(path.join(outside, `rollout-${SID}.jsonl`));
+    const again = Date.now();
+    expect(await boundPath(path.join(outside, `rollout-${SID}.jsonl`))).toBeUndefined();
+    expect(Date.now() - again).toBeLessThan(ROOT_REAL_TIMEOUT_MS + 400);
+  });
+
   it.each([undefined, 1_790_648_000_000])('inside the sessions folder: bound (replayedAt=%s)', async (replayedAt) => {
     const file = write(path.join(dir, `rollout-${SID}.jsonl`));
     expect(await boundPath(file, replayedAt)).toBe(file);

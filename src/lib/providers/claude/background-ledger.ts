@@ -2,6 +2,7 @@ import path from 'path';
 import {
   agentDirEntries, agentStat, claudeSubagentSource, REMOTE_TRANSCRIPTS_DIR, transcriptReadRule, transcriptSource,
 } from '@/lib/path-validation';
+import { PathConfinementError } from '@/lib/confine';
 import { isAbsentRead, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
@@ -324,11 +325,13 @@ const subagentsDirOf = (jsonlPath: string): string => path.join(jsonlPath.replac
 
 /**
  * The subagent files of a session, listed through the agent side: none when the folder is absent. A remote tab's copy
- * is one file the server keeps, with no subagent folder. Any other failure rejects.
+ * is one file the server keeps, with no subagent folder. A path with no read rule (S5b2-2d part 7c-2: a root whose real
+ * path is not known yet) is refused, never "no subagents". Any other failure rejects.
  */
 const subagentFiles = async (jsonlPath: string): Promise<string[]> => {
   const rule = transcriptReadRule(jsonlPath);
-  if (rule === null || rule.root === REMOTE_TRANSCRIPTS_DIR) return [];
+  if (rule === null) throw new PathConfinementError('outside-root', 'transcript roots');
+  if (rule.root === REMOTE_TRANSCRIPTS_DIR) return [];
   const dir = subagentsDirOf(jsonlPath);
   return (await agentDirEntries(dir)).map((entry) => entry.name)
     .filter((name) => name.endsWith('.jsonl')).sort().map((name) => path.join(dir, name));

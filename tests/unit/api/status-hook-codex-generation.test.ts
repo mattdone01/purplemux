@@ -16,6 +16,7 @@ const status = vi.hoisted(() => ({
   codexLaunchLifecycle: vi.fn(() => null),
   recordSkippedReplay: vi.fn(),
   agentSessionIdForTmuxSession: vi.fn((): string | null => null),
+  jsonlPathForTmuxSession: vi.fn((): string | null => null),
 }));
 vi.mock('@/lib/providers/codex/launch-lifecycle', () => lifecycle);
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => status }));
