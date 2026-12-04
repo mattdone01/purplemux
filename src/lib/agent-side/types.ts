@@ -125,6 +125,77 @@ export interface IAgentSignalRequest {
   group?: boolean;
 }
 
+export type TAgentFileKind = 'file' | 'dir' | 'symlink' | 'other';
+
+export interface IAgentStat {
+  kind: TAgentFileKind;
+  size: number;
+  /** The permission bits (`mode & 0o7777`). */
+  mode: number;
+  mtimeMs: number;
+}
+
+export interface IAgentDirEntry {
+  name: string;
+  kind: TAgentFileKind;
+}
+
+export interface IAgentWriteOptions {
+  /** The mode of a new file. An atomic write sets it on the file it puts in place. */
+  mode?: number;
+  /** Write a temporary beside the file, then rename it over: a reader sees the old file or the new one, never a part. */
+  atomic?: boolean;
+  /** Create only: refuse (EEXIST) a file that exists. Not with `atomic`. */
+  exclusive?: boolean;
+}
+
+/** The largest file `read` returns when the caller names no bound (`maxBytes`). */
+export const AGENT_READ_MAX_BYTES = 8 * 1024 * 1024;
+
+/** The `code` of the error `read` rejects with when the file holds more than `maxBytes`. */
+export const AGENT_FILE_TOO_LARGE = 'agent-file-too-large';
+
+/**
+ * Where `createConfined` may make its file (the S10 rules, as plain data a runner can apply): the OPENED file's real path
+ * must be strictly inside the real path of one of `roots`, and in none of `denied` (each by its name and its real path)
+ * unless it is strictly inside `exempt`, a folder that a denied folder holds.
+ */
+export interface IAgentConfinedRule {
+  roots: readonly string[];
+  denied?: readonly string[];
+  exempt?: string;
+  /** The mode of the new file; 0o600 when none is given. */
+  mode?: number;
+}
+
+/**
+ * The files in the agents' home (design §2.3). Every path is absolute and normalized, with no `..` part; a call rejects
+ * with the errno error fs gives (`code` ENOENT, EEXIST, ...), so a caller's checks of `code` keep their meaning on both
+ * sides. The caller keeps its own path checks (S10's `segment` and `confine`); the side adds the path rule.
+ */
+export interface IAgentFiles {
+  /** A text file's content (UTF-8); rejects with `code` `agent-file-too-large` past `maxBytes` (8 MiB by default). */
+  read(file: string, options?: { maxBytes?: number }): Promise<string>;
+  write(file: string, data: string | Buffer, options?: IAgentWriteOptions): Promise<void>;
+  /** Follows a link unless `follow` is false (lstat). */
+  stat(file: string, options?: { follow?: boolean }): Promise<IAgentStat>;
+  /** The names in a directory, each with its own kind (a link is a link). */
+  list(dir: string): Promise<IAgentDirEntry[]>;
+  /** `dir`: remove an empty directory only (rmdir). `force`: a missing path is not an error. */
+  rm(target: string, options?: { recursive?: boolean; force?: boolean; dir?: boolean }): Promise<void>;
+  mkdir(dir: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
+  /** Makes `link` point at `target`; the target is stored as given. */
+  symlink(target: string, link: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  chmod(target: string, mode: number): Promise<void>;
+  /**
+   * Makes a NEW file and writes `data` to it, judged on the opened file (S10 review r2 B): `O_CREAT | O_EXCL |
+   * O_NOFOLLOW`, so it never reuses or follows a file or link already there; then the descriptor's real path must pass
+   * `rule`. A refusal removes the file it made and rejects with a PathConfinementError; nothing is written.
+   */
+  createConfined(file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void>;
+}
+
 export interface IAgentSide {
   readonly kind: 'local' | 'runner';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
@@ -132,4 +203,5 @@ export interface IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty;
   /** Rejects with the errno error (ESRCH, EPERM) as `process.kill` throws it; EINVAL for a pid it refuses. */
   signal(request: IAgentSignalRequest): Promise<void>;
+  readonly files: IAgentFiles;
 }

@@ -227,6 +227,10 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     const { server } = await serve();
     await expect(exec(server, { file: 'true', args: [] })).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
     await expect(server.side.signal({ pid: 4242, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
+    for (const call of Object.values(server.side.files)) {
+      await expect((call as () => Promise<unknown>)()).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    }
+    expect(Object.keys(server.side.files)).toHaveLength(10);
     expect(() => server.side.process()).toThrow(/S5d/);
     expect(() => server.side.pty()).toThrow(/S5d/);
   });

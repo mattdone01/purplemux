@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import { STATUSLINE_SCRIPT_CONTENT } from '@/lib/statusline-script';
 
 /**
@@ -426,19 +426,12 @@ export const HOOK_SCRIPT_FILES: readonly IHookScriptFile[] = [
  * of the new one. Returns whether the file changed.
  */
 export const writeScriptAtomic = async (target: string, content: string, mode: number): Promise<boolean> => {
+  const files = agentSide().files;
   try {
-    if ((await fs.readFile(target, 'utf-8')) === content) return false;
+    if ((await files.read(target)) === content) return false;
   } catch {
     // absent or unreadable: write it
   }
-  const tmp = `${target}.tmp.${process.pid}`;
-  try {
-    await fs.writeFile(tmp, content, { mode });
-    await fs.chmod(tmp, mode);
-    await fs.rename(tmp, target);
-  } catch (err) {
-    await fs.rm(tmp, { force: true });
-    throw err;
-  }
+  await files.write(target, content, { mode, atomic: true });
   return true;
 };

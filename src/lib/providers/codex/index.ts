@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { isValidCodexEffort } from '@/lib/agent-effort';
 import { isValidModelName } from '@/lib/claude-command-shared';
@@ -63,7 +64,7 @@ const parsePaneTitle = (_paneTitle: string | null): string | null => null;
 
 const checkCodexLogin = async (): Promise<boolean> => {
   try {
-    await fs.access(path.join(agentHome(), '.codex', 'auth.json'));
+    await agentSide().files.stat(path.join(agentHome(), '.codex', 'auth.json'));
     return true;
   } catch {
     return false;
@@ -85,6 +86,7 @@ const buildDeveloperInstructionsArgs = async (workspaceId: string): Promise<stri
   const promptPath = getCodexPromptPath(workspaceId);
   let content: string;
   try {
+    // The prompt file is the server's own (the layout folder), read here and passed as an argument (S5e: serverHome).
     content = await fs.readFile(promptPath, 'utf-8');
   } catch (err) {
     log.error({ err: err instanceof Error ? err.message : err, promptPath }, 'codex-prompt read failed');
@@ -266,17 +268,18 @@ main().catch((err) => {
 `;
 
 const ensureCodexLauncherScript = async (): Promise<string> => {
-  await fs.mkdir(PURPLEMUX_DIR, { recursive: true, mode: 0o700 });
+  const files = agentSide().files;
+  await files.mkdir(PURPLEMUX_DIR, { recursive: true, mode: 0o700 });
   try {
-    const existing = await fs.readFile(CODEX_LAUNCHER_SCRIPT, 'utf-8');
+    const existing = await files.read(CODEX_LAUNCHER_SCRIPT);
     if (existing === CODEX_LAUNCHER_SCRIPT_CONTENT) {
-      await fs.chmod(CODEX_LAUNCHER_SCRIPT, 0o700).catch(() => {});
+      await files.chmod(CODEX_LAUNCHER_SCRIPT, 0o700).catch(() => {});
       return CODEX_LAUNCHER_SCRIPT;
     }
   } catch {
     // missing or unreadable; rewrite below
   }
-  await fs.writeFile(CODEX_LAUNCHER_SCRIPT, CODEX_LAUNCHER_SCRIPT_CONTENT, { mode: 0o700 });
+  await files.write(CODEX_LAUNCHER_SCRIPT, CODEX_LAUNCHER_SCRIPT_CONTENT, { mode: 0o700 });
   return CODEX_LAUNCHER_SCRIPT;
 };
 

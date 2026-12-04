@@ -1,0 +1,15 @@
+{
+  "about": "R8 follow-up shared vector: for each served (state, closedAs), the closed-answer label that every face (web, CLI, phone) must give, or null when the face keeps its own state words. The CLI prints the label in lower case. Hand-written; never regenerate from the code under test.",
+  "vectors": [
+    { "name": "answered, then close-deleted closed it with a record", "state": "cancelled", "closedAs": "record", "closedLabel": "Answered · closed with a record" },
+    { "name": "answered, then a workspace delete closed it", "state": "cancelled", "closedAs": "workspace-deleted", "closedLabel": "Answered · workspace deleted" },
+    { "name": "answered, then the agent cancelled it", "state": "cancelled", "closedAs": "cancelled", "closedLabel": null },
+    { "name": "answered, then a follow-up closed it", "state": "resolved", "closedAs": "followed-up", "closedLabel": null },
+    { "name": "answered, then the agent resolved it", "state": "resolved", "closedAs": "resolved", "closedLabel": null },
+    { "name": "cancelled with no answer", "state": "cancelled", "closedAs": null, "closedLabel": null },
+    { "name": "answered and not closed", "state": "answered", "closedAs": null, "closedLabel": null },
+    { "name": "a close token this face does not know", "state": "cancelled", "closedAs": "archived", "closedLabel": null },
+    { "name": "a token that is an object-prototype name", "state": "cancelled", "closedAs": "toString", "closedLabel": null },
+    { "name": "a record mark on an item that is not cancelled", "state": "resolved", "closedAs": "record", "closedLabel": null }
+  ]
+}

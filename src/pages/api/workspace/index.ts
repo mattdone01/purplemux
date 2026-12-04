@@ -1,6 +1,7 @@
 import { recordOrchestrationLaunch } from '@/lib/orchestration-activity';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { authorizeHumanMutation } from '@/lib/human-mutation';
+import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getWorkspaces, createWorkspace } from '@/lib/workspace-store';
 import { isDirectoryError } from '@/lib/path-safety';
@@ -40,7 +41,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
     }
     const resolvedDirectory =
-      directory && typeof directory === 'string' ? directory : agentHome();
+      // S5b1 r2 (3): the agent side takes only a normalized path (assertAgentPath); user text like '/a//b' is
+      // normalized. normalize, not resolve: it reads no cwd, so the build does not trace the whole project.
+      directory && typeof directory === 'string' ? path.normalize(directory) : agentHome();
 
     try {
       const layoutOptions = provider ? { panelType: provider.panelType } : undefined;

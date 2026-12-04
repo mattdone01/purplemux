@@ -17,6 +17,7 @@
   },
   "answerId": "ans-follow-earlier",
   "resolution": "Followed up by q-follow-new.",
+  "closedAs": "followed-up",
   "humanReview": {
     "humanNeed": "decision",
     "humanReason": "Only the owner can choose this.",
@@ -86,7 +87,8 @@
   "followedBy": {
     "itemId": "q-follow-new",
     "title": "Gate re-run policy: trial scope",
-    "state": "open"
+    "state": "open",
+    "closedAs": null
   },
   "proposal": null
 }

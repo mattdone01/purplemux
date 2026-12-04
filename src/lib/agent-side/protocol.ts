@@ -1,5 +1,6 @@
 import os from 'os';
 import path from 'path';
+import { isAgentSignal } from '@/lib/agent-side/env';
 import { AGENT_HOME_CWD } from '@/lib/agent-side/types';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -166,6 +167,7 @@ const exactKeys = (value: Record<string, unknown>, required: readonly string[], 
 const isId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
 const isBool = (value: unknown): value is boolean => typeof value === 'boolean';
 const isString = (value: unknown): value is string => typeof value === 'string';
+/** A signal the runner reports (an exit, an error): any the kernel knows. A request takes only AGENT_SIGNALS. */
 const isSignalName = (value: unknown): value is NodeJS.Signals => isString(value) && Object.hasOwn(os.constants.signals, value);
 const isPositiveInt = (value: unknown, max: number): value is number => Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= max;
 
@@ -254,7 +256,7 @@ export const checkServerMessage = (message: Record<string, unknown>): TServerMes
   if (message.op === 'signal') {
     exactKeys(message, ['t', 'id', 'op', 'pid', 'signal', 'group']);
     if (!Number.isSafeInteger(message.pid) || (message.pid as number) <= 1) throw new ProtocolError('bad pid');
-    if (!isSignalName(message.signal)) throw new ProtocolError('bad signal');
+    if (!isAgentSignal(message.signal)) throw new ProtocolError('bad signal');
     if (!isBool(message.group)) throw new ProtocolError('bad group');
     return message as unknown as ISignalWire;
   }

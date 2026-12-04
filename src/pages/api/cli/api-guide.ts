@@ -1338,6 +1338,17 @@ GET /api/cli/watches[?workspaceId=WS]
   "live"|"closed"|"unknown", "ageSeconds", "expiresInSeconds", "failures", "lastError" }] }.
 DELETE /api/cli/watches/<id>
   The owner tab or admin (else 403). 404 watch-not-found (exit 7). Response: { "removed" }.
+GET /api/cli/watches/host
+  Every watch on the host, read only (W1): the admin token, or the Scrum Master (the launch-verified
+  manager tab of the current portfolio selection); any other caller 403 forbidden (exit 3). The Scrum
+  Master reads every workspace's watches, because the cap is host-wide (as the lease register); other
+  SM reads stay within its selection.
+  Response: { "github": { "host", "cap", "tabShare" }, "states": { "live", "holder-gone",
+  "holder-unknown", "past-until" }, "watches": [{ "id", "kind", "target", "until", "workspaceId",
+  "tabId", "github", "createdAt", "lastCheckedAt", "expiresAt", "ageSeconds", "expiresInSeconds",
+  "state", "failures", "lastErrorCode" }] }. No label and no error text. holder-gone: the owner tab is
+  closed, and the next full pass (15 s) ends the watch and frees its slot; holder-unknown: its workspace
+  layout cannot be read, so it is kept; past-until: expired, its notice not yet queued.
 
 Auth waits (ADR-0041): kind "auth", target an AWS profile (stored as "aws-sso:<profile>"), until
 "signed-in", optional "ledgerItem" (a ledger item key). The server reads only that profile's AWS
@@ -2650,6 +2661,12 @@ GET /api/cli/mission-control?workspaceId=WS
   (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
   total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
   "targetTabId", "reason" }.
+  Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
+  receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older
+  server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by
+  close-deleted or a workspace delete, not by its agent: the faces label it "Answered · closed with a record" or
+  "Answered · workspace deleted". Its state stays "cancelled", in the snapshot, the events and the history filter.
+  The same rule serves "closedAs" on each "followedBy" link and "itemClosedAs" on each "autoAnswered" row.
   A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
   only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
   "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
@@ -2808,8 +2825,9 @@ Owner (human session) routes, for the web page and the phone; mutations need the
                                                 decision, whyNow, option labels, descriptions and consequences,
                                                 answer text and thread text. 200 { "schemaVersion": 1, "rows":
                                                 [{ "id", "title", "state", "workspaceId", "workspaceName", "askedAt",
-                                                "answeredAt", "updatedAt", "answerSummary", "replyCount",
-                                                "attachmentCount", "unreadReplies" }], "nextCursor" | null, "total" }
+                                                "answeredAt", "closedAs" (R8, as on the item), "updatedAt",
+                                                "answerSummary", "replyCount", "attachmentCount",
+                                                "unreadReplies" }], "nextCursor" | null, "total" }
   GET  /api/mission-control/items/<id>          the item detail above, without host paths
   POST /api/mission-control/items/<id>/comments { "submissionId", "text", "attachmentIds"? }: the owner's reply
   POST /api/mission-control/items/<id>/comments/<commentId>/resend
@@ -2894,7 +2912,7 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Each snapshot item carries "autoAnswer": { "rule", "ruleVersion", "appliedOptionId", "at",
   "note" }, or null when no rule answered it. The snapshot carries "autoAnswered": [{ "itemId",
   "workspaceId", "runId", "title", "class", "appliedOptionId", "appliedOptionLabel", "at",
-  "note", "itemState" }] for the last 7 days, newest first, at most 100 rows. An absent field
+  "note", "itemState", "itemClosedAs" (R8, as "closedAs" on the item) }] for the last 7 days, newest first, at most 100 rows. An absent field
   means the server does not report it (not available), never 0 and never "no auto-answers"; an
   absent "autoAnswer" on an item reads as null.
 
@@ -3131,7 +3149,7 @@ Question format v2 (ADR-0037):
   (the last item of the chain: follow that one up); another workspace 403 forbidden; an unknown id
   404; followsUp equal to the item's own id, or on attention.updated, 400 invalid-request. Every
   served item carries "followsUp": { "itemId", "title", "answer": { "optionIds", "optionLabels",
-  "text", "at" } } | null and "followedBy": { "itemId", "title", "state" } | null.
+  "text", "at" } } | null and "followedBy": { "itemId", "title", "state", "closedAs" (R8, as on the item) } | null.
 
 POST /api/cli/mission-control/questions/check?workspaceId=WS   { "question": { ... } }
   Any valid token. The events route's question check without the write: 200 { "ok", "formatVersion",

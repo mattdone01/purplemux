@@ -29,7 +29,7 @@ export const HistoryRow = ({ row }: { row: IMissionHistoryRow }) => (
   <li data-history-row={row.id}>
     <Link href={itemPageUrl(row.id)} shallow className="block min-w-0 rounded-lg border p-3 hover:bg-muted/40">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(row.state)}</span>
+        <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(row.state, row.closedAs)}</span>
         <span>{row.workspaceName ?? `workspace ${row.workspaceId} (no longer in the layout)`}</span>
         <span>Asked {aedtTime(row.askedAt)}</span>
         <span>{row.answeredAt === null ? 'Not answered' : `Answered ${aedtTime(row.answeredAt)}`}</span>

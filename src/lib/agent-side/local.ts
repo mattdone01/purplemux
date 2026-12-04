@@ -1,6 +1,7 @@
 import * as cp from 'child_process';
 import * as pty from 'node-pty';
 import { StringDecoder } from 'string_decoder';
+import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
 import { childEnv } from '@/lib/child-env';
 import { agentCwdOf, agentEnvOf, agentHomeCwd, sendAgentSignal } from '@/lib/agent-side/env';
 import type {
@@ -218,4 +219,5 @@ export const LOCAL_AGENT_SIDE: IAgentSide = {
   process: processOf,
   pty: ptyOf,
   signal,
+  files: LOCAL_AGENT_FILES,
 };

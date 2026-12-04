@@ -18,6 +18,7 @@ import type {
   IAgentExecError,
   IAgentExecRequest,
   IAgentExecResult,
+  IAgentFiles,
   IAgentProcess,
   IAgentPty,
   IAgentSide,
@@ -340,9 +341,27 @@ const notYet = (what: string): never => {
   throw codedError('ERUNNERUNSUPPORTED', `${what} through the runner comes with S5d`);
 };
 
+/** Agent files through the runner come with S5c-2: until then each call rejects, and none reaches a local file. */
+const filesNotYet = (): Promise<never> =>
+  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent files through the runner come with S5c-2'));
+
+export const RUNNER_FILES_NOT_YET: IAgentFiles = {
+  read: filesNotYet,
+  write: filesNotYet,
+  stat: filesNotYet,
+  list: filesNotYet,
+  rm: filesNotYet,
+  mkdir: filesNotYet,
+  symlink: filesNotYet,
+  rename: filesNotYet,
+  chmod: filesNotYet,
+  createConfined: filesNotYet,
+};
+
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
+  readonly files: IAgentFiles = RUNNER_FILES_NOT_YET;
   private connection: RunnerConnection | null = null;
 
   /** The connection that serves the calls from now on. */

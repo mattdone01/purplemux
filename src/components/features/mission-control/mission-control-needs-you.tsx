@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { AlertCircle, History, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react';
 import { aedtTime } from '@/components/features/mission-control/board-model';
 import {
+  closedAnswerLabel,
   historyPageUrl,
   itemPageUrl,
   itemStateLabel,
@@ -171,7 +172,7 @@ export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
             <li key={item.id} data-recent-item={item.id}>
               <Link href={itemPageUrl(item.id)} shallow className="block min-w-0 rounded-lg border p-3 hover:bg-muted/40">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(item.state)}</span>
+                  <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(item.state, item.closedAs)}</span>
                   {answerOf(item)?.receipt && (
                     <ReceiptChip label={yourAnswerLabel(
                       { item, answer: answerOf(item), receipt: answerOf(item)?.receipt ?? null, delivery: null },
@@ -220,7 +221,8 @@ const ITEM_STATE_WORDS: Readonly<Record<string, string>> = {
   cancelled: 'cancelled',
 };
 
-const itemStateWords = (state: string): string => (Object.hasOwn(ITEM_STATE_WORDS, state) ? ITEM_STATE_WORDS[state] : 'in a state not in the label map');
+const itemStateWords = (state: string, closedAs?: string | null): string => closedAnswerLabel(state, closedAs)?.toLowerCase()
+  ?? (Object.hasOwn(ITEM_STATE_WORDS, state) ? ITEM_STATE_WORDS[state] : 'in a state not in the label map');
 
 /** `?item=<id>` from the board: the card scrolls into view and is ringed; an item no longer open says so. */
 const FocusNotice = ({ snapshot, focusItemId, open }: { snapshot: IMissionSnapshot; focusItemId: string; open: boolean }) => {
@@ -231,7 +233,7 @@ const FocusNotice = ({ snapshot, focusItemId, open }: { snapshot: IMissionSnapsh
   const item = snapshot.items.find((candidate) => candidate.id === focusItemId);
   return (
     <div role="status" className="space-y-1 rounded-md border border-dashed px-3 py-2 text-sm text-muted-foreground" data-focus-missing={focusItemId}>
-      <p>{item ? `"${item.title}" no longer needs an answer here (${itemStateWords(item.state)}).` : `Item ${focusItemId} is not in this Mission Control snapshot.`}</p>
+      <p>{item ? `"${item.title}" no longer needs an answer here (${itemStateWords(item.state, item.closedAs)}).` : `Item ${focusItemId} is not in this Mission Control snapshot.`}</p>
       {/* An earlier item that a follow-up resolved links to the item that asks again (ADR-0037 amendment D2). */}
       {item && <FollowedByNote item={item} />}
     </div>

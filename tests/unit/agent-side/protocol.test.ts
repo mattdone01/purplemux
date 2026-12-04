@@ -132,6 +132,19 @@ describe('the server\'s frames, as the runner checks them', () => {
     expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal: 'SIGTERM', group: 1 })).toThrow(/bad group/);
     expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal: 'constructor', group: false })).toThrow(/bad signal/);
   });
+
+  it('a signal request takes only the closed set: SIGTERM, SIGKILL, SIGCONT (#140/#141 ruling)', () => {
+    for (const signal of ['SIGTERM', 'SIGKILL', 'SIGCONT']) {
+      expect(checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal, group: false })).toMatchObject({ signal });
+    }
+    for (const signal of ['SIGHUP', 'SIGINT', 'SIGSTOP', 'SIGUSR1', 'SIGQUIT']) {
+      expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal, group: false })).toThrow(/bad signal/);
+    }
+  });
+
+  it('a signal the runner reports (an exit) may be any the kernel knows: a pane ended by SIGHUP is not a lie', () => {
+    expect(checkRunnerMessage({ t: 'res', id: 3, ok: false, err: { message: 'm', signal: 'SIGHUP' } })).toMatchObject({ ok: false });
+  });
 });
 
 describe('the runner\'s frames, as the server checks them', () => {

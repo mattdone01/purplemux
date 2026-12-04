@@ -1,6 +1,6 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
+import { agentSide } from '@/lib/agent-side';
 import { remoteTabEnvFile } from '@/lib/remote-kit';
 import { agentHome } from '@/lib/homes';
 
@@ -27,11 +27,12 @@ export const splitPaneEnv = (env: Record<string, string>): { argv: Record<string
 /** Remove the files older than the limit: a pane that never started leaves its file behind. */
 export const sweepLocalTabEnvFiles = async (dir: string = localTabEnvDir(), now: number = Date.now()): Promise<string[]> => {
   const removed: string[] = [];
-  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  const files = agentSide().files;
+  const names = (await files.list(dir).catch(() => [])).map((entry) => entry.name);
   for (const name of names.filter((n) => n.endsWith('.env'))) {
     const file = path.join(dir, name);
-    const stat = await fs.stat(file).catch(() => null);
-    if (stat && now - stat.mtimeMs >= LOCAL_TAB_ENV_MAX_AGE_MS && (await fs.rm(file, { force: true }).then(() => true, () => false))) {
+    const stat = await files.stat(file).catch(() => null);
+    if (stat && now - stat.mtimeMs >= LOCAL_TAB_ENV_MAX_AGE_MS && (await files.rm(file, { force: true }).then(() => true, () => false))) {
       removed.push(file);
     }
   }
@@ -43,10 +44,11 @@ export const sweepLocalTabEnvFiles = async (dir: string = localTabEnvDir(), now:
  * The name is the session plus a random part, so a restart never reuses the file of a launch still in flight.
  */
 export const writeLocalTabEnvFile = async (session: string, vars: Record<string, string>, dir: string = localTabEnvDir()): Promise<string> => {
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  await fs.chmod(dir, 0o700);
+  const files = agentSide().files;
+  await files.mkdir(dir, { recursive: true, mode: 0o700 });
+  await files.chmod(dir, 0o700);
   await sweepLocalTabEnvFiles(dir);
   const file = path.join(dir, `${session.replace(/[^A-Za-z0-9_-]/g, '_')}-${nanoid(12).replace(/[^A-Za-z0-9_-]/g, '_')}.env`);
-  await fs.writeFile(file, remoteTabEnvFile(vars), { mode: 0o600, flag: 'wx' });
+  await files.write(file, remoteTabEnvFile(vars), { mode: 0o600, exclusive: true });
   return file;
 };
