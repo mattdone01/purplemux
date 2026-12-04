@@ -47,7 +47,21 @@ const TREE_READ_REASONS: ReadonlySet<string> = new Set([
  * (`revalidateHeldCodexRuntime`). It never says that the agent is gone.
  */
 export const CODEX_PROCESS_UNREAD = 'process-identity-unavailable';
-const MAX_PROCESS_TREE_NODES = 128;
+/**
+ * The most processes below a pane that the proof walks (later_codex_unread_proof). A larger tree cannot be decided, so the
+ * proof is unread: it holds nothing. The children come from /proc, read 32 at a time, in one walk of the pane (the
+ * agent's lineage comes from its parents, #208 r1 (2)). Measured 4 Dec 2026 on mdserver1 at load 9, 1 000 processes: the
+ * walk and their argv reads took 200-285 ms (300-410 ms with the second walk this replaced). The #208 review measured
+ * 537-648 ms with two walks at load 21, so about 0.4 s there: a burst of three live hooks, one at a time in the tab's
+ * lock, ends near the 1.5 s deadline (CODEX_HOOK_DEADLINE_MS). It was 128, which a codex that runs a build passed.
+ */
+export const CODEX_MAX_PROCESS_TREE_NODES = 1_024;
+/** How many children lists or argv reads the proof has open at once. */
+const PROCESS_READ_BATCH = 32;
+/** The deadline of a live Codex hook, from the start of the request: the hook script's POST ends at 2 s. */
+export const CODEX_HOOK_DEADLINE_MS = 1_500;
+/** Why a proof is unread when the tree is too large to decide (the `cause` of the result). */
+export const CODEX_PROCESS_TREE_OVER_LIMIT = 'process-tree-over-limit';
 export const CODEX_LAUNCH_PREPARED_TIMEOUT_MS = 60_000;
 export const CODEX_LAUNCH_SUBMITTED_TIMEOUT_MS = 15_000;
 
@@ -85,13 +99,25 @@ export interface ICodexLaunchReceipt {
   childPid: number;
 }
 
+/**
+ * `unread`: the proof could not be read, nothing changed, and the launcher sends the receipt again
+ * (later_codex_unread_proof).
+ */
 export type TCodexLaunchConfirmationResult =
   | { ok: true; state: 'confirmed' | 'duplicate' | 'revalidated'; active: ICodexActiveLaunch }
-  | { ok: false; state: 'not-found' | 'stale' | 'held'; reason: string };
+  | { ok: false; state: 'not-found' | 'stale' | 'held' | 'unread'; reason: string };
 
+/** A failure whose reason is CODEX_PROCESS_UNREAD could not be read; any other reason says that the process is wrong. */
 export type TCodexRuntimeVerification =
   | { ok: true; launcher: ICodexLaunchProcessIdentity; agent: ICodexLaunchProcessIdentity }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; cause?: string };
+
+/**
+ * The generation that hooks of this launch may apply to: an active one, or one held only because a proof could not be
+ * read. A hold for any other reason says that the process was wrong, and it stays until a relaunch.
+ */
+export const isCurrentCodexRuntime = (active: ICodexActiveLaunch | undefined): active is ICodexActiveLaunch =>
+  !!active && (active.phase === 'active' || (active.phase === 'held' && active.heldReason === CODEX_PROCESS_UNREAD));
 
 export type TCodexBootstrapClaimResult =
   | { ok: true; generation: string }
@@ -330,25 +356,71 @@ const identityState = async (identity: ICodexLaunchProcessIdentity): Promise<'al
   return current !== null && sameProcess(current, identity) ? 'alive' : 'gone';
 };
 
-/** Every process below `rootPid`: null past the node bound, `unknown` when the children of one could not be listed. */
-const collectDescendants = async (rootPid: number): Promise<number[] | 'unknown' | null> => {
-  const result: number[] = [];
-  const queue = [rootPid];
-  const seen = new Set(queue);
-  while (queue.length > 0) {
-    const parent = queue.shift()!;
-    const children = await readChildPids(parent);
-    if (children === null) return 'unknown';
-    for (const child of children) {
-      if (seen.has(child)) continue;
-      seen.add(child);
-      result.push(child);
-      if (result.length > MAX_PROCESS_TREE_NODES) return null;
-      queue.push(child);
-    }
+/** `reads` over `items`, at most PROCESS_READ_BATCH at once, in order. */
+const inBatches = async <T, R>(items: readonly T[], read: (item: T) => Promise<R>): Promise<R[]> => {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += PROCESS_READ_BATCH) {
+    results.push(...await Promise.all(items.slice(i, i + PROCESS_READ_BATCH).map(read)));
   }
-  return result;
+  return results;
 };
+
+interface IProcessTree {
+  /** Every process below the root, in the order the walk found them. */
+  pids: number[];
+  /** Each one's parent in this one walk. */
+  parentOf: Map<number, number>;
+}
+
+/**
+ * Every process below `rootPid`, one level at a time, with its parent: `too-large` past CODEX_MAX_PROCESS_TREE_NODES,
+ * `unknown` when the children of one could not be listed.
+ */
+const collectDescendants = async (rootPid: number): Promise<IProcessTree | 'unknown' | 'too-large'> => {
+  const pids: number[] = [];
+  const parentOf = new Map<number, number>();
+  const seen = new Set([rootPid]);
+  let level = [rootPid];
+  while (level.length > 0) {
+    const next: number[] = [];
+    for (const [index, children] of (await inBatches(level, readChildPids)).entries()) {
+      if (children === null) return 'unknown';
+      for (const child of children) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        pids.push(child);
+        parentOf.set(child, level[index]);
+        if (pids.length > CODEX_MAX_PROCESS_TREE_NODES) return 'too-large';
+        next.push(child);
+      }
+    }
+    level = next;
+  }
+  return { pids, parentOf };
+};
+
+/**
+ * The agent and every process below it, from the pane walk's own parents (#208 r1 (2)): no second walk, so a process
+ * that moves between two walks cannot make them disagree.
+ */
+const lineageOf = (tree: IProcessTree, agentPid: number): Set<number> => {
+  const lineage = new Set<number>([agentPid]);
+  const outside = new Set<number>();
+  for (const pid of tree.pids) {
+    const path: number[] = [];
+    let current: number | undefined = pid;
+    while (current !== undefined && !lineage.has(current) && !outside.has(current)) {
+      path.push(current);
+      current = tree.parentOf.get(current);
+    }
+    const into = current !== undefined && lineage.has(current) ? lineage : outside;
+    for (const step of path) into.add(step);
+  }
+  return lineage;
+};
+
+const UNREAD_PROOF = { ok: false, reason: CODEX_PROCESS_UNREAD } as const;
+const OVER_LIMIT_PROOF = { ok: false, reason: CODEX_PROCESS_UNREAD, cause: CODEX_PROCESS_TREE_OVER_LIMIT } as const;
 
 const flagValue = (argv: string[], flag: string): string | null => {
   const indexes = argv.flatMap((value, index) => value === flag ? [index] : []);
@@ -402,15 +474,16 @@ const verifyProcessProofOnce = async (
   if (launcherPid === childPid) return { ok: false, reason: 'invalid-process-identity' };
   const panePid = await getSessionPanePid(tab.sessionName);
   // tmux gives no pid for a pane that is gone and for one it could not read: cannot tell.
-  if (panePid === null) return { ok: false, reason: CODEX_PROCESS_UNREAD };
-  const descendants = await collectDescendants(panePid);
-  if (descendants === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
-  if (!descendants) return { ok: false, reason: 'ambiguous-process-tree' };
+  if (panePid === null) return UNREAD_PROOF;
+  const tree = await collectDescendants(panePid);
+  if (tree === 'unknown') return UNREAD_PROOF;
+  if (tree === 'too-large') return OVER_LIMIT_PROOF;
+  const descendants = tree.pids;
   if (!descendants.includes(launcherPid) || !descendants.includes(childPid)) {
     return { ok: false, reason: 'process-lineage-mismatch' };
   }
   const directChildren = await readChildPids(launcherPid);
-  if (directChildren === null) return { ok: false, reason: CODEX_PROCESS_UNREAD };
+  if (directChildren === null) return UNREAD_PROOF;
   if (!directChildren.includes(childPid)) return { ok: false, reason: 'agent-not-launcher-child' };
 
   const [launcher, agent, launcherArgv, agentArgv] = await Promise.all([
@@ -419,8 +492,9 @@ const verifyProcessProofOnce = async (
     getProcessArgv(launcherPid),
     getProcessArgv(childPid),
   ]);
-  if (!launcher || launcher === 'unknown' || !agent || agent === 'unknown' || !launcherArgv || !agentArgv) {
-    return { ok: false, reason: CODEX_PROCESS_UNREAD };
+  // An empty argv: the process ended between the reads, so this read cannot tell.
+  if (!launcher || launcher === 'unknown' || !agent || agent === 'unknown' || !launcherArgv?.length || !agentArgv?.length) {
+    return UNREAD_PROOF;
   }
   if (!isExpectedLauncher(launcherArgv, pending)) return { ok: false, reason: 'launcher-identity-mismatch' };
   if (!isCodexCli(agentArgv) || !matchesIssuedPolicy(agentArgv, pending)) {
@@ -429,52 +503,60 @@ const verifyProcessProofOnce = async (
   for (const prior of [pending.priorLauncher, pending.priorAgent]) {
     const priorState = prior ? await identityState(prior) : 'gone';
     if (priorState === 'alive') return { ok: false, reason: 'prior-runtime-still-active' };
-    if (priorState === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
+    if (priorState === 'unknown') return UNREAD_PROOF;
   }
 
-  const launcherCandidates: number[] = [];
-  for (const pid of descendants) {
-    const argv = await getProcessArgv(pid);
-    if (argv && argv.length >= 2 && path.resolve(argv[1]) === path.resolve(CODEX_LAUNCHER_SCRIPT)) {
-      launcherCandidates.push(pid);
-    }
+  const agentLineage = lineageOf(tree, childPid);
+  // Each other process of the pane, read once (#200 r1 (5)): the launcher and the agent are read above. A process that
+  // names a launcher, or codex outside the agent's own tree, is wrong, also when another could not be read. One that
+  // could not be read may be either, so the proof cannot tell. An empty argv is a process that ended: no competitor.
+  const others = descendants.filter((pid) => pid !== launcherPid && pid !== childPid);
+  const argvs = await inBatches(others, getProcessArgv);
+  // node (or nodejs) running the launcher script: the same test as isExpectedLauncher's first two (#208 r1 (1)).
+  const isLauncher = (argv: string[]) => argv.length >= 2 && ['node', 'nodejs'].includes(path.basename(argv[0]))
+    && path.resolve(argv[1]) === path.resolve(CODEX_LAUNCHER_SCRIPT);
+  let unread = false;
+  let competingAgent = false;
+  for (const [index, argv] of argvs.entries()) {
+    if (argv === null) unread = true;
+    else if (isLauncher(argv)) return { ok: false, reason: 'competing-launcher-process' };
+    else if (!agentLineage.has(others[index]) && isCodexCli(argv)) competingAgent = true;
   }
-  if (launcherCandidates.length !== 1 || launcherCandidates[0] !== launcherPid) {
-    return { ok: false, reason: 'competing-launcher-process' };
-  }
-  const agentDescendants = await collectDescendants(childPid);
-  if (agentDescendants === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
-  if (!agentDescendants) return { ok: false, reason: 'ambiguous-process-tree' };
-  const agentLineage = new Set([childPid, ...agentDescendants]);
-  for (const pid of descendants) {
-    if (agentLineage.has(pid)) continue;
-    const argv = await getProcessArgv(pid);
-    if (argv && isCodexCli(argv)) return { ok: false, reason: 'competing-agent-process' };
-  }
+  if (competingAgent) return { ok: false, reason: 'competing-agent-process' };
+  if (unread) return UNREAD_PROOF;
   return { ok: true, launcher, agent };
 };
 
+/**
+ * The proof, asked again: an unread one up to PROCESS_PROOF_ATTEMPTS times, 40 ms apart, never past `deadline` (a
+ * `performance.now()` time). A wrong tree is read once more, which is not counted. A tree over the limit is not asked
+ * again: its size does not change in 40 ms.
+ */
 const verifyProcessProof = async (
   tab: ITab,
   pending: ICodexPendingLaunch,
   launcherPid: number,
   childPid: number,
+  deadline?: number,
 ): Promise<TCodexRuntimeVerification> => {
-  let result: TCodexRuntimeVerification = { ok: false, reason: CODEX_PROCESS_UNREAD };
   let treeReread = false;
-  for (let attempt = 0; attempt < PROCESS_PROOF_ATTEMPTS; attempt += 1) {
-    result = await verifyProcessProofOnce(tab, pending, launcherPid, childPid);
+  let unreadAttempts = 0;
+  for (;;) {
+    const began = performance.now();
+    const result = await verifyProcessProofOnce(tab, pending, launcherPid, childPid);
+    const took = performance.now() - began;
     if (result.ok) return result;
     if (TREE_READ_REASONS.has(result.reason) && !treeReread) {
       treeReread = true;
       continue;
     }
-    if (result.reason !== CODEX_PROCESS_UNREAD) return result;
-    if (attempt + 1 < PROCESS_PROOF_ATTEMPTS) {
-      await new Promise<void>((resolve) => setTimeout(resolve, PROCESS_PROOF_RETRY_MS));
-    }
+    if (result.reason !== CODEX_PROCESS_UNREAD || result.cause) return result;
+    unreadAttempts += 1;
+    // One more attempt takes about as long as the last one (#208 r1 (3)): none that would end past the deadline.
+    const late = deadline !== undefined && performance.now() + PROCESS_PROOF_RETRY_MS + took >= deadline;
+    if (unreadAttempts >= PROCESS_PROOF_ATTEMPTS || late) return result;
+    await new Promise<void>((resolve) => setTimeout(resolve, PROCESS_PROOF_RETRY_MS));
   }
-  return result;
 };
 
 const pendingFromActive = (active: ICodexActiveLaunch): ICodexPendingLaunch => ({
@@ -492,19 +574,21 @@ const pendingFromActive = (active: ICodexActiveLaunch): ICodexPendingLaunch => (
   submittedAt: active.confirmedAt,
 });
 
-export const verifyCodexActiveRuntime = async (tab: ITab): Promise<TCodexRuntimeVerification> => {
+/** The proof of the tab's current generation (`isCurrentCodexRuntime`). It changes nothing: `settleCodexActiveProof` does. */
+export const verifyCodexActiveRuntime = async (tab: ITab, deadline?: number): Promise<TCodexRuntimeVerification> => {
   const active = tab.codexLaunchRuntime?.active;
-  if (!active || active.phase !== 'active' || tab.codexLaunchRuntime?.pending) {
+  if (!isCurrentCodexRuntime(active) || tab.codexLaunchRuntime?.pending) {
     return { ok: false, reason: 'launch-runtime-unavailable' };
   }
-  return verifyRecordedCodexRuntime(tab, active);
+  return verifyRecordedCodexRuntime(tab, active, deadline);
 };
 
 const verifyRecordedCodexRuntime = async (
   tab: ITab,
   active: ICodexActiveLaunch,
+  deadline?: number,
 ): Promise<TCodexRuntimeVerification> => {
-  const proof = await verifyProcessProof(tab, pendingFromActive(active), active.launcher.pid, active.agent.pid);
+  const proof = await verifyProcessProof(tab, pendingFromActive(active), active.launcher.pid, active.agent.pid, deadline);
   if (!proof.ok) return proof;
   if (!sameProcess(proof.launcher, active.launcher) || !sameProcess(proof.agent, active.agent)) {
     return { ok: false, reason: 'process-identity-replaced' };
@@ -568,7 +652,11 @@ const revalidateHeldCodexRuntime = async (
     return { ok: false, state: 'held', reason: 'launch-policy-changed' };
   }
   const proof = await verifyRecordedCodexRuntime(tab, snapshot.active);
-  if (!proof.ok) return { ok: false, state: 'held', reason: proof.reason };
+  if (!proof.ok) {
+    if (proof.reason === CODEX_PROCESS_UNREAD) return { ok: false, state: 'unread', reason: proof.reason };
+    await holdCodexActiveGeneration(receipt.workspaceId, receipt.tabId, receipt.generation, proof.reason);
+    return { ok: false, state: 'held', reason: proof.reason };
+  }
 
   const committed = await mutateTabAtomically(receipt.workspaceId, receipt.tabId, (current) => {
     const currentActive = current.codexLaunchRuntime?.active;
@@ -588,15 +676,49 @@ const revalidateHeldCodexRuntime = async (
   return { ok: true, state: 'revalidated', active: committed.value };
 };
 
+/**
+ * What a proof of `snapshot` (the tab's current generation, read before the proof) changes. Good: a hold for an unread
+ * proof is cleared, only when it is still the hold (`generation-not-active` when the generation changed or a wrong-process
+ * hold came meanwhile). Unread: nothing. Wrong: the generation is held.
+ */
+export const settleCodexActiveProof = async (
+  workspaceId: string,
+  tabId: string,
+  snapshot: ICodexActiveLaunch,
+  proof: TCodexRuntimeVerification,
+): Promise<{ ok: true } | { ok: false; reason: string; cause?: string }> => {
+  if (!proof.ok) {
+    await holdCodexActiveGeneration(workspaceId, tabId, snapshot.generation, proof.reason);
+    return proof;
+  }
+  if (snapshot.phase === 'active') return { ok: true };
+  const cleared = await mutateTabAtomically(workspaceId, tabId, (tab) => {
+    const active = tab.codexLaunchRuntime?.active;
+    if (tab.codexLaunchRuntime?.pending || active?.generation !== snapshot.generation || !isCurrentCodexRuntime(active)) {
+      return { changed: false, value: false };
+    }
+    if (active.phase === 'active') return { changed: false, value: true };
+    active.phase = 'active';
+    delete active.heldReason;
+    return { changed: true, value: true };
+  });
+  return cleared.found && cleared.value ? { ok: true } : { ok: false, reason: 'generation-not-active' };
+};
+
+/**
+ * Hold `generation` for a proof that found the wrong process. A hold for an unread proof is replaced, so a later good
+ * proof cannot clear it; any other hold stays as it is. An unread proof holds nothing (later_codex_unread_proof).
+ */
 export const holdCodexActiveGeneration = async (
   workspaceId: string,
   tabId: string,
   generation: string,
   reason: string,
 ): Promise<void> => {
+  if (reason === CODEX_PROCESS_UNREAD) return;
   await mutateTabAtomically(workspaceId, tabId, (tab) => {
     const active = tab.codexLaunchRuntime?.active;
-    if (!active || active.generation !== generation || active.phase === 'held') {
+    if (!isCurrentCodexRuntime(active) || active.generation !== generation) {
       return { changed: false, value: undefined };
     }
     active.phase = 'held';
@@ -620,6 +742,7 @@ export const confirmCodexLaunchReceiptLocked = async (
     if (active.phase === 'held') return revalidateHeldCodexRuntime(receipt, tab, active);
     const proof = await verifyCodexActiveRuntime(tab);
     if (proof.ok) return { ok: true, state: 'duplicate', active };
+    if (proof.reason === CODEX_PROCESS_UNREAD) return { ok: false, state: 'unread', reason: proof.reason };
     await holdCodexActiveGeneration(receipt.workspaceId, receipt.tabId, receipt.generation, proof.reason);
     return { ok: false, state: 'held', reason: proof.reason };
   }
@@ -633,6 +756,8 @@ export const confirmCodexLaunchReceiptLocked = async (
   }
 
   const proof = await verifyProcessProof(tab, pending, receipt.launcherPid, receipt.childPid);
+  // Unread: the launch stays submitted, and the launcher sends the receipt again (later_codex_unread_proof).
+  if (!proof.ok && proof.reason === CODEX_PROCESS_UNREAD) return { ok: false, state: 'unread', reason: proof.reason };
   if (!proof.ok) {
     await holdCodexLaunchLocked(receipt.workspaceId, receipt.tabId, receipt.generation, proof.reason);
     return { ok: false, state: 'held', reason: proof.reason };
@@ -723,32 +848,58 @@ export interface IValidatedCodexHookGeneration {
 }
 
 /**
- * The gate of a live Codex hook: the generation is the tab's active one and
- * the process tree running now proves it; a failed proof holds the generation.
+ * The gate of a live Codex hook: the generation is the tab's current one (`isCurrentCodexRuntime`) and the process tree
+ * running now proves it. The proof settles as `settleCodexActiveProof` says: a wrong process holds the generation, an
+ * unread proof changes nothing, and a good one clears a hold for an unread proof.
+ *
+ * `deadline` (a `performance.now()` time) bounds the wait for the lock and the proof. Past it the answer is unread and the
+ * request is abandoned: if it still waits for the lock, it runs no proof; a proof that ends later still settles (a wrong
+ * process still holds), but `work` does not run. Once `work` started, its answer is the gate's, however long it takes.
  */
 export const withValidatedCodexHookGeneration = async <T>(
   sessionName: string,
   generation: string | null | undefined,
   work: (identity: IValidatedCodexHookGeneration) => Promise<T> | T,
-): Promise<{ ok: true; value: T } | { ok: false; reason: string }> => {
+  deadline?: number,
+): Promise<{ ok: true; value: T } | { ok: false; reason: string; cause?: string }> => {
   if (!generation) return { ok: false, reason: 'generation-required' };
   const parsed = (await import('@/lib/layout-store')).parseSessionName(sessionName);
   if (!parsed) return { ok: false, reason: 'invalid-session-name' };
-  return withCodexTargetLock(parsed.wsId, parsed.tabId, async () => {
+  let abandoned = false;
+  let started = false;
+  const gated = withCodexTargetLock(parsed.wsId, parsed.tabId, async () => {
+    if (abandoned) return UNREAD_PROOF;
     const found = await findTab(parsed.wsId, parsed.tabId);
+    // The read of the tab can be slow: a request that gave up meanwhile runs no proof (#208 r1 (3)).
+    if (abandoned) return UNREAD_PROOF;
     const active = found?.tab.codexLaunchRuntime?.active;
-    if (!found || !active || active.generation !== generation || active.phase !== 'active'
+    if (!found || !isCurrentCodexRuntime(active) || active.generation !== generation
       || found.tab.codexLaunchRuntime?.pending || active.sessionName !== sessionName) {
-      return { ok: false, reason: 'generation-not-active' };
+      return { ok: false as const, reason: 'generation-not-active' };
     }
-    const proof = await verifyCodexActiveRuntime(found.tab);
-    if (!proof.ok) {
-      await holdCodexActiveGeneration(parsed.wsId, parsed.tabId, generation, proof.reason);
-      return { ok: false, reason: proof.reason };
-    }
+    const proof = await verifyCodexActiveRuntime(found.tab, deadline);
+    const settled = await settleCodexActiveProof(parsed.wsId, parsed.tabId, active, proof);
+    if (!settled.ok) return settled;
+    // The check and the start of `work` share one turn of the event loop, so the deadline cannot pass between them.
+    if (abandoned) return UNREAD_PROOF;
+    started = true;
     const value = await work({ workspaceId: parsed.wsId, tabId: parsed.tabId, generation });
-    return { ok: true, value };
+    return { ok: true as const, value };
   });
+  if (deadline === undefined) return gated;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<typeof UNREAD_PROOF>((resolve) => {
+    timer = setTimeout(() => {
+      if (started) return;
+      abandoned = true;
+      resolve(UNREAD_PROOF);
+    }, Math.max(0, deadline - performance.now()));
+  });
+  try {
+    return await Promise.race([gated, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 };
 
 /** What a replayed hook's work may return: anything but a promise, so check and work share one event-loop turn. */
@@ -790,7 +941,8 @@ export const withReplayedCodexHookGeneration = async <T extends TSyncReplayValue
   if (!parsed) return { ok: false, reason: 'invalid-session-name' };
   const found = await findTab(parsed.wsId, parsed.tabId);
   const active = found?.tab.codexLaunchRuntime?.active;
-  if (!found || !active || active.generation !== generation || active.phase !== 'active'
+  // A generation held only for an unread proof is still current; the replay never clears that hold (it runs no proof).
+  if (!found || !isCurrentCodexRuntime(active) || active.generation !== generation
     || found.tab.codexLaunchRuntime?.pending || active.sessionName !== sessionName) {
     return { ok: false, reason: 'generation-not-active' };
   }

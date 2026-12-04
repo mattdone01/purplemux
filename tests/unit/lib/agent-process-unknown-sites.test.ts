@@ -42,7 +42,7 @@ const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string
   },
   'src/lib/providers/codex/launch-lifecycle.ts': {
     names: { processState: 2, readChildPids: 3 },
-    onUnknown: 'process-identity-unavailable: asked again, then held, and a held generation can be proven later',
+    onUnknown: 'process-identity-unavailable: asked again until the deadline, then 503 and no hold (later_codex_unread_proof)',
   },
   'src/lib/providers/codex/model-observation.ts': { names: { agentRunState: 1 }, onUnknown: 'runtime-unavailable, whose status is unknown' },
   'src/lib/status-manager.ts': { names: { agentRunState: 1 }, onUnknown: 'null: the poll keeps the state, the session and the transcript, warns once, and nothing is typed over a shell' },
