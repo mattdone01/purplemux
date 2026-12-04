@@ -6,6 +6,7 @@ import type { IAgentFiles } from '@/lib/agent-side/types';
 import type { IAgentProvider } from '@/lib/providers/types';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // S5b2-2d (claude sessions): the status manager asks whether a tab's transcript is there through the agent side. An
 // absent one lets the next way look; one the side cannot read is unknown, so no other transcript stands in for it.
@@ -113,7 +114,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  await fs.rm(mockHome.value, { recursive: true, force: true });
+  await removeTempHome(mockHome.value);
 });
 
 describe('readTabMetadata: the persisted transcript', () => {
