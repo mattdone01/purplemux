@@ -2,7 +2,9 @@ import os from 'os';
 import path from 'path';
 import { fileRequestError, isAgentPath, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
-import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR } from '@/lib/agent-side/types';
+import {
+  AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR, AGENT_UNKNOWN_CODE,
+} from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -488,7 +490,12 @@ export interface IWireError {
   code?: number | string | null;
   signal?: NodeJS.Signals | null;
   killed?: boolean;
+  /** Set by this server's decoder only, never on the wire: the runner's own code when `code` is AGENT_UNKNOWN_CODE. */
+  runnerCode?: string;
 }
+
+/** The fields of a runner's error that an Error built from it carries besides its message and code. */
+export const runnerCodeOf = (wire: IWireError): { runnerCode?: string } => (wire.runnerCode === undefined ? {} : { runnerCode: wire.runnerCode });
 
 export type TRunnerMessage =
   | { t: 'hello'; v: number }
@@ -517,6 +524,12 @@ export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
   AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR,
 ]);
 
+/**
+ * The shape of a code a newer runner may send that this server does not know: a word of letters, digits, '-' and '_'
+ * that starts with a letter, never a path. A code in no such shape is still a lie.
+ */
+const UNKNOWN_CODE_SHAPE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
 /** A `code` the protocol carries. */
 export const isWireErrorCode = (code: unknown): code is number | string =>
   Number.isSafeInteger(code) || (isString(code) && (ERROR_CODE.test(code) || FILE_ERROR_CODES.has(code)));
@@ -526,11 +539,13 @@ const checkWireError = (value: unknown): IWireError => {
   exactKeys(value, ['message'], ['code', 'signal', 'killed']);
   if (!isString(value.message) || value.message.length > MAX_ERROR_MESSAGE) throw new ProtocolError('bad err.message');
   const { code, signal, killed } = value;
-  if (code !== undefined && code !== null && !isWireErrorCode(code)) {
-    throw new ProtocolError('bad err.code');
-  }
+  const known = code === undefined || code === null || isWireErrorCode(code);
+  if (!known && !(isString(code) && UNKNOWN_CODE_SHAPE.test(code))) throw new ProtocolError('bad err.code');
   if (signal !== undefined && signal !== null && !isSignalName(signal)) throw new ProtocolError('bad err.signal');
   if (killed !== undefined && !isBool(killed)) throw new ProtocolError('bad err.killed');
+  // A code a newer runner knows and this server does not (later_wire_code_skew): the call fails with a generic error
+  // that carries the runner's code, and the connection stays.
+  if (!known) return { ...(value as unknown as IWireError), code: AGENT_UNKNOWN_CODE, runnerCode: code as string };
   return value as unknown as IWireError;
 };
 
