@@ -23,6 +23,7 @@ import useWorkspaceStore from '@/hooks/use-workspace-store';
 import { patchWorkspaceOrchestration } from '@/lib/orchestration-client';
 import GrantBadge from '@/components/features/workspace/grant-badge';
 import { requestTabRestart } from '@/lib/tab-restart-client';
+import { forgetPendingRestart } from '@/lib/waiting-agent-restarts';
 
 interface IPaneTabItemProps {
   tab: ITab;
@@ -116,6 +117,8 @@ const PaneTabItem = ({
     const outcome = await requestTabRestart(wsId, tab.id, { clear, interrupt });
     setRestarting(false);
     if (outcome.ok) {
+      // The pane may show another tab: then no terminal of this one closes with 4002 (#195 r3 (1)).
+      forgetPendingRestart(tab.id);
       toast.success(outcome.answer.resumed ? t('tabRestarted') : t('tabRestartedFresh'));
     } else if (outcome.code === 'tab-busy') {
       setBusyRestart({ clear });

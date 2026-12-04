@@ -6,6 +6,7 @@ import type { IPermissionRequest } from '@/types/codex-permission';
 import type { ISessionMetaData } from '@/hooks/use-session-meta';
 import { deriveAgentCliState } from '@/lib/agent-state-transition';
 import { providerIdForPanelType } from '@/lib/agent-panel-types';
+import { expirePendingRestart, forgetPendingRestart } from '@/lib/waiting-agent-restarts';
 
 export type TSessionView = 'session-list' | 'check' | 'timeline';
 
@@ -123,7 +124,12 @@ const preserveDetectedAgentFields = (
   };
 };
 
-const useTabStore = create<ITabStore>((set) => ({
+/** A session that began after the tab's last known event: a command that waits for the tab's shell is not typed any more. */
+const expireRestartOfNewSession = (tabId: string, knownSeq: number | undefined, event: ILastEvent | null | undefined): void => {
+  if (event?.name === 'session-start' && knownSeq !== undefined && event.seq > knownSeq) expirePendingRestart(tabId);
+};
+
+const useTabStore = create<ITabStore>((set, get) => ({
   tabs: {},
   tabOrders: {},
   statusWsConnected: false,
@@ -139,11 +145,13 @@ const useTabStore = create<ITabStore>((set) => ({
       return { tabs: { ...state.tabs, [tabId]: merged } };
     }),
 
-  removeTab: (tabId) =>
+  removeTab: (tabId) => {
+    forgetPendingRestart(tabId);
     set((state) => {
       const { [tabId]: _removed, ...rest } = state.tabs;
       return { tabs: rest };
-    }),
+    });
+  },
 
   setTerminalConnected: (tabId, connected) =>
     set((state) => {
@@ -290,7 +298,8 @@ const useTabStore = create<ITabStore>((set) => ({
   setStatusWsConnected: (connected) => set({ statusWsConnected: connected }),
 
   // 서버 경로: 초기 sync. 최근 로컬 업데이트된 탭은 로컬 전용 필드만 보존하고 서버 상태는 반영
-  syncAllFromServer: (serverTabs) =>
+  syncAllFromServer: (serverTabs) => {
+    for (const [tabId, entry] of Object.entries(serverTabs)) expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, entry.lastEvent);
     set((state) => {
       const now = Date.now();
       const next: Record<string, ITabState> = {};
@@ -316,9 +325,12 @@ const useTabStore = create<ITabStore>((set) => ({
         }
       }
       return { tabs: next };
-    }),
+    });
+  },
 
-  updateFromServer: (tabId, update) =>
+  updateFromServer: (tabId, update) => {
+    if (update.cliState === null) forgetPendingRestart(tabId);
+    else expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, update.lastEvent);
     set((state) => {
       if (update.cliState === null) {
         const { [tabId]: _removed, ...rest } = state.tabs;
@@ -348,9 +360,11 @@ const useTabStore = create<ITabStore>((set) => ({
           [tabId]: { ...DEFAULT_TAB_STATE, cliState: update.cliState, workspaceId: update.workspaceId, tabName: update.tabName, panelType: update.panelType, terminalStatus: update.terminalStatus, listeningPorts: update.listeningPorts, currentProcess: update.currentProcess, agentProviderId: update.agentProviderId, agentSessionId: update.agentSessionId, agentSummary: update.agentSummary, lastUserMessage: update.lastUserMessage, lastAssistantMessage: update.lastAssistantMessage, readyForReviewAt: update.readyForReviewAt, busySince: update.busySince, dismissedAt: update.dismissedAt, compactingSince: update.compactingSince, permissionRequest: update.permissionRequest, lastEvent: update.lastEvent, eventSeq: update.eventSeq, sessionView: syncSessionView(DEFAULT_TAB_STATE.sessionView, update.cliState) },
         },
       };
-    }),
+    });
+  },
 
-  applyHookEvent: (tabId, event) =>
+  applyHookEvent: (tabId, event) => {
+    expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq ?? 0, event);
     set((state) => {
       const prev = state.tabs[tabId];
       if (!prev) return state;
@@ -369,7 +383,8 @@ const useTabStore = create<ITabStore>((set) => ({
             : prev.permissionRequest,
         }),
       };
-    }),
+    });
+  },
 }));
 
 
