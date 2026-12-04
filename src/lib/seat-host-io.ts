@@ -7,8 +7,15 @@ import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoi
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
 import { randomBytes } from 'crypto';
 import { agentSide } from '@/lib/agent-side';
-import { openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
-import { handoffCreateRule, handoffRefusal, isHandoffDescriptorAllowed, isLocalHandoffAllowed } from '@/lib/handoff-path';
+import { agentRealOfDeepest } from '@/lib/agent-real-path';
+import { AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
+import { PathConfinementError } from '@/lib/confine';
+import { handoffCreateRule, handoffReadRule, handoffRefusal, handoffRoots, isLocalHandoffAllowed } from '@/lib/handoff-path';
+import { agentUid, agentUserRefusal } from '@/lib/job-file-policy';
+import { AgentHomeError } from '@/lib/homes';
+import { failureCode } from '@/lib/transcript-source';
+import { couldNotRun } from '@/lib/worker-event-validators';
+import { isSideEagain } from '@/lib/agent-side/server-made';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -22,13 +29,43 @@ const MAX_FILE_BYTES = 1024 * 1024;
 
 export const checkpointCopyPath = (handoffPath: string): string => `${handoffPath}.checkpoint.json`;
 
-/** The checker's own size refusal (`handoff-check.ts`), for a remote file too long to read whole. */
+/** The checker's own size refusal (`handoff-check.ts`), for a file too long to read whole: over `cap` bytes. */
 export class HandoffTooLarge extends HandoffRefused {
-  constructor() {
-    super(`size over ${MAX_FILE_BYTES} bytes (expected at most ${HANDOFF_MAX_BYTES}, 12 KB)`);
+  constructor(cap: number = MAX_FILE_BYTES) {
+    super(`size over ${cap} bytes (expected at most ${HANDOFF_MAX_BYTES}, 12 KB)`);
     this.name = 'HandoffTooLarge';
   }
 }
+
+/**
+ * A seat's call on this host's agent side (S5b2-2d part 7c-4). A call that could not run (the side is down, busy or
+ * late: `couldNotRun`) is this host not answering, as ssh failing is for a remote seat: `SeatHostUnreachable`, and the
+ * rotation waits. Without it the rotation would read a failed check, and `placeCheckpoint` would write the handoff again.
+ * An EAGAIN that the side answered for one file (`isSideEagain`, #217 r2 (2)) is that file's answer and goes to the
+ * caller: only an EAGAIN that this server made (a full runner queue) is the host not answering.
+ */
+export const onAgentSide = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run();
+  } catch (err) {
+    if (couldNotRun(err) && !isSideEagain(err)) throw new SeatHostUnreachable(`the agent side on this host did not answer for ${what} (${failureCode(err)})`);
+    throw err;
+  }
+};
+
+/**
+ * The roots of a seat's handoff (`handoffRoots`), for the rotation. A local seat's are real paths from the agent side:
+ * a side that does not answer is `SeatHostUnreachable` (`onAgentSide`), so the rotation waits. A PMUX_AGENT_USER that
+ * names no user is an `AgentHomeError` with its reason before the side is asked (#217 r1 (4)): the seats folder is in
+ * that user's home, so no root can be named.
+ */
+export const seatHandoffRoots = async (
+  workspaceId: string, cwd: string | null, directories: readonly string[], remote: boolean,
+): Promise<string[]> => {
+  const unknownUser = await agentUserRefusal();
+  if (unknownUser !== null) throw new AgentHomeError(unknownUser);
+  return onAgentSide(`the handoff roots in ${workspaceId}`, () => handoffRoots(workspaceId, cwd, directories, remote));
+};
 
 const MAX_BUFFER = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
 
@@ -85,19 +122,31 @@ const unreachable = (host: string, err: unknown): SeatHostUnreachable =>
 
 export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   /**
-   * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. On this host
-   * the file is opened through `openChecked` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
-   * be a regular file that `isHandoffDescriptorAllowed` (the roots, the denied folders and the owner rule of a job file),
-   * so a link or a swapped folder never brings another file's text into the seat.
+   * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails or this host's
+   * agent side does not answer. On this host the agent side reads the file as the agents' user (S5b2-2d part 7c-4), in
+   * one tail of at most AGENT_TAIL_MAX_BYTES from the start: a file over that size is `HandoffTooLarge`, as the checker
+   * refuses over 12 KB anyway. A file that got shorter during the read is read once more; short again, it is
+   * `HandoffRefused` ("the file changed during the read"), never too large (#217 r1 (3)). The real path must pass the seat's `roots` and the denied folders first (S10 review r1 F1), and
+   * the side judges the OPENED descriptor by the same rule (`handoffReadRule`) and never follows a link in the last part,
+   * so a link or a swapped folder never brings another file's text into the seat. A PMUX_AGENT_USER that names no user
+   * refuses the read before the agent side is asked.
    */
   const readFile = async (host: string | null, file: string, roots: readonly string[]): Promise<string> => {
     if (!host) {
-      const { handle } = await openChecked(file, (realPath, stat) => isHandoffDescriptorAllowed(realPath, stat, roots), roots[0] ?? '');
-      try {
-        return decode(await handle.readFile());
-      } finally {
-        await handle.close();
-      }
+      if (!path.isAbsolute(file) || (await agentUid()) === null) throw new PathConfinementError('outside-root', roots[0] ?? '');
+      const target = path.resolve(/* turbopackIgnore: true */ file);
+      return onAgentSide(target, async () => {
+        const rule = await handoffReadRule(await agentRealOfDeepest(target), roots);
+        if (!rule) throw new PathConfinementError('outside-root', roots[0] ?? '');
+        const readWhole = () => agentSide().files.tail(target, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
+        let read = await readWhole();
+        if (read.size > AGENT_TAIL_MAX_BYTES) throw new HandoffTooLarge(AGENT_TAIL_MAX_BYTES);
+        // A file that got shorter during the read (#217 r1 (3)) is read once more; short again, it is no handoff yet.
+        if (read.end < read.size) read = await readWhole();
+        if (read.size > AGENT_TAIL_MAX_BYTES) throw new HandoffTooLarge(AGENT_TAIL_MAX_BYTES);
+        if (read.end < read.size) throw new HandoffRefused('the file changed during the read');
+        return decode(read.data);
+      });
     }
     // A remote file is judged on its normalized path: the server cannot resolve links on the other host.
     if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
@@ -117,26 +166,31 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
 
   /**
    * Written whole or not at all: a temporary file beside it, then a rename. On this host the file must pass
-   * `isLocalHandoffAllowed` on real paths before the folder is made (S10 review r1 F1). The temporary file has a random
-   * name and is made by the agent side's `createConfined` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass
-   * the same rule (`handoffCreateRule`) before a byte is written (r2 B). The rename replaces a link in the last part, never follows it.
+   * `isLocalHandoffAllowed` on real paths before the folder is made (S10 review r1 F1); the real path of its folder is the
+   * agents' user's (S5b2-2d part 7c-4). The temporary file has a random name and is made by the agent side's
+   * `createConfined` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass the same rule (`handoffCreateRule`)
+   * before a byte is written (r2 B). The rename replaces a link in the last part, never follows it. An agent side that
+   * does not answer is `SeatHostUnreachable` (`onAgentSide`).
    */
   const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
-      const folder = path.dirname(file);
-      const realTarget = path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file));
-      if (!path.isAbsolute(file) || !(await isLocalHandoffAllowed(realTarget, roots))) throw new PathConfinementError('outside-root', roots[0] ?? '');
-      const files = agentSide().files;
-      await files.mkdir(folder, { recursive: true });
-      const temporary = path.join(/* turbopackIgnore: true */ folder, `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
-      await files.createConfined(temporary, content, await handoffCreateRule(roots));
-      try {
-        await files.rename(temporary, file);
-      } catch (err) {
-        await files.rm(temporary, { force: true }).catch(() => undefined);
-        throw err;
-      }
-      return;
+      if (!path.isAbsolute(file)) throw new PathConfinementError('outside-root', roots[0] ?? '');
+      const target = path.resolve(/* turbopackIgnore: true */ file);
+      return onAgentSide(target, async () => {
+        const folder = path.dirname(target);
+        const realTarget = path.join(/* turbopackIgnore: true */ await agentRealOfDeepest(folder), path.basename(target));
+        if (!(await isLocalHandoffAllowed(realTarget, roots))) throw new PathConfinementError('outside-root', roots[0] ?? '');
+        const files = agentSide().files;
+        await files.mkdir(folder, { recursive: true });
+        const temporary = path.join(/* turbopackIgnore: true */ folder, `.${path.basename(target)}.${randomBytes(8).toString('hex')}.tmp`);
+        await files.createConfined(temporary, content, await handoffCreateRule(roots));
+        try {
+          await files.rename(temporary, target);
+        } catch (err) {
+          await files.rm(temporary, { force: true }).catch(() => undefined);
+          throw err;
+        }
+      });
     }
     if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
     const target = shQuote(file);

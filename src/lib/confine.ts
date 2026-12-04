@@ -237,10 +237,18 @@ export const createChecked = async (
   throw new PathConfinementError('symlink-escape', root);
 };
 
-/** The real path of each root that exists; a root that cannot be resolved holds nothing. */
-const realRoots = async (roots: readonly string[]): Promise<string[]> =>
-  (await Promise.all(roots.map((root) => fsp.realpath(path.resolve(/* turbopackIgnore: true */ root)).catch(() => null))))
-    .filter((root): root is string => root !== null);
+/**
+ * The real path of each root that exists; a root that cannot be resolved holds nothing. One at a time: on the agent side
+ * one file call holds at most one pool thread (the runner's mount lanes, #219 r1 (2)).
+ */
+const realRoots = async (roots: readonly string[]): Promise<string[]> => {
+  const out: string[] = [];
+  for (const root of roots) {
+    const real = await fsp.realpath(path.resolve(/* turbopackIgnore: true */ root)).catch(() => null);
+    if (real !== null) out.push(real);
+  }
+  return out;
+};
 
 /** `openChecked` with the rule every root-confined site uses: the descriptor's real path is strictly inside a root. */
 export const openVerified = async (roots: readonly string[], file: unknown): Promise<IVerifiedFile> => {

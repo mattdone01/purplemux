@@ -19,7 +19,6 @@ import {
   MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
   MAX_FINDS,
-  MAX_PROCESS_TAILS,
   MAX_PROCS,
   MAX_TAILS,
   PROTOCOL_VERSION,
@@ -41,6 +40,7 @@ import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/li
 import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
+import { FsLanes, lanedSide } from '@/lib/agent-side/runner-fs-lanes';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 import { realOrSelf } from '@/lib/homes';
 
@@ -71,6 +71,13 @@ export interface IRunnerSessionOptions {
    * F4, as #164 r1 L1). startRunner gives every session the same one; a session with none counts alone.
    */
   tailBudget?: IRunnerTailBudget;
+  /**
+   * The mount lanes of this process (runner-fs-lanes.ts): a file call or a tail on a mount that hangs holds a pool
+   * thread after its session ends, so startRunner gives every session the same one. A session with none has its own.
+   */
+  lanes?: FsLanes;
+  /** The most tails in flight in this process: the tails row of runner-budgets.ts, scaled to the pool it started with. */
+  tailLimit?: number;
   /**
    * The `proc` reads and the `procFind` scans this process runs, across its sessions: a read that hangs on a process
    * in D state keeps its pool thread after its session ends (later_runner_proc). startRunner gives every session the
@@ -145,7 +152,11 @@ const bytesOf = (value: string | Buffer | undefined): Buffer =>
  */
 export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOptions): Promise<void> =>
   new Promise((resolve) => {
-    const side = options.side ?? LOCAL_AGENT_SIDE;
+    // Every call that runs on the threadpool goes through the mount lanes; exec, processes, terminals and signals do not.
+    const lanes = options.lanes ?? new FsLanes({ budgets: RUNNER_THREAD_BUDGETS, log: options.log });
+    const tailLimit = options.tailLimit ?? RUNNER_THREAD_BUDGETS.tails;
+    const rawSide = options.side ?? LOCAL_AGENT_SIDE;
+    const side = lanedSide(rawSide, lanes);
     const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
     const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
     const reader = new FrameReader();
@@ -201,7 +212,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         encoding: request.encoding,
       };
       // This process's own side runs the bounded exec (a group kill); a side given by a test is answered for.
-      const run = options.side ? side.exec(exec) : execBounded(exec, killGraceMs);
+      const run = options.side ? rawSide.exec(exec) : execBounded(exec, killGraceMs);
       try {
         const { stdout, stderr } = await answerBy(run, request.timeoutMs + killGraceMs + ANSWER_SLACK_MS);
         sendOutput(request.id, 1, bytesOf(stdout));
@@ -284,7 +295,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 
     /** The tails this session reads now (S5c-4): the server sends at most MAX_TAILS; one more breaks the protocol. */
     const tails = new Set<number>();
-    /** The tails this process reads now, in every session: past MAX_PROCESS_TAILS, a tail is refused, never the connection. */
+    /** The tails this process reads now, in every session: past `tailLimit`, a tail is refused, never the connection. */
     const tailBudget = options.tailBudget ?? { held: 0 };
     /** The real path of this runner's home: the one `linkHome` it reads with. */
     const ownHome = realOrSelf(options.home ?? os.homedir());
@@ -297,9 +308,9 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         send({ t: 'res', id: request.id, ok: false, err: { message: 'the rule\'s linkHome is not this runner\'s home', code: 'EINVAL' } });
         return;
       }
-      if (tailBudget.held >= MAX_PROCESS_TAILS) {
-        options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: MAX_PROCESS_TAILS });
-        const message = `the runner reads ${MAX_PROCESS_TAILS} tails now`;
+      if (tailBudget.held >= tailLimit) {
+        options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: tailLimit });
+        const message = `the runner reads ${tailLimit} tails now`;
         send({ t: 'res', id: request.id, ok: false, err: { message, code: AGENT_TAIL_BUDGET_FULL } });
         return;
       }
@@ -408,8 +419,19 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 /** The wait before the runner dials again: after a lost server, the runner's hello reaches a new one within this. */
 export const RUNNER_REDIAL_MS = 1_000;
 
-/** The limits of a runner process, shared by every session it runs: its proc read and scan limits. */
+export interface IRunnerOptions extends IRunnerSessionOptions {
+  /** The server's socket: /run/purplemux/agent.sock in a service-user install. */
+  socketPath: string;
+  /** The wait before the next dial after a connection ends or a dial fails. */
+  retryMs?: number;
+  /** The environment the process started with: its UV_THREADPOOL_SIZE sizes the thread budgets. Default process.env. */
+  env?: TRunnerStartEnv;
+}
+
+/** The limits of a runner process, shared by every session it runs: its mount lanes, its tail limit, its proc limits. */
 export interface IRunnerProcessLimits {
+  lanes: FsLanes;
+  tailLimit: number;
   procLimit: number;
   findLimit: number;
 }
@@ -421,17 +443,13 @@ export interface IRunnerProcessLimits {
 export const runnerProcessLimits = (env: TRunnerStartEnv, log: TRunnerProcessLog): IRunnerProcessLimits => {
   const threads = runnerThreads(env);
   if (threads.small) log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
-  return { procLimit: threads.budgets.procs, findLimit: threads.budgets.finds };
+  return {
+    lanes: new FsLanes({ budgets: threads.budgets, log }),
+    tailLimit: threads.budgets.tails,
+    procLimit: threads.budgets.procs,
+    findLimit: threads.budgets.finds,
+  };
 };
-
-export interface IRunnerOptions extends IRunnerSessionOptions {
-  /** The server's socket: /run/purplemux/agent.sock in a service-user install. */
-  socketPath: string;
-  /** The wait before the next dial after a connection ends or a dial fails. */
-  retryMs?: number;
-  /** The environment the process started with: its UV_THREADPOOL_SIZE sizes the thread budgets. Default process.env. */
-  env?: TRunnerStartEnv;
-}
 
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
@@ -439,6 +457,8 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const tailBudget: IRunnerTailBudget = { held: 0 };
   const procBudget: IRunnerProcBudget = { procs: 0, finds: 0 };
   const limits = runnerProcessLimits(options.env ?? process.env, options.log);
+  const lanes = options.lanes ?? limits.lanes;
+  const tailLimit = options.tailLimit ?? limits.tailLimit;
   const procLimit = options.procLimit ?? limits.procLimit;
   const findLimit = options.findLimit ?? limits.findLimit;
   let stopped = false;
@@ -452,7 +472,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, procBudget, procLimit, findLimit }).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit, procBudget, procLimit, findLimit }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {

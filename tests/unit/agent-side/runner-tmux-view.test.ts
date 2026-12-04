@@ -91,7 +91,8 @@ describe('the runner start guard (S8a-4)', () => {
       child.kill('SIGTERM');
     }
     expect(lines(err).map(({ time: _time, ...rest }) => rest).slice(0, 2)).toEqual([
-      { event: 'runner-threadpool-small', size: 4, need: runnerPoolNeed(), budgets: { procs: 1, finds: 1 } },
+      // under the floor every row is 1 (runner-budgets.ts)
+      { event: 'runner-threadpool-small', size: 4, need: runnerPoolNeed(), budgets: { files: 1, tails: 1, procs: 1, finds: 1 } },
       expect.objectContaining({ event: 'runner-dial-failed', code: 'ENOENT' }),
     ]);
     expect(err.split('runner-threadpool-small').length - 1).toBe(1);
