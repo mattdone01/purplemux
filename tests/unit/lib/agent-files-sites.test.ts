@@ -252,7 +252,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/ledger-token.ts': [1, 'ledger-tokens.json'],
   'src/lib/liveness-store.ts': [2, 'workspaces/<ws>/liveness.json'],
   'src/lib/load-messages.ts': [1, 'the app\'s own message files'],
-  'src/lib/lock.ts': [2, 'pmux.lock'],
+  'src/lib/lock.ts': [3, 'pmux.lock, and the kernel boot_id (#168)'],
   'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
   'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
@@ -293,6 +293,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
 /** The agent side's own whole-file reads: the /proc files behind `proc` and `procFind` (S5b2-2b). */
 const AGENT_SIDE_WHOLE_READS: Record<string, TReads> = {
   'src/lib/agent-side/local-proc.ts': [1, '/proc/<pid>/stat and status (agentSide().proc)'],
+  'src/lib/agent-side/runner-tmux-view.ts': [1, '/proc/self/uid_map and /proc/net/unix: the runner\'s start guard (S8a-4, #159)'],
 };
 
 /** The fs calls that read a file's facts or a folder: with the whole-file and tail reads, every fs read. */

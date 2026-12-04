@@ -64,8 +64,11 @@ describe('isAbsentRead', () => {
     const file = await put('b.jsonl', 'x\n');
     const source = sourceOf(file);
     await source.size();
-    await fs.rm(file);
+    // The old file stays alive beside the new one, so the new one cannot reuse its inode: a removed file's inode can
+    // be given at once to the next file (it was, on CI), and then the two are one file by dev and ino.
+    await fs.rename(file, `${file}.old`);
     await put('b.jsonl', 'y\n');
+    expect((await fs.stat(file)).ino).not.toBe((await fs.stat(`${file}.old`)).ino);
     const replaced = await source.size().catch((e: unknown) => e);
     expect(replaced).toMatchObject({ code: AGENT_FILE_REPLACED });
     expect(isAbsentRead(source, replaced)).toBe(false);
