@@ -358,6 +358,11 @@ export interface IAgentProcMatch {
 export interface IAgentSide {
   /** 'none': nothing is installed, and every call refuses (agent-side/refusing.ts). */
   readonly kind: 'local' | 'runner' | 'none';
+  /**
+   * Whether a call can reach an agent now: always for the local side, never for the refusing side, and for the runner
+   * side only while a runner that sent its hello is connected. A field read, never a call (the health route, S5f).
+   */
+  isLive(): boolean;
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
