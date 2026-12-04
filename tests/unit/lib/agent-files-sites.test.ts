@@ -3,7 +3,7 @@ import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
-  agentSideFiles, bindings, fsBindings, fsTailReads, fsUsesOutside, fsWholeReads, fsWrites, FS_MODULES, memberUses, reexportsFs,
+  agentSideFiles, bindings, calleeCall, fsBindings, fsTailReads, fsUsesOutside, fsWholeReads, fsWrites, FS_MODULES, memberUses, reexportsFs,
   TAIL_READ_CALLS, WHOLE_READ_CALLS, type IBindings, type TIsFs,
 } from './member-scan';
 
@@ -214,16 +214,29 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
   },
 };
 
+/** The part that moves the direct agent-home reads to the agent side: a GATES item, before service-user mode. */
+const AGENT_HOME_PART = 'S5b2-2d';
+
 /**
  * S5b2-2c: modules that read an agent file's bytes through the agent side and keep an fs metadata call on an agent path
- * (an existence check, a real path, a kind) for the part that moves metadata reads. They read no bytes with fs: no
- * whole-file read and no tail read. Each entry holds exactly its fs read sites (r3 (1)).
+ * (an existence check, a real path, a kind). They read no bytes with fs: no whole-file read and no tail read. Each entry
+ * holds exactly its fs read sites (r3 (1)). Every site is S5b2-2d's (AGENT_HOME_PART, #179 re-check (e)), except one
+ * whose path argument is named in the third field: a path of the server's own.
  */
-const AGENT_READERS_WITH_METADATA: Record<string, TReads> = {
-  // #179 r1 (2): the subscribe asks the agent side whether a transcript exists; these stay for S5b2-2d: the expected
-  // transcript and its project folder while a session starts, the resume path, and a remote tab's copy (the server's).
-  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder'],
-  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names'],
+const AGENT_READERS_WITH_METADATA: Record<string, [sites: number, what: string, serverPaths: readonly string[]]> = {
+  // #179 r1 (2): the subscribe asks the agent side whether a transcript exists. Left: the expected transcript and its
+  // project folder while a session starts, and the resume path. A remote tab's copy is the server's.
+  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder', ['copy.jsonlPath']],
+  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names', []],
+};
+
+/**
+ * 2d-6: calls that hand an agent-home path to a function that reads it with fs, in a module that names no agent-home
+ * path itself (confine.ts). The read is the server's, so each call is S5b2-2d's. Each entry holds exactly its calls.
+ */
+const AGENT_HOME_HELPER_READS: Record<string, [calls: number, what: string]> = {
+  'src/lib/status-manager.ts': [1, 'realpathInsideSync: a codex hook\'s transcript under ~/.codex/sessions'],
+  'src/lib/uploads-store.ts': [1, 'openConfined: the upload an image GET names, under ~/.purplemux/uploads'],
 };
 
 /**
@@ -309,9 +322,6 @@ const METADATA_READ_CALLS = new Set([
 ]);
 const ANY_READ_CALLS: ReadonlySet<string> = new Set([...WHOLE_READ_CALLS, ...TAIL_READ_CALLS, ...METADATA_READ_CALLS]);
 
-/** The part that moves the direct agent-home reads to the agent side: a GATES item, before service-user mode. */
-const AGENT_HOME_PART = 'S5b2-2d';
-
 /**
  * S5b2-2c r1 (1c): modules that still read the agents' home directly with fs. 2c moved the transcript reads; 2d moves
  * these. Each entry holds exactly its fs read sites of every kind (whole-file, tail, facts, folder), so a new read in
@@ -369,14 +379,15 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
  * agent-home name (imported, by any binding form, or a declaration of the same module), such as
  * `GROK_HOME = path.join(agentHome(), '.grok')` and then `GROK_AUTH_PATH = path.join(GROK_HOME, ...)`. A name a module
  * exports joins the set. The hand floor below names the ones the reviews named, so a regression in the derivation
- * fails the floor test. Limits (r3 (2)): the pass does not follow
- *   1. a class's static member (`static ROOT = path.join(agentHome(), ...)`);
- *   2. an alias re-export (`export { X as Y }`, `export * from`);
- *   3. a destructured export (`export const { a, b } = dirs()`);
- *   4. a default export;
- *   5. a path passed to a generic helper (confine.ts `realpathInsideSync`, called from status-manager.ts), which reads
- *      it in a module that names no agent-home path.
- * The exhaustive whole-file list still covers a whole-file read on any of these paths. Following them is S5b2-2d.
+ * fails the floor test. 2d-6 follows the five forms that r3 (2) named as limits: a class's static member (the class
+ * joins), an alias re-export (`export { X as Y }`, `export * as ns from`), a destructured export, a default export (per
+ * module, `defaultKey`), and a path passed to a generic helper (deriveReadHelpers, AGENT_HOME_HELPER_READS). Limits left:
+ *   1. `.default` of a namespace import (`import * as m from './m'; m.default`);
+ *   2. a helper that is a class method or a function inside another one, and the second and later arguments of a rest
+ *      parameter;
+ *   3. a path that a variable gets by assignment after its declaration, or from a call that is not `path.*`, on its way
+ *      to a helper.
+ * The exhaustive whole-file list still covers a whole-file read on any of these paths.
  */
 const AGENT_HOME_FLOOR = [
   'agentHome', 'listClaudeProjectsDirs', 'listWorkspaceClaudeHomes', 'listWorkspaceClaudeHomesOrFail', 'listWorkspaceGrokHomes',
@@ -387,63 +398,320 @@ const AGENT_HOME_FLOOR = [
 
 const isLocalSpec = (spec: string): boolean => spec.startsWith('@/') || spec.startsWith('.');
 
-/** The top-level declarations of `sf`: each const or function name, with the node its value is. */
-const topDeclarations = (sf: ts.SourceFile): Array<{ name: string; node: ts.Node; exported: boolean }> =>
-  sf.statements.flatMap((statement) => {
-    const exported = !!ts.getModifiers(statement as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-    if (ts.isFunctionDeclaration(statement) && statement.name) return [{ name: statement.name.text, node: statement, exported }];
+/** The file (as `rel` names it) that a local specifier in the file `from` names, or null. */
+type TResolve = (from: string, specifier: string) => string | null;
+const resolveRel: TResolve = (from, specifier) => {
+  const file = resolveLocal(path.join(ROOT, from), specifier);
+  return file === null ? null : rel(file);
+};
+
+/** The name a module's default export joins the set under: per module, since every default has the one name. */
+const defaultKey = (fileName: string): string => `default@${fileName}`;
+
+/** The names a binding declares: `a`, `{ a, b: c }`, `[a, b]`. */
+const boundNames = (name: ts.BindingName): string[] =>
+  (ts.isIdentifier(name) ? [name.text] : name.elements.flatMap((el) => (ts.isOmittedExpression(el) ? [] : boundNames(el.name))));
+
+interface IDeclaration { name: string; node: ts.Node; exported: boolean }
+
+/**
+ * The top-level declarations of `sf`, each with the node its value is: a const (each name of a destructure), a function,
+ * a class (its statics with it), and the default export under `defaultKey`.
+ */
+const topDeclarations = (sf: ts.SourceFile): IDeclaration[] =>
+  sf.statements.flatMap((statement): IDeclaration[] => {
+    const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined;
+    const exported = !!modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const isDefault = exported && !!modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+      return [
+        ...(statement.name ? [{ name: statement.name.text, node: statement, exported: exported && !isDefault }] : []),
+        ...(isDefault ? [{ name: defaultKey(sf.fileName), node: statement, exported: true }] : []),
+      ];
+    }
+    if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+      return [{ name: defaultKey(sf.fileName), node: statement.expression, exported: true }];
+    }
     if (!ts.isVariableStatement(statement)) return [];
     return statement.declarationList.declarations.flatMap((d) =>
-      (ts.isIdentifier(d.name) && d.initializer ? [{ name: d.name.text, node: d.initializer as ts.Node, exported }] : []));
+      (d.initializer ? boundNames(d.name).map((name) => ({ name, node: d.initializer as ts.Node, exported })) : []));
   });
 
-/** Whether `node` uses a name of `imported` (through `b`'s import bindings) or of `local` (this module's own). */
-const usesName = (sf: ts.SourceFile, node: ts.Node, b: IBindings, imported: ReadonlySet<string>, local: ReadonlySet<string>): boolean => {
+/** What an export specifier gives: a name of this module, a name of another module, or another module's namespace. */
+type TAliasSource =
+  | { kind: 'local'; name: string }
+  | { kind: 'module'; file: string | null; name: string }
+  | { kind: 'namespace'; file: string | null };
+interface IAlias { exported: string; source: TAliasSource }
+
+/**
+ * The export lists of `sf`: `export { X }`, `export { X as Y }`, `export { X as Y } from`, `export * as ns from`.
+ * `export * from` keeps each name, and the set holds names, so it needs no entry.
+ */
+const exportAliases = (sf: ts.SourceFile, resolve: TResolve): IAlias[] =>
+  sf.statements.flatMap((statement): IAlias[] => {
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly || !statement.exportClause) return [];
+    const spec = statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier.text : null;
+    const file = spec !== null && isLocalSpec(spec) ? resolve(sf.fileName, spec) : null;
+    if (ts.isNamespaceExport(statement.exportClause)) return [{ exported: statement.exportClause.name.text, source: { kind: 'namespace', file } }];
+    return statement.exportClause.elements.filter((el) => !el.isTypeOnly).map((el) => {
+      const name = (el.propertyName ?? el.name).text;
+      return {
+        exported: el.name.text === 'default' ? defaultKey(sf.fileName) : el.name.text,
+        source: spec === null ? { kind: 'local', name } : { kind: 'module', file, name },
+      };
+    });
+  });
+
+/** The local names `sf` binds to another module's default export (`import X from`, `import { default as X } from`), by key. */
+const defaultImports = (sf: ts.SourceFile, resolve: TResolve): Map<string, string> => {
+  const found = new Map<string, string>();
+  for (const statement of sf.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !isLocalSpec(statement.moduleSpecifier.text)) continue;
+    const file = resolve(sf.fileName, statement.moduleSpecifier.text);
+    const clause = statement.importClause;
+    if (file === null || !clause) continue;
+    if (clause.name) found.set(clause.name.text, defaultKey(file));
+    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const el of clause.namedBindings.elements) if (el.propertyName?.text === 'default') found.set(el.name.text, defaultKey(file));
+    }
+  }
+  return found;
+};
+
+/** One module as the derivation reads it. */
+interface INameModule {
+  sf: ts.SourceFile;
+  b: IBindings;
+  decls: IDeclaration[];
+  aliases: IAlias[];
+  defaults: Map<string, string>;
+}
+
+const nameModule = (sf: ts.SourceFile, resolve: TResolve): INameModule => ({
+  sf,
+  b: bindings(sf, { label: 'homes', isModule: isLocalSpec, inner: new Set() }),
+  decls: topDeclarations(sf),
+  aliases: exportAliases(sf, resolve),
+  defaults: defaultImports(sf, resolve),
+});
+
+/** Whether `node` uses a name of `names` (through the module's imports, default imports included) or of `local`. */
+const usesName = (node: ts.Node, m: INameModule, names: ReadonlySet<string>, local: ReadonlySet<string>): boolean => {
   let found = false;
   const visit = (n: ts.Node) => {
     if (found) return;
     if (ts.isIdentifier(n)) {
-      const member = b.named.get(n.text);
-      if ((member !== undefined && imported.has(member)) || local.has(n.text)) found = true;
+      if (local.has(n.text) || names.has(m.b.named.get(n.text) ?? '') || names.has(m.defaults.get(n.text) ?? '')) found = true;
     }
-    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && b.namespaces.has(n.expression.text) && imported.has(n.name.text)) found = true;
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && m.b.namespaces.has(n.expression.text) && names.has(n.name.text)) found = true;
     ts.forEachChild(n, visit);
   };
   visit(node);
-  return found && sf !== undefined;
+  return found;
+};
+
+/** `seed` and each declaration of `decls` that uses an agent-home name, to a fixed point. */
+const closeOver = (decls: ReadonlyArray<{ name: string; node: ts.Node }>, m: INameModule, names: ReadonlySet<string>, seed: ReadonlySet<string>): Set<string> => {
+  const local = new Set(seed);
+  for (let more = true; more;) {
+    more = false;
+    for (const decl of decls) {
+      if (local.has(decl.name) || !usesName(decl.node, m, names, local)) continue;
+      local.add(decl.name);
+      more = true;
+    }
+  }
+  return local;
 };
 
 /** The agent-home names, derived over `files` to a fixed point (see AGENT_HOME_FLOOR). */
-const deriveAgentHomeNames = (files: Iterable<ts.SourceFile>): Set<string> => {
+const deriveAgentHomeNames = (files: Iterable<ts.SourceFile>, resolve: TResolve = resolveRel): Set<string> => {
   const names = new Set(['agentHome']);
-  const parsed = [...files].map((sf) => ({
-    sf, b: bindings(sf, { label: 'homes', isModule: isLocalSpec, inner: new Set() }), decls: topDeclarations(sf),
-  }));
+  const modules = [...files].map((sf) => nameModule(sf, resolve));
+  const byFile = new Map(modules.map((m) => [m.sf.fileName, m]));
+  const gives = (m: INameModule, local: ReadonlySet<string>, source: TAliasSource): boolean => {
+    if (source.kind === 'local') {
+      return local.has(source.name) || names.has(m.b.named.get(source.name) ?? '') || names.has(m.defaults.get(source.name) ?? '');
+    }
+    if (source.file === null) return false;
+    if (source.kind === 'module') return names.has(source.name === 'default' ? defaultKey(source.file) : source.name);
+    const target = byFile.get(source.file);
+    return !!target && [...target.decls.filter((d) => d.exported).map((d) => d.name), ...target.aliases.map((a) => a.exported)].some((n) => names.has(n));
+  };
   for (let grew = true; grew;) {
     grew = false;
-    for (const { sf, b, decls } of parsed) {
-      const local = new Set<string>();
-      for (let more = true; more;) {
-        more = false;
-        for (const decl of decls) {
-          if (local.has(decl.name) || !usesName(sf, decl.node, b, names, local)) continue;
-          local.add(decl.name);
-          more = true;
-          if (decl.exported && !names.has(decl.name)) {
-            names.add(decl.name);
-            grew = true;
-          }
-        }
-      }
+    const join = (name: string) => {
+      if (names.has(name)) return;
+      names.add(name);
+      grew = true;
+    };
+    for (const m of modules) {
+      const local = closeOver(m.decls, m, names, new Set());
+      for (const decl of m.decls) if (decl.exported && local.has(decl.name)) join(decl.name);
+      for (const alias of m.aliases) if (gives(m, local, alias.source)) join(alias.exported);
     }
   }
   return names;
 };
 
-/** Whether `sf` imports a name of `names` from a local module, by any binding form. */
-const namesAgentHome = (sf: ts.SourceFile, names: ReadonlySet<string>): boolean => {
-  const b: IBindings = bindings(sf, { label: 'homes', isModule: isLocalSpec, inner: new Set() });
-  return memberUses(sf, b, names).some((use) => !/ a (computed homes member|homes value)/.test(use));
+/** Whether `sf` imports a name of `names` from a local module, by any binding form, a default import included. */
+const namesAgentHome = (sf: ts.SourceFile, names: ReadonlySet<string>, resolve: TResolve = resolveRel): boolean => {
+  const m = nameModule(sf, resolve);
+  return memberUses(sf, m.b, names).some((use) => !/ a (computed homes member|homes value)/.test(use))
+    || [...m.defaults.values()].some((key) => names.has(key));
+};
+
+/** Every call in `node`. */
+const callsIn = (node: ts.Node): ts.CallExpression[] => {
+  const calls: ts.CallExpression[] = [];
+  const visit = (n: ts.Node) => {
+    if (ts.isCallExpression(n)) calls.push(n);
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return calls;
+};
+
+/** What the name `id` is bound to where it stands: the nearest parameter or variable of that name, or null (an import, a global). */
+const declarationOf = (id: ts.Identifier): ts.ParameterDeclaration | ts.VariableDeclaration | null => {
+  for (let scope: ts.Node | undefined = id.parent; scope; scope = scope.parent) {
+    if (ts.isFunctionLike(scope)) {
+      const parameter = scope.parameters.find((p) => boundNames(p.name).includes(id.text));
+      if (parameter && ts.isParameter(parameter)) return parameter;
+    }
+    const lists = ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isCaseOrDefaultClause(scope)
+      ? scope.statements.flatMap((st) => (ts.isVariableStatement(st) ? [st.declarationList] : []))
+      : (ts.isForStatement(scope) || ts.isForOfStatement(scope)) && scope.initializer && ts.isVariableDeclarationList(scope.initializer)
+        ? [scope.initializer] : [];
+    const found = lists.flatMap((list) => [...list.declarations]).find((d) => boundNames(d.name).includes(id.text));
+    if (found) return found;
+  }
+  return null;
+};
+
+/**
+ * Where the path `expr` comes from: the parameters and the other expressions it is built of, through `path.*` calls,
+ * templates, `+`, `??`, `||`, a conditional, `await`, casts, and the initializer of a variable in scope. Any other call
+ * is an origin of its own: what it returns is not its argument's path.
+ */
+const pathOrigins = (expr: ts.Expression, seen: Set<ts.Node> = new Set()): ts.Node[] => {
+  if (seen.has(expr)) return [];
+  seen.add(expr);
+  const from = (...parts: readonly ts.Expression[]) => parts.flatMap((part) => pathOrigins(part, seen));
+  if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr) || ts.isAwaitExpression(expr)
+    || ts.isSatisfiesExpression(expr) || ts.isSpreadElement(expr)) return from(expr.expression);
+  if (ts.isConditionalExpression(expr)) return from(expr.whenTrue, expr.whenFalse);
+  if (ts.isTemplateExpression(expr)) return from(...expr.templateSpans.map((span) => span.expression));
+  if (ts.isBinaryExpression(expr) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]
+    .includes(expr.operatorToken.kind)) return from(expr.left, expr.right);
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && ts.isIdentifier(expr.expression.expression)
+    && expr.expression.expression.text === 'path') return from(...expr.arguments);
+  if (ts.isIdentifier(expr)) {
+    const declaration = declarationOf(expr);
+    if (declaration && ts.isParameter(declaration)) return [declaration];
+    if (declaration?.initializer && ts.isIdentifier(declaration.name) && !ts.isSourceFile(declaration.parent.parent.parent)) {
+      return from(declaration.initializer);
+    }
+  }
+  return [expr];
+};
+
+/** The parameters of a function that reach an fs read, by their index. */
+type TReadParams = ReadonlySet<number>;
+
+/** A module with its fs read calls, for the helper pass. */
+interface IReadModule extends INameModule { reads: ReadonlySet<ts.CallExpression> }
+
+/** The read parameters of the function `call` calls: one of `local`, an import, a default import or a namespace member. */
+const helperOf = (call: ts.CallExpression, m: INameModule, helpers: ReadonlyMap<string, TReadParams>, local: ReadonlyMap<string, TReadParams>): TReadParams | undefined => {
+  const callee = call.expression;
+  if (ts.isIdentifier(callee)) {
+    return local.get(callee.text) ?? helpers.get(m.b.named.get(callee.text) ?? '') ?? helpers.get(m.defaults.get(callee.text) ?? '');
+  }
+  if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && m.b.namespaces.has(callee.expression.text)) {
+    return helpers.get(callee.name.text);
+  }
+  return undefined;
+};
+
+/**
+ * The exported functions that read a path they are given, with the parameters they read: confine.ts
+ * `realpathInsideSync(root, target)` reads both. A parameter counts when a path built of it goes to an fs read, or to
+ * the read parameter of another such function, to a fixed point over every module.
+ */
+const deriveReadHelpers = (modules: readonly IReadModule[]): Map<string, TReadParams> => {
+  const helpers = new Map<string, Set<number>>();
+  const functions = modules.map((m) => ({
+    m,
+    fns: m.decls.flatMap(({ name, exported, node }) =>
+      (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)
+        ? [{ name, exported, parameters: [...node.parameters] as ts.Node[], calls: callsIn(node).map((call) => ({ call, origins: call.arguments.map((arg) => pathOrigins(arg)) })) }]
+        : [])),
+  }));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const { m, fns } of functions) {
+      const local = new Map<string, Set<number>>();
+      for (let more = true; more;) {
+        more = false;
+        for (const fn of fns) {
+          for (const { call, origins } of fn.calls) {
+            const target = m.reads.has(call) ? null : helperOf(call, m, helpers, local);
+            if (target === undefined) continue;
+            for (const origin of origins.filter((_, at) => target === null || target.has(at)).flat()) {
+              const index = fn.parameters.indexOf(origin);
+              const reached = local.get(fn.name) ?? new Set<number>();
+              if (index < 0 || reached.has(index)) continue;
+              local.set(fn.name, reached.add(index));
+              more = true;
+            }
+          }
+        }
+      }
+      const publish = (name: string, reached: TReadParams | undefined) => {
+        const known = helpers.get(name) ?? new Set<number>();
+        for (const index of reached ?? []) {
+          if (known.has(index)) continue;
+          helpers.set(name, known.add(index));
+          grew = true;
+        }
+      };
+      for (const fn of fns) if (fn.exported) publish(fn.name, local.get(fn.name));
+      for (const { exported, source } of m.aliases) {
+        if (source.kind === 'local') publish(exported, local.get(source.name) ?? helpers.get(m.b.named.get(source.name) ?? ''));
+        if (source.kind === 'module' && source.file !== null) publish(exported, helpers.get(source.name === 'default' ? defaultKey(source.file) : source.name));
+      }
+    }
+  }
+  return helpers;
+};
+
+/** Whether a path's origin is an agent-home name, a member of one, or what a call of one returns. */
+const isHomeOrigin = (origin: ts.Node, m: INameModule, names: ReadonlySet<string>, own: ReadonlySet<string>): boolean => {
+  if (ts.isCallExpression(origin)) return isHomeOrigin(origin.expression, m, names, own);
+  return (ts.isIdentifier(origin) || ts.isPropertyAccessExpression(origin)) && usesName(origin, m, names, own);
+};
+
+/** Each call that hands an agent-home path to a read helper, at a parameter it reads, as `<file>:<line> <callee>`. */
+const agentHomeHelperReads = (m: INameModule, helpers: ReadonlyMap<string, TReadParams>, names: ReadonlySet<string>): string[] => {
+  const own = closeOver(m.decls, m, names, new Set());
+  const none = new Map<string, TReadParams>();
+  return callsIn(m.sf).filter((call) => {
+    const target = helperOf(call, m, helpers, none);
+    return !!target && call.arguments.some((arg, at) => target.has(at) && pathOrigins(arg).some((origin) => isHomeOrigin(origin, m, names, own)));
+  }).map((call) => `${m.sf.fileName}:${m.sf.getLineAndCharacterOfPosition(call.getStart(m.sf)).line + 1} ${call.expression.getText(m.sf)}`);
+};
+
+/** Each fs read call of `sf` (ANY_READ_CALLS). */
+const fsReadCalls = (sf: ts.SourceFile, fsb: IBindings): Set<ts.CallExpression> => {
+  const calls = new Set<ts.CallExpression>();
+  memberUses(sf, fsb, ANY_READ_CALLS, (use) => {
+    const call = calleeCall(use);
+    if (call) calls.add(call);
+    return '';
+  });
+  return calls;
 };
 
 /** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
@@ -500,6 +768,10 @@ interface IScan {
   agentHomeNames: Set<string>;
   /** The modules that import one. */
   agentHomeNamers: Set<string>;
+  /** The path argument of each fs read call, as its text, by module. */
+  readPaths: Map<string, string[]>;
+  /** The calls that hand an agent-home path to a function that reads it (agentHomeHelperReads), by module. */
+  helperReads: Map<string, string[]>;
   modules: Map<string, string[]>;
   /** The modules that bind a source read (`sourceReads`). */
   readers: Set<string>;
@@ -534,6 +806,7 @@ const scanTree = (): IScan => {
   const readers = new Set<string>();
   const anyReads = new Map<string, string[]>();
   const agentHomeNamers = new Set<string>();
+  const readModules: IReadModule[] = [];
   for (const [file, sf] of files) {
     const fsb = fsBindings(sf, isFsFrom(file));
     modules.set(rel(file), fsb.modules);
@@ -546,13 +819,52 @@ const scanTree = (): IScan => {
     if (sourceReads(sf).length) readers.add(rel(file));
     const any = memberUses(sf, fsb, ANY_READ_CALLS);
     if (any.length) anyReads.set(rel(file), any);
+    readModules.push({ ...nameModule(sf, resolveRel), reads: fsReadCalls(sf, fsb) });
   }
   const agentHomeNames = deriveAgentHomeNames(files.values());
   for (const [file, sf] of files) if (namesAgentHome(sf, agentHomeNames)) agentHomeNamers.add(rel(file));
-  return { files, reexporters, writes, tailReads, wholeReads, anyReads, agentHomeNames, agentHomeNamers, modules, readers };
+  // A module that names the agent home and reads with fs is on a list already: the pass is for the ones that do not.
+  const helpers = deriveReadHelpers(readModules.filter((m) => !agentHomeNamers.has(m.sf.fileName)));
+  const readPaths = new Map(readModules.map((m): [string, string[]] => [m.sf.fileName, [...m.reads].map((call) => call.arguments[0]?.getText(m.sf) ?? '')]));
+  const helperReads = new Map(readModules.flatMap((m): Array<[string, string[]]> => {
+    const found = agentHomeHelperReads(m, helpers, agentHomeNames);
+    return found.length ? [[m.sf.fileName, found]] : [];
+  }));
+  return { files, reexporters, writes, tailReads, wholeReads, anyReads, agentHomeNames, agentHomeNamers, readPaths, helperReads, modules, readers };
 };
 
 let scan: IScan;
+
+/** The S5b2-2d set as the lists declare it: the pending reads, the tagged metadata sites and the helper reads, per module. */
+const declaredAgentHomePart = (): Record<string, number> => {
+  const sites: Record<string, number> = {};
+  const add = (file: string, count: number) => { if (count) sites[file] = (sites[file] ?? 0) + count; };
+  for (const [file, [count]] of Object.entries(AGENT_HOME_READS_PENDING)) add(file, count);
+  for (const [file, [count, , serverPaths]] of Object.entries(AGENT_READERS_WITH_METADATA)) add(file, count - serverPaths.length);
+  for (const [file, [count]] of Object.entries(AGENT_HOME_HELPER_READS)) add(file, count);
+  return sites;
+};
+
+/**
+ * The S5b2-2d set as the tree holds it: every fs read of a module that names the agent home (or is listed as pending),
+ * less the modules whose reads are the server's or the agent side's own and the metadata sites on a server path, and
+ * every helper read.
+ */
+const measuredAgentHomePart = (): Record<string, number> => {
+  const reasoned = new Set([
+    ...Object.keys(AGENT_HOME_NAMED_SERVER_READS), ...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(AGENT_SIDE_WHOLE_READS), ...Object.keys(AGENT_SIDE_READS),
+  ]);
+  const sites: Record<string, number> = {};
+  const add = (file: string, count: number) => { if (count) sites[file] = (sites[file] ?? 0) + count; };
+  for (const file of new Set([...scan.agentHomeNamers, ...Object.keys(AGENT_HOME_READS_PENDING), ...Object.keys(AGENT_READERS_WITH_METADATA)])) {
+    if (reasoned.has(file)) continue;
+    const serverPaths = AGENT_READERS_WITH_METADATA[file]?.[2] ?? [];
+    const servers = (scan.readPaths.get(file) ?? []).filter((read) => serverPaths.includes(read)).length;
+    add(file, (scan.anyReads.get(file)?.length ?? 0) - servers);
+  }
+  for (const [file, calls] of scan.helperReads) add(file, calls.length);
+  return sites;
+};
 
 beforeAll(() => {
   scan = scanTree();
@@ -669,6 +981,17 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     expect(stale).toEqual([]);
   });
 
+  it('each call that hands an agent-home path to a helper that reads it is listed, with its exact calls (2d-6)', () => {
+    const counted = Object.fromEntries([...scan.helperReads].map(([file, calls]) => [file, calls.length]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(AGENT_HOME_HELPER_READS).map(([file, [calls]]) => [file, calls])));
+  });
+
+  // Service-user mode needs this set to be []: each member is a read of the agents' home that the server's own user
+  // cannot make there. The boot refusal belongs to the cut-over (S8); until then the empty set is a deploy gate.
+  it(`the ${AGENT_HOME_PART} set is exactly what the tree holds, per module; it must be [] before service-user mode`, () => {
+    expect(measuredAgentHomePart()).toEqual(declaredAgentHomePart());
+  });
+
   it('the guard sees each whole-file form: readFile, readFileSync, an unranged read stream; a ranged one is a tail read', () => {
     const sf = ts.createSourceFile('w.ts', "import * as fs from 'fs'; import { readFileSync as r } from 'node:fs';"
       + " fs.readFile(a, () => {}); r(b); fs.promises.readFile(c); fs.createReadStream(d); fs.createReadStream(e, { start: 1 });",
@@ -681,25 +1004,105 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     expect(AGENT_HOME_FLOOR.filter((name) => !scan.agentHomeNames.has(name))).toEqual([]);
   });
 
+  const sf = (name: string, code: string) => ts.createSourceFile(name, code, ts.ScriptTarget.Latest, true);
+  /** A synthetic module `./x` or `@/lib/x` is the file `x.ts`; nothing is looked up on disk. */
+  const synthetic: TResolve = (_from, specifier) => `${path.basename(specifier)}.ts`;
+  const HOME = "import { agentHome } from '@/lib/homes'; ";
+  const derived = (...files: Array<[name: string, code: string]>) =>
+    [...deriveAgentHomeNames(files.map(([name, code]) => sf(name, code)), synthetic)].filter((name) => name !== 'agentHome').sort();
+
   it('the derivation follows a name through consts, functions, aliases and namespaces, and stops at the server home', () => {
-    const sf = (name: string, code: string) => ts.createSourceFile(name, code, ts.ScriptTarget.Latest, true);
     const names = deriveAgentHomeNames([
       sf('a.ts', "import { agentHome as h } from '@/lib/homes'; const BASE = path.join(h(), 'x'); export const A = path.join(BASE, 'a');"
         + " export function aDir() { return BASE; } export const S = path.join(serverHome(), 'y');"),
       sf('b.ts', "import * as a from './a'; export const B = path.join(a.A, 'b'); export const C = 'c';"),
       sf('c.ts', "import { B } from '@/lib/b'; export const D = () => [B];"),
-    ]);
+    ], synthetic);
     expect([...names].sort()).toEqual(['A', 'B', 'D', 'aDir', 'agentHome']);
   });
 
   it('the guard sees a module that names the agent home by any binding form', () => {
-    const named = (code: string) => namesAgentHome(ts.createSourceFile('h.ts', code, ts.ScriptTarget.Latest, true), new Set(AGENT_HOME_FLOOR));
+    const named = (code: string) => namesAgentHome(sf('h.ts', code), new Set([...AGENT_HOME_FLOOR, 'default@paths.ts']), synthetic);
     expect(named("import { agentHome } from '@/lib/homes'; const d = agentHome();")).toBe(true);
     expect(named("import * as homes from '@/lib/homes'; const d = homes.agentHome();")).toBe(true);
     expect(named("import { agentHome as h } from '../homes'; h();")).toBe(true);
     expect(named("import { serverHome } from '@/lib/homes'; serverHome();")).toBe(false);
     expect(named("import { listClaudeProjectsDirs } from '@/lib/workspace-home'; listClaudeProjectsDirs();")).toBe(true);
     expect(named("import { RATE_LIMITS_FILE as f } from './statusline-script'; read(f);")).toBe(true);
+    expect(named("import root from './paths'; read(root);")).toBe(true);
+    expect(named("import { default as root } from './paths'; read(root);")).toBe(true);
+    expect(named("import root from './other'; read(root);")).toBe(false);
+  });
+
+  // 2d-6: the five forms that #162 r3 (2) named as limits.
+  it.each<[form: string, files: Array<[string, string]>, names: string[]]>([
+    ['a class static member', [
+      ['a.ts', `${HOME}export class Paths { static ROOT = path.join(agentHome(), 'x'); }`],
+      ['b.ts', "import { Paths } from './a'; export const B = path.join(Paths.ROOT, 'b');"],
+    ], ['B', 'Paths']],
+    ['an alias re-export of a module\'s own name', [
+      ['a.ts', `${HOME}const ROOT = agentHome(); const OTHER = '/x'; export { ROOT as Y, OTHER as Z };`],
+      ['b.ts', "import { Y, Z } from './a'; export const B = [Y]; export const C = [Z];"],
+    ], ['B', 'Y']],
+    ['an export list with no alias', [['a.ts', `${HOME}const ROOT = agentHome(); export { ROOT };`]], ['ROOT']],
+    ['an alias re-export of an imported name', [['a.ts', `${HOME}export { agentHome as Home };`]], ['Home']],
+    ['an alias re-export from another module', [
+      ['a.ts', `${HOME}export const A = agentHome(); export const S = 's';`], ['b.ts', "export { A as Y, S as Z } from './a';"],
+    ], ['A', 'Y']],
+    ['export * as ns from a module with an agent-home name, and not from one without', [
+      ['a.ts', `${HOME}export const A = agentHome();`], ['c.ts', "export const C = 'c';"],
+      ['b.ts', "export * as ns from './a'; export * as plain from './c';"],
+      ['d.ts', "import { ns, plain } from './b'; export const D = ns.A; export const E = plain.C;"],
+    ], ['A', 'D', 'ns']],
+    ['a destructured export', [
+      ['a.ts', `${HOME}const dirs = () => ({ a: agentHome(), b: '' }); export const { a, b: c } = dirs(); export const [d] = [agentHome()]; export const { e } = other();`],
+    ], ['a', 'c', 'd']],
+    ['a default export of an expression', [
+      ['a.ts', `${HOME}export default path.join(agentHome(), 'x');`],
+      ['b.ts', "import root from './a'; export const B = path.join(root, 'b');"],
+      ['c.ts', "import root from './d'; export const C = root;"], ['d.ts', "export default '/srv';"],
+    ], ['B', 'default@a.ts']],
+    ['a default export of a function, a class and a listed name', [
+      ['a.ts', `${HOME}export default function dir() { return agentHome(); }`],
+      ['b.ts', `${HOME}export default class { static R = agentHome(); }`],
+      ['c.ts', `${HOME}const ROOT = agentHome(); export { ROOT as default };`],
+      ['d.ts', "import { default as c } from './c'; export const D = c; export { default as E } from './a';"],
+    ], ['D', 'E', 'default@a.ts', 'default@b.ts', 'default@c.ts']],
+  ])('the derivation follows %s', (_form, files, names) => {
+    expect(derived(...files)).toEqual([...names].sort());
+  });
+
+  /** The helper reads of `caller`, with `helper` as the module `./helper`, and any others by name. */
+  const helperReadsIn = (caller: string, helper: string, others: Array<[string, string]> = []): string[] => {
+    const files = [sf('helper.ts', helper), ...others.map(([name, code]) => sf(name, code)), sf('caller.ts', HOME + caller)];
+    const modules = files.map((file): IReadModule => ({ ...nameModule(file, synthetic), reads: fsReadCalls(file, fsBindings(file)) }));
+    return agentHomeHelperReads(modules[modules.length - 1], deriveReadHelpers(modules), deriveAgentHomeNames(files, synthetic))
+      .map((read) => read.split(' ')[1]);
+  };
+  const REAL = "import fs from 'fs'; export const real = (label: string, p: string) => { const q = path.resolve(p); return fs.realpathSync(q); };";
+
+  it.each<[why: string, caller: string, helper: string, found: string[]]>([
+    ['a path passed straight', "import { real } from './helper'; real('x', agentHome());", REAL, ['real']],
+    ['a path built in a variable of the caller', "import { real } from './helper'; const f = (n) => { const p = path.join(agentHome(), n); return real('x', p); };", REAL, ['real']],
+    ['a module const and a template', "import { real } from './helper'; const ROOT = agentHome(); const f = () => real('x', `${ROOT}/a`);", REAL, ['real']],
+    ['a fallback and a cast', "import { real } from './helper'; real('x', (given ?? agentHome()) as string);", REAL, ['real']],
+    ['a namespace import', "import * as h from './helper'; h.real('x', agentHome());", REAL, ['h.real']],
+    ['a default import', "import real from './helper'; real(agentHome());", "import fs from 'fs'; export default function real(p) { return fs.readFileSync(p); }", ['real']],
+    ['an export list', "import { r } from './helper'; r(agentHome());", "import fs from 'fs'; const real = (p) => fs.existsSync(p); export { real as r };", ['r']],
+    ['a helper that hands it to a private one', "import { outer } from './helper'; outer(agentHome());",
+      "import fs from 'fs'; const inner = (p) => fs.statSync(p); export const outer = (p) => inner(path.join(p, 'x'));", ['outer']],
+    ['a parameter the helper does not read', "import { real } from './helper'; real(agentHome(), '/srv');", REAL, []],
+    ['a server path', "import { real } from './helper'; real('x', '/srv/x');", REAL, []],
+    ['what another call makes of the path', "import { real } from './helper'; real('x', hash(agentHome()));", REAL, []],
+    ['a name shadowed by a parameter', "import { real } from './helper'; const ROOT = agentHome(); const f = (ROOT) => real('x', ROOT);", REAL, []],
+    ['a helper that reads nothing', "import { real } from './helper'; real('x', agentHome());", "export const real = (l, p) => path.resolve(p);", []],
+  ])('the helper pass judges %s', (_why, caller, helper, found) => {
+    expect(helperReadsIn(caller, helper)).toEqual(found);
+  });
+
+  it('the helper pass follows a helper through a re-export of another module', () => {
+    expect(helperReadsIn("import { inside } from './barrel'; inside('x', agentHome());", REAL, [['barrel.ts', "export { real as inside } from './helper';"]]))
+      .toEqual(['inside']);
   });
 });
 
