@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
-import { readMessageCountsAnswer } from '@/hooks/use-message-counts';
+import { messageCountsFor, readMessageCountsAnswer } from '@/hooks/use-message-counts';
+import { AGENT_SIDE_DOWN_CODES } from '@/lib/agent-side/refusing';
 import {
   READ_FAILED,
   READ_FAILURE_LABEL_KEYS,
@@ -22,12 +23,21 @@ const answer = (ok: boolean, status: number, body: unknown) => ({
 
 describe('the label map of a read failure', () => {
   it('names the runner, a timeout and access; any other code, a non-string and an inherited key are unknown', () => {
-    expect(['ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN', 'EACCES', 'EPERM'].map(readFailureReason)).toEqual([
-      'runner', 'runner', 'timeout', 'timeout', 'access', 'access',
+    expect(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN', 'EACCES', 'EPERM'].map(readFailureReason)).toEqual([
+      'runner', 'runner', 'runner', 'timeout', 'timeout', 'access', 'access',
     ]);
     for (const code of ['EIO', 'unreadable', '', 'toString', '__proto__', 'constructor', 42, null, undefined]) {
       expect(readFailureReason(code)).toBe('unknown');
     }
+  });
+
+  it('every code of an agent side that could not take the call is the runner (#176 r1 (3)), from a module the browser can load', () => {
+    expect([...AGENT_SIDE_DOWN_CODES].sort()).toEqual(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST']);
+    for (const code of AGENT_SIDE_DOWN_CODES) expect(readFailureReason(code), code).toBe('runner');
+    // the client bundles refusing.ts through this module: it may import types only, never a runtime module
+    const imports = fs.readFileSync(path.join(ROOT, 'src/lib/agent-side/refusing.ts'), 'utf8').split('\n').filter((l) => /^import\b/.test(l));
+    expect(imports.length).toBeGreaterThan(0);
+    for (const line of imports) expect(line, line).toMatch(/^import type /);
   });
 
   it('every reason has a label, and every label (and the sentence) is in all 11 locales', () => {
@@ -83,10 +93,19 @@ describe('readMessageCountsAnswer: the counts the client takes from an answer', 
     expect(await readMessageCountsAnswer(answer(true, 200, { error: READ_FAILED, code: 'EIO' }))).toBeNull();
   });
 
-  it('the hook sets the counts only from a non-null answer: a failure never writes zero', () => {
+  it('the counts held are shown only for the transcript they came from (#176 r1 (1)): another session gets none', () => {
+    const held = { jsonlPath: '/t/a.jsonl', counts };
+    expect(messageCountsFor(held, '/t/a.jsonl')).toBe(counts);
+    expect(messageCountsFor(held, '/t/b.jsonl')).toBeNull();
+    expect(messageCountsFor(held, null)).toBeNull();
+    expect(messageCountsFor(null, '/t/a.jsonl')).toBeNull();
+  });
+
+  it('the hook keeps counts with their path, only from a non-null answer, and returns them through the selector', () => {
     const hook = fs.readFileSync(path.join(ROOT, 'src/hooks/use-message-counts.ts'), 'utf8');
     expect(hook).toContain('.then((res) => readMessageCountsAnswer(res))');
-    expect(hook).toContain('if (!cancelled && data) setCounts(data);');
-    expect(hook.match(/setCounts\(/g)).toHaveLength(1);
+    expect(hook).toContain('if (!cancelled && data) setHeld({ jsonlPath, counts: data });');
+    expect(hook.match(/setHeld\(/g)).toHaveLength(1);
+    expect(hook).toContain('  return messageCountsFor(held, jsonlPath);\n};');
   });
 });

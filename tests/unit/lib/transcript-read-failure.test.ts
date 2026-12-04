@@ -82,10 +82,13 @@ describe('the source keeps the code of a failed read (failure)', () => {
       await expect(source.size()).rejects.toBeDefined();
       expect([source.refused, source.failure]).toEqual([true, null]);
     }
-    const pinned = transcriptSourceWith(file, { root: dir }, faulty({ 1: errno('ENOENT') }));
-    await pinned.size();
-    await expect(pinned.size()).rejects.toMatchObject({ code: 'ENOENT' });
-    expect([pinned.refused, pinned.failure]).toEqual([true, null]);
+    for (const code of ['ENOENT', 'ENOTDIR']) {
+      // a pinned file the path no longer opens: gone, or a folder on the path is now a file (#176 r1 (4))
+      const pinned = transcriptSourceWith(file, { root: dir }, faulty({ 1: errno(code) }));
+      await pinned.size();
+      await expect(pinned.size()).rejects.toMatchObject({ code });
+      expect([pinned.refused, pinned.failure], code).toEqual([true, null]);
+    }
   });
 
   it('the next tail that reads clears it; repin clears it; a fork starts with none', async () => {
