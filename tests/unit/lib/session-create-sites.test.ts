@@ -2,7 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { bindings, memberUses, type IValueSpec } from './member-scan';
+import { bindings, memberUses } from './member-scan';
+import { tmuxSpec } from './tmux-module';
 
 // later_resume_revive_race: a create of an existing tab's session (a revive) reads the presence and creates under the
 // session's create gate (`withSessionCreateGate`), or two revive paths at once make the session twice. A create of a
@@ -32,8 +33,6 @@ const SITES: Record<string, { kind: 'revive' | 'fresh'; uses: number }> = {
 /** The tmux reads that say whether a session is there: a revive reads one of them in the gate's work, before its create. */
 const PRESENCE_READS = new Set(['sessionPresence', 'hasSessionOrUnreachable']);
 
-// './tmux': a module beside tmux.ts imports it by path (terminal-server.ts).
-const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux' || specifier === './tmux', inner: new Set(['default']) };
 
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -74,7 +73,7 @@ interface ICreateSite { site: string; gated: boolean; presenceFirst: boolean }
  * that same work comes before it.
  */
 const createSites = (sf: ts.SourceFile): ICreateSite[] => {
-  const b = bindings(sf, TMUX);
+  const b = bindings(sf, tmuxSpec(sf.fileName));
   if (b.modules.length === 0) return [];
   const reads: ts.Node[] = [];
   memberUses(sf, b, PRESENCE_READS, (node) => { reads.push(node); return ''; });
@@ -128,6 +127,13 @@ describe('session create sites (later_resume_revive_race)', () => {
       { site: 'src/x.ts inKey', gated: false, presenceFirst: false },
       { site: 'src/x.ts loose', gated: false, presenceFirst: false },
     ]);
+  });
+
+  it('a relative tmux import is resolved against the importing file (#163 r1 N2)', () => {
+    const at = (file: string, specifier: string) => createSites(parse(file, `import { createSession } from '${specifier}';\nawait createSession('s', 80, 24);`));
+    expect(at('src/pages/index.ts', '../lib/tmux')).toHaveLength(1);
+    expect(at('src/lib/x.ts', './tmux')).toHaveLength(1);
+    expect(at('src/pages/index.ts', './tmux')).toEqual([]);
   });
 
   it('the use count catches a second create in a listed function', () => {
