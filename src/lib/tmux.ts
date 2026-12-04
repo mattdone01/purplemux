@@ -1,5 +1,4 @@
 import { AGENT_HOME_CWD, agentSide, isAgentSideDown, readAgentProc } from '@/lib/agent-side';
-import { runnerGateUid } from '@/lib/agent-side/runner-server';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -16,6 +15,8 @@ import { ensureWorkspaceClaudeHome, workspaceDirectories, workspaceIdFromSession
 import { nearestWorkspaceDirectory } from '@/lib/workspace-trust';
 import { getWorkspaceToken } from '@/lib/workspace-token';
 import { serviceUserMode } from '@/lib/service-user-mode';
+import { agentTmuxSocketDir } from '@/lib/tmux-socket-dir';
+import { agentHome } from '@/lib/homes';
 import { ensureTabToken, type ITabIdentity } from '@/lib/tab-token';
 import { createLogger } from '@/lib/logger';
 import { isLinux } from '@/lib/platform';
@@ -602,9 +603,14 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   return reap;
 };
 
+/**
+ * `preferred`, or its nearest parent that exists on the agent side; else a home. The pane starts on the agent side, so
+ * in service-user mode the home is the agents' (`agentHome`, which throws rather than guess), never the server's HOME
+ * (later_S8a4_notes item 2). In single-user mode it is the server's HOME, as before.
+ */
 export const resolveExistingDir = async (preferred?: string): Promise<string> => {
-  const fallback = PRISTINE_ENV.HOME || '/';
-  if (!preferred) return fallback;
+  const fallback = (): string => (serviceUserMode() ? agentHome() : PRISTINE_ENV.HOME || '/');
+  if (!preferred) return fallback();
   // S5b1 r2 (3): a saved tab cwd is user text ('/a//b'); the agent side takes only a normalized path.
   let candidate = path.resolve(preferred);
   while (true) {
@@ -615,7 +621,7 @@ export const resolveExistingDir = async (preferred?: string): Promise<string> =>
       // walk up
     }
     const parent = path.dirname(candidate);
-    if (parent === candidate) return fallback;
+    if (parent === candidate) return fallback();
     candidate = parent;
   }
 };
@@ -732,23 +738,16 @@ const readTmux = async (exec: TTmuxExec, args: string[]): Promise<TTmuxRead> => 
 };
 
 /**
- * The uid tmux runs as: the agents' uid in service-user mode (PMUX_AGENT_UID, the uid the runner gate holds the runner
- * to), else the server's own.
+ * The socket a tmux started with `-L purple` uses when no server answers to say where it is: in the agents' tmux
+ * folder (`tmux-socket-dir.ts`), never the server's own in service-user mode.
  */
-export const tmuxUidOf = (agentUid: string | undefined, ownUid: number): number => {
-  const gate = runnerGateUid(agentUid, ownUid);
-  return 'uid' in gate ? gate.uid : ownUid;
-};
-
-/** The socket a tmux started with `-L purple` uses when no server answers to say where it is. */
-const defaultLocalSocketPath = (): string =>
-  path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${tmuxUidOf(process.env.PMUX_AGENT_UID, os.userInfo().uid)}`, TMUX_SOCKET);
+export const localTmuxSocketPath = (): string => path.join(agentTmuxSocketDir(process.env, os.userInfo().uid), TMUX_SOCKET);
 
 /** The agent user's tmux processes that name the local socket, read through the agent side; null when it cannot read them. */
 const liveLocalTmux = async (): Promise<number[] | null> => {
   if (!isLinux) return null;
   const deps = defaultOrphanScanDeps(defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: async () => null }));
-  return liveTmuxProcesses(deps, TMUX_SOCKET, defaultLocalSocketPath());
+  return liveTmuxProcesses(deps, TMUX_SOCKET, localTmuxSocketPath());
 };
 
 /**

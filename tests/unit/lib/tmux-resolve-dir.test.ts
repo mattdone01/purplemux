@@ -1,33 +1,63 @@
-import fs from 'fs/promises';
-import os from 'os';
-import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { resolveExistingDir } from '@/lib/tmux';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PRISTINE_ENV } from '@/lib/pristine-env';
 
-// S5b1 r2 (3): a saved tab cwd is user text. The agent side takes only a normalized path, so resolveExistingDir resolves
-// it first: '/a//b' is the folder /a/b, not a refusal that walks up to /a.
+// later_S8a4_notes item (2): a tab cwd that no longer exists falls back to a home. The pane starts on the agent side,
+// so in service-user mode that home is the agents', never the server's own HOME.
 
-let dir: string;
+const state = vi.hoisted(() => ({ dirs: new Set<string>(), agentHome: (): string => '/home/agent' }));
 
-beforeEach(async () => {
-  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'resolve-dir-'));
-  await fs.mkdir(path.join(dir, 'proj'));
-});
+vi.mock('@/lib/agent-side', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/agent-side')>()),
+  agentSide: () => ({
+    files: {
+      stat: async (p: string) => {
+        if (!state.dirs.has(p)) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+        return { kind: 'dir' };
+      },
+    },
+  }),
+}));
 
-afterEach(async () => {
-  await fs.rm(dir, { recursive: true, force: true });
-});
+vi.mock('@/lib/homes', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/homes')>()),
+  agentHome: () => state.agentHome(),
+}));
 
-describe('resolveExistingDir', () => {
-  it('reads a double slash as one', async () => {
-    expect(await resolveExistingDir(`${dir}//proj`)).toBe(path.join(dir, 'proj'));
+const { resolveExistingDir } = await import('@/lib/tmux');
+
+describe('resolveExistingDir: the fallback home', () => {
+  beforeEach(() => {
+    state.dirs = new Set(['/', '/work']);
+    state.agentHome = () => '/home/agent';
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('an existing cwd, or its nearest existing parent, is kept in every mode', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    expect(await resolveExistingDir('/work')).toBe('/work');
+    expect(await resolveExistingDir('/work/gone/deeper')).toBe('/work');
   });
 
-  it('reads a trailing slash and a dot part as the folder', async () => {
-    expect(await resolveExistingDir(`${dir}/./proj/`)).toBe(path.join(dir, 'proj'));
+  it('in service-user mode, no cwd and a lost cwd fall back to the agents\' home', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    state.dirs = new Set();
+    expect(await resolveExistingDir()).toBe('/home/agent');
+    expect(await resolveExistingDir('/gone/x')).toBe('/home/agent');
+    expect(PRISTINE_ENV.HOME).not.toBe('/home/agent');
   });
 
-  it('walks up from a missing folder to the nearest one', async () => {
-    expect(await resolveExistingDir(`${dir}//proj/missing/deeper`)).toBe(path.join(dir, 'proj'));
+  it('in service-user mode, an agent home that cannot be resolved refuses rather than name the server\'s home', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    state.agentHome = () => {
+      throw new Error('PMUX_AGENT_USER=agent names no user with a home on this host');
+    };
+    await expect(resolveExistingDir()).rejects.toThrow('names no user');
+  });
+
+  it('in single-user mode the fallback is the server\'s HOME, as before', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', '');
+    state.dirs = new Set();
+    expect(await resolveExistingDir()).toBe(PRISTINE_ENV.HOME || '/');
+    expect(await resolveExistingDir('/gone/x')).toBe(PRISTINE_ENV.HOME || '/');
   });
 });

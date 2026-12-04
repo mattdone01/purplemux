@@ -74,6 +74,8 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/grok-home.ts': AGENT,
   'src/lib/handoff-path.ts': AGENT,
   'src/lib/tab-role.ts': AGENT,
+  // A lost tab cwd falls back to the agents' home in service-user mode (later_S8a4_notes item 2).
+  'src/lib/tmux.ts': AGENT,
   'src/lib/providers/grok/paths.ts': AGENT,
   'src/lib/providers/codex/index.ts': AGENT,
   'src/lib/codex-session-list.ts': AGENT,
