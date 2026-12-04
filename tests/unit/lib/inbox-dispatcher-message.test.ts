@@ -28,6 +28,7 @@ interface IWorld {
   startupPrompt: boolean;
   compacting: boolean;
   halted: boolean;
+  unreadShell: boolean;
   /** How many reads of the composer still show the typed text after the paste. */
   pendingReads: number;
   queueOn: boolean;
@@ -36,7 +37,7 @@ interface IWorld {
 const setup = (overrides: Partial<IWorld> = {}) => {
   const world: IWorld = {
     clock: T0, state: { items: [] }, cliState: 'busy', pane: EMPTY_CLAUDE, sessionName: SESSION, tabPresent: true, gone: true,
-    alive: true, policy: { ok: true }, permission: false, startupPrompt: false, compacting: false, halted: false, pendingReads: 0,
+    alive: true, policy: { ok: true }, permission: false, startupPrompt: false, compacting: false, halted: false, unreadShell: false, pendingReads: 0,
     queueOn: true, ...overrides,
   };
   const typed: string[] = [];
@@ -58,6 +59,7 @@ const setup = (overrides: Partial<IWorld> = {}) => {
       startupPrompt: world.startupPrompt ? { kind: 'folder-trust', since: T0 } : null,
       compactingSince: world.compacting ? T0 : null,
       turnEnd: null,
+      ...(world.unreadShell ? { shellOverUnreadAgent: true } : {}),
     } as unknown as IClientTabStatusEntry),
     waitingAtPrompt: () => false,
     halted: () => world.halted,
@@ -85,6 +87,21 @@ const setup = (overrides: Partial<IWorld> = {}) => {
 };
 
 describe('inbox dispatcher: the kind message (ADR-0050)', () => {
+  it('waits over a shell whose agent could not be read, with its backoff, and is typed once it reads (#200 r1 (3))', async () => {
+    const { world, dispatcher, typed, enqueue, item } = setup({ cliState: 'idle', unreadShell: true });
+    enqueue('i-m1');
+    await dispatcher.tick();
+    expect(item('i-m1')).toMatchObject({ state: 'queued', lastRefusal: 'composer-not-ready:agent-unread' });
+    const attempted = item('i-m1').lastAttemptAt;
+    world.clock += 1_000;
+    await dispatcher.tick();
+    expect(item('i-m1').lastAttemptAt).toBe(attempted);
+    expect(typed).toEqual([]);
+    world.unreadShell = false;
+    await dispatcher.tick();
+    expect(typed).toHaveLength(1);
+  });
+
   it('message-typed-busy-empty-composer: types the header line and the body, unchanged, into a busy tab at an empty composer', async () => {
     const { dispatcher, typed, enqueue, item, recorded } = setup({ cliState: 'busy' });
     enqueue('i-m1');

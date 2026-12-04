@@ -11,6 +11,11 @@ import type { IAgentFiles } from '@/lib/agent-side/types';
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const proc = vi.hoisted(() => ({
   children: [] as number[],
+  grandchildren: new Map<number, number[]>(),
+  /** The processes whose children could not be listed. */
+  unlisted: new Set<number>(),
+  /** Set: the answer of every `ps -p`; else a child of the pane runs and no other process does. */
+  state: null as 'running' | 'gone' | 'unknown' | null,
   args: new Map<number, string | null>(),
   cwd: null as string | null,
   startedAt: null as number | null,
@@ -26,11 +31,11 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/process-utils')>()),
-  getChildPids: vi.fn(async (pid: number) => (pid === 100 ? proc.children : [])),
+  readChildPids: vi.fn(async (pid: number) => (proc.unlisted.has(pid) ? null : pid === 100 ? proc.children : proc.grandchildren.get(pid) ?? [])),
   getProcessArgs: vi.fn(async (pid: number) => (proc.args.has(pid) ? proc.args.get(pid) : null)),
   getProcessCwd: vi.fn(async () => proc.cwd),
   getProcessStartTimeMs: vi.fn(async () => proc.startedAt),
-  isProcessRunning: vi.fn(async (pid: number) => proc.children.includes(pid)),
+  processState: vi.fn(async (pid: number) => proc.state ?? (proc.children.includes(pid) ? 'running' : 'gone')),
 }));
 // `codex --version` never answers here: with no ~/.codex the agent is not installed.
 vi.mock('@/lib/child-process', async (importOriginal) => ({
@@ -78,6 +83,9 @@ const options = () => ({ ...scan, sessionsRoot: sessionsRoot() });
 beforeEach(async () => {
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-codex-sessions-'));
   proc.children = [];
+  proc.grandchildren.clear();
+  proc.unlisted.clear();
+  proc.state = null;
   proc.args.clear();
   proc.cwd = null;
   proc.startedAt = null;
@@ -188,14 +196,47 @@ describe('the codex session detection (detectActiveSession)', () => {
     expect((await detect()).status).toBe('not-running');
   });
 
-  it('a resumed codex whose rollout the side cannot read runs with its id and no rollout, never another session', async () => {
+  it('children, or grandchildren, that could not be listed are unknown, never not running', async () => {
+    await fs.mkdir(codexDir());
+    proc.unlisted.add(100);
+    expect((await detect()).status).toBe('unknown');
+    proc.unlisted.clear();
+    proc.children = [90];
+    proc.args.set(90, 'bash');
+    proc.unlisted.add(90);
+    expect((await detect()).status).toBe('unknown');
+    proc.unlisted.clear();
+    expect((await detect()).status).toBe('not-running');
+  });
+
+  it('a codex that was found decides, whatever else could not be listed', async () => {
+    await fs.mkdir(codexDir());
+    proc.children = [90, 101];
+    proc.args.set(90, 'bash');
+    proc.args.set(101, 'codex');
+    proc.unlisted.add(90);
+    expect(await detect()).toMatchObject({ status: 'running', pid: 101 });
+  });
+
+  it('a resumed codex whose rollout is not there runs with its id, and is not unread', async () => {
+    await fs.mkdir(codexDir());
+    proc.children = [101];
+    proc.args.set(101, `codex resume ${NEW}`);
+    const info = await detect();
+    expect(info).toMatchObject({ status: 'running', sessionId: NEW, jsonlPath: null });
+    expect(info.unread).toBeUndefined();
+  });
+
+  it('a resumed codex whose rollout the side cannot read runs with its id, unread with the code, never another session', async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
     await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
     proc.children = [101];
     proc.args.set(101, `codex resume ${NEW}`);
     proc.cwd = CWD;
     await failOn('tail', (file) => file === rollout(NEW), 'EIO');
     const { detectActiveSession } = await detection();
-    expect(await detectActiveSession(100)).toMatchObject({ status: 'running', sessionId: NEW, jsonlPath: null });
+    const info = await detectActiveSession(100).finally(() => vi.useRealTimers());
+    expect(info).toMatchObject({ status: 'running', sessionId: NEW, jsonlPath: null, unread: 'EIO' });
   });
 
   it('the cwd fallback attaches no session when a newer rollout cannot be read', async () => {
@@ -217,7 +258,7 @@ describe('the codex session detection (detectActiveSession)', () => {
 });
 
 describe('the codex session watch (watchSessionsDir) over an unreadable store', () => {
-  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] }); });
   afterEach(() => { vi.useRealTimers(); });
 
   /** Runs one poll and waits for the detection it starts. */
@@ -225,6 +266,8 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     vi.advanceTimersToNextTimer();
     await vi.waitFor(settled);
   };
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
   it('reports the end of a codex that exited while ~/.codex was unreadable, once the store reads again (#191 r1 (5))', async () => {
     await fs.mkdir(sessionsRoot(), { recursive: true });
@@ -240,6 +283,8 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await poll(() => expect(seen).toEqual(['running', 'unknown']));
     const before = stat.mock.calls.length;
     await poll(() => expect(stat.mock.calls.length).toBeGreaterThan(before));
+    // That poll's detection ends first: a poll that meets a running one starts no other (#197 r2 (1)).
+    await settle();
     expect(seen).toEqual(['running', 'unknown']);
 
     stat.mockRestore();
@@ -249,6 +294,140 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await poll(() => expect(again).toHaveBeenCalled());
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(seen).toEqual(['running', 'unknown', 'not-running']);
+    watcher.stop();
+  });
+
+  const watchRunning = async (options?: { tmuxSession: string }) => {
+    await fs.mkdir(sessionsRoot(), { recursive: true });
+    proc.children = [200];
+    proc.args.set(200, 'codex');
+    const { watchSessionsDir } = await detection();
+    const seen: string[] = [];
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, options);
+    await vi.waitFor(() => expect(seen).toEqual(['running']));
+    return { watcher, seen };
+  };
+  /** The next poll's detection of the pane waits for the release. */
+  const holdDetection = async () => {
+    const { readChildPids } = await import('@/lib/process-utils');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(readChildPids).mockImplementationOnce(async () => { await held; return []; });
+    return release;
+  };
+
+  /** A resumed codex whose day folders could not be listed at the watch's first poll. */
+  const watchUnread = async () => {
+    vi.setSystemTime(NOW);
+    const file = await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    proc.children = [200];
+    proc.args.set(200, `codex resume ${OLD}`);
+    const list = await failOn('list', () => true, 'EIO');
+    const { watchSessionsDir } = await detection();
+    const seen: { sessionId: string | null; jsonlPath: string | null; unread?: string }[] = [];
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info); }, { skipInitial: true, tmuxSession: 'pt-x' });
+    await poll(() => expect(seen).toEqual([expect.objectContaining({ sessionId: OLD, jsonlPath: null, unread: 'EIO' })]));
+    return { file, list, seen, watcher };
+  };
+
+  it('a rollout that could not be read is looked up again at each poll, and reported once it reads (#197 r1 (2))', async () => {
+    const { file, list, seen, watcher } = await watchUnread();
+    const before = list.mock.calls.length;
+    await poll(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    await settle();
+    expect(seen).toHaveLength(1);
+    list.mockRestore();
+    await poll(() => expect(seen).toHaveLength(2));
+    expect(seen[1]).toMatchObject({ status: 'running', sessionId: OLD, jsonlPath: file, pid: 200 });
+    expect(seen[1].unread).toBeUndefined();
+    const after = vi.spyOn(await sideFiles(), 'list');
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(after).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(2);
+    watcher.stop();
+  });
+
+  it('a lookup that never answers is asked once: no poll starts another while it runs (#197 r2 (1))', async () => {
+    const { list, watcher } = await watchUnread();
+    list.mockRestore();
+    const hung = vi.spyOn(await sideFiles(), 'list').mockImplementation(() => new Promise(() => {}));
+    await poll(() => expect(hung).toHaveBeenCalled());
+    const calls = hung.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+    expect(hung.mock.calls.length).toBe(calls);
+    watcher.stop();
+  });
+
+  it('a first detection that never answers is asked once too', async () => {
+    vi.setSystemTime(NOW);
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    proc.children = [200];
+    proc.args.set(200, `codex resume ${OLD}`);
+    const hung = vi.spyOn(await sideFiles(), 'list').mockImplementation(() => new Promise(() => {}));
+    const { watchSessionsDir } = await detection();
+    const watcher = watchSessionsDir(100, () => {}, { skipInitial: true });
+    await poll(() => expect(hung).toHaveBeenCalled());
+    const calls = hung.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+    expect(hung.mock.calls.length).toBe(calls);
+    watcher.stop();
+  });
+
+  it('a late lookup of an unread rollout never follows the session a hook reported meanwhile', async () => {
+    const { list, seen, watcher } = await watchUnread();
+    list.mockRestore();
+    const files = await sideFiles();
+    const real = files.list.bind(files);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const slow = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    await poll(() => expect(slow).toHaveBeenCalled());
+    const { codexHookEvents } = await import('@/lib/providers/codex/hook-events');
+    codexHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: NEW, jsonlPath: rollout(NEW), pid: null, startedAt: null, cwd: CWD });
+    release();
+    await settle();
+    expect(seen.map((info) => info.sessionId)).toEqual([OLD, NEW]);
+    watcher.stop();
+  });
+
+  it('a process state that could not be read is no end; the end is reported once the state is known', async () => {
+    const { watcher, seen } = await watchRunning();
+    proc.state = 'unknown';
+    proc.children = [];
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual(['running']);
+    proc.state = 'gone';
+    await poll(() => expect(seen).toEqual(['running', 'not-running']));
+    watcher.stop();
+  });
+
+  it('an end whose detection is slow is reported once, although a later poll ran meanwhile (#191 r2 LOW 2)', async () => {
+    const { watcher, seen } = await watchRunning();
+    const release = await holdDetection();
+    proc.children = [];
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual(['running']);
+    await poll(() => expect(seen).toEqual(['running', 'not-running']));
+    release();
+    await settle();
+    expect(seen).toEqual(['running', 'not-running']);
+    watcher.stop();
+  });
+
+  it('a late "not running" never follows the session a hook reported meanwhile', async () => {
+    const { watcher, seen } = await watchRunning({ tmuxSession: 'pt-x' });
+    const release = await holdDetection();
+    proc.children = [];
+    vi.advanceTimersToNextTimer();
+    await settle();
+    const { codexHookEvents } = await import('@/lib/providers/codex/hook-events');
+    codexHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: NEW, jsonlPath: rollout(NEW), pid: null, startedAt: null, cwd: CWD });
+    release();
+    await settle();
+    expect(seen).toEqual(['running', NEW]);
     watcher.stop();
   });
 

@@ -18,6 +18,8 @@ export class FakeEvidence {
   /** Path → the real path it resolves to (a symlink). */
   links = new Map<string, string>();
   others = new Set<string>();
+  /** Path → the code its realpath and kind reject with: there or not, it cannot be read. */
+  unreadable = new Map<string, string>();
   refs = new Map<string, string>([['refs/heads/story/x-1', HEAD]]);
   commits = new Set<string>([HEAD, BASE]);
   trees = new Map<string, string>([[HEAD, TREE]]);
@@ -37,6 +39,11 @@ export class FakeEvidence {
     this.files.set(`/w/receipts/${KEY}.md`, '# v2 review receipt\nverdict: PASS\n');
   }
 
+  private check(p: string): void {
+    const code = this.unreadable.get(p);
+    if (code) throw Object.assign(new Error(`${code}: ${p}`), { code });
+  }
+
   private resolve(p: string): string {
     return this.links.get(p) ?? p;
   }
@@ -44,10 +51,12 @@ export class FakeEvidence {
   reader(): IEvidenceReader {
     return {
       realpath: async (p) => {
+        this.check(p);
         const real = this.resolve(p);
         return this.files.has(real) || this.dirs.has(real) || this.others.has(real) ? real : null;
       },
       kind: async (p): Promise<TEntryKind | null> => {
+        this.check(p);
         const real = this.resolve(p);
         if (this.files.has(real)) return 'file';
         if (this.dirs.has(real)) return 'dir';

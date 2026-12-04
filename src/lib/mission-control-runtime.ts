@@ -7,8 +7,7 @@ import { collectAllTabs, readLayoutFile, resolveLayoutFile } from '@/lib/layout-
 import { createLogger } from '@/lib/logger';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { getProviderByPanelType } from '@/lib/providers/registry';
-import { verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
-import { getChildPids } from '@/lib/process-utils';
+import { CODEX_PROCESS_UNREAD, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
@@ -256,10 +255,7 @@ export type TMissionTargetObservation =
   | { state: 'not-live' }
   | { state: 'unknown'; reason: string };
 
-const inspectLiveTab = async (workspaceId: string, tabId: string): Promise<ILiveTab | null> => {
-  const observed = await inspectTab(workspaceId, tabId);
-  return observed !== null && 'tab' in observed ? observed : null;
-};
+const PROCESSES_UNREAD = 'the processes of the agent\'s pane could not be read';
 
 /** The tab's live agent, null when it is not live, or `{ unknown }` when a host cannot tell (ADR-0049 §6, S5d r1 gate). */
 const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab | { unknown: string } | null> => {
@@ -284,14 +280,15 @@ const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab 
     const pane = panes.get(found.tab.sessionName);
     if (!pane?.pid) return null;
     if (!processMatchesPanelType(found.tab.panelType, pane.command)) return null;
-    const childPids = await getChildPids(pane.pid);
-    if (!await provider.isAgentRunning(pane.pid, childPids)) return null;
+    const state = await provider.agentRunState(pane.pid);
+    if (state === 'unknown') return { unknown: PROCESSES_UNREAD };
+    if (state !== 'running') return null;
   }
 
   if (found.tab.panelType === 'codex-cli') {
     if (!runtimeGenerationFor(found.tab)) return null;
     const verified = await verifyCodexActiveRuntime(found.tab);
-    if (!verified.ok) return null;
+    if (!verified.ok) return verified.reason === CODEX_PROCESS_UNREAD ? { unknown: PROCESSES_UNREAD } : null;
   }
 
   return {
@@ -310,12 +307,16 @@ export const observeMissionTarget = async (workspaceId: string, tabId: string): 
   return { state: 'live', identity: missionIdentityFor(observed.tab, observed.providerId, observed.sessionId) };
 };
 
+/**
+ * The identity of a tab that is proven live, else null: for a caller that only goes on with a proven one and asks again
+ * (the rebind). Null is not "not live": a caller that acts on that uses `observeMissionTarget` (#200 r1 (1)).
+ */
 export const resolveMissionTargetIdentity = async (
   workspaceId: string,
   tabId: string,
 ): Promise<Omit<IMissionBinding, 'generation'> | null> => {
-  const live = await inspectLiveTab(workspaceId, tabId);
-  return live ? missionIdentityFor(live.tab, live.providerId, live.sessionId) : null;
+  const observed = await observeMissionTarget(workspaceId, tabId);
+  return observed.state === 'live' ? observed.identity : null;
 };
 
 /** A service-written standup's writer rides its evidence; a tab's own report adds nothing. */
@@ -336,10 +337,6 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
     const latestProgressAt = latestMeaningfulStandupAt(standups);
     const layoutReadable = layout !== null;
     const tabs = layout ? collectAllTabs(layout.root).filter((tab) => isAgentPanelType(tab.panelType)) : [];
-    // A local agent whose pane this scan could not read (S5d r1 gate): its liveness is unknown, so the workspace's
-    // activity is too, never "dormant".
-    const panesUnread = tabs.some((tab) => !tab.host && paneUnread(panes, tab));
-
     const agents = await Promise.all(tabs.map(async (tab): Promise<IMissionAgentObservation> => {
       const provider = getProviderByPanelType(tab.panelType);
       const status = statuses[tab.id];
@@ -350,11 +347,12 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       // A local pane this scan could not read: unknown, never "offline" (#157 r1).
       else if (paneUnread(panes, tab)) alive = null;
       else if (provider && pane?.pid && processMatchesPanelType(tab.panelType, pane.command)) {
-        const childPids = await getChildPids(pane.pid).catch(() => []);
-        alive = await provider.isAgentRunning(pane.pid, childPids).catch(() => false);
+        // Processes that could not be listed or read: unknown too, never "offline" (S5b2-2d 4c).
+        const state = await provider.agentRunState(pane.pid).catch(() => 'unknown' as const);
+        alive = state === 'unknown' ? null : state === 'running';
         if (alive && tab.panelType === 'codex-cli') {
           const verified = runtimeGenerationFor(tab) ? await verifyCodexActiveRuntime(tab) : null;
-          alive = verified?.ok === true;
+          alive = verified && !verified.ok && verified.reason === CODEX_PROCESS_UNREAD ? null : verified?.ok === true;
         }
       }
       return {
@@ -373,6 +371,9 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       };
     }));
 
+    // An agent whose pane or processes this scan could not read (S5d r1 gate, S5b2-2d 4c): its liveness is unknown, so
+    // the workspace's activity is too, never "dormant".
+    const livenessUnread = agents.some((agent) => agent.alive === null);
     const hasBusyAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'busy');
     const hasWaitingAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'needs-input');
     const standupIsRecent = !!latestStandup
@@ -381,7 +382,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       && now - latestProgressAt <= RECENT_STANDUP_MS;
     const standupWait = standupIsRecent
       && (latestStandup.state === 'blocked' || latestStandup.state === 'awaiting-human');
-    const activity: TMissionActivity = !layoutReadable || panesUnread
+    const activity: TMissionActivity = !layoutReadable || livenessUnread
       ? 'unknown'
       : hasBusyAgent
         ? 'active'
@@ -397,7 +398,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       source: 'harness',
       sourceId: `workspace:${workspace.id}`,
       observedAt: now,
-      confidence: layoutReadable && !panesUnread ? 'confirmed' : 'unknown',
+      confidence: layoutReadable && !livenessUnread ? 'confirmed' : 'unknown',
     };
 
     const verifiedLiveIdentities = agents.flatMap((agent): Array<Omit<IMissionBinding, 'generation'>> => {

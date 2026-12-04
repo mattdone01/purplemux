@@ -7,14 +7,8 @@ import type { ISessionInfo } from '@/types/timeline';
 import type { IAgentSessionDetectionOptions, IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
 import { codexHookEvents } from '@/lib/providers/codex/hook-events';
 import { runCodexPreflight } from '@/lib/providers/codex/preflight';
-import {
-  getChildPids,
-  getProcessArgs,
-  getProcessCwd,
-  getProcessStartTimeMs,
-  isProcessRunning,
-} from '@/lib/process-utils';
-import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
+import { getProcessCwd, getProcessStartTimeMs, processState } from '@/lib/process-utils';
+import { agentRunState, findAgentProcess, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 import { agentHome } from '@/lib/homes';
 
 const CODEX_DIR = path.join(agentHome(), '.codex');
@@ -39,7 +33,7 @@ const NOT_RUNNING: ISessionInfo = {
   cwd: null,
 };
 
-/** The codex store could not be read and no codex runs (S5b2-2d): unknown, never "not running" or "not installed". */
+/** No codex was found and the store or the pane's processes could not be read (S5b2-2d): never "not running" or "not installed". */
 const UNKNOWN: ISessionInfo = { ...NOT_RUNNING, status: 'unknown' };
 
 /**
@@ -256,28 +250,6 @@ export const findCodexSessionById = (
   options: IFindLatestCodexSessionOptions = {},
 ): Promise<ICodexSessionMeta | null> => orNull(findCodexSessionByIdOrFail(sessionId, options), 'session by id');
 
-const collectDescendants = async (
-  panePid: number,
-  preloaded?: number[],
-): Promise<number[]> => {
-  const direct = preloaded ?? await getChildPids(panePid);
-  if (direct.length === 0) return [];
-  const grand = (await Promise.all(direct.map(getChildPids))).flat();
-  return [...direct, ...grand];
-};
-
-const findCodexProcess = async (
-  pids: number[],
-): Promise<{ pid: number; cwd: string | null; args: string } | null> => {
-  for (const pid of pids) {
-    const args = await getProcessArgs(pid);
-    if (!args || !matchesCodexArgs(args)) continue;
-    const cwd = await getProcessCwd(pid);
-    return { pid, cwd, args };
-  }
-  return null;
-};
-
 const extractResumeSessionId = (args: string): string | null =>
   args.match(CODEX_RESUME_ARG_RE)?.[1] ?? null;
 
@@ -308,12 +280,7 @@ const toRunningSessionInfo = (
 export const codexRunState = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<TAgentRunState> => agentRunState(await collectDescendants(panePid, preloadedChildPids), matchesCodexArgs);
-
-export const isCodexRunning = async (
-  panePid: number,
-  preloadedChildPids?: number[],
-): Promise<boolean> => await codexRunState(panePid, preloadedChildPids) === 'running';
+): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesCodexArgs);
 
 export const detectActiveSession = async (
   panePid: number,
@@ -333,29 +300,24 @@ export const detectActiveSession = async (
     log.warn({ code: failureCode(error) }, '~/.codex could not be read');
     storeUnknown = true;
   }
-  const none = storeUnknown ? UNKNOWN : NOT_RUNNING;
 
-  const all = await collectDescendants(panePid, preloadedChildPids);
-  if (all.length === 0) return none;
-
-  const found = await findCodexProcess(all);
-  if (!found) return none;
+  // A process list or arguments that could not be read leave the pane unknown too, unless a codex is found.
+  const match = await findAgentProcess(await paneProcesses(panePid, preloadedChildPids), matchesCodexArgs);
+  if (match === 'unknown') return UNKNOWN;
+  if (!match) return storeUnknown ? UNKNOWN : NOT_RUNNING;
+  const found = { ...match, cwd: await getProcessCwd(match.pid) };
 
   const resumeSessionId = extractResumeSessionId(found.args);
   if (resumeSessionId) {
-    // A rollout the side cannot read leaves the session's rollout unknown (null): the id from the arguments stands,
-    // and no other session is looked up in its place.
-    const meta = await findCodexSessionById(resumeSessionId);
-    return toRunningSessionInfo(
-      found,
-      meta ?? {
-        sessionId: resumeSessionId,
-        jsonlPath: null,
-        cwd: found.cwd,
-        startedAt: null,
-        mtimeMs: null,
-      },
-    );
+    // The id from the arguments stands, and no other session is looked up in its place. A rollout the side cannot read
+    // is `unread`, never a session without one.
+    const named = { sessionId: resumeSessionId, jsonlPath: null, cwd: found.cwd, startedAt: null, mtimeMs: null };
+    try {
+      return toRunningSessionInfo(found, await findCodexSessionByIdOrFail(resumeSessionId) ?? named);
+    } catch (error) {
+      if (!(error instanceof CodexSessionsUnreadableError)) throw error;
+      return { ...toRunningSessionInfo(found, named), unread: error.code };
+    }
   }
 
   if (options.allowCwdFallback && found.cwd) {
@@ -379,8 +341,12 @@ export const watchSessionsDir = (
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
   let currentJsonlPath: string | null = null;
-  // The codex this watcher knew ended while the store was unreadable: its end is not reported yet (S5b2-2d).
+  // The codex this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
   let endUnreported = false;
+  // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
+  let unreadInfo: ISessionInfo | null = null;
+  // A lookup of this watch runs: no poll starts another, so a store that hangs holds one at a time (#197 r2 (1)).
+  let looking = false;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
@@ -388,6 +354,7 @@ export const watchSessionsDir = (
     if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
     currentJsonlPath = info.jsonlPath;
+    unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
   };
 
   const hasNewSessionInfo = (info: ISessionInfo): boolean =>
@@ -403,32 +370,55 @@ export const watchSessionsDir = (
     codexHookEvents.on('session-info', handleSessionInfo);
   }
 
-  const poll = async () => {
-    if (stopped) return;
+  /** The session of the codex that runs: its first detection, its unread rollout again, or a session it had not yet. */
+  const look = async () => {
+    const unread = unreadInfo;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
       if (stopped) return;
       const settlesEnd = endUnreported && info.status !== 'unknown';
       rememberInfo(info);
       if (info.sessionId || info.jsonlPath || settlesEnd) onChange(info);
-      return;
-    }
-    const alive = await isProcessRunning(currentPid);
-    if (!alive && !stopped) {
-      currentPid = null;
-      endUnreported = true;
-      const info = await detectActiveSession(panePid);
+    } else if (unread?.sessionId) {
+      const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
+      // Still unread, or a hook or another poll answered meanwhile.
+      if (stopped || meta === 'unread' || unreadInfo !== unread) return;
+      const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
+      delete info.unread;
       rememberInfo(info);
       onChange(info);
-      return;
-    }
-
-    if (!currentSessionId && !currentJsonlPath) {
+    } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (hasNewSessionInfo(info)) {
+      if (stopped || !hasNewSessionInfo(info)) return;
+      rememberInfo(info);
+      onChange(info);
+    }
+  };
+
+  const poll = async () => {
+    if (stopped) return;
+    if (currentPid) {
+      // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
+      const state = await processState(currentPid);
+      if (stopped || state === 'unknown') return;
+      if (state === 'gone') {
+        currentPid = null;
+        endUnreported = true;
+        const info = await detectActiveSession(panePid);
+        if (stopped) return;
+        // A later poll or a hook reported the end, or the next session, while this detection ran.
+        if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
         rememberInfo(info);
         onChange(info);
+        return;
       }
+    }
+    if (looking) return;
+    looking = true;
+    try {
+      await look();
+    } finally {
+      looking = false;
     }
   };
 

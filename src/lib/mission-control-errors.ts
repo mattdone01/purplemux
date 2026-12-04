@@ -24,6 +24,8 @@ export type TMissionErrorCode =
   | 'not-pinned'
   /** mc-receipts: `mission.receipt.mode` is block and the ack carries no receipt text. */
   | 'receipt-required'
+  /** The named agent's processes or host could not be read: nothing was written, and the same batch can be sent again. */
+  | 'target-unknown'
   | 'storage-unavailable';
 
 const MISSION_CONTROL_ERROR_BRAND = Symbol.for('purplemux.mission-control-error');
@@ -39,6 +41,7 @@ const ERROR_STATUS: Record<TMissionErrorCode, number> = {
   'not-acknowledged': 409,
   'not-pinned': 409,
   'receipt-required': 400,
+  'target-unknown': 503,
   'storage-unavailable': 503,
 };
 

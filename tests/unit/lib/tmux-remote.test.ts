@@ -313,6 +313,33 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
       }
     });
 
+    it('S7: a released probe that settles while a newer one runs does not clear the newer one (#187 r3)', async () => {
+      const { sessionPresence, REMOTE_PRESENCE_WAIT_GRACE_MS } = await import('@/lib/tmux');
+      const running = () => (presenceStates()?.get('host-b') as { running: unknown }).running;
+      vi.useFakeTimers();
+      try {
+        const settle: Array<(reply: TReply) => void> = [];
+        replies.fn = () => new Promise<TReply>((resolve) => { settle.push(resolve); });
+        const old = sessionPresence(REMOTE, opted);
+        await vi.waitFor(() => expect(sshCalls()).toBe(1));
+        const waiter = sessionPresence(TABS[0], opted);
+        await vi.advanceTimersByTimeAsync(5_000 + REMOTE_PRESENCE_WAIT_GRACE_MS);
+        expect(await waiter).toBe('unknown');
+        const newer = sessionPresence(TABS[0], opted);
+        await vi.waitFor(() => expect(sshCalls()).toBe(2));
+        const newerRunning = running();
+        expect(newerRunning).not.toBeNull();
+        settle[0](hostGone());
+        expect(await old).toBe('unknown');
+        expect(running()).toBe(newerRunning);
+        settle[1]({ stdout: '' });
+        expect(await newer).toBe('present');
+        expect(presenceStates()?.get('host-b')).toEqual({ answered: 1, unknown: null, running: null });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('S5: after the bound, the probe\'s late tmux answer is still recorded, and returned to its own read', async () => {
       const { sessionPresence, REMOTE_PRESENCE_WAIT_GRACE_MS } = await import('@/lib/tmux');
       vi.useFakeTimers();

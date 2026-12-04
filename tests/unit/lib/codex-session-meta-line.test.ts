@@ -3,10 +3,10 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide } from '@/lib/agent-side';
-import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { readRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
 
 // S5b2-2c: a rollout's first line comes through the agent side's bounded tails, read whole with no byte cap.
-describe('readTranscriptFirstLine through the agent side', () => {
+describe('readRolloutFirstLine through the agent side', () => {
   const dirs: string[] = [];
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -25,24 +25,24 @@ describe('readTranscriptFirstLine through the agent side', () => {
     const first = JSON.stringify({ type: 'session_meta', payload: { base_instructions: 'i'.repeat(1_300_000) } });
     const file = await rolloutIn(path.join(os.homedir(), '.codex', 'sessions'), `${first}\n{"type":"turn_context"}\n`);
     const tail = vi.spyOn(agentSide().files, 'tail');
-    expect(await readTranscriptFirstLine(file)).toBe(first);
+    expect(await readRolloutFirstLine(file)).toEqual({ kind: 'read', line: first });
     expect(tail.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('reads a caller-chosen root under that root alone, and a refused read as null', async () => {
+  it('reads a caller-chosen root under that root alone, a link in it as refused, and no file as absent', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-meta-root-'));
     dirs.push(root);
     const file = await rolloutIn(root, '{"type":"session_meta"}\n');
-    expect(await readTranscriptFirstLine(file, root)).toBe('{"type":"session_meta"}');
+    expect(await readRolloutFirstLine(file, root)).toEqual({ kind: 'read', line: '{"type":"session_meta"}' });
     const link = path.join(root, 'link.jsonl');
     await fs.symlink(file, link);
-    expect(await readTranscriptFirstLine(link, root)).toBeNull();
-    expect(await readTranscriptFirstLine(path.join(root, 'absent.jsonl'), root)).toBeNull();
+    expect(await readRolloutFirstLine(link, root)).toEqual({ kind: 'refused' });
+    expect(await readRolloutFirstLine(path.join(root, 'absent.jsonl'), root)).toEqual({ kind: 'absent' });
   });
 
-  it('gives the last line without its newline, and null for an empty rollout', async () => {
+  it('gives the last line without its newline, and a null line for an empty rollout', async () => {
     const root = path.join(os.homedir(), '.codex', 'sessions');
-    expect(await readTranscriptFirstLine(await rolloutIn(root, '{"type":"session_meta"}'))).toBe('{"type":"session_meta"}');
-    expect(await readTranscriptFirstLine(await rolloutIn(root, ''))).toBeNull();
+    expect(await readRolloutFirstLine(await rolloutIn(root, '{"type":"session_meta"}'))).toEqual({ kind: 'read', line: '{"type":"session_meta"}' });
+    expect(await readRolloutFirstLine(await rolloutIn(root, ''))).toEqual({ kind: 'read', line: null });
   });
 });

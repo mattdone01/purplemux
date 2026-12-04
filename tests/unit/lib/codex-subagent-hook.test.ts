@@ -1,11 +1,14 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agentSide } from '@/lib/agent-side';
+import { HOOK_MAX_TIME_SECONDS } from '@/lib/hook-scripts';
 import {
   isCodexSubagentHook,
   isSubagentSessionMeta,
   resetSubagentTranscriptCache,
+  ROLLOUT_READ_TIMEOUT_MS,
   transcriptIsSubagent,
 } from '@/lib/providers/codex/subagent-hook';
 
@@ -42,7 +45,11 @@ describe('Codex subagent hooks', () => {
     dir = fs.mkdtempSync(path.join(sessions, 'pmux-codex-subagent-'));
     resetSubagentTranscriptCache();
   });
-  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   it("reads a subagent's session_meta, and a root's", () => {
     expect(isSubagentSessionMeta(JSON.stringify(childMeta))).toBe(true);
@@ -84,13 +91,41 @@ describe('Codex subagent hooks', () => {
     )).toBe(false);
   });
 
-  it('an unreadable or not-yet-written transcript is not a subagent, and is not cached', async () => {
+  it('a transcript not written yet, or empty, is not a subagent, and is not cached', async () => {
     const missing = path.join(dir, `rollout-x-${ROOT}.jsonl`);
     expect(await transcriptIsSubagent(missing)).toBe(false);
     fs.writeFileSync(missing, `${JSON.stringify(childMeta)}\n`);
     expect(await transcriptIsSubagent(missing)).toBe(true);
     const empty = transcript(ROOT, null);
     expect(await transcriptIsSubagent(empty)).toBe(false);
+  });
+
+  it('a transcript the agent side cannot read rejects with its code, and is not cached (S5b2-2d 4b)', async () => {
+    const file = transcript(CHILD, childMeta);
+    const hook = { hook_event_name: 'PreToolUse', session_id: CHILD, transcript_path: file };
+    const tail = vi.spyOn(agentSide().files, 'tail').mockRejectedValue(Object.assign(new Error('EIO'), { code: 'EIO' }));
+    await expect(isCodexSubagentHook(hook, ROOT)).rejects.toMatchObject({ name: 'RolloutUnreadableError', code: 'EIO' });
+    tail.mockRestore();
+    expect(await isCodexSubagentHook(hook, ROOT)).toBe(true);
+  });
+
+  it('a read that hangs rejects within the bound, which leaves the hook script time to see the answer', async () => {
+    // A POST past HOOK_MAX_TIME_SECONDS is cut, and an event cut after the connect is never spooled.
+    expect(ROLLOUT_READ_TIMEOUT_MS).toBeLessThanOrEqual((HOOK_MAX_TIME_SECONDS * 1_000) / 2);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(agentSide().files, 'tail').mockReturnValue(new Promise(() => {}));
+    const answer = transcriptIsSubagent(transcript(CHILD, childMeta)).then(String, (error: { code: string }) => error.code);
+    await vi.advanceTimersByTimeAsync(ROLLOUT_READ_TIMEOUT_MS);
+    expect(await answer).toBe('ETIMEDOUT');
+  });
+
+  it("the bound session's hook, a resume and a transcript that names another session need no read", async () => {
+    const file = transcript(CHILD, childMeta);
+    const tail = vi.spyOn(agentSide().files, 'tail').mockRejectedValue(Object.assign(new Error('EIO'), { code: 'EIO' }));
+    expect(await isCodexSubagentHook({ hook_event_name: 'Stop', session_id: CHILD, transcript_path: file }, CHILD)).toBe(false);
+    expect(await isCodexSubagentHook({ hook_event_name: 'SessionStart', source: 'resume', session_id: CHILD, transcript_path: file }, ROOT)).toBe(false);
+    expect(await isCodexSubagentHook({ hook_event_name: 'PostToolUse', session_id: ROOT, transcript_path: file }, ROOT)).toBe(true);
+    expect(tail).not.toHaveBeenCalled();
   });
 
   it('a transcript outside ~/.codex/sessions is never read, so it is not a subagent (S10)', async () => {

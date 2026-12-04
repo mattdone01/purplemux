@@ -15,7 +15,7 @@ const store = vi.hoisted(() => ({
 }));
 const runtime = vi.hoisted(() => ({
   getMissionSnapshot: vi.fn(),
-  resolveMissionTargetIdentity: vi.fn(),
+  observeMissionTarget: vi.fn(),
 }));
 const scope = vi.hoisted(() => ({
   resolveCliScope: vi.fn(),
@@ -55,8 +55,8 @@ beforeEach(() => {
   store.applyEvents.mockReturnValue({ events: [], cursor: 0, replayed: false });
   store.unreplayedEventIds.mockImplementation((events) => new Set(events.map((event: { eventId: string }) => event.eventId)));
   store.humanInboxPolicy.mockReturnValue({ version: 1, legacyReviewPending: 0 });
-  runtime.resolveMissionTargetIdentity.mockResolvedValue({
-    tabId: 'tab-a', providerId: 'codex', sessionId: 'session-a', runtimeGeneration: 'runtime-a',
+  runtime.observeMissionTarget.mockResolvedValue({
+    state: 'live', identity: { tabId: 'tab-a', providerId: 'codex', sessionId: 'session-a', runtimeGeneration: 'runtime-a' },
   });
   workspace.getWorkspaceById.mockResolvedValue({
     id: 'ws-a', name: 'A', directories: [],
@@ -168,7 +168,7 @@ describe('Mission Control agent authorization', () => {
     const { state, res } = fakeResponse();
     await handler({ method: 'POST', query: { workspaceId: 'ws-a' }, headers: {}, body: { events: [start] } } as unknown as NextApiRequest, res);
     expect(state.statusCode).toBe(200);
-    expect(runtime.resolveMissionTargetIdentity).toHaveBeenCalledWith('ws-a', 'tab-a');
+    expect(runtime.observeMissionTarget).toHaveBeenCalledWith('ws-a', 'tab-a');
     expect(store.applyEvents).toHaveBeenCalledWith([start], expect.any(Map), { questionMinVersion: 1 });
   });
 
@@ -202,7 +202,7 @@ describe('Mission Control agent authorization', () => {
     const { state, res } = fakeResponse();
     await handler({ method: 'POST', query: { workspaceId: 'ws-a' }, headers: {}, body: { events: [review] } } as unknown as NextApiRequest, res);
     expect(state.statusCode).toBe(200);
-    expect(runtime.resolveMissionTargetIdentity).toHaveBeenCalledWith('ws-a', 'tab-a');
+    expect(runtime.observeMissionTarget).toHaveBeenCalledWith('ws-a', 'tab-a');
     expect(workspace.getWorkspaceById).toHaveBeenCalledWith('ws-a');
     const authorities = store.applyEvents.mock.calls[0][1] as Map<string, unknown>;
     expect(authorities.get('event-review')).toEqual({
@@ -238,7 +238,7 @@ describe('Mission Control agent authorization', () => {
     const { state, res } = fakeResponse();
     await handler({ method: 'POST', query: { workspaceId: 'ws-a' }, headers: {}, body: { events: [replay] } } as unknown as NextApiRequest, res);
     expect(state.statusCode).toBe(200);
-    expect(runtime.resolveMissionTargetIdentity).not.toHaveBeenCalled();
+    expect(runtime.observeMissionTarget).not.toHaveBeenCalled();
     expect(workspace.getWorkspaceById).not.toHaveBeenCalled();
     expect(store.applyEvents).toHaveBeenCalledWith([replay], new Map(), { questionMinVersion: 1 });
   });

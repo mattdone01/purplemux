@@ -50,5 +50,6 @@
   "toolUsageCount": "{count} araç kullanımı",
   "diffShow": "Farkı göster",
   "diffHide": "Farkı gizle",
-  "closeAria": "Kapat"
+  "closeAria": "Kapat",
+  "imageNotLoaded": "Görsel yüklenemedi"
 }

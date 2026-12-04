@@ -37,7 +37,7 @@ vi.mock('@/lib/providers', async (importOriginal) => {
     },
   };
 });
-vi.mock('@/lib/process-utils', () => ({ getChildPids: vi.fn(), getProcessArgs: vi.fn() }));
+vi.mock('@/lib/process-utils', () => ({ readChildPids: vi.fn(), getProcessArgs: vi.fn() }));
 vi.mock('@/lib/providers/codex/managed-launch', () => managed);
 
 describe('auto resume agent launch config', () => {

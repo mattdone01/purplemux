@@ -8,10 +8,11 @@ import type { IAgentWatch } from '@/lib/agent-side/types';
 import { type ISessionWatcher } from '@/lib/providers/types';
 import { readTailEntries, parseIncremental, parseJsonlContent } from './session-parser';
 import { CodexParser, codexSessionIdFromJsonlPath, createCodexParser, parseCodexContent, readTailCodexEntries } from './session-parser-codex';
+import { CLAUDE_PROVIDER_ID } from '@/lib/providers/claude';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
-import { findGrokSessionById } from '@/lib/providers/grok/session-store';
+import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { grokHomeFromJsonlPath } from '@/lib/providers/grok/paths';
 import { workspaceIdForGrokHome } from '@/lib/grok-home';
 import { GrokParser, createGrokParser, readTailGrokEntries } from './session-parser-grok';
@@ -47,9 +48,9 @@ import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
 import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
 import path from 'path';
-import { isAllowedJsonlPathReal, transcriptSource } from './path-validation';
+import { agentPresence, isAllowedJsonlPathReal, transcriptSource } from './path-validation';
 import { READ_FAILED } from './timeline-read-failure';
-import { isAbsentRead, type ITranscriptSource } from './transcript-source';
+import { failureCode, isAbsentRead, type ITranscriptSource } from './transcript-source';
 import type { IAgentFilePin } from '@/lib/agent-side/types';
 import { createLogger } from '@/lib/logger';
 
@@ -173,6 +174,28 @@ const checkClientTranscript = async (jsonlPath: unknown): Promise<TTranscriptChe
   }
 };
 
+/** Whether something is there, as the agent side answers; `failed` (a refusal or an unknown read) is never `absent`. */
+type TProbe = { kind: 'present' } | { kind: 'absent' } | { kind: 'failed'; message: TTimelineServerMessage };
+
+/** Whether a transcript is there: a tail of no bytes, judged under its read rule (#179 r1 (2)). */
+const probeTranscript = async (jsonlPath: string): Promise<TProbe> => {
+  const source = transcriptSource(jsonlPath);
+  try {
+    await source.tail(0, 0);
+    return { kind: 'present' };
+  } catch (err) {
+    if (isAbsentRead(source, err)) return { kind: 'absent' };
+    return { kind: 'failed', message: source.failure ? readFailedMessage(source.failure) : FORBIDDEN_PATH };
+  }
+};
+
+/** Whether a project folder is there (S5b2-2d). */
+const probeFolder = async (dir: string): Promise<TProbe> => {
+  const presence = await agentPresence(dir);
+  if (typeof presence === 'object') return { kind: 'failed', message: readFailedMessage(presence.code) };
+  return { kind: presence ? 'present' : 'absent' };
+};
+
 interface IJsonlWatcher {
   stop: () => void;
 }
@@ -197,9 +220,14 @@ const pendingJsonlWatchers = gTimeline.__pmuxTimelinePendingJsonlWatchers;
 const canSend = (ws: WebSocket): boolean =>
   ws.readyState === WebSocket.OPEN && ws.bufferedAmount < BACKPRESSURE_LIMIT;
 
+/** The clients whose screen shows read-failed: the last init or read-failed they were sent was a read-failed. */
+const showsReadFailed = new WeakSet<WebSocket>();
+
 const sendJson = (ws: WebSocket, msg: TTimelineServerMessage) => {
   if (canSend(ws)) {
     ws.send(JSON.stringify(msg));
+    if (msg.type === 'timeline:init') showsReadFailed.delete(ws);
+    else if (msg.type === 'timeline:error' && msg.code === READ_FAILED) showsReadFailed.add(ws);
   }
 };
 
@@ -611,12 +639,10 @@ const subscribeToFile = async (
   if (pin === null) return sendNotWrittenYet();
   // Whether the path names a file now, read through the agent side (#179 r1 (2)): an absent file is not written yet;
   // a read that failed is read-failed, never an empty init.
-  const probe = transcriptSource(jsonlPath);
-  try {
-    await probe.tail(0, 0);
-  } catch (err) {
-    if (isAbsentRead(probe, err)) return sendNotWrittenYet();
-    sendJson(ws, probe.failure ? readFailedMessage(probe.failure) : FORBIDDEN_PATH);
+  const probe = await probeTranscript(jsonlPath);
+  if (probe.kind === 'absent') return sendNotWrittenYet();
+  if (probe.kind === 'failed') {
+    sendJson(ws, probe.message);
     return undefined;
   }
   return joinFileWatch(ws, jsonlPath, sessionId, sessionName, provider, pin);
@@ -791,6 +817,11 @@ const cancelJsonlWatcher = (sessionName: string) => {
   }
 };
 
+/**
+ * Waits for a starting session's transcript. Every check asks the agent side (S5b2-2d), so each one is a wait: the
+ * watcher is registered before the first, and a check that ends after `stop` does nothing. A check that fails is
+ * read-failed for the clients that show no transcript; a watch that is armed stays, and its next event checks again.
+ */
 const watchForJsonlFile = (
   sessionName: string,
   sessionId: string,
@@ -814,9 +845,31 @@ const watchForJsonlFile = (
     if (parentWatcher) { parentWatcher.close(); parentWatcher = null; }
   };
 
-  const onJsonlFound = async () => {
+  /** Ends this wait. Only before a stop: after one, the session's entry may be a later wait's. */
+  const finish = () => {
     stop();
     pendingJsonlWatchers.delete(sessionName);
+  };
+
+  const reportFailure = (message: TTimelineServerMessage) => {
+    for (const c of getSessionConnections(sessionName)) {
+      if (!c.currentJsonlPath) sendJson(c.ws, message);
+    }
+  };
+
+  /**
+   * The read works and there is no transcript yet: a read-failed still on screen gives way to the empty init. Only for
+   * Claude: this wait looks in the Claude folder, so its "absent" says nothing about a Codex or Grok transcript.
+   */
+  const reportAbsent = () => {
+    if (provider.id !== CLAUDE_PROVIDER_ID) return;
+    for (const c of getSessionConnections(sessionName)) {
+      if (!c.currentJsonlPath && showsReadFailed.has(c.ws)) sendEmptyInit(c.ws, sessionId);
+    }
+  };
+
+  const onJsonlFound = async () => {
+    finish();
     await updateTabAgentSessionId(sessionName, provider, sessionId).catch(() => {});
 
     const wsConns = getSessionConnections(sessionName);
@@ -834,8 +887,17 @@ const watchForJsonlFile = (
   // S5b2: both watches go through the agent side, each on one entry name, with content-free events. Each event, a
   // lost watch and the end of arming (armed or refused) re-check the file, so a file made while a watch arms is not
   // missed.
-  const checkJsonl = () => {
-    if (!stopped && existsSync(expectedJsonlPath)) void onJsonlFound();
+  const checkJsonl = async () => {
+    if (stopped) return;
+    const probe = await probeTranscript(expectedJsonlPath);
+    if (stopped) return;
+    if (probe.kind === 'present') await onJsonlFound();
+    else if (probe.kind === 'absent') reportAbsent();
+    else {
+      reportFailure(probe.message);
+      // A refused path never becomes readable by an event of its folder.
+      if (probe.message === FORBIDDEN_PATH) finish();
+    }
   };
 
   const watchProjectDir = () => {
@@ -848,40 +910,55 @@ const watchForJsonlFile = (
     handle.ready.then(checkJsonl, checkJsonl);
   };
 
-  if (existsSync(expectedJsonlPath)) {
-    onJsonlFound();
-    return;
-  }
-
-  if (existsSync(projectDir)) {
+  const projectsDir = path.dirname(projectDir);
+  const onProjectDir = async () => {
+    if (stopped || parentWatcher === null) return;
+    const folder = await probeFolder(projectDir);
+    if (stopped || parentWatcher === null) return;
+    if (folder.kind !== 'present') {
+      if (folder.kind === 'failed') reportFailure(folder.message);
+      else reportAbsent();
+      return;
+    }
+    parentWatcher.close();
+    parentWatcher = null;
+    await checkJsonl();
     watchProjectDir();
-  } else {
-    const projectsDir = path.dirname(projectDir);
-    const projectDirName = path.basename(projectDir);
-    const onProjectDir = () => {
-      if (stopped || parentWatcher === null || !existsSync(projectDir)) return;
-      parentWatcher.close();
-      parentWatcher = null;
-      if (existsSync(expectedJsonlPath)) {
-        onJsonlFound();
-      } else {
-        watchProjectDir();
-      }
-    };
-    const watchProjectsDir = () => {
-      if (stopped) return;
-      const handle = agentSide().watch({ path: projectsDir, kind: 'dir', name: projectDirName }, {
-        onChange: onProjectDir,
-        onLost: onProjectDir,
-      });
-      parentWatcher = handle;
-      handle.ready.then(onProjectDir, onProjectDir);
-    };
-    // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
-    void agentSide().files.mkdir(projectsDir, { recursive: true }).then(watchProjectsDir).catch(() => {});
-  }
+  };
+  const watchProjectsDir = () => {
+    if (stopped) return;
+    const handle = agentSide().watch({ path: projectsDir, kind: 'dir', name: path.basename(projectDir) }, {
+      onChange: onProjectDir,
+      onLost: onProjectDir,
+    });
+    parentWatcher = handle;
+    handle.ready.then(onProjectDir, onProjectDir);
+  };
+
+  /** No watch could be armed: the clients are told, and the wait ends, so a Retry (a new connect) starts another. */
+  const giveUp = (message: TTimelineServerMessage) => {
+    if (stopped) return;
+    reportFailure(message);
+    finish();
+  };
+
+  const start = async () => {
+    await checkJsonl();
+    if (stopped) return;
+    const folder = await probeFolder(projectDir);
+    if (folder.kind === 'failed') {
+      giveUp(folder.message);
+    } else if (folder.kind === 'present') {
+      watchProjectDir();
+    } else {
+      // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
+      await agentSide().files.mkdir(projectsDir, { recursive: true })
+        .then(watchProjectsDir, (err) => giveUp(readFailedMessage(failureCode(err))));
+    }
+  };
 
   pendingJsonlWatchers.set(sessionName, { stop });
+  void start().catch((err) => log.warn(`wait for a transcript failed: ${err instanceof Error ? err.message : err}`));
 };
 
 const cleanup = (conn: ITimelineConnection) => {
@@ -908,25 +985,30 @@ const cleanup = (conn: ITimelineConnection) => {
   }
 };
 
+/** A session's transcript: found, absent, or not known (a check that failed), which is never absent (S5b2-2d). */
+type TResolvedTranscript = { kind: 'present'; jsonlPath: string } | Exclude<TProbe, { kind: 'present' }>;
+
 const resolveJsonlPath = async (
   tmuxSession: string,
   sessionId: string,
   provider: IAgentProvider,
-): Promise<string | null> => {
-  if (provider.id === CODEX_PROVIDER_ID) {
-    return (await findCodexSessionById(sessionId))?.jsonlPath ?? null;
-  }
-  if (provider.id === GROK_PROVIDER_ID) {
-    return (await findGrokSessionById(sessionId))?.jsonlPath ?? null;
+): Promise<TResolvedTranscript> => {
+  const found = (jsonlPath: string | null | undefined): TResolvedTranscript => (jsonlPath ? { kind: 'present', jsonlPath } : { kind: 'absent' });
+  try {
+    if (provider.id === CODEX_PROVIDER_ID) return found((await findCodexSessionByIdOrFail(sessionId))?.jsonlPath);
+    if (provider.id === GROK_PROVIDER_ID) return found((await findGrokSessionByIdOrFail(sessionId))?.jsonlPath);
+  } catch (err) {
+    return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
   }
 
   const cwd = await getSessionCwd(tmuxSession);
-  if (!cwd) return null;
+  if (!cwd) return { kind: 'absent' };
   // S10: the id is one path segment here by its own check, not only because an earlier step rejected a non-UUID.
-  if (!isSafeSegment(sessionId)) return null;
+  if (!isSafeSegment(sessionId)) return { kind: 'absent' };
   const projectDir = cwdToProjectPath(cwd, tmuxSession);
   const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
-  return existsSync(jsonlPath) ? jsonlPath : null;
+  const probe = await probeTranscript(jsonlPath);
+  return probe.kind === 'present' ? { kind: 'present', jsonlPath } : probe;
 };
 
 export const handleResumeMessage = async (
@@ -1012,7 +1094,9 @@ export const handleResumeMessage = async (
     if (parsed) await withOrchestrationMappingRead(parsed.wsId, submitResume);
     else await submitResume();
 
-    const jsonlPath = await resolveJsonlPath(tmuxSession, sessionId, conn.provider);
+    const transcript = await resolveJsonlPath(tmuxSession, sessionId, conn.provider);
+    if (conn.cleaned) return;
+    const jsonlPath = transcript.kind === 'present' ? transcript.jsonlPath : null;
 
     sendJson(ws, {
       type: 'timeline:resume-started',
@@ -1027,9 +1111,13 @@ export const handleResumeMessage = async (
       conn.currentJsonlPath = jsonlPath;
       await subscribeAndUpdateSummary(ws, jsonlPath, sessionId, conn.sessionName, conn.provider);
     } else {
-      sendEmptyInit(ws, sessionId);
+      // A path set while the check ran is on screen: no error and no empty init goes over it (#198 r1 (3)).
+      if (!conn.currentJsonlPath) {
+        if (transcript.kind === 'failed') sendJson(ws, transcript.message);
+        else sendEmptyInit(ws, sessionId);
+      }
       const cwd = await getSessionCwd(tmuxSession);
-      if (cwd) {
+      if (cwd && !conn.cleaned) {
         watchForJsonlFile(conn.sessionName, sessionId, cwd, conn.provider);
       }
     }
@@ -1244,9 +1332,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   // Check if agent process is running in pane before PID file is created
-  const isAgentStarting = sessionInfo.status === 'not-running'
-    && !hintSessionId
-    && await provider.isAgentRunning(panePid);
+  const startState = sessionInfo.status === 'not-running' && !hintSessionId ? await provider.agentRunState(panePid) : null;
+  const isAgentStarting = startState === 'running';
 
   if (sessionInfo.status === 'running') {
     sendJson(ws, {
@@ -1274,16 +1361,21 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     if (sessionInfo.sessionId) {
       await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
     }
-    const jsonlPath = await resolveJsonlPath(sessionName, effectiveSessionId, provider);
-    if (jsonlPath) {
-      conn.currentJsonlPath = jsonlPath;
-      await subscribeAndUpdateSummary(ws, jsonlPath, effectiveSessionId, conn.sessionName, provider);
+    const transcript = await resolveJsonlPath(sessionName, effectiveSessionId, provider);
+    if (conn.cleaned) return;
+    if (conn.currentJsonlPath) {
+      // The client subscribed while the check ran: its transcript stays on screen (#198 r1 (3)).
+    } else if (transcript.kind === 'present') {
+      conn.currentJsonlPath = transcript.jsonlPath;
+      await subscribeAndUpdateSummary(ws, transcript.jsonlPath, effectiveSessionId, conn.sessionName, provider);
+    } else if (transcript.kind === 'failed') {
+      sendJson(ws, transcript.message);
     } else {
       sendEmptyInit(ws, effectiveSessionId);
     }
-  } else if (sessionInfo.status === 'unknown') {
-    // S5b2-2d: the agent side could not read the session store, so the session is unknown: read-failed with Retry,
-    // never an empty init (later_timeline_empty_on_error).
+  } else if (sessionInfo.status === 'unknown' || startState === 'unknown') {
+    // S5b2-2d: the agent side could not read the session store or the pane's processes, so the session is unknown:
+    // read-failed with Retry, never an empty init (later_timeline_empty_on_error).
     sendJson(ws, readFailedMessage('unreadable'));
   } else if (!isAgentStarting) {
     sendEmptyInit(ws, '', sessionInfo.status === 'running');
@@ -1336,6 +1428,19 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
         if (newInfo.sessionId) {
           await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
         }
+        if (newInfo.unread !== undefined) {
+          // The session's transcript could not be read at this poll (#197 r1 (2), r2 (3)): a client keeps the one it
+          // follows when it is this session's; any other client is told. The watch looks again at each poll.
+          for (const c of wsConns) {
+            if (c.currentJsonlPath) {
+              if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) === newInfo.sessionId) continue;
+              unsubscribeFromFile(c.ws, c.currentJsonlPath);
+              c.currentJsonlPath = null;
+            }
+            sendJson(c.ws, readFailedMessage(newInfo.unread));
+          }
+          return;
+        }
         for (const c of wsConns) {
           if (c.currentJsonlPath) {
             const currentFile = path.basename(c.currentJsonlPath, '.jsonl');
@@ -1378,7 +1483,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   // Race condition mitigation for isAgentStarting:
-  // If PID file is created between detectActiveSession and isAgentRunning,
+  // If PID file is created between detectActiveSession and agentRunState,
   // initial detection misses it and watchSessions won't fire for an existing file.
   // Re-check after watcher setup to cover this gap.
   if (isAgentStarting) {

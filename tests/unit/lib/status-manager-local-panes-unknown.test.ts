@@ -7,10 +7,12 @@ import type { ITab } from '@/types/terminal';
 
 const SESSION = 'pt-ws-1-pane-a-tab-l';
 const state = vi.hoisted(() => ({ command: 'claude', tab: null as ITab | null, pane: true, unknown: false }));
-const tmux = vi.hoisted(() => ({ getListeningPorts: vi.fn(async () => [3000]), getChildPids: vi.fn(async () => [] as number[]) }));
+const tmux = vi.hoisted(() => ({ getListeningPorts: vi.fn(async () => [3000]), readChildPids: vi.fn(async (_pid: number): Promise<number[] | null> => []) }));
 
+const logged = vi.hoisted(() => ({ warnings: [] as string[] }));
 vi.mock('@/lib/logger', () => {
-  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  const warn = (...args: unknown[]) => { logged.warnings.push(String(args.at(-1))); };
+  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };
 });
 vi.mock('@/lib/workspace-store', () => ({
@@ -39,13 +41,12 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
     { answeredRemoteHosts: new Set<string>(), ...(state.unknown ? { localUnknown: true } : {}) },
   )),
   getListeningPorts: tmux.getListeningPorts,
-  getChildPids: tmux.getChildPids,
   getPaneTitle: vi.fn(async () => ''),
   getSessionCwd: vi.fn(async () => null),
 }));
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/process-utils')>()),
-  getChildPids: tmux.getChildPids,
+  readChildPids: tmux.readChildPids,
 }));
 vi.mock('@/lib/notification-dispatcher', () => ({
   createStatusSocketChannel: vi.fn(() => ({})),
@@ -79,6 +80,7 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
   afterEach(() => {
     vi.useRealTimers();
     state.command = 'claude'; state.pane = true; state.unknown = false; state.tab = null;
+    tmux.readChildPids.mockImplementation(async () => []);
   });
 
   const setup = async (panelType: 'claude-code' | 'terminal', cliState: ITabStatusEntry['cliState']) => {
@@ -216,5 +218,142 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
     const entry = internal.tabs.get('tab-l')!;
     expect(entry.currentProcess).toBeUndefined();
     expect(entry.paneTitle).toBeUndefined();
+  });
+
+  // S5b2-2d 4c: the pane reads, and the processes in it could not be listed. The agent is "cannot tell" again.
+  describe('and while the processes of its pane cannot be listed', () => {
+    const unlisted = () => tmux.readChildPids.mockImplementation(async () => null);
+
+    it('a busy tab keeps busy past the 10 min force; a listing that names no agent forces it idle, as before', async () => {
+      unlisted();
+      const { manager, entry } = await setup('claude-code', 'busy');
+      await manager.poll();
+      expect(entry.cliState).toBe('busy');
+      tmux.readChildPids.mockImplementation(async () => []);
+      await manager.poll();
+      expect(entry.cliState).toBe('idle');
+    });
+
+    it('a ready-for-review tab at a shell title is not made inactive; a listing that names no agent makes it so', async () => {
+      unlisted();
+      state.command = 'bash';
+      const { manager, entry } = await setup('claude-code', 'ready-for-review');
+      await manager.poll();
+      expect(entry.cliState).toBe('ready-for-review');
+      tmux.readChildPids.mockImplementation(async () => []);
+      await manager.poll();
+      expect(entry.cliState).toBe('inactive');
+    });
+
+    it('the poll and the rescan keep the known session and transcript', async () => {
+      unlisted();
+      const { manager, entry, internal } = await setup('claude-code', 'idle');
+      const known = { agentSessionId: '3f0c2b1e-7a44-4c1d-9e0f-1a2b3c4d5e6f', jsonlPath: '/srv/known.jsonl', lastAssistantMessage: 'the last words' };
+      Object.assign(entry, known);
+      await manager.poll();
+      expect(entry).toMatchObject(known);
+      await internal.scanAllTabs();
+      expect(internal.tabs.get('tab-l')).toMatchObject(known);
+    });
+
+    it('resolveUnknown keeps the tab unknown, and the poll resolves it once the processes list', async () => {
+      unlisted();
+      state.command = 'bash';
+      const { manager, entry, internal } = await setup('claude-code', 'unknown');
+      await internal.resolveUnknown('tab-l');
+      expect(entry.cliState).toBe('unknown');
+      expect(internal.unreadLocalDeferred.has('tab-l')).toBe(true);
+      tmux.readChildPids.mockImplementation(async () => []);
+      await manager.poll();
+      await vi.waitFor(() => expect(entry.cliState).not.toBe('unknown'));
+    });
+
+    it('one warning when they become unreadable and one when they read again, however many polls (#200 r1 (2))', async () => {
+      const about = () => logged.warnings.filter((line) => line.includes('the processes of this tab'));
+      logged.warnings.length = 0;
+      unlisted();
+      const { manager, entry } = await setup('claude-code', 'idle');
+      for (let i = 0; i < 3; i += 1) await manager.poll();
+      expect(about()).toEqual([expect.stringContaining('could not be read')]);
+      // The pane list is unknown too for a while: no news of the processes.
+      state.unknown = true;
+      await manager.poll();
+      expect(about()).toHaveLength(1);
+      state.unknown = false;
+      tmux.readChildPids.mockImplementation(async () => [process.pid]);
+      for (let i = 0; i < 2; i += 1) await manager.poll();
+      expect(about()).toEqual([expect.stringContaining('could not be read'), expect.stringContaining('read again')]);
+      expect(entry.processesUnreadSince).toBeUndefined();
+      state.unknown = true;
+      await manager.poll();
+      expect(about()).toHaveLength(2);
+    });
+
+    it('a tab in state unknown gets the same two warnings from resolveUnknown, and none for an unread pane list (#200 r2 (3))', async () => {
+      const about = () => logged.warnings.filter((line) => line.includes('the processes of this tab'));
+      logged.warnings.length = 0;
+      unlisted();
+      const { entry, internal } = await setup('claude-code', 'unknown');
+      state.unknown = true;
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([]);
+      state.unknown = false;
+      for (let i = 0; i < 3; i += 1) await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([expect.stringContaining('could not be read')]);
+      state.unknown = true;
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toHaveLength(1);
+      state.unknown = false;
+      tmux.readChildPids.mockImplementation(async () => []);
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([expect.stringContaining('could not be read'), expect.stringContaining('read again')]);
+      expect(entry.processesUnreadSince).toBeUndefined();
+    });
+
+    it('the stuck nudge goes on from the transcript, once; with the pane unread too it does not (#200 r1 (2))', async () => {
+      unlisted();
+      const { manager } = await setup('claude-code', 'busy');
+      const nudge = vi.spyOn(manager as unknown as { nudgeOrchestrator: (...args: unknown[]) => Promise<boolean> }, 'nudgeOrchestrator').mockResolvedValue(true);
+      const stuck = () => nudge.mock.calls.filter((call) => call[2] === 'stuck').length;
+      state.unknown = true;
+      for (let i = 0; i < 3; i += 1) await manager.poll();
+      expect(stuck()).toBe(0);
+      state.unknown = false;
+      for (let i = 0; i < 3; i += 1) await manager.poll();
+      expect(stuck()).toBe(1);
+    });
+
+    it('nothing is typed over a shell in the foreground; the agent in the foreground, or a listing, ends that (#200 r1 (3))', async () => {
+      unlisted();
+      state.command = 'bash';
+      const { manager, entry } = await setup('claude-code', 'idle');
+      const internal = manager as unknown as {
+        automatedPrompts: { dispatch: (request: unknown) => Promise<unknown> };
+        deliverAutomatedPrompt: (ws: string, tab: string, text: string, context: string) => Promise<boolean>;
+      };
+      const dispatch = vi.spyOn(internal.automatedPrompts, 'dispatch').mockResolvedValue({ delivered: true });
+      const { checkComposerReady } = await import('@/lib/composer-readiness');
+      const ready = () => checkComposerReady({
+        panelType: 'claude-code', status: manager.getAllForClient()['tab-l'], capture: async () => 'done\n────────\n❯ \n────────\nKilled\nuser@host:~/repo$ ',
+      });
+      await manager.poll();
+      expect(entry.cliState).toBe('idle');
+      expect(await ready()).toEqual({ ok: false, reason: 'composer-not-ready:agent-unread' });
+      expect(await internal.deliverAutomatedPrompt('ws-1', 'tab-l', 'a nudge', 'test')).toBe(false);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      state.command = 'claude';
+      await manager.poll();
+      expect(await ready()).toEqual({ ok: true });
+      expect(await internal.deliverAutomatedPrompt('ws-1', 'tab-l', 'a nudge', 'test')).toBe(true);
+
+      state.command = 'bash';
+      await manager.poll();
+      expect(await ready()).toMatchObject({ ok: false });
+      tmux.readChildPids.mockImplementation(async () => []);
+      await manager.poll();
+      expect(entry.cliState).toBe('inactive');
+      expect(manager.getAllForClient()['tab-l']).not.toHaveProperty('shellOverUnreadAgent');
+    });
   });
 });

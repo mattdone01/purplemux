@@ -31,7 +31,7 @@ vi.mock('@/lib/providers', () => ({
   getProviderByProcessName: () => null,
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ markAgentLaunch: vi.fn() }) }));
-vi.mock('@/lib/process-utils', () => ({ getChildPids: vi.fn(), getProcessArgs: vi.fn() }));
+vi.mock('@/lib/process-utils', () => ({ readChildPids: vi.fn(), getProcessArgs: vi.fn() }));
 vi.mock('@/lib/providers/codex/managed-launch', () => ({ prepareCodexManagedLaunch: vi.fn(), submitCodexManagedLaunch: vi.fn(), waitForCodexManagedLaunch: vi.fn() }));
 
 describe('auto-resume and remote tabs (ADR-0052)', () => {

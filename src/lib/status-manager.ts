@@ -10,7 +10,6 @@ import { captureRemotePanes, capturePaneContent, getAllPanesInfo, getListeningPo
 import { RemotePaneCaptures } from '@/lib/remote-pane-captures';
 import { sessionHostOf } from '@/lib/session-host';
 import { RemoteProofScheduler, type IRemoteProofRequest, type TRemoteProofWant } from '@/lib/remote-proof-scheduler';
-import { getChildPids } from '@/lib/process-utils';
 import { getProvider, getProviderByPanelType } from '@/lib/providers/registry';
 import { detectAnyActiveSession } from '@/lib/providers/session-scan';
 import type { IAgentProvider, IAgentRuntimeSnapshot, ITurnError, TSessionStartSource } from '@/lib/providers/types';
@@ -27,14 +26,14 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { realpathInsideSync } from '@/lib/confine';
 import { handoffRoots } from '@/lib/handoff-path';
-import { CODEX_SESSIONS_DIR, transcriptPresence } from '@/lib/path-validation';
+import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
+import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { runtimeHandleFor, runtimeProviderId } from '@/lib/agent-runtime-handle';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionById, findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { cacheCodexRateLimitsFromJsonl } from '@/lib/codex-rate-limits-cache';
 import { parsePermissionOptions } from '@/lib/permission-prompt';
 import type { IPaneInfo } from '@/lib/tmux';
@@ -159,7 +158,7 @@ const remoteProofKey = (sessionName: string, paneInfo: IPaneInfo, launchedAt: nu
  * shell over a live agent) is proven on the host by the pane's process walk
  * before it can read as gone (vel-D61): only an answered absence is false.
  * `null` is "cannot tell": a host that the scan or the proof did not read (a
- * failure, a timeout, the backoff). No transition may act on it (review r3 B1).
+ * failure, a timeout, the backoff), or a local pane's processes unread. No transition may act on it (review r3 B1).
  */
 const agentRunningIn = async (
   paneInfo: IPaneInfo | undefined,
@@ -178,7 +177,9 @@ const agentRunningIn = async (
   }
   if (!paneInfo && localUnread) return null;
   if (!paneInfo || !paneInfo.pid) return false;
-  return provider.isAgentRunning(paneInfo.pid, await getChildPids(paneInfo.pid));
+  // Processes that could not be listed or read: cannot tell (S5b2-2d 4c).
+  const state = await provider.agentRunState(paneInfo.pid);
+  return state === 'unknown' ? null : state === 'running';
 };
 
 const log = createLogger('status');
@@ -1021,12 +1022,14 @@ export class StatusManager {
     const panes = await getAllPanesInfo();
     const paneInfo = panes.get(entry.tmuxSession);
     const remoteHost = await sessionHostOf(entry.tmuxSession);
+    const localPaneUnread = !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession });
     const agentRunning = await agentRunningIn(paneInfo, provider, remoteHost
       ? {
           answered: !!panes.answeredRemoteHosts?.has(remoteHost),
           proof: (want) => this.remoteProofs.prove({ tabId, host: remoteHost, sessionName: entry.tmuxSession, want, key: remoteProofKey(entry.tmuxSession, paneInfo!, entry.lastResumeOrStartedAt) }),
         }
-      : null, !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession }));
+      : null, localPaneUnread);
+    if (!remoteHost && !localPaneUnread && this.tabs.get(tabId) === entry) this.noteProcessesRead(tabId, entry, agentRunning !== null, Date.now());
     // A host not read (remote, or this one's unknown list): the tab stays unknown until a hook or a read pane says
     // (review r3 B1, S5d r1 gate). A local one is marked for the poll, which has no host to key the re-read on.
     if (agentRunning === null) {
@@ -1102,6 +1105,8 @@ export class StatusManager {
     const unknown: ITabMetadata = { ...empty, unreadable: true };
     // The cheap foreground check only: this read changes no state, so it spends no ssh process proof.
     const running = paneInfo?.host ? !!provider?.matchesProcess(paneInfo.command) : await agentRunningIn(paneInfo, provider);
+    // Whether the agent runs is unknown, so the known session stays (S5b2-2d 4c).
+    if (running === null) return unknown;
     if (!running || !paneInfo || !provider) return empty;
     // A remote tab's transcript is the local copy its hooks bound (ADR-0022); nothing else is local.
     if (paneInfo.host) {
@@ -1116,7 +1121,6 @@ export class StatusManager {
         return empty;
       }
     }
-    const childPids = await getChildPids(paneInfo.pid);
 
     if (tab) {
       const persistedJsonlPath = provider.readJsonlPath(tab);
@@ -1137,11 +1141,13 @@ export class StatusManager {
       // without re-detecting the process.
       const persistedSessionId = provider.readSessionId(tab);
       if (persistedSessionId) {
-        const storeJsonlPath = provider.id === CODEX_PROVIDER_ID
-          ? (await findCodexSessionById(persistedSessionId))?.jsonlPath ?? null
-          : provider.id === GROK_PROVIDER_ID
-            ? await resolveGrokJsonlPath(persistedSessionId)
-            : null;
+        let storeJsonlPath: string | null = null;
+        try {
+          if (provider.id === CODEX_PROVIDER_ID) storeJsonlPath = (await findCodexSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+          else if (provider.id === GROK_PROVIDER_ID) storeJsonlPath = (await findGrokSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+        } catch {
+          return unknown; // a store the agent side could not read: the known transcript stays
+        }
         const handle = runtimeHandleFor(provider.id, {
           jsonlPath: storeJsonlPath,
           sessionId: persistedSessionId,
@@ -1153,8 +1159,8 @@ export class StatusManager {
       }
     }
 
-    const session = await provider.detectActiveSession(paneInfo.pid, childPids);
-    if (session.status === 'unknown') return unknown;
+    const session = await provider.detectActiveSession(paneInfo.pid);
+    if (session.status === 'unknown' || session.unread !== undefined) return unknown;
     if (session.status !== 'running' || !session.jsonlPath) {
       return { lastAssistantSnippet: null, currentAction: null, jsonlPath: session.jsonlPath ?? null };
     }
@@ -1662,6 +1668,7 @@ export class StatusManager {
               },
             } : null, !host && paneUnread);
             current();
+            if (!host && !paneUnread) this.noteProcessesRead(tab.id, existing, agentRunningCache !== null, now);
           }
           return agentRunningCache;
         };
@@ -1701,10 +1708,11 @@ export class StatusManager {
           this.resolveUnknown(tab.id).catch((err) => log.warn('resolveUnknown failed: %s', err));
         }
 
-        // A remote tab whose pane is unread may be mid-turn: no timeout, idle or inactive transition acts on it.
-        if (existing.cliState === 'busy' && existing.lastEvent
-            && now - existing.lastEvent.at > BUSY_STUCK_MS && (await agentRunningNow()) !== null) {
-          if (!(await checkAgentRunning())) {
+        // A tab whose pane is unread may be mid-turn: no timeout, idle or inactive transition acts on it. With the pane
+        // read and only its processes unread, the check goes on from the transcript and the pane (#200 r1 (2)).
+        if (existing.cliState === 'busy' && existing.lastEvent && now - existing.lastEvent.at > BUSY_STUCK_MS
+            && ((await agentRunningNow()) !== null || (!tab.host && !paneUnread))) {
+          if ((await agentRunningNow()) === false) {
             log.info({ tabId: tab.id }, 'busy stuck — agent process gone, forcing idle');
             this.applyCliState(tab.id, existing, 'idle', { silent: true });
             this.persistToLayout(existing);
@@ -2519,6 +2527,7 @@ export class StatusManager {
         compactingSince: entry.compactingSince,
         permissionRequest: entry.permissionRequest,
         startupPrompt: entry.startupPrompt ?? null,
+        ...(this.shellOverUnreadAgent(entry) ? { shellOverUnreadAgent: true as const } : {}),
         lastEvent: entry.lastEvent,
         eventSeq: entry.eventSeq,
         turnEnd: entry.turnEnd ?? null,
@@ -2927,6 +2936,23 @@ export class StatusManager {
     }, 800);
   }
 
+  /** One warning when a local tab's processes become unreadable, and one when they read again (#200 r1 (2)). */
+  private noteProcessesRead(tabId: string, entry: ITabStatusEntry, read: boolean, now: number): void {
+    const since = entry.processesUnreadSince;
+    if (!read && since === undefined) {
+      entry.processesUnreadSince = now;
+      log.warn({ tabId, cliState: entry.cliState }, 'the processes of this tab could not be read: its state is kept, and whether its agent runs is unknown');
+    } else if (read && since !== undefined) {
+      delete entry.processesUnreadSince;
+      log.warn({ tabId, cliState: entry.cliState, unreadMs: now - since }, 'the processes of this tab read again');
+    }
+  }
+
+  /** Whether the agent runs is unknown, and tmux reports a shell in the foreground: nothing is typed (#200 r1 (3)). */
+  private shellOverUnreadAgent(entry: ITabStatusEntry): boolean {
+    return entry.processesUnreadSince !== undefined && SAFE_SHELLS.has(entry.currentProcess ?? '');
+  }
+
   private async deliverAutomatedPrompt(
     workspaceId: string,
     targetTabId: string,
@@ -2937,6 +2963,11 @@ export class StatusManager {
     // A usage-limit halt is never typed into, by any automated path (story 26).
     if (this.isHaltedByUsageLimit(targetTabId)) {
       log.info({ targetTabId, context }, 'automated prompt withheld: target halted by a usage limit');
+      return false;
+    }
+    const target = this.tabs.get(targetTabId);
+    if (target && this.shellOverUnreadAgent(target)) {
+      log.info({ targetTabId, context }, 'automated prompt withheld: a shell is in the foreground and the agent\'s processes are unread');
       return false;
     }
     const result = await this.automatedPrompts.dispatch({ workspaceId, targetTabId, message, whenReady });
@@ -4589,8 +4620,9 @@ export class StatusManager {
       entry.agentProviderId = providerId;
       changed = true;
     }
-    // S10 review r1 F7: a Codex hook's transcript becomes the tab's only when its real path is under ~/.codex/sessions.
-    if (providerId === CODEX_PROVIDER_ID && typeof meta.jsonlPath === 'string' && !realpathInsideSync(CODEX_SESSIONS_DIR, meta.jsonlPath)) {
+    // S10 review r1 F7: a Codex hook's transcript becomes the tab's only under ~/.codex/sessions. This checks the path's
+    // words; the dispatcher judged its real path through the agent side first (hook-dispatch.ts, S5b2-2d).
+    if (providerId === CODEX_PROVIDER_ID && typeof meta.jsonlPath === 'string' && !isCodexJsonlPath(meta.jsonlPath)) {
       hookLog.warn({ tabId, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
       meta = { ...meta, jsonlPath: undefined };
     }

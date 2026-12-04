@@ -83,7 +83,6 @@ vi.mock('@/lib/lease-sweeper', () => ({ getLeaseSweeper: () => ({ sweep: vi.fn(a
 vi.mock('@/lib/tmux', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tmux')>()),
   getAllPanesInfo: vi.fn(async () => new Map([['tmux-w', { pid: 4242, command: 'claude', path: '/tmp' }]])),
-  getChildPids: vi.fn(async () => [4243]),
   getPaneTitle: vi.fn(async () => ''),
   getSessionPanePid: vi.fn(async () => null),
   getSessionCwd: vi.fn(async () => null),
@@ -91,7 +90,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  isClaudeRunning: vi.fn(async () => true),
+  claudeRunState: vi.fn(async () => 'running'),
   detectActiveSession: vi.fn(async () => ({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
   watchSessionsDir: vi.fn(() => ({ stop: () => {} })),
 }));
@@ -696,6 +695,116 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     manager.handleProviderEvent('claude', 'tmux-r', { kind: 'session-start' } as never, old - 1, { replayed: true });
     expect(manager.getHookHistory('r')[0]).toMatchObject({ at: old - 1, stale: true });
     expect(entry.cliState).toBe('busy');
+  });
+});
+
+describe('a Codex hook whose rollout the agent side cannot read (ADR-0020, amendment of S5b2-2d 4b)', () => {
+  const OLD = '0190a1b2-c3d4-7e5f-8a6b-000000000001';
+  const ROOT = '0190a1b2-c3d4-7e5f-8a6b-000000000002';
+  const CHILD = '0190a1b2-c3d4-7e5f-8a6b-000000000003';
+  const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
+  const rollout = (id: string) => path.join(state.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T01-00-00-${id}.jsonl`);
+  const hook = (event: string, id: string, fields: Record<string, unknown> = {}) => ({ hook_event_name: event, session_id: id, transcript_path: rollout(id), ...fields });
+  const started = (id: string) => hook('SessionStart', id, { source: 'startup' });
+  const spoolCodex = (at: number, body: unknown) => spoolEvent(at, body, new URLSearchParams(QUERY).toString(), 'tmux-c');
+
+  const writeRollout = async (id: string, meta: Record<string, unknown>) => {
+    await fs.mkdir(path.dirname(rollout(id)), { recursive: true });
+    await fs.writeFile(rollout(id), `${JSON.stringify({ type: 'session_meta', payload: { id, ...meta } })}\n`);
+  };
+
+  /** Tab c runs Codex bound to the session OLD; ROOT is a new root session and CHILD a native subagent. */
+  const codexTab = async () => {
+    await writeRollout(OLD, { source: 'cli', thread_source: 'user' });
+    await writeRollout(ROOT, { source: 'cli', thread_source: 'user' });
+    await writeRollout(CHILD, { thread_source: 'subagent' });
+    const { manager } = await managerWithPaste();
+    await manager.init();
+    const entry: ITabStatusEntry = {
+      cliState: 'busy', workspaceId: 'ws-1', tabName: 'c', tmuxSession: 'tmux-c', panelType: 'codex-cli',
+      agentProviderId: 'codex', agentSessionId: OLD, jsonlPath: rollout(OLD), lastEvent: null, eventSeq: 0,
+    };
+    manager.registerTab('c', entry);
+    const { dispatchHook } = await import('@/lib/hook-dispatch');
+    return { manager, entry, live: (body: unknown) => dispatchHook({ query: QUERY, body }) };
+  };
+
+  /** The agent side cannot read the rollout of `id`; every other read is the real one. */
+  const failRollout = async (id: string, answer: () => Promise<never> = async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }) => {
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const real = files.tail.bind(files) as (...args: unknown[]) => Promise<unknown>;
+    return vi.spyOn(files, 'tail').mockImplementation(((file: string, ...rest: unknown[]) =>
+      (file === rollout(id) ? answer() : real(file, ...rest))) as never);
+  };
+
+  it('a live hook in doubt is answered 503 and applies nothing, also when the read hangs, before the hook script stops waiting', async () => {
+    const { manager, entry, live } = await codexTab();
+    const before = structuredClone(entry);
+    const tail = await failRollout(CHILD);
+    expect(await live(hook('PostToolUse', CHILD, { tool_name: 'shell' }))).toEqual({ status: 503, error: 'codex rollout unreadable' });
+    tail.mockRestore();
+    await failRollout(CHILD, () => new Promise<never>(() => {}));
+    const { HOOK_MAX_TIME_SECONDS } = await import('@/lib/hook-scripts');
+    const from = performance.now();
+    expect(await live(hook('PostToolUse', CHILD, { tool_name: 'shell' }))).toMatchObject({ status: 503 });
+    expect(performance.now() - from).toBeLessThan(HOOK_MAX_TIME_SECONDS * 1_000);
+    expect(entry).toEqual(before);
+    expect(manager.getHookHistory('c')).toEqual([]);
+    expect(logs.lines.filter((line) => line.level === 'warn' && line.msg.startsWith('codex hook not applied'))).toHaveLength(2);
+  });
+
+  it("once the rollouts read again, the drain binds the new root and drops the subagent's hook", async () => {
+    const { manager, entry } = await codexTab();
+    const at = Date.now() - 5_000;
+    await spoolCodex(at, started(ROOT));
+    await spoolCodex(at + 1_000, hook('PostToolUse', CHILD, { tool_name: 'shell' }));
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: ROOT, jsonlPath: rollout(ROOT) });
+    expect(manager.getHookHistory('c').map((h) => h.event)).not.toContain('PostToolUse');
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
+  it('a live stop that is newer than the spooled hook wins', async () => {
+    const { manager, entry, live } = await codexTab();
+    await spoolCodex(Date.now() - 5_000, hook('UserPromptSubmit', ROOT, { prompt: 'go' }));
+    await live(hook('Stop', OLD));
+    const { cliState, lastEvent } = structuredClone(entry);
+    expect(lastEvent).toMatchObject({ name: 'stop' });
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: OLD, cliState, lastEvent });
+  });
+
+  it("a replay still in doubt is history only and removed, and the root's own stop applies in the same drain", async () => {
+    const { manager, entry } = await codexTab();
+    await failRollout(CHILD);
+    const at = Date.now() - 5_000;
+    await spoolCodex(at, hook('PostToolUse', CHILD, { tool_name: 'shell' }));
+    await spoolCodex(at + 1_000, hook('Stop', OLD));
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: OLD, jsonlPath: rollout(OLD), lastEvent: { name: 'stop', at: at + 1_000 } });
+    expect(manager.getHookHistory('c')).toContainEqual({ event: 'PostToolUse', at, replayed: true, stale: true });
+    expect(logs.lines.filter((line) => line.msg.startsWith('replayed hook event skipped (rollout-unreadable EIO)'))).toHaveLength(1);
+    // Asked once: nothing is left for a later drain to ask again.
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
+  it('an agent side lost before the removal leaves the file, and the next drain settles it', async () => {
+    const { manager, entry } = await codexTab();
+    const name = await spoolCodex(Date.now() - 5_000, started(ROOT));
+    const tail = await failRollout(ROOT);
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const lost = () => Promise.reject(Object.assign(new Error('agent side down'), { code: 'ERUNNERDOWN' }));
+    const rm = vi.spyOn(files, 'rm').mockImplementation(lost);
+    const rename = vi.spyOn(files, 'rename').mockImplementation(lost);
+    await manager.drainHookSpool();
+    expect(await fs.readdir(spoolDir())).toContain(name);
+    expect(entry.agentSessionId).toBe(OLD);
+    for (const spy of [tail, rm, rename]) spy.mockRestore();
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: ROOT, jsonlPath: rollout(ROOT) });
+    expect(await fs.readdir(spoolDir())).not.toContain(name);
   });
 });
 
