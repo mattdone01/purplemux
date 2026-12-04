@@ -188,8 +188,10 @@ const presenceThenCreate = (target: IAutoResumeTarget) => withSessionCreateGate(
  * The resume line of a boot or reset pass (later_resume_keys_lock), under the locks a tab restart holds from its kill to
  * its launch, taken in the restart's order: the tab's send gate, the workspace's mapping read, then the tab's target lock
  * (`withAgentDispatchLock`). A restart that began since the pass read the target (it may have ended in the shell wait)
- * launches the agent itself: no line here. A restart that begins while this holds the lock waits for it, then kills the
- * session with this line: one launch. A Codex launch is confirmed after the lock, inside the gate, as the retry pass does.
+ * owns the launch: no line here. If that restart fails after its begin, it launches nothing and its caller gets the
+ * failure (a 500); the tab then waits, with no agent, for a restart that succeeds, and never gets two launches. A restart
+ * that begins while this holds the lock waits for it, then kills the session with this line: one launch. A Codex launch
+ * is confirmed after the lock, inside the gate, as the retry pass does.
  *
  * Only the count is checked: a restart open now began after the pass read the count, or phase 1 skipped its target.
  */

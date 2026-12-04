@@ -20,7 +20,17 @@ const fake = vi.hoisted(() => ({
   onCreate: null as (() => void) | null,
   /** When set, the boot pass's launch waits for it (the restart's launch never does). */
   passLaunchGate: null as Promise<void> | null,
+  /** One-shot: the next call of that tmux read waits for the promise, then the gate is spent. */
+  gates: {} as Partial<Record<'hasSessionOrUnreachable' | 'sessionPresence', Promise<void>>>,
 }));
+/** The one-shot gate of `read`, if one is set: the first call waits on it and spends it. */
+const passGate = async (read: 'hasSessionOrUnreachable' | 'sessionPresence') => {
+  const gate = fake.gates[read];
+  if (!gate) return;
+  delete fake.gates[read];
+  fake.events.push(`${read} held`);
+  await gate;
+};
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
@@ -31,8 +41,8 @@ vi.mock('os', async (importOriginal) => {
   return { ...actual, default: { ...actual, homedir: () => mockHome.value }, homedir: () => mockHome.value };
 });
 vi.mock('@/lib/tmux', () => ({
-  sessionPresence: vi.fn(async (name: string) => (fake.live.has(name) ? 'present' : 'absent')),
-  hasSessionOrUnreachable: vi.fn(async (name: string) => fake.live.has(name)),
+  sessionPresence: vi.fn(async (name: string) => { await passGate('sessionPresence'); return fake.live.has(name) ? 'present' : 'absent'; }),
+  hasSessionOrUnreachable: vi.fn(async (name: string) => { await passGate('hasSessionOrUnreachable'); return fake.live.has(name); }),
   hasSession: vi.fn(async (name: string) => fake.live.has(name)),
   createSession: vi.fn(async (name: string) => {
     await new Promise<void>((resolve) => { setImmediate(resolve); });
@@ -143,6 +153,13 @@ const orDeadlock = <T>(work: Promise<T>): Promise<T | 'deadlock'> => Promise.rac
   work,
   new Promise<'deadlock'>((resolve) => { setTimeout(() => resolve('deadlock'), 2_000).unref?.(); }),
 ]);
+/** A gate and its release. */
+const gate = (): { promise: Promise<void>; release: () => void } => {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+};
+const launches = () => fake.events.filter((event) => event.endsWith('launch'));
 const turns = async (count: number) => {
   for (let turn = 0; turn < count; turn += 1) await new Promise<void>((resolve) => { setImmediate(resolve); });
 };
@@ -155,6 +172,7 @@ describe('the boot pass types its resume line under the restart\'s locks (later_
     fake.events.length = 0;
     fake.onCreate = null;
     fake.passLaunchGate = null;
+    fake.gates = {};
     for (const key of [
       '__ptTabLifecycle', '__ptSendProofGates', '__ptCodexLaunchLifecycle', '__ptOrchestrationMappingGates', '__ptSessionCreateGates',
       '__ptAutoResumeClaims', '__ptUnknownChain', '__ptTabTokens', '__ptTabTokenLock', '__ptLayoutContentCache', '__ptLayoutLock',
@@ -203,6 +221,46 @@ describe('the boot pass types its resume line under the restart\'s locks (later_
 
     expect(await orDeadlock(Promise.all([pass, restarted]))).toEqual([[], expect.objectContaining({ status: 200 })]);
     expect(fake.events.filter((event) => !LOCKS.test(event))).toEqual(['pass launch', 'pass launch returned', 'kill', 'restart launch']);
+  });
+
+  it('a restart holds its locks before its begin event, and the pass reads the count before: the pass waits, then sends nothing', async () => {
+    // (#175 r1 (i)) The restart stops at its pre-kill probe (tab-restart.ts, under all three locks, before `restarting`).
+    // The pass read the count, found the session, and now waits for the send gate the restart holds. Released, the
+    // restart begins (the count moves), kills and launches; the pass then reads the count inside the locks and skips.
+    const { executeAutoResume } = await import('@/lib/auto-resume');
+    fake.live.add(SESSION);
+    const probe = gate();
+    fake.gates.hasSessionOrUnreachable = probe.promise;
+
+    const restarted = restart();
+    await vi.waitFor(() => expect(fake.events).toContain('hasSessionOrUnreachable held'));
+    const pass = executeAutoResume([target()]);
+    await vi.waitFor(() => expect(fake.events.filter((event) => event === 'gate tab-a')).toHaveLength(2));
+    await turns(20);
+    expect(launches()).toEqual([]);
+    probe.release();
+
+    expect(await orDeadlock(Promise.all([restarted, pass]))).toEqual([expect.objectContaining({ status: 200 }), []]);
+    expect(launches()).toEqual(['restart launch']);
+  });
+
+  it('a restart that begins and kills while the pass reads the session: the pass, which read the count first, sends nothing', async () => {
+    // (#175 r1 (ii)) The pass reads the count, then waits in its presence read. The restart begins and kills there;
+    // released, the pass reads the session absent and makes it; the restart's revive finds it made and launches. The
+    // count the pass read before its presence read differs from the count at its send: no line.
+    const { executeAutoResume } = await import('@/lib/auto-resume');
+    fake.live.add(SESSION);
+    const presence = gate();
+    fake.gates.sessionPresence = presence.promise;
+
+    const pass = executeAutoResume([target()]);
+    await vi.waitFor(() => expect(fake.events).toContain('sessionPresence held'));
+    const restarted = restart();
+    await vi.waitFor(() => expect(fake.events).toContain('kill'));
+    presence.release();
+
+    expect(await orDeadlock(Promise.all([restarted, pass]))).toEqual([expect.objectContaining({ status: 200 }), []]);
+    expect(launches()).toEqual(['restart launch']);
   });
 
   it('with no restart the pass types its line once (the control)', async () => {
