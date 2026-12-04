@@ -93,6 +93,8 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
   });
 
   it('an open starts the 4002 count again too; a close that ends or refuses keeps the counts', () => {
+    // A 4002 adds to the restart count only: the backoff budget stays whole (#167 r1 mutation check).
+    expect(drive([OPEN, close(4002)]).counts).toEqual({ retries: 0, restartRetries: 1 });
     expect(drive([close(4002), close(4002), OPEN]).counts).toEqual(NO_RETRIES);
     expect(drive([close(1006), close(1000)])).toEqual({ counts: { retries: 1, restartRetries: 0 }, actions: [
       { kind: 'retry', delay: 1_000, restart: false },
@@ -101,13 +103,27 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
     expect(drive([close(1011)]).counts).toEqual(NO_RETRIES);
   });
 
-  it('the hook applies the step on every open and every close, and sets the counts nowhere else', () => {
+  it('the hook applies the step on every open and every close, acts on its action and delay, and sets the counts nowhere else', () => {
     const hook = fs.readFileSync(path.resolve(__dirname, '../../../src/hooks/use-terminal-websocket.ts'), 'utf8');
     const between = (from: string, to: string): string => hook.slice(hook.indexOf(from), hook.indexOf(to, hook.indexOf(from)));
     expect(between('ws.onopen = () => {', 'ws.onmessage')).toContain("countsRef.current = terminalSocketStep(countsRef.current, { kind: 'open' }).counts;");
-    expect(between('ws.onclose = (event: CloseEvent) => {', 'ws.onerror')).toContain(
+    const onclose = between('ws.onclose = (event: CloseEvent) => {', 'ws.onerror');
+    for (const line of [
       "const step = terminalSocketStep(countsRef.current, { kind: 'close', code: event.code });",
-    );
+      'countsRef.current = step.counts;',
+      'const { action } = step;',
+      '}, action.delay);',
+    ]) {
+      expect(onclose).toContain(line);
+    }
+    // #167 r1 (1): the retry timer is the only timer of onclose, and it waits the step's delay.
+    expect(onclose.match(/setTimeout\(/g)).toHaveLength(1);
+    // terminalCloseAction is called once, inside terminalSocketStep: no close decides past the step.
+    const start = hook.indexOf('export function terminalSocketStep(');
+    const calls = [...hook.matchAll(/terminalCloseAction\(/g)].map((match) => match.index ?? -1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toBeGreaterThan(start);
+    expect(calls[0]).toBeLessThan(hook.indexOf('const getOrCreateClientId', start));
     const sets = [...hook.matchAll(/countsRef\.current = ([^;]+);/g)].map((m) => m[1]);
     expect(sets.every((value) => value === 'NO_RETRIES' || value === 'step.counts' || value.startsWith('terminalSocketStep('))).toBe(true);
     expect(hook).not.toMatch(/retryCountRef|restartRetryCountRef/);

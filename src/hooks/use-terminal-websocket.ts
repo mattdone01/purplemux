@@ -24,7 +24,11 @@ const MAX_RETRIES = 5;
 const HEARTBEAT_INTERVAL = 30_000;
 const CLIENT_ID_PREFIX = 'pt-ws-cid-';
 export const RESTART_RETRY_DELAY_MS = 1_000;
-/** About as long as the server counts a restart as open (ADR-0028 §12). */
+/**
+ * The cap of terminalCloseAction on 4002 retries in a row (ADR-0028 §12). It never fires in the hook: a 4002 comes only
+ * after an open, and the open starts the count again (terminalSocketStep). The server bounds a restart instead: it sends
+ * 4002 only while the restart is open, for at most RESTART_WINDOW_MS (src/lib/tab-lifecycle.ts, 120 s).
+ */
 export const MAX_RESTART_RETRIES = 120;
 /** The server waits up to 1.2 s for tmux to copy the drag; this covers that and the round trip. */
 export const SELECTION_REQUEST_TIMEOUT_MS = 2_500;
@@ -101,8 +105,9 @@ export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, rest
 export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: number };
 
 /**
- * The longest a server can stay unreachable before a terminal gives up: the sum of the backoff waits (31 s). Only a
- * socket that never opens spends it, so a deploy that restarts the server must have it listening again inside this.
+ * The longest a terminal's socket can fail to open before the terminal gives up: the sum of the backoff waits (31 s).
+ * Only a socket that never opens spends it: a server that does not listen, or an upgrade that fails (a 401 after the
+ * sign-in lapsed, a proxy). A deploy that restarts the server must have it listening again inside this.
  */
 export const TERMINAL_UNOPENED_WINDOW_MS = RECONNECT_DELAYS.slice(0, MAX_RETRIES).reduce((sum, ms) => sum + ms, 0);
 
