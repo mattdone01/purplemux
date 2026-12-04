@@ -130,6 +130,27 @@ describe('the AWS SSO cache reader (ADR-0041)', () => {
     fs.rmSync(path.join(home, '.aws', 'config'));
     await expect(findSsoProfile('dev')).rejects.toThrow(/the AWS config is unreadable: ENOENT/);
   });
+
+  it('reads through the agent side: a cache file it refuses is unreadable, never absent and never a sign-in (S5b2-2d)', async () => {
+    // a link in the last part is refused by the read rule: a valid token behind it proves nothing
+    const outside = path.join(home, 'elsewhere.json');
+    fs.writeFileSync(outside, JSON.stringify({ accessToken: 'x', expiresAt: '2026-11-03T12:00:00Z' }));
+    const cache = path.join(home, '.aws', 'sso', 'cache', `${sha1('corp')}.json`);
+    fs.symlinkSync(outside, cache);
+    await expect(readSsoToken('dev', T0)).rejects.toThrow(/^the SSO cache file is unreadable: (?!ENOENT)\S+/);
+    // a folder in its place is no file either
+    fs.rmSync(cache);
+    fs.mkdirSync(cache);
+    await expect(readSsoToken('dev', T0)).rejects.toThrow(/^the SSO cache file is unreadable: (?!ENOENT)\S+/);
+  });
+
+  it('an AWS config the agent side refuses is unreadable by its code, not ENOENT', async () => {
+    const config = path.join(home, '.aws', 'config');
+    const moved = path.join(home, 'config-elsewhere');
+    fs.renameSync(config, moved);
+    fs.symlinkSync(moved, config);
+    await expect(findSsoProfile('dev')).rejects.toThrow(/^the AWS config is unreadable: (?!ENOENT)\S+/);
+  });
 });
 
 const caller = (workspaceId: string, tabId: string): ICaller =>

@@ -85,6 +85,26 @@ describe.skipIf(process.platform !== 'linux')('agent files through the runner', 
     expect(await files.stat(path.join(dir, 'link'), { follow: false })).toEqual(await LOCAL.stat(path.join(dir, 'link'), { follow: false }));
   });
 
+  it('realpath answers as the local side does: links followed, and the errno of a path it cannot resolve (S5b2-2d part 5)', async () => {
+    const { files, server } = await runnerFiles();
+    fs.mkdirSync(path.join(dir, 'real', 'deep'), { recursive: true });
+    fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'));
+    fs.symlinkSync('loop', path.join(dir, 'loop'));
+    fs.writeFileSync(path.join(dir, 'file'), 'x');
+    expect(await files.realpath(path.join(dir, 'link', 'deep'))).toBe(path.join(dir, 'real', 'deep'));
+    expect(await files.realpath(path.join(dir, 'link', 'deep'))).toBe(await LOCAL.realpath(path.join(dir, 'link', 'deep')));
+    expect(await files.realpath(dir)).toBe(dir);
+    for (const [name, target, code] of [
+      ['absent', path.join(dir, 'gone'), 'ENOENT'],
+      ['a loop', path.join(dir, 'loop'), 'ELOOP'],
+      ['a file as a folder', path.join(dir, 'file', 'x'), 'ENOTDIR'],
+    ] as const) {
+      expect(await codeOf(files.realpath(target)), name).toBe(code);
+      expect(await codeOf(LOCAL.realpath(target)), name).toBe(code);
+    }
+    expect(server.side.live).not.toBeNull();
+  });
+
   it('a write of 3 MiB crosses the 1 MiB frame in chunks, to the byte; a Buffer stays bytes', async () => {
     const { files } = await runnerFiles();
     const data = Buffer.alloc(3 * 1024 * 1024 + 7);
@@ -218,6 +238,9 @@ describe.skipIf(process.platform !== 'linux')('agent files through the runner', 
       ['a relative confinement root', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: ['relative'] })],
       ['no confinement root', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: [] })],
       ['a relative denied folder', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: [dir], denied: ['x'] })],
+      ['a realpath of a relative path', (f) => f.realpath('relative/path')],
+      ['a realpath of a path with ..', (f) => f.realpath(`${dir}/../escape`)],
+      ['a realpath of a path with NUL', (f) => f.realpath(`${dir}/nul\0`)],
     ];
     for (const [name, call] of refused) {
       const [viaRunner, local] = [await refusalOf(call(files)), await refusalOf(call(LOCAL))];
