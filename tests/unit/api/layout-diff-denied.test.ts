@@ -116,6 +116,22 @@ describe('a home-level repo, single-user', () => {
     expect((await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash).not.toBe(first);
   });
 
+  it('a HOME reached through a link: the state folder is left out by its real path, which git names the top by', async () => {
+    const link = path.join(scratch('diff-denied-link-'), 'home');
+    fs.symlinkSync(home, link);
+    const saved = process.env.HOME;
+    process.env.HOME = link;
+    try {
+      session.cwd = path.join(link, 'code');
+      const { body } = await call<IDiffAnswer>(diffHandler, {});
+      expect(body.repoRoot).toBe(home);
+      expect(body.diff).not.toContain(MARK);
+      expect(body.withheld).toBe(true);
+    } finally {
+      process.env.HOME = saved;
+    }
+  });
+
   it('a file in the workspaces folder is read, as the file view reads it in a single-user install', async () => {
     write(path.join(state, 'workspaces', 'w-probe', 'note.md'), 'ws note\n');
     const { body } = await call<IDiffAnswer>(diffHandler, {});
