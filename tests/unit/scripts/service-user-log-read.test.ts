@@ -442,7 +442,7 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     );
     const refused = py(['apply', 'reset', 'kernel', '--root', soon]);
     expect(refused.code).toBe(2);
-    expect(refused.err).toContain('pmux-log-kernel.socket failed less than 60 s ago');
+    expect(refused.err).toContain('pmux-log-kernel.socket failed or stopped less than 60 s ago');
     expect(refused.err).toContain('Wait 60 s, then run the reset again. Nothing changed.');
     expect(applied(soon)).toEqual([]);
 
@@ -464,6 +464,9 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     ['ActiveState=failed\nInactiveEnterTimestampMonotonic=0\n', 60],
     ['ActiveState=failed\nInactiveEnterTimestampMonotonic=\n', 60],
     ['ActiveState=failed\n', 60],
+    ['ActiveState=inactive\nInactiveEnterTimestampMonotonic=70000000\n', 30],
+    ['ActiveState=inactive\nInactiveEnterTimestampMonotonic=40000000\n', 0],
+    ['ActiveState=inactive\nInactiveEnterTimestampMonotonic=0\n', 0],
   ])('the wait at now=100 s for %j is %i s', (show, wait) => {
     const code = [
       'import sys',

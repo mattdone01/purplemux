@@ -298,17 +298,19 @@ SHOW_KEYS = ('ActiveState', 'InactiveEnterTimestampMonotonic')
 
 def reset_wait(show: str, now_us: int) -> int:
     """The seconds a reset must still wait, from `systemctl show` output of the socket and CLOCK_MONOTONIC now (in
-    microseconds). 0 when the socket is not failed, or failed TRIGGER_INTERVAL_S or more ago. A failed socket with no
-    readable failure time waits the whole interval."""
+    microseconds). 0 when the socket is active, or stopped TRIGGER_INTERVAL_S or more ago. A socket that is failed, or
+    inactive (a bare `systemctl reset-failed` turns failed into inactive inside the window), waits out the window. A
+    failed socket with no readable stop time waits the whole interval; an inactive one that never stopped does not."""
     values = dict(line.split('=', 1) for line in show.splitlines() if '=' in line)
-    if values.get('ActiveState') != 'failed':
+    state = values.get('ActiveState')
+    if state not in ('failed', 'inactive'):
         return 0
     try:
         failed_us = int(values.get('InactiveEnterTimestampMonotonic', ''))
     except ValueError:
-        return TRIGGER_INTERVAL_S
+        failed_us = 0
     if failed_us <= 0 or failed_us > now_us:
-        return TRIGGER_INTERVAL_S
+        return TRIGGER_INTERVAL_S if state == 'failed' else 0
     left_us = failed_us + TRIGGER_INTERVAL_S * 1_000_000 - now_us
     return max(0, -(-left_us // 1_000_000))
 
@@ -423,7 +425,7 @@ class Applier:
         left = reset_wait(self.show(unit), time.monotonic_ns() // 1000)
         if left:
             raise Refusal(
-                f'{unit} failed less than {TRIGGER_INTERVAL_S} s ago, inside the trigger limit\'s window: a start now '
+                f'{unit} failed or stopped less than {TRIGGER_INTERVAL_S} s ago, inside the trigger limit\'s window: a start now '
                 f'fails at its first read. Wait {left} s, then run the reset again. Nothing changed.'
             )
         return 'not failed, or failed long enough ago'
