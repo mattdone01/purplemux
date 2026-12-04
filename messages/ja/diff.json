@@ -44,6 +44,7 @@
   "fileReasonGone": "現在存在しません。diff を読んだ後にファイルが変わりました。",
   "fileReasonNotInRef": "現在 {ref} にありません。diff を読んだ後に履歴が変わりました。",
   "fileReasonChanged": "読み取り中にファイルが変わりました。",
+  "fileReasonChangedSinceDiff": "diff を読んだ後にファイルが変わりました。",
   "fileReasonGitFailed": "Git はこのバージョンを表示できません。",
   "fileReasonRunner": "エージェント側が利用できません。",
   "fileReasonTimeout": "読み取りに時間がかかりすぎました。",

@@ -1,3 +1,5 @@
+import { blobIdOf } from '@/lib/git-blob-id';
+
 export interface IGitDiffFile {
   oldName: string;
   newName: string;
@@ -10,9 +12,18 @@ export interface IGitDiffFile {
   isNew: boolean;
   isDeleted: boolean;
   isRenamed: boolean;
+  /**
+   * The blob of each side, from the `index <old>..<new>[ <mode>]` line of a `--full-index` diff (later_diff_blob_ids): the
+   * file view reads the old side by it and compares the worktree with the new one. Null when the line is absent, the ids
+   * are abbreviated, or the side does not exist (the all-zero id).
+   */
+  oldBlob: string | null;
+  newBlob: string | null;
 }
 
 const DIFF_HEADER = /^diff --git /;
+/** The index line of a two-sided diff: two ids of one length, then a mode or nothing. */
+const INDEX_LINE = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]{6})?$/;
 
 const stripPrefix = (p: string) => {
   if (p === '/dev/null') return '/dev/null';
@@ -55,6 +66,8 @@ export const parseMultiFileDiff = (input: string): IGitDiffFile[] => {
         isNew: false,
         isDeleted: false,
         isRenamed: false,
+        oldBlob: null,
+        newBlob: null,
       };
       continue;
     }
@@ -79,6 +92,12 @@ export const parseMultiFileDiff = (input: string): IGitDiffFile[] => {
         current.isRenamed = true;
       } else if (line.startsWith('Binary files')) {
         current.isBinary = true;
+      } else if (line.startsWith('index ')) {
+        const ids = INDEX_LINE.exec(line);
+        if (ids && ids[1].length === ids[2].length) {
+          current.oldBlob = blobIdOf(ids[1]);
+          current.newBlob = blobIdOf(ids[2]);
+        }
       }
       continue;
     }

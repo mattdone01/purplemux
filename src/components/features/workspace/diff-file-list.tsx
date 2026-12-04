@@ -6,6 +6,7 @@ import { DiffView, DiffModeEnum, getLang } from '@git-diff-view/react';
 import { parseMultiFileDiff, getDisplayName, buildFileDiffString, type IGitDiffFile } from '@/lib/parse-git-diff';
 import {
   errorCodeOf,
+  fileContentQuery,
   fileContentView,
   type IFileContentAnswer,
   type IFileContentNoteLine,
@@ -198,19 +199,15 @@ const FileDiffCard = ({
   const [fetched, setFetched] = useState(false);
   const content = view?.content ?? null;
 
-  const oldPath = file.isNew || file.oldName === '/dev/null' ? '' : file.oldName;
-  const newPath = file.isDeleted || file.newName === '/dev/null' ? '' : file.newName;
+  // Each side's path and the blob id the diff named for it (later_diff_blob_ids); a string, so the effect sees a change.
+  const query = fileContentQuery(file, sessionName, oldRef, newRef)?.toString() ?? null;
 
   useEffect(() => {
     if (isCollapsed || fetched || !renderable) return;
-    if (!oldPath && !newPath) return;
+    if (query === null) return;
 
     const controller = new AbortController();
-    const params = new URLSearchParams({ session: sessionName, oldRef, newRef });
-    if (oldPath) params.set('oldPath', oldPath);
-    if (newPath) params.set('newPath', newPath);
-
-    fetch(`/api/layout/file-content?${params.toString()}`, { signal: controller.signal })
+    fetch(`/api/layout/file-content?${query}`, { signal: controller.signal })
       .then(async (res) => {
         // A failed request's body names its code beside its error text; a body that does not parse names none.
         const outcome = res.ok
@@ -226,7 +223,7 @@ const FileDiffCard = ({
       });
 
     return () => controller.abort();
-  }, [isCollapsed, fetched, renderable, sessionName, oldRef, newRef, oldPath, newPath]);
+  }, [isCollapsed, fetched, renderable, query, oldRef, newRef]);
 
   const data = useMemo(() => {
     if (!renderable) return null;

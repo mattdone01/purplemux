@@ -5,6 +5,7 @@
 // neither. The hunks show in every case: they come from the diff itself. It has no runtime import but
 // timeline-read-failure, which runs on both sides too.
 
+import type { IGitDiffFile } from '@/lib/parse-git-diff';
 import { readFailureReason, type TReadFailureReason } from '@/lib/timeline-read-failure';
 
 /** The most bytes of one whole file the view shows; a larger file is a failure with its size, never a cut text. */
@@ -19,12 +20,14 @@ export const FILE_CONTENT_MAX_BYTES = 1_000_000;
  *   outside it.
  * - `gone`: not in the worktree now; `not-in-ref`: not in the ref now. The diff is older than the files.
  * - `changed`: the file changed while it was read.
+ * - `changed-since-diff`: the worktree file is not the blob the diff named (later_diff_blob_ids): it changed after the
+ *   diff was read, so its text would not match the hunks.
  * - `git-failed`: git answered that it cannot show this version (an exit code, not a missing path).
  * - `read-failed`: the read or the command did not complete; `code` is its failure code (readFailureReason maps it).
  */
 export type TFileContentReason =
   | 'too-large' | 'refused-not-file' | 'refused-link-out' | 'refused-outside' | 'refused-wide-repo' | 'gone' | 'not-in-ref' | 'changed'
-  | 'git-failed' | 'read-failed';
+  | 'changed-since-diff' | 'git-failed' | 'read-failed';
 
 export interface IFileContentUnavailable {
   reason: TFileContentReason;
@@ -88,6 +91,7 @@ const REASONS: Readonly<Record<Exclude<TFileContentReason, 'read-failed'>, { key
   gone: { key: 'fileReasonGone', action: 'refresh' },
   'not-in-ref': { key: 'fileReasonNotInRef', action: 'refresh' },
   changed: { key: 'fileReasonChanged', action: 'retry' },
+  'changed-since-diff': { key: 'fileReasonChangedSinceDiff', action: 'refresh' },
   'git-failed': { key: 'fileReasonGitFailed', action: null },
 };
 
@@ -153,6 +157,28 @@ export const fileContentView = (outcome: TFileContentOutcome, oldRef: string, ne
   }
   if (answer.binary) return { content: null, note: { heading: 'fileNotShown', lines: [{ side: null, key: 'fileReasonBinary', values: {} }] }, action: null };
   return { content: { oldContent: answer.oldContent, newContent: answer.newContent }, note: null, action: null };
+};
+
+/**
+ * The query of GET /api/layout/file-content for one file of the diff: each side's path, and beside it the blob id the diff
+ * named for that side (later_diff_blob_ids), so the server reads the blob the hunks were made from. A side with no path
+ * (an added or a deleted file) sends neither. Null when neither side has a path.
+ */
+export const fileContentQuery = (
+  file: Pick<IGitDiffFile, 'oldName' | 'newName' | 'isNew' | 'isDeleted' | 'oldBlob' | 'newBlob'>,
+  session: string,
+  oldRef: string,
+  newRef: string,
+): URLSearchParams | null => {
+  const oldPath = file.isNew || file.oldName === '/dev/null' ? '' : file.oldName;
+  const newPath = file.isDeleted || file.newName === '/dev/null' ? '' : file.newName;
+  if (!oldPath && !newPath) return null;
+  const params = new URLSearchParams({ session, oldRef, newRef });
+  if (oldPath) params.set('oldPath', oldPath);
+  if (newPath) params.set('newPath', newPath);
+  if (oldPath && file.oldBlob) params.set('oldBlob', file.oldBlob);
+  if (newPath && file.newBlob) params.set('newBlob', file.newBlob);
+  return params;
 };
 
 /** The `code` of a refused or failed request's body, or null (a body that does not parse, or one with no code). */
