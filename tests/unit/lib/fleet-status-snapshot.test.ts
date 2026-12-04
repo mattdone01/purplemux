@@ -75,6 +75,20 @@ describe('buildFleetView', () => {
     expect(row(view, 'tab-idle').restartedAt).toBeNull();
   });
 
+  it('serves a remote tab\'s resume record on its row; a local tab carries no field (ADR-0052)', async () => {
+    const { setRemoteResumeRecord, clearRemoteResumeRecord } = await import('@/lib/remote-resume-record');
+    const record = { outcome: 'skipped' as const, reason: 'claude is not installed on host-b', host: 'host-b', at: NOW - MIN };
+    setRemoteResumeRecord('tab-remote', record);
+    try {
+      const view = await buildFleetView(deps, NOW);
+      expect(row(view, 'tab-remote').remoteResume).toEqual(record);
+      expect(row(view, 'tab-busy')).not.toHaveProperty('remoteResume');
+    } finally {
+      clearRemoteResumeRecord('tab-remote');
+    }
+    expect(row(await buildFleetView(deps, NOW), 'tab-remote').remoteResume).toBeNull();
+  });
+
   it('also captures a tab WAITING at its prompt, never a tab mid-turn', async () => {
     deps.agentTabs = async () => [tab('tab-waiting'), tab('tab-busy')];
     deps.statuses = () => ({

@@ -59,6 +59,9 @@ export const remoteTabEnvFile = (vars: Record<string, string>): string =>
  * 2026-11-09), so a seed written at session create can be lost before this launch reads it. `$PWD` is the
  * pane's cwd when the line runs, which is the directory claude starts in.
  */
+/** A Claude session id, as the local resume checks it (`isValidSessionId`): nothing else reaches the typed line. */
+const REMOTE_RESUME_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const buildRemoteClaudeCommand = (opts: {
   workspaceId?: string;
   model?: string;
@@ -71,9 +74,14 @@ export const buildRemoteClaudeCommand = (opts: {
    * is wherever the pane's shell stands when the line is typed, a directory the agent may have chosen.
    */
   namedCwd?: string;
+  /** A resume of this Claude session (ADR-0052): the same kit line, with `--resume <id>`. A UUID only. */
+  resumeSessionId?: string;
 }): string => {
   if (opts.namedCwd !== undefined && !opts.namedCwd.startsWith('/')) {
     throw new Error(`a named cwd must be an absolute path: ${JSON.stringify(opts.namedCwd)}`);
+  }
+  if (opts.resumeSessionId !== undefined && !REMOTE_RESUME_ID.test(opts.resumeSessionId)) {
+    throw new Error(`Invalid session ID format: ${JSON.stringify(opts.resumeSessionId)}`);
   }
   const seed = [
     'python3', remoteKitPath(REMOTE_TRUST_SEED_RELATIVE), '--first-run',
@@ -81,7 +89,9 @@ export const buildRemoteClaudeCommand = (opts: {
     ...(opts.namedCwd !== undefined ? ['--named', shQuote(opts.namedCwd)] : ['"$PWD"']),
     ...(opts.workspaceDirectories ?? []).map(shQuote),
   ].join(' ');
-  const parts = [`PATH=${remoteKitPath('bin')}:"$PATH"`, 'claude', '--settings', remoteKitPath('hooks.json')];
+  const parts = [`PATH=${remoteKitPath('bin')}:"$PATH"`, 'claude'];
+  if (opts.resumeSessionId !== undefined) parts.push('--resume', opts.resumeSessionId);
+  parts.push('--settings', remoteKitPath('hooks.json'));
   if (opts.workspaceId) parts.push('--append-system-prompt-file', remoteKitPath(remotePromptRelative(opts.workspaceId)));
   if (opts.model) parts.push('--model', opts.model);
   if (opts.effort) parts.push('--effort', opts.effort);

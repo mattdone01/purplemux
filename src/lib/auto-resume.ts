@@ -51,11 +51,9 @@ const findAutoResumeTargets = async (): Promise<IAutoResumeTarget[]> => {
     for (const tab of tabs) {
       const provider = getProviderByPanelType(tab.panelType);
       if (!provider) continue;
-      // A resume types this host's launch command; a remote tab is never resumed here (ADR-0022).
-      if (tab.host) {
-        log.info(`Skip resume for remote tab ${tab.id} on ${tab.host}`);
-        continue;
-      }
+      // A remote tab is resumed by the remote phase (remote-resume.ts, ADR-0052), after this one, never here: this
+      // phase's session check reads an ssh failure as absent and would create a session over a live one.
+      if (tab.host) continue;
       const preflight = await getProviderPreflight(provider);
       if (!preflight.installed) {
         const reason = provider.id === 'claude' && preflight.binaryPath ? 'PATH not configured' : 'not installed';
@@ -155,13 +153,18 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<vo
   await Promise.allSettled(targets.map((target) => sendResumeKeys(target)));
 };
 
+const g = globalThis as unknown as { __ptLocalAutoResume?: Promise<void> };
+
+/** Settles once the boot's local resume has ended (at once when it had nothing to do): the remote phase waits for it. */
+export const localAutoResumeDone = (): Promise<void> => g.__ptLocalAutoResume ?? Promise.resolve();
+
 export const autoResumeOnStartup = async (mappingGuardsHeld = false): Promise<void> => {
   const targets = await findAutoResumeTargets();
   if (targets.length === 0) return;
 
   if (mappingGuardsHeld) { await executeAutoResumeLocked(targets); return; }
   log.debug(`${targets.length} surface(s) auto-resume started`);
-  executeAutoResume(targets).then(() => {
+  g.__ptLocalAutoResume = executeAutoResume(targets).then(() => {
     log.debug('Auto-resume complete');
   }).catch((err) => {
     log.error(`Auto-resume error: ${err instanceof Error ? err.message : err}`);

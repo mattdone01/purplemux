@@ -2,6 +2,7 @@ import { getStatusManager } from '@/lib/status-manager';
 import { buildClaudeFlags, buildRemoteClaudeLaunch, claudeCommand } from '@/lib/claude-command';
 import { grokProvider } from '@/lib/providers/grok';
 import { agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
+import { clearRemoteResumeRecord } from '@/lib/remote-resume-record';
 import {
   prepareCodexManagedLaunch,
   prepareCodexManagedLaunchLocked,
@@ -77,6 +78,26 @@ export const buildFreshLaunchCommand = async (workspaceId: string, tab: IAgentLa
   return undefined;
 };
 
+/**
+ * The resume command of a tab. A remote tab (ADR-0052) resumes through the remote kit's own launch line with
+ * `--resume <id>`: the remote host's claude, its kit, the tab's pins and its named cwd, never this host's command.
+ */
+export const buildResumeLaunchCommand = async (
+  target: IAgentLaunchTarget,
+  provider: IAgentProvider,
+  resumeSessionId: string,
+): Promise<string> => {
+  const options = agentLaunchOptionsForTab(target);
+  if (!target.host) return provider.buildResumeCommand(resumeSessionId, { workspaceId: target.workspaceId, ...options });
+  const { model, effort, role } = options;
+  if (provider.id !== 'claude' || (target.panelType !== undefined && target.panelType !== 'claude-code')) {
+    throw new Error(`only a claude-code tab resumes on remote host ${target.host} (ADR-0052)`);
+  }
+  // The remote kit has no evaluator tool configuration: refuse rather than resume it unrestricted (ADR-0040).
+  if (role) throw new Error(`a ${role} tab cannot run on remote host ${target.host} (ADR-0040)`);
+  return buildRemoteClaudeLaunch(target.workspaceId, { model, effort, resumeSessionId, ...(target.trustCwd ? { trustCwd: target.trustCwd } : {}) });
+};
+
 /** Wait for a submitted Codex launch to become active; never under the tab's Codex target lock. */
 export const confirmCodexLaunch = async (workspaceId: string, tabId: string, generation: string): Promise<TCodexLaunchOutcome> => {
   const activated = await waitForCodexManagedLaunch(workspaceId, tabId, generation);
@@ -124,12 +145,11 @@ export const launchAgentInTab = async (target: IAgentLaunchTarget, options: ILau
     return { kind: 'codex', resumed: resumeSessionId !== null, outcome };
   }
   const command = resumeSessionId
-    ? await options.provider.buildResumeCommand(resumeSessionId, {
-      workspaceId: target.workspaceId,
-      ...agentLaunchOptionsForTab(target),
-    })
+    ? await buildResumeLaunchCommand(target, options.provider, resumeSessionId)
     : await buildFreshLaunchCommand(target.workspaceId, target);
   if (!command) throw new Error(`no launch command for a ${target.panelType ?? 'terminal'} tab`);
+  // A new launch makes the last remote resume record stale (ADR-0052); the remote resume writes its own after this.
+  clearRemoteResumeRecord(target.tabId);
   await recordOrchestrationLaunch(target.workspaceId, target.tabId, target.sessionName);
   if (options.resetAgentSession) getStatusManager().markAgentLaunch(target.tabId, { resetAgentSession: true });
   else getStatusManager().markAgentLaunch(target.tabId);

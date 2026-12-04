@@ -110,8 +110,7 @@ const resumePlan = (tab: ITab, clear: boolean, cwdLost: boolean): { resumeSessio
   const provider = getProviderByPanelType(tab.panelType);
   if (!provider) return { resumeSessionId: null };
   if (clear) return { resumeSessionId: null, resumeSkipped: 'clear' };
-  // The resume path is this host's (auto-resume.ts); a remote agent restarts fresh.
-  if (tab.host) return { resumeSessionId: null, resumeSkipped: 'remote' };
+  // A remote tab resumes too, through its host's kit line (ADR-0052); `remote` is no longer sent.
   // The agent's session belongs to the directory it ran in; resuming it in a parent would be another project.
   if (cwdLost) return { resumeSessionId: null, resumeSkipped: 'cwd-lost' };
   const sessionId = provider.readSessionId(tab);
@@ -177,7 +176,7 @@ const restartLocked = async (request: IRestartTabInput, run: IRestartRun): Promi
     const provider = getProviderByPanelType(tab.panelType);
     const launched = provider
       ? await launchAgentInTab(
-        { workspaceId, tabId, sessionName: tab.sessionName, panelType: tab.panelType, host: tab.host, agentLaunchConfig: tab.agentLaunchConfig, role: tab.role, previewOrigin: tab.previewOrigin, pgService: tab.pgService },
+        { workspaceId, tabId, sessionName: tab.sessionName, panelType: tab.panelType, host: tab.host, trustCwd: tab.trustCwd, agentLaunchConfig: tab.agentLaunchConfig, role: tab.role, previewOrigin: tab.previewOrigin, pgService: tab.pgService },
         { provider, resumeSessionId, targetLockHeld: true, resetAgentSession: resumeSessionId === null },
       )
       : null;

@@ -15,6 +15,7 @@ import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import type { ILedgerItem } from '@/types/ledger';
 import { rotationCoverage, type ICoverageTab } from '@/lib/rotation-checkpoint';
+import { remoteResumeRecordOf } from '@/lib/remote-resume-record';
 
 // The server half of the fleet status read model (ADR-0023): gathers the facts
 // the StatusManager, the watch, liveness and lease stores and the Mission
@@ -199,6 +200,7 @@ export const buildFleetView = async (deps: IFleetDeps, now = Date.now()): Promis
             .map((item) => ({ createdAt: item.createdAt, reviewed: item.reviewed }))
           : null,
         restartedAt: tab.lastRestartAt ?? null,
+        ...(tab.host ? { remoteResume: remoteResumeRecordOf(tab.id) } : {}),
       });
     }));
   }));
