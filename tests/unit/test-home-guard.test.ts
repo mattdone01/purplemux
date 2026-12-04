@@ -193,7 +193,8 @@ describe('realHomesAt and scrubEnv', () => {
     const restore = scrubEnv(env, ['PMUX_TOKEN', 'TMUX', 'PORT']);
     expect(env).toEqual({ KEEP: 'x' });
     restore();
-    expect(env).toEqual({ PMUX_TOKEN: 'invented-token', TMUX: '/tmp/s,1,0', KEEP: 'x' });
+    // Strict: a name that was not set must not come back as a key, even one whose value is undefined.
+    expect(env).toStrictEqual({ PMUX_TOKEN: 'invented-token', TMUX: '/tmp/s,1,0', KEEP: 'x' });
   });
 });
 
@@ -283,6 +284,28 @@ describe('installHomeGuard', () => {
     expect(globPaths([['x/*', '/b/*'], { cwd: '/c' }])).toEqual(['/c', '/c/x/*', '/b/*']);
     expect(globPaths(['*', { cwd: pathToFileURL('/d') }])).toEqual(['/d', '/d/*']);
     expect(globPaths(['*', () => {}])).toEqual(['*']);
+  });
+
+  it('answers a callback glob with the error, and lets glob, globSync and openAsBlob read a read root', async () => {
+    const calls: string[] = [];
+    const target: Record<string, unknown> = {
+      globSync: (p: unknown) => { calls.push(`globSync ${String(p)}`); return []; },
+      glob: (p: unknown, cb: (e: null, v: string[]) => void) => { calls.push(`glob ${String(p)}`); cb(null, []); },
+      openAsBlob: async (p: unknown) => { calls.push(`openAsBlob ${String(p)}`); return 'blob'; },
+    };
+    // `/live/` is a real home; `/root-ro/` is a read root: a read passes there, a write is refused.
+    installHomeGuard(target, {}, (p, write) => p.startsWith('/live/') || (p.startsWith('/root-ro/') && write), () => {});
+    expect((target.globSync as (p: string) => string[])('/root-ro/*.json')).toEqual([]);
+    await expect((target.openAsBlob as (p: string) => Promise<string>)('/root-ro/a')).resolves.toBe('blob');
+    const answer = await new Promise<unknown>((resolve) => {
+      (target.glob as (p: string, cb: (e: unknown) => void) => void)('/root-ro/*', () => resolve('read'));
+    });
+    expect(answer).toBe('read');
+    const refusal = await new Promise<unknown>((resolve) => {
+      (target.glob as (p: string, cb: (e: unknown) => void) => void)('/live/*', (e) => resolve(e));
+    });
+    expect(refusal).toMatchObject({ code: 'EACCES', syscall: 'glob', path: '/live/*' });
+    expect(calls).toEqual(['globSync /root-ro/*.json', 'openAsBlob /root-ro/a', 'glob /root-ro/*']);
   });
 
   it('wraps once, and its undo puts every original back', () => {
