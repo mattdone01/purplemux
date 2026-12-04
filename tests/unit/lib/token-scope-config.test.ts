@@ -83,6 +83,18 @@ describe('token scoping fleet keys', () => {
     expect(logs.warn).toEqual([]);
   });
 
+  it('keeps at most USE_COUNTERS_MAX counters: past it the oldest goes first, so a route id cannot grow the map', async () => {
+    const t = await load();
+    for (let i = 0; i <= t.USE_COUNTERS_MAX; i++) t.noteTokenFileUse('workspace', `GET /api/cli/tabs/tab-${i}/status`, i);
+    const uses = (globalThis as { __ptTokenFileUses?: Map<string, unknown> }).__ptTokenFileUses!;
+    expect(uses.size).toBe(t.USE_COUNTERS_MAX);
+    expect(uses.has('workspace GET /api/cli/tabs/tab-0/status')).toBe(false);
+    expect(uses.has(`workspace GET /api/cli/tabs/tab-${t.USE_COUNTERS_MAX}/status`)).toBe(true);
+    logs.warn = [];
+    t.noteTokenFileUse('workspace', 'GET /api/cli/tabs/tab-0/status', 600);
+    expect(logs.warn).toHaveLength(1);
+  });
+
   it('names the deployer tab from deploy.deployer, and nobody when it is unset or invalid', async () => {
     const t = await load();
     expect(await t.isDeployerTab('ws-a', 'tab-b')).toBe(false);

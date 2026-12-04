@@ -12,7 +12,10 @@ The fleet key \`auth.token-file.mode\` (off | warn | block; unset = warn) gates 
 marked \`x-pmux-token-source: file\`, and the host token on the status routes, is let through and logged
 (warn, counted per route, one line a minute), refused (the route's 401 or 403) with header \`X-Pmux-Refusal\` naming the route
 (block), or let through unlogged (off). A refused token gets the same header with the measured reason;
-the CLI prints it as "refusal: ...".
+the CLI prints it as "refusal: ...". Before block: a tab launched before token scoping holds no
+\`PMUX_TAB_TOKEN\`, so its hooks are refused with 403 until it relaunches, and the hook spool does not
+replay a refused event. Block does not stop a caller that sends the admin token without the file mark
+(a script that reads the host token file itself); moving it to a service token does.
 
 Service tokens (\`pmsv_<name>_<64 hex>\`) are for a timer or a tool that runs outside a tab. The server keeps
 only each token's SHA-256 and its route list (\`~/.purplemux/service-tokens.json\`, 0600). A service token
@@ -1630,6 +1633,8 @@ Keys in use:
   auth.token-file.mode
                off, warn or block; unset (or unreadable) is warn. The gate on a token read from a file
                (token scoping): see the top of this guide. Read at most every 10 s. Admin-only.
+               At block, a tab launched before token scoping gets 403 on its hooks until it relaunches
+               (not replayed from the spool), and an unmarked admin-token request still passes.
   deploy.deployer
                <workspaceId>/<tabId>, the deployer role: with its own launch-bound tab token that tab takes
                the deploy:purplemux lease, announces and withdraws a deploy, and lists every workspace's
@@ -1704,8 +1709,8 @@ GET /api/cli/service-tokens   (CLI: service-token list [--json])
   "summary" }] }. No hash is ever returned. Route ids: tabs (GET /api/cli/tabs), tab-status, workspaces,
   watches, leases (list and check), standing-orders, roles (GET), note-send (POST /api/cli/notes, to a role
   only, sent as svc:<name>).
-POST /api/cli/service-tokens   { "name", "routes"?: ["tabs", ...] (default: all), "replace"?: true }
-  (CLI: service-token issue NAME [--routes a,b] [--replace] [--out FILE])
+POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true }
+  (CLI: service-token issue NAME --routes a,b [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
   -, starting with a letter. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
   name without replace (replace revokes the old token in the same write). --out writes the token to a new

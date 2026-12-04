@@ -99,6 +99,21 @@ describe('lease store', () => {
     expect((await acquireLease({ name: 'deploy:purplemux' }, tabA, deployerAuthority)).outcome).toBe('acquired');
   });
 
+  it('renews deploy:purplemux only while its holder still holds the deployer role, and never other leases on that check', async () => {
+    const { acquireLease, renewLease } = await store();
+    let deployer = 'ws1/tab-a';
+    const deployerAuthority = { ...authority, isDeployer: async (ws: string, tab: string) => `${ws}/${tab}` === deployer };
+    await acquireLease({ name: 'deploy:purplemux' }, tabA, deployerAuthority);
+    expect((await renewLease('deploy:purplemux', 1800, tabA, deployerAuthority)).ttlSeconds).toBe(1800);
+    deployer = 'ws1/tab-other';
+    await expect(renewLease('deploy:purplemux', 1800, tabA, deployerAuthority)).rejects.toMatchObject({
+      code: 'forbidden',
+      message: "deploy:purplemux needs the admin token, the workspace's enabled orchestrator tab, or the launch-verified tab deploy.deployer names (checked again on renew)",
+    });
+    await acquireLease({ name: 'merge:x/renew' }, tabA, deployerAuthority);
+    expect((await renewLease('merge:x/renew', 1200, tabA, deployerAuthority)).ttlSeconds).toBe(1200);
+  });
+
   it('lets the admin token take a deploy lease', async () => {
     const { acquireLease } = await store();
     const { lease } = await acquireLease({ name: 'deploy:purplemux' }, admin, authority);

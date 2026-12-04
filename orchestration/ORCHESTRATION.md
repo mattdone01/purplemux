@@ -72,9 +72,9 @@ process to start.
 ## Kickoff (step by step)
 
 ```bash
-# In a plain shell, the CLI reads the port and the selected workspace token
-# from ~/.purplemux. Do not export the global cli-token as PMUX_TOKEN.
-# Inside a tab, keep its injected credentials and operate in its own workspace.
+# Run these inside a purplemux tab: the CLI uses the tab's own PMUX_TAB_TOKEN
+# and reads the port from ~/.purplemux. A tab operates in its own workspace.
+# Never export the host token file as PMUX_TOKEN.
 
 # 1. Pick the workspace (create it in the UI if needed; one per epic)
 purplemux workspaces
@@ -112,9 +112,8 @@ You are the ORCHESTRATOR for epic EPIC_NAME. You delegate all implementation
 to worker agents in purplemux tabs; you never implement stories yourself.
 
 ## Environment
-Keep the injected PMUX_TAB_TOKEN and PMUX_TOKEN unchanged. The tab token takes
-precedence and confines commands to this workspace. The CLI reads the local port.
-Do not export the global cli-token; it cannot authorize workspace mutations.
+Keep the injected PMUX_TAB_TOKEN unchanged. It confines commands to this
+workspace. The CLI reads the local port. Never export the host token file.
 Workspace: WS_ID. Your own tab: ORCH_TAB_ID (never send to yourself).
 
 purplemux commands you use:

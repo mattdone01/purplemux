@@ -35,8 +35,9 @@ let FLAG_TOKEN = null;
  *
  * Behind them, until every caller outside a tab holds a service token, the old path reads a token file on disk: the
  * `-w` workspace's token, else the host token. A request that presents one says so (`X-Pmux-Token-Source: file`),
- * and the server's `auth.token-file.mode` logs it (warn), refuses it (block) or lets it pass (off). Without any of
- * these the command exits 3 `no-token`.
+ * and the server's `auth.token-file.mode` logs it (warn), refuses it (block) or lets it pass (off). At block, a tab
+ * launched before token scoping gets 403 on its hooks until it relaunches; a request with no file mark still passes.
+ * Without any of these the command exits 3 `no-token`.
  */
 const workspaceTokenFor = (workspaceId) => {
   if (!workspaceId) return null;
@@ -4983,9 +4984,9 @@ Commands:
                                            3 forbidden (admin token, not a launch tab, not the holder) or
                                            role-grant-refused (already holds it, nothing to unset, a grant is open,
                                            no run bound to your orchestrator)
-  service-token issue NAME [--routes a,b] [--replace] [--out FILE]
+  service-token issue NAME --routes a,b [--replace] [--out FILE]
                                            Issue a service token for a timer or tool outside a tab (token scoping):
-                                           admin token or web session only. Routes (default all): tabs, tab-status,
+                                           admin token or web session only. Routes (one or more): tabs, tab-status,
                                            workspaces, watches, leases, standing-orders, roles, note-send (to a role
                                            only, as svc:NAME). Prints the token once, or writes it to a new 0600 FILE.
                                            Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
@@ -5118,12 +5119,13 @@ Environment:
   Token order: PMUX_TAB_TOKEN > --token-file FILE (a service token; anywhere on the line, except a ledger command's own flag) > PMUX_TOKEN. Behind them,
   until every caller outside a tab holds a service token, a token file on disk (the -w workspace's, else the host's);
   the request says so, and the server's auth.token-file.mode logs it (warn, the default), refuses it (block) or
-  passes it (off). With no token at all: exit 3 no-token, nothing sent.
+  passes it (off). At block, a tab launched before token scoping gets 403 on its hooks until it relaunches, and a
+  request with no file mark still passes. With no token at all: exit 3 no-token, nothing sent.
 `);
 };
 
 /**
- * `service-token issue NAME [--routes a,b] [--replace] [--out FILE]`, `service-token list [--json]`,
+ * `service-token issue NAME --routes a,b [--replace] [--out FILE]`, `service-token list [--json]`,
  * `service-token revoke NAME`. The server takes these from the admin token or a web session only. `issue` prints the
  * token once, or writes it to FILE (mode 0600; an existing FILE is refused) and prints the path.
  */
@@ -5150,6 +5152,7 @@ const cmdServiceToken = async (args) => {
   const name = rest[0] && !rest[0].startsWith('--') ? rest[0] : null;
   if (!name) die('service-token issue needs NAME');
   const routes = flagValue(rest, '--routes');
+  if (!routes) die('service-token issue needs --routes a,b: the routes this token calls (service-token list shows them)');
   const outFile = flagValue(rest, '--out');
   if (outFile && fs.existsSync(outFile)) die(`--out ${outFile} exists; remove it first`);
   const { body } = await api('POST', '/api/cli/service-tokens', {

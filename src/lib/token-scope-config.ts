@@ -9,6 +9,11 @@ import { createLogger } from '@/lib/logger';
  * host token file presents that token to a status route. `warn` lets each such use through and logs it, counted per
  * route; `block` refuses it; `off` lets it through unlogged. Unset, invalid or unreadable reads as warn.
  *
+ * Before block: a tab launched before token scoping holds no PMUX_TAB_TOKEN, so at block its hooks are refused with
+ * 403 until it relaunches, and the spool does not replay a refused event (`hook-spool.ts`). Block does not stop a
+ * caller that sends the admin token without the file mark (a script that reads the host token file itself): moving
+ * each such caller to a service token, and service-user mode taking the file out of an agent's reach, stop those.
+ *
  * `deploy.deployer` (`<workspaceId>/<tabId>`): the tab that deploys this server. Its launch-bound tab token holds the
  * `deploy:purplemux` lease, announces and withdraws a deploy, and lists every workspace's tabs. Unset: nobody.
  */
@@ -106,6 +111,8 @@ export const tokenFileModeNow = (now: number = Date.now()): TTokenFileMode => {
 };
 
 const USE_WINDOW_MS = 60_000;
+/** The counters kept at once. A route path can carry an id, so the oldest counter goes first past this bound. */
+export const USE_COUNTERS_MAX = 512;
 
 /**
  * Count one token-file use; log the first use of a (kind, route) and then one line per minute with the count, so a
@@ -118,6 +125,7 @@ export const noteTokenFileUse = (kind: 'admin' | 'workspace', measured: string, 
   const key = `${kind} ${measured}`;
   const seen = uses.get(key);
   if (!seen) {
+    if (uses.size >= USE_COUNTERS_MAX) uses.delete(uses.keys().next().value!);
     uses.set(key, { count: 0, since: now });
     log.warn(`token file ${mode === 'block' ? 'refused' : 'used'}: ${kind} token for ${measured} (${TOKEN_FILE_MODE_KEY} ${mode}; `
       + 'expected: PMUX_TAB_TOKEN in a tab, or a service token outside one)');

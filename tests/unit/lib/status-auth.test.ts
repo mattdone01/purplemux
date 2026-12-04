@@ -10,19 +10,24 @@ vi.mock('@/lib/token-scope-config', async (importOriginal) => ({
   noteTokenFileUse: () => gate.mode,
 }));
 
-const { authorizeStatusPost, hookSessionOf } = await import('@/lib/status-auth');
+const { authorizeStatusPost } = await import('@/lib/status-auth');
+const { localHookHandler, localHookSession } = await import('@/lib/hook-dispatch');
 
-describe('the session a local hook names', () => {
+describe('the session a local hook names, read beside the dispatch routing', () => {
   it.each([
-    [{ provider: 'codex', tmuxSession: 'pt-c' }, {}, 'pt-c'],
-    [{ provider: 'grok', tmuxSession: 'pt-g' }, { session: 'pt-other' }, 'pt-g'],
-    [{ kind: 'tool', session: 'pt-t' }, { session: 'pt-other' }, 'pt-t'],
-    [{ kind: 'stop', session: 'pt-s' }, {}, 'pt-s'],
-    [{}, { event: 'stop', session: 'pt-b' }, 'pt-b'],
-    [{}, { event: 'poll', session: '' }, null],
-    [{ provider: 'codex' }, {}, null],
-  ])('query %j body %j names %s', (query, body, session) => {
-    expect(hookSessionOf(query, body)).toBe(session);
+    [{ provider: 'codex', tmuxSession: 'pt-c' }, {}, 'codex', 'pt-c'],
+    [{ provider: 'grok', tmuxSession: 'pt-g' }, { session: 'pt-other' }, 'grok', 'pt-g'],
+    [{ kind: 'tool', session: 'pt-t' }, { session: 'pt-other' }, 'claude-tool', 'pt-t'],
+    [{ kind: 'stop', session: 'pt-s' }, {}, 'claude-stop', 'pt-s'],
+    [{}, { event: 'stop', session: 'pt-b' }, 'claude', 'pt-b'],
+    [{ provider: 'claude', kind: 'other' }, { session: 'pt-b' }, 'claude', 'pt-b'],
+    [{ provider: '' }, { session: 'pt-e' }, 'claude', 'pt-e'],
+    [{}, { event: 'poll', session: '' }, 'claude', null],
+    [{ provider: 'codex' }, {}, 'codex', null],
+    [{ provider: 'codex', tmuxSession: '' }, {}, 'codex', null],
+  ])('query %j body %j goes to %s for %s', (query, body, handler, session) => {
+    expect(localHookHandler(query)).toBe(handler);
+    expect(localHookSession(query, body)).toBe(session);
   });
 });
 

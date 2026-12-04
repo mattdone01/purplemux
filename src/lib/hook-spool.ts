@@ -65,6 +65,8 @@ export interface ISpooledHook {
 }
 
 const SPOOL_WHY = /^[a-z0-9:-]{1,32}$/;
+/** A spool reason that says the hook route answered and refused the token: never replayed. */
+const REFUSED_ON_AUTH = /^0:40[13]$/;
 const KNOWN_CURL_EXITS = new Set(['3', '5', '6', '7', '28', '35', '52', '56', '60', '127']);
 
 /**
@@ -92,6 +94,12 @@ export interface IHookSpoolDrainResult {
   dropped: number;
   /** Written without its body (too large): deleted, never dispatched. */
   metadataOnly: number;
+  /**
+   * Spooled because the hook route refused it on its token (curl exit 0 with 401 or 403: the token-file gate at
+   * block, or a tab token posting for another tab's session): deleted, never dispatched. A replay would apply what the
+   * route refused. An entry without a spool reason (a hook script older than the reason) is replayed as before.
+   */
+  refused: number;
   prunedBad: number;
   prunedTmp: number;
 }
@@ -289,8 +297,9 @@ export const drainHookSpool = async (
   const eventTimeoutMs = options.eventTimeoutMs ?? HOOK_REPLAY_EVENT_TIMEOUT_MS;
   const remoteEventTimeoutMs = options.remoteEventTimeoutMs ?? HOOK_REPLAY_REMOTE_EVENT_TIMEOUT_MS;
   const result: IHookSpoolDrainResult = {
-    applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, prunedBad: 0, prunedTmp: 0,
+    applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0,
   };
+  const refusedSessions = new Set<string>();
   const deferredSessions = new Set<string>();
 
   const { entries, unnamed, temporaries } = await listSpool(dir);
@@ -346,6 +355,12 @@ export const drainHookSpool = async (
       log.warn({ file: entry.name, at: spooled.at, pulledAt: spooled.pulledAt, maxAgeMs }, 'hook spool: dropped a remote event pulled longer ago than the replay window, unreplayed');
       continue;
     }
+    if (spooled.why !== null && REFUSED_ON_AUTH.test(spooled.why)) {
+      await fs.rm(file, { force: true });
+      result.refused += 1;
+      refusedSessions.add(spooled.session);
+      continue;
+    }
     if (spooled.bodyDropped) {
       await fs.rm(file, { force: true });
       result.metadataOnly += 1;
@@ -394,6 +409,10 @@ export const drainHookSpool = async (
     }
     await fs.rm(file, { force: true });
     result.applied += 1;
+  }
+  if (result.refused > 0) {
+    log.warn({ refused: result.refused, sessions: [...refusedSessions].slice(0, 20) },
+      `hook spool: ${result.refused} event(s) the hook route refused on their token (401/403), not replayed`);
   }
   if (result.metadataOnly > 0) {
     log.info({ metadataOnly: result.metadataOnly, droppedBodyLength }, `hook spool: ${result.metadataOnly} event(s) spooled without their body (too large), not replayed`);

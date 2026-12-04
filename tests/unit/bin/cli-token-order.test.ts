@@ -190,9 +190,16 @@ describe('service-token commands', () => {
   it('issue refuses an --out file that exists, before any request', async () => {
     const out = path.join(home, 'exists.token');
     fs.writeFileSync(out, 'x');
-    const { code, stderr } = await cli(['service-token', 'issue', 'board-collect', '--out', out], { PMUX_TOKEN: 'admin' });
+    const { code, stderr } = await cli(['service-token', 'issue', 'board-collect', '--routes', 'tabs', '--out', out], { PMUX_TOKEN: 'admin' });
     expect(code).toBe(2);
     expect(stderr).toContain('exists');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('issue refuses a token with no --routes, before any request', async () => {
+    const { code, stderr } = await cli(['service-token', 'issue', 'board-collect'], { PMUX_TOKEN: 'admin' });
+    expect(code).toBe(2);
+    expect(stderr).toContain('needs --routes a,b');
     expect(requests).toHaveLength(0);
   });
 

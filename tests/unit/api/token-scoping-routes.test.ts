@@ -144,20 +144,20 @@ describe('/api/cli/service-tokens', () => {
 
   it('a web session issues, recorded as web:<subject>', async () => {
     human.subject = 'user';
-    const issued = await call('@/pages/api/cli/service-tokens', { body: { name: 'timer-a' } });
+    const issued = await call('@/pages/api/cli/service-tokens', { body: { name: 'timer-a', routes: ['roles'] } });
     expect(issued.body!.record).toMatchObject({ createdBy: 'web:user' });
   });
 
   it('refuses a tab token (403) and no credential (401)', async () => {
-    const tab = await call('@/pages/api/cli/service-tokens', { token: 'tab-token', body: { name: 'timer-a' } });
+    const tab = await call('@/pages/api/cli/service-tokens', { token: 'tab-token', body: { name: 'timer-a', routes: ['roles'] } });
     expect(tab.status).toBe(403);
     expect(tab.body!.error).toContain('not by a tab, workspace or service token');
-    expect((await call('@/pages/api/cli/service-tokens', { body: { name: 'timer-a' } })).status).toBe(401);
+    expect((await call('@/pages/api/cli/service-tokens', { body: { name: 'timer-a', routes: ['roles'] } })).status).toBe(401);
     expect(fs.existsSync(path.join(os.homedir(), '.purplemux', 'service-tokens.json'))).toBe(false);
   });
 
   it('refuses a service token, which may not reach the route', async () => {
-    const issued = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a' } });
+    const issued = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a', routes: ['roles'] } });
     const r = await call('@/pages/api/cli/service-tokens', { method: 'GET', token: String(issued.body!.token) });
     expect(r.status).toBe(401);
     expect(r.headers['X-Pmux-Refusal']).toContain('service token timer-a may not call GET /api/cli/service-tokens');
@@ -172,8 +172,8 @@ describe('/api/cli/service-tokens', () => {
   });
 
   it('answers 409 for a live name and 404 for a revoke of none', async () => {
-    await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a' } });
-    expect((await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a' } })).status).toBe(409);
+    await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a', routes: ['roles'] } });
+    expect((await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'timer-a', routes: ['roles'] } })).status).toBe(409);
     expect((await call('@/pages/api/cli/service-tokens', { method: 'DELETE', token: 'admin-token', query: { name: 'nobody' } })).status).toBe(404);
   });
 });

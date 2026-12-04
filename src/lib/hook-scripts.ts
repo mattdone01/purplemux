@@ -64,6 +64,8 @@ export const HOOK_TMUX_TIMEOUT_SECONDS = 1;
  *   127, and any exit this rule does not name;
  * - an empty code, and every non-2xx answer: the hook route answers 3xx, 4xx and 5xx only before it applies
  *   anything (a redirect, 405, 400, 403, a missing tmuxSession, a failure), so a replay cannot repeat an event.
+ *   The drain does not replay a 401 or 403 (`0:401`, `0:403`): the route refused the token, and a replay would apply
+ *   what it refused (token scoping).
  *
  * Each rule came from a lost tab: 2026-11-09, a remote callback name did not resolve (curl 6, nothing spooled);
  * PMUX-REMOTE-URL r3, a callback URL that ended in `/` answered 308 to `//api/status/hook`; r4, a host with no

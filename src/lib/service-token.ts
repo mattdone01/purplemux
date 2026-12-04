@@ -151,7 +151,10 @@ export const logServiceCall = (record: IServiceTokenRecord, decision: IServiceRo
 };
 
 export const parseServiceRoutes = (raw: unknown): TServiceRouteId[] => {
-  if (raw === undefined || raw === null) return [...SERVICE_ROUTE_IDS];
+  // No default: each token names the routes it calls, so a new catalogue route never widens an old token.
+  if (raw === undefined || raw === null) {
+    throw new ServiceTokenError('service-token-invalid', `name the routes this token calls (--routes a,b) from ${SERVICE_ROUTE_IDS.join(', ')}`);
+  }
   const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
   if (!list) throw new ServiceTokenError('service-token-invalid', 'routes must be a list of route ids');
   const ids = [...new Set(list.map((item) => String(item).trim()).filter(Boolean))];

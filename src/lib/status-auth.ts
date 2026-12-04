@@ -14,23 +14,6 @@ export type TStatusAuth =
   | { ok: true; via: 'admin' }
   | { ok: false; reason: string };
 
-const one = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
-
-const record = (body: unknown): Record<string, unknown> =>
-  body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
-
-/**
- * The tmux session a local hook delivery names, read where `dispatchHook` reads it: the query's `tmuxSession` for
- * Codex and Grok, the query's `session` for a Claude tool or stop event, else the body's `session`.
- */
-export const hookSessionOf = (query: Partial<Record<string, string | string[]>>, body: unknown): string | null => {
-  const provider = one(query.provider) ?? 'claude';
-  if (provider === 'codex' || provider === 'grok') return one(query.tmuxSession);
-  const kind = one(query.kind);
-  if (kind === 'tool' || kind === 'stop') return one(query.session);
-  return one(record(body).session);
-};
-
 export const authorizeStatusPost = (token: unknown, session: string | null, measured: string): TStatusAuth => {
   if (typeof token !== 'string' || !token) return { ok: false, reason: 'no token' };
   if (verifyTokenValue(token)) {

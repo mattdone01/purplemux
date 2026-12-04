@@ -36,14 +36,9 @@ describe('service tokens', () => {
     expect(fresh.resolveServiceToken(token)?.name).toBe('board-collect');
   });
 
-  it('defaults to every route when none is named', async () => {
-    const st = await load();
-    expect(st.issueServiceToken({ name: 'timer-a', createdBy: 'admin' }).record.routes).toEqual(st.SERVICE_ROUTE_IDS);
-  });
-
   it('resolves no token that is malformed, unknown, altered or revoked', async () => {
     const st = await load();
-    const { token } = st.issueServiceToken({ name: 'timer-a', createdBy: 'admin' });
+    const { token } = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
     expect(st.resolveServiceToken('pmsv_timer-a_short')).toBeNull();
     expect(st.resolveServiceToken(`pmsv_timer-b_${'0'.repeat(64)}`)).toBeNull();
     expect(st.resolveServiceToken(`${token.slice(0, -1)}${token.endsWith('0') ? '1' : '0'}`)).toBeNull();
@@ -53,16 +48,18 @@ describe('service tokens', () => {
 
   it('refuses a live name unless replace is set, and replace retires the old token', async () => {
     const st = await load();
-    const first = st.issueServiceToken({ name: 'timer-a', createdBy: 'admin' });
-    expect(() => st.issueServiceToken({ name: 'timer-a', createdBy: 'admin' })).toThrow(expect.objectContaining({ code: 'service-token-exists' }));
-    const second = st.issueServiceToken({ name: 'timer-a', createdBy: 'admin', replace: true });
+    const first = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
+    expect(() => st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' })).toThrow(expect.objectContaining({ code: 'service-token-exists' }));
+    const second = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin', replace: true });
     expect(st.resolveServiceToken(first.token)).toBeNull();
     expect(st.resolveServiceToken(second.token)?.name).toBe('timer-a');
   });
 
   it.each([
-    [{ name: 'A' }, 'is not 2..32'],
-    [{ name: '1abc' }, 'is not 2..32'],
+    [{ name: 'A', routes: ['tabs'] }, 'is not 2..32'],
+    [{ name: '1abc', routes: ['tabs'] }, 'is not 2..32'],
+    [{ name: 'timer-a' }, 'name the routes this token calls (--routes a,b) from tabs, '],
+    [{ name: 'timer-a', routes: null }, 'name the routes this token calls'],
     [{ name: 'timer-a', routes: ['tabs', 'grants'] }, 'unknown route grants; the routes are tabs, '],
     [{ name: 'timer-a', routes: [] }, 'name at least one route'],
     [{ name: 'timer-a', routes: 7 }, 'routes must be a list'],
@@ -115,8 +112,8 @@ describe('service tokens', () => {
 
   it('lists every record without its hash', async () => {
     const st = await load();
-    st.issueServiceToken({ name: 'timer-b', createdBy: 'web:user' });
-    st.issueServiceToken({ name: 'timer-a', createdBy: 'admin' });
+    st.issueServiceToken({ name: 'timer-b', routes: ['tabs'], createdBy: 'web:user' });
+    st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
     const list = st.listServiceTokens();
     expect(list.map((t) => t.name)).toEqual(['timer-a', 'timer-b']);
     expect(list.every((t) => !('hash' in t))).toBe(true);
