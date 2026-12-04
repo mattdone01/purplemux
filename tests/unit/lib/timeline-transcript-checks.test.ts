@@ -715,6 +715,82 @@ describe('a codex or grok connect starts from the session that a hook named (lat
   });
 });
 
+describe('a connect whose transcript lookup failed asks the session watch to look again (#197 r2 ruling 2)', () => {
+  /** The session watch of the pane: its report callback and its requests to look again. */
+  const watch = { onChange: null as ((info: import('@/types/timeline').ISessionInfo) => void) | null, lookAgain: vi.fn() };
+  /** Listings fail with ERUNNERDOWN while `fault.down`. */
+  const fault = { down: true };
+  const connectIn = async (panelType: 'codex-cli' | 'grok-cli', options: { lookAgain?: boolean } = {}) => {
+    const provider = getProviderByPanelType(panelType)!;
+    vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => {
+      watch.onChange = onChange;
+      return options.lookAgain === false ? { stop: () => {} } : { stop: () => {}, lookAgain: watch.lookAgain };
+    });
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('not-running');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
+      status: 'running', sessionId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}`,
+    });
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async (dir, ...rest) => {
+      if (fault.down) throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' });
+      return LOCAL_AGENT_FILES.list(dir, ...rest);
+    };
+    setAgentSide({ ...agentSide(), files });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
+    return ws;
+  };
+  beforeEach(() => { fault.down = true; watch.onChange = null; watch.lookAgain = vi.fn(); });
+
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the connect sends read-failed and asks the watch to look again', async (panelType) => {
+    const ws = await connectIn(panelType);
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledTimes(1);
+    expect(watch.lookAgain).toHaveBeenCalledWith(sessionId, 'ERUNNERDOWN');
+    ws.close();
+  });
+
+  it('a second client that connects in the fault, while the watch exists, asks it again', async () => {
+    const first = await connectIn('codex-cli');
+    const second = await connectIn('codex-cli');
+    expect(errors(second)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledTimes(2);
+    first.close();
+    second.close();
+  });
+
+  it('a connect whose lookup reads asks nothing', async () => {
+    fault.down = false;
+    const ws = await connectIn('codex-cli');
+    expect(errors(ws)).toEqual([]);
+    expect(watch.lookAgain).not.toHaveBeenCalled();
+    ws.close();
+  });
+
+  it('a watch that does not offer it (claude\'s) is not asked, and the connect still sends read-failed', async () => {
+    const ws = await connectIn('codex-cli', { lookAgain: false });
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).not.toHaveBeenCalled();
+    ws.close();
+  });
+
+  it('the fault ends and the watch reports the transcript: the client gets it in place of the read-failed', async () => {
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
+    const rollout = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${sessionId}.jsonl`);
+    await fs.mkdir(path.dirname(rollout), { recursive: true });
+    await fs.writeFile(rollout, [
+      JSON.stringify({ timestamp: '2026-12-04T06:00:00.000Z', type: 'session_meta', payload: { id: sessionId, cwd: `/srv/checks-${n}`, timestamp: '2026-12-04T06:00:00.000Z' } }),
+      JSON.stringify({ timestamp: '2026-12-04T06:00:01.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'after the fault' } }),
+    ].join('\n') + '\n');
+    ws.sent = [];
+    watch.onChange!({ status: 'running', sessionId, jsonlPath: rollout, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+    await vi.waitFor(() => expect(inits(ws)).toEqual([expect.objectContaining({ sessionId })]));
+    expect(JSON.stringify(inits(ws)[0])).toContain('after the fault');
+    ws.close();
+  });
+});
+
 describe('a resume', () => {
   it('its transcript is found through the agent side and served', async () => {
     const ws = await connect('not-running');

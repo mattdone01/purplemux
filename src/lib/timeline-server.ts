@@ -1384,6 +1384,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   const effectiveSessionId = sessionInfo.sessionId ?? hintSessionId;
+  // The session whose transcript lookup failed at this connect, with the code: its watch looks again (below).
+  let unreadLookup: { sessionId: string; readCode: string } | null = null;
 
   if (sessionInfo.jsonlPath) {
     conn.currentJsonlPath = sessionInfo.jsonlPath;
@@ -1404,6 +1406,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       await subscribeAndUpdateSummary(ws, transcript.jsonlPath, effectiveSessionId, conn.sessionName, provider);
     } else if (transcript.kind === 'failed') {
       sendJson(ws, transcript.message);
+      const { message } = transcript;
+      if (message.type === 'timeline:error' && message.code === READ_FAILED && message.readCode) {
+        unreadLookup = { sessionId: effectiveSessionId, readCode: message.readCode };
+      }
     } else {
       sendEmptyInit(ws, effectiveSessionId);
     }
@@ -1510,6 +1516,9 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     });
     sessionWatchers.set(wsKey, sw);
   }
+  // A read-failed from this connect's own lookup: the watch, new or shared, looks the session up again at its next poll,
+  // so the error does not outlive the fault (#197 r2 ruling 2). A refusal (forbidden-path) is not asked again.
+  if (unreadLookup) sessionWatchers.get(wsKey)?.lookAgain?.(unreadLookup.sessionId, unreadLookup.readCode);
 
   // grok resolves its transcript from the session store rather than from the
   // cwd-encoded project dir this watcher expects, so it never enters here.

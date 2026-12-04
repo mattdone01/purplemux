@@ -343,7 +343,8 @@ export const watchSessionsDir = (
       const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
       if (stopped || meta === 'unread' || unreadInfo !== unread) return;
-      const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
+      // The process that this poll found: a caller's ask (lookAgain) can come before the watch knew it.
+      const info: ISessionInfo = { ...unread, pid: currentPid, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info);
       report(info);
@@ -385,6 +386,13 @@ export const watchSessionsDir = (
 
   pollTimer = setInterval(poll, PID_POLL_INTERVAL);
 
+  // A connect whose lookup failed asks this (#197 r2 ruling 2): the poll's unread branch then looks the session up, one
+  // lookup at a time. A seeded watch never looks its hook's session up otherwise.
+  const lookAgain = (sessionId: string, unread: string) => {
+    if (stopped || sessionId !== currentSessionId || unreadInfo?.sessionId === sessionId) return;
+    unreadInfo = { status: 'running', sessionId, jsonlPath: null, pid: currentPid, startedAt: null, cwd: null, unread };
+  };
+
   if (!options?.skipInitial) {
     detectActiveSession(panePid).then((info) => {
       if (stopped || keepsHookSession(info, 0)) return;
@@ -394,6 +402,7 @@ export const watchSessionsDir = (
   }
 
   return {
+    lookAgain,
     stop: () => {
       stopped = true;
       if (pollTimer) clearInterval(pollTimer);
