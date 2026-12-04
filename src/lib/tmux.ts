@@ -1,4 +1,4 @@
-import { AGENT_HOME_CWD, agentSide } from '@/lib/agent-side';
+import { AGENT_HOME_CWD, agentSide, isAgentSideDown } from '@/lib/agent-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -611,11 +611,20 @@ export type TSessionPresence = 'present' | 'absent' | 'unknown';
  * Whether a session exists, with a third answer for a remote host that did not
  * say (ADR-0022, review r1 B1/B2): only tmux's own "no such session" or "no
  * server" is absence; ssh failing or timing out is `unknown`. A local session
- * keeps `hasSession`'s answer.
+ * keeps `hasSession`'s answer, except that a call no agent side could take (no
+ * runner connected, or its connection ended: S5d) is `unknown`, so a terminal
+ * retries until the runner is back and never reads the outage as a closed tab.
  */
 export const sessionPresence = async (name: string): Promise<TSessionPresence> => {
   const host = await sessionHostOf(name);
-  if (!host) return (await hasSession(name)) ? 'present' : 'absent';
+  if (!host) {
+    try {
+      await runTmux(name, ['has-session', '-t', name]);
+      return 'present';
+    } catch (err) {
+      return isAgentSideDown(err) ? 'unknown' : 'absent';
+    }
+  }
   try {
     await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
     return 'present';

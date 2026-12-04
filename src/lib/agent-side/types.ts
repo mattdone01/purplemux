@@ -200,7 +200,8 @@ export interface IAgentFiles {
 }
 
 export interface IAgentSide {
-  readonly kind: 'local' | 'runner';
+  /** 'none': nothing is installed, and every call refuses (agent-side/refusing.ts). */
+  readonly kind: 'local' | 'runner' | 'none';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;

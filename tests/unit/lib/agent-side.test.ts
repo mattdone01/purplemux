@@ -1,7 +1,8 @@
 import fs from 'fs';
 import { promisify } from 'util';
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
-import { AGENT_HOME_CWD, agentSide, LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { AGENT_HOME_CWD, agentSide, setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { buildShellEnv } from '@/lib/shell-env';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
@@ -179,7 +180,7 @@ describe('LocalAgentSide.pty', () => {
 });
 
 describe('agentSide() and the child-process facade', () => {
-  afterEach(() => setAgentSide(null));
+  afterEach(() => setAgentSide(LOCAL_AGENT_SIDE));
 
   it("the facade returns void: a caller cannot reach a child's stdin or kill it (S5a r1 F4)", () => {
     expectTypeOf<ReturnType<typeof execFile>>().toBeVoid();
@@ -198,8 +199,14 @@ describe('agentSide() and the child-process facade', () => {
     expect(stdout.length).toBe(1_000_000);
   });
 
-  it('is the local side by default', () => {
-    expect(agentSide()).toBe(LOCAL_AGENT_SIDE);
+  it('with no side in place, every call refuses ENOAGENTSIDE, and nothing runs (S5d ruling (A))', async () => {
+    setAgentSide(null);
+    expect(agentSide().kind).toBe('none');
+    await expect(promisify(execFile)('true', [], { timeout: T })).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    await expect(agentSide().signal({ pid: process.pid, signal: 'SIGCONT' })).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    await expect(agentSide().files.read('/etc/hostname')).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    expect(() => agentSide().pty({ file: 'sh', args: [], cols: 80, rows: 24 })).toThrow(expect.objectContaining({ code: 'ENOAGENTSIDE' }));
+    expect(() => agentSide().process({ file: 'sh', args: [] })).toThrow(expect.objectContaining({ code: 'ENOAGENTSIDE' }));
   });
 
   const recording = (): { side: IAgentSide; calls: IAgentExecRequest[] } => {
