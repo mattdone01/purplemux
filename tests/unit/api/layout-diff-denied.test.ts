@@ -174,6 +174,23 @@ describe('a home-level repo, single-user', () => {
     const beside = await call<{ oldContent: string }>(fileHandler, { oldPath: 'code/a.txt', newPath: 'code/a.txt', oldRef: 'HEAD', newRef: 'HEAD' });
     expect(beside.body.oldContent).toBe('one\n');
   });
+
+  it('a ref side with a blob id at a left-out path is refused before the id is read; an id beside it reads', async () => {
+    git(home, 'add', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'state');
+    const id = git(home, 'rev-parse', 'HEAD:.purplemux/probe-state.json').trim();
+    const denied = await call<{ oldContent: string; unavailable: { old: { reason: string } | null } }>(fileHandler, {
+      oldPath: '.purplemux/probe-state.json', oldRef: 'HEAD', oldBlob: id, newPath: '.purplemux/probe-state.json', newRef: 'HEAD', newBlob: id,
+    });
+    expect(denied.status).toBe(200);
+    expect(denied.body.unavailable.old?.reason).toBe('refused-outside');
+    expect(JSON.stringify(denied.body)).not.toContain(MARK);
+    const besideId = git(home, 'rev-parse', 'HEAD:code/a.txt').trim();
+    const beside = await call<{ oldContent: string }>(fileHandler, {
+      oldPath: 'code/a.txt', oldRef: 'HEAD', oldBlob: besideId, newPath: 'code/a.txt', newRef: 'HEAD', newBlob: besideId,
+    });
+    expect(beside.body.oldContent).toBe('one\n');
+  });
 });
 
 describe('a repo the rule cannot read is refused', () => {

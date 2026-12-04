@@ -81,9 +81,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const { scope } = await readDiffScope(cwd);
     if ('refused' in scope) return res.status(200).json({ commit: meta, diff: '', refused: scope.refused });
 
+    // `--full-index`: the index line names each side's whole blob id, which the file view reads by (later_diff_blob_ids).
     const diffArgs = parents.length === 0
-      ? ['-C', cwd, 'show', '--format=', fullHash]
-      : ['-C', cwd, 'diff', `${fullHash}^..${fullHash}`];
+      ? ['-C', cwd, 'show', '--format=', '--full-index', fullHash]
+      : ['-C', cwd, 'diff', '--full-index', `${fullHash}^..${fullHash}`];
 
     const outputs = await Promise.all(scope.runs.map((run) => execFile('git', withRun(diffArgs, run), {
       timeout: CMD_TIMEOUT,

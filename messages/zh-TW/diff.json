@@ -44,6 +44,7 @@
   "fileReasonGone": "現在不存在：讀取 diff 後檔案已變更。",
   "fileReasonNotInRef": "現在不在 {ref} 中：讀取 diff 後歷史已變更。",
   "fileReasonChanged": "讀取時檔案發生變更。",
+  "fileReasonChangedSinceDiff": "讀取 diff 後檔案已變更。",
   "fileReasonGitFailed": "Git 無法顯示此版本。",
   "fileReasonRunner": "代理端無法使用。",
   "fileReasonTimeout": "讀取耗時過長。",

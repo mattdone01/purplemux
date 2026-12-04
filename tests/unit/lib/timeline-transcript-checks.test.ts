@@ -910,6 +910,93 @@ describe('a connect whose transcript lookup failed asks the session watch to loo
     expect(JSON.stringify(inits(ws)[0])).toContain('after the fault');
     ws.close();
   });
+
+  /** The watch's report of the session, running with `jsonlPath`. */
+  const running = (jsonlPath: string | null) =>
+    ({ status: 'running' as const, sessionId, jsonlPath, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the lookup then reads and finds no transcript: the empty init replaces the read-failed, once', async (panelType) => {
+    const ws = await connectIn(panelType);
+    fault.down = false;
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    // Only the init: the cleared client is in the state that a connect which read gives, with no wait message on top.
+    expect(ws.sent).toEqual([expect.objectContaining({ type: 'timeline:init', sessionId, entries: [] })]);
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a second client that connected in the fault is cleared with the first', async () => {
+    const first = await connectIn('codex-cli');
+    const second = await connectIn('codex-cli');
+    fault.down = false;
+    first.sent = [];
+    second.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(first)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    expect(inits(second)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    first.close();
+    second.close();
+  });
+
+  it('a client that shows no read-failed gets no init and no error, as before', async () => {
+    fault.down = false;
+    const ws = await connectIn('codex-cli');
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a lookup that still fails sends nothing new: the client keeps its read-failed', async () => {
+    const ws = await connectIn('codex-cli');
+    ws.sent = [];
+    watch.onChange!({ ...running(null), unread: 'ERUNNERDOWN' });
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    expect(errors(ws)).toEqual([]);
+    // The fault then ends: the read-failed it kept is cleared.
+    fault.down = false;
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    ws.close();
+  });
+
+  it('a client cleared once and told read-failed again by a later poll is cleared again', async () => {
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
+    watch.onChange!(running(null));
+    await settle();
+    // A client that follows no transcript and shows no error is told.
+    ws.sent = [];
+    watch.onChange!({ ...running(null), unread: 'EIO' });
+    await settle();
+    expect(errors(ws)).toEqual([readFailed('EIO')]);
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    ws.close();
+  });
+
+  it('a readable report of another session with no transcript moves the client to it, with an empty init', async () => {
+    const other = '0f9e2c4a-dddd-4222-8333-0000000000dd';
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
+    ws.sent = [];
+    watch.onChange!({ ...running(null), sessionId: other });
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: other, entries: [] })]);
+    ws.close();
+  });
 });
 
 describe('a resume', () => {

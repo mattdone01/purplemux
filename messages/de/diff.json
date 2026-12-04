@@ -44,6 +44,7 @@
   "fileReasonGone": "Jetzt nicht vorhanden: Die Dateien haben sich nach dem Lesen des Diffs geändert.",
   "fileReasonNotInRef": "Jetzt nicht in {ref}: Der Verlauf hat sich nach dem Lesen des Diffs geändert.",
   "fileReasonChanged": "Die Datei hat sich beim Lesen geändert.",
+  "fileReasonChangedSinceDiff": "Die Datei hat sich nach dem Lesen des Diffs geändert.",
   "fileReasonGitFailed": "Git kann diese Version nicht anzeigen.",
   "fileReasonRunner": "Die Agent-Seite ist nicht verfügbar.",
   "fileReasonTimeout": "Das Lesen hat zu lange gedauert.",

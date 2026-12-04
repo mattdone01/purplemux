@@ -113,13 +113,15 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
   const viewMode: TDiffViewMode = settings?.viewMode ?? 'split';
   const activeTab: TDiffTab = settings?.activeTab ?? 'changes';
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  // #222 r2 (3): explicit refreshes, part of each file card's key; it moves only with the diff the refresh read.
+  const [cardToken, setCardToken] = useState(0);
   const [syncing, setSyncing] = useState(false);
 
   const pollTimerRef = useRef(0);
   const currentHashRef = useRef('');
   const lastFetchAtRef = useRef(0);
 
-  const fetchDiff = useCallback(async (opts: { remoteFetch?: boolean } = {}) => {
+  const fetchDiff = useCallback(async (opts: { remoteFetch?: boolean; explicit?: boolean } = {}) => {
     setLoading(true);
     setHasUpdate(false);
     try {
@@ -139,6 +141,7 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
       setIsGitRepo(data.isGitRepo);
       if (data.isGitRepo) {
         setDiff(data.diff ?? '');
+        if (opts.explicit) setCardToken((n) => n + 1);
         setAhead(data.ahead ?? 0);
         setBehind(data.behind ?? 0);
         setBranch(data.branch ?? '');
@@ -180,13 +183,13 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
   }, [sessionName]);
 
   const handleRefresh = useCallback(() => {
-    fetchDiff({ remoteFetch: true });
+    fetchDiff({ remoteFetch: true, explicit: true });
     setHistoryRefreshToken((n) => n + 1);
   }, [fetchDiff]);
 
   /** The diff's files read again, with no remote fetch: a file view's action when its file is not there now. */
   const refreshLocalDiff = useCallback(() => {
-    fetchDiff();
+    fetchDiff({ explicit: true });
   }, [fetchDiff]);
 
   const handleTabChange = useCallback((tab: TDiffTab) => {
@@ -543,7 +546,7 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
                 </div>
               </div>
             )}
-            {diff && <DiffFileList diff={diff} viewMode={viewMode} sessionName={sessionName} onRefreshDiff={refreshLocalDiff} />}
+            {diff && <DiffFileList diff={diff} viewMode={viewMode} sessionName={sessionName} onRefreshDiff={refreshLocalDiff} refreshToken={cardToken} />}
           </>
           )
         )}

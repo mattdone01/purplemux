@@ -44,6 +44,7 @@
   "fileReasonGone": "Não existe agora: os arquivos mudaram depois que o diff foi lido.",
   "fileReasonNotInRef": "Não está em {ref} agora: o histórico mudou depois que o diff foi lido.",
   "fileReasonChanged": "O arquivo mudou durante a leitura.",
+  "fileReasonChangedSinceDiff": "O arquivo mudou depois que o diff foi lido.",
   "fileReasonGitFailed": "O Git não consegue mostrar esta versão.",
   "fileReasonRunner": "O lado do agente não está disponível.",
   "fileReasonTimeout": "A leitura demorou demais.",

@@ -44,6 +44,7 @@
   "fileReasonGone": "지금은 없습니다. diff를 읽은 뒤 파일이 바뀌었습니다.",
   "fileReasonNotInRef": "지금은 {ref}에 없습니다. diff를 읽은 뒤 기록이 바뀌었습니다.",
   "fileReasonChanged": "읽는 동안 파일이 바뀌었습니다.",
+  "fileReasonChangedSinceDiff": "diff를 읽은 뒤 파일이 바뀌었습니다.",
   "fileReasonGitFailed": "Git이 이 버전을 표시할 수 없습니다.",
   "fileReasonRunner": "에이전트 측을 사용할 수 없습니다.",
   "fileReasonTimeout": "읽기에 시간이 너무 오래 걸렸습니다.",

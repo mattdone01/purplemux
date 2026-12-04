@@ -173,8 +173,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       });
     }
 
+    // `--full-index` (the diffs): the index line names each side's whole blob id, which the file view reads by
+    // (later_diff_blob_ids). The hunks are the same.
     const [diff, statusOut, hash, aheadBehind, meta] = await Promise.all([
-      eachRun(runs, ['diff', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
+      eachRun(runs, ['diff', '--full-index', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
       eachRun(runs, ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
       computeDiffHash(cwd, runs),
       getAheadBehind(cwd),
@@ -191,7 +193,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     let fullDiff = diff;
     for (const file of untrackedFiles) {
       try {
-        const { stdout: fileDiff } = await execFile('git', ['diff', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
+        const { stdout: fileDiff } = await execFile('git', ['diff', '--full-index', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
         fullDiff += fileDiff;
       } catch (err: unknown) {
         if (err && typeof err === 'object' && 'stdout' in err) {

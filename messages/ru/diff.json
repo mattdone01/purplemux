@@ -44,6 +44,7 @@
   "fileReasonGone": "Сейчас его нет: файлы изменились после чтения diff.",
   "fileReasonNotInRef": "Сейчас нет в {ref}: история изменилась после чтения diff.",
   "fileReasonChanged": "Файл изменился во время чтения.",
+  "fileReasonChangedSinceDiff": "Файл изменился после чтения diff.",
   "fileReasonGitFailed": "Git не может показать эту версию.",
   "fileReasonRunner": "Сторона агента недоступна.",
   "fileReasonTimeout": "Чтение заняло слишком много времени.",
