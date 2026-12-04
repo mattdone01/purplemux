@@ -10,10 +10,10 @@ import { sessionPresence } from '@/lib/tmux';
 // (4001) and is never closed as a session that is gone. tmux's own failure stays 'absent'.
 
 const LOCAL = 'pt-s5d-presence';
-const coded = (code: string | number) => Object.assign(new Error(`failed ${code}`), { code });
+const coded = (code: string | number, stderr = '') => Object.assign(new Error(`failed ${code}`), { code, stderr, killed: false, signal: null });
 
-const sideThat = (exec: (request: IAgentExecRequest) => Promise<{ stdout: string; stderr: string }>): IAgentSide =>
-  ({ kind: 'runner', exec } as unknown as IAgentSide);
+const sideThat = (exec: (request: IAgentExecRequest) => Promise<{ stdout: string; stderr: string }>, kind: 'runner' | 'local' = 'runner'): IAgentSide =>
+  ({ kind, exec } as unknown as IAgentSide);
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -29,8 +29,25 @@ describe('sessionPresence of a local session, through the agent side', () => {
     expect(calls[0].args.slice(-3)).toEqual(['has-session', '-t', LOCAL]);
   });
 
-  it('absent when tmux itself fails (no such session)', async () => {
-    setAgentSide(sideThat(async () => { throw coded(1); }));
+  it('absent when tmux itself says so, through the runner (no such session, no server)', async () => {
+    for (const stderr of [`can't find session: ${LOCAL}`, 'no server running on /tmp/tmux-1000/purple', 'error connecting to /tmp/tmux-1000/purple (No such file or directory)']) {
+      setAgentSide(sideThat(async () => { throw coded(1, `${stderr}\n`); }));
+      expect(await sessionPresence(LOCAL)).toBe('absent');
+    }
+  });
+
+  it.each([
+    ['ETIMEDOUT on the runner connection', coded('ETIMEDOUT')],
+    ['EAGAIN (the runner is full)', coded('EAGAIN')],
+    ['tmux killed by its timeout', Object.assign(coded(1, `can't find session: ${LOCAL}`), { killed: true, signal: 'SIGTERM' })],
+    ['a failure with no word from tmux', coded(1)],
+  ])('through the runner, unknown (never absent) on %s (S5d r1 F1)', async (_name, error) => {
+    setAgentSide(sideThat(async () => { throw error; }));
+    expect(await sessionPresence(LOCAL)).toBe('unknown');
+  });
+
+  it('the local side keeps today\'s answer: any tmux failure is absent', async () => {
+    setAgentSide(sideThat(async () => { throw coded('ETIMEDOUT'); }, 'local'));
     expect(await sessionPresence(LOCAL)).toBe('absent');
   });
 

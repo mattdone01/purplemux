@@ -156,6 +156,41 @@ describe('(i) the server source loads no spawn module and connects to no socket 
   });
 });
 
+// S5d r1 F4: a tsx script runs outside server.ts, so nothing boots the agent side for it. A script whose closure reaches
+// the agent side imports the boot first, as server.ts does; without it every command it runs refuses (ENOAGENTSIDE).
+const scriptEntries = (): string[] => {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(full);
+    }
+  };
+  walk(path.join(ROOT, 'scripts'));
+  return out;
+};
+
+describe('a tsx script that reaches the agent side boots it first', () => {
+  const AGENT_SIDE_INDEX = path.join(ROOT, 'src/lib/agent-side/index.ts');
+  const BOOT = '@/lib/agent-side/install';
+  let reaching: string[];
+  beforeAll(() => {
+    reaching = scriptEntries().filter((file) => closureOf([file]).files.has(AGENT_SIDE_INDEX));
+  }, SCAN_TIMEOUT_MS);
+
+  it('the scripts that reach it are the known ones (a control: the scan sees them)', () => {
+    expect(reaching.map(rel).sort()).toEqual(expect.arrayContaining([
+      'scripts/curator/backfill-twins.ts', 'scripts/curator/extract-candidates.ts', 'scripts/curator/queue-text.ts',
+      'scripts/curator/reshape-set.ts', 'scripts/install-hook-scripts.ts',
+    ]));
+  });
+
+  it('each one imports the boot before any other module', () => {
+    expect(reaching.filter((file) => runtimeSpecifiers(parse(file))[0] !== BOOT).map(rel)).toEqual([]);
+  });
+});
+
 // The scanner is CommonJS, shared with scripts/post-build.js.
 const scanner = createRequire(__filename)(path.join(ROOT, 'scripts', 'no-spawn-scan.cjs')) as {
   spawnSitesIn(text: string): string[];
