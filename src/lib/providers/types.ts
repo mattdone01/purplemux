@@ -35,6 +35,12 @@ export interface IAgentSessionWatchOptions {
    * written before arming sends no event) reports that detect only when it differs from this one.
    */
   baseline?: ISessionInfo;
+  /**
+   * The client shows an agent that runs, though the caller's detect named none: the connect told it that an agent
+   * starts. A watch whose end rule reads what the client shows (codex, grok) then reports that agent's end, also before
+   * any hook (#214 r2 (1)). The claude watch does not read it: its baseline alone is the caller's detect.
+   */
+  callerShowsRunning?: boolean;
 }
 
 export interface IAgentSessionDetectionOptions {
