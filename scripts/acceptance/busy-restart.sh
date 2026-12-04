@@ -138,6 +138,10 @@ install -m 755 "$KIT/fake-systemctl.sh" "$BIN/systemctl"
 install -m 755 "$KIT/curl-tap.sh" "$BIN/curl"
 install -m 755 "$KIT/stub-claude.cjs" "$BIN/claude"
 printf '#!/bin/sh\ntail -n 80 "%s/ledger/server.log"\n' "$S" >"$BIN/journalctl" && chmod 755 "$BIN/journalctl"
+# A pane's shell reads the scratch HOME's own start files, not the server's PATH: they put the stand-ins first, so the
+# pane's `claude` is the stub and its hooks' `curl` is the tap.
+printf 'export PATH="%s:$PATH"\n' "$BIN" >"$SH/.bashrc"
+printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' >"$SH/.profile"
 
 # ---- never live: each path inside the scratch, the port not the live one ----
 inside() { local real; real="$(readlink -m "$2")"; [[ "$real" == "$S/"* ]] || refuse NOT-SCRATCH "$1=$real" "a path inside $S"; check "$1" "$real (inside the scratch)"; }
@@ -273,6 +277,7 @@ for _ in $(seq 1 120); do
   sleep 2
 done
 echo "FLEET mid-turn/waiting: $mid (want $want mid-turn, 1 waiting)"
+[[ "$mid" == "$want "* ]] || { echo "FAIL fleet: the deploy would prove nothing without the tabs mid-turn"; exit 1; }
 
 step "queue two messages to each busy tab"
 for i in $(seq 1 "$BUSY"); do
