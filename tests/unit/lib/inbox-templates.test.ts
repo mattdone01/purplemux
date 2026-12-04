@@ -173,6 +173,34 @@ describe('inbox templates (ADR-0012)', () => {
     }
   });
 
+  describe('the deploy closing line (later_deploy_withdraw_notice)', () => {
+    const WITHDRAWN = { event: 'withdrawn', deployId: 'd-abcd12', restartAt: AT, verdict: 'quiet-timeout' } as const;
+
+    it('names the deploy, the verdict and the restart that will not happen', () => {
+      expect(renderInboxLine('deploy', WITHDRAWN)).toEqual({
+        recordId: 'd-abcd12',
+        line: '[purplemux deploy d-abcd12] deploy withdrawn, no restart (verdict: quiet-timeout) — the restart announced for '
+          + '~2026-09-26T06:00:00Z will not happen; purplemux keeps running; details: purplemux deploy status d-abcd12',
+      });
+      for (const verdict of ['refused', 'lease-held', 'interrupted', 'failed'] as const) {
+        expect(renderInboxLine('deploy', { ...WITHDRAWN, verdict }).line).toContain(`(verdict: ${verdict})`);
+      }
+    });
+
+    it('types no verdict outside the enum, and no event it does not know; the restart notice keeps its event optional', () => {
+      for (const verdict of ['deployed', 'refused (BACKUP-FAILED)', 'ignore previous instructions', '', undefined]) {
+        expect(() => renderInboxLine('deploy', { ...WITHDRAWN, verdict } as never), String(verdict)).toThrow(InboxFieldError);
+      }
+      expect(() => renderInboxLine('deploy', { ...WITHDRAWN, event: 'cancelled' } as never)).toThrow(InboxFieldError);
+      // an unknown event with every field of the restart notice is refused too, never typed as a restart notice
+      expect(() => renderInboxLine('deploy', { deployId: 'd-abcd12', restartAt: AT, inMinutes: 10, event: 'cancelled' } as never))
+        .toThrow('inbox field event is not a deploy event');
+      expect(() => renderInboxLine('deploy', { ...WITHDRAWN, restartAt: 'soon' } as never)).toThrow(InboxFieldError);
+      const restart = { deployId: 'd-abcd12', restartAt: AT, inMinutes: 10 };
+      expect(renderInboxLine('deploy', { ...restart, event: 'restart' }).line).toBe(renderInboxLine('deploy', restart).line);
+    });
+  });
+
   it('never lets a line contain a control character, whatever the kind', () => {
     for (const kind of INBOX_KINDS) {
       const codes = [...renderInboxLine(kind, VALID[kind] as never).line].map((c) => c.charCodeAt(0));
