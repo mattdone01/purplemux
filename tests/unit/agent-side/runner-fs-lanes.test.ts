@@ -235,6 +235,24 @@ describe('the mount table under the lanes', () => {
     expect(hold(lanes, 'files', '/mnt/with space/b').ran).toBe(false);
     expect(hold(lanes, 'files', '/mnt/with/b').ran).toBe(true);
   });
+
+  it('a lane that trips reads the table again: a mount that came up after the last read gets its own lane (#219 r1 (5))', async () => {
+    let text = '/dev/a / ext4 rw 0 0\n';
+    let reads = 0;
+    const fresh = new MountTable({ ttlMs: 60_000, read: () => (reads += 1, text) });
+    const lanes = lanesOf({ table: fresh });
+    // /mnt/new is not in the table yet: its call keys to `/`, and hangs.
+    hold(lanes, 'files', '/mnt/new/a');
+    expect(reads).toBe(1);
+    text += 'far:/x /mnt/new fuse.sshfs rw 0 0\n';
+    await vi.advanceTimersByTimeAsync(RUNNER_LANE_STUCK_MS);
+    expect(lanes.notAnsweringMounts().map((lane) => lane.mount)).toEqual(['/']);
+    // The next call reads the table again, well inside its TTL: /mnt/new is its own lane now, and it is served.
+    expect(await state(lanes.run('files', '/mnt/new/b', async () => 'own lane'))).toEqual({ ok: 'own lane' });
+    expect(reads).toBe(2);
+    // `/` still refuses until its stuck call ends.
+    expect(await state(lanes.run('files', '/home/x', async () => 'x'))).toEqual({ error: expect.objectContaining({ code: AGENT_FS_NOT_ANSWERING }) });
+  });
 });
 
 describe('lanedFiles', () => {

@@ -99,6 +99,20 @@ describe('the MountTable', () => {
     expect(table.mountOf('/home/a', (mount) => mount.type === 'fuse.sshfs')).toBeNull();
   });
 
+  it('invalidate: the next list reads again inside the TTL; a fixed list stays', () => {
+    let reads = 0;
+    const table = new MountTable({ ttlMs: 60_000, now: () => 0, read: () => (reads += 1, TABLE) });
+    table.list();
+    table.list();
+    expect(reads).toBe(1);
+    table.invalidate();
+    table.list();
+    expect(reads).toBe(2);
+    table.configure({ mounts: ['/srv/a'], type: 'ext4' });
+    table.invalidate();
+    expect(table.list()).toEqual([{ point: '/srv/a', type: 'ext4' }]);
+  });
+
   it('configure: a fixed list is never read again; a reader starts a fresh read', () => {
     let reads = 0;
     const table = new MountTable({ ttlMs: 1, read: () => (reads += 1, TABLE) });

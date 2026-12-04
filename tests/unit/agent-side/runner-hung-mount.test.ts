@@ -63,12 +63,13 @@ const outcome = async (call: Promise<unknown>, ms = 4_000): Promise<{ result: st
 };
 
 describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kernel)${missing ? `: skipped, ${missing}` : ''}`, () => {
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-hung-mount-')));
-  const src = path.join(scratch, 'src');
-  const mnt = path.join(scratch, 'mnt');
-  const home = path.join(scratch, 'home');
-  const local = path.join(scratch, 'local.txt');
-  const socketPath = path.join(scratch, 'runner.sock');
+  // Made in beforeAll, never in the describe body: a host that skips this test makes no folder (#219 r1 (3)).
+  let scratch = '';
+  let src = '';
+  let mnt = '';
+  let home = '';
+  let local = '';
+  let socketPath = '';
   const children: ChildProcess[] = [];
   let sftp: ChildProcess;
   let server: IRunnerServer;
@@ -78,6 +79,10 @@ describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kern
     runnerErr.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as Record<string, unknown>).filter((line) => line.event === event);
 
   beforeAll(async () => {
+    scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-hung-mount-')));
+    [src, mnt, home] = ['src', 'mnt', 'home'].map((name) => path.join(scratch, name));
+    local = path.join(scratch, 'local.txt');
+    socketPath = path.join(scratch, 'runner.sock');
     // Scratch only: under the temp folder, apart from every real home.
     expect(scratch.startsWith(fs.realpathSync(os.tmpdir()) + path.sep)).toBe(true);
     fs.chmodSync(scratch, 0o755);
@@ -117,10 +122,10 @@ describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kern
     for (const child of children.reverse()) {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) child.kill('SIGKILL');
     }
-    spawnSync('fusermount3', ['-u', '-z', mnt], { stdio: 'ignore' });
+    if (mnt !== '') spawnSync('fusermount3', ['-u', '-z', mnt], { stdio: 'ignore' });
     await server?.close();
-    fs.rmSync(scratch, { recursive: true, force: true });
-    expect(fs.readFileSync('/proc/self/mountinfo', 'utf-8').includes(` ${mnt} `)).toBe(false);
+    if (scratch !== '') fs.rmSync(scratch, { recursive: true, force: true });
+    if (mnt !== '') expect(fs.readFileSync('/proc/self/mountinfo', 'utf-8').includes(` ${mnt} `)).toBe(false);
   }, 30_000);
 
   it('the hung mount holds only its lane: the rest of the runner answers, a watch there is refused, and the mount heals', async () => {

@@ -47,6 +47,10 @@ describe('the runner thread budgets', () => {
     expect(startedPoolSize(value === undefined ? {} : { UV_THREADPOOL_SIZE: value })).toBe(size);
   });
 
+  it('the floor rule: the default pool of 4 holds every row at its floor and the headroom', () => {
+    expect(Object.keys(RUNNER_THREAD_BUDGETS).length + RUNNER_POOL_HEADROOM).toBeLessThanOrEqual(startedPoolSize({}));
+  });
+
   it('a pool that holds the rows keeps the table', () => {
     expect(runnerThreadBudgets(128)).toEqual(RUNNER_THREAD_BUDGETS);
     expect(runnerThreadBudgets(runnerPoolNeed())).toEqual(RUNNER_THREAD_BUDGETS);

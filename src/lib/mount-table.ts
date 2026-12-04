@@ -94,6 +94,11 @@ export class MountTable {
     return longestMount(this.list().filter(accept).map((mount) => mount.point), target);
   }
 
+  /** The next list() reads the table again, whatever its age (a fixed list stays). */
+  invalidate(): void {
+    if (this.readAt !== Number.POSITIVE_INFINITY) this.readAt = Number.NEGATIVE_INFINITY;
+  }
+
   /** The code of the last failed read, or null when the last read worked. */
   get error(): string | null {
     return this.failure;

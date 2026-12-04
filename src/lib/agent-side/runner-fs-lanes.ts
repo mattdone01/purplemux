@@ -183,6 +183,9 @@ export class FsLanes {
     if (lane.since !== null) return;
     lane.since = this.now();
     this.log('runner-mount-not-answering', { mount: lane.mount, since: isoSeconds(lane.since), stuckMs: this.stuckMs });
+    // A mount that came up after the last read is keyed to its parent until the table is read again: read it at the next
+    // call, so a call there gets its own lane (#219 r1 (5)).
+    this.table.invalidate();
     // The calls that wait for this mount would only wait out their queue bound: they are refused now.
     this.drain();
   }

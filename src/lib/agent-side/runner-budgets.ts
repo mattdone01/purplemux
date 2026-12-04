@@ -65,6 +65,10 @@ export const startedPoolSize = (env: TRunnerStartEnv): number => {
  * The rows for a pool of `size`: the table when it holds their sum and the headroom; else each row scaled down in
  * proportion to what is left past the headroom, rounded down, and at least 1, so a small pool refuses sooner and is
  * never emptied by one class.
+ *
+ * The floor rule (#219 r1 (7)): with every row at its floor of 1, the rows hold one thread per class. So the headroom
+ * stays free only while the pool is at least the number of rows plus RUNNER_POOL_HEADROOM; a smaller pool can be held
+ * whole. A row added here keeps that true for the pool libuv gives by default (4), or the runner's start says why not.
  */
 export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => {
   const need = runnerPoolNeed();
