@@ -569,9 +569,12 @@ export class StatusManager {
    * The session that the last hook named for the agent that runs in the tab (later_connect_hook_session). A connect and
    * a new watch start from it, since the process arguments name only the session that the agent started with. In memory
    * only: the stored `agentSessionId` is never cleared at an exit, so after a server restart a connect reads the detect.
-   * Cleared only when the poll sees the agent gone (a settled answer), at a launch, and at a close.
+   * Cleared only on a settled answer that the agent is gone (a poll that read the pane's processes and found none, or an
+   * unknown tab resolved to none), at a launch, and at a close.
    */
-  private hookSessions = new Map<string, { providerId: string; sessionId: string; jsonlPath: string | null }>();
+  private hookSessions = new Map<string, { providerId: string; sessionId: string; jsonlPath: string | null; seq: number }>();
+  /** Counts the records made: a read of the processes clears only a record made before the read began. */
+  private hookSessionSeq = 0;
   /** `<tabId>\0<handle>` of each refused background-ledger read already logged (#215 r1 (3)). */
   private unknownCountLogged = new Set<string>();
   /** When the poll last read the ledger again for a tab WAITING on an unknown count. */
@@ -1692,6 +1695,7 @@ export class StatusManager {
         const agentRunningNow = async (): Promise<boolean | null> => {
           if (agentRunningCache === undefined) {
             const host = tab.host;
+            const readFrom = this.hookSessionSeq;
             agentRunningCache = await agentRunningIn(paneInfo, provider, host ? {
               answered: hostAnswered,
               proof: (want) => {
@@ -1705,6 +1709,8 @@ export class StatusManager {
             } : null, !host && paneUnread);
             current();
             if (!host && !paneUnread) this.noteProcessesRead(tab.id, existing, agentRunningCache !== null, now);
+            // A settled answer that no agent runs, whatever the tab's state does next (#221 r1 (4), (5)).
+            if (agentRunningCache === false) this.forgetHookSessionSeenGone(tab.id, readFrom);
           }
           return agentRunningCache;
         };
@@ -1750,7 +1756,6 @@ export class StatusManager {
             && ((await agentRunningNow()) !== null || (!tab.host && !paneUnread))) {
           if ((await agentRunningNow()) === false) {
             log.info({ tabId: tab.id }, 'busy stuck — agent process gone, forcing idle');
-            this.hookSessions.delete(tab.id);
             this.applyCliState(tab.id, existing, 'idle', { silent: true });
             this.persistToLayout(existing);
             this.broadcastUpdate(tab.id, existing);
@@ -2605,8 +2610,6 @@ export class StatusManager {
     entry.startupPrompt = newState === 'startup-prompt' ? opts.startupPrompt ?? null : null;
     // The agent process is gone: its halt went with it, and a resume would be typed into its shell.
     if (newState === 'inactive' && entry.turnError) this.closeTurnErrorEpisode(tabId, entry, 'agent-exited');
-    // Inactive is a settled answer that the agent is gone (an unread poll leaves the tab unknown): its hook session too.
-    if (newState === 'inactive') this.hookSessions.delete(tabId);
     entry.readyForReviewAt = newState === 'ready-for-review' ? Date.now() : null;
     entry.busySince = newState === 'busy' ? Date.now() : null;
     if (newState === 'inactive') this.inactiveSince.set(tabId, Date.now());
@@ -4744,18 +4747,25 @@ export class StatusManager {
     return true;
   }
 
-  /** A replayed patch older than the tab's latest event changes nothing and says `stale` (ADR-0020). */
   /** Keep the session that an applied hook named (`hookSessions`); a hook that clears the session clears it. */
   private recordHookSession(tabId: string, providerId: string, entry: ITabStatusEntry, meta: IAgentHookMetaPatch): void {
     if (meta.sessionId !== undefined) {
-      if (entry.agentSessionId) this.hookSessions.set(tabId, { providerId, sessionId: entry.agentSessionId, jsonlPath: entry.jsonlPath ?? null });
+      if (entry.agentSessionId) {
+        this.hookSessions.set(tabId, { providerId, sessionId: entry.agentSessionId, jsonlPath: entry.jsonlPath ?? null, seq: ++this.hookSessionSeq });
+      }
       else this.hookSessions.delete(tabId);
       return;
     }
     const kept = this.hookSessions.get(tabId);
     if (meta.jsonlPath !== undefined && kept && kept.providerId === providerId && kept.sessionId === entry.agentSessionId) {
-      this.hookSessions.set(tabId, { ...kept, jsonlPath: entry.jsonlPath ?? null });
+      this.hookSessions.set(tabId, { ...kept, jsonlPath: entry.jsonlPath ?? null, seq: ++this.hookSessionSeq });
     }
+  }
+
+  /** A read of the tab's processes that began at `readFrom` found no agent: a record made before it goes. */
+  private forgetHookSessionSeenGone(tabId: string, readFrom: number): void {
+    const kept = this.hookSessions.get(tabId);
+    if (kept && kept.seq <= readFrom) this.hookSessions.delete(tabId);
   }
 
   /** The session that a hook named for the agent of this provider that runs in the tab, or null (`hookSessions`). */
@@ -4765,6 +4775,7 @@ export class StatusManager {
     return kept && kept.providerId === providerId ? { sessionId: kept.sessionId, jsonlPath: kept.jsonlPath } : null;
   }
 
+  /** A replayed patch older than the tab's latest event changes nothing and says `stale` (ADR-0020). */
   applyAgentHookMeta(
     providerId: string,
     tmuxSession: string,

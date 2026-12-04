@@ -19,6 +19,8 @@ const state = vi.hoisted(() => ({
   running: false,
   /** The run-state check cannot be read (an unread poll), while it is set. */
   unknown: false,
+  /** Runs inside the run-state check, before it answers: what lands while the poll reads the processes. */
+  onRead: null as (() => void) | null,
   home: '',
 }));
 const liveness = vi.hoisted(() => ({
@@ -66,7 +68,10 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  claudeRunState: vi.fn(async () => (state.unknown ? 'unknown' : state.running ? 'running' : 'not-running')),
+  claudeRunState: vi.fn(async () => {
+    state.onRead?.();
+    return state.unknown ? 'unknown' : state.running ? 'running' : 'not-running';
+  }),
   detectActiveSession: vi.fn(async () => ({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
   watchSessionsDir: vi.fn(() => ({ stop: () => {} })),
 }));
@@ -127,6 +132,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   state.running = false;
   state.unknown = false;
+  state.onRead = null;
   state.home = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-watchdog-noise-'));
   liveness.statusForTab.mockResolvedValue({ probes: [], backgroundJobs: [] });
   liveness.reconcileJobs.mockResolvedValue({ reported: 0, pendingDead: 0 });
@@ -646,6 +652,26 @@ describe('the session that a hook named (later_connect_hook_session)', () => {
     await manager.poll();
     expect(entry.cliState).not.toBe('busy');
     expect(manager.hookSessionFor('tmux-w', 'claude')).toBeNull();
+  });
+
+  it('a hook that lands while the poll reads the processes keeps its record: the read began before it', async () => {
+    state.running = false;
+    const { manager, entry } = await setup({ cliState: 'busy', lastEvent: { name: 'prompt-submit', at: Date.now() - 40 * MIN, seq: 1 } });
+    manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: B });
+    // The hook lands during each read of the run state; the last one is the read that finds the agent gone.
+    state.onRead = () => { manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: C }); };
+    await manager.poll();
+    expect(entry.cliState).not.toBe('busy');
+    expect(manager.hookSessionFor('tmux-w', 'claude')).toEqual({ sessionId: C, jsonlPath: null });
+  });
+
+  it('a move to inactive that is not the poll\'s settled read (a startup screen gone) keeps it (#221 r1 (4))', async () => {
+    const { manager, entry } = await setup({ cliState: 'startup-prompt' });
+    manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: B });
+    (manager as unknown as { applyCliState: (id: string, e: unknown, s: string, o: object) => void })
+      .applyCliState('w', entry, 'inactive', { silent: true, nudge: null });
+    expect(entry.cliState).toBe('inactive');
+    expect(manager.hookSessionFor('tmux-w', 'claude')).toEqual({ sessionId: B, jsonlPath: null });
   });
 
   it('a new launch and a close clear it', async () => {

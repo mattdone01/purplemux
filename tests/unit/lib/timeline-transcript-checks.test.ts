@@ -602,6 +602,50 @@ describe('a codex or grok connect starts from the session that a hook named (lat
   };
   const changed = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed').map((m) => m.newSessionId);
 
+  describe('a hook that lands during the connect\'s awaits (#221 r1 (3))', () => {
+    const A = '0f9e2c4a-aaaa-4222-8333-0000000000aa';
+    /** A codex resumed with A: the connect's store lookup of A is where the hook naming `hook` lands. */
+    const connectWhileHook = async (hook: () => void) => {
+      await codexRollout(A, 'the arguments session');
+      const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+      let landed = false;
+      files.list = async (...args) => {
+        if (!landed) { landed = true; hook(); }
+        return LOCAL_AGENT_FILES.list(...args);
+      };
+      setAgentSide({ ...agentSide(), files });
+      return connectWith('codex-cli', 'running', A);
+    };
+
+    it('the connect shows the hook\'s session once its watch starts', async () => {
+      const rollout = await codexRollout(B, 'named during the connect');
+      const { ws, provider } = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await vi.waitFor(() => expect(served(ws, 'named during the connect')).toHaveLength(1));
+      expect(changed(ws).at(-1)).toBe(B);
+      expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({ hookSession: { sessionId: B, jsonlPath: rollout } }));
+      ws.close();
+    });
+
+    it('a hook session with no path yet: the client is told the session, and the watch looks it up at its next poll', async () => {
+      const lookAgain = vi.fn();
+      const provider = getProviderByPanelType('codex-cli')!;
+      const { ws } = await connectWhileHook(() => {
+        sm.hookSessions.codex = { sessionId: B, jsonlPath: null };
+        vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {}, lookAgain });
+      });
+      expect(changed(ws).at(-1)).toBe(B);
+      expect(lookAgain).toHaveBeenCalledWith(B, 'unresolved');
+      ws.close();
+    });
+
+    it('no hook during the connect: the change path does not run', async () => {
+      const { ws } = await connectWhileHook(() => {});
+      await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));
+      expect(changed(ws)).toEqual([A]);
+      ws.close();
+    });
+  });
+
   it('gap 2: a codex with no session in its arguments, whose SessionStart came before the connect, shows that session', async () => {
     const rollout = await codexRollout(B, 'named by the hook');
     sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
@@ -685,21 +729,37 @@ describe('a codex or grok connect starts from the session that a hook named (lat
     unknown.ws.close();
   });
 
-  it('the recheck of a codex that starts during the connect also reads the hook session', async () => {
-    const rollout = await codexRollout(B, 'started with a hook');
-    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+  /** A codex that starts during the connect: the first detect sees none, the recheck names `recheckId`. */
+  const connectStarting = async (recheckId: string | null) => {
     const provider = getProviderByPanelType('codex-cli')!;
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
     vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
     vi.spyOn(provider, 'detectActiveSession')
       .mockResolvedValueOnce({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })
-      .mockResolvedValue({ status: 'running', sessionId: sessionId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+      .mockResolvedValue({ status: 'running', sessionId: recheckId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
     const ws = new FakeSocket();
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=codex-cli` } as never);
+    return { ws, provider };
+  };
+
+  it('the recheck of a codex that starts during the connect and names no session reads the hook session (gap 2)', async () => {
+    const rollout = await codexRollout(B, 'started with a hook');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const { ws, provider } = await connectStarting(null);
     await vi.waitFor(() => expect(served(ws, 'started with a hook')).toHaveLength(1));
     expect(changed(ws)).toEqual(['', B]);
     // The connect saw no running codex: its watch is not seeded, and the codex's own hooks reach it live.
     expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    ws.close();
+  });
+
+  it('the recheck of a codex that starts and names its own session keeps it: the record may be the last agent\'s (#221 r1 (6))', async () => {
+    const rollout = await codexRollout(B, 'the last agent');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const { ws } = await connectStarting(sessionId);
+    await vi.waitFor(() => expect(changed(ws)).toEqual(['', sessionId]));
+    await settle();
+    expect(served(ws, 'the last agent')).toEqual([]);
     ws.close();
   });
 
