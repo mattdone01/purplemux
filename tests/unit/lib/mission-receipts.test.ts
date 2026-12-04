@@ -2,8 +2,10 @@ import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
+  droppedStepOutcome,
+  endedLineOutcome,
   heldStepOutcome,
-  heldStepWords,
+  unsentStepWords,
   RECEIPT_PLACEHOLDER,
   RECEIPT_STATES,
   deletedWorkspacesFold,
@@ -44,7 +46,7 @@ describe('mission receipts: the shared vectors (design §1, §5)', () => {
 
   it('covers every state, the local turn to red and an unknown token', () => {
     // The phone copies this file byte for byte: a lost vector fails here, not on the phone alone.
-    expect(vectors).toHaveLength(46);
+    expect(vectors).toHaveLength(48);
     const states = new Set(vectors.map((vector) => vector.state));
     for (const state of RECEIPT_STATES) expect(states.has(state), state).toBe(true);
     expect(vectors.some((vector) => vector.receipt.state === 'waiting' && vector.state === 'late')).toBe(true);
@@ -189,7 +191,7 @@ describe('mission receipts: answers of deleted workspaces fold into one line (R8
   });
 });
 
-describe('a held line\'s step (R2d)', () => {
+describe('a line that was not sent: its step (R2d)', () => {
   it('names the cause of each inbox hold: the refusal count, the 24 h age, or the paste', () => {
     expect(heldStepOutcome('agent-busy (30 refusals)')).toBe('held:refusals-30');
     expect(heldStepOutcome('never ready (undelivered after 24 h)')).toBe('held:undelivered-24h');
@@ -202,15 +204,49 @@ describe('a held line\'s step (R2d)', () => {
   });
 
   it('says each cause in words, never the token; an unknown cause and any other outcome read neutrally', () => {
-    expect(heldStepWords('held:refusals-30')).toBe('the tab refused it 30 times');
-    expect(heldStepWords('held:undelivered-24h')).toBe('the tab was not ready within 24 h');
+    expect(unsentStepWords('held:refusals-30')).toBe('the tab refused it 30 times');
+    expect(unsentStepWords('held:undelivered-24h')).toBe('the tab was not ready within 24 h');
     for (const cause of ['transport-uncertain', 'stranded-in-composer', 'target-not-agent', 'other', 'toString', 'invented']) {
-      const words = heldStepWords(`held:${cause}`) as string;
+      const words = unsentStepWords(`held:${cause}`) as string;
       expect(words, cause).toMatch(/^[a-z]/);
       expect(words, cause).not.toContain(cause);
     }
-    expect(heldStepWords('held:toString')).toBe('the inbox held it');
-    expect(heldStepWords('queued:inbox-1')).toBeNull();
-    expect(heldStepWords('dropped:count-zero')).toBeNull();
+    expect(unsentStepWords('held:toString')).toBe('the inbox held it');
+    expect(unsentStepWords('queued:inbox-1')).toBeNull();
+    expect(unsentStepWords('delivered:1796338500000')).toBeNull();
+    expect(unsentStepWords('skipped:receiver-busy')).toBeNull();
+  });
+
+  it('a dropped line reads dropped:<cause>; a paste-time refusal reads rejected:<cause>; any other reason reads other', () => {
+    expect(droppedStepOutcome('target-tab-closed')).toBe('dropped:target-tab-closed');
+    expect(droppedStepOutcome('stale')).toBe('dropped:stale');
+    expect(droppedStepOutcome('invented-withdraw')).toBe('dropped:other');
+    expect(droppedStepOutcome(null)).toBe('dropped:other');
+    expect(droppedStepOutcome('preflight:mission-answers-received')).toBe('rejected:answers-received');
+    expect(droppedStepOutcome('preflight:mission-receipt-sent')).toBe('rejected:receipt-sent');
+    expect(droppedStepOutcome('preflight:mission-answers-done')).toBe('rejected:answers-done');
+    expect(droppedStepOutcome('preflight:mission-record-not-waiting')).toBe('rejected:record-not-waiting');
+    expect(droppedStepOutcome('preflight:mission-count-zero')).toBe('rejected:count-zero');
+    expect(droppedStepOutcome('preflight:invented')).toBe('rejected:other');
+    expect(endedLineOutcome({ state: 'held', heldReason: 'agent-busy (30 refusals)', droppedReason: null })).toBe('held:refusals-30');
+    expect(endedLineOutcome({ state: 'dropped', heldReason: null, droppedReason: 'stale' })).toBe('dropped:stale');
+    expect(endedLineOutcome({ state: 'queued', heldReason: null, droppedReason: null })).toBeNull();
+    expect(endedLineOutcome({ state: 'delivered', heldReason: null, droppedReason: null })).toBeNull();
+  });
+
+  it('says each dropped and rejected cause in words, never the token; an unknown cause reads its kind\'s neutral words', () => {
+    expect(unsentStepWords('dropped:target-tab-closed')).toBe('the tab closed before it was typed');
+    expect(unsentStepWords('dropped:stale')).toBe('it was out of date before it was typed');
+    expect(unsentStepWords('dropped:count-zero')).toBe('nothing was left to report');
+    expect(unsentStepWords('dropped:toString')).toBe('the inbox dropped it');
+    expect(unsentStepWords('rejected:answers-received')).toBe('the answers were picked up before it was typed');
+    expect(unsentStepWords('rejected:receipt-sent')).toBe('the receipt was sent before it was typed');
+    expect(unsentStepWords('rejected:answers-done')).toBe('the answers were done before it was typed');
+    expect(unsentStepWords('rejected:constructor')).toBe('it was no longer needed when it was due');
+    // A refusal count is a held cause only.
+    expect(unsentStepWords('rejected:refusals-30')).toBe('it was no longer needed when it was due');
+    for (const outcome of ['dropped:target-tab-closed', 'dropped:stale', 'rejected:answers-received', 'rejected:receipt-sent', 'rejected:answers-done', 'rejected:record-not-waiting']) {
+      expect(unsentStepWords(outcome), outcome).not.toContain(outcome.split(':')[1]);
+    }
   });
 });

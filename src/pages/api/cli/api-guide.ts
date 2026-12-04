@@ -2649,11 +2649,16 @@ GET /api/cli/mission-control?workspaceId=WS
   closedBy are set for closedAs "record" only: the record text, and "the Owner desk" or "the admin token". "orphaned"
   (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
   total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
-  "targetTabId", "reason" }. A step that queued a line reads "queued:<inbox id>". If the inbox holds that line (R2d),
-  the next watchdog pass settles the step to "held:<cause>": "refusals-<n>" after the 30th refusal,
-  "undelivered-24h" at 24 h, or "transport-uncertain", "stranded-in-composer", "target-not-agent" or "other". Its
-  reason is "inbox <id>: <hold reason>". A held step did not type its line: the faces say "was not sent" with the
-  cause in words, and never claim the line went. A held step is not acted again; if a person retries the line, the
+  "targetTabId", "reason" }. A step that queued a line reads "queued:<inbox id>". If that line ends untyped (R2d),
+  the next watchdog pass settles the step:
+    "held:<cause>": the inbox held it. "refusals-<n>" after the 30th refusal, "undelivered-24h" at 24 h, or
+       "transport-uncertain", "stranded-in-composer", "target-not-agent" or "other".
+    "dropped:<cause>": the inbox dropped it. "target-tab-closed", "stale" or "other". R2c's "dropped:count-zero" is
+       written at the paste instead.
+    "rejected:<cause>": its paste-time check refused it. "answers-received", "receipt-sent", "answers-done",
+       "record-not-waiting", "count-zero" or "other".
+  The step's reason is "inbox <id>: <inbox reason>". Such a step did not type its line: the faces say "was not sent"
+  with the cause in words, and never claim the line went. It is not acted again; if a person retries a held line, its
   step reads "queued:<inbox id>" again.
   Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
   receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older

@@ -11,7 +11,7 @@ vi.mock('@/lib/logger', () => {
 
 import type { TAlertDraft } from '@/lib/alert-policy';
 import {
-  deliverInState, enqueueInState, refuseInState, retryInState, sweepInState, INBOX_MAX_AGE_MS, INBOX_MAX_REFUSALS, type IEnqueueRequest,
+  deliverInState, dropForTabInState, enqueueInState, refuseInState, retryInState, sweepInState, withdrawInState, INBOX_MAX_AGE_MS, INBOX_MAX_REFUSALS, type IEnqueueRequest,
 } from '@/lib/inbox-store';
 import { MissionControlStore, type IMissionCallerTab } from '@/lib/mission-control-store';
 import { closeAtDelete } from '@/lib/mission-deleted-workspaces';
@@ -819,7 +819,7 @@ describe('the pinned owner item in an implicitly deleted workspace (R2b r2 #1)',
   });
 });
 
-describe('R2d: a held line settles its step', () => {
+describe('R2d: a line that ended unsent settles its step', () => {
   const stepRow = (key: string) => {
     const raw = new Database(file, { readonly: true });
     const row = raw.prepare('SELECT outcome, reason FROM mission_receipt_steps WHERE key = ?').get(key) as { outcome: string; reason: string | null } | undefined;
@@ -902,6 +902,44 @@ describe('R2d: a held line settles its step', () => {
     h.inboxUnreadable = false;
     await passAt(h, T0 + RETYPE_AFTER_MS + 2 * MIN);
     expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+  });
+
+  it('a line the inbox dropped when its tab closed: its step reads dropped:target-tab-closed', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    h.inbox = dropForTabInState(h.inbox, 'ws-a', 'tab-orch', 'target-tab-closed', T0 + RETYPE_AFTER_MS + 1).state;
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)).toEqual({ outcome: 'dropped:target-tab-closed', reason: 'inbox inbox-1: target-tab-closed' });
+  });
+
+  it('a line its paste-time check refused: its step reads rejected:<cause>, from the real check', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    // The answer is picked up before the reminder is typed: the check refuses it, and the inbox drops it as the
+    // dispatcher does (`preflight:<reason>`).
+    act('ws-a', ack(answerId, 'ev-ack-before-paste'));
+    const verdict = await h.watchdog.preflight(itemOf(h, 'inbox-1') as IInboxItem);
+    expect(verdict).toEqual({ ok: false, reason: 'mission-answers-received' });
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', `preflight:${verdict.ok ? '' : verdict.reason}`, T0 + RETYPE_AFTER_MS + 1);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)).toEqual({ outcome: 'rejected:answers-received', reason: 'inbox inbox-1: preflight:mission-answers-received' });
+  });
+
+  it('R2c\'s dropped:count-zero, written at the paste, is never rewritten by the settle', async () => {
+    const h = harness();
+    await boot(h);
+    seedAnswer('gone-1', 'ws-gone');
+    await passAt(h, T0 + MIN);
+    const key = 'w:ws-gone:orphaned';
+    // As the recount does at the paste, then the dispatcher's drop.
+    store.replaceReceiptStepOutcome(key, ['queued:inbox-1'], 'dropped:count-zero', 'recount-at-paste');
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', 'preflight:mission-count-zero', T0 + MIN + 1);
+    await passAt(h, T0 + 2 * MIN);
+    expect(stepRow(key)).toEqual({ outcome: 'dropped:count-zero', reason: 'recount-at-paste' });
   });
 
   it('a delivered line and a line still queued leave their steps queued', async () => {

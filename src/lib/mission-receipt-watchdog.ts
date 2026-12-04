@@ -10,7 +10,7 @@ import {
   DELETE_LINE_WAITING, closeLostWork, closeOfDeletedItems, deleteRecordText, tellOwnerChatOfDelete, type IOwnerChatLineDeps,
 } from '@/lib/mission-deleted-workspaces';
 import { aedtDayRange } from '@/lib/mission-receipt-day';
-import { heldStepOutcome, type IMissionReceiverView } from '@/lib/mission-receipts';
+import { endedLineOutcome, type IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TMissionReceiverEvent } from '@/lib/mission-receiver-events';
 import type { IWatchdogSwitches } from '@/lib/mission-watchdog-config';
 import type { TRoleResolution } from '@/lib/role-holders';
@@ -184,8 +184,9 @@ const errorText = (err: unknown): string => (err instanceof Error ? err.message 
  */
 export const LINE_STEP_WINDOW_MS = INBOX_MAX_AGE_MS + INBOX_RETENTION_MS + 24 * 60 * MINUTE_MS;
 
-/** The reason a held step carries: the line's inbox id first, so a later pass finds the line again. */
-const heldStepReason = (item: IInboxItem): string => `inbox ${item.id}: ${item.heldReason ?? 'no reason recorded'}`;
+/** The reason a settled step carries: the line's inbox id first, so a later pass finds a held line again. */
+const endedStepReason = (item: IInboxItem): string =>
+  `inbox ${item.id}: ${(item.state === 'held' ? item.heldReason : item.droppedReason) ?? 'no reason recorded'}`;
 const heldLineId = (reason: string | null): string | null => /^inbox (\S+): /.exec(reason ?? '')?.[1] ?? null;
 
 /** The outcome of an owner-chat line whose count read 0 at paste time: nothing typed (R2c). */
@@ -325,7 +326,9 @@ export class MissionReceiptWatchdog {
 
   /**
    * R2d: a step reads the end of its line. A line the inbox held (after 30 refusals, after 24 h, or a paste that cannot
-   * be typed again) moves its step from `queued:<id>` to `held:<cause>`. The step stays held: a step key is acted once,
+   * be typed again) moves its step from `queued:<id>` to `held:<cause>`; a line it dropped (the tab closed, the line went
+   * stale) to `dropped:<cause>`; a line its paste-time check refused to `rejected:<cause>`. R2c's `dropped:count-zero` is
+   * written at the paste, so its step is no longer queued here. The step stays held: a step key is acted once,
    * and the inbox never retries a held mission line by itself. A repeating step (a repeat window, a daily nudge, an
    * unresolved day) gets a new key and a new line on its next due pass. Only a person acts on a held line: a retry puts
    * it back in the queue, and its step reads `queued:<id>` again. An unreadable inbox changes nothing on this pass.
@@ -341,7 +344,8 @@ export class MissionReceiptWatchdog {
     for (const step of store.lineSteps(now - LINE_STEP_WINDOW_MS)) {
       if (step.outcome.startsWith('queued:')) {
         const item = items.get(step.outcome.slice('queued:'.length));
-        if (item?.state === 'held') store.replaceReceiptStepOutcome(step.key, [step.outcome], heldStepOutcome(item.heldReason), heldStepReason(item));
+        const ended = item ? endedLineOutcome(item) : null;
+        if (item && ended) store.replaceReceiptStepOutcome(step.key, [step.outcome], ended, endedStepReason(item));
         continue;
       }
       const itemId = heldLineId(step.reason);

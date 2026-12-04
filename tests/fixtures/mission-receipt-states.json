@@ -227,6 +227,51 @@
       "tone": "red"
     },
     {
+      "name": "late: the tab closed before the reminder was typed, then a repeat was refused at its paste (R2d)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "dropped:target-tab-closed",
+            "reason": "inbox inbox-1: target-tab-closed",
+            "targetTabId": "tab-orch"
+          },
+          {
+            "step": "repeat:1",
+            "at": 1796338680000,
+            "outcome": "rejected:answers-done",
+            "reason": "inbox inbox-2: preflight:mission-answers-done",
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · a reminder was not sent (the answers were done before it was typed)",
+      "tone": "red"
+    },
+    {
       "name": "no-receiver: 10 min, no receiver",
       "now": 1796338800000,
       "receipt": {
@@ -1626,6 +1671,44 @@
       },
       "state": "orphaned",
       "label": "Workspace deleted; the line to the Owner desk was not sent (the tab was not ready within 24 h)",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: the Owner desk tab closed before the line was typed (R2d)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "w:ws-pay:orphaned",
+            "at": 1796335200000,
+            "outcome": "dropped:target-tab-closed",
+            "reason": "inbox i-1: target-tab-closed",
+            "targetTabId": "tab-owner"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted; the line to the Owner desk was not sent (the tab closed before it was typed)",
       "tone": "amber"
     },
     {
