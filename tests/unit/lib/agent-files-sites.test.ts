@@ -1504,6 +1504,44 @@ describe('the second check: the read helpers and the agent-home paths that can b
     expect(helperReadsIn("import { inside } from './barrel'; inside('x', agentHome());", REAL, [['barrel.ts', "export { real as inside } from './helper';"]]))
       .toEqual(['inside']);
   });
+
+  /** The write module of `file` (later_write_sites): its write calls, each judged at the arguments it writes. */
+  const writeModuleOf = (file: ts.SourceFile): IReadModule => {
+    const calls = fsWriteCalls(file, fsBindings(file));
+    return {
+      ...nameModule(file, synthetic),
+      reads: new Map([...calls].map(([call, { site }]) => [call, site])),
+      paths: new Map([...calls].map(([call, { paths }]) => [call, paths])),
+    };
+  };
+  const homeWritesIn = (code: string): string[] => {
+    const m = writeModuleOf(sf('caller.ts', `import fs from 'fs/promises'; ${HOME}${code}`));
+    return agentHomeFsReads(m, deriveAgentHomeNames([m]));
+  };
+
+  it.each<[why: string, code: string, found: string[]]>([
+    ['a write into the home', "fs.writeFile(path.join(agentHome(), 'a'), data);", ["writeFile(path.join(agentHome(), 'a'))"]],
+    ['a rename into the home', "fs.rename('/srv/x', path.join(agentHome(), 'a'));", ["rename('/srv/x', path.join(agentHome(), 'a'))"]],
+    ['a rename out of the home: it removes the source', "fs.rename(agentHome(), '/srv/x');", ["rename(agentHome(), '/srv/x')"]],
+    ['a copy into the home', "fs.copyFile('/srv/x', agentHome());", ["copyFile('/srv/x', agentHome())"]],
+    ['a copy out of the home: its source is only read', "fs.copyFile(agentHome(), '/srv/x');", []],
+    ['a symlink whose stored target is in the home', "fs.symlink(agentHome(), '/srv/link');", []],
+    ['a home path as the data', "fs.writeFile('/srv/x', agentHome());", []],
+    ['an open with a write flag', "fs.open(agentHome(), 'w');", ['open(agentHome()) with a write flag']],
+    ['an open to read', "fs.open(agentHome(), 'r');", []],
+  ])('an fs write of the agents\' home is found at the paths the call writes: %s', (_why, code, found) => {
+    expect(homeWritesIn(code)).toEqual(found);
+  });
+
+  it('the write helper pass finds a parameter the helper writes, and not one that is only the data', () => {
+    const writeHelpersIn = (code: string) =>
+      [...deriveReadHelpers([writeModuleOf(sf('helper.ts', `import fs from 'fs'; ${code}`))])].map(([name, params]) => [name, [...params].sort()]);
+    expect(writeHelpersIn('export const put = (data, file) => fs.writeFileSync(file, data);')).toEqual([['put', [1]]]);
+    expect(writeHelpersIn("export const put = (data) => fs.writeFileSync('/srv/x', data);")).toEqual([]);
+    expect(writeHelpersIn('export const move = (from, to) => fs.renameSync(from, to);')).toEqual([['move', [0, 1]]]);
+    expect(writeHelpersIn('export const copy = (from, to) => fs.copyFileSync(from, to);')).toEqual([['copy', [1]]]);
+    expect(writeHelpersIn("export const put = (dir) => fs.mkdirSync(path.join(dir, 'x'));")).toEqual([['put', [0]]]);
+  });
 });
 
 describe('every transcript reader reads a whole file through its source (S5b2-2c, #147 r1 finding 3)', () => {
@@ -1700,6 +1738,16 @@ describe('the scanner', () => {
     expect(readsIn("const { transcriptLines } = await import('@/lib/transcript-source');")).toEqual(['transcriptLines']);
     expect(readsIn("import { isAllowedJsonlPath } from '@/lib/path-validation';")).toEqual([]);
     expect(readsIn("import type { ITranscriptSource } from '@/lib/transcript-source';")).toEqual([]);
+  });
+
+  it('a write site names its call and the paths it writes (later_write_sites)', () => {
+    const sitesIn = (code: string) => fsWriteSites(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+    expect(sitesIn("import fs from 'fs/promises'; fs.writeFile(a, data); fs.rename(t, f); fs.copyFile(s, d); fs.symlink(t, l);"))
+      .toEqual(['writeFile(a)', 'rename(t, f)', 'copyFile(s, d)', 'symlink(t, l)']);
+    expect(sitesIn("import fs from 'fs/promises'; fs.open(p, 'w'); fs.open(p, 'r'); fs.open(p); fs.mkdir(path.dirname(f), { recursive: true });"))
+      .toEqual(['open(p) with a write flag', 'mkdir(path.dirname(f))']);
+    expect(sitesIn("import { writeFile as w } from 'node:fs/promises'; w(a, b);")).toEqual(['writeFile(a)']);
+    expect(sitesIn("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a);")).toEqual([]);
   });
 
   it('a read is no write', () => {
