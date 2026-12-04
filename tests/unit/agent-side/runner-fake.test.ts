@@ -111,9 +111,14 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
 
   it('calls before the hello wait; 64 go out at once; the queue past them is capped (EAGAIN)', async () => {
     const { socket, connection } = connect({}, false);
-    const calls = Array.from({ length: MAX_IN_FLIGHT + MAX_QUEUED + 1 }, () => execOne(connection).catch((e: { code?: string }) => e.code));
+    // Before the hello nothing goes out, so the queue holds every call: MAX_QUEUED wait, and the next one is refused.
+    const settled: Array<string | undefined> = [];
+    const calls = Array.from({ length: MAX_QUEUED + 1 }, (_, i) =>
+      execOne(connection).then(() => {}, (e: { code?: string }) => { settled[i] = e.code; }));
     expect(socket.sent).toHaveLength(0);
-    expect(await calls.at(-1)).toBe('EAGAIN');
+    await calls.at(-1);
+    expect(settled[MAX_QUEUED]).toBe('EAGAIN');
+    expect(settled.filter(Boolean)).toEqual(['EAGAIN']);
     socket.feed({ t: 'hello', v: 1 });
     expect(socket.sent.filter((m) => m.t === 'req')).toHaveLength(MAX_IN_FLIGHT);
     socket.feed({ t: 'res', id: 1, ok: true });
