@@ -83,7 +83,6 @@ vi.mock('@/lib/lease-sweeper', () => ({ getLeaseSweeper: () => ({ sweep: vi.fn(a
 vi.mock('@/lib/tmux', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tmux')>()),
   getAllPanesInfo: vi.fn(async () => new Map([['tmux-w', { pid: 4242, command: 'claude', path: '/tmp' }]])),
-  getChildPids: vi.fn(async () => [4243]),
   getPaneTitle: vi.fn(async () => ''),
   getSessionPanePid: vi.fn(async () => null),
   getSessionCwd: vi.fn(async () => null),
@@ -91,7 +90,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  isClaudeRunning: vi.fn(async () => true),
+  claudeRunState: vi.fn(async () => 'running'),
   detectActiveSession: vi.fn(async () => ({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
   watchSessionsDir: vi.fn(() => ({ stop: () => {} })),
 }));

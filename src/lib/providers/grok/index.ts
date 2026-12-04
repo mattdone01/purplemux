@@ -9,7 +9,6 @@ import { readGrokRuntimeSnapshot, readGrokSessionHistoryStats } from '@/lib/prov
 import {
   detectActiveSession as detectGrokSession,
   grokRunState,
-  isGrokRunning,
   watchSessions as watchGrokSessions,
 } from '@/lib/providers/grok/session-detection';
 import { isValidGrokSessionId } from '@/lib/providers/grok/session-store';
@@ -109,7 +108,6 @@ export const grokProvider: IAgentProvider = {
   isValidSessionId: isValidGrokSessionId,
 
   detectActiveSession: (panePid, childPids, options) => detectGrokSession(panePid, childPids, options),
-  isAgentRunning: (panePid, childPids) => isGrokRunning(panePid, childPids),
   agentRunState: (panePid, childPids) => grokRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchGrokSessions(panePid, onChange, options),
 

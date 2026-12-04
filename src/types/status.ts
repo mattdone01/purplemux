@@ -55,6 +55,8 @@ export interface ITabStatusEntry {
   /** The startup dialog a `startup-prompt` tab waits at, and since when (D14); null in every other state. */
   startupPrompt?: IStartupPromptReading | null;
   processRetries?: number;
+  /** Since when the polls could not read this local tab's processes (#200 r1 (2)); absent while they read. Runtime only. */
+  processesUnreadSince?: number;
   jsonlPath?: string | null;
   lastEvent?: ILastEvent | null;
   eventSeq?: number;
@@ -139,7 +141,13 @@ export interface ITurnEndRecord {
 
 export type TTabDisplayStatus = 'busy' | 'ready-for-review' | 'needs-input' | 'idle' | 'unknown';
 
-export type IClientTabStatusEntry = Omit<ITabStatusEntry, 'tmuxSession' | 'jsonlPath' | 'processRetries'>;
+export type IClientTabStatusEntry = Omit<ITabStatusEntry, 'tmuxSession' | 'jsonlPath' | 'processRetries' | 'processesUnreadSince'> & {
+  /**
+   * Whether the agent runs is unknown, and tmux reports a shell in the foreground: the kept state may be a dead agent's,
+   * so nothing is typed into the pane (#200 r1 (3)). Absent otherwise.
+   */
+  shellOverUnreadAgent?: true;
+};
 
 export interface IStatusSyncMessage {
   type: 'status:sync';

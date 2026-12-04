@@ -3,18 +3,20 @@ import { nanoid } from 'nanoid';
 import { findTab } from '@/lib/cli-utils';
 import { mutateTabAtomically } from '@/lib/layout-store';
 import {
-  getChildPids,
   getProcessArgv,
   getProcessStartTimeMs,
-  isProcessRunning,
+  processState,
+  readChildPids,
 } from '@/lib/process-utils';
 import { getSessionPanePid } from '@/lib/tmux';
 import {
   CODEX_LAUNCHER_SCRIPT,
   codexProvider,
 } from '@/lib/providers/codex';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { agentStat } from '@/lib/path-validation';
+import { createLogger } from '@/lib/logger';
+import { failureCode } from '@/lib/transcript-source';
 import type {
   IAgentLaunchConfig,
   ICodexActiveLaunch,
@@ -23,6 +25,8 @@ import type {
   ICodexPendingLaunch,
   ITab,
 } from '@/types/terminal';
+
+const log = createLogger('codex-launch');
 
 const PROCESS_PROOF_ATTEMPTS = 5;
 const PROCESS_PROOF_RETRY_MS = 40;
@@ -37,6 +41,12 @@ const TREE_READ_REASONS: ReadonlySet<string> = new Set([
   'agent-not-launcher-child',
   'competing-agent-process',
 ]);
+/**
+ * The proof's one "cannot tell": the pane, a process, its identity or its children could not be read. It is asked again
+ * at once; an active generation held for it is the only kind a later receipt can prove again
+ * (`revalidateHeldCodexRuntime`). It never says that the agent is gone.
+ */
+export const CODEX_PROCESS_UNREAD = 'process-identity-unavailable';
 const MAX_PROCESS_TREE_NODES = 128;
 export const CODEX_LAUNCH_PREPARED_TIMEOUT_MS = 60_000;
 export const CODEX_LAUNCH_SUBMITTED_TIMEOUT_MS = 15_000;
@@ -132,7 +142,7 @@ const observationBoundaryForResume = async (
 ): Promise<ICodexLaunchObservationBoundary | null> => {
   if (!resumeSessionId) return null;
   try {
-    const session = await findCodexSessionById(resumeSessionId);
+    const session = await findCodexSessionByIdOrFail(resumeSessionId);
     if (!session?.jsonlPath) return null;
     // Through the agent side (S5b2-2d). A rollout absent, unreadable or no file leaves no boundary: the model observation
     // of a resumed launch is then unknown (observation-unavailable), never a model read from before the launch.
@@ -143,7 +153,8 @@ const observationBoundaryForResume = async (
       jsonlPath: session.jsonlPath,
       byteOffset: stat.size,
     };
-  } catch {
+  } catch (error) {
+    log.warn({ code: failureCode(error), resumeSessionId }, 'the rollout of a resumed codex could not be read: its model stays unknown');
     return null;
   }
 };
@@ -301,27 +312,33 @@ export const resolvePreparedCodexLaunchIntent = async (
   return resolveCodexLaunchIntent(workspaceId, tabId, generation, sessionName);
 };
 
-const processIdentity = async (pid: number): Promise<ICodexLaunchProcessIdentity | null> => {
-  if (!Number.isInteger(pid) || pid <= 1 || !(await isProcessRunning(pid))) return null;
+/** A pid's identity now: null when it is known to be gone, `unknown` when its state or its start time could not be read. */
+const processIdentity = async (pid: number): Promise<ICodexLaunchProcessIdentity | 'unknown' | null> => {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const state = await processState(pid);
+  if (state !== 'running') return state === 'gone' ? null : 'unknown';
   const startedAtMs = await getProcessStartTimeMs(pid, { timeoutMs: 1_000 });
-  return startedAtMs === null ? null : { pid, startedAtMs };
+  return startedAtMs === null ? 'unknown' : { pid, startedAtMs };
 };
 
 const sameProcess = (left: ICodexLaunchProcessIdentity, right: ICodexLaunchProcessIdentity): boolean =>
   left.pid === right.pid && left.startedAtMs === right.startedAtMs;
 
-const isIdentityAlive = async (identity: ICodexLaunchProcessIdentity): Promise<boolean> => {
+const identityState = async (identity: ICodexLaunchProcessIdentity): Promise<'alive' | 'gone' | 'unknown'> => {
   const current = await processIdentity(identity.pid);
-  return current !== null && sameProcess(current, identity);
+  if (current === 'unknown') return 'unknown';
+  return current !== null && sameProcess(current, identity) ? 'alive' : 'gone';
 };
 
-const collectDescendants = async (rootPid: number): Promise<number[] | null> => {
+/** Every process below `rootPid`: null past the node bound, `unknown` when the children of one could not be listed. */
+const collectDescendants = async (rootPid: number): Promise<number[] | 'unknown' | null> => {
   const result: number[] = [];
   const queue = [rootPid];
   const seen = new Set(queue);
   while (queue.length > 0) {
     const parent = queue.shift()!;
-    const children = await getChildPids(parent);
+    const children = await readChildPids(parent);
+    if (children === null) return 'unknown';
     for (const child of children) {
       if (seen.has(child)) continue;
       seen.add(child);
@@ -384,13 +401,16 @@ const verifyProcessProofOnce = async (
 ): Promise<TCodexRuntimeVerification> => {
   if (launcherPid === childPid) return { ok: false, reason: 'invalid-process-identity' };
   const panePid = await getSessionPanePid(tab.sessionName);
-  if (panePid === null) return { ok: false, reason: 'pane-process-unavailable' };
+  // tmux gives no pid for a pane that is gone and for one it could not read: cannot tell.
+  if (panePid === null) return { ok: false, reason: CODEX_PROCESS_UNREAD };
   const descendants = await collectDescendants(panePid);
+  if (descendants === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
   if (!descendants) return { ok: false, reason: 'ambiguous-process-tree' };
   if (!descendants.includes(launcherPid) || !descendants.includes(childPid)) {
     return { ok: false, reason: 'process-lineage-mismatch' };
   }
-  const directChildren = await getChildPids(launcherPid);
+  const directChildren = await readChildPids(launcherPid);
+  if (directChildren === null) return { ok: false, reason: CODEX_PROCESS_UNREAD };
   if (!directChildren.includes(childPid)) return { ok: false, reason: 'agent-not-launcher-child' };
 
   const [launcher, agent, launcherArgv, agentArgv] = await Promise.all([
@@ -399,18 +419,17 @@ const verifyProcessProofOnce = async (
     getProcessArgv(launcherPid),
     getProcessArgv(childPid),
   ]);
-  if (!launcher || !agent || !launcherArgv || !agentArgv) {
-    return { ok: false, reason: 'process-identity-unavailable' };
+  if (!launcher || launcher === 'unknown' || !agent || agent === 'unknown' || !launcherArgv || !agentArgv) {
+    return { ok: false, reason: CODEX_PROCESS_UNREAD };
   }
   if (!isExpectedLauncher(launcherArgv, pending)) return { ok: false, reason: 'launcher-identity-mismatch' };
   if (!isCodexCli(agentArgv) || !matchesIssuedPolicy(agentArgv, pending)) {
     return { ok: false, reason: 'agent-command-mismatch' };
   }
-  if (pending.priorLauncher && await isIdentityAlive(pending.priorLauncher)) {
-    return { ok: false, reason: 'prior-runtime-still-active' };
-  }
-  if (pending.priorAgent && await isIdentityAlive(pending.priorAgent)) {
-    return { ok: false, reason: 'prior-runtime-still-active' };
+  for (const prior of [pending.priorLauncher, pending.priorAgent]) {
+    const priorState = prior ? await identityState(prior) : 'gone';
+    if (priorState === 'alive') return { ok: false, reason: 'prior-runtime-still-active' };
+    if (priorState === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
   }
 
   const launcherCandidates: number[] = [];
@@ -424,6 +443,7 @@ const verifyProcessProofOnce = async (
     return { ok: false, reason: 'competing-launcher-process' };
   }
   const agentDescendants = await collectDescendants(childPid);
+  if (agentDescendants === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
   if (!agentDescendants) return { ok: false, reason: 'ambiguous-process-tree' };
   const agentLineage = new Set([childPid, ...agentDescendants]);
   for (const pid of descendants) {
@@ -440,7 +460,7 @@ const verifyProcessProof = async (
   launcherPid: number,
   childPid: number,
 ): Promise<TCodexRuntimeVerification> => {
-  let result: TCodexRuntimeVerification = { ok: false, reason: 'process-identity-unavailable' };
+  let result: TCodexRuntimeVerification = { ok: false, reason: CODEX_PROCESS_UNREAD };
   let treeReread = false;
   for (let attempt = 0; attempt < PROCESS_PROOF_ATTEMPTS; attempt += 1) {
     result = await verifyProcessProofOnce(tab, pending, launcherPid, childPid);
@@ -449,7 +469,7 @@ const verifyProcessProof = async (
       treeReread = true;
       continue;
     }
-    if (result.reason !== 'process-identity-unavailable') return result;
+    if (result.reason !== CODEX_PROCESS_UNREAD) return result;
     if (attempt + 1 < PROCESS_PROOF_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, PROCESS_PROOF_RETRY_MS));
     }
@@ -535,7 +555,7 @@ const revalidateHeldCodexRuntime = async (
   tab: ITab,
   active: ICodexActiveLaunch,
 ): Promise<TCodexLaunchConfirmationResult> => {
-  if (active.heldReason !== 'process-identity-unavailable') {
+  if (active.heldReason !== CODEX_PROCESS_UNREAD) {
     return { ok: false, state: 'held', reason: active.heldReason ?? 'launch-runtime-held' };
   }
   const snapshot: ICodexRevalidationSnapshot = {
