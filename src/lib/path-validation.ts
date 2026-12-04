@@ -6,55 +6,67 @@ import { isSafeSegment, realOfDeepest } from '@/lib/confine';
 import { agentHome, agentUser, serverHome, serverStateDir } from '@/lib/homes';
 import { refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
 
-const CLAUDE_PROJECTS_DIR = path.join(agentHome(), '.claude', 'projects');
-export const CODEX_SESSIONS_DIR = path.join(agentHome(), '.codex', 'sessions');
-const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
+/**
+ * The transcript folders, from the homes as they are now (S5b2-2a): `agentHome()` and `serverHome()` resolve on each
+ * call, so a rule follows PMUX_AGENT_USER and HOME rather than the values the module saw when it loaded.
+ */
+const transcriptDirs = () => {
+  const agent = agentHome();
+  return {
+    claudeProjects: path.join(agent, '.claude', 'projects'),
+    codexSessions: path.join(agent, '.codex', 'sessions'),
+    grokSessions: path.join(agent, '.grok', 'sessions'),
+    workspaces: path.join(agent, '.purplemux', 'workspaces'),
+    // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
+    remote: path.join(serverHome(), '.purplemux', 'remote-transcripts'),
+  };
+};
+
+/** The Codex sessions folder when this module loaded (its importers' value, unchanged). */
+export const CODEX_SESSIONS_DIR = transcriptDirs().codexSessions;
+/** The remote transcript copies folder when this module loaded (its importers' value, unchanged). */
+export const REMOTE_TRANSCRIPTS_DIR = transcriptDirs().remote;
 const CLAUDE_HOME_PROJECTS_SEGMENT = path.sep + path.join('claude-home', 'projects') + path.sep;
-const GROK_SESSIONS_DIR = path.join(agentHome(), '.grok', 'sessions');
-// A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
-export const REMOTE_TRANSCRIPTS_DIR = path.join(serverHome(), '.purplemux', 'remote-transcripts');
 const GROK_HOME_SESSIONS_SEGMENT = path.sep + path.join('grok-home', 'sessions') + path.sep;
 
 // Workspace panes run claude with CLAUDE_CONFIG_DIR under
 // ~/.purplemux/workspaces/<id>/claude-home, so their transcripts live there
 // rather than in ~/.claude/projects.
 const isWorkspaceClaudeJsonlPath = (resolved: string): boolean =>
-  resolved.startsWith(WORKSPACES_DIR + path.sep) &&
+  resolved.startsWith(transcriptDirs().workspaces + path.sep) &&
   resolved.includes(CLAUDE_HOME_PROJECTS_SEGMENT);
 
 // A workspace pane runs grok with GROK_HOME under
 // ~/.purplemux/workspaces/<id>/grok-home, so its transcripts live there rather
 // than in ~/.grok/sessions.
 const isWorkspaceGrokJsonlPath = (resolved: string): boolean =>
-  resolved.startsWith(WORKSPACES_DIR + path.sep) &&
+  resolved.startsWith(transcriptDirs().workspaces + path.sep) &&
   resolved.includes(GROK_HOME_SESSIONS_SEGMENT);
 
 export const isGrokJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
   if (path.basename(resolved) !== 'updates.jsonl') return false;
-  return resolved.startsWith(GROK_SESSIONS_DIR + path.sep) || isWorkspaceGrokJsonlPath(resolved);
+  return resolved.startsWith(transcriptDirs().grokSessions + path.sep) || isWorkspaceGrokJsonlPath(resolved);
 };
 
 export const isCodexJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
-  return resolved.startsWith(CODEX_SESSIONS_DIR + path.sep) && resolved.endsWith('.jsonl');
+  return resolved.startsWith(transcriptDirs().codexSessions + path.sep) && resolved.endsWith('.jsonl');
 };
 
 export const isAllowedJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
   if (!resolved.endsWith('.jsonl')) return false;
+  const dirs = transcriptDirs();
   return (
-    resolved.startsWith(CLAUDE_PROJECTS_DIR + path.sep) ||
-    resolved.startsWith(REMOTE_TRANSCRIPTS_DIR + path.sep) ||
-    resolved.startsWith(CODEX_SESSIONS_DIR + path.sep) ||
+    resolved.startsWith(dirs.claudeProjects + path.sep) ||
+    resolved.startsWith(dirs.remote + path.sep) ||
+    resolved.startsWith(dirs.codexSessions + path.sep) ||
     isWorkspaceClaudeJsonlPath(resolved) ||
-    resolved.startsWith(GROK_SESSIONS_DIR + path.sep) ||
+    resolved.startsWith(dirs.grokSessions + path.sep) ||
     isWorkspaceGrokJsonlPath(resolved)
   );
 };
-
-/** The fixed roots a transcript may sit under, each judged on its own real path. */
-const FIXED_TRANSCRIPT_ROOTS = [CLAUDE_PROJECTS_DIR, REMOTE_TRANSCRIPTS_DIR, CODEX_SESSIONS_DIR, GROK_SESSIONS_DIR];
 
 /**
  * The fixed grammar of a workspace transcript below WORKSPACES_DIR (S10 review r1 F4): `<ws>/claude-home/projects/
@@ -81,16 +93,18 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
   if (typeof filePath !== 'string' || filePath.includes('\0') || !isAllowedJsonlPath(filePath)) return null;
   const resolved = path.resolve(filePath);
   const user = agentUser();
+  const dirs = transcriptDirs();
   const refusals = {
     denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
-    allowed: [REMOTE_TRANSCRIPTS_DIR, ...(user ? [] : [WORKSPACES_DIR])],
+    allowed: [dirs.remote, ...(user ? [] : [dirs.workspaces])],
   };
-  const fixed = FIXED_TRANSCRIPT_ROOTS.find((root) => resolved.startsWith(root + path.sep));
-  if (fixed) return { root: fixed, ...(user && fixed !== REMOTE_TRANSCRIPTS_DIR ? { home: agentHome() } : {}), ...refusals };
-  if (!resolved.startsWith(WORKSPACES_DIR + path.sep)) return null;
-  const parts = path.relative(WORKSPACES_DIR, resolved).split(path.sep);
+  const fixed = [dirs.claudeProjects, dirs.remote, dirs.codexSessions, dirs.grokSessions]
+    .find((root) => resolved.startsWith(root + path.sep));
+  if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
+  if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
+  const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
   if (!isWorkspaceTranscriptGrammar(parts)) return null;
-  return { root: WORKSPACES_DIR, rel: parts, ...(user ? { home: agentHome() } : {}), ...refusals };
+  return { root: dirs.workspaces, rel: parts, ...(user ? { home: agentHome() } : {}), ...refusals };
 };
 
 /**
@@ -113,6 +127,6 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
 export const transcriptSource = (filePath: unknown, pin: IAgentFilePin | null = null): ITranscriptSource => {
   const rule = transcriptReadRule(filePath);
   if (rule === null) return refusedTranscriptSource(String(filePath), 'transcript roots');
-  const files = rule.root === REMOTE_TRANSCRIPTS_DIR ? () => LOCAL_AGENT_FILES : () => agentSide().files;
+  const files = rule.root === transcriptDirs().remote ? () => LOCAL_AGENT_FILES : () => agentSide().files;
   return transcriptSourceWith(path.resolve(filePath as string), rule, files, pin);
 };
