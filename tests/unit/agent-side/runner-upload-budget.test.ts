@@ -150,6 +150,47 @@ describe('the server queue keeps the total of write bytes in flight', () => {
     void stat.catch(() => {});
   });
 
+  it('a freed byte count lets no write pass an earlier one that still does not fit', async () => {
+    const { socket, connection } = connect();
+    for (const [path, size] of [['/home/agent/a', MAX_FILE_BYTES], ['/home/agent/b', 40 * MiB], ['/home/agent/c', 20 * MiB]] as const) {
+      void write(connection, path, size);
+    }
+    void write(connection, '/home/agent/big', MAX_FILE_BYTES);
+    void write(connection, '/home/agent/small', 1);
+    // 124 MiB out. The answer to c leaves 104: big (168) still does not fit; small (105) would, and still waits.
+    socket.feed({ t: 'res', id: socket.idOf('/home/agent/c'), ok: true });
+    expect(socket.writesSent).toEqual(['/home/agent/a', '/home/agent/b', '/home/agent/c']);
+    socket.feed({ t: 'res', id: socket.idOf('/home/agent/b'), ok: true });
+    expect(socket.writesSent.slice(3)).toEqual(['/home/agent/big']);
+    socket.feed({ t: 'res', id: socket.idOf('/home/agent/a'), ok: true });
+    expect(socket.writesSent.slice(3)).toEqual(['/home/agent/big', '/home/agent/small']);
+  });
+
+  it('a call queued for a slot goes when one frees, past a write that waits for bytes', async () => {
+    const { socket, connection } = connect();
+    void write(connection, '/home/agent/a', MAX_FILE_BYTES);
+    void write(connection, '/home/agent/b', MAX_FILE_BYTES);
+    const stats = Array.from({ length: MAX_IN_FLIGHT - 2 }, (_, i) => connection.file(fileCalls.stat(`/home/agent/s${i}`)));
+    for (const stat of stats) stat.catch(() => {});
+    expect(connection.inFlight).toBe(MAX_IN_FLIGHT);
+    void write(connection, '/home/agent/waits', 1);
+    const late = connection.file(fileCalls.stat('/home/agent/late'));
+    late.catch(() => {});
+    expect(socket.frames.some((frame) => frame.path === '/home/agent/late')).toBe(false);
+    socket.feed({ t: 'res', id: socket.idOf('/home/agent/s0'), ok: false, err: { message: 'gone', code: 'ENOENT' } });
+    expect(socket.frames.some((frame) => frame.path === '/home/agent/late')).toBe(true);
+    expect(socket.writesSent).not.toContain('/home/agent/waits');
+  });
+
+  it('the runner\'s refusal reaches the caller with its code, and the connection stays', async () => {
+    const { socket, connection } = connect();
+    const a = write(connection, '/home/agent/a', 1);
+    socket.feed({ t: 'res', id: socket.idOf('/home/agent/a'), ok: false, err: { message: 'full', code: AGENT_UPLOAD_BUDGET_FULL } });
+    expect(await settled(a)).toBe(AGENT_UPLOAD_BUDGET_FULL);
+    expect(socket.destroyed).toBe(false);
+    expect(connection.uploadBytesInFlight).toBe(0);
+  });
+
   it('a refused write frees its bytes as an ok answer does', async () => {
     const { socket, connection } = connect();
     const a = write(connection, '/home/agent/a', MAX_FILE_BYTES);
