@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import path from 'path';
 import { agentHome } from '@/lib/homes';
 import { agentFileSource } from '@/lib/path-validation';
-import { readTranscript, transcriptText, type TTranscriptRead } from '@/lib/transcript-source';
+import { readTranscript, transcriptText, type ITranscriptSource, type TTranscriptRead } from '@/lib/transcript-source';
 
 // The proof of an owner's AWS sign-in (ADR-0041): the AWS CLI's own SSO token cache, read as files.
 // No `aws` process is ever started and no AWS endpoint is called: DEC-261 forbids an agent run
@@ -88,10 +88,12 @@ const ssoCacheFile = (cacheKey: string): string => path.join(agentHome(), '.aws'
  * One file of the agents' ~/.aws, read through the agent side (S5b2-2d): absent, unreadable (its code), or its text.
  * An agent side that is down rejects (TranscriptsUnreadableError): no read is taken for an absent file.
  */
-const readAwsFile = (file: string): Promise<TTranscriptRead<string>> => readTranscript(agentFileSource(file, { home: true }), transcriptText);
+const readAwsFile = (source: ITranscriptSource): Promise<TTranscriptRead<string>> => readTranscript(source, transcriptText);
 
 const readConfig = async (): Promise<string> => {
-  const read = await readAwsFile(awsConfigFile());
+  // A dotfile manager may link the config: a final target in the agent home is read. The cache file is the CLI's own,
+  // so a link in its place is refused.
+  const read = await readAwsFile(agentFileSource(awsConfigFile(), { home: true, link: true }));
   if (read.kind === 'read') return read.value;
   // An absent config is no SSO profile either: the profile is refused, by the same name as before (ENOENT).
   throw new SsoConfigError(`the AWS config is unreadable: ${read.kind === 'absent' ? 'ENOENT' : read.code}`);
@@ -108,7 +110,7 @@ export const findSsoProfile = async (profile: string): Promise<ISsoProfile> => {
 /** The profile's token state now, from its one cache file, read through the agent side; no file is `absent`. */
 export const readSsoToken = async (profile: string, now: number): Promise<TSsoTokenState> => {
   const resolved = await findSsoProfile(profile);
-  const read = await readAwsFile(ssoCacheFile(resolved.cacheKey));
+  const read = await readAwsFile(agentFileSource(ssoCacheFile(resolved.cacheKey), { home: true }));
   if (read.kind === 'absent') return { state: 'absent' };
   // Unreadable is never absent (S5d): the watch fails and says why; it never waits on a sign-in it cannot see.
   if (read.kind === 'unreadable') throw new SsoConfigError(`the SSO cache file is unreadable: ${read.code}`);

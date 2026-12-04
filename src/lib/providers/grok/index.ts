@@ -4,6 +4,7 @@ import { isValidModelName } from '@/lib/claude-command-shared';
 import { getDangerouslySkipPermissions } from '@/lib/config-store';
 import { GROK_BIN_PATH, grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import { checkGrokLogin, runGrokPreflight } from '@/lib/providers/grok/preflight';
+import { loginFields } from '@/types/preflight';
 import { readGrokRuntimeSnapshot, readGrokSessionHistoryStats } from '@/lib/providers/grok/runtime-snapshot';
 import {
   detectActiveSession as detectGrokSession,
@@ -92,7 +93,7 @@ const grokAgentPreflight = async (): Promise<IAgentPreflight> => {
     installed: status.installed,
     version: status.version,
     binaryPath: status.binaryPath,
-    loggedIn: status.installed ? await checkGrokLogin() : false,
+    ...(status.installed ? loginFields(await checkGrokLogin()) : { loggedIn: false }),
   };
 };
 

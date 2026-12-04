@@ -306,7 +306,24 @@ const CODE_HINT = Object.freeze(Object.assign(Object.create(null), {
   'allow-list-refused': "the target tab takes only its allow-list (see its tab status); nothing was typed — do not resend: send a listed line, or raise it with the tab's owner",
 }));
 
-const exitFor = (code) => (code && Object.hasOwn(CODE_EXIT, code) ? CODE_EXIT[code] : EXIT.UNEXPECTED);
+// The codes of a call that no agent side took (AGENT_SIDE_DOWN_CODES in src/lib/agent-side/refusing.ts; a test pins the two).
+const AGENT_SIDE_DOWN = new Set(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST']);
+
+/** A `read-failed` body whose read got no answer: a read repeats safely, so it exits as unreachable (S5b2-2d). */
+const isUnansweredRead = (code, detail) => detail?.error === 'read-failed' && AGENT_SIDE_DOWN.has(code);
+
+const exitFor = (code, detail) => {
+  if (isUnansweredRead(code, detail)) return EXIT.UNREACHABLE;
+  return code && Object.hasOwn(CODE_EXIT, code) ? CODE_EXIT[code] : EXIT.UNEXPECTED;
+};
+
+/** What a tab create's `read-failed` could not check, by its body: the start directory or the agent; else null. */
+const unreadCheck = (detail) => {
+  if (detail?.error !== 'read-failed') return null;
+  if (typeof detail.cwd === 'string') return `the start directory ${detail.cwd}`;
+  if (typeof detail.providerDisplayName === 'string') return `the install or login of ${detail.providerDisplayName}`;
+  return null;
+};
 
 const hintFor = (code, detail) => {
   if (code === 'readiness-timeout' && Number.isFinite(detail?.waitedMs)) {
@@ -327,8 +344,14 @@ const hintFor = (code, detail) => {
   if (code === 'remote-host-unreachable' && detail?.host === 'unknown') {
     return "this host's agent side did not answer — retry, bounded, once it answers";
   }
+  const unread = unreadCheck(detail);
+  if (unread) {
+    return isUnansweredRead(code, detail)
+      ? `this host's agent side did not answer, so ${unread} was not checked; nothing was created — retry, bounded, once it answers`
+      : `this host's agent side could not read ${unread}; nothing was created`;
+  }
   if (code && Object.hasOwn(CODE_HINT, code)) return CODE_HINT[code];
-  return EXIT_HINT[exitFor(code)];
+  return EXIT_HINT[exitFor(code, detail)];
 };
 
 /**
@@ -342,7 +365,7 @@ const fail = (code, message, detail) => {
     ? `${code} (${hint})${message && message !== code ? ` — ${message}` : ''}`
     : `${message} (${hint})`;
   process.stderr.write(`error: ${line}\n`);
-  process.exit(exitFor(code));
+  process.exit(exitFor(code, detail));
 };
 
 // A usage error: the command itself is wrong, so nothing was sent (exit 2).

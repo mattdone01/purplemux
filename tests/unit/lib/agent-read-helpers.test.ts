@@ -247,12 +247,12 @@ describe('who reads with a link home (S5b2-2d, #180 r2 (5))', () => {
     'src/lib/path-validation.ts',
   ];
 
-  it('only the credentials read and the statusline settings read follow a final link in the home', async () => {
+  it('only the credentials, the statusline settings and the AWS config reads follow a final link in the home', async () => {
     const files = await sources('src');
     const texts = await Promise.all(files.map(async (file) => [file, await fs.readFile(path.join(ROOT, file), 'utf-8')] as const));
     const callers = texts.filter(([file, text]) => file !== 'src/lib/path-validation.ts' && LINK_OPTION.test(text));
     expect(callers.map(([file]) => file).sort()).toEqual([
-      'src/lib/claude-usage-poller.ts', 'src/pages/api/status/statusline.ts',
+      'src/lib/aws-sso-cache.ts', 'src/lib/claude-usage-poller.ts', 'src/pages/api/status/statusline.ts',
     ]);
     expect(texts.filter(([, text]) => /\blinkHome\b/.test(text)).map(([file]) => file).sort()).toEqual(LINK_HOME_MODULES);
   });

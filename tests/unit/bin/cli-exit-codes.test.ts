@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { AGENT_SIDE_DOWN_CODES } from '@/lib/agent-side/refusing';
 
 // The installed entry point, never bin/cli.js: `~/.local/bin/purplemux`
 // resolves to bin/purplemux.js, and a command it does not register answers
@@ -366,6 +367,37 @@ describe('remote-host-unreachable names the side that did not answer (#152 r1 (5
     expect(code).toBe(6);
     expect(stderr).toContain(`remote-host-unreachable (${hint})`);
     expect(stderr).not.toContain(absent);
+  });
+});
+
+describe('tab create names what a read-failed could not check (#191 r1 (3))', () => {
+  const create = ['tab', 'create', '-w', 'WS', '-t', 'grok-cli'];
+  const CWD = { cwd: '/srv/project' };
+  const AGENT = { providerId: 'grok', providerDisplayName: 'Grok Build', panelType: 'grok-cli', suggestedCommand: null };
+
+  it.each([
+    ['the start directory', CWD, 'the start directory /srv/project'],
+    ['the agent', AGENT, 'the install or login of Grok Build'],
+  ])('%s, unreadable: exit 1', async (_name, body, what) => {
+    reply = json(503, { error: 'read-failed', code: 'EACCES', ...body });
+    const { code, stderr } = await cli(create);
+    expect(code).toBe(1);
+    expect(stderr).toContain(`EACCES (this host's agent side could not read ${what}; nothing was created)`);
+    expect(stderr).not.toContain('investigate');
+  });
+
+  it.each([...AGENT_SIDE_DOWN_CODES])('no agent side took the read (%s): exit 6, retry, bounded', async (down) => {
+    reply = json(503, { error: 'read-failed', code: down, ...AGENT });
+    const { code, stderr } = await cli(create);
+    expect(code).toBe(6);
+    expect(stderr).toContain(`${down} (this host's agent side did not answer, so the install or login of Grok Build was not checked; nothing was created — retry, bounded, once it answers)`);
+  });
+
+  it('the same code without the read-failed word is no safe repeat: exit 1', async () => {
+    reply = json(503, { error: 'write failed', code: 'ERUNNERLOST', ...CWD });
+    const { code, stderr } = await cli(create);
+    expect(code).toBe(1);
+    expect(stderr).not.toContain('nothing was created');
   });
 });
 

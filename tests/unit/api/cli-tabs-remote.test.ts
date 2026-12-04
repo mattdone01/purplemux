@@ -209,6 +209,25 @@ describe('POST /api/cli/tabs with a host (ADR-0022)', () => {
     expect(layout.addTabToPane.mock.calls[0][3]).toBe('/tmp');
   });
 
+  it('a local --cwd is stat-ed through the agent side: a file is no directory, and a stat it cannot make is read-failed', async () => {
+    const { agentSide } = await import('@/lib/agent-side');
+    const stat = vi.spyOn(agentSide().files, 'stat');
+    try {
+      const file = await call('POST', { workspaceId: 'ws-a', cwd: '/etc/hostname' });
+      expect(stat).toHaveBeenCalledWith('/etc/hostname');
+      expect(file.statusCode).toBe(400);
+      expect(file.body).toMatchObject({ code: 'cwd-missing' });
+      // Unknown is not absent: the tab is not refused as "no such directory", and none is made.
+      stat.mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+      const unknown = await call('POST', { workspaceId: 'ws-a', cwd: '/tmp' });
+      expect(unknown.statusCode).toBe(503);
+      expect(unknown.body).toEqual({ error: 'read-failed', code: 'EACCES', cwd: '/tmp' });
+      expect(layout.addTabToPane).not.toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
   it('an unreachable host answers remote-host-unreachable', async () => {
     const { RemoteHostError } = await import('@/lib/remote-host');
     layout.addTabToPane.mockRejectedValueOnce(new RemoteHostError('host-b', 'remote host host-b did not answer over ssh'));
