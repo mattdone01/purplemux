@@ -2337,12 +2337,12 @@ export class MissionControlStore {
     return row ? this.roleGrantFromRow(row) : null;
   };
 
-  /** Every role grant still `open`, oldest first: the 60 s pass settles each. */
   /** True when the item is a role grant whose record is still open (R7 r2 L1: the bulk closers skip it). */
   private roleGrantOpen = (itemId: string): boolean =>
     itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)
     && Boolean(this.database.prepare(`SELECT 1 FROM mission_role_grants WHERE item_id = ? AND state = 'open'`).get(itemId));
 
+  /** Every role grant still `open`, oldest first: the 60 s pass settles each. */
   openRoleGrants = (): IMissionRoleGrantRecord[] =>
     (this.database.prepare(`SELECT * FROM mission_role_grants WHERE state = 'open' ORDER BY created_at, item_id`).all() as IRoleGrantRow[])
       .map(this.roleGrantFromRow);

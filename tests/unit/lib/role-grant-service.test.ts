@@ -686,6 +686,25 @@ describe('R7 r2 L1: an item closed during the settle\'s awaits writes no key', (
     expect(store.attentionItem(itemId)!.resolution).toBe('Invented close during the awaits.');
   });
 
+  it('R7 r3: the item closes while the write waits for the fleet lock; the guard in the lock refuses', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    answer(itemId, ['yes']);
+    const lock = globalThis as unknown as { __ptFleetConfigLock: Promise<void> };
+    let release!: () => void;
+    lock.__ptFleetConfigLock = lock.__ptFleetConfigLock.then(() => new Promise<void>((r) => { release = r; }));
+    const settling = settleRoleGrant(h.deps(), itemId);
+    await vi.waitFor(() => expect(h.writes).toBe(1));
+    const db = raw();
+    db.prepare(`UPDATE attention_items SET state = 'cancelled', resolution = 'Invented close in the wait.' WHERE id = ?`).run(itemId);
+    db.close();
+    release();
+    expect(await settling).toBe('refused');
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'refused', reasonCode: 'item-closed' });
+    expect((await readFleetConfig()).history).toEqual([]);
+  });
+
   it('the guard runs in the write: a guard that refuses leaves the key as it was and says why', async () => {
     const out = await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', expected: null, answerId: 'ans-g', itemId: 'item-g', guard: () => 'item closed before the settle' });
     expect(out).toMatchObject({ changed: false, closed: 'item closed before the settle', stale: null, earlier: false });
