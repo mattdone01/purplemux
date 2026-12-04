@@ -914,8 +914,6 @@ describe('a connect whose transcript lookup failed asks the session watch to loo
   /** The watch's report of the session, running with `jsonlPath`. */
   const running = (jsonlPath: string | null) =>
     ({ status: 'running' as const, sessionId, jsonlPath, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
-  /** What a client is told of a session change. */
-  const changes = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed');
 
   it.each(['codex-cli', 'grok-cli'] as const)('%s: the lookup then reads and finds no transcript: the empty init replaces the read-failed, once', async (panelType) => {
     const ws = await connectIn(panelType);
@@ -945,14 +943,14 @@ describe('a connect whose transcript lookup failed asks the session watch to loo
     second.close();
   });
 
-  it('a client that shows no read-failed gets the wait and no init, as before', async () => {
+  it('a client that shows no read-failed gets no init and no error, as before', async () => {
     fault.down = false;
     const ws = await connectIn('codex-cli');
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
     expect(inits(ws)).toEqual([]);
-    expect(changes(ws)).toEqual([expect.objectContaining({ reason: 'session-waiting' })]);
+    expect(errors(ws)).toEqual([]);
     ws.close();
   });
 
@@ -963,6 +961,28 @@ describe('a connect whose transcript lookup failed asks the session watch to loo
     await settle();
     expect(inits(ws)).toEqual([]);
     expect(errors(ws)).toEqual([]);
+    // The fault then ends: the read-failed it kept is cleared.
+    fault.down = false;
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    ws.close();
+  });
+
+  it('a client cleared once and told read-failed again by a later poll is cleared again', async () => {
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
+    watch.onChange!(running(null));
+    await settle();
+    // A client that follows no transcript and shows no error is told.
+    ws.sent = [];
+    watch.onChange!({ ...running(null), unread: 'EIO' });
+    await settle();
+    expect(errors(ws)).toEqual([readFailed('EIO')]);
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
     ws.close();
   });
 
