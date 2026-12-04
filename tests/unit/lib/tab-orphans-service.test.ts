@@ -19,7 +19,7 @@ const tmux = vi.hoisted(() => ({
     killed: targets.map((t) => t.pid), survivors: [] as number[], refused: [] as Array<{ pid: number; refusal: 'protected' }>,
   })),
   killSessionOnHost: vi.fn(async (_host: string | null, _name: string, _opts: { tabId?: string }) => ({
-    reaper: 'remote' as const, envMarker: 'present' as const,
+    reaper: 'remote' as const, envMarker: 'present' as const, sessionGone: true,
     killed: [{ pid: 401, comm: 'bash', args: 'bash' }], survivors: [] as Array<{ pid: number; comm: string; args: string }>, unknown: [] as Array<{ pid: number; comm: string; args: string }>,
   })),
 }));
@@ -291,7 +291,7 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
   });
 
   it('a process the session held that the reaper did not list is reported session-closed, not killed', async () => {
-    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [] });
+    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', sessionGone: true, killed: [], survivors: [], unknown: [] });
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
     expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).toBe('session-closed');
@@ -299,7 +299,7 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
 
   it('a session whose reap could not read a target at the end is unknown, never closed (#155 review r1 (3))', async () => {
     tmux.killSessionOnHost.mockResolvedValueOnce({
-      reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [{ pid: 401, comm: 'bash', args: 'bash' }],
+      reaper: 'remote', envMarker: 'present', sessionGone: true, killed: [], survivors: [], unknown: [{ pid: 401, comm: 'bash', args: 'bash' }],
     });
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
@@ -307,7 +307,7 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
   });
 
   it.each(['protected-set', 'targets'] as const)('a session whose reap could not read its %s list is unknown with why, never closed (#212 r1 (2))', async (unread) => {
-    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [], unread } as never);
+    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', sessionGone: true, killed: [], survivors: [], unknown: [], unread } as never);
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
     expect(hosts[0].reapedSessions?.[0]).toEqual({
@@ -333,6 +333,30 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
     });
     expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).not.toBe('session-closed');
     expect(audit.appendCoordinationAudit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-orphan-session-reap', outcome: 'unknown' }));
+  });
+
+  // #220 r2, the lead's ruling: a remote session tmux still names after the kill (or a reap with no session line) is not
+  // closed: unknown, or survivor when the reap lists survivors.
+  it.each([
+    ['tmux names it present', { sessionGone: false }],
+    ['the reap printed no session line', {}],
+  ])('a remote session that is not known gone (%s) is unknown, never closed', async (_name, session) => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({
+      reaper: 'remote', envMarker: 'present', killed: [{ pid: 401, comm: 'bash', args: 'bash' }], survivors: [], unknown: [], ...session,
+    } as never);
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toMatchObject({ session: DEAD, outcome: 'unknown', killed: [401], survivors: [] });
+    expect(audit.appendCoordinationAudit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-orphan-session-reap', outcome: 'unknown' }));
+  });
+
+  it('a remote session still present with survivors listed is survivor', async () => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({
+      reaper: 'remote', envMarker: 'present', sessionGone: false, killed: [], survivors: [{ pid: 401, comm: 'bash', args: 'bash' }], unknown: [],
+    } as never);
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toMatchObject({ session: DEAD, outcome: 'survivor', survivors: [401] });
   });
 
   it('on this server\'s host the close names no remote host', async () => {
