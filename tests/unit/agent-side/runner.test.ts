@@ -319,11 +319,15 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     await expect(server.side.proc({ pid: 4242, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     await expect(server.side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
-    // A watch through the runner comes in a later part: until then its ready rejects, and no handler runs (#141).
+    // A watch with no runner waits for one (S5c-3): its ready stays pending, and no handler runs; a close settles it.
     const onChange = vi.fn();
     const watch = server.side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost: onChange });
-    await expect(watch.ready).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    const settled = vi.fn();
+    void watch.ready.then(settled, settled);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).not.toHaveBeenCalled();
     watch.close();
+    await watch.ready;
     expect(onChange).not.toHaveBeenCalled();
   });
 
@@ -347,6 +351,25 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     expect(logs.find(([e]) => e === 'runner-change')?.[1]).toEqual({ oldPid: firstPid, newPid: firstPid + 1 });
     await waitFor(() => server.side.live !== null);
     expect((await exec(server, { file: 'printf', args: ['back'] })).stdout).toBe('back');
+  });
+
+  it('onAttach fires once per hello (a reconnect fires again); the unsubscribe stops it; a throwing listener blocks nothing (#152 r1)', async () => {
+    const { server, path } = await serve();
+    const heard: string[] = [];
+    server.side.onAttach(() => { throw new Error('listener fault'); });
+    const off = server.side.onAttach(() => heard.push('a'));
+    server.side.onAttach(() => heard.push('b'));
+    const first = runner(path);
+    await waitFor(() => server.side.live !== null);
+    expect(heard).toEqual(['a', 'b']);
+    expect(logs).toContainEqual(['runner-attach-listener-failed', { message: 'listener fault' }]);
+    expect((await exec(server, { file: 'printf', args: ['up'] })).stdout).toBe('up');
+    first.stop();
+    await waitFor(() => server.side.live === null);
+    off();
+    runner(path);
+    await waitFor(() => server.side.live !== null);
+    expect(heard).toEqual(['a', 'b', 'b']);
   });
 
   it('drops a runner that sends no hello, and one that goes silent', async () => {

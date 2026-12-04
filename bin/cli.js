@@ -316,6 +316,10 @@ const hintFor = (code, detail) => {
   if (code === 'submit-unconfirmed' && detail?.typed === false) {
     return 'nothing was typed: the server holds no status for the tab to prove a turn against; inspect the tab';
   }
+  // A session with no host is this host's: its agent side did not answer, not a remote host over ssh (#152 r1 (5)).
+  if (code === 'remote-host-unreachable' && detail?.host === 'unknown') {
+    return "this host's agent side did not answer — retry, bounded, once it answers";
+  }
   if (code && Object.hasOwn(CODE_HINT, code)) return CODE_HINT[code];
   return EXIT_HINT[exitFor(code)];
 };

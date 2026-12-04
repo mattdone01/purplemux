@@ -19,6 +19,7 @@ vi.mock('@/lib/layout-store', () => ({
 }));
 vi.mock('@/lib/tmux', () => ({
   hasSession: vi.fn(async () => true),
+  sessionPresence: vi.fn(async () => 'present'),
   createSession: fx.createSession,
   getPaneCurrentCommand: vi.fn(async () => 'bash'),
   getSessionPanePid: vi.fn(async () => null),

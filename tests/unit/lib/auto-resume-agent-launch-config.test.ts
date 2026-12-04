@@ -10,6 +10,7 @@ const tmux = vi.hoisted(() => ({
   getPaneCurrentCommand: vi.fn(async () => 'bash'),
   getSessionPanePid: vi.fn(),
   hasSession: vi.fn(async () => true),
+  sessionPresence: vi.fn(async () => 'present'),
   sendKeysSeparated: vi.fn(async () => {}),
 }));
 const markAgentLaunch = vi.hoisted(() => vi.fn());

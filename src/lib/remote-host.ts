@@ -304,7 +304,8 @@ export const runSshBuffer = async (
 };
 
 export class RemoteHostError extends Error {
-  constructor(readonly host: string, message: string) {
+  /** `nothingClosed`: a close refused before any kill (its tab's closing is aborted, never left closing). */
+  constructor(readonly host: string, message: string, readonly nothingClosed = false) {
     super(message);
     this.name = 'RemoteHostError';
   }

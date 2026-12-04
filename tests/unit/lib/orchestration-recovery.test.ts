@@ -12,7 +12,7 @@ vi.mock('os', async (original) => {
 });
 vi.mock('@/lib/orchestration-runtime', () => ({ observeOrchestrationRuntime: fixture.runtime, candidateModelUsable: fixture.model }));
 vi.mock('@/lib/orchestration-work-state', () => ({ readOrchestrationWorkState: fixture.work }));
-vi.mock('@/lib/tmux', () => ({ killSession: vi.fn(async () => null), hasSession: vi.fn(async () => false), createSession: vi.fn(async () => undefined), resolveExistingDir: vi.fn(async () => '/tmp'), sendKeys: vi.fn(), listSessions: vi.fn(async () => []), workspaceSessionName: vi.fn(), observeTabSessionsStrict: fixture.sessions }));
+vi.mock('@/lib/tmux', () => ({ killSession: vi.fn(async () => null), hasSession: vi.fn(async () => false), hasSessionOrUnreachable: vi.fn(async () => false), sessionPresence: vi.fn(async () => 'absent'), assertLocalSessionsKnown: vi.fn(async () => undefined), createSession: vi.fn(async () => undefined), resolveExistingDir: vi.fn(async () => '/tmp'), sendKeys: vi.fn(), listSessions: vi.fn(async () => []), workspaceSessionName: vi.fn(), observeTabSessionsStrict: fixture.sessions }));
 vi.mock('@/lib/sync-server', () => ({ broadcastSync: vi.fn() }));
 vi.mock('@/lib/mission-control-runtime', () => ({ rebindMissionRunsToOrchestrator: fixture.rebind }));
 vi.mock('@/lib/remote-host', async (original) => ({ ...(await original<typeof import('@/lib/remote-host')>()), readRemoteHosts: fixture.hosts }));
