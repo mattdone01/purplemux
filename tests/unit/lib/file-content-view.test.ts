@@ -1,9 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
+import type { IGitDiffFile } from '@/lib/parse-git-diff';
 import {
   errorCodeOf,
   FILE_CONTENT_MAX_BYTES,
+  fileCardKey,
+  fileContentQuery,
   fileContentView,
   type IFileContentAnswer,
   type IFileContentUnavailable,
@@ -39,6 +42,7 @@ describe('fileContentView: an answer', () => {
     ['not in the worktree now', { reason: 'gone' }, 'fileReasonGone', 'refresh'],
     ['not in the ref now', { reason: 'not-in-ref' }, 'fileReasonNotInRef', 'refresh'],
     ['changed while read', { reason: 'changed' }, 'fileReasonChanged', 'retry'],
+    ['changed after the diff (later_diff_blob_ids): only a fresh diff helps', { reason: 'changed-since-diff' }, 'fileReasonChangedSinceDiff', 'refresh'],
     ['git cannot show it', { reason: 'git-failed' }, 'fileReasonGitFailed', null],
     ['agent side down', { reason: 'read-failed', code: 'ERUNNERDOWN' }, 'fileReasonRunner', 'retry'],
     ['no agent side', { reason: 'read-failed', code: 'ENOAGENTSIDE' }, 'fileReasonRunner', 'retry'],
@@ -126,7 +130,7 @@ describe('the words: every key the view gives is in messages/*/diff.json, in eve
   const KEYS = [
     'fileNotShown', 'fileNotLoaded', 'fileSideWorktree', 'fileRetry', 'fileRefreshDiff',
     'fileReasonTooLarge', 'fileReasonTooLargeNoSize', 'fileReasonNotFile', 'fileReasonLinkOut', 'fileReasonOutside',
-    'fileReasonWideRepo', 'fileReasonGone', 'fileReasonNotInRef', 'fileReasonChanged', 'fileReasonGitFailed',
+    'fileReasonWideRepo', 'fileReasonGone', 'fileReasonNotInRef', 'fileReasonChanged', 'fileReasonChangedSinceDiff', 'fileReasonGitFailed',
     'fileReasonRunner', 'fileReasonTimeout', 'fileReasonAccess', 'fileReasonUnknown', 'fileReasonBinary',
     'fileLoadBadRequest', 'fileLoadSessionGone', 'fileLoadNoCwd', 'fileLoadFailed', 'fileLoadStatus', 'fileLoadNetwork',
   ];
@@ -156,5 +160,75 @@ describe('the words: every key the view gives is in messages/*/diff.json, in eve
     keys.push(newSide({ reason: 'too-large', size: 3 }).note?.lines[0].key);
     for (const code of ['ERUNNERDOWN', 'ETIMEDOUT', 'EACCES']) keys.push(newSide({ reason: 'read-failed', code }).note?.lines[0].key);
     for (const key of keys) expect(KEYS).toContain(key);
+  });
+});
+
+describe('fileContentQuery: the request for one file of the diff (later_diff_blob_ids)', () => {
+  const FILE: IGitDiffFile = {
+    oldName: 'a.txt', newName: 'a.txt', oldHeaderLine: '', newHeaderLine: '', hunks: ['@@ -1 +1 @@'], additions: 1, deletions: 1,
+    isBinary: false, isNew: false, isDeleted: false, isRenamed: false, oldBlob: '1'.repeat(40), newBlob: '2'.repeat(40),
+  };
+  const query = (file: Partial<IGitDiffFile>) => Object.fromEntries(fileContentQuery({ ...FILE, ...file }, 's', 'HEAD', 'WORKTREE') ?? []);
+
+  it('both paths and both ids the diff named', () => {
+    expect(query({})).toEqual({
+      session: 's', oldRef: 'HEAD', newRef: 'WORKTREE', oldPath: 'a.txt', newPath: 'a.txt', oldBlob: '1'.repeat(40), newBlob: '2'.repeat(40),
+    });
+  });
+
+  it('a diff with no ids: the paths alone, as before', () => {
+    expect(query({ oldBlob: null, newBlob: null })).toEqual({ session: 's', oldRef: 'HEAD', newRef: 'WORKTREE', oldPath: 'a.txt', newPath: 'a.txt' });
+  });
+
+  it('an added file: no old path and no old id; a deleted file: no new path and no new id', () => {
+    expect(query({ oldName: '/dev/null', isNew: true, oldBlob: null })).toEqual({
+      session: 's', oldRef: 'HEAD', newRef: 'WORKTREE', newPath: 'a.txt', newBlob: '2'.repeat(40),
+    });
+    expect(query({ newName: '/dev/null', isDeleted: true, newBlob: null })).toEqual({
+      session: 's', oldRef: 'HEAD', newRef: 'WORKTREE', oldPath: 'a.txt', oldBlob: '1'.repeat(40),
+    });
+  });
+
+  it('an id with no path beside it is not sent', () => {
+    expect(query({ oldName: '/dev/null', isNew: true })).not.toHaveProperty('oldBlob');
+  });
+
+  it('no path on either side: no request', () => {
+    expect(fileContentQuery({ ...FILE, oldName: '/dev/null', newName: '/dev/null' }, 's', 'HEAD', 'WORKTREE')).toBeNull();
+  });
+});
+
+// #222 r1 (3): a card is one file of one diff, its ids included: a new diff with new ids is a new card, which reads its
+// files once; a diff that reads the same keeps the card and its answer.
+describe('fileCardKey: the identity of one file card', () => {
+  const FILE: IGitDiffFile = {
+    oldName: 'a.txt', newName: 'a.txt', oldHeaderLine: '', newHeaderLine: '', hunks: ['@@ -1 +1 @@'], additions: 1, deletions: 1,
+    isBinary: false, isNew: false, isDeleted: false, isRenamed: false, oldBlob: '1'.repeat(40), newBlob: '2'.repeat(40),
+  };
+  const key = (file: Partial<IGitDiffFile>) => fileCardKey('a.txt#0', { ...FILE, ...file });
+
+  it('the same file of the same diff: the same key', () => {
+    expect(key({})).toBe(key({}));
+  });
+
+  it.each<[string, Partial<IGitDiffFile>]>([
+    ['a new worktree id (an edit that keeps the counts)', { newBlob: '3'.repeat(40) }],
+    ['a new old id (a commit that keeps the counts)', { oldBlob: '3'.repeat(40) }],
+    ['ids where there were none', { oldBlob: null, newBlob: null }],
+    ['other counts', { additions: 2 }],
+    ['another hunk count', { hunks: ['@@ -1 +1 @@', '@@ -5 +5 @@'] }],
+  ])('%s: another key', (_name, change) => {
+    expect(key(change)).not.toBe(key({}));
+  });
+
+  it('the list key is part of it', () => {
+    expect(fileCardKey('b.txt#1', FILE)).not.toBe(fileCardKey('a.txt#0', FILE));
+  });
+
+  // #222 r2 (3): an explicit Refresh makes new cards, even when the new diff reads the same.
+  it('the refresh token is part of it; no token is token 0', () => {
+    expect(fileCardKey('a.txt#0', FILE, 1)).not.toBe(fileCardKey('a.txt#0', FILE, 0));
+    expect(fileCardKey('a.txt#0', FILE, 1)).toBe(fileCardKey('a.txt#0', FILE, 1));
+    expect(fileCardKey('a.txt#0', FILE)).toBe(fileCardKey('a.txt#0', FILE, 0));
   });
 });

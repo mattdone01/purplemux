@@ -44,6 +44,7 @@
   "fileReasonGone": "Şu anda yok: diff okunduktan sonra dosyalar değişti.",
   "fileReasonNotInRef": "Şu anda {ref} içinde yok: diff okunduktan sonra geçmiş değişti.",
   "fileReasonChanged": "Dosya okunurken değişti.",
+  "fileReasonChangedSinceDiff": "Dosya, diff okunduktan sonra değişti.",
   "fileReasonGitFailed": "Git bu sürümü gösteremiyor.",
   "fileReasonRunner": "Ajan tarafı kullanılamıyor.",
   "fileReasonTimeout": "Okuma çok uzun sürdü.",

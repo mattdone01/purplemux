@@ -1,8 +1,11 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { createHash } from 'crypto';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { dirname, isAbsolute, normalize, resolve, sep } from 'path';
 import { agentSide } from '@/lib/agent-side';
+import { MAX_FRAME_BYTES } from '@/lib/agent-side/protocol';
+import { execRequestFits } from '@/lib/agent-side/runner-side';
 import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentExecError } from '@/lib/agent-side/types';
 import { confinementReason, isPathConfinementError, type TConfineRefusal } from '@/lib/confine';
 import {
@@ -11,6 +14,7 @@ import {
   type TFileContentErrorCode,
   type TFileContentReason,
 } from '@/lib/file-content-view';
+import { FULL_ID_RE, idLengthOf, isZeroId } from '@/lib/git-blob-id';
 import { agentHome } from '@/lib/homes';
 import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
@@ -85,6 +89,46 @@ const fromBuffer = (buf: Buffer): ISideResult => {
   return { ...EMPTY_SIDE, content: buf.toString('utf8') };
 };
 
+/**
+ * A side's blob id as the client sent it (later_diff_blob_ids): none (the route reads as before the ids), the all-zero id
+ * (no such side: never a lookup), or a full id. Anything else, or two values, refuses the request.
+ */
+type TBlobParam = { kind: 'none' } | { kind: 'zero' } | { kind: 'id'; id: string };
+const NO_BLOB: TBlobParam = { kind: 'none' };
+
+const blobParam = (value: string | string[] | undefined): TBlobParam | null => {
+  if (value === undefined) return NO_BLOB;
+  if (typeof value !== 'string' || !FULL_ID_RE.test(value)) return null;
+  return isZeroId(value) ? { kind: 'zero' } : { kind: 'id', id: value };
+};
+
+/**
+ * A ref side whose id cannot be the side's blob: an object that is not a blob, or, for a fixed ref, not the blob the ref
+ * holds at the path. The request is refused, never read.
+ */
+const NOT_A_BLOB = Symbol('not-a-blob');
+type TSide = ISideResult | typeof NOT_A_BLOB;
+
+/** The repo's object format, as the hash of a blob id. */
+type TIdAlg = 'sha1' | 'sha256';
+/** A side's id with the hash that names it. */
+interface IBlobId { id: string; alg: TIdAlg }
+
+/**
+ * The id git gives these bytes as a blob, with no filter: the hash of `blob <size>\0` and the bytes (#222 r1 (1)). The
+ * route reads the worktree bytes once and hashes them here first: no exec and no frame, whatever their size.
+ */
+const rawBlobId = (bytes: Buffer, alg: TIdAlg): string =>
+  createHash(alg).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+
+/** Room in one runner frame for everything of a hash request but its stdin (keys, the id, the env, the args). */
+const EXEC_FRAME_RESERVE = 64 * 1024;
+/**
+ * The most bytes the filtered hash gets on stdin (#222 r1 (2)): its stdin goes to the runner as base64 in one frame of at
+ * most MAX_FRAME_BYTES. Over it, and before any call, `execRequestFits` asks the runner side's own frame check.
+ */
+export const FILTERED_HASH_MAX_BYTES = Math.floor((MAX_FRAME_BYTES - EXEC_FRAME_RESERVE) / 4) * 3;
+
 /** git's words when the path is not in the ref (LC_ALL=C): `does not exist in 'REF'`, `exists on disk, but not in 'REF'`. */
 const NOT_IN_REF = /\b(does not exist in|exists on disk, but not in) '/;
 
@@ -128,6 +172,74 @@ const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<I
   }
 };
 
+/** One line on stdin, one line out: the object's type and size, or `<id> missing`. */
+const BATCH_CHECK = '--batch-check=%(objecttype) %(objectsize)';
+const CHECKED_RE = /^([a-z]+) (\d{1,15})\n$/;
+/** The most bytes of a one-line git answer (a type and a size, or an id). */
+const LINE_MAX = 4096;
+
+/**
+ * A ref side by the blob id the diff named (later_diff_blob_ids): a commit after the diff does not change it. One batch
+ * check gives the type and the size, so an id that is not a blob is refused and a blob over the limit is refused with
+ * its size; neither is read. Then `git cat-file blob`, bounded as `git show` is. An id git does not have is `not-in-ref`.
+ */
+const readBlob = async (cwd: string, ref: string, relPath: string, id: string): Promise<TSide> => {
+  try {
+    // A fixed ref (a full commit id, as the history view sends) names one blob at the path: the id must be that one
+    // (#222 r1 (4)); a path the ref does not hold is git's "does not exist in", so not-in-ref. A symbolic ref (HEAD) is
+    // not checked: it may have moved since the diff, which is why the id is read.
+    if (FULL_ID_RE.test(ref)) {
+      const { stdout: named } = await execFile('git', ['-C', cwd, 'rev-parse', `${ref}:${relPath}`], { timeout: CMD_TIMEOUT, env: GIT_ENV });
+      if (named !== `${id}\n`) return NOT_A_BLOB;
+    }
+    const { stdout: checkOut } = await agentSide().exec({
+      file: 'git', args: ['-C', cwd, 'cat-file', BATCH_CHECK], input: `${id}\n`, env: GIT_ENV, timeoutMs: CMD_TIMEOUT, maxBuffer: LINE_MAX,
+    });
+    const check = String(checkOut);
+    if (check === `${id} missing\n`) return failed('not-in-ref');
+    const checked = CHECKED_RE.exec(check);
+    if (!checked) return failed('git-failed');
+    if (checked[1] !== 'blob') return NOT_A_BLOB;
+    if (Number(checked[2]) > MAX_BYTES) return tooLarge(Number(checked[2]));
+    const { stdout } = await execFile(
+      'git',
+      ['-C', cwd, 'cat-file', 'blob', id],
+      { timeout: CMD_TIMEOUT, maxBuffer: MAX_BYTES + 1024, encoding: 'buffer', env: GIT_ENV },
+    );
+    return fromBuffer(stdout);
+  } catch (error) {
+    return gitShowFailure(error);
+  }
+};
+
+/**
+ * The filtered compare, for a file whose raw bytes are not the blob (later_diff_blob_ids, the lead's (3)): git hashes the
+ * same bytes, given on stdin through the agent side, so the file is never opened a second time and the compare is of the
+ * text shown. `--path` applies the repo's clean filters for that path, as `git diff` does for a file whose blob is clean
+ * (an eol rule is no change). Null: shown. A request that does not fit one runner frame is not made, and the side reads
+ * as without ids (#222 r1 (2)): never a failure that a Retry cannot help.
+ */
+const filteredVerdict = async (top: string, relPath: string, bytes: Buffer, blob: string): Promise<ISideResult | null> => {
+  const request = {
+    file: 'git',
+    args: ['-C', top, 'hash-object', '--stdin', `--path=${relPath}`],
+    input: bytes,
+    env: GIT_ENV,
+    timeoutMs: CMD_TIMEOUT,
+    maxBuffer: LINE_MAX,
+  };
+  if (bytes.length > FILTERED_HASH_MAX_BYTES || !execRequestFits(request)) return null;
+  try {
+    const { stdout } = await agentSide().exec(request);
+    const out = String(stdout);
+    const id = out.endsWith('\n') ? out.slice(0, -1) : out;
+    if (!FULL_ID_RE.test(id)) return failed('git-failed');
+    return id === blob ? null : failed('changed-since-diff');
+  } catch (error) {
+    return gitShowFailure(error);
+  }
+};
+
 /** The reason key of a refusal of the read rule; any other refusal is the rule's own (outside the root). */
 const REFUSAL_REASONS: Partial<Record<TConfineRefusal, TFileContentReason>> = {
   'not-a-file': 'refused-not-file',
@@ -153,11 +265,11 @@ const isInsideOrSame = (root: string, target: string): boolean =>
  * A link in the last part, shown as its text, which is what git stores for it (review r1 F6). Its folder must be inside
  * the root on real paths, as the agents' user resolves them.
  */
-const readLinkText = async (root: string, resolved: string): Promise<ISideResult> => {
+const readLinkBytes = async (root: string, resolved: string): Promise<Buffer | ISideResult> => {
   const files = agentSide().files;
   const [realRoot, realDir] = await Promise.all([files.realpath(root), files.realpath(dirname(resolved))]);
   if (!isInsideOrSame(realRoot, realDir)) return failed('refused-link-out');
-  return fromBuffer(Buffer.from(await files.readlink(resolved), 'utf-8'));
+  return Buffer.from(await files.readlink(resolved), 'utf-8');
 };
 
 /**
@@ -167,7 +279,7 @@ const readLinkText = async (root: string, resolved: string): Promise<ISideResult
  * reads the same pinned file and must see the same size and mtime, with bytes, so the text is one version of the file
  * (as the pulse's whole read, #204 r1 (2)). At most two 512 KiB tails.
  */
-const readFileText = async (root: string, resolved: string): Promise<ISideResult> => {
+const readFileBytes = async (root: string, resolved: string): Promise<Buffer | ISideResult> => {
   const source = agentFileSource(resolved, { within: root });
   const first = await source.tail(0, Math.min(AGENT_TAIL_MAX_BYTES, MAX_BYTES + 1));
   if (first.size > MAX_BYTES) return tooLarge(first.size);
@@ -179,7 +291,7 @@ const readFileText = async (root: string, resolved: string): Promise<ISideResult
     parts.push(next.data);
     end = next.end;
   }
-  return fromBuffer(Buffer.concat(parts));
+  return Buffer.concat(parts);
 };
 
 /**
@@ -218,23 +330,67 @@ const worktreeRoot = async (cwd: string): Promise<TWorktreeRoot> => {
 
 /**
  * The worktree side: the file under the worktree root, read by the agents' user through the agent side (S5b2-2d part
- * 7c-3), so a link cannot lead out (S10). A file that is there and cannot be read gives its reason, never ''.
+ * 7c-3), so a link cannot lead out (S10). A file that is there and cannot be read gives its reason, never ''. With the
+ * blob id the diff named, the bytes of that one read are shown only when they are that blob (later_diff_blob_ids): their
+ * raw hash first (git keeps a blob's CRLF as it is, so a raw match is the blob whatever the filters say, #222 r1 (1)),
+ * then, for a file, git's filtered hash. A link's text is stored as it is: no raw match is a change.
  */
-const readFromWorktree = async (where: TWorktreeRoot, relPath: string): Promise<ISideResult> => {
+const readFromWorktree = async (where: TWorktreeRoot, relPath: string, blob: IBlobId | null): Promise<ISideResult> => {
   if ('failure' in where) return where.failure;
   const resolved = resolve(where.top, relPath);
   if (!isInsideOrSame(where.root, resolved)) return failed(where.wide ? 'refused-wide-repo' : 'refused-outside');
+  let bytes: Buffer;
+  let link: boolean;
   try {
     const info = await agentSide().files.stat(resolved, { follow: false });
-    return info.kind === 'symlink' ? await readLinkText(where.root, resolved) : await readFileText(where.root, resolved);
+    link = info.kind === 'symlink';
+    const read = link ? await readLinkBytes(where.root, resolved) : await readFileBytes(where.root, resolved);
+    if (!Buffer.isBuffer(read)) return read;
+    bytes = read;
   } catch (error) {
     return worktreeFailure(error);
   }
+  const side = fromBuffer(bytes);
+  // A side that is not shown (over the limit, binary) is not compared: its text never reaches the face.
+  if (blob === null || side.unavailable !== null || side.binary) return side;
+  if (rawBlobId(bytes, blob.alg) === blob.id) return side;
+  if (link) return failed('changed-since-diff');
+  return (await filteredVerdict(where.top, relPath, bytes, blob.id)) ?? side;
 };
 
-const loadSide = (cwd: string, where: () => Promise<TWorktreeRoot>, ref: string, relPath: string | null): Promise<ISideResult> => {
-  if (!relPath) return Promise.resolve(EMPTY_SIDE);
-  return ref === WORKTREE ? where().then((root) => readFromWorktree(root, relPath)) : readFromRef(cwd, ref, relPath);
+/**
+ * One side. The path rule runs first, as before the ids: a side with no path (or one the rule refused) is no side, and its
+ * id is never looked up. The all-zero id is no such side. A side with an id reads by it; one without reads as before.
+ */
+const loadSide = (
+  cwd: string,
+  where: () => Promise<TWorktreeRoot>,
+  ref: string,
+  relPath: string | null,
+  blob: TBlobParam,
+  idAlg: TIdAlg | ISideResult | null,
+): Promise<TSide> => {
+  if (!relPath || blob.kind === 'zero') return Promise.resolve(EMPTY_SIDE);
+  if (blob.kind === 'none') return ref === WORKTREE ? where().then((root) => readFromWorktree(root, relPath, null)) : readFromRef(cwd, ref, relPath);
+  // A side with an id has its hash: the repo's object format was read, or the side is unavailable with its reason.
+  if (idAlg === null || typeof idAlg !== 'string') return Promise.resolve(idAlg ?? failed('git-failed'));
+  const { id } = blob;
+  if (ref === WORKTREE) return where().then((root) => readFromWorktree(root, relPath, { id, alg: idAlg }));
+  return readBlob(cwd, ref, relPath, id);
+};
+
+/**
+ * The id length of the repo's object format (40 for SHA-1, 64 for SHA-256), read only when a side has an id. A length
+ * that cannot be read leaves those sides unavailable: an id is never read by guess.
+ */
+const readIdAlg = async (cwd: string): Promise<TIdAlg | ISideResult> => {
+  try {
+    const { stdout } = await execFile('git', ['-C', cwd, 'rev-parse', '--show-object-format'], { timeout: CMD_TIMEOUT, env: GIT_ENV });
+    const format = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
+    return idLengthOf(format) === null ? failed('git-failed') : format as TIdAlg;
+  } catch (error) {
+    return gitShowFailure(error);
+  }
 };
 
 /** One read of the worktree root per request, and only when a side reads the worktree. */
@@ -263,6 +419,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!oldRef || !newRef) return refuse(res, 400, 'bad-request', 'Invalid ref');
   if (!oldPath && !newPath) return refuse(res, 400, 'bad-request', 'oldPath or newPath required');
 
+  // The blob ids are client input (later_diff_blob_ids, the lead's (1)): full lower-case hex, one value per side. A side
+  // with no path keeps no id: the path rule decides first.
+  const oldParam = blobParam(req.query.oldBlob);
+  const newParam = blobParam(req.query.newBlob);
+  if (!oldParam || !newParam) return refuse(res, 400, 'bad-request', 'Invalid blob id');
+  const oldBlob = oldPath ? oldParam : NO_BLOB;
+  const newBlob = newPath ? newParam : NO_BLOB;
+
   if (!(await hasSession(session))) return refuse(res, 404, 'session-not-found', 'Session not found');
 
   const cwd = await getSessionCwd(session);
@@ -270,10 +434,17 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
   const where = onceRoot(cwd);
   try {
+    // An id must be of the repo's own length; the length is read once, and only when a side has an id.
+    const ids = [oldBlob, newBlob].flatMap((blob) => (blob.kind === 'id' ? [blob.id] : []));
+    const idAlg = ids.length > 0 ? await readIdAlg(cwd) : null;
+    if (typeof idAlg === 'string' && ids.some((id) => id.length !== idLengthOf(idAlg))) {
+      return refuse(res, 400, 'bad-request', 'Invalid blob id');
+    }
     const [oldSide, newSide] = await Promise.all([
-      loadSide(cwd, where, oldRef, oldPath),
-      loadSide(cwd, where, newRef, newPath),
+      loadSide(cwd, where, oldRef, oldPath, oldBlob, idAlg),
+      loadSide(cwd, where, newRef, newPath, newBlob, idAlg),
     ]);
+    if (oldSide === NOT_A_BLOB || newSide === NOT_A_BLOB) return refuse(res, 400, 'bad-request', 'Not a blob id');
 
     const truncated = oldSide.truncated || newSide.truncated;
     const binary = oldSide.binary || newSide.binary;
