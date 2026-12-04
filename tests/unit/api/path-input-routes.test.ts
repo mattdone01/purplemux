@@ -12,7 +12,7 @@ const API_ROOT = path.join(__dirname, '..', '..', '..', 'src', 'pages', 'api');
 const ALLOWED: Record<string, string> = {
   'cli/tabs/index.ts': 'cwd: checkCwd (any directory, by design); handoff: handoffRefusal (handoff-path.ts)',
   'cli/workspaces.ts': 'directories: absolute by design, the owner picks any directory (PR Decision 6)',
-  'layout/file-content.ts': 'oldPath/newPath: sanitizeRepoPath, then agentFileSource within the session cwd, or for a link the agent side\'s realpath of its folder',
+  'layout/file-content.ts': 'oldPath/newPath: sanitizeRepoPath, then agentFileSource within the repo top the agent side names (the session cwd when the top is the agents\' home or /), or for a link the agent side\'s realpath of its folder',
   'status/statusline.ts': 'project_dir: readProjectStatusLineCommand (each settings file read with a workspace directory as its rule root)',
 };
 
