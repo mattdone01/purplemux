@@ -145,6 +145,21 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
     expect(execFile).toHaveBeenCalledWith('pgrep', ['-P', String(process.pid)], expect.objectContaining({ env: expect.any(Object) }), expect.any(Function));
   });
 
+  it('S5b2-2b: a children read the agent side cannot make is null (never "none"), and getChildPids uses pgrep', async () => {
+    const execFile = mockNoChildrenFiles('41\n42\n');
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const local = (await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE;
+    const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
+    setAgentSide({ ...local, proc: refused });
+    const { getChildPids, getProcessArgv, getProcessCwd, readProcChildren } = await import('@/lib/process-utils');
+
+    expect(await readProcChildren(process.pid)).toBeNull();
+    expect(await getChildPids(process.pid)).toEqual([41, 42]);
+    expect(execFile).toHaveBeenCalled();
+    expect(await getProcessCwd(process.pid)).toBeNull();
+    expect(await getProcessArgv(process.pid)).toBeNull();
+  });
+
   it('getDescendantPids (tmux) uses pgrep for the frontier', async () => {
     const execFile = mockNoChildrenFiles('');
     await useFreshLocalSide();

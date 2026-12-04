@@ -23,6 +23,10 @@ import type {
   IAgentExecResult,
   IAgentDirEntry,
   IAgentFiles,
+  IAgentProc,
+  IAgentProcFindRequest,
+  IAgentProcMatch,
+  IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
   IAgentPty,
@@ -616,6 +620,10 @@ const tailNotYet = (): Promise<never> =>
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
   private connection: RunnerConnection | null = null;
+  private resolveLive: () => void = () => {};
+  private readonly firstLive = new Promise<void>((resolve) => {
+    this.resolveLive = resolve;
+  });
   private readonly attachListeners = new Set<() => void>();
 
   constructor(private readonly log: TRunnerLog = () => {}) {}
@@ -656,6 +664,7 @@ export class RunnerAgentSide implements IAgentSide {
    */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
+    this.resolveLive();
     this.watches.attach(connection);
     for (const listener of [...this.attachListeners]) {
       try {
@@ -675,6 +684,15 @@ export class RunnerAgentSide implements IAgentSide {
     const own = () => listener();
     this.attachListeners.add(own);
     return () => { this.attachListeners.delete(own); };
+  }
+
+  /** Resolves at the first attach, that is after the first runner's hello: the boot waits on it (S5f). */
+  whenLive(): Promise<void> {
+    return this.firstLive;
+  }
+
+  isLive(): boolean {
+    return this.live !== null;
   }
 
   /** Drops `connection` if it is the live one; its watches wait for the next runner. */
@@ -707,6 +725,15 @@ export class RunnerAgentSide implements IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty {
     const live = this.live;
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
+  }
+
+  /** Process reads through the runner come in a later part: until then each call rejects, and none reads a local /proc. */
+  proc(_request: IAgentProcRequest): Promise<IAgentProc> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
+  }
+
+  procFind(_request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
   }
 
   /**

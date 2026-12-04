@@ -5,6 +5,7 @@ import path from 'path';
 import { AutomatedPromptDispatcher, type IAutomatedPromptDispatcherDeps } from '@/lib/automated-prompt-dispatcher';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab, TPanelType } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const workspaceStore = vi.hoisted(() => ({ getWorkspaceByIdCached: vi.fn(), getWorkspacesCached: vi.fn() }));
@@ -105,7 +106,7 @@ describe('API-error turn ends (story 26, ADR-0018 amendment)', () => {
     liveness.statusForTab.mockResolvedValue({ probes: [], backgroundJobs: [] });
   });
   afterEach(async () => {
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   it('queues exactly one resume to the worker and nudges no one (the recorded W4 stop)', async () => {
@@ -446,7 +447,7 @@ describe('auth failures, rate limits and fleet outage mode', () => {
     liveness.statusForTab.mockResolvedValue({ probes: [], backgroundJobs: [] });
   });
   afterEach(async () => {
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   const failedTurn = (code: string, text: string, uuid: string) => [

@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as pty from 'node-pty';
 import { StringDecoder } from 'string_decoder';
 import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
+import { LOCAL_PROC } from '@/lib/agent-side/local-proc';
 import { localSignal, localWatch } from '@/lib/agent-side/local-watch';
 import { childEnv } from '@/lib/child-env';
 import { agentCwdOf, agentEnvOf, agentHomeCwd } from '@/lib/agent-side/env';
@@ -230,10 +231,13 @@ const ptyOf = (request: IAgentPtyRequest): IAgentPty => {
 
 export const LOCAL_AGENT_SIDE: IAgentSide = {
   kind: 'local',
+  isLive: () => true,
   exec,
   process: processOf,
   pty: ptyOf,
   files: LOCAL_AGENT_FILES,
   watch: localWatch,
   signal: localSignal,
+  proc: LOCAL_PROC.proc,
+  procFind: LOCAL_PROC.procFind,
 };
