@@ -21,6 +21,7 @@
   "resumeBlocked": "Another process is running in the terminal",
   "resumeBlockedProcess": "Currently running process: {name}",
   "resumeFailed": "Unable to resume session",
+  "agentSwitchReadFailed": "The agent session could not be read, so the agent was not restarted.",
   "addFailed": "Failed to add",
   "removeFailed": "Failed to remove",
   "openNewTab": "Open new tab",

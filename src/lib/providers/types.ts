@@ -1,3 +1,4 @@
+import type { TAgentRunState } from '@/lib/agent-run-state';
 import type { IPreflightUnread } from '@/types/preflight';
 import type { ISessionInfo } from '@/types/timeline';
 import type { ITab, TPanelType, IWorkspace, TTabRole } from '@/types/terminal';
@@ -218,6 +219,8 @@ export interface IAgentProvider {
 
   detectActiveSession(panePid: number, childPids?: number[], options?: IAgentSessionDetectionOptions): Promise<ISessionInfo>;
   isAgentRunning(panePid: number, childPids?: number[]): Promise<boolean>;
+  /** `isAgentRunning` with the third answer: `unknown` when the process arguments could not be read. */
+  agentRunState(panePid: number, childPids?: number[]): Promise<TAgentRunState>;
   watchSessions(
     panePid: number,
     onChange: (info: ISessionInfo) => void,

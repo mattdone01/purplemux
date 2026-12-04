@@ -1,7 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getSessionPanePid, hasSession } from '@/lib/tmux';
-import { getChildPids } from '@/lib/process-utils';
+import { readChildPids } from '@/lib/process-utils';
 import { listProviders } from '@/lib/providers';
+import { READ_FAILED } from '@/lib/timeline-read-failure';
+
+// S5b2-2d: what the server could not read is unknown, never "not running" and never "no session": a client that read
+// either would act on a running session (#188 r1 (1), r2 (1)).
+const UNKNOWN = { error: READ_FAILED, code: 'unreadable' } as const;
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method !== 'GET') {
@@ -26,11 +31,18 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(200).json({ running: false, checkedAt, sessionId: null });
   }
 
-  const childPids = await getChildPids(panePid);
+  const childPids = await readChildPids(panePid);
+  if (!childPids) return res.status(503).json(UNKNOWN);
+
+  // An agent known to run answers, whatever the others say. Without one, a single unknown makes the pane unknown.
+  let unknown = false;
   for (const provider of listProviders()) {
-    if (!await provider.isAgentRunning(panePid, childPids)) continue;
+    const state = await provider.agentRunState(panePid, childPids);
+    if (state === 'unknown') unknown = true;
+    if (state !== 'running') continue;
 
     const info = await provider.detectActiveSession(panePid, childPids);
+    if (info.status === 'unknown') return res.status(503).json(UNKNOWN);
     return res.status(200).json({
       running: true,
       checkedAt,
@@ -42,6 +54,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     });
   }
 
+  if (unknown) return res.status(503).json(UNKNOWN);
   return res.status(200).json({ running: false, checkedAt, sessionId: null });
 };
 

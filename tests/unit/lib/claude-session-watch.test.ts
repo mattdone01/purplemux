@@ -17,7 +17,7 @@ vi.mock('os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('os')>();
   return { ...actual, default: { ...actual, homedir: () => home }, homedir: () => home };
 });
-vi.mock('@/lib/workspace-home', () => ({ listWorkspaceClaudeHomes: async () => [workspaceHome] }));
+vi.mock('@/lib/workspace-home', () => ({ listWorkspaceClaudeHomesOrFail: async () => [workspaceHome] }));
 vi.mock('@/lib/process-utils', () => ({
   getChildPids: async () => [],
   getProcessArgs: async () => null,

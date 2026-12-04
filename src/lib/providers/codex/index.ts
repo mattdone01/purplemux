@@ -14,6 +14,7 @@ import { readCodexRuntimeSnapshot } from '@/lib/providers/codex/runtime-snapshot
 import { readCodexSessionHistoryStats } from '@/lib/providers/codex/session-history-stats';
 import {
   detectActiveSession as detectCodexSession,
+  codexRunState,
   isCodexRunning,
   watchSessionsDir,
 } from '@/lib/providers/codex/session-detection';
@@ -352,6 +353,7 @@ export const codexProvider: IAgentProvider = {
 
   detectActiveSession: (panePid, childPids, options) => detectCodexSession(panePid, childPids, options),
   isAgentRunning: (panePid, childPids) => isCodexRunning(panePid, childPids),
+  agentRunState: (panePid, childPids) => codexRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchSessionsDir(panePid, onChange, options),
 
   buildLaunchCommand: ({ workspaceId, model, effort }) =>

@@ -8,6 +8,7 @@ import { loginFields } from '@/types/preflight';
 import { readGrokRuntimeSnapshot, readGrokSessionHistoryStats } from '@/lib/providers/grok/runtime-snapshot';
 import {
   detectActiveSession as detectGrokSession,
+  grokRunState,
   isGrokRunning,
   watchSessions as watchGrokSessions,
 } from '@/lib/providers/grok/session-detection';
@@ -109,6 +110,7 @@ export const grokProvider: IAgentProvider = {
 
   detectActiveSession: (panePid, childPids, options) => detectGrokSession(panePid, childPids, options),
   isAgentRunning: (panePid, childPids) => isGrokRunning(panePid, childPids),
+  agentRunState: (panePid, childPids) => grokRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchGrokSessions(panePid, onChange, options),
 
   buildLaunchCommand: ({ model, effort } = {}) => composeGrokLaunchCommand(undefined, { model, effort }),
