@@ -1,6 +1,8 @@
-import { constants as fsConstants } from 'fs';
-import fsp from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
+import { AGENT_TAIL_MAX_BYTES, type IAgentFiles } from '@/lib/agent-side/types';
+import { isPathConfinementError } from '@/lib/confine';
+import { agentTreeReadRule } from '@/lib/path-validation';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
 import { createLogger } from '@/lib/logger';
 
@@ -314,39 +316,64 @@ export const recordEndsNeedsOwner = (text: string): { ok: boolean; lastLine: str
 
 const shown = (line: string): string => (line.length > RECORD_LINE_SHOWN ? `${line.slice(0, RECORD_LINE_SHOWN - 1)}…` : line);
 
-export interface IPartyRecordIo {
-  lstat: (p: string) => Promise<{ isFile: () => boolean; isSymbolicLink: () => boolean; size: number }>;
-  realpath: (p: string) => Promise<string>;
-  readFile: (p: string) => Promise<string>;
-}
-
-const nodeIo: IPartyRecordIo = {
-  lstat: (p) => fsp.lstat(p),
-  realpath: (p) => fsp.realpath(p),
-  // O_NOFOLLOW: a record swapped for a link after the real-path check is refused (ELOOP), not followed.
-  readFile: (p) => fsp.readFile(p, { encoding: 'utf8', flag: fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW }),
-};
+/**
+ * The reads of a party record: an agent writes it (the /party skill), so the agent side reads it (S5b2-2d). `stat` with
+ * no follow names a link or a folder; each `tail` opens without following a link in the last part, judges the OPENED
+ * file's real path against the records root's, and reads only the file it pinned.
+ */
+export type IPartyRecordIo = Pick<IAgentFiles, 'stat' | 'tail'>;
 
 const inside = (root: string, file: string): boolean => file.startsWith(`${root}${path.sep}`);
+
+/** The record's bytes, at most PARTY_RECORD_MAX_BYTES, all from the one file the first tail pinned; null past the bound. */
+/** The record changed between two of its tails: the parts are not one version of the file (#185 r1 (1)). */
+class RecordChangedError extends Error {}
+
+const readRecordBytes = async (record: string, recordsRoot: string, io: IPartyRecordIo): Promise<Buffer | null> => {
+  const rule = agentTreeReadRule(recordsRoot);
+  const first = await io.tail(record, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
+  if (first.size > PARTY_RECORD_MAX_BYTES) return null;
+  const parts = [first.data];
+  let { end } = first;
+  while (end < first.size) {
+    const next = await io.tail(record, { offset: end, maxBytes: AGENT_TAIL_MAX_BYTES, rule, expect: first.pin });
+    // The same file (the pin) can still be truncated or written in place between tails: then its size or its mtime
+    // moves, or a tail before the first size reads nothing. The record is judged on one version or not at all.
+    if (next.size !== first.size || next.mtimeMs !== first.mtimeMs || next.data.length === 0) throw new RecordChangedError();
+    parts.push(next.data);
+    end = next.end;
+  }
+  return Buffer.concat(parts);
+};
 
 /**
  * Read a party record (review r1, finding 3): an absolute `.md` path under the records root, not a symbolic link,
  * whose real path stays under the root's real path, at most 1 MiB. A path outside the root is refused before any read,
- * and its refusal shows no file content. Never throws: a refused or failed read is a verdict that says why.
+ * and its refusal shows no file content. Never throws: a refused or failed read is a verdict that says why. The agent
+ * side reads it (S5b2-2d); a read it refuses or cannot make is never taken for a record.
  */
-export const readPartyRecord = async (record: string, recordsRoot: string | null, io: IPartyRecordIo = nodeIo): Promise<IPartyRecordVerdict> => {
+export const readPartyRecord = async (record: string, recordsRoot: string | null, io: IPartyRecordIo = agentSide().files): Promise<IPartyRecordVerdict> => {
   if (!recordsRoot) return { ok: false, measured: `no records root is set (${RECORDS_ROOT_KEY})` };
   if (!path.isAbsolute(record) || path.normalize(record) !== record) return { ok: false, measured: 'not an absolute, normalized path' };
   if (!inside(recordsRoot, record)) return { ok: false, measured: `outside the records root ${recordsRoot}` };
   if (path.extname(record).toLowerCase() !== '.md') return { ok: false, measured: 'not a .md file' };
   try {
-    const stat = await io.lstat(record);
-    if (stat.isSymbolicLink()) return { ok: false, measured: 'a symbolic link, not a record' };
-    if (!stat.isFile()) return { ok: false, measured: 'not a regular file' };
+    const stat = await io.stat(record, { follow: false });
+    if (stat.kind === 'symlink') return { ok: false, measured: 'a symbolic link, not a record' };
+    if (stat.kind !== 'file') return { ok: false, measured: 'not a regular file' };
     if (stat.size > PARTY_RECORD_MAX_BYTES) return { ok: false, measured: `${stat.size} bytes, over ${PARTY_RECORD_MAX_BYTES}` };
-    const [realRoot, realRecord] = await Promise.all([io.realpath(recordsRoot), io.realpath(record)]);
-    if (!inside(realRoot, realRecord)) return { ok: false, measured: `outside the records root ${recordsRoot} once its links are resolved` };
-    const { ok, lastLine } = recordEndsNeedsOwner(await io.readFile(realRecord));
+    let bytes: Buffer | null;
+    try {
+      bytes = await readRecordBytes(record, recordsRoot, io);
+    } catch (err) {
+      // The tail's rule refused the opened file: a linked folder that leads out of the root, or a record swapped for a
+      // link after the stat.
+      if (isPathConfinementError(err)) return { ok: false, measured: `outside the records root ${recordsRoot} once its links are resolved` };
+      if (err instanceof RecordChangedError) return { ok: false, measured: 'changed while read' };
+      throw err;
+    }
+    if (bytes === null) return { ok: false, measured: `over ${PARTY_RECORD_MAX_BYTES} bytes once read` };
+    const { ok, lastLine } = recordEndsNeedsOwner(bytes.toString('utf8'));
     if (!lastLine) return { ok: false, measured: 'the record is empty' };
     return { ok, measured: ok ? `last line "${shown(lastLine)}"` : `last line "${shown(lastLine)}" is not the marker` };
   } catch (err) {
