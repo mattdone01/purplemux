@@ -215,6 +215,87 @@ describe('deploy announcer', () => {
     expect(await code(svc.withdraw(ADMIN, 'd-nosuchone'))).toBe('deploy-not-found');
   });
 
+  describe('withdraw --no-restart: the tabs already told get one closing line (later_deploy_withdraw_notice)', () => {
+    it('withdraws the waiting notices, then tells only the delivered ones, with the verdict; the detail is never typed', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      f.inbox.set('i-item1', { id: 'i-item1', state: 'delivered' } as IInboxItem);
+      f.inbox.set('i-item2', { id: 'i-item2', state: 'held' } as IInboxItem);
+      const answer = await svc.withdraw(ADMIN, a.id, { verdict: 'refused', detail: 'refused (BACKUP-FAILED)\n' });
+      expect(answer).toEqual({ id: a.id, withdrawn: 2, told: 1 });
+      const closing = f.sent.slice(3);
+      expect(closing.map((c) => [c.targetWorkspaceId, c.targetTabId, c.dedupeKey])).toEqual([['ws-a', 'tab-a1', `deploy-${a.id}-withdrawn`]]);
+      expect(closing[0].fields).toEqual({ event: 'withdrawn', deployId: a.id, restartAt: a.restartAt, verdict: 'refused' });
+      expect(closing[0].line).toBe(`[purplemux deploy ${a.id}] deploy withdrawn, no restart (verdict: refused) — the restart announced for `
+        + `~2026-09-26T12:05:00Z will not happen; purplemux keeps running; details: purplemux deploy status ${a.id}`);
+      expect(closing[0].line).not.toContain('BACKUP');
+      // the end is on the record, and status shows it with the detail
+      expect((await svc.status(ADMIN, a.id)).noRestart).toEqual({ verdict: 'refused', detail: 'refused (BACKUP-FAILED)', at: T0, told: 1 });
+    });
+
+    it('a notice delivered between the withdraw and the read is told; a dropped or pruned one is not', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      f.inbox.set('i-item2', { id: 'i-item2', state: 'dropped' } as IInboxItem);
+      f.inbox.delete('i-item3');
+      const realWithdraw = f.deps().withdraw;
+      const racing = new DeployAnnouncer({
+        ...f.deps(),
+        withdraw: async (itemId, reason) => {
+          // the dispatcher types the notice to tab-a1 before its withdrawal lands
+          if (itemId === 'i-item1') {
+            f.inbox.set(itemId, { id: itemId, state: 'delivered' } as IInboxItem);
+            return false;
+          }
+          return realWithdraw(itemId, reason);
+        },
+      });
+      expect(await racing.withdraw(ADMIN, a.id, { verdict: 'quiet-timeout' })).toEqual({ id: a.id, withdrawn: 0, told: 1 });
+      expect(f.sent.slice(3).map((c) => c.targetTabId)).toEqual(['tab-a1']);
+      expect(f.store.announcements[0].noRestart).toMatchObject({ verdict: 'quiet-timeout', detail: null, told: 1 });
+    });
+
+    it('tells once: a second no-restart withdraw sends nothing and answers the first count', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      f.inbox.set('i-item1', { id: 'i-item1', state: 'delivered' } as IInboxItem);
+      f.inbox.set('i-item3', { id: 'i-item3', state: 'delivered' } as IInboxItem);
+      expect(await svc.withdraw(ADMIN, a.id, { verdict: 'interrupted' })).toEqual({ id: a.id, withdrawn: 1, told: 2 });
+      f.now += 60_000;
+      expect(await svc.withdraw(ADMIN, a.id, { verdict: 'refused', detail: 'other' })).toEqual({ id: a.id, withdrawn: 0, told: 2 });
+      expect(f.sent).toHaveLength(5);
+      expect(f.store.announcements[0].noRestart).toEqual({ verdict: 'interrupted', detail: null, at: T0, told: 2 });
+    });
+
+    it('no tab delivered: nothing sent, told 0 on the record; a plain withdraw has no told and no record', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      expect(await svc.withdraw(ADMIN, a.id)).toEqual({ id: a.id, withdrawn: 3 });
+      expect(f.store.announcements[0].noRestart).toBeUndefined();
+      expect(await svc.withdraw(ADMIN, a.id, { verdict: 'lease-held' })).toEqual({ id: a.id, withdrawn: 0, told: 0 });
+      expect(f.sent).toHaveLength(3);
+      expect(f.store.announcements[0].noRestart).toMatchObject({ verdict: 'lease-held', told: 0 });
+    });
+
+    it('refuses a verdict outside the enum, a detail that is no text, and a caller that is not the announcer', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      f.inbox.set('i-item1', { id: 'i-item1', state: 'delivered' } as IInboxItem);
+      for (const bad of [{ verdict: 'deployed' }, { verdict: 'Refused' }, { detail: 'x' }, 'refused', [], { verdict: 'refused', detail: 3 }, { verdict: 'refused', detail: 'x'.repeat(121) }]) {
+        expect(await code(svc.withdraw(ADMIN, a.id, bad)), JSON.stringify(bad)).toBe('deploy-invalid');
+      }
+      expect(await code(svc.withdraw(caller('ws-a', 'tab-a1'), a.id, { verdict: 'refused' }))).toBe('forbidden');
+      // a refused call withdrew nothing and told no tab
+      expect([...f.inbox.values()].map((i) => i.state)).toEqual(['delivered', 'queued', 'queued']);
+      expect(f.sent).toHaveLength(3);
+      expect(f.store.announcements[0].noRestart).toBeUndefined();
+    });
+
+    it('a failed closing line records no end: a retry tells again', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      f.inbox.set('i-item1', { id: 'i-item1', state: 'delivered' } as IInboxItem);
+      const failing = new DeployAnnouncer({ ...f.deps(), enqueue: async () => { throw new Error('inbox full'); } });
+      await expect(failing.withdraw(ADMIN, a.id, { verdict: 'refused' })).rejects.toThrow('inbox full');
+      expect(f.store.announcements[0].noRestart).toBeUndefined();
+      expect(await svc.withdraw(ADMIN, a.id, { verdict: 'refused' })).toMatchObject({ told: 1 });
+    });
+  });
+
   it('counts only withdrawals when delivery completes after a status snapshot', async () => {
     const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
     const before = await svc.status(ADMIN, a.id);

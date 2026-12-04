@@ -1748,7 +1748,8 @@ const cmdConfig = async (args) => {
 
 // Deploy announce (story 13, ADR-0017): the one broadcast path. The reason is
 // stored and shown by `deploy status`; recipients get the inbox's fixed line.
-const DEPLOY_USAGE = 'usage: deploy announce --in MINUTES --reason TEXT [--except-tab TAB_ID]... [--json] | deploy status ID [--json] | deploy withdraw ID';
+const DEPLOY_USAGE = 'usage: deploy announce --in MINUTES --reason TEXT [--except-tab TAB_ID]... [--json] | deploy status ID [--json] | deploy withdraw ID [--no-restart refused|quiet-timeout|lease-held|interrupted [--detail TEXT]]';
+const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted'];
 
 const flagValues = (args, name) => {
   const values = [];
@@ -1765,7 +1766,7 @@ const flagValues = (args, name) => {
 const cmdDeploy = async (args) => {
   const sub = args[0];
   const rest = args.slice(1);
-  const positional = stripBooleanFlags(stripFlags(rest, ['--in', '--reason', '--except-tab']), ['--json']);
+  const positional = stripBooleanFlags(stripFlags(rest, ['--in', '--reason', '--except-tab', '--no-restart', '--detail']), ['--json']);
   switch (sub) {
     case 'announce': {
       if (positional.length) die(DEPLOY_USAGE);
@@ -1793,12 +1794,26 @@ const cmdDeploy = async (args) => {
       for (const r of body.recipients) {
         process.stdout.write(`  ${r.workspaceId}/${r.tabId}  ${r.state}  cliState=${r.cliState ?? '-'}  ${r.reasons.join(', ')}\n`);
       }
+      if (body.noRestart) {
+        const end = body.noRestart;
+        process.stdout.write(`WITHDRAWN no restart at ${new Date(end.at).toISOString()} verdict=${end.verdict} told=${end.told}${end.detail ? ` detail: ${end.detail}` : ''}\n`);
+      }
       return;
     }
     case 'withdraw': {
       if (positional.length !== 1) die(DEPLOY_USAGE);
+      const verdict = flagValue(rest, '--no-restart');
+      const detail = flagValue(rest, '--detail');
+      if (verdict !== null && !DEPLOY_NO_RESTART_VERDICTS.includes(verdict)) die(`--no-restart takes one of ${DEPLOY_NO_RESTART_VERDICTS.join(', ')}`);
+      if (detail !== null && verdict === null) die('--detail goes with --no-restart');
       requireEnv();
-      const { body } = await api('POST', '/api/cli/deploy/withdraw', { id: positional[0] });
+      const noRestart = verdict === null ? {} : { noRestart: { verdict, ...(detail === null ? {} : { detail }) } };
+      const { body } = await api('POST', '/api/cli/deploy/withdraw', { id: positional[0], ...noRestart });
+      // An older server ignores noRestart and tells no tab: refuse, never report a closing line that was not sent.
+      if (verdict !== null && !Number.isInteger(body.told)) {
+        fail('routes-absent', `the server predates the no-restart line: its withdraw answer carries no told count (expected one); `
+          + `the waiting notices are withdrawn (${body.withdrawn}), and no tab was told the deploy ended without a restart`);
+      }
       return out(body);
     }
     default:
@@ -5177,8 +5192,13 @@ Commands:
                                            restarts in 1-60 min (admin token or the deploy:purplemux holder; else
                                            exit 3). Only a fixed inbox line is typed; the reason is shown by status
   deploy status ID [--json]                The reason and, per recipient, delivery state and cliState (7 unknown)
-  deploy withdraw ID                       Take back the notices still waiting once the deploy is over (announcer
-                                           authority); deploy-live.sh does this when it finishes
+  deploy withdraw ID [--no-restart VERDICT [--detail TEXT]]
+                                           Take back the notices still waiting once the deploy is over (announcer
+                                           authority); deploy-live.sh does this when it finishes. --no-restart
+                                           (refused|quiet-timeout|lease-held|interrupted): the deploy ended with no
+                                           restart, so each tab whose notice was delivered gets one closing line with
+                                           that verdict (once per deploy); --detail is shown by status, never typed.
+                                           A server that predates it exits 6 routes-absent
   watch pr OWNER/REPO#N --until merged|closed|head-moved|checks-settled [--ttl 24h] [--interval 120] [--label TEXT]
   watch ref OWNER/REPO@REF --until moved   (same options)
   watch lease NAME --until free            A one-shot watch owned by this tab: the server checks it (GitHub every

@@ -8,13 +8,16 @@ import type { IEnqueueRequest } from '@/lib/inbox-store';
 import type { IDeployRow } from '@/types/coordination';
 import type { IInboxItem } from '@/types/inbox';
 import type { ILease } from '@/types/lease';
-import type {
-  IDeployAnnouncement,
-  IDeployAnnouncementsState,
-  IDeployRecipient,
-  IDeployRecipientStatus,
-  TDeployErrorCode,
-  TDeployRecipientReason,
+import {
+  DEPLOY_NO_RESTART_VERDICTS,
+  type IDeployAnnouncement,
+  type IDeployAnnouncementsState,
+  type IDeployNoRestart,
+  type IDeployRecipient,
+  type IDeployRecipientStatus,
+  type TDeployErrorCode,
+  type TDeployNoRestartVerdict,
+  type TDeployRecipientReason,
 } from '@/types/deploy';
 import { serverHome } from '@/lib/homes';
 
@@ -60,13 +63,24 @@ export const checkMinutes = (raw: unknown): number => {
 };
 
 /** One readable line; control and format characters are removed, not typed anywhere anyway. */
-export const cleanReason = (raw: unknown): string => {
-  if (typeof raw !== 'string') throw new DeployError('deploy-invalid', 'reason must be text');
+export const cleanReason = (raw: unknown, name = 'reason'): string => {
+  if (typeof raw !== 'string') throw new DeployError('deploy-invalid', `${name} must be text`);
   const clean = raw.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim();
-  if (!clean) throw new DeployError('deploy-invalid', 'reason is required');
+  if (!clean) throw new DeployError('deploy-invalid', `${name} is required`);
   const length = [...clean].length;
-  if (length > DEPLOY_REASON_MAX) throw new DeployError('deploy-invalid', `reason is ${length} characters; the limit is ${DEPLOY_REASON_MAX}`);
+  if (length > DEPLOY_REASON_MAX) throw new DeployError('deploy-invalid', `${name} is ${length} characters; the limit is ${DEPLOY_REASON_MAX}`);
   return clean;
+};
+
+/** The no-restart end of a withdraw: absent, or a verdict of the enum and an optional detail (shown, never typed). */
+export const checkNoRestart = (raw: unknown): { verdict: TDeployNoRestartVerdict; detail: string | null } | null => {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new DeployError('deploy-invalid', 'noRestart must be an object');
+  const { verdict, detail } = raw as { verdict?: unknown; detail?: unknown };
+  if (!(DEPLOY_NO_RESTART_VERDICTS as readonly unknown[]).includes(verdict)) {
+    throw new DeployError('deploy-invalid', `noRestart.verdict must be one of ${DEPLOY_NO_RESTART_VERDICTS.join(', ')}`);
+  }
+  return { verdict: verdict as TDeployNoRestartVerdict, detail: detail === undefined || detail === null ? null : cleanReason(detail, 'noRestart.detail') };
 };
 
 export const checkExceptTabs = (raw: unknown): string[] => {
@@ -288,14 +302,50 @@ export class DeployAnnouncer {
    * The announcement is over (the deploy finished, rolled back or was refused): notices still
    * waiting are taken back, so no tab is told about a restart that has already happened. The
    * admin token or the deploy lease holder, as for announce.
+   *
+   * With `noRestart` (later_deploy_withdraw_notice), the deploy ended with no restart: after the withdrawal, every tab
+   * whose notice was delivered gets one closing line, so no tab waits for, or reports, a restart that never was. Withdraw
+   * first, then read the states: a notice is either taken back or delivered and told, never both or neither. The end is
+   * recorded once; a second call tells no tab again and answers the first call's count. `told` is in the answer only
+   * on this path, so a caller can tell a server that predates it, which answers without `told`.
    */
-  async withdraw(caller: ICaller, id: unknown): Promise<{ id: string; withdrawn: number }> {
+  async withdraw(caller: ICaller, id: unknown, rawNoRestart?: unknown): Promise<{ id: string; withdrawn: number; told?: number }> {
     if (!isDeployId(id)) throw new DeployError('deploy-not-found', `no deploy announcement ${String(id)}`);
+    const noRestart = checkNoRestart(rawNoRestart);
     await this.requireAnnouncer(caller);
     const found = pruneAnnouncements(await this.deps.read(), this.deps.now()).announcements.find((a) => a.id === id);
     if (!found) throw new DeployError('deploy-not-found', `no deploy announcement ${id}`);
     const results = await Promise.all(found.recipients.map((r) => this.deps.withdraw(r.itemId, 'deploy-over')));
-    return { id, withdrawn: results.filter(Boolean).length };
+    const withdrawn = results.filter(Boolean).length;
+    if (!noRestart) return { id, withdrawn };
+    const told = await this.tellNoRestart(id, noRestart);
+    return { id, withdrawn, told };
+  }
+
+  /** Sends the closing line to each recipient whose notice was delivered, once per announcement; the count told. */
+  private async tellNoRestart(id: string, end: { verdict: TDeployNoRestartVerdict; detail: string | null }): Promise<number> {
+    return this.deps.mutate(async (state) => {
+      const at = this.deps.now();
+      const found = state.announcements.find((a) => a.id === id);
+      if (!found) throw new DeployError('deploy-not-found', `no deploy announcement ${id}`);
+      if (found.noRestart) return { state, value: found.noRestart.told };
+      const states = new Map((await this.deps.inboxItems()).map((i) => [i.id, i.state]));
+      const delivered = found.recipients.filter((r) => states.get(r.itemId) === 'delivered');
+      // A failed enqueue throws before the end is recorded: a retry tells again, and the inbox's dedupe key keeps a
+      // closing line still queued from being queued twice.
+      for (const r of delivered) {
+        await this.deps.enqueue({
+          kind: 'deploy',
+          targetWorkspaceId: r.workspaceId,
+          targetTabId: r.tabId,
+          dedupeKey: `deploy-${id}-withdrawn`,
+          fields: { event: 'withdrawn', deployId: id, restartAt: found.restartAt, verdict: end.verdict },
+        });
+      }
+      const noRestart: IDeployNoRestart = { verdict: end.verdict, detail: end.detail, at, told: delivered.length };
+      const announcements = state.announcements.map((a) => (a.id === id ? { ...a, noRestart } : a));
+      return { state: { announcements }, value: noRestart.told };
+    });
   }
 
   /**

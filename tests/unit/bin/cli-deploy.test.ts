@@ -161,6 +161,54 @@ describe('purplemux deploy — the installed CLI against the real deploy routes 
     expect((await cli(['deploy', 'withdraw', a.id], holderC)).code).toBe(3);
   });
 
+  it('withdraw --no-restart tells each tab whose notice was delivered, once, with the verdict; status shows the end', async () => {
+    const a = JSON.parse((await cli(['deploy', 'announce', '--in', '5', '--reason', 'r', '--json'], admin)).stdout);
+    const { mutateInbox, deliverInState } = await import('@/lib/inbox-store');
+    await mutateInbox((st) => ({ state: deliverInState(st, a.recipients[0].itemId, Date.now()), value: null }));
+    const w = await cli(['deploy', 'withdraw', a.id, '--no-restart', 'refused', '--detail', 'refused (BACKUP-FAILED)'], admin);
+    expect(w.code, w.stderr).toBe(0);
+    expect(JSON.parse(w.stdout)).toEqual({ id: a.id, withdrawn: 1, told: 1 });
+    const items = await inbox();
+    expect(items.map((i) => [i.targetTabId, i.state])).toEqual([['tab-a1', 'delivered'], ['tab-b1', 'dropped'], ['tab-a1', 'queued']]);
+    expect(items[2].line).toMatch(new RegExp(`^\\[purplemux deploy ${a.id}\\] deploy withdrawn, no restart \\(verdict: refused\\) — `));
+    expect(items[2].line).not.toContain('BACKUP');
+    // a second call tells no tab again
+    expect(JSON.parse((await cli(['deploy', 'withdraw', a.id, '--no-restart', 'refused'], admin)).stdout)).toEqual({ id: a.id, withdrawn: 0, told: 1 });
+    expect(await inbox()).toHaveLength(3);
+    const s = await cli(['deploy', 'status', a.id], admin);
+    expect(s.stdout).toMatch(/^WITHDRAWN no restart at \S+Z verdict=refused told=1 detail: refused \(BACKUP-FAILED\)$/m);
+    expect((await cli(['deploy', 'withdraw', a.id, '--no-restart', 'refused'], holderC)).code).toBe(3);
+  });
+
+  it('withdraw refuses a verdict outside the enum and a --detail without --no-restart (exit 2), before any call', async () => {
+    const a = JSON.parse((await cli(['deploy', 'announce', '--in', '5', '--reason', 'r', '--json'], admin)).stdout);
+    for (const args of [['--no-restart', 'deployed'], ['--no-restart', 'refused (X)'], ['--detail', 'x']]) {
+      const r = await cli(['deploy', 'withdraw', a.id, ...args], admin);
+      expect(r.code, args.join(' ')).toBe(2);
+    }
+    expect((await inbox()).map((i) => i.state)).toEqual(['queued', 'queued']);
+  });
+
+  it('a server that predates --no-restart answers without told: exit 6 routes-absent, never a silent success', async () => {
+    const old = await serveLeaseRoutes({
+      ...(await loadLeaseRoutes()),
+      '/api/cli/deploy/withdraw': (_req: unknown, res: { status: (n: number) => { json: (b: unknown) => void } }) => {
+        res.status(200).json({ id: 'd-oldserver1', withdrawn: 2 });
+      },
+    } as never);
+    try {
+      const env = { ...admin, PMUX_PORT: String(old.port) };
+      const r = await cli(['deploy', 'withdraw', 'd-oldserver1', '--no-restart', 'quiet-timeout'], env);
+      expect(r.code).toBe(6);
+      expect(r.stderr).toContain('routes-absent');
+      expect(r.stderr).toContain('the server predates the no-restart line');
+      // a plain withdraw against it is unchanged
+      expect((await cli(['deploy', 'withdraw', 'd-oldserver1'], env)).code).toBe(0);
+    } finally {
+      await old.close();
+    }
+  });
+
   it('a malformed announcement store refuses the announce (exit 1) and no tab is told anything', async () => {
     await fs.writeFile(path.join(mockHome.value, '.purplemux', 'deploy-announcements.json'), '{"announcements":[{"id":"bad"}]}');
     const r = await cli(['deploy', 'announce', '--in', '5', '--reason', 'r'], admin);
