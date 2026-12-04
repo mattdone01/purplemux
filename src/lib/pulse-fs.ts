@@ -319,11 +319,8 @@ const tooLarge = (target: string, size: number): Error =>
   Object.assign(new Error(`${target} is ${size} bytes, over ${PULSE_TEXT_MAX_BYTES}`), { code: AGENT_FILE_TOO_LARGE });
 
 export const pulseFs = {
-  /** Links followed. The mtime is in whole ms, as a tail gives it, so the two compare. */
-  stat: (target: string): Promise<IAgentStat> => guarded(target, async () => {
-    const stat = await agentSide().files.stat(path.resolve(target));
-    return { ...stat, mtimeMs: Math.floor(stat.mtimeMs) };
-  }),
+  /** Links followed. */
+  stat: (target: string): Promise<IAgentStat> => guarded(target, () => agentSide().files.stat(path.resolve(target))),
   list: (target: string) => guarded(target, () => agentSide().files.list(path.resolve(target))),
   /** The whole file as text, read in tails of one pinned file; past PULSE_TEXT_MAX_BYTES it fails. */
   readFile: (target: string): Promise<string> => withSource(target, async (source) => {

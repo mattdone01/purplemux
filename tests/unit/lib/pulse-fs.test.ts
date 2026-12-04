@@ -193,8 +193,12 @@ describe('the limit off the mounts (S5b2-2d part 7c-1)', () => {
 
 describe('absent, unreadable, refused (S5d: unreadable is never absent)', () => {
   it('an absent path is absence, and only it gives the fallback', async () => {
-    await expect(pulseFs.stat(path.join(root, 'missing'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(pulseFs.list(path.join(local, 'x'))).rejects.toMatchObject({ code: 'ENOTDIR' });
+    // The side's own error, never "cannot be read": an absent path is not a failed read.
+    for (const [read, code] of [[() => pulseFs.stat(path.join(root, 'missing')), 'ENOENT'], [() => pulseFs.list(path.join(local, 'x')), 'ENOTDIR']] as const) {
+      const err = await read().catch((e: unknown) => e);
+      expect(err).toMatchObject({ code });
+      expect(err).not.toBeInstanceOf(PulseReadError);
+    }
     expect(orAbsent(false)(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))).toBe(false);
     expect(orAbsent(false)(Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' }))).toBe(false);
     for (const err of [new MountBusyError(mount), new LocalBusyError(), new PulseReadError(local, Object.assign(new Error('x'), { code: 'EACCES' }))]) {

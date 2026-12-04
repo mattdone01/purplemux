@@ -223,6 +223,20 @@ describe('readers', () => {
     expect(await calls()).toBe(2 + 1);
   });
 
+  it('agent-side calls of one reviews read: only a lane folder is listed, and a record\'s mtime is read once', async () => {
+    write('.v2/receipts/kit/abc.md', 'r', NOW - HOUR);
+    write('.v2/receipts/kit/def.md', 'r', NOW - HOUR);
+    write('.v2/receipts/README.md', 'not a lane', NOW - HOUR);
+    const calls = async () => {
+      resetPulseFsForTests();
+      expect((await readReviews(targets({ v2Dirs: [root] }), SINCE)).events).toHaveLength(2);
+      return pulseFsIssued().get(PULSE_FS_LOCAL);
+    };
+    // The receipts folder's stat and listing, the lane's stat and listing, then each record's stat.
+    expect(await calls()).toBe(2 + 2 + 2);
+    expect(await calls()).toBe(2 + 2);
+  });
+
   it('the verdict cache is an LRU bounded at 20,000 entries (round 2, F12)', async () => {
     clearVerdictCacheForTests();
     expect(VERDICT_CACHE_MAX).toBe(20_000);

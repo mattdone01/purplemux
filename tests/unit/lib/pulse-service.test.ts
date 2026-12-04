@@ -96,6 +96,8 @@ describe('pulse service', () => {
       // The fallback scope: the workspace's own directory, with its `.v2`, which cannot be read.
       expect(await v2Present(dir)).toBe(true);
       expect(await v2Present(path.join(dir, 'none'))).toBe(false);
+      // A directory that cannot be searched: whether it holds a `.v2` is unknown, so its readers run and name the failure.
+      expect(await v2Present(path.join(v2, 'gate-logs'))).toBe(true);
       const pulse = await computePulse('ws-a', NOW, deps({
         workspaces: async () => [{ id: 'ws-a', name: 'alpha', directories: [dir] }], hasV2: v2Present,
       }));
