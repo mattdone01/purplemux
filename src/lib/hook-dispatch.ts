@@ -177,6 +177,8 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // quiet while a subagent's prompt held the tab in needs-input and no longer does. None of this can
   // happen while Codex tabs launch with --yolo (dangerouslySkipPermissions, true on this host; the
   // Codex orchestrators record approval_policy "never"). A dialog-aware send guard is its own story.
+  // A `codex exec` that the agent runs is dropped the same way under a tab bound to another session
+  // (later_codex_nested_exec): it inherits the tab's generation and tmux session (subagent-hook.ts, rule 3).
   let subagent: boolean;
   try {
     subagent = await isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession));
