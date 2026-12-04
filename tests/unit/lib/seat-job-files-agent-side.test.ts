@@ -9,7 +9,7 @@ import { PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { readRuleError } from '@/lib/agent-side/tail-grammar';
 import { AGENT_TAIL_MAX_BYTES, type IAgentTailRequest } from '@/lib/agent-side/types';
 import { SeatHostUnreachable } from '@/lib/context-lifecycle';
-import { handoffReadRule, handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
+import { handoffCreateRule, handoffReadRule, handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
 import { deniedJobFolders, jobFileReadRule, jobFileRefusal } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
 import { createSeatHostIo, HandoffTooLarge, seatHandoffRoots, type ISeatHostIoDeps } from '@/lib/seat-host-io';
@@ -138,6 +138,7 @@ describe('the server\'s own files: refused by the denied list, by name and by re
     expect((await jobFileReadRule()).denied).toEqual(denied);
     const roots = await handoffRoots('ws-h', null, [repo]);
     expect((await handoffReadRule(path.join(repo, 'h.md'), roots))?.denied).toEqual(denied);
+    expect((await handoffCreateRule(roots)).denied).toEqual(denied);
   });
 });
 

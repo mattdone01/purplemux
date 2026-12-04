@@ -94,6 +94,24 @@ describe('POST /api/cli/tabs: a seat (ADR-0036 §1)', () => {
     expect((await readTabs()).length).toBe(before);
   });
 
+  it('a handoff whose real path the agent side cannot give is 503 read-failed with the side\'s code, and creates nothing (7c-4)', async () => {
+    const before = (await readTabs()).length;
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const lost = Object.assign(new Error('runner lost'), { code: 'ERUNNERLOST' });
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, realpath: async () => { throw lost; } } });
+    try {
+      const handoff = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats', 'kit', 'handoff.md');
+      const r = await post({ handoff });
+      expect(r.status, JSON.stringify(r.body)).toBe(503);
+      expect(r.body).toEqual({ error: 'read-failed', code: 'ERUNNERLOST', handoff });
+    } finally {
+      setAgentSide(LOCAL_AGENT_SIDE);
+    }
+    expect((await readTabs()).length).toBe(before);
+    expect(status.registerSeat).not.toHaveBeenCalled();
+  });
+
   it('a tab without --handoff is no seat', async () => {
     const r = await post({ name: 'lane' });
     expect(r.status).toBe(201);
