@@ -121,6 +121,9 @@ CLEAN_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C'
 COMMAND_TIMEOUT_S = 60
 READ_LIMIT = 8 << 20
 MAX_LINKS = 40
+#: The most command lines that one ExecStart of docker.service may give, one for each value that its variables can have
+#: (#190 r3). A line past it is judged by a person: the checker refuses it and names it.
+MAX_EXEC_EXPANSIONS = 1024
 #: The most objects one loader route may hold before the checker stops reading it.
 MAX_OBJECTS = 512
 
@@ -1608,7 +1611,8 @@ def unit_aliases(ctx: Ctx) -> Dict[str, str]:
 
 def main_unit(ctx: Ctx, unit: str) -> str:
     """The unit that systemd loads for the name [unit]: an alias is followed to the unit it names, and an instance with
-    no file of its own follows its template's alias."""
+    no file of its own follows its template's alias. An instance that is an alias itself (a link of its own name beside
+    an alias template) follows its own link, not the template's: systemd looks up the full name before the template."""
     aliases, fragments = unit_aliases(ctx), unit_files(ctx).fragments
     name = unit
     for _ in range(MAX_LINKS):
@@ -1690,8 +1694,8 @@ def loaded_lines(ctx: Ctx, unit: str) -> List[LoadedLine]:
     resets, or a service whose only User= is in a drop-in. The finding names the line, and a person decides."""
     fragment, dropins = unit_sources(ctx, unit)
     section = unit.rpartition('.')[2].capitalize()
-    return [LoadedLine(line.key, line.value, f'{unit} {line.key}{place}', not place)
-            for file, place in ([(fragment, '')] if fragment else []) + [(file, f' in {file}') for file in dropins]
+    return [LoadedLine(line.key, line.value, f'{unit} {line.key} in {file}', own)
+            for file, own in ([(fragment, True)] if fragment else []) + [(file, False) for file in dropins]
             for line in parse_unit(_unit_text(ctx, file)) if line.section == section]
 
 
@@ -1737,7 +1741,14 @@ def dockerd_words(ctx: Ctx) -> List[Tuple[LoadedLine, List[str]]]:
     for line in lines:
         if line.key == 'ExecStart':
             names = sorted(set(re.findall(r'\$\{?(\w+)', line.value)))
-            for values in itertools.product(*(dict.fromkeys(env.get(name, [''])) for name in names)):
+            choices = [list(dict.fromkeys(env.get(name, ['']))) for name in names]
+            count = 1
+            for values in choices:
+                count *= len(values)
+            if count > MAX_EXEC_EXPANSIONS:
+                raise HostError(f'{line.where} ({line.value[:200]}) gives {count} command lines, one for each value of '
+                                f'{", ".join(names)}, more than {MAX_EXEC_EXPANSIONS}: judge it by hand')
+            for values in itertools.product(*choices):
                 out.append((line, _expand(line.value.lstrip('@-:+!'), dict(zip(names, values)))))
     return out
 
@@ -1805,12 +1816,13 @@ ROOT_KEYS = ('data-root', 'graph')
 class DockerdConfig(NamedTuple):
     #: (where, flags) for each ExecStart of docker.service and each running dockerd's command line
     flags: List[Tuple[str, Dict[str, List[str]]]]
-    #: each config file that a command line reads (--config-file, else /etc/docker/daemon.json), there or not
-    paths: List[str]
+    #: (path, why) for each config file that a command line reads (--config-file, else /etc/docker/daemon.json), there
+    #: or not
+    paths: List[Tuple[str, str]]
     #: (path, settings) for each of them that is there
     files: List[Tuple[str, dict]]
-    #: whether a command line names no data root, in its flags or in its config files: it uses the default one
-    default_root: bool
+    #: why dockerd may use the default data root: each command line that names none, in its flags or its config files
+    default_root: List[str]
 
 
 def dockerd_config(ctx: Ctx) -> DockerdConfig:
@@ -1821,13 +1833,20 @@ def dockerd_config(ctx: Ctx) -> DockerdConfig:
     running = [(f'/proc/{pid}/cmdline', command) for pid, command in dockerd_cmdlines(ctx.host)]
     flags = [(where, _dockerd_flags(command, where))
              for where, command in [(line.where, command) for line, command in words] + running]
-    commands = [found for _, found in flags]
+    # (where, flags, why it leaves a default): why a command line uses a default config file or data root
+    commands = [(where, found, f'{where} names none') for where, found in flags]
     if not running and not any(line.own for line, _ in words):
-        commands.append({})
-    reads = [found.get('config-file') or [DAEMON_JSON] for found in commands]
+        own = unit_sources(ctx, DOCKER_UNIT)[0]
+        missing = f'has no ExecStart in {own}' if own else 'has no unit file of its own'
+        commands.append(('dockerd with no options', {}, f'{DOCKER_UNIT} {missing}, and no dockerd runs'))
+    reads = [found.get('config-file') or [DAEMON_JSON] for _, found, _ in commands]
+    why_read: Dict[str, str] = {}
+    for (where, found, leaves), named in zip(commands, reads):
+        for path in named:
+            why_read.setdefault(path, f'{where} --config-file' if found.get('config-file')
+                                else f'default config file: {leaves}')
     files: Dict[str, dict] = {}
-    paths = list(dict.fromkeys(path for named in reads for path in named))
-    for path in paths:
+    for path in why_read:
         text = ctx.host.read(path)
         if text is None:
             continue
@@ -1839,8 +1858,9 @@ def dockerd_config(ctx: Ctx) -> DockerdConfig:
             raise HostError(f'{path} is not a JSON object')
         files[path] = settings
     rooted = {path for path, settings in files.items() if any(settings.get(key) for key in ROOT_KEYS)}
-    default_root = not all(found.get('data-root') or rooted & set(named) for found, named in zip(commands, reads))
-    return DockerdConfig(flags, paths, list(files.items()), default_root)
+    default_root = [f'default data root: {leaves}' for (_, found, leaves), named in zip(commands, reads)
+                    if not (found.get('data-root') or rooted & set(named))]
+    return DockerdConfig(flags, list(why_read.items()), list(files.items()), default_root)
 
 
 def _named(config: DockerdConfig, flag: str, keys: Sequence[str]) -> List[Tuple[Any, str]]:
@@ -1860,7 +1880,7 @@ def docker_data_roots(ctx: Ctx, config: DockerdConfig) -> Tuple[List[Tuple[str, 
         if not isinstance(value, str) or not value.startswith('/'):
             raise HostError(f'{where} names the data root {value!r}, which is not an absolute path')
     named = list(dict.fromkeys((clean(value), where) for value, where in roots))
-    named += [(DEFAULT_DATA_ROOT, 'the default')] if config.default_root else []
+    named += [(DEFAULT_DATA_ROOT, '; '.join(config.default_root))] if config.default_root else []
     remap = [where for value, where in _named(config, 'userns-remap', ('userns-remap',)) if value]
     found, problems = [], []
     for root, where in named:
@@ -1954,37 +1974,48 @@ def _unit_files_of(ctx: Ctx, unit: str) -> List[str]:
 STORE_FILES = {'containers': ('config.v2.json', 'hostconfig.json'), 'volumes': ('opts.json',)}
 
 
-def pf1_reads(ctx: Ctx, config: DockerdConfig, roots: List[Tuple[str, str]], units: List[str]) -> List[str]:
-    """Every file and folder that PF1 reads, or whose absence it reads (re-check r3, F2): the unit files and drop-ins
-    of docker.service and of its socket units, docker.service's environment files, each config file named, and in
-    each data root the root, its containers, volumes and plugins folders, each container and volume folder and the
-    files PF1 reads there."""
-    reads = _unit_files_of(ctx, DOCKER_UNIT)
-    reads += [line.value.lstrip('-') for line in loaded_lines(ctx, DOCKER_UNIT)
+def data_root_reason(root: str, where: str) -> str:
+    """Why PF1 reads a data root and what is below it: the line, the setting or the default that names it."""
+    return f'data root {root}: {where}'
+
+
+def pf1_reads(ctx: Ctx, config: DockerdConfig, roots: List[Tuple[str, str]],
+              units: List[str]) -> List[Tuple[str, str]]:
+    """(path, why) for every file and folder that PF1 reads, or whose absence it reads (re-check r3, F2): the unit
+    files and drop-ins of docker.service and of its socket units, docker.service's environment files, each config file
+    named, and in each data root the root, its containers, volumes and plugins folders, each container and volume
+    folder and the files PF1 reads there. A path read for two reasons keeps the first."""
+    reads = [(file, f'a unit file of {DOCKER_UNIT}') for file in _unit_files_of(ctx, DOCKER_UNIT)]
+    reads += [(line.value.lstrip('-'), line.where) for line in loaded_lines(ctx, DOCKER_UNIT)
               if line.key == 'EnvironmentFile' and line.value]
     for unit in units:
-        reads += _unit_files_of(ctx, unit)
+        reads += [(file, f'a unit file of {unit}') for file in _unit_files_of(ctx, unit)]
     reads += config.paths
-    for root, _ in roots:
-        reads += [root, posixpath.join(root, 'plugins')]
+    for root, where in roots:
+        why = data_root_reason(root, where)
+        reads += [(root, why), (posixpath.join(root, 'plugins'), why)]
         for folder, files in STORE_FILES.items():
             base = posixpath.join(root, folder)
-            reads.append(base)
+            reads.append((base, why))
             for name in ctx.host.listdir(base) or []:
                 item = posixpath.join(base, name)
-                reads += [item] + [posixpath.join(item, file) for file in files]
-    return list(dict.fromkeys(reads))
+                reads += [(item, why)] + [(posixpath.join(item, file), why) for file in files]
+    first: Dict[str, str] = {}
+    for path, why in reads:
+        first.setdefault(path, why)
+    return list(first.items())
 
 
-def read_findings(ctx: Ctx, reads: Iterable[str]) -> List[str]:
-    """Each place where a path that PF1 reads is not root's alone (root_only, the strict form). A path whose reason
-    an earlier one already gave is not listed again: a folder that fails fails each path below it."""
+def read_findings(ctx: Ctx, reads: Iterable[Tuple[str, str]]) -> List[str]:
+    """Each place where a path that PF1 reads is not root's alone (root_only, the strict form), with why PF1 reads it
+    (#190 r3). A path whose fault an earlier one already gave is not listed again: a folder that fails fails each path
+    below it."""
     out, seen = [], set()
-    for path in reads:
+    for path, source in reads:
         why = ctx.trust.root_only(path)
         if why and why not in seen:
             seen.add(why)
-            out.append(f'{_label(path, why)}: PF1 reads it, so it must be root\'s alone')
+            out.append(f'{_label(path, why)}: PF1 reads it ({source}), so it must be root\'s alone')
     return out
 
 
@@ -2263,11 +2294,11 @@ def check_pf1(ctx: Ctx) -> Result:
     roots, root_problems = docker_data_roots(ctx, config)
     details += root_problems
     count = 0
-    scaffold: List[str] = []
-    for root, _where in roots:
+    scaffold: List[Tuple[str, str]] = []
+    for root, where in roots:
         found, folders = plugin_findings(ctx, root)
         details += found
-        scaffold += folders
+        scaffold += [(folder, data_root_reason(root, where)) for folder in folders]
         containers, problems = stored_containers(ctx, root)
         details += problems
         count += len(containers) + len(problems)
@@ -2931,35 +2962,52 @@ def _line_grants(ctx: Ctx, line: LoadedLine) -> bool:
 
 
 class ServiceUser(NamedTuple):
-    agent: bool  # every Exec line without a prefix runs as the agent, and gets nothing more than the agent holds
-    start_only: bool  # PermissionsStartOnly=: only ExecStart runs as the user
+    #: why the Exec lines run as root, or with more than the agent holds; '' when every Exec line without a prefix runs
+    #: as the agent and gets nothing more
+    root_cause: str
+    #: the PermissionsStartOnly= line that counts (only ExecStart runs as the user), or ''
+    start_only: str
 
 
-#: What a service with no unit file is judged as.
-ROOT_USER = ServiceUser(False, False)
+#: What a drop-in folder that no unit file of its own name loads is judged as.
+ROOT_USER = ServiceUser('judged as root: no unit of this name loads it (a type or prefix folder)', '')
 _FALSE = ('0', 'no', 'n', 'false', 'f', 'off')
 
 
 def service_user(ctx: Ctx, unit: str) -> ServiceUser:
-    """Whether a service runs as the agent itself, by the rule of loaded_lines: its own file gives User=, every User=
-    that applies is the agent, and no line gives more (a capability, a group other than the agent's own, a credential,
-    or a file that the service manager opens). DynamicUser= decides nothing. Any PermissionsStartOnly= that is not
-    plainly false counts."""
+    """Whether a service runs as the agent itself, by the rule of loaded_lines, and if not, why (#190 r3): its own file
+    gives User=, every User= that applies is the agent, and no line gives more (a capability, a group other than the
+    agent's own, a credential, or a file that the service manager opens). DynamicUser= decides nothing. Any
+    PermissionsStartOnly= that is not plainly false counts."""
     lines = loaded_lines(ctx, unit)
     users = [line for line in lines if line.key == 'User']
-    agent = (any(line.own for line in users) and all(user_kind(ctx, line.value) == 'agent' for line in users)
-             and not any(_line_grants(ctx, line) for line in lines))
-    start_only = any(line.key == 'PermissionsStartOnly' and line.value.lower() not in _FALSE for line in lines)
-    return ServiceUser(agent, start_only)
+    other = next((line for line in users if user_kind(ctx, line.value) != 'agent'), None)
+    grant = next((line for line in lines if _line_grants(ctx, line)), None)
+    if not any(line.own for line in users):
+        own = unit_sources(ctx, unit)[0]
+        cause = f'judged as root: no User= in {own}' if own else 'judged as root: no unit file of its own'
+    elif other:
+        cause = f'judged as root: {other.where} is {other.value!r}, not the agent'
+    elif grant:
+        cause = f'judged as root: {grant.where} gives more than the agent holds'
+    else:
+        cause = ''
+    start_only = next((line.where for line in lines
+                       if line.key == 'PermissionsStartOnly' and line.value.lower() not in _FALSE), '')
+    return ServiceUser(cause, start_only)
 
 
-def _skipped_exec(user: ServiceUser, key: str, prefix: str) -> bool:
-    """An Exec line that runs as the agent itself (finding 9), and gets nothing more than the agent holds (review r2,
-    ruling 2): its paths give the agent nothing. A `+` or `!` prefix runs it with full privileges, and
-    PermissionsStartOnly=yes runs every Exec line but ExecStart as root."""
-    if not key.startswith('Exec') or not user.agent or '+' in prefix or '!' in prefix:
-        return False
-    return not (user.start_only and key != 'ExecStart')
+def exec_cause(user: ServiceUser, key: str, prefix: str) -> str:
+    """Why an Exec line is judged as root (#190 r3), or '' when it runs as the agent itself (finding 9) and gets nothing
+    more than the agent holds (review r2, ruling 2): then its paths give the agent nothing. A `+` or `!` prefix runs it
+    with full privileges, and PermissionsStartOnly=yes runs every Exec line but ExecStart as root."""
+    if user.root_cause:
+        return user.root_cause
+    if '+' in prefix or '!' in prefix:
+        return f'judged as root: its {prefix} prefix runs it with full privileges'
+    if user.start_only and key != 'ExecStart':
+        return f'judged as root: {user.start_only} runs it as root'
+    return ''
 
 
 def unit_paths(ctx: Ctx) -> UnitPaths:
@@ -2982,10 +3030,12 @@ def unit_paths(ctx: Ctx) -> UnitPaths:
             out.append((file, f'unit file of {unit}'))
             for at, (key, value) in enumerate(lines):
                 prefix = re.match(r'^[@\-:+!~]*', value).group(0) if key.startswith('Exec') else ''
-                if _skipped_exec(user, key, prefix):
+                cause = exec_cause(user, key, prefix) if key.startswith('Exec') else ''
+                if key.startswith('Exec') and not cause:
                     skipped.add((file, at))
                     continue
-                out += [(path, f'{key} in {file}') for path in command_paths(value[len(prefix):].lstrip('-'))]
+                source = f'{key} in {file}' + (f'; {cause}' if cause else '')
+                out += [(path, source) for path in command_paths(value[len(prefix):].lstrip('-'))]
     return UnitPaths(out, len(skipped))
 
 
