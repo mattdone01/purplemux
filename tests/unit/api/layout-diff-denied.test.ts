@@ -230,6 +230,47 @@ describe('an id paired with an allowed path is read only when it is that path\'s
     expect(JSON.stringify(underFixed.body)).not.toContain(MARK);
   });
 
+  // #226 r1 follow-up (P4): every object spec is built from one canonical path. A path that starts with a stage number
+  // is a name, never the index's stage, and a `./` path is refused, on HEAD, the index and a fixed ref, with and without an id.
+  it('a path that starts with a stage number names no state blob through the index, with or without an id', async () => {
+    const id = git(home, 'rev-parse', 'HEAD:.purplemux/probe-state.json').trim();
+    const head = git(home, 'rev-parse', 'HEAD').trim();
+    const staged = '0:.purplemux/probe-state.json';
+    const answers = [
+      await call<TFile['body']>(fileHandler, { oldPath: staged, oldRef: 'HEAD', oldBlob: id }),
+      await call<TFile['body']>(fileHandler, { oldPath: staged, oldRef: 'HEAD' }),
+      await call<TFile['body']>(fileHandler, { oldPath: staged, oldRef: head, oldBlob: id }),
+      await call<TFile['body']>(fileHandler, { oldPath: staged, oldRef: head }),
+    ];
+    for (const answer of answers) expect(JSON.stringify(answer.body)).not.toContain(MARK);
+    expect(answers[0].body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
+    expect(answers[1].body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+    expect(answers[2].status).toBe(400);
+    expect(answers[3].body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+  });
+
+  it('a ./ path is refused (400) on HEAD and a fixed ref, with and without an id', async () => {
+    const id = git(home, 'rev-parse', 'HEAD:.purplemux/probe-state.json').trim();
+    const head = git(home, 'rev-parse', 'HEAD').trim();
+    for (const query of [
+      { oldPath: './.purplemux/probe-state.json', oldRef: 'HEAD', oldBlob: id },
+      { oldPath: './.purplemux/probe-state.json', oldRef: 'HEAD' },
+      { oldPath: './code/a.txt', oldRef: head, oldBlob: id },
+      { oldPath: './code/a.txt', oldRef: head },
+    ]) {
+      const answer = await call<TFile['body']>(fileHandler, query);
+      expect(answer.status).toBe(400);
+      expect(JSON.stringify(answer.body)).not.toContain(MARK);
+    }
+  });
+
+  it('an index-only file: its staged id reads under HEAD', async () => {
+    write(path.join(home, 'code', 'staged.txt'), 'staged\n');
+    git(home, 'add', 'code/staged.txt');
+    const id = git(home, 'rev-parse', ':0:code/staged.txt').trim();
+    expect((await call<TFile['body']>(fileHandler, { oldPath: 'code/staged.txt', oldRef: 'HEAD', oldBlob: id })).body.oldContent).toBe('staged\n');
+  });
+
   it('the path\'s own id reads, under HEAD and under a fixed ref', async () => {
     const id = git(home, 'rev-parse', 'HEAD:code/a.txt').trim();
     expect((await ask('HEAD', id)).body.oldContent).toBe('one\n');

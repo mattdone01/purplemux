@@ -58,23 +58,20 @@ const tooLarge = (size: number | null): ISideResult => ({
 const refuse = (res: NextApiResponse, status: number, code: TFileContentErrorCode, error: string) =>
   res.status(status).json({ error, code });
 
-const sanitizeRepoPath = (p: string | undefined | string[]): string | null => {
-  if (!p || Array.isArray(p)) return null;
-  if (p === '/dev/null') return null;
-  if (p.includes('\0')) return null;
-  if (p.startsWith('/')) return null;
+/** A path the request named that is not one: the request is refused (400), never read as a side with no path. */
+const INVALID_PATH = Symbol('invalid-path');
 
-  let depth = 0;
-  for (const part of p.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') {
-      depth -= 1;
-      if (depth < 0) return null;
-    } else {
-      depth += 1;
-    }
-  }
-  return p;
+/**
+ * A side's path, from the repo top, as the diff names it: no side for none or `/dev/null`; otherwise each part is a name.
+ * A `.`, `..` or empty part is refused (#226 r1 (1)): git reads a `./` path from the cwd while the rule judges it from the
+ * top, and a diff never names one.
+ */
+const sanitizeRepoPath = (p: string | undefined | string[]): string | null | typeof INVALID_PATH => {
+  if (p === undefined || p === '') return null;
+  if (Array.isArray(p)) return INVALID_PATH;
+  if (p === '/dev/null') return null;
+  if (p.includes('\0') || p.startsWith('/')) return INVALID_PATH;
+  return p.split('/').some((part) => part === '' || part === '.' || part === '..') ? INVALID_PATH : p;
 };
 
 const sanitizeRef = (r: string | string[] | undefined, fallback: string): string | null => {
@@ -156,16 +153,16 @@ const SIZE_RE = /^(\d{1,15})\n?$/;
  * The ref side: `git cat-file -s` first, so a blob over the limit is refused with its size and never sent (#209 r1 (3));
  * then `git show`, bounded the same way in case the ref moved between the two.
  */
-const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<ISideResult> => {
+const readFromRef = async (top: string, ref: string, relPath: string): Promise<ISideResult> => {
   const spec = `${ref}:${relPath}`;
   try {
-    const { stdout: sizeOut } = await execFile('git', ['-C', cwd, 'cat-file', '-s', spec], { timeout: CMD_TIMEOUT, env: GIT_ENV });
+    const { stdout: sizeOut } = await execFile('git', ['-C', top, 'cat-file', '-s', spec], { timeout: CMD_TIMEOUT, env: GIT_ENV });
     const size = SIZE_RE.exec(sizeOut);
     if (!size) return failed('git-failed');
     if (Number(size[1]) > MAX_BYTES) return tooLarge(Number(size[1]));
     const { stdout } = await execFile(
       'git',
-      ['-C', cwd, 'show', spec],
+      ['-C', top, 'show', spec],
       { timeout: CMD_TIMEOUT, maxBuffer: MAX_BYTES + 1024, encoding: 'buffer', env: GIT_ENV },
     );
     return fromBuffer(stdout);
@@ -181,12 +178,12 @@ const CHECKED_RE = /^([a-z]+) (\d{1,15})\n$/;
 const LINE_MAX = 4096;
 
 /**
- * The blob that `spec` (`<ref>:<path>`, or `:<path>` for the index) names, or null when it names none there: git exits 1
+ * The blob that `spec` (`<ref>:<path>`, or `:0:<path>` for the index) names, or null when it names none there: git exits 1
  * with no word under `--verify --quiet`. Any other failure rejects, for the caller's reason.
  */
-const blobAt = async (cwd: string, spec: string): Promise<string | null> => {
+const blobAt = async (top: string, spec: string): Promise<string | null> => {
   try {
-    const { stdout } = await execFile('git', ['-C', cwd, 'rev-parse', '--verify', '--quiet', spec], { timeout: CMD_TIMEOUT, env: GIT_ENV });
+    const { stdout } = await execFile('git', ['-C', top, 'rev-parse', '--verify', '--quiet', spec], { timeout: CMD_TIMEOUT, env: GIT_ENV });
     return stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
   } catch (error) {
     if ((error as IAgentExecError).code === 1) return null;
@@ -199,10 +196,11 @@ const blobAt = async (cwd: string, spec: string): Promise<string | null> => {
  * index too (the lead's ruling on #226, which replaces #222 r1 (4)): an id paired with another path (a blob the scope
  * leaves out, or one that lives only in history) is never read.
  */
-const idAtPath = async (cwd: string, ref: string, relPath: string, id: string): Promise<boolean> => {
-  const specs = FULL_ID_RE.test(ref) ? [`${ref}:${relPath}`] : [`${ref}:${relPath}`, `:${relPath}`];
+const idAtPath = async (top: string, ref: string, relPath: string, id: string): Promise<boolean> => {
+  // The index spec names stage 0 itself (`:0:`), so a path that starts with a stage number stays a name (#226 r1, P4).
+  const specs = FULL_ID_RE.test(ref) ? [`${ref}:${relPath}`] : [`${ref}:${relPath}`, `:0:${relPath}`];
   for (const spec of specs) {
-    if ((await blobAt(cwd, spec)) === id) return true;
+    if ((await blobAt(top, spec)) === id) return true;
   }
   return false;
 };
@@ -220,11 +218,11 @@ const idNotAtPath = (ref: string): TSide => (FULL_ID_RE.test(ref) ? NOT_A_BLOB :
  * with its size; neither is read. Then `git cat-file blob`, bounded as `git show` is. An id git does not have is
  * `not-in-ref`.
  */
-const readBlob = async (cwd: string, ref: string, relPath: string, id: string): Promise<TSide> => {
+const readBlob = async (top: string, ref: string, relPath: string, id: string): Promise<TSide> => {
   try {
-    if (!(await idAtPath(cwd, ref, relPath, id))) return idNotAtPath(ref);
+    if (!(await idAtPath(top, ref, relPath, id))) return idNotAtPath(ref);
     const { stdout: checkOut } = await agentSide().exec({
-      file: 'git', args: ['-C', cwd, 'cat-file', BATCH_CHECK], input: `${id}\n`, env: GIT_ENV, timeoutMs: CMD_TIMEOUT, maxBuffer: LINE_MAX,
+      file: 'git', args: ['-C', top, 'cat-file', BATCH_CHECK], input: `${id}\n`, env: GIT_ENV, timeoutMs: CMD_TIMEOUT, maxBuffer: LINE_MAX,
     });
     const check = String(checkOut);
     if (check === `${id} missing\n`) return failed('not-in-ref');
@@ -234,7 +232,7 @@ const readBlob = async (cwd: string, ref: string, relPath: string, id: string): 
     if (Number(checked[2]) > MAX_BYTES) return tooLarge(Number(checked[2]));
     const { stdout } = await execFile(
       'git',
-      ['-C', cwd, 'cat-file', 'blob', id],
+      ['-C', top, 'cat-file', 'blob', id],
       { timeout: CMD_TIMEOUT, maxBuffer: MAX_BYTES + 1024, encoding: 'buffer', env: GIT_ENV },
     );
     return fromBuffer(stdout);
@@ -420,11 +418,11 @@ const readIdAlg = async (cwd: string): Promise<TIdAlg | ISideResult> => {
  * reason the read rule gives a path outside the root or in a denied folder alike, and nothing is read, the id included.
  * The history diff leaves such a file out.
  */
-const readRefInScope = async (scopeOf: () => Promise<TRefScope>, relPath: string, read: () => Promise<TSide>): Promise<TSide> => {
+const readRefInScope = async (scopeOf: () => Promise<TRefScope>, relPath: string, read: (top: string) => Promise<TSide>): Promise<TSide> => {
   const repo = await scopeOf();
   if ('failure' in repo) return repo.failure;
   if ('refused' in repo.scope || scopeHides(repo.scope, resolve(repo.top, relPath))) return failed('refused-outside');
-  return read();
+  return read(repo.top);
 };
 
 interface ISideReads {
@@ -448,13 +446,13 @@ const loadSide = (
   if (blob.kind === 'none') {
     return ref === WORKTREE
       ? reads.where().then((root) => readFromWorktree(root, relPath, null))
-      : readRefInScope(reads.scope, relPath, () => readFromRef(cwd, ref, relPath));
+      : readRefInScope(reads.scope, relPath, (top) => readFromRef(top, ref, relPath));
   }
   // A side with an id has its hash: the repo's object format was read, or the side is unavailable with its reason.
   if (idAlg === null || typeof idAlg !== 'string') return Promise.resolve(idAlg ?? failed('git-failed'));
   const { id } = blob;
   if (ref === WORKTREE) return reads.where().then((root) => readFromWorktree(root, relPath, { id, alg: idAlg }));
-  return readRefInScope(reads.scope, relPath, () => readBlob(cwd, ref, relPath, id));
+  return readRefInScope(reads.scope, relPath, (top) => readBlob(top, ref, relPath, id));
 };
 
 /** One read per request, and only when a side needs it: the worktree root for a worktree side, the scope for a ref side. */
@@ -475,8 +473,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const session = typeof req.query.session === 'string' ? req.query.session : undefined;
   if (!session) return refuse(res, 400, 'bad-request', 'session parameter required');
 
-  const oldPath = sanitizeRepoPath(req.query.oldPath);
-  const newPath = sanitizeRepoPath(req.query.newPath);
+  const oldParamPath = sanitizeRepoPath(req.query.oldPath);
+  const newParamPath = sanitizeRepoPath(req.query.newPath);
+  if (oldParamPath === INVALID_PATH || newParamPath === INVALID_PATH) return refuse(res, 400, 'bad-request', 'Invalid path');
+  const oldPath = oldParamPath;
+  const newPath = newParamPath;
   const oldRef = sanitizeRef(req.query.oldRef, 'HEAD');
   const newRef = sanitizeRef(req.query.newRef, WORKTREE);
 

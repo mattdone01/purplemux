@@ -261,9 +261,33 @@ describe('a refused or failed request names its code beside its error text (#209
     ['no session', { session: '' }, 400, 'bad-request', 'session parameter required'],
     ['a bad ref', { oldRef: '-x', oldPath: 'a.txt' }, 400, 'bad-request', 'Invalid ref'],
     ['no path', {}, 400, 'bad-request', 'oldPath or newPath required'],
-    ['a path out of the repo', { newPath: '../x' }, 400, 'bad-request', 'oldPath or newPath required'],
+    ['a path out of the repo', { newPath: '../x' }, 400, 'bad-request', 'Invalid path'],
+    // #226 r1 (1): a `.` or `..` part, or an empty one, is refused in any path: git reads `./` from the cwd, the rule from the top.
+    ['a path with a . part', { oldPath: './a.txt' }, 400, 'bad-request', 'Invalid path'],
+    ['a path with a .. part inside', { oldPath: 'sub/../a.txt' }, 400, 'bad-request', 'Invalid path'],
+    ['a path with an empty part', { newPath: 'sub//a.txt' }, 400, 'bad-request', 'Invalid path'],
+    ['a valid path beside a refused one', { oldPath: './a.txt', newPath: 'a.txt' }, 400, 'bad-request', 'Invalid path'],
+    ['a path with an id and a . part', { oldPath: './a.txt', oldBlob: 'a'.repeat(40) }, 400, 'bad-request', 'Invalid path'],
   ])('%s', async (_name, query, status, code, error) => {
     expect(await call(query as Record<string, string>)).toEqual({ status, body: { error, code } });
+  });
+
+  it('#226 r1 (1): every ref read runs at the repo top, from a cwd below it, with and without an id', async () => {
+    const top = session.cwd;
+    fs.mkdirSync(path.join(top, 'below'));
+    session.cwd = path.join(top, 'below');
+    const blob = git('rev-parse', 'HEAD:a.txt').toString().trim();
+    const queries: Record<string, string>[] = [
+      { oldPath: 'a.txt', newPath: 'a.txt', newRef: 'HEAD' },
+      { oldPath: 'a.txt', oldBlob: blob, newPath: 'a.txt', newRef: 'HEAD', newBlob: blob },
+    ];
+    for (const query of queries) {
+      const execs = withExec(() => null);
+      expect((await call(query)).body.unavailable).toEqual(NONE);
+      const reads = execs.filter((request) => ['cat-file', 'show'].includes(request.args[2]) || request.args.includes('--verify'));
+      expect(reads.length).toBeGreaterThan(0);
+      expect(reads.filter((request) => request.args[1] !== top)).toEqual([]);
+    }
   });
 
   it('a method other than GET', async () => {
@@ -860,10 +884,10 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     expect(body.newContent).toBe('');
     expect(body.unavailable.new?.reason).toMatch(/^refused-/);
     expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
-    // A ref path out of the repo is no side, as today: the id beside it is never looked up.
+    // A ref path out of the repo is refused (#226 r1 (1)): the id beside it is never looked up.
     const refExecs = withExec(() => null);
-    expect((await call({ oldPath: '../x', oldBlob: ids.oldBlob, newPath: 'a.txt' })).body).toMatchObject({ oldContent: '', newContent: 'new\n' });
-    expect(refExecs.some((request) => verb(request) === 'cat-file')).toBe(false);
+    expect(await call({ oldPath: '../x', oldBlob: ids.oldBlob, newPath: 'a.txt' })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(refExecs).toEqual([]);
   });
 
   it('(2) the all-zero id is no such side: no lookup, no read, whatever the path', async () => {
