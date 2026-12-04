@@ -239,7 +239,10 @@ const ttyNrScript = `(async () => {
   console.log(JSON.stringify(out));
 })()`;
 
-const hasSetsid = process.platform === 'linux' && spawnSync('sh', ['-c', 'command -v setsid && command -v python3']).status === 0;
+// A host with no setsid, no python3 or no usable /dev/ptmx (os.openpty raises) skips the test; it never waits it out.
+const hasSetsid = process.platform === 'linux'
+  && spawnSync('sh', ['-c', 'command -v setsid && command -v python3']).status === 0
+  && spawnSync('python3', ['-I', '-c', 'import os; os.openpty()']).status === 0;
 
 describe.skipIf(!hasSetsid)('a tty under the agent paths never becomes the controlling terminal (O_NOCTTY)', () => {
   it('a setsid process reads, writes and opens a fresh pty slave, and keeps tty_nr 0', async () => {
