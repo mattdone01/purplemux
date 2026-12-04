@@ -128,9 +128,13 @@ export interface IAgentRuntimeSnapshot {
    * been told finished. An idle turn with any of these open is WAITING, not
    * done: the harness re-invokes the agent when they exit, so reporting the
    * tab as ready for review at that moment is premature. Optional so providers
-   * that cannot observe it keep their current behaviour.
+   * that cannot observe it keep their current behaviour. Null when the provider
+   * counts this work and its ledger could not be read now: the count is
+   * unknown, never 0 (later_turn_end_unknown_tasks).
    */
-  openBackgroundTasks?: number;
+  openBackgroundTasks?: number | null;
+  /** Why the ledger could not be read (`failureCode`: an error code, never a path), when `openBackgroundTasks` is null. */
+  backgroundUnreadReason?: string;
   /**
    * Newest sign of life of that background work (task output files, subagent
    * transcripts, Monitor events, the transcript itself); null when nothing is
@@ -140,7 +144,7 @@ export interface IAgentRuntimeSnapshot {
   /**
    * False when the provider could not read the transcript at all (the snapshot
    * is empty); absent when the provider cannot tell. `openBackgroundTasks` is
-   * absent when the background ledger could not be read.
+   * null when the background ledger could not be read.
    */
   transcriptRead?: boolean;
   /** The open background work by kind; judged differently for a stall (ADR-0018). */

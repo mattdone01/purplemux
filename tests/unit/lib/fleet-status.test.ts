@@ -66,6 +66,12 @@ describe('fleet status: state', () => {
     ]);
   });
 
+  it('a waiting stop whose background work could not be counted says so, never a count', () => {
+    const row = deriveFleetRow(facts({}, { lastEvent: stop(NOW - 37 * MIN), turnEnd: turnEnd('waiting', NOW - 37 * MIN, { openBackgroundTasks: null }) }), NOW);
+    expect(row.state).toBe('waiting');
+    expect(row.waits).toEqual([{ kind: 'background', label: 'an unknown number of' }]);
+  });
+
   it('a waiting turnEnd that a newer event overtook is working again', () => {
     const row = deriveFleetRow(facts({}, {
       lastEvent: { name: 'prompt-submit', at: NOW - MIN, seq: 21 },

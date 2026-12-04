@@ -508,6 +508,51 @@ describe('a dead registered job speaks before a stall (behaviours 6 and 7)', () 
     await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([expect.stringContaining('possibly stalled')]));
   });
 
+  it('a busy tab WAITING 40 min on a background count that could not be read is STALLED, and the nudge says the count is unknown (#215 r1 (2))', async () => {
+    state.running = true;
+    const stop = busyLongAgo();
+    const { manager, entry, sent } = await setup({
+      ...stop,
+      turnEnd: { kind: 'waiting', at: stop.lastEvent.at, seq: 1, openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 },
+    });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([
+      expect.stringContaining('possibly stalled. It ended its turn with no end line, and its count of open background tasks could not be read.'),
+    ]));
+    // The same poll falls the stop back (15 min passed); the stuck nudge said it, so no idle nudge follows.
+    expect(entry).toMatchObject({ cliState: 'ready-for-review', turnEnd: { kind: 'ready-for-review', openBackgroundTasks: null, backgroundUnread: true, idleNudgeSentSeq: 1 } });
+    await timers(manager, Date.now() + 60 * MIN);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent()).toHaveLength(1);
+  });
+
+  it.each([
+    ['a prompt that no tool sent re-arms the stuck nudge: a hung turn after it gets its own (#215 r2 (2))', false, 2],
+    ['a prompt that a tool sent does not: the same busy stretch goes on', true, 1],
+  ])('%s', async (_name, fromTool, nudges) => {
+    state.running = true;
+    const { manager, entry, sent } = await setup({ cliState: 'busy', lastEvent: { name: 'prompt-submit', at: Date.now() - 40 * MIN, seq: 1 }, eventSeq: 1 });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    manager.updateTabFromHook('tmux-w', 'prompt-submit', undefined, undefined, undefined, { fromTool });
+    // That turn hangs too: 40 quiet minutes later, outside the 60 s window that drops a repeated nudge.
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(t0 + 40 * MIN);
+    expect(entry.cliState).toBe('busy');
+    await manager.poll();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent().filter((s) => s.message.includes('possibly stalled'))).toHaveLength(nudges);
+  });
+
+  it('control: a stuck nudge of a tab that waits on nothing unknown carries no count sentence', async () => {
+    state.running = true;
+    const { manager, sent } = await setup(busyLongAgo());
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0].message).not.toContain('could not be read');
+  });
+
   it('reports the dead job first and sends no stall in that pass; the report then gives the tab the no-open window', async () => {
     state.running = true;
     const { manager, sent } = await setup(busyLongAgo());
