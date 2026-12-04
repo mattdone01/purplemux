@@ -47,6 +47,7 @@ export const forgetPendingRestartOfSession = (sessionName: string): void => {
 /**
  * An agent session started in the tab. It is a new agent, or a late event of the one that was told to quit, so the
  * command is kept but counts as expired: it is never typed, and the person gets the message and Retry (#195 r2 (3)).
+ * After the limit it is dropped with no message: the session that started was a new agent (#195 r3 (2)).
  */
 export const expirePendingRestart = (tabId: string): void => {
   const entry = waiting.get(tabId);
@@ -55,7 +56,7 @@ export const expirePendingRestart = (tabId: string): void => {
 
 /**
  * Takes the command that waits for the tab and session the pane shows, once the pane's title names a shell. Any other
- * command stays. An `expired` one is off the list too, and must not be typed.
+ * command stays. An `expired` one is off the list too, and must not be typed. Null also for an overtaken one past the limit.
  */
 export const takePendingRestart = (
   pane: { tabId: string | null; sessionName: string | null; title: string },
@@ -66,5 +67,6 @@ export const takePendingRestart = (
   const { pending, overtaken } = entry;
   if (pending.sessionName !== pane.sessionName || !isShellProcess(pane.title)) return null;
   waiting.delete(pending.tabId);
-  return { pending, expired: overtaken || now - pending.sentAt > PENDING_RESTART_LIMIT_MS };
+  const old = now - pending.sentAt > PENDING_RESTART_LIMIT_MS;
+  return overtaken && old ? null : { pending, expired: overtaken || old };
 };

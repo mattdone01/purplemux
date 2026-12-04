@@ -103,6 +103,21 @@ describe('the waiting claude commands', () => {
     expect(inShell(A)?.expired).toBe(false);
   });
 
+  it('an overtaken command past the limit is dropped with no message, and is off the list', async () => {
+    const { log, state, actions } = makePanel();
+    state.title = SHELL;
+    for (const [age, messages] of [[PENDING_RESTART_LIMIT_MS, ['not started tab-a']], [PENDING_RESTART_LIMIT_MS + 1, []]] as const) {
+      log.length = 0;
+      waitForShell(pendingIn(A, { sentAt: NOW - age }));
+      expirePendingRestart('tab-a');
+      await relaunchWaitingClaude(actions, { record: false });
+      expect(log).toEqual(messages);
+      vi.setSystemTime(NOW - age);
+      expect(inShell(A)).toBeNull();
+      vi.setSystemTime(NOW);
+    }
+  });
+
   it('a restart of one session drops the command of that session only', () => {
     waitForShell(pendingIn(A));
     waitForShell(pendingIn(B));
