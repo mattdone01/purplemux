@@ -26,7 +26,6 @@ import {
   REMOTE_ATTACH_LOST_REASON,
   REMOTE_HOST_UNREACHABLE_REASON,
   RUNNER_UNAVAILABLE_REASON,
-  TMUX_UNANSWERED_REASON,
   TAB_RESTARTING_CODE,
   TAB_RESTARTING_REASON,
 } from '@/lib/terminal-protocol';
@@ -39,7 +38,7 @@ import { remoteTmuxCommand, sshArgv } from '@/lib/remote-host';
 import { sessionHostOf } from '@/lib/session-host';
 import { createStdinTypedWriter } from '@/lib/stdin-typed-writer';
 import { TMUX_SOCKET } from '@/lib/tmux-socket';
-import { runsTmuxItself, unansweredSide } from '@/lib/unanswered-side';
+import { runsTmuxItself, unanswered } from '@/lib/unanswered-side';
 
 const log = createLogger('terminal');
 
@@ -456,8 +455,8 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     const presence = await sessionPresence(sessionId, { reuseHostUnknown: true });
     if (presence === 'unknown') {
       // A remote host, the runner (service-user mode) or tmux on this host did not answer: the session may still run.
-      log.warn({ sessionName, host: remoteHost }, `${remoteHost ? 'the remote host' : unansweredSide()} did not answer; the client will retry`);
-      const localReason = runsTmuxItself() ? TMUX_UNANSWERED_REASON : RUNNER_UNAVAILABLE_REASON;
+      log.warn({ sessionName, host: remoteHost }, `${remoteHost ? 'the remote host did not answer' : unanswered()}; the client will retry`);
+      const localReason = runsTmuxItself() ? unanswered() : RUNNER_UNAVAILABLE_REASON;
       ws.close(REMOTE_ATTACH_LOST_CODE, remoteHost ? REMOTE_HOST_UNREACHABLE_REASON : localReason);
       return;
     }

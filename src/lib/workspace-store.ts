@@ -38,7 +38,7 @@ import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevisio
 import { withOrchestrationMappingWrite, withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import type { IWorkspace, IWorkspaceGroup, IWorkspacesData, ILayoutData } from '@/types/terminal';
 import { agentHome, serverHome } from '@/lib/homes';
-import { unansweredSide } from '@/lib/unanswered-side';
+import { unanswered } from '@/lib/unanswered-side';
 
 const log = createLogger('workspace');
 
@@ -331,7 +331,7 @@ export const initWorkspaceStore = async (mappingGuardsHeld = false): Promise<voi
   // An unknown list would read every agent tab as gone (a second session made for it) and adopt nothing: the
   // cross-check waits for a list it can trust, the next boot or tmux reset.
   if (allTmuxSessions === null) {
-    log.warn(`tmux consistency check skipped: the session list is unknown (${unansweredSide()} did not answer)`);
+    log.warn(`tmux consistency check skipped: the session list is unknown (${unanswered()})`);
     return;
   }
 

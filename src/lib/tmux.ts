@@ -1,5 +1,5 @@
 import { AGENT_HOME_CWD, agentSide, isAgentSideDown, readAgentProc } from '@/lib/agent-side';
-import { unansweredSide } from '@/lib/unanswered-side';
+import { noteLocalTmuxMissing, unanswered } from '@/lib/unanswered-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -113,13 +113,24 @@ const askLocalTmux = async (args: string[]): Promise<{ stdout: string } | 'absen
   for (let asked = 0; ; asked++) {
     try {
       const { stdout } = await execFile('tmux', ['-L', TMUX_SOCKET, ...args], { timeout: CMD_TIMEOUT });
+      noteLocalTmuxMissing(false);
       return { stdout };
     } catch (err) {
+      noteLocalTmuxMissing((err as { code?: unknown }).code === 'ENOENT');
       if (isTmuxAbsence(err)) return 'absent';
       if (!isTmuxServerExit(err) || asked >= TMUX_ASK_AGAIN) return 'unknown';
     }
     await sleep(TMUX_ASK_AGAIN_MS);
   }
+};
+
+/**
+ * A list read: tmux lists at least one session or pane whenever its server runs (the server ends with its last session),
+ * so an exit 0 with nothing on stdout is no list. A client ended by an outside SIGTERM exits so (#202 r1 (3)).
+ */
+const askLocalTmuxList = async (args: string[]): Promise<{ stdout: string } | 'absent' | 'unknown'> => {
+  const read = await askLocalTmux(args);
+  return typeof read !== 'string' && read.stdout.trim() === '' ? 'unknown' : read;
 };
 
 const localPresence = async (target: string): Promise<TSessionPresence> => {
@@ -132,7 +143,7 @@ const localPresence = async (target: string): Promise<TSessionPresence> => {
  * list. A caller that would create, adopt, revoke or close on the list does nothing on null.
  */
 export const listSessions = async (): Promise<string[] | null> => {
-  const read = await askLocalTmux(['ls', '-F', '#{session_name}']);
+  const read = await askLocalTmuxList(['ls', '-F', '#{session_name}']);
   if (read === 'unknown') return null;
   if (read === 'absent') return [];
   return read.stdout
@@ -459,13 +470,31 @@ export const createSession = async (
     // still start, and the age sweep takes a file that nothing read. A name that already existed (tmux: "duplicate
     // session") started no pane of this call, so its file goes too (S2 r2).
     const duplicate = /duplicate session/.test(String((err as { stderr?: unknown }).stderr ?? (err as Error).message ?? ''));
-    if (envFile && (duplicate || (await localPresence(`=${name}`)) === 'absent')) await agentSide().files.rm(envFile, { force: true }).catch(() => {});
-    throw err;
+    const presence = duplicate ? 'present' : await localPresence(`=${name}`);
+    if (envFile && (duplicate || presence === 'absent')) await agentSide().files.rm(envFile, { force: true }).catch(() => {});
+    // A new-session that timed out may still have made the session, as a slow tmux does (#202 r1 (1)): tmux's own word
+    // then decides. Made is a success; not there is the failure; unknown is its own error, never either of them.
+    if (duplicate || !isTimedOut(err) || presence === 'absent') throw err;
+    if (presence === 'unknown') throw new SessionCreateUnknownError(name);
   }
   await applyConfig();
   log.debug(`tmux session created: ${name} (cols: ${cols}, rows: ${rows})`);
   return { cwdFallback: false };
 };
+
+/** A call that reached its timeout: Node's kill (`killed`), or the agent side's own ETIMEDOUT. */
+const isTimedOut = (err: unknown): boolean => {
+  const e = err as { killed?: unknown; code?: unknown } | null;
+  return !!e && (e.killed === true || e.code === 'ETIMEDOUT');
+};
+
+/** A local create that timed out, and the session's presence after it is unknown: it may still start. */
+export class SessionCreateUnknownError extends Error {
+  constructor(readonly sessionName: string) {
+    super(`the create of ${sessionName} timed out, and ${unanswered()} after it; the session may still start`);
+    this.name = 'SessionCreateUnknownError';
+  }
+}
 
 export interface IKillSessionOptions {
   /** The tab the session belongs to: its processes are reaped first (ADR-0016, story 16). */
@@ -796,7 +825,7 @@ export const hasSessionOrUnreachable = async (name: string): Promise<boolean> =>
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
     const host = await sessionHostOf(name);
-    if (!host) throw new RemoteHostError('unknown', `${unansweredSide()} did not answer; ${name} may still run on this host`);
+    if (!host) throw new RemoteHostError('unknown', `${unanswered()}; ${name} may still run on this host`);
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';
@@ -976,7 +1005,7 @@ export const assertLocalSessionsKnown = async (sessionNames: readonly string[]):
   for (const name of sessionNames) {
     if (await sessionHostOf(name)) continue;
     if ((await sessionPresence(name)) === 'unknown') {
-      throw new RemoteHostError('unknown', `${unansweredSide()} did not answer; ${name} may still run on this host; nothing was closed`, true);
+      throw new RemoteHostError('unknown', `${unanswered()}; ${name} may still run on this host; nothing was closed`, true);
     }
   }
 };
@@ -988,7 +1017,7 @@ export const scanSessions = async (): Promise<void> => {
   await cleanDeadSessions();
   const sessions = await listSessions();
   if (sessions === null) {
-    log.warn(`tmux session scan: the session list is unknown (${unansweredSide()} did not answer)`);
+    log.warn(`tmux session scan: the session list is unknown (${unanswered()})`);
     return;
   }
   for (const name of sessions) log.debug(`existing tmux session found: ${name}`);
@@ -1133,7 +1162,7 @@ const parsePanes = (stdout: string, host?: string): Map<string, IPaneInfo> => {
 
 /** This host's panes; null when the list is unknown (`askLocalTmux`). tmux's own "no server" is an empty map. */
 const localPanes = async (): Promise<Map<string, IPaneInfo> | null> => {
-  const read = await askLocalTmux(['list-panes', '-a', '-F', ALL_PANES_FORMAT]);
+  const read = await askLocalTmuxList(['list-panes', '-a', '-F', ALL_PANES_FORMAT]);
   if (read === 'unknown') return null;
   return read === 'absent' ? new Map() : parsePanes(read.stdout);
 };

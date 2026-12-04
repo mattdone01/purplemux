@@ -39,6 +39,17 @@ export const sweepLocalTabEnvFiles = async (dir: string = localTabEnvDir(), now:
   return removed;
 };
 
+const g = globalThis as unknown as { __ptLocalTabEnvSweep?: ReturnType<typeof setInterval> };
+
+/**
+ * The age sweep on a timer too (#202 r1 (4)): a file that no pane read waits for no next create. One timer per process.
+ */
+export const startLocalTabEnvSweep = (sweep: () => Promise<unknown> = sweepLocalTabEnvFiles): void => {
+  if (g.__ptLocalTabEnvSweep) return;
+  g.__ptLocalTabEnvSweep = setInterval(() => { void sweep().catch(() => {}); }, LOCAL_TAB_ENV_MAX_AGE_MS);
+  g.__ptLocalTabEnvSweep.unref?.();
+};
+
 /**
  * Write one pane's credentials to a new file (0600, in a 0700 directory) and return its path for the launch command.
  * The name is the session plus a random part, so a restart never reuses the file of a launch still in flight.

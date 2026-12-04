@@ -46,12 +46,13 @@ describe('LocalAgentSide.exec', () => {
   it('kills a child past its timeout and says so', async () => {
     const run = LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, timeoutMs: 100, file: 'sleep', args: ['5'] });
     await expect(run).rejects.toMatchObject({ killed: true, signal: 'SIGTERM' });
+    await expect(run).rejects.not.toHaveProperty('exitedZeroAfterTimeout');
   });
 
   it('a child that exits 0 on the timeout\'s SIGTERM, as a tmux client does, timed out: its output is no answer', async () => {
     const script = "process.on('SIGTERM', () => process.exit(0)); process.stdout.write('partial'); setInterval(() => {}, 1000);";
     const run = LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, timeoutMs: 1_000, file: process.execPath, args: ['-e', script] });
-    await expect(run).rejects.toMatchObject({ code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM', stdout: 'partial', stderr: '' });
+    await expect(run).rejects.toMatchObject({ code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM', stdout: 'partial', stderr: '', exitedZeroAfterTimeout: true });
   });
 
   it('gives the child an environment without a credential (S2)', async () => {

@@ -45,7 +45,7 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
         // The timeout's SIGTERM went out, and the child exited 0 on it, as a tmux client does. Node calls that a success.
         // A call that reached its timeout is never an answer: it fails here as it does in execBounded.
         if (child.killed) {
-          reject(Object.assign(timedOutError(request.timeoutMs, 'SIGTERM'), { stdout, stderr }));
+          reject(Object.assign(timedOutError(request.timeoutMs, 'SIGTERM'), { stdout, stderr, exitedZeroAfterTimeout: true }));
           return;
         }
         resolve({ stdout, stderr });

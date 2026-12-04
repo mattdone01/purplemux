@@ -62,14 +62,38 @@ const failed = (code: string | number, stderr = '', over: Record<string, unknown
   Object.assign(new Error(`tmux failed ${code}`), { code, stderr, stdout: '', killed: false, signal: null, ...over });
 
 /** A tmux command over `live`, as tmux 3.6 answers; `silent` makes every call time out. */
-const tmux = { live: new Set<string>(), silent: false, calls: [] as string[][] };
+const tmux = {
+  live: new Set<string>(),
+  silent: false,
+  calls: [] as string[][],
+  /** By session: how many of its creates time out. */
+  stall: new Map<string, number>(),
+  /** A create that times out made its session anyway, as a slow tmux does. */
+  stallStarts: false,
+  /** The next call after a create that times out times out too. */
+  stallSilent: false,
+  silentOnce: false,
+  missing: false,
+};
 const exec = async (request: IAgentExecRequest) => {
-  if (request.file !== 'tmux') throw failed('ENOENT');
+  if (request.file !== 'tmux' || tmux.missing) throw failed('ENOENT');
   const args = [...request.args];
   tmux.calls.push(args);
-  if (tmux.silent) throw failed('ETIMEDOUT', '', { killed: true, signal: 'SIGTERM' });
+  const timedOut = () => failed('ETIMEDOUT', '', { killed: true, signal: 'SIGTERM' });
+  if (tmux.silent) throw timedOut();
+  if (tmux.silentOnce) {
+    tmux.silentOnce = false;
+    throw timedOut();
+  }
   const after = (flag: string) => args[args.indexOf(flag) + 1];
   if (args.includes('new-session')) {
+    const stalls = tmux.stall.get(after('-s')) ?? 0;
+    if (stalls > 0) {
+      tmux.stall.set(after('-s'), stalls - 1);
+      if (tmux.stallStarts) tmux.live.add(after('-s'));
+      tmux.silentOnce = tmux.stallSilent;
+      throw timedOut();
+    }
     tmux.live.add(after('-s'));
     return { stdout: '', stderr: '' };
   }
@@ -112,7 +136,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   warnings.length = 0;
   resetGlobals();
-  Object.assign(tmux, { live: new Set<string>(), silent: false, calls: [] });
+  Object.assign(tmux, { live: new Set<string>(), silent: false, calls: [], stall: new Map(), stallStarts: false, stallSilent: false, silentOnce: false, missing: false });
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-boot-tmux-'));
   await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
   await fs.writeFile(path.join(mockHome.value, '.purplemux', 'workspaces.json'), JSON.stringify({
@@ -169,5 +193,71 @@ describe('the boot of a server that runs tmux itself', () => {
     expect(await resumeUnknownAgain([...chain.pending.values()])).toEqual([]);
     expect(created()).toEqual([session('tab-a')]);
     expect(launch.launchAgentInTab).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a tmux that is not installed', () => {
+  it('nothing changes, and the log says tmux is not installed', async () => {
+    tmux.missing = true;
+    await boot();
+    expect(changes()).toEqual([]);
+    expect(launch.launchAgentInTab).not.toHaveBeenCalled();
+    const unknown = warnings.filter((line) => line.includes('unknown'));
+    expect(unknown.length).toBeGreaterThan(0);
+    for (const line of unknown) expect(line).toMatch(/\(tmux is not installed\)$/);
+  });
+});
+
+// #202 r1 (1): a tmux new-session can time out while tmux makes the session. One such create stops no other tab.
+describe('a create that times out at the boot', () => {
+  const TABS = ['t0', 't1', 't2', 't3'];
+  const id = (index: number) => `5d1e7c2a-3b4f-4a6e-8c9d-0e1f2a3b4c5${index}`;
+  const resumed = () => launch.launchAgentInTab.mock.calls.map(([target]) => target.sessionName).sort();
+  const chain = () => (globalThis as unknown as { __ptUnknownChain?: { pending: Map<string, never> } }).__ptUnknownChain?.pending ?? new Map();
+
+  beforeEach(async () => {
+    const store = await import('@/lib/layout-store');
+    const tabs = TABS.map((tab, index) => ({
+      id: tab, sessionName: session(tab), name: tab, order: index, panelType: 'claude-code' as const, cwd: mockHome.value,
+      agentState: { providerId: 'claude', sessionId: id(index), jsonlPath: null, summary: null },
+    }));
+    await store.writeLayoutFile({ ...layout(), root: { type: 'pane', id: 'pane-a', activeTabId: 't0', tabs } }, await layoutFile());
+  });
+
+  it('it did not make the session: every other tab is made and resumed; the boot pass makes this one again', async () => {
+    tmux.stall.set(session('t1'), 1);
+    await boot();
+    expect(resumed()).toEqual(TABS.map(session));
+    expect(created()).toEqual([...TABS, 't1'].map(session).sort());
+    expect(chain().size).toBe(0);
+  });
+
+  it('it timed out at both creates: every other tab is resumed, and the retry pass makes and resumes this one', async () => {
+    tmux.stall.set(session('t1'), 2);
+    await boot();
+    expect(resumed()).toEqual(['t0', 't2', 't3'].map(session));
+    expect([...chain().keys()]).toEqual(['t1']);
+    const { resumeUnknownAgain } = await import('@/lib/auto-resume');
+    expect(await resumeUnknownAgain([...chain().values()])).toEqual([]);
+    expect(resumed()).toEqual(TABS.map(session));
+    expect(created().filter((name) => name === session('t1'))).toHaveLength(3);
+  });
+
+  it('it made the session: a success, made once and resumed once, with no warning', async () => {
+    Object.assign(tmux, { stallStarts: true });
+    tmux.stall.set(session('t1'), 1);
+    await boot();
+    expect(resumed()).toEqual(TABS.map(session));
+    expect(created()).toEqual(TABS.map(session));
+    expect(warnings).toEqual([]);
+  });
+
+  it('its presence after it is unknown: no second create while unknown, every other tab is resumed, and the retry pass resumes it', async () => {
+    Object.assign(tmux, { stallStarts: true, stallSilent: true });
+    tmux.stall.set(session('t1'), 1);
+    await boot();
+    expect(warnings.some((line) => line.includes(`the create of ${session('t1')} timed out, and tmux did not answer after it`))).toBe(true);
+    expect(created().filter((name) => name === session('t1'))).toHaveLength(1);
+    expect(resumed()).toEqual(TABS.map(session));
   });
 });

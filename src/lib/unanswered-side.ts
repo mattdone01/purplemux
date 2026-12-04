@@ -1,7 +1,18 @@
 import { agentSide } from '@/lib/agent-side';
+import { TMUX_MISSING_REASON, TMUX_UNANSWERED_REASON } from '@/lib/terminal-protocol';
 
 /** This server runs tmux itself, with no runner between: an unknown session or list is then tmux's own silence. */
 export const runsTmuxItself = (): boolean => agentSide()?.kind === 'local';
 
-/** What did not answer when a session, or the session list, of this host is unknown. */
-export const unansweredSide = (): string => (runsTmuxItself() ? 'tmux' : 'the agent side');
+const g = globalThis as unknown as { __ptLocalTmuxMissing?: boolean };
+
+/** The last local tmux call: true when the tmux binary was not found (ENOENT), false when tmux ran. */
+export const noteLocalTmuxMissing = (missing: boolean): void => {
+  g.__ptLocalTmuxMissing = missing;
+};
+
+/** What did not answer when a session, or the session list, of this host is unknown: `<side> did not answer`. */
+export const unanswered = (): string => {
+  if (!runsTmuxItself()) return 'the agent side did not answer';
+  return g.__ptLocalTmuxMissing === true ? TMUX_MISSING_REASON : TMUX_UNANSWERED_REASON;
+};

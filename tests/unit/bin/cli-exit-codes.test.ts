@@ -361,6 +361,7 @@ describe('remote-host-unreachable names the side that did not answer (#152 r1 (5
   it.each([
     ['a session with no host: this host\'s agent side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh', 'the agent side did not answer; pt-x may still run on this host'],
     ['a session with no host, and a server that runs tmux itself', 'unknown', "this host's tmux did not answer — retry, bounded, once it answers", 'agent side', 'tmux did not answer; pt-x may still run on this host'],
+    ['a session with no host, and a tmux that is not installed', 'unknown', 'tmux is not installed on this host — install it, then retry', 'did not answer', 'tmux is not installed; pt-x may still run on this host'],
     ['a session with no host, and no text that names the side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh', undefined],
     ['a remote host: ssh', 'host-b', 'the remote host did not answer over ssh — retry, bounded, once it answers', 'agent side', 'not answered'],
   ])('%s', async (_name, host, hint, absent, error) => {
@@ -384,15 +385,26 @@ describe('tab create names what a read-failed could not check (#191 r1 (3))', ()
     reply = json(503, { error: 'read-failed', code: 'EACCES', ...body });
     const { code, stderr } = await cli(create);
     expect(code).toBe(1);
-    expect(stderr).toContain(`EACCES (this host's agent side could not read ${what}; nothing was created)`);
+    expect(stderr).toContain(`EACCES (this host could not read ${what}; nothing was created)`);
+    expect(stderr).not.toContain('agent side');
     expect(stderr).not.toContain('investigate');
   });
 
-  it.each([...AGENT_SIDE_DOWN_CODES])('no agent side took the read (%s): exit 6, retry, bounded', async (down) => {
+  const DOWN_WHO = [
+    ['ENOAGENTSIDE', 'this host has no agent side installed'],
+    ['ERUNNERDOWN', "this host's runner is not connected"],
+    ['ERUNNERLOST', "this host's runner connection ended"],
+  ] as const;
+
+  it('names each code of a call that no agent side took', () => {
+    expect(DOWN_WHO.map(([down]) => down).sort()).toEqual([...AGENT_SIDE_DOWN_CODES].sort());
+  });
+
+  it.each(DOWN_WHO)('no agent side took the read (%s): exit 6, retry, bounded', async (down, who) => {
     reply = json(503, { error: 'read-failed', code: down, ...AGENT });
     const { code, stderr } = await cli(create);
     expect(code).toBe(6);
-    expect(stderr).toContain(`${down} (this host's agent side did not answer, so the install or login of Grok Build was not checked; nothing was created — retry, bounded, once it answers)`);
+    expect(stderr).toContain(`${down} (${who}, so the install or login of Grok Build was not checked; nothing was created — retry, bounded, once it answers)`);
   });
 
   it('the same code without the read-failed word is no safe repeat: exit 1', async () => {

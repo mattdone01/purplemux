@@ -20,6 +20,7 @@ import {
   REMOTE_ATTACH_LOST_REASON,
   REMOTE_HOST_UNREACHABLE_REASON,
   RUNNER_UNAVAILABLE_REASON,
+  TMUX_MISSING_REASON,
   TMUX_UNANSWERED_REASON,
   TAB_RESTARTING_CODE,
 } from '@/lib/terminal-protocol';
@@ -131,6 +132,7 @@ export const LOST_ATTACH_NOTICE_AFTER = 3;
 const LOST_ATTACH_REASONS: Readonly<Record<string, TLostAttachReason>> = {
   [RUNNER_UNAVAILABLE_REASON]: 'runner-unavailable',
   [TMUX_UNANSWERED_REASON]: 'tmux-unanswered',
+  [TMUX_MISSING_REASON]: 'tmux-missing',
   [REMOTE_HOST_UNREACHABLE_REASON]: 'remote-unreachable',
   [ATTACH_LOST_REASON]: 'attach-lost',
   [REMOTE_ATTACH_LOST_REASON]: 'attach-lost',
@@ -144,6 +146,7 @@ export const lostAttachReason = (served: string): TLostAttachReason =>
 export const LOST_ATTACH_LABEL_KEYS: Readonly<Record<TLostAttachReason, string>> = {
   'runner-unavailable': 'lostAttachRunner',
   'tmux-unanswered': 'lostAttachTmux',
+  'tmux-missing': 'lostAttachTmuxMissing',
   'remote-unreachable': 'lostAttachRemote',
   'attach-lost': 'lostAttachSession',
   unknown: 'lostAttachUnknown',

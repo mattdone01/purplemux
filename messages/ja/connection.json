@@ -3,6 +3,7 @@
   "reconnecting": "再接続中... ({count}/{max})",
   "lostAttachRunner": "エージェントランナーを利用できません。再試行中...",
   "lostAttachTmux": "このホストの tmux が応答しません。再試行中...",
+  "lostAttachTmuxMissing": "このホストには tmux がインストールされていません。再試行中...",
   "lostAttachRemote": "リモートホストが応答しません。再試行中...",
   "lostAttachSession": "ターミナルがセッションとの接続を失いました。再試行中...",
   "lostAttachUnknown": "再接続中... 原因は不明です。",

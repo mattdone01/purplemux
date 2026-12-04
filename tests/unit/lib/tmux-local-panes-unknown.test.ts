@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setAgentSide } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { getAllPanesInfo, paneUnread, type IPaneMap } from '@/lib/tmux';
+import { getAllPanesInfo, listSessions, paneUnread, type IPaneMap } from '@/lib/tmux';
 import { ABSENT_ANSWERS, UNKNOWN_ANSWERS } from './tmux-answers';
 
 // The S5d r1 gate (the later list's localPanes line) and later_local_presence_unknown: this host's pane list is unknown
@@ -42,6 +42,13 @@ describe.each(['runner', 'local'] as const)('getAllPanesInfo and this host\'s pa
     const panes = await getAllPanesInfo();
     expect(panes.size).toBe(0);
     expect(panes.localUnknown).toBeUndefined();
+  });
+
+  // #202 r1 (3): a tmux server always has a session and a pane, so an exit 0 with nothing is no list (an outside SIGTERM).
+  it.each(['', '\n'])('an exit 0 with nothing on stdout (%j): both lists unknown, never empty', async (stdout) => {
+    sideThat(async () => ({ stdout, stderr: '' }), kind);
+    expect((await getAllPanesInfo()).localUnknown).toBe(true);
+    expect(await listSessions()).toBeNull();
   });
 
   it('unknown with nothing installed', async () => {

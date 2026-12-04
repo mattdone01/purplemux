@@ -3,6 +3,7 @@
   "reconnecting": "重新连接中... ({count}/{max})",
   "lostAttachRunner": "代理运行器不可用。正在重试...",
   "lostAttachTmux": "此主机上的 tmux 没有响应。正在重试...",
+  "lostAttachTmuxMissing": "此主机未安装 tmux。正在重试...",
   "lostAttachRemote": "远程主机没有响应。正在重试...",
   "lostAttachSession": "终端与会话的连接已断开。正在重试...",
   "lostAttachUnknown": "重新连接中... 原因未知。",

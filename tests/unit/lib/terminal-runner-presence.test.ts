@@ -6,7 +6,7 @@ import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentPty, IAgentPtyRequest, IAgentSide } from '@/lib/agent-side/types';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
-import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON, TMUX_UNANSWERED_REASON } from '@/lib/terminal-protocol';
+import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON, TMUX_MISSING_REASON, TMUX_UNANSWERED_REASON } from '@/lib/terminal-protocol';
 
 // S5d review r1 F1: through the runner, a fault of the connection (ETIMEDOUT, EAGAIN) is no proof that a session is
 // gone. The attach that ends then closes 4001 (the client retries), never 1000 (the client closes the tab, and the tab
@@ -92,7 +92,7 @@ describe('no answer at the attach (later_runner_down_ui, later_local_presence_un
     ['runner', 'ETIMEDOUT', RUNNER_UNAVAILABLE_REASON],
     ['runner', 'ERUNNERLOST', RUNNER_UNAVAILABLE_REASON],
     ['local', 'ETIMEDOUT', TMUX_UNANSWERED_REASON],
-    ['local', 'ENOENT', TMUX_UNANSWERED_REASON],
+    ['local', 'ENOENT', TMUX_MISSING_REASON],
   ] as const)('%s side, has-session fails %s: 4001 with its reason, no stdout frame, no attach', async (kind, code, reason) => {
     const ptys: IAgentPtyRequest[] = [];
     setAgentSide(runnerSide({ hasSession: async () => { throw failure(code); } }, kind, ptys).side);

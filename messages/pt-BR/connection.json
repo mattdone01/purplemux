@@ -3,6 +3,7 @@
   "reconnecting": "Reconectando... ({count}/{max})",
   "lostAttachRunner": "O runner do agente não está disponível. Tentando novamente...",
   "lostAttachTmux": "O tmux não responde neste host. Tentando novamente...",
+  "lostAttachTmuxMissing": "O tmux não está instalado neste host. Tentando novamente...",
   "lostAttachRemote": "O host remoto não responde. Tentando novamente...",
   "lostAttachSession": "O terminal perdeu a conexão com a sessão. Tentando novamente...",
   "lostAttachUnknown": "Reconectando... A causa não é conhecida.",

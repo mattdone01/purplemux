@@ -312,6 +312,13 @@ const AGENT_SIDE_DOWN = new Set(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST']);
 /** A `read-failed` body whose read got no answer: a read repeats safely, so it exits as unreachable (S5b2-2d). */
 const isUnansweredRead = (code, detail) => detail?.error === 'read-failed' && AGENT_SIDE_DOWN.has(code);
 
+/** What did not answer, by the code: a host with no runner names none (#202 r1 (5)). */
+const AGENT_SIDE_DOWN_WHO = {
+  ENOAGENTSIDE: 'this host has no agent side installed',
+  ERUNNERDOWN: "this host's runner is not connected",
+  ERUNNERLOST: "this host's runner connection ended",
+};
+
 const exitFor = (code, detail) => {
   if (isUnansweredRead(code, detail)) return EXIT.UNREACHABLE;
   return code && Object.hasOwn(CODE_EXIT, code) ? CODE_EXIT[code] : EXIT.UNEXPECTED;
@@ -343,14 +350,16 @@ const hintFor = (code, detail) => {
   // A session with no host is this host's: its agent side or its tmux did not answer, not a remote host over ssh
   // (#152 r1 (5)). The served error names tmux when the server runs it itself.
   if (code === 'remote-host-unreachable' && detail?.host === 'unknown') {
-    const who = String(detail.error ?? '').startsWith('tmux did not answer') ? 'tmux' : 'agent side';
+    const error = String(detail.error ?? '');
+    if (error.startsWith('tmux is not installed')) return 'tmux is not installed on this host — install it, then retry';
+    const who = error.startsWith('tmux did not answer') ? 'tmux' : 'agent side';
     return `this host's ${who} did not answer — retry, bounded, once it answers`;
   }
   const unread = unreadCheck(detail);
   if (unread) {
     return isUnansweredRead(code, detail)
-      ? `this host's agent side did not answer, so ${unread} was not checked; nothing was created — retry, bounded, once it answers`
-      : `this host's agent side could not read ${unread}; nothing was created`;
+      ? `${AGENT_SIDE_DOWN_WHO[code]}, so ${unread} was not checked; nothing was created — retry, bounded, once it answers`
+      : `this host could not read ${unread}; nothing was created`;
   }
   if (code && Object.hasOwn(CODE_HINT, code)) return CODE_HINT[code];
   return EXIT_HINT[exitFor(code, detail)];

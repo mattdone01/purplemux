@@ -3,6 +3,7 @@
   "reconnecting": "Verbindung wird wiederhergestellt... ({count}/{max})",
   "lostAttachRunner": "Der Agent-Runner ist nicht verfügbar. Neuer Versuch...",
   "lostAttachTmux": "tmux antwortet auf diesem Host nicht. Neuer Versuch...",
+  "lostAttachTmuxMissing": "tmux ist auf diesem Host nicht installiert. Neuer Versuch...",
   "lostAttachRemote": "Der entfernte Host antwortet nicht. Neuer Versuch...",
   "lostAttachSession": "Das Terminal hat die Verbindung zur Sitzung verloren. Neuer Versuch...",
   "lostAttachUnknown": "Verbindung wird wiederhergestellt... Die Ursache ist nicht bekannt.",

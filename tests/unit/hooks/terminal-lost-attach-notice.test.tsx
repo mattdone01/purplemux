@@ -18,6 +18,7 @@ import {
   REMOTE_ATTACH_LOST_CODE,
   REMOTE_HOST_UNREACHABLE_REASON,
   RUNNER_UNAVAILABLE_REASON,
+  TMUX_MISSING_REASON,
   TMUX_UNANSWERED_REASON,
 } from '@/lib/terminal-protocol';
 import type { TLostAttachReason } from '@/types/terminal';
@@ -39,7 +40,7 @@ const between = (source: string, from: string, to: string): string => {
   return source.slice(start, end);
 };
 
-const REASONS: TLostAttachReason[] = ['runner-unavailable', 'tmux-unanswered', 'remote-unreachable', 'attach-lost', 'unknown'];
+const REASONS: TLostAttachReason[] = ['runner-unavailable', 'tmux-unanswered', 'tmux-missing', 'remote-unreachable', 'attach-lost', 'unknown'];
 
 describe('lostAttachNotice: the notice after a close', () => {
   it('a run of 4001s names its served reason from the third lost attach on, never before', () => {
@@ -58,6 +59,7 @@ describe('lostAttachNotice: the notice after a close', () => {
     const run = { ...NO_RETRIES, lostAttaches: LOST_ATTACH_NOTICE_AFTER };
     expect(lostAttachNotice(run, REMOTE_ATTACH_LOST_CODE, REMOTE_HOST_UNREACHABLE_REASON)).toBe('remote-unreachable');
     expect(lostAttachNotice(run, REMOTE_ATTACH_LOST_CODE, TMUX_UNANSWERED_REASON)).toBe('tmux-unanswered');
+    expect(lostAttachNotice(run, REMOTE_ATTACH_LOST_CODE, TMUX_MISSING_REASON)).toBe('tmux-missing');
     expect(lostAttachNotice(run, REMOTE_ATTACH_LOST_CODE, ATTACH_LOST_REASON)).toBe('attach-lost');
     expect(lostAttachNotice(run, REMOTE_ATTACH_LOST_CODE, 'something new')).toBe('unknown');
   });
@@ -97,6 +99,7 @@ describe('reconnectingMessage and the overlay', () => {
     const words: Record<TLostAttachReason, string> = {
       'runner-unavailable': 'The agent runner is not available. Retrying...',
       'tmux-unanswered': 'tmux does not answer on this host. Retrying...',
+      'tmux-missing': 'This host has no tmux installed. Retrying...',
       'remote-unreachable': 'The remote host does not answer. Retrying...',
       'attach-lost': 'The terminal lost its connection to the session. Retrying...',
       unknown: 'Reconnecting... The cause is not known.',
@@ -105,7 +108,7 @@ describe('reconnectingMessage and the overlay', () => {
       const html = render(reason);
       expect(html, reason).toContain(`data-testid="terminal-reconnecting">${words[reason]}</span>`);
       expect(html, reason).not.toContain('(1/5)');
-      for (const served of [RUNNER_UNAVAILABLE_REASON, TMUX_UNANSWERED_REASON, REMOTE_HOST_UNREACHABLE_REASON, ATTACH_LOST_REASON]) expect(html).not.toContain(served);
+      for (const served of [RUNNER_UNAVAILABLE_REASON, TMUX_UNANSWERED_REASON, TMUX_MISSING_REASON, REMOTE_HOST_UNREACHABLE_REASON, ATTACH_LOST_REASON]) expect(html).not.toContain(served);
     }
   });
 
