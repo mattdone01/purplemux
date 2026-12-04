@@ -21,6 +21,7 @@
   "resumeBlocked": "Hay otro proceso ejecutándose en el terminal",
   "resumeBlockedProcess": "Proceso en ejecución: {name}",
   "resumeFailed": "No se pudo reanudar la sesión",
+  "agentSwitchReadFailed": "No se pudo leer la sesión del agente, por lo que el agente no se reinició.",
   "addFailed": "Error al añadir",
   "removeFailed": "Error al eliminar",
   "openNewTab": "Abrir nueva pestaña",

@@ -1,4 +1,5 @@
 import { readAgentProc } from '@/lib/agent-side';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { isLinux } from '@/lib/platform';
@@ -7,6 +8,25 @@ const execFile = promisify(execFileCb);
 
 /** The bound of one ps, pgrep or lsof call that names none of its own (S5a r1 F3). */
 export const PROCESS_READ_TIMEOUT_MS = 5_000;
+
+/**
+ * `ps` and `pgrep` found no process: exit 1 and nothing on stderr. A command that failed to start (a library it cannot
+ * load) can exit 1 too, for a process that runs, and it says why on stderr (#188 r2 (5)).
+ */
+const foundNone = (err: IAgentExecError, stderr: string): boolean =>
+  err.code === 1 && !err.killed && stderr.trim() === '';
+
+/**
+ * Whether `pid` runs, with a third answer (S5b2-2d): only `ps`'s own "no such process" is `gone`. Any other failure (a
+ * timeout, no `ps`, an error text) leaves it unknown.
+ */
+export const processState = (pid: number): Promise<'running' | 'gone' | 'unknown'> =>
+  new Promise((resolve) => {
+    execFileCb('ps', ['-p', String(pid)], { timeout: PROCESS_READ_TIMEOUT_MS }, (err, _stdout, stderr) => {
+      if (!err) resolve('running');
+      else resolve(foundNone(err, stderr) ? 'gone' : 'unknown');
+    });
+  });
 
 export const isProcessRunning = (pid: number): Promise<boolean> =>
   new Promise((resolve) => {
@@ -31,7 +51,8 @@ export const readProcChildren = async (pid: number): Promise<number[] | null> =>
   return read.gone ? [] : read.children ?? null;
 };
 
-export const getChildPids = async (parentPid: number): Promise<number[]> => {
+/** A process's children; `null` when neither the kernel nor `pgrep` could say (#188 r2 (1)). */
+export const readChildPids = async (parentPid: number): Promise<number[] | null> => {
   if (isLinux) {
     const children = await readProcChildren(parentPid);
     if (children) return children;
@@ -39,10 +60,13 @@ export const getChildPids = async (parentPid: number): Promise<number[]> => {
   try {
     const { stdout } = await execFile('pgrep', ['-P', String(parentPid)], { timeout: PROCESS_READ_TIMEOUT_MS });
     return stdout.trim().split('\n').map((s) => parseInt(s, 10)).filter((n) => !Number.isNaN(n));
-  } catch {
-    return [];
+  } catch (err) {
+    const error = err as IAgentExecError;
+    return foundNone(error, String(error.stderr ?? '')) ? [] : null;
   }
 };
+
+export const getChildPids = async (parentPid: number): Promise<number[]> => (await readChildPids(parentPid)) ?? [];
 
 export const getProcessCwd = async (pid: number): Promise<string | null> => {
   if (isLinux) return (await readAgentProc({ pid, fields: ['cwd'] })).cwd ?? null;

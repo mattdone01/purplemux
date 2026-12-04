@@ -159,6 +159,8 @@ const TRANSCRIPT_READERS = [
   'src/pages/api/timeline/history.ts',
   // S5b2-2d
   'src/lib/stats/facets-parser.ts',
+  'src/lib/providers/claude/session-detection.ts',
+  'src/pages/api/timeline/sessions-v2.ts',
   'src/lib/claude-usage-poller.ts',
   'src/pages/api/status/statusline.ts',
   'src/lib/aws-sso-cache.ts',
@@ -331,16 +333,12 @@ const ANY_READ_CALLS: ReadonlySet<string> = new Set([...WHOLE_READ_CALLS, ...TAI
  * one fails, as a stale entry does. The list must be empty before service-user mode.
  */
 const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, part: typeof AGENT_HOME_PART]> = {
-  'src/lib/providers/claude/session-detection.ts': [6, '~/.claude/sessions/*.json (the pid files)', AGENT_HOME_PART],
-  'src/lib/session-resolver.ts': [4, 'the stat and listing of transcript folders under the agent home', AGENT_HOME_PART],
   // Found by the agent-home namers check (facts and folders, no bytes):
   'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
   'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
   // The transcript folders of listClaudeProjectsDirs, listed and stat'ed with fs (and, in session-stats, its own
   // session-stats/ files, counted here with them):
   // r2 (1), found by the derived names:
-  'src/lib/status-manager.ts': [3, 'a tab\'s persisted and cwd-derived transcript paths, by access (and a remote tab\'s copy, the server\'s)', AGENT_HOME_PART],
-  'src/pages/api/timeline/sessions-v2.ts': [1, 'a claude transcript\'s stat (its last activity)', AGENT_HOME_PART],
   'src/lib/providers/grok/preflight.ts': [1, '~/.grok/bin and auth.json, by access', AGENT_HOME_PART],
   'src/lib/providers/codex/launch-lifecycle.ts': [1, 'a codex transcript\'s stat (the resume boundary)', AGENT_HOME_PART],
   'src/pages/api/cli/tabs/index.ts': [1, 'the stat of a cwd the request names, for a local tab', AGENT_HOME_PART],

@@ -12,6 +12,7 @@ import {
   getProcessStartTimeMs,
   isProcessRunning,
 } from '@/lib/process-utils';
+import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
 import { agentHome } from '@/lib/homes';
 
 const CODEX_DIR = path.join(agentHome(), '.codex');
@@ -228,17 +229,15 @@ const toRunningSessionInfo = (
   cwd: meta?.cwd ?? found.cwd,
 });
 
+export const codexRunState = async (
+  panePid: number,
+  preloadedChildPids?: number[],
+): Promise<TAgentRunState> => agentRunState(await collectDescendants(panePid, preloadedChildPids), matchesCodexArgs);
+
 export const isCodexRunning = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<boolean> => {
-  const all = await collectDescendants(panePid, preloadedChildPids);
-  for (const pid of all) {
-    const args = await getProcessArgs(pid);
-    if (args && matchesCodexArgs(args)) return true;
-  }
-  return false;
-};
+): Promise<boolean> => await codexRunState(panePid, preloadedChildPids) === 'running';
 
 export const detectActiveSession = async (
   panePid: number,

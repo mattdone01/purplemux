@@ -1,8 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
-import { isAllowedJsonlPathReal } from '@/lib/path-validation';
+import { agentDirEntries, agentStat, isAllowedJsonlPathReal } from '@/lib/path-validation';
+import { failureCode } from '@/lib/transcript-source';
 import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
-import { findGrokSessionById } from '@/lib/providers/grok/session-store';
+import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { parseSessionKey } from '@/lib/session-key';
 import { workspaceHomeDir } from '@/lib/workspace-home';
 import { agentHome } from '@/lib/homes';
@@ -10,7 +10,7 @@ import { agentHome } from '@/lib/homes';
 export const SESSION_PROVIDERS = ['claude', 'codex', 'grok'] as const;
 export type TSessionProvider = (typeof SESSION_PROVIDERS)[number];
 
-export type TSessionResolveError = 'bad-session-key' | 'session-not-found' | 'forbidden-path';
+export type TSessionResolveError = 'bad-session-key' | 'session-not-found' | 'forbidden-path' | 'session-unreadable';
 
 export interface IResolvedSession {
   sessionKey: string;
@@ -22,7 +22,9 @@ export interface IResolvedSession {
 
 export type TSessionResolution =
   | { ok: true; session: IResolvedSession }
-  | { ok: false; error: TSessionResolveError };
+  | { ok: false; error: Exclude<TSessionResolveError, 'session-unreadable'> }
+  /** The lookup could not read the store (a refusal, the agent side down): the session is unknown, never not found. */
+  | { ok: false; error: 'session-unreadable'; code: string };
 
 // A key segment names one path component and nothing else: a separator, a
 // traversal, or a null byte in a sessionId must never reach a readdir.
@@ -39,42 +41,28 @@ export const claudeProjectsRoot = (workspaceId: string | null): string =>
     ? path.join(workspaceHomeDir(workspaceId), 'projects')
     : path.join(agentHome(), '.claude', 'projects');
 
-const fileExists = async (filePath: string): Promise<boolean> => {
-  try {
-    const stat = await fs.stat(filePath);
-    return stat.isFile();
-  } catch {
-    return false;
-  }
-};
+/**
+ * The project folders of a claude-home, listed through the agent side (S5b2-2d): an absent store has none; a listing
+ * the side cannot make rejects, so a caller never reads it as an empty store.
+ */
+const claudeProjectDirs = async (root: string): Promise<string[]> =>
+  (await agentDirEntries(root)).filter((entry) => entry.kind === 'dir').map((entry) => entry.name);
 
 /**
  * Claude keys its store by encoded cwd, so the transcript for a session id sits
  * under one of the project dirs of the owning claude-home — which home is fixed
- * by the workspace scope, but which project dir is not.
+ * by the workspace scope, but which project dir is not. Listed through the agent
+ * side: a folder gone since the listing has no transcripts; any other failure rejects.
  */
 export const listClaudeTranscripts = async (
   workspaceId: string | null,
 ): Promise<{ sessionId: string; jsonlPath: string }[]> => {
   const root = claudeProjectsRoot(workspaceId);
-  let projectDirs: string[];
-  try {
-    const dirents = await fs.readdir(root, { withFileTypes: true });
-    projectDirs = dirents.filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return [];
-  }
-
   const perDir = await Promise.all(
-    projectDirs.map(async (dirName) => {
+    (await claudeProjectDirs(root)).map(async (dirName) => {
       const dir = path.join(root, dirName);
-      let names: string[];
-      try {
-        names = await fs.readdir(dir);
-      } catch {
-        return [];
-      }
-      return names
+      return (await agentDirEntries(dir))
+        .map((entry) => entry.name)
         .filter((name) => name.endsWith('.jsonl'))
         .map((name) => ({ sessionId: name.slice(0, -'.jsonl'.length), jsonlPath: path.join(dir, name) }));
     }),
@@ -83,22 +71,15 @@ export const listClaudeTranscripts = async (
   return perDir.flat();
 };
 
+/** The transcript of `sessionId`, or null when no project folder holds it; a listing or stat it cannot make rejects. */
 const findClaudeTranscript = async (
   workspaceId: string | null,
   sessionId: string,
 ): Promise<string | null> => {
   const root = claudeProjectsRoot(workspaceId);
-  let projectDirs: string[];
-  try {
-    const dirents = await fs.readdir(root, { withFileTypes: true });
-    projectDirs = dirents.filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return null;
-  }
-
-  for (const dirName of projectDirs) {
+  for (const dirName of await claudeProjectDirs(root)) {
     const candidate = path.join(root, dirName, `${sessionId}.jsonl`);
-    if (await fileExists(candidate)) return candidate;
+    if ((await agentStat(candidate))?.kind === 'file') return candidate;
   }
   return null;
 };
@@ -122,12 +103,17 @@ export const resolveSessionKey = async (sessionKey: string): Promise<TSessionRes
   // segment, so the segment is validated above and then ignored — the same
   // "advisory scope" the API contract documents.
   let jsonlPath: string | null;
-  if (provider === 'codex') {
-    jsonlPath = (await findCodexSessionById(sessionId))?.jsonlPath ?? null;
-  } else if (provider === 'grok') {
-    jsonlPath = (await findGrokSessionById(sessionId))?.jsonlPath ?? null;
-  } else {
-    jsonlPath = await findClaudeTranscript(workspaceId, sessionId);
+  try {
+    if (provider === 'codex') {
+      jsonlPath = (await findCodexSessionById(sessionId))?.jsonlPath ?? null;
+    } else if (provider === 'grok') {
+      jsonlPath = (await findGrokSessionByIdOrFail(sessionId))?.jsonlPath ?? null;
+    } else {
+      jsonlPath = await findClaudeTranscript(workspaceId, sessionId);
+    }
+  } catch (error) {
+    // A lookup that could not read the store does not know whether the session is there (S5b2-2d).
+    return { ok: false, error: 'session-unreadable', code: failureCode(error) };
   }
 
   if (!jsonlPath) return { ok: false, error: 'session-not-found' };

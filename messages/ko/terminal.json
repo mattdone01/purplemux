@@ -21,6 +21,7 @@
   "resumeBlocked": "터미널에서 다른 프로세스가 실행 중입니다",
   "resumeBlockedProcess": "현재 실행 중인 프로세스: {name}",
   "resumeFailed": "세션을 재개할 수 없습니다",
+  "agentSwitchReadFailed": "에이전트 세션을 읽을 수 없어 에이전트를 다시 시작하지 않았습니다.",
   "addFailed": "추가 실패",
   "removeFailed": "제거 실패",
   "openNewTab": "새 탭 열기",
