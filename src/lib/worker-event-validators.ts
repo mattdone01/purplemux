@@ -1,6 +1,7 @@
 import { execFile } from '@/lib/child-process';
 import { AGENT_TAIL_BUDGET_FULL } from '@/lib/agent-side/protocol';
 import { isAgentSideDown } from '@/lib/agent-side/refusing';
+import { markServerMade } from '@/lib/agent-side/server-made';
 import { confinementReason } from '@/lib/confine';
 import { agentFileSource, agentRealpath, agentStat } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
@@ -88,12 +89,14 @@ const unread = (check: string, measured: string, expected: string, error: unknow
 
 /**
  * A command that ended with no exit code (a timeout, no free process, a signal): it says nothing about the repo, so it
- * is no absent ref and no missing work tree (#196 r1 (2)).
+ * is no absent ref and no missing work tree (#196 r1 (2)). This server makes it, so its EAGAIN (no free process) is
+ * never read as an answer of the agent side (`isSideEagain`, #217 r2 (2)).
  */
 export class CommandNotRunError extends Error {
   constructor(argv: readonly string[], readonly code: string) {
     super(`${argv.slice(0, 5).join(' ')} gave no exit code (${code})`);
     this.name = 'CommandNotRunError';
+    markServerMade(this);
   }
 }
 

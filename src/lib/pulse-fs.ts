@@ -1,8 +1,8 @@
-import { readFileSync } from 'fs';
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES, heldOf, type IAgentStat } from '@/lib/agent-side/types';
 import { createLogger } from '@/lib/logger';
+import { MountTable, parseMounts, type IMount } from '@/lib/mount-table';
 import { confinementReason, isPathConfinementError } from '@/lib/confine';
 import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
@@ -68,7 +68,7 @@ export class MountBusyError extends PulseFsUnavailableError {
 }
 
 /** Why no mount breaker guards a path: the mount table could not be read (#204 r1 (5)). Empty when it was read. */
-const mountTableNote = (): string => (state.mountsError === null ? '' : `; no mount breaker: the mount table could not be read (${state.mountsError})`);
+const mountTableNote = (): string => (state.table.error === null ? '' : `; no mount breaker: the mount table could not be read (${state.table.error})`);
 
 /** Every slot off the guarded mounts stayed busy for the whole queue timeout: the call was never issued. */
 export class LocalBusyError extends PulseFsUnavailableError {
@@ -123,12 +123,8 @@ interface IPulseFsState {
   /** Every other call. */
   local: ILane;
   breakers: Map<string, IBreaker>;
-  mounts: string[] | null;
-  mountsReadAt: number;
-  /** The code of the last failed read of the mount table, or null when the last read worked. */
-  mountsError: string | null;
-  readMounts: () => string;
-  now: () => number;
+  /** The mount table (mount-table.ts, the one owner of which mount a path is on). */
+  table: MountTable;
   callTimeoutMs: number;
   queueTimeoutMs: number;
   localQueueTimeoutMs: number;
@@ -139,56 +135,33 @@ interface IPulseFsState {
 /** The key of the calls off the guarded mounts in `pulseFsIssued`. */
 export const PULSE_FS_LOCAL = 'local';
 
-const readProcMounts = (): string => readFileSync('/proc/mounts', 'utf8');
 const log = createLogger('pulse-fs');
+
+/** The table of the pulse: logged once per run of failures, then named in a source's reason (#204 r1 (5)). */
+const pulseMountTable = (): MountTable => new MountTable({
+  ttlMs: PULSE_FS_MOUNTS_TTL_MS,
+  onError: (code) => log.warn(`the mount table could not be read (${code}): no sshfs mount breaker until it is`),
+});
 
 const g = globalThis as unknown as { __ptPulseFs?: IPulseFsState };
 if (!g.__ptPulseFs) {
   g.__ptPulseFs = {
     guarded: { max: PULSE_FS_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
     local: { max: PULSE_FS_LOCAL_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
-    breakers: new Map(), mounts: null, mountsReadAt: 0, mountsError: null, readMounts: readProcMounts, now: Date.now,
+    breakers: new Map(), table: pulseMountTable(),
     callTimeoutMs: PULSE_FS_CALL_TIMEOUT_MS, queueTimeoutMs: PULSE_FS_QUEUE_TIMEOUT_MS,
     localQueueTimeoutMs: PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS, issued: new Map(),
   };
 }
 const state = g.__ptPulseFs;
 
-/** `/proc/mounts` lines of type `fuse.sshfs`: their mount points (octal escapes decoded). */
-export const parseSshfsMounts = (text: string): string[] =>
-  text.split('\n').flatMap((line) => {
-    const [, point, type] = line.split(' ');
-    return type === 'fuse.sshfs' && point ? [point.replace(/\\(\d{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)))] : [];
-  });
+const isSshfs = (mount: IMount): boolean => mount.type === 'fuse.sshfs';
 
-const mounts = (): string[] => {
-  const now = state.now();
-  if (state.mounts === null || now - state.mountsReadAt >= PULSE_FS_MOUNTS_TTL_MS) {
-    try {
-      state.mounts = parseSshfsMounts(state.readMounts());
-      state.mountsError = null;
-    } catch (err) {
-      // Unreadable: keep the last list (none before the first read), retried at the next period. Logged once per
-      // failure run, and named in the reason of a source whose read then fails off the guarded lane.
-      const code = failureCode(err);
-      if (state.mountsError === null) log.warn(`the mount table could not be read (${code}): no sshfs mount breaker until it is`);
-      state.mountsError = code;
-      state.mounts ??= [];
-    }
-    state.mountsReadAt = now;
-  }
-  return state.mounts;
-};
+/** `/proc/mounts` lines of type `fuse.sshfs`: their mount points (octal escapes decoded). */
+export const parseSshfsMounts = (text: string): string[] => parseMounts(text).filter(isSshfs).map((mount) => mount.point);
 
 /** The guarded mount a path lies under (the longest match), or null for a local path. */
-export const mountOf = (target: string): string | null => {
-  const resolved = path.resolve(target);
-  let best: string | null = null;
-  for (const point of mounts()) {
-    if ((resolved === point || resolved.startsWith(`${point}/`)) && (best === null || point.length > best.length)) best = point;
-  }
-  return best;
-};
+export const mountOf = (target: string): string | null => state.table.mountOf(target, isSshfs);
 
 const breakerOf = (mount: string): IBreaker => {
   let breaker = state.breakers.get(mount);
@@ -395,11 +368,7 @@ export const resetPulseFsIssued = (): void => state.issued.clear();
 export const configurePulseFsForTests = (options: {
   mounts?: string[]; readMounts?: () => string; now?: () => number; callTimeoutMs?: number; queueTimeoutMs?: number; localQueueTimeoutMs?: number;
 }): void => {
-  state.readMounts = options.readMounts ?? readProcMounts;
-  state.now = options.now ?? Date.now;
-  state.mounts = options.mounts ? options.mounts.map((mount) => path.resolve(mount)) : null;
-  state.mountsReadAt = options.mounts ? Number.POSITIVE_INFINITY : 0;
-  state.mountsError = null;
+  state.table.configure({ mounts: options.mounts, read: options.readMounts, now: options.now });
   state.callTimeoutMs = options.callTimeoutMs ?? PULSE_FS_CALL_TIMEOUT_MS;
   state.queueTimeoutMs = options.queueTimeoutMs ?? options.callTimeoutMs ?? PULSE_FS_QUEUE_TIMEOUT_MS;
   state.localQueueTimeoutMs = options.localQueueTimeoutMs ?? PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS;
@@ -411,11 +380,7 @@ export const pulseFsInFlight = (): number => state.guarded.inFlight;
 export const pulseFsLocalInFlight = (): number => state.local.inFlight;
 
 export const resetPulseFsForTests = (): void => {
-  state.mounts = null;
-  state.mountsReadAt = 0;
-  state.mountsError = null;
-  state.readMounts = readProcMounts;
-  state.now = Date.now;
+  state.table.configure({});
   state.callTimeoutMs = PULSE_FS_CALL_TIMEOUT_MS;
   state.queueTimeoutMs = PULSE_FS_QUEUE_TIMEOUT_MS;
   state.localQueueTimeoutMs = PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS;

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   BACKGROUND_EXIT_FILE_GRACE_MS,
   LivenessManager,
+  REMOTE_JOB_UNREACHABLE_BOUND,
   isPidAliveReal,
   procStateOf,
   readProcState,
@@ -14,6 +15,16 @@ import {
 import type { IBackgroundJob, ILivenessProbe, TLivenessEvent } from '@/types/liveness';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+
+const logs = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock('@/lib/logger', () => {
+  const logger = {
+    trace: () => {}, debug: () => {}, info: () => {}, error: () => {}, fatal: () => {},
+    warn: (...args: unknown[]) => logs.warn(...args),
+    child: () => logger,
+  };
+  return { createLogger: () => logger };
+});
 
 vi.mock('@/lib/liveness-store', () => ({
   readAllLiveness: vi.fn(async () => ({ probes: [], jobs: [] })),
@@ -223,6 +234,96 @@ describe('background jobs', () => {
     expect(h.events).toHaveLength(1);
     const { backgroundJobs } = await h.manager.statusForTab('tab-1');
     expect(backgroundJobs).toEqual([]);
+  });
+
+  it('a local read that could not run waits a tick with the grace untouched; the side back, bg-failed has its code (7c-4 T4)', async () => {
+    const h = harness();
+    await h.manager.registerJob(job({ stderrFile: '/tmp/j.err', exitCodeFile: '/tmp/j.exit' }));
+    h.deps.isPidAlive.mockResolvedValue(false);
+    const down = Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' });
+    h.deps.readTail.mockRejectedValue(down);
+    await h.tick();
+    // Long past the grace, still down: the files are unknown, never absent, so no event and the job stays.
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 10);
+    await h.tick();
+    expect(h.events).toEqual([]);
+    expect((await h.manager.statusForTab('tab-1')).backgroundJobs).toHaveLength(1);
+    // The exit code reads, the stderr read could not run: the job waits one more tick. It is the third skipped tick in a
+    // row, so the job's state is reported unknown once (#217 r1 (2)).
+    h.deps.readTail.mockImplementation(async (file: string) => { if (file === '/tmp/j.exit') return '3\n'; throw down; });
+    await h.tick();
+    expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-host-unreachable', failures: REMOTE_JOB_UNREACHABLE_BOUND })]);
+    h.deps.readTail.mockImplementation(async (file: string) => (file === '/tmp/j.exit' ? '3\n' : 'boom\n'));
+    await h.tick();
+    expect(h.events.slice(1)).toEqual([expect.objectContaining({ kind: 'bg-failed', exitCode: 3, stderrTail: 'boom' })]);
+  });
+
+  it('#217 r1 (2): a local job whose reads never run is reported once after 3 skipped ticks, with one warn per run of skips', async () => {
+    logs.warn.mockClear();
+    const h = harness();
+    await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
+    h.deps.isPidAlive.mockResolvedValue(false);
+    h.deps.readTail.mockRejectedValue(Object.assign(new Error('no runner is connected'), { code: 'ERUNNERDOWN' }));
+    for (let i = 1; i < REMOTE_JOB_UNREACHABLE_BOUND; i += 1) await h.tick();
+    expect(h.events).toEqual([]);
+    await h.tick();
+    expect(h.events).toEqual([{
+      kind: 'bg-host-unreachable', job: expect.objectContaining({ pid: 4242 }), host: 'this host\'s agent side',
+      failures: REMOTE_JOB_UNREACHABLE_BOUND, error: 'ERUNNERDOWN: no runner is connected',
+    }]);
+    // Never again for this job, however long the reads stay down; and one warn line for the whole run of skips.
+    for (let i = 0; i < 5; i += 1) await h.tick();
+    expect(h.events).toHaveLength(1);
+    const skipWarns = () => logs.warn.mock.calls.filter(([, text]) => typeof text === 'string' && text.includes('could not be read'));
+    expect(skipWarns()).toHaveLength(1);
+    // A read that answers ends the run: the job is judged as before, and its event comes.
+    h.deps.readTail.mockResolvedValue('0\n');
+    await h.tick();
+    expect(h.events.slice(1)).toEqual([expect.objectContaining({ kind: 'bg-completed', exitCode: 0 })]);
+  });
+
+  it('#217 r1 (2): a run of skips that a read ends starts its count again; a live job ends a run too', async () => {
+    logs.warn.mockClear();
+    const h = harness();
+    await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
+    const down = Object.assign(new Error('late'), { code: 'ETIMEDOUT' });
+    h.deps.readTail.mockRejectedValue(down);
+    h.deps.isPidAlive.mockResolvedValue(false);
+    await h.tick();
+    await h.tick();
+    // A tick whose read answers (no exit code yet, inside the grace) ends the run of skips.
+    h.deps.readTail.mockResolvedValueOnce(null);
+    await h.tick();
+    await h.tick();
+    await h.tick();
+    expect(h.events).toEqual([]);
+    // The job is seen alive: the run of skips ends there too.
+    h.deps.isPidAlive.mockResolvedValue(true);
+    await h.tick();
+    h.deps.isPidAlive.mockResolvedValue(false);
+    await h.tick();
+    await h.tick();
+    expect(h.events).toEqual([]);
+    await h.tick();
+    expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-host-unreachable', failures: REMOTE_JOB_UNREACHABLE_BOUND })]);
+    const skipWarns = logs.warn.mock.calls.filter(([, text]) => typeof text === 'string' && text.includes('could not be read'));
+    expect(skipWarns).toHaveLength(3);
+  });
+
+  it('the exit-file grace starts at the first read that answers, not at a tick whose read could not run (7c-4 T4)', async () => {
+    const h = harness();
+    await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
+    h.deps.isPidAlive.mockResolvedValue(false);
+    h.deps.readTail.mockRejectedValueOnce(Object.assign(new Error('runner lost'), { code: 'ERUNNERLOST' }));
+    await h.tick();
+    // The file is absent from here on: the grace starts now, so the job is not given up at once.
+    h.deps.readTail.mockResolvedValue(null);
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 10);
+    await h.tick();
+    expect(h.events).toEqual([]);
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 11);
+    await h.tick();
+    expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-exited-unknown' })]);
   });
 
   it('reports alive jobs in statusForTab and stays silent', async () => {

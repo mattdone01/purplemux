@@ -1,5 +1,6 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
+import { agentRealOfDeepest } from '@/lib/agent-real-path';
 import { LOCAL_AGENT_FILES, ruleJudgeWith, type IRuleReals } from '@/lib/agent-side/local-files';
 import type { IAgentDirEntry, IAgentFilePin, IAgentFiles, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
 import { isSafeSegment } from '@/lib/confine';
@@ -202,25 +203,13 @@ const ruleRealsThrough = (files: IAgentFiles): IRuleReals => ({
  * The real path of `file` through `files`, or of its deepest existing part with the rest appended: a file not written
  * yet is judged through its folder (as confine.ts realOfDeepest). The walk stops at the rule's root, by its words or its
  * real path known (#210 r1 (7)): a missing root answers the path itself, which no rule of that root passes. An error
- * other than ENOENT rejects.
+ * other than ENOENT rejects. The one walk of `agent-real-path.ts` (S5b2-2d part 7c-4).
  */
-const realOfDeepestThrough = async (files: IAgentFiles, file: string, rule: IAgentReadRule): Promise<string> => {
-  const target = path.resolve(file);
-  const roots = [rule.root, knownRootRealPath(rule.root)].filter((root): root is string => root !== null);
-  const tail: string[] = [];
-  let current = target;
-  for (;;) {
-    try {
-      return path.join(await files.realpath(current), ...tail);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      const parent = path.dirname(current);
-      if (!roots.some((root) => parent === root || parent.startsWith(root + path.sep))) return target;
-      tail.unshift(path.basename(current));
-      current = parent;
-    }
-  }
-};
+const realOfDeepestThrough = (files: IAgentFiles, file: string, rule: IAgentReadRule): Promise<string> =>
+  agentRealOfDeepest(file, {
+    files,
+    stopAt: [rule.root, knownRootRealPath(rule.root)].filter((root): root is string => root !== null),
+  });
 
 /**
  * S10: a transcript path a request names passes only when it has a rule (`transcriptReadRule`) and its real path (the

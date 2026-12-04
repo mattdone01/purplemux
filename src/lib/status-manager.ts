@@ -26,7 +26,6 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { handoffRoots } from '@/lib/handoff-path';
 import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
@@ -92,7 +91,7 @@ import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtF
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
 import type { ISeatTab } from '@/types/context-lifecycle';
-import { createSeatHostIo, resolveSeatPlace } from '@/lib/seat-host-io';
+import { createSeatHostIo, resolveSeatPlace, seatHandoffRoots } from '@/lib/seat-host-io';
 
 import type { IPendingDigest, ITabEvent } from '@/types/tab-events';
 import type { IAgentSignal, IToolActivity } from '@/types/signals';
@@ -757,9 +756,12 @@ export class StatusManager {
     });
   }
 
-  /** The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`). */
+  /**
+   * The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`); a local seat's
+   * agent side that does not answer is `SeatHostUnreachable` (`seatHandoffRoots`, S5b2-2d part 7c-4).
+   */
   private async handoffRootsOf(seat: ISeatTab, cwd: string | null, remote: boolean): Promise<string[]> {
-    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
+    return seatHandoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
   }
 
   private contextLifecycleDeps(): IContextLifecycleDeps {
@@ -2095,7 +2097,9 @@ export class StatusManager {
 
   /**
    * A remote job whose host failed the bounded probes (D63): its state is unknown, so it is never
-   * reported as an exit. The notice goes to the reportsTo tab or the orchestrator even for
+   * reported as an exit. A local job whose pid is gone, and whose files this host's agent side could
+   * not read in REMOTE_JOB_UNREACHABLE_BOUND ticks (#217 r1 (2)): its result is unknown (r2 (3)).
+   * Either job stays watched. The notice goes to the reportsTo tab or the orchestrator even for
    * `--notify self`, since the registering tab runs on the host that does not answer, and it pages.
    */
   private async reportUnreachableJobHost(
@@ -2105,7 +2109,9 @@ export class StatusManager {
   ): Promise<void> {
     const { job, host, failures, error } = event;
     const label = job.label ? `"${job.label}" ` : '';
-    const detail = `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown`;
+    const detail = job.host
+      ? `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown. It is NOT known to have exited and stays watched: its real exit is reported when the host answers`
+      : `${label}pid ${job.pid} on this host is gone, and its result is unknown: ${host} could not read its files ${failures} times in a row (last: ${error}). It stays watched: its result is reported when a read runs`;
     await this.nudgeLiveness(job.workspaceId, job.tabId, tabName, 'bg-host-unreachable', detail, undefined, `pid:${job.pid}:unreachable`);
     const ws = await getWorkspaceByIdCached(job.workspaceId);
     await this.dispatchAlert({

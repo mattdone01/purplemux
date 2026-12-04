@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   RUNNER_REFUSED_EXIT,
@@ -22,7 +23,7 @@ afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 /** The runner entry's environment: only what a unit gives it, never this test process's. */
 const unitEnv = (extra: Record<string, string>): NodeJS.ProcessEnv =>
-  ({ NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock'), ...extra });
+  ({ NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock'), ...RUNNER_POOL_ENV, ...extra });
 
 const lines = (text: string): Array<Record<string, unknown>> =>
   text.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as Record<string, unknown>);

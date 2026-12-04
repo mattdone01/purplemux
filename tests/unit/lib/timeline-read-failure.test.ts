@@ -23,8 +23,8 @@ const answer = (ok: boolean, status: number, body: unknown) => ({
 
 describe('the label map of a read failure', () => {
   it('names the runner, a timeout and access; any other code, a non-string and an inherited key are unknown', () => {
-    expect(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN', 'EACCES', 'EPERM'].map(readFailureReason)).toEqual([
-      'runner', 'runner', 'runner', 'timeout', 'timeout', 'access', 'access',
+    expect(['ENOAGENTSIDE', 'ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN', 'EFSHUNG', 'EFSBUSY', 'EACCES', 'EPERM'].map(readFailureReason)).toEqual([
+      'runner', 'runner', 'runner', 'timeout', 'timeout', 'timeout', 'timeout', 'access', 'access',
     ]);
     for (const code of ['EIO', 'unreadable', '', 'toString', '__proto__', 'constructor', 42, null, undefined]) {
       expect(readFailureReason(code)).toBe('unknown');
@@ -38,6 +38,8 @@ describe('the label map of a read failure', () => {
     const imports = fs.readFileSync(path.join(ROOT, 'src/lib/agent-side/refusing.ts'), 'utf8').split('\n').filter((l) => /^import\b/.test(l));
     expect(imports.length).toBeGreaterThan(0);
     for (const line of imports) expect(line, line).toMatch(/^import type /);
+    // and types.ts, for the lane codes: it imports nothing
+    expect(fs.readFileSync(path.join(ROOT, 'src/lib/agent-side/types.ts'), 'utf8').split('\n').filter((l) => /^import\b/.test(l))).toEqual([]);
   });
 
   it('every reason has a label, and every label (and the sentence) is in all 11 locales', () => {
