@@ -215,6 +215,7 @@ export const lanedFiles = (files: IAgentFiles, lanes: FsLanes): IAgentFiles => {
     stat: (file, options) => lanes.run('files', file, () => files.stat(file, options)),
     list: (dir) => lanes.run('files', dir, () => files.list(dir)),
     realpath: (file) => lanes.run('files', file, () => files.realpath(file)),
+    readlink: (file) => lanes.run('files', file, () => files.readlink(file)),
     rm: (target, options) => lanes.run('files', target, () => files.rm(target, options)),
     mkdir: (dir, options) => lanes.run('files', dir, () => files.mkdir(dir, options)),
     symlink: (target, link) => lanes.run('files', link, () => files.symlink(target, link)),

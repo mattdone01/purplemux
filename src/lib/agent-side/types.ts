@@ -202,8 +202,8 @@ export const AGENT_FILE_REPLACED = 'agent-file-replaced';
 /**
  * The codes of the runner's refusal of a file call or a tail by its mount lanes (later_runner_hung_fs). They have the
  * shape of an errno name, so a server of any version carries them as a call's failure, never a broken frame:
- * - AGENT_FS_NOT_ANSWERING: a call on the mount has given no answer for the stuck bound, so no new call is issued there
- *   until it ends.
+ * - AGENT_FS_NOT_ANSWERING: a call on the mount gave no answer within the stuck bound, so the runner issues no new call
+ *   there until that call ends.
  * - AGENT_FS_BUSY: no slot came free on the mount, or in the class, within the queue bound.
  */
 export const AGENT_FS_NOT_ANSWERING = 'EFSHUNG';

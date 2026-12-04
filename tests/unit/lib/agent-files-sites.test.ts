@@ -148,6 +148,8 @@ const TRANSCRIPT_READERS = [
   'src/lib/providers/codex/session-meta-line.ts',
   'src/lib/providers/grok/index.ts',
   'src/lib/providers/grok/session-store.ts',
+  // later_runner_hung_fs: its mount-table read moved to mount-table.ts, so it keeps no fs of its own.
+  'src/lib/pulse-fs.ts',
   'src/lib/search-extract.ts',
   'src/lib/session-list.ts',
   'src/lib/stats/grok-usage.ts',
@@ -275,15 +277,16 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
     ['server', 'a mission attachment the server stored (mission-attachment-files.ts)',
       'createReadStream(stored.path)', 'statSync(stored.path)'],
   ],
+  // later_runner_hung_fs: the one owner of "which mount a path is on" (the pulse's sshfs breaker, the runner's lanes).
+  'src/lib/mount-table.ts': [
+    ['server', 'the host\'s mount table, from the kernel, never from a mount; in the runner, the same table read as the agents\' user',
+      'readFileSync(\'/proc/self/mounts\')'],
+  ],
   'src/lib/notes-store.ts': [['server', 'the notes store', 'readFile(file)']],
   'src/lib/orchestrator-presence-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
   'src/lib/portfolio-store.ts': [['server', 'mission-control.sqlite', 'new Database(databasePath)']],
   'src/lib/providers/codex/index.ts': [['server', 'workspaces/<ws>/codex-prompt.md', 'readFile(promptPath)']],
   'src/lib/providers/codex/prompt.ts': [['server', 'workspaces/<ws>/codex-prompt.md', 'readFile(filePath)']],
-  'src/lib/pulse-fs.ts': [
-    ['server', 'the host\'s mount table, to know which reads go through the sshfs breaker; the pulse reads the agents\' project folders through the agent side (7c-1)',
-      'readFileSync(\'/proc/mounts\')'],
-  ],
   'src/lib/push-subscriptions.ts': [['server', 'its JSON under .purplemux', 'readFile(SUBS_FILE)']],
   'src/lib/quick-prompts-store.ts': [['server', 'its JSON under .purplemux', 'readFile(FILE_PATH) ×2']],
   'src/lib/rate-limits-cache.ts': [
@@ -465,7 +468,6 @@ const METADATA_READ = /^(stat|lstat|access|exists|readdir|realpath|readlink)(Syn
  * listing of an agent folder or a stat of one is a finding. The value names the files.
  */
 const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; what: string }> = {
-  'src/lib/pulse-fs.ts': { paths: ["'/proc/mounts'"], what: 'the host\'s mount table' },
   'src/lib/providers/codex/index.ts': { paths: ['promptPath'], what: 'workspaces/<ws>/codex-prompt.md, the server\'s own' },
   'src/lib/spend/spend-index.ts': { paths: ['INDEX_FILE', 'INDEX_TMP_FILE', 'STATS_DIR'], what: 'stats/ (the spend index)' },
   'src/lib/stats/stats-cache.ts': { paths: ['CACHE_PATH', 'CACHE_DIR'], what: 'stats/cache.json' },
