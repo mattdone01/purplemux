@@ -40,7 +40,7 @@ A tab is mid-turn for the quiet wait when it is busy and its last event is not `
 
 ### Announce
 
-`--announce N` runs `purplemux deploy announce --in N --reason "deploy <sha>" --except-tab <own tab>` with the admin token, after the deploy lease and before the quiet wait. Each orchestrator and each tab holding a tab-bound lease (merge, dev-deploy, epic, …) receives one fixed inbox line with the restart time and `purplemux deploy status <id>`; the reason is only shown by that command. The script polls `deploy status` every poll interval until every notice is delivered, held, dropped or pruned, or N minutes pass, then prints `ANNOUNCE_ID=` and later `ANNOUNCED=<delivered>/<recipients>`. The tab running the script is left out: it is mid-turn until the restart. A running server that predates the command (`routes-absent`) does not stop the deploy (`ANNOUNCED=unavailable …`); any other failure refuses with exit 1 before anything restarts. Every `--ignore-tab` is left out of the announce as well. Before the restart (or, on a refusal or an interrupt, at the end) the script runs `deploy withdraw <id>`, so a notice still waiting never tells a tab about a restart that is over (`ANNOUNCED=1/3; 2 still waiting, withdrawn`). If the script dies before it can, the inbox drops each deploy notice 30 min after its restart time rather than type it. The deploy lease's TTL covers the announce wait too.
+`--announce N` runs `purplemux deploy announce --in N --reason "deploy <sha>" --except-tab <own tab>` with the script's credential (below), after the deploy lease and before the quiet wait. Each orchestrator and each tab holding a tab-bound lease (merge, dev-deploy, epic, …) receives one fixed inbox line with the restart time and `purplemux deploy status <id>`; the reason is only shown by that command. The script polls `deploy status` every poll interval until every notice is delivered, held, dropped or pruned, or N minutes pass, then prints `ANNOUNCE_ID=` and later `ANNOUNCED=<delivered>/<recipients>`. The tab running the script is left out: it is mid-turn until the restart. A running server that predates the command (`routes-absent`) does not stop the deploy (`ANNOUNCED=unavailable …`); any other failure refuses with exit 1 before anything restarts. Every `--ignore-tab` is left out of the announce as well. Before the restart (or, on a refusal or an interrupt, at the end) the script runs `deploy withdraw <id>`, so a notice still waiting never tells a tab about a restart that is over (`ANNOUNCED=1/3; 2 still waiting, withdrawn`). If the script dies before it can, the inbox drops each deploy notice 30 min after its restart time rather than type it. The deploy lease's TTL covers the announce wait too.
 
 ## Exit codes
 
@@ -52,7 +52,14 @@ A tab is mid-turn for the quiet wait when it is busy and its last event is not `
 | 3 | quiet timeout, deploy lease held, another deploy running | unchanged |
 | 4 | restart, `daemon-reload` or health gate failed; the previous release was restored (`VERDICT=rolled-back`); the automatic rollback failed too (`VERDICT=rollback-failed`, read `ROLLBACK_HEALTH=` and the journal); or an on-demand rollback failed its gate (`VERDICT=rollback-unhealthy`) | previous release, or check by hand on `rollback-failed` / `rollback-unhealthy` |
 
-The last lines are one summary block: `RELEASE=`, `PREVIOUS=`, `SESSIONS=kept/before`, `HEALTH=`, `ROLLBACK_HEALTH=` (after a rollback), `QUIET=`, `LEASE=`, `BACKUP=`, `ACCEPTANCE=`, `ANNOUNCED=<delivered>/<recipients>` (`-` without `--announce`; `unavailable (…)` against a server that predates it), `HOOKS=` (`pre-installed 4 scripts (N changed) from …`, `dry run: the release rendered …`, or `skipped (…)` on a rollback to a release without the installer), `INTERRUPTED=` (when a signal arrived in the swap window), `VERDICT=`.
+**Credential (token scoping).** When the fleet key `deploy.deployer` names the tab that runs the script
+(`PMUX_WORKSPACE_ID`/`PMUX_TAB_ID`, read through `GET /api/cli/roles?role=deployer` with that tab's own token), every
+call uses the tab's `PMUX_TAB_TOKEN`: the `deploy:purplemux` lease is the tab's, and the announce, the withdraw and the
+unscoped tab list run as the deployer. The owner grants the role by one role-grant answer (`role grant deployer`).
+Otherwise the script reads `~/.purplemux/cli-token`, the old path, which the server counts per route. With neither the
+script refuses before any build (`AUTH-MISSING`, exit 2). A token reaches curl on stdin, never on its command line.
+
+The last lines are one summary block: `RELEASE=`, `PREVIOUS=`, `SESSIONS=kept/before`, `HEALTH=`, `ROLLBACK_HEALTH=` (after a rollback), `QUIET=`, `LEASE=`, `BACKUP=`, `ACCEPTANCE=`, `ANNOUNCED=<delivered>/<recipients>` (`-` without `--announce`; `unavailable (…)` against a server that predates it), `HOOKS=` (`pre-installed 4 scripts (N changed) from …`, `dry run: the release rendered …`, or `skipped (…)` on a rollback to a release without the installer), `AUTH=` (`deployer (<ws>/<tab>)` or `admin-file`), `INTERRUPTED=` (when a signal arrived in the swap window), `VERDICT=`.
 
 ## Acceptance gate
 
@@ -134,7 +141,7 @@ Within 90 s after the restart, all of these must hold:
 2. The service has a new `MainPID`, and `/proc/<pid>/cwd` resolves to the release directory. `/api/health` answers the same for every release, so this check is what proves the new code runs.
 3. `GET /api/health` answers `app: purplemux`.
 4. Every tmux session name recorded before the restart still exists. New sessions are allowed.
-5. A workspace-token `purplemux tab list` answers. With no workspace token on the host the check is reported as skipped (`HEALTH=pass (tab-list skipped: no workspace token)`).
+5. A `purplemux tab list` answers: with the deployer tab's own token when `AUTH=deployer`; else with a workspace token. With no workspace token on the host the check is reported as skipped (`HEALTH=pass (tab-list skipped: no workspace token)`).
 
 From the first link change until the gate or the rollback ends, the script defers INT and TERM. A `SIGKILL` in that window can still leave the links swapped; run `--rollback` or check `releases/current` by hand. A run that received a deferred signal still reports its verdict, but it skips the release rotation (`ROTATION=skipped …`).
 

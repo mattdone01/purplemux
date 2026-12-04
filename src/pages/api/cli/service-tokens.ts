@@ -10,6 +10,7 @@ import {
   revokeServiceToken,
 } from '@/lib/service-token';
 import { resolveCliScope } from '@/lib/workspace-token';
+import { getWorkspaceById } from '@/lib/workspace-store';
 
 const STATUS: Record<ServiceTokenError['code'], number> = {
   'service-token-invalid': 400,
@@ -42,9 +43,18 @@ const issuer = async (req: NextApiRequest, res: NextApiResponse): Promise<string
 const bodyOf = (req: NextApiRequest): Record<string, unknown> =>
   req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {};
 
+/** The listed ids that name no workspace; the id grammar itself is checked by `issueServiceToken`. */
+const unknownWorkspaces = async (raw: unknown): Promise<string[]> => {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  const ids = [...new Set(list.map((item) => String(item).trim()).filter(Boolean))];
+  const found = await Promise.all(ids.map(async (id) => ((await getWorkspaceById(id)) ? null : id)));
+  return found.filter((id): id is string => id !== null);
+};
+
 /**
  * GET — every service token without its hash, and the routes a token can be given.
- * POST `{ name, routes?, replace? }` — issue one; the answer carries the token once, and nothing keeps it.
+ * POST `{ name, routes, workspaces?, replace? }` — issue one; the answer carries the token once, and nothing keeps it.
+ * `workspaces` names the standups a `standup-report` token reports: required with that route, and each must exist.
  * DELETE `?name=` — revoke one.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
@@ -61,9 +71,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     }
     if (req.method === 'POST') {
       const body = bodyOf(req);
+      const unknown = await unknownWorkspaces(body.workspaces);
+      if (unknown.length) {
+        return res.status(400).json({ error: `no workspace ${unknown.join(', ')}`, code: 'service-token-invalid' });
+      }
       const { token, record } = issueServiceToken({
         name: typeof body.name === 'string' ? body.name : '',
         routes: body.routes,
+        workspaces: body.workspaces,
         replace: body.replace === true,
         createdBy: by,
       });

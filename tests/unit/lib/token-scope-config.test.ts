@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const logs = vi.hoisted(() => ({ warn: [] as string[] }));
+const logs = vi.hoisted(() => ({ warn: [] as string[], info: [] as string[] }));
 const config = vi.hoisted(() => ({ values: {} as Record<string, string>, fail: false }));
-vi.mock('@/lib/logger', () => ({ createLogger: () => ({ warn: (m: string) => logs.warn.push(m), info: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
+vi.mock('@/lib/logger', () => ({ createLogger: () => ({ warn: (m: string) => logs.warn.push(m), info: (m: string) => logs.info.push(m), error: vi.fn(), debug: vi.fn() }) }));
 vi.mock('@/lib/fleet-config-store', () => ({
   readFleetConfig: async () => {
     if (config.fail) throw new Error('EACCES');
@@ -25,6 +25,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 describe('token scoping fleet keys', () => {
   beforeEach(() => {
     logs.warn = [];
+    logs.info = [];
     config.values = {};
     config.fail = false;
   });
@@ -93,6 +94,29 @@ describe('token scoping fleet keys', () => {
     logs.warn = [];
     t.noteTokenFileUse('workspace', 'GET /api/cli/tabs/tab-0/status', 600);
     expect(logs.warn).toHaveLength(1);
+  });
+
+  it('counts each admin-token use per route on its own counter, one line a minute; off logs nothing', async () => {
+    const t = await load();
+    t.noteAdminTokenUse('GET /api/cli/tabs', 0);
+    t.noteAdminTokenUse('GET /api/cli/tabs', 30_000);
+    t.noteTokenFileUse('admin', 'GET /api/cli/tabs', 30_000);
+    t.noteAdminTokenUse('GET /api/cli/leases', 30_000);
+    t.noteAdminTokenUse('GET /api/cli/tabs', 61_000);
+    expect(logs.info).toEqual([
+      'admin token used: GET /api/cli/tabs (expected a tab or a service token)',
+      'admin token used: GET /api/cli/leases (expected a tab or a service token)',
+      'admin token used: GET /api/cli/tabs, 2 more in 61 s',
+    ]);
+    expect(logs.warn).toHaveLength(1);
+    await settle();
+    config.values = { 'auth.token-file.mode': 'off' };
+    const off = await load();
+    off.tokenFileModeNow(0);
+    await settle();
+    logs.info = [];
+    off.noteAdminTokenUse('GET /api/cli/tabs', 1);
+    expect(logs.info).toEqual([]);
   });
 
   it('names the deployer tab from deploy.deployer, and nobody when it is unset or invalid', async () => {

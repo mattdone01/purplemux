@@ -29,6 +29,7 @@ interface IQuietInput {
 
 interface IHelpers {
   announceProgress: (status: unknown) => { delivered: number; settled: number; total: number };
+  isDeployer: (body: unknown, workspaceId: string, tabId: string) => boolean;
   listShape: (tabs: ITab[]) => 'new' | 'old';
   agentTabs: (tabs: ITab[]) => ITab[];
   midTurnTabs: (input: IQuietInput) => IMidTurn[];
@@ -54,6 +55,25 @@ describe('deploy-live helpers: announce progress', () => {
     expect(announceProgress({ recipients: [{ state: 'delivered' }, { state: 'held' }, { state: 'queued' }, { state: 'pruned' }] }))
       .toEqual({ delivered: 1, settled: 3, total: 4 });
     expect(announceProgress(null)).toEqual({ delivered: 0, settled: 0, total: 0 });
+  });
+});
+
+describe('deploy-live helpers: the deployer role (token scoping)', () => {
+  const held = (workspaceId: string, tabId: string) => ({ roles: [{ role: 'deployer', status: 'held', holder: { workspaceId, tabId, live: true } }] });
+
+  it('names the tab only when the held deployer is exactly that workspace and tab', () => {
+    expect(helpers.isDeployer(held('ws-a', 'tab-A'), 'ws-a', 'tab-A')).toBe(true);
+    expect(helpers.isDeployer(held('ws-a', 'tab-A'), 'ws-a', 'tab-B')).toBe(false);
+    expect(helpers.isDeployer(held('ws-a', 'tab-A'), 'ws-b', 'tab-A')).toBe(false);
+    expect(helpers.isDeployer(held('ws-a', 'tab-A'), '', '')).toBe(false);
+  });
+
+  it('reads an unheld role, another role, no roles and a body that is not an object as no deployer', () => {
+    expect(helpers.isDeployer({ roles: [{ role: 'deployer', status: 'unheld', reason: 'deployer-unset' }] }, 'ws-a', 'tab-A')).toBe(false);
+    expect(helpers.isDeployer({ roles: [{ role: 'owner-chat', status: 'held', holder: { workspaceId: 'ws-a', tabId: 'tab-A' } }] }, 'ws-a', 'tab-A')).toBe(false);
+    expect(helpers.isDeployer({}, 'ws-a', 'tab-A')).toBe(false);
+    expect(helpers.isDeployer(null, 'ws-a', 'tab-A')).toBe(false);
+    expect(helpers.isDeployer('roles', 'ws-a', 'tab-A')).toBe(false);
   });
 });
 

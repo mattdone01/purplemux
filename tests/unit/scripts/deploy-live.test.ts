@@ -52,17 +52,20 @@ fi
 exit 0
 `,
   curl: `#!/usr/bin/env bash
-out=/dev/stdout; fmt=""; url=""
+echo "$*" >> "$FAKE_STATE/curl-argv.log"
+out=/dev/stdout; fmt=""; url=""; header=""
 while (($#)); do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -w) fmt="$2"; shift 2 ;;
-    -H|-m|-X|--max-time) shift 2 ;;
+    -H) [[ "$2" == @- ]] && header="$(cat)"; shift 2 ;;
+    -m|-X|--max-time) shift 2 ;;
     http*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
 echo "$url" >> "$FAKE_STATE/curl.log"
+echo "$url | $header" >> "$FAKE_STATE/curl-headers.log"
 echo "curl $url" >> "$FAKE_STATE/order.log"
 key=$(printf '%s' "\${url#http://127.0.0.1:*/}" | tr -c 'A-Za-z0-9' '_')
 n=$(cat "$FAKE_STATE/restarts" 2>/dev/null || echo 0)
@@ -354,6 +357,52 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     expect(purplemux).toContain('lease acquire deploy:purplemux --ttl 30m | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset');
     expect(purplemux).toContain('lease release deploy:purplemux');
     expect(purplemux).toContain('tab list -w ws-a | PMUX_TOKEN=ws-token-a');
+  });
+
+  it('without the deployer role: the admin token file, on stdin to curl, and AUTH=admin-file', () => {
+    const { status, out } = h.run([h.sha()], { PMUX_TAB_TOKEN: 'tab-token-A', PMUX_WORKSPACE_ID: 'ws-a' });
+    expect(status, out).toBe(0);
+    expect(field(out, 'AUTH')).toBe('admin-file');
+    expect(h.log('curl-headers')).toContain('api/cli/roles?role=deployer | X-Pmux-Token: tab-token-A');
+    expect(h.log('curl-headers')).toContain('api/cli/tabs | X-Pmux-Token: admin-token');
+    expect(h.log('curl-argv')).not.toMatch(/admin-token|tab-token-A/);
+    expect(h.log('purplemux')).toContain('lease acquire deploy:purplemux --ttl 30m | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset');
+  });
+
+  it('the deploy.deployer tab: its own tab token for the lease, the announce, the tab list and the health check', () => {
+    h.setHttp('api/cli/roles?role=deployer', 200, {
+      roles: [{ role: 'deployer', status: 'held', holder: { workspaceId: 'ws-a', tabId: 'tab-A', live: true }, source: 'fleet-config:deploy.deployer' }],
+    });
+    announceStatus(['delivered', 'held', 'delivered']);
+    const { status, out } = h.run([h.sha(), '--announce', '1'], { PMUX_TAB_TOKEN: 'tab-token-A', PMUX_WORKSPACE_ID: 'ws-a' });
+    expect(status, out).toBe(0);
+    expect(field(out, 'AUTH')).toBe('deployer (ws-a/tab-A)');
+    expect(field(out, 'HEALTH')).toBe('pass');
+    const purplemux = h.log('purplemux');
+    expect(purplemux).toContain('lease acquire deploy:purplemux --ttl 31m | PMUX_TOKEN=tab-token-A PMUX_TAB_TOKEN=unset');
+    expect(purplemux).toMatch(/deploy announce .* \| PMUX_TOKEN=tab-token-A/);
+    expect(purplemux).toContain('tab list -w ws-a | PMUX_TOKEN=tab-token-A');
+    expect(purplemux).not.toContain('admin-token');
+    expect(purplemux).not.toContain('ws-token-a');
+    expect(h.log('curl-headers')).toContain('api/cli/tabs | X-Pmux-Token: tab-token-A');
+    expect(h.log('curl-headers')).not.toContain('admin-token');
+  });
+
+  it('a role answer that names another tab, or no holder, keeps the admin file', () => {
+    h.setHttp('api/cli/roles?role=deployer', 200, {
+      roles: [{ role: 'deployer', status: 'held', holder: { workspaceId: 'ws-a', tabId: 'tab-B', live: true } }],
+    });
+    expect(field(h.run([h.sha(), '--dry-run'], { PMUX_TAB_TOKEN: 'tab-token-A', PMUX_WORKSPACE_ID: 'ws-a' }).out, 'AUTH')).toBe('admin-file');
+    h.setHttp('api/cli/roles?role=deployer', 200, { roles: [{ role: 'deployer', status: 'unheld', reason: 'deployer-unset' }] });
+    expect(field(h.run([h.sha(), '--dry-run'], { PMUX_TAB_TOKEN: 'tab-token-A', PMUX_WORKSPACE_ID: 'ws-a' }).out, 'AUTH')).toBe('admin-file');
+  });
+
+  it('refuses before any build with neither the deployer role nor the admin token file', () => {
+    fs.rmSync(path.join(h.home, '.purplemux', 'cli-token'));
+    const { status, out } = h.run([h.sha()]);
+    expect(status).toBe(2);
+    expect(out).toContain('REFUSED AUTH-MISSING');
+    expect(h.log('pnpm')).toBe('');
   });
 
   it('a busy tab whose last event is stop does not block quiet; another mid-turn tab times out with exit 3', () => {

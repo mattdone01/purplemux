@@ -1068,9 +1068,11 @@ export class NotesService {
       }
       const superseded = supersedeKey === null ? new Map<string, INote>() : await this.supersede(state.notes, note, now);
       const current = superseded.size ? state.notes.map((n) => superseded.get(n.id) ?? n) : state.notes;
+      // The sender is its workspace, tab, human actor and service name: two timers (each with no workspace or tab)
+      // hold a cap each, and neither fills the other's.
       const mine = current.filter((n) => isOpenNote(n)
         && n.from.workspaceId === note.from.workspaceId && n.from.tabId === note.from.tabId
-        && n.from.humanActor === note.from.humanActor).length;
+        && n.from.humanActor === note.from.humanActor && n.from.service === note.from.service).length;
       if (mine >= NOTE_OPEN_PER_SENDER) {
         throw new NoteError('note-cap', `this sender already has ${mine} open notes (the limit is ${NOTE_OPEN_PER_SENDER}); wait for acks or expiry`);
       }
