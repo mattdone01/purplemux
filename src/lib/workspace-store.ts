@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { listSessions, killSession } from '@/lib/tmux';
@@ -28,8 +27,8 @@ import {
   directoryError,
   planDirectoryCreate,
   type IDirectoryValidation,
-  type TDirectoryStat,
 } from '@/lib/path-safety';
+import { createWorkspaceDirectory, statWorkspaceDirectory } from '@/lib/workspace-directory';
 import { removeWorkspaceClaudeHome } from '@/lib/workspace-home';
 import { closeWorkspaceSessions } from '@/lib/workspace-sessions';
 import { readWorkspaceDeletionsStrict, recordWorkspaceDeletion } from '@/lib/workspace-deletions';
@@ -437,15 +436,6 @@ const findPrimaryDirOwner = (data: IWorkspacesData, dir: string, excludeWsId?: s
   return data.workspaces.find((w) => w.id !== excludeWsId && w.directories[0] && path.resolve(w.directories[0]) === norm);
 };
 
-const statDirectory = async (directory: string): Promise<TDirectoryStat> => {
-  try {
-    const stat = await fs.stat(directory);
-    return stat.isDirectory() ? 'directory' : 'file';
-  } catch {
-    return 'missing';
-  }
-};
-
 export interface ICreateWorkspaceOptions {
   mkdir?: boolean;
   /** Refuse a name another workspace already holds (trimmed, case-insensitive), checked under the store lock. */
@@ -482,7 +472,7 @@ export const createWorkspace = async (
     const plan = planDirectoryCreate({
       directory,
       home: agentHome(),
-      stat: await statDirectory(directory),
+      stat: await statWorkspaceDirectory(directory),
       mkdir: options?.mkdir === true,
     });
 
@@ -490,7 +480,7 @@ export const createWorkspace = async (
 
     if (plan.action === 'create') {
       try {
-        await agentSide().files.mkdir(directory, { recursive: true });
+        await createWorkspaceDirectory(directory);
       } catch (err) {
         throw directoryError(`Could not create directory: ${err instanceof Error ? err.message : 'unknown error'}`);
       }
@@ -828,5 +818,5 @@ export const validateDirectory = async (directory: string): Promise<IDirectoryVa
   buildDirectoryValidation({
     directory,
     home: agentHome(),
-    stat: await statDirectory(directory),
+    stat: await statWorkspaceDirectory(directory),
   });

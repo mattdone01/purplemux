@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { aedtClock } from '@/components/features/mission-control/board-model';
 import { alertFor, type TAlertDraft } from '@/lib/alert-policy';
 import type { TInboxPreflight } from '@/lib/inbox-dispatcher';
-import type { IEnqueueRequest } from '@/lib/inbox-store';
+import { INBOX_MAX_AGE_MS, INBOX_RETENTION_MS, type IEnqueueRequest } from '@/lib/inbox-store';
 import { renderInboxLine, type IMissionFields, type TMissionUnreceivedReason } from '@/lib/inbox-templates';
 import { createLogger } from '@/lib/logger';
 import type { IMissionWatchAnswer, MissionControlStore } from '@/lib/mission-control-store';
@@ -10,7 +10,7 @@ import {
   DELETE_LINE_WAITING, closeLostWork, closeOfDeletedItems, deleteRecordText, tellOwnerChatOfDelete, type IOwnerChatLineDeps,
 } from '@/lib/mission-deleted-workspaces';
 import { aedtDayRange } from '@/lib/mission-receipt-day';
-import type { IMissionReceiverView } from '@/lib/mission-receipts';
+import { endedLineOutcome, type IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TMissionReceiverEvent } from '@/lib/mission-receiver-events';
 import type { IWatchdogSwitches } from '@/lib/mission-watchdog-config';
 import type { TRoleResolution } from '@/lib/role-holders';
@@ -65,7 +65,7 @@ export const isReceiptNotice = (item: Pick<IInboxItem, 'dedupeKey'>): boolean =>
 export type TWatchdogStore = Pick<MissionControlStore,
   | 'watchAnswers' | 'receiptStepKeys' | 'beginReceiptStep' | 'finishReceiptStep' | 'retakeReceiptStep'
   | 'receiptStepOutcome' | 'markPendingReceiptSteps' | 'closeDeletedWorkspace' | 'workspacesWithOpenWork' | 'waitingWorkspaceSteps'
-  | 'deletedWorkspaceItems' | 'replaceReceiptStepOutcome'>;
+  | 'deletedWorkspaceItems' | 'replaceReceiptStepOutcome' | 'lineSteps'>;
 
 /** The 30-minute window of `now`: a receiver gets one repeat line, and the owner one repeat push, per window (R2b r1 #4, r2 #2). */
 export const repeatWindow = (now: number): number => Math.floor(now / REPEAT_EVERY_MS);
@@ -83,6 +83,8 @@ export interface IReceiptWatchdogDeps {
   receivers: () => Promise<IMissionReceiverView>;
   role: (role: 'owner-chat' | 'scrum-master') => Promise<TRoleResolution>;
   enqueue: (request: IEnqueueRequest<'mission'>) => Promise<{ item: IInboxItem; created: boolean }>;
+  /** The inbox items now, read each pass to settle the steps whose line the inbox held (R2d); a failed read throws. */
+  inboxItems: () => Promise<IInboxItem[]>;
   push: (draft: TAlertDraft) => Promise<unknown>;
   /** Display only: the push names the workspace. */
   workspaceName: (workspaceId: string) => Promise<string | null>;
@@ -176,6 +178,17 @@ export const phoneFallbackText = (title: string): string => `your answer on ${ti
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/**
+ * How far back a pass reads the steps that wait on a line (R2d). The inbox holds a mission line at the latest 24 h after
+ * it queued it, and keeps a held item 7 days after the hold, so a person may retry it until then.
+ */
+export const LINE_STEP_WINDOW_MS = INBOX_MAX_AGE_MS + INBOX_RETENTION_MS + 24 * 60 * MINUTE_MS;
+
+/** The reason a settled step carries: the line's inbox id first, so a later pass finds a held line again. */
+const endedStepReason = (item: IInboxItem): string =>
+  `inbox ${item.id}: ${(item.state === 'held' ? item.heldReason : item.droppedReason) ?? 'no reason recorded'}`;
+const heldLineId = (reason: string | null): string | null => /^inbox (\S+): /.exec(reason ?? '')?.[1] ?? null;
+
 /** The outcome of an owner-chat line whose count read 0 at paste time: nothing typed (R2c). */
 export const COUNT_ZERO_OUTCOME = 'dropped:count-zero';
 
@@ -247,13 +260,16 @@ export class MissionReceiptWatchdog {
   }
 
   private async pass(): Promise<void> {
+    const store = this.deps.store();
+    // R2d: the settle types nothing, so it runs while the watchdog is off too; an off period never strands a step on a
+    // line that ended (R2d review r1, nit).
+    await this.settleLineSteps(store, this.deps.now());
     const switches = await this.deps.switches();
     if (!switches.enabled) {
       // Off: nothing is typed or pushed, and an event is not kept for later. The faces still read red from the stamps.
       this.events = [];
       return;
     }
-    const store = this.deps.store();
     let firstStart = false;
     if (!this.booted) {
       const uncertain = store.markPendingReceiptSteps();
@@ -308,6 +324,45 @@ export class MissionReceiptWatchdog {
       kind: 'mission', targetWorkspaceId: target.workspaceId, targetTabId: target.tabId, dedupeKey: `${RECEIPT_NOTICE_KEYS.baseline}${recordId}`,
       fields: { event: 'baseline', recordId, notReceived, overdue },
     }));
+  }
+
+  /**
+   * R2d: a step reads the end of its line. A line the inbox held (after 30 refusals, after 24 h, or a paste that cannot
+   * be typed again) moves its step from `queued:<id>` to `held:<cause>`; a line it dropped (the tab closed, the line went
+   * stale) to `dropped:<cause>`; a line its paste-time check refused to `rejected:<cause>`. R2c's `dropped:count-zero` is
+   * written at the paste, so its step is no longer queued here. The step stays held: a step key is acted once,
+   * and the inbox never retries a held mission line by itself. A repeating step (a repeat window, a daily nudge, an
+   * unresolved day) gets a new key and a new line on its next due pass. Only a person acts on a held line: a retry puts
+   * it back in the queue, and its step reads `queued:<id>` again. An unreadable inbox changes nothing on this pass.
+   */
+  private async settleLineSteps(store: TWatchdogStore, now: number): Promise<void> {
+    let items: Map<string, IInboxItem>;
+    try {
+      items = new Map((await this.deps.inboxItems()).filter((item) => item.kind === 'mission').map((item) => [item.id, item]));
+    } catch (err) {
+      log.warn(`receipt steps not settled: the inbox cannot be read: ${errorText(err)}`);
+      return;
+    }
+    for (const step of store.lineSteps(now - LINE_STEP_WINDOW_MS)) {
+      if (step.outcome.startsWith('queued:')) {
+        const item = items.get(step.outcome.slice('queued:'.length));
+        const ended = item ? endedLineOutcome(item) : null;
+        if (item && ended) store.replaceReceiptStepOutcome(step.key, [step.outcome], ended, endedStepReason(item));
+        continue;
+      }
+      // A held line a person retried: queued again or typed, the step reads queued:<id>; ended again with another
+      // cause between two passes (a retry refused in under 15 s), the step reads that cause (R2d review r1, ruling 3).
+      const itemId = heldLineId(step.reason);
+      const item = itemId === null ? undefined : items.get(itemId);
+      if (!item) continue;
+      if (item.state === 'queued' || item.state === 'delivered') {
+        store.replaceReceiptStepOutcome(step.key, [step.outcome], `queued:${item.id}`, null);
+        continue;
+      }
+      const ended = endedLineOutcome(item);
+      const reason = endedStepReason(item);
+      if (ended && (ended !== step.outcome || reason !== step.reason)) store.replaceReceiptStepOutcome(step.key, [step.outcome], ended, reason);
+    }
   }
 
   /** Queue one line: `queued:<inbox id>` (a line still waiting under the same key covers this one), or `failed:<reason>`. */

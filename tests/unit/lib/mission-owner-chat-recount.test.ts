@@ -121,6 +121,7 @@ const newWatchdog = async (): Promise<MissionReceiptWatchdog> => {
       queued.push(item);
       return { item, created: true };
     },
+    inboxItems: async () => queued,
     push: async () => {},
     workspaceName: async () => null,
     deletions: readWorkspaceDeletionsStrict,

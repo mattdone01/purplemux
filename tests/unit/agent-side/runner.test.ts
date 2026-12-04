@@ -2,7 +2,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_HOME_CWD, LOCAL_AGENT_SIDE } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
 import { encodeFrame, KILL_GRACE_MS, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
@@ -262,6 +262,11 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     );
     expect(() => server.side.process()).toThrow(/S5d/);
     expect(() => server.side.pty()).toThrow(/S5d/);
+    const onChange = vi.fn();
+    const watch = server.side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost: onChange });
+    await expect(watch.ready).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    watch.close();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('refuses a second connection while one runner lives, and logs it', async () => {

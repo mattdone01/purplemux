@@ -22,6 +22,7 @@ const defaultDeps = (): IReceiptWatchdogDeps => {
       return module.resolveRole(deps, role);
     },
     enqueue: async (request) => (await import('@/lib/inbox-store')).enqueueNotice(request),
+    inboxItems: async () => (await (await import('@/lib/inbox-store')).readInboxState()).items,
     push: async (draft) => (await import('@/lib/notification-dispatcher')).getNotificationDispatcher().dispatch(draft, {}),
     workspaceName: async (workspaceId) => (await (await import('@/lib/workspace-store')).getWorkspaceById(workspaceId))?.name ?? null,
     deletions: async () => (await import('@/lib/workspace-deletions')).readWorkspaceDeletionsStrict(),
