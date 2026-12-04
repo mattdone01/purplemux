@@ -1,3 +1,5 @@
+import path from 'path';
+import { agentHome } from '@/lib/homes';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { serviceUserMode } from '@/lib/service-user-mode';
 
@@ -53,6 +55,24 @@ const collectShellEnv = (): Record<string, string> => {
   return { ...env, ...FORCED_OVERRIDES };
 };
 
+/**
+ * Node's compile cache for a pane (later_tab_node_compile_cache): every Node CLI a tab starts writes one, and without
+ * NODE_COMPILE_CACHE it goes to the tmp folder, which on a tmpfs host holds hundreds of thousands of inodes. The pane
+ * gets `<the agents' home>/.cache/node-compile-cache`: on disk, one per user (Node makes the folder, and a subfolder per
+ * Node version and uid). In single-user mode a value the server already has is kept; in service-user mode no value of
+ * the server's env reaches a pane, so the agents' home decides. A login rc that sets its own runs after, and wins. A home
+ * that cannot be read costs the variable, never the pane.
+ */
+const nodeCompileCacheEnv = (inherit: boolean): Record<string, string> => {
+  const own = PRISTINE_ENV.NODE_COMPILE_CACHE;
+  if (inherit && own) return { NODE_COMPILE_CACHE: own };
+  try {
+    return { NODE_COMPILE_CACHE: path.join(agentHome(), '.cache', 'node-compile-cache') };
+  } catch {
+    return {};
+  }
+};
+
 export const buildShellEnv = (): NodeJS.ProcessEnv => collectShellEnv() as NodeJS.ProcessEnv;
 
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -93,7 +113,7 @@ const plainQuote = (s: string): string => {
  */
 const buildAgentUserLaunchCommand = (extraEnv: Record<string, string>, envFile?: string): string => {
   const inherited = REMOTE_INHERITED_KEYS.map((k) => `${k}="$${k}"`).join(' ');
-  const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...extraEnv };
+  const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...nodeCompileCacheEnv(false), ...extraEnv };
   const envArgs = Object.entries(fixed).map(([k, v]) => `${k}=${plainQuote(v)}`).join(' ');
   const head = `env -i TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" ${inherited} ${envArgs}`;
   const command = envFile
@@ -112,7 +132,7 @@ export const defaultShell = (): string =>
 // 상속해 순서 문제가 재발한다.
 export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, envFile?: string): string => {
   if (serviceUserMode()) return buildAgentUserLaunchCommand(extraEnv, envFile);
-  const env = { ...collectShellEnv(), PATH: LOGIN_SHELL_BASE_PATH, ...extraEnv };
+  const env = { ...collectShellEnv(), PATH: LOGIN_SHELL_BASE_PATH, ...nodeCompileCacheEnv(true), ...extraEnv };
   const envArgs = Object.entries(env)
     .map(([k, v]) => `${k}=${shQuote(v)}`)
     .join(' ');
