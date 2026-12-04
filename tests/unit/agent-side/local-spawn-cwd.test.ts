@@ -14,6 +14,7 @@ import type { IAgentExecError, IAgentExecRequest, IAgentProcessRequest } from '@
 let scratch = '';
 let dir = '';
 let link = '';
+let deepLink = '';
 let file = '';
 let shut = '';
 let nonExec = '';
@@ -24,6 +25,9 @@ beforeAll(() => {
   fs.mkdirSync(dir);
   link = path.join(scratch, 'link');
   fs.symlinkSync(dir, link);
+  fs.mkdirSync(path.join(dir, 'deep'));
+  deepLink = path.join(scratch, 'deep-link');
+  fs.symlinkSync(path.join(dir, 'deep'), deepLink);
   file = path.join(scratch, 'file.txt');
   fs.writeFileSync(file, 'x');
   shut = path.join(scratch, 'shut');
@@ -89,6 +93,11 @@ describe.each(SIDES)('%s with a working folder', (_name, run) => {
 
   it('moves through a symlink as chdir does: to the folder it names', async () => {
     const { stdout } = await run(execRequest({ file: '/bin/pwd', args: ['-P'], cwd: link }));
+    expect(String(stdout).trim()).toBe(dir);
+  });
+
+  it('reads `..` after a symlink as chdir does: the parent of the folder the symlink names', async () => {
+    const { stdout } = await run(execRequest({ file: '/bin/pwd', args: ['-P'], cwd: `${deepLink}/..` }));
     expect(String(stdout).trim()).toBe(dir);
   });
 

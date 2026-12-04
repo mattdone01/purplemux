@@ -24,6 +24,11 @@ describe('folderStart', () => {
     expect(start.args).toContain(`${process.cwd()}/rel`);
   });
 
+  it('keeps the folder as given, with no lexical `..` step (chdir reads `..` after a symlink physically)', () => {
+    expect(folderStart('true', [], '/srv/link/../x', {}, 'fd3').args).toContain('/srv/link/../x');
+    expect(folderStart('true', [], 'link/..', {}, 'fd3').args).toContain(`${process.cwd()}/link/..`);
+  });
+
   it('gives each stderr call its own random tag', () => {
     const a = folderStart('true', [], '/', {}, 'stderr');
     const b = folderStart('true', [], '/', {}, 'stderr');

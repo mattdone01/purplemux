@@ -68,12 +68,18 @@ export const folderStart = (
   const state = (value: string | undefined): [string, string] => (value === undefined ? ['', ''] : ['1', value]);
   return {
     file: '/bin/sh',
-    args: ['-c', SCRIPT, 'sh', channel, tag ?? '', ...state(env.PWD), ...state(env.OLDPWD), path.resolve(cwd), file, ...args],
+    args: ['-c', SCRIPT, 'sh', channel, tag ?? '', ...state(env.PWD), ...state(env.OLDPWD), absolute(cwd), file, ...args],
     cwd: '/',
     tag,
     fd3: channel === 'fd3',
   };
 };
+
+/**
+ * `cwd` made absolute against the server's folder, as chdir reads a relative path, so CDPATH never applies. It is not
+ * normalised: `..` after a symlink goes to the parent of the folder the symlink names, as in chdir.
+ */
+const absolute = (cwd: string): string => (path.isAbsolute(cwd) ? cwd : `${process.cwd()}/${cwd}`);
 
 /** The code that the sh reported on fd 3 (the bytes it wrote), or null when it wrote none or no code of its own. */
 export const fd3Failure = (written: string): string | null => (REPORTED.has(written) ? written : null);
