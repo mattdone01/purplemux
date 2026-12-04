@@ -27,6 +27,7 @@ const ruleOf = (rule: IAgentReadRule): IAgentReadRule => ({
   ...(rule.home === undefined ? {} : { home: rule.home }),
   ...(rule.denied === undefined ? {} : { denied: [...rule.denied] }),
   ...(rule.allowed === undefined ? {} : { allowed: [...rule.allowed] }),
+  ...(rule.linkHome === undefined ? {} : { linkHome: rule.linkHome }),
 });
 
 /** The server's half: the request for `files.tail(file, request)`, after the shared grammar (it throws as the local side). */

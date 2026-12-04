@@ -1,16 +1,21 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-let tmpDir: string;
-
-vi.mock('@/lib/statusline-script', () => ({
-  get RATE_LIMITS_FILE() { return path.join(tmpDir, 'rate-limits.json'); },
-}));
+// The cache lives under the server home (S5b2-2d): the home is a temporary folder made before any import, so no test
+// writes the real rate-limit cache.
+const tmpDir = await vi.hoisted(async () => {
+  const nodeFs = await import('node:fs/promises');
+  return nodeFs.mkdtemp(`${process.env.TMPDIR || '/tmp'}/usage-poller-`);
+});
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return { ...actual, default: { ...actual, homedir: () => tmpDir }, homedir: () => tmpDir };
+});
+const cacheFile = path.join(tmpDir, '.purplemux', 'rate-limits.json');
 
 import { extractScopedWindows, mergeScopedIntoCache } from '@/lib/claude-usage-poller';
-import { readRateLimitsCache, writeProviderRateLimits, writeProviderRateLimitsIfNewer } from '@/lib/rate-limits-cache';
+import { RATE_LIMITS_FILE, readRateLimitsCache, writeProviderRateLimits, writeProviderRateLimitsIfNewer } from '@/lib/rate-limits-cache';
 
 const NOW = Date.UTC(2026, 7, 18, 8, 0, 0);
 
@@ -27,14 +32,15 @@ const usageBody = {
   ],
 };
 
-beforeAll(async () => {
-  tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'usage-poller-'));
-});
 afterAll(async () => {
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 beforeEach(async () => {
-  await fs.rm(path.join(tmpDir, 'rate-limits.json'), { force: true });
+  await fs.rm(cacheFile, { force: true });
+});
+
+it('writes the cache under the temporary server home, never the real one', () => {
+  expect(RATE_LIMITS_FILE).toBe(cacheFile);
 });
 
 describe('extractScopedWindows', () => {
