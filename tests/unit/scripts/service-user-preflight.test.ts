@@ -670,7 +670,7 @@ describe('PF5: paths that root acts on', () => {
     const r = pf5(h);
     expect(r.details('PF5')).toEqual([]);
     expect(r.line('PF5')).toMatch(
-      /^PF5 PASS root paths: .*; measured \d+ path\(s\) checked; 0 the agent controls; skipped as the agent's own or a dynamic user: 0 unit Exec line\(s\), 0 cron line\(s\)$/,
+      /^PF5 PASS root paths: .*; measured \d+ path\(s\) checked; 0 the agent controls; skipped as the agent's own: 0 unit Exec line\(s\), 0 cron line\(s\)$/,
     );
     expect(r.code).toBe(0);
   });
@@ -721,15 +721,15 @@ describe('PF5: paths that root acts on', () => {
     ]);
   });
 
-  it('lists a unit line that names an agent path for any user but the agent; skips only the agent\'s and a dynamic user\'s Exec lines', () => {
+  it('lists a unit line that names an agent path for any user but the agent; skips only the agent\'s Exec lines', () => {
     const owned = (p: string, key: string, file = '/etc/systemd/system/sync.service'): string =>
       `  PF5 ${p} (${key} in ${file}): /home/mdone (0750 1000:1000) is owned by the agent`;
     const asRoot = baseHost();
     asRoot.file('/etc/systemd/system/sync.service', '[Service]\nExecStart=/usr/bin/chown -R mdone /home/mdone/cache\n');
     expect(pf5(asRoot).details('PF5')).toEqual([owned('/home/mdone/cache', 'ExecStart')]);
 
-    // Another user, a uid-0 alias and a `%` specifier are not the agent: their lines count.
-    for (const user of ['svc', 'toor', '%i']) {
+    // Another user, a uid-0 alias, a `%` specifier and a dynamic user are not the agent: their lines count.
+    for (const user of ['svc', 'toor', '%i', '\nDynamicUser=yes']) {
       const h = baseHost();
       h.cmd('getent passwd svc', 'svc:x:500:500::/:/usr/sbin/nologin\n');
       h.cmd('getent passwd toor', 'toor:x:0:0::/root:/bin/sh\n');
@@ -737,8 +737,8 @@ describe('PF5: paths that root acts on', () => {
       expect(pf5(h).details('PF5'), user).toEqual([owned('/home/mdone/cache', 'ExecStart')]);
     }
 
-    // The agent (by name or uid) or a dynamic user: its Exec lines are skipped; every other line still counts.
-    for (const user of ['User=mdone', 'User=1000', 'DynamicUser=yes']) {
+    // The agent (by name or uid): its Exec lines are skipped; every other line still counts.
+    for (const user of ['User=mdone', 'User=1000', 'User=mdone\nDynamicUser=yes']) {
       const h = baseHost();
       h.file(
         '/etc/systemd/system/sync.service',
@@ -750,7 +750,7 @@ describe('PF5: paths that root acts on', () => {
         owned('/home/mdone/bin:/usr/bin', 'Environment'),
         owned('/home/mdone/bin', 'Environment'),
       ]);
-      expect(r.line('PF5'), user).toContain('skipped as the agent\'s own or a dynamic user: 1 unit Exec line(s), 0 cron line(s)');
+      expect(r.line('PF5'), user).toContain('skipped as the agent\'s own: 1 unit Exec line(s), 0 cron line(s)');
     }
 
     // A `+` or `!` prefix, and PermissionsStartOnly for every Exec line but ExecStart, run as root.
@@ -776,6 +776,7 @@ describe('PF5: paths that root acts on', () => {
 
   it('takes the user from the loaded unit file and its drop-ins: an empty User= resets to root', () => {
     const h = baseHost();
+    h.cmd('getent passwd svc', 'svc:x:500:500::/:/usr/sbin/nologin\n');
     h.file('/lib/systemd/system/job.service', '[Service]\nUser=svc\nExecStart=/home/mdone/job\n');
     h.file('/etc/systemd/system/job.service.d/override.conf', '[Service]\nUser=\n');
     const r = pf5(h);
@@ -859,7 +860,84 @@ describe('PF5: paths that root acts on', () => {
     }
   });
 
-  it('skips the Exec lines of an agent or dynamic unit only when the unit grants nothing more (r2, ruling 2)', () => {
+  it('keeps a refusal whatever a drop-in adds: no value clears another one (#190 r2)', () => {
+    const E = '/etc/systemd/system';
+    const job = 'ExecStart=/home/mdone/job\n';
+    const only = `User=mdone\nPermissionsStartOnly=yes\n${job}ExecStartPre=/home/mdone/pre\n`;
+    const append = `User=mdone\nStandardOutput=append:/etc/x\n${job}`;
+    const rows: Array<[string, string, string]> = [
+      // [the unit's own lines, the drop-in's line, the path that root acts on]
+      [only, 'PermissionsStartOnly=', 'pre'],
+      [only, 'PermissionsStartOnly=junk', 'pre'],
+      [only, 'PermissionsStartOnly=no', 'pre'],
+      [only.replace('=yes', '=y'), 'Nice=5', 'pre'],
+      [only.replace('=yes', '=no'), 'PermissionsStartOnly=t', 'pre'],
+      [append, 'StandardOutput=', 'job'],
+      [append, 'StandardOutput=junk', 'job'],
+      [append, 'StandardOutput=journal', 'job'],
+      [`User=root\n${job}`, 'DynamicUser=yes', 'job'],
+      [`User=www\n${job}`, 'DynamicUser=yes', 'job'],
+      [job, 'DynamicUser=yes', 'job'],
+      [`User=root\nDynamicUser=yes\n${job}`, 'Nice=5', 'job'],
+      // systemd runs these three as the agent: refused all the same, and a person decides.
+      [job, 'User=mdone', 'job'],
+      [`User=root\n${job}`, 'User=mdone', 'job'],
+      [`User=\nUser=mdone\n${job}`, 'Nice=5', 'job'],
+      [`User=mdone\n${job}`, 'User=', 'job'],
+      [`User=mdone\n${job}`, 'User=0', 'job'],
+      [`User=mdone\nGroup=adm\n${job}`, 'Group=', 'job'],
+      [`User=mdone\nAmbientCapabilities=CAP_NET_ADMIN\n${job}`, 'AmbientCapabilities=', 'job'],
+      [`User=mdone\nSupplementaryGroups=adm\n${job}`, 'SupplementaryGroups=', 'job'],
+      [`User=mdone\nLoadCredential=key:/etc/x\n${job}`, 'LoadCredential=', 'job'],
+    ];
+    const safe = ['Nice=5', 'User=1000', 'PermissionsStartOnly=no', 'DynamicUser=yes', 'StandardOutput=journal', 'Group=mdone'];
+    const host = (): FakeHost => baseHost().cmd('getent passwd www', 'www:x:33:33::/var/www:/bin/sh\n');
+    const listed = (unit: string, p: string): string =>
+      `  PF5 /home/mdone/${p} (${p === 'pre' ? 'ExecStartPre' : 'ExecStart'} in ${E}/${unit}): /home/mdone (0750 1000:1000) is owned by the agent`;
+    // Every row in one host, each with a path of its own: the drop-in in the unit's folder, then in its dash prefix's.
+    for (const folder of ['-x.service.d', '-.service.d']) {
+      const h = host();
+      rows.forEach(([own, dropin], n) => {
+        h.file(`${E}/r${n}-x.service`, `[Service]\n${own.replace(/\/home\/mdone\/(job|pre)/g, `/home/mdone/$1${n}`)}`);
+        h.file(`${E}/r${n}${folder}/z.conf`, `[Service]\n${dropin}\n`);
+      });
+      safe.forEach((dropin, n) => {
+        h.file(`${E}/s${n}-x.service`, `[Service]\nUser=mdone\nPermissionsStartOnly=false\n${job}ExecStartPre=/home/mdone/pre\n`);
+        h.file(`${E}/s${n}${folder}/z.conf`, `[Service]\n${dropin}\n`);
+      });
+      const found = pf5(h).details('PF5');
+      expect(found, folder).toHaveLength(rows.length);
+      rows.forEach(([own, dropin, p], n) => {
+        expect(found, `${own}with ${dropin}`).toContain(listed(`r${n}-x.service`, p).replace(`/${p} (`, `/${p}${n} (`));
+      });
+    }
+    // The type's folder applies to every service, so each of these has a host of its own.
+    for (const n of [0, 1, 6, 8, 9, 12]) {
+      const [own, dropin, p] = rows[n];
+      const h = host().file(`${E}/job-x.service`, `[Service]\n${own}`).file(`${E}/service.d/z.conf`, `[Service]\n${dropin}\n`);
+      expect(pf5(h).details('PF5'), `${own}with ${dropin}`).toEqual([listed('job-x.service', p)]);
+    }
+  });
+
+  it('judges an instance that has a unit file of its own with the drop-ins of its template (#190 r2)', () => {
+    const E = '/etc/systemd/system';
+    const h = baseHost();
+    h.file(`${E}/job@.service`, '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+    h.file(`${E}/job@.service.d/e.conf`, '[Service]\nExecStartPre=/home/mdone/pre\n');
+    expect(pf5(h).details('PF5')).toEqual([]);
+    h.file(`${E}/job@one.service`, '[Service]\nExecStart=/usr/bin/true\n');
+    const pre = `  PF5 /home/mdone/pre (ExecStartPre in ${E}/job@.service.d/e.conf): /home/mdone (0750 1000:1000) is owned by the agent`;
+    expect(pf5(h).details('PF5')).toEqual([pre]);
+    // The same for a unit whose name is the dash prefix of another one.
+    const dash = baseHost();
+    dash.file(`${E}/job-.service`, '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+    dash.file(`${E}/job-.service.d/e.conf`, '[Service]\nExecStartPre=/home/mdone/pre\n');
+    expect(pf5(dash).details('PF5')).toEqual([]);
+    dash.file(`${E}/job-x.service`, '[Service]\nExecStart=/usr/bin/true\n');
+    expect(pf5(dash).details('PF5')).toEqual([pre.replace('job@.service.d', 'job-.service.d')]);
+  });
+
+  it('skips the Exec lines of an agent unit only when the unit grants nothing more (r2, ruling 2)', () => {
     const h = baseHost();
     h.file('/etc/systemd/system/job.timer', '[Timer]\nOnCalendar=hourly\n');
     const unit = (name: string, extra: string): void => {
@@ -883,9 +961,11 @@ describe('PF5: paths that root acts on', () => {
     const owned = (name: string): string =>
       `  PF5 /home/mdone/${name} (ExecStart in /etc/systemd/system/${name}.service): /home/mdone (0750 1000:1000) is owned by the agent`;
     const r = pf5(h);
-    expect(r.details('PF5')).toEqual(['cred', 'dyn', 'err', 'group', 'groups', 'in', 'job', 'nosuch', 'open', 'out', 'setcred'].map(owned));
-    // own, reset, journal (a stream not from a path) and last (the last value wins) give nothing more.
-    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 4 unit Exec line(s), 0 cron line(s)');
+    expect(r.details('PF5')).toEqual(
+      ['cred', 'dyn', 'err', 'group', 'groups', 'in', 'job', 'last', 'nosuch', 'open', 'out', 'reset', 'setcred'].map(owned),
+    );
+    // own and journal (a stream not from a path) give nothing more. A later value, or an empty one, takes nothing back.
+    expect(r.line('PF5')).toContain('skipped as the agent\'s own: 2 unit Exec line(s), 0 cron line(s)');
   });
 
   it('reads the program of a core dump pipe in a sysctl file and live, and the live module loader (r2, ruling 5)', () => {
@@ -993,7 +1073,7 @@ describe('PF5: paths that root acts on', () => {
       '  PF5 /home/mdone/run.sh (a cron line of root in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
       '  PF5 /home/mdone/svc.sh (a cron line of svc in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
-    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 0 unit Exec line(s), 1 cron line(s)');
+    expect(r.line('PF5')).toContain('skipped as the agent\'s own: 0 unit Exec line(s), 1 cron line(s)');
   });
 
   it('checks each directory on root\'s command search path: the defaults and each file that sets one', () => {
@@ -1368,14 +1448,12 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       `  PF1 /proc/3001/cmdline: the daemon serves its API at tcp://127.0.0.1:2378: ${why}`,
       `  PF1 /etc/docker/daemon.json hosts: the daemon serves its API at tcp://0.0.0.0:2377: ${why}`,
       `  PF1 /etc/docker/daemon.json hosts: the daemon serves its API at unix://relative.sock: ${why}`,
-      `  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`,
+      `  PF1 docker.socket ListenStream in /etc/systemd/system/docker.socket.d/tcp.conf: the daemon serves its API at 2376: ${why}`,
     ]);
 
-    // An empty ListenStream= in a drop-in clears the unit file's port; a hosts field that is not a list refuses.
+    // An empty ListenStream= in a drop-in does not clear the unit file's port (#190 r2); a hosts field that is not a list refuses.
     h.file('/lib/systemd/system/docker.socket', '[Socket]\nListenStream=2376\n');
     h.file('/etc/systemd/system/docker.socket.d/tcp.conf', '[Socket]\nListenStream=\nListenStream=/run/docker.sock\n');
-    expect(pf1(h).details('PF1')).not.toContain(`  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`);
-    h.file('/etc/systemd/system/docker.socket.d/tcp.conf', '[Socket]\nListenStream=/run/docker.sock\n');
     expect(pf1(h).details('PF1')).toContain(`  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`);
     h.file('/etc/docker/daemon.json', '{"hosts": "tcp://0.0.0.0:2377"}\n');
     expect(pf1(h).line('PF1')).toBe('PF1 REFUSE could not measure: expected every read answers; measured /etc/docker/daemon.json hosts is not a list of text');
@@ -1495,18 +1573,20 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     h.file('/etc/systemd/system/moved.socket.d/away.conf', '[Socket]\nService=foo.service\n');
     const why = 'only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root';
     const r = pf1(h);
+    // moved.socket too: the Service= of a drop-in does not take it from docker.service (#190 r2).
     expect(r.details('PF1')).toEqual([
       `  PF1 extra.socket ListenStream: the daemon serves its API at 0.0.0.0:2380: ${why}`,
+      `  PF1 moved.socket ListenStream: the daemon serves its API at 2383: ${why}`,
       `  PF1 other.socket ListenStream: the daemon serves its API at 2381: ${why}`,
     ]);
-    expect(r.line('PF1')).toContain('1 config file(s) and docker.socket, extra.socket, other.socket;');
+    expect(r.line('PF1')).toContain('1 config file(s) and docker.socket, extra.socket, moved.socket, other.socket;');
 
     // An empty Sockets= clears nothing (systemd has no reset for it), and a later Sockets= adds names.
     h.file('/etc/systemd/system/docker.service.d/no-extra.conf', '[Service]\nSockets=\n');
     h.file('/etc/systemd/system/docker.service.d/zz-more.conf', '[Service]\nSockets=more.socket\n');
     h.file('/etc/systemd/system/more.socket', '[Socket]\nListenStream=2384\n');
     expect(pf1(h).details('PF1')).toEqual(
-      [['extra.socket', '0.0.0.0:2380'], ['more.socket', '2384'], ['other.socket', '2381']].map(
+      [['extra.socket', '0.0.0.0:2380'], ['more.socket', '2384'], ['moved.socket', '2383'], ['other.socket', '2381']].map(
         ([unit, at]) => `  PF1 ${unit} ListenStream: the daemon serves its API at ${at}: ${why}`,
       ),
     );
@@ -1516,43 +1596,93 @@ describe('PF1: the root Docker daemon, from its files only', () => {
   function dockerHost(service = '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n'): FakeHost {
     return active(stateM()).file('/lib/systemd/system/docker.service', service);
   }
-  const served = (unit: string, at: string): string =>
-    `  PF1 ${unit} ListenStream: the daemon serves its API at ${at}: only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root`;
+  const served = (unit: string, at: string, dropin = ''): string =>
+    `  PF1 ${unit} ListenStream${dropin && ` in ${dropin}`}: the daemon serves its API at ${at}: only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root`;
 
-  it('applies a unit\'s lines as systemd does: only its own section, and only a Service= that ends in .service (#190 r1)', () => {
+  it('reads the lines that systemd applies: only those of the unit\'s own section (#190 r1)', () => {
+    const Z = '/etc/systemd/system/my-.socket.d/z.conf';
     const withDropin = (text: string): string[] => {
       const h = dockerHost();
-      h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=2381\nService=docker.service\n');
-      h.file('/etc/systemd/system/my-.socket.d/z.conf', text);
+      h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=2381\nService=docker.service\n').file(Z, text);
       return pf1(h).details('PF1');
     };
-    // systemd ignores each of these lines, so the socket is still docker's and its port is still open.
     for (const ignored of [
-      '[Socket]\nService=\n',
-      '[Socket]\nService=docker\n',
-      '[Unit]\nListenStream=\n',
-      '[Install]\nService=other.service\n',
-      '[X-Mine]\nListenStream=\n',
-      '[socket]\nListenStream=\n',
-      'ListenStream=\n',
+      '[Unit]\nListenStream=2382\n',
+      '[X-Mine]\nListenStream=2382\n',
+      '[socket]\nListenStream=2382\n',
+      'ListenStream=2382\n',
       // A header with no closing bracket ends the file.
-      '[Unit\n[Socket]\nListenStream=\n',
+      '[Unit\n[Socket]\nListenStream=2382\n',
       // A backslash before a CRLF line end joins the next line.
-      '[Socket]\nFileDescriptorName=a\\\r\nListenStream=\n',
+      '[Socket]\nFileDescriptorName=a\\\r\nListenStream=2382\n',
     ]) {
       expect(withDropin(ignored), ignored).toEqual([served('my-x.socket', '2381')]);
     }
-    // systemd applies these: the port is cleared, or the socket goes to another service.
     for (const applied of [
-      '[Socket]\nListenStream=\n',
-      '[Unit]\nDescription=x\n[Socket]\nService=other.service\n',
-      '\ufeff[Socket]\r\nListenStream=\r\n',
+      '[Unit]\nDescription=x\n[Socket]\nListenStream=2382\n',
+      '\ufeff[Socket]\r\nListenStream=2382\r\n',
       // A carriage return alone, and a NUL after a line feed, end a line too.
-      '[Socket]\rListenStream=\r',
-      '[Socket]\n\0ListenStream=\n\0',
+      '[Socket]\rListenStream=2382\r',
+      '[Socket]\n\0ListenStream=2382\n\0',
     ]) {
-      expect(withDropin(applied), applied).toEqual([]);
+      expect(withDropin(applied), applied).toEqual([served('my-x.socket', '2381'), served('my-x.socket', '2382', Z)]);
     }
+  });
+
+  it('keeps a refusal whatever a drop-in adds: each Service=, ExecStart= and variable counts with each default (#190 r2)', () => {
+    const E = '/etc/systemd/system';
+    // systemd ignores all of these but the last two, which move the socket: refused all the same, and a person decides.
+    const services = ['', 'docker', '/etc/systemd/system/other.service', 'other@.service', 'other.service more.service',
+      'other-%I.service', 'other-%Z.service', '.service', 'other.service', 'other@one.service'];
+    const h = dockerHost();
+    services.forEach((value, n) => {
+      h.file(`${E}/my${n}-x.socket`, `[Socket]\nListenStream=${3000 + n}\nService=docker.service\n`);
+      h.file(`${E}/my${n}-.socket.d/z.conf`, `[Socket]\nService=${value}\n`);
+      h.file(`${E}/no${n}-x.socket`, `[Socket]\nListenStream=${4000 + n}\nService=foo.service\n`);
+      h.file(`${E}/no${n}-.socket.d/z.conf`, `[Socket]\nService=${value}\n`);
+    });
+    expect(pf1(h).details('PF1')).toEqual(services.map((_, n) => served(`my${n}-x.socket`, `${3000 + n}`)));
+    // The service of the socket's own name counts beside a Service=.
+    const named = dockerHost().link('/lib/systemd/system/dkr.service', 'docker.service');
+    named.file(`${E}/dkr.socket`, '[Socket]\nListenStream=2375\n').file(`${E}/dkr.socket.d/z.conf`, '[Socket]\nService=foo.service\n');
+    expect(pf1(named).details('PF1')).toEqual([served('dkr.socket', '2375')]);
+
+    const tcp = 'tcp://0.0.0.0:2375';
+    const exec = served('docker.service', tcp).replace('ListenStream', 'ExecStart');
+    const json = exec.replace('docker.service ExecStart', '/etc/docker/daemon.json hosts');
+    const plugin = '  PF1 /var/lib/docker/plugins/x: a Docker plugin, which this checker does not judge';
+    const rows: Array<[string, string, string, (host: FakeHost) => void]> = [
+      // [docker.service's own lines, the drop-in's lines, the finding that stays, the rest of the host]
+      [`ExecStart=/usr/bin/dockerd -H ${tcp}`, 'ExecStart=\nExecStart=/usr/bin/dockerd -H fd://', exec, () => undefined],
+      [`Environment="OPTS=-H ${tcp}"\nExecStart=/usr/bin/dockerd $OPTS`, 'Environment=OPTS=', exec, () => undefined],
+      [`Environment=AT=${tcp}\nExecStart=/usr/bin/dockerd -H \${AT}`, 'EnvironmentFile=/etc/default/docker', exec,
+        (host) => host.file('/etc/default/docker', 'AT=fd://\n')],
+      ['ExecStart=/usr/bin/dockerd -H $AT', 'Environment=AT=fd://', '', () => undefined],
+      ['ExecStart=/usr/bin/dockerd', 'ExecStart=\nExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json', json,
+        (host) => host.file('/etc/docker/daemon.json', `{"hosts": ["${tcp}"]}`).file('/etc/docker/alt.json', '{}')],
+      ['ExecStart=/usr/bin/dockerd', 'ExecStart=\nExecStart=/usr/bin/dockerd --data-root=/srv/empty', plugin,
+        (host) => host.dir('/var/lib/docker/plugins/x').dir('/srv/empty')],
+      ['ExecStart=/usr/bin/dockerd --data-root=/srv/empty', 'ExecStart=\nExecStart=/usr/bin/dockerd', plugin,
+        (host) => host.dir('/var/lib/docker/plugins/x').dir('/srv/empty')],
+      // An empty ExecStart= with nothing after it, and no ExecStart= in the unit's own file: dockerd's defaults.
+      ['ExecStart=/usr/bin/dockerd --data-root=/srv/empty', 'ExecStart=', plugin,
+        (host) => host.dir('/var/lib/docker/plugins/x').dir('/srv/empty')],
+      ['', 'ExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json', json,
+        (host) => host.file('/etc/docker/daemon.json', `{"hosts": ["${tcp}"]}`).file('/etc/docker/alt.json', '{}')],
+    ];
+    for (const [own, dropin, stays, rest] of rows) {
+      const engine = active(baseHost()).file('/lib/systemd/system/docker.service', `[Service]\n${own}\n`);
+      rest(engine);
+      engine.file(`${E}/docker.service.d/z.conf`, `[Service]\n${dropin}\n`);
+      const r = pf1(engine);
+      expect(r.line('PF1'), `${own} with ${dropin}`).toMatch(/^PF1 REFUSE /);
+      if (stays) expect(r.details('PF1'), `${own} with ${dropin}`).toContain(stays);
+    }
+    // A command line that names its own data root and config file does not use the default ones.
+    const own = active(baseHost()).dir('/var/lib/docker/plugins/x').dir('/srv/empty').file('/etc/docker/alt.json', '{}');
+    own.file('/etc/docker/daemon.json', `{"hosts": ["${tcp}"]}`);
+    own.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json --data-root=/srv/empty\n');
+    expect(pf1(own).details('PF1')).toEqual([]);
   });
 
   it('drops comment lines before it joins continued lines, as systemd does (#190 r1)', () => {
@@ -1574,10 +1704,14 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     // The instance's own folder, and a dash prefix's folder for the same instance.
     h.file('/etc/systemd/system/my-x@one.socket.d/p.conf', '[Socket]\nListenStream=2375\n');
     h.file('/etc/systemd/system/my-@two.socket.d/p.conf', '[Socket]\nListenStream=2376\n');
-    expect(pf1(h).details('PF1')).toEqual([served('my-x@one.socket', '2375'), served('my-x@two.socket', '2376')]);
+    const E = '/etc/systemd/system';
+    expect(pf1(h).details('PF1')).toEqual([
+      served('my-x@one.socket', '2375', `${E}/my-x@one.socket.d/p.conf`),
+      served('my-x@two.socket', '2376', `${E}/my-@two.socket.d/p.conf`),
+    ]);
     // A folder for every instance of the prefix applies to each instance: one a .wants link names, or one started by hand.
     h.file('/etc/systemd/system/my-@.socket.d/q.conf', '[Socket]\nListenStream=2377\n');
-    expect(pf1(h).details('PF1')).toContain(served('my-x@.socket', '2377'));
+    expect(pf1(h).details('PF1')).toContain(served('my-x@.socket', '2377', `${E}/my-@.socket.d/q.conf`));
     // A folder of an instance that no template serves is no unit.
     const none = dockerHost();
     none.file('/etc/systemd/system/gone@one.socket.d/p.conf', '[Socket]\nService=docker.service\nListenStream=2378\n');
@@ -1604,7 +1738,7 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     turned.file(`${E}/engine.service.d/tcp.conf`, '[Service]\nExecStart=\nExecStart=/usr/bin/dockerd -H tcp://0.0.0.0:2375\n');
     turned.file(`${E}/x.socket`, '[Socket]\nListenStream=2376\nService=engine.service\n');
     expect(pf1(turned).details('PF1')).toEqual([
-      served('docker.service', 'tcp://0.0.0.0:2375').replace('ListenStream', 'ExecStart'),
+      served('docker.service', 'tcp://0.0.0.0:2375', `${E}/engine.service.d/tcp.conf`).replace('ListenStream', 'ExecStart'),
       served('x.socket', '2376'),
     ]);
 
@@ -1644,19 +1778,19 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     instance.file('/lib/systemd/system/real@.socket', '[Socket]\nListenStream=/run/%i.sock\n');
     instance.link(`${E}/al-x@.socket`, '/lib/systemd/system/real@.socket');
     instance.file(`${E}/real@.socket.d/p.conf`, port);
-    expect(pf1(instance).details('PF1')).toEqual([served('al-x@one.socket', '2375')]);
+    expect(pf1(instance).details('PF1')).toEqual([served('al-x@one.socket', '2375', `${E}/real@.socket.d/p.conf`)]);
 
     // No alias: a link to a file outside the search path is a unit of its own name, and a folder that both names share is read.
     const linked = dockerHost();
     linked.file('/opt/real.socket', '[Socket]\nListenStream=/run/r.sock\nService=docker.service\n');
     linked.link(`${E}/al-x.socket`, '/opt/real.socket');
     linked.file(`${E}/al-.socket.d/p.conf`, port);
-    expect(pf1(linked).details('PF1')).toEqual([served('al-x.socket', '2375')]);
+    expect(pf1(linked).details('PF1')).toEqual([served('al-x.socket', '2375', `${E}/al-.socket.d/p.conf`)]);
     const shared = dockerHost();
     shared.file('/lib/systemd/system/al-real.socket', '[Socket]\nListenStream=/run/r.sock\nService=docker.service\n');
     shared.link(`${E}/al-x.socket`, '/lib/systemd/system/al-real.socket');
     shared.file(`${E}/al-.socket.d/p.conf`, port);
-    expect(pf1(shared).details('PF1')).toEqual([served('al-real.socket', '2375')]);
+    expect(pf1(shared).details('PF1')).toEqual([served('al-real.socket', '2375', `${E}/al-.socket.d/p.conf`)]);
   });
 
   it('expands the specifiers in a Service= or Sockets= name, and takes one it cannot know as docker\'s (#190 r1)', () => {
@@ -1707,22 +1841,49 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     expect(r.details('PF1').filter((d) => d.includes('serves its API'))).toEqual([]);
   });
 
-  it('applies drop-ins by file name across folders, and only a name that ends in .conf and is not hidden (#190 r1)', () => {
+  it('refuses when a drop-in folder is gone between its listing and its read (#190 r2)', () => {
+    const h = dockerHost();
+    const folder = '/etc/systemd/system/my-.socket.d';
+    h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=/run/x.sock\nService=docker.service\n');
+    h.file(`${folder}/p.conf`, '[Socket]\nListenStream=2375\n');
+    const out = runPatchedOut(h, [
+      'listdir, entry, listed = preflight.FixtureHost.listdir, preflight.FixtureHost._entry, []',
+      'def once(self, path):',
+      `    out = listdir(self, path)`,
+      `    listed.extend([path] if path == '${folder}' else [])`,
+      '    return out',
+      'preflight.FixtureHost.listdir = once',
+      `preflight.FixtureHost._entry = lambda self, path: None if listed and path.startswith('${folder}') else entry(self, path)`,
+    ], 'PF1');
+    expect(out).toMatch(/^PF1 REFUSE .*\/etc\/systemd\/system\/my-\.socket\.d\/p\.conf was listed, and is gone/m);
+  });
+
+  it('reads every drop-in in a folder that applies, whatever its name or folder: no order, and no shadowing (#190 r2)', () => {
+    const E = '/etc/systemd/system';
     const set = '[Socket]\nListenStream=2381\n';
     const reset = '[Socket]\nListenStream=\nListenStream=/run/my.sock\n';
     const withFiles = (files: Record<string, string>): string[] => {
       const h = dockerHost();
-      h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=/run/my.sock\nService=docker.service\n');
-      for (const [file, text] of Object.entries(files)) h.file(`/etc/systemd/system/${file}`, text);
-      return pf1(h).details('PF1');
+      h.file(`${E}/my-x.socket`, '[Socket]\nListenStream=/run/my.sock\nService=docker.service\n');
+      for (const [file, text] of Object.entries(files)) h.file(file, text);
+      return pf1(h).details('PF1').filter((line) => line.includes('my-x.socket'));
     };
-    // The file name decides, not the folder: a reset in the less specific folder wins when its name is later.
-    expect(withFiles({ 'my-x.socket.d/10.conf': set, 'my-.socket.d/20.conf': reset })).toEqual([]);
-    expect(withFiles({ 'my-x.socket.d/20.conf': set, 'my-.socket.d/10.conf': reset })).toEqual([served('my-x.socket', '2381')]);
-    expect(withFiles({ 'my-x.socket.d/20.conf': reset, 'my-.socket.d/10.conf': set })).toEqual([]);
+    // A reset in a later file, in an earlier one, and in one of the same name in a folder of higher or lower precedence.
+    const pairs: Array<[string, string]> = [
+      [`${E}/my-x.socket.d/10.conf`, `${E}/my-.socket.d/20.conf`],
+      [`${E}/my-x.socket.d/20.conf`, `${E}/my-.socket.d/10.conf`],
+      [`${E}/my-x.socket.d/x.conf`, `${E}/my-.socket.d/x.conf`],
+      [`${E}/my-.socket.d/x.conf`, `${E}/my-x.socket.d/x.conf`],
+      ['/usr/lib/systemd/system/my-x.socket.d/x.conf', `${E}/my-.socket.d/x.conf`],
+      [`${E}/socket.d/x.conf`, '/usr/lib/systemd/system/my-.socket.d/x.conf'],
+      ['/usr/lib/systemd/system/socket.d/x.conf', `${E}/socket.d/x.conf`],
+    ];
+    for (const [file, other] of pairs) {
+      expect(withFiles({ [file]: set, [other]: reset }), `${file}, reset in ${other}`).toEqual([served('my-x.socket', '2381', file)]);
+    }
+    // Only a name that ends in .conf and is not hidden is a drop-in.
     for (const name of ['z.conf~', 'z.txt', 'conf', '.z.conf']) {
-      expect(withFiles({ 'my-x.socket.d/a.conf': set, [`my-x.socket.d/${name}`]: reset }), name).toEqual([served('my-x.socket', '2381')]);
-      expect(withFiles({ [`my-x.socket.d/${name}`]: set }), name).toEqual([]);
+      expect(withFiles({ [`${E}/my-x.socket.d/${name}`]: set }), name).toEqual([]);
     }
   });
 
@@ -1738,7 +1899,7 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     h.file('/etc/systemd/system/my-dock-.socket.d/port.conf', '[Socket]\nListenStream=0.0.0.0:2381\n');
     const r = pf1(h);
     expect(r.details('PF1')).toEqual([
-      `  PF1 my-dock-api.socket ListenStream: the daemon serves its API at 0.0.0.0:2381: ${why}`,
+      `  PF1 my-dock-api.socket ListenStream in /etc/systemd/system/my-dock-.socket.d/port.conf: the daemon serves its API at 0.0.0.0:2381: ${why}`,
       '  PF1 /etc/systemd/system/my-.socket.d/hand.conf (0646 0:0) gives other write: PF1 reads it, so it must be root\'s alone',
     ]);
     expect(r.line('PF1')).toContain('and docker.socket, my-dock-api.socket;');
@@ -1751,50 +1912,24 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     e.file('/etc/systemd/system/my--.socket.d/port.conf', '[Socket]\nListenStream=2382\n');
     e.file('/etc/systemd/system/-x.socket', '[Socket]\nListenStream=/run/y.sock\n');
     e.file('/etc/systemd/system/-.socket.d/hand.conf', '[Socket]\nService=docker.service\nListenStream=2383\n');
-    expect(pf1(e).details('PF1')).toEqual([`  PF1 my--x.socket ListenStream: the daemon serves its API at 2382: ${why}`]);
-  });
-
-  it('takes a drop-in name that is in two folders from the one systemd lists first: names before the type, a search-path folder before a longer name', () => {
-    const line = '  PF1 my-dock.socket ListenStream: the daemon serves its API at 2381: only fd:// and unix://<path> pass, because any '
-      + 'local user who reaches another endpoint is root';
-    const hand = '[Socket]\nService=docker.service\nListenStream=2381\n';
-    const base = () => {
-      const h = active(stateM());
-      h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n');
-      h.file('/etc/systemd/system/my-dock.socket', '[Socket]\nListenStream=/run/my.sock\n');
-      return h;
-    };
-    const cases: Array<[string, string, boolean]> = [
-      // [the folder that hands the socket to docker, the folder of an empty file of the same name, does the first win]
-      ['/etc/systemd/system/my-dock.socket.d', '/etc/systemd/system/my-.socket.d', true],
-      ['/etc/systemd/system/my-.socket.d', '/etc/systemd/system/my-dock.socket.d', false],
-      ['/etc/systemd/system/my-.socket.d', '/usr/lib/systemd/system/my-dock.socket.d', true],
-      ['/usr/lib/systemd/system/my-.socket.d', '/etc/systemd/system/socket.d', true],
-      ['/etc/systemd/system/socket.d', '/usr/lib/systemd/system/my-.socket.d', false],
-      ['/etc/systemd/system/socket.d', '/usr/lib/systemd/system/socket.d', true],
-    ];
-    for (const [handing, empty, wins] of cases) {
-      const h = base();
-      h.file(`${handing}/x.conf`, hand);
-      h.file(`${empty}/x.conf`, '[Socket]\n');
-      // A type drop-in applies to docker.socket too, so only the dashed unit's own lines are read here.
-      expect(pf1(h).details('PF1').filter((d) => d.includes('my-dock.socket')), `${handing} over ${empty}`).toEqual(wins ? [line] : []);
-    }
+    expect(pf1(e).details('PF1')).toEqual([served('my--x.socket', '2382', '/etc/systemd/system/my--.socket.d/port.conf')]);
   });
 
   it('reads an instance socket from its template: the template\'s unit file, its drop-ins and its prefix\'s', () => {
-    const why = 'only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root';
     const h = active(stateM());
     h.file('/lib/systemd/system/docker.service', '[Service]\nSockets=my-api@one.socket\nExecStart=/usr/bin/dockerd -H fd://\n');
     h.file('/etc/systemd/system/my-api@.socket', '[Socket]\nListenStream=2390\n');
     h.file('/etc/systemd/system/my-api@.socket.d/a.conf', '[Socket]\nListenStream=2391\n');
     h.file('/etc/systemd/system/my-@one.socket.d/b.conf', '[Socket]\nListenStream=2392\n');
     h.file('/etc/systemd/system/my-@two.socket.d/c.conf', '[Socket]\nListenStream=2393\n');
-    const ports = (found: string[]) => found.map((port) => `  PF1 my-api@one.socket ListenStream: the daemon serves its API at ${port}: ${why}`);
-    expect(pf1(h).details('PF1')).toEqual(ports(['2390', '2391', '2392']));
+    const dropins = [
+      served('my-api@one.socket', '2391', '/etc/systemd/system/my-api@.socket.d/a.conf'),
+      served('my-api@one.socket', '2392', '/etc/systemd/system/my-@one.socket.d/b.conf'),
+    ];
+    expect(pf1(h).details('PF1')).toEqual([served('my-api@one.socket', '2390'), ...dropins]);
     // An instance's own file is loaded in place of its template's; the template's drop-ins still apply.
     h.file('/usr/lib/systemd/system/my-api@one.socket', '[Socket]\nListenStream=2394\n');
-    expect(pf1(h).details('PF1')).toEqual(ports(['2394', '2391', '2392']));
+    expect(pf1(h).details('PF1')).toEqual([served('my-api@one.socket', '2394'), ...dropins]);
   });
 
   it('reads the config file that a running dockerd names on its command line', () => {
@@ -1856,6 +1991,125 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     h.link('/srv/loop', '/srv/loop');
     stored(h, ID_B, { name: 'web', binds: ['/srv/loop:/data'] });
     expect(pf1(h).line('PF1')).toBe('PF1 REFUSE could not measure: expected every read answers; measured /srv/loop: too many links');
+  });
+});
+
+describe('PF1 and PF5: a line never clears a refusal (#190 r2)', () => {
+  // Generated hosts: unit files, drop-ins, config files and data roots at random, from a fixed seed. Each host is
+  // judged, then judged again with one more drop-in in any folder, or with one more line in a drop-in that is there.
+  const DRIVER = String.raw`
+import copy, json, posixpath, random, sys
+sys.path.insert(0, sys.argv[1])
+import preflight as pf
+
+base = json.load(open(sys.argv[2]))
+dirs = ('/etc/systemd/system', '/run/systemd/system', '/usr/lib/systemd/system')
+sockets = ('docker.socket', 'my-x.socket', 'my-x@.socket', 'my-x@one.socket', 'dkr.socket')
+services = ('docker.service', 'job-x.service', 'job-x@.service', 'job-x@one.service', 'job-.service')
+lines = {
+    'socket': ['ListenStream=2375', 'ListenStream=/run/x.sock', 'ListenStream=', 'Service=docker.service', 'Service=dkr.service',
+               'Service=foo.service', 'Service=', 'Service=docker', 'Service=%p.service', 'Service=foo@.service'],
+    'docker': ['ExecStart=', 'ExecStart=/usr/bin/dockerd -H fd://', 'ExecStart=/usr/bin/dockerd -H tcp://0.0.0.0:2375',
+               'ExecStart=/usr/bin/dockerd $OPTS', 'ExecStart=/usr/bin/dockerd -H $AT', 'ExecStart=/usr/bin/dockerd --data-root=/srv/a',
+               'ExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json', 'Environment="OPTS=-H tcp://0.0.0.0:2375"',
+               'Environment=OPTS=', 'Environment=AT=fd://', 'Environment=', 'EnvironmentFile=/etc/default/docker',
+               'Sockets=my-x.socket', 'Sockets='],
+    'service': ['User=mdone', 'User=1000', 'User=root', 'User=', 'User=www', 'DynamicUser=yes', 'DynamicUser=no',
+                'PermissionsStartOnly=yes', 'PermissionsStartOnly=', 'PermissionsStartOnly=no', 'PermissionsStartOnly=junk',
+                'StandardOutput=append:/etc/x', 'StandardOutput=', 'StandardOutput=journal', 'Group=adm', 'Group=',
+                'AmbientCapabilities=CAP_NET_ADMIN', 'AmbientCapabilities=', 'ExecStart=/home/mdone/job', 'ExecStart=',
+                'ExecStartPre=/home/mdone/pre', 'ExecStart=+/home/mdone/job', 'ExecStart=/usr/bin/true'],
+}
+rng = random.Random(190)
+
+def put(paths, path, **entry):
+    parent = posixpath.dirname(path)
+    if parent not in paths:
+        put(paths, parent, kind='dir', mode='0755')
+    paths[path] = {'kind': 'file', 'uid': 0, 'gid': 0, 'mode': '0644', **entry}
+
+def text(unit, most):
+    kind = 'socket' if unit.endswith('socket') else 'docker' if unit.startswith(('docker', 'dkr')) else 'service'
+    own = kind.capitalize() if kind != 'docker' else 'Service'
+    section = rng.choice([own] * 9 + ['Unit'])
+    return '[%s]\n%s\n' % (section, '\n'.join(rng.choice(lines[kind]) for _ in range(rng.randint(1, most))))
+
+def dropin(paths):
+    unit = rng.choice(sockets + services)
+    folder = rng.choice(pf.dropin_names(unit) + [unit.rpartition('.')[2]])
+    path = '%s/%s.d/%s.conf' % (rng.choice(dirs), folder, rng.choice('az'))
+    if path in paths:
+        return None
+    put(paths, path, content=text(unit, 3))
+    return path
+
+def verdicts(paths):
+    out = {}
+    host = pf.FixtureHost({**base, 'paths': paths})
+    ctx = pf.Ctx(host, pf.read_agent(host, 'mdone'))
+    for check, fn in (('PF1', pf.check_pf1), ('PF5', pf.check_pf5)):
+        out[check] = pf.run_check(ctx, check, fn).status
+    return out
+
+count = {'PF1': {'REFUSE': 0, 'PASS': 0, 'newly refused': 0}, 'PF5': {'REFUSE': 0, 'PASS': 0, 'newly refused': 0}}
+cleared = []
+for case in range(int(sys.argv[3])):
+    paths = copy.deepcopy(base['paths'])
+    for unit in sockets + services:
+        if rng.random() < 0.4:
+            put(paths, '%s/%s' % (rng.choice(dirs), unit), content=text(unit, 3))
+    if rng.random() < 0.3:
+        put(paths, '/usr/lib/systemd/system/dkr.service', kind='link', target='docker.service')
+    put(paths, '/etc/default/docker', content=rng.choice(['', 'OPTS=--debug\n', 'AT=fd://\n']))
+    for name in ('daemon', 'alt'):
+        put(paths, '/etc/docker/%s.json' % name,
+            content=rng.choice(['{}', '{}', '{"data-root": "/srv/b"}', '{"hosts": ["tcp://0.0.0.0:2375"]}']))
+    for root in ('/var/lib/docker', '/srv/a', '/srv/b'):
+        put(paths, root + ('/plugins/x' if rng.random() < 0.2 else '/plugins'), kind='dir', mode='0755')
+    for _ in range(rng.randint(0, 3)):
+        dropin(paths)
+    before = verdicts(paths)
+    for _ in range(3):
+        more = copy.deepcopy(paths)
+        there = [p for p in more if p.endswith('.conf') and '.d/' in p and more[p]['content'].startswith('[S')]
+        if there and rng.random() < 0.3:
+            path = rng.choice(there)
+            unit = posixpath.basename(posixpath.dirname(path))[:-2]
+            more[path]['content'] += text(unit, 1).split('\n')[1] + '\n'
+        else:
+            path = dropin(more)
+        if path is None:
+            continue
+        after = verdicts(more)
+        for check in before:
+            count[check][before[check]] += 1
+            count[check]['newly refused'] += before[check] == 'PASS' and after[check] == 'REFUSE'
+            if before[check] == 'REFUSE' and after[check] == 'PASS':
+                units = {p: e.get('content', e.get('target')) for p, e in paths.items() if '/systemd/system/' in p and e['kind'] != 'dir'}
+                cleared.append([check, path, more[path]['content'], units])
+print(json.dumps({'count': count, 'cleared': cleared[:3], 'total': len(cleared)}))
+`;
+
+  it('holds for one more drop-in or one more line on each of 400 generated hosts', () => {
+    const h = baseHost();
+    h.cmd('systemctl is-active docker.service', 'active\n').cmd('getent passwd www', 'www:x:33:33::/var/www:/bin/sh\n');
+    const manifest = path.join(tmp, 'property-host.json');
+    fs.writeFileSync(manifest, JSON.stringify({ paths: h.paths, commands: h.commands, self: h.self }));
+    const driver = path.join(tmp, 'property.py');
+    fs.writeFileSync(driver, DRIVER);
+    const done = spawnSync('python3', [...FLAGS, driver, path.dirname(SCRIPT), manifest, '400'], {
+      encoding: 'utf8',
+      env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' },
+    });
+    expect(done.stderr).toBe('');
+    const out = JSON.parse(done.stdout);
+    expect(out.cleared).toEqual([]);
+    // The hosts are of both kinds, and some of the added lines do refuse.
+    for (const check of ['PF1', 'PF5']) {
+      expect(out.count[check].REFUSE, check).toBeGreaterThan(200);
+      expect(out.count[check].PASS, check).toBeGreaterThan(100);
+      expect(out.count[check]['newly refused'], check).toBeGreaterThan(20);
+    }
   });
 });
 
