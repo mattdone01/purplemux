@@ -164,6 +164,28 @@ const inTypePosition = (node: ts.Node): boolean => {
   return false;
 };
 
+const WRAPPERS = (node: ts.Node): boolean =>
+  ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isAsExpression(node)
+  || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node);
+
+/**
+ * Whether the fs value `node` leaves the places the scanner tracks (review r2 (1)): an fs value may only be read through
+ * a member (`fs.x`), bound to a name (`const p = fs`, `p = fs`, a destructure), or exported (`reexportsFs` judges
+ * that). Passed as an argument, put in an object or array, returned, or assigned to a property, its writes are lost.
+ */
+const escapes = (node: ts.Expression): boolean => {
+  let child: ts.Node = node;
+  let up = node.parent;
+  while (up && WRAPPERS(up)) { child = up; up = up.parent; }
+  if (!up) return false;
+  if ((ts.isPropertyAccessExpression(up) || ts.isElementAccessExpression(up)) && up.expression === child) return false;
+  if (ts.isVariableDeclaration(up) && up.initializer === child) return false;
+  if (ts.isBinaryExpression(up) && up.operatorToken.kind === ts.SyntaxKind.EqualsToken && up.right === child
+    && ts.isIdentifier(up.left)) return false;
+  if (ts.isExportSpecifier(up) || ts.isExportAssignment(up) || ts.isTypeOfExpression(up)) return false;
+  return true;
+};
+
 /** Each write in `sf`, as `<file>:<line> <what>`. */
 export const fsWrites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => {
   const found: string[] = [];
@@ -175,6 +197,10 @@ export const fsWrites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): stri
       if (member === null) at(node, 'a computed fs member');
       else if (WRITE_CALLS.has(member)) at(node, member);
       else if (OPEN_CALLS.has(member) && openWrites(node)) at(node, `${member} with a write flag`);
+    }
+    if (ts.isExpression(node) && !(ts.isIdentifier(node) && (isDeclarationName(node) || inTypePosition(node)))
+      && isFsValue(node, b) && escapes(node)) {
+      at(node, 'an fs value that leaves a member access');
     }
     if (ts.isIdentifier(node) && !isDeclarationName(node) && !inTypePosition(node)) {
       if (b.writes.has(node.text)) at(node, node.text);

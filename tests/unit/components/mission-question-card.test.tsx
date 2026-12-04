@@ -193,6 +193,25 @@ describe('Submit is never disabled without a visible reason (ADR-0037 §4)', () 
   });
 });
 
+describe('a stale draft after the item closed (R8)', () => {
+  it.each([
+    ['record', 'Answered · closed with a record'],
+    ['workspace-deleted', 'Answered · workspace deleted'],
+  ] as const)('an answer elsewhere then a close (%s) reads how it closed, never "cancelled"', (closedAs, label) => {
+    const source = item('single.json');
+    const draft: IMissionDraft = { ...draftOf(source, { text: 'x' }), status: 'conflict', currentItem: { ...source, state: 'cancelled', closedAs } };
+    const state = missionSubmitState(draft);
+    expect(state).toMatchObject({ disabled: true, reason: `This item was answered, then closed (${label}); it can no longer be answered here.` });
+    expect(reasonText(render(draft), source.id)).toBe(state.reason);
+  });
+
+  it('a cancel with no answer keeps the cancelled reason', () => {
+    const source = item('single.json');
+    const draft: IMissionDraft = { ...draftOf(source, { text: 'x' }), status: 'conflict', currentItem: { ...source, state: 'cancelled', closedAs: null } };
+    expect(missionSubmitState(draft).reason).toBe('This item was cancelled; it can no longer be answered here.');
+  });
+});
+
 describe('the draft across revisions (ADR-0037 §4, AC 6)', () => {
   it('a compatible revision keeps the selection, the text and the answered revision, and marks what changed', () => {
     const { before, after } = pair('revision-compatible.json');
@@ -546,6 +565,17 @@ describe('follow-up cards (ADR-0037 amendment D2, rule 6), from the follow-up-* 
     expect(html).toContain('Unknown state');
     expect(html).toContain('(unknown state)');
     expect(html).not.toMatch(/>[^<]*(archived|parked)[^<]*</);
+  });
+
+  it.each([
+    ['record', 'Answered · closed with a record'],
+    ['workspace-deleted', 'Answered · workspace deleted'],
+  ] as const)('the note says how each card closed after its answer (%s), never "Cancelled" (R8)', (closedAs, label) => {
+    const html = renderToStaticMarkup(<FollowedByNote item={{ ...earlier(), state: 'cancelled', closedAs,
+      followedBy: { ...earlier().followedBy!, state: 'cancelled', closedAs } }} />);
+    expect(html).toContain(`>${label}</span>`);
+    expect(html).toContain(`(${label.toLowerCase()})`);
+    expect(html).not.toMatch(/cancelled/i);
   });
 
   it('an item with no links shows neither note', () => {

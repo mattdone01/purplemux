@@ -1,10 +1,10 @@
 import { agentSide } from '@/lib/agent-side';
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { z } from 'zod';
 import { createLogger } from '@/lib/logger';
 import type { IHostSignalsValue, THostSignals } from '@/types/coordination';
+import { serverHome } from '@/lib/homes';
 
 // Host signals (story 20): the JSON printed by the optional `hostSignalCommand`
 // in ~/.purplemux/config.json, run every 5 minutes with a 10 s timeout and
@@ -155,7 +155,7 @@ export const readHostSignalCommand = async (configFile: string): Promise<string 
 
 export const defaultHostSignalsDeps = (): IHostSignalsDeps => ({
   now: () => Date.now(),
-  command: () => readHostSignalCommand(path.join(os.homedir(), '.purplemux', 'config.json')),
+  command: () => readHostSignalCommand(path.join(serverHome(), '.purplemux', 'config.json')),
   run: (command) => runShellBounded(command, {
     timeoutMs: HOST_SIGNALS_TIMEOUT_MS,
     maxBytes: HOST_SIGNALS_OUTPUT_MAX_BYTES,

@@ -3,7 +3,7 @@ import { aedtClock } from '@/components/features/mission-control/board-model';
 import { alertFor, type TAlertDraft } from '@/lib/alert-policy';
 import type { TInboxPreflight } from '@/lib/inbox-dispatcher';
 import type { IEnqueueRequest } from '@/lib/inbox-store';
-import type { TMissionUnreceivedReason } from '@/lib/inbox-templates';
+import { renderInboxLine, type IMissionFields, type TMissionUnreceivedReason } from '@/lib/inbox-templates';
 import { createLogger } from '@/lib/logger';
 import type { IMissionWatchAnswer, MissionControlStore } from '@/lib/mission-control-store';
 import {
@@ -65,7 +65,7 @@ export const isReceiptNotice = (item: Pick<IInboxItem, 'dedupeKey'>): boolean =>
 export type TWatchdogStore = Pick<MissionControlStore,
   | 'watchAnswers' | 'receiptStepKeys' | 'beginReceiptStep' | 'finishReceiptStep' | 'retakeReceiptStep'
   | 'receiptStepOutcome' | 'markPendingReceiptSteps' | 'closeDeletedWorkspace' | 'workspacesWithOpenWork' | 'waitingWorkspaceSteps'
-  | 'deletedWorkspaceItems'>;
+  | 'deletedWorkspaceItems' | 'replaceReceiptStepOutcome'>;
 
 /** The 30-minute window of `now`: a receiver gets one repeat line, and the owner one repeat push, per window (R2b r1 #4, r2 #2). */
 export const repeatWindow = (now: number): number => Math.floor(now / REPEAT_EVERY_MS);
@@ -175,6 +175,26 @@ export const unreceivedPushBody = (answers: readonly IMissionWatchAnswer[], now:
 export const phoneFallbackText = (title: string): string => `your answer on ${title} has not been picked up`;
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** The outcome of an owner-chat line whose count read 0 at paste time: nothing typed (R2c). */
+export const COUNT_ZERO_OUTCOME = 'dropped:count-zero';
+
+/** The owner answers of a gone workspace that are still open: answered, not closed, and `orphaned` (design §8). */
+export const orphanedOpenAnswers = (answers: readonly IMissionWatchAnswer[], workspaceId: string): IMissionWatchAnswer[] =>
+  answers.filter((answer) => answer.owner && answer.workspaceId === workspaceId && answer.receipt.state === 'orphaned');
+
+/** The orphaned line's fields from the open answers, or null at 0: one source for the pass and the paste (R2c). */
+export const orphanedLineFields = (answers: readonly IMissionWatchAnswer[], workspaceId: string): IMissionFields | null => {
+  const open = orphanedOpenAnswers(answers, workspaceId);
+  if (open.length === 0) return null;
+  return {
+    event: 'orphaned', answerId: open[0].answerId, workspaceId, count: open.length,
+    noReceipt: open.filter((answer) => answer.receipt.receivedAt === null).length,
+  };
+};
+
+/** The record id a rendered mission line names (`[purplemux mission <id>] …`), or null. */
+const lineRecordId = (line: string): string | null => /^\[purplemux mission (\S+)\]/.exec(line)?.[1] ?? null;
 
 type TPreflightVerdict = Awaited<ReturnType<TInboxPreflight>>;
 
@@ -556,8 +576,8 @@ export class MissionReceiptWatchdog {
   }
 
   private async tellOrphaned(store: TWatchdogStore, workspaceId: string, answers: readonly IMissionWatchAnswer[], now: number): Promise<void> {
-    const orphaned = answers.filter((answer) => answer.owner && answer.workspaceId === workspaceId && answer.receipt.state === 'orphaned');
-    if (orphaned.length === 0) return;
+    const fields = orphanedLineFields(answers, workspaceId);
+    if (!fields) return;
     const key = `w:${workspaceId}:orphaned`;
     const waiting = DELETE_LINE_WAITING;
     const outcome = store.receiptStepOutcome(key);
@@ -571,21 +591,20 @@ export class MissionReceiptWatchdog {
     if (!target) return store.finishReceiptStep(key, waiting, holder.status === 'unheld' ? holder.reason : 'holder-not-live');
     store.finishReceiptStep(key, await this.queue({
       kind: 'mission', targetWorkspaceId: target.workspaceId, targetTabId: target.tabId, dedupeKey: `${RECEIPT_NOTICE_KEYS.orphaned}${workspaceId}`,
-      fields: {
-        event: 'orphaned', answerId: orphaned[0].answerId, workspaceId, count: orphaned.length,
-        noReceipt: orphaned.filter((answer) => answer.receipt.receivedAt === null).length,
-      },
+      fields,
     }));
   }
 
   /**
    * The paste-time check of a watchdog line (design §3 "Busy included"), for the target TAB (R2b r1 #7): a reminder
    * still has an answer not received whose receiver is that tab; a receipt-due line still has an answer that tab read
-   * and did not acknowledge; a nudge still has an answer not done over 24 h whose receiver is that tab. The other
-   * lines (to the Scrum Master and the owner-chat holder) report a fact and pass.
+   * and did not acknowledge; a nudge still has an answer not done over 24 h whose receiver is that tab. The two
+   * owner-chat lines read their count again ({@link recount}). The lines to the Scrum Master report a fact and pass.
    */
   async preflight(item: IInboxItem): Promise<TPreflightVerdict> {
     const now = this.deps.now();
+    if (item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.orphaned)) return this.recount(item, 'orphaned', now);
+    if (item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.deleted)) return this.recount(item, 'deleted', now);
     const isReminder = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.reminder);
     const isReceiptDue = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.receiptDue);
     const isNudge = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.nudge);
@@ -606,5 +625,35 @@ export class MissionReceiptWatchdog {
     return forTab.some((answer) => answer.owner && receivedHere(answer) && answer.receipt.receivedAt !== null
       && now - answer.receipt.receivedAt >= UNRESOLVED_EVERY_MS)
       ? { ok: true } : { ok: false, reason: 'mission-answers-done' };
+  }
+
+  /**
+   * An owner-chat line reads its count again when it is typed (R2c): a line queued for a busy or unheld holder may wait
+   * past a close. The orphaned line counts the workspace's open orphaned owner answers; the delete line, what the delete
+   * closed. At 0 nothing is typed, and the step reads `dropped:count-zero`; otherwise the line names the counts of now.
+   * Nothing new is queued, so the step stays acted once. A listing that cannot be read cannot tell: the paste waits.
+   */
+  private async recount(item: IInboxItem, step: 'orphaned' | 'deleted', now: number): Promise<TPreflightVerdict> {
+    const workspaceId = item.dedupeKey.slice(RECEIPT_NOTICE_KEYS[step].length);
+    const store = this.deps.store();
+    let fields: IMissionFields | null;
+    if (step === 'orphaned') {
+      const view = await this.deps.receivers();
+      if (view.listed === null) return { ok: false, reason: 'mission-listing-unknown', retry: true };
+      if (view.listed.has(workspaceId)) fields = null;
+      else fields = orphanedLineFields(store.watchAnswers(now, view), workspaceId);
+    } else {
+      const close = closeOfDeletedItems(workspaceId, store.deletedWorkspaceItems(workspaceId, now));
+      const recordId = close.oldestAnswerId ?? lineRecordId(item.line);
+      fields = closeLostWork(close) && recordId ? {
+        event: 'workspace-deleted', recordId, workspaceId, openQuestions: close.openQuestions, answersNoReceipt: close.answersNoReceipt,
+      } : null;
+    }
+    if (!fields) {
+      store.replaceReceiptStepOutcome(`w:${workspaceId}:${step}`, [`queued:${item.id}`, 'uncertain'], COUNT_ZERO_OUTCOME, 'recount-at-paste');
+      return { ok: false, reason: 'mission-count-zero' };
+    }
+    const { line } = renderInboxLine('mission', fields);
+    return line === item.line ? { ok: true } : { ok: true, line };
   }
 }

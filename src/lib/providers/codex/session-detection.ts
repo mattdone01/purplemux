@@ -1,6 +1,5 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { isSubagentSessionMeta, readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
 import type { ISessionInfo } from '@/types/timeline';
 import type { IAgentSessionDetectionOptions, IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
@@ -13,8 +12,9 @@ import {
   getProcessStartTimeMs,
   isProcessRunning,
 } from '@/lib/process-utils';
+import { agentHome } from '@/lib/homes';
 
-const CODEX_DIR = path.join(os.homedir(), '.codex');
+const CODEX_DIR = path.join(agentHome(), '.codex');
 const SESSIONS_ROOT = path.join(CODEX_DIR, 'sessions');
 const PID_POLL_INTERVAL = 10_000;
 const SESSION_SCAN_DAYS = 30;

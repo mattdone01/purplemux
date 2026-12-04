@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { vi } from 'vitest';
 
 const root = process.env.PMUX_TEST_HOME_ROOT;
 if (root) {
@@ -21,3 +22,8 @@ if (root) {
 // a static import would load it before HOME moved.
 const { createLogger } = await import('@/lib/logger');
 createLogger('test');
+
+// The logger imports `homes.ts`, so the line above also loaded it, bound to the real `os`. A test file that mocks
+// `os.homedir()` must get a `homes.ts` bound to its mock, so drop the modules loaded here. The root logger stays: it
+// is kept on globalThis, once per worker.
+vi.resetModules();

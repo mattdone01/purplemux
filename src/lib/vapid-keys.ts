@@ -1,13 +1,13 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import * as _webpush from 'web-push';
 const webpush = (_webpush as unknown as { default?: typeof _webpush }).default ?? _webpush;
 import { createLogger } from '@/lib/logger';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('vapid');
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const VAPID_FILE = path.join(BASE_DIR, 'vapid-keys.json');
 
 interface IVAPIDKeys {

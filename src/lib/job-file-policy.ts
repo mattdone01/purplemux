@@ -3,6 +3,7 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, type IVerifiedFile } from '@/lib/confine';
+import { agentUser as agentUserOfEnv, serverHome } from '@/lib/homes';
 
 /**
  * A background job's stderr and exit-code files (`tab bg add --stderr-file/--exit-code-file`, S10 review r1 F2). A
@@ -21,30 +22,34 @@ import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, typ
 
 const AGENT_USER_ENV = 'PMUX_AGENT_USER';
 
+/** A blank name is no name, here as in homes.ts (S5e r1 F6). */
+const named = (agentUser: string | undefined): string | undefined => agentUser?.trim() || undefined;
+
 /** The tmux socket folder of this server, as tmux.ts names it. */
 const tmuxSocketDir = (): string => path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`);
 
 /** The folders a job file may never be in, before real paths: the list above, plus the home with an agent user. */
-export const deniedJobRoots = (agentUser: string | undefined = process.env[AGENT_USER_ENV]): string[] => [
+export const deniedJobRoots = (agentUser: string | undefined = agentUserOfEnv()): string[] => [
   serverStateDir(),
   '/proc',
   '/sys',
   '/dev',
   '/run/credentials',
   tmuxSocketDir(),
-  ...(agentUser ? [os.homedir()] : []),
+  ...(named(agentUser) ? [serverHome()] : []),
 ];
 
 /**
  * The uid of `PMUX_AGENT_USER` (a name in /etc/passwd, or a number): undefined when it is not set, null when it is set
  * and cannot be resolved, so the caller refuses every file rather than reading with no owner rule.
  */
-export const agentUid = async (agentUser: string | undefined = process.env[AGENT_USER_ENV]): Promise<number | null | undefined> => {
-  if (!agentUser) return undefined;
-  if (/^\d+$/.test(agentUser)) return Number(agentUser);
+export const agentUid = async (agentUser: string | undefined = agentUserOfEnv()): Promise<number | null | undefined> => {
+  const user = named(agentUser);
+  if (!user) return undefined;
+  if (/^\d+$/.test(user)) return Number(user);
   try {
     const passwd = await fsp.readFile('/etc/passwd', 'utf-8');
-    const line = passwd.split('\n').find((entry) => entry.split(':')[0] === agentUser);
+    const line = passwd.split('\n').find((entry) => entry.split(':')[0] === user);
     const uid = line ? Number(line.split(':')[2]) : NaN;
     return Number.isInteger(uid) ? uid : null;
   } catch {
@@ -77,7 +82,7 @@ export const deniedReason = async (realPath: string, roots: readonly string[], e
  * `exempt` as in `deniedReason`) and, with an agent user, the owner rule: the agent's uid and never the server's.
  */
 export const descriptorRefusal = async (
-  realPath: string, stat: fs.Stats, agentUser: string | undefined = process.env[AGENT_USER_ENV], exempt?: string,
+  realPath: string, stat: fs.Stats, agentUser: string | undefined = agentUserOfEnv(), exempt?: string,
 ): Promise<string | null> => {
   const uid = await agentUid(agentUser);
   if (uid === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
@@ -90,7 +95,7 @@ export const descriptorRefusal = async (
 
 /** The denied-folder rule alone, on a real path (no descriptor yet): for a check before a file is opened or made. */
 export const deniedPathReason = async (
-  realPath: string, agentUser: string | undefined = process.env[AGENT_USER_ENV], exempt?: string,
+  realPath: string, agentUser: string | undefined = agentUserOfEnv(), exempt?: string,
 ): Promise<string | null> => deniedReason(realPath, deniedJobRoots(agentUser), exempt);
 
 /**
@@ -98,7 +103,7 @@ export const deniedPathReason = async (
  * existing parent's, for a file not yet written) is in no denied folder. With an agent user that cannot be resolved,
  * every file is refused.
  */
-export const jobFileRefusal = async (file: unknown, agentUser: string | undefined = process.env[AGENT_USER_ENV]): Promise<string | null> => {
+export const jobFileRefusal = async (file: unknown, agentUser: string | undefined = agentUserOfEnv()): Promise<string | null> => {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return 'it must be an absolute path';
   if (file.includes('\0')) return 'it holds a NUL byte';
   if ((await agentUid(agentUser)) === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
@@ -110,7 +115,7 @@ export const jobFileRefusal = async (file: unknown, agentUser: string | undefine
  * Opens a job file to read its tail, judged on the opened descriptor: a regular file, its real path in no denied
  * folder, and with an agent user, owned by that user and not by the server's. Null when it is refused or missing.
  */
-export const openJobFile = async (file: string, agentUser: string | undefined = process.env[AGENT_USER_ENV]): Promise<IVerifiedFile | null> => {
+export const openJobFile = async (file: string, agentUser: string | undefined = agentUserOfEnv()): Promise<IVerifiedFile | null> => {
   try {
     return await openChecked(file, async (realPath, stat: fs.Stats) => (await descriptorRefusal(realPath, stat, agentUser)) === null);
   } catch (error) {

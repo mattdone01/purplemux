@@ -3,6 +3,8 @@ import type {
   IMissionAnswerPin,
   IMissionAnswerReceipt,
   IMissionReceiptTab,
+  TMissionClosedAs,
+  TMissionItemState,
   TMissionReceiptState,
 } from '@/types/mission-control';
 
@@ -19,6 +21,13 @@ export const RECEIPT_LATE_MS = 120_000;
 export const RECEIPT_OVERDUE_MS = DAY_MS;
 /** A pin ends at most this far ahead (the chain-holds limit, HOLD_MAX_DAYS). */
 export const PIN_MAX_MS = 14 * DAY_MS;
+
+/**
+ * How an item closed (R8): the closed mark of its current answer, else the item's own close, the rule the answer's
+ * receipt reads. Null while the item is open, answered and not closed, or closed with no answer.
+ */
+export const itemClosedAs = (state: TMissionItemState, answerId: string | null, mark: TMissionClosedAs | null): TMissionClosedAs | null =>
+  answerId === null || (state !== 'resolved' && state !== 'cancelled') ? null : mark ?? state;
 
 export const RECEIPT_STATES: readonly TMissionReceiptState[] = [
   'done', 'closed', 'orphaned', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',

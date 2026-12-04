@@ -2650,16 +2650,24 @@ GET /api/cli/mission-control?workspaceId=WS
   (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
   total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
   "targetTabId", "reason" }.
+  Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
+  receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older
+  server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by
+  close-deleted or a workspace delete, not by its agent: the faces label it "Answered · closed with a record" or
+  "Answered · workspace deleted". Its state stays "cancelled", in the snapshot, the events and the history filter.
+  The same rule serves "closedAs" on each "followedBy" link and "itemClosedAs" on each "autoAnswered" row.
   A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
   only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
   "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
   (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
-  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], every orphaned
-  answer in the store by workspace, workspace ids in code-unit order: the fold line "<orphanedTotal> answers in <its
-  length> deleted workspaces" reads these, not the served rows). acknowledgedUnresolvedTotal keeps its ADR-0051
-  meaning and counts pinned answers too.
+  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], the orphaned
+  answers by workspace, workspace ids in code-unit order). Each route counts only the answers it reads: this CLI route
+  reads the one workspace named, which must be live (404 otherwise), so it counts that workspace's orphaned answers
+  only; the owner's GET /api/mission-control reads every workspace, so its totals count every orphaned answer in the
+  store, and its fold line "<orphanedTotal> answers in <its length> deleted workspaces" reads these, not the served
+  rows. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
@@ -2718,6 +2726,12 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
        workspace's items only from a G3 delete record that carries "closeMissionWork": true (a confirmed delete whose
        own close failed). A record without it (an implicit delete, a record from before R2b, a close-deleted record)
        leaves the items to the orphaned line and close-deleted.
+    Both owner-chat lines read their count again when they are typed (R2c), so a line that waited for a busy or unheld
+       holder does not report work that a close before the paste ended: the orphaned line counts the workspace's open
+       orphaned owner answers, the workspace-deleted line what the delete closed. At 0 the line is not typed (inbox outcome
+       "preflight:mission-count-zero") and its step reads "dropped:count-zero"; otherwise the line names the counts of
+       that moment. A workspace listing that cannot be read leaves the line queued for the next attempt; after 30
+       refusals or 24 h the inbox holds the line and does not try it again.
     baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
        step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
        line gives the counts and is skipped when both are 0.
@@ -2800,8 +2814,9 @@ Owner (human session) routes, for the web page and the phone; mutations need the
                                                 decision, whyNow, option labels, descriptions and consequences,
                                                 answer text and thread text. 200 { "schemaVersion": 1, "rows":
                                                 [{ "id", "title", "state", "workspaceId", "workspaceName", "askedAt",
-                                                "answeredAt", "updatedAt", "answerSummary", "replyCount",
-                                                "attachmentCount", "unreadReplies" }], "nextCursor" | null, "total" }
+                                                "answeredAt", "closedAs" (R8, as on the item), "updatedAt",
+                                                "answerSummary", "replyCount", "attachmentCount",
+                                                "unreadReplies" }], "nextCursor" | null, "total" }
   GET  /api/mission-control/items/<id>          the item detail above, without host paths
   POST /api/mission-control/items/<id>/comments { "submissionId", "text", "attachmentIds"? }: the owner's reply
   POST /api/mission-control/items/<id>/comments/<commentId>/resend
@@ -2886,7 +2901,7 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Each snapshot item carries "autoAnswer": { "rule", "ruleVersion", "appliedOptionId", "at",
   "note" }, or null when no rule answered it. The snapshot carries "autoAnswered": [{ "itemId",
   "workspaceId", "runId", "title", "class", "appliedOptionId", "appliedOptionLabel", "at",
-  "note", "itemState" }] for the last 7 days, newest first, at most 100 rows. An absent field
+  "note", "itemState", "itemClosedAs" (R8, as "closedAs" on the item) }] for the last 7 days, newest first, at most 100 rows. An absent field
   means the server does not report it (not available), never 0 and never "no auto-answers"; an
   absent "autoAnswer" on an item reads as null.
 
@@ -3123,7 +3138,7 @@ Question format v2 (ADR-0037):
   (the last item of the chain: follow that one up); another workspace 403 forbidden; an unknown id
   404; followsUp equal to the item's own id, or on attention.updated, 400 invalid-request. Every
   served item carries "followsUp": { "itemId", "title", "answer": { "optionIds", "optionLabels",
-  "text", "at" } } | null and "followedBy": { "itemId", "title", "state" } | null.
+  "text", "at" } } | null and "followedBy": { "itemId", "title", "state", "closedAs" (R8, as on the item) } | null.
 
 POST /api/cli/mission-control/questions/check?workspaceId=WS   { "question": { ... } }
   Any valid token. The events route's question check without the write: 200 { "ok", "formatVersion",

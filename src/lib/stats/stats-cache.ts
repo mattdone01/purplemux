@@ -1,7 +1,6 @@
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
-import os from 'os';
 import readline from 'readline';
 import dayjs from 'dayjs';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
@@ -14,9 +13,10 @@ import type {
   IStatsCacheLongestSession,
   ITokenBreakdown,
 } from '@/types/stats';
+import { serverHome } from '@/lib/homes';
 
 const CACHE_VERSION = 3;
-const CACHE_DIR = path.join(os.homedir(), '.purplemux', 'stats');
+const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats');
 const CACHE_PATH = path.join(CACHE_DIR, 'cache.json');
 const CONCURRENCY_LIMIT = 10;
 

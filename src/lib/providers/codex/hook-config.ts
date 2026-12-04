@@ -1,17 +1,17 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
-import os from 'os';
 import { parse as parseToml } from 'smol-toml';
 import { CODEX_HOOK_SCRIPT_PATH } from '@/lib/hook-settings';
 import { enqueueSystemToast } from '@/lib/sync-server';
 import { createLogger } from '@/lib/logger';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('codex-config');
 
 const TOAST_KEY_CONFIG_PARSE = 'codexConfigParseFailed';
 const g = globalThis as unknown as { __ptCodexConfigToastShown?: boolean };
 
-const USER_CONFIG_PATH = path.join(os.homedir(), '.codex', 'config.toml');
+const USER_CONFIG_PATH = path.join(agentHome(), '.codex', 'config.toml');
 
 const CODEX_HOOK_EVENTS = [
   'SessionStart',

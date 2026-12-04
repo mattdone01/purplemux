@@ -1,7 +1,6 @@
 import fs from 'fs/promises';
 import { agentSide } from '@/lib/agent-side';
 import path from 'path';
-import os from 'os';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import type { IAgentWatch } from '@/lib/agent-side/types';
@@ -15,11 +14,12 @@ import {
   getProcessCwd,
   isProcessRunning,
 } from '@/lib/process-utils';
+import { agentHome } from '@/lib/homes';
 
 const execFile = promisify(execFileCb);
 
-const CLAUDE_DIR = path.join(os.homedir(), '.claude');
-const CLAUDE_KNOWN_PATHS = [path.join(os.homedir(), '.local', 'bin', 'claude')];
+const CLAUDE_DIR = path.join(agentHome(), '.claude');
+const CLAUDE_KNOWN_PATHS = [path.join(agentHome(), '.local', 'bin', 'claude')];
 const PID_POLL_INTERVAL = 10_000;
 const SESSION_DIR_DEBOUNCE = 200;
 const WATCH_SYNC_INTERVAL = 60_000;
