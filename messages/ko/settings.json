@@ -108,7 +108,18 @@
     "restartApp": "앱을 종료 후 재시작",
     "savedRestart": "저장되었습니다. {action} 후 적용됩니다.",
     "restartServerAction": "서버 재시작",
-    "restartAppAction": "앱 종료 후 재시작"
+    "restartAppAction": "앱 종료 후 재시작",
+    "devicesTitle": "로그인된 기기",
+    "devicesDescription": "웹 또는 휴대폰의 각 로그인입니다. 로그아웃하면 즉시 종료됩니다.",
+    "devicesRefresh": "새로고침",
+    "devicesLoadFailed": "기기 목록을 불러오지 못했습니다.",
+    "devicesEmpty": "로그인된 기기가 없습니다.",
+    "deviceCurrent": "이 기기",
+    "deviceAddress": "주소: {address}",
+    "deviceTimes": "로그인 {signedIn} · 마지막 사용 {lastSeen}",
+    "deviceSignOut": "로그아웃",
+    "deviceSignedOut": "기기를 로그아웃했습니다.",
+    "deviceSignOutFailed": "기기를 로그아웃하지 못했습니다."
   },
   "notification": {
     "enable": "알림 활성화",

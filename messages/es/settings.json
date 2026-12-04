@@ -108,7 +108,18 @@
     "restartApp": "cierra y reinicia la aplicación",
     "savedRestart": "Guardado. Se aplicará después de {action}.",
     "restartServerAction": "reiniciar el servidor",
-    "restartAppAction": "reiniciar la aplicación"
+    "restartAppAction": "reiniciar la aplicación",
+    "devicesTitle": "Dispositivos con sesión iniciada",
+    "devicesDescription": "Cada inicio de sesión web o del teléfono. Ciérrelo para terminarlo de inmediato.",
+    "devicesRefresh": "Actualizar",
+    "devicesLoadFailed": "No se pudieron cargar los dispositivos.",
+    "devicesEmpty": "Ningún dispositivo tiene la sesión iniciada.",
+    "deviceCurrent": "este dispositivo",
+    "deviceAddress": "Dirección: {address}",
+    "deviceTimes": "Inicio {signedIn} · último uso {lastSeen}",
+    "deviceSignOut": "Cerrar sesión",
+    "deviceSignedOut": "Sesión del dispositivo cerrada.",
+    "deviceSignOutFailed": "No se pudo cerrar la sesión del dispositivo."
   },
   "notification": {
     "enable": "Activar notificaciones",

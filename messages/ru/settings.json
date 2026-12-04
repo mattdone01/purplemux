@@ -108,7 +108,18 @@
     "restartApp": "закройте и перезапустите приложение",
     "savedRestart": "Сохранено. Изменения вступят в силу после {action}.",
     "restartServerAction": "перезапуска сервера",
-    "restartAppAction": "перезапуска приложения"
+    "restartAppAction": "перезапуска приложения",
+    "devicesTitle": "Устройства со входом",
+    "devicesDescription": "Каждый вход через веб или телефон. Выход завершает его сразу.",
+    "devicesRefresh": "Обновить",
+    "devicesLoadFailed": "Не удалось загрузить устройства.",
+    "devicesEmpty": "Нет устройств со входом.",
+    "deviceCurrent": "это устройство",
+    "deviceAddress": "Адрес: {address}",
+    "deviceTimes": "Вход {signedIn} · последняя активность {lastSeen}",
+    "deviceSignOut": "Выйти",
+    "deviceSignedOut": "Устройство вышло из системы.",
+    "deviceSignOutFailed": "Не удалось выполнить выход на устройстве."
   },
   "notification": {
     "enable": "Включить уведомления",

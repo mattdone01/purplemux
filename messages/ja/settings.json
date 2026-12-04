@@ -108,7 +108,18 @@
     "restartApp": "アプリを終了して再起動",
     "savedRestart": "保存しました。{action}後に適用されます。",
     "restartServerAction": "サーバー再起動",
-    "restartAppAction": "アプリ再起動"
+    "restartAppAction": "アプリ再起動",
+    "devicesTitle": "サインイン中のデバイス",
+    "devicesDescription": "Web またはスマートフォンからの各サインインです。サインアウトするとすぐに終了します。",
+    "devicesRefresh": "更新",
+    "devicesLoadFailed": "デバイスを読み込めませんでした。",
+    "devicesEmpty": "サインイン中のデバイスはありません。",
+    "deviceCurrent": "このデバイス",
+    "deviceAddress": "アドレス: {address}",
+    "deviceTimes": "サインイン {signedIn} · 最終使用 {lastSeen}",
+    "deviceSignOut": "サインアウト",
+    "deviceSignedOut": "デバイスをサインアウトしました。",
+    "deviceSignOutFailed": "デバイスをサインアウトできませんでした。"
   },
   "notification": {
     "enable": "通知を有効化",

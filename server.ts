@@ -7,6 +7,9 @@ import path from 'path';
 import next from 'next';
 import { WebSocketServer } from 'ws';
 import { verifySessionToken, SESSION_COOKIE, extractCookie } from './src/lib/auth';
+import { startAuthSessions, stopAuthSessions } from './src/lib/auth-session-store';
+import { stampClientHeader } from './src/lib/client-header';
+import { sessionClientOfSocket } from './src/lib/session-client';
 import { handleConnection, gracefulShutdown } from './src/lib/terminal-server';
 import { handleInstallConnection, gracefulInstallShutdown } from './src/lib/install-server';
 import { handleTimelineConnection, gracefulTimelineShutdown } from './src/lib/timeline-server';
@@ -59,7 +62,8 @@ const dev = process.env.NODE_ENV !== 'production';
 const verifyWebSocketAuth = async (request: IncomingMessage): Promise<boolean> => {
   const value = extractCookie(request.headers.cookie ?? '', SESSION_COOKIE);
   if (!value) return false;
-  return !!(await verifySessionToken(value));
+  const userAgent = request.headers['user-agent'];
+  return !!(await verifySessionToken(value, sessionClientOfSocket(request.socket.remoteAddress, userAgent)));
 };
 
 const WS_PATHS = new Set(['/api/terminal', '/api/timeline', '/api/sync', '/api/status', '/api/install']);
@@ -140,6 +144,7 @@ const shutdownWs = async () => {
   await stopNotes();
   stopGrants();
   stopHostSignals();
+  stopAuthSessions();
   gracefulTimelineShutdown();
   gracefulSyncShutdown();
   await gracefulStatusShutdown();
@@ -150,6 +155,7 @@ const shutdownWs = async () => {
 // --- Production: HTTP proxy to Next.js standalone ---
 
 const proxyRequest = (req: IncomingMessage, res: ServerResponse, internalPort: number) => {
+  stampClientHeader(req.headers, req.socket.remoteAddress);
   const proxyReq = httpRequest(
     {
       hostname: '127.0.0.1',
@@ -173,6 +179,7 @@ const proxyRequest = (req: IncomingMessage, res: ServerResponse, internalPort: n
 };
 
 const proxyUpgrade = (req: IncomingMessage, socket: import('stream').Duplex, head: Buffer, internalPort: number) => {
+  stampClientHeader(req.headers, req.socket.remoteAddress);
   const proxySocket = createConnection({ host: '127.0.0.1', port: internalPort }, () => {
     const reqLine = `${req.method} ${req.url} HTTP/1.1\r\n`;
     const headers = Object.entries(req.headers)
@@ -267,6 +274,7 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
       rejectRequest(res);
       return;
     }
+    stampClientHeader(req.headers, req.socket.remoteAddress);
     handle(req, res);
   });
 
@@ -279,6 +287,7 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
     }
     const url = new URL(request.url ?? '', `http://localhost:${port}`);
 
+    stampClientHeader(request.headers, request.socket.remoteAddress);
     if (url.pathname.startsWith('/_next/')) {
       upgrade(request, socket, head);
       return;
@@ -408,6 +417,7 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
     process.env.AUTH_PASSWORD = credentials.password;
     process.env.NEXTAUTH_SECRET = credentials.secret;
   }
+  startAuthSessions();
 
   await scanSessions();
   await applyConfig();

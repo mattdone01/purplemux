@@ -45,6 +45,11 @@ export interface IConfigData {
    * with a 10 s timeout for the Mission Control coordination panel (story 20). Unset = not configured.
    */
   hostSignalCommand?: string;
+  /**
+   * Addresses and CIDR ranges a password sign-in is refused from, e.g. the hosts that run agents. Set in config.json
+   * only; the config route never writes it. Unset or empty = no address is refused.
+   */
+  loginRefusedSources?: string[];
   networkAccess?: TNetworkAccess;
   updatedAt: string;
 }
@@ -82,8 +87,14 @@ const emptyConfig = (): IConfigData => ({
  * the host-signal command (story 20: it may carry a path or an argument not meant
  * for the page). The one helper for every place that serves config to a client.
  */
-export const clientSafeConfig = (config: IConfigData): { safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand'>; hasAuthPassword: boolean } => {
-  const { authPassword, authSecret: _authSecret, hostSignalCommand: _hostSignalCommand, ...safe } = config;
+export const clientSafeConfig = (config: IConfigData): {
+  safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand' | 'loginRefusedSources'>;
+  hasAuthPassword: boolean;
+} => {
+  const {
+    authPassword, authSecret: _authSecret, hostSignalCommand: _hostSignalCommand, loginRefusedSources: _loginRefusedSources,
+    ...safe
+  } = config;
   return { safe, hasAuthPassword: !!authPassword };
 };
 
