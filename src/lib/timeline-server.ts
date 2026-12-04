@@ -46,7 +46,7 @@ import type { IAgentProvider } from '@/lib/providers';
 import { resolveAgentLaunchPolicyForSession } from '@/lib/agent-launch-policy';
 import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats';
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
-import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
+import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionInfo, ISessionStats } from '@/types/timeline';
 import path from 'path';
 import { agentPresence, isAllowedJsonlPathReal, transcriptSource } from './path-validation';
 import { READ_FAILED } from './timeline-read-failure';
@@ -1216,6 +1216,37 @@ const handleRemoteTimelineConnection = async (ws: WebSocket, sessionName: string
   }, REMOTE_TIMELINE_REFRESH_MS);
 };
 
+/** The session that a hook named for the running codex or grok of this tab, from the status manager. */
+const hookSessionOf = (sessionName: string, provider: IAgentProvider): { sessionId: string; jsonlPath: string | null } | null =>
+  provider.id === CODEX_PROVIDER_ID || provider.id === GROK_PROVIDER_ID
+    ? getStatusManager().hookSessionFor(sessionName, provider.id)
+    : null;
+
+/**
+ * A detect that finds a running codex or grok, with the session that its last hook named in place of the session of its
+ * arguments, which name only the session that the agent started with (later_connect_hook_session). The record lives in
+ * the status manager's memory: after a server restart there is none, and the detect stands.
+ */
+const withHookSession = (info: ISessionInfo, sessionName: string, provider: IAgentProvider): ISessionInfo => {
+  if (info.status !== 'running') return info;
+  const hook = hookSessionOf(sessionName, provider);
+  if (!hook || (hook.sessionId === info.sessionId && (hook.jsonlPath === null || hook.jsonlPath === info.jsonlPath))) return info;
+  // The detect's transcript and its unread answer belong to the arguments' session.
+  return { ...info, sessionId: hook.sessionId, jsonlPath: hook.jsonlPath, unread: undefined };
+};
+
+/** The watch option that seeds a codex or grok watch with the hook's session. */
+const hookSessionOption = (sessionName: string, provider: IAgentProvider): { hookSession?: { sessionId: string; jsonlPath: string | null } } => {
+  const hook = hookSessionOf(sessionName, provider);
+  return hook ? { hookSession: hook } : {};
+};
+
+/** The tab's session after a connect: one from a hook is written only when the stored one differs. */
+const bindConnectSession = async (sessionName: string, provider: IAgentProvider, sessionId: string, fromHook: boolean): Promise<void> => {
+  if (fromHook && getStatusManager().agentSessionIdForTmuxSession(sessionName) === sessionId) return;
+  await updateTabAgentSessionId(sessionName, provider, sessionId).catch(() => {});
+};
+
 export const handleTimelineConnection = async (ws: WebSocket, request: IncomingMessage) => {
   if (connections.size >= MAX_CONNECTIONS) {
     ws.close(1013, 'Too many connections');
@@ -1321,7 +1352,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   });
 
   const hintSessionId = url.searchParams.get('agentSessionId') ?? url.searchParams.get('claudeSessionId');
-  const sessionInfo = await provider.detectActiveSession(panePid);
+  const detected = await provider.detectActiveSession(panePid);
+  // A running codex or grok shows the session that its last hook named (later_connect_hook_session).
+  const sessionInfo = withHookSession(detected, sessionName, provider);
+  const bindSession = (id: string) => bindConnectSession(sessionName, provider, id, sessionInfo !== detected);
 
   if (conn.cleaned) return;
 
@@ -1350,16 +1384,18 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   const effectiveSessionId = sessionInfo.sessionId ?? hintSessionId;
+  // The session whose transcript lookup failed at this connect, with the code: its watch looks again (below).
+  let unreadLookup: { sessionId: string; readCode: string } | null = null;
 
   if (sessionInfo.jsonlPath) {
     conn.currentJsonlPath = sessionInfo.jsonlPath;
     if (sessionInfo.sessionId) {
-      await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
+      await bindSession(sessionInfo.sessionId);
     }
     await subscribeAndUpdateSummary(ws, sessionInfo.jsonlPath, sessionInfo.sessionId ?? undefined, conn.sessionName, provider);
   } else if (effectiveSessionId) {
     if (sessionInfo.sessionId) {
-      await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
+      await bindSession(sessionInfo.sessionId);
     }
     const transcript = await resolveJsonlPath(sessionName, effectiveSessionId, provider);
     if (conn.cleaned) return;
@@ -1370,6 +1406,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       await subscribeAndUpdateSummary(ws, transcript.jsonlPath, effectiveSessionId, conn.sessionName, provider);
     } else if (transcript.kind === 'failed') {
       sendJson(ws, transcript.message);
+      const { message } = transcript;
+      if (message.type === 'timeline:error' && message.code === READ_FAILED && message.readCode) {
+        unreadLookup = { sessionId: effectiveSessionId, readCode: message.readCode };
+      }
     } else {
       sendEmptyInit(ws, effectiveSessionId);
     }
@@ -1385,97 +1425,135 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
 
   // Watch for new sessions — shared per session key
   const wsKey = sessionName;
-  if (!sessionWatchers.has(wsKey)) {
-    const sw = provider.watchSessions(panePid, async (newInfo) => {
-      const wsConns = getSessionConnections(sessionName);
+  /** The watch's report of the session, to every client of this pane. */
+  const onSessionChange = async (newInfo: ISessionInfo) => {
+    const wsConns = getSessionConnections(sessionName);
 
-      for (const c of wsConns) {
-        if (newInfo.jsonlPath && newInfo.jsonlPath !== c.currentJsonlPath) {
-          cancelJsonlWatcher(sessionName);
-          if (c.currentJsonlPath) {
-            unsubscribeFromFile(c.ws, c.currentJsonlPath);
-          }
-          c.currentJsonlPath = newInfo.jsonlPath;
-
-          if (newInfo.sessionId) {
-            await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
-          }
-
-          sendJson(c.ws, {
-            type: 'timeline:session-changed',
-            newSessionId: newInfo.sessionId ?? '',
-            reason: 'new-session-started',
-          });
-
-          await subscribeAndUpdateSummary(c.ws, newInfo.jsonlPath, newInfo.sessionId ?? undefined, sessionName, provider);
-        } else if (!newInfo.jsonlPath && newInfo.status === 'not-running') {
-          cancelJsonlWatcher(sessionName);
-          if (c.currentJsonlPath) {
-            unsubscribeFromFile(c.ws, c.currentJsonlPath);
-            c.currentJsonlPath = null;
-          }
-          await updateTabAgentSessionId(sessionName, provider, null).catch(() => {});
-          await updateTabAgentSummary(sessionName, provider, null).catch(() => {});
-          sendJson(c.ws, {
-            type: 'timeline:session-changed',
-            newSessionId: '',
-            reason: 'session-ended',
-          });
+    for (const c of wsConns) {
+      if (newInfo.jsonlPath && newInfo.jsonlPath !== c.currentJsonlPath) {
+        cancelJsonlWatcher(sessionName);
+        if (c.currentJsonlPath) {
+          unsubscribeFromFile(c.ws, c.currentJsonlPath);
         }
-      }
+        c.currentJsonlPath = newInfo.jsonlPath;
 
-      if (newInfo.status === 'running' && !newInfo.jsonlPath) {
         if (newInfo.sessionId) {
           await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
         }
-        if (newInfo.unread !== undefined) {
-          // The session's transcript could not be read at this poll (#197 r1 (2), r2 (3)): a client keeps the one it
-          // follows when it is this session's; any other client is told. The watch looks again at each poll.
-          for (const c of wsConns) {
-            if (c.currentJsonlPath) {
-              if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) === newInfo.sessionId) continue;
-              unsubscribeFromFile(c.ws, c.currentJsonlPath);
-              c.currentJsonlPath = null;
-            }
-            sendJson(c.ws, readFailedMessage(newInfo.unread));
-          }
-          return;
+
+        sendJson(c.ws, {
+          type: 'timeline:session-changed',
+          newSessionId: newInfo.sessionId ?? '',
+          reason: 'new-session-started',
+        });
+
+        await subscribeAndUpdateSummary(c.ws, newInfo.jsonlPath, newInfo.sessionId ?? undefined, sessionName, provider);
+      } else if (!newInfo.jsonlPath && newInfo.status === 'not-running') {
+        cancelJsonlWatcher(sessionName);
+        if (c.currentJsonlPath) {
+          unsubscribeFromFile(c.ws, c.currentJsonlPath);
+          c.currentJsonlPath = null;
         }
+        await updateTabAgentSessionId(sessionName, provider, null).catch(() => {});
+        await updateTabAgentSummary(sessionName, provider, null).catch(() => {});
+        sendJson(c.ws, {
+          type: 'timeline:session-changed',
+          newSessionId: '',
+          reason: 'session-ended',
+        });
+      }
+    }
+
+    if (newInfo.status === 'running' && !newInfo.jsonlPath) {
+      if (newInfo.sessionId) {
+        await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
+      }
+      if (newInfo.unread !== undefined) {
+        // The session's transcript could not be read at this poll (#197 r1 (2), r2 (3)): a client keeps the one it
+        // follows when it is this session's; any other client is told, once: a client that already shows read-failed
+        // and follows no transcript gets nothing new. The watch looks again at each poll.
         for (const c of wsConns) {
           if (c.currentJsonlPath) {
-            const currentFile = path.basename(c.currentJsonlPath, '.jsonl');
-            if (newInfo.sessionId && currentFile !== newInfo.sessionId) {
-              unsubscribeFromFile(c.ws, c.currentJsonlPath);
-              c.currentJsonlPath = null;
-            } else {
-              continue;
-            }
+            if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) === newInfo.sessionId) continue;
+            unsubscribeFromFile(c.ws, c.currentJsonlPath);
+            c.currentJsonlPath = null;
+          } else if (showsReadFailed.has(c.ws)) {
+            continue;
           }
-          if (pendingJsonlWatchers.has(sessionName)) continue;
-          sendJson(c.ws, {
-            type: 'timeline:session-changed',
-            newSessionId: newInfo.sessionId ?? '',
-            reason: 'session-waiting',
-          });
+          sendJson(c.ws, readFailedMessage(newInfo.unread));
         }
-        if (newInfo.sessionId && newInfo.cwd) {
-          const hasActiveSubscription = wsConns.some((c) => c.currentJsonlPath !== null);
-          if (!hasActiveSubscription && wsConns.length > 0) {
-            cancelJsonlWatcher(sessionName);
-            watchForJsonlFile(sessionName, newInfo.sessionId, newInfo.cwd, provider);
+        return;
+      }
+      for (const c of wsConns) {
+        if (c.currentJsonlPath) {
+          // The provider names the session of a transcript path: a codex rollout or a grok updates file is not named
+          // after its session alone (#221 r2 (1)).
+          if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) !== newInfo.sessionId) {
+            unsubscribeFromFile(c.ws, c.currentJsonlPath);
+            c.currentJsonlPath = null;
+          } else {
+            continue;
           }
+        }
+        // The lookup read and found no transcript yet: a client still told read-failed (its own connect's lookup, or an
+        // earlier poll) gets the empty init of this session, as a connect that read gives (#197 r2 ruling 2).
+        if (showsReadFailed.has(c.ws)) {
+          sendEmptyInit(c.ws, newInfo.sessionId ?? '');
+          continue;
+        }
+        if (pendingJsonlWatchers.has(sessionName)) continue;
+        sendJson(c.ws, {
+          type: 'timeline:session-changed',
+          newSessionId: newInfo.sessionId ?? '',
+          reason: 'session-waiting',
+        });
+      }
+      if (newInfo.sessionId && newInfo.cwd) {
+        const hasActiveSubscription = wsConns.some((c) => c.currentJsonlPath !== null);
+        if (!hasActiveSubscription && wsConns.length > 0) {
+          cancelJsonlWatcher(sessionName);
+          watchForJsonlFile(sessionName, newInfo.sessionId, newInfo.cwd, provider);
         }
       }
-      // The baseline is the connect's own detect, for every provider. An agent that starts is what the client shows (it
-      // was told session-waiting), so its end before any hook is an end (#214 r1 (5), r2 (1)).
-    }, { skipInitial: true, tmuxSession: sessionName, baseline: sessionInfo, callerShowsRunning: isAgentStarting });
+    }
+  };
+  const createsWatch = !sessionWatchers.has(wsKey);
+  if (createsWatch) {
+    // The baseline is the connect's own detect, for every provider. An agent that starts is what the client shows (it
+    // was told session-waiting), so its end before any hook is an end (#214 r1 (5), r2 (1)).
+    const sw = provider.watchSessions(panePid, onSessionChange, {
+      skipInitial: true, tmuxSession: sessionName, baseline: detected, callerShowsRunning: isAgentStarting,
+      // Read with no await before the watch starts, so a later hook reaches the watch's own listener. Only for an agent
+      // that the detect found running: no hook session stands for an agent that is not seen.
+      ...(detected.status === 'running' ? hookSessionOption(sessionName, provider) : {}),
+    });
     sessionWatchers.set(wsKey, sw);
+  }
+  // A read-failed from this connect's own lookup: the watch, new or shared, looks the session up again at its next poll,
+  // so the error does not outlive the fault (#197 r2 ruling 2). A refusal (forbidden-path) is not asked again.
+  if (unreadLookup) sessionWatchers.get(wsKey)?.lookAgain?.(unreadLookup.sessionId, unreadLookup.readCode);
+
+  // A hook that came during this connect's awaits, before the watch that this connect starts: that watch never heard it,
+  // and the connect shows what it read before. The record is read once more here; when it names another session, or a
+  // transcript the client does not follow, the watch's change path runs once. A session with no transcript path yet is
+  // looked up at the next poll of the watch (codex and grok). A shared watch heard the hook live and moved every client.
+  let movedByHook = false;
+  if (createsWatch && detected.status === 'running') {
+    const hook = hookSessionOf(sessionName, provider);
+    if (hook && (hook.sessionId !== sessionInfo.sessionId || (hook.jsonlPath !== null && hook.jsonlPath !== conn.currentJsonlPath))) {
+      movedByHook = hook.sessionId !== sessionInfo.sessionId;
+      await onSessionChange({ status: 'running', sessionId: hook.sessionId, jsonlPath: hook.jsonlPath, pid: null, startedAt: null, cwd: null });
+      if (conn.cleaned) return;
+      if (hook.jsonlPath === null) sessionWatchers.get(wsKey)?.lookAgain?.(hook.sessionId, 'unresolved');
+    }
   }
 
   // grok resolves its transcript from the session store rather than from the
   // cwd-encoded project dir this watcher expects, so it never enters here.
+  // Not for a session that the re-read above replaced: its file appearing would move the clients back (#221 r2 (3)).
   if (
     provider.id !== GROK_PROVIDER_ID
+    && !movedByHook
     && sessionInfo.status === 'running'
     && !sessionInfo.jsonlPath
     && sessionInfo.sessionId
@@ -1489,11 +1567,14 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   // initial detection misses it and watchSessions won't fire for an existing file.
   // Re-check after watcher setup to cover this gap.
   if (isAgentStarting) {
-    const recheckInfo = await provider.detectActiveSession(panePid);
+    const recheckDetected = await provider.detectActiveSession(panePid);
     if (conn.cleaned) return;
+    // An agent that starts now names its own session when its arguments name one; the record serves only a detect that
+    // names none (an early SessionStart, gap 2).
+    const recheckInfo = recheckDetected.sessionId ? recheckDetected : withHookSession(recheckDetected, sessionName, provider);
 
     if (recheckInfo.status === 'running' && recheckInfo.sessionId && !conn.currentJsonlPath) {
-      await updateTabAgentSessionId(sessionName, provider, recheckInfo.sessionId).catch(() => {});
+      await bindConnectSession(sessionName, provider, recheckInfo.sessionId, recheckInfo !== recheckDetected);
 
       if (recheckInfo.jsonlPath) {
         conn.currentJsonlPath = recheckInfo.jsonlPath;

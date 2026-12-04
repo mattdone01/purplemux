@@ -266,15 +266,18 @@ export const watchSessionsDir = (
   let stopped = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let currentPid: number | null = null;
-  let currentSessionId: string | null = null;
-  let currentJsonlPath: string | null = null;
+  // A seeded watch knows the hook's session, so a poll after the first one reads only the process (no detection).
+  let currentSessionId: string | null = options?.hookSession?.sessionId ?? null;
+  let currentJsonlPath: string | null = options?.hookSession?.jsonlPath ?? null;
   // The caller shows a codex that runs: the last answer given, or at the start the caller's detect or an agent that the
   // client was told starts. A detection that settles that no codex runs is then the end, whatever came between: a hook
   // never takes the end away (later_watch_end_report).
   let showsRunning = options?.callerShowsRunning === true || options?.baseline?.status === 'running';
   // A hook named the session of the codex that runs. Its arguments name only the session it started with, so no
   // detection replaces the hook's session until the watch sees that codex end (a resume, then /new).
-  let hookNamed = false;
+  // A connect that found a running codex seeds the session that its last hook named (later_connect_hook_session): the
+  // watch starts as after that hook, so a poll that reads the arguments' session gives only its process.
+  let hookNamed = options?.hookSession !== undefined;
   // Hooks in the order they came: a detection that started before one gives only its process (#197 r2 (4)).
   let hooks = 0;
   // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
@@ -340,7 +343,8 @@ export const watchSessionsDir = (
       const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
       if (stopped || meta === 'unread' || unreadInfo !== unread) return;
-      const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
+      // The process that this poll found: a caller's ask (lookAgain) can come before the watch knew it.
+      const info: ISessionInfo = { ...unread, pid: currentPid, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info);
       report(info);
@@ -382,6 +386,13 @@ export const watchSessionsDir = (
 
   pollTimer = setInterval(poll, PID_POLL_INTERVAL);
 
+  // A connect whose lookup failed asks this (#197 r2 ruling 2): the poll's unread branch then looks the session up, one
+  // lookup at a time. A seeded watch never looks its hook's session up otherwise.
+  const lookAgain = (sessionId: string, unread: string) => {
+    if (stopped || sessionId !== currentSessionId || unreadInfo?.sessionId === sessionId) return;
+    unreadInfo = { status: 'running', sessionId, jsonlPath: null, pid: currentPid, startedAt: null, cwd: null, unread };
+  };
+
   if (!options?.skipInitial) {
     detectActiveSession(panePid).then((info) => {
       if (stopped || keepsHookSession(info, 0)) return;
@@ -391,6 +402,7 @@ export const watchSessionsDir = (
   }
 
   return {
+    lookAgain,
     stop: () => {
       stopped = true;
       if (pollTimer) clearInterval(pollTimer);
