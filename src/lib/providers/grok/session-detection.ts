@@ -274,7 +274,7 @@ export const watchSessions = (
       report(info);
     } else if (!currentSessionId) {
       const info = await detect();
-      if (stopped || ask < answered || info.status === 'unknown' || keepsHookSession(info) || info.sessionId === currentSessionId) return;
+      if (stopped || ask < answered || keepsHookSession(info) || info.sessionId === currentSessionId) return;
       rememberInfo(info, ask);
       report(info);
     }

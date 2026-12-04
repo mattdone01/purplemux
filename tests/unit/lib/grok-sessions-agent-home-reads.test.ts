@@ -513,8 +513,13 @@ describe('the grok session watch', () => {
       vi.mocked(readChildPids).mockResolvedValueOnce(null);
       vi.advanceTimersToNextTimer();
       await settle();
+      // The next poll that reads finds the grok: its process is all the news, and no later poll detects again.
+      vi.advanceTimersToNextTimer();
+      await settle();
+      vi.mocked(readChildPids).mockClear();
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
       expect(seen).toEqual([NEXT]);
+      expect(readChildPids).not.toHaveBeenCalled();
       watcher.stop();
     });
 

@@ -419,7 +419,7 @@ export const watchSessionsDir = (
       report(info);
     } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (stopped || info.status === 'unknown' || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
+      if (stopped || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
       rememberInfo(info);
       report(info);
     }
