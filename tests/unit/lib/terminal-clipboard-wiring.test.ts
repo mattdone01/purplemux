@@ -66,6 +66,7 @@ const bufferOf = (rows: string[], styles: Record<number, TCellStyle> = {}) => ({
           isInvisible: () => (style === 'concealed' ? 1 : 0),
           isInverse: () => 0,
           isBold: () => (red ? 1 : 0),
+          isDim: () => 0,
           getFgColorMode: () => (red ? P16 : style === 'rgb101010' ? RGB : 0),
           getFgColor: () => (red ? 1 : style === 'rgb101010' ? 0x101010 : -1),
           getBgColorMode: () => (red ? P16 : 0),
@@ -300,7 +301,7 @@ describe('copy verifies the selection: the server text must be the text shown be
     expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
   });
 
-  it("judges colours with the terminal's own theme: #101010 text hides on a #101010 background only", async () => {
+  it("judges colours with the terminal's own theme: #101010 text hides on #101010 and shows on #303030", async () => {
     const hidden = setup({ selection: async () => 'hello' });
     (hidden.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
     drag(hidden);
@@ -308,7 +309,8 @@ describe('copy verifies the selection: the server text must be the text shown be
     expect(hidden.events).toEqual(['arm', 'refused:hidden-text']);
 
     const shown = setup({ selection: async () => 'hello' });
-    (shown.terminal.options as { theme?: object }).theme = { foreground: '#e0e0e0', background: '#202020' };
+    // #101010 on #303030 is a contrast of 1.44; on #202020 (1.17) it would be hidden too.
+    (shown.terminal.options as { theme?: object }).theme = { foreground: '#e0e0e0', background: '#303030' };
     (shown.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
     drag(shown);
     await vi.waitFor(() => expect(shown.events).toEqual(['arm', 'copied']));
@@ -338,6 +340,16 @@ describe('structure: the clipboard paths stay in the named helpers', () => {
     expect(hook).not.toMatch(RAW_WRITE);
     expect(hook).not.toMatch(/copyToClipboard|copyPendingText|ClipboardAddon|addEventListener\('mouse(down|up)'/);
     expect(hook.match(/attachTerminalClipboard\(/g)).toHaveLength(1);
+  });
+
+  it('the copy-refused notice writes nothing; use-terminal.ts hands it toast.error and COPY_TOAST_ID', () => {
+    const notice = read('src/lib/terminal-copy-refused.ts');
+    expect(notice).not.toMatch(RAW_WRITE);
+    expect(notice).not.toMatch(/copyToClipboard|copyPendingText/);
+    expect(notice).toMatch(/notice\.t\('copySelectionMismatch'\)/);
+    expect(read('src/hooks/use-terminal.ts')).toMatch(
+      /onCopyRefused: \(check\) =>\s+notifyCopyRefused\(check, \{\s+t: \(key\) => callbacksRef\.current\.t\(key\),\s+toastError: \(message, options\) => toast\.error\(message, options\),\s+toastId: COPY_TOAST_ID,/,
+    );
   });
 
   it('the program clipboard dialog writes only through copyToClipboard, after the store confirms', () => {

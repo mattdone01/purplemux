@@ -3,20 +3,27 @@ import type { ITheme } from '@xterm/xterm';
 /**
  * Whether a rendered cell shows its character: copy verifies that the selection is visible.
  *
- * A cell shows nothing when it is concealed (SGR 8), or when the colour xterm.js draws its character in equals the
- * colour it draws its background in. The colours are resolved the way the DOM renderer does (purplemux loads no
- * other renderer):
+ * A cell shows nothing when it is concealed (SGR 8), or when the colour xterm.js draws its character in is too close
+ * to the colour it draws its background in: a WCAG contrast ratio under HIDDEN_CONTRAST (1.2), computed as xterm.js 6
+ * computes it (src/common/Color.ts, relativeLuminance2 and contrastRatio). The colours are resolved the way the DOM
+ * renderer does (purplemux loads no other renderer):
  *
  *  - an inverse cell swaps the two colours, and a default colour then takes the other one from the theme;
  *  - with drawBoldTextInBrightColors, a bold foreground of palette entry 0-7 is drawn as entry 8-15;
  *  - palette 0-15 come from the theme, 16-255 from theme.extendedAnsi or else the xterm 256-colour palette;
- *  - a theme that names no colour falls back to xterm.js's own defaults.
+ *  - a theme that names no colour falls back to xterm.js's own defaults;
+ *  - a dim (SGR 2) foreground from the palette, or the default one, is drawn at half opacity over the cell background
+ *    (DomRenderer.ts: `.xterm-dim` at :176-177, `.xterm-fg-N.xterm-dim` at :272, the inverse default at :277), which
+ *    is the 50/50 blend; a truecolor foreground is an inline colour (DomRendererRowFactory.ts:437), which wins over
+ *    the dim class, so it is drawn at full colour.
  *
- * Colours are compared exactly, as #rrggbb. Near-equal colours are not judged here. Dim (half opacity over the
- * background) keeps equal colours equal and different colours different, so it needs no rule. A theme with
- * minimumContrastRatio above 1 would draw same-colour text visibly; purplemux sets none, and such a cell is then
- * refused on the safe side. The snapshot reads the cells under tmux's selection highlight: 31;41 cells are refused only
- * where the screen shows them un-highlighted; SGR 8 holds under the highlight.
+ * 1.2 refuses text a reader can hardly see (every pair it adds in the purplemux themes is at most 1.19) and keeps
+ * readable low-contrast output such as warning yellow on a light theme. Any threshold can be beaten one step above
+ * it; above 1.2 the text is drawn readably, which is what this check promises. A colour that is not #rgb or #rrggbb
+ * is compared exactly. A theme with minimumContrastRatio above 1 would draw low-contrast text visibly; purplemux sets
+ * none, and such a cell is then refused on the safe side. The snapshot reads the cells under tmux's selection highlight: 31;41 cells are refused only
+ * where the screen shows them un-highlighted. tmux keeps bold and dim under the highlight, so its exact pair (palette
+ * 0 on palette 3) is judged plain; SGR 8 holds under the highlight.
  *
  * A visible cell can also hold code points that draw nothing (a zero-width space, a Unicode tag character, a
  * bidirectional control): xterm.js keeps a zero-width code point in the cell before it. Such a cell is hidden text
@@ -28,6 +35,7 @@ export interface ICellStyleLike {
   isInvisible(): number | boolean;
   isInverse(): number | boolean;
   isBold(): number | boolean;
+  isDim(): number | boolean;
   getFgColorMode(): number;
   getFgColor(): number;
   getBgColorMode(): number;
@@ -84,13 +92,45 @@ const paletteColor = (index: number, theme: ITheme): string => {
   return rgbHex(gray, gray, gray);
 };
 
+/** Under this WCAG contrast ratio, a cell's character is hidden text. */
+export const HIDDEN_CONTRAST = 1.2;
+
+const rgbOf = (color: string): [number, number, number] | null => {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/.exec(color);
+  return match ? [parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16)] : null;
+};
+
+/** xterm.js 6's relative luminance (Color.ts relativeLuminance2, WCAG 2.0). */
+const luminance = ([r, g, b]: [number, number, number]): number => {
+  const channel = (value: number) => {
+    const s = value / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return channel(r) * 0.2126 + channel(g) * 0.7152 + channel(b) * 0.0722;
+};
+
+/** The WCAG contrast ratio of two #rrggbb colours (Color.ts contrastRatio); 1 when either is another CSS colour and they are equal. */
+export const contrastRatio = (a: string, b: string): number => {
+  const [x, y] = [rgbOf(a), rgbOf(b)];
+  if (!x || !y) return a === b ? 1 : Infinity;
+  const [l1, l2] = [luminance(x), luminance(y)];
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+};
+
+/** [fg] at half opacity over [bg], as the browser composites it (sRGB). */
+const halfOver = (fg: string, bg: string): string => {
+  const [x, y] = [rgbOf(fg), rgbOf(bg)];
+  if (!x || !y) return fg;
+  return rgbHex(...(x.map((value, index) => Math.round((value + y[index]) / 2)) as [number, number, number]));
+};
+
 const colorOf = (mode: number, value: number, theme: ITheme, fallback: string): string => {
   if (mode === COLOR_MODE.P16 || mode === COLOR_MODE.P256) return paletteColor(value, theme);
   if (mode === COLOR_MODE.RGB) return rgbHex((value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff);
   return fallback;
 };
 
-/** The two colours the renderer draws a cell in, as #rrggbb. */
+/** The two colours the renderer draws a cell in, as #rrggbb: a dim foreground already blended over the background. */
 export const resolveCellColors = (cell: ICellStyleLike, render: ICellRender): { fg: string; bg: string } => {
   const { theme } = render;
   const foreground = normalized(theme.foreground ?? XTERM_FOREGROUND);
@@ -106,17 +146,32 @@ export const resolveCellColors = (cell: ICellStyleLike, render: ICellRender): { 
     Boolean(cell.isBold()) &&
     (fgMode === COLOR_MODE.P16 || fgMode === COLOR_MODE.P256) &&
     fgValue < 8;
-  return {
-    fg: colorOf(fgMode, brightened ? fgValue + 8 : fgValue, theme, inverse ? background : foreground),
-    bg: colorOf(bgMode, bgValue, theme, inverse ? foreground : background),
-  };
+  const fg = colorOf(fgMode, brightened ? fgValue + 8 : fgValue, theme, inverse ? background : foreground);
+  const bg = colorOf(bgMode, bgValue, theme, inverse ? foreground : background);
+  const dimmed = Boolean(cell.isDim()) && fgMode !== COLOR_MODE.RGB;
+  return { fg: dimmed ? halfOver(fg, bg) : fg, bg };
 };
 
-/** True when the cell's character cannot be seen: concealed, or drawn in its background colour. */
+/**
+ * True for tmux's selection highlight: stored foreground palette 0 on stored background palette 3 (mode-style
+ * `bg=yellow,fg=black`), whatever SGR 7 says, because tmux sends reverse as its own attribute. tmux keeps the cell's
+ * bold and dim under it, so the pair is judged plain (review r1 F1, r2).
+ */
+const isHighlightPair = (cell: ICellStyleLike): boolean =>
+  cell.getFgColorMode() === COLOR_MODE.P16 && cell.getFgColor() === 0
+  && cell.getBgColorMode() === COLOR_MODE.P16 && cell.getBgColor() === 3;
+
+/**
+ * True when the cell's character cannot be seen: concealed, or drawn with too little contrast to its background. The
+ * tmux highlight pair is judged as plain palette 0 on palette 3, with no bold colour and no dim: at least 2.39 in
+ * every purplemux theme, so a highlighted cell copies. SGR 8 still refuses it.
+ */
 export const isHiddenCell = (cell: ICellStyleLike, render: ICellRender): boolean => {
   if (cell.isInvisible()) return true;
-  const { fg, bg } = resolveCellColors(cell, render);
-  return fg === bg;
+  const { fg, bg } = isHighlightPair(cell)
+    ? { fg: paletteColor(0, render.theme), bg: paletteColor(3, render.theme) }
+    : resolveCellColors(cell, render);
+  return contrastRatio(fg, bg) < HIDDEN_CONTRAST;
 };
 
 const DEFAULT_IGNORABLE = /^\p{Default_Ignorable_Code_Point}$/u;
