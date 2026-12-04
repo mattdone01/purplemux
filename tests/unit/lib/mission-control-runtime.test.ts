@@ -348,6 +348,31 @@ describe('Mission Control runtime discovery', () => {
       expect(await observeMissionTarget('ws-one', 'orch')).toMatchObject({ state: 'live' });
       expect(await alive()).toEqual([true]);
     });
+
+    it('a codex generation held for an unread proof is still proven, never shown as not live; another hold is not live (later_codex_unread_proof)', async () => {
+      const orch = {
+        id: 'orch', sessionName: 'pt-ws-one-pane-orch', name: 'orch', order: 0, panelType: 'codex-cli',
+        codexLaunchRuntime: { active: { generation: 'codex-g1', phase: 'held', heldReason: 'process-identity-unavailable' } },
+      } as unknown as ITab;
+      mocks.layout = { ...mocks.layout!, root: { type: 'pane', id: 'pane-one', activeTabId: 'orch', tabs: [orch] } };
+      mocks.findTab.mockResolvedValue({ workspaceId: 'ws-one', paneId: 'pane-one', tab: orch });
+      mocks.statuses = { orch: { workspaceId: 'ws-one', agentProviderId: 'codex', agentSessionId: 'session-orch', cliState: 'busy' } };
+      mocks.panes.set('pt-ws-one-pane-orch', { command: 'codex', path: '/repo', pid: 10, windowActivity: NOW / 1_000 });
+      const alive = async () => (await discoverMissionControlWorkspaces())[0].agents.map((agent) => agent.alive);
+
+      mocks.verifyCodex.mockResolvedValue({ ok: true });
+      expect(await observeMissionTarget('ws-one', 'orch')).toMatchObject({ state: 'live', identity: { runtimeGeneration: 'codex-g1' } });
+      expect(await alive()).toEqual([true]);
+      mocks.verifyCodex.mockResolvedValue({ ok: false, reason: 'process-identity-unavailable' });
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual(UNREAD);
+      expect(await alive()).toEqual([null]);
+
+      (orch.codexLaunchRuntime!.active as { heldReason: string }).heldReason = 'competing-agent-process';
+      mocks.verifyCodex.mockClear();
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'not-live' });
+      expect(await alive()).toEqual([false]);
+      expect(mocks.verifyCodex).not.toHaveBeenCalled();
+    });
   });
 
   it('keeps a workspace active for a busy worker when its orchestrator is idle and disabled', async () => {

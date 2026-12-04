@@ -79,6 +79,21 @@ describe('POST /api/codex/launch-confirm', () => {
     expect(status.applyConfirmedCodexLaunch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['unread', 503],
+    ['held', 409],
+    ['stale', 409],
+    ['not-found', 404],
+  ] as const)('a receipt refused as %s answers %i and binds no status (later_codex_unread_proof)', async (refused, code) => {
+    lifecycle.confirmCodexLaunchReceiptLocked.mockResolvedValue({ ok: false, state: refused, reason: 'some-reason' });
+    const { default: handler } = await import('@/pages/api/codex/launch-confirm');
+    const { state, res } = response();
+    await handler(request, res);
+    expect(state.statusCode).toBe(code);
+    expect(state.body).toMatchObject({ state: refused, reason: 'some-reason' });
+    expect(status.applyConfirmedCodexLaunch).not.toHaveBeenCalled();
+  });
+
   it('returns revalidated without applying startup status resets', async () => {
     lifecycle.confirmCodexLaunchReceiptLocked.mockResolvedValue({
       ok: true,
