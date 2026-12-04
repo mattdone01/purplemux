@@ -4016,6 +4016,12 @@ export class StatusManager {
     return tabId ? this.tabs.get(tabId)?.agentSessionId ?? null : null;
   }
 
+  /** The transcript path the tab of `tmuxSession` holds, or null. */
+  jsonlPathForTmuxSession(tmuxSession: string): string | null {
+    const tabId = this.findTabIdBySession(tmuxSession);
+    return tabId ? this.tabs.get(tabId)?.jsonlPath ?? null : null;
+  }
+
   /** The tab as `purplemux done` sees it (F6): its workspace, panel, host and bound agent session. */
   turnEndTab(workspaceId: string, tabId: string): ITurnEndTab | null {
     const entry = this.tabs.get(tabId);
