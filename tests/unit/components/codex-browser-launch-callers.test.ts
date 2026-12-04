@@ -27,20 +27,23 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
     expect(source.match(/continueCodexBrowserLaunch\(intent\)/g)).toHaveLength(5);
   });
 
-  it('queues a connected running target and submits an exact shell target', () => {
-    const body = between(source, 'const continueCodexBrowserLaunch', 'const handleNewCodexSession');
-
-    expect(body).toContain('pendingCodexRestartsRef.current.set(intent.tabId, intent)');
-    expect(body).toContain('isCodexLaunchTarget(intent');
-    expect(body).toContain('agentProcess === true');
-    expect(body).toContain('sendCodexQuitCommand(sendStdin)');
-    expect(body).toContain('submitCodexBrowserLaunch(intent)');
-    expect(body).not.toContain('intent.command');
-    expect(body).not.toContain('markAgentLaunch');
+  it('gives the shared launch the live refs, and sends nothing for codex itself', () => {
+    const actions = between(source, 'const codexActions = useMemo', ']);');
+    for (const line of [
+      'pane: readPane,',
+      'title: () => lastTitleRef.current,',
+      'agentRuns: (tabId) => useTabStore.getState().tabs[tabId]?.agentProcess === true,',
+      'send: sendStdin,',
+      "pressEnter: (intent) => sendWebPrompt(intent, '', { enterOnly: true }),",
+      'submit: submitCodexBrowserLaunch,',
+    ]) expect(actions).toContain(line);
+    expect(between(source, 'const continueCodexBrowserLaunch', ');\n')).toContain('launchCodex(intent, codexActions)');
+    expect(source).not.toContain("'/quit");
+    expect(source).not.toContain('intent.command');
   });
 
   it('awaits non-Codex launch persistence and checks the connected target before terminal input', () => {
-    const marker = between(source, 'const markAgentLaunch', 'const showClaudeStarting');
+    const marker = between(source, 'const markAgentLaunch', 'const showAgentStarting');
     expect(marker).toContain('return fetch(');
     expect(marker).toContain('response.ok');
     expect(marker).toContain("panelType: options?.panelType ?? 'claude-code'");
@@ -48,16 +51,28 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
     expect(grok.indexOf('await markAgentLaunch')).toBeLessThan(grok.indexOf('sendStdin('));
     expect(grok).toContain('connectedSessionRef.current !== sessionName');
     // A waiting claude command: claude-launch.test.ts proves the record, then the compare, then the send.
-    expect(source).toContain('relaunchWaitingClaude(claudeActions, { record: true })');
+    expect(source).toContain('relaunchWaitingAgent(claudeActions, { record: true })');
   });
 
-  it('uses the title event tab and session when releasing a queued replacement', () => {
-    const titleHandler = between(source, 'onTitleChange: (title)', 'const tab = tabsRef.current.find');
-    const submitter = between(source, 'const submitPendingCodexLaunch = useCallback', 'useEffect(() => {');
+  it('keeps no codex launch of its own: the shared list gives it, its failure is shown, and Retry prepares it again', () => {
+    const actions = between(source, 'const claudeActions = useMemo', ']);');
+    expect(actions).toContain('submitCodex: (intent) => submitCodexBrowserLaunch(intent).then(() => true, () => false),');
+    expect(actions).toMatch(/if \(pending\.codex\) void retryCodex\(pending\.codex, codexActions\)\.catch\(\(\) => toast\.error\(tt?\('codexLaunchFailed'\)\)\);/);
+    expect(source).not.toContain('new Map<string, ICodexBrowserLaunchIntent>');
+  });
 
-    expect(titleHandler).toContain('submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName)');
-    expect(submitter).toContain('isCodexLaunchTarget(intent, { tabId, sessionName })');
-    expect(submitter).not.toContain('activeTabIdRef');
-    expect(submitter).not.toContain('sendStdin');
+  it('closes the tab whose session ended, and moves on only as sessionEndStep says', () => {
+    const body = between(source, 'const handleSessionEnded = ', '}, [');
+    expect(body).toContain('sessionEndStep(tabsRef.current, activeTabIdRef.current, sessionName)');
+    expect(body).toMatch(/if \(step\.showTabId\) \w+\(paneId, step\.showTabId\);/);
+    expect(body).toMatch(/await \w+\(paneId, step\.closeTabId\);/);
+    expect(body.match(/activeTabIdRef/g)).toHaveLength(1);
+  });
+});
+
+describe('the image drop of a terminal', () => {
+  it('reads the live pane of the panel', () => {
+    const source = fs.readFileSync(path.join(ROOT, callerPaths[0]), 'utf8');
+    expect(between(source, '} = useFileDrop({', '});')).toContain('pane: readPane,');
   });
 });

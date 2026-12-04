@@ -1,19 +1,24 @@
 import { useState, useCallback } from 'react';
 import { toast } from 'sonner';
 import isElectron from '@/hooks/use-is-electron';
+import { showsTarget, type IClaudeTarget } from '@/lib/claude-launch';
 import { isImageFile, uploadImage } from '@/lib/upload-image-client';
+import { sendWebPrompt } from '@/lib/web-prompt-client';
 
 const escapeShellPath = (filePath: string): string =>
   filePath.replace(/[ \t\\'"(){}[\]!#$&;`|*?<>~^%]/g, '\\$&');
 
 interface IUseFileDropOptions {
-  sendStdin: (data: string) => void;
+  /** False when the socket is not open: nothing was sent. */
+  sendStdin: (data: string) => boolean;
   focus: () => void;
+  /** What the pane shows at this moment, read from the panel's refs. */
+  pane: () => IClaudeTarget;
   wsId?: string;
   tabId?: string;
 }
 
-const useFileDrop = ({ sendStdin, focus, wsId, tabId }: IUseFileDropOptions) => {
+const useFileDrop = ({ sendStdin, focus, pane, wsId, tabId }: IUseFileDropOptions) => {
   const [showPathInput, setShowPathInput] = useState(false);
   const [droppedFileHint, setDroppedFileHint] = useState('');
 
@@ -24,24 +29,28 @@ const useFileDrop = ({ sendStdin, focus, wsId, tabId }: IUseFileDropOptions) => 
     }
   }, []);
 
-  const sendPaths = useCallback((paths: string[]) => {
-    if (paths.length === 0) return;
-    sendStdin(`\x1b[200~${paths.join(' ')}\x1b[201~`);
+  const sendPaths = useCallback((paths: string[]): boolean => {
+    const sent = sendStdin(`\x1b[200~${paths.join(' ')}\x1b[201~`);
     focus();
+    return sent;
   }, [sendStdin, focus]);
 
   const uploadAndSend = useCallback(async (files: File[]) => {
     const images = files.filter(isImageFile);
     if (images.length === 0) return false;
+    const target = pane();
     try {
       const results = await Promise.all(images.map((f) => uploadImage(f, { wsId, tabId })));
-      sendPaths(results.map((r) => escapeShellPath(r.path)));
+      const paths = results.map((r) => escapeShellPath(r.path));
+      // The pane can show another tab after the upload. The paths then go to the tab of the drop by name, not into that one.
+      if (showsTarget(target, pane()) && sendPaths(paths)) return true;
+      await sendWebPrompt({ workspaceId: wsId, tabId: target.tabId ?? undefined, sessionName: target.sessionName ?? undefined }, paths.join(' '), { submit: false, literalPaste: true });
       return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Upload failed');
       return true;
     }
-  }, [wsId, tabId, sendPaths]);
+  }, [wsId, tabId, pane, sendPaths]);
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();

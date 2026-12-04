@@ -12,7 +12,7 @@ vi.mock('nanoid', async (importOriginal) => {
   return { ...actual, nanoid: (size?: number) => fixedId.value ?? actual.nanoid(size) };
 });
 
-const { LOCAL_TAB_ENV_MAX_AGE_MS, sweepLocalTabEnvFiles, writeLocalTabEnvFile } = await import('@/lib/local-tab-env');
+const { LOCAL_TAB_ENV_MAX_AGE_MS, startLocalTabEnvSweep, sweepLocalTabEnvFiles, writeLocalTabEnvFile } = await import('@/lib/local-tab-env');
 const { LOCAL_ENV_FILE_MISSING_LINE, buildShellLaunchCommand } = await import('@/lib/shell-env');
 
 let dir = '';
@@ -83,5 +83,36 @@ describe('the pane loader (S2 r1 F5)', () => {
     expect(stderr).toBe(`${LOCAL_ENV_FILE_MISSING_LINE}\n`);
     expect(stdout).toContain('PMUX_TAB_ID=tab-t1');
     expect(stdout).not.toContain('PMUX_TAB_TOKEN');
+  });
+});
+
+describe('startLocalTabEnvSweep (#202 r1 (4))', () => {
+  afterEach(() => {
+    const g = globalThis as { __ptLocalTabEnvSweep?: ReturnType<typeof setInterval> };
+    clearInterval(g.__ptLocalTabEnvSweep);
+    delete g.__ptLocalTabEnvSweep;
+    vi.useRealTimers();
+  });
+
+  it('sweeps once each age limit with no create, one timer per process, and a failed sweep stops none after it', async () => {
+    vi.useFakeTimers();
+    let sweeps = 0;
+    const sweep = async () => {
+      sweeps += 1;
+      if (sweeps === 1) throw new Error('refused');
+    };
+    startLocalTabEnvSweep(sweep);
+    startLocalTabEnvSweep(sweep);
+    await vi.advanceTimersByTimeAsync(LOCAL_TAB_ENV_MAX_AGE_MS - 1);
+    expect(sweeps).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sweeps).toBe(1);
+    await vi.advanceTimersByTimeAsync(LOCAL_TAB_ENV_MAX_AGE_MS * 2);
+    expect(sweeps).toBe(3);
+  });
+
+  it('the server starts it after the tab tokens', () => {
+    const server = fs.readFileSync(path.resolve(__dirname, '../../../server.ts'), 'utf8');
+    expect(server).toContain('  await initTabTokens();\n  startLocalTabEnvSweep();\n');
   });
 });

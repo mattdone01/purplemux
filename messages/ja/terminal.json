@@ -23,6 +23,8 @@
   "resumeFailed": "セッションを再開できません",
   "agentSwitchReadFailed": "エージェントのセッションを読み取れなかったため、エージェントは再起動されませんでした。",
   "claudeNotStartedAgain": "Claude は終了しましたが、再起動されませんでした。",
+  "codexNotStartedAgain": "Codex は終了しましたが、再起動されませんでした。",
+  "codexNotStartedAgainIn": "{tab} の Codex は終了しましたが、再起動されませんでした。",
   "addFailed": "追加に失敗しました",
   "removeFailed": "削除に失敗しました",
   "openNewTab": "新しいタブを開く",
