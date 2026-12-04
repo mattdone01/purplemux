@@ -1,4 +1,5 @@
 import { SignJWT, jwtVerify } from 'jose';
+import { SESSION_SUBJECT } from '@/lib/session-subject';
 
 export const SESSION_COOKIE = 'session-token';
 export const MAX_AGE = 7 * 86400;
@@ -6,7 +7,7 @@ export const MAX_AGE = 7 * 86400;
 const getSecret = () => new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
 
 export const signSessionToken = async () =>
-  new SignJWT({ sub: 'user' })
+  new SignJWT({ sub: SESSION_SUBJECT })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime(`${MAX_AGE}s`)

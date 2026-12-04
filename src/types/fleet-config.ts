@@ -1,10 +1,15 @@
-/** Who changed a fleet value: the admin token, or a workspace's orchestrator tab (ADR-0019). */
+/**
+ * Who changed a fleet value: the admin token, or a workspace's orchestrator tab (ADR-0019), or the server on the owner's
+ * Mission Control answer (mc-receipts R7: `role: 'owner-answer'` with the answer's id; no workspace, no tab, not admin).
+ */
 export interface IFleetConfigSetter {
   workspaceId: string | null;
   tabId: string | null;
   admin: boolean;
-  /** Set for a write by the Portfolio Scrum Master's tab (ADR-0045). */
-  role?: 'portfolio-scrum-master';
+  /** Set for a write by the Portfolio Scrum Master's tab (ADR-0045), or by the server on the owner's answer (R7). */
+  role?: 'portfolio-scrum-master' | 'owner-answer';
+  /** The owner's answer that authorised the write; set only with `role: 'owner-answer'`. */
+  answerId?: string;
 }
 
 export interface IFleetConfigValue {

@@ -174,6 +174,11 @@ to an exit code through one table:
      3  refused (tab address --role, R2)         role-unheld (nobody holds the role)        after a holder is set;
                                                                                             or note send --to-role
      2  usage error (role show, R2)              role-invalid                               fix the command
+     2  usage error (role grant, R7)             role-grant-invalid (key not grantable,     fix the command
+                                                 value not ws-.../tab-...)
+     3  refused (role grant, R7)                 role-grant-refused (already holds it,      after the grant is
+                                                 nothing to unset, a grant is open, no      answered or cancelled
+                                                 bound run; nothing opened)
      3  refused (mission close-deleted, R2b)     workspace-listed (the store lists the      no: it is not a deleted
                                                  workspace; nothing closed)                 workspace
      3  refused (send, steer, address: G2)       allow-list-refused (the target tab's list  no: send a listed line,
@@ -1163,6 +1168,28 @@ GET /api/cli/roles/address?role=ROLE[&workspaceId=WS]   (CLI: tab address --role
   every answer adds "role", "source" and "holder". Nobody holds the role: 409 role-unheld (exit 3) with
   "reason" and a hint to use note send --to-role. 400 role-invalid (exit 2).
 
+POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --unset) [--json])
+  mc-receipts R7. Body { "key": "mission.opener.owner-chat", "value": "ws-.../tab-..." | null (unset) }. The
+  grantable set is a fixed allow-list in code: that one key; the value is checked as config set checks it, with
+  no space around it. The caller must be a launch-verified tab, never the admin token (403 forbidden). While a
+  tab holds owner-chat and is live (or its liveness is not known), only that tab opens a grant (403 forbidden);
+  while nobody holds it, or its holder is not live, any launch-verified tab opens one (the bootstrap: only the
+  owner's Yes writes the key, and the item quotes the exact key and value). 201 { "itemId" (role-grant-...),
+  "workspaceId", "runId", "key", "value", "current" (the role show line) }. The item is a format-2 confirm of
+  class scope (Yes / No, nothing recommended) on the run bound to the caller's orchestrator. 400
+  role-grant-invalid (exit 2); 409 role-grant-refused (exit 3): the key already holds the value, nothing to
+  unset, a grant for the key is still open, the fleet config cannot be read, or no open run is bound to the
+  orchestrator. No tab or token opens or revises a role-grant- item, or uses a system:role-grant: event id.
+  On the owner's answer the server settles the grant once (the answer route, a cancel, and the 60 s pass):
+  - an answer whose actor is not the owner's own web or phone session (an agent, the admin token, a curator,
+    the auto-answer rule), a question or record edited after the item opened, or a key or value that fails
+    the check: the item resolves "refused: <reason>; nothing was written";
+  - No, or text alone: the item resolves and nothing is written; a cancel with no answer withdraws it;
+  - Yes: the server writes the key as itself (config history and config get: setBy { "admin": false,
+    "role": "owner-answer", "answerId" }, shown owner-answer:<answerId>; one fleet-config-set or -unset audit
+    row), then resolves the item with the change and the role show line read back. A replay writes nothing
+    twice. The resolve acknowledges the item's own answer and writes no other item.
+
 ## Typed worker events (ADR-0043)
 
 A verified worker tab announces a routine result without its orchestrator retyping it. The server
@@ -1566,7 +1593,8 @@ GET /api/cli/fleet-config?key=KEY
   Response: { "key", "value", "version", "setAt", "setBy" }; 404 { "code": "config-not-found" } (CLI exit 7) when unset.
 GET /api/cli/fleet-config?history=1[&key=KEY]
   The last 200 changes, oldest first: { "history": [{ "key", "oldValue", "newValue", "version", "at", "by", "reason"? }] }.
-  An unset shows as newValue null. "by" carries "role": "portfolio-scrum-master" for that writer.
+  An unset shows as newValue null. "by" carries "role": "portfolio-scrum-master" for that writer, or
+  "role": "owner-answer" and "answerId" for a write the server made on the owner's role-grant answer (R7).
 PUT /api/cli/fleet-config/KEY   { "value": "6", "expectedVersion"?: 4, "reason"?: "1..500 characters" }
   Writers (ADR-0019, ADR-0045): the admin token writes every key; the workspace's enabled orchestrator tab
   writes the keys that are not admin-only; the Portfolio Scrum Master's verified tab (the manager tab of

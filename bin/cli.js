@@ -164,6 +164,8 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'note-role-name': EXIT.CONFLICT,
   'role-unheld': EXIT.CONFLICT,
   'role-invalid': EXIT.USAGE,
+  'role-grant-invalid': EXIT.USAGE,
+  'role-grant-refused': EXIT.CONFLICT,
   // mc-receipts §8.2: close-deleted names a workspace the store still lists.
   'workspace-listed': EXIT.CONFLICT,
   'note-point-too-soon': EXIT.CONFLICT,
@@ -1560,7 +1562,12 @@ const expectVersion = (args) => {
   return { expectedVersion: Number(raw) };
 };
 
-const setterText = (by) => (by.admin ? 'admin' : `${by.workspaceId}/${by.tabId}${by.role === 'portfolio-scrum-master' ? ' (portfolio scrum master)' : ''}`);
+const setterText = (by) => {
+  if (by.admin) return 'admin';
+  // mc-receipts R7: the server wrote the key on the owner's Mission Control answer.
+  if (by.role === 'owner-answer') return `owner-answer:${by.answerId || '—'}`;
+  return `${by.workspaceId}/${by.tabId}${by.role === 'portfolio-scrum-master' ? ' (portfolio scrum master)' : ''}`;
+};
 
 /** `--reason TEXT` (ADR-0045): required of the Portfolio Scrum Master, optional for the admin token. */
 const configReason = (args) => {
@@ -2121,10 +2128,32 @@ const cmdNote = async (args) => {
 };
 
 // mc-receipts R2 (design §2): who holds each role and where that was read. A name is a label, never an address.
-const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator] [-w WS] [--json]';
+const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator] [-w WS] [--json]'
+  + ' | role grant owner-chat (--value WS/TAB | --unset) [--json]';
+// mc-receipts R7: the roles a grant may set, and the fleet key each one is.
+const GRANT_KEYS = { 'owner-chat': 'mission.opener.owner-chat' };
+
+const cmdRoleGrant = async (rest) => {
+  const positional = stripBooleanFlags(stripFlags(rest, ['--value']), ['--unset', '--json']);
+  if (positional.length !== 1) die(`role grant needs one role — ${ROLE_USAGE}`);
+  const role = positional[0];
+  if (!Object.hasOwn(GRANT_KEYS, role)) die(`saw role ${JSON.stringify(role)}; a grant sets only ${Object.keys(GRANT_KEYS).join(', ')} — ${ROLE_USAGE}`);
+  const value = flagValue(rest, '--value');
+  const unset = rest.includes('--unset');
+  if ((value === null) === !unset) die(`role grant needs one of --value WS/TAB or --unset — ${ROLE_USAGE}`);
+  requireEnv();
+  const { body } = await api('POST', '/api/cli/roles/grants', { key: GRANT_KEYS[role], value: unset ? null : value });
+  if (rest.includes('--json')) return out(body);
+  process.stdout.write(`role grant ${body.itemId} opened: ${body.key} ${body.value === null ? 'unset' : `= ${body.value}`}`
+    + ` on ${body.workspaceId}; the owner answers it in Mission Control, and only the owner's Yes writes the key\n`);
+  process.stdout.write(`  now: ${body.current}\n`);
+  return undefined;
+};
+
 const cmdRole = async (args) => {
   const sub = args[0];
   const rest = args.slice(1);
+  if (sub === 'grant') return cmdRoleGrant(rest);
   if (sub !== 'show') die(ROLE_USAGE);
   const positional = stripBooleanFlags(stripFlags(rest, ['-w', '--workspace']), ['--json']);
   if (positional.length > 1) die(`unexpected argument: ${positional[1]} — ${ROLE_USAGE}`);
@@ -4920,6 +4949,17 @@ Commands:
                                            tab), orchestrator (WS's enabled orchestrator; default your workspace). No
                                            source reads a workspace or tab name. A role nobody holds prints "nobody"
                                            and its reason. Exit 2 role-invalid
+  role grant owner-chat (--value WS/TAB | --unset) [--json]
+                                           A launch-verified tab asks the owner to set (or unset) the owner-chat key
+                                           mission.opener.owner-chat (mc-receipts R7). The server opens a confirm item
+                                           that quotes the exact key and value; only the owner's Yes in the owner's web or
+                                           phone session writes it, as the server (config history: owner-answer:ID),
+                                           and the item resolves with the role show line. While a live tab holds the
+                                           role, only that tab opens a grant; while nobody holds it, any launch tab
+                                           does. Exit 2 role-grant-invalid (key not grantable, value not ws-.../tab-...);
+                                           3 forbidden (admin token, not a launch tab, not the holder) or
+                                           role-grant-refused (already holds it, nothing to unset, a grant is open,
+                                           no run bound to your orchestrator)
   event send --type review-ready|landed|blocked-on --to-epic SLUG (--json PAYLOAD | -f FILE | -f -)
                                            A verified worker tab announces a result inside its scope (ADR-0043). The
                                            server checks the evidence, then delivers it as a note to the epic's

@@ -34,6 +34,7 @@ import {
   isValidBareHostName, isValidRemoteHostName, isValidTailnetSuffix, parseCallbackAllowHosts, parseRemoteHosts, scrumMasterCallbackRefusal,
 } from '@/lib/remote-host';
 import { REMOTE_TIMEOUT_DEFAULT_MS, REMOTE_TIMEOUT_KEY, REMOTE_TIMEOUT_MAX_MS, remoteTimeoutRefusal } from '@/lib/remote-timeouts';
+import { OWNER_ANSWER_ROLE, roleGrantRefusal } from '@/lib/role-grant';
 import { ROLE_NAME_MODE_KEY, roleNameModeRefusal } from '@/lib/role-holders';
 
 const log = createLogger('fleet-config');
@@ -580,6 +581,51 @@ const unsetChecked = async (
   });
   await audit(change!, caller, writer);
   return { key, version: change!.version, unset: change! };
+};
+
+export interface IOwnerAnswerWrite {
+  key: string;
+  /** null: unset the key. */
+  value: string | null;
+  answerId: string;
+  itemId: string;
+}
+
+/**
+ * mc-receipts R7: the server writes a grantable key on the owner's Mission Control answer. The answer is the
+ * authority, so no caller's writer check runs; instead the key must be on the role-grant allow-list, and the value
+ * passes the checks a caller's write of that key passes. The setter is `{ admin: false, role: 'owner-answer',
+ * answerId }`, with one audit row per change. Setting the value the key holds, or unsetting an unset key, changes
+ * nothing (`changed: false`): a replay of one answer writes the key once.
+ */
+export const writeByOwnerAnswer = async (
+  input: IOwnerAnswerWrite,
+  now: () => number = () => Date.now(),
+): Promise<{ changed: boolean; version: number | null }> => {
+  const refusal = roleGrantRefusal(input.key, input.value);
+  if (refusal) throw new FleetConfigError('config-invalid', refusal);
+  const key = checkKey(input.key);
+  const value = input.value === null ? null : checkValue(input.value);
+  const setter: IFleetConfigSetter = { workspaceId: null, tabId: null, admin: false, role: OWNER_ANSWER_ROLE, answerId: input.answerId };
+  const reason = `owner answer ${input.answerId} on Mission Control item ${input.itemId}`.slice(0, REASON_MAX);
+  const { state, change } = await mutateFleetConfig((s) => {
+    if (value === null) return valueOf(s, key) ? unsetValue(s, { key, reason }, setter, now()) : { state: s, change: null };
+    checkOwnerGateValue(key, value);
+    return setValue(s, { key, value, reason }, setter, now());
+  });
+  if (change) {
+    await appendCoordinationAudit({
+      event: change.newValue === null ? 'fleet-config-unset' : 'fleet-config-set',
+      key: change.key,
+      oldValue: change.oldValue,
+      newValue: change.newValue,
+      version: change.version,
+      reason,
+      by: { ...setter, verified: false, identity: OWNER_ANSWER_ROLE },
+      itemId: input.itemId,
+    });
+  }
+  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null };
 };
 
 /** `?key=` answers one value (404 when unset); `?history=1` the change log, optionally for one key. */

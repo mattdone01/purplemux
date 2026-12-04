@@ -6,7 +6,7 @@ import {
   sendMissionError,
   setMissionHeaders,
 } from '@/lib/mission-control-http';
-import { SO_PROPOSAL_ITEM_PREFIX, parseMissionAnswer } from '@/lib/mission-control-validation';
+import { ROLE_GRANT_ITEM_PREFIX, SO_PROPOSAL_ITEM_PREFIX, parseMissionAnswer } from '@/lib/mission-control-validation';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('mission-control');
@@ -38,6 +38,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       if (!result.item.id.startsWith(SO_PROPOSAL_ITEM_PREFIX)) return;
       (await import('@/lib/so-proposal-service')).settleProposalSoon(result.item.id);
     }).catch((err: unknown) => log.warn(`proposal answer hook failed: ${err instanceof Error ? err.message : String(err)}`));
+    // A role grant (mc-receipts R7): the owner's Yes writes the fleet key, after the answer is stored. A replay runs the
+    // step too: it writes nothing twice, and it recovers a step lost to a crash.
+    void Promise.resolve().then(async () => {
+      if (!result.item.id.startsWith(ROLE_GRANT_ITEM_PREFIX)) return;
+      (await import('@/lib/role-grant-service')).settleRoleGrantSoon(result.item.id);
+    }).catch((err: unknown) => log.warn(`role-grant answer hook failed: ${err instanceof Error ? err.message : String(err)}`));
     return res.status(result.replayed ? 200 : 201).json(result);
   } catch (error) {
     sendMissionError(res, error);
