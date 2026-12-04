@@ -749,12 +749,19 @@ describe('PF5: paths that root acts on', () => {
     unit('setcred', 'SetCredential=token:x\n');
     unit('reset', 'AmbientCapabilities=CAP_NET_ADMIN\nAmbientCapabilities=\n');
     unit('nosuch', 'Group=nosuch\n');
+    unit('open', 'OpenFile=/etc/secret:key\n');
+    unit('in', 'StandardInput=file:/etc/secret\n');
+    unit('out', 'StandardOutput=append:/var/log/root-only.log\n');
+    unit('err', 'StandardError=truncate:/var/log/root-only.err\n');
+    unit('journal', 'StandardOutput=journal\nStandardError=inherit\n');
+    unit('last', 'StandardOutput=file:/var/log/x\nStandardOutput=journal\n');
     h.file('/etc/systemd/system/dyn.service', '[Service]\nDynamicUser=yes\nGroup=9999\nExecStart=/home/mdone/dyn\n');
     const owned = (name: string): string =>
       `  PF5 /home/mdone/${name} (ExecStart in /etc/systemd/system/${name}.service): /home/mdone (0750 1000:1000) is owned by the agent`;
     const r = pf5(h);
-    expect(r.details('PF5')).toEqual(['cred', 'dyn', 'group', 'groups', 'job', 'nosuch', 'setcred'].map(owned));
-    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 2 unit Exec line(s), 0 cron line(s)');
+    expect(r.details('PF5')).toEqual(['cred', 'dyn', 'err', 'group', 'groups', 'in', 'job', 'nosuch', 'open', 'out', 'setcred'].map(owned));
+    // own, reset, journal (a stream not from a path) and last (the last value wins) give nothing more.
+    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 4 unit Exec line(s), 0 cron line(s)');
   });
 
   it('reads the program of a core dump pipe in a sysctl file and live, and the live module loader (r2, ruling 5)', () => {
@@ -867,7 +874,7 @@ describe('PF5: paths that root acts on', () => {
 
   it('checks each directory on root\'s command search path: the defaults and each file that sets one', () => {
     const h = baseHost();
-    for (const d of ['/opt/cronbin', '/opt/envbin', '/opt/sudobin', '/opt/subin', '/opt/sdbin', '/opt/sd2bin', '/opt/anabin', '/opt/crontabbin', '/opt/profbin']) {
+    for (const d of ['/opt/cronbin', '/opt/envbin', '/opt/sudobin', '/opt/rsbin', '/opt/subin', '/opt/sdbin', '/opt/sd2bin', '/opt/anabin', '/opt/crontabbin', '/opt/profbin']) {
       h.dir(d, { mode: '0775', gid: 1500 });
     }
     h.dir('/usr/local/bin', { mode: '0775', gid: 1500 });
@@ -875,6 +882,7 @@ describe('PF5: paths that root acts on', () => {
     h.file('/etc/environment', 'PATH="/usr/bin:/opt/envbin"\n');
     h.file('/etc/sudoers', 'Defaults secure_path="/usr/sbin:/opt/sudobin"\n#include /opt/sudoinc/extra\n', { mode: '0440' });
     h.file('/opt/sudoinc/extra', '', { uid: AGENT, mode: '0440' });
+    h.file('/etc/sudoers-rs', 'Defaults secure_path="/opt/rsbin:/usr/bin"\n', { mode: '0440' });
     h.file('/etc/login.defs', 'ENV_SUPATH PATH=/opt/subin:/usr/bin\n');
     h.file('/etc/systemd/system.conf.d/path.conf', '[Manager]\nDefaultEnvironment=PATH=/opt/sdbin:/usr/bin\n');
     h.file('/etc/systemd/system.conf.d/path2.conf', '[Manager]\nDefaultEnvironment=PATH=/opt/sd2bin\n');
@@ -889,6 +897,7 @@ describe('PF5: paths that root acts on', () => {
       `  PF5 /opt/subin (ENV_SUPATH in /etc/login.defs): ${write('/opt/subin')}`,
       `  PF5 /opt/sudobin (Defaults in /etc/sudoers): ${write('/opt/sudobin')}`,
       '  PF5 /opt/sudoinc/extra (#include in /etc/sudoers): /opt/sudoinc/extra (0440 1000:0) is owned by the agent',
+      `  PF5 /opt/rsbin (Defaults in /etc/sudoers-rs): ${write('/opt/rsbin')}`,
       `  PF5 /opt/anabin (PATH in /etc/anacrontab): ${write('/opt/anabin')}`,
       `  PF5 /opt/crontabbin (PATH in /var/spool/cron/crontabs/root): ${write('/opt/crontabbin')}`,
       `  PF5 /opt/profbin (export in /etc/profile.d/path.sh): ${write('/opt/profbin')}`,
@@ -2165,6 +2174,21 @@ describe('PF6: what each gid of the agent opens', () => {
     expect(r.notes('PF6')).toContain('  PF6 (info) gids together (4,1000,1500,1600): 1 log read(s); 1 other');
   });
 
+  it('keeps the gids-together line apart from every gid: an agent with gids (4, 101, 1000) (r3, C)', () => {
+    const h = fullHost();
+    h.cmd('getent group', 'root:x:0:\nadm:x:4:syslog\nsvc:x:101:\nmdone:x:1000:\nops:x:1500:\n');
+    h.proc(2001, 'Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t4 101 1000\nCapEff:\t0000000000000000\n');
+    h.file('/var/log/app.log', '', { mode: '0660', gid: 4 });
+    const r = run(h, '--only', 'PF6');
+    expect(r.notes('PF6')).toEqual([
+      '  PF6 (info) gid 4 (adm; live): 1 log read(s); 1 other',
+      '  PF6 (info) gid 101 (svc; live): 0 log read(s); 0 other',
+      '  PF6 (info) gid 1000 (mdone; live+primary): 0 log read(s); 0 other',
+      '  PF6 (info) gids together (4,101,1000): 0 log read(s); 0 other',
+    ]);
+    expect(r.details('PF6')).toEqual(['  PF6 gid 4 (adm; live): /var/log/app.log (file, 0660 0:4): read+write']);
+  });
+
   it('checks every gid, not only the live ones: a primary, a member and a gshadow gid each count', () => {
     const h = fullHost();
     h.file('/etc/gshadow', 'staff:$6$salt$hash::\n', { mode: '0640', gid: 42 });
@@ -2342,6 +2366,19 @@ describe('PF7: password and sudo', () => {
       '  PF7 /etc/sudoers.d/../sudoers.extra names %#1600, a group the agent holds (gid 1600; live)',
       '  PF7 /etc/sudoers.d/../sudoers.extra names %ops, a group the agent holds (gid 1500; live+member)',
       '  PF7 /etc/sudoers.d/../sudoers.extra names %#1500, a group the agent holds (gid 1500; live+member)',
+    ]);
+  });
+
+  it('reads /etc/sudoers-rs when it exists, and /etc/sudoers too, each with its includes (r3, A)', () => {
+    const h = fullHost();
+    h.file('/etc/sudoers-rs', 'Defaults !env_reset\n%ops ALL=(ALL) ALL\n@includedir /etc/sudoers-rs.d\n', { mode: '0440' });
+    h.file('/etc/sudoers-rs.d/10-live', '%#1600 ALL=(root) ALL\n', { mode: '0440' });
+    h.file('/etc/sudoers.d/30-ops', '%ops ALL=(ALL) NOPASSWD: ALL\n', { mode: '0440' });
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 /etc/sudoers-rs names %ops, a group the agent holds (gid 1500; live+member)',
+      '  PF7 /etc/sudoers-rs.d/10-live names %#1600, a group the agent holds (gid 1600; live)',
+      '  PF7 /etc/sudoers.d/30-ops names %ops, a group the agent holds (gid 1500; live+member)',
+      "  PF7 /etc/sudoers-rs: Defaults !env_reset: sudo keeps or sets the caller's environment",
     ]);
   });
 

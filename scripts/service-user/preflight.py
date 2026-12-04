@@ -2499,8 +2499,9 @@ DEFAULT_ROOT_PATH = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin
 #: /etc/environment, login.defs (ENV_SUPATH), the shell start files, sudoers (secure_path), systemd's
 #: DefaultEnvironment, the PATH of anacrontab and root's crontab (finding 7).
 TOKEN_FILES = ('/etc/environment', '/etc/login.defs', '/etc/profile', '/etc/bash.bashrc', '/root/.profile',
-               '/root/.bashrc', '/root/.bash_profile', '/etc/sudoers', '/etc/ld.so.preload', '/etc/sysctl.conf',
-               '/etc/ssh/sshd_config', '/etc/systemd/system.conf', '/etc/anacrontab', '/var/spool/cron/crontabs/root')
+               '/root/.bashrc', '/root/.bash_profile', '/etc/sudoers', '/etc/sudoers-rs', '/etc/ld.so.preload',
+               '/etc/sysctl.conf', '/etc/ssh/sshd_config', '/etc/systemd/system.conf', '/etc/anacrontab',
+               '/var/spool/cron/crontabs/root')
 TOKEN_DIRS = ('/etc/profile.d', '/etc/sudoers.d', '/etc/pam.d', '/etc/ssh/sshd_config.d',
               '/etc/systemd/system.conf.d', '/run/systemd/system.conf.d', '/usr/local/lib/systemd/system.conf.d',
               '/usr/lib/systemd/system.conf.d', '/etc/sysctl.d', '/run/sysctl.d', '/usr/local/lib/sysctl.d',
@@ -2665,9 +2666,14 @@ class ServiceUser(NamedTuple):
 
 #: Settings that are lists: an empty value clears what came before.
 UNIT_GRANT_LISTS = ('AmbientCapabilities', 'SupplementaryGroups')
-#: Settings that hand the unit credentials that root reads: any value grants.
+#: Settings that hand the unit credentials that root reads, or a file that the service manager opens as root
+#: (review r3, B): any value grants.
 UNIT_GRANT_CREDENTIALS = ('LoadCredential', 'LoadCredentialEncrypted', 'SetCredential', 'SetCredentialEncrypted',
-                          'ImportCredential')
+                          'ImportCredential', 'OpenFile')
+#: Standard streams: the service manager opens a `file:`, `append:` or `truncate:` path as root (review r3, B). The
+#: last value wins.
+UNIT_GRANT_STREAMS = ('StandardInput', 'StandardOutput', 'StandardError')
+_STREAM_FILE = re.compile(r'^(file|append|truncate):')
 
 
 def _agent_primary(ctx: Ctx) -> Optional[int]:
@@ -2687,9 +2693,11 @@ def _group_grants(ctx: Ctx, group: str) -> bool:
 def service_user(ctx: Ctx, lines: Iterable[Tuple[str, str]]) -> ServiceUser:
     """The user of a service from its loaded unit file, then its drop-ins in order: the last `User=` wins (an empty
     one resets it). The settings that give the unit more are read the same way: capabilities, supplementary groups and
-    a group other than the agent's own (the last `Group=` wins), and credentials."""
+    a group other than the agent's own (the last `Group=` wins), credentials, an opened file, and a standard stream
+    that the service manager opens from a path."""
     user, group, dynamic, start_only = '', '', False, False
     lists = {key: False for key in UNIT_GRANT_LISTS}
+    streams = {key: False for key in UNIT_GRANT_STREAMS}
     credentials: Set[str] = set()
     for key, value in lines:
         if key == 'User':
@@ -2702,9 +2710,11 @@ def service_user(ctx: Ctx, lines: Iterable[Tuple[str, str]]) -> ServiceUser:
             start_only = _yes(value)
         elif key in lists:
             lists[key] = bool(value.strip())
+        elif key in streams:
+            streams[key] = bool(_STREAM_FILE.match(value.strip()))
         elif key in UNIT_GRANT_CREDENTIALS and value.strip():
             credentials.add(key)
-    grants = [key for key, set_now in lists.items() if set_now] + sorted(credentials)
+    grants = [key for key, set_now in {**lists, **streams}.items() if set_now] + sorted(credentials)
     if _group_grants(ctx, group):
         grants.append('Group')
     return ServiceUser('dynamic' if dynamic else user_kind(ctx, user), start_only, tuple(grants))
@@ -3094,7 +3104,7 @@ class GidTally:
 
     def __init__(self, agent: Agent):
         self.gids = list(agent.gids)
-        self.together = len(self.gids) + 1  # a key no gid can take: gids are listed from 1
+        self.together = -1  # a key no gid can take (review r3, C)
         self.names = {g: f'gid {g} ({agent.group_names.get(g, "?")}; {"+".join(sorted(agent.sources.get(g, ())))})'
                       for g in self.gids}
         self.names[self.together] = f'gids together ({",".join(str(g) for g in self.gids)})'
@@ -3163,7 +3173,9 @@ def check_pf6(ctx: Ctx) -> Result:
 SUDO_ALLOWED = ('(root) NOPASSWD: /usr/local/sbin/purplemux-deploy',)
 #: sudo-rs keeps a record per uid; sudo keeps one per user name.
 SUDO_TIMESTAMPS = ('/var/run/sudo-rs/ts/{uid}', '/run/sudo/ts/{user}')
-SUDOERS = '/etc/sudoers'
+#: sudo-rs reads /etc/sudoers-rs when it exists, else /etc/sudoers; both are read (review r3, A: over-reach is the
+#: safe side).
+SUDOERS_ROOTS = ('/etc/sudoers-rs', '/etc/sudoers')
 NSSWITCH = '/etc/nsswitch.conf'
 #: The PAM auth modules that only ask for a password, or deny, delay, count failures or set the environment
 #: (review r1, ruling 8). pam_permit passes only when it is not `sufficient` and comes after pam_unix.
@@ -3227,7 +3239,13 @@ def pam_findings(ctx: Ctx, service: str) -> List[str]:
     return out
 
 
-def sudoers_files(ctx: Ctx, file: str = SUDOERS, seen: Optional[Set[str]] = None) -> List[Tuple[str, List[str]]]:
+def all_sudoers(ctx: Ctx) -> List[Tuple[str, List[str]]]:
+    """Each sudoers file of both roots (SUDOERS_ROOTS), with its lines; a file that does not read is skipped."""
+    seen: Set[str] = set()
+    return [found for root in SUDOERS_ROOTS for found in sudoers_files(ctx, root, seen)]
+
+
+def sudoers_files(ctx: Ctx, file: str, seen: Optional[Set[str]] = None) -> List[Tuple[str, List[str]]]:
     """Each sudoers file with its lines (continuations joined, comments removed), includes followed as sudo does:
     `#include`/`@include` (relative to the file's folder) and `#includedir`/`@includedir` (each file whose name
     has no `.` and does not end in `~`). Each file is read once. A line that starts with `#` and a digit is a uid,
@@ -3264,7 +3282,7 @@ def sudoers_group_findings(ctx: Ctx) -> List[str]:
     agent = ctx.me()
     by_name = {name: gid for gid, name in agent.group_names.items() if gid in agent.gids}
     out = []
-    for file, lines in sudoers_files(ctx):
+    for file, lines in all_sudoers(ctx):
         for line in lines:
             for gid_text, name in _SUDOERS_GROUP.findall(line):
                 gid = int(gid_text) if gid_text else by_name.get(name)
@@ -3335,7 +3353,7 @@ def sudo_defaults_findings(ctx: Ctx) -> List[str]:
     """Each Defaults parameter, global or for the agent, that keeps or sets the caller's environment beyond the stock
     set (review r2, ruling 6): a kept variable reaches the deploy helper as root."""
     out = []
-    for file, lines in sudoers_files(ctx):
+    for file, lines in all_sudoers(ctx):
         for line in lines:
             match = _SUDO_DEFAULTS.match(line)
             if not match or not _defaults_apply(ctx, match.group(1), match.group(2) or ''):
