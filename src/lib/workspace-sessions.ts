@@ -21,12 +21,14 @@ export const sessionsOfWorkspace = (names: readonly string[], workspaceId: strin
   names.filter((name) => workspaceIdFromSessionName(name) === workspaceId);
 
 export interface IWorkspaceSessionDeps {
-  listSessions: () => Promise<string[]>;
+  /** null: the list is unknown (tmux.ts listSessions). */
+  listSessions: () => Promise<string[] | null>;
   killSession: (name: string, opts: { tabId?: string }) => Promise<IReapResult | null>;
 }
 
 export interface IWorkspaceSessionClose {
-  session: string;
+  /** null: the session list was unknown, so no session could be named or closed. */
+  session: string | null;
   tabId: string | null;
   outcome: 'closed' | 'failed';
   error?: string;
@@ -43,7 +45,12 @@ export const closeWorkspaceSessions = async (
   deps: IWorkspaceSessionDeps,
 ): Promise<IWorkspaceSessionClose[]> => {
   const closes: IWorkspaceSessionClose[] = [];
-  for (const session of sessionsOfWorkspace(await deps.listSessions(), workspaceId)) {
+  const listed = await deps.listSessions();
+  if (listed === null) {
+    // Nothing is closed on a guess; the delete has closed the layout's tabs, and the failure is reported.
+    return [{ session: null, tabId: null, outcome: 'failed', error: 'the session list is unknown (the agent side did not answer); no session of this workspace was closed' }];
+  }
+  for (const session of sessionsOfWorkspace(listed, workspaceId)) {
     if (skip.has(session)) continue;
     const tabId = tabIdFromSessionName(session);
     try {

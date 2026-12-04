@@ -113,14 +113,15 @@ export const portfolioCoverage = (
 const coverageFor = async (selection: IPortfolioSelection): Promise<IPortfolioCoverage[]> => {
   const { workspaces } = await getWorkspaces();
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
-  const liveSessions = new Set(await listSessions());
+  // An unknown list is no snapshot: each coordinator's own session is read instead (scrum-master-access.ts).
+  const listed = await listSessions();
+  const snapshotOf = (workspace: IWorkspace | undefined) => (listed === null ? undefined : { workspace, liveSessions: new Set(listed) });
   const managerCurrent = await currentCoordinator(selection.managerWorkspaceId, selection.managerTabId,
-    { workspace: byId.get(selection.managerWorkspaceId), liveSessions });
+    snapshotOf(byId.get(selection.managerWorkspaceId)));
   const targetCurrent = new Map(await Promise.all(selection.workspaceIds.map(async (workspaceId) => {
     const workspace = byId.get(workspaceId);
     const tabId = workspace?.orchestration?.orchestratorTabId;
-    return [workspaceId, !!tabId && await currentCoordinator(workspaceId, tabId,
-      { workspace, liveSessions })] as const;
+    return [workspaceId, !!tabId && await currentCoordinator(workspaceId, tabId, snapshotOf(workspace))] as const;
   })));
   const saved = getPortfolioStore().currentSelection()?.selection;
   if (!saved || saved.managerWorkspaceId !== selection.managerWorkspaceId || saved.managerTabId !== selection.managerTabId

@@ -327,6 +327,15 @@ export const fsWrites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): stri
 export const fsWatches = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, WATCH_CALLS);
 
 /**
+ * The fs calls that read a file in place, from an offset (S5b2-2a): an open (any flag: a read open is the first step of
+ * a tail), a read on its descriptor, and a read stream. Only the agent side reads an agent's file so (`files.tail`).
+ */
+export const TAIL_READ_CALLS = new Set(['open', 'openSync', 'read', 'readSync', 'readv', 'readvSync', 'createReadStream']);
+
+/** Each tail-form fs read in `sf` (S5b2-2a), as `<file>:<line> <what>`. */
+export const fsTailReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, TAIL_READ_CALLS);
+
+/**
  * Whether `sf` hands fs on to other modules (review r1 M1, the local re-export form): `export ... from 'fs'`, `export
  * default fs`, `export { fs }`, or an exported binding that holds an fs value or an fs member.
  */

@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from '../lib/transcript-source-helper';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 
@@ -142,7 +143,7 @@ describe('GET /api/timeline/history', () => {
   it('pages a workspace Claude session forward with no gap and no overlap', async () => {
     const file = await writeClaudeSession(home, claudeConversation(260));
     const { parseSessionFile } = await import('@/lib/session-parser');
-    const whole = await parseSessionFile(file);
+    const whole = await parseSessionFile(sourceOf(file));
 
     const first = await page({ sessionKey: claudeKey, afterSeq: '-1', limit: '200' });
 

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { describe, expect, it } from 'vitest';
 import { canLoadOlder } from '@/lib/timeline-paging';
 import { createGrokParser, readGrokEntriesBefore } from '@/lib/session-parser-grok';
+import { sourceOf } from './transcript-source-helper';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -30,7 +31,7 @@ describe('grok init never arms an inert load-older affordance', () => {
   const TOOLS = path.join(ROOT, 'tests', 'fixtures', 'grok-session-tools', 'updates.jsonl');
 
   it('reports no cursor when the whole session fit in the init payload', async () => {
-    const tail = await createGrokParser(TOOLS).parseTail(1000);
+    const tail = await createGrokParser(sourceOf(TOOLS)).parseTail(1000);
 
     expect(tail.hasMore).toBe(false);
     expect(tail.startByteOffset).toBe(0);
@@ -38,12 +39,12 @@ describe('grok init never arms an inert load-older affordance', () => {
   });
 
   it('reports a cursor the older-page route can page from when the tail was cut', async () => {
-    const tail = await createGrokParser(TOOLS).parseTail(3);
+    const tail = await createGrokParser(sourceOf(TOOLS)).parseTail(3);
 
     expect(tail.hasMore).toBe(true);
     expect(canLoadOlder(TOOLS, tail.startByteOffset)).toBe(true);
 
-    const older = await readGrokEntriesBefore(TOOLS, tail.startByteOffset, 100);
+    const older = await readGrokEntriesBefore(sourceOf(TOOLS), tail.startByteOffset, 100);
     expect(older.entries.length).toBeGreaterThan(0);
     expect(Math.max(...older.entries.map((entry) => entry.seq ?? 0))).toBeLessThan(tail.startByteOffset);
   });
