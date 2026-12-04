@@ -2,13 +2,16 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { spawn } from '@/lib/child-process';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import { authorizeStatusPost, measuredOf, sendStatusRefusal } from '@/lib/status-auth';
 import { writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
 import { broadcastSessionStats } from '@/lib/timeline-server';
 import { createLogger } from '@/lib/logger';
 import { getStatusManager } from '@/lib/status-manager';
+import { realpathInside } from '@/lib/confine';
+import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
 
 const log = createLogger('statusline');
@@ -43,8 +46,28 @@ interface IClaudeStatusInput {
   exceeds_200k_tokens?: boolean;
 }
 
+/**
+ * The project directory the payload names, when it is a registered workspace's directory or inside one, on real
+ * paths (S10). Its `.claude/settings*.json` names a command this route runs, so a directory outside every workspace
+ * (`/tmp/x`) is never read: the statusline falls back to the user's own settings.
+ */
+export const workspaceProjectDir = async (
+  projectDir: unknown,
+  directories: () => Promise<readonly string[]>,
+): Promise<string | null> => {
+  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
+  for (const directory of await directories()) {
+    if (await realpathInside(directory, projectDir)) return projectDir;
+  }
+  log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
+  return null;
+};
+
+const workspaceDirectories = async (): Promise<string[]> =>
+  (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
+
 const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
-  const projectDir = input.workspace?.project_dir;
+  const projectDir = await workspaceProjectDir(input.workspace?.project_dir, workspaceDirectories);
   const candidates: string[] = [];
   if (projectDir) {
     candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));
@@ -65,27 +88,25 @@ const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<str
   return null;
 };
 
-const runUserCommand = (cmd: string, input: string): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const child = spawn('sh', ['-c', cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d: Buffer) => {
-      stdout += d.toString();
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      stderr += d.toString();
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code !== 0 && stderr) {
-        log.debug({ code, stderr }, 'user statusLine exited non-zero');
-      }
-      resolve(stdout);
-    });
-    child.stdin.write(input);
-    child.stdin.end();
-  });
+/** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
+const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
+
+/**
+ * The user's statusLine command's stdout, also when it exits non-zero or a signal ends it (S5a r1 F2): its partial
+ * output is the answer, as before. Only a command that never ran (no exit code, no signal) rejects.
+ */
+export const runUserCommand = async (cmd: string, input: string): Promise<string> => {
+  try {
+    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input, maxBuffer: STATUS_LINE_MAX_BUFFER });
+    return String(stdout);
+  } catch (err) {
+    const failed = err as IAgentExecError;
+    if (typeof failed.code !== 'number' && !failed.signal) throw err;
+    const stderr = String(failed.stderr ?? '');
+    if (stderr) log.debug({ code: failed.code, signal: failed.signal, stderr }, 'user statusLine did not exit 0');
+    return String(failed.stdout ?? '');
+  }
+};
 
 const writeRateLimitsIfPresent = async (input: IClaudeStatusInput): Promise<void> => {
   const fiveHour = input.rate_limits?.five_hour ?? null;

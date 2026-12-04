@@ -172,5 +172,6 @@
   "programClipboardCancel": "Abbrechen",
   "programClipboardBlocked": "Ein Programm in einem Bereich wollte Text kopieren. Blockiert. Für eine Abfrage bei jeder Anfrage: Einstellungen › Terminal › Zwischenablage-Anfragen von Programmen aktivieren.",
   "programClipboardTooLarge": "Ein Programm wollte mehr als {max, number} Zeichen kopieren. Blockiert.",
-  "programClipboardFailed": "Kopieren in die Zwischenablage fehlgeschlagen"
+  "programClipboardFailed": "Kopieren in die Zwischenablage fehlgeschlagen",
+  "copySelectionMismatch": "Nicht kopiert: Der kopierte Text stimmte nicht mit der Auswahl auf dem Bildschirm überein."
 }

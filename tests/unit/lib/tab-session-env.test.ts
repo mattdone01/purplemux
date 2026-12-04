@@ -16,9 +16,11 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  const execFile = (_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, out: unknown) => void) => {
+  // Node's execFile contract: (error, stdout, stderr), and the call returns the child.
+  const execFile = (_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
     tmuxCalls.args.push(args);
-    cb(null, { stdout: '', stderr: '' });
+    cb(null, '', '');
+    return { stdin: { on: () => {}, end: () => {} } };
   };
   return { ...actual, default: { ...actual, execFile }, execFile };
 });
@@ -102,10 +104,12 @@ describe('a tab created after this change carries its identity', () => {
     const cp = await import('child_process');
     const spy = vi.spyOn(cp, 'execFile').mockImplementation(((...args: unknown[]) => {
       const argv = args[1] as string[];
-      const cb = args.at(-1) as (err: Error | null, out?: unknown) => void;
-      if (argv.includes('new-session')) cb(Object.assign(new Error('invented tmux failure'), { stderr }));
-      else if (argv.includes('has-session')) cb(sessionThere ? null : new Error('invented: no session'), { stdout: '', stderr: '' });
-      else cb(null, { stdout: '', stderr: '' });
+      // Node's execFile contract: (error, stdout, stderr), and the call returns the child.
+      const cb = args.at(-1) as (err: Error | null, stdout: string, stderr: string) => void;
+      if (argv.includes('new-session')) cb(Object.assign(new Error('invented tmux failure'), { stderr }), '', stderr);
+      else if (argv.includes('has-session')) cb(sessionThere ? null : new Error('invented: no session'), '', '');
+      else cb(null, '', '');
+      return { stdin: { on: () => {}, end: () => {} } };
     }) as unknown as typeof cp.execFile);
     await expect(createSession(SESSION, 80, 24, undefined, { workspaceId: 'ws-a', tabId: 'tab-t1' })).rejects.toThrow('invented tmux failure');
     expect((await fs.readdir(path.join(mockHome.value, '.purplemux', 'tabs'))).map(() => 'one')).toEqual(files);

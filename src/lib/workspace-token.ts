@@ -8,7 +8,7 @@ import { getAuthSessionStore } from '@/lib/auth-session-store';
 import { sessionClientOfRequest } from '@/lib/session-client';
 import { notePresented, resolveTabToken, tokenOrigin } from '@/lib/tab-token';
 import { logServiceCall, looksLikeServiceToken, resolveServiceToken, serviceRefusalText, serviceRouteDecision } from '@/lib/service-token';
-import { TOKEN_SOURCE_HEADER, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
+import { TOKEN_SOURCE_HEADER, noteAdminTokenUse, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
 
 const TOKENS_FILE = path.join(os.homedir(), '.purplemux', 'workspace-tokens.json');
 
@@ -109,9 +109,10 @@ export type TCliScope =
   | { type: 'workspace'; workspaceId: string; tabId?: string; tabVerified?: true; tabIdentity?: 'launch' | 'hook' }
   /**
    * A named service token (`pmsv_<name>_…`): read-only, fleet-wide, and only on the routes it was issued for. The
-   * route check runs here, so a route sees this scope only when the token may call it.
+   * route check runs here, so a route sees this scope only when the token may call it. `workspaces` names the
+   * standups it may report (named at issue; empty for a token without `standup-report`).
    */
-  | { type: 'service'; name: string };
+  | { type: 'service'; name: string; workspaces: readonly string[] };
 
 export const REFUSAL_HEADER = 'X-Pmux-Refusal';
 
@@ -130,6 +131,25 @@ const measuredOf = (req: NextApiRequest): string => `${(req.method ?? 'GET').toU
  * admits, block refuses, off admits silently.
  */
 const fileSourced = (req: NextApiRequest): boolean => req.headers[TOKEN_SOURCE_HEADER] === 'file';
+
+const ADMIN_USE_NOTED = Symbol('pmux.adminUseNoted');
+const SERVICE_USE_NOTED = Symbol('pmux.serviceUseNoted');
+
+/** One count per request: a route may resolve its caller more than once. */
+const noteAdminUseOnce = (req: NextApiRequest): void => {
+  const marked = req as NextApiRequest & { [ADMIN_USE_NOTED]?: true };
+  if (marked[ADMIN_USE_NOTED]) return;
+  marked[ADMIN_USE_NOTED] = true;
+  noteAdminTokenUse(measuredOf(req));
+};
+
+/** One count per request for a service call too: a route that resolves its caller twice logs once. */
+const noteServiceUseOnce = (req: NextApiRequest, log: () => void): void => {
+  const marked = req as NextApiRequest & { [SERVICE_USE_NOTED]?: true };
+  if (marked[SERVICE_USE_NOTED]) return;
+  marked[SERVICE_USE_NOTED] = true;
+  log();
+};
 
 const admitTokenFile = (req: NextApiRequest, response: TScopeResponse | undefined, kind: 'admin' | 'workspace'): boolean => {
   if (!fileSourced(req)) return true;
@@ -154,17 +174,20 @@ export const resolveCliScope = (req: NextApiRequest, opts: { response?: NextApiR
   if (looksLikeServiceToken(value)) {
     const service = resolveServiceToken(value);
     if (!service) {
-      // An unknown or revoked service token is a rejected token, as an unknown tab token is (S4 audit).
+      // An unknown or revoked service token is a rejected token, as an unknown tab token is (the session audit).
       getAuthSessionStore().record('token-rejected', { client: sessionClientOfRequest(req), detail: req.url?.split('?')[0] ?? null });
       return null;
     }
     const decision = serviceRouteDecision(service, req.method, req.url);
-    logServiceCall(service, decision);
+    noteServiceUseOnce(req, () => logServiceCall(service, decision));
     if (!decision.allowed) return refuse(response, serviceRefusalText(service, decision.measured));
-    return { type: 'service', name: service.name };
+    return { type: 'service', name: service.name, workspaces: service.workspaces ?? [] };
   }
 
-  if (verifyTokenValue(value)) return admitTokenFile(req, response, 'admin') ? { type: 'admin' } : null;
+  if (verifyTokenValue(value)) {
+    noteAdminUseOnce(req);
+    return admitTokenFile(req, response, 'admin') ? { type: 'admin' } : null;
+  }
 
   const tokens = readTokens();
   for (const [wsId, token] of Object.entries(tokens)) {

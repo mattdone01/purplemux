@@ -24,6 +24,13 @@ export interface ITabLocation {
 export const canAccessWorkspace = async (scope: TCliScope, workspaceId: string): Promise<boolean> =>
   (await accessDecision(scope, workspaceId)).ok;
 
+/**
+ * Read scope on a route of `WORKSPACE_BOUND_ROUTES` (token scoping, S6c): a service token reaches only the workspaces
+ * named at issue (`workspaces`), and no grant or peer widens it; every other caller has its read scope.
+ */
+export const canAccessBoundWorkspace = async (scope: TCliScope, workspaceId: string): Promise<boolean> =>
+  scope.type === 'service' ? scope.workspaces.includes(workspaceId) : canAccessWorkspace(scope, workspaceId);
+
 export const accessDecision = async (scope: TCliScope, workspaceId: string): Promise<{ ok: boolean; grant: IGrant | null }> => {
   // A service token reaches only the read routes it was issued for (`resolveCliScope`), and reads them fleet-wide.
   if (scope.type === 'admin' || scope.type === 'service') return { ok: true, grant: null };
@@ -151,7 +158,7 @@ export const authorizeWorkspace = async (
   req: NextApiRequest,
   res: NextApiResponse,
   workspaceId: string,
-  _opts: { grant?: 'allow' | 'refuse' } = {},
+  opts: { grant?: 'allow' | 'refuse'; bound?: true } = {},
 ): Promise<TCliScope | null> => {
   if (!READ_METHODS.includes(req.method ?? 'GET')) {
     return authorizeWorkspaceMutation(req, res, workspaceId);
@@ -161,7 +168,8 @@ export const authorizeWorkspace = async (
     res.status(403).json({ error: 'Forbidden', code: 'forbidden' });
     return null;
   }
-  if (!(await accessDecision(scope, workspaceId)).ok) {
+  const ok = opts.bound ? await canAccessBoundWorkspace(scope, workspaceId) : (await accessDecision(scope, workspaceId)).ok;
+  if (!ok) {
     res.status(403).json({ error: READ_OUT_OF_SCOPE, code: 'forbidden' });
     return null;
   }

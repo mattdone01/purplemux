@@ -1,8 +1,17 @@
 import { ClipboardAddon } from '@xterm/addon-clipboard';
-import type { ITerminalAddon } from '@xterm/xterm';
+import type { ITerminalAddon, ITheme } from '@xterm/xterm';
 import { copyPendingText } from '@/lib/clipboard';
 import { createProgramClipboardProvider, type IProgramClipboardDeps } from '@/lib/terminal-clipboard-policy';
 import { endsDrag, startsTmuxSelection, type IPointerPoint } from '@/lib/terminal-drag-copy';
+import {
+  cellAtPointer,
+  checkedSelectionText,
+  snapshotScreen,
+  type IBufferLike,
+  type ICellPoint,
+  type IScreenBox,
+  type TSelectionCheck,
+} from '@/lib/terminal-selection-verify';
 
 /**
  * Every clipboard path of the web terminal, in one place (clipboard writes need a user gesture):
@@ -11,6 +20,10 @@ import { endsDrag, startsTmuxSelection, type IPointerPoint } from '@/lib/termina
  *   writes the clipboard: it is refused, or shown in a sheet with a Copy button.
  * - Copy-on-select: tmux keeps a mouse selection in a pmuxsel buffer (src/config/tmux.conf). The
  *   copy starts inside the mouse-up that ended the drag, so the write follows the user's gesture.
+ * - Copy verifies the selection: the server's text is copied only if it is the text of the rows
+ *   shown between the press cell and the release cell (src/lib/terminal-selection-verify.ts), and
+ *   every character of it was visible, in the theme the terminal draws with.
+ *   Otherwise nothing is copied, and onCopyRefused gets what the check measured.
  *
  * `use-terminal.ts` calls this once per terminal and holds no clipboard write of its own.
  */
@@ -19,6 +32,10 @@ import { endsDrag, startsTmuxSelection, type IPointerPoint } from '@/lib/termina
 export interface IClipboardTerminal {
   loadAddon(addon: ITerminalAddon): void;
   readonly modes: { readonly mouseTrackingMode: string };
+  readonly cols: number;
+  readonly rows: number;
+  readonly buffer: { readonly active: IBufferLike };
+  readonly options: { readonly theme?: ITheme; readonly drawBoldTextInBrightColors?: boolean };
 }
 
 /** The mouse fields a press or a release needs. */
@@ -45,26 +62,45 @@ export interface ITerminalClipboardDeps extends IProgramClipboardDeps {
   requestSelection: () => (() => Promise<string>) | undefined;
   /** The drag copy reached the clipboard. */
   onCopied: () => void;
+  /** The box of the rendered cells (xterm.js's `.xterm-screen`), or null before it renders. */
+  screenBox: () => IScreenBox | null;
+  /** The server's text was not the selection on screen: nothing was copied. Called once per drag. */
+  onCopyRefused: (check: Extract<TSelectionCheck, { ok: false }>) => void;
 }
 
 /** Loads the OSC 52 policy and the drag-copy listeners; returns the function that removes the listeners. */
 export const attachTerminalClipboard = (terminal: IClipboardTerminal, deps: ITerminalClipboardDeps): (() => void) => {
   terminal.loadAddon(new ClipboardAddon(undefined, createProgramClipboardProvider(deps)));
 
-  let press: IPointerPoint | null = null;
+  const cellOf = (event: IMouseLike): ICellPoint | null => {
+    const box = deps.screenBox();
+    return box ? cellAtPointer(box, terminal.cols, terminal.rows, event.clientX, event.clientY) : null;
+  };
+
+  let press: { point: IPointerPoint; cell: ICellPoint | null } | null = null;
   const onDown = (event: IMouseLike) => {
     press = null;
     if (!startsTmuxSelection(event, terminal.modes.mouseTrackingMode !== 'none')) return;
-    press = { x: event.clientX, y: event.clientY };
+    press = { point: { x: event.clientX, y: event.clientY }, cell: cellOf(event) };
     deps.onSelectionArm();
   };
   const onUp = (event: IMouseLike) => {
     const start = press;
     press = null;
     const request = deps.requestSelection();
-    if (!start || !request || !endsDrag(start, { x: event.clientX, y: event.clientY }, event.button)) return;
+    if (!start || !request || !endsDrag(start.point, { x: event.clientX, y: event.clientY }, event.button)) return;
+    const release = cellOf(event);
+    // No cells, no check: nothing is copied.
+    if (!start.cell || !release) return;
+    // The rows as shown now, before tmux ends its copy mode and draws the pane again.
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, {
+      theme: terminal.options.theme ?? {},
+      // xterm.js's default is on.
+      drawBoldTextInBrightColors: terminal.options.drawBoldTextInBrightColors ?? true,
+    });
+    const text = checkedSelectionText(request(), screen, start.cell, release, deps.onCopyRefused);
     // No await before this call: the clipboard write must start inside the mouse-up.
-    void copyPendingText(request()).then((ok) => {
+    void copyPendingText(text).then((ok) => {
       if (ok) deps.onCopied();
     });
   };

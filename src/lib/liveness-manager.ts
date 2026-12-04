@@ -3,8 +3,8 @@
 // registrations are how the watchdog tells them apart.
 import { execFile } from '@/lib/child-process';
 import { readFileSync } from 'fs';
-import fs from 'fs/promises';
 import { createLogger } from '@/lib/logger';
+import { openJobFile } from '@/lib/job-file-policy';
 import {
   readAllLiveness,
   upsertProbe,
@@ -570,13 +570,17 @@ export const isPidAliveReal = (pid: number, procState: (pid: number) => string |
   return state !== 'Z' && state !== 'X';
 };
 
-const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
+/** The tail of a job's stderr or exit-code file (exported for the S10 tests), judged on the opened descriptor. */
+export const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
   try {
-    const handle = await fs.open(file, 'r');
+    // S10: a caller named this file. `openJobFile` refuses the denied folders and, with an agent user, a file the agent
+    // does not own; it judges the OPENED descriptor, so a link or a swapped folder after the registration is refused.
+    const opened = await openJobFile(file);
+    if (!opened) return null;
+    const { handle, stat } = opened;
     try {
-      const { size } = await handle.stat();
-      const start = Math.max(0, size - maxBytes);
-      const length = size - start;
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = stat.size - start;
       if (length === 0) return '';
       const buf = Buffer.alloc(length);
       await handle.read(buf, 0, length, start);

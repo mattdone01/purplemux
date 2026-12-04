@@ -6,6 +6,9 @@ import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { describeRemoteFailure, isSshFailure, runSsh, runSshBuffer, shQuote } from '@/lib/remote-host';
 import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoint';
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
+import { randomBytes } from 'crypto';
+import { createChecked, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
+import { handoffRefusal, isHandoffDescriptorAllowed, isLocalHandoffAllowed } from '@/lib/handoff-path';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -81,9 +84,23 @@ const unreachable = (host: string, err: unknown): SeatHostUnreachable =>
   new SeatHostUnreachable(`remote host ${host} did not answer over ssh (${describeRemoteFailure(err)})`);
 
 export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
-  /** The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. */
-  const readFile = async (host: string | null, file: string): Promise<string> => {
-    if (!host) return decode(await fs.readFile(file));
+  /**
+   * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. On this host
+   * the file is opened through `openChecked` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
+   * be a regular file that `isHandoffDescriptorAllowed` (the roots, the denied folders and the owner rule of a job file),
+   * so a link or a swapped folder never brings another file's text into the seat.
+   */
+  const readFile = async (host: string | null, file: string, roots: readonly string[]): Promise<string> => {
+    if (!host) {
+      const { handle } = await openChecked(file, (realPath, stat) => isHandoffDescriptorAllowed(realPath, stat, roots), roots[0] ?? '');
+      try {
+        return decode(await handle.readFile());
+      } finally {
+        await handle.close();
+      }
+    }
+    // A remote file is judged on its normalized path: the server cannot resolve links on the other host.
+    if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
     let bytes: Buffer;
     try {
       // One byte past the cap tells a file that is too long from one that fits, and never fills the buffer.
@@ -98,15 +115,32 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
     return decode(bytes);
   };
 
-  /** Written whole or not at all: a temporary file beside it, then a rename. */
-  const writeFile = async (host: string | null, file: string, content: string): Promise<void> => {
+  /**
+   * Written whole or not at all: a temporary file beside it, then a rename. On this host the file must pass
+   * `isLocalHandoffAllowed` on real paths before the folder is made (S10 review r1 F1). The temporary file has a random
+   * name and is made with `createChecked` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass the same rule
+   * before a byte is written (r2 B). The rename replaces a link in the last part, never follows it.
+   */
+  const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const temporary = `${file}.tmp.${process.pid}`;
-      await fs.writeFile(temporary, content, { mode: 0o600 });
+      const folder = path.dirname(file);
+      const realTarget = path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file));
+      if (!path.isAbsolute(file) || !(await isLocalHandoffAllowed(realTarget, roots))) throw new PathConfinementError('outside-root', roots[0] ?? '');
+      await fs.mkdir(folder, { recursive: true });
+      const temporary = path.join(/* turbopackIgnore: true */ folder, `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
+      const handle = await createChecked(temporary, (realPath) => isLocalHandoffAllowed(realPath, roots), roots[0] ?? '');
+      try {
+        await handle.writeFile(content);
+      } catch (err) {
+        await handle.close();
+        await fs.unlink(temporary).catch(() => undefined);
+        throw err;
+      }
+      await handle.close();
       await fs.rename(temporary, file);
       return;
     }
+    if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
     const target = shQuote(file);
     try {
       await deps.runSsh(host, `umask 077; mkdir -p -- "$(dirname -- ${target})" && cat > ${target}.tmp.$$ && mv -f -- ${target}.tmp.$$ ${target}`,
@@ -133,18 +167,20 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
    * The checkpoint as a plain file beside the handoff and, with `restoreHandoff`, the handoff written back when it is
    * missing or differs from the checkpoint's. Answers whether the handoff was written.
    */
-  const placeCheckpoint = async (host: string | null, checkpoint: IRotationCheckpoint, restoreHandoff: boolean): Promise<{ restored: boolean }> => {
-    await writeFile(host, checkpointCopyPath(checkpoint.handoffPath), `${JSON.stringify(checkpoint, null, 2)}\n`);
+  const placeCheckpoint = async (
+    host: string | null, checkpoint: IRotationCheckpoint, restoreHandoff: boolean, roots: readonly string[],
+  ): Promise<{ restored: boolean }> => {
+    await writeFile(host, checkpointCopyPath(checkpoint.handoffPath), `${JSON.stringify(checkpoint, null, 2)}\n`, roots);
     if (!restoreHandoff) return { restored: false };
     let current: string | null;
     try {
-      current = await readFile(host, checkpoint.handoffPath);
+      current = await readFile(host, checkpoint.handoffPath, roots);
     } catch (err) {
       if (err instanceof SeatHostUnreachable) throw err;
       current = null;
     }
     if (current !== null && sha256(current) === checkpoint.handoffDigest) return { restored: false };
-    await writeFile(host, checkpoint.handoffPath, checkpoint.handoffText);
+    await writeFile(host, checkpoint.handoffPath, checkpoint.handoffText, roots);
     return { restored: true };
   };
 

@@ -10,6 +10,7 @@ import type { ITerminalThemeColors } from "@/lib/terminal-themes";
 import { createMultilineUrlLinkProvider } from "@/lib/multiline-url-link-provider";
 import { PROGRAM_CLIPBOARD_MAX_CHARS, readProgramClipboardPrompt } from "@/lib/terminal-clipboard-policy";
 import { attachTerminalClipboard } from "@/lib/terminal-clipboard-wiring";
+import { notifyCopyRefused } from "@/lib/terminal-copy-refused";
 import useProgramClipboardStore from "@/hooks/use-program-clipboard-store";
 import { DEFAULT_LINE_HEIGHT } from "@/lib/terminal-line-height";
 import isElectron from "@/hooks/use-is-electron";
@@ -215,7 +216,9 @@ const useTerminal = ({
       terminal.unicode.activeVersion = "11";
 
       // Clipboard writes need a user gesture: a program's OSC 52 never writes the clipboard, and a
-      // drag copy starts inside its mouse-up. Every clipboard path is in terminal-clipboard-wiring.ts.
+      // drag copy starts inside its mouse-up. Copy verifies the selection: the server's text must be
+      // the text of the rows shown between the two pointer cells. Every clipboard path is in
+      // terminal-clipboard-wiring.ts.
       cleanupClipboard = attachTerminalClipboard(terminal, {
         container: containerNode,
         window,
@@ -228,6 +231,13 @@ const useTerminal = ({
         onSelectionArm: () => callbacksRef.current.onSelectionArm?.(),
         requestSelection: () => callbacksRef.current.requestSelection,
         onCopied: () => toast.success(callbacksRef.current.t('copyPaneSuccess'), { id: COPY_TOAST_ID, duration: 1500 }),
+        screenBox: () => containerNode.querySelector('.xterm-screen')?.getBoundingClientRect() ?? null,
+        onCopyRefused: (check) =>
+          notifyCopyRefused(check, {
+            t: (key) => callbacksRef.current.t(key),
+            toastError: (message, options) => toast.error(message, options),
+            toastId: COPY_TOAST_ID,
+          }),
       });
 
       terminal.open(containerNode);

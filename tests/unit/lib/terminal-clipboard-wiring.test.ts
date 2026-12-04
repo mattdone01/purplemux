@@ -39,11 +39,52 @@ const target = () => {
   return { value, fire, count };
 };
 
+/** 20 columns of 10 px and 6 rows of 20 px, at the page origin: a pointer at x=10 is column 0, x=60 column 5. */
+const COLS = 20;
+const ROWS = 6;
+const BOX = { left: 0, top: 0, width: 200, height: 120 };
+
+/**
+ * An xterm.js buffer that shows [rows] (ASCII only), at viewport 0, in default colours, except the columns in
+ * [styles]: 'concealed' (SGR 8), 'boldRedOnRed' (bold, palette red on palette red) or 'rgb101010' (true colour
+ * #101010 on the default background).
+ */
+type TCellStyle = 'concealed' | 'boldRedOnRed' | 'rgb101010';
+const P16 = 0x1000000;
+const RGB = 0x3000000;
+const bufferOf = (rows: string[], styles: Record<number, TCellStyle> = {}) => ({
+  viewportY: 0,
+  getLine: (y: number) => {
+    const text = rows[y] ?? '';
+    return {
+      getCell: (x: number) => {
+        const style = styles[x];
+        const red = style === 'boldRedOnRed';
+        return {
+          getChars: () => text[x] ?? '',
+          getWidth: () => 1,
+          isInvisible: () => (style === 'concealed' ? 1 : 0),
+          isInverse: () => 0,
+          isBold: () => (red ? 1 : 0),
+          getFgColorMode: () => (red ? P16 : style === 'rgb101010' ? RGB : 0),
+          getFgColor: () => (red ? 1 : style === 'rgb101010' ? 0x101010 : -1),
+          getBgColorMode: () => (red ? P16 : 0),
+          getBgColor: () => (red ? 1 : -1),
+        };
+      },
+    };
+  },
+});
+
 /** The part of xterm.js the addon and the drag listeners use; OSC 52 reaches the addon's handler. */
 const fakeTerminal = (mouseTrackingMode = 'drag') => {
   let osc: ((data: string) => boolean | Promise<boolean>) | null = null;
   const terminal = {
     modes: { mouseTrackingMode },
+    cols: COLS,
+    rows: ROWS,
+    buffer: { active: bufferOf(['hello world foo bar']) },
+    options: { theme: { foreground: '#e0e0e0', background: '#101010' } },
     parser: {
       registerOscHandler: (code: number, handler: (data: string) => boolean | Promise<boolean>) => {
         expect(code).toBe(52);
@@ -74,7 +115,14 @@ const clipboard = {
   readText: vi.fn(async () => 'clipboard text'),
 };
 
-const setup = (opts: { promptAllowed?: boolean; mouseTrackingMode?: string; selection?: () => Promise<string> } = {}) => {
+interface ISetup {
+  promptAllowed?: boolean;
+  mouseTrackingMode?: string;
+  selection?: () => Promise<string>;
+  screenBox?: typeof BOX | null;
+}
+
+const setup = (opts: ISetup = {}) => {
   const container = target();
   const win = target();
   const { terminal, osc } = fakeTerminal(opts.mouseTrackingMode);
@@ -89,8 +137,10 @@ const setup = (opts: { promptAllowed?: boolean; mouseTrackingMode?: string; sele
     },
     notify: (outcome) => events.push(`notice:${outcome}`),
     onSelectionArm: () => events.push('arm'),
-    requestSelection: () => opts.selection ?? (async () => 'selected text'),
+    requestSelection: () => opts.selection ?? (async () => 'hello'),
     onCopied: () => events.push('copied'),
+    screenBox: () => (opts.screenBox === undefined ? BOX : opts.screenBox),
+    onCopyRefused: (check) => events.push(`refused:${check.reason}`),
   };
   const dispose = attachTerminalClipboard(terminal, deps);
   return { container, win, osc, events, dispose, terminal };
@@ -141,7 +191,7 @@ describe('the drag copy writes only inside the mouse-up of a drag', () => {
     // Synchronous: the write call is made inside the mouse-up handler, not after a later await.
     expect(clipboard.write).toHaveBeenCalledTimes(1);
     const [item] = clipboard.write.mock.calls[0][0] as FakeClipboardItem[];
-    expect(await (await item.items['text/plain']).text()).toBe('selected text');
+    expect(await (await item.items['text/plain']).text()).toBe('hello');
     await vi.waitFor(() => expect(events).toEqual(['arm', 'copied']));
   });
 
@@ -197,6 +247,81 @@ describe('the drag copy writes only inside the mouse-up of a drag', () => {
   });
 });
 
+describe('copy verifies the selection: the server text must be the text shown between the two cells', () => {
+  const drag = (ctx: ReturnType<typeof setup>) => {
+    ctx.container.fire('mousedown', { clientX: 10, clientY: 10 });
+    ctx.win.fire('mouseup', { clientX: 60, clientY: 10 });
+  };
+
+  it('a reply that is not the selection on screen copies nothing, with one refusal', async () => {
+    const ctx = setup({ selection: async () => 'other text' });
+    drag(ctx);
+    // The write starts inside the mouse-up, with a text that never arrives: the browser keeps the clipboard.
+    expect(clipboard.write).toHaveBeenCalledTimes(1);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    expect(ctx.events).toEqual(['arm', 'refused:char']);
+  });
+
+  it('the check reads the rows shown at the mouse-up, not the rows when the reply comes', async () => {
+    let answer!: (text: string) => void;
+    const ctx = setup({ selection: () => new Promise((resolve) => { answer = resolve; }) });
+    drag(ctx);
+    // The pane is drawn again after the copy, with other rows.
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['other text']);
+    answer('other');
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(ctx.events).toEqual(['arm', 'refused:char']);
+  });
+
+  it('a drag over concealed text copies nothing, with one refusal', async () => {
+    // The drag covers columns 0-4, "hello"; "el" is concealed, so the user saw "h  lo".
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'concealed', 2: 'concealed' });
+    drag(ctx);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
+  });
+
+  it('reads the bold-colour option as xterm.js does: unset means bold red on red is drawn bright, and copies', async () => {
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'boldRedOnRed', 2: 'boldRedOnRed' });
+    drag(ctx);
+    await vi.waitFor(() => expect(ctx.events).toEqual(['arm', 'copied']));
+  });
+
+  it('with the bold-colour option off, bold red on red is drawn red on red: nothing is copied, one refusal', async () => {
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.options as { drawBoldTextInBrightColors?: boolean }).drawBoldTextInBrightColors = false;
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'boldRedOnRed', 2: 'boldRedOnRed' });
+    drag(ctx);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
+  });
+
+  it("judges colours with the terminal's own theme: #101010 text hides on a #101010 background only", async () => {
+    const hidden = setup({ selection: async () => 'hello' });
+    (hidden.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
+    drag(hidden);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(hidden.events).toEqual(['arm', 'refused:hidden-text']);
+
+    const shown = setup({ selection: async () => 'hello' });
+    (shown.terminal.options as { theme?: object }).theme = { foreground: '#e0e0e0', background: '#202020' };
+    (shown.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
+    drag(shown);
+    await vi.waitFor(() => expect(shown.events).toEqual(['arm', 'copied']));
+  });
+
+  it('with no rendered screen to measure, nothing is copied', () => {
+    const ctx = setup({ screenBox: null });
+    drag(ctx);
+    expect(writes()).toBe(0);
+    expect(ctx.events).toEqual(['arm']);
+  });
+});
+
 describe('structure: the clipboard paths stay in the named helpers', () => {
   const root = path.resolve(__dirname, '../../..');
   const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
@@ -213,6 +338,16 @@ describe('structure: the clipboard paths stay in the named helpers', () => {
     expect(hook).not.toMatch(RAW_WRITE);
     expect(hook).not.toMatch(/copyToClipboard|copyPendingText|ClipboardAddon|addEventListener\('mouse(down|up)'/);
     expect(hook.match(/attachTerminalClipboard\(/g)).toHaveLength(1);
+  });
+
+  it('the copy-refused notice writes nothing; use-terminal.ts hands it toast.error and COPY_TOAST_ID', () => {
+    const notice = read('src/lib/terminal-copy-refused.ts');
+    expect(notice).not.toMatch(RAW_WRITE);
+    expect(notice).not.toMatch(/copyToClipboard|copyPendingText/);
+    expect(notice).toMatch(/notice\.t\('copySelectionMismatch'\)/);
+    expect(read('src/hooks/use-terminal.ts')).toMatch(
+      /onCopyRefused: \(check\) =>\s+notifyCopyRefused\(check, \{\s+t: \(key\) => callbacksRef\.current\.t\(key\),\s+toastError: \(message, options\) => toast\.error\(message, options\),\s+toastId: COPY_TOAST_ID,/,
+    );
   });
 
   it('the program clipboard dialog writes only through copyToClipboard, after the store confirms', () => {

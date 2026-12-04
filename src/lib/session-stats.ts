@@ -5,6 +5,7 @@ import { existsSync } from 'fs';
 import { createLogger } from '@/lib/logger';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import type { ISessionStats } from '@/types/timeline';
+import { segment } from '@/lib/confine';
 
 const log = createLogger('session-stats');
 
@@ -14,8 +15,8 @@ const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 const isValidSessionId = (id: string): boolean => SESSION_ID_RE.test(id);
 
-const statsFilePath = (sessionId: string): string =>
-  path.join(SESSION_STATS_DIR, `${sessionId}.json`);
+export const statsFilePath = (sessionId: string): string =>
+  path.join(SESSION_STATS_DIR, segment(`${sessionId}.json`));
 
 export const extractSessionIdFromJsonlPath = (jsonlPath: string): string | null => {
   const base = path.basename(jsonlPath, '.jsonl');

@@ -1,0 +1,7 @@
+# The shape of a service-token manifest (token scoping): one row per token that a timer or a tool outside a tab
+# presents. A deployment keeps its own manifest; this file holds one example row. Each row is issued once with:
+#   purplemux service-token issue NAME --routes ROUTES [--workspaces WORKSPACES] --out FILE
+# routes are ids of SERVICE_ROUTES (src/lib/service-token.ts). workspaces names the workspaces a row's bound routes
+# reach (WORKSPACE_BOUND_ROUTES: the standup report and the one-workspace reads), and is - on every other row. FILE is under the consumer's own home; ~ is that user's.
+# name	routes	workspaces	file	consumer
+example-board	workspaces,tabs,board	-	~/.config/purplemux/svc-example-board.token	a board timer outside any tab

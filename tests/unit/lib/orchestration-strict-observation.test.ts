@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const fixture = vi.hoisted(() => ({ output: '', failure: null as unknown, read: vi.fn() }));
-vi.mock('child_process', () => ({ execFile: (_bin: string, _args: string[], _opts: unknown, callback: (error: unknown, result: { stdout: string; stderr: string }) => void) => callback(fixture.failure, { stdout: fixture.output, stderr: '' }) }));
-// promisify(execFile) needs the native custom signature; this stub supplies the same object shape.
+// Node's execFile contract: the callback gets (error, stdout, stderr), and the call returns the child (its stdin is ended).
+vi.mock('child_process', () => ({
+  execFile: (_bin: string, _args: string[], _opts: unknown, callback: (error: unknown, stdout: string, stderr: string) => void) => {
+    const failure = fixture.failure as { stderr?: string } | null;
+    callback(failure, failure ? '' : fixture.output, failure?.stderr ?? '');
+    return { stdin: { on: () => {}, end: () => {} } };
+  },
+}));
 vi.mock('fs/promises', () => ({ default: { readFile: fixture.read } }));
 vi.mock('@/lib/platform', () => ({ isLinux: true }));
 import { observeProviderProcess } from '@/lib/process-utils';

@@ -152,4 +152,27 @@ describe('findLatestCodexSessionForCwd', () => {
     expect(session?.sessionId).toBe(sessionId);
     expect(session?.jsonlPath).toBe(jsonlPath);
   });
+
+  it('reads a rollout only inside the sessions root: a link out of it is skipped (S10)', async () => {
+    const sessionsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-link-'));
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-outside-'));
+    const dayDir = path.join(sessionsRoot, '2026', '05', '02');
+    await fs.mkdir(dayDir, { recursive: true });
+    const projectCwd = '/tmp/project-link';
+    const meta = (id: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: projectCwd } }) + '\n';
+    const insidePath = path.join(dayDir, 'rollout-inside.jsonl');
+    await fs.writeFile(insidePath, meta('55555555-5555-4555-8555-555555555555'));
+    const outsidePath = path.join(outsideDir, 'rollout-outside.jsonl');
+    await fs.writeFile(outsidePath, meta('66666666-6666-4666-8666-666666666666'));
+    const linkPath = path.join(dayDir, 'rollout-link.jsonl');
+    await fs.symlink(outsidePath, linkPath);
+    await fs.utimes(insidePath, new Date('2026-05-02T01:00:00.000Z'), new Date('2026-05-02T01:00:00.000Z'));
+    await fs.utimes(outsidePath, new Date('2026-05-02T02:00:00.000Z'), new Date('2026-05-02T02:00:00.000Z'));
+
+    const options = { sessionsRoot, daysBack: 1, now: new Date('2026-05-02T12:00:00.000Z') };
+    const session = await findLatestCodexSessionForCwd(projectCwd, options);
+
+    expect(session?.jsonlPath).toBe(insidePath);
+    expect(await findCodexSessionById('66666666-6666-4666-8666-666666666666', options)).toBeNull();
+  });
 });

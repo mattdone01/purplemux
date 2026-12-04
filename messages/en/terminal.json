@@ -172,5 +172,6 @@
   "programClipboardCancel": "Cancel",
   "programClipboardBlocked": "A program in a pane asked to copy text. Blocked. To be asked each time, turn on Settings › Terminal › Clipboard requests from programs.",
   "programClipboardTooLarge": "A program asked to copy more than {max, number} characters. Blocked.",
-  "programClipboardFailed": "Could not copy to the clipboard"
+  "programClipboardFailed": "Could not copy to the clipboard",
+  "copySelectionMismatch": "Not copied: the copied text did not match the selection on screen."
 }

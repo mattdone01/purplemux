@@ -193,7 +193,8 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
   it('a local session keeps the exact local argv', async () => {
     const { capturePaneContentAnsi } = await import('@/lib/tmux');
     await capturePaneContentAnsi(LOCAL);
-    expect(calls.list).toEqual([{ cmd: 'tmux', args: ['-L', 'purple', 'capture-pane', '-p', '-e', '-J', '-t', LOCAL] }]);
+    // The agent side ends every exec's stdin; with no input it is closed empty (S5a).
+    expect(calls.list).toEqual([{ cmd: 'tmux', args: ['-L', 'purple', 'capture-pane', '-p', '-e', '-J', '-t', LOCAL], input: '' }]);
   });
 
   it('a remote capture runs the same tmux arguments on the remote socket, BatchMode, never an option as host', async () => {

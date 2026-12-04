@@ -68,7 +68,7 @@ A second defect sat in front of the CLI. The installed entry point, `bin/purplem
 | 3 | refused by state (`tab send`, ADR-0050) | `message-queue-full`: 20 messages already wait in the inbox for the target Claude tab; nothing was queued | after one is delivered, or with `--supersede KEY` |
 | 5 | not ready (`note point`, G7) | `note-point-not-ready`: the target orchestrator shows a prompt, an option list or text in its composer, is halted by a usage limit or is in the needs-input or startup-prompt state, or its dispatch policy refused; nothing was typed and no bound was spent | yes, bounded |
 | 3 | refused (token scoping) | `no-token`: the CLI found no `PMUX_TAB_TOKEN`, `--token-file` or `PMUX_TOKEN`, and no token file on disk; nothing was sent; `service-token-exists`: a live service token has that name | inside a purplemux tab, or with a service token (`--token-file`); for an issue, after a revoke or with `--replace` |
-| 2 | usage error (token scoping) | `service-token-invalid`: the name is not 2..32 of a-z, 0-9 and -, or a route is not on the service route list | fix the command |
+| 2 | usage error (token scoping) | `service-token-invalid`: the name is not 2..32 of a-z, 0-9 and -, or a route is not on the service route list; `token-file-mode`: the `--token-file` file has a group or other bit (it must be 0600 or 0400); it was not read and nothing was sent | fix the command (`chmod 600` the token file) |
 | 7 | not found (token scoping) | `service-token-not-found`: no live service token has that name | — |
 
 3. stderr names the code and its class, e.g. `error: tab-not-found (permanent — the tab is closed; do not retry) — Tab not found`. A `readiness-timeout` names the waited milliseconds.

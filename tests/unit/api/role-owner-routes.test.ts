@@ -7,7 +7,7 @@ import { ROLES, type TRole } from '@/lib/role-holders';
 import { GRANTABLE_KEYS } from '@/lib/role-grant';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
 
-// Token scoping, design R2-D6 (F8): a role granted to one tab works for every agent on the host, so no tab role
+// Token scoping: a role granted to one tab works for every agent on the host, so no tab role
 // carries an owner-level power. For every role, a launch-verified tab that really holds it (each role read from its
 // own source) calls the owner-level routes with its own tab token, and each call is refused and writes nothing.
 
@@ -54,7 +54,7 @@ const routes = async () => ({
   leaseAcquire: (await import('@/pages/api/cli/leases/acquire')).default,
 });
 
-describe('no tab role reaches an owner-level route (R2-D6, F8)', () => {
+describe('no tab role reaches an owner-level route', () => {
   let token: string;
   let workerToken: string;
 
