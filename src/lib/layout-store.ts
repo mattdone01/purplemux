@@ -8,7 +8,7 @@ import { broadcastSync } from '@/lib/sync-server';
 import { isAgentPanelType as isAgentPanel, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { recordSessionTab } from '@/lib/spend/session-tabs-store';
 import { createLogger } from '@/lib/logger';
-import { emitTabClosing, hasKnownTabs, observeLayoutTabs, observeWorkspaceRemoved } from '@/lib/tab-lifecycle';
+import { emitTabClosing, hasKnownTabs, isSessionRestarting, observeLayoutTabs, observeWorkspaceRemoved } from '@/lib/tab-lifecycle';
 import { findTabIdBySession, revokeTabToken } from '@/lib/tab-token';
 import { forgetSessionHost, registerSessionHost, sessionHostOf } from '@/lib/session-host';
 import { RemoteHostError } from '@/lib/remote-host';
@@ -253,8 +253,10 @@ export const crossCheckLayout = async (
       if (!tmuxSet.has(tab.sessionName) && isAgentPanelType(tab.panelType)) {
         const cwd = tab.cwd || defaultCwd;
         // The list is a snapshot: under the session's create gate the presence is read again, so a boot resume or a
-        // revive that made the session since is not followed by a second create (later_resume_revive_race).
+        // revive that made the session since is not followed by a second create (later_resume_revive_race). A session an
+        // open restart holds is the restart's to revive (#163 r1 L1).
         const created = await withSessionCreateGate(tab.sessionName, async () => {
+          if (isSessionRestarting(tab.sessionName)) return false;
           if ((await sessionPresence(tab.sessionName)) !== 'absent') return false;
           log.debug(`crossCheck: agent tab session recreated: ${tab.sessionName} (cwd: ${cwd})`);
           await createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id });

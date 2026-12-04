@@ -6,24 +6,31 @@ import { bindings, memberUses, type IValueSpec } from './member-scan';
 
 // later_resume_revive_race: a create of an existing tab's session (a revive) reads the presence and creates under the
 // session's create gate (`withSessionCreateGate`), or two revive paths at once make the session twice. A create of a
-// new session name cannot race a revive. Each call site of `createSession` is listed here as one or the other; a new
-// call site fails until it is listed, and a revive outside the gate fails.
+// new session name cannot race a revive. Each call site of `createSession` is listed here as one or the other, with its
+// count of uses; a new call site or a new use fails until it is listed. A revive's create must sit in the gate's work,
+// after a presence read in that same work (#163 r1 L2): a read outside the gate is stale by the time of the create.
 
 const ROOT = path.resolve(__dirname, '../../..');
 const SRC = path.join(ROOT, 'src');
 
-/** `<file> <enclosing function>` of each createSession call: 'revive' runs under the gate; 'fresh' makes a new name. */
-const SITES: Record<string, 'revive' | 'fresh'> = {
-  'src/lib/auto-resume.ts presenceThenCreate': 'revive',
-  'src/lib/layout-store.ts crossCheckLayout': 'revive',
-  'src/lib/layout-store.ts restartTabSessionUnguarded': 'revive',
-  'src/lib/layout-store.ts createDefaultLayout': 'fresh',
-  'src/lib/layout-store.ts getLayout': 'fresh',
-  'src/lib/layout-store.ts createPane': 'fresh',
-  'src/lib/layout-store.ts addTabToPane': 'fresh',
-  'src/lib/layout-store.ts splitPaneInLayout': 'fresh',
-  'src/lib/terminal-server.ts handleConnection': 'fresh',
+/**
+ * `<file> <enclosing function>` of each createSession use, with its count: a 'revive' reads the presence and creates in
+ * the gate's work; a 'fresh' makes a new name.
+ */
+const SITES: Record<string, { kind: 'revive' | 'fresh'; uses: number }> = {
+  'src/lib/auto-resume.ts presenceThenCreate': { kind: 'revive', uses: 1 },
+  'src/lib/layout-store.ts crossCheckLayout': { kind: 'revive', uses: 1 },
+  'src/lib/layout-store.ts restartTabSessionUnguarded': { kind: 'revive', uses: 2 }, // a ternary: trustCwd or not
+  'src/lib/layout-store.ts createDefaultLayout': { kind: 'fresh', uses: 1 },
+  'src/lib/layout-store.ts getLayout': { kind: 'fresh', uses: 1 },
+  'src/lib/layout-store.ts createPane': { kind: 'fresh', uses: 1 },
+  'src/lib/layout-store.ts addTabToPane': { kind: 'fresh', uses: 2 }, // a ternary: trustCwd or not
+  'src/lib/layout-store.ts splitPaneInLayout': { kind: 'fresh', uses: 1 },
+  'src/lib/terminal-server.ts handleConnection': { kind: 'fresh', uses: 1 },
 };
+
+/** The tmux reads that say whether a session is there: a revive reads one of them in the gate's work, before its create. */
+const PRESENCE_READS = new Set(['sessionPresence', 'hasSessionOrUnreachable']);
 
 // './tmux': a module beside tmux.ts imports it by path (terminal-server.ts).
 const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux' || specifier === './tmux', inner: new Set(['default']) };
@@ -49,46 +56,85 @@ const enclosingName = (node: ts.Node): string => {
   return '(module)';
 };
 
-/** Whether `node` runs inside the work of a `withSessionCreateGate(...)` call. */
-const gated = (node: ts.Node): boolean => {
-  for (let at: ts.Node | undefined = node.parent; at; at = at.parent) {
-    if (ts.isCallExpression(at) && ts.isIdentifier(at.expression) && at.expression.text === 'withSessionCreateGate') return true;
+/** The work (the second argument) of the nearest `withSessionCreateGate(name, work)` call `node` runs inside, or null. */
+const gateWork = (node: ts.Node): ts.Node | null => {
+  for (let at: ts.Node = node; at.parent; at = at.parent) {
+    const up = at.parent;
+    if (ts.isCallExpression(up) && ts.isIdentifier(up.expression) && up.expression.text === 'withSessionCreateGate') {
+      return up.arguments[1] === at ? at : null;
+    }
   }
-  return false;
+  return null;
 };
 
-/** Each createSession use in `sf`: `<file> <function>`, and whether it is gated. */
-const createSites = (sf: ts.SourceFile): Array<{ site: string; gated: boolean }> => {
+interface ICreateSite { site: string; gated: boolean; presenceFirst: boolean }
+
+/**
+ * Each createSession use in `sf`: `<file> <function>`, whether it runs in a gate's work, and whether a presence read in
+ * that same work comes before it.
+ */
+const createSites = (sf: ts.SourceFile): ICreateSite[] => {
   const b = bindings(sf, TMUX);
   if (b.modules.length === 0) return [];
-  const found: Array<{ site: string; gated: boolean }> = [];
+  const reads: ts.Node[] = [];
+  memberUses(sf, b, PRESENCE_READS, (node) => { reads.push(node); return ''; });
+  const found: ICreateSite[] = [];
   memberUses(sf, b, new Set(['createSession']), (node) => {
-    found.push({ site: `${sf.fileName} ${enclosingName(node)}`, gated: gated(node) });
+    const work = gateWork(node);
+    const presenceFirst = work !== null && reads.some((read) =>
+      read.getStart(sf) >= work.getStart(sf) && read.getEnd() <= work.getEnd() && read.getStart(sf) < node.getStart(sf));
+    found.push({ site: `${sf.fileName} ${enclosingName(node)}`, gated: work !== null, presenceFirst });
     return '';
   });
   return found;
 };
+
+const countBySite = (sites: ICreateSite[]): Record<string, number> =>
+  sites.reduce<Record<string, number>>((counts, { site }) => ({ ...counts, [site]: (counts[site] ?? 0) + 1 }), {});
 
 const allSites = () => sourcesUnder(SRC)
   .filter((file) => path.relative(ROOT, file) !== 'src/lib/tmux.ts')
   .flatMap((file) => createSites(parse(path.relative(ROOT, file), fs.readFileSync(file, 'utf-8'))));
 
 describe('session create sites (later_resume_revive_race)', () => {
-  it('every createSession call site is listed', () => {
-    expect([...new Set(allSites().map((s) => s.site))].sort()).toEqual(Object.keys(SITES).sort());
+  it('every createSession call site is listed, with its count of uses', () => {
+    expect(countBySite(allSites())).toEqual(Object.fromEntries(Object.entries(SITES).map(([site, { uses }]) => [site, uses])));
   }, 120_000);
 
-  it('every revive creates under the create gate', () => {
-    expect(allSites().filter((s) => SITES[s.site] === 'revive' && !s.gated).map((s) => s.site)).toEqual([]);
+  it('every revive reads the presence and creates in the create gate\'s work, the read first', () => {
+    const revives = allSites().filter((s) => SITES[s.site]?.kind === 'revive');
+    expect(revives).toHaveLength(Object.values(SITES).filter((s) => s.kind === 'revive').reduce((sum, s) => sum + s.uses, 0));
+    expect(revives.filter((s) => !s.gated || !s.presenceFirst)).toEqual([]);
   }, 120_000);
 
-  it('the scan sees a gated and an ungated create', () => {
+  it('the scan tells a gated read-then-create from each way to miss it', () => {
     const sites = createSites(parse('src/x.ts', [
-      "import { createSession } from '@/lib/tmux';",
+      "import { createSession, sessionPresence, hasSessionOrUnreachable } from '@/lib/tmux';",
       "import { withSessionCreateGate } from '@/lib/session-create-gate';",
-      "export const revive = () => withSessionCreateGate('s', async () => { await createSession('s', 80, 24); });",
-      "export const loose = async () => { await createSession('s', 80, 24); };",
+      "export const revive = () => withSessionCreateGate('s', async () => { if (await sessionPresence('s') === 'absent') await createSession('s', 80, 24); });",
+      "export const reviveHas = () => withSessionCreateGate('s', async () => { if (!(await hasSessionOrUnreachable('s'))) await createSession('s', 80, 24); });",
+      "export const noRead = () => withSessionCreateGate('s', async () => { await createSession('s', 80, 24); });",
+      "export const readAfter = () => withSessionCreateGate('s', async () => { await createSession('s', 80, 24); await sessionPresence('s'); });",
+      "export const readOutside = async () => { const p = await sessionPresence('s'); await withSessionCreateGate('s', async () => { if (p === 'absent') await createSession('s', 80, 24); }); };",
+      "export const inKey = () => withSessionCreateGate(String(createSession('s', 80, 24)), async () => { await sessionPresence('s'); });",
+      "export const loose = async () => { await sessionPresence('s'); await createSession('s', 80, 24); };",
     ].join('\n')));
-    expect(sites).toEqual([{ site: 'src/x.ts revive', gated: true }, { site: 'src/x.ts loose', gated: false }]);
+    expect(sites).toEqual([
+      { site: 'src/x.ts revive', gated: true, presenceFirst: true },
+      { site: 'src/x.ts reviveHas', gated: true, presenceFirst: true },
+      { site: 'src/x.ts noRead', gated: true, presenceFirst: false },
+      { site: 'src/x.ts readAfter', gated: true, presenceFirst: false },
+      { site: 'src/x.ts readOutside', gated: true, presenceFirst: false },
+      { site: 'src/x.ts inKey', gated: false, presenceFirst: false },
+      { site: 'src/x.ts loose', gated: false, presenceFirst: false },
+    ]);
+  });
+
+  it('the use count catches a second create in a listed function', () => {
+    const sites = createSites(parse('src/lib/layout-store.ts', [
+      "import { createSession } from '@/lib/tmux';",
+      "export const getLayout = async () => { await createSession('a', 80, 24); await createSession('b', 80, 24); };",
+    ].join('\n')));
+    expect(countBySite(sites)).toEqual({ 'src/lib/layout-store.ts getLayout': 2 });
   });
 });

@@ -11,8 +11,19 @@ import { removeTempHome } from './temp-home';
 // now reads and creates under the session's create gate, so the second one reads the session the first one made.
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
-/** A fake tmux: a presence read answers after a tick, a create takes 20 ms, so two unguarded paths both read absent. */
-const fake = vi.hoisted(() => ({ live: new Set<string>(), creates: [] as string[] }));
+/**
+ * A fake tmux. Its presence read is a barrier (N1): the first read answers only when a second path also reads, or when
+ * a second path queues on the session's create gate (the gate map's tail changes), so two unguarded paths both read
+ * absent, every time, and a guarded pair never waits on the barrier. `onCreate` runs inside a create.
+ */
+const fake = vi.hoisted(() => ({
+  live: new Set<string>(),
+  creates: [] as string[],
+  reads: 0,
+  /** The agent launches (resume lines) the code under test made. Counted here, not on an imported mock (N1). */
+  launches: 0,
+  onCreate: null as (() => void) | null,
+}));
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
@@ -23,18 +34,31 @@ vi.mock('os', async (importOriginal) => {
   return { ...actual, default: { ...actual, homedir: () => mockHome.value }, homedir: () => mockHome.value };
 });
 vi.mock('@/lib/tmux', () => {
-  const tick = () => new Promise<void>((resolve) => { setTimeout(resolve, 1); });
+  const tail = (name: string) => (globalThis as { __ptSessionCreateGates?: Map<string, unknown> }).__ptSessionCreateGates?.get(name);
+  /** Both paths arrived: a second read, or a second path queued on the gate. Bounded so a lone path never hangs. */
+  const barrier = async (name: string) => {
+    fake.reads += 1;
+    if (fake.reads > 1) return;
+    const queuedBehind = tail(name);
+    for (let turn = 0; turn < 2_000 && fake.reads < 2 && tail(name) === queuedBehind; turn += 1) {
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+    }
+  };
   return {
-    sessionPresence: vi.fn(async (name: string) => { await tick(); return fake.live.has(name) ? 'present' : 'absent'; }),
-    hasSessionOrUnreachable: vi.fn(async (name: string) => { await tick(); return fake.live.has(name); }),
+    sessionPresence: vi.fn(async (name: string) => { await barrier(name); return fake.live.has(name) ? 'present' : 'absent'; }),
+    hasSessionOrUnreachable: vi.fn(async (name: string) => { await barrier(name); return fake.live.has(name); }),
     hasSession: vi.fn(async (name: string) => fake.live.has(name)),
     createSession: vi.fn(async (name: string) => {
-      await new Promise<void>((resolve) => { setTimeout(resolve, 20); });
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      fake.onCreate?.();
       fake.creates.push(name);
       fake.live.add(name);
     }),
     resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
     sendKeys: vi.fn(async () => {}),
+    sendTypedText: vi.fn(async () => {}),
+    sendBracketedPasteText: vi.fn(async () => {}),
+    submitComposer: vi.fn(async () => {}),
     getPaneCurrentCommand: vi.fn(async () => 'bash'),
     getSessionPanePid: vi.fn(async () => null),
     listSessions: vi.fn(async () => []),
@@ -45,7 +69,7 @@ vi.mock('@/lib/tmux', () => {
   };
 });
 vi.mock('@/lib/agent-launch', () => ({
-  launchAgentInTab: vi.fn(async () => ({ kind: 'command', resumed: true })),
+  launchAgentInTab: vi.fn(async () => { fake.launches += 1; return { kind: 'command', resumed: true }; }),
   confirmCodexLaunch: vi.fn(),
 }));
 vi.mock('@/lib/sync-server', () => ({ broadcastSync: vi.fn() }));
@@ -75,6 +99,9 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
     vi.clearAllMocks();
     fake.live.clear();
     fake.creates.length = 0;
+    fake.reads = 0;
+    fake.launches = 0;
+    fake.onCreate = null;
     Reflect.deleteProperty(globalThis, '__ptSessionCreateGates');
     Reflect.deleteProperty(globalThis, '__ptAutoResumeClaims');
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-resume-revive-'));
@@ -83,7 +110,54 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
   });
 
   afterEach(async () => {
+    const { emitTabRestart } = await import('@/lib/tab-lifecycle');
+    emitTabRestart({ workspaceId: WS, tabId: 'tab-a', sessionName: SESSION, restartId: 'restart-1', phase: 'restarted' });
     await removeTempHome(mockHome.value);
+  });
+
+  const openRestart = async () => {
+    const { emitTabRestart } = await import('@/lib/tab-lifecycle');
+    emitTabRestart({ workspaceId: WS, tabId: 'tab-a', sessionName: SESSION, restartId: 'restart-1', phase: 'restarting' });
+  };
+
+  it('a restart between its kill and its revive while the boot pass runs: the pass skips, the revive creates once (#163 r1 L1)', async () => {
+    const [{ executeAutoResume }, store] = await Promise.all([import('@/lib/auto-resume'), import('@/lib/layout-store')]);
+    await openRestart();
+
+    const [unknown, revived] = await Promise.all([
+      executeAutoResume([target()]),
+      store.restartTabSessionUnguarded(WS, 'pane-a', 'tab-a'),
+    ]);
+
+    expect(fake.creates).toEqual([SESSION]);
+    expect(revived.found).toBe(true);
+    expect(unknown).toEqual([]);
+    expect(fake.launches).toBe(0);
+  });
+
+  it('a restart that opens after the boot pass made the session: the pass types no resume line (#163 r1 L1)', async () => {
+    const [{ executeAutoResume }, { emitTabRestart }] = await Promise.all([import('@/lib/auto-resume'), import('@/lib/tab-lifecycle')]);
+    fake.onCreate = () => {
+      emitTabRestart({ workspaceId: WS, tabId: 'tab-a', sessionName: SESSION, restartId: 'restart-1', phase: 'restarting' });
+    };
+
+    expect(await executeAutoResume([target()])).toEqual([]);
+    expect(fake.creates).toEqual([SESSION]);
+    expect(fake.launches).toBe(0);
+  });
+
+  it('with no restart open the boot pass types its resume line (the control)', async () => {
+    const { executeAutoResume } = await import('@/lib/auto-resume');
+    await executeAutoResume([target()]);
+    expect(fake.creates).toEqual([SESSION]);
+    expect(fake.launches).toBe(1);
+  });
+
+  it('the boot reconcile leaves a restarting session to its restart: no create (#163 r1 L1)', async () => {
+    const store = await import('@/lib/layout-store');
+    await openRestart();
+    expect(await store.crossCheckLayout(layout(), [], WS, '/tmp')).toBe(false);
+    expect(fake.creates).toEqual([]);
   });
 
   it('the boot resume and the revive route, driven at once, create the session once', async () => {
@@ -97,6 +171,7 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
     expect(fake.creates).toEqual([SESSION]);
     expect(unknown).toEqual([]);
     expect(revived.found).toBe(true);
+    expect(fake.launches).toBe(1);
   });
 
   it('the revive route first, then the boot resume, still at once: one create', async () => {

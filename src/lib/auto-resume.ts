@@ -169,9 +169,11 @@ const claims = (): Set<string> => (g.__ptAutoResumeClaims ??= new Set());
 
 /**
  * The target's presence and, when tmux says it is absent, its create: under the session's create gate, so the revive
- * route or the boot reconcile never creates it a second time (later_resume_revive_race).
+ * route or the boot reconcile never creates it a second time (later_resume_revive_race). A session an open restart
+ * holds is `restarting`, with no read and no create: the restart revives it and launches its agent (#163 r1 L1).
  */
 const presenceThenCreate = (target: IAutoResumeTarget) => withSessionCreateGate(target.tmuxSession, async () => {
+  if (isSessionRestarting(target.tmuxSession)) return 'restarting' as const;
   const presence = await sessionPresence(target.tmuxSession);
   if (presence === 'absent') {
     log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
@@ -196,6 +198,11 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IA
     const unknown: IAutoResumeTarget[] = [];
     for (const target of mine) {
       const presence = await presenceThenCreate(target);
+      if (presence === 'restarting') {
+        log.info(`auto-resume skipped: ${target.tmuxSession} is restarting; the restart launches its agent`);
+        unknownChain().pending.delete(target.tabId);
+        continue;
+      }
       // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
       // resume keys into a pane this pass cannot see (S5d r1 gate).
       if (presence === 'unknown') {
@@ -214,8 +221,9 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IA
       await sleep(SHELL_READY_DELAY_MS);
     }
 
-    // Phase 3: Send resume commands in parallel
-    await Promise.allSettled(ready.map((target) => sendResumeKeys(target)));
+    // Phase 3: Send resume commands in parallel. A restart that opened in the shell wait launches the agent itself.
+    const toSend = ready.filter((target) => !isSessionRestarting(target.tmuxSession));
+    await Promise.allSettled(toSend.map((target) => sendResumeKeys(target)));
     return unknown;
   } finally {
     for (const target of mine) held.delete(target.tabId);
@@ -325,6 +333,7 @@ const resumeOneLocked = ({ target, tab }: IAutoResumeEntry, releaseClaim: () => 
     // An open restart kills and revives this session, then launches its agent: no create and no resume line here.
     if (isSessionRestarting(target.tmuxSession)) return { outcome: 'restarting' };
     const presence = await presenceThenCreate(target);
+    if (presence === 'restarting') return { outcome: 'restarting' };
     if (presence === 'unknown') return { outcome: 'unknown' };
     if (presence === 'absent') await sleep(SHELL_READY_DELAY_MS);
     const sent = await sendResumeKeys(target, true);
