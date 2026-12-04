@@ -2,7 +2,7 @@ import os from 'os';
 import path from 'path';
 import { fileRequestError, isAgentPath, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
-import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE } from '@/lib/agent-side/types';
+import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -510,10 +510,12 @@ export type TRunnerMessage =
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
- * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, and a confined
- * create refused.
+ * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined
+ * create refused, and a read or write of a file that is not regular.
  */
-export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE]);
+export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR,
+]);
 
 /** A `code` the protocol carries. */
 export const isWireErrorCode = (code: unknown): code is number | string =>
