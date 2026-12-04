@@ -65,7 +65,8 @@ const post = async (sub: string, body: Record<string, unknown>, extraHeaders: Re
     socket: {},
     body,
   } as unknown as NextApiRequest, res);
-  return { ...(state as { status: number; body: { code?: string; error?: string; answer?: { id: string } } }), jti };
+  const sessionId = getAuthSessionStore().session(jti)!.sessionId;
+  return { ...(state as { status: number; body: { code?: string; error?: string; answer?: { id: string } } }), jti, sessionId };
 };
 
 const answer = (submissionId: string) => ({ submissionId, expectedRevision: 1, optionIds: ['raise'], text: '', actionCompleted: false });
@@ -109,29 +110,31 @@ describe('POST /api/mission-control/items/{id}/answers: the system actor is serv
 });
 
 describe('each answer records the session and the client it came from', () => {
-  it('writes the jti, the attested address, the agent and the device in the answer transaction; a replay adds nothing', async () => {
+  it('writes the session id (never the jti), the attested address, the agent and the device in the answer transaction; a replay adds nothing', async () => {
     const { CLIENT_HEADER, signClientHeader } = await import('@/lib/client-header');
     const headers = { [CLIENT_HEADER]: signClientHeader('100.64.0.7'), 'user-agent': 'Dart/3.5 (dart:io)' };
     const r = await post('owner', answer('h-1'), headers);
     expect(r.status).toBe(201);
     const answerId = r.body.answer!.id;
     expect(holder.store!.answerAuth(answerId)).toMatchObject({
-      answerId, actorKind: 'human', jti: r.jti, remoteAddr: '100.64.0.7', userAgent: 'Dart/3.5 (dart:io)', device: 'phone app',
+      answerId, actorKind: 'human', sessionId: r.sessionId, remoteAddr: '100.64.0.7', userAgent: 'Dart/3.5 (dart:io)', device: 'phone app',
     });
+    expect(r.sessionId).not.toBe(r.jti);
+    expect(JSON.stringify(holder.store!.answerAuth(answerId))).not.toContain(r.jti);
     const replay = await post('owner', answer('h-1'), headers);
     expect(replay.status).toBe(200);
-    expect(holder.store!.answerAuth(answerId)?.jti).toBe(r.jti);
+    expect(holder.store!.answerAuth(answerId)?.sessionId).toBe(r.sessionId);
   });
 
   it('records no address for a forged client header', async () => {
     const r = await post('owner', answer('h-2'), { 'x-pmux-client': '100.64.0.7|forged' });
     expect(r.status).toBe(201);
-    expect(holder.store!.answerAuth(r.body.answer!.id)).toMatchObject({ jti: r.jti, remoteAddr: null });
+    expect(holder.store!.answerAuth(r.body.answer!.id)).toMatchObject({ sessionId: r.sessionId, remoteAddr: null });
   });
 
-  it('a rule answer records the system kind and no jti', () => {
+  it('a rule answer records the system kind and no session', () => {
     const result = holder.store!.submitSystemAnswer('item-a', 1, { minutes: 1, version: 1 }, Date.now() + 3_600_000);
-    expect(holder.store!.answerAuth(result.answer.id)).toMatchObject({ actorKind: 'system', jti: null, remoteAddr: null });
+    expect(holder.store!.answerAuth(result.answer.id)).toMatchObject({ actorKind: 'system', sessionId: null, remoteAddr: null });
   });
 
   it('an answer from before the record has no row', () => {

@@ -3,6 +3,7 @@ import type { JWTPayload } from 'jose';
 import {
   SESSION_LIFETIME_S,
   getAuthSessionStore,
+  type TKeyChangeCause,
   type ISessionClient,
   type ISessionGrant,
   type IAuthSession,
@@ -28,10 +29,20 @@ const signGrant = async ({ jti, iatS, expS }: ISessionGrant): Promise<string> =>
 export const signSessionToken = async (client: ISessionClient = UNKNOWN_CLIENT): Promise<string> =>
   signGrant(getAuthSessionStore().create(client));
 
+/**
+ * The session key changed: record its fingerprint (never the key) and end every session signed with the old key, with
+ * its open sockets.
+ */
+export const sessionKeyChanged = (cause: TKeyChangeCause, key: string): void => {
+  const store = getAuthSessionStore();
+  store.recordKeyChange(cause, key);
+  store.revokeAll('rotation');
+};
+
 export type TSessionRefusal = 'bad-signature' | 'expired' | 'no-jti' | 'unknown-jti' | 'revoked';
 
 export type TSessionVerdict =
-  | { ok: true; payload: JWTPayload & { jti: string }; session: IAuthSession }
+  | { ok: true; payload: JWTPayload & { jti: string; sid: string }; session: IAuthSession }
   | { ok: false; refusal: TSessionRefusal };
 
 /**
@@ -60,7 +71,7 @@ export const checkSessionToken = async (token: string, client: ISessionClient | 
     return { ok: false, refusal: check.reason === 'unknown' ? 'unknown-jti' : 'revoked' };
   }
   store.touch(jti);
-  return { ok: true, payload: { ...payload, jti }, session: check.session };
+  return { ok: true, payload: { ...payload, jti, sid: check.session.sessionId }, session: check.session };
 };
 
 export const verifySessionToken = async (token: string, client: ISessionClient | null = null) => {

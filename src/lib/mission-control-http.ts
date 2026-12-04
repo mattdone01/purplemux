@@ -14,8 +14,8 @@ export const setMissionHeaders = (res: NextApiResponse): void => {
 /** The signed-in human behind a request: the subject, the session's jti and the client it came from. */
 export interface IMissionHumanSession {
   actor: string;
-  /** Null only where a test stands in for the session check. */
-  jti: string | null;
+  /** The session's non-secret id (never the jti); null only where a test stands in for the session check. */
+  sessionId: string | null;
   client: ISessionClient;
 }
 
@@ -28,7 +28,7 @@ export const requireMissionHumanSession = async (req: NextApiRequest): Promise<I
   }
   return {
     actor: payload.sub,
-    jti: typeof payload.jti === 'string' ? payload.jti : null,
+    sessionId: typeof payload.sid === 'string' ? payload.sid : null,
     client: { remoteAddr: client.remoteAddr, userAgent: client.userAgent, device: client.device },
   };
 };

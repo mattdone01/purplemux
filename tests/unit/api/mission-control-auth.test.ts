@@ -103,7 +103,7 @@ describe('Mission Control human authentication', () => {
     expect(allowed.state.statusCode).toBe(201);
     expect(allowed.state.headers['Cache-Control']).toBe('no-store');
     expect(store.submitAnswer).toHaveBeenCalledWith('item-a', expect.objectContaining({ submissionId: 'submission-a' }), 'user',
-      expect.objectContaining({ jti: expect.stringMatching(/^[0-9a-f]{32}$/) }));
+      expect.objectContaining({ sessionId: expect.stringMatching(/^[0-9a-f]{32}$/) }));
   });
 
   it('rejects cross-site Fetch Metadata even when Origin is forged to match', async () => {

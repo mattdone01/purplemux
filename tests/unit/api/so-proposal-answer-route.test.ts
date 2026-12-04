@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const calls = vi.hoisted(() => ({ settled: [] as string[], curator: [] as string[], order: [] as string[] }));
 const stored = vi.hoisted(() => ({ replayed: false, itemId: 'so-proposal-0123456789abcdef01234567' }));
 vi.mock('@/lib/mission-control-http', () => ({
-  requireMissionHumanSession: async () => ({ actor: 'human:owner', jti: null, client: { remoteAddr: null, userAgent: null, device: 'unknown' } }),
+  requireMissionHumanSession: async () => ({ actor: 'human:owner', sessionId: null, client: { remoteAddr: null, userAgent: null, device: 'unknown' } }),
   requireMissionSameOrigin: () => undefined,
   setMissionHeaders: () => undefined,
   sendMissionError: (res: NextApiResponse, err: unknown) => res.status(500).json({ error: String(err) }),

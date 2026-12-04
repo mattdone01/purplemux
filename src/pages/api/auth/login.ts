@@ -9,6 +9,7 @@ import {
   loginSourcePolicy,
   recordLoginFailure,
 } from '@/lib/login-guard';
+import { isBoundToLocalhostOnly } from '@/lib/access-filter';
 import { sessionClientOfRequest } from '@/lib/session-client';
 import { createLogger } from '@/lib/logger';
 
@@ -24,9 +25,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const { forged, ...client } = sessionClientOfRequest(req);
   if (forged) store.record('client-header-dropped', { client, detail: '/api/auth/login' });
 
-  const policy = loginSourcePolicy((await getConfig()).loginRefusedSources);
+  const config = await getConfig();
+  const policy = loginSourcePolicy(config.loginRefusedSources);
   if (policy.invalid.length > 0) log.warn(`loginRefusedSources: ${policy.invalid.length} entries are not an address or a range`);
-  const source = checkLoginSource(policy, client.remoteAddr);
+  // A server that listens on loopback alone has no other place to sign in from.
+  const refuseLocal = config.loginRefuseLocal !== false && !isBoundToLocalhostOnly();
+  const source = checkLoginSource(policy, client.remoteAddr, { refuseLocal });
   if (!source.allowed) {
     store.record('login-refused', { client, detail: source.reason });
     return res.status(403).json({ error: 'Password sign-in is not accepted from this address.', code: source.reason });

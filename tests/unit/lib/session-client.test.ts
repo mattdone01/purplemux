@@ -7,6 +7,8 @@ import {
   checkLoginSource,
   clearLoginFailures,
   isLoginRateLimited,
+  limiterKey,
+  localLoginSources,
   loginSourcePolicy,
   normalizeAddress,
   recordLoginFailure,
@@ -80,30 +82,95 @@ describe('the login guard', () => {
     expect(isLoginRateLimited(null, t0)).toBe(false);
   });
 
+  it('counts every loopback address as one client', () => {
+    resetLoginFailuresForTests();
+    const t0 = 1_000_000;
+    for (let i = 0; i < LOGIN_MAX_FAILURES; i++) recordLoginFailure(`127.0.0.${(i % 250) + 1}`, t0);
+    for (const address of ['127.0.0.77', '127.255.0.1', '::1', '::ffff:127.0.0.1']) {
+      expect(limiterKey(address)).toBe('loopback');
+      expect(isLoginRateLimited(address, t0)).toBe(true);
+    }
+    expect(isLoginRateLimited('192.0.2.10', t0)).toBe(false);
+  });
+
+  it('keys an IPv6 client by its /64', () => {
+    expect(limiterKey('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+    expect(limiterKey('2001:0db8:0001:0002:ffff:0:0:9')).toBe('2001:db8:1:2::/64');
+    expect(limiterKey('2001:db8:1:3::1')).toBe('2001:db8:1:3::/64');
+    expect(limiterKey('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+    expect(limiterKey('64:ff9b::192.0.2.1')).toBe('64:ff9b:0:0::/64');
+    expect(limiterKey('::')).toBe('0:0:0:0::/64');
+    expect(limiterKey('192.0.2.10')).toBe('192.0.2.10');
+    expect(limiterKey(null)).toBe('unknown');
+    expect(limiterKey('not-an-ip')).toBe('unknown');
+  });
+
   it('normalizes a mapped IPv4 address and drops a zone id', () => {
     expect(normalizeAddress('::FFFF:10.0.0.1')).toBe('10.0.0.1');
     expect(normalizeAddress('fe80::1%eth0')).toBe('fe80::1');
     expect(normalizeAddress('')).toBeNull();
   });
+});
 
-  const policy = loginSourcePolicy(['127.0.0.0/8', '::1', '192.0.2.6', '172.16.0.0/12', '100.64.0.10', 'fd7a:115c:a1e0::10/128']);
+describe('the login source policy', () => {
+  const entry = (address: string, cidr: string | null, family: 'IPv4' | 'IPv6' = 'IPv4') =>
+    ({ address, cidr, family, netmask: '', mac: '00:00:00:00:00:00', internal: false, scopeid: 0 }) as never;
+  const interfaces = {
+    lo: [entry('127.0.0.1', '127.0.0.1/8'), entry('::1', '::1/128', 'IPv6')],
+    eth0: [entry('192.0.2.6', '192.0.2.6/24'), entry('fe80::6', 'fe80::6/64', 'IPv6')],
+    docker0: [entry('172.17.0.1', '172.17.0.1/16')],
+    'br-5f1e': [entry('172.20.0.1', '172.20.0.1/16')],
+    veth12ab: [entry('fe80::42', 'fe80::42/64', 'IPv6')],
+    lxdbr0: [entry('10.10.10.1', '10.10.10.1/24'), entry('fd42:1::1', 'fd42:1::1/64', 'IPv6')],
+    virbr0: [entry('192.168.122.1', '192.168.122.1/24')],
+    tailscale0: [entry('100.64.0.10', '100.64.0.10/32')],
+    odd: [entry('not-an-ip', null)],
+  };
+  const none = loginSourcePolicy(undefined);
+  const check = (address: string | null) => checkLoginSource(none, address, { interfaces });
 
   it.each([
-    ['127.0.0.1', false], ['::ffff:127.0.0.1', false], ['::1', false], ['192.0.2.6', false], ['172.18.0.5', false],
-    ['100.64.0.10', false], ['fd7a:115c:a1e0::10', false],
-    ['100.64.0.7', true], ['192.0.2.7', true], ['fd7a:115c:a1e0::7', true],
-  ])('a sign-in from %s is allowed=%s', (address, allowed) => {
-    expect(checkLoginSource(policy, address).allowed).toBe(allowed);
+    ['127.0.0.1'], ['127.0.0.77'], ['::ffff:127.0.0.1'], ['::1'], ['192.0.2.6'], ['fe80::6'], ['100.64.0.10'],
+    ['172.17.0.9'], ['172.20.3.4'], ['10.10.10.200'], ['fd42:1::99'], ['192.168.122.50'],
+  ])('refuses %s, a source on this host, with no config', (address) => {
+    expect(check(address)).toEqual({ allowed: false, reason: 'local-source' });
   });
 
-  it('refuses an address it cannot attest once a list is set, and refuses nothing with no list', () => {
-    expect(checkLoginSource(policy, null)).toEqual({ allowed: false, reason: 'address-unknown' });
-    expect(checkLoginSource(policy, 'not-an-ip')).toEqual({ allowed: false, reason: 'address-unknown' });
-    expect(checkLoginSource(policy, '127.0.0.1')).toEqual({ allowed: false, reason: 'refused-source' });
-    const none = loginSourcePolicy(undefined);
-    expect(none.configured).toBe(false);
-    expect(checkLoginSource(none, null)).toEqual({ allowed: true });
-    expect(checkLoginSource(none, '127.0.0.1')).toEqual({ allowed: true });
+  it.each([['192.0.2.7'], ['100.64.0.7'], ['fd7a:115c:a1e0::7'], ['172.19.0.2']])(
+    'allows %s: another LAN or tailnet address (the subnet of a plain interface is not refused)',
+    (address) => {
+      expect(check(address)).toEqual({ allowed: true });
+    },
+  );
+
+  it('refuses an address it cannot attest while any refusal applies', () => {
+    expect(check(null)).toEqual({ allowed: false, reason: 'address-unknown' });
+    expect(check('not-an-ip')).toEqual({ allowed: false, reason: 'address-unknown' });
+  });
+
+  it('reads the real interfaces when none are given, and always covers loopback', () => {
+    expect(localLoginSources().check('127.0.0.5', 'ipv4')).toBe(true);
+    expect(checkLoginSource(none, '127.0.0.5')).toEqual({ allowed: false, reason: 'local-source' });
+  });
+
+  it('with the local refusal off and no list, refuses nothing', () => {
+    expect(checkLoginSource(none, null, { refuseLocal: false })).toEqual({ allowed: true });
+    expect(checkLoginSource(none, '127.0.0.1', { refuseLocal: false, interfaces })).toEqual({ allowed: true });
+  });
+
+  const others = loginSourcePolicy(['192.0.2.155', '100.64.0.11', 'fd7a:115c:a1e0::11/128', '198.51.100.0/24']);
+
+  it.each([
+    ['192.0.2.155', false], ['100.64.0.11', false], ['fd7a:115c:a1e0::11', false], ['198.51.100.9', false],
+    ['100.64.0.7', true], ['192.0.2.7', true], ['fd7a:115c:a1e0::7', true],
+  ])('with the other host listed, a sign-in from %s is allowed=%s', (address, allowed) => {
+    expect(checkLoginSource(others, address, { interfaces }).allowed).toBe(allowed);
+    expect(checkLoginSource(others, address, { refuseLocal: false }).allowed).toBe(allowed);
+  });
+
+  it('names the listed refusal, and refuses an unattested address with the local refusal off', () => {
+    expect(checkLoginSource(others, '192.0.2.155', { interfaces })).toEqual({ allowed: false, reason: 'refused-source' });
+    expect(checkLoginSource(others, null, { refuseLocal: false })).toEqual({ allowed: false, reason: 'address-unknown' });
   });
 
   it('reports entries that are not an address or a range, and ignores them', () => {

@@ -1,15 +1,20 @@
 if (!process.env.PURPLEMUX_CLI) process.env.PURPLEMUX_CLI = '1';
 import './src/lib/pristine-env';
-import { createServer, request as httpRequest } from 'http';
+import { createServer } from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { createConnection } from 'net';
 import path from 'path';
 import next from 'next';
 import { WebSocketServer } from 'ws';
-import { verifySessionToken, SESSION_COOKIE, extractCookie } from './src/lib/auth';
-import { startAuthSessions, stopAuthSessions } from './src/lib/auth-session-store';
+import { getAuthSessionStore, startAuthSessions, stopAuthSessions } from './src/lib/auth-session-store';
 import { stampClientHeader } from './src/lib/client-header';
-import { sessionClientOfSocket } from './src/lib/session-client';
+import {
+  proxyRequest,
+  proxyUpgrade,
+  trackSessionRawSocket,
+  trackSessionWebSocket,
+  verifyWebSocketAuth,
+} from './src/lib/server-forward';
 import { handleConnection, gracefulShutdown } from './src/lib/terminal-server';
 import { handleInstallConnection, gracefulInstallShutdown } from './src/lib/install-server';
 import { handleTimelineConnection, gracefulTimelineShutdown } from './src/lib/timeline-server';
@@ -59,13 +64,6 @@ import pkg from './package.json';
 const log = createLogger('server');
 const dev = process.env.NODE_ENV !== 'production';
 
-const verifyWebSocketAuth = async (request: IncomingMessage): Promise<boolean> => {
-  const value = extractCookie(request.headers.cookie ?? '', SESSION_COOKIE);
-  if (!value) return false;
-  const userAgent = request.headers['user-agent'];
-  return !!(await verifySessionToken(value, sessionClientOfSocket(request.socket.remoteAddress, userAgent)));
-};
-
 const WS_PATHS = new Set(['/api/terminal', '/api/timeline', '/api/sync', '/api/status', '/api/install']);
 
 const createWsServers = () => {
@@ -93,28 +91,38 @@ const handleWsUpgrade = (
   socket: import('stream').Duplex,
   head: Buffer,
   port: number,
+  rootJti: string | null,
 ) => {
   const url = new URL(request.url ?? '', `http://localhost:${port}`);
+  // A socket of a sign-in closes when that sign-in ends (logout, revoke, rotation or expiry).
+  const track = (ws: Parameters<typeof trackSessionWebSocket>[1]) => {
+    if (rootJti) trackSessionWebSocket(rootJti, ws);
+  };
 
   if (url.pathname === '/api/terminal') {
     const sessionId = url.searchParams.get('session');
     wss.handleUpgrade(request, socket, head, (ws) => {
+      track(ws);
       wss.emit('connection', ws, request, sessionId);
     });
   } else if (url.pathname === '/api/timeline') {
     timelineWss.handleUpgrade(request, socket, head, (ws) => {
+      track(ws);
       timelineWss.emit('connection', ws, request);
     });
   } else if (url.pathname === '/api/sync') {
     syncWss.handleUpgrade(request, socket, head, (ws) => {
+      track(ws);
       syncWss.emit('connection', ws);
     });
   } else if (url.pathname === '/api/status') {
     statusWss.handleUpgrade(request, socket, head, (ws) => {
+      track(ws);
       statusWss.emit('connection', ws, request);
     });
   } else if (url.pathname === '/api/install') {
     installWss.handleUpgrade(request, socket, head, (ws) => {
+      track(ws);
       installWss.emit('connection', ws, request);
     });
   }
@@ -150,47 +158,6 @@ const shutdownWs = async () => {
   await gracefulStatusShutdown();
   gracefulInstallShutdown();
   await gracefulShutdown();
-};
-
-// --- Production: HTTP proxy to Next.js standalone ---
-
-const proxyRequest = (req: IncomingMessage, res: ServerResponse, internalPort: number) => {
-  stampClientHeader(req.headers, req.socket.remoteAddress);
-  const proxyReq = httpRequest(
-    {
-      hostname: '127.0.0.1',
-      port: internalPort,
-      path: req.url,
-      method: req.method,
-      headers: req.headers,
-    },
-    (proxyRes) => {
-      res.writeHead(proxyRes.statusCode!, proxyRes.headers);
-      proxyRes.pipe(res);
-    },
-  );
-  proxyReq.on('error', () => {
-    if (!res.headersSent) {
-      res.writeHead(502);
-      res.end('Bad Gateway');
-    }
-  });
-  req.pipe(proxyReq);
-};
-
-const proxyUpgrade = (req: IncomingMessage, socket: import('stream').Duplex, head: Buffer, internalPort: number) => {
-  stampClientHeader(req.headers, req.socket.remoteAddress);
-  const proxySocket = createConnection({ host: '127.0.0.1', port: internalPort }, () => {
-    const reqLine = `${req.method} ${req.url} HTTP/1.1\r\n`;
-    const headers = Object.entries(req.headers)
-      .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
-      .join('\r\n');
-    proxySocket.write(reqLine + headers + '\r\n\r\n');
-    if (head.length > 0) proxySocket.write(head);
-    socket.pipe(proxySocket).pipe(socket);
-  });
-  proxySocket.on('error', () => socket.destroy());
-  socket.on('error', () => proxySocket.destroy());
 };
 
 const getFreePort = (): Promise<number> =>
@@ -294,20 +261,21 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
     }
 
     if (NO_AUTH_WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port);
+      handleWsUpgrade(wsServers, request, socket, head, port, null);
       return;
     }
 
-    const authenticated = await verifyWebSocketAuth(request);
-    if (!authenticated) {
+    const auth = await verifyWebSocketAuth(request);
+    if (!auth.ok) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
     }
 
     if (WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port);
+      handleWsUpgrade(wsServers, request, socket, head, port, auth.session.rootJti);
     } else {
+      trackSessionRawSocket(auth.session.rootJti, socket);
       upgrade(request, socket, head);
     }
   });
@@ -363,20 +331,21 @@ const startProd = async (port: number, appDir: string, bindHost: string): Promis
     const url = new URL(request.url ?? '', `http://localhost:${port}`);
 
     if (NO_AUTH_WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port);
+      handleWsUpgrade(wsServers, request, socket, head, port, null);
       return;
     }
 
-    const authenticated = await verifyWebSocketAuth(request);
-    if (!authenticated) {
+    const auth = await verifyWebSocketAuth(request);
+    if (!auth.ok) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
     }
 
     if (WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port);
+      handleWsUpgrade(wsServers, request, socket, head, port, auth.session.rootJti);
     } else {
+      trackSessionRawSocket(auth.session.rootJti, socket);
       proxyUpgrade(request, socket, head, internalPort);
     }
   });
@@ -418,6 +387,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
     process.env.NEXTAUTH_SECRET = credentials.secret;
   }
   startAuthSessions();
+  // A key that differs from the last one recorded (first start, or a change made outside the server) is recorded.
+  if (process.env.NEXTAUTH_SECRET) getAuthSessionStore().noteKeyAtStart(process.env.NEXTAUTH_SECRET);
 
   await scanSessions();
   await applyConfig();

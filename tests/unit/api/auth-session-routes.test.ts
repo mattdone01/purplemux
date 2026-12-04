@@ -6,11 +6,33 @@ import { NextRequest } from 'next/server';
 import { SignJWT } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const config = vi.hoisted(() => ({ loginRefusedSources: undefined as string[] | undefined }));
+const config = vi.hoisted(() => ({
+  loginRefusedSources: undefined as string[] | undefined,
+  loginRefuseLocal: undefined as boolean | undefined,
+}));
 vi.mock('@/lib/config-store', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/config-store')>(),
-  getConfig: async () => ({ updatedAt: 't', loginRefusedSources: config.loginRefusedSources }),
+  getConfig: async () => ({
+    updatedAt: 't', loginRefusedSources: config.loginRefusedSources, loginRefuseLocal: config.loginRefuseLocal,
+  }),
 }));
+// This host, as the login guard reads it: a LAN interface, two container bridges and a tailnet interface.
+const HOST_INTERFACES = vi.hoisted(() => {
+  const entry = (address: string, cidr: string, family: 'IPv4' | 'IPv6' = 'IPv4') =>
+    ({ address, cidr, family, netmask: '', mac: '00:00:00:00:00:00', internal: false, ...(family === 'IPv6' ? { scopeid: 0 } : {}) });
+  return {
+    lo: [entry('127.0.0.1', '127.0.0.1/8'), entry('::1', '::1/128', 'IPv6')],
+    eth0: [entry('192.0.2.6', '192.0.2.6/24')],
+    docker0: [entry('172.17.0.1', '172.17.0.1/16')],
+    'br-0a1b2c': [entry('172.18.0.1', '172.18.0.1/16')],
+    tailscale0: [entry('100.64.0.10', '100.64.0.10/32'), entry('fd7a:115c:a1e0::10', 'fd7a:115c:a1e0::10/128', 'IPv6')],
+  };
+});
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  const networkInterfaces = () => HOST_INTERFACES;
+  return { ...actual, default: { ...actual, networkInterfaces }, networkInterfaces };
+});
 vi.mock('@/lib/cli-token', () => ({
   verifyTokenValue: (token: string | null | undefined) => token === 'admin-token',
   verifyCliToken: () => false,
@@ -80,15 +102,20 @@ beforeAll(async () => {
   process.env.AUTH_PASSWORD = await hashPassword('correct-horse');
 });
 
+let storeDir = '';
 beforeEach(() => {
-  resetAuthSessionStoreForTests();
-  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path.join(os.homedir(), '.purplemux', `auth.sqlite${suffix}`), { force: true });
+  storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-routes-'));
+  resetAuthSessionStoreForTests(path.join(storeDir, 'auth.sqlite'));
   resetLoginFailuresForTests();
   config.loginRefusedSources = undefined;
+  config.loginRefuseLocal = undefined;
+  delete process.env.__PMUX_BOUND_HOST;
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  resetAuthSessionStoreForTests();
+  fs.rmSync(storeDir, { recursive: true, force: true });
 });
 
 describe('POST /api/auth/login', () => {
@@ -107,16 +134,17 @@ describe('POST /api/auth/login', () => {
     expect(events()[0]).toMatchObject({ kind: 'login-failed', remoteAddr: PHONE_ADDR, userAgent: PHONE_UA, detail: 'bad-password' });
   });
 
-  it('drops a forged client header: no address is recorded, and the drop is logged', async () => {
+  it('drops a forged client header: the sign-in has no attested address, so it is refused, and the drop is logged', async () => {
     const { default: handler } = await import('@/pages/api/auth/login');
     const result = await callRoute(handler, {
       method: 'POST',
       headers: { 'user-agent': PHONE_UA, [CLIENT_HEADER]: `${PHONE_ADDR}|forged` },
       body: { password: 'correct-horse' },
     });
-    expect(result.status).toBe(200);
-    expect(getAuthSessionStore().listActive()[0].remoteAddr).toBeNull();
-    expect(events().map((e) => e.kind)).toContain('client-header-dropped');
+    expect(result.status).toBe(403);
+    expect(result.body.code).toBe('address-unknown');
+    expect(getAuthSessionStore().listActive()).toEqual([]);
+    expect(events().map((e) => e.kind)).toEqual(expect.arrayContaining(['client-header-dropped', 'login-refused']));
   });
 
   it('limits failures per address: a locked-out address does not lock out the phone', async () => {
@@ -126,6 +154,12 @@ describe('POST /api/auth/login', () => {
     expect((await login(PHONE_ADDR)).status).toBe(200);
   });
 
+  it('limits an IPv6 client by its /64: a new address in the same block gets no fresh attempts', async () => {
+    for (let i = 0; i < LOGIN_MAX_FAILURES; i++) await login(`2001:db8:1:2::${(i + 1).toString(16)}`, LAPTOP_UA, 'wrong');
+    expect((await login('2001:db8:1:2:ffff::1', LAPTOP_UA)).status).toBe(429);
+    expect((await login('2001:db8:1:3::1', LAPTOP_UA)).status).toBe(200);
+  });
+
   it('a success clears the failures of its own address', async () => {
     for (let i = 0; i < LOGIN_MAX_FAILURES - 1; i++) await login(PHONE_ADDR, PHONE_UA, 'wrong');
     expect((await login(PHONE_ADDR)).status).toBe(200);
@@ -133,32 +167,24 @@ describe('POST /api/auth/login', () => {
     expect((await login(PHONE_ADDR)).status).toBe(200);
   });
 
-  describe('the refused-source list (loginRefusedSources)', () => {
-    beforeEach(() => {
-      config.loginRefusedSources = ['127.0.0.0/8', '::1', '192.0.2.6', '192.0.2.155', '172.16.0.0/12', '100.64.0.10', '100.64.0.11'];
-    });
-
+  describe('this host\'s own sources are refused by default, with no config', () => {
     it.each([
       ['loopback', '127.0.0.1'],
+      ['another loopback address', '127.0.0.77'],
       ['mapped loopback', '::ffff:127.0.0.1'],
       ['IPv6 loopback', '::1'],
-      ['a host LAN address', '192.0.2.6'],
-      ['the other host LAN address', '192.0.2.155'],
-      ['a container bridge', '172.17.0.3'],
-      ['a host tailnet address', '100.64.0.10'],
+      ['the host LAN address', '192.0.2.6'],
+      ['the host tailnet address', '100.64.0.10'],
+      ['the host tailnet IPv6 address', 'fd7a:115c:a1e0::10'],
+      ['a container on the docker bridge', '172.17.0.3'],
+      ['a container on a compose bridge', '172.18.5.9'],
     ])('refuses %s with 403 before it checks the password, and logs the refusal', async (_name, address) => {
       const result = await login(address, 'curl/8.5.0');
       expect(result.status).toBe(403);
-      expect(result.body.code).toBe('refused-source');
+      expect(result.body.code).toBe('local-source');
       expect(result.headers['set-cookie']).toBeUndefined();
-      expect(events()[0]).toMatchObject({ kind: 'login-refused', remoteAddr: address, detail: 'refused-source' });
+      expect(events()[0]).toMatchObject({ kind: 'login-refused', remoteAddr: address, detail: 'local-source' });
       expect(getAuthSessionStore().listActive()).toEqual([]);
-    });
-
-    it('logs every refusal, not one a minute', async () => {
-      await login('127.0.0.1');
-      await login('127.0.0.1');
-      expect(events().filter((e) => e.kind === 'login-refused')).toHaveLength(2);
     });
 
     it('refuses a sign-in that reached the internal port with no attested address', async () => {
@@ -167,15 +193,53 @@ describe('POST /api/auth/login', () => {
       expect(result.body.code).toBe('address-unknown');
     });
 
-    it('keeps the phone and the laptop working from their own tailnet addresses', async () => {
+    it('allows another LAN address and the phone and laptop on the tailnet', async () => {
+      expect((await login('192.0.2.44', LAPTOP_UA)).status).toBe(200);
       expect((await login(PHONE_ADDR)).status).toBe(200);
       expect((await login(LAPTOP_ADDR, LAPTOP_UA)).status).toBe(200);
-      expect(getAuthSessionStore().listActive().map((s) => s.device).sort()).toEqual(['phone app', 'web: Chrome on macOS']);
+      expect(getAuthSessionStore().listActive()).toHaveLength(3);
+    });
+
+    it('logs every refusal, not one a minute', async () => {
+      await login('127.0.0.1');
+      await login('127.0.0.1');
+      expect(events().filter((e) => e.kind === 'login-refused')).toHaveLength(2);
+    });
+
+    it('allows loopback while the server listens on loopback alone, or when the config turns the refusal off', async () => {
+      process.env.__PMUX_BOUND_HOST = '127.0.0.1';
+      expect((await login('127.0.0.1', LAPTOP_UA)).status).toBe(200);
+      delete process.env.__PMUX_BOUND_HOST;
+      expect((await login('127.0.0.1', LAPTOP_UA)).status).toBe(403);
+      config.loginRefuseLocal = false;
+      expect((await login('127.0.0.1', LAPTOP_UA)).status).toBe(200);
+      expect((await login('172.17.0.3', LAPTOP_UA)).status).toBe(200);
     });
   });
 
-  it('with no list, a loopback sign-in still works (single-user installs)', async () => {
-    expect((await login('127.0.0.1', LAPTOP_UA)).status).toBe(200);
+  describe('the other host\'s addresses (loginRefusedSources)', () => {
+    beforeEach(() => {
+      config.loginRefusedSources = ['192.0.2.155', '100.64.0.11', 'fd7a:115c:a1e0::11'];
+    });
+
+    it.each([
+      ['the other host LAN address', '192.0.2.155'],
+      ['the other host tailnet address', '100.64.0.11'],
+      ['the other host tailnet IPv6 address', 'fd7a:115c:a1e0::11'],
+    ])('refuses %s with 403 and logs it', async (_name, address) => {
+      const result = await login(address, 'curl/8.5.0');
+      expect(result.status).toBe(403);
+      expect(result.body.code).toBe('refused-source');
+      expect(events()[0]).toMatchObject({ kind: 'login-refused', remoteAddr: address, detail: 'refused-source' });
+    });
+
+    it('still refuses them with the local refusal off, and keeps the phone and the laptop working', async () => {
+      config.loginRefuseLocal = false;
+      expect((await login('192.0.2.155', LAPTOP_UA)).body.code).toBe('refused-source');
+      expect((await login(null)).body.code).toBe('address-unknown');
+      expect((await login(PHONE_ADDR)).status).toBe(200);
+      expect((await login(LAPTOP_ADDR, LAPTOP_UA)).status).toBe(200);
+    });
   });
 });
 
@@ -288,6 +352,48 @@ describe('the signed-in devices routes', () => {
       ['phone app', PHONE_ADDR, false],
       ['web: Chrome on macOS', LAPTOP_ADDR, true],
     ]);
+    const store = getAuthSessionStore();
+    expect(devices.map((d) => d.id).sort()).toEqual(store.listActive().map((s) => s.sessionId).sort());
+    for (const session of store.listActive()) expect(JSON.stringify(result.body)).not.toContain(session.jti);
+  });
+
+  it('serves the key fingerprint and its last 10 changes to an owner web session, never the key', async () => {
+    const { keyFingerprint } = await import('@/lib/auth-session-store');
+    const store = getAuthSessionStore();
+    for (let i = 0; i < 11; i++) store.recordKeyChange('rotation', `earlier-key-${i}`, 1_000 + i);
+    store.recordKeyChange('password-change', process.env.NEXTAUTH_SECRET!, 5_000);
+    const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
+    const result = await callRoute(await sessionsHandler(), { headers: asHuman(laptop) });
+    const key = result.body.key as { fingerprint: string; changes: Array<{ cause: string; fingerprint: string }> };
+    expect(key.fingerprint).toBe(keyFingerprint(process.env.NEXTAUTH_SECRET!));
+    expect(key.changes).toHaveLength(10);
+    expect(key.changes[0]).toMatchObject({ cause: 'password-change', fingerprint: key.fingerprint });
+    expect(key.changes[1].fingerprint).toBe(keyFingerprint('earlier-key-10'));
+    const text = JSON.stringify(result.body);
+    expect(text).not.toContain(process.env.NEXTAUTH_SECRET!);
+    for (const event of result.body.events as Array<Record<string, unknown>>) expect(event).not.toHaveProperty('fingerprint');
+    // No token route reaches it: the route takes a cookie session only.
+    for (const headers of [{ 'x-pmux-token': 'admin-token' }, { authorization: 'Bearer admin-token' }, {}]) {
+      const refused = await callRoute(await sessionsHandler(), { headers });
+      expect(refused.status).toBe(401);
+      expect(JSON.stringify(refused.body)).not.toContain(key.fingerprint);
+    }
+  });
+
+  it('serves the last auth events, newest first, with no jti', async () => {
+    const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
+    await login(PHONE_ADDR, PHONE_UA, 'wrong');
+    await login('127.0.0.1', 'curl/8.5.0');
+    const result = await callRoute(await sessionsHandler(), { headers: asHuman(laptop) });
+    const served = result.body.events as Array<Record<string, unknown>>;
+    expect(served.map((e) => e.kind)).toEqual(['login-refused', 'login-failed', 'login-ok']);
+    expect(served[0]).toMatchObject({ remoteAddr: '127.0.0.1', device: 'other: curl', detail: 'local-source', count: 1 });
+    expect(served[2].sessionId).toBe(getAuthSessionStore().listActive()[0].sessionId);
+    for (const event of served) expect(event).not.toHaveProperty('jti');
+    for (let i = 0; i < 60; i++) getAuthSessionStore().record('login-failed', { client: null, detail: `n${i}` });
+    const capped = await callRoute(await sessionsHandler(), { headers: asHuman(laptop) });
+    expect(capped.body.events).toHaveLength(50);
+    expect((capped.body.events as Array<{ detail: string }>)[0].detail).toBe('n59');
   });
 
   it('refuses a caller with no session, and a CLI token in place of one', async () => {
@@ -299,17 +405,22 @@ describe('the signed-in devices routes', () => {
   it('signs another device out, and the device is refused at once', async () => {
     const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
     const phone = cookieOf(await login(PHONE_ADDR));
-    const phoneId = getAuthSessionStore().listActive().find((s) => s.device === 'phone app')!.jti;
+    const phoneSession = getAuthSessionStore().listActive().find((s) => s.device === 'phone app')!;
+    const phoneId = phoneSession.sessionId;
+    const byJti = await callRoute(await revokeHandler(), {
+      method: 'POST', headers: asHuman(laptop, { origin: ORIGIN }), body: { id: phoneSession.jti },
+    });
+    expect(byJti.status).toBe(404);
     const result = await callRoute(await revokeHandler(), { method: 'POST', headers: asHuman(laptop, { origin: ORIGIN }), body: { id: phoneId } });
     expect(result).toMatchObject({ status: 200, body: { revoked: 1, self: false } });
     expect(result.headers['set-cookie']).toBeUndefined();
     expect((await proxyGet(phone)).status).toBe(401);
-    expect(events().find((e) => e.kind === 'revoke')).toMatchObject({ jti: phoneId, remoteAddr: LAPTOP_ADDR, detail: 'reason=owner' });
+    expect(events().find((e) => e.kind === 'revoke')).toMatchObject({ sessionId: phoneId, remoteAddr: LAPTOP_ADDR, detail: 'reason=owner' });
   });
 
   it('signing out this device clears its cookie', async () => {
     const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
-    const id = getAuthSessionStore().listActive()[0].jti;
+    const id = getAuthSessionStore().listActive()[0].sessionId;
     const result = await callRoute(await revokeHandler(), { method: 'POST', headers: asHuman(laptop, { origin: ORIGIN }), body: { id } });
     expect(result.body).toMatchObject({ self: true });
     expect(String(result.headers['set-cookie'])).toContain('Max-Age=0');
@@ -317,7 +428,7 @@ describe('the signed-in devices routes', () => {
 
   it('refuses a cross-origin revoke, a bad id, an unknown id and a GET', async () => {
     const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
-    const id = getAuthSessionStore().listActive()[0].jti;
+    const id = getAuthSessionStore().listActive()[0].sessionId;
     const handler = await revokeHandler();
     expect((await callRoute(handler, { method: 'POST', headers: asHuman(laptop, { origin: 'http://evil.test' }), body: { id } })).status).toBe(403);
     expect((await callRoute(handler, { method: 'POST', headers: asHuman(laptop), body: { id } })).status).toBe(403);

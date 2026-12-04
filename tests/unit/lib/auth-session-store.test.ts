@@ -12,7 +12,7 @@ vi.mock('@/lib/logger', () => {
   return { createLogger: () => logger };
 });
 
-import { AuthSessionStore, RENEWAL_GRACE_MS, SESSION_LIFETIME_S, shortJti } from '@/lib/auth-session-store';
+import { AuthSessionStore, RENEWAL_GRACE_MS, SESSION_LIFETIME_S, keyFingerprint, shortId } from '@/lib/auth-session-store';
 
 const PHONE = { remoteAddr: '100.64.0.7', userAgent: 'Dart/3.5 (dart:io)', device: 'phone app' };
 const LAPTOP = { remoteAddr: '100.64.0.9', userAgent: 'Mozilla/5.0 Chrome/131', device: 'web: Chrome on macOS' };
@@ -71,7 +71,7 @@ describe('the renewal chain', () => {
     expect(store.check(parent.jti, now + RENEWAL_GRACE_MS - 1).ok).toBe(true);
     expect(store.check(parent.jti, now + RENEWAL_GRACE_MS)).toEqual({ ok: false, reason: 'revoked' });
     expect(store.check(child.jti, now + RENEWAL_GRACE_MS).ok).toBe(true);
-    expect(store.recentEvents()[0]).toMatchObject({ kind: 'renew', jti: child.jti, detail: `parent=${shortJti(parent.jti)}` });
+    expect(store.recentEvents()[0]).toMatchObject({ kind: 'renew', jti: child.jti, detail: `parent=${shortId(store.session(parent.jti)!.sessionId)}` });
   });
 
   it('gives parallel renewals of one parent the same child', () => {
@@ -133,25 +133,40 @@ describe('the device list and the sweep', () => {
 });
 
 describe('the event log', () => {
-  it('throttles a repeated refusal per kind, address and agent to one row a minute', () => {
+  it('throttles a repeated refusal per kind and address to one row a minute, and counts the repeats', () => {
     expect(store.record('bad-signature', { client: PHONE }, T0)).toBe(true);
-    expect(store.record('bad-signature', { client: PHONE }, T0 + 1000)).toBe(false);
+    expect(store.record('bad-signature', { client: { ...PHONE, userAgent: 'curl/8' } }, T0 + 1000)).toBe(false);
+    expect(store.record('bad-signature', { client: PHONE }, T0 + 2000)).toBe(false);
+    expect(store.recentEvents()[0]).toMatchObject({ kind: 'bad-signature', count: 3, lastAt: T0 + 2000 });
     expect(store.record('bad-signature', { client: LAPTOP }, T0 + 1000)).toBe(true);
     expect(store.record('bad-signature', { client: PHONE }, T0 + 61_000)).toBe(true);
+    expect(store.recentEvents()[0]).toMatchObject({ remoteAddr: '100.64.0.7', count: 1, at: T0 + 61_000 });
     expect(store.record('login-failed', { client: PHONE }, T0)).toBe(true);
     expect(store.record('login-failed', { client: PHONE }, T0 + 1)).toBe(true);
   });
 
-  it('puts only the kind and the first 8 characters of the jti in the journal line', () => {
+  it('puts only the kind and the first 8 characters of the session id in the journal line', () => {
     const grant = store.create(PHONE, T0);
-    store.record('unknown-jti', { jti: grant.jti, client: PHONE }, T0);
-    expect(lines.info).toContain(`auth login-ok jti=${grant.jti.slice(0, 8)}`);
-    expect(lines.warn).toContain(`auth unknown-jti jti=${grant.jti.slice(0, 8)}`);
+    const sid = store.session(grant.jti)!.sessionId;
+    expect(sid).toMatch(/^[0-9a-f]{32}$/);
+    expect(sid).not.toBe(grant.jti);
+    store.record('revoked-session', { jti: grant.jti, client: PHONE }, T0);
+    store.record('unknown-jti', { jti: 'f'.repeat(32), client: PHONE }, T0);
+    expect(lines.info).toContain(`auth login-ok sid=${sid.slice(0, 8)}`);
+    expect(lines.warn).toContain(`auth revoked-session sid=${sid.slice(0, 8)}`);
+    expect(lines.warn).toContain('auth unknown-jti sid=-');
     for (const line of [...lines.info, ...lines.warn]) {
       expect(line).not.toContain('100.64');
       expect(line).not.toContain('Dart');
-      expect(line).not.toContain(grant.jti);
+      expect(line).not.toContain(grant.jti.slice(0, 8));
     }
+  });
+
+  it('finds a sign-in by its session id, never by a jti', () => {
+    const grant = store.create(PHONE, T0);
+    const sid = store.session(grant.jti)!.sessionId;
+    expect(store.sessionById(sid)!.jti).toBe(grant.jti);
+    expect(store.sessionById(grant.jti)).toBeNull();
   });
 
   it('clips long client text', () => {
@@ -164,5 +179,66 @@ describe('the event log', () => {
     expect(() => store.record('login-failed', { client: PHONE }, T0)).not.toThrow();
     expect(lines.error.some((line) => line.startsWith('auth event write failed'))).toBe(true);
     store = new AuthSessionStore(':memory:');
+  });
+});
+
+describe('the default file', () => {
+  it('opens under the HOME of the moment it opens, not the HOME at import', async () => {
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-home-'));
+    const saved = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const opened = new AuthSessionStore();
+      opened.close();
+      expect(fs.existsSync(path.join(home, '.purplemux', 'auth.sqlite'))).toBe(true);
+    } finally {
+      process.env.HOME = saved;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('session key changes', () => {
+  const OLD_KEY = 'old-session-key-0123456789abcdef';
+  const NEW_KEY = 'new-session-key-0123456789abcdef';
+
+  it('fingerprints a key with a fixed prefix: 12 hex characters, never the key', async () => {
+    const { createHash } = await import('crypto');
+    expect(keyFingerprint(OLD_KEY)).toBe(createHash('sha256').update(`purplemux-key-fp:${OLD_KEY}`).digest('hex').slice(0, 12));
+    expect(keyFingerprint(OLD_KEY)).toMatch(/^[0-9a-f]{12}$/);
+    expect(keyFingerprint(NEW_KEY)).not.toBe(keyFingerprint(OLD_KEY));
+  });
+
+  it('writes one row with the cause and the new fingerprint, keeps the old one in history, and logs no fingerprint', () => {
+    store.recordKeyChange('setup', OLD_KEY, T0);
+    store.recordKeyChange('password-change', NEW_KEY, T0 + 1000);
+    expect(store.keyChanges()).toEqual([
+      { at: T0 + 1000, cause: 'password-change', fingerprint: keyFingerprint(NEW_KEY) },
+      { at: T0, cause: 'setup', fingerprint: keyFingerprint(OLD_KEY) },
+    ]);
+    expect(lines.info).toEqual(['session key changed cause=setup', 'session key changed cause=password-change']);
+    for (const line of [...lines.info, ...lines.warn]) {
+      expect(line).not.toContain(keyFingerprint(OLD_KEY));
+      expect(line).not.toContain(keyFingerprint(NEW_KEY));
+    }
+    expect(store.recentEvents()[0]).toMatchObject({ kind: 'key-changed', detail: 'cause=password-change' });
+    expect(JSON.stringify(store.recentEvents())).not.toContain(keyFingerprint(NEW_KEY));
+    expect(JSON.stringify(store.keyChanges())).not.toContain(NEW_KEY);
+  });
+
+  it('serves at most the asked number of changes', () => {
+    for (let i = 0; i < 12; i++) store.recordKeyChange('rotation', `${OLD_KEY}${i}`, T0 + i);
+    expect(store.keyChanges(10)).toHaveLength(10);
+    expect(store.keyChanges(10)[0].fingerprint).toBe(keyFingerprint(`${OLD_KEY}11`));
+  });
+
+  it('at start, records a key that differs from the last one recorded, and only then', () => {
+    expect(store.noteKeyAtStart(OLD_KEY, T0)).toBe(true);
+    expect(store.noteKeyAtStart(OLD_KEY, T0 + 1)).toBe(false);
+    expect(store.noteKeyAtStart(NEW_KEY, T0 + 2)).toBe(true);
+    expect(store.keyChanges().map((change) => change.cause)).toEqual(['start', 'start']);
   });
 });

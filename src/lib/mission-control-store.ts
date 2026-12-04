@@ -1028,7 +1028,8 @@ export const ROLE_GRANT_OPEN_SKIP = 'role grant with an open record: only its ow
 
 /** The session behind a human answer, as the answers route passes it. */
 export interface IMissionAnswerAuth {
-  jti: string | null;
+  /** The session's non-secret id from auth.sqlite; the jti itself never leaves that file. */
+  sessionId: string | null;
   remoteAddr: string | null;
   userAgent: string | null;
   device: string | null;
@@ -1096,33 +1097,33 @@ export class MissionControlStore {
   };
 
   /**
-   * Who gave each answer: the session's jti and the client's address, user agent and device, written in
-   * the answer's transaction. An unversioned side table, so `user_version` stays 4 (M10). A rule's answer has no jti.
+   * Who gave each answer: the session id and the client's address, user agent and device, written in
+   * the answer's transaction. An unversioned side table, so `user_version` stays 4 (M10). A rule's answer has no session.
    */
   private ensureAnswerAuthTable = (): void => {
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS mission_answer_auth (
-        answer_id TEXT PRIMARY KEY, actor_kind TEXT NOT NULL, jti TEXT, remote_addr TEXT, user_agent TEXT,
+        answer_id TEXT PRIMARY KEY, actor_kind TEXT NOT NULL, session_id TEXT, remote_addr TEXT, user_agent TEXT,
         device TEXT, at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS mission_answer_auth_jti_idx ON mission_answer_auth(jti);
+      CREATE INDEX IF NOT EXISTS mission_answer_auth_session_idx ON mission_answer_auth(session_id);
     `);
   };
 
   private recordAnswerAuth = (answerId: string, actorKind: 'human' | 'system', auth: IMissionAnswerAuth | null, now: number): void => {
-    this.database.prepare(`INSERT INTO mission_answer_auth (answer_id,actor_kind,jti,remote_addr,user_agent,device,at)
-      VALUES (?,?,?,?,?,?,?)`).run(answerId, actorKind, auth?.jti ?? null, auth?.remoteAddr?.slice(0, 512) ?? null,
+    this.database.prepare(`INSERT INTO mission_answer_auth (answer_id,actor_kind,session_id,remote_addr,user_agent,device,at)
+      VALUES (?,?,?,?,?,?,?)`).run(answerId, actorKind, auth?.sessionId ?? null, auth?.remoteAddr?.slice(0, 512) ?? null,
       auth?.userAgent?.slice(0, 512) ?? null, auth?.device?.slice(0, 512) ?? null, now);
   };
 
   /** The session record of one answer; null for an answer made before the record existed. */
   answerAuth = (answerId: string): IMissionAnswerAuthRecord | null => {
     const row = this.database.prepare('SELECT * FROM mission_answer_auth WHERE answer_id = ?').get(answerId) as
-      | { answer_id: string; actor_kind: 'human' | 'system'; jti: string | null; remote_addr: string | null;
+      | { answer_id: string; actor_kind: 'human' | 'system'; session_id: string | null; remote_addr: string | null;
           user_agent: string | null; device: string | null; at: number }
       | undefined;
     return row ? {
-      answerId: row.answer_id, actorKind: row.actor_kind, jti: row.jti, remoteAddr: row.remote_addr,
+      answerId: row.answer_id, actorKind: row.actor_kind, sessionId: row.session_id, remoteAddr: row.remote_addr,
       userAgent: row.user_agent, device: row.device, at: row.at,
     } : null;
   };

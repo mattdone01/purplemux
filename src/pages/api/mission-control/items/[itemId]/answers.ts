@@ -27,7 +27,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const itemId = Array.isArray(req.query.itemId) ? req.query.itemId[0] : req.query.itemId;
     if (!itemId) return res.status(400).json({ error: 'itemId is required', code: 'invalid-request' });
     const result = getMissionControlStore().submitAnswer(itemId, parseMissionAnswer(req.body), human.actor, {
-      jti: human.jti, ...human.client,
+      sessionId: human.sessionId, ...human.client,
     });
     // A keep-or-strike answer on an order the curator filed is applied by the server (story 23), after the answer is stored.
     if (!result.replayed) {
