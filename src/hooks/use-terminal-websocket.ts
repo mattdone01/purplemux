@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { nanoid } from 'nanoid';
-import type { TConnectionStatus, TDisconnectReason } from '@/types/terminal';
+import type { TConnectionStatus, TDisconnectReason, TLostAttachReason } from '@/types/terminal';
 import {
   MSG_STDOUT,
   MSG_INPUT_ERROR,
@@ -15,6 +15,9 @@ import {
   encodeResize,
   encodeHeartbeat,
   decodeMessage,
+  REMOTE_ATTACH_LOST_CODE,
+  REMOTE_HOST_UNREACHABLE_REASON,
+  RUNNER_UNAVAILABLE_REASON,
   TAB_RESTARTING_CODE,
 } from '@/lib/terminal-protocol';
 import { shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
@@ -94,15 +97,41 @@ export const terminalCloseAction = (code: number, retries: number, restartRetrie
   return { kind: 'exhausted' };
 };
 
-/** The retry counts of one terminal: the backoff budget and the 4002 restart count (ADR-0028 §12). */
+/**
+ * The retry counts of one terminal: the backoff budget, the 4002 restart count (ADR-0028 §12), and the lost attaches in
+ * a row (4001 closes with no frame between: the runner, or a remote host, stays away).
+ */
 export interface ITerminalRetryCounts {
   retries: number;
   restartRetries: number;
+  lostAttaches: number;
 }
 
-export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, restartRetries: 0 });
+export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, restartRetries: 0, lostAttaches: 0 });
 
-export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: number };
+/** A socket event: an open, a close, or a frame from the server (the attach holds). */
+export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'frame' } | { kind: 'close'; code: number };
+
+/** The lost attaches in a row retried after 1 s, before the run backs off: a runner restart (about 2.3 s) fits. */
+const LOST_ATTACH_FAST_RETRIES = 5;
+
+/** The wait before the next attach, after the [lostAttaches]-th lost attach in a row: 1 s five times, then 2 to 16 s. */
+export const lostAttachDelay = (lostAttaches: number): number =>
+  lostAttaches <= LOST_ATTACH_FAST_RETRIES
+    ? RECONNECT_DELAYS[0]
+    : RECONNECT_DELAYS[Math.min(lostAttaches - LOST_ATTACH_FAST_RETRIES, RECONNECT_DELAYS.length - 1)];
+
+/** From this many lost attaches in a row, the terminal names the served reason in place of the retry count. */
+export const LOST_ATTACH_NOTICE_AFTER = 3;
+
+const LOST_ATTACH_REASONS: Readonly<Record<string, TLostAttachReason>> = {
+  [RUNNER_UNAVAILABLE_REASON]: 'runner-unavailable',
+  [REMOTE_HOST_UNREACHABLE_REASON]: 'remote-unreachable',
+};
+
+/** The served reason of a 4001 as a label key; a reason the map does not name is 'unknown', never the served text. */
+export const lostAttachReason = (served: string): TLostAttachReason =>
+  Object.hasOwn(LOST_ATTACH_REASONS, served) ? LOST_ATTACH_REASONS[served] : 'unknown';
 
 /**
  * The longest a terminal's socket can fail to open before the terminal gives up: the sum of the backoff waits (31 s).
@@ -112,12 +141,14 @@ export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: num
 export const TERMINAL_UNOPENED_WINDOW_MS = RECONNECT_DELAYS.slice(0, MAX_RETRIES).reduce((sum, ms) => sum + ms, 0);
 
 /**
- * One socket event and the counts after it (the hook's onopen and onclose apply it). An open starts both counts again:
- * the server answered, so a close after an open never spends the backoff budget. A 4001 (the runner, or a remote host,
- * is not there yet) is thus retried every second until the attach holds, and a runner restart under a live server
- * never makes a terminal give up. A close of a socket that never opened spends the budget (TERMINAL_UNOPENED_WINDOW_MS).
+ * One socket event and the counts after it (the hook's onopen, onmessage and onclose apply it). An open starts the
+ * backoff and restart counts again: the server answered, so a close after an open never spends the backoff budget. A
+ * 4001 (the runner, or a remote host, is not there) is thus retried until the attach holds, and a runner restart under
+ * a live server never makes a terminal give up. The open does not end a run of lost attaches; the first frame does. A
+ * 4001 waits lostAttachDelay: 1 s five times, then backs off to 16 s. A close of a socket that never opened spends the
+ * budget (TERMINAL_UNOPENED_WINDOW_MS).
  */
-export function terminalSocketStep(counts: ITerminalRetryCounts, event: { kind: 'open' }): { counts: ITerminalRetryCounts; action: null };
+export function terminalSocketStep(counts: ITerminalRetryCounts, event: { kind: 'open' } | { kind: 'frame' }): { counts: ITerminalRetryCounts; action: null };
 export function terminalSocketStep(
   counts: ITerminalRetryCounts,
   event: { kind: 'close'; code: number },
@@ -130,13 +161,15 @@ export function terminalSocketStep(
   counts: ITerminalRetryCounts,
   event: TTerminalSocketEvent,
 ): { counts: ITerminalRetryCounts; action: TTerminalCloseAction | null } {
-  if (event.kind === 'open') return { counts: NO_RETRIES, action: null };
+  if (event.kind === 'open') return { counts: counts.lostAttaches === 0 ? NO_RETRIES : { ...NO_RETRIES, lostAttaches: counts.lostAttaches }, action: null };
+  if (event.kind === 'frame') return { counts: counts.lostAttaches === 0 ? counts : { ...counts, lostAttaches: 0 }, action: null };
   const action = terminalCloseAction(event.code, counts.retries, counts.restartRetries);
   if (action.kind !== 'retry') return { counts, action };
-  const next = action.restart
-    ? { ...counts, restartRetries: counts.restartRetries + 1 }
-    : { ...counts, retries: counts.retries + 1 };
-  return { counts: next, action };
+  if (action.restart) return { counts: { ...counts, restartRetries: counts.restartRetries + 1 }, action };
+  const retries = counts.retries + 1;
+  if (event.code !== REMOTE_ATTACH_LOST_CODE) return { counts: { ...counts, retries }, action };
+  const lostAttaches = counts.lostAttaches + 1;
+  return { counts: { ...counts, retries, lostAttaches }, action: { ...action, delay: lostAttachDelay(lostAttaches) } };
 }
 
 const getOrCreateClientId = (sessionName: string): string => {

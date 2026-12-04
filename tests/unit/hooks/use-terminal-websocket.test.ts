@@ -6,14 +6,24 @@ import {
   NO_RETRIES,
   RESTART_RETRY_DELAY_MS,
   TERMINAL_UNOPENED_WINDOW_MS,
+  LOST_ATTACH_NOTICE_AFTER,
   createSelectionRequests,
+  lostAttachDelay,
+  lostAttachReason,
   terminalCloseAction,
   terminalSocketStep,
   type ITerminalRetryCounts,
   type TTerminalCloseAction,
   type TTerminalSocketEvent,
 } from '@/hooks/use-terminal-websocket';
-import { TAB_RESTARTING_CODE } from '@/lib/terminal-protocol';
+import {
+  ATTACH_LOST_REASON,
+  REMOTE_ATTACH_LOST_CODE,
+  REMOTE_ATTACH_LOST_REASON,
+  REMOTE_HOST_UNREACHABLE_REASON,
+  RUNNER_UNAVAILABLE_REASON,
+  TAB_RESTARTING_CODE,
+} from '@/lib/terminal-protocol';
 
 // ADR-0028 §12: the terminal hook's close decision, pinned without a DOM. 1000 is the only code that
 // ends the session (the pane then closes the tab); 4002 is a restarting tab, re-attached every second
@@ -65,18 +75,19 @@ const drive = (events: TTerminalSocketEvent[]): { counts: ITerminalRetryCounts; 
 };
 
 const OPEN: TTerminalSocketEvent = { kind: 'open' };
+const FRAME: TTerminalSocketEvent = { kind: 'frame' };
 const close = (code: number): TTerminalSocketEvent => ({ kind: 'close', code });
 
 // The restart budget (S8 GATES): the backoff budget counts only sockets that never open. A socket that opens reached a
 // listening server; its 4001 says the runner (or a remote host) is not there yet, so the terminal retries every second
 // until the attach holds. A runner restart under a live server therefore never makes a terminal give up.
 describe('terminalSocketStep: the retry budget counts only sockets that never open', () => {
-  it('a socket that opens and then closes 4001 never spends the budget: 120 rounds, each retried after 1 s', () => {
+  it('a socket that opens and then closes 4001 never spends the budget: 120 rounds, each retried, none given up', () => {
     const rounds = Array.from({ length: 120 }, () => [OPEN, close(4001)]).flat();
     const { counts, actions } = drive(rounds);
     expect(actions).toHaveLength(120);
-    expect(actions.every((action) => action.kind === 'retry' && action.delay === 1_000 && !action.restart)).toBe(true);
-    expect(counts).toEqual({ retries: 1, restartRetries: 0 });
+    expect(actions.every((action) => action.kind === 'retry' && !action.restart)).toBe(true);
+    expect(counts).toEqual({ retries: 1, restartRetries: 0, lostAttaches: 120 });
   });
 
   it('a socket that never opens gives up after five retries, 31 s of waits in all: a server that does not listen', () => {
@@ -89,14 +100,14 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
   it('a server that listens again inside the window starts the count again', () => {
     const { counts, actions } = drive([close(1006), close(1006), close(1006), OPEN, close(4001)]);
     expect(actions.at(-1)).toEqual({ kind: 'retry', delay: 1_000, restart: false });
-    expect(counts).toEqual({ retries: 1, restartRetries: 0 });
+    expect(counts).toEqual({ retries: 1, restartRetries: 0, lostAttaches: 1 });
   });
 
   it('an open starts the 4002 count again too; a close that ends or refuses keeps the counts', () => {
     // A 4002 adds to the restart count only: the backoff budget stays whole (#167 r1 mutation check).
-    expect(drive([OPEN, close(4002)]).counts).toEqual({ retries: 0, restartRetries: 1 });
+    expect(drive([OPEN, close(4002)]).counts).toEqual({ retries: 0, restartRetries: 1, lostAttaches: 0 });
     expect(drive([close(4002), close(4002), OPEN]).counts).toEqual(NO_RETRIES);
-    expect(drive([close(1006), close(1000)])).toEqual({ counts: { retries: 1, restartRetries: 0 }, actions: [
+    expect(drive([close(1006), close(1000)])).toEqual({ counts: { retries: 1, restartRetries: 0, lostAttaches: 0 }, actions: [
       { kind: 'retry', delay: 1_000, restart: false },
       { kind: 'session-ended' },
     ] });
@@ -138,6 +149,53 @@ describe('terminalSocketStep: the retry budget counts only sockets that never op
     const sets = [...hook.matchAll(/countsRef\.current\s*=\s*([^;]+);/g)].map((m) => m[1]);
     expect(sets.every((value) => value === 'NO_RETRIES' || value === 'step.counts' || value.startsWith('terminalSocketStep('))).toBe(true);
     expect(hook).not.toMatch(/retryCountRef|restartRetryCountRef/);
+  });
+});
+
+// later_runner_down_ui (#167 r1 finding 2): a runner or a remote host that stays away gives a run of lost attaches: the
+// socket opens, the presence probe answers unknown, and the server closes 4001. The run backs off and names its reason;
+// the first frame of an attach that holds ends it.
+describe('terminalSocketStep: a run of lost attaches (4001 with no frame between)', () => {
+  it('retries after 1 s five times (a runner restart, about 2.3 s), then 2, 4, 8 and 16 s, then every 16 s, never giving up', () => {
+    expect(REMOTE_ATTACH_LOST_CODE).toBe(4001);
+    const { actions } = drive(Array.from({ length: 12 }, () => [OPEN, close(4001)]).flat());
+    expect(actions.map((action) => (action.kind === 'retry' ? action.delay : action.kind))).toEqual([
+      1_000, 1_000, 1_000, 1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000, 16_000, 16_000,
+    ]);
+    expect([1, 5, 6, 9, 10, 1_000].map(lostAttachDelay)).toEqual([1_000, 1_000, 2_000, 16_000, 16_000, 16_000]);
+  });
+
+  it('the first frame ends the run, and the next 4001 starts again at 1 s; an open alone ends nothing', () => {
+    const run = Array.from({ length: 8 }, () => [OPEN, close(4001)]).flat();
+    const held = drive([...run, OPEN, FRAME, close(4001)]);
+    expect(held.counts.lostAttaches).toBe(1);
+    expect(held.actions.at(-1)).toEqual({ kind: 'retry', delay: 1_000, restart: false });
+    expect(drive([...run, OPEN, close(4001)]).counts.lostAttaches).toBe(9);
+    expect(drive([...run, OPEN, FRAME]).counts).toEqual({ retries: 0, restartRetries: 0, lostAttaches: 0 });
+  });
+
+  it('a frame outside a run returns the same counts; other closes keep the run; connect resets it (NO_RETRIES)', () => {
+    const counts = { retries: 0, restartRetries: 0, lostAttaches: 0 };
+    expect(terminalSocketStep(counts, FRAME)).toEqual({ counts, action: null });
+    expect(terminalSocketStep(counts, FRAME).counts).toBe(counts);
+    expect(drive([OPEN, close(4001), close(1006), close(4002)]).counts).toEqual({ retries: 2, restartRetries: 1, lostAttaches: 1 });
+    expect(NO_RETRIES).toEqual({ retries: 0, restartRetries: 0, lostAttaches: 0 });
+  });
+
+  it('a never-opened socket after a run spends the backoff budget as before: the run changes no delay but a 4001\'s', () => {
+    const { actions } = drive([...Array.from({ length: 7 }, () => [OPEN, close(4001)]).flat(), ...Array.from({ length: 5 }, () => close(1006))]);
+    expect(actions.slice(7).map((action) => (action.kind === 'retry' ? action.delay : action.kind))).toEqual([2_000, 4_000, 8_000, 16_000, 'exhausted']);
+  });
+});
+
+describe('lostAttachReason: the served reason of a 4001, through a label map', () => {
+  it('names the runner and the remote host; any other reason, an attach that ended and an inherited key are unknown', () => {
+    expect(LOST_ATTACH_NOTICE_AFTER).toBe(3);
+    expect(lostAttachReason(RUNNER_UNAVAILABLE_REASON)).toBe('runner-unavailable');
+    expect(lostAttachReason(REMOTE_HOST_UNREACHABLE_REASON)).toBe('remote-unreachable');
+    for (const served of [ATTACH_LOST_REASON, REMOTE_ATTACH_LOST_REASON, '', 'runner unavailable', 'toString', '__proto__', 'constructor']) {
+      expect(lostAttachReason(served)).toBe('unknown');
+    }
   });
 });
 
