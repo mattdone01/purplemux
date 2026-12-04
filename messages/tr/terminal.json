@@ -171,6 +171,6 @@
   "programClipboardCopy": "Kopyala",
   "programClipboardCancel": "İptal",
   "programClipboardBlocked": "Bir bölmedeki program metin kopyalamak istedi. Engellendi. Her seferinde sorulması için Ayarlar › Terminal › Programlardan pano istekleri seçeneğini açın.",
-  "programClipboardTooLarge": "Bir program 64 KB'tan fazla metin kopyalamak istedi. Engellendi.",
+  "programClipboardTooLarge": "Bir program {max, number} karakterden fazla metin kopyalamak istedi. Engellendi.",
   "programClipboardFailed": "Panoya kopyalanamadı"
 }

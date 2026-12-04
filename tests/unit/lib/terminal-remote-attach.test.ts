@@ -15,6 +15,7 @@ const fx = vi.hoisted(() => ({
   presence: vi.fn(async (_name: string): Promise<'present' | 'absent' | 'unknown'> => 'present'),
   kill: vi.fn(async () => null),
   exit: null as null | ((e: { exitCode: number; signal?: number }) => void),
+  refresh: vi.fn(async (_host: string) => {}),
 }));
 
 vi.mock('node-pty', () => ({ spawn: (...args: unknown[]) => fx.spawn(...args) }));
@@ -24,6 +25,7 @@ vi.mock('@/lib/tmux', () => ({
   defaultSessionName: () => 'pt-x-y-z',
   exitCopyMode: vi.fn(async () => {}),
   sessionPresence: fx.presence,
+  refreshRemoteConfig: fx.refresh,
 }));
 vi.mock('@/lib/session-host', () => ({ sessionHostOf: async (s: string) => (s === REMOTE ? 'host-b' : null) }));
 vi.mock('@/lib/layout-store', () => ({ reconcileTabCwd: vi.fn(async () => {}) }));
@@ -62,6 +64,18 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     expect(args[0]).toBe('-tt');
     expect(args).toEqual(expect.arrayContaining(['-o', 'BatchMode=yes']));
     expect(args.slice(-3)).toEqual(['--', 'host-b', `'tmux' '-L' 'pmux-host-a' '-u' 'attach-session' '-t' '${REMOTE}'`]);
+  });
+
+  it('S11 r1: a remote attach first re-reads this tmux.conf on its host; a local attach does not ask', async () => {
+    fx.refresh.mockImplementation(async () => {
+      expect(fx.spawn).not.toHaveBeenCalled();
+    });
+    await connect(REMOTE);
+    expect(fx.refresh.mock.calls).toEqual([['host-b']]);
+    expect(fx.spawn).toHaveBeenCalledTimes(1);
+    fx.refresh.mockClear();
+    await connect(LOCAL);
+    expect(fx.refresh).not.toHaveBeenCalled();
   });
 
   it('a local session still attaches with tmux on purple', async () => {

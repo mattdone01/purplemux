@@ -595,6 +595,16 @@ export const buildRemotePromptScript = (workspaceId: string, prompt: string): st
   `${['set -e', ...kitWriteLines([{ path: remotePromptRelative(workspaceId), content: prompt, mode: 0o600 }], [])].join('\n')}\n`;
 
 /**
+ * The kit's tmux.conf alone, then a re-read into the host's tmux server if one runs: a server that outlived a
+ * restart of this server gets this version's config at the first attach after start (S11 r1). Starts no server.
+ */
+export const buildRemoteConfigScript = (tmuxConf: string): string => {
+  const tmux = [shQuote('tmux'), shQuote('-L'), shQuote(remoteSocketName())].join(' ');
+  const reread = `if ${tmux} ${shQuote('has-session')} 2>/dev/null; then ${tmux} ${shQuote('source-file')} "$d/tmux.conf"; fi`;
+  return `${['set -e', ...kitWriteLines([{ path: 'tmux.conf', content: tmuxConf, mode: 0o600 }], []), reread].join('\n')}\n`;
+};
+
+/**
  * One `sh -s` script: refuse a session name that exists (exit 17, before any
  * file is written), write every kit file (base64, a temporary, one rename),
  * run the kit's CLI once and refuse when it does not run (exit 18, story 12; the files must hold `bin/cli.js` and

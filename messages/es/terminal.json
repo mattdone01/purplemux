@@ -171,6 +171,6 @@
   "programClipboardCopy": "Copiar",
   "programClipboardCancel": "Cancelar",
   "programClipboardBlocked": "Un programa de un panel pidió copiar texto. Bloqueado. Para que se pregunte cada vez, activa Configuración › Terminal › Solicitudes de portapapeles de programas.",
-  "programClipboardTooLarge": "Un programa pidió copiar más de 64 KB de texto. Bloqueado.",
+  "programClipboardTooLarge": "Un programa pidió copiar más de {max, number} caracteres. Bloqueado.",
   "programClipboardFailed": "No se pudo copiar al portapapeles"
 }

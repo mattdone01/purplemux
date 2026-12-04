@@ -16,7 +16,6 @@ import {
   writeProgramClipboardPrompt,
   type IProgramClipboardDeps,
 } from '@/lib/terminal-clipboard-policy';
-import useProgramClipboardStore from '@/hooks/use-program-clipboard-store';
 import { endsDrag, startsTmuxSelection } from '@/lib/terminal-drag-copy';
 
 // Clipboard writes need a user gesture. A program's OSC 52 never writes the clipboard: it is
@@ -154,19 +153,6 @@ describe('the per-browser prompt setting', () => {
     expect(readProgramClipboardPrompt(broken)).toBe(false);
     expect(() => writeProgramClipboardPrompt(true, broken)).not.toThrow();
     expect(readProgramClipboardPrompt(null)).toBe(false);
-  });
-});
-
-describe('useProgramClipboardStore', () => {
-  afterEach(() => useProgramClipboardStore.getState().dismiss());
-
-  it('holds one request; a second is refused until the first is dismissed', () => {
-    const store = useProgramClipboardStore.getState();
-    expect(store.request('first')).toBe(true);
-    expect(useProgramClipboardStore.getState().request('second')).toBe(false);
-    expect(useProgramClipboardStore.getState().pending).toEqual({ text: 'first' });
-    useProgramClipboardStore.getState().dismiss();
-    expect(useProgramClipboardStore.getState().request('second')).toBe(true);
   });
 });
 

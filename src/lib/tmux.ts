@@ -58,6 +58,7 @@ import {
   RemoteKitBrokenError,
   buildRemoteCreateScript,
   buildRemoteKitProbeScript,
+  buildRemoteConfigScript,
   buildRemotePromptScript,
   readRemoteCliModules,
   remoteKitFiles,
@@ -253,6 +254,26 @@ export const probeRemoteKit = async (name: string): Promise<void> => {
     if ((err as { code?: unknown }).code === REMOTE_KIT_BROKEN_EXIT) throw kitProbeFailure(host, err);
     if (isSshFailure(err)) throw new RemoteHostError(host, `remote host ${host} did not answer over ssh (${describeRemoteFailure(err)}); nothing was killed`);
     throw new Error(`the kit probe for ${name} on ${host} failed (${describeRemoteFailure(err)}); nothing was killed`);
+  }
+};
+
+/** The hosts whose tmux server got this process's tmux.conf. */
+const remoteConfigSent = new Set<string>();
+
+/**
+ * Before the first attach to `host` after this server started: write this version's tmux.conf into the host's kit and
+ * re-read it into the host's tmux server, which may have outlived the restart with an older config (S11 r1: the copy
+ * rules and `set-clipboard off`). Fails open with a warning: the attach goes on, and the next attach tries again.
+ */
+export const refreshRemoteConfig = async (host: string): Promise<void> => {
+  if (remoteConfigSent.has(host)) return;
+  remoteConfigSent.add(host);
+  try {
+    const conf = await fs.readFile(TMUX_CONFIG_PATH, 'utf-8');
+    await runSsh(host, 'sh -s', { timeoutMs: CMD_TIMEOUT * 2, input: buildRemoteConfigScript(conf) });
+  } catch (err) {
+    remoteConfigSent.delete(host);
+    log.warn({ host, failure: describeRemoteFailure(err) }, 'tmux.conf not re-read on the remote host; the next attach tries again');
   }
 };
 

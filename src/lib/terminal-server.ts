@@ -10,6 +10,7 @@ import {
   listPasteBuffers,
   readPasteBuffer,
   deletePasteBuffer,
+  refreshRemoteConfig,
 } from './tmux';
 import { buildShellEnv } from '@/lib/shell-env';
 import { childEnv } from '@/lib/child-env';
@@ -473,6 +474,8 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
       ws.close(1011, 'Session not found');
       return;
     }
+    // A remote tmux server may have outlived this server's restart: its first attach re-reads this tmux.conf.
+    if (remoteHost) await refreshRemoteConfig(remoteHost);
     if (ws.readyState !== WebSocket.OPEN) return;
     currentCols = urlCols > 0 ? urlCols : (pending.resize?.cols || 80);
     currentRows = urlRows > 0 ? urlRows : (pending.resize?.rows || 24);

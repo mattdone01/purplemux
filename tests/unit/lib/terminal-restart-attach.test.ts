@@ -15,6 +15,7 @@ const fx = vi.hoisted(() => ({
   kill: vi.fn(async () => null),
   reconcile: vi.fn(async () => {}),
   exits: [] as Array<(e: { exitCode: number; signal?: number }) => void>,
+  refresh: vi.fn(async (_host: string) => {}),
 }));
 
 vi.mock('node-pty', () => ({ spawn: (...args: unknown[]) => fx.spawn(...args) }));
@@ -24,6 +25,7 @@ vi.mock('@/lib/tmux', () => ({
   defaultSessionName: () => 'pt-x-y-z',
   exitCopyMode: vi.fn(async () => {}),
   sessionPresence: fx.presence,
+  refreshRemoteConfig: fx.refresh,
 }));
 vi.mock('@/lib/session-host', () => ({ sessionHostOf: async (s: string) => (s === REMOTE ? 'host-b' : null) }));
 vi.mock('@/lib/layout-store', () => ({ reconcileTabCwd: fx.reconcile }));

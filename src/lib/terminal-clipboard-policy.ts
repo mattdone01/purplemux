@@ -15,6 +15,15 @@ export const PROGRAM_CLIPBOARD_PROMPT_KEY = 'purplemux:program-clipboard-prompt'
 /** A request above this size is refused: the sheet must show the whole text. */
 export const PROGRAM_CLIPBOARD_MAX_CHARS = 64 * 1024;
 
+/**
+ * Copy stays disabled this long after a sheet appears: a click meant for the page under it, made as
+ * the sheet opens, cannot press Copy.
+ */
+export const PROGRAM_CLIPBOARD_COPY_DELAY_MS = 750;
+
+/** After a sheet closes, the next request waits this long before its sheet opens. */
+export const PROGRAM_CLIPBOARD_COOLDOWN_MS = 1000;
+
 export type TProgramClipboardOutcome = 'empty' | 'blocked' | 'too-large' | 'busy' | 'prompted';
 
 export interface IProgramClipboardDeps {
