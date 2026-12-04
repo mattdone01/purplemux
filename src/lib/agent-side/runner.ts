@@ -1,5 +1,6 @@
 import net from 'net';
 import os from 'os';
+import path from 'path';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
   AGENT_TAIL_BUDGET_FULL,
@@ -279,8 +280,8 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
      * a mount that hangs holds a lane, never the thread (later_spawn_cwd_hung).
      */
     const realOrSelf = (target: string): Promise<string> => side.files.realpath(target).catch(() => target);
-    /** The real path of this runner's home: the one `linkHome` it reads with. */
-    const ownHome = realOrSelf(options.home ?? os.homedir());
+    /** The real path of this runner's home: the one `linkHome` it reads with. Made normal first: the side reads no other. */
+    const ownHome = realOrSelf(path.resolve(options.home ?? os.homedir()));
 
     /** A tail on this runner's own side: its bytes on fd 1, then its facts. A refusal sends no byte. */
     const runTail = async (request: ITailWire): Promise<void> => {

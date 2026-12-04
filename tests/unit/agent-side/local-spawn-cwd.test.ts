@@ -18,6 +18,13 @@ let deepLink = '';
 let file = '';
 let shut = '';
 let nonExec = '';
+let loop = '';
+let dangling = '';
+/** PATH folders: one whose `prog` is not executable, one whose `prog` is a folder, one whose `prog` runs, one whose `prog` is a link to nothing. */
+let nonExecDir = '';
+let folderDir = '';
+let runsDir = '';
+let danglingDir = '';
 
 beforeAll(() => {
   scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-spawn-cwd-')));
@@ -31,7 +38,19 @@ beforeAll(() => {
   file = path.join(scratch, 'file.txt');
   fs.writeFileSync(file, 'x');
   shut = path.join(scratch, 'shut');
-  fs.mkdirSync(shut, 0o000);
+  fs.mkdirSync(path.join(shut, 'inner'), { recursive: true });
+  fs.chmodSync(shut, 0o000);
+  loop = path.join(scratch, 'loop-a');
+  fs.symlinkSync(path.join(scratch, 'loop-b'), loop);
+  fs.symlinkSync(loop, path.join(scratch, 'loop-b'));
+  dangling = path.join(scratch, 'dangling');
+  fs.symlinkSync(path.join(scratch, 'nowhere'), dangling);
+  [nonExecDir, folderDir, runsDir, danglingDir] = ['non-exec', 'folder', 'runs', 'dangling-dir'].map((name) => path.join(scratch, name));
+  for (const folder of [nonExecDir, folderDir, runsDir, danglingDir]) fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(nonExecDir, 'prog'), '#!/bin/sh\necho non-exec\n', { mode: 0o644 });
+  fs.mkdirSync(path.join(folderDir, 'prog'));
+  fs.writeFileSync(path.join(runsDir, 'prog'), '#!/bin/sh\necho runs\n', { mode: 0o755 });
+  fs.symlinkSync(path.join(scratch, 'nowhere'), path.join(danglingDir, 'prog'));
   nonExec = path.join(scratch, 'not-a-program');
   fs.writeFileSync(nonExec, '#!/bin/sh\n', { mode: 0o644 });
 });
@@ -70,13 +89,25 @@ const runProcess = (request: IAgentProcessRequest) =>
  * The error that Node itself gives for a spawn of `fileName` in `cwd`, as the fields a caller reads. Node emits some
  * codes (ENOENT, EACCES) and throws the others (ENOTDIR) from the spawn call.
  */
-const nodeSpawnError = (fileName: string, args: string[], cwd: string) =>
+const nodeSpawnError = (fileName: string, args: string[], cwd: string, env: Record<string, string> = {}) =>
   new Promise<Record<string, unknown>>((resolve) => {
     try {
-      const child = cp.spawn(fileName, args, { cwd, stdio: 'ignore' });
+      const child = cp.spawn(fileName, args, { cwd, stdio: 'ignore', env: { ...process.env, ...env } });
       child.on('error', (err) => resolve(errorFields(err)));
     } catch (err) {
       resolve(errorFields(err));
+    }
+  });
+
+/** Whether a direct spawn of `fileName` in `cwd` starts: 'spawned', or the code it fails with. */
+const directStart = (fileName: string, cwd: string, env: Record<string, string>) =>
+  new Promise<string>((resolve) => {
+    try {
+      const child = cp.spawn(fileName, [], { cwd, stdio: 'ignore', env: { ...process.env, ...env } });
+      child.on('spawn', () => resolve('spawned'));
+      child.on('error', (err: NodeJS.ErrnoException) => resolve(String(err.code)));
+    } catch (err) {
+      resolve(String((err as NodeJS.ErrnoException).code));
     }
   });
 
@@ -84,6 +115,39 @@ const errorFields = (err: unknown) => {
   const e = err as NodeJS.ErrnoException & { spawnargs?: string[] };
   return { message: e.message, code: e.code, errno: e.errno, syscall: e.syscall, path: e.path, spawnargs: e.spawnargs };
 };
+
+/** A spawn that fails: its program, its folder and its PATH, when the case sets one. */
+type TFailing = () => [string, string, Record<string, string>?];
+
+/** Each failure that a direct spawn names, by the code it names. */
+const PARITY: Array<[string, TFailing]> = [
+  ['a folder that is not there', () => ['/bin/true', path.join(scratch, 'gone')]],
+  ['a file, not a folder', () => ['/bin/true', file]],
+  ['a folder with no permission', () => ['/bin/true', shut]],
+  ['a folder under a folder with no permission', () => ['/bin/true', path.join(shut, 'inner')]],
+  ['a folder under a file', () => ['/bin/true', `${file}/x`]],
+  ['a folder that is a link loop', () => ['/bin/true', loop]],
+  ['a program that is not there', () => [path.join(scratch, 'no-program'), dir]],
+  ['a program that is not executable', () => [nonExec, dir]],
+  ['a folder as the program', () => [dir, dir]],
+  ['a program under a folder with no permission', () => [path.join(shut, 'inner', 'p'), dir]],
+  ['a program under a file', () => [`${file}/x`, dir]],
+  ['a program that is a link loop', () => [loop, dir]],
+  ['a name that is not on PATH', () => ['pmux-no-such-program', dir]],
+  ['a name whose PATH match is not executable', () => ['prog', dir, { PATH: nonExecDir }]],
+  ['a name whose PATH match is a folder', () => ['prog', dir, { PATH: folderDir }]],
+  ['a name under a PATH folder with no permission', () => ['prog', dir, { PATH: shut }]],
+];
+
+/**
+ * A link that does not resolve: the sh cannot tell a dangling link (ENOENT to the kernel) from a loop (ELOOP), and gives
+ * ELOOP for both. A caller then reads "could not run", never "absent" (named in the PR).
+ */
+const DANGLING: Array<[string, TFailing]> = [
+  ['a folder', () => ['/bin/true', dangling]],
+  ['a program', () => [dangling, dir]],
+  ['a name on PATH', () => ['prog', dir, { PATH: danglingDir }]],
+];
 
 describe.each(SIDES)('%s with a working folder', (_name, run) => {
   it('runs the program in that folder', async () => {
@@ -150,30 +214,43 @@ describe.each(SIDES)('%s with a working folder', (_name, run) => {
     expect(err.message).not.toMatch(/^spawn /);
   });
 
-  it.each([
-    ['a folder that is not there', () => ['/bin/true', path.join(scratch, 'gone')]],
-    ['a file, not a folder', () => ['/bin/true', file]],
-    ['a folder with no permission', () => ['/bin/true', shut]],
-    ['a program that is not there', () => [path.join(scratch, 'no-program'), dir]],
-    ['a program that is not executable', () => [nonExec, dir]],
-    ['a folder as the program', () => [dir, dir]],
-    ['a name that is not on PATH', () => ['pmux-no-such-program', dir]],
-  ])('%s: the error a direct spawn gives', async (_case, parts) => {
-    const [fileName, cwd] = parts();
-    const expected = await nodeSpawnError(fileName, ['a'], cwd);
-    const err = await failureOf(run(execRequest({ file: fileName, args: ['a'], cwd })));
+  it.each(PARITY)('%s: the error a direct spawn gives', async (_case, parts) => {
+    const [fileName, cwd, env] = parts();
+    const expected = await nodeSpawnError(fileName, ['a'], cwd, env);
+    const err = await failureOf(run(execRequest({ file: fileName, args: ['a'], cwd, env })));
     expect(errorFields(err)).toEqual(expected);
+  });
+
+  it.each(DANGLING)('a link that does not resolve, as %s: ELOOP where a direct spawn gives ENOENT', async (_case, parts) => {
+    const [fileName, cwd, env] = parts();
+    expect(await nodeSpawnError(fileName, ['a'], cwd, env)).toMatchObject({ code: 'ENOENT' });
+    const err = await failureOf(run(execRequest({ file: fileName, args: ['a'], cwd, env })));
+    expect(errorFields(err)).toMatchObject({ code: 'ELOOP', message: 'spawn ELOOP', syscall: 'spawn' });
+  });
+
+  it.each([
+    ['a match that is not executable', () => nonExecDir],
+    ['a match that is a folder', () => folderDir],
+    ['a folder with no permission', () => shut],
+    ['a link that does not resolve', () => danglingDir],
+  ])('runs a name found on PATH past %s, as a direct spawn does', async (_case, before) => {
+    const { stdout } = await run(execRequest({ file: 'prog', cwd: dir, env: { PATH: `${before()}:${runsDir}` } }));
+    expect(String(stdout)).toBe('runs\n');
+  });
+
+  it.each([
+    ['a last empty entry of PATH', () => `${path.join(scratch, 'nowhere')}:`],
+    ['a first empty entry of PATH', () => `:${path.join(scratch, 'nowhere')}`],
+    ['an empty PATH', () => ''],
+  ])('reads %s as the folder, as a direct spawn does', async (_case, pathOf) => {
+    const env = { PATH: pathOf() };
+    expect(await directStart('prog', runsDir, env)).toBe('spawned');
+    const { stdout } = await run(execRequest({ file: 'prog', cwd: runsDir, env }));
+    expect(String(stdout)).toBe('runs\n');
   });
 });
 
 describe('a process with a working folder', () => {
-  it('a file as the folder: the ENOTDIR error that a direct spawn throws comes as an error, then a close', async () => {
-    const expected = await nodeSpawnError('/bin/true', [], file);
-    const result = await runProcess({ file: '/bin/true', args: [], cwd: file });
-    expect(errorFields(result.error)).toEqual(expected);
-    expect(result.close).toEqual([expected.errno, null]);
-  });
-
   it('runs in that folder, and its pid is the program\'s', async () => {
     const result = await runProcess({ file: '/bin/sh', args: ['-c', 'echo $$; pwd -P'], cwd: dir });
     expect(result.stdout).toBe(`${result.pid}\n${dir}\n`);
@@ -186,19 +263,20 @@ describe('a process with a working folder', () => {
     expect(Number(result.stdout.trim())).toBe(result.pid);
   });
 
-  it.each([
-    ['a folder that is not there', () => ['/bin/true', path.join(scratch, 'gone')]],
-    ['a folder with no permission', () => ['/bin/true', shut]],
-    ['a program that is not there', () => [path.join(scratch, 'no-program'), dir]],
-    ['a program that is not executable', () => [nonExec, dir]],
-    ['a folder as the program', () => [dir, dir]],
-    ['a name that is not on PATH', () => ['pmux-no-such-program', dir]],
-  ])('%s: the error, then the close, that a direct spawn gives', async (_case, parts) => {
-    const [fileName, cwd] = parts();
-    const expected = await nodeSpawnError(fileName, [], cwd);
-    const result = await runProcess({ file: fileName, args: [], cwd });
+  // A code that a direct spawn throws from the call (ENOTDIR, ELOOP) comes here as an error, then a close.
+  it.each(PARITY)('%s: the error, then the close, that a direct spawn gives', async (_case, parts) => {
+    const [fileName, cwd, env] = parts();
+    const expected = await nodeSpawnError(fileName, [], cwd, env);
+    const result = await runProcess({ file: fileName, args: [], cwd, env });
     expect(errorFields(result.error)).toEqual(expected);
     expect(result.close).toEqual([expected.errno, null]);
     expect(result.stdout).toBe('');
+  });
+
+  it.each(DANGLING)('a link that does not resolve, as %s: ELOOP, then the close', async (_case, parts) => {
+    const [fileName, cwd, env] = parts();
+    const result = await runProcess({ file: fileName, args: [], cwd, env });
+    expect(errorFields(result.error)).toMatchObject({ code: 'ELOOP', message: 'spawn ELOOP', syscall: 'spawn' });
+    expect(result.close).toEqual([-os.constants.errno.ELOOP, null]);
   });
 });

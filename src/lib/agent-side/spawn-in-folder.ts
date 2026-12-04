@@ -9,10 +9,10 @@ import path from 'path';
 // the program and execs it. The program keeps the pid, the process group, stdin, its exit and its signals.
 //
 // The caller sees what a direct spawn gives. When the folder or the program is not there, the sh tests the named path
-// (`[ -e ]`, `[ -d ]`, `[ -x ]`, a PATH search) and reports Node's spawn code: on fd 3, closed before the exec, for a
-// spawn that can take a fourth pipe; or on stderr as one line with a per-call random tag, for execFile, which takes
-// none. A program's own output can then never pass for that report. Node's PWD and OLDPWD state goes back before the
-// exec, since sh sets both.
+// (`[ -e ]`, `[ -d ]`, `[ -x ]`, `[ -L ]`, the nearest folder above it that exists, a PATH search) and reports Node's
+// spawn code: on fd 3, closed before the exec, for a spawn that can take a fourth pipe; or on stderr as one line with a
+// per-call random tag, for execFile, which takes none. A program's own output can then never pass for that report.
+// Node's PWD and OLDPWD state goes back before the exec, since sh sets both.
 
 /** Where the sh reports a failure before the exec: fd 3, or one tagged stderr line. */
 export type TFailureChannel = 'fd3' | 'stderr';
@@ -24,13 +24,47 @@ const SCRIPT = [
   '  if [ "$__pmux_ch" = fd3 ]; then printf %s "$1" >&3; else printf "%s%s\\n" "$__pmux_tag" "$1" >&2; fi',
   '  exit 127',
   '}',
+  // Why a path that `[ -e ]` did not find is not there, in __pmux_why. A link that does not resolve is ELOOP (a loop is;
+  // a dangling link is ENOENT to the kernel, and reads "could not run" here, the safe side). Else the nearest folder
+  // above it that exists decides: not a folder ENOTDIR, not searchable EACCES, else ENOENT.
+  '__pmux_whyof() {',
+  '  __pmux_q=$1',
+  '  while :; do',
+  '    if [ -L "$__pmux_q" ]; then __pmux_why=ELOOP; return; fi',
+  '    __pmux_up=.',
+  '    case $__pmux_q in */*) __pmux_up=${__pmux_q%/*}; __pmux_up=${__pmux_up:-/} ;; esac',
+  '    if [ "$__pmux_up" = "$__pmux_q" ]; then __pmux_why=ENOENT; return; fi',
+  '    __pmux_q=$__pmux_up',
+  '    if [ -e "$__pmux_q" ]; then',
+  '      if [ ! -d "$__pmux_q" ]; then __pmux_why=ENOTDIR; elif [ ! -x "$__pmux_q" ]; then __pmux_why=EACCES; else __pmux_why=ENOENT; fi',
+  '      return',
+  '    fi',
+  '  done',
+  '}',
   'cd -P -- "$1" 2>/dev/null || {',
-  '  if [ ! -e "$1" ]; then __pmux_fail ENOENT; elif [ ! -d "$1" ]; then __pmux_fail ENOTDIR; else __pmux_fail EACCES; fi',
+  '  if [ ! -e "$1" ]; then __pmux_whyof "$1"; __pmux_fail "$__pmux_why"; elif [ ! -d "$1" ]; then __pmux_fail ENOTDIR; else __pmux_fail EACCES; fi',
   '}',
   'shift',
   'case $1 in',
-  '  */*) if [ ! -e "$1" ]; then __pmux_fail ENOENT; elif [ -d "$1" ] || [ ! -x "$1" ]; then __pmux_fail EACCES; fi ;;',
-  '  *) (IFS=:; set -f; for d in $PATH; do f="${d:-.}/$1"; if [ -f "$f" ] && [ -x "$f" ]; then exit 0; fi; done; exit 1) || __pmux_fail ENOENT ;;',
+  '  */*)',
+  '    if [ ! -e "$1" ]; then __pmux_whyof "$1"; __pmux_fail "$__pmux_why"; elif [ -d "$1" ] || [ ! -x "$1" ]; then __pmux_fail EACCES; fi ;;',
+  // The PATH search, as the spawn's: a runnable file ends it; a match that is not one, or a folder that is not
+  // searchable, makes the end EACCES; a link that does not resolve makes it ELOOP when no EACCES came; else ENOENT. An
+  // empty entry is the folder, as for the spawn: the `:` added at the end keeps a last empty entry, which sh drops.
+  '  *)',
+  '    (IFS=:; set -f; __pmux_r=1; __pmux_path="$PATH:"',
+  '      for __pmux_d in $__pmux_path; do',
+  '        __pmux_f="${__pmux_d:-.}/$1"',
+  '        if [ -e "$__pmux_f" ]; then',
+  '          if [ -f "$__pmux_f" ] && [ -x "$__pmux_f" ]; then exit 0; fi',
+  '          __pmux_r=3',
+  '        else',
+  '          __pmux_whyof "$__pmux_f"',
+  '          case $__pmux_why in EACCES) __pmux_r=3 ;; ELOOP) if [ "$__pmux_r" != 3 ]; then __pmux_r=4; fi ;; esac',
+  '        fi',
+  '      done',
+  '      exit "$__pmux_r")',
+  '    case $? in 0) ;; 3) __pmux_fail EACCES ;; 4) __pmux_fail ELOOP ;; *) __pmux_fail ENOENT ;; esac ;;',
   'esac',
   'if [ -n "$__pmux_hp" ]; then export PWD="$__pmux_p"; else unset PWD; fi',
   'if [ -n "$__pmux_ho" ]; then export OLDPWD="$__pmux_o"; else unset OLDPWD; fi',
@@ -40,7 +74,7 @@ const SCRIPT = [
 
 /** The codes the sh reports. Node emits ENOENT and EACCES as an error event, and throws the others from the spawn. */
 const EMITTED = new Set(['ENOENT', 'EACCES']);
-const REPORTED = new Set(['ENOENT', 'ENOTDIR', 'EACCES']);
+const REPORTED = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP']);
 
 export interface IFolderStart {
   file: string;

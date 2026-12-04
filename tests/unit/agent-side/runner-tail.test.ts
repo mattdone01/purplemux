@@ -854,6 +854,16 @@ describe.skipIf(process.platform !== 'linux')('a link read over the runner (S5b2
     realpathSync.mockRestore();
   });
 
+  it('a home given in a form that is not normal is made normal before its real path is read', async () => {
+    // `x` is not there: the lexical form names the same folder, and the side refuses to read a path that is not normal.
+    await fsp.symlink(home, path.join(away, 'home-link-2'));
+    const files = await runnerFiles(`${away}/x/../home-link-2`);
+    await fsp.writeFile(path.join(home, 'dotfiles', 'n.json'), '{"n":1}');
+    await fsp.symlink(path.join(home, 'dotfiles', 'n.json'), at('n.json'));
+    const read = await files.tail(at('n.json'), { offset: 0, maxBytes: 64, rule: settingsRule('n.json', home) });
+    expect(read.data.toString()).toBe('{"n":1}');
+  });
+
   it('a runner of protocol 3 (the tail with no linkHome) is refused at its hello, before any request', async () => {
     serverSeq += 1;
     const socketPath = `\0pmux-s5b2-v3-${process.pid}-${serverSeq}`;

@@ -228,18 +228,64 @@ describe('every child process goes through the local agent side (src/lib/agent-s
     if (!prop) return 'no env';
     const value = ts.isShorthandPropertyAssignment(prop) ? prop.name : (prop as ts.PropertyAssignment).initializer;
     if (!ts.isIdentifier(value)) return value.getText(sf).split('(')[0];
+    return constCallOf(call, value.text, sf);
+  };
+
+  /** The call that makes `name`, when `name` is one const of the function around `call`; else why not. */
+  const constCallOf = (call: ts.Node, name: string, sf: ts.SourceFile): string => {
     let fn: ts.Node | undefined = call.parent;
     while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
     const decls: ts.VariableDeclaration[] = [];
     const walk = (n: ts.Node) => {
-      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === value.text) decls.push(n);
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === name) decls.push(n);
       ts.forEachChild(n, walk);
     };
     if (fn) walk(fn);
     const [decl] = decls;
-    if (decls.length !== 1 || !decl.initializer || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return `${value.text}: not one const`;
+    if (decls.length !== 1 || !decl.initializer || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return `${name}: not one const`;
     return decl.initializer.getText(sf).split('(')[0];
   };
+
+  /**
+   * What a cp call starts: its program, its arguments and its folder, as the text of each, and the call that makes
+   * `start`. A direct spawn of the request (later_spawn_cwd_hung) reads `request.file`, `request.cwd`: CI has no FUSE to
+   * run the hung-mount test, so this scan is what keeps every call on the folder step.
+   */
+  const startOf = (call: ts.CallExpression, sf: ts.SourceFile): string => {
+    const [file, args] = call.arguments;
+    const options = call.arguments.find(ts.isObjectLiteralExpression);
+    const cwd = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'cwd');
+    return [file?.getText(sf), args?.getText(sf), cwd ? cwd.initializer.getText(sf) : 'no cwd', constCallOf(call, 'start', sf)].join(', ');
+  };
+
+  it('every child_process call in the local agent side starts what the folder step gives (later_spawn_cwd_hung)', () => {
+    const calls = scan((node, sf, found) => {
+      if (path.relative(ROOT, sf.fileName) !== WRAPPER || !ts.isCallExpression(node)) return;
+      const callee = node.expression;
+      if (!ts.isPropertyAccessExpression(callee) || callee.expression.getText(sf) !== 'cp') return;
+      found.push({ ...at(node, sf), text: `${callee.name.text}: ${startOf(node, sf)}` });
+    }).map((f) => f.text);
+    expect(calls).toEqual(['execFile', 'spawn', 'spawn'].map((name) => `${name}: start.file, start.args, start.cwd, folderStart`));
+  }, SCAN_TIMEOUT_MS);
+
+  it('the start reader names a direct spawn, and a start that is not one const of folderStart', () => {
+    const read = (code: string) => {
+      const sf = ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && n.expression.getText(sf) === 'cp.spawn') out.push(startOf(n, sf));
+        ts.forEachChild(n, walk);
+      };
+      walk(sf);
+      return out;
+    };
+    expect(read('const f = () => { const start = folderStart(a); cp.spawn(start.file, start.args, { cwd: start.cwd }); };'))
+      .toEqual(['start.file, start.args, start.cwd, folderStart']);
+    expect(read('const f = () => { cp.spawn(request.file, request.args, { cwd: request.cwd }); };'))
+      .toEqual(['request.file, request.args, request.cwd, start: not one const']);
+    expect(read('const f = () => { const start = other(a); cp.spawn(start.file, start.args, {}); };'))
+      .toEqual(['start.file, start.args, no cwd, other']);
+  });
 
   it('the env reader follows a name to its one const, and refuses any other', () => {
     const read = (code: string) => {

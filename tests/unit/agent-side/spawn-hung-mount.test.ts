@@ -124,4 +124,15 @@ describe.skipIf(missing !== null)(`a working folder on a mount that hangs (real 
     // Once the mount answers, the child moves on: the folder is not there, so it ends.
     await closed;
   }, 20_000);
+
+  it('a pty keeps the thread with no folder step: its fork does not wait for the exec (measured)', async () => {
+    let exited: Promise<unknown> = Promise.resolve();
+    const gap = await gapWhileHung(async () => {
+      const pty = LOCAL_AGENT_SIDE.pty({ file: '/bin/true', args: [], cols: 80, rows: 24, cwd: hungFolder() });
+      exited = new Promise((resolve) => pty.onExit(resolve));
+    });
+    expect(gap).toBeLessThan(MAX_GAP_MS);
+    // Once the mount answers, the pty's child cannot move to the folder, and ends.
+    await exited;
+  }, 20_000);
 });
