@@ -13,6 +13,7 @@ const tmux = vi.hoisted(() => ({
   createSession: vi.fn(async (..._args: unknown[]) => {}),
   hasSession: vi.fn(async (_name: string) => false),
   hasSessionOrUnreachable: vi.fn(async (_name: string) => false),
+  sessionPresence: vi.fn(async (_name: string): Promise<'present' | 'absent' | 'unknown'> => 'absent'),
   assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}),
   assertLocalSessionsKnown: vi.fn(async (_names: readonly string[]) => {}),
   observeSessionStrict: vi.fn(async () => ({ state: 'absent', reason: 'tmux said so' })),
