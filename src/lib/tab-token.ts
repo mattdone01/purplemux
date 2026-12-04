@@ -183,17 +183,21 @@ export const notePresented = (tabId: string, record: ITabTokenRecord): void => {
 
 export type THookTokenResult =
   | { ok: true; token: string; minted: boolean }
-  | { ok: false; reason: 'tab-has-launch-identity' | 'tab-token-unsaved' };
+  | { ok: false; reason: 'tab-has-launch-identity' | 'tab-token-unsaved' | 'workspace-token-ended' };
 
 /**
  * A token for a tab created before tab tokens, asked for by its Claude
  * SessionStart hook (story 36; architect ruling). Mint-only: a tab that holds a
  * launch token never has it handed out here; a tab that already took a hook
  * token gets the same one back (compact, clear and resume each start a session).
- * The token resolves `identity: 'hook'`, never verified.
+ * The token resolves `identity: 'hook'`, never verified. `stillCurrent` says whether the workspace token the caller
+ * presented is still current: it is checked with no await before the insert, so a rotation cannot be outrun (S12 r2).
  */
-export const mintHookTabToken = async (identity: ITabIdentity, sessionName: string): Promise<THookTokenResult> => {
+export const mintHookTabToken = async (
+  identity: ITabIdentity, sessionName: string, stillCurrent: () => boolean = () => true,
+): Promise<THookTokenResult> => {
   const tokens = readTokens();
+  if (!stillCurrent()) return { ok: false, reason: 'workspace-token-ended' };
   const existing = tokens[identity.tabId];
   if (existing) {
     if (existing.workspaceId !== identity.workspaceId || tokenOrigin(existing) === 'launch') {

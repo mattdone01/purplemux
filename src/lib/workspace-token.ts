@@ -87,6 +87,12 @@ export const rotateWorkspaceToken = (wsId: string): boolean => {
   return true;
 };
 
+/** Synchronous: whether `value` is still the workspace's current token (a hook-time mint checks it, S12 r2). */
+export const isCurrentWorkspaceToken = (wsId: string, value: string): boolean => {
+  const current = readTokens()[wsId];
+  return !!current && current.length === value.length && timingSafeEqual(Buffer.from(current), Buffer.from(value));
+};
+
 const matches = (a: string, b: string): boolean =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 

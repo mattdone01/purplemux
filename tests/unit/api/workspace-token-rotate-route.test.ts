@@ -179,15 +179,22 @@ describe('POST /api/workspace/{id}/token/rotate', () => {
     expect(getAuthSessionStore().recentEvents().some((e) => e.kind === 'workspace-token-rotated')).toBe(false);
   });
 
-  it('keeps the token when only the workspace token file cannot be written', async () => {
+  it('keeps the token when only the workspace token file cannot be written, and says the hook-time tokens ended', async () => {
     const old = getWorkspaceToken('ws-a');
+    const hook = await mintHookTabToken({ workspaceId: 'ws-a', tabId: 'tab-h6' }, 'pt-ws-a-pane-1-tab-h6');
+    if (!hook.ok) throw new Error('hook token was not minted');
+    // The hook-time token of the test before (its rotation failed) is still live, and ends here too.
+    const ended = getTabTokenRecord('tab-h5') ? 2 : 1;
     const tmp = `${TOKENS_FILE()}.tmp`;
     fs.mkdirSync(tmp);
     try {
-      expect(await call('ws-a', await owner())).toMatchObject({ status: 500, body: { code: 'storage-unavailable' } });
+      const result = await call('ws-a', await owner());
+      expect(result).toMatchObject({ status: 500, body: { code: 'storage-unavailable', hookTabTokensRevoked: ended } });
+      expect(String(result.body.error)).toContain(`${ended} hook-time tab token(s) ended`);
     } finally {
       fs.rmdirSync(tmp);
     }
+    expect(scopeOf(hook.token)).toBeNull();
     expect(scopeOf(old)).toEqual({ type: 'workspace', workspaceId: 'ws-a' });
     expect(JSON.parse(fs.readFileSync(TOKENS_FILE(), 'utf8'))['ws-a']).toBe(old);
   });

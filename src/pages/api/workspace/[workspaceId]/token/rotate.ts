@@ -39,14 +39,22 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     try {
       revoked = rotateWorkspaceToken(workspace.id);
     } catch (err) {
-      log.error(`workspace token rotation failed workspace=${workspace.id}: ${err instanceof Error ? err.message : String(err)}`);
-      return res.status(500).json({ error: 'The token file could not be written; the token is unchanged.', code: 'storage-unavailable' });
+      const ended = hook.revoked.length;
+      log.error(`workspace token rotation failed workspace=${workspace.id} hook-tab-tokens=${ended}: ${err instanceof Error ? err.message : String(err)}`);
+      return res.status(500).json({
+        error: `The token file could not be written; the workspace token is unchanged. ${ended} hook-time tab token(s) ended.`,
+        code: 'storage-unavailable', hookTabTokensRevoked: ended,
+      });
     }
+    // A mint that passed its check before the token ended is swept here; after it, no mint passes (S12 r2).
+    const late = await revokeWorkspaceHookTabTokens(workspace.id);
+    if (!late.saved) log.error(`workspace token rotation workspace=${workspace.id}: a late hook-time tab token was not saved as ended`);
+    const hookCount = hook.revoked.length + late.revoked.length;
     getAuthSessionStore().record('workspace-token-rotated', {
-      jti: session.jti, client, detail: `workspace=${workspace.id} had-token=${revoked ? 'yes' : 'no'} hook-tab-tokens=${hook.revoked.length}`,
+      jti: session.jti, client, detail: `workspace=${workspace.id} had-token=${revoked ? 'yes' : 'no'} hook-tab-tokens=${hookCount}`,
     });
-    log.info(`workspace token rotated workspace=${workspace.id} hook-tab-tokens=${hook.revoked.length}`);
-    return res.status(200).json({ ok: true, workspaceId: workspace.id, revoked, hookTabTokensRevoked: hook.revoked.length });
+    log.info(`workspace token rotated workspace=${workspace.id} hook-tab-tokens=${hookCount}`);
+    return res.status(200).json({ ok: true, workspaceId: workspace.id, revoked, hookTabTokensRevoked: hookCount });
   } catch (error) {
     sendMissionError(res, error);
   }
