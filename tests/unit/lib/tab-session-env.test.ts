@@ -72,10 +72,9 @@ describe('a tab created after this change carries its identity', () => {
     await fs.rm(mockHome.value, { recursive: true, force: true });
   });
 
-  it('sets PMUX_TAB_TOKEN, PMUX_TAB_ID (the layout id) and PMUX_WORKSPACE_ID beside PMUX_TOKEN', async () => {
+  it('sets PMUX_TAB_TOKEN, PMUX_TAB_ID (the layout id) and PMUX_WORKSPACE_ID, and no PMUX_TOKEN beside the tab token (token scoping)', async () => {
     const { createSession } = await import('@/lib/tmux');
     const { resolveTabToken } = await import('@/lib/tab-token');
-    const { getWorkspaceToken } = await import('@/lib/workspace-token');
 
     await createSession(SESSION, 80, 24, undefined, { workspaceId: 'ws-a', tabId: 'tab-t1' });
     const env = await paneEnvironment();
@@ -84,7 +83,7 @@ describe('a tab created after this change carries its identity', () => {
     expect(env.PMUX_WORKSPACE_ID).toBe('ws-a');
     expect(env.PMUX_TAB_TOKEN).toMatch(/^[0-9a-f]{64}$/);
     expect(resolveTabToken(env.PMUX_TAB_TOKEN)).toMatchObject({ tabId: 'tab-t1', record: { workspaceId: 'ws-a', sessionName: SESSION } });
-    expect(env.PMUX_TOKEN).toBe(getWorkspaceToken('ws-a'));
+    expect(env).not.toHaveProperty('PMUX_TOKEN');
   });
 
   it('hands the tab cwd to the claude home, which pre-trusts it inside the workspace (story 05, D14)', async () => {

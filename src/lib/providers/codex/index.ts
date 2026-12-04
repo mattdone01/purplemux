@@ -170,15 +170,29 @@ const parseArgs = (argv) => {
   return result;
 };
 
+// The tab's own token first; the host token file only where the pane has no token (marked, for the server's gate).
+const tokenHeaders = () => {
+  const headers = { 'content-type': 'application/json' };
+  const envToken = process.env.PMUX_TAB_TOKEN || process.env.PMUX_TOKEN;
+  if (envToken) {
+    headers['x-pmux-token'] = envToken;
+    return headers;
+  }
+  const fileToken = readTrim(path.join(baseDir, 'cli-token'));
+  if (fileToken) {
+    headers['x-pmux-token'] = fileToken;
+    headers['x-pmux-token-source'] = 'file';
+  }
+  return headers;
+};
+
 const fetchArgs = async (payload) => {
   if (typeof fetch !== 'function') {
     throw new Error('Node.js 20+ is required to launch Codex from purplemux');
   }
   const port = readTrim(path.join(baseDir, 'port'));
   if (!port) throw new Error('purplemux port file is missing');
-  const token = process.env.PMUX_TOKEN || readTrim(path.join(baseDir, 'cli-token'));
-  const headers = { 'content-type': 'application/json' };
-  if (token) headers['x-pmux-token'] = token;
+  const headers = tokenHeaders();
   const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-args\`, {
     method: 'POST',
     headers,
@@ -199,9 +213,7 @@ const confirmLaunch = async (payload) => {
   if (!payload.generation) return;
   const port = readTrim(path.join(baseDir, 'port'));
   if (!port) throw new Error('purplemux port file is missing');
-  const token = process.env.PMUX_TOKEN || readTrim(path.join(baseDir, 'cli-token'));
-  const headers = { 'content-type': 'application/json' };
-  if (token) headers['x-pmux-token'] = token;
+  const headers = tokenHeaders();
   const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-confirm\`, {
     method: 'POST',
     headers,

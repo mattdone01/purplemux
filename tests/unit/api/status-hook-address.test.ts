@@ -17,7 +17,7 @@ const statusManager = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => statusManager }));
-vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true }));
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true, verifyTokenValue: () => true }));
 vi.mock('@/lib/access-filter', () => ({ isRequestAllowed: () => true }));
 
 const SOCKET = '/run/user/1000/cc-socks/4242.sock';
@@ -25,7 +25,7 @@ const SOCKET = '/run/user/1000/cc-socks/4242.sock';
 const post = async (body: unknown) => {
   const { default: handler } = await import('@/pages/api/status/hook');
   const res = { status() { return this; }, json() { return this; }, setHeader() { return this; }, end() { return this; } } as unknown as NextApiResponse;
-  await handler({ method: 'POST', query: {}, body, socket: { remoteAddress: '127.0.0.1' }, headers: {} } as unknown as NextApiRequest, res);
+  await handler({ method: 'POST', query: {}, body, socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-pmux-token': 'host-token' } } as unknown as NextApiRequest, res);
 };
 
 describe('POST /api/status/hook (Claude): the messaging address (ADR-0050)', () => {

@@ -25,7 +25,8 @@ export const canAccessWorkspace = async (scope: TCliScope, workspaceId: string):
   (await accessDecision(scope, workspaceId)).ok;
 
 export const accessDecision = async (scope: TCliScope, workspaceId: string): Promise<{ ok: boolean; grant: IGrant | null }> => {
-  if (scope.type === 'admin') return { ok: true, grant: null };
+  // A service token reaches only the read routes it was issued for (`resolveCliScope`), and reads them fleet-wide.
+  if (scope.type === 'admin' || scope.type === 'service') return { ok: true, grant: null };
   if (scope.workspaceId === workspaceId) return { ok: true, grant: null };
   const target = await getWorkspaceById(workspaceId);
   if (target?.allowedPeers?.includes(scope.workspaceId)) return { ok: true, grant: null };

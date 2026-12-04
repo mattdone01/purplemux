@@ -3,8 +3,28 @@ import { resolveCliScope } from '@/lib/workspace-token';
 
 const GUIDE = `# purplemux CLI HTTP API
 
-All endpoints require header \`x-pmux-token: <token>\` — \`PMUX_TAB_TOKEN\` when set,
-else \`PMUX_TOKEN\`.
+All endpoints require header \`x-pmux-token: <token>\`. The CLI picks it in this order (token scoping):
+\`PMUX_TAB_TOKEN\` when set; else the service token of \`--token-file FILE\`; else \`PMUX_TOKEN\`; else,
+for the old path, a token file on disk (the workspace token of \`-w\`, or the host token), sent with header
+\`x-pmux-token-source: file\`. With none of these it exits 3 \`no-token\`.
+
+The fleet key \`auth.token-file.mode\` (off | warn | block; unset = warn) gates the old path: a request
+marked \`x-pmux-token-source: file\`, and the host token on the status routes, is let through and logged
+(warn, counted per route, one line a minute), refused (the route's 401 or 403) with header \`X-Pmux-Refusal\` naming the route
+(block), or let through unlogged (off). A refused token gets the same header with the measured reason;
+the CLI prints it as "refusal: ...".
+
+Service tokens (\`pmsv_<name>_<64 hex>\`) are for a timer or a tool that runs outside a tab. The server keeps
+only each token's SHA-256 and its route list (\`~/.purplemux/service-tokens.json\`, 0600). A service token
+reads the fleet-wide lists its routes name and sends notes to a role only; it never mutates a tab, a
+workspace, a lease or the fleet config, and never acts as a human. Each call is logged with the name; a call
+off its list is refused (the route's 401 or 403) with \`X-Pmux-Refusal\` naming the call and the list. See "Service tokens" below.
+
+The status routes (POST /api/status/hook, POST /api/status/statusline) take the tab's own
+\`PMUX_TAB_TOKEN\` for its own tmux session only: a token posting for another session is 403 with
+\`X-Pmux-Refusal\` ("measured X, expected Y"), and a statusline reading for an agent session bound to
+another tab is refused the same way. The host token still posts for any session, under
+\`auth.token-file.mode\`.
 
 ## Workspace scope
 
@@ -34,6 +54,10 @@ authority and names the calling tab for selected Scrum Master reads: verified (i
 created before tab tokens takes a hook-time token at its next session start
 (identity "hook", never verified; see POST /api/cli/tab-identity). A tab token
 stops working when its tab closes.
+
+A pane gets \`PMUX_TOKEN\` (its workspace token) only when it gets no tab token. In service-user mode (the
+server runs with \`PMUX_AGENT_USER\` set) no pane gets one, and POST /api/cli/tab-identity answers 409
+tab-identity-unsupported: the tab gets its token at its next launch.
 
 Tabs created before tab tokens existed have only \`PMUX_TOKEN\`. For them, send
 header \`x-pmux-session: <tmux session name>\` and the server names the tab
@@ -158,6 +182,10 @@ to an exit code through one table:
      5  not ready (typed events, ADR-0043)       event-no-recipient                         yes, bounded
      3  refused by state (note point, G7)        note-point-too-soon (one pointer per note  after 10 min
                                                  and per target tab in 10 min)
+     3  refused (token scoping)                  no-token, service-token-exists             inside a tab, or with
+                                                                                            --token-file; --replace
+     2  usage error (token scoping)              service-token-invalid                      fix the command
+     7  not found (token scoping)                service-token-not-found                    —
      3  refused by state (note point)            note-point-spent (one pointer line per     no: the note
                                                  note per route, ever)                      re-routes first
      5  not ready (note point, G7)               note-point-not-ready (a prompt, a halt,    yes, bounded
@@ -193,7 +221,8 @@ The CLI writes the code and its class to stderr, e.g.
 
 One host-wide register of held resources (ADR-0011). A name is \`<kind>:<resource>\`, lower
 case: \`merge:<owner>/<repo>\`, \`dev-deploy:<owner>/<repo>\`, \`dev-write:<env>\`,
-\`deploy:<service>\` (admin token or the workspace's enabled orchestrator tab only),
+\`deploy:<service>\` (admin token or the workspace's enabled orchestrator tab only; \`deploy:purplemux\` also the
+launch-verified tab that holds the deployer role, \`deploy.deployer\`),
 \`epic:<slug>\` (no expiry by default, \`none\` allowed, at most 7 d), \`num:<owner>/<repo>:<adr|migration>:<nnnn>\` (requires an
 epic; survives the tab), \`held:<host>/browser-9333\` or \`held:<host>/gate-<k>.<runid>\` (NR-5b: who holds the shared
 browser or one run's gate slot; 15 m, at most 15 m, renewed by its holder every 5 min; a record only, which nothing
@@ -222,7 +251,8 @@ GET /api/cli/leases/check?name=NAME
 POST /api/cli/leases/acquire   { "name", "ttlSeconds"?: number | null, "epic"?, "note"? }
   Response: { "lease": view, "outcome": "acquired" | "renewed" } (re-acquire by the holder renews)
   Errors: lease-held 409 (+ lease, holder), lease-policy 400, caller-unresolved 403,
-  forbidden 403 (deploy: needs the admin token or the workspace's enabled orchestrator tab)
+  forbidden 403 (deploy: needs the admin token or the workspace's enabled orchestrator tab; deploy:purplemux
+  also takes the launch-verified tab deploy.deployer names)
 
 POST /api/cli/leases/renew     { "name", "ttlSeconds"? }  → { "lease": view }
 POST /api/cli/leases/release   { "name" }                 → { "released": true }
@@ -1160,19 +1190,22 @@ GET /api/cli/roles[?role=ROLE][&workspaceId=WS]   (CLI: role show [ROLE] [-w WS]
   Any resolved caller. Response: { "roles": [ { "role", "status": "held", "holder": { "workspaceId",
   "workspaceName", "tabId", "tabName", "live" (true | false | null: not known) }, "source" } | { "role",
   "status": "unheld", "reason", "detail", "source", "workspaceId" } ] }. Reasons: owner-chat-unset,
-  owner-chat-invalid, no-portfolio-selection, workspace-required, workspace-not-found, orchestration-off,
-  source-unreadable. 400 role-invalid (exit 2) for an unknown role or a malformed workspace id.
+  owner-chat-invalid, deployer-unset, deployer-invalid, no-portfolio-selection, workspace-required,
+  workspace-not-found, orchestration-off, source-unreadable. 400 role-invalid (exit 2) for an unknown role or
+  a malformed workspace id. Roles: owner-chat, scrum-master, orchestrator, deployer (the fleet key
+  deploy.deployer: the tab that deploys this server).
 
 GET /api/cli/roles/address?role=ROLE[&workspaceId=WS]   (CLI: tab address --role ROLE [-w WS])
   The SendMessage address of the role's holder, through GET /api/cli/tabs/<tabId>/address's walls and audit;
   every answer adds "role", "source" and "holder". Nobody holds the role: 409 role-unheld (exit 3) with
   "reason" and a hint to use note send --to-role. 400 role-invalid (exit 2).
 
-POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --unset) [--json])
-  mc-receipts R7. Body { "key": "mission.opener.owner-chat", "value": "ws-.../tab-..." | null (unset) }. The
-  grantable set is a fixed allow-list in code: that one key; the value is checked as config set checks it, with
-  no space around it. The caller must be a launch-verified tab, never the admin token (403 forbidden). While a
-  tab holds owner-chat and is live (or its liveness is not known), only that tab opens a grant (403 forbidden);
+POST /api/cli/roles/grants   (CLI: role grant owner-chat|deployer (--value WS/TAB | --unset) [--json])
+  mc-receipts R7. Body { "key": "mission.opener.owner-chat" | "deploy.deployer", "value": "ws-.../tab-..." |
+  null (unset) }. The grantable set is a fixed allow-list in code: those two keys (owner-chat, deployer); the
+  value is checked as config set checks it, with no space around it. The item names what the role allows. The
+  caller must be a launch-verified tab, never the admin token (403 forbidden). While a tab holds the key's role
+  and is live (or its liveness is not known), only that tab opens a grant (403 forbidden);
   while nobody holds it, or its holder is not live, any launch-verified tab opens one (the bootstrap: only the
   owner's Yes writes the key, and the item quotes the exact key and value). 201 { "itemId" (role-grant-...),
   "workspaceId", "runId", "key", "value", "current" (the role show line) }. The item is a format-2 confirm of
@@ -1594,6 +1627,14 @@ Keys in use:
                --from-me carries "queue" (NR-1, ADR-0013 amendment), and a viewer outside the
                recipient workspace reads the notice's refusal and hold as fixed words. Read on each
                call. Written by the admin token or an enabled orchestrator (ADR-0019).
+  auth.token-file.mode
+               off, warn or block; unset (or unreadable) is warn. The gate on a token read from a file
+               (token scoping): see the top of this guide. Read at most every 10 s. Admin-only.
+  deploy.deployer
+               <workspaceId>/<tabId>, the deployer role: with its own launch-bound tab token that tab takes
+               the deploy:purplemux lease, announces and withdraws a deploy, and lists every workspace's
+               tabs. Nothing else. Set by the owner's answer to a role grant (role grant deployer, R7).
+               Unset: nobody holds the role.
   notes.list-hint.<workspaceId>
                on, or unset (off). On, the delivered and reminder note lines to a tab of that
                workspace end "— run purplemux note list --open --to-me, then ack each" in place of
@@ -1636,6 +1677,10 @@ a tab confirmed closed and the announcing tab are left out):
 The reason is stored and shown by status; it is never typed. Records are pruned 7 days after
 creation.
 
+The deployer role (deploy.deployer, granted by the owner's role-grant answer) takes the deploy:purplemux lease
+with its own tab token and then announces as its holder; an unscoped GET /api/cli/tabs from that tab lists
+every workspace, as a drain needs.
+
 POST /api/cli/deploy/announce   { "inMinutes": 1-60, "reason": "≤ 120 chars", "exceptTabIds"?: ["tab-…"] }
   The admin token or the deploy:purplemux holder; else 403 forbidden (CLI exit 3).
   400 deploy-invalid (exit 2). Response: { "id", "reason", "inMinutes", "createdAt", "restartAt",
@@ -1648,6 +1693,28 @@ POST /api/cli/deploy/withdraw   { "id": "d-…" }
   The announcer's authority (admin or the deploy:purplemux holder). Takes back the notices still
   waiting (queued or held) once the deploy is over: { "id", "withdrawn": n }. deploy-live.sh calls it
   whatever its verdict. An announce whose record cannot be written takes back its notices itself.
+
+## Service tokens (token scoping)
+
+Issued, listed and revoked by the admin token or a signed-in web session of this server's origin; a tab,
+workspace or service token is 403 forbidden.
+
+GET /api/cli/service-tokens   (CLI: service-token list [--json])
+  { "tokens": [{ "name", "routes", "createdAt", "createdBy", "revokedAt" }], "routes": [{ "id", "method",
+  "summary" }] }. No hash is ever returned. Route ids: tabs (GET /api/cli/tabs), tab-status, workspaces,
+  watches, leases (list and check), standing-orders, roles (GET), note-send (POST /api/cli/notes, to a role
+  only, sent as svc:<name>).
+POST /api/cli/service-tokens   { "name", "routes"?: ["tabs", ...] (default: all), "replace"?: true }
+  (CLI: service-token issue NAME [--routes a,b] [--replace] [--out FILE])
+  { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
+  -, starting with a letter. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
+  name without replace (replace revokes the old token in the same write). --out writes the token to a new
+  0600 file and refuses an existing one.
+DELETE /api/cli/service-tokens?name=NAME   (CLI: service-token revoke NAME)
+  { "record" } with revokedAt set. 404 service-token-not-found (exit 7).
+
+A timer passes its token with \`--token-file FILE\` (anywhere on the line). The flag is the CLI's own,
+except for ledger commands, whose --token-file is the ledger producer token.
 
 ## Orchestration
 

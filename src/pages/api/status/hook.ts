@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { verifyCliToken } from '@/lib/cli-token';
+import { authorizeStatusPost, hookSessionOf, measuredOf, sendStatusRefusal } from '@/lib/status-auth';
 import { isRequestAllowed } from '@/lib/access-filter';
 import { dispatchHook } from '@/lib/hook-dispatch';
 import { authorizeRemoteHook } from '@/lib/remote-hook';
@@ -14,11 +14,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (remote && req.query.remote !== 'claude') {
     return res.status(400).json({ error: 'unsupported remote provider' });
   }
-  const allowed = remote
-    ? await authorizeRemoteHook(req.headers['x-pmux-token'], req.query.session)
-    : verifyCliToken(req);
-  if (!allowed) {
-    return res.status(403).json({ error: 'forbidden' });
+  if (remote) {
+    if (!(await authorizeRemoteHook(req.headers['x-pmux-token'], req.query.session))) return res.status(403).json({ error: 'forbidden' });
+  } else {
+    // A local hook posts with its tab's own token, for its own session; the host token file is the old path.
+    const auth = authorizeStatusPost(req.headers['x-pmux-token'], hookSessionOf(req.query, req.body), measuredOf(req));
+    if (!auth.ok) return sendStatusRefusal(res, auth.reason);
   }
   if (!isRequestAllowed(req.socket.remoteAddress)) {
     return res.status(403).json({ error: 'forbidden' });

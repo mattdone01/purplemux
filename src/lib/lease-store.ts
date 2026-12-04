@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { DEPLOYER_KEY, DEPLOYER_LEASE } from '@/lib/token-scope-config';
 import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
@@ -424,6 +425,8 @@ export interface ILeaseAuthority {
   now: () => number;
   /** The workspace's orchestration is enabled and names this tab. */
   isWorkspaceOrchestrator: (workspaceId: string, tabId: string) => Promise<boolean>;
+  /** The tab `deploy.deployer` names: it may also hold `deploy:purplemux` (token scoping). Absent: no tab. */
+  isDeployer?: (workspaceId: string, tabId: string) => Promise<boolean>;
 }
 
 export const holderFromCaller = (caller: ICaller): ILeaseHolder => ({
@@ -465,9 +468,14 @@ export const acquireLease = async (
   const epic = resolveEpic(kind, input.epic);
   const note = resolveNote(input.note);
   if (policyFor(kind).orchestratorOnly && !holder.admin) {
-    const allowed = await authority.isWorkspaceOrchestrator(holder.workspaceId!, holder.tabId!);
+    const allowed = await authority.isWorkspaceOrchestrator(holder.workspaceId!, holder.tabId!)
+      || (name === DEPLOYER_LEASE && holder.verified && !!(await authority.isDeployer?.(holder.workspaceId!, holder.tabId!)));
     // An authority refusal, not a malformed request: `forbidden` (exit 3), as for fleet config.
-    if (!allowed) throw new LeaseError('forbidden', `${kind} leases need the admin token or the workspace's enabled orchestrator tab`);
+    if (!allowed) {
+      throw new LeaseError('forbidden', name === DEPLOYER_LEASE
+        ? `${name} needs the admin token, the workspace's enabled orchestrator tab, or the launch-verified tab ${DEPLOYER_KEY} names`
+        : `${kind} leases need the admin token or the workspace's enabled orchestrator tab`);
+    }
   }
   const now = authority.now();
   const result = await transact(now, (state) => {

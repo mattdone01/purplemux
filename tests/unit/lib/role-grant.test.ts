@@ -17,16 +17,16 @@ const draft = { key: OWNER_CHAT, value: 'ws-oc/tab-oc', openerWorkspaceId: 'ws-d
   next: 'ws-oc/tab-oc (Invented), live' };
 
 describe('the grantable set and the value check', () => {
-  it('is exactly mission.opener.owner-chat', () => {
-    expect(GRANTABLE_KEYS).toEqual([OWNER_CHAT]);
+  it('is exactly mission.opener.owner-chat and deploy.deployer', () => {
+    expect(GRANTABLE_KEYS).toEqual([OWNER_CHAT, 'deploy.deployer']);
   });
 
   it.each([
     [OWNER_CHAT, 'ws-oc/tab-oc', null],
     [OWNER_CHAT, null, null],
-    ['mission.owner-gate.mode', 'block', 'key must be one of mission.opener.owner-chat, got "mission.owner-gate.mode"'],
-    [42, 'ws-oc/tab-oc', 'key must be one of mission.opener.owner-chat, got 42'],
-    [undefined, 'ws-oc/tab-oc', 'key must be one of mission.opener.owner-chat, got nothing'],
+    ['mission.owner-gate.mode', 'block', 'key must be one of mission.opener.owner-chat, deploy.deployer, got "mission.owner-gate.mode"'],
+    [42, 'ws-oc/tab-oc', 'key must be one of mission.opener.owner-chat, deploy.deployer, got 42'],
+    [undefined, 'ws-oc/tab-oc', 'key must be one of mission.opener.owner-chat, deploy.deployer, got nothing'],
     [OWNER_CHAT, 'tab-oc', 'mission.opener.owner-chat must be <workspaceId>/<tabId> (ws-.../tab-...), got "tab-oc"'],
     [OWNER_CHAT, 'ws-oc/tab-oc/x', 'mission.opener.owner-chat must be <workspaceId>/<tabId> (ws-.../tab-...), got "ws-oc/tab-oc/x"'],
     [OWNER_CHAT, 'ws-oc/tab-oc ', 'mission.opener.owner-chat must be <workspaceId>/<tabId> with no space around it, got "ws-oc/tab-oc "'],
@@ -51,6 +51,18 @@ describe('the item', () => {
     const unset = buildRoleGrantQuestion({ ...draft, value: null, next: null });
     expect(validateMissionQuestion(unset, 2)).toMatchObject({ ok: true });
     expect(unset.title).toBe('Owner-chat role: unset it');
+  });
+
+  it('names the role of its key and what holding it allows, for each grantable key', () => {
+    const ownerChat = buildRoleGrantQuestion(draft).context as string;
+    expect(ownerChat).toContain('What the owner-chat role allows: it opens Mission Control items for you in block mode of the owner gate');
+    const deployer = buildRoleGrantQuestion({ ...draft, key: 'deploy.deployer',
+      current: 'deployer: nobody (deployer-unset: the fleet key deploy.deployer is not set) — source fleet-config:deploy.deployer' });
+    expect(validateMissionQuestion(deployer, 2)).toMatchObject({ ok: true });
+    expect(deployer).toMatchObject({ title: 'Deployer role: grant it to ws-oc/tab-oc', decision: 'Grant the deployer role as quoted below?' });
+    expect(deployer.context).toContain('What the deployer role allows: it with its own launch-bound tab token: takes the deploy:purplemux lease, '
+      + 'announces and withdraws a deploy of this server, and lists the tabs of every workspace. Nothing else: no other lease, no fleet config write, no admin route.');
+    expect(contextCarriesPayload(deployer.context as string, { key: 'deploy.deployer', value: 'ws-oc/tab-oc' })).toBe(true);
   });
 
   it('opens its context with the exact payload; a name with backticks cannot break the fence', () => {

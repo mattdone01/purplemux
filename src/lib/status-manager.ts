@@ -3869,6 +3869,14 @@ export class StatusManager {
   }
 
   /** The agent session a tab's pane is bound to, or null when none is bound (or no tab owns the pane). */
+  /** The tmux session of the tab bound to an agent session, or null when no tab is bound to it. */
+  tmuxSessionForAgentSession(agentSessionId: string): string | null {
+    for (const entry of this.tabs.values()) {
+      if (entry.agentSessionId === agentSessionId) return entry.tmuxSession;
+    }
+    return null;
+  }
+
   agentSessionIdForTmuxSession(tmuxSession: string): string | null {
     const tabId = this.findTabIdBySession(tmuxSession);
     return tabId ? this.tabs.get(tabId)?.agentSessionId ?? null : null;

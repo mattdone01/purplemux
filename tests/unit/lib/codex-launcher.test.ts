@@ -42,12 +42,15 @@ interface ILauncherResult {
   exitCode: number | null;
   stderr: string;
   codexArgs: string[] | null;
+  /** The `x-pmux-token-source` header of each request, or null. */
+  tokenSources: Array<string | null>;
 }
 
 const executeLauncher = async (
   launcherContent: string,
   wrapperArgs: string[],
   response: { status: number; args?: string[] },
+  tokenEnv: Record<string, string> = { PMUX_TOKEN: 'workspace-token' },
 ): Promise<ILauncherResult> => {
   const baseDir = path.join(mockHome.value, '.purplemux');
   const binDir = path.join(mockHome.value, 'bin');
@@ -65,11 +68,13 @@ const executeLauncher = async (
 
   let requestBody: unknown;
   const requests: Array<{ url: string; body: unknown; workspaceToken: string | null }> = [];
+  const tokenSources: Array<string | null> = [];
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
     req.on('end', () => {
       requestBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      tokenSources.push(typeof req.headers['x-pmux-token-source'] === 'string' ? req.headers['x-pmux-token-source'] : null);
       requests.push({
         url: req.url ?? '',
         body: requestBody,
@@ -97,13 +102,15 @@ const executeLauncher = async (
   let exitCode: number | null = null;
   try {
     exitCode = await new Promise<number | null>((resolve, reject) => {
+      // The runner's own pane tokens never reach the launcher: each case names the tokens it gives.
+      const { PMUX_TAB_TOKEN: _tab, PMUX_TOKEN: _workspace, ...inherited } = process.env;
       const child = spawn(process.execPath, [launcherPath, ...wrapperArgs], {
         env: {
-          ...process.env,
+          ...inherited,
           HOME: mockHome.value,
           PATH: `${binDir}:${process.env.PATH ?? ''}`,
           CODEX_ARGS_CAPTURE: capturePath,
-          PMUX_TOKEN: 'workspace-token',
+          ...tokenEnv,
         },
         stdio: ['ignore', 'ignore', 'pipe'],
       });
@@ -122,10 +129,34 @@ const executeLauncher = async (
     exitCode,
     stderr,
     codexArgs: captured ? JSON.parse(captured) as string[] : null,
+    tokenSources,
   };
 };
 
 describe('codex launch command', () => {
+  const pinned = ['--generation', 'g-1', '--workspace-id', 'ws-pins', '--tab-id', 'tab-pins', '--session-name', 'pt-ws-pins-pane-one-tab-pins'];
+
+  it('sends the tab\'s own PMUX_TAB_TOKEN before the workspace token, unmarked (token scoping)', async () => {
+    const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
+    await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
+    await fs.writeFile(path.join(mockHome.value, '.purplemux', 'cli-token'), 'host-file-token');
+    const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, pinned, { status: 200, args: [] },
+      { PMUX_TAB_TOKEN: 'tab-own-token', PMUX_TOKEN: 'workspace-token' });
+    expect(result.exitCode).toBe(0);
+    expect(result.requests.map((r) => r.workspaceToken)).toEqual(['tab-own-token', 'tab-own-token']);
+    expect(result.tokenSources).toEqual([null, null]);
+  });
+
+  it('reads the host token file only with no token in its environment, and marks it as read from a file', async () => {
+    const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
+    await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
+    await fs.writeFile(path.join(mockHome.value, '.purplemux', 'cli-token'), 'host-file-token');
+    const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, pinned, { status: 200, args: [] }, {});
+    expect(result.exitCode).toBe(0);
+    expect(result.requests.map((r) => r.workspaceToken)).toEqual(['host-file-token', 'host-file-token']);
+    expect(result.tokenSources).toEqual(['file', 'file']);
+  });
+
   it('uses a server generation for runtime args and reports the spawned process identities', async () => {
     const { CODEX_LAUNCHER_SCRIPT_CONTENT, buildManagedCodexLaunchCommand } = await importProvider();
     const identity = {
