@@ -256,6 +256,29 @@ describe('the mount table under the lanes', () => {
 });
 
 describe('lanedFiles', () => {
+  it('a list gets the type of its mount from the lane\'s own table, and null when the table cannot be read', async () => {
+    let broken = false;
+    const mounts = new MountTable({
+      ttlMs: 0,
+      read: () => {
+        if (broken) throw Object.assign(new Error('no'), { code: 'EACCES' });
+        return '/dev/a / ext4 rw 0 0\nfar:/d /mnt/far fuse.sshfs rw 0 0\n';
+      },
+    });
+    const lanes = lanesOf({ table: mounts });
+    const list = vi.fn(async () => []);
+    const files = lanedFiles({ ...LOCAL_AGENT_FILES, list }, lanes);
+    await files.list('/mnt/far/x');
+    await files.list('/home/y');
+    broken = true;
+    await files.list('/mnt/far/x');
+    expect(list.mock.calls).toEqual([
+      ['/mnt/far/x', { fsType: 'fuse.sshfs' }],
+      ['/home/y', { fsType: 'ext4' }],
+      ['/mnt/far/x', { fsType: null }],
+    ]);
+  });
+
   it('names every call of IAgentFiles (the local side\'s keys)', () => {
     const lanes = lanesOf();
     expect(Object.keys(lanedFiles(LOCAL_AGENT_FILES, lanes)).sort()).toEqual(Object.keys(LOCAL_AGENT_FILES).sort());

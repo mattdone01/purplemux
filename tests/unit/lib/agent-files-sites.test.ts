@@ -199,7 +199,8 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/agent-side/load-local.ts': [['server', 'the app\'s own bundle of the local side', 'existsSync(bundled)']],
   'src/lib/agent-side/local-files.ts': [
     ['agent-side', 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
-      'lstat(assertAgentPath(file))', 'lstat(file)', 'lstat(target) ×2', 'open(file)', 'readdir(assertAgentPath(dir))', 'readdir(target)',
+      'lstat(assertAgentPath(file))', 'lstat(file)', 'lstat(path.join(target, assertEntryName(name)))', 'lstat(target) ×2', 'open(file)',
+      'readdir(target) ×3',
       'readlink(assertAgentPath(file))', 'realpath(assertAgentPath(file))',
       'realpath(file)', 'realpath(p) ×2', 'realpath(path.dirname(file))', 'stat(assertAgentPath(file))'],
   ],
@@ -232,6 +233,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   ],
   'src/lib/curator-store.ts': [['server', 'curator/', 'readFile(file)']],
   'src/lib/deploy-announce.ts': [['server', 'deploy-announcements.json', 'readFile(file)']],
+  'src/lib/diff-scope-read.ts': [['server', 'the read rule\'s own folders (the server\'s state and home, the workspaces folder)', 'realpath(named)']],
   'src/lib/event-scope-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
   'src/lib/fcm-auth.ts': [['given', 'the push service account file', 'readFileSync(filePath)']],
   'src/lib/fleet-config-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
@@ -401,8 +403,8 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   'src/lib/agent-side/runner-server.ts': [['server', 'the runner socket the server listens on', 'placeRunnerSocket(options.path)']],
   'src/lib/agent-side/runner-tmux-view.ts': [['agent-side', 'the start guard reads the host through it', 'HOST_READS as a value']],
   'src/lib/agent-side/runner.ts': [
-    ['agent-side', 'the runner serves the local side, and compares its own home: it runs as the agents\' user',
-      'LOCAL_AGENT_SIDE as a value', 'realOrSelf(linkHome)', 'realOrSelf(options.home ?? os.homedir())'],
+    ['agent-side', 'the runner serves the local side, and compares its own home through it: it runs as the agents\' user',
+      'LOCAL_AGENT_SIDE as a value'],
   ],
   'src/lib/confine.ts': [
     ['given', 'each goes on with what its own caller gives',

@@ -58,5 +58,10 @@
   "fileLoadStatus": "The server answered {status}.",
   "fileLoadNetwork": "The server could not be reached.",
   "fileRetry": "Retry",
-  "fileRefreshDiff": "Refresh diff"
+  "fileRefreshDiff": "Refresh diff",
+  "diffRefusedOutside": "Git names a working tree that does not hold the session folder, so this view does not read it.",
+  "diffRefusedDeniedRepo": "This repository is in a folder this view does not read: purplemux's own state folder, or the server's home when agents run as their own user.",
+  "diffRefusedUnknown": "This view does not read this repository.",
+  "diffWithheld": "Files in folders this view does not read are not shown: purplemux's own state folder, and the server's home when agents run as their own user.",
+  "diffReadFailed": "The diff could not be read."
 }

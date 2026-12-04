@@ -104,13 +104,18 @@ export class FsLanes {
     this.laneMax = { files: Math.min(laneMax, options.budgets.files), tails: Math.min(laneMax, options.budgets.tails) };
   }
 
-  /** Runs `call` in the lane of `target`'s mount and `cls`, or refuses it (AGENT_FS_NOT_ANSWERING, AGENT_FS_BUSY). */
-  run<T>(cls: TLaneClass, target: string, call: () => Promise<T>): Promise<T> {
-    const lane = this.laneOf(this.table.mountOf(target) ?? '/');
+  /**
+   * Runs `call` in the lane of `target`'s mount and `cls`, or refuses it (AGENT_FS_NOT_ANSWERING, AGENT_FS_BUSY). The
+   * call gets that mount's type from the same table, or null when the table cannot be read or names no mount.
+   */
+  run<T>(cls: TLaneClass, target: string, call: (fsType: string | null) => Promise<T>): Promise<T> {
+    const mount = this.table.mountAt(target);
+    const fsType = this.table.error === null ? (mount?.type ?? null) : null;
+    const lane = this.laneOf(mount?.point ?? '/');
     if (lane.stuck.size > 0) return Promise.reject(this.notAnswering(lane));
     return new Promise<T>((resolve, reject) => {
       const start = (): void => {
-        this.issue(lane, cls, call).then(resolve, reject);
+        this.issue(lane, cls, () => call(fsType)).then(resolve, reject);
       };
       if (this.fits(lane, cls)) {
         start();
@@ -228,7 +233,7 @@ export const lanedFiles = (files: IAgentFiles, lanes: FsLanes): IAgentFiles => {
     read: (file, options) => lanes.run('files', file, () => files.read(file, options)),
     write: (file, data, options) => lanes.run('files', file, () => files.write(file, data, options)),
     stat: (file, options) => lanes.run('files', file, () => files.stat(file, options)),
-    list: (dir) => lanes.run('files', dir, () => files.list(dir)),
+    list: (dir) => lanes.run('files', dir, (fsType) => files.list(dir, { fsType })),
     realpath: (file) => lanes.run('files', file, () => files.realpath(file)),
     readlink: (file) => lanes.run('files', file, () => files.readlink(file)),
     rm: (target, options) => lanes.run('files', target, () => files.rm(target, options)),
