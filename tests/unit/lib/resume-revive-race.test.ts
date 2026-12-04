@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IAgentProvider } from '@/lib/providers/types';
 import type { ILayoutData } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // later_resume_revive_race (from #152 r1): the boot resume, the revive route and the boot reconcile each read a tab's
 // session as absent and then create it, under a read lease only. Driven at once, they made the session twice. Each
@@ -82,7 +83,7 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
   });
 
   afterEach(async () => {
-    await fs.rm(mockHome.value, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempHome(mockHome.value);
   });
 
   it('the boot resume and the revive route, driven at once, create the session once', async () => {
