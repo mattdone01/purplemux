@@ -1199,6 +1199,19 @@ describe('MissionControlStore', () => {
     store.close();
   });
 
+  it('a workspace whose agents could not be read makes no bootstrap entry; a confirmed one with no orchestrator does (#157 r1)', () => {
+    const store = new MissionControlStore(databasePath());
+    const unread = discoveryInput('bootstrap-unread', 'ws-a/unread');
+    unread.workspaces[0].reconciliation = null;
+    unread.workspaces[0].evidence = { ...unread.workspaces[0].evidence, confidence: 'unknown' };
+    expect(store.reconcileDiscovery(unread).entries).toEqual([]);
+
+    const read = discoveryInput('bootstrap-read', 'ws-a/unread');
+    read.workspaces[0].reconciliation = null;
+    expect(store.reconcileDiscovery(read).entries).toMatchObject([{ state: 'provisional', reason: 'no live orchestrator binding' }]);
+    store.close();
+  });
+
   it('requires a server-resolved resume before a provisional run can report progress or questions', () => {
     const store = new MissionControlStore(databasePath());
     const input: IMissionDiscoveryInput = {

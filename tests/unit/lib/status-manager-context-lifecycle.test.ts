@@ -6,6 +6,7 @@ import { AutomatedPromptDispatcher, type IAutomatedPromptDispatcherDeps } from '
 import type { LedgerStore } from '@/lib/ledger-store';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // ADR-0036 wired into the StatusManager: a statusline reading, the stop hook, PreCompact and the restart service,
 // with the real router, the real tab event log and the real ledger store (in memory).
@@ -115,7 +116,7 @@ describe('the context lifecycle in the StatusManager (ADR-0036)', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   it('a statusline reading over the threshold types ROTATE as an urgent event; the seat item records it (AC 2, AC 5)', async () => {

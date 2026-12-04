@@ -304,7 +304,8 @@ export const runSshBuffer = async (
 };
 
 export class RemoteHostError extends Error {
-  constructor(readonly host: string, message: string) {
+  /** `nothingClosed`: a close refused before any kill (its tab's closing is aborted, never left closing). */
+  constructor(readonly host: string, message: string, readonly nothingClosed = false) {
     super(message);
     this.name = 'RemoteHostError';
   }
@@ -810,7 +811,7 @@ const toProcess = (fields: string[]): IReapedProcess | null => {
 };
 
 export const parseRemoteReap = (stdout: string): IRemoteReapResult => {
-  const result: IRemoteReapResult = { reaper: 'remote', envMarker: 'unknown', killed: [], survivors: [], sessionGone: false };
+  const result: IRemoteReapResult = { reaper: 'remote', envMarker: 'unknown', killed: [], survivors: [], unknown: [], sessionGone: false };
   for (const line of stdout.split('\n')) {
     const [kind, ...rest] = line.split('\t');
     if (kind === 'marker' && (rest[0] === 'present' || rest[0] === 'absent')) result.envMarker = rest[0];

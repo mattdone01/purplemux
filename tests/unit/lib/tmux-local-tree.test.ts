@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { liveTmuxProcesses, usesTmuxSocket, type ITmuxProcessDeps } from '@/lib/tab-orphans';
-import { readLocalTree } from '@/lib/tmux';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import {
+  liveTmuxProcesses,
+  reapLocalOrphans,
+  usesTmuxSocket,
+  type IOrphanProcessFact,
+  type IOrphanScanDeps,
+  type ITmuxProcessDeps,
+} from '@/lib/tab-orphans';
+import { readLocalTree, tmuxUidOf } from '@/lib/tmux';
 
 // The orphan sweep's read of this server's tmux: only tmux's own "no server" is an empty tree. Any other failure or
 // a timeout is unreadable, never an empty pane list that would leave every live seat unheld.
@@ -104,11 +113,10 @@ describe('liveTmuxProcesses (fake /proc)', () => {
   };
   const argvRead: number[] = [];
   const deps: ITmuxProcessDeps = {
-    listPids: async () => Object.keys(procs).map(Number),
-    ownerUid: async (pid) => procs[pid]?.uid ?? null,
+    // The side's scan: its own euid (1000) only.
+    procFind: async () => Object.entries(procs).filter(([, p]) => p.uid === 1000).map(([pid]) => ({ pid: Number(pid), startTime: '1' })),
     comm: async (pid) => procs[pid]?.comm ?? null,
     argv: async (pid) => { argvRead.push(pid); return procs[pid]?.argv ?? null; },
-    uid: 1000,
   };
 
   it('names only this user\'s tmux processes on this socket, and reads no other process\'s argv', async () => {
@@ -117,6 +125,45 @@ describe('liveTmuxProcesses (fake /proc)', () => {
   });
 
   it('a process table that cannot be listed is null, never "none"', async () => {
-    expect(await liveTmuxProcesses({ ...deps, listPids: async () => { throw new Error('no /proc'); } }, 'purple', null)).toBeNull();
+    expect(await liveTmuxProcesses({ ...deps, procFind: async () => { throw new Error('no /proc'); } }, 'purple', null)).toBeNull();
+  });
+});
+
+const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
+
+describe.runIf(process.platform === 'linux')('HARDEST INPUT 3: a scan the agent side cannot make under tmux "no server" (S5b2-2b)', () => {
+  const absent = execOf({
+    'display-message': async () => { throw fail({ code: 1, stderr: 'no server running on /tmp/tmux-1000/purple\n' }); },
+    'list-panes': async () => ({ stdout: '' }),
+  });
+
+  it('readLocalTree is unreadable, never a readable empty tree', async () => {
+    setAgentSide({ ...LOCAL_AGENT_SIDE, procFind: refused });
+    const tree = await readLocalTree(absent);
+    expect(tree.readable).toBe(false);
+    expect(tree).not.toEqual({ readable: true, serverPid: null, panes: [] });
+  });
+
+  it('and no seat is reaped: every target is refused tree-unreadable, and nothing is signalled', async () => {
+    setAgentSide({ ...LOCAL_AGENT_SIDE, proc: refused, procFind: refused });
+    const signals: number[] = [];
+    const seat: IOrphanProcessFact = {
+      pid: 4242, ppid: 1, comm: 'claude', ageMs: 3_600_000, cwd: null, start: '100', tabId: 'tab-aaaa', urlMatch: false, socketMatch: true,
+      underServer: false, heldBy: null, heldKnown: true, agentAbove: false, agent: true,
+    };
+    const deps = { selfPid: 2, protectedPids: async () => [], serverDescendants: async () => [], kill: (pid: number) => { signals.push(pid); } } as unknown as IOrphanScanDeps;
+    const outcomes = await reapLocalOrphans(deps, [{ entry: { kind: 'unowned-tab', process: seat } }], { complete: true }, () => readLocalTree(absent));
+    expect(outcomes).toEqual([expect.objectContaining({ pid: 4242, outcome: 'refused', refusal: 'tree-unreadable' })]);
+    expect(signals).toEqual([]);
+  });
+});
+
+describe('the tmux socket fallback names the agents\' uid (S5b2-2b)', () => {
+  it('reads PMUX_AGENT_UID as the runner gate does, else the server\'s own uid', () => {
+    expect(tmuxUidOf('2001', 1000)).toBe(2001);
+    expect(tmuxUidOf(undefined, 1000)).toBe(1000);
+    expect(tmuxUidOf('', 1000)).toBe(1000);
+    expect(tmuxUidOf('abc', 1000)).toBe(1000);
+    expect(tmuxUidOf('1000', 1000)).toBe(1000);
   });
 });

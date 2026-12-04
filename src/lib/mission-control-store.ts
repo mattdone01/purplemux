@@ -3872,7 +3872,9 @@ export class MissionControlStore {
               .run(itemId, observed.workspaceId, run.id, toJson(candidate.question), toJson(candidate.evidence), now, now, candidate.sourceKey);
           }
           const provisional = run.revision === 0 && run.binding === null && run.evidence.confidence !== 'confirmed';
-          if (input.reconcile && provisional) {
+          // A workspace whose agents could not be read (an unknown pane list, an unreadable layout) proves no
+          // missing orchestrator binding: no bootstrap entry is made from it (#157 r1).
+          if (input.reconcile && provisional && observed.evidence.confidence !== 'unknown') {
             const previousRequest = observed.reconciliation
               ? this.database.prepare(`SELECT state FROM bootstrap_entries WHERE workspace_id=? AND source_key=? LIMIT 1`)
                 .get(observed.workspaceId, observed.reconciliation.sourceKey)

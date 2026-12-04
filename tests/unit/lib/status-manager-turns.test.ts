@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutomatedPromptDispatcher, type IAutomatedPromptDispatcherDeps } from '@/lib/automated-prompt-dispatcher';
 import { LedgerStore } from '@/lib/ledger-store';
 import type { ITab, TPanelType } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // The status manager's turn rows (story 15, ADR-0035 §7): what the hooks show of each turn reaches tab_turns.
 
@@ -64,7 +65,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   ledger.close();
-  await fs.rm(mockHome.value, { recursive: true, force: true });
+  await removeTempHome(mockHome.value);
 });
 
 describe('turn rows from the hooks', () => {

@@ -62,7 +62,7 @@ afterEach(async () => { for (const socket of sockets.splice(0)) socket.emit('clo
 describe('persisted pending lifecycle evidence through real layout and recovery services', () => {
   it('queues restart only after durable launch intent; shell absence cannot permit recovery after module reload', async () => {
     fixture.send.mockImplementation(async () => { expect((await readTab()).orchestrationActivity?.launch).toEqual({ at: 1000 }); });
-    vi.mocked((await import('@/lib/tmux')).hasSession).mockResolvedValueOnce(false);
+    vi.mocked((await import('@/lib/tmux')).hasSessionOrUnreachable).mockResolvedValueOnce(false);
     await layout.restartTabSession('ws-a', 'pane-a', 'tab-old', 'sleep 1; claude');
     vi.resetModules();
     const { observeOrchestrationRuntime } = await import('@/lib/orchestration-runtime');
@@ -71,7 +71,7 @@ describe('persisted pending lifecycle evidence through real layout and recovery 
     expect(fixture.send).toHaveBeenCalledOnce();
   });
   it('does not queue restart when durable marker persistence fails', async () => {
-    vi.mocked((await import('@/lib/tmux')).hasSession).mockResolvedValueOnce(false);
+    vi.mocked((await import('@/lib/tmux')).hasSessionOrUnreachable).mockResolvedValueOnce(false);
     vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(new Error('disk unavailable'));
     await expect(layout.restartTabSession('ws-a', 'pane-a', 'tab-old', 'claude')).rejects.toThrow('disk unavailable');
     expect(fixture.send).not.toHaveBeenCalled();

@@ -23,6 +23,10 @@ import type {
   IAgentExecResult,
   IAgentDirEntry,
   IAgentFiles,
+  IAgentProc,
+  IAgentProcFindRequest,
+  IAgentProcMatch,
+  IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
   IAgentPty,
@@ -616,6 +620,9 @@ const tailNotYet = (): Promise<never> =>
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
   private connection: RunnerConnection | null = null;
+  private readonly attachListeners = new Set<() => void>();
+
+  constructor(private readonly log: TRunnerLog = () => {}) {}
 
   /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
   readonly files: IAgentFiles = {
@@ -647,10 +654,31 @@ export class RunnerAgentSide implements IAgentSide {
   /** The watches, armed on each runner in turn (S5 Q2 ruling (a)). */
   private readonly watches = new RunnerWatchRegistry();
 
-  /** The connection that serves the calls from now on; every watch is armed on it. */
+  /**
+   * The connection that serves the calls from now on; every watch is armed on it. Then each attach listener hears it
+   * (once per hello, a reconnect too), after the connection is set up.
+   */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
     this.watches.attach(connection);
+    for (const listener of [...this.attachListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        // A listener that throws stops neither the attach nor the others.
+        this.log('runner-attach-listener-failed', { message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+
+  /**
+   * Calls `listener` each time a runner attaches after its hello (a reconnect calls it again). A runner already
+   * attached when the caller subscribes is not announced: the caller reads `live` first. Returns the unsubscribe.
+   */
+  onAttach(listener: () => void): () => void {
+    const own = () => listener();
+    this.attachListeners.add(own);
+    return () => { this.attachListeners.delete(own); };
   }
 
   /** Drops `connection` if it is the live one; its watches wait for the next runner. */
@@ -683,6 +711,15 @@ export class RunnerAgentSide implements IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty {
     const live = this.live;
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
+  }
+
+  /** Process reads through the runner come in a later part: until then each call rejects, and none reads a local /proc. */
+  proc(_request: IAgentProcRequest): Promise<IAgentProc> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
+  }
+
+  procFind(_request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
   }
 
   /**

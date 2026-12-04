@@ -197,7 +197,9 @@ const reapSessions = async (
       const reap = await killSessionOnHost(host === LOCAL_HOST ? null : host, session, tabId ? { tabId } : {});
       const killed = reap?.killed.map((p) => p.pid) ?? [];
       const survivors = reap?.survivors.map((p) => p.pid) ?? [];
-      outcome = { ...base, outcome: survivors.length > 0 ? 'survivor' : 'closed', killed, survivors };
+      // A target the side cannot read at the end is neither killed nor a known survivor (#155 review r1 (3)).
+      const unread = reap?.unknown.length ?? 0;
+      outcome = { ...base, outcome: survivors.length > 0 ? 'survivor' : unread > 0 ? 'unknown' : 'closed', killed, survivors };
     } catch (err) {
       error = printableError(err);
       outcome = { ...base, outcome: 'unknown' };
