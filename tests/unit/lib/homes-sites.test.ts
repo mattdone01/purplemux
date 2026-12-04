@@ -86,7 +86,6 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/stats/history-parser.ts': AGENT,
   'src/lib/stats/facets-parser.ts': AGENT,
   'src/lib/stats/jsonl-parser-codex.ts': AGENT,
-  'src/lib/stats/stats-cache-parser.ts': AGENT,
   'src/lib/claude-usage-poller.ts': AGENT,
   'src/lib/aws-sso-cache.ts': AGENT,
   'src/pages/api/status/statusline.ts': AGENT,

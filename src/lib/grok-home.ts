@@ -134,6 +134,45 @@ export const listGrokHomes = async (): Promise<string[]> => [
   ...(await listWorkspaceGrokHomes()),
 ];
 
+const isAbsent = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
+/**
+ * Every workspace grok home, for an aggregate (S5b2-2d, as `listWorkspaceClaudeHomesOrFail`): an absent workspaces
+ * folder, or a workspace with no grok home, has none; any other failure of the listing or of a home's stat rejects, so
+ * a listing the agent side cannot make never reads as "no workspaces" and the usage never counts a part as the whole.
+ */
+export const listWorkspaceGrokHomesOrFail = async (): Promise<string[]> => {
+  const files = agentSide().files;
+  let entries;
+  try {
+    entries = await files.list(WORKSPACES_DIR);
+  } catch (error) {
+    if (isAbsent(error)) return [];
+    throw error;
+  }
+  const homes = await Promise.all(
+    entries
+      .filter((entry) => entry.kind === 'dir')
+      .map((entry) => {
+        const home = path.join(WORKSPACES_DIR, entry.name, 'grok-home');
+        return files.stat(home).then(() => home, (error: unknown) => {
+          if (isAbsent(error)) return null;
+          throw error;
+        });
+      }),
+  );
+  return homes.filter((home): home is string => home !== null);
+};
+
+/** As `listGrokHomes`, for an aggregate: a listing the agent side cannot make rejects (`listWorkspaceGrokHomesOrFail`). */
+export const listGrokHomesOrFail = async (): Promise<string[]> => [
+  GROK_HOME,
+  ...(await listWorkspaceGrokHomesOrFail()),
+];
+
 /** The workspace a grok home belongs to; null for the unscoped `~/.grok`. */
 export const workspaceIdForGrokHome = (home: string): string | null => {
   const resolved = path.resolve(home);

@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { existsSync } from 'fs';
 import { createLogger } from '@/lib/logger';
-import { listClaudeProjectsDirs } from '@/lib/workspace-home';
+import { collectJsonlFiles } from '@/lib/stats/stats-cache';
 import type { ISessionStats } from '@/types/timeline';
 import { segment } from '@/lib/confine';
 import { serverHome } from '@/lib/homes';
@@ -75,32 +75,16 @@ const listStatsSessionIds = async (): Promise<string[]> => {
   }
 };
 
-/** ENOENT is absence; any other failure is a read error, rethrown (S5b2-2c r1 (2)). */
-const absentAs = <T>(value: T) => (error: unknown): T => {
-  if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return value;
-  throw error;
-};
-
 /**
- * Every transcript's session id. A listing that fails for any reason but absence rejects, and the cleanup then removes
- * nothing: a failed listing never reads as "no transcripts", which would remove every session's stats.
+ * Every transcript's session id, listed by the agent side as the stats cache lists them (S5b2-2d). A listing or a stat
+ * the side cannot make rejects, and the cleanup then removes nothing: a failed listing never reads as "no transcripts",
+ * which would remove every session's stats.
  */
 const listJsonlSessionIds = async (): Promise<Set<string>> => {
   const ids = new Set<string>();
-  for (const projectsRoot of await listClaudeProjectsDirs()) {
-    const projectDirs = await fs.readdir(projectsRoot).catch(absentAs([] as string[]));
-    for (const dir of projectDirs) {
-      const projectPath = path.join(projectsRoot, dir);
-      const stat = await fs.stat(projectPath).catch(absentAs(null));
-      if (!stat?.isDirectory()) continue;
-
-      const files = await fs.readdir(projectPath).catch(absentAs([] as string[]));
-      for (const file of files) {
-        if (!file.endsWith('.jsonl')) continue;
-        const id = file.slice(0, -6);
-        if (isValidSessionId(id)) ids.add(id);
-      }
-    }
+  for (const file of await collectJsonlFiles()) {
+    const id = extractSessionIdFromJsonlPath(file);
+    if (id) ids.add(id);
   }
   return ids;
 };
