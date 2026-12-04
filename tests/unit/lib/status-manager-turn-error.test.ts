@@ -695,14 +695,42 @@ describe('auth failures, rate limits and fleet outage mode', () => {
     await waitFor(() => expect(b.turnError?.heldBy).toBeTruthy());
     const tick = () => (manager as unknown as { tickOutages: () => void }).tickOutages();
     tick();
-    await waitFor(async () => expect((await resumes()).filter((x) => x.state === 'queued').map((x) => x.targetTabId)).toEqual(['tab-a']));
-    const canary = (await resumes()).find((x) => x.state === 'queued')!;
+    // The canary by its own key: tab-a's first resume can still read queued here, as the hold withdraws it after a tick.
+    const canaries = async () => (await resumes()).filter((x) => x.state === 'queued' && x.dedupeKey.includes('-canary-'));
+    await waitFor(async () => expect((await canaries()).map((x) => x.targetTabId)).toEqual(['tab-a']));
+    const [canary] = await canaries();
     manager.handleHeldResume({ ...canary, state: 'held', heldReason: 'composer-not-empty (30 refusals)' });
     await settle();
     expect(nudges()).toEqual([]);
     await store.mutateInbox((st) => ({ state: store.holdInState(st, canary.id, 'x', Date.now()), value: null }));
     tick();
-    await waitFor(async () => expect((await resumes()).filter((x) => x.state === 'queued').map((x) => x.targetTabId)).toEqual(['tab-b']));
+    await waitFor(async () => expect((await canaries()).map((x) => x.targetTabId)).toEqual(['tab-b']));
+  });
+
+  it('a resume the outage withdrew, held after the canary went out, is the outage alert\'s: no per-tab escalation, the slot stays (later_flake_canary_resume)', async () => {
+    const { manager, nudges, resumes } = await setup();
+    await smallOutages(manager);
+    await workerTab(manager, 'tab-a', failedTurn('server_error', 'API Error: Server error', 'a-1'));
+    const b = await workerTab(manager, 'tab-b', failedTurn('server_error', 'API Error: Server error', 'b-1'));
+    stop(manager, 'tab-a');
+    await waitFor(async () => expect(await forTab(resumes, 'tab-a')).toHaveLength(1));
+    const [first] = (await resumes()).filter((x) => x.targetTabId === 'tab-a');
+    stop(manager, 'tab-b');
+    await waitFor(() => expect(b.turnError?.heldBy).toBeTruthy());
+    const tick = () => (manager as unknown as { tickOutages: () => void }).tickOutages();
+    tick();
+    const canaries = async () => (await resumes()).filter((x) => x.state === 'queued' && x.dedupeKey.includes('-canary-'));
+    await waitFor(async () => expect((await canaries()).map((x) => x.targetTabId)).toEqual(['tab-a']));
+    const [canary] = await canaries();
+
+    // The inbox gives up on tab-a's first resume (queued before the outage) after the canary took its place.
+    manager.handleHeldResume({ ...first, state: 'held', heldReason: 'composer-not-empty (30 refusals)' });
+    await settle();
+
+    expect(nudges()).toEqual([]);
+    tick();
+    await settle();
+    expect((await canaries()).map((x) => x.id)).toEqual([canary.id]);
   });
 
   it('an agent exit and a new session close an auth or rate-limit episode, and cancel a pending backoff', async () => {
