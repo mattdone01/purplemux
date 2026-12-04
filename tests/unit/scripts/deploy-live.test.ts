@@ -500,6 +500,24 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     expect(out).toContain('journal: server crashed on boot');
   });
 
+  it('a server with no live runner answers 503 with its code: the reason names it, and the gate rolls back (S5f)', () => {
+    h.setHttp('api/health', 503, { app: 'purplemux', version: '0.0.0', agentSide: 'down', code: 'ERUNNERDOWN' }, 1);
+    const { status, out } = h.run([h.sha()]);
+
+    expect(status, out).toBe(4);
+    expect(field(out, 'VERDICT')).toBe('rolled-back');
+    expect(field(out, 'HEALTH')).toBe('fail (GET /api/health: HTTP 503 app=purplemux code=ERUNNERDOWN)');
+    expect(field(out, 'ROLLBACK_HEALTH')).toBe('pass');
+  });
+
+  it('a 503 with no code names no code', () => {
+    h.setHttp('api/health', 503, { app: 'purplemux' }, 1);
+    const { status, out } = h.run([h.sha()]);
+
+    expect(status, out).toBe(4);
+    expect(field(out, 'HEALTH')).toBe('fail (GET /api/health: HTTP 503 app=purplemux)');
+  });
+
   it('a later install with a failing health check points current back at the previous release', () => {
     const first = h.sha();
     expect(h.run([first]).status).toBe(0);

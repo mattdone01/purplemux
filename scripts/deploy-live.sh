@@ -770,7 +770,7 @@ list_sessions "$WORK/sessions.before" || refuse 1 SESSIONS-UNREADABLE "$SESSIONS
 # /api/health, every pre-restart session name, a workspace-token tab list.
 health_gate() {
   local expected="$1" pid_before="$2" deadline=$((SECONDS + HEALTH_TIMEOUT_S))
-  local pid cwd code app missing before reason ws_token ws token tablist
+  local pid cwd code app side_code missing before reason ws_token ws token tablist
   before="$(wc -l <"$WORK/sessions.before")"
   while :; do
     reason=""
@@ -787,7 +787,10 @@ health_gate() {
     if [[ -z "$reason" ]]; then
       code="$(http_get api/health "$WORK/health.json")"
       app="$(helper field "$WORK/health.json" app 2>/dev/null)"
-      [[ "$code" == 200 && "$app" == purplemux ]] || reason="GET /api/health: HTTP $code app=${app:-<none>}"
+      # A service-user server with no live runner answers 503 with the agent side's code (S5f): name it.
+      side_code="$(helper field "$WORK/health.json" code 2>/dev/null)"
+      [[ "$code" == 200 && "$app" == purplemux ]] \
+        || reason="GET /api/health: HTTP $code app=${app:-<none>}${side_code:+ code=$side_code}"
     fi
     if list_sessions "$WORK/sessions.after"; then
       comm -23 "$WORK/sessions.before" "$WORK/sessions.after" >"$WORK/sessions.missing"

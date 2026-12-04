@@ -476,6 +476,10 @@ const fileErrorOf = (wire: IWireError): Error =>
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
   private connection: RunnerConnection | null = null;
+  private resolveLive: () => void = () => {};
+  private readonly firstLive = new Promise<void>((resolve) => {
+    this.resolveLive = resolve;
+  });
 
   /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
   readonly files: IAgentFiles = {
@@ -506,6 +510,16 @@ export class RunnerAgentSide implements IAgentSide {
   /** The connection that serves the calls from now on. */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
+    this.resolveLive();
+  }
+
+  /** Resolves at the first attach, that is after the first runner's hello: the boot waits on it (S5f). */
+  whenLive(): Promise<void> {
+    return this.firstLive;
+  }
+
+  isLive(): boolean {
+    return this.live !== null;
   }
 
   /** Drops `connection` if it is the live one. */
