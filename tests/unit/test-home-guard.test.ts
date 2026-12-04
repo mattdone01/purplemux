@@ -6,7 +6,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  argPath, executableRoots, globPaths, homeGuardFailure, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation,
+  argPath, executableRoots, globPaths, symlinkPaths, homeGuardFailure, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation,
 } from '../setup/home-guard';
 import { HOME_ROOT_ENV, REAL_HOME_ENV, REAL_HOMES_ENV, realHomesAt, SCRUBBED_ENV, scrubEnv } from '../setup/isolated-home';
 
@@ -262,6 +262,41 @@ describe('installHomeGuard', () => {
     expect(() => (target.openSync as (p: string, f?: string) => number)('/live/r', 'w')).toThrow(/EACCES/);
     expect(calls).toEqual(['openSync /live/r r']);
     expect(writes).toEqual([true, true, true, false, true]);
+  });
+
+  it('reads the source of a copy and the target of a symlink, and writes their destination and the link', () => {
+    const calls: string[] = [];
+    const target: Record<string, unknown> = {
+      copyFileSync: (a: string, b: string) => { calls.push(`copyFileSync ${a} ${b}`); },
+      cpSync: (a: string, b: string) => { calls.push(`cpSync ${a} ${b}`); },
+      symlinkSync: (a: string, b: string) => { calls.push(`symlinkSync ${a} ${b}`); },
+      linkSync: (a: string, b: string) => { calls.push(`linkSync ${a} ${b}`); },
+    };
+    const asked: Array<[string, boolean]> = [];
+    // `/ro/` is a read root: a read passes, a write is refused.
+    installHomeGuard(target, {}, (p, write) => { asked.push([p, write]); return p.startsWith('/ro/') && write; }, () => {});
+    const two = (name: string) => target[name] as (a: string, b: string) => void;
+    two('copyFileSync')('/ro/fixture.jsonl', '/scratch/copy.jsonl');
+    two('cpSync')('/ro/dir', '/scratch/dir');
+    expect(() => two('copyFileSync')('/scratch/a', '/ro/a')).toThrow(/EACCES/);
+    two('symlinkSync')('/ro/a.txt', '/scratch/link');
+    two('symlinkSync')('a.txt', '/scratch/sub/link');
+    expect(() => two('symlinkSync')('/scratch/a.txt', '/ro/link')).toThrow(/EACCES/);
+    expect(() => two('linkSync')('/ro/a.txt', '/scratch/hard')).toThrow(/EACCES/);
+    expect(calls).toEqual([
+      'copyFileSync /ro/fixture.jsonl /scratch/copy.jsonl', 'cpSync /ro/dir /scratch/dir', 'symlinkSync /ro/a.txt /scratch/link',
+      'symlinkSync a.txt /scratch/sub/link',
+    ]);
+    expect(asked).toContainEqual(['/scratch/sub/a.txt', false]);
+    expect(asked).toContainEqual(['/ro/a', true]);
+    expect(asked).toContainEqual(['/ro/link', true]);
+  });
+
+  it('reads a symlink target as the link resolves it: a relative one from the link\'s folder', () => {
+    expect(symlinkPaths(['a.txt', '/scratch/sub/link'])).toEqual(['/scratch/sub/a.txt', '/scratch/sub/link']);
+    expect(symlinkPaths(['../up/b', '/scratch/sub/link'])).toEqual(['/scratch/up/b', '/scratch/sub/link']);
+    expect(symlinkPaths(['/abs/c', '/scratch/link'])).toEqual(['/abs/c', '/scratch/link']);
+    expect(symlinkPaths(['d', 7])).toEqual(['d', null]);
   });
 
   it('guards realpathSync.native as its own call, and copies no other property of the original', () => {

@@ -22,6 +22,10 @@ import { fileURLToPath } from 'url';
 // open was checked); and a symlink inside an allowed root that points into a home (the guard reads the path a call
 // names, not where its links lead).
 //
+// A call that only reads one of its paths reads it: the source of copyFile and cp, and the target of symlink (the call
+// stores the target and never opens it; a relative target is read against the link's folder). rename and link write
+// both paths.
+//
 // Read roots: where a host keeps node or its PATH under the home (nvm, ~/.local/bin, the node_modules/.bin folders that
 // npm puts on PATH), a command lookup reads there; and the repository holds the code under test. A read root allows
 // reads and metadata reads only; a write is refused.
@@ -108,6 +112,9 @@ const ONE_PATH = [
 ] as const;
 /** fs calls whose first two arguments are paths. */
 const TWO_PATHS = ['rename', 'copyFile', 'cp', 'link', 'symlink'] as const;
+/** Two-path calls whose first path is only read: the source of a copy, and the target a symlink stores. */
+const FIRST_PATH_READ = new Set(['copyFile', 'cp', 'symlink']);
+
 /** fs calls with neither a Sync form nor a callback: they throw at once. */
 const STREAMS = ['createReadStream', 'createWriteStream', 'watch', 'watchFile'] as const;
 
@@ -120,9 +127,15 @@ export const globPaths = (args: readonly unknown[]): string[] => {
   return [...(cwd === null ? [] : [cwd]), ...patterns.map((p) => (cwd === null ? p : path.resolve(cwd, p)))];
 };
 
-/** The paths of the first `count` arguments. */
-const leadingPaths = (count: number) => (args: readonly unknown[]): string[] =>
-  args.slice(0, count).map(argPath).filter((p): p is string => p !== null);
+/** The paths of the first `count` arguments, in their places: an argument that is not a path is null. */
+const leadingPaths = (count: number) => (args: readonly unknown[]): Array<string | null> => args.slice(0, count).map(argPath);
+
+/** The paths of symlink(target, path): the target as the link will resolve it (a relative one from the link's folder). */
+export const symlinkPaths = (args: readonly unknown[]): Array<string | null> => {
+  const [target, link] = [argPath(args[0]), argPath(args[1])];
+  if (target === null || link === null || path.isAbsolute(target)) return [target, link];
+  return [path.resolve(path.dirname(path.resolve(link)), target), link];
+};
 
 const MARK = Symbol.for('pmux.test.homeGuard');
 
@@ -150,6 +163,7 @@ export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHome
 type TFn = (...args: unknown[]) => unknown;
 type TTarget = Record<string, unknown>;
 type TDeny = (v: IHomeGuardViolation, args: unknown[]) => unknown;
+type TPathsOf = (args: readonly unknown[]) => Array<string | null>;
 
 export const guardError = (call: string, p: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`EACCES: a test called fs.${call} on ${p}, under the real home (tests/setup/home-guard.ts)`), {
@@ -170,10 +184,10 @@ export const installHomeGuard = (
 ): (() => void) => {
   if (homeGuardInstalled(fsModule)) return () => {};
   const undo: Array<() => void> = [];
-  const guarded = (original: TFn, call: string, base: string, pathsOf: (args: readonly unknown[]) => string[], deny: TDeny): TFn => {
+  const guarded = (original: TFn, call: string, base: string, pathsOf: TPathsOf, deny: TDeny): TFn => {
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-      const write = base === 'open' ? openWrites(args[1]) : !READS.has(base);
-      const hit = pathsOf(args).find((p) => refused(p, write));
+      const writes = (i: number) => (base === 'open' ? openWrites(args[1]) : !READS.has(base) && !(i === 0 && FIRST_PATH_READ.has(base)));
+      const hit = pathsOf(args).find((p, i): p is string => p !== null && refused(p, writes(i)));
       if (hit === undefined) return original.apply(this, args);
       const violation = { call, path: hit };
       record(violation);
@@ -182,7 +196,7 @@ export const installHomeGuard = (
     Object.defineProperty(wrapped, 'name', { value: original.name });
     return wrapped;
   };
-  const wrap = (target: TTarget, name: string, call: string, pathsOf: (args: readonly unknown[]) => string[], deny: TDeny) => {
+  const wrap = (target: TTarget, name: string, call: string, pathsOf: TPathsOf, deny: TDeny) => {
     const original = target[name];
     if (typeof original !== 'function') return;
     const base = name.replace(/Sync$/, '');
@@ -202,9 +216,10 @@ export const installHomeGuard = (
   };
   for (const [names, count] of [[ONE_PATH, 1], [TWO_PATHS, 2]] as const) {
     for (const name of names) {
-      wrap(fsModule, `${name}Sync`, `${name}Sync`, leadingPaths(count), throwIt);
-      wrap(fsModule, name, name, leadingPaths(count), callBack((v) => [guardError(v.call, v.path)]));
-      wrap(promises, name, `promises.${name}`, leadingPaths(count), rejectIt);
+      const pathsOf = name === 'symlink' ? symlinkPaths : leadingPaths(count);
+      wrap(fsModule, `${name}Sync`, `${name}Sync`, pathsOf, throwIt);
+      wrap(fsModule, name, name, pathsOf, callBack((v) => [guardError(v.call, v.path)]));
+      wrap(promises, name, `promises.${name}`, pathsOf, rejectIt);
     }
   }
   for (const name of STREAMS) wrap(fsModule, name, name, leadingPaths(1), throwIt);
