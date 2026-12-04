@@ -124,7 +124,8 @@ export const execBounded = (request: IAgentExecRequest, graceMs: number): Promis
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
       if (text) for (const index of [0, 1] as const) takeText(index, decoders[index].end());
       if (timedOutWith) finish(timedOutError(request.timeoutMs, timedOutWith));
-      else if (overflow) finish(Object.assign(overflow, { killed: true, signal }));
+      // As execFile: an overflow reports neither `killed` nor `signal`, so no caller reads it as a timeout.
+      else if (overflow) finish(overflow);
       else if (code === 0 && signal === null) finish(null);
       else {
         const failed = new Error(`Command failed: ${[request.file, ...request.args].join(' ')}`.slice(0, 4096));
