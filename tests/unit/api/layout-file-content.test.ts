@@ -20,6 +20,13 @@ vi.mock('@/lib/tmux', () => ({
   getSessionCwd: async () => session.cwd,
 }));
 
+// The agents' home apart from the server's (service-user mode): null keeps the real one.
+const homes = vi.hoisted(() => ({ agent: null as string | null }));
+vi.mock('@/lib/homes', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/homes')>();
+  return { ...actual, agentHome: () => homes.agent ?? actual.agentHome() };
+});
+
 const { default: handler, gitShowFailure, worktreeFailure } = await import('@/pages/api/layout/file-content');
 
 interface IAnswer {
@@ -84,6 +91,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  homes.agent = null;
   setAgentSide(before);
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -353,18 +361,49 @@ describe('the worktree root is the repo top (#209 r1 (5), the lead\'s option (b)
     });
 
     it('(2) the denied folders still apply under the wider root: the server\'s state in the repo is refused', async () => {
-      const top = path.join(root, 'outer');
-      process.env.HOME = path.join(top, 'home');
+      // Service-user mode: the server's home holds its state, and the agents' home is elsewhere, so the top is not wide.
+      const top = path.join(root, 'srv');
+      process.env.HOME = top;
+      homes.agent = path.join(root, 'agents');
+      fs.mkdirSync(homes.agent);
       fs.mkdirSync(serverStateDir(), { recursive: true });
       fs.writeFileSync(path.join(serverStateDir(), 'file-content-test'), 'token');
+      fs.writeFileSync(path.join(top, 'other.txt'), 'in the top\n');
       initRepo(top);
       session.cwd = path.join(top, 'work');
       fs.mkdirSync(session.cwd);
-      const { body } = await call({ newPath: 'home/.purplemux/file-content-test' });
+      // The root is the top: a file outside the cwd is read.
+      expect((await call({ newPath: 'other.txt' })).body).toMatchObject({ newContent: 'in the top\n', unavailable: NONE });
+      const { body } = await call({ newPath: '.purplemux/file-content-test' });
       // The rule names a real path in a denied folder as it names one outside the root.
       expect(body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-link-out' } } });
-      // The same file is read when the rule has no denied folder: the refusal is the denied folder's, not the root's.
-      expect(fs.readFileSync(path.join(top, 'home/.purplemux/file-content-test'), 'utf-8')).toBe('token');
+    });
+
+    it('(3) Q2: a top above the agents\' home is wide: the home under it is not read', async () => {
+      const top = path.join(root, 'top');
+      process.env.HOME = path.join(top, 'h');
+      fs.mkdirSync(process.env.HOME, { recursive: true });
+      fs.writeFileSync(path.join(process.env.HOME, 'secret.txt'), 'secret\n');
+      initRepo(top);
+      session.cwd = path.join(top, 'proj');
+      fs.mkdirSync(session.cwd);
+      fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'in cwd\n');
+      expect((await call({ newPath: 'h/secret.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-wide-repo' } } });
+      expect((await call({ newPath: 'proj/a.txt' })).body).toMatchObject({ newContent: 'in cwd\n', unavailable: NONE });
+    });
+
+    it('(3) HOME as the repo top, and the cwd a link into it: the root is the cwd\'s real path', async () => {
+      const top = path.join(root, 'h');
+      fs.mkdirSync(path.join(top, 'proj'), { recursive: true });
+      fs.mkdirSync(path.join(top, 'other'));
+      process.env.HOME = top;
+      initRepo(top);
+      fs.writeFileSync(path.join(top, 'proj', 'a.txt'), 'in cwd\n');
+      fs.writeFileSync(path.join(top, 'other', 'b.txt'), 'outside cwd\n');
+      session.cwd = path.join(root, 'proj-link');
+      fs.symlinkSync(path.join(top, 'proj'), session.cwd);
+      expect((await call({ newPath: 'proj/a.txt' })).body).toMatchObject({ newContent: 'in cwd\n', unavailable: NONE });
+      expect((await call({ newPath: 'other/b.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-wide-repo' } } });
     });
 
     it('(3) a top that is the agents\' home keeps the cwd as the root, and says so for a file outside it', async () => {
@@ -393,6 +432,20 @@ describe('the worktree root is the repo top (#209 r1 (5), the lead\'s option (b)
       fs.writeFileSync(path.join(real, 'other', 'b.txt'), 'outside cwd\n');
       expect((await call({ newPath: 'other/b.txt' })).body.unavailable.new).toEqual({ reason: 'refused-wide-repo' });
     });
+  });
+
+  it('Q1: a top that does not hold the cwd (core.worktree set elsewhere) leaves the side unavailable', async () => {
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, 'a.txt'), 'elsewhere\n');
+    git('config', 'core.worktree', elsewhere);
+    const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+    try {
+      expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-outside' } } });
+      expect(tail).not.toHaveBeenCalled();
+    } finally {
+      tail.mockRestore();
+    }
   });
 
   it('(3) a top of / keeps the cwd as the root, and says so for a file outside it', async () => {

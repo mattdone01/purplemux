@@ -184,12 +184,14 @@ const readFileText = async (root: string, resolved: string): Promise<ISideResult
 
 /**
  * Where the worktree side reads. The diff names paths from the repo top, so the side resolves them there, and reads under
- * a rule rooted there (#209 r1 (5), the lead's option (b)):
+ * a rule rooted there (#209 r1 (5), the lead's option (b), widened at r2):
  * 1. The top comes from the agent side (`git rev-parse --show-toplevel`). If it cannot be read, the side is unavailable:
  *    the cwd is never taken in its place by guess.
- * 2. The rule keeps its denied folders under the wider root: agentFileSource adds them to every root.
- * 3. If the top is the agents' home or /, the root stays the session's cwd (its real path), and a file outside it is
- *    refused with its own reason (`refused-wide-repo`).
+ * 2. The cwd's real path must be inside the top, else the side is unavailable: git names a top that does not hold the cwd
+ *    when `core.worktree` points elsewhere.
+ * 3. The rule keeps its denied folders under the wider root: agentFileSource adds them to every root.
+ * 4. If the agents' home (its real path) is the top or inside it, which covers /, the root stays the session's cwd (its
+ *    real path), and a file outside it is refused with its own reason (`refused-wide-repo`).
  */
 type TWorktreeRoot = { top: string; root: string; wide: boolean } | { failure: ISideResult };
 
@@ -204,9 +206,11 @@ const worktreeRoot = async (cwd: string): Promise<TWorktreeRoot> => {
   // git prints one absolute, normal path; anything else is not an answer, and never a root.
   if (!isAbsolute(top) || top.includes('\0') || top.includes('\n') || normalize(top) !== top) return { failure: failed('git-failed') };
   try {
-    // git prints the top's real path, so the home is compared by its real path: a home named through a link is still wide.
-    const wide = top === sep || top === await agentSide().files.realpath(agentHome());
-    return wide ? { top, root: await agentSide().files.realpath(cwd), wide } : { top, root: top, wide };
+    // git prints the top's real path, so the cwd and the home are compared by their real paths.
+    const files = agentSide().files;
+    const [realCwd, realHome] = await Promise.all([files.realpath(cwd), files.realpath(agentHome())]);
+    if (!isInsideOrSame(top, realCwd)) return { failure: failed('refused-outside') };
+    return isInsideOrSame(top, realHome) ? { top, root: realCwd, wide: true } : { top, root: top, wide: false };
   } catch (error) {
     return { failure: worktreeFailure(error) };
   }
