@@ -251,6 +251,11 @@ export interface IAgentFiles {
   stat(file: string, options?: { follow?: boolean }): Promise<IAgentStat>;
   /** The names in a directory, each with its own kind (a link is a link). */
   list(dir: string): Promise<IAgentDirEntry[]>;
+  /**
+   * The real path of `file` as the agents' user resolves it: every link followed (S5b2-2d part 5, workspace trust). The
+   * path must exist; ENOENT, EACCES, ELOOP and ENOTDIR reject with their code.
+   */
+  realpath(file: string): Promise<string>;
   /** `dir`: remove an empty directory only (rmdir). `force`: a missing path is not an error. */
   rm(target: string, options?: { recursive?: boolean; force?: boolean; dir?: boolean }): Promise<void>;
   mkdir(dir: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
