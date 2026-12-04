@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The S5d r1 gate: the Scrum Master's coverage check reads this host's session list once. An unknown list (null) is
-// no snapshot: each coordinator's own session is asked instead, so a runner fault never reads a coordinator as gone.
+// no snapshot: each coordinator's own session is asked instead (hasSession). Until part 2, hasSession answers false on
+// a runner fault, which refuses the read (403): it fails safe, but the coordinator is not yet told apart from gone.
 
 const fx = vi.hoisted(() => ({
   listSessions: vi.fn(async (): Promise<string[] | null> => []),

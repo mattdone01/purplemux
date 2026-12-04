@@ -11,10 +11,12 @@ vi.mock('@/hooks/use-system-resources', () => ({
 vi.mock('@/hooks/use-config-store', () => ({ default: (select: (s: { systemResourcesEnabled: boolean }) => unknown) => select({ systemResourcesEnabled: true }) }));
 
 describe('the status bar session count', () => {
-  it('shows the count, or a dash when it is unknown', async () => {
+  it('shows the count, 0 for a known empty list, or a dash when it is unknown', async () => {
     const { default: SystemResources } = await import('@/components/layout/system-resources');
     fx.count = 3;
     expect(renderToStaticMarkup(createElement(SystemResources))).toContain('TMUX 3');
+    fx.count = 0;
+    expect(renderToStaticMarkup(createElement(SystemResources))).toContain('TMUX 0');
     fx.count = null;
     expect(renderToStaticMarkup(createElement(SystemResources))).toContain('TMUX —');
   });

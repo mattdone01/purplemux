@@ -20,5 +20,7 @@ describe('GET /api/system/tmux-sessions', () => {
     expect(await read()).toEqual({ status: 200, body: { count: 2 } });
     fx.listSessions.mockResolvedValueOnce(null);
     expect(await read()).toEqual({ status: 200, body: { count: null } });
+    fx.listSessions.mockResolvedValueOnce([]);
+    expect(await read()).toEqual({ status: 200, body: { count: 0 } });
   });
 });

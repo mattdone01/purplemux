@@ -19,7 +19,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   try {
     return await withOrchestrationReset(async () => {
       const sessions = await listSessions();
-      log.info(`tmux reset requested — killing ${sessions === null ? 'an unknown number of' : sessions.length} session(s)`);
+      // An unknown list resets nothing: the agent side may be down, so a kill and a re-init cannot be told to have run.
+      if (sessions === null) {
+        log.warn('tmux reset refused: the session list is unknown');
+        return res.status(503).json({ error: 'tmux-state-unknown', reason: 'the session list is unknown; nothing was reset' });
+      }
+      log.info(`tmux reset requested — killing ${sessions.length} session(s)`);
       await killServer();
 
       await scanSessions();
@@ -29,7 +34,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       await getStatusManager().rescan();
 
       log.info('tmux re-initialized after reset');
-      return res.status(200).json({ killed: sessions === null ? null : sessions.length });
+      return res.status(200).json({ killed: sessions.length });
     });
   } catch (err) {
     log.error(`tmux reset failed: ${err instanceof Error ? err.message : err}`);
