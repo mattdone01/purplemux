@@ -85,10 +85,16 @@ describe('the tmux highlight copies in every theme', () => {
   });
 
   it('reads the stored pair, not the swapped one: SGR 7 over it is still the highlight', () => {
-    // Plain #000000 on #202020 is 1.26; swapped and dimmed, #202020 is drawn #101010 on #000000, 1.10.
+    // Plain #000000 on #202020 is 1.2889; swapped and dimmed, #000000 is drawn #101010 on #202020, 1.1679.
     const render = { theme: { black: '#000000', yellow: '#202020' }, drawBoldTextInBrightColors: false };
     expect(isHiddenCell(styled({ fg: 0, bg: 3, inverse: true, dim: true }), render)).toBe(false);
     expect(isHiddenCell(styled({ fg: 3, bg: 0, inverse: true, dim: true }), render)).toBe(true);
+  });
+
+  it('pins the colour mode: truecolor 0 on truecolor 3 is not the highlight', () => {
+    // #000000 on #000003 is 1.0004, refused; a check on the numbers alone would take it for palette 0 on palette 3.
+    const render = { theme: TERMINAL_THEMES[0].colors, drawBoldTextInBrightColors: true };
+    expect(isHiddenCell(cell(COLOR_MODE.RGB, 0x000000, COLOR_MODE.RGB, 0x000003, false), render)).toBe(true);
   });
 
   it('judges the same bold+dim colours with dim outside the highlight pair', () => {
