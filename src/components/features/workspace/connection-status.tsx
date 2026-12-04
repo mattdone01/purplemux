@@ -4,11 +4,17 @@ import Spinner from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { reloadForReconnectRecovery } from '@/lib/ws-reload-recovery';
-import type { TConnectionStatus, TDisconnectReason } from '@/types/terminal';
+import { reconnectingMessage } from '@/hooks/use-terminal-websocket';
+import type { TConnectionStatus, TDisconnectReason, TLostAttachReason } from '@/types/terminal';
 
 interface IConnectionStatusProps {
   status: TConnectionStatus;
   retryCount: number;
+  /**
+   * A run of lost attaches names its served reason, through the label map, in place of the retry count. It stays up
+   * while it is set, through the open of the next attach, until the first frame clears it.
+   */
+  lostAttachNotice: TLostAttachReason | null;
   disconnectReason: TDisconnectReason;
   onReconnect: () => void;
 }
@@ -16,13 +22,18 @@ interface IConnectionStatusProps {
 const ConnectionStatus = ({
   status,
   retryCount,
+  lostAttachNotice,
   disconnectReason,
   onReconnect,
 }: IConnectionStatusProps) => {
   const t = useTranslations('connection');
   const tc = useTranslations('common');
-  const isVisible = status !== 'connected' && status !== 'session-ended';
+  // #183 r1 (4): the open of the next attach (its presence probe may wait 5 s) does not hide a run's notice; the first
+  // frame clears it in the hook. 'connected' itself does not move.
+  const showsNotice = lostAttachNotice !== null && (status === 'reconnecting' || status === 'connected');
+  const isVisible = showsNotice || (status !== 'connected' && status !== 'session-ended');
   const shouldReload = disconnectReason === 'reconnect-exhausted';
+  const reconnecting = reconnectingMessage(retryCount, lostAttachNotice);
 
   return (
     <div
@@ -38,11 +49,11 @@ const ConnectionStatus = ({
         </>
       )}
 
-      {status === 'reconnecting' && (
+      {(status === 'reconnecting' || showsNotice) && (
         <>
           <Spinner className="h-3 w-3 text-muted-foreground" />
-          <span className="text-muted-foreground">
-            {t('reconnecting', { count: retryCount, max: 5 })}
+          <span className="text-muted-foreground" data-testid="terminal-reconnecting">
+            {t(reconnecting.key, reconnecting.values)}
           </span>
         </>
       )}

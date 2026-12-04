@@ -354,6 +354,7 @@ const MobileSurfaceView = ({
   const {
     status,
     retryCount,
+    lostAttachNotice,
     disconnectReason,
     connect,
     reconnect,
@@ -368,7 +369,7 @@ const MobileSurfaceView = ({
       onTrustData();
       onCodexUpdateData();
     },
-    onConnected: () => {
+    onConnected: (open) => {
       setHasEverConnected(true);
       setAttemptedTabId(activeTabIdRef.current);
       prevConnectedTabIdRef.current = activeTabIdRef.current;
@@ -376,8 +377,10 @@ const MobileSurfaceView = ({
       if (tabId) useTabStore.getState().setTerminalConnected(tabId, true);
       const { cols, rows } = termActionsRef.current.fit();
       wsActionsRef.current.sendResize(cols, rows);
-      fetchAndUpdateCwd();
+      // After a lost attach the session is read again only once an attach holds (later_runner_down_ui (4)).
+      if (!open.reattaching) fetchAndUpdateCwd();
     },
+    onReattached: fetchAndUpdateCwd,
     onSessionEnded: handleSessionEnded,
   });
 
@@ -994,6 +997,7 @@ const MobileSurfaceView = ({
         <ConnectionStatus
           status={status}
           retryCount={retryCount}
+          lostAttachNotice={lostAttachNotice}
           disconnectReason={disconnectReason}
           onReconnect={reconnect}
         />
