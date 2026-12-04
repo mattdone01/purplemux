@@ -73,7 +73,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
         refusal = await jobFileRefusal(file, undefined, host !== null);
       } catch (err) {
         // The agent side gave no real path. A side that could not run makes no check: 503, and the job is not registered.
-        // A path the agents' user cannot resolve (EACCES, ELOOP, ENOTDIR) is a refusal with its own reason (#217 r1 (5)).
+        // A path that gives the agents' user no real path, for EACCES, ELOOP or ENOTDIR, is a refusal with its own reason
+        // (#217 r1 (5)).
         if (couldNotRun(err)) return res.status(503).json({ error: 'read-failed', code: failureCode(err), [name]: file });
         refusal = unresolvedReason(err);
       }
