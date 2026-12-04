@@ -57,12 +57,8 @@ describe('childEnv', () => {
 describe('execRequestOf reads every execFile call form', () => {
   const cb = () => {};
   it.each([
-    ['(file)', ['tmux'], [], false],
-    ['(file, args)', ['tmux', ['ls']], ['ls'], false],
-    ['(file, callback)', ['tmux', cb], [], true],
-    ['(file, args, callback)', ['tmux', ['ls'], cb], ['ls'], true],
     ['(file, args, options, callback)', ['tmux', ['ls'], { timeout: 5 }, cb], ['ls'], true],
-    ['(file, args, undefined, callback)', ['tmux', ['ls'], undefined, cb], ['ls'], true],
+    ['(file, args, options)', ['tmux', ['ls'], { timeout: 5 }], ['ls'], false],
     ['(file, null, options)', ['tmux', null, { timeout: 5 }], [], false],
     ['(file, options, callback)', ['tmux', { timeout: 5 }, cb], [], true],
   ])('%s', (_form, args, argv, hasCallback) => {
@@ -70,16 +66,28 @@ describe('execRequestOf reads every execFile call form', () => {
     expect(request.file).toBe('tmux');
     expect(request.args).toEqual(argv);
     expect(callback === cb).toBe(hasCallback);
-    if ((args as unknown[]).some((a) => a && typeof a === 'object' && !Array.isArray(a))) expect(request.timeoutMs).toBe(5);
+    expect(request.timeoutMs).toBe(5);
+  });
+
+  it.each([
+    ['(file)', ['tmux']],
+    ['(file, args)', ['tmux', ['ls']]],
+    ['(file, callback)', ['tmux', cb]],
+    ['(file, args, callback)', ['tmux', ['ls'], cb]],
+    ['(file, args, undefined, callback)', ['tmux', ['ls'], undefined, cb]],
+    ['(file, args, options without a timeout)', ['tmux', ['ls'], { maxBuffer: 5 }]],
+  ])('%s: no timeout, so it is refused (S5a r1 F3)', (_form, args) => {
+    expect(() => execRequestOf(args as unknown[])).toThrow(/a timeout in ms is required/);
   });
 
   it('keeps the options and maps the encoding', () => {
     const env = { KEEP: '1' };
     const { request } = execRequestOf(['sh', ['-c', 'true'], { cwd: '/', env, timeout: 5, maxBuffer: 9, encoding: 'buffer' }]);
-    expect(request).toEqual({ file: 'sh', args: ['-c', 'true'], cwd: '/', env, timeoutMs: 5, maxBuffer: 9, encoding: 'buffer' });
-    expect(execRequestOf(['sh', [], { encoding: null }]).request.encoding).toBe('buffer');
-    expect(execRequestOf(['sh', []]).request.maxBuffer).toBe(1_048_576);
-    expect(execRequestOf(['sh', [], { encoding: 'utf8' }]).request.encoding).toBe('utf-8');
+    expect(request).toEqual({ file: 'sh', args: ['-c', 'true'], cwd: '/', envBase: undefined, env, timeoutMs: 5, maxBuffer: 9, encoding: 'buffer' });
+    expect(execRequestOf(['sh', [], { encoding: null, timeout: 5 }]).request.encoding).toBe('buffer');
+    expect(execRequestOf(['sh', [], { timeout: 5 }]).request.maxBuffer).toBe(1_048_576);
+    expect(execRequestOf(['sh', [], { encoding: 'utf8', timeout: 5 }]).request.encoding).toBe('utf-8');
+    expect(execRequestOf(['sh', [], { envBase: 'shell', timeout: 5 }]).request.envBase).toBe('shell');
   });
 });
 
@@ -88,14 +96,14 @@ describe('a real child sees no credential', () => {
     process.env.NEXTAUTH_SECRET = 'invented-a';
     process.env.PMUX_TOKEN = 'invented-b';
     process.env.S2_INVENTED_KEEP = 'kept';
-    const { stdout, stderr } = await execFileAsync('sh', ['-c', 'env']);
+    const { stdout, stderr } = await execFileAsync('sh', ['-c', 'env'], { timeout: 10_000 });
     expect(stderr).toBe('');
     expect(stdout).toContain('S2_INVENTED_KEEP=kept');
     for (const name of CREDENTIAL_ENV_NAMES) expect(stdout).not.toContain(`${name}=`);
   });
 
   it('the agent side\'s process with an explicit env drops the credential in it', async () => {
-    const child = LOCAL_AGENT_SIDE.process({ file: 'sh', args: ['-c', 'env'], env: { PATH: process.env.PATH, PMUX_TAB_TOKEN: 'invented-c', KEEP: '1' } });
+    const child = LOCAL_AGENT_SIDE.process({ file: 'sh', args: ['-c', 'env'], env: { PMUX_TAB_TOKEN: 'invented-c', KEEP: '1' } });
     let out = '';
     child.onStdout((d) => { out += d.toString(); });
     await new Promise((r) => child.onExit(r));
@@ -103,8 +111,8 @@ describe('a real child sees no credential', () => {
     expect(out).not.toContain('PMUX_TAB_TOKEN');
   });
 
-  it('execFile with an explicit env drops the credential in it', async () => {
-    const { stdout } = await execFileAsync('sh', ['-c', 'env'], { env: { ...process.env, PMUX_TOKEN: 'invented-d', KEEP: '2' } });
+  it('execFile with a credential among its env changes drops it', async () => {
+    const { stdout } = await execFileAsync('sh', ['-c', 'env'], { env: { PMUX_TOKEN: 'invented-d', KEEP: '2' }, timeout: 10_000 });
     expect(stdout).toContain('KEEP=2');
     expect(stdout).not.toContain('PMUX_TOKEN');
   });
