@@ -8,7 +8,8 @@ import { fsProcReads, procPaths } from './member-scan';
 // runner answers in service-user mode. A new /proc path or a new fs read of one fails here. Two rules, on the one
 // scanner (`member-scan.ts`): R1 finds every /proc path (a literal, a template, a `+` chain or a path join, judged by
 // its leading static text); R2 finds every fs read whose first argument is one, through `const` names. The server's own
-// process (`/proc/self`, its own pid resolved by scope) and the host files (uptime, mounts, meminfo, loadavg) stay.
+// process (`/proc/self`, its own pid resolved by scope) and the host files (uptime, mounts, meminfo, loadavg, and the
+// boot id the server lock stores, #168 r1) stay. The lock reads its holder through the local side's reader.
 // There is no pending list: every site moved.
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -17,6 +18,8 @@ const SRC = path.join(ROOT, 'src');
 /** The files that may hold a /proc path, each with its reason. */
 const ALLOWED: Record<string, string> = {
   'src/lib/agent-side/local-proc.ts': 'the local side\'s process reads: the only reader',
+  'src/lib/agent-side/runner-tmux-view.ts':
+    'the runner\'s start guard (S8a-4 r1): it runs in the runner, as the agents\' uid, before its first dial and before any agent side exists',
   'src/lib/job-file-policy.ts': '`/proc` as a denied folder of a job file: no read',
 };
 
@@ -96,6 +99,7 @@ describe('the /proc rules of the scanner (HARDEST INPUT 1)', () => {
     ['/proc/self', "const a = '/proc/self'; const b = '/proc/self/environ';"],
     ['a descriptor of the own process', 'readlink(`/proc/self/fd/${handle.fd}`);'],
     ['the host files', "const a = '/proc/uptime'; const b = '/proc/mounts'; const c = '/proc/meminfo'; const d = '/proc/loadavg';"],
+    ['the boot id, read', "import fs from 'fs'; const BOOT = '/proc/sys/kernel/random/boot_id'; fs.readFileSync(BOOT, 'utf-8');"],
     ['a path join under /proc/self', "import path from 'path'; path.join('/proc/self', 'fd', String(fd));"],
     ['a shell script that reads /proc on another host', 'const script = `\nst=$(cat "/proc/$1/stat")\n[ -O "/proc/$p" ]`;'],
     ['a comment', '// readFile(`/proc/${pid}/environ`)\nconst x = 1;'],

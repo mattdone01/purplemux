@@ -20,6 +20,7 @@ import { agentHome } from '@/lib/homes';
 import { ensureTabToken, type ITabIdentity } from '@/lib/tab-token';
 import { createLogger } from '@/lib/logger';
 import { isLinux } from '@/lib/platform';
+import { TMUX_SOCKET } from '@/lib/tmux-socket';
 import { getProcessArgs, readProcChildren, type TStrictRuntimeObservation } from '@/lib/process-utils';
 import { PASTE_END, PASTE_START, TYPED_CHUNK_GAP_MS, planTypedInput } from '@/lib/typed-input';
 import { defaultReaperDeps, reapTabForClose, type IReapResult } from '@/lib/tab-reaper';
@@ -77,7 +78,6 @@ const log = createLogger('terminal');
 
 const execFile = promisify(execFileCb);
 
-const TMUX_SOCKET = 'purple';
 const TMUX_CONFIG_PATH = path.join(process.env.__PMUX_APP_DIR_UNPACKED || process.env.__PMUX_APP_DIR || process.cwd(), 'src', 'config', 'tmux.conf');
 const CLI_BIN_DIR = path.join(process.env.__PMUX_APP_DIR_UNPACKED || process.env.__PMUX_APP_DIR || process.cwd(), 'bin');
 const CMD_TIMEOUT = 5000;

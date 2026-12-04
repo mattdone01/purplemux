@@ -25,6 +25,8 @@ const AGENT_SIDE_IMPL: Record<string, string> = {
  * (`_output/mc-receipts/S5e-inventory.md`, server home); the value names what it writes.
  */
 const SERVER_STORE: Record<string, string> = {
+  'src/lib/agent-side/runner-socket.ts':
+    '/run/purplemux, the system unit\'s RuntimeDirectory (the mkdir runs only when the folder is absent), and a socket that a dead server left',
   'src/lib/auth-session-store.ts': 'auth sessions, a secret',
   'src/lib/board-goal-store.ts': 'workspaces/<ws>/board-goal.json',
   'src/lib/burndown-store.ts': 'workspaces/<ws>/burndown.json',
@@ -46,7 +48,7 @@ const SERVER_STORE: Record<string, string> = {
   'src/lib/ledger-store.ts': 'a SQLite store',
   'src/lib/ledger-token.ts': 'ledger-tokens.json, a secret',
   'src/lib/liveness-store.ts': 'workspaces/<ws>/liveness.json',
-  'src/lib/lock.ts': 'pmux.lock',
+  'src/lib/lock.ts': 'pmux.lock and its takeover guard',
   'src/lib/message-history-store.ts': 'workspaces/<ws>/message-history.json',
   'src/lib/mission-attachment-files.ts': 'mission-attachments/',
   'src/lib/mission-control-store.ts': 'a SQLite store',
@@ -142,8 +144,9 @@ type TReads = [sites: number, what: string];
  * can also read an agent's file (spend-index does). The value names what it reads.
  */
 const SERVER_TAIL_READS: Record<string, TReads> = {
+  'src/lib/agent-side/runner-socket.ts': [1, '/run/purplemux, opened to check its mode (and to set it on a folder this start made)'],
   'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
-  'src/lib/lock.ts': [1, 'pmux.lock (an exclusive create)'],
+  'src/lib/lock.ts': [2, 'pmux.lock and its takeover guard pmux.lock.takeover (each an exclusive create)'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
   'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
   'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],

@@ -1,6 +1,7 @@
 import net from 'net';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
+  AGENT_UPLOAD_BUDGET_FULL,
   bytesOfBase64,
   checkServerMessage,
   DEAD_AFTER_MS,
@@ -12,6 +13,7 @@ import {
   MAX_CHUNK_BYTES,
   MAX_ERROR_MESSAGE,
   MAX_IN_FLIGHT,
+  MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -44,6 +46,16 @@ export interface IRunnerSessionOptions {
   killGraceMs?: number;
   /** The watch event tick (WATCH_TICK_MS). */
   watchTickMs?: number;
+  /**
+   * The declared bytes of the writes this process holds or runs, across its sessions: a write that runs on keeps its
+   * buffer after its session ends (#164 r1 L1). startRunner gives every session the same one; a session with none
+   * counts alone.
+   */
+  uploadBudget?: IRunnerUploadBudget;
+}
+
+export interface IRunnerUploadBudget {
+  held: number;
 }
 
 /** Rejects ETIMEDOUT if `run` has not settled in `ms`: the runner answers every exec (review r1 F1). */
@@ -107,7 +119,11 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       clearInterval(beat);
       streams.closeAll();
       watches.closeAll();
-      for (const upload of uploads.values()) upload.done();
+      // A write whose chunks never all came is dropped: its bytes are free. A running write frees its own when it settles.
+      for (const upload of uploads.values()) {
+        if (!upload.refused) budget.held -= upload.request.size ?? 0;
+        upload.done();
+      }
       uploads.clear();
       clearInterval(dead);
       if (reason) options.log('runner-protocol-error', { reason });
@@ -156,9 +172,11 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 
     /**
      * The bytes of a write or confined create, until all `size` of them are in; then the call runs. `done` settles the
-     * request's slot.
+     * request's slot. A `refused` write keeps no bytes: its chunks are counted and dropped, then it is refused.
      */
-    const uploads = new Map<number, { request: IFileWire; chunks: Buffer[]; got: number; done: () => void }>();
+    const uploads = new Map<number, { request: IFileWire; chunks: Buffer[]; got: number; done: () => void; refused: boolean }>();
+    /** The declared bytes of the writes held or running, from their request to their answer, in this process. */
+    const budget = options.uploadBudget ?? { held: 0 };
 
     const runFile = async (request: IFileWire, data: Buffer): Promise<void> => {
       try {
@@ -183,10 +201,18 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       }
     };
 
-    /** A file request: a call with bytes waits for its chunks; any other runs now. */
+    /**
+     * A file request: a call with bytes waits for its chunks; any other runs now. The server queues a write past
+     * MAX_UPLOAD_BYTES_IN_FLIGHT, so one that comes anyway is a server fault: that write alone is refused, after its
+     * chunks, and the connection stays (one bad write must not end every tab's terminal).
+     */
     const fileRequest = (request: IFileWire): Promise<void> => {
-      if (!request.size) return runFile(request, Buffer.alloc(0));
-      return new Promise((done) => uploads.set(request.id, { request, chunks: [], got: 0, done }));
+      const size = request.size ?? 0;
+      if (size === 0) return runFile(request, Buffer.alloc(0));
+      const refused = budget.held + size > MAX_UPLOAD_BYTES_IN_FLIGHT;
+      if (refused) options.log('runner-upload-refused', { id: request.id, size, held: budget.held, max: MAX_UPLOAD_BYTES_IN_FLIGHT });
+      else budget.held += size;
+      return new Promise((done) => uploads.set(request.id, { request, chunks: [], got: 0, done, refused }));
     };
 
     const fileChunk = (id: number, b64: string): void => {
@@ -196,10 +222,19 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       const size = upload.request.size ?? 0;
       upload.got += bytes.length;
       if (upload.got > size) throw new ProtocolError(`file bytes past the size of request ${id}`);
-      upload.chunks.push(bytes);
+      if (!upload.refused) upload.chunks.push(bytes);
       if (upload.got < size) return;
       uploads.delete(id);
-      void runFile(upload.request, Buffer.concat(upload.chunks)).finally(upload.done);
+      if (upload.refused) {
+        const message = `the runner holds ${MAX_UPLOAD_BYTES_IN_FLIGHT} bytes of writes in flight`;
+        send({ t: 'res', id, ok: false, err: { message, code: AGENT_UPLOAD_BUDGET_FULL } });
+        upload.done();
+        return;
+      }
+      void runFile(upload.request, Buffer.concat(upload.chunks)).finally(() => {
+        budget.held -= size;
+        upload.done();
+      });
     };
 
     const runSignal = async (request: ISignalWire): Promise<void> => {
@@ -248,6 +283,9 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     send({ t: 'hello', v: PROTOCOL_VERSION });
   });
 
+/** The wait before the runner dials again: after a lost server, the runner's hello reaches a new one within this. */
+export const RUNNER_REDIAL_MS = 1_000;
+
 export interface IRunnerOptions extends IRunnerSessionOptions {
   /** The server's socket: /run/purplemux/agent.sock in a service-user install. */
   socketPath: string;
@@ -257,6 +295,7 @@ export interface IRunnerOptions extends IRunnerSessionOptions {
 
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
+  const uploadBudget: IRunnerUploadBudget = { held: 0 };
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;
@@ -268,7 +307,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, options).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {
@@ -279,7 +318,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   };
   const again = (): void => {
     current = null;
-    if (!stopped) retry = setTimeout(dial, options.retryMs ?? 1_000);
+    if (!stopped) retry = setTimeout(dial, options.retryMs ?? RUNNER_REDIAL_MS);
   };
   dial();
   return {
