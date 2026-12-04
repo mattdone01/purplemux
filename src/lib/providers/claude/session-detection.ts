@@ -190,7 +190,6 @@ const findSessionInHome = async (
       const resumeMatch = processArgs.match(/--resume\s+([0-9a-f-]{36})/);
       if (resumeMatch) {
         const resumeJsonlPath = await findJsonlPath(projectDir, resumeMatch[1]);
-        if (resumeJsonlPath === UNREADABLE) return UNREADABLE;
         if (resumeJsonlPath) {
           jsonlPath = resumeJsonlPath;
           effectiveSessionId = resumeMatch[1];

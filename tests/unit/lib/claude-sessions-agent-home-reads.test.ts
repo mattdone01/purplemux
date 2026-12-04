@@ -4,6 +4,7 @@ import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IAgentFiles } from '@/lib/agent-side/types';
+import type { ISessionInfo } from '@/types/timeline';
 
 // S5b2-2d (claude sessions): the claude session detection, the session-key resolver and the session list read the
 // agents' home through the agent side. An absent file is no session; a read the side cannot make is unknown, never
@@ -117,6 +118,14 @@ describe('the claude session detection (providers/claude/session-detection)', ()
     expect((await detect()).status).toBe('unknown');
   });
 
+  it('a pid file with no session id, or one that does not parse, is no pid file', async () => {
+    await runningSession();
+    await writeFile(pidFile(), JSON.stringify({ pid: 101, cwd: CWD, startedAt: 5 }));
+    expect((await detect()).status).toBe('not-running');
+    await writeFile(pidFile(), '{ not json');
+    expect((await detect()).status).toBe('not-running');
+  });
+
   it('no pid files and no claude args: not running', async () => {
     await fs.mkdir(claudeDir(), { recursive: true });
     proc.children = [101];
@@ -223,7 +232,7 @@ describe('the sessions-folder watches (watchSessionsDir)', () => {
 
 describe('the session scan (providers/session-scan)', () => {
   it('a provider that is unknown leaves the pane unknown, never not running; a running one still wins', async () => {
-    const info = (status: string) => ({ status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    const info = (status: ISessionInfo['status']): ISessionInfo => ({ status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
     const providers = [{ detectActiveSession: vi.fn(async () => info('unknown')) }, { detectActiveSession: vi.fn(async () => info('not-running')) }];
     vi.doMock('@/lib/providers/registry', () => ({ listProviders: () => providers }));
     const { detectAnyActiveSession } = await import('@/lib/providers/session-scan');
