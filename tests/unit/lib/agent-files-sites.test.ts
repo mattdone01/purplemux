@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { agentSideFiles, fsBindings, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './member-scan';
+import { agentSideFiles, fsBindings, fsTailReads, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './member-scan';
 
 // S5b1 (review r1 F2): every fs write in the WHOLE src tree is accounted for. Service-user mode moves each write to the
 // agents' home onto the runner, so a module that writes with fs is either a reviewed server store (the server's own
@@ -114,6 +114,66 @@ const CONVERTED_WITH_READS = [
   'src/lib/timeline-server.ts',
 ];
 
+/**
+ * S5b2-2a: the transcript readers converted to the agent side's `tail` (one ITranscriptSource each): no fs module at all.
+ */
+const TRANSCRIPT_READERS = [
+  'src/lib/transcript-source.ts',
+  'src/lib/path-validation.ts',
+  'src/lib/session-parser.ts',
+  'src/lib/session-parser-codex.ts',
+  'src/lib/session-parser-grok.ts',
+  'src/lib/providers/claude/runtime-snapshot.ts',
+  'src/lib/providers/codex/runtime-snapshot.ts',
+  'src/lib/providers/grok/runtime-snapshot.ts',
+  'src/pages/api/timeline/entries.ts',
+  'src/pages/api/timeline/message-counts.ts',
+];
+
+/**
+ * A read list entry: the number of tail-form read sites the module holds (#147 review r1 (2): a new read inside a listed
+ * module fails, as a stale one does), and what it reads.
+ */
+type TReads = [sites: number, what: string];
+
+/**
+ * S5b2-2a: tail-form reads (an fs open, a read on its descriptor, a read stream) that stay with the server: its own
+ * files. A store is on this list too, by its own line: a place on the write list does not excuse a read, since a store
+ * can also read an agent's file (spend-index does). The value names what it reads.
+ */
+const SERVER_TAIL_READS: Record<string, TReads> = {
+  'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
+  'src/lib/lock.ts': [1, 'pmux.lock (an exclusive create)'],
+  'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
+  'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
+  'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],
+};
+
+/**
+ * Tail-form reads of the agents' home not yet on the agent side, each with the part that moves it. S5b2-2a moved the
+ * transcript readers the brief named (TRANSCRIPT_READERS); these read an agent's files by the same forms and move in
+ * S5b2-2c, the reads part. A new one goes here with its part, or moves now.
+ */
+const AGENT_TAIL_READS_PENDING: Record<string, TReads> = {
+  'src/lib/codex-rate-limits-cache.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/codex-session-list.ts': [2, 'S5b2-2c: codex transcripts'],
+  'src/lib/curator-sources.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/flag-alerts.ts': [1, 'S5b2-2c: the chain-holds file of a repository'],
+  'src/lib/providers/claude/background-ledger.ts': [1, 'S5b2-2c: a claude transcript'],
+  'src/lib/providers/claude/session-history-stats.ts': [1, 'S5b2-2c: a claude transcript'],
+  'src/lib/providers/codex/model-observation.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/providers/codex/session-history-stats.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/session-list.ts': [1, 'S5b2-2c: claude transcripts'],
+  'src/lib/spend/spend-index.ts': [1, 'S5b2-2c: agent transcripts (the brief names it)'],
+  'src/lib/stats/daily-report-builder.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/stats/history-parser.ts': [1, 'S5b2-2c: the claude history file'],
+  'src/lib/stats/jsonl-parser-codex.ts': [3, 'S5b2-2c: codex transcripts (the brief names stats/*-parser*)'],
+  'src/lib/stats/jsonl-parser.ts': [2, 'S5b2-2c: claude transcripts (the brief names stats/*-parser*)'],
+  'src/lib/stats/stats-cache.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/timeline-history.ts': [3, 'S5b2-2c: the transcript a history page names'],
+  'src/lib/worker-event-validators.ts': [1, 'S5b2-2c: evidence a worker names, in its worktree'],
+};
+
 /** The server entry outside src (review r2 (2)): it loads modules and may write too. */
 const ENTRIES = ['server.ts'].map((file) => path.join(ROOT, file));
 
@@ -142,6 +202,7 @@ interface IScan {
   files: Map<string, ts.SourceFile>;
   reexporters: Set<string>;
   writes: Map<string, string[]>;
+  tailReads: Map<string, string[]>;
   modules: Map<string, string[]>;
 }
 
@@ -168,14 +229,17 @@ const scanTree = (): IScan => {
     }
   }
   const writes = new Map<string, string[]>();
+  const tailReads = new Map<string, string[]>();
   const modules = new Map<string, string[]>();
   for (const [file, sf] of files) {
     const bindings = fsBindings(sf, isFsFrom(file));
     modules.set(rel(file), bindings.modules);
     const found = fsWrites(sf, bindings);
     if (found.length) writes.set(rel(file), found);
+    const reads = fsTailReads(sf, bindings);
+    if (reads.length) tailReads.set(rel(file), reads);
   }
-  return { files, reexporters, writes, modules };
+  return { files, reexporters, writes, tailReads, modules };
 };
 
 let scan: IScan;
@@ -217,6 +281,37 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
   it.each(CONVERTED_WITH_READS)('%s makes no fs write and is on no write list', (file) => {
     expect(scan.modules.has(file)).toBe(true);
     expect(scan.writes.get(file) ?? []).toEqual([]);
+  });
+});
+
+describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
+  const lists = () => [
+    ...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_TAIL_READS), ...Object.keys(AGENT_TAIL_READS_PENDING),
+  ];
+
+  it('each module that opens, reads from a descriptor or streams a file is the agent side, the server, or listed to move', () => {
+    const listed = new Set(lists());
+    expect([...scan.tailReads.entries()].filter(([file]) => !listed.has(file)).map(([, found]) => found)).toEqual([]);
+  });
+
+  it('each read list entry holds exactly its listed read sites (none stale, none added), and no module is on two lists', () => {
+    const listed = { ...SERVER_TAIL_READS, ...AGENT_TAIL_READS_PENDING };
+    const counted = Object.fromEntries(Object.keys(listed).map((file) => [file, scan.tailReads.get(file)?.length ?? 0]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(listed).map(([file, [sites]]) => [file, sites])));
+    const entries = lists();
+    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
+  });
+
+  it('the agent side itself still reads so: the guard sees the form it allows', () => {
+    expect(scan.tailReads.get('src/lib/agent-side/local-files.ts')?.length).toBeGreaterThan(0);
+  });
+
+  it.each(TRANSCRIPT_READERS)('%s loads no fs module: it reads through its transcript source', (file) => {
+    expect(scan.modules.get(file)).toEqual([]);
+  });
+
+  it('timeline-server makes no tail-form read: its transcript bytes come through the source (its other reads: S5b2-2c)', () => {
+    expect(scan.tailReads.get('src/lib/timeline-server.ts') ?? []).toEqual([]);
   });
 });
 
@@ -272,6 +367,26 @@ describe('the scanner', () => {
       }
       if (name !== 'createWriteStream') expect(writesIn(`import fs from 'fs/promises'; fs.${name}(a);`), name).toHaveLength(1);
     }
+  });
+
+  const tailReadsIn = (code: string) => fsTailReads(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+
+  it.each([
+    ['a read open', "import fs from 'fs/promises'; await fs.open(a, 'r');"],
+    ['an open with no flag', "import fs from 'fs/promises'; await fs.open(a);"],
+    ['openSync and readSync', "import fs from 'fs'; const fd = fs.openSync(a, 'r'); fs.readSync(fd, buf);"],
+    ['a read stream', "import { createReadStream } from 'fs'; createReadStream(a);"],
+    ['an aliased read stream', "import { createReadStream as rs } from 'node:fs'; rs(a);"],
+    ['a destructured read', "import fs from 'fs'; const { read } = fs; read(fd, buf, 0, 1, 0, cb);"],
+    ['readv on promises', "import fs from 'fs'; fs.promises.readv;"],
+    ['open in import().then', "import('fs/promises').then((m) => m.open(a));"],
+  ])('the tail-read rule sees %s', (_why, code) => {
+    expect(tailReadsIn(code).length).toBeGreaterThan(0);
+  });
+
+  it('the tail-read rule leaves whole-file and metadata reads to their own part', () => {
+    expect(tailReadsIn("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a); fs.readdir(a); fs.realpath(a);")).toEqual([]);
+    expect(tailReadsIn("import { agentSide } from '@/lib/agent-side'; agentSide().files.tail(a, r);")).toEqual([]);
   });
 
   it('a read is no write', () => {

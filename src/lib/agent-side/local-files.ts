@@ -2,13 +2,15 @@ import { randomBytes } from 'crypto';
 import type { Dirent, Stats } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { createChecked, realOfDeepest } from '@/lib/confine';
+import { createChecked, isSafeSegment, openChecked, realOfDeepest } from '@/lib/confine';
+import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
-  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentStat, type IAgentWriteOptions, type TAgentFileKind,
+  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
+  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
+  type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
 // The local agent side's files (S5b1): the fs calls the agent-home writers made before, behind IAgentFiles. Every path
@@ -93,6 +95,67 @@ const createConfined = async (file: string, data: string | Buffer, rule: IAgentC
   await handle.close();
 };
 
+const realOrSelf = async (p: string): Promise<string> => fs.realpath(p).catch(() => path.resolve(/* turbopackIgnore: true */ p));
+
+/**
+ * The judge of a read rule (S5b2-2a): a predicate on a real path, with the rule's real paths resolved once. The one
+ * judge of `tail` and of path-validation's check of a transcript not written yet. A root that cannot be resolved, a
+ * root outside `home`, or a `rel` part that is not one safe name admits nothing.
+ */
+export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => {
+  const refuseAll = () => false;
+  if (rule.rel && !rule.rel.every((part) => isSafeSegment(part))) return refuseAll;
+  const realRoot = await fs.realpath(rule.root).catch(() => null);
+  if (realRoot === null) return refuseAll;
+  if (rule.home !== undefined && !isInsideOrSame(await realOrSelf(rule.home), realRoot)) return refuseAll;
+  const denied = await Promise.all((rule.denied ?? []).map(realOrSelf));
+  const allowed = await Promise.all((rule.allowed ?? []).map(realOrSelf));
+  const exact = rule.rel ? path.join(realRoot, ...rule.rel) : null;
+  return (realPath) => {
+    const placed = exact !== null ? realPath === exact : isStrictlyInside(realRoot, realPath);
+    const refused = denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
+    return placed && !refused;
+  };
+};
+
+/** The file a tail opened is not the one the caller pinned (`code` AGENT_FILE_REPLACED). */
+const replaced = (file: string): NodeJS.ErrnoException =>
+  Object.assign(new Error(`${file} is no longer the file read before`), { code: AGENT_FILE_REPLACED });
+
+const checkTailRequest = ({ offset, maxBytes }: IAgentTailRequest): void => {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > AGENT_TAIL_MAX_BYTES) {
+    throw new RangeError(`tail maxBytes must be an integer from 0 to ${AGENT_TAIL_MAX_BYTES}: ${String(maxBytes)}`);
+  }
+  if (offset !== 'end' && (!Number.isSafeInteger(offset) || offset < 0)) {
+    throw new RangeError(`tail offset must be 'end' or an integer from 0: ${String(offset)}`);
+  }
+};
+
+const tail = async (file: string, request: IAgentTailRequest): Promise<IAgentTail> => {
+  assertAgentPath(file);
+  checkTailRequest(request);
+  const accept = await readRuleJudge(request.rule);
+  const { handle } = await openChecked(file, (realPath) => accept(realPath), request.rule.root);
+  try {
+    const st = await handle.stat({ bigint: true });
+    const pin = { dev: st.dev.toString(), ino: st.ino.toString() };
+    if (request.expect && (request.expect.dev !== pin.dev || request.expect.ino !== pin.ino)) throw replaced(file);
+    const size = Number(st.size);
+    const start = request.offset === 'end' ? Math.max(0, size - request.maxBytes) : request.offset;
+    const want = Math.max(0, Math.min(request.maxBytes, size - start));
+    const data = Buffer.alloc(want);
+    let got = 0;
+    while (got < want) {
+      const { bytesRead } = await handle.read(data, got, want - got, start + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return { data: data.subarray(0, got), offset: start, end: start + got, size, mtimeMs: Number(st.mtimeMs), pin };
+  } finally {
+    await handle.close();
+  }
+};
+
 const kindOf = (entry: Stats | Dirent): TAgentFileKind => {
   if (entry.isSymbolicLink()) return 'symlink';
   if (entry.isFile()) return 'file';
@@ -175,4 +238,5 @@ export const LOCAL_AGENT_FILES: IAgentFiles = {
     return fs.chmod(assertAgentPath(target), mode);
   },
   createConfined,
+  tail,
 };

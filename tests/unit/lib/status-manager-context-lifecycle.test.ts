@@ -79,7 +79,7 @@ const setup = async () => {
   const { StatusManager } = await import('@/lib/status-manager');
   const manager = new StatusManager(dispatcher, vi.fn(async () => true), vi.fn(async () => {}), () => store.tabEvents);
   const handoffPath = path.join(mockHome.value, 'seats', 'kit', 'handoff.md');
-  const transcript = path.join(mockHome.value, 'claude', 'kit.jsonl');
+  const transcript = path.join(mockHome.value, '.claude', 'projects', '-t', 'kit.jsonl');
   await fs.mkdir(path.dirname(handoffPath), { recursive: true });
   await fs.mkdir(path.dirname(transcript), { recursive: true });
   await fs.writeFile(transcript, `${claudeEnd('Working.')}\n`);
@@ -271,7 +271,7 @@ describe('the context lifecycle in the StatusManager (ADR-0036)', () => {
 
   it('an unreadable transcript blocks the rotation: an unknown task count is not zero (consult 10-C1)', async () => {
     const { manager, paste, seat } = await setup();
-    seat.jsonlPath = path.join(mockHome.value, 'claude', 'gone.jsonl');
+    seat.jsonlPath = path.join(mockHome.value, '.claude', 'projects', '-t', 'gone.jsonl');
     seat.agentSessionId = 'sess-kit';
     manager.recordContextReading('sess-kit', 800_000);
     await new Promise((resolve) => setTimeout(resolve, 200));

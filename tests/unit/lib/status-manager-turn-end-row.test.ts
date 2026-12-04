@@ -71,7 +71,7 @@ const setup = async (opts: { scoped?: boolean; transcriptText?: string } = {}) =
       workspaceId: 'ws-1', tabId: 'w', epic: 'e', story: 'F6', dependsOn: [], attempt: 1, declaredBy: { workspaceId: 'ws-1', tabId: 'root' }, declaredAt: 0,
     }],
   }));
-  const transcript = path.join(mockHome.value, 'claude', 's.jsonl');
+  const transcript = path.join(mockHome.value, '.claude', 'projects', '-t', 's.jsonl');
   await fs.mkdir(path.dirname(transcript), { recursive: true });
   await fs.writeFile(transcript, `${JSON.stringify(claudeEnd(opts.transcriptText ?? 'Gate green.\n\nDONE: shipped'))}\n`);
   const paste = vi.fn(async (_session: string, _message: string) => {});
