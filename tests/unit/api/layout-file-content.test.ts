@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
+import { AGENT_FILE_REPLACED, type IAgentTail } from '@/lib/agent-side/types';
 import { serverStateDir } from '@/lib/homes';
 
 // S5b2-2d part 7c-3: the diff view's whole files. The worktree side is read by the agents' user through the agent side,
@@ -152,6 +152,21 @@ describe('GET /api/layout/file-content', () => {
     });
     fs.truncateSync(path.join(session.cwd, 'a.txt'), FILE_CONTENT_MAX_BYTES);
     expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ truncated: false, unavailable: { new: null } });
+  });
+
+  it.each([
+    ['another size', (r: IAgentTail) => ({ ...r, size: r.size + 1 })],
+    ['another mtime', (r: IAgentTail) => ({ ...r, mtimeMs: r.mtimeMs + 1000 })],
+    ['no bytes', (r: IAgentTail) => ({ ...r, data: Buffer.alloc(0), end: r.offset })],
+  ])('a later part with %s is not one version of the file: named, never a mixed or cut text', async (_name, change) => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES, 0x61));
+    let n = 0;
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, tail: async (file, request) => {
+      const result = await LOCAL_AGENT_SIDE.files.tail(file, request);
+      return (n += 1) === 2 ? change(result) : result;
+    } } });
+    expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ newContent: '', truncated: false, unavailable: { new: 'changed while it was read' } });
+    expect(n).toBe(2);
   });
 
   it('a HEAD file over the limit is a failure, never a cut text', async () => {

@@ -3,7 +3,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { dirname, resolve, sep } from 'path';
 import { agentSide } from '@/lib/agent-side';
-import { AGENT_FILE_REPLACED, type IAgentExecError } from '@/lib/agent-side/types';
+import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentExecError } from '@/lib/agent-side/types';
 import { confinementReason, isPathConfinementError, type TConfineRefusal } from '@/lib/confine';
 import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
@@ -139,17 +139,23 @@ const readLinkText = async (cwd: string, resolved: string): Promise<ISideResult>
 /**
  * A file's whole text through the agent side, under a read rule rooted at the session's cwd (`agentFileSource` with
  * `within`): the opened file's real path must be strictly inside the cwd's, a link in the last part is refused, and the
- * server's state is never read. One size call, then at most two 512 KiB tails, all from one pinned file.
+ * server's state is never read. The first tail states the size: past the limit the read stops there. Every later tail
+ * reads the same pinned file and must see the same size and mtime, with bytes, so the text is one version of the file
+ * (as the pulse's whole read, #204 r1 (2)). At most two 512 KiB tails.
  */
 const readFileText = async (cwd: string, resolved: string): Promise<ISideResult> => {
   const source = agentFileSource(resolved, { within: cwd });
-  const size = await source.size();
-  if (size > MAX_BYTES) return tooLarge(size);
-  const { data, size: now } = await source.range(0, MAX_BYTES + 1);
-  if (now > MAX_BYTES || data.length > MAX_BYTES) return tooLarge(now);
-  // A file that shrank under the read gives fewer bytes than its size: that is no whole file.
-  if (data.length < now) return failed('changed while it was read');
-  return fromBuffer(data);
+  const first = await source.tail(0, Math.min(AGENT_TAIL_MAX_BYTES, MAX_BYTES + 1));
+  if (first.size > MAX_BYTES) return tooLarge(first.size);
+  const parts = [first.data];
+  let end = first.end;
+  while (end < first.size) {
+    const next = await source.tail(end, Math.min(AGENT_TAIL_MAX_BYTES, first.size - end));
+    if (next.size !== first.size || next.mtimeMs !== first.mtimeMs || next.data.length === 0) return failed('changed while it was read');
+    parts.push(next.data);
+    end = next.end;
+  }
+  return fromBuffer(Buffer.concat(parts));
 };
 
 /**
