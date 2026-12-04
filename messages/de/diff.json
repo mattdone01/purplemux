@@ -57,5 +57,10 @@
   "fileLoadStatus": "Der Server antwortete mit {status}.",
   "fileLoadNetwork": "Der Server war nicht erreichbar.",
   "fileRetry": "Erneut versuchen",
-  "fileRefreshDiff": "Diff aktualisieren"
+  "fileRefreshDiff": "Diff aktualisieren",
+  "diffRefusedOutside": "Git nennt einen Arbeitsbaum, der den Sitzungsordner nicht enthält, daher liest diese Ansicht ihn nicht.",
+  "diffRefusedDeniedRepo": "Dieses Repository liegt im eigenen Statusordner von purplemux, daher liest diese Ansicht es nicht.",
+  "diffRefusedUnknown": "Diese Ansicht liest dieses Repository nicht.",
+  "diffWithheld": "Dateien im eigenen Statusordner von purplemux werden nicht angezeigt.",
+  "diffReadFailed": "Der Diff konnte nicht gelesen werden."
 }

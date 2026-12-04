@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
+import { readDiffScope, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('diff');
@@ -82,11 +83,20 @@ const getRepoMeta = async (cwd: string): Promise<IRepoMeta> => {
   };
 };
 
-const computeDiffHash = async (cwd: string) => {
-  const [{ stdout: headOut }, { stdout: statusOut }, { stdout: shortstatOut }] = await Promise.all([
+type TRuns = readonly (readonly string[])[];
+
+/**
+ * One git command over every run of the repo's scope (later_diff_denied_folders, diff-scope.ts), the outputs joined in
+ * run order: a repo with no denied folder under its top has one run with no pathspec, the whole repo as before.
+ */
+const eachRun = async (runs: TRuns, args: readonly string[], options: { cwd: string; timeout: number; maxBuffer?: number }): Promise<string> =>
+  (await Promise.all(runs.map((run) => execFile('git', withRun(args, run), options)))).map(({ stdout }) => stdout).join('');
+
+const computeDiffHash = async (cwd: string, runs: TRuns) => {
+  const [{ stdout: headOut }, statusOut, shortstatOut] = await Promise.all([
     execFile('git', ['rev-parse', 'HEAD'], { cwd, timeout: CMD_TIMEOUT }),
-    execFile('git', ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-    execFile('git', ['diff', 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, ['diff', 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
   ]);
   return createHash('sha1')
     .update(`${headOut.trim()}\n${statusOut}\n${shortstatOut}`)
@@ -124,6 +134,20 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(200).json({ isGitRepo: false, diff: '', hash: '' });
   }
 
+  // later_diff_denied_folders: the file view's read rule, on every git read below. A refused repo is never read.
+  let scope: Awaited<ReturnType<typeof readDiffScope>>;
+  try {
+    scope = await readDiffScope(cwd);
+  } catch (err) {
+    log.error(`diff scope failed: ${err instanceof Error ? err.message : err}`);
+    return res.status(500).json({ error: 'Failed to get diff' });
+  }
+  if ('refused' in scope.scope) {
+    return res.status(200).json({ isGitRepo: true, refused: scope.scope.refused, diff: '', hash: '' });
+  }
+  const { runs, withheld } = scope.scope;
+  const repoRoot = scope.top;
+
   let fetched = false;
   if (doFetch) {
     try {
@@ -137,7 +161,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   try {
     if (hashOnly) {
       const [hash, aheadBehind] = await Promise.all([
-        computeDiffHash(cwd),
+        computeDiffHash(cwd, runs),
         getAheadBehind(cwd),
       ]);
       return res.status(200).json({
@@ -149,17 +173,16 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       });
     }
 
-    const [{ stdout: diff }, { stdout: statusOut }, hash, aheadBehind, meta, { stdout: repoRootOut }] = await Promise.all([
-      execFile('git', ['diff', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
-      execFile('git', ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-      computeDiffHash(cwd),
+    const [diff, statusOut, hash, aheadBehind, meta] = await Promise.all([
+      eachRun(runs, ['diff', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
+      eachRun(runs, ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+      computeDiffHash(cwd, runs),
       getAheadBehind(cwd),
       getRepoMeta(cwd),
-      execFile('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: CMD_TIMEOUT }),
     ]);
 
-    // `--porcelain` names paths from the repo top, whatever the cwd, so the untracked diff runs there (#209 r1 (5)).
-    const repoRoot = repoRootOut.endsWith('\n') ? repoRootOut.slice(0, -1) : repoRootOut;
+    // `--porcelain` names paths from the repo top, whatever the cwd, so the untracked diff runs there (#209 r1 (5)); the
+    // status runs of the scope list no file it leaves out, so no such file is diffed.
     const untrackedFiles = statusOut
       .split('\n')
       .filter((line) => line.startsWith('??'))
@@ -189,6 +212,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       stash: meta.stash,
       headCommit: meta.headCommit,
       repoRoot,
+      withheld,
       fetched,
     });
   } catch (err) {

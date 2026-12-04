@@ -3,6 +3,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
+import { readDiffScope, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('commit-diff');
@@ -75,16 +76,22 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       parents,
     };
 
+    // later_diff_denied_folders: the file view's read rule on the history too: a commit's files in a denied folder are
+    // left out, and a repo the rule cannot read is refused, never read.
+    const { scope } = await readDiffScope(cwd);
+    if ('refused' in scope) return res.status(200).json({ commit: meta, diff: '', refused: scope.refused });
+
     const diffArgs = parents.length === 0
       ? ['-C', cwd, 'show', '--format=', fullHash]
       : ['-C', cwd, 'diff', `${fullHash}^..${fullHash}`];
 
-    const { stdout: diff } = await execFile('git', diffArgs, {
+    const outputs = await Promise.all(scope.runs.map((run) => execFile('git', withRun(diffArgs, run), {
       timeout: CMD_TIMEOUT,
       maxBuffer: MAX_BUFFER,
-    });
+    })));
+    const diff = outputs.map(({ stdout }) => stdout).join('');
 
-    return res.status(200).json({ commit: meta, diff });
+    return res.status(200).json({ commit: meta, diff, withheld: scope.withheld });
   } catch (err) {
     log.error(`commit-diff failed: ${err instanceof Error ? err.message : err}`);
     return res.status(500).json({ error: 'Failed to get commit diff' });

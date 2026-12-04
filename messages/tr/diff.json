@@ -57,5 +57,10 @@
   "fileLoadStatus": "Sunucu {status} yanıtını verdi.",
   "fileLoadNetwork": "Sunucuya ulaşılamadı.",
   "fileRetry": "Yeniden dene",
-  "fileRefreshDiff": "Diff'i yenile"
+  "fileRefreshDiff": "Diff'i yenile",
+  "diffRefusedOutside": "Git, oturum klasörünü içermeyen bir çalışma ağacı gösteriyor, bu nedenle bu görünüm onu okumaz.",
+  "diffRefusedDeniedRepo": "Bu depo purplemux'un kendi durum klasöründe, bu nedenle bu görünüm onu okumaz.",
+  "diffRefusedUnknown": "Bu görünüm bu depoyu okumaz.",
+  "diffWithheld": "purplemux'un kendi durum klasöründeki dosyalar gösterilmez.",
+  "diffReadFailed": "Diff okunamadı."
 }

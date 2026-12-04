@@ -206,7 +206,8 @@ describe('GET /api/layout/file-content', () => {
       oldContent: '', newContent: '', truncated: true, binary: false,
       unavailable: { old: { reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 2048 }, new: null },
     });
-    expect(execs.map((request) => request.args.slice(2, 4))).toEqual([['cat-file', '-s']]);
+    // later_diff_denied_folders: the ref side reads the repo's top once for its scope, then cat-file -s alone.
+    expect(execs.map((request) => request.args.slice(2, 4))).toEqual([['rev-parse', '--show-toplevel'], ['cat-file', '-s']]);
   });
 
   it('a HEAD blob at the limit is shown: cat-file -s, then git show', async () => {
@@ -344,10 +345,10 @@ describe('the worktree root is the repo top (#209 r1 (5), the lead\'s option (b)
       expect(execs.filter(isRevParse)).toHaveLength(1);
     });
 
-    it('a request with no worktree side does not ask for the top', async () => {
+    it('a request with no worktree side asks for the top once, for the ref sides\' scope (later_diff_denied_folders)', async () => {
       const execs = withExec(() => null);
       await call({ oldPath: 'a.txt', newRef: 'HEAD', newPath: 'a.txt' });
-      expect(execs.filter(isRevParse)).toHaveLength(0);
+      expect(execs.filter(isRevParse)).toHaveLength(1);
     });
   });
 

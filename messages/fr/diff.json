@@ -57,5 +57,10 @@
   "fileLoadStatus": "Le serveur a répondu {status}.",
   "fileLoadNetwork": "Le serveur est injoignable.",
   "fileRetry": "Réessayer",
-  "fileRefreshDiff": "Actualiser le diff"
+  "fileRefreshDiff": "Actualiser le diff",
+  "diffRefusedOutside": "Git désigne un arbre de travail qui ne contient pas le dossier de la session, donc cette vue ne le lit pas.",
+  "diffRefusedDeniedRepo": "Ce dépôt se trouve dans le dossier d'état de purplemux, donc cette vue ne le lit pas.",
+  "diffRefusedUnknown": "Cette vue ne lit pas ce dépôt.",
+  "diffWithheld": "Les fichiers du dossier d'état de purplemux ne sont pas affichés.",
+  "diffReadFailed": "Le diff n'a pas pu être lu."
 }

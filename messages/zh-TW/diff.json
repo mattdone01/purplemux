@@ -57,5 +57,10 @@
   "fileLoadStatus": "伺服器回應 {status}。",
   "fileLoadNetwork": "無法連線到伺服器。",
   "fileRetry": "重試",
-  "fileRefreshDiff": "重新整理 diff"
+  "fileRefreshDiff": "重新整理 diff",
+  "diffRefusedOutside": "Git 指定的工作樹不包含工作階段資料夾，因此此檢視不讀取它。",
+  "diffRefusedDeniedRepo": "此儲存庫位於 purplemux 自己的狀態資料夾中，因此此檢視不讀取它。",
+  "diffRefusedUnknown": "此檢視不讀取此儲存庫。",
+  "diffWithheld": "不顯示 purplemux 自己的狀態資料夾中的檔案。",
+  "diffReadFailed": "無法讀取 diff。"
 }

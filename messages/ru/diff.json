@@ -57,5 +57,10 @@
   "fileLoadStatus": "Сервер ответил {status}.",
   "fileLoadNetwork": "Сервер недоступен.",
   "fileRetry": "Повторить",
-  "fileRefreshDiff": "Обновить diff"
+  "fileRefreshDiff": "Обновить diff",
+  "diffRefusedOutside": "Git указывает рабочее дерево, которое не содержит папку сеанса, поэтому этот вид его не читает.",
+  "diffRefusedDeniedRepo": "Этот репозиторий находится в собственной папке состояния purplemux, поэтому этот вид его не читает.",
+  "diffRefusedUnknown": "Этот вид не читает этот репозиторий.",
+  "diffWithheld": "Файлы в собственной папке состояния purplemux не показываются.",
+  "diffReadFailed": "Не удалось прочитать diff."
 }

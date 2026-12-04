@@ -57,5 +57,10 @@
   "fileLoadStatus": "O servidor respondeu {status}.",
   "fileLoadNetwork": "Não foi possível acessar o servidor.",
   "fileRetry": "Tentar novamente",
-  "fileRefreshDiff": "Atualizar diff"
+  "fileRefreshDiff": "Atualizar diff",
+  "diffRefusedOutside": "O Git indica uma árvore de trabalho que não contém a pasta da sessão, então esta visualização não a lê.",
+  "diffRefusedDeniedRepo": "Este repositório está na pasta de estado do próprio purplemux, então esta visualização não o lê.",
+  "diffRefusedUnknown": "Esta visualização não lê este repositório.",
+  "diffWithheld": "Arquivos na pasta de estado do próprio purplemux não são exibidos.",
+  "diffReadFailed": "Não foi possível ler o diff."
 }

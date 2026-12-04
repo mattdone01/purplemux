@@ -1,0 +1,220 @@
+import { execFileSync } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { agentSide, setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+
+// later_diff_denied_folders: on a scratch home (the test worker's own HOME) that is a git repo, the diff views carry no
+// file of the server's state folder: the local diff (untracked and tracked), its change hash, the history diff and the
+// file view's ref side. A repo the file view's rule cannot read is refused with a reason, never read.
+
+const session = vi.hoisted(() => ({ cwd: '' }));
+vi.mock('@/lib/tmux', () => ({
+  hasSession: async () => true,
+  getSessionCwd: async () => session.cwd,
+}));
+
+const { default: diffHandler } = await import('@/pages/api/layout/diff');
+const { default: commitHandler } = await import('@/pages/api/layout/commit-diff');
+const { default: fileHandler } = await import('@/pages/api/layout/file-content');
+
+interface IDiffAnswer {
+  isGitRepo: boolean;
+  diff: string;
+  hash: string;
+  withheld?: boolean;
+  refused?: string;
+  repoRoot?: string;
+}
+
+const call = async <T,>(handler: (req: NextApiRequest, res: NextApiResponse) => unknown, query: Record<string, string>): Promise<{ status: number; body: T }> => {
+  const state = { status: 0, body: undefined as unknown };
+  const res = {
+    status(code: number) { state.status = code; return this; },
+    json(body: unknown) { state.body = body; return this; },
+    setHeader() { return this; },
+  };
+  await handler({ method: 'GET', query: { session: 's', ...query } } as unknown as NextApiRequest, res as unknown as NextApiResponse);
+  return { status: state.status, body: state.body as T };
+};
+
+const MARK = 'state-value-9f2e';
+const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' }).toString();
+const initRepo = (dir: string) => {
+  git(dir, 'init', '-q');
+  git(dir, 'config', 'user.email', 'test@example.invalid');
+  git(dir, 'config', 'user.name', 'test');
+};
+const namesOf = (diff: string) => diff.split('\n').filter((line) => line.startsWith('diff --git')).map((line) => line.split(' b/')[1]);
+
+let home: string;
+let state: string;
+let before: ReturnType<typeof agentSide>;
+const made: string[] = [];
+const write = (file: string, text: string) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  made.push(file);
+};
+const scratch = (prefix: string) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  made.push(dir);
+  return dir;
+};
+
+beforeEach(() => {
+  before = agentSide();
+  setAgentSide(LOCAL_AGENT_SIDE);
+  home = fs.realpathSync(os.homedir());
+  state = path.join(home, '.purplemux');
+  write(path.join(state, 'probe-state.json'), `{"v":"${MARK}"}\n`);
+  write(path.join(home, 'code', 'a.txt'), 'one\n');
+});
+
+afterEach(() => {
+  setAgentSide(before);
+  delete process.env.PMUX_AGENT_USER;
+  fs.rmSync(path.join(home, '.git'), { recursive: true, force: true });
+  for (const file of made.splice(0).reverse()) fs.rmSync(file, { recursive: true, force: true });
+});
+
+describe('a home-level repo, single-user', () => {
+  beforeEach(() => {
+    initRepo(home);
+    git(home, 'add', 'code/a.txt');
+    git(home, 'commit', '-q', '-m', 'one');
+    session.cwd = path.join(home, 'code');
+  });
+
+  it('an untracked state file is not in the diff; an untracked file beside it is; the answer says some files are withheld', async () => {
+    write(path.join(home, 'code', 'new.txt'), 'new\n');
+    const { status, body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(status).toBe(200);
+    expect(body.diff).not.toContain(MARK);
+    expect(namesOf(body.diff)).toEqual(['code/new.txt']);
+    expect(body.withheld).toBe(true);
+  });
+
+  it('a tracked state file that changed is not in the diff', async () => {
+    git(home, 'add', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'state');
+    write(path.join(state, 'probe-state.json'), `{"v":"${MARK}-2"}\n`);
+    fs.writeFileSync(path.join(home, 'code', 'a.txt'), 'two\n');
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(body.diff).not.toContain(MARK);
+    expect(namesOf(body.diff)).toEqual(['code/a.txt']);
+  });
+
+  it('a change in the state folder does not move the change hash; a change beside it does', async () => {
+    const first = (await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash;
+    write(path.join(state, 'other-state.json'), 'x\n');
+    expect((await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash).toBe(first);
+    fs.writeFileSync(path.join(home, 'code', 'a.txt'), 'two\n');
+    expect((await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash).not.toBe(first);
+  });
+
+  it('a file in the workspaces folder is read, as the file view reads it in a single-user install', async () => {
+    write(path.join(state, 'workspaces', 'w-probe', 'note.md'), 'ws note\n');
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(namesOf(body.diff)).toContain('.purplemux/workspaces/w-probe/note.md');
+    expect(body.diff).not.toContain(MARK);
+  });
+
+  it('the history diff leaves the state file out of a commit that added it', async () => {
+    fs.writeFileSync(path.join(home, 'code', 'a.txt'), 'two\n');
+    git(home, 'add', 'code/a.txt', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'both');
+    const hash = git(home, 'rev-parse', 'HEAD').trim();
+    const { status, body } = await call<IDiffAnswer>(commitHandler, { hash });
+    expect(status).toBe(200);
+    expect(body.diff).not.toContain(MARK);
+    expect(namesOf(body.diff)).toEqual(['code/a.txt']);
+    expect(body.withheld).toBe(true);
+  });
+
+  it('the history diff of a root commit (git show) leaves it out too', async () => {
+    fs.rmSync(path.join(home, '.git'), { recursive: true, force: true });
+    initRepo(home);
+    git(home, 'add', 'code/a.txt', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'root');
+    const { body } = await call<IDiffAnswer>(commitHandler, { hash: git(home, 'rev-parse', 'HEAD').trim() });
+    expect(body.diff).not.toContain(MARK);
+    expect(namesOf(body.diff)).toEqual(['code/a.txt']);
+  });
+
+  it('the file view refuses a state file on a ref side, and reads a file beside it', async () => {
+    git(home, 'add', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'state');
+    const denied = await call<{ oldContent: string; unavailable: { old: { reason: string } | null } }>(fileHandler, {
+      oldPath: '.purplemux/probe-state.json', newPath: '.purplemux/probe-state.json', oldRef: 'HEAD', newRef: 'HEAD',
+    });
+    expect(denied.status).toBe(200);
+    expect(denied.body.oldContent).toBe('');
+    expect(denied.body.unavailable.old?.reason).toBe('refused-outside');
+    expect(JSON.stringify(denied.body)).not.toContain(MARK);
+    const beside = await call<{ oldContent: string }>(fileHandler, { oldPath: 'code/a.txt', newPath: 'code/a.txt', oldRef: 'HEAD', newRef: 'HEAD' });
+    expect(beside.body.oldContent).toBe('one\n');
+  });
+});
+
+describe('a repo the rule cannot read is refused', () => {
+  it('a repo elsewhere whose core.worktree is the home (the cwd outside the top): refused, outside, on all three', async () => {
+    const repo = scratch('diff-denied-wt-');
+    initRepo(repo);
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'one');
+    const hash = git(repo, 'rev-parse', 'HEAD').trim();
+    git(repo, 'config', 'core.worktree', home);
+    session.cwd = repo;
+    const diff = await call<IDiffAnswer>(diffHandler, {});
+    expect(diff.status).toBe(200);
+    expect(diff.body).toMatchObject({ isGitRepo: true, refused: 'outside', diff: '' });
+    expect(JSON.stringify(diff.body)).not.toContain(MARK);
+    expect((await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body).toMatchObject({ refused: 'outside', hash: '' });
+    const history = await call<IDiffAnswer>(commitHandler, { hash });
+    expect(history.body).toMatchObject({ refused: 'outside', diff: '' });
+    const file = await call<{ unavailable: { old: { reason: string } | null } }>(fileHandler, {
+      oldPath: '.purplemux/probe-state.json', newPath: '.purplemux/probe-state.json', oldRef: 'HEAD', newRef: 'HEAD',
+    });
+    expect(file.body.unavailable.old?.reason).toBe('refused-outside');
+  });
+
+  it('a repo inside the state folder: refused, denied-repo', async () => {
+    const repo = path.join(state, 'probe-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    made.push(repo);
+    initRepo(repo);
+    write(path.join(repo, 'x.txt'), `${MARK}\n`);
+    session.cwd = repo;
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(body).toMatchObject({ isGitRepo: true, refused: 'denied-repo', diff: '' });
+  });
+
+  it('with an agent user the server home is denied: a home repo is refused', async () => {
+    initRepo(home);
+    git(home, 'add', 'code/a.txt');
+    git(home, 'commit', '-q', '-m', 'one');
+    session.cwd = path.join(home, 'code');
+    process.env.PMUX_AGENT_USER = 'probe-agent';
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(body).toMatchObject({ refused: 'denied-repo', diff: '' });
+  });
+});
+
+describe('a repo with no denied folder under its top', () => {
+  it('reads as before: no pathspec, nothing withheld', async () => {
+    const repo = scratch('diff-denied-plain-');
+    initRepo(repo);
+    write(path.join(repo, 'a.txt'), 'one\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-q', '-m', 'one');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n');
+    session.cwd = repo;
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(namesOf(body.diff)).toEqual(['a.txt']);
+    expect(body.withheld).toBe(false);
+    expect(body.refused).toBeUndefined();
+  });
+});

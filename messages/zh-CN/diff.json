@@ -57,5 +57,10 @@
   "fileLoadStatus": "服务器返回 {status}。",
   "fileLoadNetwork": "无法连接服务器。",
   "fileRetry": "重试",
-  "fileRefreshDiff": "刷新 diff"
+  "fileRefreshDiff": "刷新 diff",
+  "diffRefusedOutside": "Git 指定的工作树不包含会话文件夹，因此此视图不读取它。",
+  "diffRefusedDeniedRepo": "此仓库位于 purplemux 自己的状态文件夹中，因此此视图不读取它。",
+  "diffRefusedUnknown": "此视图不读取此仓库。",
+  "diffWithheld": "不显示 purplemux 自己的状态文件夹中的文件。",
+  "diffReadFailed": "无法读取 diff。"
 }

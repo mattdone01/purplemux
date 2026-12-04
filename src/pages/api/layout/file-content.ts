@@ -16,6 +16,8 @@ import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
+import { scopeHides } from '@/lib/diff-scope';
+import { readDiffScope, type IRepoScope } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('file-content');
@@ -232,16 +234,44 @@ const readFromWorktree = async (where: TWorktreeRoot, relPath: string): Promise<
   }
 };
 
-const loadSide = (cwd: string, where: () => Promise<TWorktreeRoot>, ref: string, relPath: string | null): Promise<ISideResult> => {
-  if (!relPath) return Promise.resolve(EMPTY_SIDE);
-  return ref === WORKTREE ? where().then((root) => readFromWorktree(root, relPath)) : readFromRef(cwd, ref, relPath);
+type TRefScope = IRepoScope | { failure: ISideResult };
+
+/** The diff views' scope of the repo (diff-scope.ts), for the ref sides; a scope that cannot be read gives its reason. */
+const refScope = async (cwd: string): Promise<TRefScope> => {
+  try {
+    return await readDiffScope(cwd);
+  } catch (error) {
+    return { failure: isAbsentPath(error) || isPathConfinementError(error) ? worktreeFailure(error) : gitShowFailure(error) };
+  }
 };
 
-/** One read of the worktree root per request, and only when a side reads the worktree. */
-const onceRoot = (cwd: string): (() => Promise<TWorktreeRoot>) => {
-  let pending: Promise<TWorktreeRoot> | null = null;
+/**
+ * A ref side reads a committed blob by its path from the repo top (`REF:path`), under the diff views' scope
+ * (later_diff_denied_folders): a repo the scope refuses, or a path in a folder it leaves out, is `refused-outside`, the
+ * reason the read rule gives a path outside the root or in a denied folder alike. The history diff leaves such a file out.
+ */
+const readRefInScope = async (cwd: string, scopeOf: () => Promise<TRefScope>, ref: string, relPath: string): Promise<ISideResult> => {
+  const repo = await scopeOf();
+  if ('failure' in repo) return repo.failure;
+  if ('refused' in repo.scope || scopeHides(repo.scope, resolve(repo.top, relPath))) return failed('refused-outside');
+  return readFromRef(cwd, ref, relPath);
+};
+
+interface ISideReads {
+  where: () => Promise<TWorktreeRoot>;
+  scope: () => Promise<TRefScope>;
+}
+
+const loadSide = (cwd: string, reads: ISideReads, ref: string, relPath: string | null): Promise<ISideResult> => {
+  if (!relPath) return Promise.resolve(EMPTY_SIDE);
+  return ref === WORKTREE ? reads.where().then((root) => readFromWorktree(root, relPath)) : readRefInScope(cwd, reads.scope, ref, relPath);
+};
+
+/** One read per request, and only when a side needs it: the worktree root for a worktree side, the scope for a ref side. */
+const once = <T,>(read: () => Promise<T>): (() => Promise<T>) => {
+  let pending: Promise<T> | null = null;
   return () => {
-    pending ??= worktreeRoot(cwd);
+    pending ??= read();
     return pending;
   };
 };
@@ -268,11 +298,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const cwd = await getSessionCwd(session);
   if (!cwd) return refuse(res, 500, 'no-cwd', 'Failed to get CWD');
 
-  const where = onceRoot(cwd);
+  const reads: ISideReads = { where: once(() => worktreeRoot(cwd)), scope: once(() => refScope(cwd)) };
   try {
     const [oldSide, newSide] = await Promise.all([
-      loadSide(cwd, where, oldRef, oldPath),
-      loadSide(cwd, where, newRef, newPath),
+      loadSide(cwd, reads, oldRef, oldPath),
+      loadSide(cwd, reads, newRef, newPath),
     ]);
 
     const truncated = oldSide.truncated || newSide.truncated;

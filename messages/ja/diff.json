@@ -57,5 +57,10 @@
   "fileLoadStatus": "サーバーの応答: {status}。",
   "fileLoadNetwork": "サーバーに接続できません。",
   "fileRetry": "再試行",
-  "fileRefreshDiff": "diff を更新"
+  "fileRefreshDiff": "diff を更新",
+  "diffRefusedOutside": "Git が示す作業ツリーにセッションのフォルダが含まれていないため、このビューでは読み込みません。",
+  "diffRefusedDeniedRepo": "このリポジトリは purplemux 自身の状態フォルダ内にあるため、このビューでは読み込みません。",
+  "diffRefusedUnknown": "このビューではこのリポジトリを読み込みません。",
+  "diffWithheld": "purplemux 自身の状態フォルダ内のファイルは表示されません。",
+  "diffReadFailed": "差分を読み込めませんでした。"
 }
