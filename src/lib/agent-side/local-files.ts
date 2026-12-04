@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto';
-import type { Dirent, Stats } from 'fs';
+import { constants as fsConstants, type Dirent, type Stats } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { createChecked, isSafeSegment, openChecked, realOfDeepest } from '@/lib/confine';
@@ -8,7 +8,7 @@ import { deniedReason } from '@/lib/job-file-policy';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
+  AGENT_FILE_REPLACED, AGENT_NOT_REGULAR, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
   type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
   type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
@@ -42,13 +42,44 @@ export const assertEntryName = (name: string): string => {
 const tooLarge = (file: string, maxBytes: number): NodeJS.ErrnoException =>
   Object.assign(new Error(`${file} holds more than ${maxBytes} bytes`), { code: AGENT_FILE_TOO_LARGE });
 
+/** A file that is not a regular file: a folder keeps EISDIR; a FIFO, a socket or a device gets AGENT_NOT_REGULAR. */
+const notRegular = (file: string, isDirectory: boolean): NodeJS.ErrnoException =>
+  isDirectory
+    ? Object.assign(new Error(`EISDIR: illegal operation on a directory: ${file}`), { code: 'EISDIR' })
+    : Object.assign(new Error(`${file} is not a regular file`), { code: AGENT_NOT_REGULAR });
+
+/**
+ * Opens an agent file for a read or a write that waits for nothing (#146 r1 gate): `O_NONBLOCK`, so a FIFO never holds
+ * a threadpool thread (a read open with no writer, a write open with no reader), then the descriptor must be a regular
+ * file before any byte moves. A FIFO with no reader refuses a write open (ENXIO): that is the same refusal. A link is
+ * still followed, as before. On a regular file with a lease, `O_NONBLOCK` gives EAGAIN at once (no wait for the break).
+ * `O_NOCTTY`: a tty never becomes the controlling terminal of a session leader (a service), so no hangup ends it.
+ */
+const openRegular = async (file: string, flags: number, mode?: number): Promise<{ handle: fs.FileHandle; st: Stats }> => {
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(file, flags | fsConstants.O_NONBLOCK | fsConstants.O_NOCTTY, mode);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENXIO') throw notRegular(file, false);
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) throw notRegular(file, st.isDirectory());
+    return { handle, st };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+};
+
 /** The file as UTF-8, read up to one byte past `maxBytes`, so a file that grows while it is read is still refused. */
 const read = async (file: string, options: { maxBytes?: number } = {}): Promise<string> => {
   fileCalls.read(file, options);
   const maxBytes = options.maxBytes ?? AGENT_READ_MAX_BYTES;
-  const handle = await fs.open(assertAgentPath(file), 'r');
+  const { handle, st } = await openRegular(assertAgentPath(file), fsConstants.O_RDONLY);
   try {
-    const buffer = Buffer.alloc(Math.min(maxBytes + 1, Math.max((await handle.stat()).size + 1, 1)));
+    const buffer = Buffer.alloc(Math.min(maxBytes + 1, Math.max(st.size + 1, 1)));
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
@@ -187,7 +218,16 @@ const write = async (file: string, data: string | Buffer, options: IAgentWriteOp
   assertAgentPath(file);
   if (options.atomic && options.exclusive) throw new TypeError('an atomic write cannot be exclusive');
   if (options.atomic) return writeAtomic(file, data, options.mode);
-  await fs.writeFile(file, data, { mode: options.mode, flag: options.exclusive ? 'wx' : 'w' });
+  // 'wx' makes a new file and never opens one already there; 'w' opens what is there, so it must be a regular file,
+  // checked before the truncate.
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | (options.exclusive ? fsConstants.O_EXCL : 0);
+  const { handle } = await openRegular(file, flags, options.mode ?? 0o666);
+  try {
+    if (!options.exclusive) await handle.truncate(0);
+    await handle.writeFile(data);
+  } finally {
+    await handle.close();
+  }
 };
 
 const stat = async (file: string, options: { follow?: boolean } = {}): Promise<IAgentStat> => {
