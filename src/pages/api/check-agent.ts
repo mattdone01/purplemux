@@ -43,6 +43,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
     const info = await provider.detectActiveSession(panePid, childPids);
     if (info.status === 'unknown') return res.status(503).json(UNKNOWN);
+    // The session is named and its transcript could not be read: "not resumable" would start a new one over it.
+    if (info.unread !== undefined) return res.status(503).json({ error: READ_FAILED, code: info.unread });
     return res.status(200).json({
       running: true,
       checkedAt,

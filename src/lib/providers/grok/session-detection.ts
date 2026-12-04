@@ -11,17 +11,14 @@ import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import { runGrokPreflight } from '@/lib/providers/grok/preflight';
 import {
   findGrokSessionById,
+  findGrokSessionByIdOrFail,
   findGrokSessionByPid,
   isValidGrokSessionId,
   type IGrokSessionRef,
 } from '@/lib/providers/grok/session-store';
-import {
-  getChildPids,
-  getProcessArgs,
-  getProcessCwd,
-  isProcessRunning,
-} from '@/lib/process-utils';
-import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
+import { getProcessCwd, processState } from '@/lib/process-utils';
+import { failureCode } from '@/lib/transcript-source';
+import { agentRunState, findAgentProcess, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 
 const PID_POLL_INTERVAL = 10_000;
 
@@ -46,6 +43,9 @@ const NOT_RUNNING: ISessionInfo = {
   cwd: null,
 };
 
+/** No grok was found and the pane's processes could not be read (S5b2-2d): never "not running" or "not installed". */
+const UNKNOWN: ISessionInfo = { ...NOT_RUNNING, status: 'unknown' };
+
 /** The binary is `grok`; the install also links it as `agent`. */
 const matchesGrokArgs = (args: string): boolean => /(^|\/|\s)(grok|agent)(\s|$)/.test(args);
 
@@ -53,24 +53,6 @@ export const extractGrokSessionId = (args: string): string | null =>
   args.match(SESSION_ARG_RE)?.[1]?.toLowerCase() ?? null;
 
 export const extractGrokCwd = (args: string): string | null => args.match(CWD_ARG_RE)?.[1] ?? null;
-
-const collectDescendants = async (panePid: number, preloaded?: number[]): Promise<number[]> => {
-  const direct = preloaded ?? await getChildPids(panePid);
-  if (direct.length === 0) return [];
-  const grand = (await Promise.all(direct.map(getChildPids))).flat();
-  return [...direct, ...grand];
-};
-
-const findGrokProcess = async (
-  pids: number[],
-): Promise<{ pid: number; cwd: string | null; args: string } | null> => {
-  for (const pid of pids) {
-    const args = await getProcessArgs(pid);
-    if (!args || !matchesGrokArgs(args)) continue;
-    return { pid, cwd: extractGrokCwd(args) ?? await getProcessCwd(pid), args };
-  }
-  return null;
-};
 
 const toSessionInfo = (
   found: { pid: number; cwd: string | null },
@@ -87,7 +69,7 @@ const toSessionInfo = (
 export const grokRunState = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<TAgentRunState> => agentRunState(await collectDescendants(panePid, preloadedChildPids), matchesGrokArgs);
+): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesGrokArgs);
 
 export const isGrokRunning = async (
   panePid: number,
@@ -118,16 +100,18 @@ export const detectActiveSession = async (
   preloadedChildPids?: number[],
   options: IAgentSessionDetectionOptions = {},
 ): Promise<ISessionInfo> => {
-  const all = await collectDescendants(panePid, preloadedChildPids);
-  if (all.length === 0) {
+  const processes = await paneProcesses(panePid, preloadedChildPids);
+  const match = await findAgentProcess(processes, matchesGrokArgs);
+  if (match === 'unknown') return UNKNOWN;
+  if (processes.pids.length === 0) {
     const { installed } = await runGrokPreflight();
     return installed
       ? NOT_RUNNING
       : { status: 'not-installed', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
 
-  const found = await findGrokProcess(all);
-  if (!found) return NOT_RUNNING;
+  if (!match) return NOT_RUNNING;
+  const found = { ...match, cwd: extractGrokCwd(match.args) ?? await getProcessCwd(match.pid) };
 
   const stub = (sessionId: string): IGrokSessionRef => ({
     sessionId,
@@ -141,12 +125,19 @@ export const detectActiveSession = async (
 
   const argSessionId = extractGrokSessionId(found.args);
   if (argSessionId) {
-    const ref = await findGrokSessionById(argSessionId);
-    return toSessionInfo(found, ref ?? stub(argSessionId));
+    // A store the side cannot read leaves the transcript `unread` (S5b2-2d), never a session without one.
+    try {
+      return toSessionInfo(found, await findGrokSessionByIdOrFail(argSessionId) ?? stub(argSessionId));
+    } catch (error) {
+      return { ...toSessionInfo(found, stub(argSessionId)), unread: failureCode(error) };
+    }
   }
 
   const byPid = await findGrokSessionByPid(found.pid, paneGrokHome(options.tmuxSession));
-  if (byPid) return toSessionInfo(found, byPid.ref ?? stub(byPid.sessionId));
+  if (byPid) {
+    const info = toSessionInfo(found, byPid.ref ?? (byPid.sessionId ? stub(byPid.sessionId) : null));
+    return byPid.unread === undefined ? info : { ...info, unread: byPid.unread };
+  }
 
   return toSessionInfo(found, null);
 };
@@ -169,10 +160,13 @@ export const watchSessions = (
   let stopped = false;
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
+  // The grok this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
+  let endUnreported = false;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
     if (info.pid) currentPid = info.pid;
+    if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
   };
 
@@ -196,14 +190,22 @@ export const watchSessions = (
       const info = await detectActiveSession(panePid, undefined, {
         tmuxSession: watchedSession,
       });
+      if (stopped) return;
+      const settlesEnd = endUnreported && info.status !== 'unknown';
       rememberInfo(info);
-      if (info.sessionId) onChange(info);
+      if (info.sessionId || settlesEnd) onChange(info);
       return;
     }
-    if (!await isProcessRunning(currentPid)) {
-      if (stopped) return;
+    // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
+    const state = await processState(currentPid);
+    if (stopped || state === 'unknown') return;
+    if (state === 'gone') {
       currentPid = null;
+      endUnreported = true;
       const info = await detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
+      if (stopped) return;
+      // A later poll or a hook reported the end, or the next session, while this detection ran.
+      if (!endUnreported && !info.sessionId) return;
       rememberInfo(info);
       onChange(info);
       return;

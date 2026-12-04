@@ -8,13 +8,12 @@ import type { ISessionWatcher } from '@/lib/providers/types';
 import { getShellPath } from '@/lib/preflight';
 import { listWorkspaceClaudeHomesOrFail } from '@/lib/workspace-home';
 import {
-  getChildPids,
   getProcessArgs,
   getProcessCwd,
-  isProcessRunning,
   processState,
+  readChildPids,
 } from '@/lib/process-utils';
-import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
+import { agentRunState, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 import { agentHome } from '@/lib/homes';
 import { agentDirEntries, agentFileSource, agentStat, transcriptPresence } from '@/lib/path-validation';
 import { readTranscript, transcriptText } from '@/lib/transcript-source';
@@ -143,8 +142,10 @@ const isClaudeInstalled = async (): Promise<boolean | typeof UNREADABLE> => {
   }
 };
 
-export const claudeRunState = async (panePid: number, preloadedChildPids?: number[]): Promise<TAgentRunState> =>
-  agentRunState(preloadedChildPids ?? await getChildPids(panePid), (args) => args.includes('claude'));
+export const claudeRunState = async (panePid: number, preloadedChildPids?: number[]): Promise<TAgentRunState> => {
+  const direct = preloadedChildPids ?? await readChildPids(panePid);
+  return agentRunState({ pids: direct ?? [], complete: direct !== null }, (args) => args.includes('claude'));
+};
 
 export const isClaudeRunning = async (panePid: number, preloadedChildPids?: number[]): Promise<boolean> =>
   await claudeRunState(panePid, preloadedChildPids) === 'running';
@@ -232,20 +233,18 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
     return { status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
 
-  const directChildPids = preloadedChildPids ?? await getChildPids(panePid);
+  // Claude CLI may spawn a child process (e.g. for --resume), so the session
+  // PID file can belong to a grandchild of the pane. Include one extra level.
+  const { pids: allPids, complete: allListed } = await paneProcesses(panePid, preloadedChildPids);
 
-  if (directChildPids.length === 0) {
+  if (allPids.length === 0 && allListed) {
     return { status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
 
-  // Claude CLI may spawn a child process (e.g. for --resume), so the session
-  // PID file can belong to a grandchild of the pane. Include one extra level.
-  const grandchildPids = (await Promise.all(directChildPids.map(getChildPids))).flat();
-  const allPids = [...directChildPids, ...grandchildPids];
   const childPidSet = new Set(allPids);
 
   const { homes, complete } = await candidateClaudeHomes();
-  let unreadable = !complete;
+  let unreadable = !complete || !allListed;
   for (const home of homes) {
     const info = await findSessionInHome(home, childPidSet);
     if (info === UNREADABLE) unreadable = true;
@@ -299,13 +298,15 @@ export const watchSessionsDir = (
   let baseline: Promise<ISessionInfo> | null = options?.baseline ? Promise.resolve(options.baseline) : initialDetect;
 
   const pollPid = async () => {
-    if (stopped || !currentPid) return;
-    const running = await isProcessRunning(currentPid);
-    if (!running && !stopped) {
-      currentPid = null;
-      const info = await detectActiveSession(panePid);
-      onChange(info);
-    }
+    const pid = currentPid;
+    if (stopped || !pid) return;
+    // Only a process known to be gone has ended, and its end is reported once the pane's session is known (S5b2-2d):
+    // until then the pid stays, and the next poll asks again.
+    if (await processState(pid) !== 'gone') return;
+    const info = await detectActiveSession(panePid);
+    if (stopped || currentPid !== pid || info.status === 'unknown') return;
+    currentPid = null;
+    onChange(info);
   };
 
   const handleSessionDirChange = () => {
