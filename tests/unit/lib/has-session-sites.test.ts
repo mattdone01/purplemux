@@ -21,6 +21,8 @@ const PLAIN_READERS: Record<string, { uses: number; onFalse: string }> = {
   'src/lib/providers/codex/model-observation.ts': { uses: 1, onFalse: 'runtime-unavailable' },
   'src/lib/reports-to.ts': { uses: 1, onFalse: 'a validation refusal' },
   'src/lib/scrum-master-access.ts': { uses: 1, onFalse: '403' },
+  // Not a use of hasSession: the module's promise kept in a variable, which the scanner cannot follow. Its one use is pushRemotePrompt.
+  'src/lib/workspace-prompt-refresh.ts': { uses: 1, onFalse: 'none' },
   'src/pages/api/git/sync.ts': { uses: 1, onFalse: '404' },
   'src/pages/api/layout/commit-diff.ts': { uses: 1, onFalse: '404' },
   'src/pages/api/layout/cwd.ts': { uses: 1, onFalse: '404' },
@@ -49,32 +51,11 @@ const parse = (name: string, code: string) =>
 
 const HAS_SESSION = new Set(['hasSession']);
 
-/**
- * Each destructure of `hasSession` in a module that loads `@/lib/tmux`: the scanner follows a module value only through
- * a name, so `const [{ hasSession }] = await Promise.all([import('@/lib/tmux'), ...])` is read here.
- */
-const destructures = (sf: ts.SourceFile): string[] => {
-  const found: string[] = [];
-  const visit = (node: ts.Node) => {
-    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
-      const key = node.propertyName ?? node.name;
-      if (ts.isIdentifier(key) && key.text === 'hasSession') {
-        found.push(`${sf.fileName}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} hasSession (destructured)`);
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
-};
-
-/** Each use of plain `hasSession` from `@/lib/tmux` in `sf`, as `<file>:<line> <what>`. */
+/** Each use of plain `hasSession` from `@/lib/tmux` in `sf`, or of the module where the scanner loses it, as `<file>:<line> <what>`. */
 const plainUsesOf = (sf: ts.SourceFile): string[] => {
   const b = bindings(sf, tmuxSpec(sf.fileName));
   if (b.modules.length === 0) return [];
-  // A module value that leaves a name (an argument of Promise.all) is read by `destructures`, not reported as a use.
-  const uses = memberUses(sf, b, HAS_SESSION).filter((use) => !use.endsWith('a tmux value that leaves a member access'));
-  return [...uses, ...destructures(sf)];
+  return memberUses(sf, b, HAS_SESSION);
 };
 
 const plainUses = (file: string): string[] => {

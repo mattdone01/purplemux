@@ -11,17 +11,14 @@ import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import { runGrokPreflight } from '@/lib/providers/grok/preflight';
 import {
   findGrokSessionById,
+  findGrokSessionByIdOrFail,
   findGrokSessionByPid,
   isValidGrokSessionId,
   type IGrokSessionRef,
 } from '@/lib/providers/grok/session-store';
-import {
-  getChildPids,
-  getProcessArgs,
-  getProcessCwd,
-  isProcessRunning,
-} from '@/lib/process-utils';
-import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
+import { getProcessCwd, processState } from '@/lib/process-utils';
+import { failureCode } from '@/lib/transcript-source';
+import { agentRunState, findAgentProcess, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 
 const PID_POLL_INTERVAL = 10_000;
 
@@ -46,6 +43,9 @@ const NOT_RUNNING: ISessionInfo = {
   cwd: null,
 };
 
+/** No grok was found and the pane's processes could not be read (S5b2-2d): never "not running" or "not installed". */
+const UNKNOWN: ISessionInfo = { ...NOT_RUNNING, status: 'unknown' };
+
 /** The binary is `grok`; the install also links it as `agent`. */
 const matchesGrokArgs = (args: string): boolean => /(^|\/|\s)(grok|agent)(\s|$)/.test(args);
 
@@ -53,24 +53,6 @@ export const extractGrokSessionId = (args: string): string | null =>
   args.match(SESSION_ARG_RE)?.[1]?.toLowerCase() ?? null;
 
 export const extractGrokCwd = (args: string): string | null => args.match(CWD_ARG_RE)?.[1] ?? null;
-
-const collectDescendants = async (panePid: number, preloaded?: number[]): Promise<number[]> => {
-  const direct = preloaded ?? await getChildPids(panePid);
-  if (direct.length === 0) return [];
-  const grand = (await Promise.all(direct.map(getChildPids))).flat();
-  return [...direct, ...grand];
-};
-
-const findGrokProcess = async (
-  pids: number[],
-): Promise<{ pid: number; cwd: string | null; args: string } | null> => {
-  for (const pid of pids) {
-    const args = await getProcessArgs(pid);
-    if (!args || !matchesGrokArgs(args)) continue;
-    return { pid, cwd: extractGrokCwd(args) ?? await getProcessCwd(pid), args };
-  }
-  return null;
-};
 
 const toSessionInfo = (
   found: { pid: number; cwd: string | null },
@@ -87,7 +69,7 @@ const toSessionInfo = (
 export const grokRunState = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<TAgentRunState> => agentRunState(await collectDescendants(panePid, preloadedChildPids), matchesGrokArgs);
+): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesGrokArgs);
 
 export const isGrokRunning = async (
   panePid: number,
@@ -118,16 +100,18 @@ export const detectActiveSession = async (
   preloadedChildPids?: number[],
   options: IAgentSessionDetectionOptions = {},
 ): Promise<ISessionInfo> => {
-  const all = await collectDescendants(panePid, preloadedChildPids);
-  if (all.length === 0) {
+  const processes = await paneProcesses(panePid, preloadedChildPids);
+  const match = await findAgentProcess(processes, matchesGrokArgs);
+  if (match === 'unknown') return UNKNOWN;
+  if (processes.pids.length === 0) {
     const { installed } = await runGrokPreflight();
     return installed
       ? NOT_RUNNING
       : { status: 'not-installed', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
 
-  const found = await findGrokProcess(all);
-  if (!found) return NOT_RUNNING;
+  if (!match) return NOT_RUNNING;
+  const found = { ...match, cwd: extractGrokCwd(match.args) ?? await getProcessCwd(match.pid) };
 
   const stub = (sessionId: string): IGrokSessionRef => ({
     sessionId,
@@ -141,12 +125,19 @@ export const detectActiveSession = async (
 
   const argSessionId = extractGrokSessionId(found.args);
   if (argSessionId) {
-    const ref = await findGrokSessionById(argSessionId);
-    return toSessionInfo(found, ref ?? stub(argSessionId));
+    // A store the side cannot read leaves the transcript `unread` (S5b2-2d), never a session without one.
+    try {
+      return toSessionInfo(found, await findGrokSessionByIdOrFail(argSessionId) ?? stub(argSessionId));
+    } catch (error) {
+      return { ...toSessionInfo(found, stub(argSessionId)), unread: failureCode(error) };
+    }
   }
 
   const byPid = await findGrokSessionByPid(found.pid, paneGrokHome(options.tmuxSession));
-  if (byPid) return toSessionInfo(found, byPid.ref ?? stub(byPid.sessionId));
+  if (byPid) {
+    const info = toSessionInfo(found, byPid.ref ?? (byPid.sessionId ? stub(byPid.sessionId) : null));
+    return byPid.unread === undefined ? info : { ...info, unread: byPid.unread };
+  }
 
   return toSessionInfo(found, null);
 };
@@ -169,64 +160,142 @@ export const watchSessions = (
   let stopped = false;
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
+  // The grok this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
+  let endUnreported = false;
+  // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
+  let unreadInfo: ISessionInfo | null = null;
+  // Polls and hooks in the order they came, and the latest one that answered: an earlier one that answers late never
+  // puts its session back (#197 r2 (4)).
+  let asked = 0;
+  let answered = 0;
+  // A lookup of this watch runs: no other one starts, so a store that hangs holds one at a time (#197 r2 (1)).
+  let looking = false;
+  // The latest hook whose transcript is still to look up.
+  let waiting: { info: ISessionInfo; ask: number } | null = null;
   const watchedSession = options?.tmuxSession;
 
-  const rememberInfo = (info: ISessionInfo) => {
+  const rememberInfo = (info: ISessionInfo, ask: number) => {
+    answered = ask;
     if (info.pid) currentPid = info.pid;
+    if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
+    unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
+  };
+
+  const settleHook = (info: ISessionInfo, ask: number) => {
+    if (stopped || ask < answered) return;
+    rememberInfo(info, ask);
+    onChange(info);
+  };
+
+  const lookUpWaiting = async () => {
+    if (looking) return;
+    looking = true;
+    try {
+      while (!stopped && waiting) {
+        const { sessionId } = waiting.info;
+        const found: Partial<ISessionInfo> = sessionId
+          ? await findGrokSessionByIdOrFail(sessionId).then(
+            (ref) => ({ jsonlPath: ref?.jsonlPath ?? null }),
+            (error: unknown) => ({ unread: failureCode(error) }),
+          )
+          : {};
+        // A later hook of the same session gets this answer too; one of another session is looked up next.
+        if (waiting.info.sessionId !== sessionId) continue;
+        const { info, ask } = waiting;
+        waiting = null;
+        settleHook({ ...info, ...found }, ask);
+      }
+    } finally {
+      looking = false;
+    }
   };
 
   // A hook lands before the transcript file exists, so the id it carries is
   // resolved to a path here rather than trusted to be complete.
-  const handleSessionInfo = async (tmuxSession: string, info: ISessionInfo) => {
+  const handleSessionInfo = (tmuxSession: string, info: ISessionInfo) => {
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
-    const jsonlPath = info.jsonlPath
-      ?? (info.sessionId ? await resolveGrokJsonlPath(info.sessionId) : null);
-    if (stopped) return;
-    const resolved: ISessionInfo = { ...info, jsonlPath };
-    rememberInfo(resolved);
-    onChange(resolved);
+    asked += 1;
+    if (info.jsonlPath || !info.sessionId) {
+      settleHook(info, asked);
+      return;
+    }
+    waiting = { info, ask: asked };
+    void lookUpWaiting();
   };
 
   if (watchedSession) grokHookEvents.on('session-info', handleSessionInfo);
 
+  const detect = () => detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
+
+  /** The session of the grok that runs: its first detection, its unread transcript again, or a session it had not yet. */
+  const look = async () => {
+    asked += 1;
+    const ask = asked;
+    const unread = unreadInfo;
+    if (!currentPid) {
+      const info = await detect();
+      if (stopped) return;
+      if (ask < answered) {
+        // A hook named the session meanwhile: only the process is news.
+        if (info.pid) currentPid = info.pid;
+        return;
+      }
+      const settlesEnd = endUnreported && info.status !== 'unknown';
+      rememberInfo(info, ask);
+      if (info.sessionId || settlesEnd) onChange(info);
+    } else if (unread?.sessionId) {
+      const ref = await findGrokSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
+      // Still unread, or a hook or another poll answered meanwhile.
+      if (stopped || ref === 'unread' || unreadInfo !== unread) return;
+      const info: ISessionInfo = { ...unread, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
+      delete info.unread;
+      rememberInfo(info, ask);
+      onChange(info);
+    } else if (!currentSessionId) {
+      const info = await detect();
+      if (stopped || ask < answered || info.sessionId === currentSessionId) return;
+      rememberInfo(info, ask);
+      onChange(info);
+    }
+  };
+
   const poll = async () => {
     if (stopped) return;
-    if (!currentPid) {
-      const info = await detectActiveSession(panePid, undefined, {
-        tmuxSession: watchedSession,
-      });
-      rememberInfo(info);
-      if (info.sessionId) onChange(info);
-      return;
-    }
-    if (!await isProcessRunning(currentPid)) {
-      if (stopped) return;
-      currentPid = null;
-      const info = await detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
-      rememberInfo(info);
-      onChange(info);
-      return;
-    }
-    if (!currentSessionId) {
-      const info = await detectActiveSession(panePid, undefined, {
-        tmuxSession: watchedSession,
-      });
-      if (info.sessionId !== currentSessionId) {
-        rememberInfo(info);
+    if (currentPid) {
+      // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
+      const state = await processState(currentPid);
+      if (stopped || state === 'unknown') return;
+      if (state === 'gone') {
+        currentPid = null;
+        endUnreported = true;
+        asked += 1;
+        const ask = asked;
+        const info = await detect();
+        if (stopped || ask < answered) return;
+        rememberInfo(info, ask);
         onChange(info);
+        return;
       }
     }
+    if (looking) return;
+    looking = true;
+    try {
+      await look();
+    } finally {
+      looking = false;
+    }
+    void lookUpWaiting();
   };
 
   const pollTimer = setInterval(poll, PID_POLL_INTERVAL);
 
   if (!options?.skipInitial) {
-    detectActiveSession(panePid, undefined, {
-      tmuxSession: watchedSession,
-    }).then((info) => {
-      if (stopped) return;
-      rememberInfo(info);
+    asked += 1;
+    const ask = asked;
+    detect().then((info) => {
+      if (stopped || ask < answered) return;
+      rememberInfo(info, ask);
       onChange(info);
     });
   }

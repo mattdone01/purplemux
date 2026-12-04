@@ -5,11 +5,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const processUtils = vi.hoisted(() => ({
-  getChildPids: vi.fn(),
+  readChildPids: vi.fn(),
   getProcessArgs: vi.fn(),
   getProcessCwd: vi.fn(),
   getProcessStartTimeMs: vi.fn(),
-  isProcessRunning: vi.fn(),
+  processState: vi.fn(),
 }));
 
 vi.mock('os', async (importOriginal) => {
@@ -67,7 +67,7 @@ describe('codex active session detection fallback', () => {
     const sessionId = '55555555-5555-4555-8555-555555555555';
     const jsonlPath = await writeCodexSession(mockHome.value, sessionId, cwd);
 
-    processUtils.getChildPids.mockResolvedValue([1234]);
+    processUtils.readChildPids.mockResolvedValue([1234]);
     processUtils.getProcessArgs.mockResolvedValue('codex');
     processUtils.getProcessCwd.mockResolvedValue(cwd);
     processUtils.getProcessStartTimeMs.mockResolvedValue(Date.now() - 10_000);

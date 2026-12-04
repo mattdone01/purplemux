@@ -28,10 +28,9 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/process-utils')>()),
-  getChildPids: vi.fn(async (pid: number) => (pid === 100 ? proc.children : [])),
+  readChildPids: vi.fn(async (pid: number) => (pid === 100 ? proc.children : [])),
   getProcessArgs: vi.fn(async (pid: number) => (proc.args.has(pid) ? proc.args.get(pid) : null)),
   getProcessCwd: vi.fn(async () => proc.cwd),
-  isProcessRunning: vi.fn(async () => true),
   processState: vi.fn(async () => proc.state),
 }));
 // `claude --version` never answers here: the install check falls to the known paths.
@@ -318,6 +317,17 @@ describe('the session scan (providers/session-scan)', () => {
 describe('the session-key resolver and the history route', () => {
   const claudeKey = `claude:global:${SESSION}`;
   const resolve = async (key = claudeKey) => (await import('@/lib/session-resolver')).resolveSessionKey(key);
+  const history = async (sessionKey: string) => {
+    const { default: handler } = await import('@/pages/api/timeline/history');
+    const sent: { code: number; body: unknown } = { code: 0, body: null };
+    const res = {
+      status: (code: number) => { sent.code = code; return res; },
+      json: (body: unknown) => { sent.body = body; return res; },
+      setHeader: () => res,
+    } as unknown as NextApiResponse;
+    await handler({ method: 'GET', query: { sessionKey } } as unknown as NextApiRequest, res);
+    return sent;
+  };
 
   it('finds a claude transcript through the agent side; an absent store or session is not found', async () => {
     expect(await resolve()).toEqual({ ok: false, error: 'session-not-found' });
@@ -347,19 +357,20 @@ describe('the session-key resolver and the history route', () => {
     expect(await resolve('grok:global:0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')).toMatchObject({ ok: false, error: 'session-unreadable' });
   });
 
+  it('a codex store the side cannot list is unreadable too, and 503 from the history route; an absent one is not found', async () => {
+    const key = 'codex:global:0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b';
+    expect(await resolve(key)).toMatchObject({ ok: false, error: 'session-not-found' });
+    await failOn('list', (dir) => dir.startsWith(path.join(mockHome.value, '.codex')));
+    expect(await resolve(key)).toEqual({ ok: false, error: 'session-unreadable', code: 'EACCES' });
+    expect(await history(key)).toEqual({ code: 503, body: { error: 'read-failed', code: 'EACCES' } });
+  });
+
   it('the history route answers an unreadable lookup with the timeline read failure (503), never 404', async () => {
     await writeFile(transcript(), '{}\n');
     await failOn('list', (dir) => dir === path.join(claudeDir(), 'projects'));
-    const { default: handler, resolveErrorStatus } = await import('@/pages/api/timeline/history');
+    const { resolveErrorStatus } = await import('@/pages/api/timeline/history');
     expect(resolveErrorStatus('session-unreadable')).toBe(503);
-    const sent: { code: number; body: unknown } = { code: 0, body: null };
-    const res = {
-      status: (code: number) => { sent.code = code; return res; },
-      json: (body: unknown) => { sent.body = body; return res; },
-      setHeader: () => res,
-    } as unknown as NextApiResponse;
-    await handler({ method: 'GET', query: { sessionKey: claudeKey } } as unknown as NextApiRequest, res);
-    expect(sent).toEqual({ code: 503, body: { error: 'read-failed', code: 'EACCES' } });
+    expect(await history(claudeKey)).toEqual({ code: 503, body: { error: 'read-failed', code: 'EACCES' } });
   });
 });
 
