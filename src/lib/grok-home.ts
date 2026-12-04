@@ -4,6 +4,7 @@ import { createLogger } from '@/lib/logger';
 import { GROK_HOME, GROK_HOOKS_DIRNAME, GROK_SESSIONS_DIRNAME } from '@/lib/providers/grok/paths';
 import { segment } from '@/lib/confine';
 import { agentHome } from '@/lib/homes';
+import { isAbsentPath } from '@/lib/path-validation';
 
 const log = createLogger('grok-home');
 
@@ -134,11 +135,6 @@ export const listGrokHomes = async (): Promise<string[]> => [
   ...(await listWorkspaceGrokHomes()),
 ];
 
-const isAbsent = (error: unknown): boolean => {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  return code === 'ENOENT' || code === 'ENOTDIR';
-};
-
 /**
  * Every workspace grok home, for an aggregate (S5b2-2d, as `listWorkspaceClaudeHomesOrFail`): an absent workspaces
  * folder, or a workspace with no grok home, has none; any other failure of the listing or of a home's stat rejects, so
@@ -150,7 +146,7 @@ export const listWorkspaceGrokHomesOrFail = async (): Promise<string[]> => {
   try {
     entries = await files.list(WORKSPACES_DIR);
   } catch (error) {
-    if (isAbsent(error)) return [];
+    if (isAbsentPath(error)) return [];
     throw error;
   }
   const homes = await Promise.all(
@@ -159,7 +155,7 @@ export const listWorkspaceGrokHomesOrFail = async (): Promise<string[]> => {
       .map((entry) => {
         const home = path.join(WORKSPACES_DIR, entry.name, 'grok-home');
         return files.stat(home).then(() => home, (error: unknown) => {
-          if (isAbsent(error)) return null;
+          if (isAbsentPath(error)) return null;
           throw error;
         });
       }),

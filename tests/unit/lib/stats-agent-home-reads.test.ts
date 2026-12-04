@@ -105,6 +105,21 @@ describe('the facets (facets-parser)', () => {
     expect((await parse()).map((entry) => entry.sessionId)).toEqual(['s-1']);
   });
 
+  it('drops a facet whose read finds it gone (ENOENT before the pin): absent, never unreadable', async () => {
+    await writeFile(path.join(facetsDir(), 's-1.json'), facet('s-1'));
+    await writeFile(path.join(facetsDir(), 's-2.json'), facet('s-2'));
+    await failOn('tail', path.join(facetsDir(), 's-2.json'), 'ENOENT');
+    expect((await parse()).map((entry) => entry.sessionId)).toEqual(['s-1']);
+  });
+
+  it('skips a folder named *.json, as the fs read did, and reads the facets beside it', async () => {
+    await writeFile(path.join(facetsDir(), 's-1.json'), facet('s-1'));
+    await fs.mkdir(path.join(facetsDir(), 'dir.json'));
+    const tail = vi.spyOn(await sideFiles(), 'tail');
+    expect((await parse()).map((entry) => entry.sessionId)).toEqual(['s-1']);
+    expect(tail.mock.calls.map(([file]) => file)).toEqual([path.join(facetsDir(), 's-1.json')]);
+  });
+
   it('skips a facet that does not parse, and reads no bytes of one outside the period', async () => {
     await writeFile(path.join(facetsDir(), 's-1.json'), facet('s-1'));
     await writeFile(path.join(facetsDir(), 'bad.json'), '{ not json');

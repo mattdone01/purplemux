@@ -57,6 +57,8 @@ const readFacet = async (file: string, period: TPeriod): Promise<TTranscriptRead
     return { kind: 'unreadable', code: typeof code === 'string' && code !== '' ? code : 'unreadable' };
   }
   if (stat === null) return { kind: 'absent' };
+  // A folder (or another non-file) named *.json is no facet: skipped, as the fs read skipped it (#177 r1).
+  if (stat.kind !== 'file') return { kind: 'read', value: null };
   if (!isWithinPeriod(new Date(stat.mtimeMs), period)) return { kind: 'read', value: null };
 
   const read = await readTranscript(agentFileSource(filePath, { home: true }), transcriptText);
