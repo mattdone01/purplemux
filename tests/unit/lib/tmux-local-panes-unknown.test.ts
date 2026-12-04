@@ -74,3 +74,18 @@ describe('paneUnread', () => {
     expect(paneUnread(scan(['pt-r']), { sessionName: 'pt-r', host: 'host-b' })).toBe(false);
   });
 });
+
+describe('the word for this host when tmux gives no list (#202 r1 (6))', () => {
+  it('not installed after ENOENT; did not answer once tmux ran again, also for an empty list', async () => {
+    const { unanswered } = await import('@/lib/unanswered-side');
+    const answers: Array<() => Promise<{ stdout: string; stderr: string }>> = [
+      async () => { throw Object.assign(new Error('spawn tmux ENOENT'), { code: 'ENOENT' }); },
+      async () => ({ stdout: '', stderr: '' }),
+    ];
+    sideThat(async () => answers.shift()!(), 'local');
+    expect(await listSessions()).toBeNull();
+    expect(unanswered()).toBe('tmux is not installed');
+    expect(await listSessions()).toBeNull();
+    expect(unanswered()).toBe('tmux did not answer');
+  });
+});

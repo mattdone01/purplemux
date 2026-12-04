@@ -74,6 +74,8 @@ const tmux = {
   stallSilent: false,
   silentOnce: false,
   missing: false,
+  /** The failure of a create that stalls: a timeout, in the form the side gives. */
+  stallError: (): Error => failed('ETIMEDOUT', '', { killed: true, signal: 'SIGTERM' }),
 };
 const exec = async (request: IAgentExecRequest) => {
   if (request.file !== 'tmux' || tmux.missing) throw failed('ENOENT');
@@ -92,7 +94,7 @@ const exec = async (request: IAgentExecRequest) => {
       tmux.stall.set(after('-s'), stalls - 1);
       if (tmux.stallStarts) tmux.live.add(after('-s'));
       tmux.silentOnce = tmux.stallSilent;
-      throw timedOut();
+      throw tmux.stallError();
     }
     tmux.live.add(after('-s'));
     return { stdout: '', stderr: '' };
@@ -136,7 +138,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   warnings.length = 0;
   resetGlobals();
-  Object.assign(tmux, { live: new Set<string>(), silent: false, calls: [], stall: new Map(), stallStarts: false, stallSilent: false, silentOnce: false, missing: false });
+  Object.assign(tmux, { live: new Set<string>(), silent: false, calls: [], stall: new Map(), stallStarts: false, stallSilent: false, silentOnce: false, missing: false, stallError: () => failed('ETIMEDOUT', '', { killed: true, signal: 'SIGTERM' }) });
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-boot-tmux-'));
   await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
   await fs.writeFile(path.join(mockHome.value, '.purplemux', 'workspaces.json'), JSON.stringify({
@@ -243,8 +245,12 @@ describe('a create that times out at the boot', () => {
     expect(created().filter((name) => name === session('t1'))).toHaveLength(3);
   });
 
-  it('it made the session: a success, made once and resumed once, with no warning', async () => {
-    Object.assign(tmux, { stallStarts: true });
+  it.each([
+    ["the local side's ETIMEDOUT", () => failed('ETIMEDOUT', '', { killed: true, signal: 'SIGTERM' })],
+    ["Node's kill", () => failed(null as unknown as string, '', { killed: true, signal: 'SIGTERM' })],
+    ["the runner's result timeout", () => failed('ETIMEDOUT')],
+  ])('it made the session (%s): a success, made once and resumed once, with no warning', async (_name, stallError) => {
+    Object.assign(tmux, { stallStarts: true, stallError });
     tmux.stall.set(session('t1'), 1);
     await boot();
     expect(resumed()).toEqual(TABS.map(session));
@@ -259,5 +265,14 @@ describe('a create that times out at the boot', () => {
     expect(warnings.some((line) => line.includes(`the create of ${session('t1')} timed out, and tmux did not answer after it`))).toBe(true);
     expect(created().filter((name) => name === session('t1'))).toHaveLength(1);
     expect(resumed()).toEqual(TABS.map(session));
+  });
+});
+
+describe('createSession, on this host', () => {
+  it('a failure that is no timeout stays a failure, even when the session is there after it', async () => {
+    Object.assign(tmux, { stallStarts: true, stallError: () => failed(1, 'some tmux error\n') });
+    tmux.stall.set(session('t9'), 1);
+    const { createSession } = await import('@/lib/tmux');
+    await expect(createSession(session('t9'), 80, 24)).rejects.toMatchObject({ stderr: 'some tmux error\n' });
   });
 });
