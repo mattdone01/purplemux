@@ -15,6 +15,7 @@ import { withSendProofGate } from '@/lib/send-proof-gate';
 import { withSessionCreateGate } from '@/lib/session-create-gate';
 import { agentLaunchConfigFromOptions, agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import type { IAgentLaunchOptions, ITab } from '@/types/terminal';
+import { unansweredSide } from '@/lib/unanswered-side';
 
 const log = createLogger('auto-resume');
 
@@ -271,10 +272,10 @@ const readAndCreate = async (mine: IAutoResumeTarget[]): Promise<IPassRead> => {
       unknownChain().pending.delete(target.tabId);
       continue;
     }
-    // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
+    // An unknown presence (the agent side or tmux did not answer) is no proof the session is gone: no second session, and no
     // resume keys into a pane this pass cannot see (S5d r1 gate).
     if (presence === 'unknown') {
-      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
+      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (${unansweredSide()} did not answer)`);
       read.unknown.push(target);
       continue;
     }
@@ -351,7 +352,7 @@ const runUnknownChain = async (chain: IUnknownChain, deps: IUnknownRetryDeps): P
       const left = [...chain.pending.values()];
       chain.gaveUp.push(...left);
       chain.pending.clear();
-      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} still unknown`);
+      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} still unknown (${unansweredSide()} did not answer)`);
     }
   }
 };

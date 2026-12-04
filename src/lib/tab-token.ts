@@ -6,6 +6,7 @@ import { createLogger } from '@/lib/logger';
 import { emitTabClosed, onTabClosed, readLiveTabs, type ILiveTab } from '@/lib/tab-lifecycle';
 import type { TTabTokenOrigin } from '@/types/identity';
 import { serverHome } from '@/lib/homes';
+import { unansweredSide } from '@/lib/unanswered-side';
 
 const log = createLogger('tab-token');
 
@@ -387,7 +388,7 @@ export const initTabTokens = async (): Promise<void> => {
     // An unknown list reads every running session as gone: the token of a running tab that no readable layout names
     // would be removed and its tab closed. Nothing is swept on it.
     if (sessions === null) {
-      log.warn('boot tab-token sweep skipped: the session list is unknown (the agent side did not answer)');
+      log.warn(`boot tab-token sweep skipped: the session list is unknown (${unansweredSide()} did not answer)`);
       return;
     }
     await sweepTabTokens(live.tabs, new Set(sessions), live.uncertainWorkspaceIds);

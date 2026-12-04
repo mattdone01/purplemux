@@ -10,7 +10,7 @@ export type TConnectionStatus =
 export type TDisconnectReason = 'max-connections' | 'pty-error' | 'session-not-found' | 'reconnect-exhausted' | null;
 
 /** Why a run of lost attaches (4001 with no frame between) goes on: the served reason, through the hook's label map. */
-export type TLostAttachReason = 'runner-unavailable' | 'remote-unreachable' | 'attach-lost' | 'unknown';
+export type TLostAttachReason = 'runner-unavailable' | 'tmux-unanswered' | 'remote-unreachable' | 'attach-lost' | 'unknown';
 
 export type TPanelType = 'terminal' | 'claude-code' | 'codex-cli' | 'grok-cli' | 'agent-sessions' | 'web-browser' | 'diff';
 /** A claude-code tab's fixed tool configuration (ADR-0040). */

@@ -1,4 +1,5 @@
 import { AGENT_HOME_CWD, agentSide, isAgentSideDown, readAgentProc } from '@/lib/agent-side';
+import { unansweredSide } from '@/lib/unanswered-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -32,6 +33,7 @@ import {
   describeRemoteFailure,
   isSshFailure,
   isTmuxAbsence,
+  isTmuxServerExit,
   remoteKillIfTagged,
   parseRemoteReap,
   reapCommand,
@@ -95,29 +97,49 @@ const runTmux = async (sessionName: string, args: string[]): Promise<{ stdout: s
   return execFile('tmux', ['-L', TMUX_SOCKET, ...args], { timeout: CMD_TIMEOUT });
 };
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** How often `askLocalTmux` asks again when the tmux server ended during the call, and the wait before each. */
+export const TMUX_ASK_AGAIN = 3;
+export const TMUX_ASK_AGAIN_MS = 50;
+
 /**
- * This server's `pt-` sessions, or null when the list is unknown (the S5d r1 gate before service-user mode): no agent
- * side took the call, or through the runner a failure that is not tmux's own "no server". tmux's own absence is an
- * empty list. A local call keeps its old answer, an empty list on any failure, as `sessionPresence` does. A caller
- * that would create, adopt, revoke or close on the list does nothing on null.
+ * One read of this host's tmux: its output, or why there is none. One rule for every side (later_local_presence_unknown):
+ * only tmux's own word is `absent` (no such session, no server). A timeout, a full runner, no agent side, a socket folder
+ * that refuses, or a tmux that does not start is `unknown`. A server that ended during the call is asked again, because
+ * the next call tells; when that stays the answer, it is `unknown`.
+ */
+const askLocalTmux = async (args: string[]): Promise<{ stdout: string } | 'absent' | 'unknown'> => {
+  for (let asked = 0; ; asked++) {
+    try {
+      const { stdout } = await execFile('tmux', ['-L', TMUX_SOCKET, ...args], { timeout: CMD_TIMEOUT });
+      return { stdout };
+    } catch (err) {
+      if (isTmuxAbsence(err)) return 'absent';
+      if (!isTmuxServerExit(err) || asked >= TMUX_ASK_AGAIN) return 'unknown';
+    }
+    await sleep(TMUX_ASK_AGAIN_MS);
+  }
+};
+
+const localPresence = async (target: string): Promise<TSessionPresence> => {
+  const read = await askLocalTmux(['has-session', '-t', target]);
+  return typeof read === 'string' ? read : 'present';
+};
+
+/**
+ * This server's `pt-` sessions, or null when the list is unknown (`askLocalTmux`). tmux's own "no server" is an empty
+ * list. A caller that would create, adopt, revoke or close on the list does nothing on null.
  */
 export const listSessions = async (): Promise<string[] | null> => {
-  try {
-    const { stdout } = await execFile(
-      'tmux',
-      ['-L', TMUX_SOCKET, 'ls', '-F', '#{session_name}'],
-      { timeout: CMD_TIMEOUT },
-    );
-    return stdout
-      .trim()
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((name) => name.startsWith('pt-'));
-  } catch (err) {
-    if (isAgentSideDown(err)) return null;
-    if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? [] : null;
-    return [];
-  }
+  const read = await askLocalTmux(['ls', '-F', '#{session_name}']);
+  if (read === 'unknown') return null;
+  if (read === 'absent') return [];
+  return read.stdout
+    .trim()
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((name) => name.startsWith('pt-'));
 };
 
 /**
@@ -393,10 +415,6 @@ const createRemoteSession = async (
   return { cwdFallback };
 };
 
-/** True when the local tmux server has this session; false when it has not or does not answer. */
-const localSessionExists = async (name: string): Promise<boolean> =>
-  execFile('tmux', ['-L', TMUX_SOCKET, 'has-session', '-t', `=${name}`], { timeout: CMD_TIMEOUT }).then(() => true, () => false);
-
 export const createSession = async (
   name: string,
   cols: number,
@@ -437,18 +455,17 @@ export const createSession = async (
     );
   } catch (err) {
     // The call can fail after the pane started (a timeout, a lost answer): then the pane's loader reads and removes
-    // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5). A name that already existed
-    // (tmux: "duplicate session") started no pane of this call, so its file goes too (S2 r2).
+    // the file, so it stays. Only a session that tmux says is not there loses its file (S2 r1 F5); an unknown one may
+    // still start, and the age sweep takes a file that nothing read. A name that already existed (tmux: "duplicate
+    // session") started no pane of this call, so its file goes too (S2 r2).
     const duplicate = /duplicate session/.test(String((err as { stderr?: unknown }).stderr ?? (err as Error).message ?? ''));
-    if (envFile && (duplicate || !(await localSessionExists(name)))) await agentSide().files.rm(envFile, { force: true }).catch(() => {});
+    if (envFile && (duplicate || (await localPresence(`=${name}`)) === 'absent')) await agentSide().files.rm(envFile, { force: true }).catch(() => {});
     throw err;
   }
   await applyConfig();
   log.debug(`tmux session created: ${name} (cols: ${cols}, rows: ${rows})`);
   return { cwdFallback: false };
 };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface IKillSessionOptions {
   /** The tab the session belongs to: its processes are reaped first (ADR-0016, story 16). */
@@ -646,28 +663,15 @@ export const hasSession = async (name: string): Promise<boolean> => {
 export type TSessionPresence = 'present' | 'absent' | 'unknown';
 
 /**
- * Whether a session exists, with a third answer for a remote host that did not
- * say (ADR-0022, review r1 B1/B2): only tmux's own "no such session" or "no
- * server" is absence; ssh failing or timing out is `unknown`. A local session
- * keeps `hasSession`'s answer, except that a call no agent side could take (no
- * runner connected, or its connection ended: S5d) is `unknown`, and that through
- * the runner only tmux's own word is absence, as on a remote host (S5d r1 F1).
- * So a terminal retries (4001) and never reads a runner fault as a closed tab.
+ * Whether a session exists, with a third answer for a tmux that did not say
+ * (ADR-0022, review r1 B1/B2): only tmux's own "no such session" or "no server"
+ * is absence, on a remote host and on this one (`askLocalTmux`), with a runner or
+ * without. ssh, the runner or tmux failing or timing out is `unknown`. So a
+ * terminal retries (4001) and never reads such a fault as a closed tab.
  */
 export const sessionPresence = async (name: string, opts: ISessionPresenceOptions = {}): Promise<TSessionPresence> => {
   const host = await sessionHostOf(name);
-  if (!host) {
-    try {
-      await runTmux(name, ['has-session', '-t', name]);
-      return 'present';
-    } catch (err) {
-      if (isAgentSideDown(err)) return 'unknown';
-      // Through the runner, only tmux's own word is absence: a timeout or a full connection (EAGAIN) is not (S5d r1 F1).
-      if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? 'absent' : 'unknown';
-      return 'absent';
-    }
-  }
-  return remoteSessionPresence(host, name, opts.reuseHostUnknown === true);
+  return host ? remoteSessionPresence(host, name, opts.reuseHostUnknown === true) : localPresence(name);
 };
 
 export interface ISessionPresenceOptions {
@@ -792,7 +796,7 @@ export const hasSessionOrUnreachable = async (name: string): Promise<boolean> =>
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
     const host = await sessionHostOf(name);
-    if (!host) throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host`);
+    if (!host) throw new RemoteHostError('unknown', `${unansweredSide()} did not answer; ${name} may still run on this host`);
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';
@@ -972,7 +976,7 @@ export const assertLocalSessionsKnown = async (sessionNames: readonly string[]):
   for (const name of sessionNames) {
     if (await sessionHostOf(name)) continue;
     if ((await sessionPresence(name)) === 'unknown') {
-      throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host; nothing was closed`, true);
+      throw new RemoteHostError('unknown', `${unansweredSide()} did not answer; ${name} may still run on this host; nothing was closed`, true);
     }
   }
 };
@@ -984,7 +988,7 @@ export const scanSessions = async (): Promise<void> => {
   await cleanDeadSessions();
   const sessions = await listSessions();
   if (sessions === null) {
-    log.warn('tmux session scan: the session list is unknown (the agent side did not answer)');
+    log.warn(`tmux session scan: the session list is unknown (${unansweredSide()} did not answer)`);
     return;
   }
   for (const name of sessions) log.debug(`existing tmux session found: ${name}`);
@@ -1127,24 +1131,11 @@ const parsePanes = (stdout: string, host?: string): Map<string, IPaneInfo> => {
   return result;
 };
 
-/**
- * This host's panes; null when the list is unknown (S5d r1 gate): no agent side took the call, or, through the runner,
- * a failure that is not tmux's own word that there is no server (a timeout, a full runner connection). The local side
- * keeps its answer: an empty map on any failure.
- */
+/** This host's panes; null when the list is unknown (`askLocalTmux`). tmux's own "no server" is an empty map. */
 const localPanes = async (): Promise<Map<string, IPaneInfo> | null> => {
-  try {
-    const { stdout } = await execFile(
-      'tmux',
-      ['-L', TMUX_SOCKET, 'list-panes', '-a', '-F', ALL_PANES_FORMAT],
-      { timeout: CMD_TIMEOUT },
-    );
-    return parsePanes(stdout);
-  } catch (err) {
-    if (isAgentSideDown(err)) return null;
-    if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? new Map() : null;
-    return new Map();
-  }
+  const read = await askLocalTmux(['list-panes', '-a', '-F', ALL_PANES_FORMAT]);
+  if (read === 'unknown') return null;
+  return read === 'absent' ? new Map() : parsePanes(read.stdout);
 };
 
 /** After a host fails to answer a pane scan, the scans skip it this long (review r1 nit 2). */

@@ -359,10 +359,12 @@ describe('tab send exit codes match the labels of a caller that retries (mainten
 
 describe('remote-host-unreachable names the side that did not answer (#152 r1 (5))', () => {
   it.each([
-    ['a session with no host: this host\'s agent side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh'],
-    ['a remote host: ssh', 'host-b', 'the remote host did not answer over ssh — retry, bounded, once it answers', 'agent side'],
-  ])('%s', async (_name, host, hint, absent) => {
-    reply = json(503, { error: 'not answered', code: 'remote-host-unreachable', host });
+    ['a session with no host: this host\'s agent side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh', 'the agent side did not answer; pt-x may still run on this host'],
+    ['a session with no host, and a server that runs tmux itself', 'unknown', "this host's tmux did not answer — retry, bounded, once it answers", 'agent side', 'tmux did not answer; pt-x may still run on this host'],
+    ['a session with no host, and no text that names the side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh', undefined],
+    ['a remote host: ssh', 'host-b', 'the remote host did not answer over ssh — retry, bounded, once it answers', 'agent side', 'not answered'],
+  ])('%s', async (_name, host, hint, absent, error) => {
+    reply = json(503, { error, code: 'remote-host-unreachable', host });
     const { code, stderr } = await cli(['tab', 'send', '-w', 'WS', 'tab-x', 'hi']);
     expect(code).toBe(6);
     expect(stderr).toContain(`remote-host-unreachable (${hint})`);

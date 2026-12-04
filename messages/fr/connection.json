@@ -2,6 +2,7 @@
   "connecting": "Connexion en cours...",
   "reconnecting": "Reconnexion... ({count}/{max})",
   "lostAttachRunner": "Le runner de l'agent n'est pas disponible. Nouvel essai...",
+  "lostAttachTmux": "tmux ne répond pas sur cet hôte. Nouvel essai...",
   "lostAttachRemote": "L'hôte distant ne répond pas. Nouvel essai...",
   "lostAttachSession": "Le terminal a perdu sa connexion à la session. Nouvel essai...",
   "lostAttachUnknown": "Reconnexion... La cause n'est pas connue.",

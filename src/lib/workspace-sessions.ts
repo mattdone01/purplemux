@@ -1,5 +1,6 @@
 import { workspaceIdFromSessionName } from '@/lib/workspace-home';
 import type { IReapResult } from '@/lib/tab-reaper';
+import { unansweredSide } from '@/lib/unanswered-side';
 
 // The tmux sessions a workspace's name still marks (G3, fault d). A workspace delete closes the tabs its layout
 // lists; a session no tab of that layout held is closed here too, by name, through the tab reaper. Measured 3 Dec:
@@ -48,7 +49,7 @@ export const closeWorkspaceSessions = async (
   const listed = await deps.listSessions();
   if (listed === null) {
     // Nothing is closed on a guess; the delete has closed the layout's tabs, and the failure is reported.
-    return [{ session: null, tabId: null, outcome: 'failed', error: 'the session list is unknown (the agent side did not answer); no session of this workspace was closed' }];
+    return [{ session: null, tabId: null, outcome: 'failed', error: `the session list is unknown (${unansweredSide()} did not answer); no session of this workspace was closed` }];
   }
   for (const session of sessionsOfWorkspace(listed, workspaceId)) {
     if (skip.has(session)) continue;

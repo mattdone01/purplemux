@@ -254,7 +254,7 @@ describe('Mission Control runtime discovery', () => {
 
     it('the paste-time view of a local tab is unknown, never not live; a known list without the pane is not live', async () => {
       mocks.getAllPanesInfo.mockImplementation(async () => unknownScan());
-      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'unknown', reason: "this host's pane list is unknown (the agent side did not answer)" });
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'unknown', reason: "this host's pane list is unknown (tmux did not answer)" });
       expect(await resolveMissionTargetIdentity('ws-one', 'orch')).toBeNull();
       mocks.getAllPanesInfo.mockImplementation(async () => Object.assign(new Map(), { answeredRemoteHosts: new Set<string>() }));
       expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'not-live' });

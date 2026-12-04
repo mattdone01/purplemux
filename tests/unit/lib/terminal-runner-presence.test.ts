@@ -6,7 +6,7 @@ import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentPty, IAgentPtyRequest, IAgentSide } from '@/lib/agent-side/types';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
-import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON } from '@/lib/terminal-protocol';
+import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON, TMUX_UNANSWERED_REASON } from '@/lib/terminal-protocol';
 
 // S5d review r1 F1: through the runner, a fault of the connection (ETIMEDOUT, EAGAIN) is no proof that a session is
 // gone. The attach that ends then closes 4001 (the client retries), never 1000 (the client closes the tab, and the tab
@@ -58,10 +58,10 @@ const failure = (code: string | number, stderr = '') => Object.assign(new Error(
 
 afterEach(() => setAgentSide(LOCAL_AGENT_SIDE));
 
-describe('an attach through the runner ends (S5d r1 F1)', () => {
+describe.each(['runner', 'local'] as const)('an attach ends (S5d r1 F1; %s side: later_local_presence_unknown)', (kind) => {
   it.each([['ETIMEDOUT'], ['EAGAIN'], ['ERUNNERLOST']])('has-session fails %s: 4001, never 1000', async (code) => {
     const state = { hasSession: async () => {} };
-    const { side, end } = runnerSide(state);
+    const { side, end } = runnerSide(state, kind);
     setAgentSide(side);
     const ws = await connect();
     expect(ws.close).not.toHaveBeenCalled();
@@ -74,7 +74,7 @@ describe('an attach through the runner ends (S5d r1 F1)', () => {
 
   it('tmux itself says the session is gone: 1000', async () => {
     const state = { hasSession: async () => {} };
-    const { side, end } = runnerSide(state);
+    const { side, end } = runnerSide(state, kind);
     setAgentSide(side);
     const ws = await connect();
     state.hasSession = async () => { throw failure(1, `can't find session: ${SESSION}\n`); };
@@ -87,14 +87,19 @@ describe('an attach through the runner ends (S5d r1 F1)', () => {
 // later_runner_down_ui (#183 r1 (2)): the client counts a run of lost attaches from open to 4001 with no frame between,
 // and the first frame ends the run. So an attach that no runner answers closes 4001 with the runner reason and sends no
 // stdout frame before it, and an attach that holds sends none of its own before the pane writes.
-describe('no runner answers at the attach (later_runner_down_ui)', () => {
-  it.each([['ETIMEDOUT'], ['ERUNNERLOST']])('has-session fails %s: 4001 with the runner reason, no stdout frame, no attach', async (code) => {
+describe('no answer at the attach (later_runner_down_ui, later_local_presence_unknown)', () => {
+  it.each([
+    ['runner', 'ETIMEDOUT', RUNNER_UNAVAILABLE_REASON],
+    ['runner', 'ERUNNERLOST', RUNNER_UNAVAILABLE_REASON],
+    ['local', 'ETIMEDOUT', TMUX_UNANSWERED_REASON],
+    ['local', 'ENOENT', TMUX_UNANSWERED_REASON],
+  ] as const)('%s side, has-session fails %s: 4001 with its reason, no stdout frame, no attach', async (kind, code, reason) => {
     const ptys: IAgentPtyRequest[] = [];
-    setAgentSide(runnerSide({ hasSession: async () => { throw failure(code); } }, 'runner', ptys).side);
+    setAgentSide(runnerSide({ hasSession: async () => { throw failure(code); } }, kind, ptys).side);
     const ws = await connect();
     await settle();
     expect(ws.close).toHaveBeenCalledTimes(1);
-    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON);
+    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, reason);
     expect(stdoutFrames(ws)).toEqual([]);
     expect(ptys).toEqual([]);
   });

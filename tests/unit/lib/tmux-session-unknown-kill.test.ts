@@ -4,7 +4,8 @@ import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
 import { RemoteHostError } from '@/lib/remote-host';
 import { assertLocalSessionsKnown, hasSession, hasSessionOrUnreachable, killSession } from '@/lib/tmux';
 
-// The S5d r1 gate, part 2: through the runner, a has-session that fails without tmux's own word is unknown. hasSession
+// The S5d r1 gate, part 2, and later_local_presence_unknown: a has-session that fails without tmux's own word is
+// unknown, through the runner and without one (the text names the side that did not answer). hasSession
 // stays a boolean (false: not usable now); a close never treats an unknown session as gone (consult ruling 2K).
 
 const LOCAL = 'pt-s5d-gate-kill';
@@ -12,7 +13,7 @@ const coded = (code: string | number, stderr = '') => Object.assign(new Error(`f
 const absent = () => coded(1, `can't find session: ${LOCAL}\n`);
 
 /** A fake agent side: each has-session answers from `presence` in turn (the last one repeats); other calls succeed. */
-const sideWith = (presence: Array<'present' | 'absent' | 'timeout'>, kind: 'runner' | 'local' = 'runner') => {
+const sideWith = (presence: Array<'present' | 'absent' | 'timeout'>, kind: 'runner' | 'local') => {
   const calls: string[][] = [];
   let next = 0;
   const side = {
@@ -33,33 +34,29 @@ const sideWith = (presence: Array<'present' | 'absent' | 'timeout'>, kind: 'runn
 
 afterEach(() => { setAgentSide(null); });
 
-describe('hasSession and hasSessionOrUnreachable of a local session through the runner', () => {
-  it('a timeout is false for hasSession, and a thrown RemoteHostError naming the agent side for the unknown-aware form', async () => {
-    sideWith(['timeout']);
+const SIDES = [['runner', 'the agent side'], ['local', 'tmux']] as const;
+
+describe.each(SIDES)('hasSession and hasSessionOrUnreachable of a local session (%s side)', (kind, who) => {
+  it('a timeout is false for hasSession, and a thrown RemoteHostError naming the side for the unknown-aware form', async () => {
+    sideWith(['timeout'], kind);
     expect(await hasSession(LOCAL)).toBe(false);
     const err = await hasSessionOrUnreachable(LOCAL).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(RemoteHostError);
-    expect((err as Error).message).toBe(`the agent side did not answer; ${LOCAL} may still run on this host`);
+    expect((err as Error).message).toBe(`${who} did not answer; ${LOCAL} may still run on this host`);
     expect((err as Error).message).not.toContain('ssh');
-  });
-
-  it('a local-side failure that is not absence is still false, and still absent for the unknown-aware form', async () => {
-    sideWith(['timeout'], 'local');
-    expect(await hasSession(LOCAL)).toBe(false);
-    expect(await hasSessionOrUnreachable(LOCAL)).toBe(false);
   });
 });
 
-describe('killSession of a local session whose presence is unknown', () => {
+describe.each(SIDES)('killSession of a local session whose presence is unknown (%s side)', (kind) => {
   it.each([[{}], [{ tabId: 'tab-s5d-gate' }]])('unknown at entry throws, with no kill-session and no reap (%o)', async (opts) => {
-    const side = sideWith(['timeout']);
+    const side = sideWith(['timeout'], kind);
     await expect(killSession(LOCAL, opts)).rejects.toMatchObject({ name: 'RemoteHostError', nothingClosed: true });
     expect(side.kills()).toBe(0);
     expect(side.calls).toHaveLength(1);
   });
 
   it('unknown after the kill throws, never "done"', async () => {
-    const side = sideWith(['present', 'timeout']);
+    const side = sideWith(['present', 'timeout'], kind);
     await expect(killSession(LOCAL)).rejects.toMatchObject({ name: 'RemoteHostError', nothingClosed: false });
     expect(side.kills()).toBe(1);
   });
@@ -68,7 +65,7 @@ describe('killSession of a local session whose presence is unknown', () => {
     vi.useFakeTimers();
     try {
       // Entry, five SIGTERM-loop reads that find the session, then the SIGKILL loop's first read times out.
-      const side = sideWith(['present', 'present', 'present', 'present', 'present', 'present', 'timeout']);
+      const side = sideWith(['present', 'present', 'present', 'present', 'present', 'present', 'timeout'], kind);
       const closing = killSession(LOCAL);
       const outcome = closing.then(() => 'done', (err: unknown) => err);
       await vi.runAllTimersAsync();
@@ -81,35 +78,35 @@ describe('killSession of a local session whose presence is unknown', () => {
   });
 
   it('a session gone after the kill is done, as before', async () => {
-    const side = sideWith(['present', 'absent']);
+    const side = sideWith(['present', 'absent'], kind);
     await expect(killSession(LOCAL)).resolves.toBeNull();
     expect(side.kills()).toBe(1);
   });
 
   it('a session absent at entry (tmux says so) and no tab id: nothing to do, as before', async () => {
-    const side = sideWith(['absent']);
+    const side = sideWith(['absent'], kind);
     await expect(killSession(LOCAL)).resolves.toBeNull();
     expect(side.kills()).toBe(0);
   });
 });
 
-describe('assertLocalSessionsKnown (#152 r1 (4))', () => {
+describe.each(SIDES)('assertLocalSessionsKnown (#152 r1 (4), %s side)', (kind, who) => {
   it('passes when every local session answers, present or absent', async () => {
-    const side = sideWith(['present', 'absent']);
+    const side = sideWith(['present', 'absent'], kind);
     await expect(assertLocalSessionsKnown([LOCAL, `${LOCAL}-2`])).resolves.toBeUndefined();
     expect(side.kills()).toBe(0);
   });
 
   it('one unknown refuses with nothingClosed, before any kill', async () => {
-    const side = sideWith(['present', 'timeout']);
+    const side = sideWith(['present', 'timeout'], kind);
     const err = await assertLocalSessionsKnown([LOCAL, `${LOCAL}-2`]).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(RemoteHostError);
-    expect(err).toMatchObject({ host: 'unknown', nothingClosed: true, message: `the agent side did not answer; ${LOCAL}-2 may still run on this host; nothing was closed` });
+    expect(err).toMatchObject({ host: 'unknown', nothingClosed: true, message: `${who} did not answer; ${LOCAL}-2 may still run on this host; nothing was closed` });
     expect(side.kills()).toBe(0);
   });
 
   it('no sessions: nothing to ask', async () => {
-    const side = sideWith(['timeout']);
+    const side = sideWith(['timeout'], kind);
     await expect(assertLocalSessionsKnown([])).resolves.toBeUndefined();
     expect(side.calls).toEqual([]);
   });

@@ -333,9 +333,11 @@ const hintFor = (code, detail) => {
   if (code === 'submit-unconfirmed' && detail?.typed === false) {
     return 'nothing was typed: the server holds no status for the tab to prove a turn against; inspect the tab';
   }
-  // A session with no host is this host's: its agent side did not answer, not a remote host over ssh (#152 r1 (5)).
+  // A session with no host is this host's: its agent side or its tmux did not answer, not a remote host over ssh
+  // (#152 r1 (5)). The served error names tmux when the server runs it itself.
   if (code === 'remote-host-unreachable' && detail?.host === 'unknown') {
-    return "this host's agent side did not answer — retry, bounded, once it answers";
+    const who = String(detail.error ?? '').startsWith('tmux did not answer') ? 'tmux' : 'agent side';
+    return `this host's ${who} did not answer — retry, bounded, once it answers`;
   }
   const unread = unreadCheck(detail);
   if (unread) {

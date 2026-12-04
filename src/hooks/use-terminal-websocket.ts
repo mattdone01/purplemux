@@ -20,6 +20,7 @@ import {
   REMOTE_ATTACH_LOST_REASON,
   REMOTE_HOST_UNREACHABLE_REASON,
   RUNNER_UNAVAILABLE_REASON,
+  TMUX_UNANSWERED_REASON,
   TAB_RESTARTING_CODE,
 } from '@/lib/terminal-protocol';
 import { shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
@@ -128,6 +129,7 @@ export const LOST_ATTACH_NOTICE_AFTER = 3;
 
 const LOST_ATTACH_REASONS: Readonly<Record<string, TLostAttachReason>> = {
   [RUNNER_UNAVAILABLE_REASON]: 'runner-unavailable',
+  [TMUX_UNANSWERED_REASON]: 'tmux-unanswered',
   [REMOTE_HOST_UNREACHABLE_REASON]: 'remote-unreachable',
   [ATTACH_LOST_REASON]: 'attach-lost',
   [REMOTE_ATTACH_LOST_REASON]: 'attach-lost',
@@ -140,6 +142,7 @@ export const lostAttachReason = (served: string): TLostAttachReason =>
 /** The connection.json key of each reason: what the terminal shows in place of the retry count. */
 export const LOST_ATTACH_LABEL_KEYS: Readonly<Record<TLostAttachReason, string>> = {
   'runner-unavailable': 'lostAttachRunner',
+  'tmux-unanswered': 'lostAttachTmux',
   'remote-unreachable': 'lostAttachRemote',
   'attach-lost': 'lostAttachSession',
   unknown: 'lostAttachUnknown',
