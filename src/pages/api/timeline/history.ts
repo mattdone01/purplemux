@@ -43,6 +43,7 @@ export const parseHistoryQuery = (query: NextApiRequest['query']): THistoryQuery
 export const resolveErrorStatus = (error: TSessionResolveError): number => {
   if (error === 'forbidden-path') return 403;
   if (error === 'session-not-found') return 404;
+  if (error === 'session-unreadable') return 503;
   return 400;
 };
 
@@ -56,6 +57,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
 
   const resolution = await resolveSessionKey(parsed.query.sessionKey);
+  // A lookup that could not read the store: the timeline routes' one read failure, never a missing session (S5b2-2d).
+  if (!resolution.ok && resolution.error === 'session-unreadable') {
+    return res.status(503).json({ error: READ_FAILED, code: resolution.code });
+  }
   if (!resolution.ok) {
     return res.status(resolveErrorStatus(resolution.error)).json({ error: resolution.error });
   }
