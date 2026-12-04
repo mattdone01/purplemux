@@ -1,5 +1,6 @@
-import fs from 'fs/promises';
-import type { FileHandle } from 'fs/promises';
+import { AGENT_TAIL_MAX_BYTES, type IAgentFilePin } from '@/lib/agent-side/types';
+import { transcriptSource } from '@/lib/path-validation';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import { codexProvider } from '@/lib/providers/codex';
 import { getSessionPanePid, hasSession } from '@/lib/tmux';
 import {
@@ -151,10 +152,26 @@ const observationResult = (
   };
 };
 
-const fileIdentity = (stat: Awaited<ReturnType<FileHandle['stat']>>): string =>
-  `${String(stat.dev)}:${String(stat.ino)}`;
+const fileIdentity = (pin: IAgentFilePin): string => `${pin.dev}:${pin.ino}`;
 
-const readSessionIdFromFirstRecord = async (handle: FileHandle, fileSize: number): Promise<string | null> => {
+/** A positional read of the rollout (the shape of FileHandle.read this module uses). */
+interface IPositionalReader {
+  read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+}
+
+/**
+ * The rollout's reads, each a tail through the agent side (S5b2-2c), checked against the pin of the first tail: a file
+ * put in place of the one this call opened rejects, and the call reads as unavailable.
+ */
+const sourceReader = (source: ITranscriptSource): IPositionalReader => ({
+  read: async (buffer, offset, length, position) => {
+    const { data } = await source.tail(position, Math.min(length, AGENT_TAIL_MAX_BYTES));
+    data.copy(buffer, offset);
+    return { bytesRead: data.length };
+  },
+});
+
+const readSessionIdFromFirstRecord = async (handle: IPositionalReader, fileSize: number): Promise<string | null> => {
   const readLimit = Math.min(fileSize, HEAD_IDENTITY_BYTES);
   let pending = Buffer.alloc(0);
   let offset = 0;
@@ -301,7 +318,7 @@ const consumeBackwardChunk = (entry: IObservationCacheEntry, chunk: Buffer, chun
   }
 };
 
-const readBoundary = async (handle: FileHandle, offset: number): Promise<Buffer> => {
+const readBoundary = async (handle: IPositionalReader, offset: number): Promise<Buffer> => {
   const start = Math.max(0, offset - BOUNDARY_FINGERPRINT_BYTES);
   const length = offset - start;
   if (length === 0) return Buffer.alloc(0);
@@ -310,7 +327,7 @@ const readBoundary = async (handle: FileHandle, offset: number): Promise<Buffer>
   return Buffer.from(buffer.subarray(0, bytesRead));
 };
 
-const endsWithNewline = async (handle: FileHandle, fileSize: number): Promise<boolean> => {
+const endsWithNewline = async (handle: IPositionalReader, fileSize: number): Promise<boolean> => {
   if (fileSize === 0) return false;
   const byte = Buffer.allocUnsafe(1);
   const { bytesRead } = await handle.read(byte, 0, 1, fileSize - 1);
@@ -318,7 +335,7 @@ const endsWithNewline = async (handle: FileHandle, fileSize: number): Promise<bo
 };
 
 const newCacheEntry = async (
-  handle: FileHandle,
+  handle: IPositionalReader,
   identity: string,
   sessionId: string,
   fileSize: number,
@@ -356,7 +373,7 @@ const rememberEntry = (jsonlPath: string, entry: IObservationCacheEntry): void =
 };
 
 const canReuseCache = async (
-  handle: FileHandle,
+  handle: IPositionalReader,
   cached: IObservationCacheEntry | undefined,
   identity: string,
   sessionId: string,
@@ -372,7 +389,7 @@ const canReuseCache = async (
   return (await readBoundary(handle, boundaryOffset)).equals(cached.boundary);
 };
 
-const scanCold = async (handle: FileHandle, entry: IObservationCacheEntry): Promise<TCodexObservationScanState> => {
+const scanCold = async (handle: IPositionalReader, entry: IObservationCacheEntry): Promise<TCodexObservationScanState> => {
   let remaining = SCAN_BUDGET_BYTES;
   while (entry.backwardOffset > entry.minimumByteOffset && remaining > 0) {
     const length = Math.min(
@@ -400,7 +417,7 @@ const scanCold = async (handle: FileHandle, entry: IObservationCacheEntry): Prom
 };
 
 const scanLive = async (
-  handle: FileHandle,
+  handle: IPositionalReader,
   entry: IObservationCacheEntry,
   scanLimit: number,
 ): Promise<TCodexObservationScanState> => {
@@ -425,11 +442,12 @@ const readUnlocked = async (
   sessionId: string,
   options: IReadCodexModelObservationOptions,
 ): Promise<ICodexModelObservation> => {
-  let handle: FileHandle | null = null;
   try {
-    handle = await fs.open(jsonlPath, 'r');
-    const stat = await handle.stat();
-    if (!stat.isFile()) return emptyObservation('unavailable');
+    // A fresh source per call: its first tail (no bytes) is the stat, and every later read is checked against its pin.
+    // Only a regular file opens; anything else, or a path outside the transcript roots, reads as unavailable.
+    const source = transcriptSource(jsonlPath);
+    const stat = await source.tail(0, 0);
+    const handle = sourceReader(source);
     const minimumByteOffset = Math.max(0, Math.trunc(options.minimumByteOffset ?? 0));
     if (minimumByteOffset > stat.size) return emptyObservation('unavailable');
     const metadataSessionId = await readSessionIdFromFirstRecord(handle, stat.size);
@@ -438,7 +456,7 @@ const readUnlocked = async (
       return emptyObservation('invalid-session');
     }
 
-    const identity = fileIdentity(stat);
+    const identity = fileIdentity(stat.pin);
     const cached = state.cache.get(jsonlPath);
     const reusable = await canReuseCache(
       handle,
@@ -462,8 +480,6 @@ const readUnlocked = async (
     return observationResult(entry, scanState);
   } catch {
     return emptyObservation('unavailable');
-  } finally {
-    await handle?.close().catch(() => {});
   }
 };
 

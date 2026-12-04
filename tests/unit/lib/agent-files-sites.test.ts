@@ -2,7 +2,9 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { agentSideFiles, fsBindings, fsTailReads, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './member-scan';
+import {
+  agentSideFiles, bindings, fsBindings, fsTailReads, fsUsesOutside, fsWholeReads, fsWrites, FS_MODULES, reexportsFs, type TIsFs,
+} from './member-scan';
 
 // S5b1 (review r1 F2): every fs write in the WHOLE src tree is accounted for. Service-user mode moves each write to the
 // agents' home onto the runner, so a module that writes with fs is either a reviewed server store (the server's own
@@ -115,7 +117,9 @@ const CONVERTED_WITH_READS = [
 ];
 
 /**
- * S5b2-2a: the transcript readers converted to the agent side's `tail` (one ITranscriptSource each): no fs module at all.
+ * The transcript readers converted to the agent side's `tail` (one ITranscriptSource each): no fs module at all, so no
+ * whole-file read and no tail read of their own. S5b2-2a converted the first ten; S5b2-2c the rest, with the readers of
+ * other agent-home files (the claude history, a grok summary, the chain-hold list).
  */
 const TRANSCRIPT_READERS = [
   'src/lib/transcript-source.ts',
@@ -128,6 +132,28 @@ const TRANSCRIPT_READERS = [
   'src/lib/providers/grok/runtime-snapshot.ts',
   'src/pages/api/timeline/entries.ts',
   'src/pages/api/timeline/message-counts.ts',
+  // S5b2-2c
+  'src/lib/codex-rate-limits-cache.ts',
+  'src/lib/codex-session-list.ts',
+  'src/lib/curator-sources.ts',
+  'src/lib/flag-alerts.ts',
+  'src/lib/providers/claude/background-ledger.ts',
+  'src/lib/providers/claude/index.ts',
+  'src/lib/providers/claude/session-history-stats.ts',
+  'src/lib/providers/codex/model-observation.ts',
+  'src/lib/providers/codex/session-history-stats.ts',
+  'src/lib/providers/codex/session-meta-line.ts',
+  'src/lib/providers/grok/index.ts',
+  'src/lib/providers/grok/session-store.ts',
+  'src/lib/search-extract.ts',
+  'src/lib/session-list.ts',
+  'src/lib/stats/grok-usage.ts',
+  'src/lib/stats/history-parser.ts',
+  'src/lib/stats/jsonl-parser-codex.ts',
+  'src/lib/stats/jsonl-parser.ts',
+  'src/lib/timeline-history.ts',
+  'src/lib/timeline-search.ts',
+  'src/pages/api/timeline/history.ts',
 ];
 
 /**
@@ -150,28 +176,46 @@ const SERVER_TAIL_READS: Record<string, TReads> = {
 };
 
 /**
- * Tail-form reads of the agents' home not yet on the agent side, each with the part that moves it. S5b2-2a moved the
- * transcript readers the brief named (TRANSCRIPT_READERS); these read an agent's files by the same forms and move in
- * S5b2-2c, the reads part. A new one goes here with its part, or moves now.
+ * Tail-form reads of the agents' home not yet on the agent side, each with the part that moves it. S5b2-2c moved the
+ * last of them (the stats, spend and session-list readers, the chain-hold list, a worker's evidence): it stays empty. A
+ * new agent-home read moves to the agent side now; this list takes no entry.
  */
-const AGENT_TAIL_READS_PENDING: Record<string, TReads> = {
-  'src/lib/codex-rate-limits-cache.ts': [1, 'S5b2-2c: a codex transcript'],
-  'src/lib/codex-session-list.ts': [2, 'S5b2-2c: codex transcripts'],
-  'src/lib/curator-sources.ts': [2, 'S5b2-2c: agent transcripts'],
-  'src/lib/flag-alerts.ts': [1, 'S5b2-2c: the chain-holds file of a repository'],
-  'src/lib/providers/claude/background-ledger.ts': [1, 'S5b2-2c: a claude transcript'],
-  'src/lib/providers/claude/session-history-stats.ts': [1, 'S5b2-2c: a claude transcript'],
-  'src/lib/providers/codex/model-observation.ts': [1, 'S5b2-2c: a codex transcript'],
-  'src/lib/providers/codex/session-history-stats.ts': [1, 'S5b2-2c: a codex transcript'],
-  'src/lib/session-list.ts': [1, 'S5b2-2c: claude transcripts'],
-  'src/lib/spend/spend-index.ts': [1, 'S5b2-2c: agent transcripts (the brief names it)'],
-  'src/lib/stats/daily-report-builder.ts': [2, 'S5b2-2c: agent transcripts'],
-  'src/lib/stats/history-parser.ts': [1, 'S5b2-2c: the claude history file'],
-  'src/lib/stats/jsonl-parser-codex.ts': [3, 'S5b2-2c: codex transcripts (the brief names stats/*-parser*)'],
-  'src/lib/stats/jsonl-parser.ts': [2, 'S5b2-2c: claude transcripts (the brief names stats/*-parser*)'],
-  'src/lib/stats/stats-cache.ts': [2, 'S5b2-2c: agent transcripts'],
-  'src/lib/timeline-history.ts': [3, 'S5b2-2c: the transcript a history page names'],
-  'src/lib/worker-event-validators.ts': [1, 'S5b2-2c: evidence a worker names, in its worktree'],
+const AGENT_TAIL_READS_PENDING: Record<string, TReads> = {};
+
+/**
+ * S5b2-2c: modules that read transcripts through their source and keep fs for files of their own only. Every fs use in
+ * one is a call whose first argument is, as source text, one of `paths`: a whole-file or tail read of a transcript, a
+ * listing of an agent folder or a stat of one is a finding. The value names the files.
+ */
+const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; what: string }> = {
+  'src/lib/providers/codex/index.ts': { paths: ['promptPath'], what: 'workspaces/<ws>/codex-prompt.md, the server\'s own' },
+  'src/lib/spend/spend-index.ts': { paths: ['INDEX_FILE', 'INDEX_TMP_FILE', 'STATS_DIR'], what: 'stats/ (the spend index)' },
+  'src/lib/stats/stats-cache.ts': { paths: ['CACHE_PATH', 'CACHE_DIR'], what: 'stats/cache.json' },
+  'src/lib/stats/daily-report-builder.ts': {
+    paths: ['CACHE_DIR', 'path.join(CACHE_DIR, file)', 'path.join(CACHE_DIR, `${report.date}.json`)',
+      'path.join(CACHE_DIR, `${date}.json`)', 'outputPath'],
+    // outputPath: the temporary file in os.tmpdir() that the codex child writes its answer to, read once and removed.
+    what: 'stats/daily-reports/ (its cache), and the summary child\'s output file',
+  },
+};
+
+/**
+ * S5b2-2c: modules that read an agent file's bytes through the agent side and keep an fs metadata call on an agent path
+ * (an existence check, a real path, a kind) for the part that moves metadata reads. They read no bytes with fs: no
+ * whole-file read and no tail read.
+ */
+const AGENT_READERS_WITH_METADATA: Record<string, string> = {
+  'src/lib/timeline-server.ts': 'existsSync of a transcript path, for its watch',
+  'src/lib/worker-event-validators.ts': 'realpath and stat of the evidence a worker names',
+};
+
+/** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
+const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
+
+/** The names `sf` binds from the source modules (transcript-source, path-validation): imports, requires, import(). */
+const sourceReads = (sf: ts.SourceFile): string[] => {
+  const b = bindings(sf, { label: 'source', isModule: (spec) => /(^|\/)(transcript-source|path-validation)$/.test(spec), inner: new Set() });
+  return [...new Set(b.named.values())].filter((name) => SOURCE_READS.has(name));
 };
 
 /** The server entry outside src (review r2 (2)): it loads modules and may write too. */
@@ -203,7 +247,10 @@ interface IScan {
   reexporters: Set<string>;
   writes: Map<string, string[]>;
   tailReads: Map<string, string[]>;
+  wholeReads: Map<string, string[]>;
   modules: Map<string, string[]>;
+  /** The modules that bind a source read (`sourceReads`). */
+  readers: Set<string>;
 }
 
 /** The whole tree, parsed once (review r1 F6): the re-exporters to a fixed point, then each file's writes. */
@@ -230,16 +277,21 @@ const scanTree = (): IScan => {
   }
   const writes = new Map<string, string[]>();
   const tailReads = new Map<string, string[]>();
+  const wholeReads = new Map<string, string[]>();
   const modules = new Map<string, string[]>();
+  const readers = new Set<string>();
   for (const [file, sf] of files) {
-    const bindings = fsBindings(sf, isFsFrom(file));
-    modules.set(rel(file), bindings.modules);
-    const found = fsWrites(sf, bindings);
+    const fsb = fsBindings(sf, isFsFrom(file));
+    modules.set(rel(file), fsb.modules);
+    const found = fsWrites(sf, fsb);
     if (found.length) writes.set(rel(file), found);
-    const reads = fsTailReads(sf, bindings);
+    const reads = fsTailReads(sf, fsb);
     if (reads.length) tailReads.set(rel(file), reads);
+    const whole = fsWholeReads(sf, fsb);
+    if (whole.length) wholeReads.set(rel(file), whole);
+    if (sourceReads(sf).length) readers.add(rel(file));
   }
-  return { files, reexporters, writes, tailReads, modules };
+  return { files, reexporters, writes, tailReads, wholeReads, modules, readers };
 };
 
 let scan: IScan;
@@ -310,8 +362,45 @@ describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
     expect(scan.modules.get(file)).toEqual([]);
   });
 
-  it('timeline-server makes no tail-form read: its transcript bytes come through the source (its other reads: S5b2-2c)', () => {
-    expect(scan.tailReads.get('src/lib/timeline-server.ts') ?? []).toEqual([]);
+  it('no agent-home read is pending: every one moved to the agent side (S5b2-2c)', () => {
+    expect(AGENT_TAIL_READS_PENDING).toEqual({});
+  });
+});
+
+describe('every transcript reader reads a whole file through its source (S5b2-2c, #147 r1 finding 3)', () => {
+  const fileOf = (file: string) => scan.files.get(path.join(ROOT, file)) as ts.SourceFile;
+
+  it('each module that reads through a source is on a reader list', () => {
+    const listed = new Set([
+      ...TRANSCRIPT_READERS, ...Object.keys(TRANSCRIPT_READERS_WITH_SERVER_FILES), ...Object.keys(AGENT_READERS_WITH_METADATA),
+    ]);
+    expect([...scan.readers].filter((file) => !listed.has(file)).sort()).toEqual([]);
+  });
+
+  it('each module that keeps fs beside its source still reads through one (no stale entry), and no module is on two lists', () => {
+    const kept = [...Object.keys(TRANSCRIPT_READERS_WITH_SERVER_FILES), ...Object.keys(AGENT_READERS_WITH_METADATA)];
+    expect(kept.filter((file) => !scan.readers.has(file))).toEqual([]);
+    const entries = [...TRANSCRIPT_READERS, ...kept];
+    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
+  });
+
+  it.each(Object.entries(TRANSCRIPT_READERS_WITH_SERVER_FILES))('%s uses fs only on its own files', (file, { paths }) => {
+    expect(scan.modules.get(file)?.length).toBeGreaterThan(0);
+    expect(fsUsesOutside(fileOf(file), new Set(paths))).toEqual([]);
+  });
+
+  it.each(Object.keys(AGENT_READERS_WITH_METADATA))('%s reads no bytes with fs: no whole-file read, no tail read', (file) => {
+    expect(scan.modules.get(file)?.length).toBeGreaterThan(0);
+    expect([...(scan.wholeReads.get(file) ?? []), ...(scan.tailReads.get(file) ?? [])]).toEqual([]);
+  });
+
+  it('a whole-file read in a reader is a finding: the guard sees the form it forbids', () => {
+    const reader = ts.createSourceFile('r.ts', "import fs from 'fs/promises'; import { transcriptSource } from '@/lib/path-validation';"
+      + ' const own = async () => fs.readFile(CACHE_PATH, "utf-8"); const t = async (p) => fs.readFile(p, "utf-8");',
+    ts.ScriptTarget.Latest, true);
+    expect(sourceReads(reader)).toEqual(['transcriptSource']);
+    expect(fsWholeReads(reader)).toHaveLength(2);
+    expect(fsUsesOutside(reader, new Set(['CACHE_PATH']))).toEqual(['r.ts:1 readFile on a path that is not the module\'s own']);
   });
 });
 
@@ -387,6 +476,55 @@ describe('the scanner', () => {
   it('the tail-read rule leaves whole-file and metadata reads to their own part', () => {
     expect(tailReadsIn("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a); fs.readdir(a); fs.realpath(a);")).toEqual([]);
     expect(tailReadsIn("import { agentSide } from '@/lib/agent-side'; agentSide().files.tail(a, r);")).toEqual([]);
+  });
+
+  const wholeReadsIn = (code: string) => fsWholeReads(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+
+  it.each([
+    ['readFile on promises', "import fs from 'fs/promises'; await fs.readFile(p, 'utf-8');"],
+    ['readFile on fs.promises', "import fs from 'fs'; await fs.promises.readFile(p);"],
+    ['readFileSync', "import fs from 'fs'; fs.readFileSync(p, 'utf-8');"],
+    ['a named readFile', "import { readFile } from 'node:fs/promises'; await readFile(p);"],
+    ['an aliased readFileSync', "import { readFileSync as r } from 'fs'; r(p);"],
+    ['a destructured readFile', "import fs from 'fs/promises'; const { readFile } = fs; await readFile(p);"],
+    ['readFile passed as a value', "import fs from 'fs/promises'; await Promise.all(files.map(fs.readFile));"],
+    ['readFile in import().then', "import('fs/promises').then((m) => m.readFile(p));"],
+    ['readFile through require', "require('fs').readFileSync(p);"],
+    ['a read stream with no options', "import { createReadStream } from 'fs'; createReadStream(p);"],
+    ['a read stream with an encoding only', "import fs from 'fs'; fs.createReadStream(p, { encoding: 'utf-8' });"],
+    ['a read stream with an encoding string', "import fs from 'fs'; fs.createReadStream(p, 'utf-8');"],
+    ['a read stream with options in a name', "import fs from 'fs'; fs.createReadStream(p, options);"],
+  ])('the whole-file rule sees %s', (_why, code) => {
+    expect(wholeReadsIn(code).length).toBeGreaterThan(0);
+  });
+
+  it('the whole-file rule leaves a ranged stream, a tail and metadata to their own rules', () => {
+    expect(wholeReadsIn("import fs from 'fs'; fs.createReadStream(p, { encoding: 'utf-8', start });")).toEqual([]);
+    expect(wholeReadsIn("import fs from 'fs'; fs.createReadStream(p, { end: 10 });")).toEqual([]);
+    expect(wholeReadsIn("import fs from 'fs/promises'; fs.open(p); fs.stat(p); fs.readdir(p); fs.realpath(p);")).toEqual([]);
+    expect(wholeReadsIn("import { transcriptText } from '@/lib/transcript-source'; await transcriptText(source);")).toEqual([]);
+  });
+
+  it('the own-files judgement allows a call on a named path only', () => {
+    const usesIn = (code: string, paths: string[]) =>
+      fsUsesOutside(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true), new Set(paths));
+    expect(usesIn("import fs from 'fs/promises'; fs.readFile(CACHE_PATH, 'utf-8'); fs.mkdir(CACHE_DIR, { recursive: true });",
+      ['CACHE_PATH', 'CACHE_DIR'])).toEqual([]);
+    expect(usesIn("import fs from 'fs/promises'; fs.readdir(projectsRoot);", ['CACHE_DIR'])).toHaveLength(1);
+    expect(usesIn("import fs from 'fs/promises'; fs.stat(path.join(CACHE_DIR, f));", ['CACHE_DIR'])).toHaveLength(1);
+    expect(usesIn("import fs from 'fs/promises'; files.map(fs.readFile);", ['CACHE_PATH'])).toHaveLength(1);
+    expect(usesIn("import fs from 'fs/promises'; fs[op](CACHE_PATH);", ['CACHE_PATH'])).toHaveLength(1);
+    expect(usesIn("import fs from 'fs/promises'; use(fs);", ['CACHE_PATH'])).toHaveLength(1);
+    expect(usesIn("import { constants } from 'fs'; constants.O_RDONLY;", [])).toEqual([]);
+  });
+
+  it('a module binds a source read by import, require or import()', () => {
+    const readsIn = (code: string) => sourceReads(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+    expect(readsIn("import { transcriptSource } from '@/lib/path-validation';")).toEqual(['transcriptSource']);
+    expect(readsIn("import { agentFileSource as a } from './path-validation';")).toEqual(['agentFileSource']);
+    expect(readsIn("const { transcriptLines } = await import('@/lib/transcript-source');")).toEqual(['transcriptLines']);
+    expect(readsIn("import { isAllowedJsonlPath } from '@/lib/path-validation';")).toEqual([]);
+    expect(readsIn("import type { ITranscriptSource } from '@/lib/transcript-source';")).toEqual([]);
   });
 
   it('a read is no write', () => {

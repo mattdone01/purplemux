@@ -39,6 +39,7 @@ interface ISearchBody {
   hits: ISearchHitBody[];
   total: number;
   truncated: boolean;
+  unreadable: number;
 }
 
 interface IFakeResponse {
@@ -287,6 +288,39 @@ describe('GET /api/timeline/search', () => {
     // the hit is attributed to Beta by cwd.
     expect(byKey.get(`grok:${WORKSPACE_B}`)?.sessionKey).toBe(`grok:global:${GROK_SESSION}`);
     expect(byKey.get('claude:global')?.sessionKey).toBe(`claude:global:${CLAUDE_GLOBAL_SESSION}`);
+  });
+
+  it('counts a transcript the agent side refuses as unreadable, never as a session with no hits (S5b2-2c)', async () => {
+    await writeWorkspaceClaudeSession(home, claudeConversation());
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-search-outside-'));
+    try {
+      const target = path.join(outside, 'real.jsonl');
+      await fs.writeFile(target, globalConversation().join('\n') + '\n');
+      const dir = path.join(home, '.claude', 'projects', '-home-me-notes');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.symlink(target, path.join(dir, `${CLAUDE_GLOBAL_SESSION}.jsonl`));
+
+      const body = await search({ q: 'chartreuse' });
+
+      expect(body.unreadable).toBe(1);
+      expect(body.hits.every((hit) => hit.workspaceId === WORKSPACE_A)).toBe(true);
+      expect(body.total).toBe(4);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('reports no unreadable transcript when every one reads', async () => {
+    await writeWorkspaceClaudeSession(home, claudeConversation());
+    await writeCodexSession(home, codexConversation());
+    expect((await search({ q: 'chartreuse' })).unreadable).toBe(0);
+  });
+
+  it('fails the search when the agent side is down, rather than answer no hits (S5b2-2c)', async () => {
+    await writeCodexSession(home, codexConversation());
+    const { setAgentSide } = await import('@/lib/agent-side');
+    setAgentSide(null);
+    await expect(call({ q: 'chartreuse', provider: 'codex' })).rejects.toThrow();
   });
 
   it('scans only the requested workspace', async () => {
