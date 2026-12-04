@@ -651,6 +651,50 @@ describe('a codex or grok connect starts from the session that a hook named (lat
       ws.close();
     });
 
+    const pending = () => (globalThis as unknown as { __pmuxTimelinePendingJsonlWatchers: Map<string, unknown> }).__pmuxTimelinePendingJsonlWatchers;
+
+    it('a connect that joins a shared watch does not re-read: that watch heard the hook live (#221 r2 (1))', async () => {
+      const first = await connectWhileHook(() => {});
+      await vi.waitFor(() => expect(served(first.ws, 'the arguments session')).toHaveLength(1));
+      first.ws.sent = [];
+      const rollout = await codexRollout(B, 'named during the second connect');
+      const second = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await settle();
+      expect(first.ws.sent).toEqual([]);
+      expect(changed(second.ws)).toEqual([A]);
+      expect(served(second.ws, 'named during the second connect')).toEqual([]);
+      first.ws.close();
+      second.ws.close();
+    });
+
+    it('a report of the session a client follows, with no path, keeps its transcript: the provider names the rollout\'s session', async () => {
+      let report: ((info: import('@/types/timeline').ISessionInfo) => void) | null = null;
+      const provider = getProviderByPanelType('codex-cli')!;
+      const { ws } = await connectWhileHook(() => {
+        vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => { report = onChange; return { stop: () => {} }; });
+      });
+      await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));
+      ws.sent = [];
+      report!({ status: 'running', sessionId: A, jsonlPath: null, pid: 7, startedAt: null, cwd: null });
+      await settle();
+      expect(ws.sent).toEqual([]);
+      ws.close();
+    });
+
+    it('a re-read that moved the client starts no wait for the old session\'s file (#221 r2 (3))', async () => {
+      const rollout = await codexRollout(B, 'moved by the re-read');
+      const { ws } = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await vi.waitFor(() => expect(served(ws, 'moved by the re-read')).toHaveLength(1));
+      expect(pending().has(session)).toBe(false);
+      ws.close();
+    });
+
+    it('with no re-read, the connect still waits for the file of the session it shows (the control)', async () => {
+      const { ws } = await connectWhileHook(() => {});
+      expect(pending().has(session)).toBe(true);
+      ws.close();
+    });
+
     it('no hook during the connect: the change path does not run', async () => {
       const { ws } = await connectWhileHook(() => {});
       await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));

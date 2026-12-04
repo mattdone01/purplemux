@@ -1483,8 +1483,9 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       }
       for (const c of wsConns) {
         if (c.currentJsonlPath) {
-          const currentFile = path.basename(c.currentJsonlPath, '.jsonl');
-          if (newInfo.sessionId && currentFile !== newInfo.sessionId) {
+          // The provider names the session of a transcript path: a codex rollout or a grok updates file is not named
+          // after its session alone (#221 r2 (1)).
+          if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) !== newInfo.sessionId) {
             unsubscribeFromFile(c.ws, c.currentJsonlPath);
             c.currentJsonlPath = null;
           } else {
@@ -1507,7 +1508,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       }
     }
   };
-  if (!sessionWatchers.has(wsKey)) {
+  const createsWatch = !sessionWatchers.has(wsKey);
+  if (createsWatch) {
     // The baseline is the connect's own detect, for every provider. An agent that starts is what the client shows (it
     // was told session-waiting), so its end before any hook is an end (#214 r1 (5), r2 (1)).
     const sw = provider.watchSessions(panePid, onSessionChange, {
@@ -1522,13 +1524,15 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   // so the error does not outlive the fault (#197 r2 ruling 2). A refusal (forbidden-path) is not asked again.
   if (unreadLookup) sessionWatchers.get(wsKey)?.lookAgain?.(unreadLookup.sessionId, unreadLookup.readCode);
 
-  // A hook that came during this connect's awaits: a watch that did not exist yet never heard it, and the connect shows
-  // what it read before. The record is read once more here; when it names another session, or a transcript the client
-  // does not follow, the watch's change path runs once. A session with no transcript path yet is looked up at the next
-  // poll of the watch (codex and grok).
-  if (detected.status === 'running') {
+  // A hook that came during this connect's awaits, before the watch that this connect starts: that watch never heard it,
+  // and the connect shows what it read before. The record is read once more here; when it names another session, or a
+  // transcript the client does not follow, the watch's change path runs once. A session with no transcript path yet is
+  // looked up at the next poll of the watch (codex and grok). A shared watch heard the hook live and moved every client.
+  let movedByHook = false;
+  if (createsWatch && detected.status === 'running') {
     const hook = hookSessionOf(sessionName, provider);
     if (hook && (hook.sessionId !== sessionInfo.sessionId || (hook.jsonlPath !== null && hook.jsonlPath !== conn.currentJsonlPath))) {
+      movedByHook = hook.sessionId !== sessionInfo.sessionId;
       await onSessionChange({ status: 'running', sessionId: hook.sessionId, jsonlPath: hook.jsonlPath, pid: null, startedAt: null, cwd: null });
       if (conn.cleaned) return;
       if (hook.jsonlPath === null) sessionWatchers.get(wsKey)?.lookAgain?.(hook.sessionId, 'unresolved');
@@ -1537,8 +1541,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
 
   // grok resolves its transcript from the session store rather than from the
   // cwd-encoded project dir this watcher expects, so it never enters here.
+  // Not for a session that the re-read above replaced: its file appearing would move the clients back (#221 r2 (3)).
   if (
     provider.id !== GROK_PROVIDER_ID
+    && !movedByHook
     && sessionInfo.status === 'running'
     && !sessionInfo.jsonlPath
     && sessionInfo.sessionId

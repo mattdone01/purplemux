@@ -1061,6 +1061,7 @@ export class StatusManager {
     const paneInfo = panes.get(entry.tmuxSession);
     const remoteHost = await sessionHostOf(entry.tmuxSession);
     const localPaneUnread = !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession });
+    const readFrom = this.hookSessionSeq;
     const agentRunning = await agentRunningIn(paneInfo, provider, remoteHost
       ? {
           answered: !!panes.answeredRemoteHosts?.has(remoteHost),
@@ -1082,7 +1083,7 @@ export class StatusManager {
 
     if (!agentRunning) {
       if (this.tabs.get(tabId) !== entry || entry.cliState !== 'unknown') return;
-      this.hookSessions.delete(tabId);
+      this.forgetHookSessionSeenGone(tabId, readFrom);
       this.applyCliState(tabId, entry, wasInactive ? 'inactive' : 'idle', wasInactive ? { silent: true, nudge: null } : { silent: true });
       // The same exit: the fleet's clock keeps the time the agent was first seen gone.
       if (wasInactive && inactiveSince !== null) this.inactiveSince.set(tabId, inactiveSince);
