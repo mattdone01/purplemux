@@ -71,6 +71,12 @@ export class FleetCostService {
   private billed: IRunnerPoolView['billed'] | null = null;
   private billedAt: number | null = null;
   private ghReadAt: number | null = null;
+  /**
+   * When the last GitHub pass started. A refresh inside CYCLE_MS of it (a Retry) runs no GitHub pass and serves the
+   * last figures, so the pool reserve, sized for one pass a cycle, holds (FC1 review r2, LOW 1). The poller starts each
+   * cycle CYCLE_MS after the last one ended, so it never meets this guard.
+   */
+  private ghStartedAt: number | null = null;
   /** The content key (`contentKey`) of the cache last saved. */
   private savedCache: string | null = null;
   private idleSince: number | null = null;
@@ -151,8 +157,12 @@ export class FleetCostService {
           this.billed = await readBilled(config, this.deps.aws, now);
           this.billedAt = now;
         }
-        await this.gh.refresh(reposOf(config), config.poolRepos);
-        this.ghReadAt = this.deps.now();
+        const ghNow = this.deps.now();
+        if (this.ghStartedAt === null || ghNow - this.ghStartedAt >= CYCLE_MS) {
+          this.ghStartedAt = ghNow;
+          await this.gh.refresh(reposOf(config), config.poolRepos);
+          this.ghReadAt = this.deps.now();
+        }
         const boxesUp = this.boxes && 'boxes' in this.boxes ? this.boxes.boxes.filter((box) => ['pending', 'running'].includes(box.state)).length : null;
         this.idleSince = nextIdleSince(this.idleSince, boxesUp, this.poolJobs(config).active, this.deps.now());
         const key = this.gh.contentKey();

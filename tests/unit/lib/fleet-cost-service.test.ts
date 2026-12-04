@@ -421,4 +421,27 @@ describe('FleetCostService', () => {
     expect(gh).toHaveBeenCalledTimes(1);
     expect((await service.view()).github).toEqual({ state: 'paused', reason: 'no-rate', until: NOW, readAt: NOW });
   });
+
+  it('FC1 review r2, LOW 1: a Retry inside the cycle runs no GitHub pass and serves the last figures; the pools still read', async () => {
+    const gh = vi.fn(quietGh);
+    const aws = vi.fn(okAws(3));
+    const d = deps({ gh, aws });
+    const service = new FleetCostService(d);
+    await service.refresh();
+    const passCalls = gh.mock.calls.length;
+    const ec2 = () => aws.mock.calls.filter(([args]) => args[0] === 'ec2').length;
+    // A Retry 30 s later, then one at 1 min 59 s: no GitHub call, the same read time; the boxes read again each time.
+    for (const at of [30_000, 2 * MIN - 1]) {
+      d.clock.now = NOW + at;
+      await service.refresh();
+      expect(gh.mock.calls).toHaveLength(passCalls);
+      expect((await service.view()).github).toMatchObject({ state: 'read', readAt: NOW });
+    }
+    expect(ec2()).toBe(3);
+    // The next cycle, 2 min after the last pass started, runs the pass.
+    d.clock.now = NOW + 2 * MIN;
+    await service.refresh();
+    expect(gh.mock.calls.length).toBeGreaterThan(passCalls);
+    expect((await service.view()).github).toMatchObject({ state: 'read', readAt: NOW + 2 * MIN });
+  });
 });
