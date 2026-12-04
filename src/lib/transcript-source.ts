@@ -32,6 +32,12 @@ export interface ITranscriptSource {
   repin(): void;
   /** Takes `pin` when the source has none yet; whether the source's pin is now `pin`. */
   adopt(pin: IAgentFilePin): boolean;
+  /**
+   * A new source of the same file: the same path, rule and pin, with its own rewrite mark and refusal. A one-off read
+   * beside an incremental reader (a client that joins a watch, a catch-up read) goes through a fork, so it never moves
+   * the mark that reader's `next` compares (#147 review r1 (1)).
+   */
+  fork(): ITranscriptSource;
   /** One tail of the pinned file (at most AGENT_TAIL_MAX_BYTES). */
   tail(offset: number | 'end', maxBytes: number): Promise<IAgentTail>;
   /** The file's size now (a tail of no bytes). */
@@ -91,6 +97,10 @@ class TranscriptSource implements ITranscriptSource {
   adopt(pin: IAgentFilePin): boolean {
     this.currentPin ??= { dev: pin.dev, ino: pin.ino };
     return samePin(this.currentPin, pin);
+  }
+
+  fork(): ITranscriptSource {
+    return new TranscriptSource(this.path, this.rule, this.files, this.currentPin);
   }
 
   async tail(offset: number | 'end', maxBytes: number): Promise<IAgentTail> {

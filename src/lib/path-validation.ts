@@ -3,7 +3,7 @@ import { agentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_FILES, readRuleJudge } from '@/lib/agent-side/local-files';
 import type { IAgentFilePin, IAgentReadRule } from '@/lib/agent-side/types';
 import { isSafeSegment, realOfDeepest } from '@/lib/confine';
-import { agentHome, agentUser, serverHome, serverStateDir } from '@/lib/homes';
+import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
 import { refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
@@ -26,6 +26,14 @@ const transcriptDirs = () => {
 export const CODEX_SESSIONS_DIR = transcriptDirs().codexSessions;
 /** The remote transcript copies folder when this module loaded (its importers' value, unchanged). */
 export const REMOTE_TRANSCRIPTS_DIR = transcriptDirs().remote;
+/**
+ * `resolved` lies below `root`: by its words, or below the root's real path. A Codex hook names its transcript by the
+ * real path through a linked ~/.codex, and the status manager takes it so (S10 review r1 F7); its reads must not blank
+ * (#147 review r1 (4)). The rule still judges the opened file's real path against the root's real path.
+ */
+const underRoot = (resolved: string, root: string): boolean =>
+  resolved.startsWith(root + path.sep) || resolved.startsWith(realOrSelf(root) + path.sep);
+
 const CLAUDE_HOME_PROJECTS_SEGMENT = path.sep + path.join('claude-home', 'projects') + path.sep;
 const GROK_HOME_SESSIONS_SEGMENT = path.sep + path.join('grok-home', 'sessions') + path.sep;
 
@@ -46,12 +54,12 @@ const isWorkspaceGrokJsonlPath = (resolved: string): boolean =>
 export const isGrokJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
   if (path.basename(resolved) !== 'updates.jsonl') return false;
-  return resolved.startsWith(transcriptDirs().grokSessions + path.sep) || isWorkspaceGrokJsonlPath(resolved);
+  return underRoot(resolved, transcriptDirs().grokSessions) || isWorkspaceGrokJsonlPath(resolved);
 };
 
 export const isCodexJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
-  return resolved.startsWith(transcriptDirs().codexSessions + path.sep) && resolved.endsWith('.jsonl');
+  return underRoot(resolved, transcriptDirs().codexSessions) && resolved.endsWith('.jsonl');
 };
 
 export const isAllowedJsonlPath = (filePath: string): boolean => {
@@ -59,11 +67,11 @@ export const isAllowedJsonlPath = (filePath: string): boolean => {
   if (!resolved.endsWith('.jsonl')) return false;
   const dirs = transcriptDirs();
   return (
-    resolved.startsWith(dirs.claudeProjects + path.sep) ||
-    resolved.startsWith(dirs.remote + path.sep) ||
-    resolved.startsWith(dirs.codexSessions + path.sep) ||
+    underRoot(resolved, dirs.claudeProjects) ||
+    underRoot(resolved, dirs.remote) ||
+    underRoot(resolved, dirs.codexSessions) ||
     isWorkspaceClaudeJsonlPath(resolved) ||
-    resolved.startsWith(dirs.grokSessions + path.sep) ||
+    underRoot(resolved, dirs.grokSessions) ||
     isWorkspaceGrokJsonlPath(resolved)
   );
 };
@@ -99,7 +107,7 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
     allowed: [dirs.remote, ...(user ? [] : [dirs.workspaces])],
   };
   const fixed = [dirs.claudeProjects, dirs.remote, dirs.codexSessions, dirs.grokSessions]
-    .find((root) => resolved.startsWith(root + path.sep));
+    .find((root) => underRoot(resolved, root));
   if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);

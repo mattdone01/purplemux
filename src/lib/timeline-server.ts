@@ -264,17 +264,23 @@ const readBoundedEntries = async (
  * it reads the tail itself; a watcher that already exists is mid-stream and
  * must not be rewound, so a throwaway parse serves the joining client.
  */
+/**
+ * The tail a client is sent at subscribe. A new watcher reads through its own source (its parser too), which sets the
+ * rewrite mark at the offset the watcher stores. A client that joins a running watcher reads through `source`, a fork:
+ * the watcher's mark stays at its offset (#147 review r1 (1)).
+ */
 const readInitEntries = async (
   fw: IFileWatcher,
   isNewWatcher: boolean,
   maxEntries: number,
+  source: ITranscriptSource = fw.source,
 ): Promise<IChunkReadResult> => {
   const parser = fw.streamParser;
-  if (!parser) return readTailEntries(fw.source, maxEntries);
+  if (!parser) return readTailEntries(source, maxEntries);
   if (isNewWatcher) return parser.parseTail(maxEntries);
   return fw.isCodex
-    ? readTailCodexEntries(fw.source, maxEntries)
-    : readTailGrokEntries(fw.source, maxEntries);
+    ? readTailCodexEntries(source, maxEntries)
+    : readTailGrokEntries(source, maxEntries);
 };
 
 /**
@@ -282,13 +288,15 @@ const readInitEntries = async (
  * (consult ruling 7): every client gets the file again from its tail, as at subscribe, never an append of old entries.
  * A client's watch whose file was replaced ends (S10).
  */
-const reinitWatcher = async (fw: IFileWatcher): Promise<void> => {
+const reinitWatcher = async (fw: IFileWatcher, repinned = false): Promise<void> => {
+  let moved = repinned;
   if (fw.source.refused) {
     if (fw.clientPinned) {
       refusePinned(fw);
       return;
     }
     fw.source.repin();
+    moved = true;
   }
   fw.pendingBuffer = EMPTY_PENDING;
   const result = await readInitEntries(fw, true, MAX_INIT_ENTRIES);
@@ -302,6 +310,9 @@ const reinitWatcher = async (fw: IFileWatcher): Promise<void> => {
   for (const ws of fw.connections) {
     if (canSend(ws)) await sendInit(ws, fw, result, undefined, fw.sessionName);
   }
+  // The path names another file now: a watch armed on the old one sees nothing more (#147 review r1 (5)). It is armed
+  // again only now, after the offset and the rewrite mark name the new file, because an arm reads once at once.
+  if (moved) rearmFileWatch(fw);
 };
 
 const processFileChange = async (fw: IFileWatcher) => {
@@ -341,7 +352,7 @@ const processFileChange = async (fw: IFileWatcher) => {
           fw.initOffsets.delete(ws);
           if (prevOffset < initOffset) {
             partialReads.push(
-              readBoundedEntries(fw.source, initOffset, newOffset)
+              readBoundedEntries(fw.source.fork(), initOffset, newOffset)
                 .then((entries) => {
                   if (entries.length > 0 && canSend(ws)) {
                     const partialMsg: TTimelineServerMessage = { type: 'timeline:append', entries };
@@ -429,6 +440,15 @@ const startFileWatch = (fw: IFileWatcher) => {
   });
 };
 
+/** Closes the transcript watch and arms a new one on the path, for a watcher that moved to the file the path names now. */
+const rearmFileWatch = (fw: IFileWatcher) => {
+  if (!fw.watcher || fileWatchers.get(fw.jsonlPath) !== fw) return;
+  fw.watcher.close();
+  fw.watcher = null;
+  fw.retryCount = 0;
+  startFileWatch(fw);
+};
+
 const removeFileWatcher = (jsonlPath: string) => {
   const fw = fileWatchers.get(jsonlPath);
   if (!fw) return;
@@ -486,7 +506,7 @@ const sendInit = async (
   ws: WebSocket, fw: IFileWatcher, result: IChunkReadResult, sessionId: string | undefined, sessionName: string,
 ): Promise<void> => {
   const { jsonlPath, provider } = fw;
-  const firstTimestamp = result.hasMore ? await readFirstTimestamp(fw.source) : null;
+  const firstTimestamp = result.hasMore ? await readFirstTimestamp(fw.source.fork()) : null;
   const meta = computeInitMeta(result.entries, result.fileSize, firstTimestamp, result.customTitle);
 
   const resolvedSessionId = sessionId ?? provider.sessionIdFromJsonlPath(jsonlPath) ?? '';
@@ -587,15 +607,19 @@ const subscribeToFile = async (
     if (!fw.source.adopt(pin)) return refuse();
     fw.clientPinned = true;
   }
-  let result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES);
-  if (fw.source.refused && !fw.clientPinned) {
+  const watched = fw;
+  const initReader = () => (isNewWatcher ? watched.source : watched.source.fork());
+  let reader = initReader();
+  let result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES, reader);
+  if (reader.refused && !fw.clientPinned) {
     // The server's own watch follows its path (consult ruling 7): the path now names another file, so it reads that.
     fw.source.repin();
     // Its clients, and its offset and parse state, follow the new file before this client joins.
-    if (!isNewWatcher) await reinitWatcher(fw);
-    result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES);
+    if (!isNewWatcher) await reinitWatcher(fw, true);
+    reader = initReader();
+    result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES, reader);
   }
-  if (fw.source.refused) return refuse();
+  if (reader.refused) return refuse();
   fw.connections.add(ws);
 
   if (result.errorCount > 0) {

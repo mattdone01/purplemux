@@ -198,6 +198,35 @@ describe('the lead\'s case 2: next() and the rewrite check (consult ruling 3)', 
     expect(await source.next(3)).toMatchObject({ rewritten: true });
   });
 
+  it('a fork reads the same pinned file with its own mark: a join read to the end does not hide a rewrite (#147 r1 (1))', async () => {
+    const file = await put('a.jsonl', 'line one\n');
+    const source = sourceOf(file);
+    const first = await source.next(0);
+    const end = first.rewritten ? 0 : first.end;
+    // appends wait, and a client that joins reads the file to its end through a fork
+    await fs.appendFile(file, 'line two\nline three\n');
+    const join = source.fork();
+    expect(join.pin).toEqual(source.pin);
+    expect((await join.range(0)).data.toString()).toBe('line one\nline two\nline three\n');
+    // the file is truncated and written again under the same inode, longer than every offset read so far
+    const { ino } = await fs.stat(file);
+    await fs.writeFile(file, 'B-0 rewritten\nB-1 rewritten\nB-2 rewritten\n');
+    expect((await fs.stat(file)).ino).toBe(ino);
+    expect(await source.next(end)).toMatchObject({ rewritten: true });
+  });
+
+  it('a fork keeps the pin: a file put in its place is refused to the fork, which says so, and the source is not marked', async () => {
+    const file = await put('a.jsonl', 'one\n');
+    const source = sourceOf(file);
+    await source.size();
+    await fs.rename(file, `${file}.old`);
+    await put('a.jsonl', 'two\n');
+    const join = source.fork();
+    await expect(join.range(0)).rejects.toMatchObject({ code: 'agent-file-replaced' });
+    expect(join.refused).toBe(true);
+    expect(source.refused).toBe(false);
+  });
+
   it('the mark only moves forward: a read of the head does not move it back', async () => {
     const file = await put('a.jsonl', 'x'.repeat(600));
     const source = sourceOf(file);

@@ -130,16 +130,22 @@ const TRANSCRIPT_READERS = [
 ];
 
 /**
+ * A read list entry: the number of tail-form read sites the module holds (#147 review r1 (2): a new read inside a listed
+ * module fails, as a stale one does), and what it reads.
+ */
+type TReads = [sites: number, what: string];
+
+/**
  * S5b2-2a: tail-form reads (an fs open, a read on its descriptor, a read stream) that stay with the server: its own
  * files. A store is on this list too, by its own line: a place on the write list does not excuse a read, since a store
  * can also read an agent's file (spend-index does). The value names what it reads.
  */
-const SERVER_TAIL_READS: Record<string, string> = {
-  'src/lib/flow-store.ts': 'workspaces/<ws>/flow.json',
-  'src/lib/lock.ts': 'pmux.lock (an exclusive create)',
-  'src/lib/mission-thread-service.ts': 'a mission attachment the server stored (mission-attachment-files.ts)',
-  'src/lib/pulse-fs.ts': 'the pulse reads, server-only (the S5b2-2 brief)',
-  'src/lib/workspace-token.ts': 'workspace-tokens.json and its folder (a durable write)',
+const SERVER_TAIL_READS: Record<string, TReads> = {
+  'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
+  'src/lib/lock.ts': [1, 'pmux.lock (an exclusive create)'],
+  'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
+  'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
+  'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],
 };
 
 /**
@@ -147,24 +153,24 @@ const SERVER_TAIL_READS: Record<string, string> = {
  * transcript readers the brief named (TRANSCRIPT_READERS); these read an agent's files by the same forms and move in
  * S5b2-2c, the reads part. A new one goes here with its part, or moves now.
  */
-const AGENT_TAIL_READS_PENDING: Record<string, string> = {
-  'src/lib/codex-rate-limits-cache.ts': 'S5b2-2c: a codex transcript',
-  'src/lib/codex-session-list.ts': 'S5b2-2c: codex transcripts',
-  'src/lib/curator-sources.ts': 'S5b2-2c: agent transcripts',
-  'src/lib/flag-alerts.ts': 'S5b2-2c: the chain-holds file of a repository',
-  'src/lib/providers/claude/background-ledger.ts': 'S5b2-2c: a claude transcript',
-  'src/lib/providers/claude/session-history-stats.ts': 'S5b2-2c: a claude transcript',
-  'src/lib/providers/codex/model-observation.ts': 'S5b2-2c: a codex transcript',
-  'src/lib/providers/codex/session-history-stats.ts': 'S5b2-2c: a codex transcript',
-  'src/lib/session-list.ts': 'S5b2-2c: claude transcripts',
-  'src/lib/spend/spend-index.ts': 'S5b2-2c: agent transcripts (the brief names it)',
-  'src/lib/stats/daily-report-builder.ts': 'S5b2-2c: agent transcripts',
-  'src/lib/stats/history-parser.ts': 'S5b2-2c: the claude history file',
-  'src/lib/stats/jsonl-parser-codex.ts': 'S5b2-2c: codex transcripts (the brief names stats/*-parser*)',
-  'src/lib/stats/jsonl-parser.ts': 'S5b2-2c: claude transcripts (the brief names stats/*-parser*)',
-  'src/lib/stats/stats-cache.ts': 'S5b2-2c: agent transcripts',
-  'src/lib/timeline-history.ts': 'S5b2-2c: the transcript a history page names',
-  'src/lib/worker-event-validators.ts': 'S5b2-2c: evidence a worker names, in its worktree',
+const AGENT_TAIL_READS_PENDING: Record<string, TReads> = {
+  'src/lib/codex-rate-limits-cache.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/codex-session-list.ts': [2, 'S5b2-2c: codex transcripts'],
+  'src/lib/curator-sources.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/flag-alerts.ts': [1, 'S5b2-2c: the chain-holds file of a repository'],
+  'src/lib/providers/claude/background-ledger.ts': [1, 'S5b2-2c: a claude transcript'],
+  'src/lib/providers/claude/session-history-stats.ts': [1, 'S5b2-2c: a claude transcript'],
+  'src/lib/providers/codex/model-observation.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/providers/codex/session-history-stats.ts': [1, 'S5b2-2c: a codex transcript'],
+  'src/lib/session-list.ts': [1, 'S5b2-2c: claude transcripts'],
+  'src/lib/spend/spend-index.ts': [1, 'S5b2-2c: agent transcripts (the brief names it)'],
+  'src/lib/stats/daily-report-builder.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/stats/history-parser.ts': [1, 'S5b2-2c: the claude history file'],
+  'src/lib/stats/jsonl-parser-codex.ts': [3, 'S5b2-2c: codex transcripts (the brief names stats/*-parser*)'],
+  'src/lib/stats/jsonl-parser.ts': [2, 'S5b2-2c: claude transcripts (the brief names stats/*-parser*)'],
+  'src/lib/stats/stats-cache.ts': [2, 'S5b2-2c: agent transcripts'],
+  'src/lib/timeline-history.ts': [3, 'S5b2-2c: the transcript a history page names'],
+  'src/lib/worker-event-validators.ts': [1, 'S5b2-2c: evidence a worker names, in its worktree'],
 };
 
 /** The server entry outside src (review r2 (2)): it loads modules and may write too. */
@@ -287,9 +293,10 @@ describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
     expect([...scan.tailReads.entries()].filter(([file]) => !listed.has(file)).map(([, found]) => found)).toEqual([]);
   });
 
-  it('each read list entry still reads so (no stale entry), and no module is on two lists', () => {
-    const readers = [...Object.keys(SERVER_TAIL_READS), ...Object.keys(AGENT_TAIL_READS_PENDING)];
-    expect(readers.filter((file) => !scan.tailReads.has(file))).toEqual([]);
+  it('each read list entry holds exactly its listed read sites (none stale, none added), and no module is on two lists', () => {
+    const listed = { ...SERVER_TAIL_READS, ...AGENT_TAIL_READS_PENDING };
+    const counted = Object.fromEntries(Object.keys(listed).map((file) => [file, scan.tailReads.get(file)?.length ?? 0]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(listed).map(([file, [sites]]) => [file, sites])));
     const entries = lists();
     expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
   });
