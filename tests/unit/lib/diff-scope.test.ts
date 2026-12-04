@@ -23,11 +23,11 @@ describe('diffScope', () => {
 
   it('a home repo: the state folder is left out, and the workspaces folder in it is read in a second run', () => {
     expect(diffScope('/h/u', '/h/u/code', SINGLE)).toEqual({
-      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal,icase).purplemux/workspaces']],
+      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal).purplemux/workspaces']],
       withheld: true,
       excluded: [STATE],
       reread: [WORKSPACES],
-      hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'],
+      hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude).purplemux/workspaces'],
     });
   });
 
@@ -71,17 +71,17 @@ describe('diffScope', () => {
   it('a denied folder inside an allowed one that is read again stays left out of that run', () => {
     const folders: IScopeFolders = { denied: ['/r/a', '/r/a/b/c'], allowed: ['/r/a/b'] };
     expect(diffScope('/r', '/r', folders)).toMatchObject({
-      runs: [[':(top)', ':(top,literal,exclude,icase)a', ':(top,literal,exclude,icase)a/b/c'], [':(top,literal,icase)a/b', ':(top,literal,exclude,icase)a/b/c']],
+      runs: [[':(top)', ':(top,literal,exclude,icase)a', ':(top,literal,exclude,icase)a/b/c'], [':(top,literal)a/b', ':(top,literal,exclude,icase)a/b/c']],
     });
   });
   it('hidden: the left-out folders as positive pathspecs, less the re-read ones (the history\'s withheld listing)', () => {
-    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({ hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'] });
+    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({ hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude).purplemux/workspaces'] });
     expect(diffScope('/w/r', '/w/r', SINGLE)).toMatchObject({ hidden: [] });
   });
 
-  it('every pathspec carries icase, whatever the repo says (#226 r2: core.ignorecase is the repo\'s own)', () => {
+  it('a denied folder\'s pathspec carries icase, whatever the repo says; an allowed one is exact (#226 r2, r3)', () => {
     expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({
-      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal,icase).purplemux/workspaces']],
+      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal).purplemux/workspaces']],
     });
   });
 });
@@ -100,9 +100,12 @@ describe('scopeHides: a path of the repo the diff left out', () => {
     expect(scopeHides(scope, file)).toBe(hidden);
   });
 
-  it('a path is always compared without case (#226 r2)', () => {
+  it('the denied folder in any case; the allowed folder exactly (#226 r2, r3 probe P9)', () => {
     expect(scopeHides(scope, '/h/u/.PurpleMux/cli-token')).toBe(true);
-    expect(scopeHides(scope, '/h/u/.PURPLEMUX/Workspaces/w1/x')).toBe(false);
+    expect(scopeHides(scope, '/h/u/.purplemux/WORKSPACES/x')).toBe(true);
+    expect(scopeHides(scope, '/h/u/.PURPLEMUX/Workspaces/w1/x')).toBe(true);
+    expect(scopeHides(scope, '/h/u/.PURPLEMUX/workspaces/w1/x')).toBe(true);
+    expect(scopeHides(scope, '/h/u/.purplemux/workspaces/w1/x')).toBe(false);
   });
 
   it('a scope that leaves nothing out hides nothing', () => {

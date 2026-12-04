@@ -42,16 +42,24 @@ const strictlyInside = (outer: string, inner: string): boolean => inner !== oute
 
 const unique = (list: readonly string[]): string[] => [...new Set(list.map((entry) => path.resolve(entry)))];
 
+const pathspec = (top: string, folder: string, magic: string): string => `:(${magic})${path.relative(top, folder)}`;
+
 /**
- * One folder as a pathspec. Every one carries `icase`, and scopeHides compares without case (#226 r1 (4), r2): a repo
- * sets its own core.ignorecase, so the scope never asks it. On a case-sensitive file system this leaves out at most a
- * folder that differs from a denied one only in case, never more.
+ * Case (#226 r1 (4), r2, r3): a repo sets its own core.ignorecase, so the scope never asks it. A denied folder's
+ * pathspec carries `icase` and scopeHides compares it without case: on a case-insensitive file system any case of its
+ * name is the folder. An allowed folder's pathspec and check are exact: folded, `.purplemux/WORKSPACES` on a
+ * case-sensitive file system (another folder, in the denied one) would read as the allowed workspaces folder (probe P9).
+ * So on a case-sensitive file system the scope leaves out at most a folder that differs from a denied one only in case.
  */
-const pathspec = (top: string, folder: string, magic: string): string => `:(${magic},icase)${path.relative(top, folder)}`;
+const deniedSpec = (top: string, folder: string, magic: string): string => pathspec(top, folder, `${magic},icase`);
 
 /** `file` is in a denied folder and in no allowed one: the agent side's judgement of a read (local-files.ts deniedJudge). */
 const deniedBy = (folders: IScopeFolders, file: string): boolean =>
   folders.denied.some((root) => isInsideOrSame(root, file)) && !folders.allowed.some((root) => isInsideOrSame(root, file));
+
+/** deniedBy with the denied folders compared without case and the allowed ones exactly (the case rule above). */
+const deniedByAnyCase = (folders: IScopeFolders, file: string): boolean =>
+  folders.denied.some((root) => isInsideOrSame(root.toLowerCase(), file.toLowerCase())) && !folders.allowed.some((root) => isInsideOrSame(root, file));
 
 export const diffScope = (top: string, realCwd: string, folders: IScopeFolders): TDiffScope => {
   if (!isInsideOrSame(top, realCwd)) return { refused: 'outside' };
@@ -59,18 +67,18 @@ export const diffScope = (top: string, realCwd: string, folders: IScopeFolders):
   const excluded = unique(folders.denied.filter((root) => strictlyInside(top, root)));
   if (excluded.length === 0) return { runs: [[]], withheld: false, excluded: [], reread: [], hidden: [] };
   const reread = unique(folders.allowed.filter((root) => strictlyInside(top, root) && excluded.some((denied) => isInsideOrSame(denied, root))));
-  const exclude = (roots: readonly string[]) => roots.map((root) => pathspec(top, root, 'top,literal,exclude'));
-  const runs = [[':(top)', ...exclude(excluded)]];
+  const leaveOut = (roots: readonly string[]) => roots.map((root) => deniedSpec(top, root, 'top,literal,exclude'));
+  const runs = [[':(top)', ...leaveOut(excluded)]];
   if (reread.length > 0) {
     const inside = excluded.filter((denied) => reread.some((allowed) => strictlyInside(allowed, denied)));
-    runs.push([...reread.map((root) => pathspec(top, root, 'top,literal')), ...exclude(inside)]);
+    runs.push([...reread.map((root) => pathspec(top, root, 'top,literal')), ...leaveOut(inside)]);
   }
-  const hidden = [...excluded.map((root) => pathspec(top, root, 'top,literal')), ...exclude(reread)];
+  // The left-out paths: each denied folder in any case, less the exact re-read folders.
+  const hidden = [...excluded.map((root) => deniedSpec(top, root, 'top,literal')), ...reread.map((root) => pathspec(top, root, 'top,literal,exclude'))];
   return { runs, withheld: true, excluded, reread, hidden };
 };
 
 /** Whether the scope left `file` (an absolute path in the repo) out: the file view's ref side refuses such a path. */
 export const scopeHides = (scope: IDiffScope, file: string): boolean => {
-  const fold = (entry: string) => entry.toLowerCase();
-  return deniedBy({ denied: scope.excluded.map(fold), allowed: scope.reread.map(fold) }, fold(path.resolve(file)));
+  return deniedByAnyCase({ denied: scope.excluded, allowed: scope.reread }, path.resolve(file));
 };

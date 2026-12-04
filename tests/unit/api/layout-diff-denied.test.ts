@@ -145,6 +145,23 @@ describe('a home-level repo, single-user', () => {
     expect(JSON.stringify(side.body)).not.toContain(MARK);
   });
 
+  it('a folder in the state folder that differs from the workspaces folder only in case is left out (#226 r3 probe P9)', async () => {
+    write(path.join(state, 'WORKSPACES', 'probe-p9.json'), `{"v":"${MARK}-p9"}\n`);
+    made.push(path.join(state, 'WORKSPACES'));
+    const { body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(body.diff).not.toContain(MARK);
+    expect(body.withheld).toBe(true);
+    git(home, 'add', '-f', '.purplemux/WORKSPACES/probe-p9.json');
+    git(home, 'commit', '-q', '-m', 'p9');
+    const hash = git(home, 'rev-parse', 'HEAD').trim();
+    const history = await call<IDiffAnswer>(commitHandler, { hash });
+    expect(history.body.diff).not.toContain(MARK);
+    expect(history.body.withheld).toBe(true);
+    const side = await call<{ unavailable: { old: { reason: string } | null } }>(fileHandler, { oldPath: '.purplemux/WORKSPACES/probe-p9.json', oldRef: 'HEAD' });
+    expect(side.body.unavailable.old?.reason).toBe('refused-outside');
+    expect(JSON.stringify(side.body)).not.toContain(MARK);
+  });
+
   it('a file in the workspaces folder is read, as the file view reads it in a single-user install', async () => {
     write(path.join(state, 'workspaces', 'w-probe', 'note.md'), 'ws note\n');
     const { body } = await call<IDiffAnswer>(diffHandler, {});
