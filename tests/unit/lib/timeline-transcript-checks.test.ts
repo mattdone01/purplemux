@@ -1,0 +1,326 @@
+import { EventEmitter } from 'events';
+import fsSync from 'fs';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { IAgentFiles, IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
+
+// S5b2-2d part 7b: whether a starting session's transcript, its project folder, or a resumed session's transcript is
+// there is asked of the agent side, never of the server's own fs. A check that fails is read-failed: never an empty
+// init ('not written yet'), never a resume with no path that looks new.
+
+const fx = vi.hoisted(() => ({
+  home: '',
+  cwd: null as string | null,
+  /** The code a call of the agent side rejects with, by call name, while it is set. */
+  fault: {} as Record<string, string | undefined>,
+  /** A tail waits for this while it is set. */
+  gate: null as Promise<void> | null,
+}));
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  // The server sees nothing under the agents' home: only the agent side reads it.
+  const existsSync = (file: import('fs').PathLike) => !String(file).startsWith(fx.home) && actual.existsSync(file);
+  return { ...actual, default: { ...actual, existsSync }, existsSync };
+});
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return { ...actual, default: { ...actual, homedir: () => fx.home }, homedir: () => fx.home };
+});
+vi.mock('@/lib/tmux', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/tmux')>(),
+  getSessionPanePid: vi.fn(async () => 4242),
+  getSessionCwd: vi.fn(async () => fx.cwd),
+  getPaneTitle: vi.fn(async () => null),
+  checkTerminalProcess: vi.fn(async () => ({ isSafe: true, processName: 'bash' })),
+  sendKeys: vi.fn(async () => {}),
+}));
+vi.mock('@/lib/session-host', () => ({ sessionHostOf: async () => null }));
+vi.mock('@/lib/agent-launch-policy', () => ({ resolveAgentLaunchPolicyForSession: async () => null }));
+vi.mock('@/lib/orchestration-activity', () => ({ recordOrchestrationLaunch: async () => {} }));
+vi.mock('@/lib/layout-store', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/layout-store')>(),
+  updateTabAgentSessionId: vi.fn(async () => {}),
+  updateTabAgentState: vi.fn(async () => {}),
+  updateTabAgentSummary: vi.fn(async () => {}),
+  updateTabLastUserMessage: vi.fn(async () => {}),
+}));
+vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUserMessage: vi.fn(), markAgentLaunch: vi.fn() }) }));
+
+fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-checks-'));
+
+const { setAgentSide } = await import('@/lib/agent-side');
+const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
+const { getProviderByPanelType } = await import('@/lib/providers');
+const { handleTimelineConnection } = await import('@/lib/timeline-server');
+
+interface IArmed { request: IAgentWatchRequest; handlers: IAgentWatchHandlers; closed: boolean }
+let armed: IArmed[] = [];
+
+const failing = async (call: string) => {
+  const code = fx.fault[call];
+  if (code) throw Object.assign(new Error(`${code}: ${call}`), { code });
+};
+
+class FakeSocket extends EventEmitter {
+  readyState = 1;
+  bufferedAmount = 0;
+  sent: Record<string, unknown>[] = [];
+  send(data: string) { this.sent.push(JSON.parse(data)); }
+  ping() {}
+  close() { this.readyState = 3; this.emit('close'); }
+}
+
+const line = (content: string) =>
+  `${JSON.stringify({ type: 'user', uuid: 'u1', timestamp: '2026-12-04T06:00:00.000Z', sessionId: 's', message: { role: 'user', content } })}\n`;
+const readFailed = (code: string) => ({ type: 'timeline:error', code: 'read-failed', readCode: code, message: 'The transcript could not be read' });
+const inits = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:init');
+const errors = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:error');
+const served = (ws: FakeSocket, text: string) => inits(ws).filter((m) => JSON.stringify(m.entries).includes(text));
+const pending = () => (globalThis as unknown as { __pmuxTimelinePendingJsonlWatchers: Map<string, unknown> }).__pmuxTimelinePendingJsonlWatchers;
+const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+let n = 0;
+let session = '';
+let sessionId = '';
+let project = '';
+let file = '';
+const watchOf = (name: string) => armed.find((a) => a.request.kind === 'dir' && a.request.name === name);
+
+const claude = () => {
+  const provider = getProviderByPanelType('claude-code');
+  if (!provider) throw new Error('no claude provider');
+  return provider;
+};
+
+/** The pane's session, as the connect's detect names it: running with no transcript, or not running. */
+const connect = async (status: 'running' | 'not-running', hint = '') => {
+  vi.spyOn(claude(), 'watchSessions').mockReturnValue({ stop: () => {} });
+  vi.spyOn(claude(), 'isAgentRunning').mockResolvedValue(false);
+  const running = status === 'running';
+  vi.spyOn(claude(), 'detectActiveSession').mockResolvedValue({
+    status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
+  });
+  const ws = new FakeSocket();
+  await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=claude-code${hint}` } as never);
+  return ws;
+};
+
+const resume = async (ws: FakeSocket) => {
+  ws.sent = [];
+  const [handler] = ws.listeners('message') as Array<(raw: Buffer) => Promise<void>>;
+  await handler(Buffer.from(JSON.stringify({ type: 'timeline:resume', sessionId, tmuxSession: session })));
+};
+
+beforeEach(() => {
+  n += 1;
+  armed = [];
+  session = `pt-ws-a-pane-b-tab-c${n}`;
+  sessionId = `0f9e2c4a-1111-4222-8333-4444555588${String(n).padStart(2, '0')}`;
+  // The tab's own Claude home (workspace ws-a).
+  project = path.join(fx.home, '.purplemux', 'workspaces', 'ws-a', 'claude-home', 'projects', `-srv-checks-${n}`);
+  file = path.join(project, `${sessionId}.jsonl`);
+  fsSync.mkdirSync(path.dirname(path.dirname(project)), { recursive: true });
+  const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+  files.tail = async (target, request) => { await fx.gate; await failing('tail'); return LOCAL_AGENT_FILES.tail(target, request); };
+  files.stat = async (target, options) => { await failing('stat'); return LOCAL_AGENT_FILES.stat(target, options); };
+  files.mkdir = async (dir, options) => { await failing('mkdir'); return LOCAL_AGENT_FILES.mkdir(dir, options); };
+  setAgentSide({
+    ...LOCAL_AGENT_SIDE,
+    files,
+    watch: (request, handlers) => {
+      const entry: IArmed = { request, handlers, closed: false };
+      armed.push(entry);
+      return { ready: Promise.resolve(), close: () => { entry.closed = true; } };
+    },
+  });
+});
+afterEach(() => {
+  fx.cwd = null;
+  fx.fault = {};
+  fx.gate = null;
+  setAgentSide(null);
+  vi.restoreAllMocks();
+});
+afterAll(() => fsSync.rmSync(fx.home, { recursive: true, force: true }));
+
+describe('the wait for a starting session\'s transcript asks the agent side', () => {
+  it('a transcript only the agent side sees is served, and no folder is watched', async () => {
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('already there'));
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(served(ws, 'already there')).toHaveLength(1));
+    expect(watchOf(path.basename(file))).toBeUndefined();
+    expect(pending().has(session)).toBe(false);
+    ws.close();
+  });
+
+  it('a project folder only the agent side sees is watched itself; the file arrives and is served once', async () => {
+    await fs.mkdir(project, { recursive: true });
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(file))).toBeDefined());
+    expect(watchOf(path.basename(project))).toBeUndefined();
+    await settle();
+    await fs.writeFile(file, line('arrived'));
+    const watch = watchOf(path.basename(file)) as IArmed;
+    watch.handlers.onChange();
+    watch.handlers.onChange();
+    await vi.waitFor(() => expect(served(ws, 'arrived')).toHaveLength(1));
+    await settle();
+    expect(served(ws, 'arrived')).toHaveLength(1);
+    expect(watch.closed).toBe(true);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a check that fails is read-failed; the watch stays, and the next event serves the file', async () => {
+    await fs.mkdir(project, { recursive: true });
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(file))).toBeDefined());
+    await settle();
+    await fs.writeFile(file, line('after the failure'));
+    fx.fault.tail = 'ERUNNERDOWN';
+    const watch = watchOf(path.basename(file)) as IArmed;
+    watch.handlers.onChange();
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]));
+    expect(watch.closed).toBe(false);
+    fx.fault = {};
+    watch.handlers.onChange();
+    await vi.waitFor(() => expect(served(ws, 'after the failure')).toHaveLength(1));
+    ws.close();
+  });
+
+  it('a project folder that cannot be checked is read-failed, never a folder not made yet', async () => {
+    await fs.mkdir(project, { recursive: true });
+    fx.fault.stat = 'EACCES';
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('EACCES')]));
+    expect(armed).toEqual([]);
+    expect(pending().has(session)).toBe(false);
+    ws.close();
+  });
+
+  it('a folder check that fails on an event is read-failed; the parent watch stays, and the next event goes on', async () => {
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(project))).toBeDefined());
+    await settle();
+    await fs.mkdir(project, { recursive: true });
+    fx.fault.stat = 'ETIMEDOUT';
+    const parent = watchOf(path.basename(project)) as IArmed;
+    parent.handlers.onChange();
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ETIMEDOUT')]));
+    expect(parent.closed).toBe(false);
+    fx.fault = {};
+    parent.handlers.onChange();
+    await vi.waitFor(() => expect(watchOf(path.basename(file))).toBeDefined());
+    expect(parent.closed).toBe(true);
+    ws.close();
+  });
+
+  it('a projects folder the agent side cannot make is read-failed: no watch can see the transcript', async () => {
+    fx.fault.mkdir = 'ERUNNERLOST';
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ERUNNERLOST')]));
+    expect(armed).toEqual([]);
+    expect(pending().has(session)).toBe(false);
+    ws.close();
+  });
+
+  it('a transcript that is a link out of its root is refused, and nothing is watched', async () => {
+    const outside = path.join(fx.home, `outside-${n}.jsonl`);
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(outside, line('outside'));
+    await fs.symlink(outside, file);
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(errors(ws)).toEqual([expect.objectContaining({ code: 'forbidden-path' })]));
+    expect(served(ws, 'outside')).toEqual([]);
+    expect(armed).toEqual([]);
+    ws.close();
+  });
+
+  it('a client that leaves while the first check runs arms no watch', async () => {
+    let open = () => {};
+    fx.gate = new Promise<void>((resolve) => { open = resolve; });
+    const ws = await connect('running');
+    expect(pending().has(session)).toBe(true);
+    ws.close();
+    expect(pending().has(session)).toBe(false);
+    open();
+    await settle();
+    expect(armed).toEqual([]);
+  });
+});
+
+describe('a session named at connect', () => {
+  const hint = () => `&agentSessionId=${sessionId}`;
+
+  it('its transcript is found through the agent side', async () => {
+    fx.cwd = `/srv/checks-${n}`;
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('stopped session'));
+    const ws = await connect('not-running', hint());
+    expect(served(ws, 'stopped session')).toHaveLength(1);
+    ws.close();
+  });
+
+  it('a check that fails is read-failed, never an empty init', async () => {
+    fx.cwd = `/srv/checks-${n}`;
+    fx.fault.tail = 'ERUNNERDOWN';
+    const ws = await connect('not-running', hint());
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a grok store that cannot be listed is read-failed, never an empty init', async () => {
+    const provider = getProviderByPanelType('grok-cli');
+    if (!provider) throw new Error('no grok provider');
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async () => { throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' }); };
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=grok-cli${hint()}` } as never);
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+});
+
+describe('a resume', () => {
+  it('its transcript is found through the agent side and served', async () => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('resumed'));
+    await resume(ws);
+    expect(ws.sent[0]).toEqual({ type: 'timeline:resume-started', sessionId, jsonlPath: file });
+    expect(served(ws, 'resumed')).toHaveLength(1);
+    ws.close();
+  });
+
+  it('a transcript that cannot be checked is read-failed after resume-started, never an empty init', async () => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    fx.fault.tail = 'ERUNNERDOWN';
+    await resume(ws);
+    expect(ws.sent.slice(0, 2)).toEqual([{ type: 'timeline:resume-started', sessionId, jsonlPath: null }, readFailed('ERUNNERDOWN')]);
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a transcript not written yet is an empty init, and its folder is watched', async () => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    await fs.mkdir(project, { recursive: true });
+    await resume(ws);
+    expect(inits(ws)).toEqual([expect.objectContaining({ entries: [], sessionId })]);
+    await vi.waitFor(() => expect(watchOf(path.basename(file))).toBeDefined());
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+});

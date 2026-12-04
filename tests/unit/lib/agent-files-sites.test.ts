@@ -216,6 +216,8 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
     // The codex child's output file is agent-side, in stats/codex-summary.ts (#170 r1 finding 2).
     what: 'stats/daily-reports/ (its cache)',
   },
+  // S5b2-2d part 7b: the expected transcript, its project folder and the resume path are asked of the agent side.
+  'src/lib/timeline-server.ts': { paths: ['copy.jsonlPath'], what: 'remote-transcripts/ (a remote tab\'s copy, the server\'s own)' },
 };
 
 /**
@@ -224,9 +226,6 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
  * whole-file read and no tail read. Each entry holds exactly its fs read sites (r3 (1)).
  */
 const AGENT_READERS_WITH_METADATA: Record<string, TReads> = {
-  // #179 r1 (2): the subscribe asks the agent side whether a transcript exists; these stay for S5b2-2d: the expected
-  // transcript and its project folder while a session starts, the resume path, and a remote tab's copy (the server's).
-  'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder'],
   'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names'],
 };
 
@@ -353,6 +352,7 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
   'src/lib/workspace-home.ts': [1, 'it reads workspaces.json (readServerJson); the agent home only through agentSide()'],
   'src/lib/workspace-store.ts': [8, 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory'],
   // S5b2-2d: the transcripts through the stats cache's listing (collectJsonlFiles), on the agent side.
+  'src/lib/timeline-server.ts': [1, 'it reads a remote tab\'s copy (the server\'s); the transcripts through the agent side'],
   'src/lib/session-stats.ts': [3, 'it reads session-stats/ (the server\'s); the transcripts through the agent side'],
   'src/pages/api/stats/cache-status.ts': [1, 'it checks stats/cache.json (the server\'s); the transcripts through the agent side'],
 };
@@ -368,8 +368,8 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
  *   2. an alias re-export (`export { X as Y }`, `export * from`);
  *   3. a destructured export (`export const { a, b } = dirs()`);
  *   4. a default export;
- *   5. a path passed to a generic helper (confine.ts `realpathInsideSync`, called from status-manager.ts), which reads
- *      it in a module that names no agent-home path.
+ *   5. a path passed to a generic helper (as confine.ts `realpathInside`), which reads it in a module that names no
+ *      agent-home path.
  * The exhaustive whole-file list still covers a whole-file read on any of these paths. Following them is S5b2-2d.
  */
 const AGENT_HOME_FLOOR = [
