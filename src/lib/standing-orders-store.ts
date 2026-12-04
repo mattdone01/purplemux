@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { SEED_FLEET_ORDERS } from '@/lib/standing-orders-seed';
+import { confine, segment } from '@/lib/confine';
 import {
   STANDING_ORDERS_MAX_BYTES,
   STANDING_ORDER_ID,
@@ -47,7 +48,7 @@ const baseDir = (): string => path.join(os.homedir(), '.purplemux');
 
 export const orderFilePath = (owner: string): string => (owner === FLEET
   ? path.join(baseDir(), 'standing-orders.md')
-  : path.join(baseDir(), 'workspaces', owner, 'standing-orders.md'));
+  : confine(path.join(baseDir(), 'workspaces'), segment(owner), 'standing-orders.md'));
 
 export const isOrderOwner = (owner: string): boolean => owner === FLEET || WORKSPACE_ID.test(owner);
 

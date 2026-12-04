@@ -31,6 +31,7 @@ import type { IAgentProvider } from '@/lib/providers/types';
 import { claudeProvider } from '@/lib/providers/claude';
 import { defaultTabNameForPanelType, resolveTabNameForPanelTypeChange } from '@/lib/tab-name';
 import type { IReapResult } from '@/lib/tab-reaper';
+import { confine, segment } from '@/lib/confine';
 
 const log = createLogger('layout');
 
@@ -93,7 +94,7 @@ export const generatePaneId = (): string => `pane-${nanoid(6)}`;
 export const generateTabId = (): string => `tab-${nanoid(6)}`;
 
 export const resolveLayoutDir = (wsId: string): string =>
-  path.join(BASE_DIR, 'workspaces', wsId);
+  confine(path.join(BASE_DIR, 'workspaces'), segment(wsId));
 
 export const resolveLayoutFile = (wsId: string): string =>
   path.join(resolveLayoutDir(wsId), 'layout.json');

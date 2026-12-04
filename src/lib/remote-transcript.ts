@@ -5,6 +5,7 @@ import { createLogger } from '@/lib/logger';
 import { describeRemoteFailure, runSshBuffer, shQuote } from '@/lib/remote-host';
 import { sessionHostOf } from '@/lib/session-host';
 import { onTabClosed } from '@/lib/tab-lifecycle';
+import { confine, segment } from '@/lib/confine';
 
 /**
  * A local copy of a remote tab's Claude transcript (ADR-0022, slice b). Every
@@ -65,9 +66,9 @@ const queuedSyncs = g.__ptRemoteMirrorQueued;
 const tabIdOf = (session: string): string | null => session.match(WORKSPACE_SESSION)?.[3] ?? null;
 
 export const mirrorPathFor = (tabId: string, sessionId: string): string =>
-  path.join(remoteTranscriptRoot(), tabId, `${sessionId}.jsonl`);
+  confine(remoteTranscriptRoot(), segment(tabId), segment(`${sessionId}.jsonl`));
 
-const sidecarPath = (tabId: string): string => path.join(remoteTranscriptRoot(), tabId, 'mirror.json');
+const sidecarPath = (tabId: string): string => confine(remoteTranscriptRoot(), segment(tabId), 'mirror.json');
 
 /** One sync or bind per session at a time: two appends must never interleave. */
 const serialize = <T>(session: string, work: () => Promise<T>): Promise<T> => {
@@ -200,7 +201,7 @@ export const remoteTranscriptCopy = async (session: string): Promise<{ jsonlPath
 export const removeRemoteTranscripts = async (session: string): Promise<void> => {
   const tabId = tabIdOf(session);
   mirrors.delete(session);
-  if (tabId) await fs.rm(path.join(remoteTranscriptRoot(), tabId), { recursive: true, force: true });
+  if (tabId) await fs.rm(confine(remoteTranscriptRoot(), segment(tabId)), { recursive: true, force: true });
 };
 
 // Every close path (tab, pane, workspace, boot sweep) ends in one tab-closed event.
