@@ -4,7 +4,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import MessageImage, { MessageImageFace } from '@/components/features/timeline/message-image';
+import MessageImage, { MESSAGE_IMAGE_START, MessageImageFace, messageImageSrc, messageImageStep } from '@/components/features/timeline/message-image';
 import common from '../../../messages/en/common.json';
 import timeline from '../../../messages/en/timeline.json';
 
@@ -25,7 +25,7 @@ describe('an attached image', () => {
       <NextIntlClientProvider locale="en" timeZone="UTC" messages={{ timeline, common }}><MessageImage src={SRC} /></NextIntlClientProvider>,
     );
     expect(html).toContain(`src="${SRC}"`);
-    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain('role="status"');
   });
 
   it('a load that fails is reported', () => {
@@ -37,11 +37,34 @@ describe('an attached image', () => {
   it('a failed image shows the sentence and Retry, and no image', () => {
     const { node, onRetry } = face(true);
     const html = renderToStaticMarkup(node);
-    expect(html).toContain('role="alert"');
+    expect(html).toContain('role="status"');
     expect(html).toContain('The image did not load');
     expect(html).not.toContain('<img');
     child(node as TNode, 'button').props.onClick!();
     expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('both faces have the same least height, so the list does not jump', () => {
+    const least = [true, false].map((failed) => /\bmin-h-\S+/.exec((face(failed).node as ReactElement<{ className: string }>).props.className)?.[0]);
+    expect(least[0]).toBeDefined();
+    expect(least[1]).toBe(least[0]);
+  });
+
+  it('a load that fails, a Retry, and a Retry that fails', () => {
+    const failed = messageImageStep(MESSAGE_IMAGE_START, { type: 'fail' });
+    expect(failed).toEqual({ failed: true, retriedAt: null });
+    const retried = messageImageStep(failed, { type: 'retry', at: 5 });
+    expect(retried).toEqual({ failed: false, retriedAt: 5 });
+    const again = messageImageStep(retried, { type: 'fail' });
+    expect(again).toEqual({ failed: true, retriedAt: 5 });
+    expect(messageImageStep(again, { type: 'retry', at: 9 })).toEqual({ failed: false, retriedAt: 9 });
+  });
+
+  it('a Retry asks for a URL that the browser has no copy of; a URL that is the image itself stays', () => {
+    expect(messageImageSrc(SRC, null)).toBe(SRC);
+    expect(messageImageSrc(SRC, 5)).toBe(`${SRC}?retry=5`);
+    expect(messageImageSrc(`${SRC}?a=1`, 5)).toBe(`${SRC}?a=1&retry=5`);
+    for (const src of ['data:image/png;base64,AA', 'blob:http://x/1']) expect(messageImageSrc(src, 5)).toBe(src);
   });
 
   it('each locale has the sentence', () => {

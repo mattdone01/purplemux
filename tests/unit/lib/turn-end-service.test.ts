@@ -175,7 +175,10 @@ describe('TurnEndService.done', () => {
 
   it('a gate log that fails only at the last read is refused the same way, and an agent side that goes is unavailable', async () => {
     const log = valid();
-    for (const [code, refused] of [['EACCES', 'turn-end-refused'], ['ERUNNERLOST', 'turn-end-check-unavailable']]) {
+    for (const [code, refused] of [
+      ['EACCES', 'turn-end-refused'], ['ERUNNERLOST', 'turn-end-check-unavailable'], ['ETIMEDOUT', 'turn-end-check-unavailable'],
+      ['EAGAIN', 'turn-end-check-unavailable'], ['agent-tail-budget-full', 'turn-end-check-unavailable'],
+    ]) {
       let reads = 0;
       reader = {
         ...fsEvidenceReader,

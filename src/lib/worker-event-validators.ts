@@ -1,4 +1,5 @@
 import { execFile } from '@/lib/child-process';
+import { AGENT_TAIL_BUDGET_FULL } from '@/lib/agent-side/protocol';
 import { isAgentSideDown } from '@/lib/agent-side/refusing';
 import { isPathConfinementError } from '@/lib/confine';
 import { agentFileSource, agentRealpath, agentStat } from '@/lib/path-validation';
@@ -99,8 +100,12 @@ export class CommandNotRunError extends Error {
 export const isCommandNotRun = (error: unknown): error is CommandNotRunError =>
   error instanceof Error && error.name === 'CommandNotRunError';
 
+/** The codes of a read that got no answer in time or no place: the side was busy, and the file was not judged (#196 r2 (3)). */
+const READ_NOT_RUN_CODES: ReadonlySet<string> = new Set(['ETIMEDOUT', 'EAGAIN', AGENT_TAIL_BUDGET_FULL]);
+
 /** Whether the failure is the server's own: the check could not run, and the evidence was not judged. */
-export const couldNotRun = (error: unknown): boolean => isAgentSideDown(error) || isCommandNotRun(error);
+export const couldNotRun = (error: unknown): boolean =>
+  isAgentSideDown(error) || isCommandNotRun(error) || READ_NOT_RUN_CODES.has(failureCode(error));
 
 /** A command's result, which it has only with an exit code or when its program or folder is absent (ENOENT). */
 export const ranCommand = (argv: readonly string[], result: ICommandResult): ICommandResult => {

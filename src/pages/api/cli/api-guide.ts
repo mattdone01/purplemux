@@ -1311,7 +1311,8 @@ POST /api/cli/worker-events
   "failures": [{ "check", "measured", "expected" }] (exit 3); 403 event-out-of-scope or forbidden
   (exit 3); 409 event-stale (exit 3): an old attempt, a scope changed during the checks, or an
   event already sent whose note has not expired ("noteId", "noteState"); 409
-  event-check-unavailable (exit 3), also when the agent side or an evidence root cannot be read; 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
+  event-check-unavailable (exit 3), also when the agent side or an evidence root cannot be read, a file
+  read times out, or a command gives no exit code; 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
   live holder or coordinator, nothing stored.
 
 ## Harness watches (ADR-0015)

@@ -92,6 +92,8 @@ describe('evidence-paths (confinement before any read)', () => {
 
   it.each([
     ['EACCES', false], ['ELOOP', false], ['agent-unknown-code', false],
+    // The side was busy or gave no answer in time (#196 r2 (3)).
+    ['ETIMEDOUT', true], ['EAGAIN', true], ['agent-tail-budget-full', true],
     ['ENOAGENTSIDE', true], ['ERUNNERDOWN', true], ['ERUNNERLOST', true],
   ])('a path that cannot be read (%s) is named with its code, never as one that does not exist (part 7a)', async (code, down) => {
     f.unreadable.set('/w/gate.log', code);
