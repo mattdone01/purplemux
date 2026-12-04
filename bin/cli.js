@@ -1802,8 +1802,14 @@ const cmdDeploy = async (args) => {
     }
     case 'withdraw': {
       if (positional.length !== 1) die(DEPLOY_USAGE);
-      const verdict = flagValue(rest, '--no-restart');
-      const detail = flagValue(rest, '--detail');
+      // A flag with no value is refused, never read as a plain withdraw that tells no tab (#181 r1 (3)).
+      const once = (name) => {
+        const values = flagValues(rest, name);
+        if (values.length > 1) die(`${name} is given more than once`);
+        return values[0] ?? null;
+      };
+      const verdict = once('--no-restart');
+      const detail = once('--detail');
       if (verdict !== null && !DEPLOY_NO_RESTART_VERDICTS.includes(verdict)) die(`--no-restart takes one of ${DEPLOY_NO_RESTART_VERDICTS.join(', ')}`);
       if (detail !== null && verdict === null) die('--detail goes with --no-restart');
       requireEnv();

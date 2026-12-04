@@ -735,6 +735,17 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(noRestartCalls()).toEqual([]);
     });
 
+    it('a restart that fails, then a rollback restart that fails: a restart was tried, so no closing line (#181 r1 (2))', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.flag('restart-fail.1');
+      h.flag('restart-fail.2');
+      const { status, out } = h.run([h.sha(), '--announce', '5']);
+      expect(status, out).toBe(4);
+      expect(field(out, 'VERDICT')).toBe('rollback-failed');
+      expect(noRestartCalls()).toEqual([]);
+      expect(field(out, 'ANNOUNCED')).toBe('3/3');
+    });
+
     it('a failed reload before any restart, then a failed rollback reload: the closing call names failed', () => {
       announceStatus(['delivered', 'delivered', 'delivered']);
       h.flag('told', '3');

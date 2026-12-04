@@ -186,6 +186,10 @@ describe('purplemux deploy — the installed CLI against the real deploy routes 
       [['--no-restart', 'deployed'], '--no-restart takes one of'],
       [['--no-restart', 'refused (X)'], '--no-restart takes one of'],
       [['--detail', 'x'], '--detail goes with --no-restart'],
+      // a flag with no value is refused, never a plain withdraw that tells no tab (#181 r1 (3))
+      [['--no-restart'], '--no-restart needs a value'],
+      [['--no-restart', 'refused', '--detail'], '--detail needs a value'],
+      [['--no-restart', 'refused', '--no-restart', 'failed'], '--no-restart is given more than once'],
     ] as const) {
       const r = await cli(['deploy', 'withdraw', a.id, ...args], admin);
       expect(r.code, args.join(' ')).toBe(2);

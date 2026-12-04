@@ -119,8 +119,9 @@ LEASE_HELD=0
 CLI_DIR=""
 ANNOUNCE_ID=""
 ANNOUNCE_CLOSED=0
-# The announcement a no-restart end still owes its closing line, and whether a restart was tried: from the first
-# `systemctl restart` on, every verdict restarted the server (the rollbacks restart it again).
+# The announcement a no-restart end still owes its closing line, and whether a restart was tried. RESTART_TRIED is set
+# just before the first `systemctl restart`: from then on the restart ran, or it may have run (a failed restart is followed
+# by a rollback that restarts), so "no restart" would be false and no closing line is sent.
 CLOSED_ANNOUNCE_ID=""
 RESTART_TRIED=0
 total=0

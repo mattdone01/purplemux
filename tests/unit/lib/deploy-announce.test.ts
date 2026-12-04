@@ -232,7 +232,7 @@ describe('deploy announcer', () => {
       expect((await svc.status(ADMIN, a.id)).noRestart).toEqual({ verdict: 'refused', detail: 'refused (BACKUP-FAILED)', at: T0, told: 1 });
     });
 
-    it('a notice delivered between the withdraw and the read is told; a dropped or pruned one is not', async () => {
+    it('a notice recorded delivered between the withdraw and the read is told; a dropped or pruned one is not (one typed in the dispatcher\'s window is not: later_notice_claim)', async () => {
       const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
       f.inbox.set('i-item2', { id: 'i-item2', state: 'dropped' } as IInboxItem);
       f.inbox.delete('i-item3');

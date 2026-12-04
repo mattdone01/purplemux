@@ -305,7 +305,10 @@ export class DeployAnnouncer {
    *
    * With `noRestart` (later_deploy_withdraw_notice), the deploy ended with no restart: after the withdrawal, every tab
    * whose notice was delivered gets one closing line, so no tab waits for, or reports, a restart that never was. Withdraw
-   * first, then read the states: a notice is either taken back or delivered and told, never both or neither. The end is
+   * first, then read the states: a notice recorded delivered by then is told. Known gap (#181 r1 (1), queued as
+   * later_notice_claim): the dispatcher types a notice after its still-waiting check and records the delivery later, so
+   * a withdraw inside that typing window records the notice dropped while the tab shows it, and that tab gets no closing
+   * line. The cost is one missing closing line, never a wrong action. A notice claim before the typing closes it. The end is
    * recorded once; a second call tells no tab again and answers the first call's count. `told` is in the answer only
    * on this path, so a caller can tell a server that predates it, which answers without `told`.
    */
