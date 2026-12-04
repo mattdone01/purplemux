@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import useProgramClipboardStore from '@/hooks/use-program-clipboard-store';
 import { copyToClipboard } from '@/lib/clipboard';
+import { visibleClipboardText } from '@/lib/terminal-clipboard-policy';
 
 interface IProgramClipboardSheetProps {
   text: string;
@@ -34,7 +35,7 @@ export const ProgramClipboardSheet = ({ text, onCopy, onCancel }: IProgramClipbo
           data-testid="program-clipboard-text"
           className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted p-3 font-mono text-xs"
         >
-          {text}
+          {visibleClipboardText(text)}
         </pre>
         <AlertDialogFooter>
           <AlertDialogCancel onClick={onCancel}>{t('programClipboardCancel')}</AlertDialogCancel>

@@ -77,3 +77,16 @@ export const writeProgramClipboardPrompt = (on: boolean, storage: IStorageLike |
     // Storage may be disabled: the prompt then stays off, the safe default.
   }
 };
+
+/**
+ * Characters that would not show in the sheet, or would reorder what it shows: C0 and C1 controls
+ * other than newline and tab, the soft hyphen, and the zero-width and direction characters.
+ */
+const HIDDEN_CHAR = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+
+/**
+ * The text as the sheet shows it: each hidden character becomes `⟨U+XXXX⟩`, so the sheet shows
+ * the whole text. Only the display changes; Copy copies the original text.
+ */
+export const visibleClipboardText = (text: string): string =>
+  text.replace(HIDDEN_CHAR, (ch) => `⟨U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`);

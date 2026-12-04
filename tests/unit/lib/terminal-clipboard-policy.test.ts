@@ -12,6 +12,7 @@ import {
   createProgramClipboardProvider,
   readProgramClipboardPrompt,
   routeProgramClipboardWrite,
+  visibleClipboardText,
   writeProgramClipboardPrompt,
   type IProgramClipboardDeps,
 } from '@/lib/terminal-clipboard-policy';
@@ -181,5 +182,18 @@ describe('drag copy gestures', () => {
     expect(endsDrag({ x: 10, y: 10 }, { x: 12, y: 12 }, 0)).toBe(false);
     expect(endsDrag({ x: 10, y: 10 }, { x: 14, y: 10 }, 0)).toBe(true);
     expect(endsDrag({ x: 10, y: 10 }, { x: 40, y: 10 }, 1)).toBe(false);
+  });
+});
+
+describe('visibleClipboardText (the sheet shows the whole text)', () => {
+  it('plain text, newlines and tabs are unchanged', () => {
+    expect(visibleClipboardText('ls -la\n\tcd /tmp # 한글 ✓ 😀')).toBe('ls -la\n\tcd /tmp # 한글 ✓ 😀');
+  });
+
+  it('controls, zero-width and direction characters show as code points', () => {
+    const text = 'a\r\u001b[2Kb\u200Bc\u202Ed\u2066e\uFEFFf\u0085g';
+    expect(visibleClipboardText(text)).toBe(
+      'a⟨U+000D⟩⟨U+001B⟩[2Kb⟨U+200B⟩c⟨U+202E⟩d⟨U+2066⟩e⟨U+FEFF⟩f⟨U+0085⟩g',
+    );
   });
 });
