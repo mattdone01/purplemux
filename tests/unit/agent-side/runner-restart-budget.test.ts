@@ -4,13 +4,18 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { TERMINAL_UNOPENED_WINDOW_MS } from '@/hooks/use-terminal-websocket';
+import { RUNNER_BOOT_WAIT_MS } from '@/lib/agent-side/boot';
 import { RUNNER_REDIAL_MS } from '@/lib/agent-side/runner';
+import { parseUnit, unitTimeSpanMs } from '../scripts/systemd-unit';
 
 // The runner's part of a restart (S8 GATES, "runner restart under 31 s"). A runner restart is the unit's RestartSec,
 // then the start of runner.ts, then its dial and hello. These tests start runner.ts the way the unit's ExecStart does
 // (the server's node, the release's tsx with --tsconfig, from a folder with no tsconfig, as a user unit in the home)
 // and time it against a plain socket: the hello is the runner's first frame. Measured on mdserver1, 4 Dec: 190 ms
 // median warm, 290 ms with a cold tsx cache, 318 ms the most of 16 starts. The bound leaves room for a slow CI host.
+// The budget test adds the parts: the unit's RestartSec, this start bound and one redial must end before the boot
+// stops its wait for the first hello, and before a terminal whose socket cannot open gives up (31 s).
 
 /** The longest the start to hello may take here. */
 const RUNNER_START_BOUND_MS = 5_000;
@@ -100,4 +105,15 @@ describe('the runner\'s part of a restart (S8 GATES)', () => {
     // One redial wait at most, plus the dial and the frame: the event loop of a loaded host gets 1 s more.
     expect(waited).toBeLessThan(RUNNER_REDIAL_MS + 1_000);
   }, 30_000);
+
+  it('the budget: the unit\'s RestartSec, the start bound and one redial end inside the boot wait and the terminal\'s window', () => {
+    const unit = parseUnit(fs.readFileSync(path.join(ROOT, 'scripts/service-user/purplemux-agent.service'), 'utf-8'));
+    const restartSec = unit.filter((entry) => entry.section === 'Service' && entry.key === 'RestartSec');
+    expect(restartSec).toHaveLength(1);
+    const budget = unitTimeSpanMs(restartSec[0].value) + RUNNER_START_BOUND_MS + RUNNER_REDIAL_MS;
+    // A runner that crashes as the server starts says hello before the boot gives up (exit 3, a second server start).
+    expect(budget).toBeLessThan(RUNNER_BOOT_WAIT_MS);
+    // The server listens only after that hello, so its own start gets the rest of the terminals' window (23 s today).
+    expect(budget).toBeLessThan(TERMINAL_UNOPENED_WINDOW_MS);
+  });
 });

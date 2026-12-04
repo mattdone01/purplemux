@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { transcriptSource } from '@/lib/path-validation';
 import { writeProviderRateLimitsIfNewer } from '@/lib/rate-limits-cache';
 import { createLogger } from '@/lib/logger';
 import type { IRateLimitsData, IRateLimitWindow } from '@/types/status';
@@ -101,24 +101,20 @@ const extractLatestCodexRateLimits = (lines: string[]): IRateLimitsData | null =
 
 export const cacheCodexRateLimitsFromJsonl = async (jsonlPath: string): Promise<boolean> => {
   try {
-    const stat = await fs.stat(jsonlPath);
-    if (stat.size === 0) return false;
+    // The last TAIL_BYTES through the agent side (S5b2-2c): bounded tails of one pinned file. A refused read caches nothing.
+    const source = transcriptSource(jsonlPath);
+    const size = await source.size();
+    if (size === 0) return false;
 
-    const readSize = Math.min(stat.size, TAIL_BYTES);
-    const handle = await fs.open(jsonlPath, 'r');
-    try {
-      const buffer = Buffer.alloc(readSize);
-      await handle.read(buffer, 0, readSize, stat.size - readSize);
-      const lines = buffer.toString('utf-8').split('\n').filter((line) => line.trim());
-      if (stat.size > readSize && lines.length > 0) lines.shift();
+    const readSize = Math.min(size, TAIL_BYTES);
+    const { data } = await source.range(size - readSize, size);
+    const lines = data.toString('utf-8').split('\n').filter((line) => line.trim());
+    if (size > readSize && lines.length > 0) lines.shift();
 
-      const data = extractLatestCodexRateLimits(lines);
-      if (!data) return false;
+    const limits = extractLatestCodexRateLimits(lines);
+    if (!limits) return false;
 
-      return writeProviderRateLimitsIfNewer('codex', data);
-    } finally {
-      await handle.close();
-    }
+    return writeProviderRateLimitsIfNewer('codex', limits);
   } catch (err) {
     log.debug({ err, jsonlPath }, 'failed to cache codex rate limits');
     return false;

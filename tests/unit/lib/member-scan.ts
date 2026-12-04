@@ -1,3 +1,4 @@
+import nodeFs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 
@@ -335,6 +336,43 @@ export const TAIL_READ_CALLS = new Set(['open', 'openSync', 'read', 'readSync', 
 
 /** Each tail-form fs read in `sf` (S5b2-2a), as `<file>:<line> <what>`. */
 export const fsTailReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, TAIL_READ_CALLS);
+
+/**
+ * The fs calls that read a whole file (S5b2-2c, the #147 r1 finding 3 deferral): `readFile`, `readFileSync`, and a
+ * read stream with no range. A transcript reader reads a whole file only through its source (`ITranscriptSource`).
+ */
+export const WHOLE_READ_CALLS = new Set(['readFile', 'readFileSync', 'createReadStream']);
+
+/** Whether the read stream at `callee` names a range: an options object with `start` or `end`. */
+const rangedStream = (callee: ts.Node): boolean => {
+  const options = calleeCall(callee)?.arguments[1];
+  if (!options || !ts.isObjectLiteralExpression(strip(options))) return false;
+  return (strip(options) as ts.ObjectLiteralExpression).properties.some((property) =>
+    (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+    && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+    && (property.name.text === 'start' || property.name.text === 'end'));
+};
+
+/** Each whole-file fs read in `sf` (S5b2-2c), as `<file>:<line> <what>`. A read stream with a range is a tail read. */
+export const fsWholeReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
+  memberUses(sf, b, WHOLE_READ_CALLS, (use, member) => (member === 'createReadStream' && rangedStream(use) ? null : ''));
+
+/** Every member of fs and fs/promises that does something: all but the inner values and the constants. */
+const ALL_FS_MEMBERS: ReadonlySet<string> = new Set(
+  [...Object.keys(nodeFs), ...Object.keys(nodeFs.promises)].filter((name) => name !== 'promises' && name !== 'constants'),
+);
+
+/**
+ * Each fs use in `sf` that is not a call on one of `paths` (S5b2-2c), as `<file>:<line> <what>`: the judgement of a
+ * module that reads transcripts through its source and keeps fs only for files of its own. A call passes when its
+ * first argument is, as source text, one of `paths`; any other call, a member passed as a value, a computed member or
+ * an fs value that leaves a member access is a finding.
+ */
+export const fsUsesOutside = (sf: ts.SourceFile, paths: ReadonlySet<string>, b: IBindings = fsBindings(sf)): string[] =>
+  memberUses(sf, b, ALL_FS_MEMBERS, (use) => {
+    const first = calleeCall(use)?.arguments[0];
+    return first && paths.has(first.getText(sf)) ? null : ' on a path that is not the module\'s own';
+  });
 
 /**
  * Whether `sf` hands fs on to other modules (review r1 M1, the local re-export form): `export ... from 'fs'`, `export

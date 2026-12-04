@@ -1,13 +1,14 @@
-import { createReadStream } from 'fs';
 import path from 'path';
-import readline from 'readline';
 import dayjs from 'dayjs';
 import type { IHistoryResponse, TPeriod } from '@/types/stats';
 import { isWithinPeriod } from './period-filter';
 import { parseCodexHistory } from './jsonl-parser-codex';
 import { agentHome } from '@/lib/homes';
+import { agentFileSource } from '@/lib/path-validation';
+import { readTranscript, settleTranscriptReads, transcriptLines } from '@/lib/transcript-source';
 
-const HISTORY_PATH = path.join(agentHome(), '.claude', 'history.jsonl');
+/** The agents' prompt history: not a transcript, so it is read under its own exact-file rule (S5b2-2c). */
+const historyPath = (): string => path.join(agentHome(), '.claude', 'history.jsonl');
 
 interface IRawHistoryEntry {
   display: string;
@@ -63,11 +64,9 @@ export const parseHistory = async (period: TPeriod, limit: number = 10): Promise
     hourCounts[hour] = (hourCounts[hour] ?? 0) + 1;
   };
 
-  try {
-    const stream = createReadStream(HISTORY_PATH, { encoding: 'utf-8' });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
+  // An absent history file is no history; an unreadable one rejects (S5b2-2c consult ruling), never an empty history.
+  settleTranscriptReads([await readTranscript(agentFileSource(historyPath(), { home: true }), async (source) => {
+    for await (const line of transcriptLines(source)) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line) as Partial<IRawHistoryEntry>;
@@ -82,9 +81,7 @@ export const parseHistory = async (period: TPeriod, limit: number = 10): Promise
         // skip malformed lines
       }
     }
-  } catch {
-    // file doesn't exist
-  }
+  })]);
 
   const codexHistory = await parseCodexHistory(period);
   for (const entry of codexHistory) {

@@ -66,6 +66,36 @@ export const listWorkspaceClaudeHomes = async (): Promise<string[]> => {
   return homes.filter((h): h is string => h !== null);
 };
 
+const isAbsent = (error: unknown): boolean => (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+
+/**
+ * Every workspace claude-home, for an aggregate that keeps what it reads (S5b2-2c r1 (2)): an absent WORKSPACES_DIR, or
+ * a workspace with no claude-home, has none; any other failure of the listing or of a home's stat rejects, so a
+ * listing the agent side cannot make never reads as "no workspaces" (a stats cache would keep the partial days).
+ */
+export const listWorkspaceClaudeHomesOrFail = async (): Promise<string[]> => {
+  const files = agentSide().files;
+  let entries;
+  try {
+    entries = await files.list(WORKSPACES_DIR);
+  } catch (error) {
+    if (isAbsent(error)) return [];
+    throw error;
+  }
+  const homes = await Promise.all(
+    entries
+      .filter((e) => e.kind === 'dir')
+      .map(async (e) => {
+        const home = path.join(WORKSPACES_DIR, e.name, 'claude-home');
+        return files.stat(home).then(() => home, (error: unknown) => {
+          if (isAbsent(error)) return null;
+          throw error;
+        });
+      }),
+  );
+  return homes.filter((h): h is string => h !== null);
+};
+
 /** Whether `target` exists in the agents' home (a link counts when its target does, as fs.access). */
 const exists = (target: string): Promise<boolean> => agentSide().files.stat(target).then(() => true, () => false);
 
@@ -350,10 +380,12 @@ export const ensureWorkspaceClaudeHome = async (wsId: string, cwd?: string): Pro
 
 // Transcript roots for anything that aggregates across every claude session on
 // this machine (usage stats). Each transcript lives in exactly one home, so
-// walking all roots cannot double-count.
+// walking all roots cannot double-count. A listing that fails for any reason but
+// absence rejects (S5b2-2c r1 (2)): an aggregate never counts a failed listing as
+// no workspaces.
 export const listClaudeProjectsDirs = async (): Promise<string[]> => [
   path.join(CLAUDE_HOME, 'projects'),
-  ...(await listWorkspaceClaudeHomes()).map((home) => path.join(home, 'projects')),
+  ...(await listWorkspaceClaudeHomesOrFail()).map((home) => path.join(home, 'projects')),
 ];
 
 export const removeWorkspaceClaudeHome = async (wsId: string): Promise<void> => {

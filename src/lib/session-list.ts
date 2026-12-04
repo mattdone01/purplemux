@@ -1,8 +1,7 @@
-import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import path from 'path';
 import { agentHome } from '@/lib/homes';
-import readline from 'readline';
+import { agentDirEntries, transcriptSource } from '@/lib/path-validation';
+import { transcriptLines, type ITranscriptSource } from '@/lib/transcript-source';
 import { toClaudeProjectName } from '@/lib/providers/claude/session-detection';
 import { claudeHomeForSession } from '@/lib/workspace-home';
 import { getSessionCwd } from '@/lib/tmux';
@@ -64,70 +63,73 @@ interface IJsonlScanResult {
   turnCount: number;
 }
 
-const scanJsonl = async (filePath: string): Promise<IJsonlScanResult> => {
-  const stream = createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+/** The time a transcript line names, as ISO text, or null. */
+const lineTimestamp = (line: string): string | null => {
+  if (!line.includes('"timestamp"')) return null;
+  try {
+    const entry = JSON.parse(line);
+    return entry.timestamp ? new Date(entry.timestamp).toISOString() : null;
+  } catch {
+    return null;
+  }
+};
 
+/**
+ * One pass over the transcript, read in bounded tails through the agent side (S5b2-2c). `startedAt` is the first
+ * timestamp a line names. The pin's birth time is not used: it is 0 where the file system keeps none, and a copied
+ * transcript gets a new one, so the first stamped record stands for the file's start.
+ */
+const scanJsonl = async (source: ITranscriptSource): Promise<IJsonlScanResult> => {
   let startedAt: string | null = null;
   let firstMessage = '';
   let turnCount = 0;
-  let isFirstLine = true;
 
-  try {
-    for await (const line of rl) {
-      if (isFirstLine) {
-        isFirstLine = false;
-        if (line.trim()) {
-          try {
-            const entry = JSON.parse(line);
-            if (entry.timestamp) {
-              startedAt = new Date(entry.timestamp).toISOString();
-            }
-          } catch {}
-        }
-      }
+  for await (const line of transcriptLines(source)) {
+    if (startedAt === null) startedAt = lineTimestamp(line);
 
-      const isHumanOrUser =
-        line.includes('"type":"human"') ||
-        line.includes('"type": "human"') ||
-        line.includes('"type":"user"') ||
-        line.includes('"type": "user"');
-      if (isHumanOrUser && !line.includes('"isMeta":true') && !line.includes('"isMeta": true')) {
-        turnCount++;
+    const isHumanOrUser =
+      line.includes('"type":"human"') ||
+      line.includes('"type": "human"') ||
+      line.includes('"type":"user"') ||
+      line.includes('"type": "user"');
+    if (isHumanOrUser && !line.includes('"isMeta":true') && !line.includes('"isMeta": true')) {
+      turnCount++;
 
-        if (!firstMessage) {
-          try {
-            const entry = JSON.parse(line);
-            if ((entry.type === 'human' || entry.type === 'user') && !entry.isMeta) {
-              const msg = entry.message;
-              if (msg) {
-                if (typeof msg === 'string') {
-                  firstMessage = truncateMessage(msg);
-                } else if (Array.isArray(msg.content)) {
-                  const textBlock = msg.content.find(
-                    (b: { type: string; text?: string }) => b.type === 'text' && b.text,
-                  );
-                  if (textBlock) firstMessage = truncateMessage(textBlock.text);
-                } else if (typeof msg.content === 'string') {
-                  firstMessage = truncateMessage(msg.content);
-                }
+      if (!firstMessage) {
+        try {
+          const entry = JSON.parse(line);
+          if ((entry.type === 'human' || entry.type === 'user') && !entry.isMeta) {
+            const msg = entry.message;
+            if (msg) {
+              if (typeof msg === 'string') {
+                firstMessage = truncateMessage(msg);
+              } else if (Array.isArray(msg.content)) {
+                const textBlock = msg.content.find(
+                  (b: { type: string; text?: string }) => b.type === 'text' && b.text,
+                );
+                if (textBlock) firstMessage = truncateMessage(textBlock.text);
+              } else if (typeof msg.content === 'string') {
+                firstMessage = truncateMessage(msg.content);
               }
             }
-          } catch {}
-        }
+          }
+        } catch {}
       }
     }
-  } finally {
-    rl.close();
-    stream.destroy();
   }
 
   return { startedAt, firstMessage, turnCount };
 };
 
+/**
+ * A transcript's meta, or null when the agent side cannot read it or it is absent (logged). The stat is a tail of no
+ * bytes, so the stat and the scan see the same file (S5b2-2c). With no stamped record, the session starts at its last
+ * activity, not at the pin's birth time (scanJsonl says why).
+ */
 export const parseSessionMeta = async (jsonlPath: string): Promise<ISessionMeta | null> => {
+  const source = transcriptSource(jsonlPath);
   try {
-    const stat = await fs.stat(jsonlPath);
+    const stat = await source.tail(0, 0);
     const sessionId = path.basename(jsonlPath, '.jsonl');
 
     const cached = metaCache.get('claude', sessionId);
@@ -135,10 +137,10 @@ export const parseSessionMeta = async (jsonlPath: string): Promise<ISessionMeta 
       return cached;
     }
 
-    const { startedAt: startedAtFromFile, firstMessage, turnCount } = await scanJsonl(jsonlPath);
+    const { startedAt: startedAtFromFile, firstMessage, turnCount } = await scanJsonl(source);
 
-    const startedAt = startedAtFromFile || stat.birthtime.toISOString();
-    const lastActivityAt = stat.mtime.toISOString();
+    const lastActivityAt = new Date(stat.mtimeMs).toISOString();
+    const startedAt = startedAtFromFile || lastActivityAt;
 
     const meta: ISessionMeta = {
       sessionId,
@@ -162,13 +164,8 @@ export const listSessions = async (tmuxSession: string, cwdHint?: string): Promi
 
   const projectDir = cwdToProjectPath(cwd, tmuxSession);
 
-  let files: string[];
-  try {
-    const entries = await fs.readdir(projectDir);
-    files = entries.filter((f) => f.endsWith('.jsonl'));
-  } catch {
-    return [];
-  }
+  // An absent project folder has no sessions; any other listing failure rejects (the caller's error state).
+  const files = (await agentDirEntries(projectDir)).map((entry) => entry.name).filter((f) => f.endsWith('.jsonl'));
 
   const tasks = files.map((file) => () => parseSessionMeta(path.join(projectDir, file)));
   const results = await runWithConcurrency(tasks, MAX_CONCURRENCY);

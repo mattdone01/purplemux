@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { transcriptSource } from '@/lib/path-validation';
 import type { IAgentSessionHistoryStats } from '@/lib/providers/types';
 
 const JSONL_EXTENDED_TAIL_SIZE = 131_072;
@@ -57,91 +57,84 @@ export const readCodexSessionHistoryStats = async (
 ): Promise<IAgentSessionHistoryStats> => {
   const empty = emptyStats();
   try {
-    const stat = await fs.stat(jsonlPath);
-    if (stat.size === 0) return empty;
+    // One tail of the last bytes through the agent side (S5b2-2c). A read the side refuses gives the empty stats: no
+    // timestamp, text or duration, so the caller keeps its own values, as it does when it has no stats.
+    const { data, size } = await transcriptSource(jsonlPath).tail('end', JSONL_EXTENDED_TAIL_SIZE);
+    if (size === 0) return empty;
+    const lines = data.toString('utf-8').split('\n').filter((l) => l.trim());
 
-    const handle = await fs.open(jsonlPath, 'r');
-    try {
-      const readSize = Math.min(stat.size, JSONL_EXTENDED_TAIL_SIZE);
-      const buffer = Buffer.alloc(readSize);
-      const { bytesRead } = await handle.read(buffer, 0, readSize, stat.size - readSize);
-      const lines = buffer.subarray(0, bytesRead).toString('utf-8').split('\n').filter((l) => l.trim());
+    const toolUsage: Record<string, number> = {};
+    const touchedFiles = new Set<string>();
+    let lastAssistantText: string | null = null;
+    let lastUserText: string | null = null;
+    let firstUserTs: number | null = null;
+    let lastAssistantTs: number | null = null;
+    let turnEndTs: number | null = null;
+    let turnDurationMs: number | null = null;
 
-      const toolUsage: Record<string, number> = {};
-      const touchedFiles = new Set<string>();
-      let lastAssistantText: string | null = null;
-      let lastUserText: string | null = null;
-      let firstUserTs: number | null = null;
-      let lastAssistantTs: number | null = null;
-      let turnEndTs: number | null = null;
-      let turnDurationMs: number | null = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const parsed = tryParseJson(lines[i]);
+      if (!parsed || typeof parsed !== 'object') continue;
+      const item = parsed as { timestamp?: string; type?: string; payload?: Record<string, unknown> };
+      const payload = item.payload && typeof item.payload === 'object' ? item.payload : {};
+      const ts = item.timestamp ? Date.parse(item.timestamp) : NaN;
+      const timestamp = Number.isFinite(ts) ? ts : null;
 
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const parsed = tryParseJson(lines[i]);
-        if (!parsed || typeof parsed !== 'object') continue;
-        const item = parsed as { timestamp?: string; type?: string; payload?: Record<string, unknown> };
-        const payload = item.payload && typeof item.payload === 'object' ? item.payload : {};
-        const ts = item.timestamp ? Date.parse(item.timestamp) : NaN;
-        const timestamp = Number.isFinite(ts) ? ts : null;
-
-        if (item.type === 'event_msg') {
-          const eventType = safeString(payload.type);
-          if (eventType === 'user_message') {
-            if (timestamp) firstUserTs = timestamp;
-            if (!lastUserText) {
-              const message = safeString(payload.message);
-              if (message) lastUserText = message;
-            }
-            continue;
-          }
-          if (eventType === 'agent_message') {
-            if (timestamp && !lastAssistantTs) lastAssistantTs = timestamp;
-            if (!lastAssistantText) {
-              const message = safeString(payload.message);
-              if (message) lastAssistantText = message;
-            }
-            continue;
-          }
-          if (eventType === 'task_complete' || eventType === 'TurnComplete') {
-            if (timestamp && !turnEndTs) turnEndTs = timestamp;
-            continue;
-          }
-          if (eventType === 'exec_command_begin' || eventType === 'ExecCommandBegin') {
-            toolUsage.Bash = (toolUsage.Bash ?? 0) + 1;
-            continue;
-          }
-          if (eventType === 'exec_command_end' || eventType === 'ExecCommandEnd') {
-            if (!turnDurationMs) turnDurationMs = parseDurationMs(payload.duration);
+      if (item.type === 'event_msg') {
+        const eventType = safeString(payload.type);
+        if (eventType === 'user_message') {
+          if (timestamp) firstUserTs = timestamp;
+          if (!lastUserText) {
+            const message = safeString(payload.message);
+            if (message) lastUserText = message;
           }
           continue;
         }
-
-        if (item.type !== 'response_item') continue;
-        const responseType = safeString(payload.type);
-        if (responseType !== 'function_call' && responseType !== 'custom_tool_call') continue;
-
-        const name = safeString(payload.name);
-        if (!name || name === 'write_stdin') continue;
-        toolUsage[name] = (toolUsage[name] ?? 0) + 1;
-        if (name === 'apply_patch') {
-          addTouchedFilesFromPatch(payload.input, touchedFiles);
-        } else if (name === 'Edit' || name === 'Write' || name === 'edit' || name === 'write') {
-          addTouchedFileFromArgs(payload.arguments ?? payload.input, touchedFiles);
+        if (eventType === 'agent_message') {
+          if (timestamp && !lastAssistantTs) lastAssistantTs = timestamp;
+          if (!lastAssistantText) {
+            const message = safeString(payload.message);
+            if (message) lastAssistantText = message;
+          }
+          continue;
         }
+        if (eventType === 'task_complete' || eventType === 'TurnComplete') {
+          if (timestamp && !turnEndTs) turnEndTs = timestamp;
+          continue;
+        }
+        if (eventType === 'exec_command_begin' || eventType === 'ExecCommandBegin') {
+          toolUsage.Bash = (toolUsage.Bash ?? 0) + 1;
+          continue;
+        }
+        if (eventType === 'exec_command_end' || eventType === 'ExecCommandEnd') {
+          if (!turnDurationMs) turnDurationMs = parseDurationMs(payload.duration);
+        }
+        continue;
       }
 
-      return {
-        toolUsage,
-        touchedFiles: [...touchedFiles],
-        lastAssistantText,
-        lastUserText,
-        firstUserTs,
-        lastAssistantTs: lastAssistantTs ?? turnEndTs,
-        turnDurationMs,
-      };
-    } finally {
-      await handle.close();
+      if (item.type !== 'response_item') continue;
+      const responseType = safeString(payload.type);
+      if (responseType !== 'function_call' && responseType !== 'custom_tool_call') continue;
+
+      const name = safeString(payload.name);
+      if (!name || name === 'write_stdin') continue;
+      toolUsage[name] = (toolUsage[name] ?? 0) + 1;
+      if (name === 'apply_patch') {
+        addTouchedFilesFromPatch(payload.input, touchedFiles);
+      } else if (name === 'Edit' || name === 'Write' || name === 'edit' || name === 'write') {
+        addTouchedFileFromArgs(payload.arguments ?? payload.input, touchedFiles);
+      }
     }
+
+    return {
+      toolUsage,
+      touchedFiles: [...touchedFiles],
+      lastAssistantText,
+      lastUserText,
+      firstUserTs,
+      lastAssistantTs: lastAssistantTs ?? turnEndTs,
+      turnDurationMs,
+    };
   } catch {
     return empty;
   }

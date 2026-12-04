@@ -11,6 +11,9 @@ import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import { GLOBAL_WORKSPACE_KEY, SPEND_SLOT_MS, spendFloor, utcDay } from '@/lib/spend/spend-model';
 import type { ISpendIndexStatus, ISpendUsage } from '@/types/spend';
 import { agentHome, serverHome } from '@/lib/homes';
+import { AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
+import { agentDirEntries, claudeSubagentSource } from '@/lib/path-validation';
+import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
 
 const log = createLogger('spend-index');
 
@@ -19,6 +22,8 @@ const log = createLogger('spend-index');
 const INDEX_VERSION = 1;
 export const STATS_DIR = path.join(serverHome(), '.purplemux', 'stats');
 const INDEX_FILE = path.join(STATS_DIR, 'spend-index.json');
+/** The temporary a write puts in place of INDEX_FILE. */
+const INDEX_TMP_FILE = `${INDEX_FILE}.tmp`;
 const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 
 export const SPEND_INDEX_DEFAULTS = Object.freeze({
@@ -29,7 +34,6 @@ export const SPEND_INDEX_DEFAULTS = Object.freeze({
   recentIds: 256,
 });
 
-const READ_CHUNK_BYTES = 1024 * 1024;
 const ASSISTANT_MARKER = Buffer.from('"type":"assistant"');
 
 interface IClaudeBucket {
@@ -81,6 +85,13 @@ interface ISpendIndexFile {
   files: Record<string, TIndexEntry>;
 }
 
+/** What the index keys a file on: its size, its mtime and its inode (the source's pin, as a number as fs gave it). */
+interface IFileStat {
+  size: number;
+  mtimeMs: number;
+  ino: number;
+}
+
 interface ISpendFileRef {
   path: string;
   kind: 'claude' | 'codex' | 'grok';
@@ -119,7 +130,6 @@ export interface IPassResult {
 }
 
 const EMPTY_PASS: IPassResult = { filesTotal: 0, filesParsed: 0, filesGone: 0, filesExpired: 0 };
-const GONE_CODES = new Set(['ENOENT', 'ENOTDIR']);
 
 export interface ISpendIndexerOptions {
   startDelayMs?: number;
@@ -222,16 +232,15 @@ const writeIndex = async (): Promise<void> => {
   const prev = g.__ptSpendIndexWriteLock!;
   g.__ptSpendIndexWriteLock = next;
   await prev;
-  const tmp = `${INDEX_FILE}.tmp`;
   try {
     state.dirty = false;
     await fs.mkdir(STATS_DIR, { recursive: true });
-    await fs.writeFile(tmp, JSON.stringify(index), { mode: 0o600 });
-    await fs.rename(tmp, INDEX_FILE);
+    await fs.writeFile(INDEX_TMP_FILE, JSON.stringify(index), { mode: 0o600 });
+    await fs.rename(INDEX_TMP_FILE, INDEX_FILE);
     state.lastWriteAt = Date.now();
   } catch (error) {
     state.dirty = true;
-    await fs.unlink(tmp).catch(() => {});
+    await fs.unlink(INDEX_TMP_FILE).catch(() => {});
     log.warn(`spend-index.json not written: ${(error as Error).message}`);
   } finally {
     release!();
@@ -246,25 +255,29 @@ export const workspaceOfTranscript = (file: string): string => {
   return wsId && home === 'claude-home' && projects === 'projects' ? wsId : GLOBAL_WORKSPACE_KEY;
 };
 
-const listDirs = async (dir: string): Promise<string[]> => {
-  try {
-    return (await fs.readdir(dir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    return [];
-  }
-};
+/**
+ * The folders in `dir`, listed by the agent side (S5b2-2c): none when `dir` is absent; any other failure rejects, so
+ * the pass fails and the index stays as it was rather than reading a listing it could not make as empty.
+ */
+const listDirs = async (dir: string): Promise<string[]> =>
+  (await agentDirEntries(dir)).filter((e) => e.kind === 'dir').map((e) => e.name);
 
 /** Every `.jsonl` below `dir`, at any depth. */
 const collectJsonlBelow = async (dir: string): Promise<string[]> => {
-  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
   const files: string[] = [];
-  for (const entry of entries) {
+  for (const entry of await agentDirEntries(dir)) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...await collectJsonlBelow(full));
-    else if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push(full);
+    if (entry.kind === 'dir') files.push(...await collectJsonlBelow(full));
+    else if (entry.kind === 'file' && entry.name.endsWith('.jsonl')) files.push(full);
   }
   return files;
 };
+
+/**
+ * The source of a spend file, read through the agent side's tail (S5b2-2c): a transcript under its own rule, and a
+ * subagent transcript (in a workspace claude-home too) under the subagent rule.
+ */
+const spendSource = (file: string): ITranscriptSource => claudeSubagentSource(file);
 
 /**
  * Subagent transcripts: any `.jsonl` below `<projects>/<project>/<sessionId>/subagents/`,
@@ -306,7 +319,9 @@ const needsSlots = (entry: IClaudeFileEntry): boolean => entry.goneAt === undefi
  * the assistant marker are JSON-parsed; message ids already counted in this
  * file (the last few hundred are kept) are not counted again.
  */
-const indexClaudeFile = async (ref: ISpendFileRef, previous: IClaudeFileEntry | null, stat: { size: number; mtimeMs: number; ino: number }): Promise<IClaudeFileEntry> => {
+const indexClaudeFile = async (
+  ref: ISpendFileRef, previous: IClaudeFileEntry | null, stat: IFileStat, source: ITranscriptSource,
+): Promise<IClaudeFileEntry> => {
   const restart = !previous || previous.ino !== stat.ino || stat.size < previous.size || needsSlots(previous);
   const entry: IClaudeFileEntry = restart
     ? { kind: 'claude', workspaceId: ref.workspaceId ?? GLOBAL_WORKSPACE_KEY, sidechain: ref.sidechain, size: 0, mtimeMs: 0, ino: stat.ino, offset: 0, recentIds: [], buckets: [], slotted: true }
@@ -347,40 +362,34 @@ const indexClaudeFile = async (ref: ISpendFileRef, previous: IClaudeFileEntry | 
     bucket.cacheCreation1h += usage.cacheCreation1h;
   };
 
-  const handle = await fs.open(ref.path, 'r');
-  try {
-    let position = entry.offset;
-    let carry = Buffer.alloc(0);
-    while (position < stat.size) {
-      const length = Math.min(READ_CHUNK_BYTES, stat.size - position);
-      const chunk = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(chunk, 0, length, position);
-      if (bytesRead === 0) break;
-      position += bytesRead;
-      const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
-      let start = 0;
-      for (let newline = data.indexOf(0x0a, start); newline !== -1; newline = data.indexOf(0x0a, start)) {
-        consume(data.subarray(start, newline));
-        start = newline + 1;
-        entry.offset = position - (data.length - start);
-        lines += 1;
-        if (lines % SPEND_INDEX_DEFAULTS.yieldEveryLines === 0) await yieldToLoop();
-      }
-      carry = Buffer.from(data.subarray(start));
+  // Bounded tails of the file the stat pinned, up to the size that stat saw: a file put in its place rejects.
+  let position = entry.offset;
+  let carry = Buffer.alloc(0);
+  while (position < stat.size) {
+    const { data: chunk } = await source.tail(position, Math.min(AGENT_TAIL_MAX_BYTES, stat.size - position));
+    if (chunk.length === 0) break;
+    position += chunk.length;
+    const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    let start = 0;
+    for (let newline = data.indexOf(0x0a, start); newline !== -1; newline = data.indexOf(0x0a, start)) {
+      consume(data.subarray(start, newline));
+      start = newline + 1;
+      entry.offset = position - (data.length - start);
+      lines += 1;
+      if (lines % SPEND_INDEX_DEFAULTS.yieldEveryLines === 0) await yieldToLoop();
     }
-    // A last line without its newline counts once it is a whole JSON object; a
-    // line still being written does not parse and is read again next pass.
-    if (carry.length) {
-      try {
-        JSON.parse(carry.toString('utf-8'));
-        consume(carry);
-        entry.offset = position;
-      } catch {
-        // incomplete line: left for the next pass
-      }
+    carry = Buffer.from(data.subarray(start));
+  }
+  // A last line without its newline counts once it is a whole JSON object; a
+  // line still being written does not parse and is read again next pass.
+  if (carry.length) {
+    try {
+      JSON.parse(carry.toString('utf-8'));
+      consume(carry);
+      entry.offset = position;
+    } catch {
+      // incomplete line: left for the next pass
     }
-  } finally {
-    await handle.close();
   }
 
   entry.size = stat.size;
@@ -411,8 +420,8 @@ const indexCodexFile = async (ref: ISpendFileRef): Promise<ISpendUsage | null> =
   };
 };
 
-const indexGrokFile = async (ref: ISpendFileRef, mtimeMs: number): Promise<ISpendUsage | null> => {
-  const content = await fs.readFile(ref.path, 'utf-8');
+const indexGrokFile = async (ref: ISpendFileRef, mtimeMs: number, source: ITranscriptSource): Promise<ISpendUsage | null> => {
+  const content = await transcriptText(source);
   const totals = readGrokTurnTotals(content);
   const summary = ref.sessionDir ? await readGrokSummary(ref.sessionDir) : null;
   const startedAt = summary?.createdAt ? Date.parse(summary.createdAt) : NaN;
@@ -435,32 +444,38 @@ const indexGrokFile = async (ref: ISpendFileRef, mtimeMs: number): Promise<ISpen
   };
 };
 
-const indexFile = async (ref: ISpendFileRef, previous: TIndexEntry | undefined, stat: { size: number; mtimeMs: number; ino: number }): Promise<TIndexEntry> => {
+const indexFile = async (
+  ref: ISpendFileRef, previous: TIndexEntry | undefined, stat: IFileStat, source: ITranscriptSource,
+): Promise<TIndexEntry> => {
   state.parsedFiles += 1;
   if (ref.kind === 'claude') {
-    return indexClaudeFile(ref, previous?.kind === 'claude' ? previous : null, stat);
+    return indexClaudeFile(ref, previous?.kind === 'claude' ? previous : null, stat, source);
   }
-  const usage = ref.kind === 'codex' ? await indexCodexFile(ref) : await indexGrokFile(ref, stat.mtimeMs);
+  const usage = ref.kind === 'codex' ? await indexCodexFile(ref) : await indexGrokFile(ref, stat.mtimeMs, source);
   return { kind: ref.kind, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, usage };
 };
 
-const unchanged = (entry: TIndexEntry | undefined, stat: { size: number; mtimeMs: number; ino: number }): boolean =>
+const unchanged = (entry: TIndexEntry | undefined, stat: IFileStat): boolean =>
   !!entry && entry.goneAt === undefined && entry.size === stat.size && entry.mtimeMs === stat.mtimeMs && entry.ino === stat.ino
   && !(entry.kind === 'claude' && needsSlots(entry));
 
 type TStatOutcome =
-  | { kind: 'file'; stat: { size: number; mtimeMs: number; ino: number } }
+  | { kind: 'file'; stat: IFileStat; source: ITranscriptSource }
   | { kind: 'gone' }
   | { kind: 'unknown'; error: Error };
 
-/** Only ENOENT or ENOTDIR on the exact path means gone; any other error says nothing about the file. */
+/**
+ * The stat is a tail of no bytes through the file's source (S5b2-2c), so the reads that follow see the same file. Only
+ * an absent file (ENOENT or ENOTDIR at the first tail) is gone; any other failure, a refusal included, says nothing
+ * about the file, and its entry stays as it was.
+ */
 const statTranscript = async (file: string): Promise<TStatOutcome> => {
+  const source = spendSource(file);
   try {
-    const stat = await fs.stat(file);
-    return stat.isFile() ? { kind: 'file', stat: { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino } } : { kind: 'gone' };
+    const { size, mtimeMs, pin } = await source.tail(0, 0);
+    return { kind: 'file', stat: { size, mtimeMs, ino: Number(pin.ino) }, source };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code && GONE_CODES.has(code) ? { kind: 'gone' } : { kind: 'unknown', error: error as Error };
+    return isAbsentRead(source, error) ? { kind: 'gone' } : { kind: 'unknown', error: error as Error };
   }
 };
 
@@ -504,7 +519,7 @@ const runPass = async (): Promise<IPassResult> => {
   const startedAt = Date.now();
   const refs = await listSpendFiles();
   const listed = new Set(refs.map((ref) => ref.path));
-  const live: Array<{ ref: ISpendFileRef; stat: { size: number; mtimeMs: number; ino: number } }> = [];
+  const live: Array<{ ref: ISpendFileRef; stat: IFileStat; source: ITranscriptSource }> = [];
   let gone = 0;
 
   const settle = (file: string, outcome: TStatOutcome): void => {
@@ -513,7 +528,7 @@ const runPass = async (): Promise<IPassResult> => {
   };
   for (const ref of refs) {
     const outcome = await statTranscript(ref.path);
-    if (outcome.kind === 'file') live.push({ ref, stat: outcome.stat });
+    if (outcome.kind === 'file') live.push({ ref, stat: outcome.stat, source: outcome.source });
     else settle(ref.path, outcome);
   }
   // A listing that missed a file proves nothing: only the file's own stat can mark it gone.
@@ -532,12 +547,12 @@ const runPass = async (): Promise<IPassResult> => {
   const pending = live.filter(({ ref, stat }) => !unchanged(index.files[ref.path], stat));
   state.progress = { filesIndexed: live.length - pending.length, filesTotal: live.length };
   let parsed = 0;
-  for (const { ref, stat } of pending) {
+  for (const { ref, stat, source } of pending) {
     if (state.aborting) break;
     // A gone path that is back is read again from 0; its new entry replaces the kept one.
     const previous = index.files[ref.path];
     try {
-      index.files[ref.path] = await indexFile(ref, previous?.goneAt === undefined ? previous : undefined, stat);
+      index.files[ref.path] = await indexFile(ref, previous?.goneAt === undefined ? previous : undefined, stat, source);
       parsed += 1;
       state.dirty = true;
       state.generation += 1;

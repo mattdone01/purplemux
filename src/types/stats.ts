@@ -207,10 +207,11 @@ export interface IUptimeResponse {
 
 export interface IAggregatedDailyEntry {
   date: string;
-  claudeTokens: number;
-  codexTokens: number;
-  claudeSessions: number;
-  codexSessions: number;
+  /** Null when the provider's stats failed: a gap on the chart, never 0. */
+  claudeTokens: number | null;
+  codexTokens: number | null;
+  claudeSessions: number | null;
+  codexSessions: number | null;
 }
 
 export interface IAggregatedTotals {
