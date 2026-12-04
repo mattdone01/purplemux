@@ -12,6 +12,7 @@ import {
   STAMP_ABSENT,
   boardAnswersLine,
   deleteClosesText,
+  deletedWorkspaceGroups,
   isRuleAnswer,
   nextReceiptTurnAt,
   receiptPinLine,
@@ -22,7 +23,7 @@ import {
   yourAnswersSections,
 } from '@/components/features/mission-control/receipt-faces-model';
 import type { IDeleteCloses, IYourAnswer } from '@/components/features/mission-control/receipt-faces-model';
-import { faceNow, isRedReceiptState, receiptLabel } from '@/lib/mission-receipts';
+import { deletedWorkspacesLine, faceNow, isRedReceiptState, receiptLabel } from '@/lib/mission-receipts';
 import type { IReceiptLabel, IReceiptLabelContext, TReceiptTone } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
 import type { IMissionAnswerReceipt, IMissionSnapshot } from '@/types/mission-control';
@@ -195,7 +196,33 @@ export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot })
           <ul className="mt-2 grid min-w-0 gap-2 xl:grid-cols-2">{sections.pinned.map(row)}</ul>
         </details>
       )}
+      {sections.deleted.length > 0 && <DeletedWorkspacesFold deleted={sections.deleted} name={name} row={row} />}
     </div>
+  );
+};
+
+/**
+ * R8: the answers of deleted workspaces as ONE collapsed line, never red and in no other count; it opens to the rows,
+ * grouped by workspace. A first day that opens with hundreds of amber rows reads as hundreds of problems.
+ */
+const DeletedWorkspacesFold = ({ deleted, name, row }: {
+  deleted: IYourAnswer[];
+  name: (workspaceId: string) => string;
+  row: (entry: IYourAnswer) => ReactNode;
+}) => {
+  const groups = deletedWorkspaceGroups(deleted);
+  return (
+    <details className="space-y-2" data-your-answers-deleted>
+      <summary className="cursor-pointer list-none text-xs text-muted-foreground" data-deleted-line>
+        {deletedWorkspacesLine(deleted.length, groups.length)}
+      </summary>
+      {groups.map((group) => (
+        <div key={group.workspaceId} className="mt-2 space-y-2" data-deleted-workspace={group.workspaceId}>
+          <h4 className="text-xs font-medium text-muted-foreground">{name(group.workspaceId)}</h4>
+          <ul className="grid min-w-0 gap-2 xl:grid-cols-2">{group.entries.map(row)}</ul>
+        </div>
+      ))}
+    </details>
   );
 };
 

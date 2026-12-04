@@ -141,6 +141,16 @@ const AEDT_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney'
 export const receiptTime = (at: number, now: number): string =>
   (AEDT_DAY.format(at) === AEDT_DAY.format(now) ? aedtClock(at) : aedtTime(at));
 
+/**
+ * mc-receipts R8: an answer of a deleted workspace waits for a close, and no agent will act on it. It leaves the other
+ * sections and folds into one collapsed line: its state is `orphaned` (served, or the receiver reads the workspace gone),
+ * or `closed` with `closedAs` workspace-deleted while the list still holds it. An unknown token never folds.
+ */
+export const isDeletedWorkspaceAnswer = (receipt: Pick<IMissionAnswerReceipt, 'state'> & TReceiptStamps, now: number): boolean => {
+  const state = receiptStateAt(receipt, now);
+  return state === 'orphaned' || (state === 'closed' && receipt.closedAs === 'workspace-deleted');
+};
+
 /** Who read or acknowledged: a tab, the admin token, or (an ack before this epic) a tab not recorded. */
 export const tabText = (tab: IMissionReceiptTab | null): string => {
   if (tab === null) return 'a tab not recorded';
@@ -149,6 +159,10 @@ export const tabText = (tab: IMissionReceiptTab | null): string => {
 };
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+/** The folded line (R8): the counts come from the data, never fixed text. */
+export const deletedWorkspacesLine = (answers: number, workspaces: number): string =>
+  `${plural(answers, 'answer')} in ${plural(workspaces, 'deleted workspace')}: waiting for a close`;
 
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');

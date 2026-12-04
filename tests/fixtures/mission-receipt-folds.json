@@ -1,0 +1,253 @@
+{
+  "about": "mc-receipts R8: which answers fold into the deleted-workspace line, and its wording. Shared by the web (src/lib/mission-receipts.ts) and the phone (copied byte for byte). Expected values are written by hand from the design, never from the code.",
+  "fold": [
+    {
+      "name": "served orphaned folds",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": true
+    },
+    {
+      "name": "served orphaned with a live pin still folds",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": 1796079600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796079600000,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": {
+          "until": 1796425200000,
+          "tool": "release-tool",
+          "reason": null,
+          "at": 1796079600000,
+          "tabId": "tab-orch",
+          "unpinnedAt": null
+        },
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": true
+    },
+    {
+      "name": "the receiver reads the workspace gone: folds whatever was served",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": null,
+          "reason": "workspace-gone"
+        },
+        "steps": []
+      },
+      "folded": true
+    },
+    {
+      "name": "closed with workspace-deleted, still in the list, folds",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338740000,
+        "closedAs": "workspace-deleted",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": true
+    },
+    {
+      "name": "served orphaned then done does not fold",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338740000,
+        "closedAs": "resolved",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": false
+    },
+    {
+      "name": "closed with a record does not fold",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338740000,
+        "closedAs": "record",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": false
+    },
+    {
+      "name": "a late answer of a live workspace does not fold",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": false
+    },
+    {
+      "name": "a received answer does not fold",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": 1796338200000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "read",
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": false
+    },
+    {
+      "name": "an unknown state token never folds",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "teleported",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "folded": false
+    }
+  ],
+  "line": [
+    {
+      "answers": 1,
+      "workspaces": 1,
+      "text": "1 answer in 1 deleted workspace: waiting for a close"
+    },
+    {
+      "answers": 2,
+      "workspaces": 1,
+      "text": "2 answers in 1 deleted workspace: waiting for a close"
+    },
+    {
+      "answers": 205,
+      "workspaces": 9,
+      "text": "205 answers in 9 deleted workspaces: waiting for a close"
+    }
+  ]
+}

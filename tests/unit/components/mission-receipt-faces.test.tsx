@@ -202,6 +202,66 @@ describe('the face clock (design §5: waiting turns late at 120 s between polls)
   });
 });
 
+// mc-receipts R8: the first day showed 205 amber "Workspace deleted" rows; they fold into one collapsed line.
+describe('"Your answers": answers of deleted workspaces fold into one line (R8)', () => {
+  const gone = ['ws-a', 'ws-b', 'ws-c', 'ws-d', 'ws-e', 'ws-f', 'ws-g', 'ws-h', 'ws-i'];
+  const many = (): IMissionSnapshot => {
+    const ids = Array.from({ length: 205 }, (_, index) => `gone-${index}`);
+    const snapshot = snapshotOf([
+      ...ids.map((id, index): [string, IMissionAnswerReceipt] => [id, receipt({ state: 'orphaned', answeredAt: NOW - (index + 1) * MIN })]),
+      ['late', receipt({ state: 'late', answeredAt: NOW - 10 * MIN })],
+      ['read', receipt({ state: 'received', answeredAt: NOW - 40 * MIN, receivedAt: NOW - 30 * MIN, receivedVia: 'read', receivedBy: orch })],
+    ]);
+    snapshot.items = snapshot.items.map((entry, index) => (index < 205 ? { ...entry, workspaceId: gone[index % gone.length] } : entry));
+    return snapshot;
+  };
+
+  it('205 orphaned answers in 9 workspaces: one collapsed line with the counts, out of every other section', () => {
+    const snapshot = many();
+    const sections = yourAnswersSections(yourAnswers(snapshot), NOW);
+    expect(sections.deleted).toHaveLength(205);
+    expect(sections.notReceived.map((entry) => entry.item.id)).toEqual(['late']);
+    expect(sections.receivedNotDone.map((entry) => entry.item.id)).toEqual(['read']);
+    expect(sections.pinned).toEqual([]);
+    const html = render(<YourAnswersSection snapshot={snapshot} />);
+    expect(html.match(/data-deleted-line/g)).toHaveLength(1);
+    expect(text(html)).toContain('205 answers in 9 deleted workspaces: waiting for a close');
+    // Collapsed: a <details> with no open attribute; never red; the other sections count only their own rows.
+    expect(html).toMatch(/<details[^>]*data-your-answers-deleted/);
+    expect(html).not.toMatch(/<details[^>]*data-your-answers-deleted[^>]*open/);
+    expect(text(html)).toContain('Not received 1');
+    expect(text(html)).toContain('Received, not done 1');
+    const fold = html.slice(html.indexOf('data-your-answers-deleted'));
+    expect(fold).not.toContain('data-receipt-red');
+    expect(fold).not.toContain('border-ui-red');
+  });
+
+  it('opened, it holds every row, grouped by workspace', () => {
+    const html = render(<YourAnswersSection snapshot={many()} />);
+    const fold = html.slice(html.indexOf('data-your-answers-deleted'));
+    expect(fold.match(/data-deleted-workspace=/g)).toHaveLength(9);
+    expect(fold.match(/data-your-answer=/g)).toHaveLength(205);
+    expect(fold.match(/data-deleted-workspace="ws-a"[\s\S]*?<\/ul>/)?.[0].match(/data-your-answer=/g)).toHaveLength(23);
+    expect(text(fold)).toContain('Workspace deleted');
+  });
+
+  it('a closed workspace-deleted answer still in the list folds; a live late answer never does', () => {
+    const snapshot = snapshotOf([
+      ['closed', receipt({ state: 'closed', resolvedAt: NOW - MIN, closedAs: 'workspace-deleted' })],
+      ['late', receipt({ state: 'late', answeredAt: NOW - 10 * MIN })],
+    ]);
+    const sections = yourAnswersSections(yourAnswers(snapshot), NOW);
+    expect(sections.deleted.map((entry) => entry.item.id)).toEqual(['closed']);
+    expect(text(render(<YourAnswersSection snapshot={snapshot} />))).toContain('1 answer in 1 deleted workspace: waiting for a close');
+  });
+
+  it('zero: no line', () => {
+    const snapshot = snapshotOf([['late', receipt({ state: 'late', answeredAt: NOW - 10 * MIN })]]);
+    expect(yourAnswersSections(yourAnswers(snapshot), NOW).deleted).toEqual([]);
+    expect(render(<YourAnswersSection snapshot={snapshot} />)).not.toContain('data-deleted-line');
+  });
+});
+
 describe('"Your answers" (design §5, web)', () => {
   const pin = { until: NOW + 2 * DAY, tool: 'release-tool', reason: null, at: NOW - DAY, tabId: 'tab-orch', unpinnedAt: null };
   const rows: Array<[string, IMissionAnswerReceipt]> = [
