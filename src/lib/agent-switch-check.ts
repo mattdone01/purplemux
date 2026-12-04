@@ -1,5 +1,7 @@
 import { isAgentPanelType, type TAgentPanelType } from '@/lib/agent-panel-types';
+import { prepareNewClaude, showsTarget, type IClaudePrepareActions } from '@/lib/claude-launch';
 import { isReadFailedBody, readFailureReason, type TReadFailureReason } from '@/lib/timeline-read-failure';
+import { dropPendingRestart, waitForShell } from '@/lib/waiting-agent-restarts';
 
 /**
  * What the agent-mode switch may do (S5b2-2d, #188 r1 (1), r2 (1) and (2)). The switch restarts the agent in the pane:
@@ -49,50 +51,8 @@ export interface IAgentSwitchPane {
   panelType: string | undefined;
 }
 
-/** A command that waits for the shell of one tab. */
-export interface IPendingAgentRestart {
-  tabId: string;
-  sessionName: string;
-  command: string;
-}
-
-/** The waiting commands of one panel, one per tab: a restart in another tab replaces none (#188 r3 (4)). */
-export type TPendingAgentRestarts = Map<string, IPendingAgentRestart>;
-
-/** Takes the command that waits for the tab and session that show a shell now (#188 r2 (4)); any other one stays. */
-export const takePendingRestart = (
-  waiting: TPendingAgentRestarts,
-  tabId: string | null,
-  sessionName: string | null,
-): IPendingAgentRestart | null => {
-  const pending = tabId === null ? undefined : waiting.get(tabId);
-  if (!pending || pending.sessionName !== sessionName) return null;
-  waiting.delete(pending.tabId);
-  return pending;
-};
-
-/** Drops this waiting command, if it still waits; a newer one of the same tab stays. */
-export const dropPendingRestart = (waiting: TPendingAgentRestarts, pending: IPendingAgentRestart): void => {
-  if (waiting.get(pending.tabId) === pending) waiting.delete(pending.tabId);
-};
-
-/**
- * The claude command of a new session for the tab the pane shows now. Null when claude is not installed, the command
- * could not be built, or the pane shows another tab or session by then: nothing may be typed into that one.
- */
-export const prepareNewClaude = async (
-  actions: Pick<IAgentSwitchActions, 'pane' | 'ensureInstalled' | 'buildClaudeCommand'>,
-): Promise<IPendingAgentRestart | null> => {
-  const { tabId, sessionName } = actions.pane();
-  if (!tabId || !sessionName) return null;
-  if (!await actions.ensureInstalled('claude')) return null;
-  const command = await actions.buildClaudeCommand(null);
-  const now = actions.pane();
-  return command !== null && now.tabId === tabId && now.sessionName === sessionName ? { tabId, sessionName, command } : null;
-};
-
 /** What the desktop and the mobile panel each do in their own way. The order and the guards are `runAgentModeSwitch`'s. */
-export interface IAgentSwitchActions {
+export interface IAgentSwitchActions extends Pick<IClaudePrepareActions, 'buildClaudeCommand'> {
   connected: boolean;
   /** The tabs whose switch runs, one set per panel: a second click on the same tab does nothing (#188 r2 (3)). */
   inFlight: Set<string>;
@@ -104,12 +64,10 @@ export interface IAgentSwitchActions {
   showRefusal: (reason: TReadFailureReason) => void;
   ensureInstalled: (provider: 'claude' | 'codex') => Promise<boolean>;
   launchCodex: (resumeSessionId: string | null) => Promise<void>;
-  /** The claude command, or null when it could not be built (the panel shows that itself). */
-  buildClaudeCommand: (resumeSessionId: string | null) => Promise<string | null>;
-  setPendingRestart: (pending: IPendingAgentRestart) => void;
-  /** Drops this waiting command, if it still waits. */
-  dropPendingRestart: (pending: IPendingAgentRestart) => void;
-  sendInterrupt: () => void;
+  /** The tab's view says that claude starts. */
+  showStarting: (tabId: string) => void;
+  /** False when the socket is not open: no ^C was sent. */
+  sendInterrupt: () => boolean;
   fetchCheck?: TFetchCheck;
 }
 
@@ -130,10 +88,8 @@ const runSwitch = async (prompt: IAgentSwitchPrompt, actions: IAgentSwitchAction
 
   const { sessionName } = start;
   if (!sessionName) return;
-  const isTarget = () => {
-    const now = actions.pane();
-    return now.tabId === tabId && now.sessionName === sessionName;
-  };
+  const target = { tabId, sessionName };
+  const isTarget = () => showsTarget(target, actions.pane());
 
   const promptWasOpen = actions.isPromptOpen();
   const check = await checkBeforeAgentSwitch(sessionName, panelType, actions.fetchCheck);
@@ -155,16 +111,15 @@ const runSwitch = async (prompt: IAgentSwitchPrompt, actions: IAgentSwitchAction
   // Only claude has the restart below. A running grok keeps running, and its panel shows it.
   if (panelType !== 'claude-code') return;
 
-  if (!await actions.ensureInstalled('claude')) return;
-  const command = await actions.buildClaudeCommand(check.resumeSessionId);
   // Each ^C goes to the checked tab only: the pane can show another one after any wait (#188 r2 (4)).
-  if (command === null || !isTarget()) return;
-  const pending: IPendingAgentRestart = { tabId, sessionName, command };
-  actions.setPendingRestart(pending);
-  actions.sendInterrupt();
+  const next = await prepareNewClaude(target, check.resumeSessionId, actions);
+  if (!next || !actions.sendInterrupt()) return;
+  const pending = { ...next, sentAt: Date.now() };
+  waitForShell(pending);
+  actions.showStarting(tabId);
   await new Promise((resolve) => setTimeout(resolve, SECOND_INTERRUPT_MS));
-  if (isTarget()) actions.sendInterrupt();
-  else actions.dropPendingRestart(pending);
+  // One ^C does not quit claude: without the second one it runs on, and no command waits.
+  if (!isTarget() || !actions.sendInterrupt()) dropPendingRestart(pending);
 };
 
 /** The agent-mode switch of both panels, at most one at a time per tab. */

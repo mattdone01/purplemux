@@ -59,13 +59,15 @@ import {
   type IAgentCheckResponse,
   type TAgentPanelType,
 } from '@/lib/agent-check';
+import { runAgentModeSwitch } from '@/lib/agent-switch-check';
 import {
-  dropPendingRestart,
-  prepareNewClaude,
-  runAgentModeSwitch,
-  takePendingRestart,
-  type TPendingAgentRestarts,
-} from '@/lib/agent-switch-check';
+  relaunchWaitingClaude,
+  restartClaude,
+  retryClaude,
+  showsTarget,
+  startClaude,
+  type IClaudeLaunchActions,
+} from '@/lib/claude-launch';
 import { isReadFailedBody, READ_FAILURE_LABEL_KEYS } from '@/lib/timeline-read-failure';
 
 
@@ -78,7 +80,7 @@ interface ITermActions {
 }
 
 interface IWsActions {
-  sendStdin: (data: string) => void;
+  sendStdin: (data: string) => boolean;
   sendResize: (cols: number, rows: number) => void;
   armSelection: () => void;
   requestSelection: () => Promise<string>;
@@ -102,7 +104,7 @@ const NOOP_TERM_ACTIONS: ITermActions = {
 };
 
 const NOOP_WS_ACTIONS: IWsActions = {
-  sendStdin: () => {},
+  sendStdin: () => false,
   sendResize: () => {},
   armSelection: () => {},
   requestSelection: () => Promise.resolve(''),
@@ -281,8 +283,8 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const addPendingMessageRef = useRef<((text: string, options?: { autoHide?: boolean; attachmentPlaceholder?: boolean }) => string) | undefined>(undefined);
   const removePendingMessageRef = useRef<((id: string) => void) | undefined>(undefined);
   const attachFilesRef = useRef<((files: File[]) => Promise<boolean> | void) | undefined>(undefined);
-  const pendingClaudeRestartsRef = useRef<TPendingAgentRestarts>(new Map());
   const pendingCodexRestartsRef = useRef<Map<string, ICodexBrowserLaunchIntent>>(new Map());
+  const relaunchClaudeRef = useRef<(opts: { record: boolean }) => Promise<void>>(async () => {});
   const submitPendingCodexLaunchRef = useRef<(tabId: string, sessionName: string) => void>(() => {});
   const lastTitleRef = useRef('');
 
@@ -486,8 +488,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       const process = parseCurrentCommand(title);
       useTabMetadataStore.getState().setTitle(tabId, formatted);
       useTabStore.getState().setCurrentProcess(tabId, process);
-      const restart = isShellProcess(title) ? takePendingRestart(pendingClaudeRestartsRef.current, tabId, activeTab.sessionName) : null;
-      if (restart) wsActionsRef.current.sendStdin(`${restart.command}\r`);
+      void relaunchClaudeRef.current({ record: false });
       if (isShellProcess(title)) submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName);
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (tab) {
@@ -885,48 +886,67 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     tabId: activeTabId ?? undefined,
   });
 
-  const buildClaudeCommand = useCallback(
-    (sessionId: string | null): Promise<string> =>
-      fetchClaudeLaunchCommand(layoutWsId, sessionId, activeTabId),
-    [activeTabId, layoutWsId],
-  );
-
   const readPane = useCallback(() => {
     const tabId = activeTabIdRef.current;
     const tab = tabsRef.current.find((item) => item.id === tabId);
     return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
   }, []);
 
-  const buildClaudeCommandOrToast = useCallback(async (resumeSessionId: string | null) => {
+  // A panel that is gone shows no tab: what still waits in it builds and sends nothing.
+  useEffect(() => () => { connectedSessionRef.current = null; }, []);
+
+  const buildClaudeCommand = useCallback(async (tabId: string, resumeSessionId: string | null) => {
     try {
-      return await buildClaudeCommand(resumeSessionId);
+      return await fetchClaudeLaunchCommand(layoutWsId, resumeSessionId, tabId);
     } catch {
       toast.error(t('resumeFailed'));
       return null;
     }
-  }, [buildClaudeCommand, t]);
+  }, [layoutWsId, t]);
 
-  const prepareClaude = useCallback(
-    () => prepareNewClaude({ pane: readPane, ensureInstalled: ensureAgentInstalled, buildClaudeCommand: buildClaudeCommandOrToast }),
-    [buildClaudeCommandOrToast, ensureAgentInstalled, readPane],
-  );
+  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' }) => {
+    return fetch('/api/status/agent-launch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tabId, resetAgentSession: options?.resetAgentSession === true, panelType: options?.panelType ?? 'claude-code' }),
+    }).then((response) => response.ok).catch(() => false);
+  }, []);
+
+  const showClaudeStarting = useCallback((tabId: string) => useTabStore.getState().setSessionView(tabId, 'check'), []);
+
+  const claudeActionsRef = useRef<IClaudeLaunchActions | null>(null);
+  // #195 r1: each wait, guard and send of a claude command is in claude-launch.ts, for both panels.
+  const claudeActions = useMemo<IClaudeLaunchActions>(() => ({
+    pane: readPane,
+    title: () => lastTitleRef.current,
+    ensureInstalled: ensureAgentInstalled,
+    buildClaudeCommand,
+    send: sendStdin,
+    showStarting: showClaudeStarting,
+    showNotStarted: (pending) => {
+      useTabStore.getState().setSessionView(pending.tabId, 'session-list');
+      toast.error(t('claudeNotStartedAgain'), {
+        action: {
+          label: t('retryAction'),
+          onClick: () => { if (claudeActionsRef.current) void retryClaude(pending, claudeActionsRef.current); },
+        },
+      });
+    },
+    recordLaunch: markAgentLaunch,
+  }), [buildClaudeCommand, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showClaudeStarting, t]);
+
+  useEffect(() => {
+    claudeActionsRef.current = claudeActions;
+    relaunchClaudeRef.current = (opts) => relaunchWaitingClaude(claudeActions, opts);
+  }, [claudeActions]);
 
   const handleNewClaudeSession = useCallback(async () => {
-    if (status !== 'connected') return;
-    const next = await prepareClaude();
-    if (!next) return;
-    useTabStore.getState().setSessionView(next.tabId, 'check');
-    sendStdin(`${next.command}\r`);
-  }, [status, sendStdin, prepareClaude]);
+    if (status === 'connected') await startClaude(readPane(), null, claudeActions);
+  }, [claudeActions, readPane, status]);
 
   const handleRestartClaudeSession = useCallback(async () => {
-    if (status !== 'connected') return;
-    const next = await prepareClaude();
-    if (!next) return;
-    pendingClaudeRestartsRef.current.set(next.tabId, next);
-    useTabStore.getState().setSessionView(next.tabId, 'check');
-    sendStdin('/exit\r');
-  }, [status, sendStdin, prepareClaude]);
+    if (status === 'connected') await restartClaude(readPane(), claudeActions);
+  }, [claudeActions, readPane, status]);
 
   const prepareCodexLaunch = useCallback((resumeSessionId: string | null) => {
     if (!layoutWsId || !activeTabId) throw new Error('Codex launch target is unavailable');
@@ -958,14 +978,6 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     await submitCodexBrowserLaunch(intent);
   }, [agentProcess, sendStdin]);
 
-  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' }) => {
-    return fetch('/api/status/agent-launch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tabId, resetAgentSession: options?.resetAgentSession === true, panelType: options?.panelType ?? 'claude-code' }),
-    }).then((response) => response.ok).catch(() => false);
-  }, []);
-
   const handleNewCodexSession = useCallback(async () => {
     if (status !== 'connected' || !activeTabId) return;
     if (!await ensureAgentInstalled('codex')) return;
@@ -995,10 +1007,11 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   }, [status, sendStdin, activeTabId, ensureAgentInstalled, markAgentLaunch, t]);
 
   const handleNewClaudeFromSessionList = useCallback(async () => {
-    if (!await ensureAgentInstalled('claude')) return;
+    const target = readPane();
+    if (!await ensureAgentInstalled('claude') || !showsTarget(target, readPane())) return;
     handleSwitchPanelType('claude-code');
-    void handleNewClaudeSession();
-  }, [ensureAgentInstalled, handleNewClaudeSession, handleSwitchPanelType]);
+    if (status === 'connected') await startClaude(target, null, claudeActions);
+  }, [claudeActions, ensureAgentInstalled, handleSwitchPanelType, readPane, status]);
 
   const handleNewCodexFromSessionList = useCallback(async () => {
     if (!await ensureAgentInstalled('codex')) return;
@@ -1008,12 +1021,12 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
 
   const handleSelectAgentSession = useCallback(async (session: IAgentSessionEntry) => {
     if (status !== 'connected' || !activeTabId) return;
-    const nextPanelType = session.provider === 'codex' ? 'codex-cli' : 'claude-code';
+    const target = readPane();
     if (!await ensureAgentInstalled(session.provider)) return;
-    handleSwitchPanelType(nextPanelType);
-    useTabStore.getState().setSessionView(activeTabId, 'check');
 
     if (session.provider === 'codex') {
+      handleSwitchPanelType('codex-cli');
+      useTabStore.getState().setSessionView(activeTabId, 'check');
       try {
         const intent = await prepareCodexLaunch(session.sessionId);
         await continueCodexBrowserLaunch(intent);
@@ -1023,12 +1036,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       return;
     }
 
-    try {
-      sendStdin(`${await buildClaudeCommand(session.sessionId)}\r`);
-    } catch {
-      toast.error(t('resumeFailed'));
-    }
-  }, [activeTabId, buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, sendStdin, status, t]);
+    if (!showsTarget(target, readPane())) return;
+    handleSwitchPanelType('claude-code');
+    await startClaude(target, session.sessionId, claudeActions);
+  }, [activeTabId, claudeActions, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, readPane, status, t]);
 
   const handleRelaunchCodexSession = useCallback(async () => {
     if (status !== 'connected' || !activeTabId) return;
@@ -1068,8 +1079,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       const provider = detail.provider;
       const panelType = panelTypeForProviderId(provider);
       if (!provider || !panelType) return;
+      const target = readPane();
       void (async () => {
         if (!await ensureAgentInstalled(provider as TAgentInstallProvider)) return;
+        if (provider === 'claude' && !showsTarget(target, readPane())) return;
         useTabStore.getState().setDetectedAgent(activeTabId, {
           running: true,
           checkedAt: Date.now(),
@@ -1085,13 +1098,13 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
           void handleNewGrokSession();
           return;
         }
-        void handleNewClaudeSession();
+        if (status === 'connected') void startClaude(target, null, claudeActions);
       })();
     };
 
     window.addEventListener('purplemux-start-agent', handleStartAgentRequest);
     return () => window.removeEventListener('purplemux-start-agent', handleStartAgentRequest);
-  }, [activeTabId, ensureAgentInstalled, handleNewClaudeSession, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId]);
+  }, [activeTabId, claudeActions, ensureAgentInstalled, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId, readPane, status]);
 
   const switchToAgentModeRef = useRef<(prompt: IAgentModePrompt) => Promise<void>>(async () => {});
   // S5b2-2d (#188 r1 (1), r2): the order and the guards of the switch are in `runAgentModeSwitch`, for both panels.
@@ -1116,14 +1129,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
         toast.error(t('codexLaunchFailed'));
       }
     },
-    buildClaudeCommand: buildClaudeCommandOrToast,
-    setPendingRestart: (pending) => {
-      pendingClaudeRestartsRef.current.set(pending.tabId, pending);
-      useTabStore.getState().setSessionView(pending.tabId, 'check');
-    },
-    dropPendingRestart: (pending) => dropPendingRestart(pendingClaudeRestartsRef.current, pending),
+    buildClaudeCommand,
+    showStarting: showClaudeStarting,
     sendInterrupt: () => sendStdin('\x03'),
-  }), [buildClaudeCommandOrToast, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, readPane, sendStdin, status, t, tl]);
+  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, readPane, sendStdin, showClaudeStarting, status, t, tl]);
 
   useEffect(() => {
     switchToAgentModeRef.current = switchToAgentMode;
@@ -1135,13 +1144,8 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
 
   useEffect(() => {
     if (agentProcess === true || status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
-    const restart = takePendingRestart(pendingClaudeRestartsRef.current, activeTabIdRef.current, connectedSessionRef.current);
-    if (!restart) return;
-    const { tabId, sessionName, command } = restart;
-    void markAgentLaunch(tabId).then((recorded) => {
-      if (recorded && activeTabIdRef.current === tabId && connectedSessionRef.current === sessionName) sendStdin(`${command}\r`);
-    });
-  }, [agentProcess, status, sendStdin, markAgentLaunch]);
+    void relaunchWaitingClaude(claudeActions, { record: true });
+  }, [agentProcess, claudeActions, status]);
 
   useEffect(() => {
     if (!activeTabId || !pendingCodexRestartsRef.current.has(activeTabId) || agentProcess === true) return;

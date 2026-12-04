@@ -409,11 +409,12 @@ const useTerminalWebSocket = ({
     doConnect(sessionNameRef.current, connectIdRef.current);
   }, [doConnect]);
 
-  const sendStdin = useCallback((data: string) => {
+  /** False when the socket is not open: nothing was sent. */
+  const sendStdin = useCallback((data: string): boolean => {
     const ws = wsRef.current;
-    if (ws?.readyState === WebSocket.OPEN) {
-      ws.send(encodeStdin(data));
-    }
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(encodeStdin(data));
+    return true;
   }, []);
 
   const sendWebStdin = useCallback((data: string) => {
