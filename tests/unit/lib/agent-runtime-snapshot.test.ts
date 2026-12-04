@@ -150,6 +150,9 @@ describe('Claude snapshot — background work and turn tail', () => {
     const snapshot = await readClaudeRuntimeSnapshot(sourceOf(jsonlPath), { force: true, withBackground: true });
     expect(snapshot.openBackgroundTasks).toBeNull();
     expect(snapshot.openBackgroundTaskKinds).toBeUndefined();
+    // The reason is an error code for a log line, never a path or a raw message (#215 r2 (3)).
+    expect(snapshot.backgroundUnreadReason).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(snapshot.backgroundUnreadReason).not.toContain(path.basename(dir));
   });
 
   it('ignores tasks started before the agent process (orphaned by a restart)', async () => {

@@ -523,6 +523,25 @@ describe('a dead registered job speaks before a stall (behaviours 6 and 7)', () 
     expect(sent()).toHaveLength(1);
   });
 
+  it.each([
+    ['a prompt that no tool sent re-arms the stuck nudge: a hung turn after it gets its own (#215 r2 (2))', false, 2],
+    ['a prompt that a tool sent does not: the same busy stretch goes on', true, 1],
+  ])('%s', async (_name, fromTool, nudges) => {
+    state.running = true;
+    const { manager, entry, sent } = await setup({ cliState: 'busy', lastEvent: { name: 'prompt-submit', at: Date.now() - 40 * MIN, seq: 1 }, eventSeq: 1 });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    manager.updateTabFromHook('tmux-w', 'prompt-submit', undefined, undefined, undefined, { fromTool });
+    // That turn hangs too: 40 quiet minutes later, outside the 60 s window that drops a repeated nudge.
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(t0 + 40 * MIN);
+    expect(entry.cliState).toBe('busy');
+    await manager.poll();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent().filter((s) => s.message.includes('possibly stalled'))).toHaveLength(nudges);
+  });
+
   it('control: a stuck nudge of a tab that waits on nothing unknown carries no count sentence', async () => {
     state.running = true;
     const { manager, sent } = await setup(busyLongAgo());

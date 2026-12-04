@@ -1136,19 +1136,47 @@ describe('stop classification (ADR-0018)', () => {
     }
   });
 
+  it('changes nothing when a prompt comes while the ledger is read again: the newer event owns the tab (#215 r2 (1))', async () => {
+    const ledger: { count: number | null } = { count: null };
+    const { manager, paste, entry, at, spy } = await unknownWait(ledger);
+    try {
+      const original = spy.getMockImplementation()!;
+      spy.mockImplementation(async (handle, options) => {
+        const snapshot = await original(handle, options);
+        // The read answers 0 open, but a prompt came while it ran.
+        if (options?.withBackground) manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+        return { ...snapshot, openBackgroundTasks: 0, openBackgroundTaskKinds: { shell: 0, agent: 0, monitor: 0 } };
+      });
+      const record = entry.turnEnd;
+      await runTimers(manager, at + 15 * MIN);
+      expect(entry.cliState).toBe('busy');
+      expect(entry.lastEvent).toMatchObject({ name: 'prompt-submit' });
+      expect(entry.turnEnd).toBe(record);
+      expect(paste).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('logs a refused ledger once per tab and transcript, with its reason (#215 r1 (3))', async () => {
     const refusals = () => logs.info.mock.calls.filter(([, message]) => message === 'background task ledger could not be read: the count is unknown');
     const { manager, entry, at, spy } = await unknownWait({ count: null });
     try {
       await runTimers(manager, at + MIN);
       await runTimers(manager, at + 3 * MIN);
-      expect(refusals()).toEqual([[expect.objectContaining({ tabId: 'worker', handle: entry.jsonlPath, reason: 'EACCES' }), expect.any(String)]]);
+      // The line names the tab and the code; the transcript's path is only in the key (#215 r2 (3)).
+      expect(refusals()).toEqual([[{ tabId: 'worker', reason: 'EACCES' }, expect.any(String)]]);
       // Another transcript of the same tab is logged once more.
       entry.jsonlPath = await writeLines('claude/uw2.jsonl', [claudeEnd('All set.')]);
       await runTimers(manager, at + 5 * MIN);
       await runTimers(manager, at + 7 * MIN);
       expect(refusals()).toHaveLength(2);
-      expect(refusals()[1][0]).toMatchObject({ handle: entry.jsonlPath });
+      // A closed tab forgets both: a tab of the same id logs again (#215 r2 (4)).
+      const internals = manager as unknown as { unknownCountLogged: Set<string>; unknownCountReadAt: Map<string, number> };
+      expect(internals.unknownCountReadAt.has('worker')).toBe(true);
+      manager.removeTab('worker');
+      expect([...internals.unknownCountLogged]).toEqual([]);
+      expect(internals.unknownCountReadAt.has('worker')).toBe(false);
     } finally {
       spy.mockRestore();
     }

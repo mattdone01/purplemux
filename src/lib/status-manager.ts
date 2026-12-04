@@ -4071,7 +4071,8 @@ export class StatusManager {
     const key = `${tabId}\0${handle ?? ''}`;
     if (count === null && !this.unknownCountLogged.has(key)) {
       this.unknownCountLogged.add(key);
-      log.info({ tabId, handle, reason: snapshot?.backgroundUnreadReason ?? null }, 'background task ledger could not be read: the count is unknown');
+      // The transcript's path stays in the key only: the line names the tab and the error code (#215 r2 (3)).
+      log.info({ tabId, reason: snapshot?.backgroundUnreadReason ?? null }, 'background task ledger could not be read: the count is unknown');
     }
     return count;
   }
@@ -4617,7 +4618,11 @@ export class StatusManager {
     const seq = (entry.eventSeq ?? 0) + 1;
     entry.eventSeq = seq;
     entry.lastEvent = { name: eventName, at: now, seq, ...(eventName === 'prompt-submit' && opts.fromTool ? { fromTool: true as const } : {}) };
-    if (eventName === 'prompt-submit' && !opts.fromTool) entry.lastPromptSubmit = { seq, at: now };
+    if (eventName === 'prompt-submit' && !opts.fromTool) {
+      entry.lastPromptSubmit = { seq, at: now };
+      // A new prompt starts a new busy stretch: a hung turn after it gets its own stuck nudge (#215 r2 (2)).
+      this.stuckNudgedTabs.delete(tabId);
+    }
     // A live prompt-submit that no tool sent opens a new turn of the session for `purplemux done` rows (ruling (2)).
     if (eventName === 'prompt-submit' && !opts.fromTool && !opts.replayed && entry.agentSessionId) {
       try {
@@ -4859,6 +4864,7 @@ export class StatusManager {
       this.compactStaleTimers.delete(tabId);
     }
     this.stuckNudgedTabs.delete(tabId);
+    this.forgetUnknownCount(tabId);
     this.idleReconcileReadAt.delete(tabId);
     this.idleReconcileScreen.delete(tabId);
     this.workSignAt.delete(tabId);

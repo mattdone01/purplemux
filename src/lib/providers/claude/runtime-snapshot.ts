@@ -7,7 +7,7 @@ import {
   openBackgroundTasks,
   readBackgroundLedger,
 } from '@/lib/providers/claude/background-ledger';
-import type { ITranscriptSource } from '@/lib/transcript-source';
+import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 import type { ICurrentAction } from '@/types/status';
 import type { TToolName } from '@/types/timeline';
 
@@ -224,8 +224,7 @@ const withBackgroundWork = async (
     return { ...snapshot, openBackgroundTasks: open.length, openBackgroundTaskKinds, backgroundActivityAt };
   } catch (err) {
     // The count is unknown: never "nothing open". The reason goes with it, so the caller can log it once.
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    return { ...snapshot, openBackgroundTasks: null, backgroundUnreadReason: code ?? (err instanceof Error ? err.message : String(err)) };
+    return { ...snapshot, openBackgroundTasks: null, backgroundUnreadReason: failureCode(err) };
   }
 };
 
