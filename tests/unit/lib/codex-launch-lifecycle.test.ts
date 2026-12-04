@@ -691,13 +691,15 @@ describe('Codex managed launch lifecycle', () => {
       expect(runtime().heldReason).toBe('process-lineage-mismatch');
     });
 
-    it('a wrong tree read after four unread ones is read once more before it holds', async () => {
+    it.each([
+      ['after four unread ones', [null, null, null, null, [], [20]]],
+      ['that is not counted as an unread one', [null, null, null, [], null, [20]]],
+    ])('a wrong tree read %s is read once more before it holds', async (_what, answers) => {
       const { live } = await activated();
       let reads = 0;
       mocks.children.mockImplementation(async (pid: number) => {
         if (pid === 10) reads += 1;
-        if (reads <= 4) return null;
-        return pid === 10 ? (reads === 5 ? [] : [20]) : pid === 20 ? [30] : [];
+        return pid === 10 ? answers[reads - 1] as number[] | null : pid === 20 ? [30] : [];
       });
       expect(await live()).toEqual({ ok: true, value: 'applied' });
       expect(reads).toBe(6);
