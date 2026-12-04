@@ -1,8 +1,8 @@
 import { execFile as execFileCb } from '@/lib/child-process';
-import fs from 'fs/promises';
 import { promisify } from 'util';
 import { getShellPath } from '@/lib/preflight';
 import { createLogger } from '@/lib/logger';
+import { agentPresence } from '@/lib/path-validation';
 import { parseSemanticVersion } from '@/lib/process-utils';
 import { GROK_AUTH_PATH, GROK_BIN_DIR, GROK_BIN_PATH } from '@/lib/providers/grok/paths';
 import type { IGrokStatus } from '@/types/preflight';
@@ -19,19 +19,18 @@ const g = globalThis as unknown as {
   __ptGrokPreflight?: { result: IGrokStatus; checkedAt: number };
 };
 
-const withGrokBin = (shellPath: string): string =>
-  shellPath.split(':').includes(GROK_BIN_DIR) ? shellPath : `${GROK_BIN_DIR}:${shellPath}`;
-
-const exists = async (target: string): Promise<boolean> =>
-  fs.access(target).then(() => true).catch(() => false);
+/** PATH with `~/.grok/bin` first, and in no later place: its grok wins over any other of that name. */
+export const withGrokBin = (shellPath: string): string =>
+  [GROK_BIN_DIR, ...shellPath.split(':').filter((dir) => dir !== GROK_BIN_DIR)].join(':');
 
 /**
  * `grok --version` prints `grok 1.0.4 (d846eb93d9)`.
  *
  * The install script drops the binary at `~/.grok/bin/grok` and does not always
- * put that directory on PATH, so it is prepended before probing — and the
- * absolute path wins when resolving `binaryPath`, because the parked community
- * `grok-cli` builds a binary of the same name.
+ * put that directory on PATH, so it goes first on PATH before probing: the
+ * install's binary wins over the parked community `grok-cli`, which builds a
+ * binary of the same name, and `which` names it (no stat of the agent home here:
+ * the 2d-4 consult ruling cut it).
  */
 const probe = async (): Promise<IGrokStatus> => {
   const env = { PATH: withGrokBin(await getShellPath()) };
@@ -44,8 +43,6 @@ const probe = async (): Promise<IGrokStatus> => {
     log.debug({ err: err instanceof Error ? err.message : err }, 'grok --version failed');
     return { installed: false, version: null, binaryPath: null };
   }
-
-  if (await exists(GROK_BIN_PATH)) return { installed: true, version, binaryPath: GROK_BIN_PATH };
 
   let binaryPath: string | null = null;
   try {
@@ -74,9 +71,10 @@ export const invalidateGrokPreflight = (): void => {
 /**
  * Grok Build signs in through browser OAuth and stores the tokens in
  * `~/.grok/auth.json` (`02-authentication.md`); `XAI_API_KEY` is the fallback
- * when no session token exists. Only the presence of either is read.
+ * when no session token exists. Only the presence of either is read, through the agent side (S5b2-2d): a stat it
+ * could not make is its code, never "not logged in".
  */
-export const checkGrokLogin = async (authPath: string = GROK_AUTH_PATH): Promise<boolean> => {
+export const checkGrokLogin = async (authPath: string = GROK_AUTH_PATH): Promise<boolean | { code: string }> => {
   if (process.env.XAI_API_KEY) return true;
-  return exists(authPath);
+  return agentPresence(authPath);
 };

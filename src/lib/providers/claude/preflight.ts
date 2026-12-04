@@ -1,6 +1,6 @@
 import { execFile as execFileCb } from '@/lib/child-process';
-import { access } from 'fs/promises';
 import path from 'path';
+import { agentPresence } from '@/lib/path-validation';
 import { promisify } from 'util';
 import { getShellPath } from '@/lib/preflight';
 import { parseSemanticVersion } from '@/lib/process-utils';
@@ -12,25 +12,14 @@ const CMD_TIMEOUT = 5000;
 
 const CLAUDE_KNOWN_DIRS = [path.join(agentHome(), '.local', 'bin')];
 
-const findClaudeBinary = async (): Promise<string | null> => {
+/** The known folder that holds a claude binary, null when none does, or the code of a stat the side could not make. */
+const findClaudeBinary = async (): Promise<string | null | { code: string }> => {
   for (const dir of CLAUDE_KNOWN_DIRS) {
-    try {
-      await access(path.join(dir, 'claude'));
-      return dir;
-    } catch {
-      // not found
-    }
+    const presence = await agentPresence(path.join(dir, 'claude'));
+    if (presence === true) return dir;
+    if (presence !== false) return presence;
   }
   return null;
-};
-
-const checkClaudeLogin = async (): Promise<boolean> => {
-  try {
-    await access(path.join(agentHome(), '.claude'));
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 export const runClaudePreflight = async (): Promise<IAgentPreflight> => {
@@ -48,8 +37,14 @@ export const runClaudePreflight = async (): Promise<IAgentPreflight> => {
     installed = false;
   }
 
-  const binaryPath = installed ? null : await findClaudeBinary();
-  const loggedIn = installed || binaryPath ? await checkClaudeLogin() : false;
-
-  return { installed, version, binaryPath, loggedIn };
+  // Through the agent side (S5b2-2d; the 2d-4 consult ruling): a check it could not read is unknown (loggedIn null, and
+  // `unread` names it), never "not installed" or "not logged in". An unknown binary path leaves the login unasked.
+  const binary = installed ? null : await findClaudeBinary();
+  if (binary !== null && typeof binary === 'object') {
+    return { installed, version, binaryPath: null, loggedIn: null, unread: { check: 'binaryPath', code: binary.code } };
+  }
+  if (!installed && binary === null) return { installed, version, binaryPath: null, loggedIn: false };
+  const login = await agentPresence(path.join(agentHome(), '.claude'));
+  if (typeof login === 'object') return { installed, version, binaryPath: binary, loggedIn: null, unread: { check: 'loggedIn', code: login.code } };
+  return { installed, version, binaryPath: binary, loggedIn: login };
 };
