@@ -206,7 +206,7 @@ describe('the units', () => {
         'except log_read.Refusal as refusal:',
         '    print("REFUSED", refusal)',
       ].join('\n');
-      const done = spawnSync(PYTHON, ['-I', '-S', '-c', code], { encoding: 'utf8' });
+      const done = spawnSync(PYTHON, ['-I', '-S', '-B', '-c', code], { encoding: 'utf8' }); // -B: no .pyc beside the script
       expect(done.stdout, done.stderr).toContain('REFUSED');
     },
   );
@@ -317,6 +317,18 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(again.code, again.err).toBe(0);
     expect(applied(root)).toEqual(['/usr/bin/systemctl daemon-reload']);
     expect(py(['plan', 'undo', '--extra', 'board-collect-v2']).err).toContain('undo covers every name');
+  });
+
+  it('install refuses a unit path that is a directory or a link, with nothing changed', () => {
+    const root = tmp();
+    const dir = path.join(root, 'etc/systemd/system');
+    fs.mkdirSync(path.join(dir, 'pmux-log-oom.socket'), { recursive: true });
+    fs.symlinkSync('/etc/passwd', path.join(dir, 'pmux-log-docker.socket'));
+    const run = py(['apply', 'install', '--agent-group', GROUP, '--root', root]);
+    expect(run.code).toBe(2);
+    expect(run.err).toContain('pmux-log-oom.socket is not a regular file');
+    expect(fs.readdirSync(dir).sort()).toEqual(['pmux-log-docker.socket', 'pmux-log-oom.socket']);
+    expect(applied(root)).toEqual([]);
   });
 
   it('undo refuses, with nothing changed, a unit file this tool did not write', () => {

@@ -281,11 +281,16 @@ class Applier:
         return target if self.live else os.path.join(self.root, target.lstrip('/'))
 
     def current(self, target: str) -> Optional[str]:
-        try:
-            with open(self.path(target), encoding='utf-8') as handle:
-                return handle.read()
-        except FileNotFoundError:
+        path = self.path(target)
+        if not os.path.lexists(path):
             return None
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise Refusal(f'{target} is not a regular file')
+        try:
+            with open(path, encoding='utf-8') as handle:
+                return handle.read()
+        except (OSError, UnicodeDecodeError) as error:
+            raise Refusal(f'{target} cannot be read: {error}') from None
 
     def check(self, steps: Sequence[Step]) -> None:
         for step in steps:
