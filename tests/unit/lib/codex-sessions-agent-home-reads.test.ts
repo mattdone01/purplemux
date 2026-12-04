@@ -30,7 +30,7 @@ vi.mock('@/lib/process-utils', async (importOriginal) => ({
   getProcessArgs: vi.fn(async (pid: number) => (proc.args.has(pid) ? proc.args.get(pid) : null)),
   getProcessCwd: vi.fn(async () => proc.cwd),
   getProcessStartTimeMs: vi.fn(async () => proc.startedAt),
-  isProcessRunning: vi.fn(async () => true),
+  isProcessRunning: vi.fn(async (pid: number) => proc.children.includes(pid)),
 }));
 // `codex --version` never answers here: with no ~/.codex the agent is not installed.
 vi.mock('@/lib/child-process', async (importOriginal) => ({
@@ -213,5 +213,57 @@ describe('the codex session detection (detectActiveSession)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('the codex session watch (watchSessionsDir) over an unreadable store', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** Runs one poll and waits for the detection it starts. */
+  const poll = async (settled: () => void) => {
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(settled);
+  };
+
+  it('reports the end of a codex that exited while ~/.codex was unreadable, once the store reads again (#191 r1 (5))', async () => {
+    await fs.mkdir(sessionsRoot(), { recursive: true });
+    proc.children = [200];
+    proc.args.set(200, 'codex');
+    const { watchSessionsDir } = await detection();
+    const seen: string[] = [];
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info.status); });
+    await vi.waitFor(() => expect(seen).toEqual(['running']));
+
+    proc.children = [];
+    const stat = await failOn('stat', (file) => file === codexDir());
+    await poll(() => expect(seen).toEqual(['running', 'unknown']));
+    const before = stat.mock.calls.length;
+    await poll(() => expect(stat.mock.calls.length).toBeGreaterThan(before));
+    expect(seen).toEqual(['running', 'unknown']);
+
+    stat.mockRestore();
+    await poll(() => expect(seen).toEqual(['running', 'unknown', 'not-running']));
+    // The end is reported once.
+    const again = vi.spyOn(await sideFiles(), 'stat');
+    await poll(() => expect(again).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(seen).toEqual(['running', 'unknown', 'not-running']);
+    watcher.stop();
+  });
+
+  it('reports no end for a pane where it knew no codex: the saved session of a stopped tab stays', async () => {
+    const stat = await failOn('stat', (file) => file === codexDir());
+    const { watchSessionsDir } = await detection();
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(100, onChange, { skipInitial: true });
+    await poll(() => expect(stat).toHaveBeenCalled());
+    stat.mockRestore();
+    await fs.mkdir(sessionsRoot(), { recursive: true });
+    const read = vi.spyOn(await sideFiles(), 'stat');
+    await poll(() => expect(read).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
   });
 });

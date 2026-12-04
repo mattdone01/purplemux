@@ -380,10 +380,13 @@ export const watchSessionsDir = (
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
   let currentJsonlPath: string | null = null;
+  // The codex this watcher knew ended while the store was unreadable: its end is not reported yet (S5b2-2d).
+  let endUnreported = false;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
     if (info.pid) currentPid = info.pid;
+    if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
     currentJsonlPath = info.jsonlPath;
   };
@@ -405,13 +408,16 @@ export const watchSessionsDir = (
     if (stopped) return;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
+      if (stopped) return;
+      const settlesEnd = endUnreported && info.status !== 'unknown';
       rememberInfo(info);
-      if (info.sessionId || info.jsonlPath) onChange(info);
+      if (info.sessionId || info.jsonlPath || settlesEnd) onChange(info);
       return;
     }
     const alive = await isProcessRunning(currentPid);
     if (!alive && !stopped) {
       currentPid = null;
+      endUnreported = true;
       const info = await detectActiveSession(panePid);
       rememberInfo(info);
       onChange(info);
