@@ -414,9 +414,14 @@ describe.skipIf(process.platform !== 'linux')('process reads through a real runn
       { pid: 1, fields: ['state'] },
       { pid: child.pid, fields: [] },
     ];
+    // The sleeper's state may read R (running) for a moment, between two reads: the comparison reads it as S.
+    const steady = (read: unknown): unknown => {
+      const value = (read as { value?: { state?: string | null } }).value;
+      return value?.state === 'R' ? { ...(read as object), value: { ...value, state: 'S' } } : read;
+    };
     for (const request of requests) {
       const label = JSON.stringify(request);
-      expect(await outcome(server.side.proc(request)), label).toEqual(await outcome(LOCAL_AGENT_SIDE.proc(request)));
+      expect(steady(await outcome(server.side.proc(request))), label).toEqual(steady(await outcome(LOCAL_AGENT_SIDE.proc(request))));
     }
     const read = await server.side.proc(requests[0]);
     expect(read).toMatchObject({ pid: child.pid, gone: false, comm: 'sleep', argv: ['sleep', '30'], env: { PMUX_TAB_ID: [marker], TMUX: [] } });
