@@ -1,5 +1,6 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
+import { agentRealOfDeepest } from '@/lib/agent-real-path';
 import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
 import { noteRootReal } from '@/lib/transcript-root-reals';
 
@@ -38,18 +39,8 @@ const resolvePlace = async (file: string, ended: () => boolean): Promise<TTransc
     const root = await files.realpath(CODEX_SESSIONS_DIR);
     // path-validation's words check reads it (S5b2-2d part 7c-2); an answer after the race ended is not stored (#210 r1 (6))
     if (!ended()) noteRootReal(CODEX_SESSIONS_DIR, root);
-    const tail: string[] = [];
-    let current = path.resolve(file);
-    for (;;) {
-      try {
-        const real = path.join(await files.realpath(current), ...tail);
-        return real.startsWith(root + path.sep) ? 'inside' : 'outside';
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(current) === current) throw error;
-        tail.unshift(path.basename(current));
-        current = path.dirname(current);
-      }
-    }
+    const real = await agentRealOfDeepest(file, { files });
+    return real.startsWith(root + path.sep) ? 'inside' : 'outside';
   } catch (error) {
     return NO_REAL_PATH.has((error as NodeJS.ErrnoException).code) ? 'outside' : 'unread';
   }

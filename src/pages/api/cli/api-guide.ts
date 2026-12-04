@@ -995,7 +995,9 @@ GET /api/cli/tabs/<tabId>/bg?workspaceId=WS
   there. state: alive | exited | unknown. alive is true only when the job is attested
   running; unknown means its host has not answered and it is NOT known to have exited.
   A host that fails 3 probes in a row sends one BACKGROUND JOB HOST UNREACHABLE nudge
-  to the reportsTo tab or orchestrator; the job stays watched.
+  to the reportsTo tab or orchestrator; the job stays watched. A local job whose pid is
+  gone, and whose files this host's agent side cannot read 3 times in a row, sends the
+  same nudge: its result is unknown, and it stays watched until a read runs.
 
 DELETE /api/cli/tabs/<tabId>/bg?workspaceId=WS[&pid=N]
   Stop watching (all for the tab, or one pid).

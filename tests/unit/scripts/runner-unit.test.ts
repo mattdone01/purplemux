@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { RUNNER_THREADPOOL_SIZE, runnerPoolNeed } from '@/lib/agent-side/runner-budgets';
 import { parseUnit, unitTimeSpanMs } from './systemd-unit';
 
 // S8a-4 ruling: the runner's user unit ships in the repo, and its key set is exact. Every key that could give the
@@ -32,8 +33,14 @@ describe('the runner unit (S8a-4)', () => {
       { section: 'Service', key: 'RestartPreventExitStatus', value: '3' },
       { section: 'Service', key: 'KillMode', value: 'process' },
       { section: 'Service', key: 'UnsetEnvironment', value: 'TMUX_TMPDIR' },
+      // later_runner_hung_fs (lead ruling 8, amended, and D2): the pool the runner's thread budgets need.
+      { section: 'Service', key: 'Environment', value: `UV_THREADPOOL_SIZE=${RUNNER_THREADPOOL_SIZE}` },
       { section: 'Install', key: 'WantedBy', value: 'default.target' },
     ]);
+  });
+
+  it('its pool holds every thread budget and the headroom (D2: the pool is at least the sum plus 2)', () => {
+    expect(RUNNER_THREADPOOL_SIZE).toBeGreaterThanOrEqual(runnerPoolNeed());
   });
 
   it('the parser refuses a continued line and a key outside a section', () => {
@@ -52,7 +59,15 @@ describe('the runner unit (S8a-4)', () => {
     expect(local.filter((word) => word.startsWith('/')).every((word) => fs.existsSync(word))).toBe(true);
     const done = spawnSync(local[0], local.slice(1), {
       cwd: scratch,
-      env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: scratch, TMUX_TMPDIR: '/var/tmp', PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock') },
+      env: {
+        NODE_ENV: 'test',
+        PATH: '/usr/bin:/bin',
+        HOME: scratch,
+        TMUX_TMPDIR: '/var/tmp',
+        PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock'),
+        // The unit's Environment lines, as systemd gives them.
+        ...Object.fromEntries(entries.filter((entry) => entry.key === 'Environment').map((entry) => entry.value.split('=', 2))),
+      },
       encoding: 'utf-8',
       timeout: 60_000,
     });

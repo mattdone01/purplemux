@@ -47,6 +47,8 @@ describe('fileContentView: an answer', () => {
     ['agent side down', { reason: 'read-failed', code: 'ERUNNERDOWN' }, 'fileReasonRunner', 'retry'],
     ['no agent side', { reason: 'read-failed', code: 'ENOAGENTSIDE' }, 'fileReasonRunner', 'retry'],
     ['a timeout', { reason: 'read-failed', code: 'ETIMEDOUT' }, 'fileReasonTimeout', 'retry'],
+    ['a mount that does not answer (the runner lanes)', { reason: 'read-failed', code: 'EFSHUNG' }, 'fileReasonTimeout', 'retry'],
+    ['no lane slot (the runner lanes)', { reason: 'read-failed', code: 'EFSBUSY' }, 'fileReasonTimeout', 'retry'],
     ['no permission', { reason: 'read-failed', code: 'EACCES' }, 'fileReasonAccess', 'retry'],
     ['another code', { reason: 'read-failed', code: 'EIO' }, 'fileReasonUnknown', 'retry'],
     ['no code', { reason: 'read-failed' }, 'fileReasonUnknown', 'retry'],
