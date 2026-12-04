@@ -556,6 +556,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const {
     status,
     retryCount,
+    lostAttachNotice,
     disconnectReason,
     connect,
     reconnect,
@@ -570,7 +571,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       onTrustData();
       onCodexUpdateData();
     },
-    onConnected: () => {
+    onConnected: (open) => {
       setHasEverConnected(true);
       prevConnectedTabIdRef.current = activeTabIdRef.current;
       const tabId = activeTabIdRef.current;
@@ -580,10 +581,12 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       if (isFocusedRef.current) {
         termActionsRef.current.focus();
       }
-      fetchAndUpdateCwd();
+      // After a lost attach the session is read again only once an attach holds (later_runner_down_ui (4)).
+      if (!open.reattaching) fetchAndUpdateCwd();
       clearTimeout(sessionSwitchTimerRef.current);
       sessionSwitchTimerRef.current = window.setTimeout(() => setSessionSwitching(false), 50);
     },
+    onReattached: fetchAndUpdateCwd,
     onSessionEnded: handleSessionEnded,
   });
 
@@ -1490,6 +1493,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
           <ConnectionStatus
             status={status}
             retryCount={retryCount}
+            lostAttachNotice={lostAttachNotice}
             disconnectReason={disconnectReason}
             onReconnect={reconnect}
           />

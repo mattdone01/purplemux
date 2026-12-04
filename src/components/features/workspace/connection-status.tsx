@@ -4,11 +4,14 @@ import Spinner from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { reloadForReconnectRecovery } from '@/lib/ws-reload-recovery';
-import type { TConnectionStatus, TDisconnectReason } from '@/types/terminal';
+import { reconnectingMessage } from '@/hooks/use-terminal-websocket';
+import type { TConnectionStatus, TDisconnectReason, TLostAttachReason } from '@/types/terminal';
 
 interface IConnectionStatusProps {
   status: TConnectionStatus;
   retryCount: number;
+  /** A run of lost attaches names its served reason, through the label map, in place of the retry count. */
+  lostAttachNotice: TLostAttachReason | null;
   disconnectReason: TDisconnectReason;
   onReconnect: () => void;
 }
@@ -16,6 +19,7 @@ interface IConnectionStatusProps {
 const ConnectionStatus = ({
   status,
   retryCount,
+  lostAttachNotice,
   disconnectReason,
   onReconnect,
 }: IConnectionStatusProps) => {
@@ -23,6 +27,7 @@ const ConnectionStatus = ({
   const tc = useTranslations('common');
   const isVisible = status !== 'connected' && status !== 'session-ended';
   const shouldReload = disconnectReason === 'reconnect-exhausted';
+  const reconnecting = reconnectingMessage(retryCount, lostAttachNotice);
 
   return (
     <div
@@ -41,8 +46,8 @@ const ConnectionStatus = ({
       {status === 'reconnecting' && (
         <>
           <Spinner className="h-3 w-3 text-muted-foreground" />
-          <span className="text-muted-foreground">
-            {t('reconnecting', { count: retryCount, max: 5 })}
+          <span className="text-muted-foreground" data-testid="terminal-reconnecting">
+            {t(reconnecting.key, reconnecting.values)}
           </span>
         </>
       )}

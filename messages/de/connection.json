@@ -1,6 +1,10 @@
 {
   "connecting": "Verbindung wird hergestellt...",
   "reconnecting": "Verbindung wird wiederhergestellt... ({count}/{max})",
+  "lostAttachRunner": "Der Agent-Runner ist nicht verfügbar. Neuer Versuch...",
+  "lostAttachRemote": "Der entfernte Host antwortet nicht. Neuer Versuch...",
+  "lostAttachSession": "Das Terminal hat seine Sitzung verloren. Neuer Versuch...",
+  "lostAttachUnknown": "Verbindung wird wiederhergestellt... Die Ursache ist nicht bekannt.",
   "maxConnections": "Maximale Verbindungsanzahl überschritten",
   "ptyError": "Terminal konnte nicht gestartet werden",
   "disconnected": "Verbindung getrennt",

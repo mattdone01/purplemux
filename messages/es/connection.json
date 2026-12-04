@@ -1,6 +1,10 @@
 {
   "connecting": "Conectando...",
   "reconnecting": "Reconectando... ({count}/{max})",
+  "lostAttachRunner": "El runner del agente no está disponible. Reintentando...",
+  "lostAttachRemote": "El host remoto no responde. Reintentando...",
+  "lostAttachSession": "El terminal perdió su sesión. Reintentando...",
+  "lostAttachUnknown": "Reconectando... La causa no se conoce.",
   "maxConnections": "Se excedió el máximo de conexiones",
   "ptyError": "Error al iniciar el terminal",
   "disconnected": "Desconectado",

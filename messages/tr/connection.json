@@ -1,6 +1,10 @@
 {
   "connecting": "Bağlanıyor...",
   "reconnecting": "Yeniden bağlanılıyor... ({count}/{max})",
+  "lostAttachRunner": "Ajan çalıştırıcısı kullanılamıyor. Yeniden deneniyor...",
+  "lostAttachRemote": "Uzak ana bilgisayar yanıt vermiyor. Yeniden deneniyor...",
+  "lostAttachSession": "Terminal oturumunu kaybetti. Yeniden deneniyor...",
+  "lostAttachUnknown": "Yeniden bağlanılıyor... Nedeni bilinmiyor.",
   "maxConnections": "Maksimum bağlantı sayısı aşıldı",
   "ptyError": "Terminal başlatılamadı",
   "disconnected": "Bağlantı kesildi",

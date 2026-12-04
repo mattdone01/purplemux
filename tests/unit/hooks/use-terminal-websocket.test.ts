@@ -189,11 +189,13 @@ describe('terminalSocketStep: a run of lost attaches (4001 with no frame between
 });
 
 describe('lostAttachReason: the served reason of a 4001, through a label map', () => {
-  it('names the runner and the remote host; any other reason, an attach that ended and an inherited key are unknown', () => {
+  it('names the runner, the remote host and an attach that ended; any other reason and an inherited key are unknown', () => {
     expect(LOST_ATTACH_NOTICE_AFTER).toBe(3);
     expect(lostAttachReason(RUNNER_UNAVAILABLE_REASON)).toBe('runner-unavailable');
     expect(lostAttachReason(REMOTE_HOST_UNREACHABLE_REASON)).toBe('remote-unreachable');
-    for (const served of [ATTACH_LOST_REASON, REMOTE_ATTACH_LOST_REASON, '', 'runner unavailable', 'toString', '__proto__', 'constructor']) {
+    expect(lostAttachReason(ATTACH_LOST_REASON)).toBe('attach-lost');
+    expect(lostAttachReason(REMOTE_ATTACH_LOST_REASON)).toBe('attach-lost');
+    for (const served of ['', 'runner unavailable', 'toString', '__proto__', 'constructor', 'hasOwnProperty']) {
       expect(lostAttachReason(served)).toBe('unknown');
     }
   });
