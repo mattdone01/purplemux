@@ -27,7 +27,7 @@ export interface IProcessStart {
   token: string;
   /** The kernel's state letter: Z (zombie) and X (dead) are a process that has ended. */
   state: string | null;
-  /** When it started, from the uptime: shown in a refusal only, never judged (it moves with the clock). */
+  /** When it started, from the uptime. Nothing judges it (it moves with the clock): it is for a reader, as in the tests. */
   atMs: number;
 }
 
@@ -40,8 +40,8 @@ const START_SLACK_MS = 2_000;
  * runner). Then the health check decides, as before this change.
  */
 export const HEALTH_FALLBACK_AFTER_MS = 120_000;
-/** A takeover guard older than this was left by a start that died mid-takeover: it is cleared once. */
-const GUARD_STALE_MS = 10_000;
+/** A guard with no writer record (an older release made it empty) is cleared once it is this old. */
+const LEGACY_GUARD_STALE_MS = 10_000;
 
 const BOOT_ID_FILE = '/proc/sys/kernel/random/boot_id';
 
@@ -96,9 +96,10 @@ export type THolderVerdict =
  * 2. A lock written in another boot (its `bootId` differs from this one) is stale.
  * 3. Where both starts can be read, the start token decides alone: the same start is the holder, answering or not
  *    (a server in the S5f boot wait does not answer yet); another start is a reused pid.
- * 4. Where no start can be compared (no /proc, a hidden /proc, a lock from an older release): a lock older than this
- *    boot by the uptime is stale (this rule moves with the wall clock, so it runs only here); a lock younger than
- *    HEALTH_FALLBACK_AFTER_MS is kept; an older one is the health check's to judge.
+ * 4. Where no start can be read (no /proc, a hidden /proc): a lock older than this boot by the uptime is stale. This
+ *    rule moves with the wall clock, so it runs only here, never where the holder's start is readable (#168 r2).
+ * 5. Where no start can be compared (no start read, or a lock from an older release with no token): a lock younger
+ *    than HEALTH_FALLBACK_AFTER_MS is kept; an older one is the health check's to judge.
  */
 export const judgeHolder = (lock: Pick<ILockData, 'startedAt' | 'procStart' | 'bootId'>, probe: IHolderProbe): THolderVerdict => {
   if (!probe.alive) return { verdict: 'stale', reason: 'is dead' };
@@ -107,7 +108,7 @@ export const judgeHolder = (lock: Pick<ILockData, 'startedAt' | 'procStart' | 'b
   if (probe.start && lock.procStart) {
     return probe.start.token === lock.procStart ? { verdict: 'live' } : { verdict: 'stale', reason: 'is now another process' };
   }
-  if (Number.isFinite(lock.startedAt) && lock.startedAt < probe.bootMs - START_SLACK_MS) {
+  if (!probe.start && Number.isFinite(lock.startedAt) && lock.startedAt < probe.bootMs - START_SLACK_MS) {
     return { verdict: 'stale', reason: 'is older than this boot' };
   }
   if (!Number.isFinite(lock.startedAt) || probe.now - lock.startedAt < HEALTH_FALLBACK_AFTER_MS) return { verdict: 'live' };
@@ -155,23 +156,62 @@ const parseLock = (raw: string): ILockData | null => {
   }
 };
 
-/** Creates the lock; false when another start made it first (EEXIST). */
-const writeLockData = async (data: ILockData): Promise<boolean> => {
-  const content = JSON.stringify(data, null, 2) + '\n';
+/** A file's identity: the guard's remover checks it is still the file it judged or made. */
+interface IFileId {
+  dev: number;
+  ino: number;
+}
+
+const idOf = async (file: string): Promise<IFileId | null> =>
+  fsp.lstat(file).then(({ dev, ino }) => ({ dev, ino }), () => null);
+
+const sameFile = (a: IFileId | null, b: IFileId | null): boolean => a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
+
+/** link() is not offered by this filesystem: the create falls back to an exclusive open and a write. */
+const NO_LINK = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+/**
+ * Creates `file` whole (#168 r2): the content goes to a temp file beside it, which is then link()ed to `file`, so no
+ * reader sees it empty. Its identity on success; null when the file exists (EEXIST), whoever made it.
+ */
+const createWhole = async (file: string, content: string): Promise<IFileId | null> => {
+  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  await fsp.writeFile(temp, content, { flag: 'wx', mode: 0o600 });
+  try {
+    const id = await idOf(temp);
+    await fsp.link(temp, file);
+    return id;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') return null;
+    if (code && NO_LINK.has(code)) return createByOpen(file, content);
+    throw err;
+  } finally {
+    await fsp.unlink(temp).catch(() => {});
+  }
+};
+
+/** The create where link() is not offered: an exclusive open, then the write (a reader can see it empty meanwhile). */
+const createByOpen = async (file: string, content: string): Promise<IFileId | null> => {
   let fd: fsp.FileHandle;
   try {
-    fd = await fsp.open(LOCK_FILE, 'wx', 0o600);
+    fd = await fsp.open(file, 'wx', 0o600);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
     throw err;
   }
   try {
     await fd.writeFile(content);
+    const { dev, ino } = await fd.stat();
+    return { dev, ino };
   } finally {
     await fd.close();
   }
-  return true;
 };
+
+/** Creates the lock; false when another start made it first (EEXIST). */
+const writeLockData = async (data: ILockData): Promise<boolean> =>
+  (await createWhole(LOCK_FILE, JSON.stringify(data, null, 2) + '\n')) !== null;
 
 /** EPERM is a live process another user owns, never a dead one. */
 const isPidAlive = (pid: number): boolean => {
@@ -185,37 +225,81 @@ const isPidAlive = (pid: number): boolean => {
 
 const takeoverGuardFile = (): string => `${LOCK_FILE}.takeover`;
 
-const openGuard = async (): Promise<fsp.FileHandle | null> => {
+/** What a starter reads about the process `pid`, for the lock's holder or the guard's writer. */
+const probeOf = async (pid: number): Promise<IHolderProbe> => ({
+  alive: isPidAlive(pid),
+  start: await processStartOf(pid),
+  bootId: hostBootId(),
+  bootMs: hostBootMs(),
+  now: Date.now(),
+});
+
+/** The guard's writer: a starter in its takeover, judged as a lock's holder is. */
+type TGuardWriter = Pick<ILockData, 'pid' | 'startedAt' | 'procStart' | 'bootId'>;
+
+const parseGuard = (raw: string): TGuardWriter | null => {
   try {
-    return await fsp.open(takeoverGuardFile(), 'wx', 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    const data = JSON.parse(raw) as TGuardWriter;
+    return data && typeof data.pid === 'number' && typeof data.startedAt === 'number' ? data : null;
+  } catch {
     return null;
   }
 };
 
 /**
- * Replaces the lock record `staleRaw` with `data`, under a short-lived guard file (#168 r1): one starter at a time
- * re-reads the lock, removes it only if it still holds the record judged stale, and creates its own. false: another
- * start holds the guard, changed the record, or created the lock first; that start owns it.
+ * Removes a guard whose writer is gone (#168 r2): dead, ended, from another boot, or its pid now another process. A
+ * writer that is alive, or cannot be judged, keeps its guard, however old: a stalled starter never loses it. A guard
+ * with no writer record (an older release made it empty) is cleared once it is LEGACY_GUARD_STALE_MS old. The guard is
+ * removed only if it is still the file judged. true: the guard is gone, so a new one can be made.
+ */
+const clearGoneGuard = async (): Promise<boolean> => {
+  const judged = await idOf(takeoverGuardFile());
+  if (!judged) return true;
+  const raw = await fsp.readFile(takeoverGuardFile(), 'utf-8').catch(() => null);
+  if (raw === null) return true;
+  const writer = parseGuard(raw);
+  if (writer) {
+    const verdict = judgeHolder(writer, await probeOf(writer.pid));
+    if (verdict.verdict !== 'stale') return false;
+    log.warn(`Takeover guard of pid=${writer.pid} found (its writer ${verdict.reason}), clearing it`);
+  } else {
+    const age = await fsp.lstat(takeoverGuardFile()).then((st) => Date.now() - st.mtimeMs, () => null);
+    if (age === null || age < LEGACY_GUARD_STALE_MS) return false;
+  }
+  if (!sameFile(await idOf(takeoverGuardFile()), judged)) return false;
+  await fsp.unlink(takeoverGuardFile()).catch(() => {});
+  return true;
+};
+
+/**
+ * Replaces the lock record `staleRaw` with `data`, under a short-lived guard file (#168 r1, r2): one starter at a time
+ * re-reads the lock, removes it only if it still holds the record judged stale, and creates its own. The guard names
+ * its writer (this process), so another start clears it only when this process is gone, and this process removes
+ * only its own guard (the same file). false: another start holds the guard, changed the record, or created the lock
+ * first; that start owns it.
  */
 export const takeOverLock = async (staleRaw: string | null, data: ILockData): Promise<boolean> => {
-  let guard = await openGuard();
-  if (!guard) {
-    // A guard older than GUARD_STALE_MS was left by a start that died mid-takeover: clear it once, then try again.
-    const age = await fsp.stat(takeoverGuardFile()).then((st) => Date.now() - st.mtimeMs, () => null);
-    if (age === null || age < GUARD_STALE_MS) return false;
-    await fsp.unlink(takeoverGuardFile()).catch(() => {});
-    guard = await openGuard();
-    if (!guard) return false;
+  const ownStart = await processStartOf(process.pid);
+  const bootId = hostBootId();
+  const writer: TGuardWriter = {
+    pid: process.pid,
+    startedAt: Date.now(),
+    ...(ownStart ? { procStart: ownStart.token } : {}),
+    ...(bootId ? { bootId } : {}),
+  };
+  const content = JSON.stringify(writer);
+  let mine = await createWhole(takeoverGuardFile(), content);
+  if (!mine) {
+    if (!(await clearGoneGuard())) return false;
+    mine = await createWhole(takeoverGuardFile(), content);
+    if (!mine) return false;
   }
   try {
     if ((await readLockRaw()) !== staleRaw) return false;
     if (staleRaw !== null) await fsp.unlink(LOCK_FILE).catch(() => {});
     return await writeLockData(data);
   } finally {
-    await guard.close();
-    await fsp.unlink(takeoverGuardFile()).catch(() => {});
+    if (sameFile(await idOf(takeoverGuardFile()), mine)) await fsp.unlink(takeoverGuardFile()).catch(() => {});
   }
 };
 
@@ -226,6 +310,7 @@ const refuse = (holder: ILockData | null, healthy: boolean): never => {
   console.error(holder
     ? `If no purplemux runs as pid ${holder.pid}, stop that process, or remove ${LOCK_FILE}, then start again.`
     : `If no purplemux runs, remove ${LOCK_FILE}, then start again.`);
+  console.error(`If ${takeoverGuardFile()} is there and no purplemux is starting, remove it too.`);
   return process.exit(1);
 };
 
@@ -269,13 +354,7 @@ export const acquireLock = async (port: number): Promise<void> => {
   // not answer yet, and taking its lock would start a second server beside it (later_lock_takeover).
   let reason = raw === null ? 'is gone' : 'is unreadable';
   if (existing) {
-    const judged = judgeHolder(existing, {
-      alive: isPidAlive(existing.pid),
-      start: await processStartOf(existing.pid),
-      bootId,
-      bootMs: hostBootMs(),
-      now: Date.now(),
-    });
+    const judged = judgeHolder(existing, await probeOf(existing.pid));
     if (judged.verdict === 'live') return refuse(existing, await checkHealth(existing.port));
     if (judged.verdict === 'ask-health') {
       if (await checkHealth(existing.port)) return refuse(existing, true);

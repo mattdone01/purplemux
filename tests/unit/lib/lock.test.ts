@@ -241,13 +241,23 @@ describe.skipIf(!linux)('acquireLock and a lock another process holds (later_loc
   });
 });
 
-describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file (#168 r1)', () => {
+describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file (#168 r1, r2)', () => {
   const record = (pid: number) => ({ pid, port: 8022, startedAt: Date.now() });
+  const staleLock = async () => {
+    await writeLock({ pid: NO_SUCH_PID, port: 1, startedAt: 1 });
+    return fs.readFile(lockFile(), 'utf-8');
+  };
+  const writeGuard = async (data: Record<string, unknown> | string, ageMs = 0) => {
+    await fs.writeFile(guardFile(), typeof data === 'string' ? data : JSON.stringify(data));
+    if (ageMs) {
+      const at = new Date(Date.now() - ageMs);
+      await fs.utimes(guardFile(), at, at);
+    }
+  };
 
   it('two starters that judged the same record stale: exactly one owns the lock', async () => {
     const { takeOverLock } = await import('@/lib/lock');
-    await writeLock({ pid: NO_SUCH_PID, port: 1, startedAt: 1 });
-    const stale = await fs.readFile(lockFile(), 'utf-8');
+    const stale = await staleLock();
 
     const won = await Promise.all([takeOverLock(stale, record(4101)), takeOverLock(stale, record(4102))]);
 
@@ -258,54 +268,173 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
 
   it('a record that changed since it was judged is left alone', async () => {
     const { takeOverLock } = await import('@/lib/lock');
-    await writeLock({ pid: NO_SUCH_PID, port: 1, startedAt: 1 });
-    const stale = await fs.readFile(lockFile(), 'utf-8');
+    const stale = await staleLock();
     await writeLock(record(4103));
 
     expect(await takeOverLock(stale, record(4104))).toBe(false);
     expect((await readLock()).pid).toBe(4103);
   });
 
-  it('a starter that finds the guard held by another refuses as "already starting", never a crash', async () => {
+  it('the guard names its writer: this process, its start and the boot', async () => {
+    const { takeOverLock, hostBootId } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const seen: string[] = [];
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (to === lockFile()) seen.push(await fs.readFile(guardFile(), 'utf-8'));
+      return realLink(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4109))).toBe(true);
+    expect(seen.map((raw) => JSON.parse(raw) as unknown)).toEqual([
+      expect.objectContaining({ pid: process.pid, procStart: `linux:${kernelStart(process.pid)}`, bootId: hostBootId() }),
+    ]);
+  });
+
+  it('a starter that finds the guard held by a live writer refuses as "already starting", never a crash', async () => {
     const { acquireLock } = await import('@/lib/lock');
+    const pid = await liveHolder();
     const dead = { pid: NO_SUCH_PID, port: await silentPort(), startedAt: Date.now() - 60_000 };
     await writeLock(dead);
-    await fs.writeFile(guardFile(), '');
+    await writeGuard({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}` });
 
     await expect(acquireLock(8022)).rejects.toEqual(new Exited(1));
     expect(await readLock()).toEqual(dead);
     expect(errors()).toContain('already starting or not answering yet');
+    expect(errors()).toContain(`If ${guardFile()} is there and no purplemux is starting, remove it too.`);
   });
 
-  it('a guard left by a start that died mid-takeover is cleared once it is old', async () => {
+  it('a live writer keeps its guard however old the file is: a stalled starter never loses it', async () => {
     const { takeOverLock } = await import('@/lib/lock');
-    await writeLock({ pid: NO_SUCH_PID, port: 1, startedAt: 1 });
-    const stale = await fs.readFile(lockFile(), 'utf-8');
-    await fs.writeFile(guardFile(), '');
-    const old = new Date(Date.now() - 60_000);
-    await fs.utimes(guardFile(), old, old);
+    const stale = await staleLock();
+    const pid = await liveHolder();
+    const guard = { pid, startedAt: Date.now() - 600_000, procStart: `linux:${kernelStart(pid)}` };
+    await writeGuard(guard, 600_000);
 
-    expect(await takeOverLock(stale, record(4105))).toBe(true);
-    expect((await readLock()).pid).toBe(4105);
+    expect(await takeOverLock(stale, record(4105))).toBe(false);
+    expect(JSON.parse(await fs.readFile(guardFile(), 'utf-8'))).toEqual(guard);
   });
 
-  it('a guard younger than its bound is not cleared', async () => {
-    const { takeOverLock } = await import('@/lib/lock');
-    await writeLock({ pid: NO_SUCH_PID, port: 1, startedAt: 1 });
-    const stale = await fs.readFile(lockFile(), 'utf-8');
-    await fs.writeFile(guardFile(), '');
-    const recent = new Date(Date.now() - 5_000);
-    await fs.utimes(guardFile(), recent, recent);
-
-    expect(await takeOverLock(stale, record(4106))).toBe(false);
+  it('a guard whose writer is dead, reused or from another boot is cleared at once, whatever its age', async () => {
+    const { takeOverLock, hostBootId } = await import('@/lib/lock');
+    const pid = await liveHolder();
+    for (const writer of [
+      { pid: NO_SUCH_PID, startedAt: Date.now(), procStart: 'linux:1' },
+      { pid, startedAt: Date.now(), procStart: 'linux:1' },
+      { pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, bootId: `not-${hostBootId()}` },
+    ]) {
+      await fs.rm(lockFile(), { force: true });
+      const stale = await staleLock();
+      await writeGuard(writer);
+      expect(await takeOverLock(stale, record(4106)), JSON.stringify(writer)).toBe(true);
+      expect((await readLock()).pid).toBe(4106);
+      await expect(fs.access(guardFile())).rejects.toThrow();
+    }
   });
 
-  it('a lock another start made first is theirs: EEXIST is false, never a throw', async () => {
+  it('a live writer with no readable start keeps its guard, whatever its age (never ask-health, never age)', async () => {
     const { takeOverLock } = await import('@/lib/lock');
-    await fs.mkdir(path.dirname(lockFile()), { recursive: true });
-    expect(await takeOverLock(null, record(4107))).toBe(true);
-    expect(await takeOverLock(null, record(4108))).toBe(false);
+    const stale = await staleLock();
+    killAnswers(NO_SUCH_PID, 'EPERM');
+    await writeGuard({ pid: NO_SUCH_PID, startedAt: Date.now() - 600_000 }, 600_000);
+    expect(await takeOverLock(stale, record(4110))).toBe(false);
+  });
+
+  it('a guard replaced while it was judged is not removed: only the file judged gone is', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    await writeGuard({ pid: NO_SUCH_PID, startedAt: Date.now(), procStart: 'linux:1' });
+    const pid = await liveHolder();
+    const fresh = JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}` });
+    const realReadFile = fs.readFile.bind(fs) as (file: string, encoding: BufferEncoding) => Promise<string>;
+    let swapped = false;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (file: string, encoding: BufferEncoding) => {
+      const raw = await realReadFile(file, encoding);
+      if (file === guardFile() && !swapped) {
+        swapped = true;
+        await fs.unlink(guardFile());
+        await fs.writeFile(guardFile(), fresh);
+      }
+      return raw;
+    }) as typeof fs.readFile);
+
+    expect(await takeOverLock(stale, record(4111))).toBe(false);
+    expect(swapped).toBe(true);
+    expect(await realReadFile(guardFile(), 'utf-8')).toBe(fresh);
+  });
+
+  it('a guard with no writer record (an older release) is cleared only once it is old', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    await writeGuard('', 5_000);
+    expect(await takeOverLock(stale, record(4107))).toBe(false);
+
+    await writeGuard('', 60_000);
+    expect(await takeOverLock(stale, record(4107))).toBe(true);
     expect((await readLock()).pid).toBe(4107);
+  });
+
+  it('the takeover removes only its own guard: a guard another start made since is left', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const other = JSON.stringify({ pid: 4242, startedAt: Date.now() });
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (to === lockFile()) {
+        await fs.unlink(guardFile());
+        await fs.writeFile(guardFile(), other);
+      }
+      return realLink(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4108))).toBe(true);
+    expect(await fs.readFile(guardFile(), 'utf-8')).toBe(other);
+  });
+});
+
+describe.skipIf(!linux)('a new lock is created whole (#168 r2)', () => {
+  it('the lock appears by link() from a temp file that holds the whole record; no temp file is left', async () => {
+    const { acquireLock } = await import('@/lib/lock');
+    const atLink: Array<{ lockThere: boolean; temp: string }> = [];
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (to === lockFile()) {
+        atLink.push({ lockThere: await fs.access(lockFile()).then(() => true, () => false), temp: await fs.readFile(String(from), 'utf-8') });
+      }
+      return realLink(from, to);
+    });
+
+    await acquireLock(8022);
+
+    expect(atLink).toHaveLength(1);
+    expect(atLink[0].lockThere).toBe(false);
+    expect(JSON.parse(atLink[0].temp)).toMatchObject({ pid: process.pid, port: 8022 });
+    expect(await fs.readdir(path.dirname(lockFile()))).toEqual(['pmux.lock']);
+  });
+
+  it('a lock that exists is EEXIST: the start judges its holder, as before', async () => {
+    const { acquireLock } = await import('@/lib/lock');
+    const pid = await liveHolder();
+    const held = { pid, port: await silentPort(), startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}` };
+    await writeLock(held);
+    await expect(acquireLock(8022)).rejects.toEqual(new Exited(1));
+    expect(await readLock()).toEqual(held);
+    expect((await fs.readdir(path.dirname(lockFile()))).sort()).toEqual(['pmux.lock']);
+  });
+
+  it('where the filesystem offers no link(), the lock is still made, by an exclusive open', async () => {
+    const { acquireLock } = await import('@/lib/lock');
+    vi.spyOn(fs, 'link').mockRejectedValue(Object.assign(new Error('EPERM'), { code: 'EPERM' }));
+    await acquireLock(8022);
+    expect(await readLock()).toMatchObject({ pid: process.pid, port: 8022 });
+    expect(await fs.readdir(path.dirname(lockFile()))).toEqual(['pmux.lock']);
+  });
+
+  it('a link() failure of another kind is thrown, and leaves no temp file', async () => {
+    const { acquireLock } = await import('@/lib/lock');
+    vi.spyOn(fs, 'link').mockRejectedValue(Object.assign(new Error('EIO'), { code: 'EIO' }));
+    await expect(acquireLock(8022)).rejects.toThrow('EIO');
+    expect(await fs.readdir(path.dirname(lockFile()))).toEqual([]);
   });
 });
 
@@ -340,8 +469,16 @@ describe('judgeHolder', () => {
     expect(judgeHolder({ startedAt: BOOT_MS - 1_000, procStart: 'linux:7' }, probe({ now: BOOT_MS })).verdict).toBe('live');
     expect(judgeHolder({ startedAt: NOW - HEALTH_FALLBACK_AFTER_MS + 1_000 }, probe()).verdict).toBe('live');
     expect(judgeHolder({ startedAt: NOW - HEALTH_FALLBACK_AFTER_MS - 1_000 }, probe()).verdict).toBe('ask-health');
-    // A lock from an older release has no token: a readable start has nothing to compare, so the same rules hold.
+    // A lock from an older release has no token: a readable start has nothing to compare, so the fallback holds.
     expect(judgeHolder({ startedAt: NOW - HEALTH_FALLBACK_AFTER_MS - 1_000 }, probe({ start: start('linux:7') })).verdict).toBe('ask-health');
+  });
+
+  it('a readable holder start skips the uptime rule (it moves with the clock): an old-format lock gets the fallback (#168 r2)', async () => {
+    const { judgeHolder, HEALTH_FALLBACK_AFTER_MS } = await import('@/lib/lock');
+    const beforeBoot = { startedAt: BOOT_MS - 3_600_000 };
+    expect(judgeHolder(beforeBoot, probe({ start: start('linux:7') })).verdict).toBe('ask-health');
+    expect(judgeHolder(beforeBoot, probe({ start: start('linux:7'), now: BOOT_MS - 3_600_000 + HEALTH_FALLBACK_AFTER_MS - 1_000 })).verdict).toBe('live');
+    expect(judgeHolder(beforeBoot, probe()).verdict).toBe('stale');
   });
 
   it('the fallback bound sits above the S5f boot wait (30 s)', async () => {

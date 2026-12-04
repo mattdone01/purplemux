@@ -143,7 +143,7 @@ type TReads = [sites: number, what: string];
  */
 const SERVER_TAIL_READS: Record<string, TReads> = {
   'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
-  'src/lib/lock.ts': [2, 'pmux.lock and its takeover guard pmux.lock.takeover (each an exclusive create)'],
+  'src/lib/lock.ts': [1, 'pmux.lock or its takeover guard, made by an exclusive open where the filesystem offers no link()'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
   'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
   'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],
