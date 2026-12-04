@@ -171,6 +171,19 @@ describe('drag copy gestures', () => {
   });
 });
 
+/** White_Space (PropList.txt, unchanged since Unicode 6.3), as code point ranges. */
+const WHITE_SPACE: [number, number][] = [
+  [0x09, 0x0d], [0x20, 0x20], [0x85, 0x85], [0xa0, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a], [0x2028, 0x2029],
+  [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000],
+];
+/** Default_Ignorable_Code_Point (DerivedCoreProperties.txt, Unicode 16): 4174 code points. */
+const DEFAULT_IGNORABLE: [number, number][] = [
+  [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f],
+  [0x202a, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0],
+  [0xfff0, 0xfff8], [0x1bca0, 0x1bca3], [0x1d173, 0x1d17a], [0xe0000, 0xe0fff],
+];
+const inRanges = (cp: number, ranges: [number, number][]) => ranges.some(([from, to]) => cp >= from && cp <= to);
+
 describe('visibleClipboardText (the sheet shows the whole text)', () => {
   it('plain text, newlines and tabs are unchanged', () => {
     expect(visibleClipboardText('ls -la\n\tcd /tmp # 한글 ✓ 😀')).toBe('ls -la\n\tcd /tmp # 한글 ✓ 😀');
@@ -193,6 +206,7 @@ describe('visibleClipboardText (the sheet shows the whole text)', () => {
 
   it('a blank that is not an ASCII space shows as its code point: the shell does not split a word there', () => {
     expect(visibleClipboardText('echo hi\u00A0#; rm\u2800x\u3000y')).toBe('echo hi⟨U+00A0⟩#; rm⟨U+2800⟩x⟨U+3000⟩y');
+    expect(visibleClipboardText('true\u2028#; echo RAN\u2029x')).toBe('true⟨U+2028⟩#; echo RAN⟨U+2029⟩x');
     expect(visibleClipboardText('a\u1680b\u2000c\u200Ad\u202Fe\u205Ff')).toBe(
       'a⟨U+1680⟩b⟨U+2000⟩c⟨U+200A⟩d⟨U+202F⟩e⟨U+205F⟩f',
     );
@@ -200,12 +214,13 @@ describe('visibleClipboardText (the sheet shows the whole text)', () => {
 
   it('every code point the sheet hides is shown, and no other code point changes', () => {
     const shown = /^⟨U\+[0-9A-F]{4,6}⟩$/;
+    // Literal Unicode lists (PropList.txt, DerivedCoreProperties.txt), not the code's regex.
     const hidden = (cp: number) =>
       (cp <= 0x1f && cp !== 0x0a && cp !== 0x09) ||
       (cp >= 0x7f && cp <= 0x9f) ||
       cp === 0x2800 ||
-      /^\p{Default_Ignorable_Code_Point}$/u.test(String.fromCodePoint(cp)) ||
-      (cp !== 0x20 && /^\p{Zs}$/u.test(String.fromCodePoint(cp)));
+      inRanges(cp, DEFAULT_IGNORABLE) ||
+      (inRanges(cp, WHITE_SPACE) && ![0x20, 0x09, 0x0a].includes(cp));
     const wrong: string[] = [];
     for (let cp = 0; cp <= 0x10ffff; cp += 1) {
       if (cp >= 0xd800 && cp <= 0xdfff) continue;

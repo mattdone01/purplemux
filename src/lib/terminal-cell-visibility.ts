@@ -192,13 +192,14 @@ export const holdsInvisibleCodePoint = (chars: string): boolean => {
 /**
  * Blanks that are not an ASCII space (S11c-blanks). Each draws like a space, but a shell splits no word at it: pasted,
  * "hi<U+00A0>#; cmd" runs cmd although the screen shows a comment. A cell of exactly one of these copies as ASCII
- * spaces, one per cell it fills (U+3000 is wide: two). Any other cell that holds a blank is refused: U+1680 (many fonts
- * draw it as a dash), a blank with a combining mark, and a blank that a later Unicode adds.
+ * spaces, one per cell it fills (U+3000 is wide: two). Any other cell that holds a blank (a White_Space character other
+ * than space, tab and newline, or U+2800) is refused: U+1680 (many fonts draw it as a dash), the line and paragraph
+ * separators U+2028 and U+2029, a blank with a combining mark, and a blank that a later Unicode adds.
  */
 const MAPPED_BLANKS = '\\u00A0\\u2000-\\u200A\\u202F\\u205F\\u2800\\u3000';
 const MAPPED_BLANK = new RegExp(`[${MAPPED_BLANKS}]`, 'gu');
 const ONE_MAPPED_BLANK = new RegExp(`^[${MAPPED_BLANKS}]$`, 'u');
-const BLANK = /\u2800|(?!\u0020)\p{Zs}/u;
+const BLANK = /\u2800|(?![\u0020\t\n])\p{White_Space}/u;
 const WIDE_BLANK = '\u3000';
 
 /** True when the cell's text holds a blank that is not an ASCII space and is not exactly one blank copy maps. */

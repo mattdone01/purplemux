@@ -414,8 +414,9 @@ describe('blanks that are not an ASCII space copy as the spaces the user saw (S1
     expect(verifySelectionText(screen, at(0, 0), at(1, 1), 'abc\u00A0\nd')).toEqual({ ok: true });
   });
 
-  it('refuses U+1680, a blank with a combining mark, and U+3164 (default-ignorable)', async () => {
-    for (const [data, col] of [['a\u1680b', 1], ['a\u00A0\u0301b', 1], ['a\u2800\u0301b', 1], ['a\u3164b', 1]] as const) {
+  it('refuses U+1680, U+2028, U+2029, a blank with a combining mark, and U+3164 (default-ignorable)', async () => {
+    const cases = [['a\u1680b', 1], ['a\u2028b', 1], ['a\u2029b', 1], ['a\u00A0\u0301b', 1], ['a\u2800\u0301b', 1], ['a\u3164b', 1]] as const;
+    for (const [data, col] of cases) {
       const { text, refused } = await copied(data, at(4, 0), data);
       expect(text).toBe('');
       expect(refused).toEqual([expect.objectContaining({ ok: false, reason: 'hidden-text', at: at(col, 0) })]);
