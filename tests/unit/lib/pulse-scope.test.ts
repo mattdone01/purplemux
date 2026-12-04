@@ -182,3 +182,19 @@ describe('pulse scope (round 2, F1): every movement event belongs to exactly one
   });
 });
 
+
+describe('an epic whose records cannot be read (S5b2-2d part 7c-1)', () => {
+  it.skipIf(process.getuid?.() === 0)('its status or stories that cannot be read fail the scope with the path, never an epic with no repositories', async () => {
+    write('acme/_output/e1/status.yaml', 'epic: e1\nintegration_branch: feature/e1\n');
+    write('acme/_output/e1/stories/s1.md', 's1');
+    for (const rel of ['acme/_output/e1/status.yaml', 'acme/_output/e1/stories']) {
+      fs.chmodSync(at(rel), 0o000);
+      try {
+        await expect(readEpicInfo('e1', [at('acme')])).rejects.toMatchObject({ name: 'PulseReadError', message: `${at(rel)} cannot be read (EACCES)` });
+      } finally {
+        fs.chmodSync(at(rel), 0o755);
+      }
+    }
+    expect(await readEpicInfo('e1', [at('acme')])).toMatchObject({ slug: 'e1', outputDir: at('acme/_output/e1') });
+  });
+});

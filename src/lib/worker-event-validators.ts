@@ -1,7 +1,7 @@
 import { execFile } from '@/lib/child-process';
 import { AGENT_TAIL_BUDGET_FULL } from '@/lib/agent-side/protocol';
 import { isAgentSideDown } from '@/lib/agent-side/refusing';
-import { isPathConfinementError } from '@/lib/confine';
+import { confinementReason } from '@/lib/confine';
 import { agentFileSource, agentRealpath, agentStat } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
 import path from 'path';
@@ -517,7 +517,7 @@ export const fsEvidenceReader: IEvidenceReader = {
       const { data } = await source.range(0, maxBytes + 1);
       return data.length > maxBytes ? { tooLarge: data.length } : { text: data.toString('utf8') };
     } catch (error) {
-      if (isPathConfinementError(error) && error.reason === 'not-a-file') throw new Error(`${p} is not a regular file`);
+      if (confinementReason(error) === 'not-a-file') throw new Error(`${p} is not a regular file`);
       throw error;
     }
   },
