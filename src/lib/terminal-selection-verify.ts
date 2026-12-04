@@ -1,3 +1,10 @@
+import {
+  holdsInvisibleCodePoint,
+  isHiddenCell,
+  type ICellRender,
+  type ICellStyleLike,
+} from '@/lib/terminal-cell-visibility';
+
 /**
  * Copy verifies the selection: the text that a drag copies must be the text the user saw.
  *
@@ -21,12 +28,24 @@
  *  R8 The text ends at the selection end, or earlier with only blank cells left out. It may end one
  *     cell later when the end cell is the right half of a wide character, or inside a tab that spans
  *     the end cell.
+ *
+ * What the user saw is also what was visible: a non-blank character on a concealed cell, or on a cell
+ * drawn in its own background colour, refuses the copy, and so does a cell that holds a code point that
+ * draws nothing, outside an emoji (src/lib/terminal-cell-visibility.ts). Near-equal colours are not judged.
+ *
+ * Row ends stay R6: xterm.js's wrap flag (IBufferLine.isWrapped) misses rows that tmux wraps in copy
+ * mode after a scroll, in a split pane and before a wide character that does not fit, so it cannot
+ * tell a newline from a join.
  */
 
-/** One rendered cell: its text ('' if never written) and its width (0 = the right half of a wide character). */
+/**
+ * One rendered cell: its text ('' if never written), its width (0 = the right half of a wide character),
+ * and whether its character is hidden (concealed, or drawn in its background colour).
+ */
 export interface IScreenCell {
   chars: string;
   width: number;
+  hidden?: boolean;
 }
 
 /** The rows the client showed when the drag ended. */
@@ -50,7 +69,8 @@ export type TSelectionMismatch =
   | 'tab'
   | 'past-screen'
   | 'end-after-selection'
-  | 'text-left-out';
+  | 'text-left-out'
+  | 'hidden-text';
 
 export type TSelectionCheck =
   | { ok: true }
@@ -64,7 +84,7 @@ export type TSelectionCheck =
       selection: { from: ICellPoint; to: ICellPoint };
     };
 
-const EMPTY_CELL: IScreenCell = { chars: '', width: 1 };
+const EMPTY_CELL: IScreenCell = { chars: '', width: 1, hidden: false };
 
 const isBlank = (cell: IScreenCell): boolean => cell.chars === '' || cell.chars === ' ';
 
@@ -145,6 +165,8 @@ export const verifySelectionText = (
       continue;
     }
     const cell = cellAt(screen, row, col);
+    // Before the width-0 skip: xterm.js gives a zero-width code point at a row start a cell of width 0.
+    if (holdsInvisibleCodePoint(cell.chars) || (cell.hidden && !isBlank(cell))) return fail('hidden-text');
     if (cell.width === 0) {
       col += 1;
       continue;
@@ -168,18 +190,27 @@ export const verifySelectionText = (
 /** The part of an xterm.js buffer that a snapshot reads. */
 export interface IBufferLike {
   viewportY: number;
-  getLine(y: number): { getCell(x: number): { getChars(): string; getWidth(): number } | undefined } | undefined;
+  getLine(
+    y: number,
+  ): { getCell(x: number): (ICellStyleLike & { getChars(): string; getWidth(): number }) | undefined } | undefined;
 }
 
-/** The rows on screen now, read from the active xterm.js buffer. */
-export const snapshotScreen = (buffer: IBufferLike, cols: number, rows: number): IScreenSnapshot => {
+/** The rows on screen now, read from the active xterm.js buffer, drawn with [render]. */
+export const snapshotScreen = (
+  buffer: IBufferLike,
+  cols: number,
+  rows: number,
+  render: ICellRender,
+): IScreenSnapshot => {
   const out: IScreenCell[][] = [];
   for (let y = 0; y < rows; y += 1) {
     const line = buffer.getLine(buffer.viewportY + y);
     const cells: IScreenCell[] = [];
     for (let x = 0; x < cols; x += 1) {
       const cell = line?.getCell(x);
-      cells.push(cell ? { chars: cell.getChars(), width: cell.getWidth() } : EMPTY_CELL);
+      cells.push(
+        cell ? { chars: cell.getChars(), width: cell.getWidth(), hidden: isHiddenCell(cell, render) } : EMPTY_CELL,
+      );
     }
     out.push(cells);
   }

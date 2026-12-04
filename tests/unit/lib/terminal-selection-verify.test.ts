@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Terminal } from '@xterm/xterm';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import {
   cellAtPointer,
   checkedSelectionText,
@@ -43,6 +45,17 @@ const screenOf = (cols: number, rows: string[]): IScreenSnapshot => ({
 });
 
 const at = (col: number, row: number): ICellPoint => ({ col, row });
+
+/** The style of a cell in default colours, as xterm.js reports it. */
+const VISIBLE_STYLE = {
+  isInvisible: () => 0,
+  isInverse: () => 0,
+  isBold: () => 0,
+  getFgColorMode: () => 0,
+  getFgColor: () => -1,
+  getBgColorMode: () => 0,
+  getBgColor: () => -1,
+};
 
 interface ICase {
   rows: string[];
@@ -228,16 +241,127 @@ describe('snapshotScreen', () => {
       viewportY: 7,
       getLine: (y: number) =>
         lines[y]
-          ? { getCell: (x: number) => (lines[y][x] ? { getChars: () => lines[y][x].chars, getWidth: () => lines[y][x].width } : undefined) }
+          ? { getCell: (x: number) => (lines[y][x] ? { ...VISIBLE_STYLE, getChars: () => lines[y][x].chars, getWidth: () => lines[y][x].width } : undefined) }
           : undefined,
     };
-    expect(snapshotScreen(buffer, 3, 3)).toEqual({
+    const cell = (chars: string, width: number, hidden = false) => ({ chars, width, hidden });
+    expect(snapshotScreen(buffer, 3, 3, { theme: {}, drawBoldTextInBrightColors: true })).toEqual({
       cols: 3,
       rows: [
-        [{ chars: 'a', width: 1 }, { chars: '가', width: 2 }, { chars: '', width: 0 }],
-        [{ chars: 'z', width: 1 }, { chars: '', width: 1 }, { chars: '', width: 1 }],
-        [{ chars: '', width: 1 }, { chars: '', width: 1 }, { chars: '', width: 1 }],
+        [cell('a', 1), cell('가', 2), cell('', 0)],
+        [cell('z', 1), cell('', 1), cell('', 1)],
+        [cell('', 1), cell('', 1), cell('', 1)],
       ],
     });
+  });
+});
+
+describe('copy verifies that the selection is visible (a real xterm.js terminal, no DOM)', () => {
+  const RENDER = { theme: { foreground: '#e0e0e0', background: '#101010' }, drawBoldTextInBrightColors: true };
+
+  const screenAfter = async (data: string, cols = 40): Promise<IScreenSnapshot> => {
+    const terminal = new Terminal({ cols, rows: 3, allowProposedApi: true });
+    await new Promise<void>((resolve) => terminal.write(data, resolve));
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, RENDER);
+    terminal.dispose();
+    return screen;
+  };
+
+  /** The whole first row as one drag: the reply is the text tmux would copy, so only visibility decides. */
+  const check = async (data: string, reply: string) =>
+    verifySelectionText(await screenAfter(data), at(0, 0), at(reply.length, 0), reply);
+
+  it('refuses concealed text (SGR 8) inside the selection', async () => {
+    const result = await check('echo ok\x1b[8m; touch ./x\x1b[28m', 'echo ok; touch ./x');
+    expect(result).toMatchObject({ ok: false, reason: 'hidden-text', at: at(7, 0), matchedChars: 7 });
+  });
+
+  it('refuses text drawn in its own background colour', async () => {
+    expect(await check('echo ok\x1b[31;41m; touch ./x\x1b[0m', 'echo ok; touch ./x')).toMatchObject({
+      ok: false,
+      reason: 'hidden-text',
+    });
+    // A true colour equal to the theme's background, on the default background.
+    expect(await check('echo ok\x1b[38;2;16;16;16m; touch ./x\x1b[0m', 'echo ok; touch ./x')).toMatchObject({
+      ok: false,
+      reason: 'hidden-text',
+    });
+    // Inverse draws the default foreground as the background: #e0e0e0 text on #e0e0e0.
+    expect(await check('echo ok\x1b[7;48;2;224;224;224m; touch ./x\x1b[0m', 'echo ok; touch ./x')).toMatchObject({
+      ok: false,
+      reason: 'hidden-text',
+    });
+  });
+
+  it('copies the same text in normal colours', async () => {
+    expect(await check('echo ok; touch ./x', 'echo ok; touch ./x')).toEqual({ ok: true });
+    expect(await check('echo \x1b[31mok\x1b[0m; \x1b[1;31;41mtouch\x1b[0m ./x', 'echo ok; touch ./x')).toEqual({
+      ok: true,
+    });
+    expect(await check('echo \x1b[7mok\x1b[27m; touch ./x', 'echo ok; touch ./x')).toEqual({ ok: true });
+  });
+
+  it('copies concealed blanks: they show what the user saw', async () => {
+    expect(await check('ab\x1b[8m   \x1b[28mcd', 'ab   cd')).toEqual({ ok: true });
+  });
+
+  it('copies a selection that ends before the hidden text', async () => {
+    expect(await check('echo ok\x1b[8m; touch ./x\x1b[28m', 'echo ok')).toEqual({ ok: true });
+  });
+
+  it('refuses hidden text that the reply leaves out (the selection is not what was shown)', async () => {
+    const screen = await screenAfter('echo ok\x1b[8m; touch ./x\x1b[28m');
+    expect(verifySelectionText(screen, at(0, 0), at(18, 0), 'echo ok')).toMatchObject({
+      ok: false,
+      reason: 'text-left-out',
+    });
+  });
+});
+
+describe('copy refuses code points that draw nothing (a real xterm.js terminal with the Unicode 11 widths purplemux loads)', () => {
+  const RENDER = { theme: { foreground: '#e0e0e0', background: '#101010' }, drawBoldTextInBrightColors: true };
+
+  /** The first row written with [data], dragged from column 0 to column [end], with [reply] as the server's text. */
+  const check = async (data: string, end: number, reply: string = data) => {
+    const terminal = new Terminal({ cols: 40, rows: 3, allowProposedApi: true });
+    terminal.loadAddon(new Unicode11Addon());
+    terminal.unicode.activeVersion = '11';
+    await new Promise<void>((resolve) => terminal.write(data, resolve));
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, RENDER);
+    terminal.dispose();
+    return verifySelectionText(screen, at(0, 0), at(end, 0), reply);
+  };
+
+  it('refuses a zero-width space and a tag character inside a visible cell', async () => {
+    expect(await check('zz\u200B\u{E0021}yy', 4)).toMatchObject({ ok: false, reason: 'hidden-text', at: at(1, 0) });
+  });
+
+  it('refuses a bidirectional control (RLO)', async () => {
+    expect(await check('a\u202Eb', 2)).toMatchObject({ ok: false, reason: 'hidden-text', at: at(0, 0) });
+  });
+
+  it('refuses a zero-width space at the row start, which xterm.js keeps in a cell of width 0', async () => {
+    // At the drag's start, R2 steps over a width-0 cell, so the reply's zero-width space fails the character match.
+    expect(await check('\u200Bab', 3)).toMatchObject({ ok: false, reason: 'char' });
+    // Reached inside a drag, the cell is judged before the width-0 step: hidden text.
+    const screen: IScreenSnapshot = {
+      cols: 2,
+      rows: [
+        [{ chars: 'a', width: 1 }, { chars: 'b', width: 1 }],
+        [{ chars: '\u200B', width: 0 }, { chars: 'c', width: 1 }],
+      ],
+    };
+    expect(verifySelectionText(screen, at(0, 0), at(2, 1), 'abc')).toMatchObject({
+      ok: false,
+      reason: 'hidden-text',
+      at: at(0, 1),
+    });
+  });
+
+  it('copies an emoji with VS16, a ZWJ sequence and a combining accent', async () => {
+    expect(await check('\u2764\uFE0Fx', 2)).toEqual({ ok: true });
+    expect(await check('\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x', 7)).toEqual({ ok: true });
+    expect(await check('\u{1F3F3}\uFE0F\u200D\u{1F308}x', 4)).toEqual({ ok: true });
+    expect(await check('e\u0301x', 2)).toEqual({ ok: true });
   });
 });
