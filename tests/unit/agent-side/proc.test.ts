@@ -309,10 +309,12 @@ describe('proc: the record', () => {
     });
 
     it('a listing that cannot be read at the end of the pass: unknown (null), never the pass\'s list', async () => {
-      const procs: Record<number, IFake> = {};
-      procs[42] = { tasks: { 42: '50', 43: () => { delete procs[42]; return '51'; } } };
-      const fake = fakeIo(procs);
-      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      // The process stays; only its thread listing fails after the last thread is read.
+      const proc: IFake = { tasks: {} };
+      proc.tasks = { 42: '50', 43: () => { proc.tasks = errno('EACCES') as unknown as IFake['tasks']; return '51'; } };
+      const fake = fakeIo({ 42: proc });
+      const read = await fake.proc({ pid: 42, fields: ['state', 'children'] });
+      expect(read).toMatchObject({ gone: false, state: 'S', children: null });
       expect(tasksRead(fake.reads)).toBe(2);
     });
 
