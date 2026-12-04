@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentProc, IAgentProcRequest } from '@/lib/agent-side/types';
-import { forgetLoadedSessionStarts, recordedSessionStart, recordSessionStarts, SESSION_CREATED_SLACK_MS, ticksOfWallMs } from '@/lib/tab-start-bound';
+import {
+  forgetLoadedSessionStarts, recordedSessionStart, recordSessionStarts, SESSION_CREATED_SLACK_MS, sessionStartsSince, ticksOfWallMs,
+} from '@/lib/tab-start-bound';
 import { backfillSessionStarts, createSession, sessionLiveStarts } from '@/lib/tmux';
 
 // #223 r2: the start of a local session, from tmux and the agent side. A session's panes are read with `list-panes -s`
@@ -28,9 +30,13 @@ vi.mock('os', async (importOriginal) => {
 const CREATED_SEC = Math.floor((BOOT_MS + 3_600_000) / 1000);
 const CREATED_TICKS = ticksOfWallMs(CREATED_SEC * 1000, SESSION_CREATED_SLACK_MS, BOOT_MS);
 
-/** A fake side: tmux answers `panes` for list-panes, and each pane's start time is `starts[pid]` (missing: unreadable). */
-const fakeSide = (panes: string[], starts: Record<number, string>) => {
+/**
+ * A fake side: tmux answers `panes` for list-panes, and each pane's start time is `starts[pid]` (missing: unreadable).
+ * A read waits for `gate` when one is given.
+ */
+const fakeSide = (panes: string[], starts: Record<number, string>, gate?: Promise<void>) => {
   const execs: string[][] = [];
+  let procReads = 0;
   setAgentSide({
     ...LOCAL_AGENT_SIDE,
     exec: async (request: IAgentExecRequest) => {
@@ -38,11 +44,13 @@ const fakeSide = (panes: string[], starts: Record<number, string>) => {
       if (request.args.includes('list-panes')) return { stdout: panes.map((line) => `${line}\n`).join(''), stderr: '' };
       return { stdout: '', stderr: '' };
     },
-    proc: async (request: IAgentProcRequest) => ({
-      pid: request.pid, gone: false, startTime: starts[request.pid] ?? null,
-    } as IAgentProc),
+    proc: async (request: IAgentProcRequest) => {
+      procReads += 1;
+      if (gate) await gate;
+      return { pid: request.pid, gone: false, startTime: starts[request.pid] ?? null } as IAgentProc;
+    },
   });
-  return { execs, listPanes: () => execs.filter((args) => args.includes('list-panes')) };
+  return { execs, listPanes: () => execs.filter((args) => args.includes('list-panes')), procReads: () => procReads };
 };
 
 const line = (session: string, pid: number, created = CREATED_SEC) => `${session}\t${pid}\t${created}`;
@@ -97,9 +105,25 @@ describe('backfillSessionStarts: one list-panes -a read, and only missing record
     expect(recordedSessionStart('pt-x')).toBeNull();
   });
 
-  it('tmux gives no list: nothing is written', async () => {
+  it('tmux gives no list: no record, but the store is marked for this boot (#223 r3 (1))', async () => {
     fakeSide([], {});
+    expect(sessionStartsSince()).toBeNull();
     expect(await backfillSessionStarts()).toBe(0);
+    expect(sessionStartsSince()).not.toBeNull();
+  });
+
+  // #223 r3 (4): the backfill reads the list, then the pane starts; a create may record its own start in between.
+  it('a create that records its start between the backfill\'s list and its write keeps its record', async () => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const side = fakeSide([line('pt-race', 4600)], { 4600: '99' }, gate);
+    const backfill = backfillSessionStarts();
+    for (let i = 0; i < 50 && side.procReads() === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    expect(side.procReads()).toBe(1);
+    await recordSessionStarts(new Map([['pt-race', '777']]));
+    release();
+    await backfill;
+    expect(recordedSessionStart('pt-race')).toBe('777');
   });
 });
 
@@ -108,6 +132,14 @@ describe('createSession records the pane shell\'s start', () => {
     fakeSide([line('pt-new', 4500)], { 4500: '777' });
     await createSession('pt-new', 80, 24);
     expect(recordedSessionStart('pt-new')).toBe('777');
+  });
+
+  // #223 r3 (2): a revival makes the session again; its later start never replaces the earlier record of this boot.
+  it('a session made again keeps the earlier record of this boot', async () => {
+    await recordSessionStarts(new Map([['pt-new', '500']]));
+    fakeSide([line('pt-new', 4500)], { 4500: '777' });
+    await createSession('pt-new', 80, 24);
+    expect(recordedSessionStart('pt-new')).toBe('500');
   });
 
   it('a pane start that cannot be read: session_created as ticks', async () => {

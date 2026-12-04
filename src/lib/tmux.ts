@@ -27,9 +27,10 @@ import { PASTE_END, PASTE_START, TYPED_CHUNK_GAP_MS, planTypedInput } from '@/li
 import { defaultReaperDeps, REAP_UNREAD_LOG, reapTabForClose, type IReapResult } from '@/lib/tab-reaper';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import {
-  earliestStart, recordedSessionStart, recordSessionStarts, SESSION_CREATED_SLACK_MS, tabStartBound, ticksOfWallMs,
-  type ISessionLiveStarts,
+  earliestStart, markSessionStartsBoot, recordedSessionStart, recordSessionStarts, SESSION_CREATED_SLACK_MS, sessionStartsSince,
+  tabStartBound, ticksOfWallMs, type ISessionLiveStarts,
 } from '@/lib/tab-start-bound';
+import { hostBootMs } from '@/lib/lock';
 import { defaultOrphanScanDeps, liveTmuxProcesses, type IOrphanHostFacts, type IPaneRoot, type TLocalTreeRead } from '@/lib/tab-orphans';
 import {
   REMOTE_SESSION_EXISTS_EXIT,
@@ -547,6 +548,8 @@ const recordCreatedSessionStart = async (name: string): Promise<void> => {
  * long-lived session is the earliest of its oldest pane and session_created: its first pane may have ended.
  */
 export const backfillSessionStarts = async (): Promise<number> => {
+  // The store's first write in this boot is the bound of a tab time from before the boot (#223 r3 (1)).
+  await markSessionStartsBoot();
   const read = await askLocalTmux(['list-panes', '-a', '-F', PANE_START_FORMAT]);
   if (typeof read === 'string') return 0;
   const bySession = new Map<string, IPaneStartLine[]>();
@@ -686,7 +689,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
       ? null
       : await tabStartBound(
         { session: name, alive, ...(opts.tabSinceMs === undefined ? {} : { tabSinceMs: opts.tabSinceMs }) },
-        { recorded: recordedSessionStart, liveStarts: sessionLiveStarts, ticksOf: ticksOfWallMs },
+        { recorded: recordedSessionStart, liveStarts: sessionLiveStarts, ticksOf: ticksOfWallMs, bootMs: hostBootMs, since: sessionStartsSince },
       );
     reap = await reapTabForClose(
       defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid }),

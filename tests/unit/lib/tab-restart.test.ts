@@ -559,7 +559,8 @@ describe('restartTab (ADR-0028)', () => {
     const HOUR = 3_600_000;
     const scans: Array<string | undefined> = [];
 
-    const goneSessionSide = async () => {
+    /** `ownUnreadAt`: the start of an unread process of the tab itself, which counts in any scan bounded at or before it. */
+    const goneSessionSide = async (ownUnreadAt?: bigint) => {
       const agentSide = await import('@/lib/agent-side');
       const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
       const gone = Object.assign(new Error('has-session failed'), { code: 1, stderr: `can't find session: ${session('tab-t')}\n`, killed: false, signal: null });
@@ -573,8 +574,10 @@ describe('restartTab (ADR-0028)', () => {
         signal: async () => {},
         procFind: async (request) => {
           if (request.env) scans.push(request.startedAfter);
-          const bounded = request.startedAfter !== undefined && BigInt(request.startedAfter) > DAEMONS_START;
-          return { matches: [], unread: request.env && !bounded ? 3 : 0 };
+          const bound = request.startedAfter === undefined ? null : BigInt(request.startedAfter);
+          const daemons = bound === null || bound <= DAEMONS_START ? 3 : 0;
+          const own = ownUnreadAt !== undefined && (bound === null || bound <= ownUnreadAt) ? 1 : 0;
+          return { matches: [], unread: request.env ? daemons + own : 0 };
         },
       });
       const actual = await vi.importActual<typeof import('@/lib/tmux')>('@/lib/tmux');
@@ -625,6 +628,43 @@ describe('restartTab (ADR-0028)', () => {
       expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed', reaped: { unread: 'targets' } });
       expect(scans).toEqual([undefined, undefined]);
       expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+    });
+
+    // #223 r3 (5): the bound keeps the old daemons out, never the tab's own processes.
+    it('the tab\'s own unread process, started after the bound, still makes the restart not confirmed', async () => {
+      await goneSessionSide(BigInt(6000));
+      await (await import('@/lib/tab-start-bound')).recordSessionStarts(new Map([[session('tab-t'), '5000']]));
+      await writeLayout([claudeTab({ createdAt: Date.now() - HOUR })]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed', reaped: { unread: 'targets' } });
+      expect(scans).toEqual(['5000', '5000']);
+      expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+    });
+
+    // #223 r3 (1): a tab that outlived a reboot: its createdAt is before this boot.
+    it('a tab time from before this boot: the bound is this boot\'s first store write; the restart is confirmed', async () => {
+      await goneSessionSide();
+      const { hostBootId, hostBootMs } = await import('@/lib/lock');
+      await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
+      await fs.writeFile(path.join(mockHome.value, '.purplemux', 'session-starts.json'), JSON.stringify({ bootId: hostBootId(), since: '5000', sessions: {} }));
+      await writeLayout([claudeTab({ createdAt: hostBootMs() - 2 * HOUR })]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      expect(await restartTab(input())).toMatchObject({ status: 200, body: { reaped: { killed: 0, survivors: 0 } } });
+      expect(scans).toEqual(['5000', '5000']);
+    });
+
+    // #223 r3 (2): only a confirmed restart drops the record; the new session's start replaces it.
+    it('a confirmed restart drops the session\'s record; a restart that is not confirmed keeps it', async () => {
+      const bound = await import('@/lib/tab-start-bound');
+      await goneSessionSide(BigInt(6000));
+      await bound.recordSessionStarts(new Map([[session('tab-t'), '5000']]));
+      await writeLayout([claudeTab()]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed' });
+      expect(bound.recordedSessionStart(session('tab-t'))).toBe('5000');
+      await goneSessionSide();
+      expect(await restartTab(input())).toMatchObject({ status: 200 });
+      expect(bound.recordedSessionStart(session('tab-t'))).toBeNull();
     });
 
     it('a record of another boot is no record: the tab\'s createdAt bounds the scan', async () => {

@@ -6,8 +6,11 @@ import { CLOCK_TICKS } from '@/lib/lock';
 import {
   earliestStart,
   forgetLoadedSessionStarts,
+  forgetSessionStarts,
+  markSessionStartsBoot,
   recordedSessionStart,
   recordSessionStarts,
+  sessionStartsSince,
   SESSION_CREATED_SLACK_MS,
   SESSION_STARTS_MAX,
   TAB_SINCE_SLACK_MS,
@@ -24,6 +27,8 @@ import {
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const boot = vi.hoisted(() => ({ id: 'boot-a' as string | null }));
+/** The host's boot, fixed: hostBootMs() is Date.now() less the uptime. */
+const BOOT_AT = vi.hoisted(() => 1_700_000_000_000);
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
@@ -36,6 +41,7 @@ vi.mock('os', async (importOriginal) => {
 vi.mock('@/lib/lock', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/lock')>()),
   hostBootId: () => boot.id,
+  hostBootMs: () => BOOT_AT,
 }));
 
 const startsFile = () => path.join(mockHome.value, '.purplemux', 'session-starts.json');
@@ -69,7 +75,9 @@ describe('earliestStart', () => {
 });
 
 describe('tabStartBound: the record, then the session, then the tab', () => {
-  const deps = (recorded: string | null, live: ISessionLiveStarts = { oldestPane: null, created: null }) => {
+  /** The boot the fake host started: every tab time below is after it unless a test says otherwise. */
+  const BOOT_MS = 0;
+  const deps = (recorded: string | null, live: ISessionLiveStarts = { oldestPane: null, created: null }, since: string | null = null) => {
     const asked: string[] = [];
     const ticks: Array<[number, number]> = [];
     const value: ITabStartBoundDeps = {
@@ -82,6 +90,8 @@ describe('tabStartBound: the record, then the session, then the tab', () => {
         ticks.push([ms, slack]);
         return String(ms);
       },
+      bootMs: () => BOOT_MS,
+      since: () => since,
     };
     return { value, asked, ticks };
   };
@@ -106,14 +116,33 @@ describe('tabStartBound: the record, then the session, then the tab', () => {
       .toEqual({ startedAfter: '400', source: 'session' });
   });
 
+  const AFTER_BOOT = BOOT_MS + TAB_SINCE_SLACK_MS + 123_456;
+
   it('a gone session with no record: the tab\'s start time as ticks, earlier by TAB_SINCE_SLACK_MS', async () => {
     const d = deps(null);
-    expect(await tabStartBound({ session: 's', alive: false, tabSinceMs: 123_456 }, d.value)).toEqual({ startedAfter: '123456', source: 'tab' });
-    expect(d.ticks).toEqual([[123_456, TAB_SINCE_SLACK_MS]]);
+    expect(await tabStartBound({ session: 's', alive: false, tabSinceMs: AFTER_BOOT }, d.value)).toEqual({ startedAfter: String(AFTER_BOOT), source: 'tab' });
+    expect(d.ticks).toEqual([[AFTER_BOOT, TAB_SINCE_SLACK_MS]]);
   });
 
   it('a live session whose panes give nothing and no record: the tab\'s start time', async () => {
-    expect(await tabStartBound({ session: 's', alive: true, tabSinceMs: 77 }, deps(null).value)).toEqual({ startedAfter: '77', source: 'tab' });
+    expect(await tabStartBound({ session: 's', alive: true, tabSinceMs: AFTER_BOOT }, deps(null).value)).toEqual({ startedAfter: String(AFTER_BOOT), source: 'tab' });
+  });
+
+  // #223 r3 (1): a tab time from before this boot (or within the slack of it) would give 0, and the old daemons would
+  // count: the bound is this boot's first write of the record store, else none.
+  it.each([
+    ['before the boot', BOOT_MS - 3_600_000],
+    ['less than the slack after the boot', BOOT_MS + TAB_SINCE_SLACK_MS - 1],
+  ])('a tab time %s: this boot\'s first store write, or no bound when it is unknown', async (_name, tabSinceMs) => {
+    const known = deps(null, undefined, '4200');
+    expect(await tabStartBound({ session: 's', alive: false, tabSinceMs }, known.value)).toEqual({ startedAfter: '4200', source: 'boot' });
+    expect(known.ticks).toEqual([]);
+    expect(await tabStartBound({ session: 's', alive: false, tabSinceMs }, deps(null).value)).toEqual({ startedAfter: null, source: 'none' });
+  });
+
+  it('a tab time exactly the slack after the boot is this boot\'s: its own ticks', async () => {
+    const at = BOOT_MS + TAB_SINCE_SLACK_MS;
+    expect(await tabStartBound({ session: 's', alive: false, tabSinceMs: at }, deps(null, undefined, '4200').value)).toEqual({ startedAfter: String(at), source: 'tab' });
   });
 
   it('nothing known: no bound (a legacy tab fails safe)', async () => {
@@ -171,12 +200,54 @@ describe('the record file (session-starts.json)', () => {
     expect(recordedSessionStart('s1')).toBeNull();
   });
 
-  it('onlyMissing keeps a record that exists (the backfill); a plain write replaces it', async () => {
+  it('onlyMissing keeps a record that exists (the backfill), even a later one', async () => {
     await recordSessionStarts(new Map([['s1', '500']]));
     await recordSessionStarts(new Map([['s1', '1'], ['s2', '2']]), { onlyMissing: true });
     expect([recordedSessionStart('s1'), recordedSessionStart('s2')]).toEqual(['500', '2']);
-    await recordSessionStarts(new Map([['s1', '600']]));
-    expect(recordedSessionStart('s1')).toBe('600');
+  });
+
+  // #223 r3 (2): a revival never moves the record later; only a confirmed restart drops it (forgetSessionStarts).
+  it('a session keeps the earliest record of this boot; a forget lets the next record in', async () => {
+    await recordSessionStarts(new Map([['s1', '500']]));
+    await recordSessionStarts(new Map([['s1', '700']]));
+    expect(recordedSessionStart('s1')).toBe('500');
+    await recordSessionStarts(new Map([['s1', '300']]));
+    expect(recordedSessionStart('s1')).toBe('300');
+    await forgetSessionStarts(['s1', 'unknown']);
+    expect(recordedSessionStart('s1')).toBeNull();
+    await recordSessionStarts(new Map([['s1', '900']]));
+    expect(recordedSessionStart('s1')).toBe('900');
+    forgetLoadedSessionStarts();
+    expect(recordedSessionStart('s1')).toBe('900');
+  });
+
+  it('since: the first write of this boot sets it, later writes keep it, and a new boot starts again', async () => {
+    const now = vi.spyOn(Date, 'now');
+    try {
+      expect(sessionStartsSince()).toBeNull();
+      now.mockReturnValue(BOOT_AT + 50_000);
+      expect(await markSessionStartsBoot()).toBe(true);
+      const since = sessionStartsSince();
+      expect(since).toBe(ticksOfWallMs(BOOT_AT + 50_000, 0));
+      now.mockReturnValue(BOOT_AT + 90_000);
+      await recordSessionStarts(new Map([['s1', '1']]));
+      await markSessionStartsBoot();
+      forgetLoadedSessionStarts();
+      expect(sessionStartsSince()).toBe(since);
+      forgetLoadedSessionStarts();
+      boot.id = 'boot-b';
+      expect(sessionStartsSince()).toBeNull();
+      await recordSessionStarts(new Map([['s2', '2']]));
+      expect(sessionStartsSince()).toBe(ticksOfWallMs(BOOT_AT + 90_000, 0));
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('with no boot id, no since and no mark', async () => {
+    boot.id = null;
+    expect(await markSessionStartsBoot()).toBe(false);
+    expect(sessionStartsSince()).toBeNull();
   });
 
   it('a start that is not a decimal start time is never recorded', async () => {

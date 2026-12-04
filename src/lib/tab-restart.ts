@@ -3,7 +3,7 @@ import { findTab } from '@/lib/cli-utils';
 import { withAgentDispatchLock } from '@/lib/agent-dispatch-policy';
 import { getStatusManager } from '@/lib/status-manager';
 import { hasSessionOrUnreachable, killSession, probeRemoteKit, sessionPresence } from '@/lib/tmux';
-import { tabSinceOption } from '@/lib/tab-start-bound';
+import { forgetSessionStarts, tabSinceOption } from '@/lib/tab-start-bound';
 import { registerSessionHost } from '@/lib/session-host';
 import { emitTabRestart } from '@/lib/tab-lifecycle';
 import { markTabRestarted, mutateTabAtomically, restartTabSessionUnguarded } from '@/lib/layout-store';
@@ -179,6 +179,8 @@ const restartLocked = async (request: IRestartTabInput, run: IRestartRun): Promi
       return await notConfirmed('the reap left a process or the session behind; nothing was relaunched', 'not-confirmed');
     }
     if (abandoned) await abandonPendingWork(workspaceId, tabId);
+    // The reap proved every process of the tab gone: the new session's start replaces the record (#223 r3 (2)).
+    await forgetSessionStarts([tab.sessionName]);
     const recreated = await restartTabSessionUnguarded(workspaceId, paneId, tabId);
     if (!recreated.found) return await notConfirmed('the tab left the layout after the reap; nothing was relaunched', 'failed');
     const { resumeSessionId, resumeSkipped } = resumePlan(tab, clear, recreated.cwdLost);

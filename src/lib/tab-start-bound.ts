@@ -12,10 +12,14 @@ import { createLogger } from '@/lib/logger';
 // 1. the record: the pane shell's start, written when the session is made (createSession) or, for a session made before
 //    this code, by the backfill after the boot. A record of another boot is no record.
 // 2. a session that lives and has no record: the earliest of its oldest pane start and its `session_created`.
-// 3. a session that is gone and has no record: the tab's `createdAt`, else its `lastRestartAt`, as ticks.
+// 3. a session that is gone and has no record: the tab's `createdAt`, else its `lastRestartAt`, as ticks, 10 min earlier.
+//    A tab time from before this boot (the tab outlived a reboot): the time this boot's record store was first written,
+//    the server's first start in this boot, after the user manager's daemons; if that is unknown, no bound (#223 r3 (1)).
 // 4. none of them: no bound. A legacy tab with neither time fails safe: its close or restart stays unconfirmed while an
 //    old unread daemon lives.
-// With a record, a session that lives also gives its oldest pane start: the bound is the earlier of the two.
+// With a record, a session that lives also gives its oldest pane start: the bound is the earlier of the two. A session
+// keeps the earliest record of this boot: a revival never moves it later, and only a confirmed restart, whose reap
+// proved every process of the tab gone, drops it for the new session's (#223 r3 (2)).
 
 const log = createLogger('tab-start-bound');
 
@@ -66,6 +70,8 @@ interface ISessionStart {
 interface ISessionStartsFile {
   /** The boot the records belong to (/proc/sys/kernel/random/boot_id): ticks of another boot mean nothing here. */
   bootId: string | null;
+  /** When the store was first written in this boot, in ticks: the bound for a tab time from before this boot. */
+  since: string | null;
   sessions: Record<string, ISessionStart>;
 }
 
@@ -81,9 +87,10 @@ const isStartRecord = (value: unknown): value is ISessionStart =>
 const loadStarts = (): ISessionStartsFile => {
   if (g.__ptSessionStarts) return g.__ptSessionStarts;
   const boot = hostBootId();
-  const starts: ISessionStartsFile = { bootId: boot, sessions: {} };
+  const starts: ISessionStartsFile = { bootId: boot, since: null, sessions: {} };
   try {
-    const raw = JSON.parse(fs.readFileSync(startsFile(), 'utf-8')) as { bootId?: unknown; sessions?: unknown };
+    const raw = JSON.parse(fs.readFileSync(startsFile(), 'utf-8')) as { bootId?: unknown; since?: unknown; sessions?: unknown };
+    if (boot !== null && raw.bootId === boot && typeof raw.since === 'string' && START_TIME.test(raw.since)) starts.since = raw.since;
     if (boot !== null && raw.bootId === boot && typeof raw.sessions === 'object' && raw.sessions !== null) {
       for (const [session, value] of Object.entries(raw.sessions as Record<string, unknown>)) {
         if (isStartRecord(value)) starts.sessions[session] = { start: value.start, at: value.at };
@@ -98,8 +105,13 @@ const loadStarts = (): ISessionStartsFile => {
   return starts;
 };
 
-/** Writes the records as they stand, one write at a time; false when the write failed (the records stay in memory). */
+/**
+ * Writes the records as they stand, one write at a time; false when the write failed (the records stay in memory). The
+ * first write of a boot sets `since`.
+ */
 const persistStarts = (): Promise<boolean> => {
+  const starts = loadStarts();
+  starts.since ??= ticksOfWallMs(Date.now(), 0);
   const write = (g.__ptSessionStartsWrite ?? Promise.resolve()).then(async () => {
     const file = startsFile();
     const tmp = `${file}.tmp`;
@@ -126,8 +138,9 @@ export const recordedSessionStart = (session: string): string | null => {
 };
 
 /**
- * Records the start bounds `starts` (session to ticks). `onlyMissing` keeps a record that exists (the backfill). Past
- * SESSION_STARTS_MAX the oldest records go. No record is kept where the boot is unknown.
+ * Records the start bounds `starts` (session to ticks). A session keeps the earliest record of this boot; `onlyMissing`
+ * keeps any record that exists (the backfill). Past SESSION_STARTS_MAX the oldest records go. No record is kept where
+ * the boot is unknown.
  */
 export const recordSessionStarts = async (starts: ReadonlyMap<string, string>, opts: { onlyMissing?: boolean } = {}): Promise<boolean> => {
   const file = loadStarts();
@@ -136,7 +149,8 @@ export const recordSessionStarts = async (starts: ReadonlyMap<string, string>, o
   const now = Date.now();
   for (const [session, start] of starts) {
     if (!START_TIME.test(start)) continue;
-    if (opts.onlyMissing && Object.hasOwn(file.sessions, session)) continue;
+    const kept = Object.hasOwn(file.sessions, session) ? file.sessions[session].start : null;
+    if (kept !== null && (opts.onlyMissing || earliestStart(kept, start) === kept)) continue;
     file.sessions[session] = { start, at: now };
     changed = true;
   }
@@ -146,6 +160,29 @@ export const recordSessionStarts = async (starts: ReadonlyMap<string, string>, o
     names.sort((a, b) => file.sessions[a].at - file.sessions[b].at);
     for (const old of names.slice(0, names.length - SESSION_STARTS_MAX)) delete file.sessions[old];
   }
+  return persistStarts();
+};
+
+/** Drops the records of `sessions`: after a confirmed restart, the new session's record replaces the old one. */
+export const forgetSessionStarts = async (sessions: readonly string[]): Promise<boolean> => {
+  const file = loadStarts();
+  const known = sessions.filter((session) => Object.hasOwn(file.sessions, session));
+  if (known.length === 0) return true;
+  for (const session of known) delete file.sessions[session];
+  return persistStarts();
+};
+
+/** When the store was first written in this boot, in ticks; null when it was not, or the boot is unknown. */
+export const sessionStartsSince = (): string | null => {
+  const file = loadStarts();
+  return file.bootId === null ? null : file.since;
+};
+
+/** Writes the store once in this boot, with no record, so `since` is the server's first start (the boot backfill). */
+export const markSessionStartsBoot = async (): Promise<boolean> => {
+  const file = loadStarts();
+  if (file.bootId === null) return false;
+  if (file.since !== null) return true;
   return persistStarts();
 };
 
@@ -174,10 +211,14 @@ export interface ITabStartBoundDeps {
   recorded: (session: string) => string | null;
   liveStarts: (session: string) => Promise<ISessionLiveStarts>;
   ticksOf: (ms: number, slackMs: number) => string;
+  /** When this boot started, ms since the epoch. */
+  bootMs: () => number;
+  /** When the record store was first written in this boot, in ticks; null when unknown. */
+  since: () => string | null;
 }
 
 /** Which source gave the bound: for the reap's audit line. */
-export type TTabStartBoundSource = 'record' | 'session' | 'tab' | 'none';
+export type TTabStartBoundSource = 'record' | 'session' | 'tab' | 'boot' | 'none';
 
 /** The start bound of the marker scan of a tab's close or restart, and its source (the rules at the top). */
 export const tabStartBound = async (
@@ -190,7 +231,12 @@ export const tabStartBound = async (
   const fromSession = earliestStart(live.oldestPane, live.created);
   if (fromSession !== null) return { startedAfter: fromSession, source: 'session' };
   if (input.tabSinceMs !== undefined && Number.isFinite(input.tabSinceMs)) {
-    return { startedAfter: deps.ticksOf(input.tabSinceMs, TAB_SINCE_SLACK_MS), source: 'tab' };
+    if (input.tabSinceMs - TAB_SINCE_SLACK_MS >= deps.bootMs()) {
+      return { startedAfter: deps.ticksOf(input.tabSinceMs, TAB_SINCE_SLACK_MS), source: 'tab' };
+    }
+    // A tab time from before this boot would give 0, and the old daemons would count (#223 r3 (1)).
+    const since = deps.since();
+    return since === null ? { startedAfter: null, source: 'none' } : { startedAfter: since, source: 'boot' };
   }
   return { startedAfter: null, source: 'none' };
 };
