@@ -90,6 +90,50 @@ export const terminalCloseAction = (code: number, retries: number, restartRetrie
   return { kind: 'exhausted' };
 };
 
+/** The retry counts of one terminal: the backoff budget and the 4002 restart count (ADR-0028 §12). */
+export interface ITerminalRetryCounts {
+  retries: number;
+  restartRetries: number;
+}
+
+export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, restartRetries: 0 });
+
+export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: number };
+
+/**
+ * The longest a server can stay unreachable before a terminal gives up: the sum of the backoff waits (31 s). Only a
+ * socket that never opens spends it, so a deploy that restarts the server must have it listening again inside this.
+ */
+export const TERMINAL_UNOPENED_WINDOW_MS = RECONNECT_DELAYS.slice(0, MAX_RETRIES).reduce((sum, ms) => sum + ms, 0);
+
+/**
+ * One socket event and the counts after it (the hook's onopen and onclose apply it). An open starts both counts again:
+ * the server answered, so a close after an open never spends the backoff budget. A 4001 (the runner, or a remote host,
+ * is not there yet) is thus retried every second until the attach holds, and a runner restart under a live server
+ * never makes a terminal give up. A close of a socket that never opened spends the budget (TERMINAL_UNOPENED_WINDOW_MS).
+ */
+export function terminalSocketStep(counts: ITerminalRetryCounts, event: { kind: 'open' }): { counts: ITerminalRetryCounts; action: null };
+export function terminalSocketStep(
+  counts: ITerminalRetryCounts,
+  event: { kind: 'close'; code: number },
+): { counts: ITerminalRetryCounts; action: TTerminalCloseAction };
+export function terminalSocketStep(
+  counts: ITerminalRetryCounts,
+  event: TTerminalSocketEvent,
+): { counts: ITerminalRetryCounts; action: TTerminalCloseAction | null };
+export function terminalSocketStep(
+  counts: ITerminalRetryCounts,
+  event: TTerminalSocketEvent,
+): { counts: ITerminalRetryCounts; action: TTerminalCloseAction | null } {
+  if (event.kind === 'open') return { counts: NO_RETRIES, action: null };
+  const action = terminalCloseAction(event.code, counts.retries, counts.restartRetries);
+  if (action.kind !== 'retry') return { counts, action };
+  const next = action.restart
+    ? { ...counts, restartRetries: counts.restartRetries + 1 }
+    : { ...counts, retries: counts.retries + 1 };
+  return { counts: next, action };
+}
+
 const getOrCreateClientId = (sessionName: string): string => {
   const key = `${CLIENT_ID_PREFIX}${sessionName}`;
   try {
@@ -122,8 +166,7 @@ const useTerminalWebSocket = ({
   const wsRef = useRef<WebSocket | null>(null);
   const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const retryCountRef = useRef(0);
-  const restartRetryCountRef = useRef(0);
+  const countsRef = useRef<ITerminalRetryCounts>(NO_RETRIES);
   const sessionNameRef = useRef('');
   const connectIdRef = useRef(0);
   const initialSizeRef = useRef<{ cols: number; rows: number } | null>(null);
@@ -156,7 +199,7 @@ const useTerminalWebSocket = ({
       }
 
       setDisconnectReason(null);
-      setStatus(retryCountRef.current > 0 || restartRetryCountRef.current > 0 ? 'reconnecting' : 'connecting');
+      setStatus(countsRef.current.retries > 0 || countsRef.current.restartRetries > 0 ? 'reconnecting' : 'connecting');
 
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const clientId = getOrCreateClientId(sessionName);
@@ -171,8 +214,7 @@ const useTerminalWebSocket = ({
       ws.onopen = () => {
         if (connectIdRef.current !== connectId) return;
         setStatus('connected');
-        retryCountRef.current = 0;
-        restartRetryCountRef.current = 0;
+        countsRef.current = terminalSocketStep(countsRef.current, { kind: 'open' }).counts;
         setRetryCount(0);
         callbacksRef.current.onConnected?.();
 
@@ -210,7 +252,9 @@ const useTerminalWebSocket = ({
         selectionRequests.clear();
         wsRef.current = null;
 
-        const action = terminalCloseAction(event.code, retryCountRef.current, restartRetryCountRef.current);
+        const step = terminalSocketStep(countsRef.current, { kind: 'close', code: event.code });
+        countsRef.current = step.counts;
+        const { action } = step;
         if (action.kind === 'session-ended') {
           setStatus('session-ended');
           callbacksRef.current.onSessionEnded?.();
@@ -224,12 +268,7 @@ const useTerminalWebSocket = ({
         }
 
         if (action.kind === 'retry') {
-          if (action.restart) {
-            restartRetryCountRef.current++;
-          } else {
-            retryCountRef.current++;
-            setRetryCount(retryCountRef.current);
-          }
+          if (!action.restart) setRetryCount(countsRef.current.retries);
           setStatus('reconnecting');
           retryTimerRef.current = setTimeout(() => {
             doConnectRef.current(sessionNameRef.current, connectId);
@@ -257,8 +296,7 @@ const useTerminalWebSocket = ({
     (sessionName: string, cols?: number, rows?: number) => {
       sessionNameRef.current = sessionName;
       initialSizeRef.current = cols && rows ? { cols, rows } : null;
-      retryCountRef.current = 0;
-      restartRetryCountRef.current = 0;
+      countsRef.current = NO_RETRIES;
       setRetryCount(0);
       connectIdRef.current++;
       doConnect(sessionName, connectIdRef.current);
@@ -279,8 +317,7 @@ const useTerminalWebSocket = ({
 
   const reconnect = useCallback(() => {
     if (!sessionNameRef.current) return;
-    retryCountRef.current = 0;
-    restartRetryCountRef.current = 0;
+    countsRef.current = NO_RETRIES;
     setRetryCount(0);
     connectIdRef.current++;
     doConnect(sessionNameRef.current, connectIdRef.current);
@@ -340,8 +377,7 @@ const useTerminalWebSocket = ({
       if (!sessionNameRef.current) return;
       const ws = wsRef.current;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-      retryCountRef.current = 0;
-      restartRetryCountRef.current = 0;
+      countsRef.current = NO_RETRIES;
       setRetryCount(0);
       connectIdRef.current++;
       doConnectRef.current(sessionNameRef.current, connectIdRef.current);
