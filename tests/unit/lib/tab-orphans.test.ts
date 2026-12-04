@@ -56,7 +56,7 @@ const fakeProc = (procs: Record<number, IFakeProc>, opts: { protectedPids?: numb
     describe: async (pid, start) => (starts.get(pid) === start ? { pid, comm: procs[pid]?.comm ?? '', args: (procs[pid]?.argv ?? []).join(' ') } : null),
     descendants: async () => [],
     processGroup: async (pid) => pid,
-    isAlive: async (pid) => alive.has(pid),
+    liveStart: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : 'gone'),
     startTime: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : null),
     protectedPids: async () => opts.protectedPids ?? [],
     serverDescendants: async () => opts.serverDescendants ?? [],
@@ -276,9 +276,11 @@ describe('reapLocalOrphans', () => {
     const { facts, deps, signals } = await collect();
     const targets = targetsOf(classifyOrphans(null, facts, owned)).filter((t) => t.entry.kind === 'duplicate-agent');
     const realStart = deps.startTime;
+    const realLive = deps.liveStart;
     const realKill = deps.kill;
     let unreadable = false;
     deps.startTime = async (pid) => (pid === 110 && unreadable ? null : realStart(pid));
+    deps.liveStart = async (pid) => (pid === 110 && unreadable ? null : realLive(pid));
     // the side reads it alive still, but its start time no more
     deps.kill = (pid, sig) => {
       if (pid === 110 && sig === 'SIGTERM') {

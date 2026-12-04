@@ -556,15 +556,16 @@ describe('tab close', () => {
     expect((await cli(['tab', 'close', '-w', 'WS', 'tab-x'])).code).toBe(4);
   });
 
-  it('prints ok, then every process the close reaped and any survivor (ADR-0016)', async () => {
+  it('prints ok, then every process the close reaped, any survivor and any unknown (ADR-0016; #155 review r2 (1))', async () => {
     reply = json(200, {
       ok: true, reaper: 'linux', envMarker: 'present',
       killed: [{ pid: 101, comm: 'sleep', args: 'sleep 600' }],
       survivors: [{ pid: 102, comm: 'D-state', args: 'stuck' }],
+      unknown: [{ pid: 103, comm: 'bash', args: 'bash -l' }],
     });
     const { code, stdout } = await cli(['tab', 'close', '-w', 'WS', 'tab-x']);
     expect(code).toBe(0);
-    expect(stdout).toBe('ok\nkilled 101 sleep sleep 600\nsurvivor 102 D-state stuck\n');
+    expect(stdout).toBe('ok\nkilled 101 sleep sleep 600\nsurvivor 102 D-state stuck\nunknown 103 bash bash -l\n');
     expect(requests[0].url).toBe('/api/cli/tabs/tab-x?workspaceId=WS');
   });
 

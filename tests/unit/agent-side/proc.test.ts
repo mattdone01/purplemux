@@ -298,6 +298,21 @@ describe('procFind: the owner filter and the bounds', () => {
     expect(fake.reads).not.toContain('/proc/21/environ');
   });
 
+  // #155 review r2 (3): the owner check comes before the stat reads, so another user's process costs no stat read.
+  it('another user\'s process costs one owner check and no stat read', async () => {
+    const fake = fakeIo({ 20: {}, 21: { uid: 0 }, 22: { uid: 1001, environ: nul('PMUX_TAB_ID=tab-ab') } });
+    expect((await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } }))).toEqual([]);
+    for (const pid of [21, 22]) expect(fake.reads.filter((file) => file.startsWith(`/proc/${pid}`))).toEqual([`/proc/${pid}`]);
+    expect(fake.reads.filter((file) => file === '/proc/20/stat')).toHaveLength(1);
+  });
+
+  it('a pid that turns to another owner between the owner check and the first stat read is not found', async () => {
+    let checks = 0;
+    const fake = fakeIo({ 22: { environ: nul('PMUX_TAB_ID=tab-ab') } }, { ownerUid: async () => ((checks += 1) === 1 ? 1000 : 0) });
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([]);
+    expect(fake.reads).not.toContain('/proc/22/environ');
+  });
+
   it('a pid reused during the scan is not found', async () => {
     const fake = fakeIo({ 22: { starts: ['1', '2'], environ: nul('PMUX_TAB_ID=tab-ab') } });
     expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([]);

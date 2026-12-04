@@ -257,10 +257,16 @@ export const localProcOn = (io: ILocalProcIo) => {
     const marker = request.env;
     const matchOf = async (pid: number): Promise<IAgentProcMatch | null> => {
       const base = `/proc/${String(pid)}`;
+      // The owner filter stays explicit: never left to EACCES, which a root side or a ptrace capability would pass.
+      // It runs first, so another user's process (most of a busy host) costs one stat of its directory and no stat
+      // read (#155 review r2 (3)).
+      const ownsIt = async () => (await orNull(() => io.ownerUid(base))) === euid;
+      if (!(await ownsIt())) return null;
       const first = await statOf(base);
       if (first === 'gone' || first === null) return null;
-      // The owner filter stays explicit: never left to EACCES, which a root side or a ptrace capability would pass.
-      if ((await orNull(() => io.ownerUid(base))) !== euid) return null;
+      // Again between the two stat reads: a pid reused between the first owner check and the first stat read is
+      // another process, and its owner is tied to the start time only here.
+      if (!(await ownsIt())) return null;
       if (marker) {
         const head = await orNull(() => io.readHead(`${base}/environ`, AGENT_PROC_ENVIRON_BYTES));
         if (!head || head.more || !environHasEntry(head.data, marker.name, marker.value)) return null;

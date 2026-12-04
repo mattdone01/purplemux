@@ -69,8 +69,12 @@ export interface ITabReaperDeps {
   descendants: (pid: number) => Promise<number[]>;
   /** The process group id, or null when the process is gone. */
   processGroup: (pid: number) => Promise<number | null>;
-  /** Running or sleeping; a zombie (exited, not yet reaped by its parent) is not alive. */
-  isAlive: (pid: number) => Promise<boolean>;
+  /**
+   * One read of state and start time: 'gone' when the process is gone or a zombie (exited, not yet reaped by its
+   * parent), its start time when it runs, null when the side cannot read it. One read, so a process that exits
+   * between two reads is never taken for an unreadable one (#155 review r2 (2)).
+   */
+  liveStart: (pid: number) => Promise<string | 'gone' | null>;
   /** The process start time (/proc/<pid>/stat field 22), or null when it is gone: a pid's identity. */
   startTime: (pid: number) => Promise<string | null>;
   /** Pids never signalled: the server's ancestors and the tmux server. */
@@ -130,10 +134,11 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
   },
   descendants,
   processGroup: async (pid) => (await readAgentProc({ pid, fields: ['pgid'] })).pgid ?? null,
-  // A process the side cannot read is not known to be gone; the start-time check then leaves it unsignalled.
-  isAlive: async (pid) => {
-    const read = await readAgentProc({ pid, fields: ['state'] });
-    return !read.gone && read.state !== 'Z' && read.state !== 'X';
+  // A process the side cannot read is not known to be gone: null, and the reaper leaves it unsignalled as unknown.
+  liveStart: async (pid) => {
+    const read = await readAgentProc({ pid, fields: ['state', 'startTime'] });
+    if (read.gone || read.state === 'Z' || read.state === 'X') return 'gone';
+    return read.startTime ?? null;
   },
   startTime: async (pid) => (await readAgentProc({ pid, fields: ['startTime'] })).startTime ?? null,
   serverDescendants: () => descendants(process.pid),
@@ -197,10 +202,10 @@ interface ITarget {
 type TTargetState = 'alive' | 'gone' | 'unknown';
 
 const targetState = async (deps: ITabReaperDeps, pid: number, target: ITarget): Promise<TTargetState> => {
-  if (!(await deps.isAlive(pid))) return 'gone';
-  const start = await deps.startTime(pid);
-  if (start === null) return 'unknown';
-  return start === target.start ? 'alive' : 'gone';
+  const live = await deps.liveStart(pid);
+  if (live === 'gone') return 'gone';
+  if (live === null) return 'unknown';
+  return live === target.start ? 'alive' : 'gone';
 };
 
 /** Signal only if the pid still names the scanned process (never a reused pid). */

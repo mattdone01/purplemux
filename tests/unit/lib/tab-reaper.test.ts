@@ -66,17 +66,34 @@ describe('the default reaper deps read through the agent side (S5b2-2b)', () => 
     const deps = realDeps();
     expect(await deps.startTime(4242)).toBeNull();
     expect(await deps.describe(4242, '100')).toEqual({ pid: 4242, comm: '', args: '' });
-    expect(await deps.isAlive(4242)).toBe(true);
+    expect(await deps.liveStart(4242)).toBeNull();
     expect(await deps.readEnv(4242, ['PMUX_TAB_ID'])).toBeNull();
     expect(await deps.processGroup(4242)).toBeNull();
     await expect(deps.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
   });
 
-  it('isAlive: a gone pid, a zombie and a dead process are not alive', async () => {
-    for (const [answer, alive] of [[{ gone: true, state: null }, false], [{ gone: false, state: 'Z' }, false], [{ gone: false, state: 'X' }, false], [{ gone: false, state: 'S' }, true]] as const) {
+  it('liveStart: a gone pid, a zombie and a dead process are gone; a live one gives its start time; unreadable is null', async () => {
+    for (const [answer, live] of [
+      [{ gone: true, state: null, startTime: null }, 'gone'],
+      [{ gone: false, state: 'Z', startTime: '100' }, 'gone'],
+      [{ gone: false, state: 'X', startTime: '100' }, 'gone'],
+      [{ gone: false, state: 'S', startTime: '100' }, '100'],
+      [{ gone: false, state: null, startTime: null }, null],
+    ] as const) {
       sideWith(async (request) => ({ pid: request.pid, ...answer }));
-      expect(await realDeps().isAlive(4242)).toBe(alive);
+      expect(await realDeps().liveStart(4242)).toBe(live);
     }
+  });
+
+  // #155 review r2 (2): state and start time come from ONE read, so a process that exits between two reads is gone,
+  // never unknown.
+  it('liveStart asks the side once, for state and start time together', async () => {
+    let reads = 0;
+    const asked = sideWith(async (request) => ((reads += 1) === 1
+      ? { pid: request.pid, gone: false, state: 'S', startTime: '100' }
+      : { pid: request.pid, gone: true, state: null, startTime: null }));
+    expect(await realDeps().liveStart(4242)).toBe('100');
+    expect(asked).toEqual([{ pid: 4242, fields: ['state', 'startTime'] }]);
   });
 });
 
@@ -104,7 +121,7 @@ describe('reapTabProcesses (fake /proc)', () => {
       describe: async (pid, start) => (alive.has(pid) && starts.get(pid) === start ? { pid, comm: `p${pid}`, args: `cmd ${pid}` } : null),
       descendants: async () => opts.descendants ?? [],
       processGroup: async (pid) => opts.procs[pid]?.pgid ?? pid,
-      isAlive: async (pid) => alive.has(pid),
+      liveStart: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : 'gone'),
       startTime: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : null),
       protectedPids: async () => opts.protectedPids ?? [],
       serverDescendants: async () => opts.serverDescendants ?? [],
@@ -127,7 +144,9 @@ describe('reapTabProcesses (fake /proc)', () => {
   it('a marked target whose start time turns unreadable is unknown, never signalled and never counted killed', async () => {
     const { deps, signals } = fake({ procs: { 21: { environ: ['PMUX_TAB_ID=tab-t'], ignoresTerm: true }, 22: { environ: ['PMUX_TAB_ID=tab-t'] } } });
     const real = deps.startTime;
+    const realLive = deps.liveStart;
     deps.startTime = async (pid) => (pid === 21 ? null : real(pid));
+    deps.liveStart = async (pid) => (pid === 21 ? null : realLive(pid));
     const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: null });
     expect(signals.filter((s) => s.endsWith(':21'))).toEqual([]);
     expect(result.unknown.map((p) => p.pid)).toEqual([21]);
@@ -142,9 +161,11 @@ describe('reapTabProcesses (fake /proc)', () => {
   it('terminateProcesses reports a target it cannot read as unknown, not killed', async () => {
     const { deps, signals } = fake({ procs: { 30: { ignoresTerm: true }, 31: {} } });
     const real = deps.startTime;
+    const realLive = deps.liveStart;
     let reads = 0;
     // the first read (the SIGTERM check) sees the start time; every later one cannot read it
     deps.startTime = async (pid) => (pid === 30 && (reads += 1) > 1 ? null : real(pid));
+    deps.liveStart = async (pid) => (pid === 30 ? null : realLive(pid));
     const done = await terminateProcesses(deps, [{ pid: 30, comm: 'a', start: 'start-30' }, { pid: 31, comm: 'b', start: 'start-31' }]);
     expect(done).toEqual({ killed: [31], survivors: [], unknown: [30] });
     expect(signals).not.toContain('SIGKILL:30');
@@ -366,7 +387,7 @@ describe('reapTabForClose (the close step every path runs)', () => {
       describe: async (pid) => ({ pid, comm: 'sleep', args: 'sleep 120' }),
       descendants: async () => [],
       processGroup: async (pid) => pid,
-      isAlive: async (pid) => alive.has(pid),
+      liveStart: async (pid) => (alive.has(pid) ? 's' : 'gone'),
       startTime: async (pid) => (alive.has(pid) ? 's' : null),
       protectedPids: async () => [],
       serverDescendants: async () => [],
