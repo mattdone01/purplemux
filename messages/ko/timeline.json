@@ -50,5 +50,6 @@
   "toolUsageCount": "도구 {count}회 사용",
   "diffShow": "diff 보기",
   "diffHide": "diff 숨기기",
-  "closeAria": "닫기"
+  "closeAria": "닫기",
+  "imageNotLoaded": "이미지를 불러오지 못했습니다"
 }
