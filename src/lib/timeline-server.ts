@@ -3,7 +3,8 @@ import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { IncomingMessage } from 'http';
 import { WebSocket } from 'ws';
 import { watch, type FSWatcher } from 'fs';
-import { existsSync, mkdirSync } from 'fs';
+import { existsSync } from 'fs';
+import { agentSide } from '@/lib/agent-side';
 import { type ISessionWatcher } from '@/lib/providers/types';
 import { readTailEntries, parseIncremental, parseJsonlContent } from './session-parser';
 import { CodexParser, codexSessionIdFromJsonlPath, createCodexParser, parseCodexContent, readTailCodexEntries } from './session-parser-codex';
@@ -746,8 +747,8 @@ const watchForJsonlFile = (
   } else {
     const projectsDir = path.dirname(projectDir);
     const projectDirName = path.basename(projectDir);
-    try {
-      mkdirSync(projectsDir, { recursive: true });
+    const watchProjectsDir = () => {
+      if (stopped) return;
       parentWatcher = watch(projectsDir, (_event, filename) => {
         if (stopped) return;
         if (filename === projectDirName && existsSync(projectDir)) {
@@ -763,8 +764,9 @@ const watchForJsonlFile = (
         }
       });
       parentWatcher.on('error', () => {});
-    } catch {
-    }
+    };
+    // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
+    void agentSide().files.mkdir(projectsDir, { recursive: true }).then(watchProjectsDir).catch(() => {});
   }
 
   pendingJsonlWatchers.set(sessionName, { stop });

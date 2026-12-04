@@ -65,7 +65,7 @@ const isStrictlyInside = (root: string, target: string): boolean => target !== r
  * The reason `realPath` is refused, or null: it is one of the denied folders or inside one. `exempt` is a real folder
  * that a denied folder holding it does not refuse (the handoff's seats folder in the server state).
  */
-const deniedReason = async (realPath: string, roots: readonly string[], exempt?: string): Promise<string | null> => {
+export const deniedReason = async (realPath: string, roots: readonly string[], exempt?: string): Promise<string | null> => {
   const denied = await realDenied(roots);
   const hit = denied.find((root) =>
     isInsideOrSame(root, realPath) && !(exempt !== undefined && isInsideOrSame(root, exempt) && isStrictlyInside(exempt, realPath)));

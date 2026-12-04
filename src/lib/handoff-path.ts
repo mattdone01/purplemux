@@ -2,7 +2,8 @@ import type fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { realOfDeepest, segment, serverStateDir } from '@/lib/confine';
-import { deniedPathReason, descriptorRefusal } from '@/lib/job-file-policy';
+import type { IAgentConfinedRule } from '@/lib/agent-side/types';
+import { deniedJobRoots, deniedPathReason, descriptorRefusal } from '@/lib/job-file-policy';
 
 /**
  * A seat's handoff file (ADR-0036, `tab create --handoff <path>`): the server reads it back into the seat's own
@@ -58,6 +59,16 @@ const localRefusal = async (realTarget: string, roots: readonly string[]): Promi
   if (!realRoots.some((root) => isStrictlyInside(root, realTarget))) return 'it is in none of the seat\'s roots';
   return deniedPathReason(realTarget, undefined, await exemptSeats(realRoots));
 };
+
+/**
+ * `localRefusal` as plain data for `agentSide().files.createConfined` (S5b1 review r1 F1): the seat's roots, the denied
+ * folders of a job file, and the seats folder they do not refuse. The agent side judges the opened file by it.
+ */
+export const handoffCreateRule = async (roots: readonly string[]): Promise<IAgentConfinedRule> => ({
+  roots,
+  denied: deniedJobRoots(),
+  exempt: await exemptSeats(await Promise.all(roots.map(realOf))),
+});
 
 /** The local rule on a real path, before a file is opened or made (`localRefusal`). */
 export const isLocalHandoffAllowed = async (realTarget: string, roots: readonly string[]): Promise<boolean> =>

@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import { watch, type FSWatcher } from 'fs';
 import path from 'path';
 import os from 'os';
@@ -142,7 +143,7 @@ const findSessionInHome = async (
 
     const processArgs = await getProcessArgs(data.pid);
     if (processArgs === null || !processArgs.includes('claude')) {
-      try { await fs.unlink(path.join(sessionsDir, file)); } catch {}
+      await agentSide().files.rm(path.join(sessionsDir, file)).catch(() => {});
       continue;
     }
 

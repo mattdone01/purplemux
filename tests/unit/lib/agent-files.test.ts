@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
 
 // S5b1: the agent side's file calls (design §2.3: read, write (atomic, with mode), stat, list, rm, mkdir, symlink;
@@ -174,5 +174,122 @@ describe('LocalAgentSide.files: rm, mkdir, symlink, rename, chmod', () => {
     await files.chmod(path.join(dir, 'g'), 0o600);
     expect(await modeOf(path.join(dir, 'g'))).toBe(0o600);
     expect((await fs.readdir(dir)).sort()).toEqual(['g', 'l']);
+  });
+});
+
+describe('LocalAgentSide.files: the S5b1 review r1 rules', () => {
+  it.each([
+    ['a .. part', '/tmp/a/../b'],
+    ['a doubled slash', '/tmp//a'],
+    ['a . part', '/tmp/./a'],
+  ])('refuses a path that is not normalized: %s (F4)', async (_why, bad) => {
+    await expect(files.read(bad)).rejects.toThrow(/agent-side path/);
+    await expect(files.write(bad, 'x')).rejects.toThrow(/agent-side path/);
+    await expect(files.createConfined(bad, 'x', { roots: [dir] })).rejects.toThrow(/agent-side path/);
+  });
+
+  it('list refuses an entry name that is not one segment (F4)', async () => {
+    const { assertEntryName } = await import('@/lib/agent-side/local-files');
+    for (const bad of ['', '.', '..', 'a/b', 'a\0b']) expect(() => assertEntryName(bad)).toThrow(/one segment/);
+    expect(assertEntryName('.hidden')).toBe('.hidden');
+  });
+
+  it('read refuses a file past maxBytes with agent-file-too-large, and reads one at the bound (F3)', async () => {
+    const file = path.join(dir, 'big');
+    await fs.writeFile(file, 'x'.repeat(10));
+    expect(await files.read(file, { maxBytes: 10 })).toBe('x'.repeat(10));
+    await expect(files.read(file, { maxBytes: 9 })).rejects.toMatchObject({ code: 'agent-file-too-large' });
+    await fs.writeFile(path.join(dir, 'empty'), '');
+    expect(await files.read(path.join(dir, 'empty'))).toBe('');
+  });
+
+  it('read has an 8 MiB bound when the caller names none (F3)', async () => {
+    const { AGENT_READ_MAX_BYTES } = await import('@/lib/agent-side/types');
+    const file = path.join(dir, 'huge');
+    await fs.writeFile(file, Buffer.alloc(AGENT_READ_MAX_BYTES + 1, 0x61));
+    await expect(files.read(file)).rejects.toMatchObject({ code: 'agent-file-too-large' });
+  });
+
+  it("an atomic write makes its temporary with 'wx' (nit)", async () => {
+    const real = fs.writeFile;
+    const flags: unknown[] = [];
+    const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: Parameters<typeof fs.writeFile>) => {
+      flags.push((args[2] as { flag?: string } | undefined)?.flag);
+      return real(...args);
+    });
+    try {
+      await files.write(path.join(dir, 'a'), 'x', { atomic: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(flags).toEqual(['wx']);
+  });
+
+  it('an atomic write over a link replaces the link and leaves its target (nit)', async () => {
+    const target = path.join(dir, 'target');
+    const link = path.join(dir, 'link');
+    await fs.writeFile(target, 'kept');
+    await fs.symlink(target, link);
+    await files.write(link, 'new', { atomic: true });
+    expect((await fs.lstat(link)).isSymbolicLink()).toBe(false);
+    expect([await fs.readFile(link, 'utf-8'), await fs.readFile(target, 'utf-8')]).toEqual(['new', 'kept']);
+  });
+});
+
+describe('LocalAgentSide.files.createConfined (S5b1 review r1 F1)', () => {
+  it('makes a new file inside a root with the mode given (0o600 by default) and writes the data', async () => {
+    await files.createConfined(path.join(dir, 'a'), 'one', { roots: [dir] });
+    await files.createConfined(path.join(dir, 'b'), 'two', { roots: [dir], mode: 0o640 });
+    expect([await fs.readFile(path.join(dir, 'a'), 'utf-8'), await modeOf(path.join(dir, 'a'))]).toEqual(['one', 0o600]);
+    expect(await modeOf(path.join(dir, 'b'))).toBe(0o640 & ~process.umask());
+  });
+
+  it('refuses a file that exists (EEXIST) and leaves it', async () => {
+    const file = path.join(dir, 'there');
+    await fs.writeFile(file, 'old');
+    await expect(files.createConfined(file, 'new', { roots: [dir] })).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(await fs.readFile(file, 'utf-8')).toBe('old');
+  });
+
+  it('never follows a link at the path, and writes nothing through it', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-files-out-'));
+    try {
+      const link = path.join(dir, 'link');
+      await fs.symlink(path.join(outside, 'victim'), link);
+      await expect(files.createConfined(link, 'x', { roots: [dir] })).rejects.toBeTruthy();
+      expect(await fs.readdir(outside)).toEqual([]);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a file whose real path is in no root, removes it, and writes nothing (a linked folder)', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-files-out-'));
+    try {
+      await fs.symlink(outside, path.join(dir, 'away'));
+      await expect(files.createConfined(path.join(dir, 'away', 'f'), 'x', { roots: [dir] }))
+        .rejects.toMatchObject({ name: 'PathConfinementError' });
+      expect(await fs.readdir(outside)).toEqual([]);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses the root itself and a file in a denied folder; the exempt folder inside a denied one passes', async () => {
+    const denied = path.join(dir, 'state');
+    const exempt = path.join(denied, 'seats');
+    await fs.mkdir(exempt, { recursive: true });
+    await expect(files.createConfined(path.join(denied, 'f'), 'x', { roots: [dir], denied: [denied] }))
+      .rejects.toMatchObject({ name: 'PathConfinementError' });
+    expect(await fs.readdir(denied)).toEqual(['seats']);
+    await files.createConfined(path.join(exempt, 'h'), 'y', { roots: [dir], denied: [denied], exempt });
+    expect(await fs.readFile(path.join(exempt, 'h'), 'utf-8')).toBe('y');
+  });
+
+  it('judges the rule on real paths: a root given through a link still holds its files', async () => {
+    await fs.mkdir(path.join(dir, 'real'));
+    await fs.symlink(path.join(dir, 'real'), path.join(dir, 'alias'));
+    await files.createConfined(path.join(dir, 'real', 'f'), 'z', { roots: [path.join(dir, 'alias')] });
+    expect(await fs.readFile(path.join(dir, 'real', 'f'), 'utf-8')).toBe('z');
   });
 });

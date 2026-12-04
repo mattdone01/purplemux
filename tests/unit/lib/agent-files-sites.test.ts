@@ -1,21 +1,90 @@
 import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { fsBindings, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './fs-write-scan';
 
-// S5b1: the modules that write the agents' home do it through agentSide().files, so service-user mode can move every
-// such write to the runner. This test reads each module's syntax tree: a module listed as an agent-home writer loads no
-// fs module at all; a module that keeps a server-side read (its own store, the release, /proc) makes no fs write.
+// S5b1 (review r1 F2): every fs write in the WHOLE src tree is accounted for. Service-user mode moves each write to the
+// agents' home onto the runner, so a module that writes with fs is either a reviewed server store (the server's own
+// state, which stays with the server) or an agent-side write still to move, listed with the part that moves it. The
+// modules converted in S5b1 write through agentSide().files and load no fs at all. A new fs write anywhere fails here
+// until it is classified. The scanner (`fs-write-scan.ts`) tracks every binding form: import, require, import(),
+// destructured and aliased names, computed members, `open` with a write flag, and a local module that re-exports fs.
 
 const ROOT = path.resolve(__dirname, '../../..');
-const FS_MODULES = new Set(['fs', 'fs/promises', 'node:fs', 'node:fs/promises']);
-const WRITE_CALLS = new Set([
-  'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'mkdir', 'mkdirSync', 'symlink', 'symlinkSync', 'rename',
-  'renameSync', 'rm', 'rmSync', 'unlink', 'unlinkSync', 'rmdir', 'rmdirSync', 'chmod', 'chmodSync', 'copyFile', 'cp', 'open',
-  'createWriteStream', 'truncate', 'utimes', 'link',
-]);
+const SRC = path.join(ROOT, 'src');
 
-/** The agent-home writers: no fs at all. */
+/** The agent side's own implementation: the fs calls that IAgentFiles stands for. */
+const AGENT_SIDE_IMPL: Record<string, string> = {
+  'src/lib/agent-side/local-files.ts': 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
+  'src/lib/confine.ts': 'createChecked, the S10 confined create behind createConfined',
+};
+
+/**
+ * The server's own state: these stay with the server in service-user mode. Each was reviewed against the S5e inventory
+ * (`_output/mc-receipts/S5e-inventory.md`, server home); the value names what it writes.
+ */
+const SERVER_STORE: Record<string, string> = {
+  'src/lib/auth-session-store.ts': 'auth sessions, a secret',
+  'src/lib/board-goal-store.ts': 'workspaces/<ws>/board-goal.json',
+  'src/lib/burndown-store.ts': 'workspaces/<ws>/burndown.json',
+  'src/lib/cli-token.ts': 'cli-token, a secret',
+  'src/lib/config-store.ts': 'config.json',
+  'src/lib/coordination-audit.ts': 'audit/',
+  'src/lib/curator-store.ts': 'curator/',
+  'src/lib/deploy-announce.ts': 'its JSON',
+  'src/lib/event-scope-store.ts': 'its JSON',
+  'src/lib/fleet-config-store.ts': 'its JSON',
+  'src/lib/fleet-cost/fleet-cost-service.ts': 'its JSON',
+  'src/lib/flow-store.ts': 'workspaces/<ws>/flow.json',
+  'src/lib/github-board/service.ts': 'its JSON',
+  'src/lib/grant-store.ts': 'owner-grants.json, a secret',
+  'src/lib/inbox-store.ts': 'the inbox store',
+  'src/lib/keybindings-store.ts': 'its JSON under .purplemux',
+  'src/lib/layout-store.ts': 'workspaces/<ws>/layout.json',
+  'src/lib/lease-store.ts': 'the lease store',
+  'src/lib/ledger-store.ts': 'a SQLite store',
+  'src/lib/ledger-token.ts': 'ledger-tokens.json, a secret',
+  'src/lib/liveness-store.ts': 'workspaces/<ws>/liveness.json',
+  'src/lib/lock.ts': 'pmux.lock',
+  'src/lib/message-history-store.ts': 'workspaces/<ws>/message-history.json',
+  'src/lib/mission-attachment-files.ts': 'mission-attachments/',
+  'src/lib/mission-control-store.ts': 'a SQLite store',
+  'src/lib/notes-store.ts': 'the notes store',
+  'src/lib/orchestrator-presence-store.ts': 'its JSON',
+  'src/lib/providers/codex/prompt.ts': 'workspaces/<ws>/codex-prompt.md: only the server reads it (the #134 r1 ruling F5)',
+  'src/lib/push-subscriptions.ts': 'its JSON under .purplemux',
+  'src/lib/quick-prompts-store.ts': 'its JSON under .purplemux',
+  'src/lib/rate-limits-cache.ts': 'the rate-limit cache',
+  'src/lib/remote-transcript.ts': 'remote-transcripts/',
+  'src/lib/service-token.ts': 'the service token, a secret',
+  'src/lib/session-history.ts': 'its JSON under .purplemux',
+  'src/lib/session-stats.ts': 'session-stats/',
+  'src/lib/sidebar-items-store.ts': 'its JSON under .purplemux',
+  'src/lib/spec-queue.ts': 'spec-queue.md',
+  'src/lib/spend/session-tabs-store.ts': 'its JSON',
+  'src/lib/spend/spend-index.ts': 'stats/ (the spend index)',
+  'src/lib/standing-orders-store.ts': 'the standing-orders store',
+  'src/lib/standup-store.ts': 'workspaces/<ws>/standups',
+  'src/lib/stats/daily-report-builder.ts': 'stats/ (its cache)',
+  'src/lib/stats/stats-cache.ts': 'stats/',
+  'src/lib/tab-token.ts': 'tab-tokens.json, a secret',
+  'src/lib/turn-error-holds.ts': 'its JSON',
+  'src/lib/vapid-keys.ts': 'the push keys, a secret',
+  'src/lib/watch-store.ts': 'the watch store',
+  'src/lib/workspace-deletions.ts': 'its JSON',
+  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory goes through the agent side)',
+  'src/lib/workspace-token.ts': 'workspace-tokens.json, a secret',
+  'src/pages/api/stats/uptime.ts': 'stats/',
+};
+
+/**
+ * Writes to the agents' home not yet on agentSide().files, each with the part that moves it (S5b2, S5e). It is empty at
+ * S5b1: the review r1 F1 sites moved here. A new agent-home write goes on it with its owning part, or moves now.
+ */
+const AGENT_PENDING: Record<string, string> = {};
+
+/** The agent-home writers converted in S5b1: no fs module at all. */
 const AGENT_ONLY = [
   'src/lib/claude-prompt.ts',
   'src/lib/grok-home.ts',
@@ -28,101 +97,178 @@ const AGENT_ONLY = [
   'src/lib/providers/codex/hook-config.ts',
   'src/lib/providers/grok/hook-config.ts',
   'src/lib/remote-spool.ts',
+  'src/lib/seat-host-io.ts',
   'src/lib/uploads-store.ts',
   'src/lib/workspace-prompt-refresh.ts',
 ];
 
-/** Agent-home writers that keep a server-side read: fs is loaded, but no fs call writes. */
-const SERVER_READS = {
-  'src/lib/workspace-home.ts': 'workspaces.json, the server\'s own store',
-  'src/lib/providers/codex/index.ts': 'the codex prompt, in the server\'s layout folder',
-  'src/lib/tab-role.ts': 'npx beside the server\'s own node',
-  'src/lib/tmux.ts': 'the release\'s tmux.conf and CLI modules, and /proc',
+/** Converted in S5b1, and keep a server-side read: they load fs, but none of their fs calls writes. */
+const CONVERTED_WITH_READS = [
+  'src/lib/workspace-home.ts',
+  'src/lib/providers/codex/index.ts',
+  'src/lib/tab-role.ts',
+  'src/lib/tmux.ts',
+  'src/lib/providers/claude/session-detection.ts',
+  'src/lib/timeline-server.ts',
+];
+
+const sourcesUnder = (dir: string): string[] =>
+  fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return sourcesUnder(full);
+    return /\.(ts|tsx)$/.test(entry.name) && !entry.name.endsWith('.d.ts') ? [full] : [];
+  });
+
+const rel = (file: string) => path.relative(ROOT, file);
+
+/** The file a local specifier names (`@/x`, `./x`), or null for a package. */
+const resolveLocal = (from: string, specifier: string): string | null => {
+  let base: string;
+  if (specifier.startsWith('@/')) base = path.join(SRC, specifier.slice(2));
+  else if (specifier.startsWith('.')) base = path.resolve(path.dirname(from), specifier);
+  else return null;
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts'), path.join(base, 'index.tsx')]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  return null;
 };
 
-const parse = (rel: string): ts.SourceFile =>
-  ts.createSourceFile(rel, fs.readFileSync(path.join(ROOT, rel), 'utf-8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+interface IScan {
+  files: Map<string, ts.SourceFile>;
+  reexporters: Set<string>;
+  writes: Map<string, string[]>;
+  modules: Map<string, string[]>;
+}
 
-/** The local names an fs module is bound to in `sf` (default, namespace and named imports, and require). */
-const fsBindings = (sf: ts.SourceFile): { modules: string[]; namespaces: Set<string>; named: Map<string, string> } => {
-  const modules: string[] = [];
-  const namespaces = new Set<string>();
-  const named = new Map<string, string>();
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && FS_MODULES.has(node.moduleSpecifier.text)) {
-      modules.push(node.moduleSpecifier.text);
-      const clause = node.importClause;
-      if (clause?.name) namespaces.add(clause.name.text);
-      const bindings = clause?.namedBindings;
-      if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
-      if (bindings && ts.isNamedImports(bindings)) {
-        for (const el of bindings.elements) {
-          const imported = (el.propertyName ?? el.name).text;
-          if (imported === 'promises') namespaces.add(el.name.text);
-          else named.set(el.name.text, imported);
-        }
-      }
-    }
-    if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])
-      && FS_MODULES.has(node.arguments[0].text)
-      && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
-      modules.push(node.arguments[0].text);
-    }
-    ts.forEachChild(node, visit);
+/** The whole tree, parsed once (review r1 F6): the re-exporters to a fixed point, then each file's writes. */
+const scanTree = (): IScan => {
+  const files = new Map<string, ts.SourceFile>();
+  for (const file of sourcesUnder(SRC)) {
+    const kind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    files.set(file, ts.createSourceFile(rel(file), fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, kind));
+  }
+  const reexporters = new Set<string>();
+  const isFsFrom = (from: string): TIsFs => (specifier) => {
+    if (FS_MODULES.has(specifier)) return true;
+    const local = resolveLocal(from, specifier);
+    return local !== null && reexporters.has(local);
   };
-  visit(sf);
-  return { modules, namespaces, named };
-};
-
-/** Each fs call in `sf` that writes: `<ns>.<write>(...)`, `<ns>.promises.<write>(...)` or a named write import. */
-const fsWrites = (sf: ts.SourceFile): string[] => {
-  const { namespaces, named } = fsBindings(sf);
-  const found: string[] = [];
-  const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      let name: string | null = null;
-      if (ts.isPropertyAccessExpression(callee)) {
-        const target = callee.expression;
-        const onFs = (ts.isIdentifier(target) && namespaces.has(target.text))
-          || (ts.isPropertyAccessExpression(target) && target.name.text === 'promises' && ts.isIdentifier(target.expression) && namespaces.has(target.expression.text));
-        if (onFs) name = callee.name.text;
-      } else if (ts.isIdentifier(callee) && named.has(callee.text)) {
-        name = named.get(callee.text) ?? null;
-      }
-      if (name && WRITE_CALLS.has(name)) {
-        found.push(`${sf.fileName}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} ${name}`);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const [file, sf] of files) {
+      if (!reexporters.has(file) && reexportsFs(sf, fsBindings(sf, isFsFrom(file)))) {
+        reexporters.add(file);
+        grew = true;
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
+  }
+  const writes = new Map<string, string[]>();
+  const modules = new Map<string, string[]>();
+  for (const [file, sf] of files) {
+    const bindings = fsBindings(sf, isFsFrom(file));
+    modules.set(rel(file), bindings.modules);
+    const found = fsWrites(sf, bindings);
+    if (found.length) writes.set(rel(file), found);
+  }
+  return { files, reexporters, writes, modules };
 };
 
-describe('the agent-home writers go through agentSide().files (S5b1)', () => {
-  it.each(AGENT_ONLY)('%s loads no fs module', (rel) => {
-    expect(fsBindings(parse(rel)).modules).toEqual([]);
+let scan: IScan;
+
+beforeAll(() => {
+  scan = scanTree();
+}, 120_000);
+
+describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
+  it('each module that writes with fs is a server store, an agent write still to move, or the agent side itself', () => {
+    const listed = new Set([...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_STORE), ...Object.keys(AGENT_PENDING)]);
+    const unlisted = [...scan.writes.entries()].filter(([file]) => !listed.has(file)).map(([, found]) => found);
+    expect(unlisted).toEqual([]);
   });
 
-  it.each(Object.keys(SERVER_READS))('%s makes no fs write (it keeps a server-side read only)', (rel) => {
-    expect(fsWrites(parse(rel))).toEqual([]);
+  it('each listed module still writes (no stale entry), and no module is on two lists', () => {
+    const entries = [...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_STORE), ...Object.keys(AGENT_PENDING)];
+    expect(entries.filter((file) => !scan.writes.has(file))).toEqual([]);
+    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
   });
 
-  it('the detector sees each write form', () => {
-    const writes = (code: string) => fsWrites(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
-    expect(writes("import fs from 'fs/promises'; fs.writeFile(a, b);")).toHaveLength(1);
-    expect(writes("import * as fs from 'fs'; fs.promises.rm(a); fs.mkdirSync(a);")).toHaveLength(2);
-    expect(writes("import { promises as p } from 'fs'; p.rename(a, b);")).toHaveLength(1);
-    expect(writes("import { writeFile as w, readFile } from 'node:fs/promises'; w(a, b); readFile(a);")).toHaveLength(1);
-    expect(writes("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a); fs.readlink(a);")).toEqual([]);
+  it('no module re-exports fs', () => {
+    expect([...scan.reexporters].map(rel)).toEqual([]);
   });
 
-  it('the detector sees each way of loading fs', () => {
-    const modules = (code: string) => fsBindings(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true)).modules;
-    expect(modules("import fs from 'fs';")).toEqual(['fs']);
-    expect(modules("const fs = require('node:fs');")).toEqual(['node:fs']);
-    expect(modules("const fs = await import('fs/promises');")).toEqual(['fs/promises']);
-    expect(modules("import path from 'path';")).toEqual([]);
+  it.each(AGENT_ONLY)('%s loads no fs module', (file) => {
+    expect(scan.modules.get(file)).toEqual([]);
+  });
+
+  it.each(CONVERTED_WITH_READS)('%s makes no fs write and is on no write list', (file) => {
+    expect(scan.modules.has(file)).toBe(true);
+    expect(scan.writes.get(file) ?? []).toEqual([]);
+  });
+});
+
+describe('the scanner', () => {
+  const writesIn = (code: string) => fsWrites(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+
+  it.each([
+    ['a default import', "import fs from 'fs/promises'; fs.writeFile(a, b);"],
+    ['a namespace import and promises', "import * as fs from 'fs'; fs.promises.rm(a);"],
+    ['a sync call', "import fs from 'fs'; fs.mkdirSync(a);"],
+    ['promises as a named import', "import { promises as p } from 'fs'; p.rename(a, b);"],
+    ['an aliased named import', "import { writeFile as w } from 'node:fs/promises'; w(a, b);"],
+    // the reviewer's four M1 forms
+    ['M1 (1) mkdtemp', "import fs from 'fs/promises'; await fs.mkdtemp('/home/x/.claude/tmp-');"],
+    ['M1 (2) a require binding', "const fsx = require('fs'); fsx.writeFileSync(a, b);"],
+    ['M1 (3) destructured from fs', "import fs from 'fs/promises'; const { writeFile } = fs; await writeFile(a, b);"],
+    ['M1 (4) an alias of a member', "import fs from 'fs/promises'; const w = fs.writeFile; await w(a, b);"],
+    ['destructured from require', "const { appendFileSync } = require('node:fs'); appendFileSync(a, b);"],
+    ['promises destructured from require', "const { promises: p } = require('fs'); p.unlink(a);"],
+    ['a dynamic import', "const fs = await import('fs/promises'); await fs.cp(a, b);"],
+    ['require used in place', "require('fs').symlinkSync(a, b);"],
+    ['an alias of an alias', "import fs from 'fs'; const p = fs.promises; const q = p; q.link(a, b);"],
+    ['an element access', "import fs from 'fs'; fs['truncateSync'](a);"],
+    ['a computed member', "import fs from 'fs'; fs[name](a);"],
+    ['a member passed as a value', "import fs from 'fs/promises'; await Promise.all(files.map(fs.unlink));"],
+    ['call through .call', "import fs from 'fs'; fs.chmodSync.call(null, a, 0o600);"],
+    ['open with a write flag', "import fs from 'fs/promises'; await fs.open(a, 'w');"],
+    ['openSync with O_CREAT', "import fs from 'fs'; fs.openSync(a, fs.constants.O_WRONLY | fs.constants.O_CREAT);"],
+    ['open with an unknown flag', "import fs from 'fs'; fs.openSync(a, flags);"],
+    ['a write stream', "import { createWriteStream } from 'fs'; createWriteStream(a);"],
+  ])('sees %s', (_why, code) => {
+    expect(writesIn(code).length).toBeGreaterThan(0);
+  });
+
+  it('every write call of the callback, sync and promises forms is a write', () => {
+    for (const name of ['mkdtemp', 'copyFile', 'cp', 'rename', 'link', 'symlink', 'truncate', 'appendFile', 'createWriteStream',
+      'chmod', 'chown', 'lchown', 'utimes', 'lutimes', 'rm', 'rmdir', 'unlink', 'writeFile', 'mkdir']) {
+      for (const call of name === 'createWriteStream' ? [name] : [name, `${name}Sync`]) {
+        expect(writesIn(`import fs from 'fs'; fs.${call}(a);`), call).toHaveLength(1);
+      }
+      if (name !== 'createWriteStream') expect(writesIn(`import fs from 'fs/promises'; fs.${name}(a);`), name).toHaveLength(1);
+    }
+  });
+
+  it('a read is no write', () => {
+    expect(writesIn("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a); fs.readlink(a); fs.open(a); fs.open(a, 'r');")).toEqual([]);
+    expect(writesIn("import fs from 'fs'; fs.openSync(a, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);")).toEqual([]);
+    expect(writesIn("import path from 'path'; const writeFile = (x) => x; writeFile(a);")).toEqual([]);
+  });
+
+  it('sees a local module that re-exports fs, and the writes of a module that imports it', () => {
+    const forms = [
+      "export { default } from 'fs';",
+      "export * from 'fs/promises';",
+      "import fs from 'fs'; export default fs;",
+      "import fs from 'fs'; export { fs };",
+      "import fs from 'fs'; export const disk = fs.promises;",
+      "import { writeFile } from 'fs/promises'; export { writeFile as put };",
+    ];
+    for (const code of forms) {
+      const sf = ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true);
+      expect(reexportsFs(sf, fsBindings(sf)), code).toBe(true);
+    }
+    const importer = ts.createSourceFile('y.ts', "import disk from '@/lib/disk'; disk.writeFileSync(a, b);", ts.ScriptTarget.Latest, true);
+    expect(fsWrites(importer, fsBindings(importer, (spec) => spec === '@/lib/disk'))).toHaveLength(1);
+    const plain = ts.createSourceFile('z.ts', "import fs from 'fs'; export const read = () => fs.readFileSync(a);", ts.ScriptTarget.Latest, true);
+    expect(reexportsFs(plain, fsBindings(plain))).toBe(false);
   });
 });
