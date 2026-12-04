@@ -6,6 +6,7 @@ import { DiffView, DiffModeEnum, getLang } from '@git-diff-view/react';
 import { parseMultiFileDiff, getDisplayName, buildFileDiffString, type IGitDiffFile } from '@/lib/parse-git-diff';
 import {
   errorCodeOf,
+  fileCardKey,
   fileContentQuery,
   fileContentView,
   type IFileContentAnswer,
@@ -24,8 +25,9 @@ interface IDiffFileListProps {
   oldRef?: string;
   newRef?: string;
   /**
-   * Reads the diff again: the action for a file that is not in its worktree or ref now (the card reads its files again
-   * too, since a diff that reads the same keeps the card). Absent: no such button.
+   * Reads the diff again: the action for a file that is not in its worktree or ref now, or that changed after the diff.
+   * The card does not ask again itself: a new diff that names other blobs or counts is a new card (fileCardKey), which
+   * asks once; a diff that reads the same keeps the card and its answer (#222 r1 (3)). Absent: no such button.
    */
   onRefreshDiff?: () => void;
 }
@@ -92,10 +94,9 @@ const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = '
       </div>
 
       {files.map((f) => {
-        const fingerprint = `${f.source.hunks.length}:${f.source.additions}:${f.source.deletions}`;
         return (
           <FileDiffCard
-            key={`${f.key}@${fingerprint}`}
+            key={fileCardKey(f.key, f.source)}
             file={f.source}
             displayName={f.displayName}
             isCollapsed={collapsed.has(f.key)}
@@ -199,7 +200,8 @@ const FileDiffCard = ({
   const [fetched, setFetched] = useState(false);
   const content = view?.content ?? null;
 
-  // Each side's path and the blob id the diff named for it (later_diff_blob_ids); a string, so the effect sees a change.
+  // Each side's path and the blob id the diff named for it (later_diff_blob_ids). The ids are part of the card's key
+  // (fileCardKey), so a diff that names other blobs is a new card, and this card asks once.
   const query = fileContentQuery(file, sessionName, oldRef, newRef)?.toString() ?? null;
 
   useEffect(() => {
@@ -266,7 +268,7 @@ const FileDiffCard = ({
           note={view.note}
           action={view.action}
           onRetry={() => { setView(null); setFetched(false); }}
-          onRefreshDiff={onRefreshDiff && (() => { setView(null); setFetched(false); onRefreshDiff(); })}
+          onRefreshDiff={onRefreshDiff}
         />
       )}
       {!isCollapsed && (

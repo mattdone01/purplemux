@@ -138,6 +138,40 @@ const precheck = (frame: Record<string, unknown>): void => {
   }
 };
 
+/** The request frame of one exec call, as the runner reads it (stdin bytes go as base64). */
+export const execFrameOf = (request: IAgentExecRequest): Record<string, unknown> => {
+  const input = request.input === undefined ? {} : Buffer.isBuffer(request.input)
+    ? { inputB64: request.input.toString('base64') }
+    : { input: request.input };
+  return {
+    t: 'req',
+    op: 'exec',
+    file: request.file,
+    args: [...request.args],
+    ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+    ...(request.envBase === undefined ? {} : { envBase: request.envBase }),
+    ...(request.env === undefined ? {} : { env: request.env }),
+    ...input,
+    timeoutMs: request.timeoutMs,
+    maxBuffer: request.maxBuffer,
+    encoding: request.encoding === 'buffer' ? 'buffer' : 'utf-8',
+  };
+};
+
+/**
+ * Whether an exec call fits one runner frame (the same check the runner side makes before it sends one). A caller whose
+ * stdin can be large asks first, so a call that would be refused with E2BIG in service-user mode is never made, on
+ * either side.
+ */
+export const execRequestFits = (request: IAgentExecRequest): boolean => {
+  try {
+    precheck({ ...execFrameOf(request), id: Number.MAX_SAFE_INTEGER });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const checkSize = (cols: number, rows: number): void => precheck({ t: 'resize', s: 1, cols, rows });
 const checkSignal = (signal: string): void => precheck({ t: 'kill', s: 1, signal });
 
@@ -318,22 +352,7 @@ export class RunnerConnection {
 
   exec(request: IAgentExecRequest): Promise<IAgentExecResult> {
     const encoding = request.encoding === 'buffer' ? 'buffer' : 'utf-8';
-    const input = request.input === undefined ? {} : Buffer.isBuffer(request.input)
-      ? { inputB64: request.input.toString('base64') }
-      : { input: request.input };
-    const frame: Record<string, unknown> = {
-      t: 'req',
-      op: 'exec',
-      file: request.file,
-      args: [...request.args],
-      ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-      ...(request.envBase === undefined ? {} : { envBase: request.envBase }),
-      ...(request.env === undefined ? {} : { env: request.env }),
-      ...input,
-      timeoutMs: request.timeoutMs,
-      maxBuffer: request.maxBuffer,
-      encoding,
-    };
+    const frame = execFrameOf(request);
     const limit = encoding === 'buffer' ? request.maxBuffer : request.maxBuffer * 3;
     return this.submit(frame, { kind: 'exec', limit, encoding }, request.timeoutMs + this.timings.answerGraceMs) as Promise<IAgentExecResult>;
   }

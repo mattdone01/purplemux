@@ -5,6 +5,7 @@ import type { IGitDiffFile } from '@/lib/parse-git-diff';
 import {
   errorCodeOf,
   FILE_CONTENT_MAX_BYTES,
+  fileCardKey,
   fileContentQuery,
   fileContentView,
   type IFileContentAnswer,
@@ -192,5 +193,33 @@ describe('fileContentQuery: the request for one file of the diff (later_diff_blo
 
   it('no path on either side: no request', () => {
     expect(fileContentQuery({ ...FILE, oldName: '/dev/null', newName: '/dev/null' }, 's', 'HEAD', 'WORKTREE')).toBeNull();
+  });
+});
+
+// #222 r1 (3): a card is one file of one diff, its ids included: a new diff with new ids is a new card, which reads its
+// files once; a diff that reads the same keeps the card and its answer.
+describe('fileCardKey: the identity of one file card', () => {
+  const FILE: IGitDiffFile = {
+    oldName: 'a.txt', newName: 'a.txt', oldHeaderLine: '', newHeaderLine: '', hunks: ['@@ -1 +1 @@'], additions: 1, deletions: 1,
+    isBinary: false, isNew: false, isDeleted: false, isRenamed: false, oldBlob: '1'.repeat(40), newBlob: '2'.repeat(40),
+  };
+  const key = (file: Partial<IGitDiffFile>) => fileCardKey('a.txt#0', { ...FILE, ...file });
+
+  it('the same file of the same diff: the same key', () => {
+    expect(key({})).toBe(key({}));
+  });
+
+  it.each<[string, Partial<IGitDiffFile>]>([
+    ['a new worktree id (an edit that keeps the counts)', { newBlob: '3'.repeat(40) }],
+    ['a new old id (a commit that keeps the counts)', { oldBlob: '3'.repeat(40) }],
+    ['ids where there were none', { oldBlob: null, newBlob: null }],
+    ['other counts', { additions: 2 }],
+    ['another hunk count', { hunks: ['@@ -1 +1 @@', '@@ -5 +5 @@'] }],
+  ])('%s: another key', (_name, change) => {
+    expect(key(change)).not.toBe(key({}));
+  });
+
+  it('the list key is part of it', () => {
+    expect(fileCardKey('b.txt#1', FILE)).not.toBe(fileCardKey('a.txt#0', FILE));
   });
 });

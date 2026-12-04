@@ -58,6 +58,18 @@ describe('parseMultiFileDiff: the blob ids of the index line', () => {
     expect(one(line)).toEqual({ oldBlob: null, newBlob: null });
   });
 
+  // #222 r1 (5): a submodule's ids are commits of another repo, never blobs of this one.
+  it.each([
+    ['a changed submodule', [`index ${SHA1_OLD}..${SHA1_NEW} 160000`]],
+    ['an added submodule', ['new file mode 160000', `index ${ZERO}..${SHA1_NEW}`]],
+    ['a deleted submodule', ['deleted file mode 160000', `index ${SHA1_OLD}..${ZERO}`]],
+    ['a file that became a submodule', ['old mode 100644', 'new mode 160000', `index ${SHA1_OLD}..${SHA1_NEW}`]],
+  ])('%s: no ids', (_name, header) => {
+    const diff = ['diff --git a/m b/m', ...header, '--- a/m', '+++ b/m', '@@ -1 +1 @@', '-Subproject commit 1', '+Subproject commit 2', ''].join('\n');
+    const [file] = parseMultiFileDiff(diff);
+    expect([file.oldBlob, file.newBlob]).toEqual([null, null]);
+  });
+
   it('no index line: no ids', () => {
     expect(one(null)).toEqual({ oldBlob: null, newBlob: null });
   });

@@ -181,6 +181,15 @@ export const fileContentQuery = (
   return params;
 };
 
+/**
+ * The identity of one file card (#222 r1 (3)): the list's key, the hunk and line counts, and the blob ids the diff named. A
+ * new diff that changes any of them is a new card, which reads its whole files once; a diff that reads the same keeps the
+ * card and its answer. An edit or a commit that keeps the counts changes an id, so the card never keeps an answer about
+ * blobs the diff no longer names.
+ */
+export const fileCardKey = (listKey: string, file: Pick<IGitDiffFile, 'hunks' | 'additions' | 'deletions' | 'oldBlob' | 'newBlob'>): string =>
+  `${listKey}@${file.hunks.length}:${file.additions}:${file.deletions}@${file.oldBlob ?? '-'}..${file.newBlob ?? '-'}`;
+
 /** The `code` of a refused or failed request's body, or null (a body that does not parse, or one with no code). */
 export const errorCodeOf = (body: unknown): string | null =>
   typeof body === 'object' && body !== null && Object.hasOwn(body, 'code') && typeof (body as { code: unknown }).code === 'string'
