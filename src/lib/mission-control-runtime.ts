@@ -17,7 +17,7 @@ import { isReceiptNotice } from '@/lib/mission-receipt-watchdog';
 import type { IMissionReceiverView } from '@/lib/mission-receipts';
 import { reportMissionReceiverEvent } from '@/lib/mission-receiver-events';
 import { readReceiverView } from '@/lib/mission-receivers';
-import { backOffRemoteHost, getAllPanesInfo, remoteHostBackedOff } from '@/lib/tmux';
+import { backOffRemoteHost, getAllPanesInfo, paneUnread, remoteHostBackedOff } from '@/lib/tmux';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
 import { getWorkspaces } from '@/lib/workspace-store';
@@ -261,7 +261,7 @@ const inspectLiveTab = async (workspaceId: string, tabId: string): Promise<ILive
   return observed !== null && 'tab' in observed ? observed : null;
 };
 
-/** The tab's live agent, null when it is not live, or `{ unknown }` when a remote host cannot tell (ADR-0049 §6). */
+/** The tab's live agent, null when it is not live, or `{ unknown }` when a host cannot tell (ADR-0049 §6, S5d r1 gate). */
 const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab | { unknown: string } | null> => {
   const found = await findTab(workspaceId, tabId);
   if (!found || !isAgentPanelType(found.tab.panelType)) return null;
@@ -279,6 +279,8 @@ const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab 
     if (proof !== 'present') return proof;
   } else {
     const panes = await getAllPanesInfo();
+    // This host's pane list is unknown (S5d r1 gate): cannot tell, never "not live".
+    if (paneUnread(panes, found.tab)) return { unknown: 'this host\'s pane list is unknown (the agent side did not answer)' };
     const pane = panes.get(found.tab.sessionName);
     if (!pane?.pid) return null;
     if (!processMatchesPanelType(found.tab.panelType, pane.command)) return null;
@@ -334,14 +336,19 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
     const latestProgressAt = latestMeaningfulStandupAt(standups);
     const layoutReadable = layout !== null;
     const tabs = layout ? collectAllTabs(layout.root).filter((tab) => isAgentPanelType(tab.panelType)) : [];
+    // A local agent whose pane this scan could not read (S5d r1 gate): its liveness is unknown, so the workspace's
+    // activity is too, never "dormant".
+    const panesUnread = tabs.some((tab) => !tab.host && paneUnread(panes, tab));
 
     const agents = await Promise.all(tabs.map(async (tab): Promise<IMissionAgentObservation> => {
       const provider = getProviderByPanelType(tab.panelType);
       const status = statuses[tab.id];
       const pane = panes.get(tab.sessionName);
-      let alive = false;
+      let alive: boolean | null = false;
       // A remote tab: the poll's rule over this scan, no ssh of discovery's own (ADR-0049 §6); preflight proves it fresh.
       if (tab.host) alive = tab.panelType === 'claude-code' && await getStatusManager().remoteAgentAlive(tab, pane).catch(() => false);
+      // A local pane this scan could not read: unknown, never "offline" (#157 r1).
+      else if (paneUnread(panes, tab)) alive = null;
       else if (provider && pane?.pid && processMatchesPanelType(tab.panelType, pane.command)) {
         const childPids = await getChildPids(pane.pid).catch(() => []);
         alive = await provider.isAgentRunning(pane.pid, childPids).catch(() => false);
@@ -366,15 +373,15 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       };
     }));
 
-    const hasBusyAgent = agents.some((agent) => agent.alive && agent.cliState === 'busy');
-    const hasWaitingAgent = agents.some((agent) => agent.alive && agent.cliState === 'needs-input');
+    const hasBusyAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'busy');
+    const hasWaitingAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'needs-input');
     const standupIsRecent = !!latestStandup
       && isSubstantiveStandup(latestStandup)
       && latestProgressAt !== null
       && now - latestProgressAt <= RECENT_STANDUP_MS;
     const standupWait = standupIsRecent
       && (latestStandup.state === 'blocked' || latestStandup.state === 'awaiting-human');
-    const activity: TMissionActivity = !layoutReadable
+    const activity: TMissionActivity = !layoutReadable || panesUnread
       ? 'unknown'
       : hasBusyAgent
         ? 'active'
@@ -382,7 +389,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
           ? 'waiting'
           : 'dormant';
     const lastActivityAt = maxTimestamp(agents.map((agent) => agent.lastActivityAt));
-    const stale = agents.some((agent) => agent.alive
+    const stale = agents.some((agent) => agent.alive === true
       && agent.cliState === 'busy'
       && agent.lastActivityAt !== null
       && now - agent.lastActivityAt > STALE_BUSY_MS);
@@ -390,11 +397,11 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       source: 'harness',
       sourceId: `workspace:${workspace.id}`,
       observedAt: now,
-      confidence: layoutReadable ? 'confirmed' : 'unknown',
+      confidence: layoutReadable && !panesUnread ? 'confirmed' : 'unknown',
     };
 
     const verifiedLiveIdentities = agents.flatMap((agent): Array<Omit<IMissionBinding, 'generation'>> => {
-      if (!agent.alive || !agent.sessionId || agent.providerId === 'unknown') return [];
+      if (agent.alive !== true || !agent.sessionId || agent.providerId === 'unknown') return [];
       const tab = tabs.find((candidate) => candidate.id === agent.tabId);
       const provider = getProviderByPanelType(tab?.panelType);
       const status = statuses[agent.tabId];
