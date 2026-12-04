@@ -6,7 +6,6 @@ import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
 import { sessionClientOfSocket } from '@/lib/session-client';
-import { buildShellEnv } from '@/lib/shell-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
 import { createLogger } from '@/lib/logger';
@@ -96,8 +95,8 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
       name: 'xterm-256color',
       cols,
       rows,
-      cwd: PRISTINE_ENV.HOME || '/',
-      env: { ...buildShellEnv(), SHELL: shell },
+      envBase: 'shell',
+      env: { SHELL: shell },
     });
   } catch (err) {
     log.error(`pty spawn failed: ${err instanceof Error ? err.message : err}`);

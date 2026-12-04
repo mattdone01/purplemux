@@ -2,7 +2,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import os from 'os';
 import { promisify } from 'util';
 import type { IRuntimePreflightResult } from '@/types/preflight';
-import { buildShellEnv, defaultShell as resolveDefaultShell } from '@/lib/shell-env';
+import { defaultShell as resolveDefaultShell } from '@/lib/shell-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { claudeProvider } from '@/lib/providers/claude';
 import { runCodexPreflight, invalidateCodexPreflight } from '@/lib/providers/codex/preflight';
@@ -22,8 +22,8 @@ const resolveShellPathAsync = async (): Promise<string> => {
   try {
     const { stdout } = await execFile(shell, ['-ilc', 'echo -n "$PATH"'], {
       timeout: CMD_TIMEOUT,
+      envBase: 'shell',
       env: {
-        ...buildShellEnv(),
         SHELL: shell,
         DISABLE_AUTO_UPDATE: 'true',
         ZSH_TMUX_AUTOSTARTED: 'true',
@@ -71,7 +71,7 @@ const checkTool = async (
 ): Promise<IToolStatus> => {
   try {
     const resolvedPath = await getShellPath();
-    const { stdout } = await execFile(cmd, args, { timeout: CMD_TIMEOUT, env: { ...process.env, PATH: resolvedPath } });
+    const { stdout } = await execFile(cmd, args, { timeout: CMD_TIMEOUT, env: { PATH: resolvedPath } });
     return { installed: true, version: parseVersion(stdout) };
   } catch {
     return { installed: false, version: null };

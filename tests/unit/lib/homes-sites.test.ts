@@ -111,9 +111,6 @@ const HOMEDIR_ALLOWED: Record<string, number> = {
   'src/lib/homes.ts': 1,
   // The text of codex-launcher.js, which runs as the agent: its home is the agent home.
   'src/lib/providers/codex/index.ts': 1,
-  // The HOME a validator command gets in its environment, not a path the server opens: S5c makes it the agent side's
-  // own (envBase only), with the other env sites.
-  'src/lib/worker-event-validators.ts': 1,
 };
 
 const walk = (dir: string): string[] =>

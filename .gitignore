@@ -60,3 +60,6 @@ next-env.d.ts
 
 # internal records kept out of the public repo (vel-PMX-PUBLIC)
 docs-local/
+
+# native addons (scripts/build-peercred.cjs)
+/native/*/build

@@ -34,7 +34,7 @@ const exists = async (target: string): Promise<boolean> =>
  * `grok-cli` builds a binary of the same name.
  */
 const probe = async (): Promise<IGrokStatus> => {
-  const env = { ...process.env, PATH: withGrokBin(await getShellPath()) };
+  const env = { PATH: withGrokBin(await getShellPath()) };
 
   let version: string | null = null;
   try {

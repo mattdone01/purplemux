@@ -282,7 +282,7 @@ const callClaudeCli = async (input: string, systemPrompt: string): Promise<strin
       input: `${systemPrompt}\n\n${input}`,
       timeoutMs: 120_000,
       maxBuffer: 1024 * 1024,
-      env: { ...process.env, PATH: resolvedPath },
+      env: { PATH: resolvedPath },
     });
     return String(stdout).trim();
   } catch (error) {
@@ -314,7 +314,7 @@ const callCodexCli = async (input: string, systemPrompt: string): Promise<string
       ],
       timeoutMs: 120_000,
       maxBuffer: 1024 * 1024,
-      env: { ...process.env, PATH: resolvedPath },
+      env: { PATH: resolvedPath },
     });
     const output = await fs.readFile(outputPath, 'utf-8').catch(() => String(stdout));
     return output.trim();
