@@ -973,7 +973,12 @@ const parsePanes = (stdout: string, host?: string): Map<string, IPaneInfo> => {
   return result;
 };
 
-const localPanes = async (): Promise<Map<string, IPaneInfo>> => {
+/**
+ * This host's panes; null when the list is unknown (S5d r1 gate): no agent side took the call, or, through the runner,
+ * a failure that is not tmux's own word that there is no server (a timeout, a full runner connection). The local side
+ * keeps its answer: an empty map on any failure.
+ */
+const localPanes = async (): Promise<Map<string, IPaneInfo> | null> => {
   try {
     const { stdout } = await execFile(
       'tmux',
@@ -981,7 +986,9 @@ const localPanes = async (): Promise<Map<string, IPaneInfo>> => {
       { timeout: CMD_TIMEOUT },
     );
     return parsePanes(stdout);
-  } catch {
+  } catch (err) {
+    if (isAgentSideDown(err)) return null;
+    if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? new Map() : null;
     return new Map();
   }
 };
@@ -1055,18 +1062,31 @@ const remotePanes = async (host: string): Promise<IRemoteScan> => {
  */
 export interface IPaneMap extends Map<string, IPaneInfo> {
   answeredRemoteHosts?: ReadonlySet<string>;
+  /** This host's pane list is unknown (S5d r1 gate): a local session missing from the map is unknown, not gone. */
+  localUnknown?: boolean;
 }
+
+/**
+ * Whether this scan could not read the session's pane: no pane, and its host (this one, or a remote one) did not
+ * answer. A caller keeps the last known pane state for it, and never reads it as gone. Every reader of
+ * `getAllPanesInfo` asks it (tests/unit/lib/pane-scan-sites.test.ts).
+ */
+export const paneUnread = (panes: IPaneMap, tab: { sessionName: string; host?: string | null }): boolean => {
+  if (panes.has(tab.sessionName)) return false;
+  return tab.host ? !panes.answeredRemoteHosts?.has(tab.host) : panes.localUnknown === true;
+};
 
 export const getAllPanesInfo = async (): Promise<IPaneMap> => {
   // Only hosts that own a tab are asked: a registered host with none costs nothing.
   const hosts = await remoteHostsInUse().catch(() => knownRemoteHosts());
-  const [local, ...remote] = await Promise.all([localPanes(), ...hosts.map(remotePanes)]);
+  const [listed, ...remote] = await Promise.all([localPanes(), ...hosts.map(remotePanes)]);
+  const local = listed ?? new Map<string, IPaneInfo>();
   const answered = new Set<string>();
   remote.forEach((scan, i) => {
     if (scan.answered) answered.add(hosts[i]);
     for (const [session, info] of scan.panes) if (!local.has(session)) local.set(session, info);
   });
-  return Object.assign(local, { answeredRemoteHosts: answered });
+  return Object.assign(local, { answeredRemoteHosts: answered, ...(listed === null ? { localUnknown: true } : {}) });
 };
 
 export const SAFE_SHELLS = new Set(['bash', 'zsh', 'fish', 'sh', 'dash']);

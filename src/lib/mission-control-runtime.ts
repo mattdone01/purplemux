@@ -17,7 +17,7 @@ import { isReceiptNotice } from '@/lib/mission-receipt-watchdog';
 import type { IMissionReceiverView } from '@/lib/mission-receipts';
 import { reportMissionReceiverEvent } from '@/lib/mission-receiver-events';
 import { readReceiverView } from '@/lib/mission-receivers';
-import { backOffRemoteHost, getAllPanesInfo, remoteHostBackedOff } from '@/lib/tmux';
+import { backOffRemoteHost, getAllPanesInfo, paneUnread, remoteHostBackedOff } from '@/lib/tmux';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
 import { getWorkspaces } from '@/lib/workspace-store';
@@ -261,7 +261,7 @@ const inspectLiveTab = async (workspaceId: string, tabId: string): Promise<ILive
   return observed !== null && 'tab' in observed ? observed : null;
 };
 
-/** The tab's live agent, null when it is not live, or `{ unknown }` when a remote host cannot tell (ADR-0049 §6). */
+/** The tab's live agent, null when it is not live, or `{ unknown }` when a host cannot tell (ADR-0049 §6, S5d r1 gate). */
 const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab | { unknown: string } | null> => {
   const found = await findTab(workspaceId, tabId);
   if (!found || !isAgentPanelType(found.tab.panelType)) return null;
@@ -279,6 +279,8 @@ const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab 
     if (proof !== 'present') return proof;
   } else {
     const panes = await getAllPanesInfo();
+    // This host's pane list is unknown (S5d r1 gate): cannot tell, never "not live".
+    if (paneUnread(panes, found.tab)) return { unknown: 'this host\'s pane list is unknown (the agent side did not answer)' };
     const pane = panes.get(found.tab.sessionName);
     if (!pane?.pid) return null;
     if (!processMatchesPanelType(found.tab.panelType, pane.command)) return null;
@@ -334,6 +336,9 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
     const latestProgressAt = latestMeaningfulStandupAt(standups);
     const layoutReadable = layout !== null;
     const tabs = layout ? collectAllTabs(layout.root).filter((tab) => isAgentPanelType(tab.panelType)) : [];
+    // A local agent whose pane this scan could not read (S5d r1 gate): its liveness is unknown, so the workspace's
+    // activity is too, never "dormant".
+    const panesUnread = tabs.some((tab) => !tab.host && paneUnread(panes, tab));
 
     const agents = await Promise.all(tabs.map(async (tab): Promise<IMissionAgentObservation> => {
       const provider = getProviderByPanelType(tab.panelType);
@@ -374,7 +379,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       && now - latestProgressAt <= RECENT_STANDUP_MS;
     const standupWait = standupIsRecent
       && (latestStandup.state === 'blocked' || latestStandup.state === 'awaiting-human');
-    const activity: TMissionActivity = !layoutReadable
+    const activity: TMissionActivity = !layoutReadable || panesUnread
       ? 'unknown'
       : hasBusyAgent
         ? 'active'
@@ -390,7 +395,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       source: 'harness',
       sourceId: `workspace:${workspace.id}`,
       observedAt: now,
-      confidence: layoutReadable ? 'confirmed' : 'unknown',
+      confidence: layoutReadable && !panesUnread ? 'confirmed' : 'unknown',
     };
 
     const verifiedLiveIdentities = agents.flatMap((agent): Array<Omit<IMissionBinding, 'generation'>> => {

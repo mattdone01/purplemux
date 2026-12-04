@@ -6,7 +6,7 @@ import { readLayoutFile, resolveLayoutFile, collectAllTabs, updateTabCliStatus, 
 import { HOOK_REPLAY_WINDOW_MS, HOOK_SPOOL_DIR, type IHookSpoolDrainResult } from '@/lib/hook-spool';
 import { HookFloorStore } from '@/lib/hook-floors';
 import { onTabClosed, onTabClosing, onTabRestart, RESTART_WINDOW_MS, type ITabRestartEvent } from '@/lib/tab-lifecycle';
-import { captureRemotePanes, capturePaneContent, getAllPanesInfo, getListeningPorts, SAFE_SHELLS, getPaneTitle, getSessionCwd, getSessionPanePid, observeRemoteProviderProcess } from '@/lib/tmux';
+import { captureRemotePanes, capturePaneContent, getAllPanesInfo, getListeningPorts, paneUnread as paneUnreadIn, SAFE_SHELLS, getPaneTitle, getSessionCwd, getSessionPanePid, observeRemoteProviderProcess } from '@/lib/tmux';
 import { RemotePaneCaptures } from '@/lib/remote-pane-captures';
 import { sessionHostOf } from '@/lib/session-host';
 import { RemoteProofScheduler, type IRemoteProofRequest, type TRemoteProofWant } from '@/lib/remote-proof-scheduler';
@@ -166,6 +166,8 @@ const agentRunningIn = async (
   paneInfo: IPaneInfo | undefined,
   provider: IAgentProvider | null,
   remote: IRemotePaneRead | null = null,
+  /** A local pane the scan could not read (the list is unknown): cannot tell, never "not running" (S5d r1 gate). */
+  localUnread = false,
 ): Promise<boolean | null> => {
   if (!provider) return false;
   if (remote) {
@@ -175,6 +177,7 @@ const agentRunningIn = async (
     if (!want) return false;
     return remote.proof(want);
   }
+  if (!paneInfo && localUnread) return null;
   if (!paneInfo || !paneInfo.pid) return false;
   return provider.isAgentRunning(paneInfo.pid, await getChildPids(paneInfo.pid));
 };
@@ -923,6 +926,8 @@ export class StatusManager {
     for (const tabId of [...this.jsonlWatchers.keys()]) {
       this.stopJsonlWatch(tabId);
     }
+    // A pane this scan could not read keeps the state the last scan showed (S5d r1 gate).
+    const before = new Map(this.tabs);
     this.tabs.clear();
 
     for (const ws of workspaces) {
@@ -937,11 +942,14 @@ export class StatusManager {
         const persisted: TCliState = (tab.cliState as TCliState | undefined) ?? 'idle';
         const cliState: TCliState = restoredCliState(persisted);
 
-        const { terminalStatus, listeningPorts } = provider
-          ? { terminalStatus: 'idle' as const, listeningPorts: [] as number[] }
-          : await this.detectTerminalStatus(paneInfo);
-        const currentProcess = paneInfo?.command;
-        const paneTitle = paneInfo ? `${paneInfo.command}|${paneInfo.path}` : undefined;
+        const kept = paneUnreadIn(panesInfo, tab) ? before.get(tab.id) : undefined;
+        const { terminalStatus, listeningPorts } = kept
+          ? { terminalStatus: kept.terminalStatus ?? 'idle', listeningPorts: kept.listeningPorts ?? [] }
+          : provider
+            ? { terminalStatus: 'idle' as const, listeningPorts: [] as number[] }
+            : await this.detectTerminalStatus(paneInfo);
+        const currentProcess = kept ? kept.currentProcess : paneInfo?.command;
+        const paneTitle = kept ? kept.paneTitle : paneInfo ? `${paneInfo.command}|${paneInfo.path}` : undefined;
         // lastEvent는 메모리 전용이라 재시작 시 유실. persisted needs-input 복원 시
         // 클라 ack가 seq=0과 매칭할 baseline이 필요하므로 합성한다.
         const syntheticLastEvent: ILastEvent | null = cliState === 'needs-input'
@@ -998,8 +1006,9 @@ export class StatusManager {
           answered: !!panes.answeredRemoteHosts?.has(remoteHost),
           proof: (want) => this.remoteProofs.prove({ tabId, host: remoteHost, sessionName: entry.tmuxSession, want, key: remoteProofKey(entry.tmuxSession, paneInfo!, entry.lastResumeOrStartedAt) }),
         }
-      : null);
-    // A remote host not read: the tab stays unknown until a hook or a read pane says (review r3 B1).
+      : null, !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession }));
+    // A host not read (remote, or this one's unknown list): the tab stays unknown until a hook or a read pane says
+    // (review r3 B1, S5d r1 gate).
     if (agentRunning === null) return;
     // Inactive before its host stopped answering (fix 3): an agent still absent is that same exit, nudged once already.
     const wasInactive = this.unreadInactive.has(tabId);
@@ -1469,9 +1478,10 @@ export class StatusManager {
         current();
         if ((this.codexLifecycleEpoch.get(tab.id)?.epoch ?? 0) !== lifecycleEpoch) continue;
         const paneInfo = panesInfo.get(tab.sessionName);
-        // A remote tab whose host this scan did not read keeps what it showed (review r3 B1).
+        // A tab whose host this scan did not read (a remote host, or this host's unknown list) keeps what it showed
+        // (review r3 B1, S5d r1 gate).
         const hostAnswered = !!tab.host && !!panesInfo.answeredRemoteHosts?.has(tab.host);
-        const paneUnread = !!tab.host && !paneInfo && !hostAnswered;
+        const paneUnread = paneUnreadIn(panesInfo, tab);
 
         const { terminalStatus, listeningPorts } = paneUnread && existing
           ? { terminalStatus: existing.terminalStatus ?? 'idle', listeningPorts: existing.listeningPorts ?? [] }
@@ -1613,7 +1623,7 @@ export class StatusManager {
                 if (answer === null) proofRequests.push(req);
                 return answer;
               },
-            } : null);
+            } : null, !host && paneUnread);
             current();
           }
           return agentRunningCache;
