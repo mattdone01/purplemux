@@ -1010,6 +1010,49 @@ describe('drainHookSpool (ADR-0020)', () => {
     expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toHaveLength(1);
   });
 
+  // A file another remover took while the drain held its name: skip that one file, never fail the drain (the lead, for
+  // the spool bound; tests drafted by rcpt-R0).
+  it('a file removed while its replay threw is gone, not bad, and the drain goes on', async () => {
+    const now = Date.now();
+    const removed = await spoolEvent(now - 2_000, claudeStop('tmux-t'), '', 'tmux-t');
+    await spoolEvent(now - 1_000, claudeStop('tmux-u'), '', 'tmux-u');
+    const apply = vi.fn(async (d: IHookDelivery) => {
+      if ((d.body as { session: string }).session !== 'tmux-t') return;
+      await fs.rm(path.join(spoolDir(), removed));
+      throw new Error('boom');
+    });
+    expect(await drain(apply, { now })).toMatchObject({ applied: 1, bad: 0 });
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(await fs.readdir(spoolDir())).toEqual(['bad']);
+    expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toEqual([]);
+    expect(logs.lines.filter((line) => line.msg.startsWith('spooled hook event gone before its move to bad/: replay threw: boom'))).toHaveLength(1);
+  });
+
+  it('a file removed while its replay timed out is gone, not bad; the timeout still counts', async () => {
+    const now = Date.now();
+    const removed = await spoolEvent(now - 2_000, claudeStop('tmux-v'), '', 'tmux-v');
+    let release!: () => void;
+    const apply = vi.fn(async () => {
+      await fs.rm(path.join(spoolDir(), removed));
+      await new Promise<void>((resolve) => { release = resolve; });
+    });
+    expect(await drain(apply, { now, eventTimeoutMs: 30 })).toMatchObject({ applied: 0, timedOut: 1, bad: 0 });
+    expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toEqual([]);
+    release();
+    await waitFor(() => expect(logs.lines.find((line) => line.msg.startsWith(`abandoned replay of ${removed} applied at +`)))
+      .toMatchObject({ fields: { removedFromBad: false } }));
+  });
+
+  it('any other failure of the move to bad/ still fails the drain', async () => {
+    const now = Date.now();
+    await spoolEvent(now - 1_000, claudeStop('tmux-w'), '', 'tmux-w');
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const rename = vi.spyOn(files, 'rename').mockRejectedValueOnce(Object.assign(new Error('EACCES: denied'), { code: 'EACCES' }));
+    await expect(drain(vi.fn(async () => { throw new Error('boom'); }), { now })).rejects.toMatchObject({ code: 'EACCES' });
+    rename.mockRestore();
+  });
+
   it('drops a file past the replay window without dispatching it', async () => {
     const { HOOK_REPLAY_WINDOW_MS } = await import('@/lib/hook-spool');
     const { seen, apply } = collect();

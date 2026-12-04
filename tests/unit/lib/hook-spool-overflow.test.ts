@@ -10,6 +10,7 @@ import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
 import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
 import { HOOK_FLOORS_FILENAME } from '@/lib/hook-floors';
+import { HOOK_SPOOL_DROPPED_FILENAME } from '@/lib/hook-scripts';
 import { drainHookSpool, HOOK_SPOOL_BAD_DIRNAME } from '@/lib/hook-spool';
 
 // S5c-2 review r2 (1): a spool, or its bad/ folder, past the list bound (AGENT_LIST_MAX_ENTRIES) can never be listed,
@@ -141,6 +142,22 @@ describe.each([
     overflow(spool);
     await drainHookSpool(vi.fn(async () => {}), { dir: spool });
     expect(fs.readdirSync(path.dirname(spool))).toEqual(['hook-spool']);
+  });
+
+  it('the hooks\' drop marker counts as dropped events, is logged once and removed, and is never an event', async () => {
+    await setUp();
+    fs.writeFileSync(path.join(spool, HOOK_SPOOL_DROPPED_FILENAME), 'xxxxx');
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    const apply = vi.fn(async () => {});
+    const result = await drainHookSpool(apply, { dir: spool });
+    expect(result).toMatchObject({ applied: 1, dropped: 5, bad: 0, prunedTmp: 0 });
+    expect(fs.existsSync(path.join(spool, HOOK_SPOOL_DROPPED_FILENAME))).toBe(false);
+    expect(fs.readdirSync(path.join(spool, HOOK_SPOOL_BAD_DIRNAME))).toEqual([]);
+    const lines = logs.lines.filter((line) => /dropped 5 events at the spool bound/.test(line.msg));
+    expect(lines).toHaveLength(1);
+    expect(lines[0].fields).toEqual({ dropped: 5 });
+    // The next drain finds no marker and counts nothing.
+    expect((await drainHookSpool(apply, { dir: spool })).dropped).toBe(0);
   });
 
   it('a spool with no floors file resets the same way', async () => {
