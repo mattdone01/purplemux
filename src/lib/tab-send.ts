@@ -67,6 +67,8 @@ export interface ITabSendRequest {
   content: string;
   submit: boolean;
   submitOnly?: boolean;
+  /** One Enter key and nothing else: no paste, no composer submit, and no turn (the Enter after a codex `/quit`). */
+  enterOnly?: boolean;
   literalPaste?: boolean;
   expectedSessionName?: string;
 }
@@ -87,17 +89,19 @@ export const parseSendRequest = (
   if (!tabId || !workspaceId) return { ok: false, error: 'bad-request' };
 
   if (typeof body !== 'object' || body === null) return { ok: false, error: 'bad-request' };
-  const { content, submit, submitOnly, literalPaste, expectedSessionName } = body as { content?: unknown; submit?: unknown; submitOnly?: unknown; literalPaste?: unknown; expectedSessionName?: unknown };
+  const { content, submit, submitOnly, enterOnly, literalPaste, expectedSessionName } = body as { content?: unknown; submit?: unknown; submitOnly?: unknown; enterOnly?: unknown; literalPaste?: unknown; expectedSessionName?: unknown };
 
-  if (typeof content !== 'string' || content.trim() === '' && submitOnly !== true) return { ok: false, error: 'bad-request' };
+  if (typeof content !== 'string' || content.trim() === '' && submitOnly !== true && enterOnly !== true) return { ok: false, error: 'bad-request' };
   if (Buffer.byteLength(content, 'utf-8') > MAX_SEND_CONTENT_BYTES) return { ok: false, error: 'bad-request' };
   if (submit !== undefined && typeof submit !== 'boolean') return { ok: false, error: 'bad-request' };
 
   if (submitOnly !== undefined && typeof submitOnly !== 'boolean' || literalPaste !== undefined && typeof literalPaste !== 'boolean') return { ok: false, error: 'bad-request' };
   if (submitOnly && (content !== '' || submit === false) || literalPaste && submit !== false) return { ok: false, error: 'bad-request' };
+  if (enterOnly !== undefined && typeof enterOnly !== 'boolean') return { ok: false, error: 'bad-request' };
+  if (enterOnly && (content !== '' || submit === false || submitOnly || literalPaste)) return { ok: false, error: 'bad-request' };
   if (expectedSessionName !== undefined && (typeof expectedSessionName !== 'string' || !expectedSessionName)) return { ok: false, error: 'bad-request' };
   return { ok: true, request: { workspaceId, tabId, content, submit: submit ?? true,
-    ...(submitOnly ? { submitOnly: true } : {}), ...(literalPaste ? { literalPaste: true } : {}),
+    ...(submitOnly ? { submitOnly: true } : {}), ...(enterOnly ? { enterOnly: true } : {}), ...(literalPaste ? { literalPaste: true } : {}),
     ...(typeof expectedSessionName === 'string' ? { expectedSessionName } : {}),
   } };
 };
@@ -281,7 +285,7 @@ export const awaitSendReadiness = async (
 export interface ITabSendDeps extends ISendReadinessDeps {
   paste: (sessionName: string, content: string) => Promise<void>;
   pasteWithoutSubmit: (sessionName: string, content: string) => Promise<void>;
-  /** One Enter, nothing else: no paste and no turn (`submitOnly`). */
+  /** One Enter, nothing else: no paste and no turn (`enterOnly`). */
   pressEnter: (sessionName: string) => Promise<void>;
   isContentPendingInComposer: (sessionName: string, content: string) => Promise<boolean>;
 }
@@ -333,7 +337,8 @@ export const performTabSend = async (
   const target = readiness.target;
 
   // An Enter only, as the page sends after a codex `/quit` (#203 r1 (1)): no paste, and no turn that nothing closes.
-  if (request.submitOnly) {
+  // `submitOnly` stays the attachment-only submit of the input bar, which is a turn.
+  if (request.enterOnly) {
     await deps.pressEnter(target.sessionName);
     return { status: 200, body: { status: 'sent', submitted: true, cliState: target.cliState } };
   }

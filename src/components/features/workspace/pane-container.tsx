@@ -913,7 +913,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     title: () => lastTitleRef.current,
     agentRuns: (tabId) => useTabStore.getState().tabs[tabId]?.agentProcess === true,
     send: sendStdin,
-    pressEnter: (intent) => sendWebPrompt(intent, ''),
+    pressEnter: (intent) => sendWebPrompt(intent, '', { enterOnly: true }),
     submit: submitCodexBrowserLaunch,
     showStarting: showAgentStarting,
   }), [readPane, sendStdin, showAgentStarting]);

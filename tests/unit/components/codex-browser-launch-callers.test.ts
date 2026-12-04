@@ -34,7 +34,7 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
       'title: () => lastTitleRef.current,',
       'agentRuns: (tabId) => useTabStore.getState().tabs[tabId]?.agentProcess === true,',
       'send: sendStdin,',
-      "pressEnter: (intent) => sendWebPrompt(intent, ''),",
+      "pressEnter: (intent) => sendWebPrompt(intent, '', { enterOnly: true }),",
       'submit: submitCodexBrowserLaunch,',
     ]) expect(actions).toContain(line);
     expect(between(source, 'const continueCodexBrowserLaunch', ');\n')).toContain('launchCodex(intent, codexActions)');

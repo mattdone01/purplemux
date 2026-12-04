@@ -132,7 +132,7 @@ describe('POST /api/tabs/[tabId]/send', () => {
 
   // #203 r1 (1): the page's Enter after a codex `/quit`. A paste or a turn here would be one that nothing closes.
   it('an Enter only: one Enter key, no paste, no turn', async () => {
-    const response = await call({ content: '', submit: true, submitOnly: true, expectedSessionName: SESSION_NAME });
+    const response = await call({ content: '', submit: true, enterOnly: true, expectedSessionName: SESSION_NAME });
     expect(response.statusCode).toBe(200);
     expect(response.body).toEqual({ status: 'sent', submitted: true, cliState: 'idle' });
     expect(tmux.sendRawKeys.mock.calls).toEqual([[SESSION_NAME, 'Enter']]);
@@ -144,9 +144,29 @@ describe('POST /api/tabs/[tabId]/send', () => {
   });
 
   it('an Enter only for a session the tab no longer has: refused, and nothing is sent', async () => {
-    const response = await call({ content: '', submit: true, submitOnly: true, expectedSessionName: 'pmux-other' });
+    const response = await call({ content: '', submit: true, enterOnly: true, expectedSessionName: 'pmux-other' });
     expect(response.statusCode).toBe(404);
     expect(tmux.sendRawKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['with text', { content: 'x', enterOnly: true }],
+    ['with no submit', { content: '', submit: false, enterOnly: true }],
+    ['with submitOnly', { content: '', submitOnly: true, enterOnly: true }],
+    ['with a literal paste', { content: '', submit: false, literalPaste: true, enterOnly: true }],
+    ['not a boolean', { content: '', enterOnly: 'yes' }],
+  ])('an Enter only %s is a bad request, and nothing is sent', async (_name, body) => {
+    const response = await call(body);
+    expect(response.statusCode).toBe(400);
+    expect(tmux.sendRawKeys).not.toHaveBeenCalled();
+    expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+  });
+
+  it('an attachment-only submit (submitOnly) stays a submit of the composer, not a bare key', async () => {
+    const response = await call({ content: '', submitOnly: true });
+    expect(response.statusCode).toBe(200);
+    expect(tmux.sendRawKeys).not.toHaveBeenCalled();
+    expect(delivery.deliverPrompt).toHaveBeenCalledWith(SESSION_NAME, '');
   });
 
   it('pastes the content and reports it submitted with the tab state', async () => {
