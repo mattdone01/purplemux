@@ -161,16 +161,19 @@ describe('Mission Control through the inbox (story 12, ruling A′)', () => {
     w.crashAfterNextPaste();
     await expect(w.dispatcher().tick()).rejects.toThrow('process died after the paste');
     expect(w.deliver).toHaveBeenCalledOnce();
-    expect(w.items()[0].state).toBe('queued'); // the delivered write was lost
+    // The delivered write was lost; the claim before the paste was not (later_notice_claim).
+    expect(w.items()[0]).toMatchObject({ state: 'queued', noticeClaimedAt: expect.any(Number) });
     await runtime1.stop(); // the process is gone: its preflight with it
     store1.close();
     w.recover();
 
-    // A fresh process on the same database and inbox. The inbox ticks before Mission Control starts.
+    // A fresh process on the same database and inbox: the inbox's boot pass, then its ticks, before Mission Control
+    // starts. The claimed line may be on the screen, so it is held and never typed again.
     const store2 = new MissionControlStore(w.file);
     const dispatcher2 = w.dispatcher();
+    await dispatcher2.holdClaimed();
     await dispatcher2.tick();
-    expect(w.items()[0]).toMatchObject({ state: 'queued', lastRefusal: 'preflight-unregistered' });
+    expect(w.items()[0]).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:server-stopped', lastRefusal: null });
     const runtime2 = w.runtime(store2);
     await runtime2.tick();
     w.advance(60_000);
@@ -179,8 +182,8 @@ describe('Mission Control through the inbox (story 12, ruling A′)', () => {
     expect(w.deliver).toHaveBeenCalledOnce();
     expect(store2.snapshot().deliveries.find((row) => row.id === accepted.delivery.id))
       .toMatchObject({ state: 'held', lastError: 'server-restarted-during-uncertain-delivery' });
-    // The restarted sync withdrew it: its row is held, no longer waiting on it.
-    expect(w.items()[0]).toMatchObject({ state: 'dropped', droppedReason: 'mission-record-not-waiting' });
+    // Both records say the outcome is not known: the row is held, and so is the item, never dropped as if not typed.
+    expect(w.items()[0]).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:server-stopped' });
     store2.close();
   });
 

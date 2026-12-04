@@ -5202,9 +5202,9 @@ Commands:
                                            Take back the notices still waiting once the deploy is over (announcer
                                            authority); deploy-live.sh does this when it finishes. --no-restart
                                            (refused|quiet-timeout|lease-held|interrupted|failed): the deploy ended
-                                           with no restart, so each tab whose notice was delivered gets one closing
-                                           line with that verdict (once per deploy); --detail is shown by status,
-                                           never typed.
+                                           with no restart, so each tab whose notice was delivered, or may be on its
+                                           screen, gets one closing line with that verdict (once per deploy);
+                                           --detail is shown by status, never typed.
                                            A server that predates it exits 6 routes-absent
   watch pr OWNER/REPO#N --until merged|closed|head-moved|checks-settled [--ttl 24h] [--interval 120] [--label TEXT]
   watch ref OWNER/REPO@REF --until moved   (same options)
