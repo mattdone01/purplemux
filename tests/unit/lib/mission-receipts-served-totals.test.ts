@@ -149,6 +149,28 @@ describe('F1: the owner snapshot serves the orphaned answers per workspace, from
   });
 });
 
+describe('R8c: the fleet totals the owner-chat holder reads (orphanedTotals)', () => {
+  it('count every orphaned answer in the store, equal to the owner snapshot; a live workspace\'s own snapshot counts 0', () => {
+    for (const [workspaceId, count] of Object.entries({ 'ws-gone-a': 3, 'ws-gone-b': 2 })) {
+      for (let index = 0; index < count; index += 1) answer(workspaceId, `item-${workspaceId}-${index}`);
+    }
+    answer('ws-live', 'item-live');
+    const view = listing('ws-live');
+    const fleet = store.orphanedTotals(Date.now(), view);
+    expect(fleet).toEqual({ orphanedTotal: 5, orphanedByWorkspace: [{ workspaceId: 'ws-gone-a', count: 3 }, { workspaceId: 'ws-gone-b', count: 2 }] });
+    expect(fleet).toEqual({ orphanedTotal: ownerSnapshot(view).orphanedTotal, orphanedByWorkspace: ownerSnapshot(view).orphanedByWorkspace });
+    // The CLI snapshot reads one live workspace: before R8c, this 0 was all any caller saw.
+    expect(store.snapshot([], 'ws-live', { receivers: view })).toMatchObject({ orphanedTotal: 0, orphanedByWorkspace: [] });
+  });
+
+  it('a done answer of a deleted workspace is not orphaned; with the listing unknown, none is', () => {
+    done('ws-gone-a', 'item-done');
+    answer('ws-gone-a', 'item-open');
+    expect(store.orphanedTotals(Date.now(), listing('ws-live'))).toEqual({ orphanedTotal: 1, orphanedByWorkspace: [{ workspaceId: 'ws-gone-a', count: 1 }] });
+    expect(store.orphanedTotals(Date.now(), { listed: null, orchestratorOf: () => null, isLive: () => true })).toEqual({ orphanedTotal: 0, orphanedByWorkspace: [] });
+  });
+});
+
 describe('C1: a missing workspaces.json is an unknown read, never "every workspace is gone"', () => {
   const view = async () => {
     vi.resetModules();

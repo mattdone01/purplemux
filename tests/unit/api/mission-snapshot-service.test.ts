@@ -8,8 +8,18 @@ const scope = vi.hoisted(() => ({ value: null as Record<string, unknown> | null 
 vi.mock('@/lib/workspace-token', () => ({ resolveCliScope: () => scope.value }));
 vi.mock('@/lib/cli-utils', () => ({ canAccessWorkspace: async () => true }));
 vi.mock('@/lib/workspace-store', () => ({ getWorkspaceById: async (id: string) => ({ id }) }));
+const role = vi.hoisted(() => ({ holder: null as null | { workspaceId: string; tabId: string } }));
+vi.mock('@/lib/role-holders', () => ({
+  defaultRoleHolderDeps: async () => ({}),
+  resolveRole: async () => (role.holder
+    ? { role: 'owner-chat', status: 'held', source: 's', holder: { ...role.holder, workspaceName: null, tabName: null, live: true } }
+    : { role: 'owner-chat', status: 'unheld', reason: 'unset', detail: 'unset', source: 's', workspaceId: null }),
+}));
 vi.mock('@/lib/mission-control-runtime', () => ({
+  getMissionOrphanedTotals: async () => ({ orphanedTotal: 205, orphanedByWorkspace: [{ workspaceId: 'ws-gone', count: 205 }] }),
   getMissionSnapshot: async () => ({
+    orphanedTotal: 0,
+    orphanedByWorkspace: [],
     items: [{ id: 'i1', binding: { tabId: 'tab-a', sessionId: 'claude-uuid' } }],
     answers: [{ id: 'a1', answeredBy: 'human', mission_answer_auth: { jti: 'j', device: 'phone', address: '100.64.0.1' } }],
   }),
@@ -34,11 +44,14 @@ const read = async () => {
 };
 
 describe('GET /api/cli/mission-control', () => {
-  beforeEach(() => { scope.value = null; });
+  beforeEach(() => { scope.value = null; role.holder = null; });
 
   it('serves a service token the snapshot without sign-in fields, tokens or host paths', async () => {
     scope.value = { type: 'service', name: 'owner-page' };
     expect(await read()).toEqual({ status: 200, body: {
+      orphanedTotal: 0,
+      orphanedByWorkspace: [],
+      orphanedScope: 'workspace',
       items: [{ id: 'i1', binding: { tabId: 'tab-a' } }],
       answers: [{ id: 'a1', answeredBy: 'human', attachments: [{ id: 'f', filename: 'f.png', size: 1, mime: 'image/png', createdAt: 0, url: '/u' }] }],
       humanInboxPolicy: 'normal',
@@ -51,5 +64,13 @@ describe('GET /api/cli/mission-control', () => {
     expect(body.answers[0].mission_answer_auth).toEqual({ jti: 'j', device: 'phone', address: '100.64.0.1' });
     expect(body.answers[0].attachments).toEqual([expect.objectContaining({ path: '/home/x/f.png' })]);
     expect(body.items[0].binding.sessionId).toBe('claude-uuid');
+  });
+
+  it('R8c: the owner-chat holder\'s tab reads the fleet\'s orphaned totals; any other tab reads its workspace\'s', async () => {
+    role.holder = { workspaceId: 'ws-a', tabId: 'tab-chat' };
+    scope.value = { type: 'workspace', workspaceId: 'ws-a', tabId: 'tab-chat', tabVerified: true };
+    expect((await read()).body).toMatchObject({ orphanedTotal: 205, orphanedByWorkspace: [{ workspaceId: 'ws-gone', count: 205 }], orphanedScope: 'fleet' });
+    scope.value = { type: 'workspace', workspaceId: 'ws-a', tabId: 'tab-a', tabVerified: true };
+    expect((await read()).body).toMatchObject({ orphanedTotal: 0, orphanedByWorkspace: [], orphanedScope: 'workspace' });
   });
 });
