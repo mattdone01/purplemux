@@ -51,6 +51,11 @@ export interface IReapResult {
   /** A remote reap only: tmux on the host reported the session gone after the kill. */
   sessionGone?: boolean;
   /**
+   * A remote reap only: the last has-session failed with words that are not tmux's "no server" or "can't find session",
+   * so the session is not known gone (#220 r1 (5)). Every reader takes it as unknown, never as closed.
+   */
+  sessionUnknown?: true;
+  /**
    * later_reap_protected_set: a list the reap needed could not be read. `protected-set`: the server's own processes (its
    * descendants, its ancestors or the tmux server); the reaper signalled nothing, and the close still ends the pane's
    * process group and its session. `targets`: the pane's descendants or the marker scan; what the reap did list was reaped, and

@@ -154,14 +154,17 @@ export const watchSessions = (
 ): ISessionWatcher => {
   let stopped = false;
   let currentPid: number | null = null;
-  let currentSessionId: string | null = null;
+  // A seeded watch knows the hook's session, so a poll after the first one reads only the process (no detection).
+  let currentSessionId: string | null = options?.hookSession?.sessionId ?? null;
   // The caller shows a grok that runs: the last answer given, or at the start the caller's detect or an agent that the
   // client was told starts. A detection that settles that no grok runs is then the end, whatever came between: a hook
   // never takes the end away (later_watch_end_report).
   let showsRunning = options?.callerShowsRunning === true || options?.baseline?.status === 'running';
   // A hook named the session of the grok that runs. Its arguments name only the session it started with, so no
   // detection replaces the hook's session until the watch sees that grok end (a resume, then /new).
-  let hookNamed = false;
+  // A connect that found a running grok seeds the session that its last hook named (later_connect_hook_session): the
+  // watch starts as after that hook, so a poll that reads the arguments' session gives only its process.
+  let hookNamed = options?.hookSession !== undefined;
   // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
   // Polls and hooks in the order they came, and the latest one that named a session or settled that no grok runs: an
@@ -268,7 +271,8 @@ export const watchSessions = (
       const ref = await findGrokSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
       if (stopped || ref === 'unread' || unreadInfo !== unread) return;
-      const info: ISessionInfo = { ...unread, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
+      // The process that this poll found: a caller's ask (lookAgain) can come before the watch knew it.
+      const info: ISessionInfo = { ...unread, pid: currentPid, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info, ask);
       report(info);
@@ -312,6 +316,13 @@ export const watchSessions = (
 
   const pollTimer = setInterval(poll, PID_POLL_INTERVAL);
 
+  // A connect whose lookup failed asks this (#197 r2 ruling 2): the poll's unread branch then looks the session up, one
+  // lookup at a time. A seeded watch never looks its hook's session up otherwise.
+  const lookAgain = (sessionId: string, unread: string) => {
+    if (stopped || sessionId !== currentSessionId || unreadInfo?.sessionId === sessionId) return;
+    unreadInfo = { status: 'running', sessionId, jsonlPath: null, pid: currentPid, startedAt: null, cwd: null, unread };
+  };
+
   if (!options?.skipInitial) {
     asked += 1;
     const ask = asked;
@@ -323,6 +334,7 @@ export const watchSessions = (
   }
 
   return {
+    lookAgain,
     stop: () => {
       stopped = true;
       clearInterval(pollTimer);
