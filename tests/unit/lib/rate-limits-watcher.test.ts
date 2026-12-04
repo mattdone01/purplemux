@@ -2,123 +2,130 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setAgentSide } from '@/lib/agent-side';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import type { IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
+import type { IRateLimitsCache, IRateLimitsData } from '@/types/status';
 
-// S5b2: the rate-limits watch goes through the agent side, with content-free events; a lost or refused watch retries.
+// S5b2-2d: the rate-limit cache is the server's own store, in the server home. The watcher hears each write in the
+// process (onRateLimitsWritten), never through a watch of the file, and reads the cache a previous run wrote once.
 
-const dir = path.join(os.tmpdir(), `rate-limits-watch-${process.pid}`);
-const file = path.join(dir, 'rate-limits.json');
-vi.mock('@/lib/statusline-script', () => ({ RATE_LIMITS_FILE: path.join(os.tmpdir(), `rate-limits-watch-${process.pid}`, 'rate-limits.json') }));
+const mockHome = vi.hoisted(() => ({ value: '' }));
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return { ...actual, default: { ...actual, homedir: () => mockHome.value }, homedir: () => mockHome.value };
+});
+vi.mock('@/lib/logger', () => {
+  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  return { createLogger: () => logger };
+});
 
-const { createRateLimitsWatcher } = await import('@/lib/rate-limits-watcher');
+const claude = (ts: number): IRateLimitsData => ({ ts, five_hour: { used_percentage: 5, resets_at: 1 }, seven_day: null });
+const cacheFile = () => path.join(mockHome.value, '.purplemux', 'rate-limits.json');
 
-interface IArmed { request: IAgentWatchRequest; handlers: IAgentWatchHandlers; closed: boolean; fail?: (e: Error) => void }
-
-const fakeSide = (refuse = false) => {
-  const armed: IArmed[] = [];
-  setAgentSide({
-    ...LOCAL_AGENT_SIDE,
-    watch: (request, handlers) => {
-      const entry: IArmed = { request, handlers, closed: false };
-      armed.push(entry);
-      const ready = refuse ? Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' })) : Promise.resolve();
-      return { ready, close: () => { entry.closed = true; } };
-    },
-  });
-  return armed;
+const load = async () => {
+  vi.resetModules();
+  Reflect.deleteProperty(globalThis, '__ptRateLimitsListeners');
+  Reflect.deleteProperty(globalThis, '__ptRateLimitsWriteQueue');
+  return { cache: await import('@/lib/rate-limits-cache'), watcher: await import('@/lib/rate-limits-watcher') };
 };
 
 beforeEach(async () => {
-  await fs.mkdir(dir, { recursive: true });
-  vi.useFakeTimers();
+  mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-rate-limits-'));
 });
 
 afterEach(async () => {
   vi.useRealTimers();
-  setAgentSide(null);
-  await fs.rm(dir, { recursive: true, force: true });
+  await fs.rm(mockHome.value, { recursive: true, force: true });
 });
 
-describe('createRateLimitsWatcher on the agent side', () => {
-  it('watches the file entry in its directory and re-reads it on a change', async () => {
-    const armed = fakeSide();
+describe('the rate-limit cache is a server store (S5b2-2d)', () => {
+  it('lives under the server home', async () => {
+    const { cache } = await load();
+    expect(cache.RATE_LIMITS_FILE).toBe(cacheFile());
+  });
+
+  it('tells each listener the cache it wrote, after the write; a listener that throws fails no write', async () => {
+    const { cache } = await load();
+    const heard: IRateLimitsCache[] = [];
+    cache.onRateLimitsWritten(() => { throw new Error('listener broke'); });
+    const off = cache.onRateLimitsWritten((written) => heard.push(written));
+    await cache.writeProviderRateLimits('claude', claude(7));
+    expect(heard).toEqual([{ ts: 7, claude: claude(7) }]);
+    expect(JSON.parse(await fs.readFile(cacheFile(), 'utf-8'))).toEqual(heard[0]);
+    off();
+    await cache.writeProviderRateLimits('claude', claude(8));
+    expect(heard).toHaveLength(1);
+  });
+
+  it('tells no listener of a write it did not make (an older codex entry)', async () => {
+    const { cache } = await load();
+    await cache.writeProviderRateLimits('codex', { ts: 9, five_hour: null, seven_day: null });
+    const heard = vi.fn();
+    cache.onRateLimitsWritten(heard);
+    expect(await cache.writeProviderRateLimitsIfNewer('codex', { ts: 8, five_hour: null, seven_day: null })).toBe(false);
+    expect(heard).not.toHaveBeenCalled();
+  });
+});
+
+describe('createRateLimitsWatcher hears the writes in the process', () => {
+  it('reads the cache a previous run wrote once at start', async () => {
+    await fs.mkdir(path.dirname(cacheFile()), { recursive: true });
+    await fs.writeFile(cacheFile(), JSON.stringify({ ts: 3, claude: claude(3) }));
+    const { watcher } = await load();
     const onChange = vi.fn();
-    const watcher = createRateLimitsWatcher(onChange);
-    watcher.start();
-    expect(armed[0].request).toEqual({ path: dir, kind: 'dir', name: 'rate-limits.json' });
-    await fs.writeFile(file, JSON.stringify({ ts: 7 }));
-    armed[0].handlers.onChange();
+    const w = watcher.createRateLimitsWatcher(onChange);
+    w.start();
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ts: 3, claude: claude(3) }));
+    w.stop();
+  });
+
+  it('calls onChange once per new ts, with the latest cache of a burst, 500 ms after it', async () => {
+    const { cache, watcher } = await load();
+    vi.useFakeTimers();
+    const onChange = vi.fn();
+    const w = watcher.createRateLimitsWatcher(onChange);
+    w.start();
+    await cache.writeProviderRateLimits('claude', claude(10));
+    await cache.writeProviderRateLimits('claude', claude(11));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(onChange).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onChange.mock.calls).toEqual([[{ ts: 11, claude: claude(11) }]]);
+    await cache.writeProviderRateLimits('claude', claude(11));
     await vi.advanceTimersByTimeAsync(500);
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ts: 7 }));
-    watcher.stop();
-    expect(armed[0].closed).toBe(true);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    w.stop();
   });
 
-  it('reads the file once when armed, so a write between the start read and arming is seen (r2 B)', async () => {
-    let arm = () => {};
-    setAgentSide({
-      ...LOCAL_AGENT_SIDE,
-      watch: () => ({ ready: new Promise<void>((resolve) => { arm = resolve; }), close: () => {} }),
-    });
+  it('a start read that answers after a write is heard never broadcasts the older cache', async () => {
+    await fs.mkdir(path.dirname(cacheFile()), { recursive: true });
+    await fs.writeFile(cacheFile(), JSON.stringify({ ts: 50, claude: claude(50) }));
+    const { cache, watcher } = await load();
+    let answer = () => {};
+    const gate = new Promise<void>((resolve) => { answer = resolve; });
+    const real = cache.readRateLimitsFile;
     const onChange = vi.fn();
-    const watcher = createRateLimitsWatcher(onChange);
-    watcher.start();
-    await vi.advanceTimersByTimeAsync(50);
-    await fs.writeFile(file, JSON.stringify({ ts: 9 }));
-    await vi.advanceTimersByTimeAsync(50);
-    expect(onChange).not.toHaveBeenCalled();
-    arm();
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ts: 9 }));
-    watcher.stop();
+    vi.spyOn(cache, 'readRateLimitsFile').mockImplementation(async () => { const read = await real(); await gate; return read; });
+    // A write whose ts is lower than the file's: a provider's own ts can go back. It is still the newer cache.
+    const w = watcher.createRateLimitsWatcher(onChange);
+    w.start();
+    await cache.writeProviderRateLimits('codex', { ts: 40, five_hour: null, seven_day: null });
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+    answer();
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(onChange.mock.calls.map(([data]) => data.ts)).toEqual([40]);
+    w.stop();
   });
 
-  it('a refused watch does not read on its refusal', async () => {
-    fakeSide(true);
+  it('stop ends the subscription and drops a pending change', async () => {
+    const { cache, watcher } = await load();
+    vi.useFakeTimers();
     const onChange = vi.fn();
-    const watcher = createRateLimitsWatcher(onChange);
-    watcher.start();
-    await vi.advanceTimersByTimeAsync(50);
-    await fs.writeFile(file, JSON.stringify({ ts: 11 }));
-    await vi.advanceTimersByTimeAsync(100);
+    const w = watcher.createRateLimitsWatcher(onChange);
+    w.start();
+    await cache.writeProviderRateLimits('claude', claude(20));
+    w.stop();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cache.writeProviderRateLimits('claude', claude(21));
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(onChange).not.toHaveBeenCalled();
-    watcher.stop();
-  });
-
-  it('a lost watch closes and re-arms after 5 s', async () => {
-    const armed = fakeSide();
-    const watcher = createRateLimitsWatcher(() => {});
-    watcher.start();
-    armed[0].handlers.onLost?.();
-    expect(armed[0].closed).toBe(true);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(armed).toHaveLength(2);
-    watcher.stop();
-  });
-
-  it('a refused watch re-arms after 5 s, and stop cancels the pending retry', async () => {
-    const armed = fakeSide(true);
-    const watcher = createRateLimitsWatcher(() => {});
-    watcher.start();
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(armed).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(0);
-    watcher.stop();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(armed).toHaveLength(2);
-  });
-
-  it('a lost event from an old handle after a restart does nothing', async () => {
-    const armed = fakeSide();
-    const watcher = createRateLimitsWatcher(() => {});
-    watcher.start();
-    watcher.stop();
-    watcher.start();
-    armed[0].handlers.onLost?.();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(armed).toHaveLength(2);
-    expect(armed[1].closed).toBe(false);
-    watcher.stop();
   });
 });

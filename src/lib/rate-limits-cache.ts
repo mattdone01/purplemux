@@ -1,10 +1,39 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { RATE_LIMITS_FILE } from '@/lib/statusline-script';
+import { serverHome } from '@/lib/homes';
+import { createLogger } from '@/lib/logger';
 import type { IRateLimitsCache, IRateLimitsData, TRateLimitsProvider } from '@/types/status';
 
-const g = globalThis as unknown as { __ptRateLimitsWriteQueue?: Promise<void> };
+/**
+ * The rate-limit cache: the server's own store (S5b2-2d). Only the server writes it, from the statusline route and the
+ * usage poller; no agent reads it. With no agent user it is the same path as before, in the one home.
+ */
+export const RATE_LIMITS_FILE = path.join(serverHome(), '.purplemux', 'rate-limits.json');
+
+const log = createLogger('rate-limits');
+
+export type TRateLimitsListener = (cache: IRateLimitsCache) => void;
+
+const g = globalThis as unknown as { __ptRateLimitsWriteQueue?: Promise<void>; __ptRateLimitsListeners?: Set<TRateLimitsListener> };
 if (!g.__ptRateLimitsWriteQueue) g.__ptRateLimitsWriteQueue = Promise.resolve();
+// On globalThis: the statusline route (the app's bundle) writes, and the status manager (the server's) listens.
+if (!g.__ptRateLimitsListeners) g.__ptRateLimitsListeners = new Set();
+const listeners = g.__ptRateLimitsListeners;
+
+/** Calls `listener` with each cache this process writes, after the write; returns the unsubscribe. */
+export const onRateLimitsWritten = (listener: TRateLimitsListener): (() => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+
+/** The whole cache as written, with its `ts`; null when there is none yet or it does not parse. */
+export const readRateLimitsFile = async (): Promise<IRateLimitsCache | null> => {
+  try {
+    return JSON.parse(await fs.readFile(RATE_LIMITS_FILE, 'utf-8')) as IRateLimitsCache;
+  } catch {
+    return null;
+  }
+};
 
 interface IWriteResult {
   cache: IRateLimitsCache;
@@ -12,16 +41,11 @@ interface IWriteResult {
 }
 
 export const readRateLimitsCache = async (): Promise<Partial<IRateLimitsCache>> => {
-  try {
-    const raw = await fs.readFile(RATE_LIMITS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<IRateLimitsCache>;
-    return {
-      ...(parsed.claude ? { claude: parsed.claude } : {}),
-      ...(parsed.codex ? { codex: parsed.codex } : {}),
-    };
-  } catch {
-    return {};
-  }
+  const parsed: Partial<IRateLimitsCache> = (await readRateLimitsFile()) ?? {};
+  return {
+    ...(parsed.claude ? { claude: parsed.claude } : {}),
+    ...(parsed.codex ? { codex: parsed.codex } : {}),
+  };
 };
 
 export const writeProviderRateLimits = async (
@@ -60,6 +84,13 @@ const enqueueProviderRateLimits = async (
     };
     await fs.mkdir(path.dirname(RATE_LIMITS_FILE), { recursive: true });
     await fs.writeFile(RATE_LIMITS_FILE, JSON.stringify(next));
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch (err) {
+        log.warn({ err }, 'rate-limits listener threw');
+      }
+    }
     return { cache: next, written: true };
   };
 

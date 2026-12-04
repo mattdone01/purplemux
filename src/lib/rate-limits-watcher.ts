@@ -1,81 +1,57 @@
-import fsPromises from 'fs/promises';
-import path from 'path';
-import { agentSide } from '@/lib/agent-side';
-import type { IAgentWatch } from '@/lib/agent-side/types';
-import { createLogger } from '@/lib/logger';
-import { RATE_LIMITS_FILE } from '@/lib/statusline-script';
+import { onRateLimitsWritten, readRateLimitsFile } from '@/lib/rate-limits-cache';
 import type { IRateLimitsCache } from '@/types/status';
-
-const log = createLogger('rate-limits');
 
 const DEBOUNCE_MS = 500;
 
 export type TRateLimitsCallback = (data: IRateLimitsCache) => void;
 
+/**
+ * The rate-limit cache's changes, for the status manager's broadcast (S5b2-2d). The cache is the server's own store and
+ * only the server writes it, so the watcher hears each write in the process (`onRateLimitsWritten`), never through a
+ * watch of a file. It reads the cache once at start, and calls `onChange` once per new `ts`, at most every 500 ms.
+ */
 export const createRateLimitsWatcher = (onChange: TRateLimitsCallback) => {
-  let watcher: IAgentWatch | null = null;
+  let unsubscribe: (() => void) | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let pending: IRateLimitsCache | null = null;
   let lastTs = 0;
-  const watchDir = path.dirname(RATE_LIMITS_FILE);
-  const watchFilename = path.basename(RATE_LIMITS_FILE);
 
-  const readAndNotify = async () => {
-    try {
-      const raw = await fsPromises.readFile(RATE_LIMITS_FILE, 'utf-8');
-      const data = JSON.parse(raw) as IRateLimitsCache;
-      if (data.ts && data.ts !== lastTs) {
-        lastTs = data.ts;
-        onChange(data);
-      }
-    } catch {
-      // file not yet created or invalid json
-    }
+  const notify = (data: IRateLimitsCache | null) => {
+    if (!data?.ts || data.ts === lastTs) return;
+    lastTs = data.ts;
+    onChange(data);
   };
 
-  const retry = (why: string) => {
-    log.debug(`${watchDir} ${why}, retrying...`);
-    stop();
-    retryTimer = setTimeout(start, 5_000);
-  };
-
-  // S5b2: the watch goes through the agent side (a runner holds it in service-user mode). An event is content-free;
-  // the handler re-reads the file.
   const start = () => {
-    retryTimer = null;
-    readAndNotify();
-
-    const handle = agentSide().watch({ path: watchDir, kind: 'dir', name: watchFilename }, {
-      onChange: () => {
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(readAndNotify, DEBOUNCE_MS);
-      },
-      onLost: () => {
-        if (watcher === handle) retry('watch error');
-      },
+    if (unsubscribe) return;
+    let heardWrite = false;
+    const subscribed = onRateLimitsWritten((cache) => {
+      heardWrite = true;
+      pending = cache;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        const latest = pending;
+        pending = null;
+        notify(latest);
+      }, DEBOUNCE_MS);
     });
-    watcher = handle;
-    // Read once when armed: a write before arming sends no event (r2 B).
-    handle.ready.then(() => {
-      if (watcher === handle) void readAndNotify();
-    }, () => {
-      if (watcher === handle) retry('not available yet');
+    unsubscribe = subscribed;
+    // The cache a previous run wrote. Once a write is heard, the listener has the newer cache: the read then counts
+    // for nothing (its `ts` may differ and still be older, since a provider's own `ts` can go back).
+    void readRateLimitsFile().then((cache) => {
+      if (unsubscribe === subscribed && !heardWrite) notify(cache);
     });
   };
 
   const stop = () => {
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    if (watcher) {
-      watcher.close();
-      watcher = null;
-    }
+    pending = null;
+    unsubscribe?.();
+    unsubscribe = null;
   };
 
   return { start, stop };

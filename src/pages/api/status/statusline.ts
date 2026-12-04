@@ -1,5 +1,4 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import fs from 'fs/promises';
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import type { IAgentExecError } from '@/lib/agent-side/types';
@@ -13,6 +12,8 @@ import { realpathInside } from '@/lib/confine';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
 import { agentHome } from '@/lib/homes';
+import { agentFileSource } from '@/lib/path-validation';
+import { readTranscript, transcriptText, type TTranscriptRead } from '@/lib/transcript-source';
 
 const log = createLogger('statusline');
 
@@ -66,27 +67,56 @@ export const workspaceProjectDir = async (
 const workspaceDirectories = async (): Promise<string[]> =>
   (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
 
-const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
+export const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
   const projectDir = await workspaceProjectDir(input.workspace?.project_dir, workspaceDirectories);
   const candidates: string[] = [];
   if (projectDir) {
     candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));
     candidates.push(path.join(projectDir, '.claude', 'settings.json'));
   }
-  candidates.push(path.join(agentHome(), '.claude', 'settings.json'));
+  const userSettings = path.join(agentHome(), '.claude', 'settings.json');
+  candidates.push(userSettings);
 
   for (const file of candidates) {
+    const raw = await readSettingsFile(file, { home: file === userSettings });
+    if (raw === null) continue;
     try {
-      const raw = await fs.readFile(file, 'utf-8');
-      const parsed = JSON.parse(raw);
-      const cmd = parsed?.statusLine?.command;
+      const cmd = JSON.parse(raw)?.statusLine?.command;
       if (typeof cmd === 'string' && cmd.trim()) return cmd;
     } catch {
-      // missing or invalid; try next
+      // A file that does not parse names no command: the next one may.
     }
   }
   return null;
 };
+
+/** A settings file the agent side could not read: the command it names is unknown, so none runs (S5b2-2d). */
+export class StatusLineSettingsUnreadableError extends Error {
+  constructor(readonly file: string, readonly code: string) {
+    super(`statusline settings unreadable: ${file} (${code})`);
+    this.name = 'StatusLineSettingsUnreadableError';
+  }
+}
+
+/**
+ * One settings file's text, read through the agent side (S5b2-2d): null when it is absent. Any other failure rejects
+ * with a StatusLineSettingsUnreadableError: a file before the next one in the order can name the command, so the next
+ * file is never read in its place.
+ */
+const readSettingsFile = async (file: string, options: { home: boolean }): Promise<string | null> => {
+  let read: TTranscriptRead<string>;
+  try {
+    read = await readTranscript(agentFileSource(file, options), transcriptText);
+  } catch (error) {
+    throw new StatusLineSettingsUnreadableError(file, (error as { code?: string } | null)?.code ?? 'unreadable');
+  }
+  if (read.kind === 'absent') return null;
+  if (read.kind === 'unreadable') throw new StatusLineSettingsUnreadableError(file, read.code);
+  return read.value;
+};
+
+/** The last unreadable file and code logged: the route runs on each status tick, so a refusal is logged once. */
+let lastUnreadable = '';
 
 /** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
 const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
@@ -128,7 +158,7 @@ const writeRateLimitsIfPresent = async (input: IClaudeStatusInput): Promise<void
   try {
     await writeProviderRateLimits('claude', data);
   } catch (err) {
-    log.debug({ err }, 'failed to write rate-limits.json');
+    log.debug({ err }, 'failed to write the rate-limit cache');
   }
 };
 
@@ -224,12 +254,19 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
   try {
     const userCmd = await readUserStatusLineCommand(input);
+    lastUnreadable = '';
     if (userCmd) {
       const out = await runUserCommand(userCmd, JSON.stringify(input));
       return res.status(200).send(out);
     }
   } catch (err) {
-    log.debug({ err }, 'user statusLine failed');
+    if (err instanceof StatusLineSettingsUnreadableError) {
+      const key = `${err.file}\0${err.code}`;
+      if (key !== lastUnreadable) log.warn({ file: err.file, code: err.code }, 'statusline settings unreadable: no user command runs');
+      lastUnreadable = key;
+    } else {
+      log.debug({ err }, 'user statusLine failed');
+    }
   }
 
   return res.status(204).end();
