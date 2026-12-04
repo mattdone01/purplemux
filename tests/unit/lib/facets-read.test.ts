@@ -40,6 +40,7 @@ describe('readFacetsAnswer', () => {
     expect(await readFacetsAnswer(answer(503, { error: 'read-failed', code: 'EIO' }))).toEqual(unknown);
     expect(await readFacetsAnswer(answer(503, { error: 'read-failed', code: 'toString' }))).toEqual(unknown);
     expect(await readFacetsAnswer(answer(500, { error: 'Internal Server Error' }))).toEqual(unknown);
+    expect(await readFacetsAnswer(answer(503, { error: 'busy', code: 'EACCES' }))).toEqual(unknown);
     expect(await readFacetsAnswer(answer(404, { error: 'not-found' }))).toEqual(unknown);
     expect(await readFacetsAnswer(answer(502, new SyntaxError('Unexpected token <')))).toEqual(unknown);
     expect(await readFacetsAnswer(answer(200, { facets: [] }))).toEqual(unknown);
@@ -99,6 +100,12 @@ describe('the stats reducer and the facets', () => {
     const again = statsReducer(failed, { type: 'FACETS_START' });
     expect(again).toMatchObject({ facetsLoading: true, facetsError: null });
     expect(statsReducer(again, { type: 'FACETS_OK', data: FACETS })).toMatchObject({ facetsLoading: false, facetsError: null, facets: FACETS });
+  });
+
+  it('an answer gives its action: the facets, or the failure\'s reason', async () => {
+    const { facetsActionOf } = await import('@/hooks/use-stats');
+    expect(facetsActionOf({ kind: 'facets', body: FACETS })).toEqual({ type: 'FACETS_OK', data: FACETS });
+    expect(facetsActionOf({ kind: 'failed', reason: 'timeout' })).toEqual({ type: 'FACETS_ERR', reason: 'timeout' });
   });
 
   it('a facets start leaves every other section as it was', async () => {

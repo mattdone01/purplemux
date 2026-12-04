@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useReducer } from 'react';
 import { useRouter } from 'next/router';
-import { loadFacets } from '@/lib/stats/facets-read';
+import { loadFacets, type TFacetsAnswer } from '@/lib/stats/facets-read';
 import type { TReadFailureReason } from '@/lib/timeline-read-failure';
 import type { TPeriod, IOverviewResponse, IProjectsResponse, ISessionsResponse, IFacetsResponse, IHistoryResponse, IUptimeResponse, IAggregatedStatsResponse } from '@/types/stats';
 
@@ -78,6 +78,10 @@ export const initialStatsState: IStatsState = {
   uptimeError: null,
   aggregatedError: null,
 };
+
+/** The action a facets answer gives: its facets, or its failure's reason. */
+export const facetsActionOf = (answer: TFacetsAnswer): TStatsAction =>
+  (answer.kind === 'facets' ? { type: 'FACETS_OK', data: answer.body } : { type: 'FACETS_ERR', reason: answer.reason });
 
 export const statsReducer = (state: IStatsState, action: TStatsAction): IStatsState => {
   switch (action.type) {
@@ -237,8 +241,7 @@ const useStats = (): IUseStatsReturn => {
     const controller = new AbortController();
     dispatch({ type: 'FACETS_START' });
     loadFacets(fetch, `/api/stats/facets?period=${period}`, controller.signal).then((answer) => {
-      if (!answer) return;
-      dispatch(answer.kind === 'facets' ? { type: 'FACETS_OK', data: answer.body } : { type: 'FACETS_ERR', reason: answer.reason });
+      if (answer) dispatch(facetsActionOf(answer));
     });
     return () => controller.abort();
   }, [period, fetchKey, facetsRetryKey]);
