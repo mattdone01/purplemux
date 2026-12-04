@@ -334,8 +334,43 @@ describe('rule: the party record ends on the marker, under the records root', ()
 
     it('a record that grew past 1 MiB after the stat is refused once read', async () => {
       const record = write('grown.md', `${'x'.repeat(1024 * 1024 + 10)}\nStatus: needs the owner`);
-      const io = { stat: async () => ({ kind: 'file' as const, size: 10, mode: 0o644, mtimeMs: 0 }), tail: files.tail };
+      const tail = vi.fn(files.tail);
+      const io = { stat: async () => ({ kind: 'file' as const, size: 10, mode: 0o644, mtimeMs: 0 }), tail };
       expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'over 1048576 bytes once read' });
+      // The first tail's size says it: no further tail is read.
+      expect(tail).toHaveBeenCalledTimes(1);
+    });
+
+    it('a record truncated and written in place between tails is changed while read, never judged on a part (#185 r1 (1))', async () => {
+      const record = write('cut.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
+      const tail = vi.fn(async (file: string, request: Parameters<typeof files.tail>[1]) => {
+        const answer = await files.tail(file, request);
+        // The same file (same inode, so the pin holds), now 23 bytes that end with the marker.
+        if (tail.mock.calls.length === 1) fs.writeFileSync(record, 'Status: needs the owner');
+        return answer;
+      });
+      expect(await readPartyRecord(record, root, { stat: files.stat, tail })).toEqual({ ok: false, measured: 'changed while read' });
+      expect(tail).toHaveBeenCalledTimes(2);
+    });
+
+    it('a later tail with another mtime, or empty before the first size, is changed while read', async () => {
+      const record = write('moved.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
+      const later = [
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, mtimeMs: next.mtimeMs + 1 }),
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, data: Buffer.alloc(0), end: next.offset }),
+      ];
+      for (const change of later) {
+        let calls = 0;
+        const io = {
+          stat: files.stat,
+          tail: async (file: string, request: Parameters<typeof files.tail>[1]) => {
+            calls += 1;
+            const answer = await files.tail(file, request);
+            return calls === 1 ? answer : change(answer);
+          },
+        };
+        expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'changed while read' });
+      }
     });
 
     it('every later tail expects the first tail\'s pin; another file there is a read failure, never a mix of two files', async () => {

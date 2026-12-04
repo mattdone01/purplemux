@@ -282,4 +282,21 @@ describe('resolveTrustTargets through the agent side (S5b2-2d part 5)', () => {
     expect(await resolveTrustTargets(worktree, [path.relative(process.cwd(), workspace)], files)).toBeNull();
     expect(realpath.mock.calls.map(([p]) => path.isAbsolute(p))).not.toContain(false);
   });
+
+  it('an absolute cwd or directory with // or /./ is normalized, then resolved: the same trust as the plain path (#185 r1 (2))', async () => {
+    const { workspace, worktree } = await worktreeLayout();
+    const plain = await resolveTrustTargets(worktree, [workspace]);
+    expect(plain).not.toBeNull();
+    const realpath = vi.fn(LOCAL_AGENT_FILES.realpath);
+    const files: TTrustFiles = { realpath, stat: LOCAL_AGENT_FILES.stat, read: LOCAL_AGENT_FILES.read };
+    const doubled = (p: string) => p.replace(/\//g, '//');
+    const dotted = (p: string) => p.split('/').join('/./');
+    // The keys are the plain path's; the workspace directory is named as the caller gave it, as before.
+    expect(await resolveTrustTargets(doubled(worktree), [workspace], files)).toEqual(plain);
+    expect(await resolveTrustTargets(worktree, [dotted(workspace)], files)).toEqual({ ...plain, workspaceDirectory: dotted(workspace) });
+    expect(await resolveTrustTargets(`${dotted(worktree)}/`, [`${doubled(workspace)}//`], files))
+      .toEqual({ ...plain, workspaceDirectory: `${doubled(workspace)}//` });
+    // The side is asked for the normalized path, never the raw one.
+    expect(realpath.mock.calls.map(([p]) => p).filter((p) => p.includes('//') || p.includes('/./'))).toEqual([]);
+  });
 });

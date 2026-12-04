@@ -100,11 +100,16 @@ const agentFiles = (): TTrustFiles => agentSide().files;
 const POINTER_MAX_BYTES = 8 * 1024;
 
 /**
- * The real path the agents' user resolves, or null when it cannot be read. A path the agent grammar refuses (relative,
- * or with a `..` part, such as `<ws>/link/..`) is never resolved lexically: a link before the `..` would be skipped.
+ * The real path the agents' user resolves, or null when it cannot be read. A relative path, or one with a `..` part
+ * (such as `<ws>/link/..`), is never resolved lexically: a link before the `..` would be skipped. Any other absolute
+ * path is normalized first (`//`, `/./`: a stored directory or a tab's cwd may carry them, #185 r1 (2)), which moves
+ * no part past a link.
  */
-const realOf = async (files: TTrustFiles, p: string): Promise<string | null> =>
-  (isAgentPath(p) ? files.realpath(p).catch(() => null) : null);
+const realOf = async (files: TTrustFiles, p: string): Promise<string | null> => {
+  if (!path.isAbsolute(p) || p.split('/').includes('..')) return null;
+  const normal = path.normalize(p);
+  return isAgentPath(normal) ? files.realpath(normal).catch(() => null) : null;
+};
 
 /** Whether `p` is there (not followed): an absent path is false; a stat the side cannot make is unknown (null). */
 const presence = async (files: TTrustFiles, p: string): Promise<boolean | null> =>

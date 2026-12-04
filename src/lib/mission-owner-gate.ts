@@ -326,18 +326,24 @@ export type IPartyRecordIo = Pick<IAgentFiles, 'stat' | 'tail'>;
 const inside = (root: string, file: string): boolean => file.startsWith(`${root}${path.sep}`);
 
 /** The record's bytes, at most PARTY_RECORD_MAX_BYTES, all from the one file the first tail pinned; null past the bound. */
+/** The record changed between two of its tails: the parts are not one version of the file (#185 r1 (1)). */
+class RecordChangedError extends Error {}
+
 const readRecordBytes = async (record: string, recordsRoot: string, io: IPartyRecordIo): Promise<Buffer | null> => {
   const rule = agentTreeReadRule(recordsRoot);
   const first = await io.tail(record, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
+  if (first.size > PARTY_RECORD_MAX_BYTES) return null;
   const parts = [first.data];
   let { end } = first;
-  while (end < first.size && end <= PARTY_RECORD_MAX_BYTES) {
+  while (end < first.size) {
     const next = await io.tail(record, { offset: end, maxBytes: AGENT_TAIL_MAX_BYTES, rule, expect: first.pin });
-    if (next.data.length === 0) break;
+    // The same file (the pin) can still be truncated or written in place between tails: then its size or its mtime
+    // moves, or a tail before the first size reads nothing. The record is judged on one version or not at all.
+    if (next.size !== first.size || next.mtimeMs !== first.mtimeMs || next.data.length === 0) throw new RecordChangedError();
     parts.push(next.data);
     end = next.end;
   }
-  return end > PARTY_RECORD_MAX_BYTES ? null : Buffer.concat(parts);
+  return Buffer.concat(parts);
 };
 
 /**
@@ -363,6 +369,7 @@ export const readPartyRecord = async (record: string, recordsRoot: string | null
       // The tail's rule refused the opened file: a linked folder that leads out of the root, or a record swapped for a
       // link after the stat.
       if (isPathConfinementError(err)) return { ok: false, measured: `outside the records root ${recordsRoot} once its links are resolved` };
+      if (err instanceof RecordChangedError) return { ok: false, measured: 'changed while read' };
       throw err;
     }
     if (bytes === null) return { ok: false, measured: `over ${PARTY_RECORD_MAX_BYTES} bytes once read` };
