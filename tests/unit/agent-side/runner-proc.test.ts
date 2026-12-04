@@ -432,6 +432,34 @@ describe.skipIf(process.platform !== 'linux')('process reads through a real runn
   });
 });
 
+describe.skipIf(process.platform !== 'linux')('a read that waited in a full queue goes again for a later caller (#223 r1 (3))', () => {
+  it('the first caller fails at its own deadline; a caller that joined later gets the record when a slot frees', async () => {
+    const deadline = 1_000;
+    const held: Array<() => void> = [];
+    cleanups.push(() => { for (const end of held.splice(0)) end(); });
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => {
+        if (request.pid !== 7777) await new Promise<void>((resolve) => held.push(resolve));
+        return { pid: request.pid, gone: false, state: 'S' } as IAgentProc;
+      },
+    };
+    const server = await realRunner(side, new RunnerAgentSide(() => {}, deadline));
+    // MAX_PROCS reads of other pids fill the connection; the side holds them
+    const fill = Array.from({ length: MAX_PROCS }, (_, i) => outcome(server.side.proc({ pid: 9000 + i, fields: ['state'] })));
+    await waitFor(() => held.length === MAX_PROCS);
+    const first = outcome(server.side.proc({ pid: 7777, fields: ['state'] }));
+    await new Promise((resolve) => setTimeout(resolve, deadline / 2));
+    const later = outcome(server.side.proc({ pid: 7777, fields: ['state'] }));
+    expect(await first).toEqual({ code: 'ETIMEDOUT' });
+    // never sent: the read goes again for the later caller and waits for a slot; one held read ends and frees it
+    held.shift()!();
+    expect(await later).toEqual({ value: { pid: 7777, gone: false, state: 'S' } });
+    for (const end of held.splice(0)) end();
+    await Promise.all(fill);
+  });
+});
+
 describe.skipIf(process.platform !== 'linux')('the size rule through a real runner (#223 r1 (6))', () => {
   it('a record past AGENT_PROC_ANSWER_BYTES reaches the server as unreadable (every field null), never gone, and the runner stays', async () => {
     // 3 names of 16 values of 4,096 control bytes: each byte is 6 bytes of JSON, so about 1.2 MB, past the frame too.

@@ -604,32 +604,36 @@ describe('procFind: the environ reads at one time', () => {
     expect(h.most()).toBe(0);
   });
 
-  it('the limiter hands a freed slot to the first waiter: a call that comes in between never makes it two', async () => {
-    const run = limiter(1);
-    let running = 0;
-    let most = 0;
-    const gates: Array<() => void> = [];
-    const call = () => run(async () => {
-      running += 1;
-      most = Math.max(most, running);
-      await new Promise<void>((resolve) => gates.push(resolve));
-      running -= 1;
-    });
-    const first = call();
-    const second = call();
-    await Promise.resolve();
-    gates.shift()!();
-    // the first ends and hands its slot to the second; a third comes before the second runs
-    const third = call();
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    expect(running).toBe(1);
-    while (gates.length > 0 || running > 0) {
-      gates.shift()?.();
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    }
-    await Promise.all([first, second, third]);
-    expect(most).toBe(1);
-  });
+  // The race: the first call ends and wakes the second, and a third call comes after the slot is freed and before the
+  // second runs. Where that window falls in microtask hops depends on the code, so the third call comes at each depth.
+  it.each(Array.from({ length: 13 }, (_, depth) => [depth]))(
+    'the limiter hands a freed slot to the first waiter: a third call %i hops after the release never makes it two',
+    async (depth) => {
+      const run = limiter(1);
+      let running = 0;
+      let most = 0;
+      const gates: Array<() => void> = [];
+      const call = () => run(async () => {
+        running += 1;
+        most = Math.max(most, running);
+        await new Promise<void>((resolve) => gates.push(resolve));
+        running -= 1;
+      });
+      const calls = [call(), call()];
+      await Promise.resolve();
+      gates.shift()!();
+      for (let i = 0; i < depth; i += 1) await Promise.resolve();
+      calls.push(call());
+      let ended = 0;
+      for (const done of calls) void done.then(() => { ended += 1; });
+      for (let round = 0; round < 50 && ended < calls.length; round += 1) {
+        gates.shift()?.();
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      }
+      await Promise.all(calls);
+      expect(most).toBe(1);
+    },
+  );
 });
 
 describe('the sides', () => {

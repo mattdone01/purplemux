@@ -79,7 +79,7 @@ const harness = () => {
     void flights.read(request).then((value) => { outcome.value = value; }, (error: NodeJS.ErrnoException) => { outcome.error = error; });
     return outcome;
   };
-  return { flights, sent, advance, read };
+  return { flights, sent, advance, read, clock };
 };
 
 const req = (pid: number, fields: TProcRequest['fields'], extra: Partial<TProcRequest> = {}): TProcRequest =>
@@ -314,6 +314,19 @@ describe('a read that was never sent', () => {
     expect(first.error).toMatchObject({ code: 'ETIMEDOUT' });
     // the read behind had the same deadline: it failed at it too, so nothing more goes
     expect(behind.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(h.sent).toHaveLength(1);
+    expect(h.flights.flightsOf(77)).toBe(0);
+  });
+
+  it('an unsent error at the deadline, before the caller\'s own timer: the caller fails and nothing goes again', async () => {
+    const h = harness();
+    let unsent = () => {};
+    // made before the read, so at the deadline it fires before the caller's own timer
+    h.clock.setTimeout(() => unsent(), ANSWER_MS);
+    const first = h.read(req(77, ['argv']));
+    unsent = () => h.sent[0].unsent();
+    await h.advance(ANSWER_MS);
+    expect(first.error).toMatchObject({ code: 'ETIMEDOUT' });
     expect(h.sent).toHaveLength(1);
     expect(h.flights.flightsOf(77)).toBe(0);
   });
