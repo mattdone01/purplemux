@@ -1,16 +1,16 @@
 import path from 'path';
-import os from 'os';
 import type { Stats } from 'fs';
 import fsp from 'fs/promises';
 import { isSafeSegment, openChecked, PathConfinementError, realOfDeepest, type IVerifiedFile } from '@/lib/confine';
+import { agentHome, agentUser, isInsideOrSame, serverHome, serverStateDir } from '@/lib/homes';
 
-const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
-export const CODEX_SESSIONS_DIR = path.join(os.homedir(), '.codex', 'sessions');
-const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
+const CLAUDE_PROJECTS_DIR = path.join(agentHome(), '.claude', 'projects');
+export const CODEX_SESSIONS_DIR = path.join(agentHome(), '.codex', 'sessions');
+const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 const CLAUDE_HOME_PROJECTS_SEGMENT = path.sep + path.join('claude-home', 'projects') + path.sep;
-const GROK_SESSIONS_DIR = path.join(os.homedir(), '.grok', 'sessions');
+const GROK_SESSIONS_DIR = path.join(agentHome(), '.grok', 'sessions');
 // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
-const REMOTE_TRANSCRIPTS_DIR = path.join(os.homedir(), '.purplemux', 'remote-transcripts');
+export const REMOTE_TRANSCRIPTS_DIR = path.join(serverHome(), '.purplemux', 'remote-transcripts');
 const GROK_HOME_SESSIONS_SEGMENT = path.sep + path.join('grok-home', 'sessions') + path.sep;
 
 // Workspace panes run claude with CLAUDE_CONFIG_DIR under
@@ -54,6 +54,30 @@ export const isAllowedJsonlPath = (filePath: string): boolean => {
 /** The fixed roots a transcript may sit under, each judged on its own real path. */
 const FIXED_TRANSCRIPT_ROOTS = [CLAUDE_PROJECTS_DIR, REMOTE_TRANSCRIPTS_DIR, CODEX_SESSIONS_DIR, GROK_SESSIONS_DIR];
 
+const realOrSelf = async (p: string): Promise<string> => fsp.realpath(p).catch(() => path.resolve(p));
+
+/**
+ * The real paths a transcript may never resolve into (S5e r1 F1): the server's state, and with an agent user the
+ * server's whole home. The remote transcripts folder is the one exception: the server keeps those copies itself. In a
+ * single-user install the workspaces folder is inside the server's state too, and stays readable under its own rule.
+ */
+const serverRefusal = async (): Promise<(realPath: string) => boolean> => {
+  const user = agentUser();
+  const denied = [await realOrSelf(serverStateDir()), ...(user ? [await realOrSelf(serverHome())] : [])];
+  const allowed = [await realOrSelf(REMOTE_TRANSCRIPTS_DIR), ...(user ? [] : [await realOrSelf(WORKSPACES_DIR)])];
+  return (realPath) => denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
+};
+
+/**
+ * The real path of an agent-home root, or null when it is refused: with an agent user, a root's real path must stay
+ * inside the real agent home (S5e r1 F1), so a root the agents swapped for a link elsewhere reads nothing.
+ */
+const realAgentRoot = async (root: string): Promise<string | null> => {
+  const real = await fsp.realpath(root).catch(() => null);
+  if (real === null || !agentUser() || root === REMOTE_TRANSCRIPTS_DIR) return real;
+  return isInsideOrSame(await realOrSelf(agentHome()), real) ? real : null;
+};
+
 /**
  * The fixed grammar of a workspace transcript below WORKSPACES_DIR (S10 review r1 F4): `<ws>/claude-home/projects/
  * <project>/<session>.jsonl`, or `<ws>/grok-home/sessions/<cwd>/<session>/updates.jsonl`. Each part is one safe name.
@@ -73,16 +97,17 @@ const isWorkspaceTranscriptGrammar = (parts: readonly string[]): boolean => {
  */
 const transcriptRealCheck = async (resolved: string): Promise<((realPath: string) => boolean) | null> => {
   if (!resolved.endsWith('.jsonl')) return null;
+  const refused = await serverRefusal();
   const fixed = FIXED_TRANSCRIPT_ROOTS.find((root) => resolved.startsWith(root + path.sep));
   if (fixed) {
-    const realRoot = await fsp.realpath(fixed).catch(() => null);
-    return realRoot ? (realPath) => realPath.startsWith(realRoot + path.sep) : null;
+    const realRoot = await realAgentRoot(fixed);
+    return realRoot ? (realPath) => realPath.startsWith(realRoot + path.sep) && !refused(realPath) : null;
   }
   if (!resolved.startsWith(WORKSPACES_DIR + path.sep)) return null;
   const parts = path.relative(WORKSPACES_DIR, resolved).split(path.sep);
   if (!isWorkspaceTranscriptGrammar(parts)) return null;
-  const realWorkspaces = await fsp.realpath(WORKSPACES_DIR).catch(() => null);
-  return realWorkspaces ? (realPath) => realPath === path.join(realWorkspaces, ...parts) : null;
+  const realWorkspaces = await realAgentRoot(WORKSPACES_DIR);
+  return realWorkspaces ? (realPath) => realPath === path.join(realWorkspaces, ...parts) && !refused(realPath) : null;
 };
 
 /**

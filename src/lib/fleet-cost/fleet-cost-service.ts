@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { originName } from '@/lib/remote-host';
@@ -16,6 +15,7 @@ import type {
 } from '@/types/fleet-cost';
 import type { TPoolHostRead } from '@/types/pool';
 import type { TGhResult } from '@/lib/gh-api';
+import { serverHome } from '@/lib/homes';
 
 // The fleet & cost view's server side (MC-2): one read of the pool and the GitHub jobs every 2 minutes, kept in
 // memory; the agent tabs and the AI spend are read when the view is asked for (both are in-memory reads already).
@@ -249,8 +249,8 @@ export class FleetCostService {
   }
 }
 
-const GH_CACHE_FILE = path.join(os.homedir(), '.purplemux', 'fleet-cost-gh.json');
-const GH_BUDGET_FILE = path.join(os.homedir(), '.purplemux', 'fleet-cost-gh-budget.json');
+const GH_CACHE_FILE = path.join(serverHome(), '.purplemux', 'fleet-cost-gh.json');
+const GH_BUDGET_FILE = path.join(serverHome(), '.purplemux', 'fleet-cost-gh-budget.json');
 
 /** Write a file whole or not at all: a temporary file, then a rename. */
 const writeWhole = async (file: string, body: string): Promise<void> => {

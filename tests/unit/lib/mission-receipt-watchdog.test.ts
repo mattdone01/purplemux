@@ -767,9 +767,10 @@ describe('the paste-time check reads the target tab (R2b r1 #7)', () => {
     expect(await h.watchdog.preflight(notice('mission:nudge:tab-other', 'tab-other'))).toEqual({ ok: false, reason: 'mission-answers-done' });
   });
 
-  it('the lines that report a fact pass', async () => {
+  // The two owner-chat lines (orphaned, ws-deleted) read their count again instead (R2c): mission-owner-chat-recount.test.ts.
+  it('the lines to the Scrum Master report a fact and pass', async () => {
     const h = harness();
-    for (const key of ['mission:unreceived:a', 'mission:orphaned:ws-gone', 'mission:ws-deleted:ws-gone', 'mission:baseline:b']) {
+    for (const key of ['mission:unreceived:a', 'mission:baseline:b']) {
       expect(await h.watchdog.preflight(notice(key, 'tab-sm', 'ws-sm'))).toEqual({ ok: true });
     }
   });

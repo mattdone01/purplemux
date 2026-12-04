@@ -2,7 +2,6 @@ import { prepareOrchestrationLaunch } from '@/lib/orchestration-activity';
 import { withOrchestrationMappingRead, withOrchestrationMappingWrite } from '@/lib/orchestration-mapping-lock';
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { nanoid } from 'nanoid';
 import { assertRemoteHostsAnswer, createSession, hasSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
 import { broadcastSync } from '@/lib/sync-server';
@@ -32,10 +31,11 @@ import { claudeProvider } from '@/lib/providers/claude';
 import { defaultTabNameForPanelType, resolveTabNameForPanelTypeChange } from '@/lib/tab-name';
 import type { IReapResult } from '@/lib/tab-reaper';
 import { segment } from '@/lib/confine';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('layout');
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 
 const g = globalThis as unknown as {
   __ptLayoutLock?: Promise<void>;
@@ -93,8 +93,13 @@ export const mutateTabAtomically = async <T>(
 export const generatePaneId = (): string => `pane-${nanoid(6)}`;
 export const generateTabId = (): string => `tab-${nanoid(6)}`;
 
+/** The workspace's server folder: its layout and the other workspace stores. */
 export const resolveLayoutDir = (wsId: string): string =>
   path.join(BASE_DIR, 'workspaces', segment(wsId));
+
+/** The workspace's folder in the agent home: `claude-prompt.md`, `claude-home`, `grok-home` and `seats`. */
+export const agentWorkspaceDir = (wsId: string): string =>
+  path.join(agentHome(), '.purplemux', 'workspaces', segment(wsId));
 
 export const resolveLayoutFile = (wsId: string): string =>
   path.join(resolveLayoutDir(wsId), 'layout.json');
@@ -172,6 +177,17 @@ export const writeLayoutFile = async (data: ILayoutData, filePath: string): Prom
 };
 
 /**
+ * The workspace's files in the agent home that a delete removes with it: its prompt and its seats folder (S5e r1 F5).
+ * In a single-user install they are inside the layout folder, already gone.
+ */
+const removeAgentWorkspaceFiles = async (wsId: string): Promise<void> => {
+  const dir = agentWorkspaceDir(wsId);
+  if (dir === resolveLayoutDir(wsId)) return;
+  await fs.rm(path.join(dir, 'claude-prompt.md'), { force: true });
+  await fs.rm(path.join(dir, 'seats'), { recursive: true, force: true });
+};
+
+/**
  * Under the layout lock (G3): a `getLayout` that checked the store before a delete wrote it has finished, layout and
  * session made, before the directory goes; the delete's session sweep then closes that session.
  */
@@ -182,6 +198,9 @@ export const removeLayoutFile = async (wsId: string): Promise<void> =>
     clearLayoutCache(wsId);
     observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
     broadcastSync({ type: 'layout', workspaceId: wsId });
+    // After the bookkeeping: a refused removal in the agent home (EACCES under the flag) leaves files, never the store.
+    await removeAgentWorkspaceFiles(wsId).catch((err: unknown) =>
+      log.warn({ wsId, code: (err as NodeJS.ErrnoException).code }, 'workspace files in the agent home were not removed'));
   });
 
 export const clearLayoutCache = (wsId: string): void => {

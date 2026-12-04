@@ -1,8 +1,8 @@
 import pino from 'pino';
 import path from 'path';
-import os from 'os';
+import { serverHome } from '@/lib/homes';
 
-const LOG_DIR = path.join(os.homedir(), '.purplemux', 'logs');
+const LOG_DIR = path.join(serverHome(), '.purplemux', 'logs');
 const DEFAULT_LEVEL: pino.Level = (process.env.LOG_LEVEL as pino.Level) || 'info';
 
 // LOG_LEVELS=hooks=debug,status=warn,tmux=trace

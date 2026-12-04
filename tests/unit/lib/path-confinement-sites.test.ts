@@ -560,16 +560,25 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     const stat = fs.statSync(file);
     const own = process.getuid?.() ?? 0;
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(true);
+    // The agent home comes from a stubbed /etc/passwd (S5e r1 F7), never the host's file.
+    const realRead = fs.readFileSync;
+    const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: unknown[]) =>
+      target === '/etc/passwd' ? `agent:x:${own}:${own}::/home/agent-s5e-sites:/bin/sh\nother:x:${own + 4242}:1::/home/agent-s5e-other:/bin/sh\n`
+        : (realRead as (...a: unknown[]) => unknown)(target, ...rest)) as typeof fs.readFileSync);
     try {
     vi.stubEnv('PMUX_AGENT_USER', String(own));
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
+    // The server's home is denied. The roots are built while the agent user is one the stubbed passwd names: the seats
+    // folder is in the agent home, and homes.ts fails closed on a user with no home.
+    const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
+    expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
     vi.stubEnv('PMUX_AGENT_USER', String(own + 4242));
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), { ...stat, uid: own + 4242 } as fs.Stats, roots)).toBe(true);
-    const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
-    expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
+    expect(read).toHaveBeenCalledWith('/etc/passwd', 'utf-8');
     } finally {
       vi.unstubAllEnvs();
+      read.mockRestore();
     }
   });
 

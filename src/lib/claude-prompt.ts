@@ -1,12 +1,12 @@
 import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { resolveLayoutDir } from '@/lib/layout-store';
+import { agentWorkspaceDir } from '@/lib/layout-store';
 import { promptSectionFor } from '@/lib/standing-orders-store';
 import type { IWorkspace } from '@/types/terminal';
 
 export const getClaudePromptPath = (workspaceId: string): string =>
-  path.join(resolveLayoutDir(workspaceId), 'claude-prompt.md');
+  path.join(agentWorkspaceDir(workspaceId), 'claude-prompt.md');
 
 export const buildClaudePromptBody = (ws: Pick<IWorkspace, 'id'>, standingOrders = ''): string => {
   return `# purplemux context

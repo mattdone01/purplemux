@@ -1,7 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { verifyTokenValue } from '@/lib/cli-token';
 import { getAuthSessionStore } from '@/lib/auth-session-store';
@@ -9,8 +8,9 @@ import { sessionClientOfRequest } from '@/lib/session-client';
 import { notePresented, resolveTabToken, tokenOrigin } from '@/lib/tab-token';
 import { logServiceCall, looksLikeServiceToken, resolveServiceToken, serviceRefusalText, serviceRouteDecision } from '@/lib/service-token';
 import { TOKEN_SOURCE_HEADER, noteAdminTokenUse, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
+import { serverHome } from '@/lib/homes';
 
-const TOKENS_FILE = path.join(os.homedir(), '.purplemux', 'workspace-tokens.json');
+const TOKENS_FILE = path.join(serverHome(), '.purplemux', 'workspace-tokens.json');
 
 const g = globalThis as unknown as { __ptWorkspaceTokens?: Record<string, string> };
 

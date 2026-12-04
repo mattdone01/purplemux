@@ -1,8 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import type { ILedgerTokenIssued } from '@/types/ledger';
+import { serverHome } from '@/lib/homes';
 
 /**
  * Producer tokens (ADR-0033 §Transport): the single scope `ledger:emit` on one workspace. They live
@@ -23,7 +23,8 @@ interface ILedgerTokenFile {
   tokens: ILedgerTokenRecord[];
 }
 
-const tokensFile = (): string => path.join(os.homedir(), '.purplemux', 'ledger-tokens.json');
+/** `ledger-tokens.json`: a server secret (S5e, the lead's addition), never the CLI's `ledger-tokens/<ws>/` in the agent home. */
+export const ledgerTokensFile = (): string => path.join(serverHome(), '.purplemux', 'ledger-tokens.json');
 
 const g = globalThis as unknown as { __ptLedgerTokens?: ILedgerTokenFile };
 
@@ -33,7 +34,7 @@ const load = (): ILedgerTokenFile => {
   if (g.__ptLedgerTokens) return g.__ptLedgerTokens;
   let parsed: ILedgerTokenFile = { version: 1, tokens: [] };
   try {
-    const raw = JSON.parse(fs.readFileSync(tokensFile(), 'utf-8')) as Partial<ILedgerTokenFile>;
+    const raw = JSON.parse(fs.readFileSync(ledgerTokensFile(), 'utf-8')) as Partial<ILedgerTokenFile>;
     if (Array.isArray(raw.tokens)) parsed = { version: 1, tokens: raw.tokens };
   } catch {
     parsed = { version: 1, tokens: [] };
@@ -43,7 +44,7 @@ const load = (): ILedgerTokenFile => {
 };
 
 const persist = (file: ILedgerTokenFile): void => {
-  const target = tokensFile();
+  const target = ledgerTokensFile();
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
   const tmp = `${target}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(file, null, 2), { mode: 0o600 });

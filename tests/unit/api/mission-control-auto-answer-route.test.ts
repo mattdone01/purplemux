@@ -215,7 +215,7 @@ describe('GET /api/cli/api-guide: the auto-answer contract', () => {
     const text = await guide();
     const section = text.slice(text.indexOf('## Mission Control'), text.indexOf('## Web-browser tabs')).replace(/\s+/g, ' ');
     expect(section).toContain('"autoAnswer": { "rule", "ruleVersion", "appliedOptionId", "at", "note" }');
-    expect(section).toContain('"autoAnswered": [{ "itemId", "workspaceId", "runId", "title", "class", "appliedOptionId", "appliedOptionLabel", "at", "note", "itemState" }]');
+    expect(section).toContain('"autoAnswered": [{ "itemId", "workspaceId", "runId", "title", "class", "appliedOptionId", "appliedOptionLabel", "at", "note", "itemState", "itemClosedAs" (R8, as "closedAs" on the item) }]');
     expect(section).toContain('An absent field means the server does not report it (not available), never 0');
     expect(section).toContain('"actor": "system:auto-answer"');
   });

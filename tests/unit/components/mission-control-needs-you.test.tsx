@@ -129,6 +129,16 @@ describe('Needs you on the Mission Control answers view', () => {
     expect(gone).toContain('&quot;Done already&quot; no longer needs an answer here (answered).');
   });
 
+  it.each([
+    ['record', 'answered · closed with a record'],
+    ['workspace-deleted', 'answered · workspace deleted'],
+  ] as const)('?item=<id> says how an answered item that a close (%s) cancelled closed, never "cancelled" (R8)', (closedAs, words) => {
+    const items = [question({ id: 'closed', state: 'cancelled', title: 'Closed after the answer', answerId: 'a-1', closedAs })];
+    const html = render({ snapshot: snapshot(items), drafts: draftsFor(items), focusItemId: 'closed' });
+    expect(html).toContain(`&quot;Closed after the answer&quot; no longer needs an answer here (${words}).`);
+    expect(html).not.toContain('(cancelled)');
+  });
+
   it('shows every confirmed question as an answer card, grouped by workspace, oldest first, with a count', () => {
     const items = [
       question({ id: 'pay-new', title: 'Pay newer question', createdAt: now - 10_000 }),
@@ -355,7 +365,7 @@ describe('Auto-answered section (ADR-0031)', () => {
   const entry = (over: Partial<IMissionAutoAnsweredItem> = {}): IMissionAutoAnsweredItem => ({
     itemId: 'auto-1', workspaceId: 'ws-pay', runId: 'run-1', title: 'Raise the turn budget?', class: 'bookkeeping',
     appliedOptionId: 'raise', appliedOptionLabel: 'Raise by 20', at: now - 120_000,
-    note: note('2026-10-27T08:00:00.000Z', 'Raise by 20'), itemState: 'answered', ...over,
+    note: note('2026-10-27T08:00:00.000Z', 'Raise by 20'), itemState: 'answered', itemClosedAs: null, ...over,
   });
   const withAuto = (autoAnswered: IMissionAutoAnsweredItem[] | undefined, items: IMissionAttentionItem[] = []): IMissionSnapshot =>
     ({ ...snapshot(items), ...(autoAnswered ? { autoAnswered } : {}) });
@@ -391,6 +401,15 @@ describe('Auto-answered section (ADR-0031)', () => {
     const html = render({ snapshot: withAuto(list as IMissionAutoAnsweredItem[] | undefined) });
     expect(html).not.toContain('Auto-answered');
     expect(html).not.toContain('data-auto-answered-section');
+  });
+
+  it.each([
+    ['record', 'Answered · closed with a record'],
+    ['workspace-deleted', 'Answered · workspace deleted'],
+  ] as const)('labels a rule answer that a close (%s) ended by how it closed, never "Cancelled" (R8)', (itemClosedAs, label) => {
+    const html = render({ snapshot: withAuto([entry({ itemState: 'cancelled', itemClosedAs })]) });
+    expect(html).toContain(`>${label}<`);
+    expect(html).not.toContain('>Cancelled<');
   });
 
   it('labels an unknown served state neutrally and keeps the served value in detail', () => {
