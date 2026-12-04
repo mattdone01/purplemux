@@ -1,32 +1,54 @@
 """Service-user preflight: checks that the service (agent) user cannot change what root runs, reads or listens on.
 It only reads.
 
-Root runs it before any install step, with the system interpreter and no site packages:
+Root runs it before any install step, with the system interpreter, no site packages and no bytecode writes:
 
-    /usr/bin/python3 -I -S preflight.py --agent-user <name> [--gate pf1-pf9|pf1-pf10|pf11] [--only PF1,PF5]
+    /usr/bin/python3 -I -S -B preflight.py --agent-user <name> [--gate pf1-pf9|pf1-pf10|pf11] [--only PF1,PF2]
 
-Output: a header line, then one line per check (what it expected beside what it measured), an indented line per
-finding, and one RESULT line. Exit 0: PASS. Exit 1: REFUSE. Exit 2: the checker could not run (also a REFUSE).
-A check that cannot measure refuses: an unknown is never a pass.
+Without all three of -I, -S and -B it stops with exit 2.
 
-It never starts, installs or creates anything. It reads files (lstat, readlink, directory lists, POSIX ACLs, and
-regular files opened with O_NONBLOCK) and runs only these commands. Each runs by an absolute path, with no input,
-in a clean environment (PATH=/usr/sbin:/usr/bin:/sbin:/bin, LC_ALL=C), with a time limit. Before it runs one, it
-checks that the agent user cannot write the binary or a directory above it:
+Output: a header line, an ID line (the agent's identity), one line per check (what it expected beside what it
+measured), an indented line per finding, and one RESULT line. Exit 0: PASS. Exit 1: REFUSE. Exit 2: the checker
+could not run (also a REFUSE). A check that cannot measure refuses: an unknown is never a pass. A defect in a check
+refuses that check. Each printed character outside printable ASCII, and each backslash, is printed escaped
+(\\xNN, \\uNNNN, \\\\), so a path cannot hide a control or bidi character in the report.
+
+It never starts, installs or creates anything. It runs only these commands:
 
     getent passwd <agent user>
     getent group
     systemctl is-active docker.service
     systemctl is-enabled docker.socket
-    docker ps --all --quiet --no-trunc       only when docker.service is active
-    docker inspect <container id>...         only when docker.service is active
     ss -xlp
 
-A stopped Docker daemon is never asked: any docker client call would start it through docker.socket. Its
-containers are read from <data-root>/containers/<id>/config.v2.json and hostconfig.json instead.
+Each command runs by an absolute path, with no input, in a clean environment (PATH=/usr/sbin:/usr/bin:/sbin:/bin,
+LC_ALL=C), with a time limit. "Root's alone" below means: every directory on the way and the object (links followed)
+are owned by uid 0, give no group or other write, and carry no ACL entry that gives write to anyone but root.
 
-Checks in this version: PF1 (the root Docker daemon), PF2 (unix sockets), PF5 (paths that root acts on). The other
-checks of the gate print "not built" and refuse.
+- Before the first command, the self-check: the interpreter, every loaded module file and its cached file, and every
+  file in /proc/self/maps must be root's alone.
+- Before each command, the loader route must be root's alone: /etc/ld.so.preload and each object it names,
+  /etc/ld.so.cache and each library it lists, /etc/ld.so.conf with its includes and directories, the default
+  library directories, /etc/nsswitch.conf and the NSS modules it names for passwd and group, and the command's
+  binary with every object the loader maps for it (the ELF interpreter and the DT_NEEDED closure, found through
+  DT_RPATH, DT_RUNPATH, the cache and the library directories; every candidate is checked, not only the first).
+
+No docker client runs, in any state: a client call can start the daemon through docker.socket. PF1 reads the files
+dockerd writes on create, start, stop and update: <data-root>/containers/<id>/config.v2.json and hostconfig.json,
+and <data-root>/volumes/<name>/opts.json. The data root comes from the loaded docker.service ExecStart and from
+daemon.json; both are read. The list of allowed containers matches a name and an image ID (config.v2.json `Image`,
+sha256:...), never a tag or a RepoDigest.
+
+Read roots: /etc, /proc, /run, /var/lib, the Docker data roots, the unit directories under /usr/local/lib, /usr/lib
+and /lib, the library directories of the loader route, the directories of each command binary and of the
+interpreter's files, and each path a check names (a mount source, a socket path, a path that root acts on), with
+each directory on the way: lstat, readlink and ACL reads there, and a file read only where a check reads a file.
+A read never opens a device, a FIFO or a socket: it opens the path with O_PATH, checks the type with fstat, and
+reopens /proc/self/fd/N read-only only for a regular file. Links are resolved by lstat and readlink, not by the
+kernel, and no read enters a path at or under an autofs mount point (from mountinfo): such a path refuses.
+
+Checks in this version: PF1 (the root Docker daemon), PF2 (unix sockets). PF5 (paths that root acts on) runs a
+partial scan and refuses as not built. The other checks of the gate print "not built" and refuse.
 
 --fixture <manifest.json> reads a described host instead of this one (the tests). Its RESULT line says
 mode=fixture; only a mode=host result counts.
@@ -36,28 +58,36 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fnmatch
 import json
 import os
 import posixpath
 import re
 import shlex
 import stat as statmod
+import struct
 import subprocess
 import sys
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+#: Root writes no .pyc for this run. -B on the command line already covers the imports above (a statement before
+#: them is a lint error here), and main() stops a run without -B.
+sys.dont_write_bytecode = True
 
 VERSION = 'service-user preflight v1'
+INVOCATION = '/usr/bin/python3 -I -S -B preflight.py'
 
 CLEAN_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C'}
 COMMAND_TIMEOUT_S = 60
 READ_LIMIT = 8 << 20
 MAX_LINKS = 40
+#: The most objects one loader route may hold before the checker stops reading it.
+MAX_OBJECTS = 512
 
 #: Where each command may live. The first candidate that exists runs.
 BINARIES: Dict[str, Tuple[str, ...]] = {
     'getent': ('/usr/bin/getent', '/bin/getent'),
     'systemctl': ('/usr/bin/systemctl', '/bin/systemctl'),
-    'docker': ('/usr/bin/docker', '/usr/local/bin/docker'),
     'ss': ('/usr/bin/ss', '/bin/ss', '/usr/sbin/ss', '/sbin/ss'),
 }
 
@@ -67,6 +97,28 @@ GATES: Dict[str, Tuple[str, ...]] = {
     'pf1-pf10': ALL_CHECKS[:10],
     'pf11': ('PF11',),
 }
+
+
+def shown(text: str) -> str:
+    """[text] with each character outside printable ASCII, and each backslash, escaped."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch == '\\':
+            out.append('\\\\')
+        elif 0x20 <= code < 0x7f:
+            out.append(ch)
+        elif code < 0x100:
+            out.append(f'\\x{code:02x}')
+        elif code < 0x10000:
+            out.append(f'\\u{code:04x}')
+        else:
+            out.append(f'\\U{code:08x}')
+    return ''.join(out)
+
+
+def emit(line: str) -> None:
+    print(shown(line))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -96,8 +148,28 @@ class CommandResult(NamedTuple):
     out: str
 
 
+class Elf(NamedTuple):
+    """What the loader maps for an executable: its interpreter (PT_INTERP, or the `#!` line of a script), its
+    DT_NEEDED names, and its DT_RPATH and DT_RUNPATH directories."""
+
+    interp: str
+    needed: Tuple[str, ...]
+    rpath: Tuple[str, ...]
+    runpath: Tuple[str, ...]
+
+
+class MountLine(NamedTuple):
+    point: str
+    options: Tuple[str, ...]
+    fstype: str
+
+
 class HostError(Exception):
-    """A read that the checker needs failed: the check that asked refuses."""
+    """A read that the checker needs failed: the check that asked refuses. [details] are printed below it."""
+
+    def __init__(self, message: str, details: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.details = tuple(details)
 
 
 def _kind(mode: int) -> str:
@@ -150,10 +222,122 @@ def acl_from_entries(entries: Iterable[Tuple[str, int, int]]) -> Acl:
     return Acl(found['user_obj'], tuple(users), found['group_obj'], tuple(groups), found.get('mask'), found['other'])
 
 
+def _unescape(text: str) -> str:
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), text)
+
+
+def parse_mountinfo(text: str) -> List[MountLine]:
+    """(mount point, per-mount options, file system type) for each /proc/self/mountinfo line, in its order: at one
+    mount point, a later line is mounted on top of an earlier one."""
+    out = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        left, _, right = line.partition(' - ')
+        fields = left.split()
+        if len(fields) < 6:
+            raise HostError(f'mountinfo line {number} does not parse')
+        kinds = right.split()
+        out.append(MountLine(clean(_unescape(fields[4])), tuple(fields[5].split(',')), kinds[0] if kinds else ''))
+    return out
+
+
+def mapped_files(text: str) -> List[str]:
+    """The files in a /proc/<pid>/maps text. A file that is gone keeps its ` (deleted)` mark."""
+    found = []
+    for line in text.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6 and fields[5].startswith('/'):
+            found.append(fields[5])
+    return sorted(set(found))
+
+
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+DT_NEEDED, DT_STRTAB, DT_STRSZ, DT_RPATH, DT_RUNPATH = 1, 5, 10, 15, 29
+Pread = Callable[[int, int], bytes]
+
+
+def parse_object(pread: Pread) -> Optional[Elf]:
+    """The loader facts of an executable file, or None when it is neither an ELF object nor a `#!` script."""
+    head = pread(256, 0)
+    if head.startswith(b'#!'):
+        words = head[2:].split(b'\n', 1)[0].split()
+        return Elf(words[0].decode('utf-8', 'surrogateescape') if words else '', (), (), ())
+    if head[:4] != b'\x7fELF' or len(head) < 64:
+        return None
+    try:
+        return _parse_elf(pread, head)
+    except (struct.error, ValueError, IndexError) as err:
+        raise HostError(f'an ELF object that does not parse ({err})') from err
+
+
+def _parse_elf(pread: Pread, head: bytes) -> Elf:
+    if head[4] not in (1, 2) or head[5] not in (1, 2):
+        raise HostError('an ELF object of an unknown class or byte order')
+    wide, end = head[4] == 2, '<' if head[5] == 1 else '>'
+    phoff = struct.unpack_from(end + ('Q' if wide else 'I'), head, 32 if wide else 28)[0]
+    phentsize, phnum = struct.unpack_from(end + 'HH', head, 54 if wide else 42)
+    seg_format = end + ('IIQQQQQQ' if wide else 'IIIIIIII')
+    if phnum > 256 or phentsize < struct.calcsize(seg_format):
+        raise HostError('an ELF program header table that does not parse')
+    segments = []
+    for index in range(phnum):
+        f = struct.unpack_from(seg_format, pread(phentsize, phoff + index * phentsize))
+        # (type, file offset, virtual address, size in the file)
+        segments.append((f[0], f[2], f[3], f[5]) if wide else (f[0], f[1], f[2], f[4]))
+    interp = ''
+    for kind, offset, _vaddr, size in segments:
+        if kind == PT_INTERP:
+            interp = pread(min(size, 4096), offset).split(b'\0', 1)[0].decode('utf-8', 'surrogateescape')
+    dynamic = [s for s in segments if s[0] == PT_DYNAMIC]
+    tags = _dynamic_tags(pread(min(dynamic[0][3], 1 << 16), dynamic[0][1]), end + ('qQ' if wide else 'iI')) \
+        if dynamic else {}
+    if not any(tag in tags for tag in (DT_NEEDED, DT_RPATH, DT_RUNPATH)):
+        return Elf(interp, (), (), ())
+    strtab = _file_offset(segments, tags.get(DT_STRTAB, [0])[0])
+    strings = pread(min(tags.get(DT_STRSZ, [0])[0], 1 << 20), strtab)
+
+    def text(at: int) -> str:
+        return strings[at:strings.index(b'\0', at)].decode('utf-8', 'surrogateescape')
+
+    def dirs(tag: int) -> Tuple[str, ...]:
+        return tuple(d for at in tags.get(tag, []) for d in text(at).split(':') if d)
+
+    return Elf(interp, tuple(text(at) for at in tags.get(DT_NEEDED, [])), dirs(DT_RPATH), dirs(DT_RUNPATH))
+
+
+def _dynamic_tags(data: bytes, entry_format: str) -> Dict[int, List[int]]:
+    size = struct.calcsize(entry_format)
+    tags: Dict[int, List[int]] = {}
+    for tag, value in struct.iter_unpack(entry_format, data[:len(data) - len(data) % size]):
+        if tag == 0:
+            break
+        tags.setdefault(tag, []).append(value)
+    return tags
+
+
+def _file_offset(segments: List[Tuple[int, int, int, int]], vaddr: int) -> int:
+    for kind, offset, start, size in segments:
+        if kind == PT_LOAD and start <= vaddr < start + size:
+            return offset + vaddr - start
+    raise HostError('an ELF string table outside every loaded segment')
+
+
 class Host:
     """What a check may read. Every method returns None for a path that is not there."""
 
     mode = 'host'
+
+    def __init__(self) -> None:
+        #: Facts read once per run and shared by every check: the process table and the loader route.
+        self.memo: Dict[str, Any] = {}
+
+    def automount_points(self) -> Tuple[str, ...]:
+        raise NotImplementedError
+
+    def guard(self, path: str) -> None:
+        """Refuses a path at or under an autofs mount point: a walk there would start a mount."""
+        for point in self.automount_points():
+            if _within(path, point):
+                raise HostError(f'{path} is at or under the automount point {point}, which the checker never enters')
 
     def lstat(self, path: str) -> Optional[Stat]:
         raise NotImplementedError
@@ -164,30 +348,116 @@ class Host:
     def listdir(self, path: str) -> Optional[List[str]]:
         raise NotImplementedError
 
-    def read(self, path: str) -> Optional[str]:
-        """The text of a regular file (links followed), or None."""
+    def read_bytes(self, path: str) -> Optional[bytes]:
+        """The bytes of a regular file (links followed), or None."""
         raise NotImplementedError
 
+    def read(self, path: str) -> Optional[str]:
+        """The text of a regular file (links followed), or None."""
+        data = self.read_bytes(path)
+        return None if data is None else data.decode('utf-8', 'replace')
+
     def acl(self, path: str) -> Optional[Acl]:
+        raise NotImplementedError
+
+    def nosuid(self, path: str) -> Optional[bool]:
+        """Whether the mount that is visible at [path] (links followed) carries nosuid; None when unknown."""
+        raise NotImplementedError
+
+    def elf(self, path: str) -> Optional[Elf]:
         raise NotImplementedError
 
     def run(self, binary: str, name: str, args: Sequence[str]) -> CommandResult:
         raise NotImplementedError
 
     def self_paths(self) -> List[str]:
-        """The interpreter and the files of this program, which must be root's alone."""
+        """The files of this program as it runs, which must be root's alone."""
         raise NotImplementedError
+
+
+def _read_fd(fd: int, label: str) -> bytes:
+    chunks = []
+    size = 0
+    while size <= READ_LIMIT:
+        chunk = os.read(fd, 1 << 16)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    if size > READ_LIMIT:
+        raise HostError(f'{label} is larger than {READ_LIMIT} bytes')
+    return b''.join(chunks)
 
 
 class RealHost(Host):
     mode = 'host'
 
-    def lstat(self, path: str) -> Optional[Stat]:
+    def __init__(self) -> None:
+        super().__init__()
+        self._automount: Optional[Tuple[str, ...]] = None
+        #: directory path as named -> the same directory with every link resolved
+        self._dirs: Dict[str, str] = {}
+
+    def automount_points(self) -> Tuple[str, ...]:
+        if self._automount is None:
+            try:
+                fd = os.open('/proc/self/mountinfo', os.O_RDONLY | os.O_CLOEXEC)
+            except OSError as err:
+                raise HostError(f'open /proc/self/mountinfo: {err.strerror}') from err
+            try:
+                text = _read_fd(fd, '/proc/self/mountinfo').decode('utf-8', 'surrogateescape')
+            finally:
+                os.close(fd)
+            self._automount = tuple(m.point for m in parse_mountinfo(text) if m.fstype == 'autofs')
+        return self._automount
+
+    def _step(self, base: str, name: str, hops: int) -> str:
+        """[base]/[name] with a link at [name] resolved by lstat and readlink, never by the kernel."""
+        if name == '..':
+            return posixpath.dirname(base)
+        child = posixpath.join(base, name)
+        self.guard(child)
         try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            return None
-        except NotADirectoryError:
+            st = os.lstat(child)
+        except (FileNotFoundError, NotADirectoryError):
+            return child
+        except OSError as err:
+            raise HostError(f'lstat {child}: {err.strerror}') from err
+        if not statmod.S_ISLNK(st.st_mode):
+            return child
+        if hops >= MAX_LINKS:
+            raise HostError(f'{child}: too many links')
+        target = os.readlink(child)
+        current = '/' if target.startswith('/') else base
+        for part in names_of(target):
+            current = self._step(current, part, hops + 1)
+        return current
+
+    def _dir(self, path: str) -> str:
+        if path == '/':
+            return '/'
+        if path not in self._dirs:
+            parent, name = posixpath.split(path)
+            self._dirs[path] = self._step(self._dir(parent), name, 0)
+        return self._dirs[path]
+
+    def real_path(self, path: str, follow_last: bool) -> str:
+        path = clean(path)
+        if path == '/':
+            return '/'
+        parent, name = posixpath.split(path)
+        base = self._dir(parent)
+        if follow_last or name == '..':
+            return self._step(base, name, 0)
+        child = posixpath.join(base, name)
+        self.guard(child)
+        return child
+
+    def lstat(self, path: str) -> Optional[Stat]:
+        real = self.real_path(path, False)
+        try:
+            st = os.lstat(real)
+        except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as err:
             raise HostError(f'lstat {path}: {err.strerror}') from err
@@ -195,54 +465,80 @@ class RealHost(Host):
 
     def readlink(self, path: str) -> Optional[str]:
         try:
-            return os.readlink(path)
+            return os.readlink(self.real_path(path, False))
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as err:
+            if err.errno == errno.EINVAL:
+                return None  # not a link
             raise HostError(f'readlink {path}: {err.strerror}') from err
 
     def listdir(self, path: str) -> Optional[List[str]]:
+        real = self.real_path(path, True)
         try:
-            return sorted(os.listdir(path))
+            fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as err:
             raise HostError(f'list {path}: {err.strerror}') from err
-
-    def read(self, path: str) -> Optional[str]:
         try:
-            if not statmod.S_ISREG(os.stat(path).st_mode):
-                return None  # a device, fifo or socket is never opened
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            return sorted(os.listdir(fd))
+        finally:
+            os.close(fd)
+
+    def _open_regular(self, path: str) -> Optional[int]:
+        """A read-only descriptor of the regular file at [path], or None. A device, FIFO, socket or directory is never
+        opened: O_PATH opens nothing, fstat tells the type, and only a regular file is reopened for reading."""
+        real = self.real_path(path, True)
+        try:
+            handle = os.open(real, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as err:
             raise HostError(f'open {path}: {err.strerror}') from err
         try:
-            if not statmod.S_ISREG(os.fstat(fd).st_mode):
+            if not statmod.S_ISREG(os.fstat(handle).st_mode):
                 return None
-            chunks = []
-            size = 0
-            while size <= READ_LIMIT:
-                chunk = os.read(fd, 1 << 16)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                size += len(chunk)
-            if size > READ_LIMIT:
-                raise HostError(f'{path} is larger than {READ_LIMIT} bytes')
-            return b''.join(chunks).decode('utf-8', 'replace')
+            return os.open(f'/proc/self/fd/{handle}', os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as err:
+            raise HostError(f'open {path}: {err.strerror}') from err
+        finally:
+            os.close(handle)
+
+    def read_bytes(self, path: str) -> Optional[bytes]:
+        fd = self._open_regular(path)
+        if fd is None:
+            return None
+        try:
+            return _read_fd(fd, path)
         finally:
             os.close(fd)
 
     def acl(self, path: str) -> Optional[Acl]:
         try:
-            raw = os.getxattr(path, 'system.posix_acl_access', follow_symlinks=False)
+            raw = os.getxattr(self.real_path(path, False), 'system.posix_acl_access', follow_symlinks=False)
         except OSError as err:
             if err.errno in (errno.ENODATA, errno.ENOTSUP, errno.ENOENT, errno.ENOTDIR, errno.EPERM):
                 return None
             raise HostError(f'ACL of {path}: {err.strerror}') from err
         return parse_acl_xattr(raw)
+
+    def nosuid(self, path: str) -> Optional[bool]:
+        try:
+            return bool(os.statvfs(self.real_path(path, True)).f_flag & os.ST_NOSUID)
+        except OSError as err:
+            raise HostError(f'statvfs {path}: {err.strerror}') from err
+
+    def elf(self, path: str) -> Optional[Elf]:
+        fd = self._open_regular(path)
+        if fd is None:
+            return None
+        try:
+            return parse_object(lambda size, offset: os.pread(fd, size, offset))
+        except OSError as err:
+            raise HostError(f'read {path}: {err.strerror}') from err
+        finally:
+            os.close(fd)
 
     def run(self, binary: str, name: str, args: Sequence[str]) -> CommandResult:
         try:
@@ -257,29 +553,44 @@ class RealHost(Host):
         return CommandResult(done.returncode, done.stdout.decode('utf-8', 'replace'))
 
     def self_paths(self) -> List[str]:
-        paths = {os.path.realpath(sys.executable), os.path.realpath(__file__)}
+        paths = {os.path.abspath(__file__)} | ({os.path.abspath(sys.executable)} if sys.executable else set())
         for module in list(sys.modules.values()):
-            file = getattr(module, '__file__', None)
-            if file:
-                paths.add(os.path.realpath(file))
+            for attr in ('__file__', '__cached__'):
+                value = getattr(module, attr, None)
+                if isinstance(value, str) and value:
+                    paths.add(os.path.abspath(value))
+        paths.update(mapped_files(self.read('/proc/self/maps') or ''))
         return sorted(paths)
 
 
 class FixtureHost(Host):
-    """A described host. Paths: kind, uid, gid, mode (octal text), optional ACL, link target and content.
-    Commands: by name and arguments, an exit code and output. Parents of a path must be listed too."""
+    """A described host. Paths: kind, uid, gid, mode (octal text), optional ACL, link target and content. A file
+    may carry `elf` (interp, needed, rpath, runpath); a file without it and without a `#!` line is a static ELF
+    object. Commands: by name and arguments, an exit code and output. Parents of a path must be listed too."""
 
     mode = 'fixture'
 
     def __init__(self, manifest: dict) -> None:
+        super().__init__()
         self.paths: Dict[str, dict] = {}
         for path, entry in manifest.get('paths', {}).items():
             self.paths[posixpath.normpath(path)] = entry
         self.commands: Dict[str, dict] = manifest.get('commands', {})
         self.self_list: List[str] = list(manifest.get('self', []))
+        self._automount: Optional[Tuple[str, ...]] = None
 
     def _entry(self, path: str) -> Optional[dict]:
+        self.guard(posixpath.normpath(path))
         return self.paths.get(posixpath.normpath(path))
+
+    def _mounts(self) -> List[MountLine]:
+        entry = self.paths.get('/proc/self/mountinfo')
+        return parse_mountinfo(entry.get('content', '')) if entry else []
+
+    def automount_points(self) -> Tuple[str, ...]:
+        if self._automount is None:
+            self._automount = tuple(m.point for m in self._mounts() if m.fstype == 'autofs')
+        return self._automount
 
     def lstat(self, path: str) -> Optional[Stat]:
         entry = self._entry(path)
@@ -301,21 +612,22 @@ class FixtureHost(Host):
         names = {p[len(prefix):].split('/', 1)[0] for p in self.paths if p.startswith(prefix) and p != base}
         return sorted(n for n in names if n)
 
-    def read(self, path: str) -> Optional[str]:
+    def _final(self, path: str) -> Optional[dict]:
         seen = 0
         current = posixpath.normpath(path)
         while seen <= MAX_LINKS:
             entry = self._entry(current)
-            if entry is None:
-                return None
-            if entry.get('kind') == 'link':
-                current = posixpath.normpath(posixpath.join(posixpath.dirname(current), entry['target']))
-                seen += 1
-                continue
-            if entry.get('kind', 'file') != 'file':
-                return None
-            return entry.get('content', '')
+            if entry is None or entry.get('kind') != 'link':
+                return entry
+            current = posixpath.normpath(posixpath.join(posixpath.dirname(current), entry['target']))
+            seen += 1
         raise HostError(f'too many links under {path}')
+
+    def read_bytes(self, path: str) -> Optional[bytes]:
+        entry = self._final(path)
+        if entry is None or entry.get('kind', 'file') != 'file':
+            return None
+        return str(entry.get('content', '')).encode('utf-8', 'surrogatepass')
 
     def acl(self, path: str) -> Optional[Acl]:
         entry = self._entry(path)
@@ -323,6 +635,26 @@ class FixtureHost(Host):
             return None
         return acl_from_entries((tag, int(ident), int(perm, 8) if isinstance(perm, str) else int(perm))
                                 for tag, ident, perm in entry['acl'])
+
+    def nosuid(self, path: str) -> Optional[bool]:
+        visible: Optional[MountLine] = None
+        for mount in self._mounts():
+            if _within(posixpath.normpath(path), mount.point) and (visible is None or
+                                                                   len(mount.point) >= len(visible.point)):
+                visible = mount  # the longest mount point; at one point, the later line is on top
+        return None if visible is None else 'nosuid' in visible.options
+
+    def elf(self, path: str) -> Optional[Elf]:
+        entry = self._final(path)
+        if entry is None or entry.get('kind', 'file') != 'file':
+            return None
+        if 'elf' in entry:
+            described = entry['elf']
+            return Elf(described.get('interp', ''), tuple(described.get('needed', ())),
+                       tuple(described.get('rpath', ())), tuple(described.get('runpath', ())))
+        data = str(entry.get('content', '')).encode('utf-8')
+        found = parse_object(lambda size, offset: data[offset:offset + size])
+        return found or Elf('', (), (), ())
 
     def run(self, binary: str, name: str, args: Sequence[str]) -> CommandResult:
         key = ' '.join([name, *args])
@@ -334,7 +666,7 @@ class FixtureHost(Host):
         return CommandResult(int(reply.get('rc', 0)), reply.get('out', ''))
 
     def self_paths(self) -> List[str]:
-        return self.self_list
+        return sorted(set(self.self_list) | set(mapped_files(self.read('/proc/self/maps') or '')))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -345,9 +677,16 @@ class Agent(NamedTuple):
     name: str
     uid: int
     gids: Tuple[int, ...]
-    #: Where each gid comes from: 'primary', 'member' (/etc/group) or 'live' (a running process).
+    #: Where each gid comes from: 'primary', 'member' (group), 'gshadow' (an admin, or a group with a password that
+    #: newgrp accepts) or 'live' (a running process).
     sources: Dict[int, Set[str]]
     group_names: Dict[int, str]
+    #: Subordinate id ranges (start, count): a user namespace gives the agent these uids and gids too.
+    subuids: Tuple[Tuple[int, int], ...] = ()
+    subgids: Tuple[Tuple[int, int], ...] = ()
+    processes: int = 0
+    #: Live agent processes in the host user namespace that hold a capability.
+    capabilities: Tuple[str, ...] = ()
 
 
 R, W, X = 4, 2, 1
@@ -368,17 +707,29 @@ def mode_text(st: Stat) -> str:
     return f'{st.mode:04o} {st.uid}:{st.gid}'
 
 
-class PathTrust:
-    """Answers: can the agent change what root finds at a path?
+def _within(path: str, base: str) -> bool:
+    return path == base or path.startswith(base.rstrip('/') + '/')
 
-    The agent controls a path when, on the way to it (each link followed), it owns a component, or it can write a
-    directory on the way and so replace the next entry (a sticky directory protects entries the agent does not own),
-    or it can write the object itself. Write and search use the owner, group and other bits, or the POSIX ACL (named
-    users and groups, masked). A path that is absent is controlled when the agent can create it. A directory the
-    agent cannot search stops it: nothing below is reachable.
+
+def _in_ranges(ident: int, ranges: Tuple[Tuple[int, int], ...]) -> bool:
+    return any(start <= ident < start + count for start, count in ranges)
+
+
+class PathTrust:
+    """Answers two questions about a path.
+
+    control(): can the agent change what root finds at the path? It can when, on the way to it (each link followed),
+    it owns a component, or it can write a directory on the way and so replace the next entry (a sticky directory
+    protects entries the agent does not own), or it can write the object itself. Write and search use the owner,
+    group and other bits, or the POSIX ACL (named users and groups, masked). A path that is absent is controlled
+    when the agent can create it. A directory that the agent cannot search does not stop the walk: a bind mount, a
+    hard link or an open descriptor reaches what is behind it, so the reason names it and still counts.
+
+    root_only(): is the path root's alone (no agent needed)? Every component owned by uid 0, no group or other
+    write, and no ACL entry that gives write to anyone but root.
     """
 
-    def __init__(self, host: Host, agent: Agent) -> None:
+    def __init__(self, host: Host, agent: Optional[Agent]) -> None:
         self.host = host
         self.agent = agent
         self._stat: Dict[str, Optional[Stat]] = {}
@@ -395,34 +746,56 @@ class PathTrust:
             self._acl[path] = self.host.acl(path)
         return self._acl[path]
 
+    def me(self) -> Agent:
+        if self.agent is None:
+            raise HostError('the agent is not known yet')
+        return self.agent
+
+    def is_agent(self, uid: int) -> bool:
+        agent = self.me()
+        return uid == agent.uid or _in_ranges(uid, agent.subuids)
+
+    def has_gid(self, gid: int) -> bool:
+        agent = self.me()
+        return gid in agent.gids or _in_ranges(gid, agent.subgids)
+
     def allows(self, path: str, st: Stat, want: int) -> bool:
         """Whether the agent's uid and gids get [want] (R, W or X bits) on the object at [path]."""
         acl = self._acl_of(path) if st.kind != 'link' else None
         if acl is None:
             return self._mode_bits(st) & want == want
-        return self._acl_allows(acl, st, want)
+        return any(perm & want == want for perm in self._acl_grants(acl, st))
 
     def _mode_bits(self, st: Stat) -> int:
-        if st.uid == self.agent.uid:
-            return (st.mode >> 6) & 7
-        if st.gid in self.agent.gids:
-            return (st.mode >> 3) & 7
-        return st.mode & 7
+        agent = self.me()
+        if not agent.subuids:  # one uid: the POSIX order, owner, then group, then other
+            if st.uid == agent.uid:
+                return (st.mode >> 6) & 7
+            if self.has_gid(st.gid):
+                return (st.mode >> 3) & 7
+            return st.mode & 7
+        # Subordinate uids: the agent can act as any of them, so it gets whatever class grants the most.
+        bits = st.mode & 7
+        if self.is_agent(st.uid):
+            bits |= (st.mode >> 6) & 7
+        if self.has_gid(st.gid):
+            bits |= (st.mode >> 3) & 7
+        return bits
 
-    def _acl_allows(self, acl: Acl, st: Stat, want: int) -> bool:
-        """The POSIX.1e access check: the owner entry; else a named-user entry, masked; else every group entry that
-        matches, masked: one that grants is enough, and a match that grants nothing denies; else other."""
-        if st.uid == self.agent.uid:
-            return acl.user_obj & want == want
+    def _acl_grants(self, acl: Acl, st: Stat) -> List[int]:
+        """The permissions the agent can get from [acl], in the POSIX.1e order: the owner entry; else a named-user
+        entry, masked; else every group entry that matches, masked (a match that grants nothing denies); else other.
+        With subordinate uids the agent can act as any of them, so every entry that matches one of them counts."""
+        agent = self.me()
         mask = 7 if acl.mask is None else acl.mask
-        named = [perm for ident, perm in acl.users if ident == self.agent.uid]
-        if named:
-            return named[0] & mask & want == want
-        groups = [acl.group_obj] if st.gid in self.agent.gids else []
-        groups += [perm for ident, perm in acl.groups if ident in self.agent.gids]
-        if groups:
-            return any(perm & mask & want == want for perm in groups)
-        return acl.other & want == want
+        users = [perm & mask for ident, perm in acl.users if self.is_agent(ident)]
+        groups = [acl.group_obj & mask] if self.has_gid(st.gid) else []
+        groups += [perm & mask for ident, perm in acl.groups if self.has_gid(ident)]
+        if agent.subuids:
+            return ([acl.user_obj] if self.is_agent(st.uid) else []) + users + groups + [acl.other]
+        if st.uid == agent.uid:
+            return [acl.user_obj]
+        return users[:1] or groups or [acl.other]
 
     def why(self, perm_on: str, st: Stat, want: int) -> str:
         what = {W: 'write', X: 'search', R: 'read'}.get(want, str(want))
@@ -436,7 +809,7 @@ class PathTrust:
         path = clean(path)
         if path not in self._control:
             root = self._existing('/')
-            self._control[path] = '/ is owned by the agent' if root.uid == self.agent.uid else self._walk(path, 0)
+            self._control[path] = '/ is owned by the agent' if self.is_agent(root.uid) else self._walk(path, 0)
         return self._control[path]
 
     def _existing(self, path: str) -> Stat:
@@ -451,9 +824,10 @@ class PathTrust:
         names = names_of(path)
         # Every component of `current` is a real directory (a link restarts the walk), so `..` is its parent.
         current, current_st = '/', self._existing('/')
+        hidden = ''
         for index, name in enumerate(names):
-            if not self.allows(current, current_st, X):
-                return None  # the agent cannot reach anything below
+            if not hidden and not self.allows(current, current_st, X):
+                hidden = current
             if name == '..':
                 current = posixpath.dirname(current)
                 current_st = self._existing(current)
@@ -462,11 +836,11 @@ class PathTrust:
             child_st = self.stat(child)
             reason = self._entry_control(current, current_st, name, child_st)
             if reason or child_st is None:
-                return reason
+                return _behind(reason, hidden)
             if child_st.kind == 'link':
-                return self._follow(current, name, names[index + 1:], depth)
+                return _behind(self._follow(current, name, names[index + 1:], depth), hidden)
             current, current_st = child, child_st
-        return self.why(current, current_st, W) if self.allows(current, current_st, W) else None
+        return _behind(self.why(current, current_st, W) if self.allows(current, current_st, W) else None, hidden)
 
     def _entry_control(self, parent: str, parent_st: Stat, name: str, child_st: Optional[Stat]) -> Optional[str]:
         """Why the agent can create, replace or change the entry [name] of [parent], or None. In a sticky directory
@@ -476,9 +850,9 @@ class PathTrust:
             if child_st is None:
                 return f'{child} is absent, and {self.why(parent, parent_st, W)}, so the agent can create it'
             sticky = parent_st.mode & statmod.S_ISVTX
-            if not sticky or self.agent.uid in (child_st.uid, parent_st.uid):
+            if not sticky or self.is_agent(child_st.uid) or self.is_agent(parent_st.uid):
                 return f'{self.why(parent, parent_st, W)}, so the agent can replace {name}'
-        if child_st is not None and child_st.kind != 'link' and child_st.uid == self.agent.uid:
+        if child_st is not None and child_st.kind != 'link' and self.is_agent(child_st.uid):
             return f'{child} ({mode_text(child_st)}) is owned by the agent'
         return None
 
@@ -492,10 +866,10 @@ class PathTrust:
         found = self._walk(f'{base}/{tail}' if tail else base, depth + 1)
         return f'{link} links to {target}: {found}' if found else None
 
-    def resolve(self, path: str) -> Tuple[Optional[str], bool]:
-        """The path with every link followed, and whether the agent can search every directory on the way.
-        None when a component is absent."""
-        reachable = True
+    def resolve(self, path: str) -> Tuple[Optional[str], Optional[str]]:
+        """The path with every link followed (None when a component is absent), and the first directory on the
+        way that the agent cannot search (None when it can search them all, or when no agent is known)."""
+        hidden: Optional[str] = None
         names = names_of(path)
         current = '/'
         hops = 0
@@ -503,16 +877,16 @@ class PathTrust:
             name = names.pop(0)
             current_st = self.stat(current)
             if current_st is None:
-                return None, reachable
-            if not self.allows(current, current_st, X):
-                reachable = False
+                return None, hidden
+            if hidden is None and self.agent is not None and not self.allows(current, current_st, X):
+                hidden = current
             if name == '..':
                 current = posixpath.dirname(current)
                 continue
             child = posixpath.join(current, name)
             child_st = self.stat(child)
             if child_st is None:
-                return None, reachable
+                return None, hidden
             if child_st.kind == 'link':
                 hops += 1
                 if hops > MAX_LINKS:
@@ -523,20 +897,239 @@ class PathTrust:
                 names = names_of(target) + names
                 continue
             current = child
-        return current, reachable
+        return current, hidden
 
     def agent_may(self, path: str, want: int) -> Tuple[bool, str]:
-        """Whether the agent can reach [path] (links followed) and get [want] on it, with the measured reason."""
-        final, reachable = self.resolve(path)
+        """Whether the agent gets [want] on the object at [path] (links followed), with the measured reason. A
+        directory on the way that it cannot search is named, and does not stop it: a bind mount or a hard link
+        reaches the object."""
+        final, hidden = self.resolve(path)
         if final is None:
             return False, f'{path} is absent'
-        st = self.stat(final)
-        assert st is not None
-        if not reachable:
-            return False, f'{final}: the agent cannot search a directory on the way'
-        if self.allows(final, st, want):
-            return True, self.why(final, st, want)
-        return False, f'{final} ({mode_text(st)}) does not give the agent that'
+        st = self._existing(final)
+        if not self.allows(final, st, want):
+            return False, f'{final} ({mode_text(st)}) does not give the agent that'
+        return True, _behind(self.why(final, st, want), hidden or '') or ''
+
+    def root_only(self, path: str) -> Optional[str]:
+        """None when only root can change what is found at [path], else the reason. An absent object passes when
+        the directory that would hold it passes."""
+        if not path.startswith('/'):
+            return f'{path} is not absolute, so it cannot be checked'
+        return self._strict_walk(clean(path), 0)
+
+    def _strict_walk(self, path: str, depth: int) -> Optional[str]:
+        if depth > MAX_LINKS:
+            return f'{path}: too many links to check'
+        current = '/'
+        why = self._strict(current, self._existing(current))
+        names = names_of(path)
+        for index, name in enumerate(names):
+            if why:
+                return why
+            if name == '..':
+                current = posixpath.dirname(current)
+                continue
+            child = posixpath.join(current, name)
+            st = self.stat(child)
+            if st is None:
+                return None
+            if st.kind == 'link':
+                target = self.host.readlink(child) or ''
+                base = target if target.startswith('/') else f'{current}/{target}'
+                rest = '/'.join(names[index + 1:])
+                found = self._strict_walk(f'{base}/{rest}' if rest else base, depth + 1)
+                return f'{child} links to {target}: {found}' if found else None
+            why = self._strict(child, st)
+            current = child
+        return why
+
+    def _strict(self, path: str, st: Stat) -> Optional[str]:
+        if st.uid != 0:
+            return f'{path} ({mode_text(st)}) is owned by uid {st.uid}, not root'
+        acl = self._acl_of(path)
+        if acl is None:
+            if st.mode & 0o020:
+                return f'{path} ({mode_text(st)}) gives group write'
+            if st.mode & 0o002:
+                return f'{path} ({mode_text(st)}) gives other write'
+            return None
+        mask = 7 if acl.mask is None else acl.mask
+        writers = [f'uid {ident}' for ident, perm in acl.users if ident != 0 and perm & mask & W]
+        writers += [f'gid {st.gid}'] if acl.group_obj & mask & W else []
+        writers += [f'gid {ident}' for ident, perm in acl.groups if perm & mask & W]
+        writers += ['other'] if acl.other & W else []
+        return f'{path} ({mode_text(st)} with an ACL) gives write to {", ".join(writers)}' if writers else None
+
+
+def _behind(reason: Optional[str], hidden: str) -> Optional[str]:
+    if reason and hidden:
+        return (f'{reason} (behind {hidden}, which the agent cannot search: a bind mount, a hard link or an open '
+                'descriptor still reaches it)')
+    return reason
+
+
+# --------------------------------------------------------------------------------------------------------------
+# The loader route of the commands the checker runs
+# --------------------------------------------------------------------------------------------------------------
+
+LOADER_FILES = ('/etc/ld.so.preload', '/etc/ld.so.cache', '/etc/ld.so.conf', '/etc/nsswitch.conf')
+DEFAULT_LIB_DIRS = ('/lib', '/lib64', '/usr/lib', '/usr/lib64')
+#: The NSS databases `getent passwd` and `getent group` read.
+NSS_DATABASES = ('passwd', 'group')
+
+
+def _label(path: str, why: str, via: str = '') -> str:
+    return why if why.startswith(f'{path} ') and not via else f'{path}{via}: {why}'
+
+
+class Loader:
+    """The objects the dynamic loader maps when root runs a command. Every one must be root's alone."""
+
+    def __init__(self, host: Host) -> None:
+        self.host = host
+        self.trust = PathTrust(host, None)
+        self.dirs: List[str] = []
+        self.cached: Dict[str, List[str]] = {}
+        self._shared: Optional[List[str]] = None
+        self._routes: Dict[str, List[str]] = {}
+
+    def route(self, binary: str) -> List[str]:
+        """The problems on the route of [binary]: the shared route first, then the binary and its objects."""
+        if self._shared is None:
+            self._shared = self._read_shared()
+        if binary not in self._routes:
+            self._routes[binary] = self._closure([(binary, '')])
+        return self._shared + self._routes[binary]
+
+    def _strict(self, paths: Iterable[str]) -> List[str]:
+        out = []
+        for path in paths:
+            why = self.trust.root_only(path)
+            if why:
+                out.append(_label(path, why))
+        return out
+
+    def _read_shared(self) -> List[str]:
+        problems = self._strict(LOADER_FILES)
+        conf_files, conf_dirs = self._conf('/etc/ld.so.conf', 0)
+        self.dirs = list(dict.fromkeys(conf_dirs + list(DEFAULT_LIB_DIRS)))
+        problems += self._strict(conf_files[1:] + self.dirs)
+        listed = self._read_cache()
+        problems += self._strict(listed)
+        problems += self._closure([(p, ', which /etc/ld.so.preload names') for p in self._preload()])
+        problems += self._closure([(p, ', an NSS module') for p in self._nss_modules()])
+        return problems
+
+    def _conf(self, path: str, depth: int) -> Tuple[List[str], List[str]]:
+        """The files of ld.so.conf with its includes, and the library directories they name, in order."""
+        if depth > 8:
+            raise HostError(f'{path}: ld.so.conf includes nest too deep')
+        files, dirs = [path], []
+        for raw in (self.host.read(path) or '').splitlines():
+            words = raw.split('#', 1)[0].split()
+            if not words or words[0] == 'hwcap':
+                continue
+            if words[0] != 'include':
+                dirs += [clean(d) for d in re.split(r'[\s:,=]+', ' '.join(words)) if d.startswith('/')]
+                continue
+            for pattern in words[1:]:
+                for found in self._glob(pattern if pattern.startswith('/') else
+                                        posixpath.join(posixpath.dirname(path), pattern)):
+                    more_files, more_dirs = self._conf(found, depth + 1)
+                    files += more_files
+                    dirs += more_dirs
+        return files, dirs
+
+    def _glob(self, pattern: str) -> List[str]:
+        folder, base = posixpath.split(clean(pattern))
+        if any(c in folder for c in '*?['):
+            raise HostError(f'{pattern}: a pattern in a directory name, which the checker does not expand')
+        return [posixpath.join(folder, n) for n in self.host.listdir(folder) or [] if fnmatch.fnmatchcase(n, base)]
+
+    def _read_cache(self) -> List[str]:
+        """Every library path in /etc/ld.so.cache. The strings table holds each path NUL-terminated; a stray match
+        names a path that is not there, which passes as absent under a directory that is root's alone."""
+        data = self.host.read_bytes('/etc/ld.so.cache') or b''
+        found = sorted({m.decode('ascii') for m in re.findall(rb'/[\x21-\x7e]+', data)
+                        if b'.so' in m.rsplit(b'/', 1)[-1]})
+        for path in found:
+            self.cached.setdefault(posixpath.basename(path), []).append(path)
+        return found
+
+    def _preload(self) -> List[str]:
+        out = []
+        for word in re.split(r'[\s:]+', self.host.read('/etc/ld.so.preload') or ''):
+            if word.startswith('/'):
+                out.append(word)
+            elif word:
+                out += self._find(word, [])
+        return out
+
+    def _nss_modules(self) -> List[str]:
+        services: List[str] = []
+        text = self.host.read('/etc/nsswitch.conf')
+        for raw in (text or '').splitlines():
+            database, _, rest = raw.split('#', 1)[0].partition(':')
+            if database.strip() in NSS_DATABASES:
+                services += re.sub(r'\[[^\]]*\]', ' ', rest).split()
+        if not services:
+            services = ['compat', 'files']  # glibc's default for passwd and group when nsswitch.conf names none
+        return [found for service in dict.fromkeys(services) for found in self._find(f'libnss_{service}.so.2', [])]
+
+    def _find(self, name: str, first: List[str]) -> List[str]:
+        """Every place the loader may take [name] from: the object's own directories, the cache and the library
+        directories. Each one is checked, whichever the loader picks."""
+        candidates = [posixpath.join(d, name) for d in first + self.dirs] + self.cached.get(name, [])
+        return [p for p in dict.fromkeys(candidates) if self.trust.stat(p) is not None]
+
+    def _closure(self, start: List[Tuple[str, str]]) -> List[str]:
+        problems: List[str] = []
+        seen: Set[str] = set()
+        queue = list(start)
+        while queue:
+            path, via = queue.pop(0)
+            if path in seen:
+                continue
+            seen.add(path)
+            if len(seen) > MAX_OBJECTS:
+                return problems + [f'{path}: more than {MAX_OBJECTS} objects on one loader route']
+            why = self.trust.root_only(path)
+            if why:
+                problems.append(_label(path, why, via))
+                continue
+            found, more = self._needs(path)
+            problems += more
+            queue += found
+        return problems
+
+    def _needs(self, path: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+        final, _ = self.trust.resolve(path)
+        obj = self.host.elf(final) if final else None
+        if obj is None:
+            return [], [f'{path}: neither an ELF object nor a #! script, so its loader route is unknown']
+        found = [(obj.interp, f', the interpreter of {path}')] if obj.interp else []
+        origin = posixpath.dirname(final or path)
+        dirs, problems = [], []
+        for d in (obj.runpath or obj.rpath):
+            if '$' in d.replace('${ORIGIN}', '').replace('$ORIGIN', ''):
+                problems.append(f'{path}: a library directory {d} that the checker cannot expand')
+            else:
+                # $ORIGIN is the object's real directory, so a lexical `..` after it names the same place.
+                expanded = d.replace('${ORIGIN}', origin).replace('$ORIGIN', origin)
+                dirs.append(posixpath.normpath(posixpath.join('/', expanded)))
+        for name in obj.needed:
+            places = [name] if '/' in name else self._find(name, dirs)
+            if not places:
+                problems.append(f'{path} needs {name}, which no library directory holds')
+            found += [(p, f', which {path} loads') for p in places]
+        return found, problems
+
+
+def loader(host: Host) -> Loader:
+    if 'loader' not in host.memo:
+        host.memo['loader'] = Loader(host)
+    return host.memo['loader']
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -553,39 +1146,88 @@ class Result(NamedTuple):
 
 
 class Ctx:
-    def __init__(self, host: Host, agent: Agent) -> None:
+    def __init__(self, host: Host, agent: Optional[Agent]) -> None:
         self.host = host
         self.agent = agent
         self.trust = PathTrust(host, agent)
-        #: The binaries this run started. The self-check tests them again with the agent's full gid set.
-        self.ran: Set[str] = set()
+
+    def me(self) -> Agent:
+        return self.trust.me()
 
     def command(self, name: str, *args: str) -> CommandResult:
-        """Runs a named command after checking that the agent cannot change its binary."""
+        """Runs a named command after its binary and its loader route pass the root-only rule."""
         candidates = BINARIES[name]
         binary = next((c for c in candidates if self.trust.stat(c) is not None), None)
         if binary is None:
             raise HostError(f'{name} is not at {", ".join(candidates)}')
-        unsafe = self.trust.control(binary)
-        if unsafe:
-            raise HostError(f'will not run {binary}: {unsafe}')
-        self.ran.add(binary)
+        problems = loader(self.host).route(binary)
+        if problems:
+            first = problems[0][len(binary) + 2:] if problems[0].startswith(f'{binary}: ') else problems[0]
+            more = f' (and {len(problems) - 1} more below)' if len(problems) > 1 else ''
+            raise HostError(f'will not run {binary}: {first}{more}', problems[1:])
         return self.host.run(binary, name, args)
 
 
-def read_agent(host: Host, user: str) -> Tuple[Agent, Set[str]]:
-    """The agent's uid and every gid it holds: its primary group, its /etc/group memberships, and the groups of
-    every live process with the agent's uid as its real, effective, saved or file-system uid. Also the binaries
-    it ran: they were checked before the gids were known, so the self-check tests them again."""
-    ctx = Ctx(host, Agent(user, -1, (), {}, {}))
+class Proc(NamedTuple):
+    pid: str
+    name: str
+    ids: Dict[str, Tuple[int, ...]]
+    caps: Dict[str, int]
+
+
+STATUS_IDS = ('Uid:', 'Gid:', 'Groups:')
+STATUS_CAPS = ('CapEff:', 'CapPrm:', 'CapAmb:')
+
+
+def parse_status(pid: str, text: str) -> Proc:
+    name, ids, caps = '', {}, {}
+    for line in text.splitlines():
+        key, _, rest = line.partition('\t')
+        if key == 'Name:':
+            name = rest.strip()
+        elif key in STATUS_IDS:
+            ids[key] = tuple(int(v) for v in rest.split())
+        elif key in STATUS_CAPS:
+            caps[key[:-1]] = int(rest.strip() or '0', 16)
+    return Proc(pid, name, ids, caps)
+
+
+def processes(host: Host) -> List[Proc]:
+    """Every process in /proc, read once per run. A process that ends between the list and the read is left out."""
+    if 'processes' not in host.memo:
+        table = []
+        for pid in host.listdir('/proc') or []:
+            if pid.isdigit():
+                status = host.read(f'/proc/{pid}/status')
+                if status:
+                    table.append(parse_status(pid, status))
+        host.memo['processes'] = table
+    return host.memo['processes']
+
+
+def read_agent(host: Host, user: str) -> Agent:
+    """The agent's uid and every gid it holds or can take: its primary group, its group memberships, the groups
+    gshadow lets it join, the groups of every live process that has the agent's uid as its real, effective, saved
+    or file-system uid, and its subordinate id ranges. Also the capabilities of those processes."""
+    ctx = Ctx(host, None)
     uid, primary = _passwd(ctx, user)
-    sources: Dict[int, Set[str]] = {primary: {'primary'}}
+    if uid == 0:
+        raise HostError(f'{user} has uid 0: the checks are about a user other than root')
     names, member_of = _groups(ctx, user)
-    for gid in member_of:
-        sources.setdefault(gid, set()).add('member')
-    for gid in _live_gids(host, uid):
-        sources.setdefault(gid, set()).add('live')
-    return Agent(user, uid, tuple(sorted(sources)), sources, names), ctx.ran
+    sources: Dict[int, Set[str]] = {primary: {'primary'}}
+
+    def add(gids: Iterable[int], source: str) -> None:
+        for gid in gids:
+            sources.setdefault(gid, set()).add(source)
+
+    add(member_of, 'member')
+    add(_gshadow_gids(host, user, names), 'gshadow')
+    mine = [p for p in processes(host) if uid in p.ids.get('Uid:', ())]
+    for proc in mine:
+        add(proc.ids.get('Gid:', ()) + proc.ids.get('Groups:', ()), 'live')
+    return Agent(user, uid, tuple(sorted(sources)), sources, names,
+                 _subids(host, '/etc/subuid', user, uid), _subids(host, '/etc/subgid', user, uid), len(mine),
+                 _capabilities(host, mine))
 
 
 def _passwd(ctx: Ctx, user: str) -> Tuple[int, int]:
@@ -599,7 +1241,7 @@ def _passwd(ctx: Ctx, user: str) -> Tuple[int, int]:
 
 
 def _groups(ctx: Ctx, user: str) -> Tuple[Dict[int, str], Set[int]]:
-    """Every group's name, and the gids whose /etc/group (NSS) line names [user]."""
+    """Every group's name, and the gids whose group (NSS) line names [user]."""
     found = ctx.command('getent', 'group')
     if found.rc != 0:
         raise HostError(f'getent group: exit {found.rc}')
@@ -615,29 +1257,61 @@ def _groups(ctx: Ctx, user: str) -> Tuple[Dict[int, str], Set[int]]:
     return names, member_of
 
 
-def _live_gids(host: Host, uid: int) -> Set[int]:
-    gids: Set[int] = set()
-    for pid in host.listdir('/proc') or []:
-        if not pid.isdigit():
+def _gshadow_gids(host: Host, user: str, names: Dict[int, str]) -> Set[int]:
+    """The gids of groups that gshadow lets [user] take: it is an admin or a member, or the group has a password
+    (newgrp gives the group to anyone who has it)."""
+    by_name = {name: gid for gid, name in names.items()}
+    found: Set[int] = set()
+    for line in (host.read('/etc/gshadow') or '').splitlines():
+        parts = line.split(':')
+        if len(parts) < 4 or parts[0] not in by_name:
             continue
-        try:
-            status = host.read(f'/proc/{pid}/status')
-        except HostError:
-            continue  # the process ended between the list and the read
-        ids = _status_ids(status or '')
-        if uid in ids.get('Uid:', []):
-            gids.update(ids.get('Gid:', []) + ids.get('Groups:', []))
-    return gids
+        password, admins, members = parts[1], parts[2].split(','), parts[3].split(',')
+        if user in admins or user in members or (password and password[0] not in '!*'):
+            found.add(by_name[parts[0]])
+    return found
 
 
-def _status_ids(status: str) -> Dict[str, List[int]]:
-    """The Uid:, Gid: and Groups: lines of a /proc/<pid>/status text."""
-    out: Dict[str, List[int]] = {}
-    for line in status.splitlines():
-        key, _, rest = line.partition('\t')
-        if key in ('Uid:', 'Gid:', 'Groups:'):
-            out[key] = [int(v) for v in rest.split()]
-    return out
+def _subids(host: Host, path: str, user: str, uid: int) -> Tuple[Tuple[int, int], ...]:
+    out = []
+    for number, raw in enumerate((host.read(path) or '').splitlines(), start=1):
+        parts = raw.strip().split(':')
+        if parts[0] not in (user, str(uid)):
+            continue
+        if len(parts) != 3 or not (parts[1].isdigit() and parts[2].isdigit()):
+            raise HostError(f'{path} line {number} does not parse')
+        out.append((int(parts[1]), int(parts[2])))
+    return tuple(out)
+
+
+def _capabilities(host: Host, mine: List[Proc]) -> Tuple[str, ...]:
+    """Agent processes that hold a capability in the host user namespace. A capability that a process holds in a
+    user namespace of its own does not reach the host's files."""
+    home = host.readlink('/proc/1/ns/user')
+    out = []
+    for proc in mine:
+        held = {key: value for key, value in proc.caps.items() if value}
+        if not held:
+            continue
+        space = host.readlink(f'/proc/{proc.pid}/ns/user')
+        if home is not None and space is not None and space != home:
+            continue
+        sets = ' '.join(f'{key}={value:016x}' for key, value in sorted(held.items()))
+        out.append(f'pid {proc.pid} ({proc.name}): {sets}')
+    return tuple(out)
+
+
+def _ranges(ranges: Tuple[Tuple[int, int], ...]) -> str:
+    return ','.join(f'{start}-{start + count - 1}' for start, count in ranges) or 'none'
+
+
+def identity_result(agent: Agent) -> Result:
+    expected = ('the agent is a user other than root, and no live agent process in the host user namespace holds a '
+                'capability (CapEff, CapPrm or CapAmb)')
+    measured = (f'uid {agent.uid}; {agent.processes} live process(es); subordinate uids {_ranges(agent.subuids)}; '
+                f'subordinate gids {_ranges(agent.subgids)}; {len(agent.capabilities)} process(es) with a capability')
+    status = 'REFUSE' if agent.capabilities else 'PASS'
+    return Result('ID', status, 'identity', expected, measured, agent.capabilities)
 
 
 def not_built(check: str) -> Callable[[Ctx], Result]:
@@ -650,7 +1324,10 @@ def run_check(ctx: Ctx, check: str, fn: Callable[[Ctx], Result]) -> Result:
     try:
         return fn(ctx)
     except HostError as err:
-        return Result(check, 'REFUSE', 'could not measure', 'every read answers', str(err), ())
+        return Result(check, 'REFUSE', 'could not measure', 'every read answers', str(err), err.details)
+    except Exception as err:  # a defect in the checker refuses the check; it never passes it
+        return Result(check, 'REFUSE', 'could not measure', 'every read answers',
+                      f'internal error: {type(err).__name__}: {err}', ())
 
 
 def render(result: Result) -> List[str]:
@@ -659,8 +1336,13 @@ def render(result: Result) -> List[str]:
     return lines
 
 
+def first_word(result: CommandResult) -> str:
+    lines = result.out.strip().splitlines()
+    return lines[0].strip() if lines else ''
+
+
 # --------------------------------------------------------------------------------------------------------------
-# PF1: the root Docker daemon
+# PF1: the root Docker daemon, read from its files only
 # --------------------------------------------------------------------------------------------------------------
 
 ALLOW_LIST = '/etc/purplemux/root-containers.allow'
@@ -670,6 +1352,22 @@ DOCKER_DEFAULT_CAPS = frozenset({
 })
 #: A bind of one of these, or of a directory above one, opens root's files or this server's state.
 PROTECTED = ('/etc', '/root', '/var/lib/purplemux')
+DOCKER_UNIT = 'docker.service'
+DAEMON_JSON = '/etc/docker/daemon.json'
+DEFAULT_DATA_ROOT = '/var/lib/docker'
+#: The fields PF1 reads. A container file without one of them refuses: PF1 never takes a default for it.
+CONFIG_FIELDS = ('Name', 'Image', 'State', 'MountPoints', 'Config')
+HOST_FIELDS = ('Privileged', 'PidMode', 'IpcMode', 'UTSMode', 'UsernsMode', 'CapAdd', 'Devices', 'RestartPolicy',
+               'Binds')
+MOUNT_FIELDS = ('Type', 'Destination', 'RW')
+#: Mount types with no host path behind them.
+NO_HOST_PATH = ('tmpfs', 'image', 'npipe')
+#: dockerd flags that name its data root or its config file.
+DOCKERD_FLAGS = {'--data-root': 'data-root', '--graph': 'data-root', '-g': 'data-root', '--config-file': 'config-file'}
+
+
+class Unreadable(Exception):
+    """A container that PF1 cannot judge from its files: PF1 refuses it and never skips it."""
 
 
 class Mount(NamedTuple):
@@ -677,6 +1375,8 @@ class Mount(NamedTuple):
     source: str
     target: str
     rw: bool
+    volume: str = ''
+    driver: str = ''
 
 
 class Container(NamedTuple):
@@ -689,103 +1389,218 @@ class Container(NamedTuple):
     mounts: Tuple[Mount, ...]
 
 
-def _mounts_from_inspect(item: dict) -> Tuple[Mount, ...]:
-    mounts = []
-    for m in item.get('Mounts') or []:
-        mounts.append(Mount(m.get('Type', 'bind'), m.get('Source', ''), m.get('Destination', ''),
-                            bool(m.get('RW', True))))
-    return tuple(mounts)
+def unit_sources(ctx: Ctx, unit: str) -> Tuple[Optional[str], List[str]]:
+    """The unit file systemd loads for [unit], and its drop-ins (its own and its type's) in the order systemd
+    applies them: by file name, and a name in two folders counts once, from the folder with higher precedence."""
+    fragment: Optional[str] = None
+    dropins: Dict[str, str] = {}
+    for base in UNIT_DIRS:
+        path = posixpath.join(base, unit)
+        if fragment is None and ctx.trust.stat(path) is not None:
+            fragment = path
+        for folder in (posixpath.join(base, unit.rsplit('.', 1)[-1] + '.d'), path + '.d'):
+            for conf in ctx.host.listdir(folder) or []:
+                if conf.endswith('.conf'):
+                    dropins.setdefault(conf, posixpath.join(folder, conf))
+    return fragment, [dropins[name] for name in sorted(dropins)]
 
 
-def _mounts_from_files(config: dict, host_config: dict) -> Tuple[Mount, ...]:
-    mounts = []
-    for target, m in (config.get('MountPoints') or {}).items():
-        mounts.append(Mount(m.get('Type', 'bind'), m.get('Source', ''), m.get('Destination', target),
-                            bool(m.get('RW', True))))
-    seen = {m.source for m in mounts}
-    for bind in host_config.get('Binds') or []:
-        parts = bind.split(':')
-        if parts[0].startswith('/') and parts[0] not in seen:
-            mounts.append(Mount('bind', parts[0], parts[1] if len(parts) > 1 else '', 'ro' not in parts[2:]))
-    for m in host_config.get('Mounts') or []:
-        if m.get('Source') and m.get('Source') not in seen:
-            mounts.append(Mount(m.get('Type', 'bind'), m['Source'], m.get('Target', ''), not m.get('ReadOnly', False)))
-    return tuple(mounts)
+def _unit_environment(ctx: Ctx, lines: List[Tuple[str, str]]) -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    for key, value in lines:
+        assignments: List[str] = []
+        if key == 'Environment':
+            assignments = shlex.split(value)
+        elif key == 'EnvironmentFile':
+            text = ctx.host.read(value.lstrip('-')) or ''
+            assignments = [line.strip() for line in text.splitlines() if line.strip() and line.strip()[0] not in '#;']
+        for item in assignments:
+            name, eq, val = item.partition('=')
+            if eq:
+                words = shlex.split(val) if val.strip() else ['']
+                env[name.strip()] = ' '.join(words)
+    return env
 
 
-def _container(name: str, image: str, image_ref: str, running: bool, host_config: dict,
-               mounts: Tuple[Mount, ...]) -> Container:
-    restart = ((host_config.get('RestartPolicy') or {}).get('Name') or 'no')
-    return Container(name.lstrip('/'), image, image_ref, running, restart, host_config, mounts)
+def _expand(value: str, env: Dict[str, str]) -> List[str]:
+    """The words of an Exec line as systemd forms them: `$NAME` splits into words, `${NAME}` stays one word, and a
+    name that is not set is empty."""
+    words: List[str] = []
+    for word in shlex.split(value):
+        alone = re.fullmatch(r'\$(\w+)', word)
+        if alone:
+            words += env.get(alone.group(1), '').split()
+            continue
+        words.append(re.sub(r'\$\{(\w+)\}|\$(\w+)', lambda m: env.get(m.group(1) or m.group(2), ''), word))
+    return words
 
 
-def docker_containers_live(ctx: Ctx) -> List[Container]:
-    listed = ctx.command('docker', 'ps', '--all', '--quiet', '--no-trunc')
-    if listed.rc != 0:
-        raise HostError(f'docker ps: exit {listed.rc}: {listed.out.strip()[:200]}')
-    ids = [i for i in listed.out.split() if re.fullmatch(r'[0-9a-f]{12,64}', i)]
-    if not ids:
-        return []
-    found = ctx.command('docker', 'inspect', *ids)
-    if found.rc != 0:
-        raise HostError(f'docker inspect: exit {found.rc}: {found.out.strip()[:200]}')
+def dockerd_words(ctx: Ctx) -> List[List[str]]:
+    """The words of each ExecStart of the loaded docker.service (an empty ExecStart= clears the earlier ones)."""
+    fragment, dropins = unit_sources(ctx, DOCKER_UNIT)
+    lines = [line for file in ([fragment] if fragment else []) + dropins for line in _unit_lines(ctx, file)]
+    env = _unit_environment(ctx, lines)
+    commands: List[List[str]] = []
+    for key, value in lines:
+        if key == 'ExecStart':
+            commands = commands + [_expand(value.lstrip('@-:+!'), env)] if value else []
+    return commands
+
+
+def _dockerd_flags(words: List[str]) -> Dict[str, List[str]]:
+    found: Dict[str, List[str]] = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition('=')
+        if name in DOCKERD_FLAGS:
+            if not eq:
+                index += 1
+                if index >= len(words):
+                    raise HostError(f'{DOCKER_UNIT} ExecStart ends at {word}')
+                value = words[index]
+            found.setdefault(DOCKERD_FLAGS[name], []).append(value)
+        elif word.startswith('-g') and not word.startswith('--') and len(word) > 2:
+            found.setdefault('data-root', []).append(word[2:])
+        index += 1
+    return found
+
+
+def docker_data_roots(ctx: Ctx) -> List[Tuple[str, str]]:
+    """Each data root dockerd may use, with where it is named: --data-root (or -g, --graph) on the loaded
+    docker.service ExecStart, and data-root (or the old graph) in its config file (--config-file, else
+    /etc/docker/daemon.json). Every root named counts. None named: /var/lib/docker."""
+    flags: Dict[str, List[str]] = {}
+    for words in dockerd_words(ctx):
+        for key, values in _dockerd_flags(words).items():
+            flags.setdefault(key, []).extend(values)
+    roots = [(value, f'{DOCKER_UNIT} ExecStart') for value in flags.get('data-root', [])]
+    config = flags.get('config-file', [DAEMON_JSON])[-1]
+    text = ctx.host.read(config)
+    if text is not None:
+        try:
+            settings = json.loads(text)
+        except ValueError as err:
+            raise HostError(f'{config} is not JSON') from err
+        if not isinstance(settings, dict):
+            raise HostError(f'{config} is not a JSON object')
+        roots += [(settings[key], f'{config} {key}') for key in ('data-root', 'graph') if settings.get(key)]
+    for value, where in roots:
+        if not isinstance(value, str) or not value.startswith('/'):
+            raise HostError(f'{where} names the data root {value!r}, which is not an absolute path')
+    found = [(clean(value), where) for value, where in roots] or [(DEFAULT_DATA_ROOT, 'the default')]
+    return list(dict.fromkeys(found))
+
+
+def _load(ctx: Ctx, folder: str, name: str) -> dict:
+    text = ctx.host.read(posixpath.join(folder, name))
+    if text is None:
+        raise Unreadable(f'{name} is missing')
     try:
-        items = json.loads(found.out)
+        data = json.loads(text)
     except ValueError as err:
-        raise HostError('docker inspect: output that is not JSON') from err
-    return [_container(item.get('Name', ''), item.get('Image', ''), (item.get('Config') or {}).get('Image', ''),
-                       bool((item.get('State') or {}).get('Running')), item.get('HostConfig') or {},
-                       _mounts_from_inspect(item)) for item in items]
+        raise Unreadable(f'{name} is not JSON') from err
+    if not isinstance(data, dict):
+        raise Unreadable(f'{name} is not a JSON object')
+    return data
 
 
-def docker_data_root(ctx: Ctx) -> str:
-    text = ctx.host.read('/etc/docker/daemon.json')
-    if text:
-        try:
-            config = json.loads(text)
-        except ValueError as err:
-            raise HostError('/etc/docker/daemon.json is not JSON') from err
-        root = config.get('data-root') or config.get('graph')
-        if root:
-            return clean(root)
-    return '/var/lib/docker'
+def _require(data: dict, fields: Sequence[str], where: str) -> None:
+    missing = [field for field in fields if field not in data]
+    if missing:
+        raise Unreadable(f'{where} has no {", ".join(missing)} field')
 
 
-def docker_containers_stored(ctx: Ctx, data_root: str) -> List[Container]:
-    base = posixpath.join(data_root, 'containers')
+def _mount_points(points: Any) -> List[Mount]:
+    if points is None:
+        return []
+    if not isinstance(points, dict):
+        raise Unreadable('config.v2.json MountPoints is not an object')
     out = []
-    for cid in ctx.host.listdir(base) or []:
-        folder = posixpath.join(base, cid)
-        config_text = ctx.host.read(posixpath.join(folder, 'config.v2.json'))
-        host_text = ctx.host.read(posixpath.join(folder, 'hostconfig.json'))
-        if config_text is None or host_text is None:
-            raise HostError(f'{folder}: config.v2.json or hostconfig.json is missing')
-        try:
-            config, host_config = json.loads(config_text), json.loads(host_text)
-        except ValueError as err:
-            raise HostError(f'{folder}: a file that is not JSON') from err
-        out.append(_container(config.get('Name', cid), config.get('Image', ''),
-                              (config.get('Config') or {}).get('Image', ''),
-                              bool((config.get('State') or {}).get('Running')), host_config,
-                              _mounts_from_files(config, host_config)))
+    for target, m in sorted(points.items()):
+        if not isinstance(m, dict):
+            raise Unreadable(f'config.v2.json mount {target} is not an object')
+        _require(m, MOUNT_FIELDS, f'config.v2.json mount {target}')
+        if m['Type'] == 'bind' and not m.get('Source'):
+            raise Unreadable(f'config.v2.json mount {target} is a bind with no Source')
+        if m['Type'] == 'volume' and not m.get('Name'):
+            raise Unreadable(f'config.v2.json mount {target} is a volume with no Name')
+        out.append(Mount(str(m['Type']), str(m.get('Source') or ''), str(m['Destination'] or target), bool(m['RW']),
+                         str(m.get('Name') or ''), str(m.get('Driver') or '')))
     return out
 
 
+def _binds(host_config: dict) -> List[Mount]:
+    """HostConfig.Binds: `source:target[:options]`. A source that is not absolute names a volume."""
+    out = []
+    for bind in host_config['Binds'] or []:
+        parts = str(bind).split(':')
+        target = parts[1] if len(parts) > 1 else ''
+        rw = 'ro' not in parts[2].split(',') if len(parts) > 2 else True
+        if parts[0].startswith('/'):
+            out.append(Mount('bind', parts[0], target, rw))
+        else:
+            out.append(Mount('volume', '', target, rw, parts[0], str(host_config.get('VolumeDriver') or 'local')))
+    return out
+
+
+def _host_mounts(host_config: dict) -> List[Mount]:
+    """HostConfig.Mounts (`--mount`), which Docker leaves out of the file when there are none."""
+    out = []
+    for m in host_config.get('Mounts') or []:
+        kind, source, rw = str(m.get('Type') or 'bind'), str(m.get('Source') or ''), not m.get('ReadOnly', False)
+        if kind == 'volume':
+            driver = ((m.get('VolumeOptions') or {}).get('DriverConfig') or {}).get('Name') or 'local'
+            out.append(Mount(kind, '', str(m.get('Target') or ''), rw, source, str(driver)))
+        else:
+            out.append(Mount(kind, source, str(m.get('Target') or ''), rw))
+    return out
+
+
+def stored_container(ctx: Ctx, folder: str) -> Container:
+    st = ctx.trust.stat(folder)
+    if st is None or st.kind != 'dir':
+        raise Unreadable('not a container directory')
+    config = _load(ctx, folder, 'config.v2.json')
+    host_config = _load(ctx, folder, 'hostconfig.json')
+    _require(config, CONFIG_FIELDS, 'config.v2.json')
+    _require(host_config, HOST_FIELDS, 'hostconfig.json')
+    state, restart = config['State'], host_config['RestartPolicy']
+    if not isinstance(state, dict) or 'Running' not in state:
+        raise Unreadable('config.v2.json has no State.Running field')
+    if not isinstance(restart, dict) or 'Name' not in restart:
+        raise Unreadable('hostconfig.json has no RestartPolicy.Name field')
+    mounts = _mount_points(config['MountPoints']) + _binds(host_config) + _host_mounts(host_config)
+    return Container(str(config['Name']).lstrip('/'), str(config['Image'] or ''),
+                     str((config['Config'] or {}).get('Image') or ''), bool(state['Running']),
+                     str(restart['Name'] or 'no'), host_config, tuple(dict.fromkeys(mounts)))
+
+
+def stored_containers(ctx: Ctx, root: str) -> Tuple[List[Container], List[str]]:
+    """The containers under [root]/containers, and one problem line for each that PF1 cannot judge."""
+    base = posixpath.join(root, 'containers')
+    containers, problems = [], []
+    for name in ctx.host.listdir(base) or []:
+        folder = posixpath.join(base, name)
+        try:
+            containers.append(stored_container(ctx, folder))
+        except Unreadable as err:
+            problems.append(f'{folder}: {err}')
+    return containers, problems
+
+
 def read_allow_list(ctx: Ctx) -> Tuple[Set[Tuple[str, str]], Optional[str]]:
-    """The owner's list: (name, image id) pairs, and a reason when the file cannot be trusted."""
+    """The owner's list: (name, image ID) pairs, and a reason when the file cannot be trusted."""
     st = ctx.trust.stat(ALLOW_LIST)
     if st is None:
         return set(), None
     unsafe = ctx.trust.control(ALLOW_LIST)
     if st.kind != 'file' or st.uid != 0 or unsafe:
-        why = f'{mode_text(st)}; {unsafe}' if unsafe else mode_text(st)
-        return set(), f'{ALLOW_LIST} is not root\'s alone ({why}); it counts as empty'
+        why = f'{st.kind}, {mode_text(st)}; {unsafe}' if unsafe else f'{st.kind}, {mode_text(st)}'
+        return set(), f'{ALLOW_LIST} is not a file of root\'s alone ({why}); it counts as empty'
     pairs = set()
     for line in (ctx.host.read(ALLOW_LIST) or '').splitlines():
-        line = line.split('#', 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
+        parts = line.split('#', 1)[0].split()
         if len(parts) == 2:
             pairs.add((parts[0], _image_id(parts[1])))
     return pairs, None
@@ -795,46 +1610,7 @@ def _image_id(value: str) -> str:
     return value if value.startswith('sha256:') else f'sha256:{value}'
 
 
-def _mount_info(ctx: Ctx) -> List[Tuple[str, Set[str]]]:
-    """(mount point, per-mount options) from /proc/self/mountinfo, longest mount point first."""
-    text = ctx.host.read('/proc/self/mountinfo')
-    if text is None:
-        raise HostError('/proc/self/mountinfo is not there')
-    mounts = []
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) < 6:
-            continue
-        point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
-        mounts.append((clean(point), set(fields[5].split(','))))
-    return sorted(mounts, key=lambda m: len(m[0]), reverse=True)
-
-
-def _mount_options(mounts: List[Tuple[str, Set[str]]], path: str) -> Set[str]:
-    for point, options in mounts:
-        if path == point or point == '/' or path.startswith(point + '/'):
-            return options
-    return set()
-
-
-def _within(path: str, base: str) -> bool:
-    return path == base or path.startswith(base.rstrip('/') + '/')
-
-
 NAMESPACE_FIELDS = ('PidMode', 'IpcMode', 'UTSMode', 'UsernsMode')
-
-
-def container_findings(ctx: Ctx, c: Container, allowed: Set[Tuple[str, str]],
-                       mounts: List[Tuple[str, Set[str]]]) -> List[str]:
-    label = f'{c.name} ({c.image_ref or "?"}, {c.image[:19] or "no image id"})'
-    found = [f'{label}: {finding}' for finding in _settings_findings(c, allowed)]
-    for m in c.mounts:
-        if not m.source.startswith('/'):
-            continue  # a named volume before the daemon resolved it: its path is under the data root
-        why = _mount_finding(ctx, m, mounts)
-        if why:
-            found.append(f'{label}: mount {clean(m.source)} -> {m.target} ({"rw" if m.rw else "ro"}): {why}')
-    return found
 
 
 def _settings_findings(c: Container, allowed: Set[Tuple[str, str]]) -> List[str]:
@@ -842,7 +1618,7 @@ def _settings_findings(c: Container, allowed: Set[Tuple[str, str]]) -> List[str]
     listed = bool(c.image) and (c.name, _image_id(c.image)) in allowed
     if (c.running or c.restart not in ('no', '')) and not listed:
         state = 'running' if c.running else f'restart policy {c.restart}'
-        found.append(f'{state}, and not on the owner\'s list')
+        found.append(f'{state}, and its name and image ID are not on the owner\'s list')
     hc = c.host
     if hc.get('Privileged'):
         found.append('privileged')
@@ -855,71 +1631,152 @@ def _settings_findings(c: Container, allowed: Set[Tuple[str, str]]) -> List[str]
     return found
 
 
-def _mount_finding(ctx: Ctx, m: Mount, mounts: List[Tuple[str, Set[str]]]) -> Optional[str]:
-    """Why a container's mount fails the check, or None."""
-    source = clean(m.source)
-    final, reachable = ctx.trust.resolve(source)
-    source_st = ctx.trust.stat(final) if final else None
-    if (source_st and source_st.kind == 'socket') or source.endswith('.sock'):
+def _volume_device(text: str, what: str) -> Tuple[str, str]:
+    """The host path a local volume's driver options mount (opts.json: MountType, MountOpts, MountDevice), or a
+    problem when the device is not a host path the checker can judge."""
+    try:
+        opts = json.loads(text)
+    except ValueError:
+        return '', f'{what}: opts.json is not JSON'
+    if not isinstance(opts, dict):
+        return '', f'{what}: opts.json is not a JSON object'
+    device, kind = str(opts.get('MountDevice') or ''), str(opts.get('MountType') or '')
+    options = set(str(opts.get('MountOpts') or '').split(','))
+    if not device or kind == 'tmpfs':
+        return '', ''
+    if device.startswith('/') and (options & {'bind', 'rbind'} or device.startswith('/dev/')):
+        return device, ''
+    return '', f'{what}: its driver options mount {kind or "?"} {device}, which the checker cannot judge'
+
+
+def _volume_targets(ctx: Ctx, root: str, m: Mount) -> Tuple[List[Tuple[str, str]], List[str]]:
+    what = f'volume {m.volume}'
+    if m.driver not in ('', 'local'):
+        return [], [f'{what}: driver {m.driver}, which the checker cannot judge']
+    folder = posixpath.join(root, 'volumes', m.volume)
+    if ctx.trust.stat(folder) is None:
+        return [], [f'{what}: not in {root}/volumes, so the checker cannot judge it']
+    targets = [(posixpath.join(folder, '_data'), what)]
+    if m.source.startswith('/') and clean(m.source) != targets[0][0]:
+        targets.append((m.source, what))
+    text = ctx.host.read(posixpath.join(folder, 'opts.json'))
+    if text is None:
+        return targets, []
+    device, problem = _volume_device(text, what)
+    return targets + ([(device, f'{what} device')] if device else []), [problem] if problem else []
+
+
+def mount_targets(ctx: Ctx, root: str, m: Mount) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """The host paths behind a container mount, each with a label, and a problem for a mount PF1 cannot judge."""
+    if m.kind == 'bind':
+        if m.source.startswith('/'):
+            return [(m.source, 'mount')], []
+        return [], [f'mount -> {m.target}: a bind with the source {m.source!r}, which is not absolute']
+    if m.kind == 'volume':
+        return _volume_targets(ctx, root, m)
+    if m.kind in NO_HOST_PATH:
+        return [], []
+    return [], [f'mount -> {m.target}: a mount of type {m.kind}, which the checker cannot judge']
+
+
+def container_findings(ctx: Ctx, root: str, c: Container, allowed: Set[Tuple[str, str]]) -> List[str]:
+    label = f'{c.name} ({c.image_ref or "?"}, {c.image[:19] or "no image ID"})'
+    found = [f'{label}: {finding}' for finding in _settings_findings(c, allowed)]
+    for m in c.mounts:
+        targets, problems = mount_targets(ctx, root, m)
+        found += [f'{label}: {problem}' for problem in problems]
+        for path, what in targets:
+            why = _mount_finding(ctx, path, m.rw)
+            if why:
+                found.append(f'{label}: {what} {clean(path)} -> {m.target} ({"rw" if m.rw else "ro"}): {why}')
+    return found
+
+
+def _mount_finding(ctx: Ctx, path: str, rw: bool) -> Optional[str]:
+    """Why a host path that a container mounts fails the check, or None. The path is judged as named and as
+    resolved (links followed)."""
+    source = clean(path)
+    final, hidden = ctx.trust.resolve(source)
+    st = ctx.trust.stat(final) if final else None
+    if (st and st.kind == 'socket') or source.endswith('.sock'):
         return 'a socket'
-    protected = [p for p in PROTECTED if _within(p, source) or (p != '/etc' and _within(source, p))]
-    if protected or (_within(source, '/etc') and m.rw):
-        return f'opens {", ".join(protected) or source}'
+    names = [source] + ([final] if final and final != source else [])
+    protected = sorted({p for p in PROTECTED for n in names if _within(p, n) or (p != '/etc' and _within(n, p))})
+    if protected or (rw and any(_within(n, '/etc') for n in names)):
+        return f'opens {", ".join(protected) or final or source}'
     unsafe = ctx.trust.control(source)
     if unsafe:
         return f'the agent can write it: {unsafe}'
-    if final and source_st and reachable and _setuid_mount(ctx, final, source_st, mounts):
+    if final and st and _setuid_route(ctx, final, st, hidden):
         return 'the agent can reach and run files from it on a mount without nosuid (a setuid file there runs as root)'
     return None
 
 
-def _setuid_mount(ctx: Ctx, path: str, st: Stat, mounts: List[Tuple[str, Set[str]]]) -> bool:
-    """A file that the container's root makes setuid there runs as root for the agent: the agent reaches the
-    path, can search or run it, and the mount under it does not carry nosuid."""
-    return 'nosuid' not in _mount_options(mounts, path) and ctx.trust.allows(path, st, X)
+def _setuid_route(ctx: Ctx, final: str, st: Stat, hidden: Optional[str]) -> bool:
+    """A file that the container's root makes setuid there runs as root for the agent: the agent can run files
+    there, the visible mount (statvfs) does not carry nosuid, and the agent reaches it by a path. Exec needs a path:
+    a directory the agent cannot search stops it, unless fs.protected_hardlinks is off (then a hard link reaches
+    a setuid file)."""
+    if ctx.host.nosuid(final) or not ctx.trust.allows(final, st, X):
+        return False
+    return hidden is None or (ctx.host.read('/proc/sys/fs/protected_hardlinks') or '').strip() != '1'
+
+
+def unit_state(result: CommandResult) -> str:
+    """`systemctl is-enabled` for a unit file that is not there: `not-found` on current systemd, and a `Failed to
+    get unit file state ... No such file or directory` line on older systemd."""
+    word = first_word(result)
+    if word.startswith('Failed to get unit file state') and 'No such file or directory' in word:
+        return 'not-found'
+    return word
+
+
+def dockerd_processes(host: Host) -> List[str]:
+    return [f'pid {p.pid} (uid {",".join(str(u) for u in p.ids.get("Uid:", ())) or "?"})'
+            for p in processes(host) if p.name == 'dockerd']
 
 
 def check_pf1(ctx: Ctx) -> Result:
-    expected = ('no running or restart-policy container off the owner\'s list, no privileged or host-namespace '
-                'container, no added capability or device, no bind the agent can write or run setuid files from, '
-                'no bind of a socket, /, /etc, /root or /var/lib/purplemux; a stopped store has docker.socket masked')
-    state = ctx.command('systemctl', 'is-active', 'docker.service').out.strip().splitlines()
-    state_word = state[0] if state else ''
+    expected = ('no running or restart-policy container off the owner\'s list (name and image ID), no privileged or '
+                'host-namespace container, no added capability or device, no mount the agent can write or run setuid '
+                'files from, no bind of a socket, /, /etc, /root or /var/lib/purplemux, no volume the checker cannot '
+                'judge; a daemon that is not active has docker.socket masked and no dockerd process')
+    state = first_word(ctx.command('systemctl', 'is-active', 'docker.service'))
+    if state not in ('active', 'inactive', 'failed', 'unknown'):
+        measured = f'docker.service is {state or "(no answer)"}: run again when it settles'
+        return Result('PF1', 'REFUSE', 'docker', expected, measured, ())
     details: List[str] = []
     allowed, list_problem = read_allow_list(ctx)
-    if list_problem:
-        details.append(list_problem)
-    if state_word == 'active':
-        containers = docker_containers_live(ctx)
-        how = f'docker.service active; {len(containers)} container(s) read by docker inspect'
-    elif state_word in ('inactive', 'failed', 'unknown'):
-        data_root = docker_data_root(ctx)
-        containers = docker_containers_stored(ctx, data_root)
-        socket = ctx.command('systemctl', 'is-enabled', 'docker.socket').out.strip().splitlines()
-        socket_word = socket[0] if socket else ''
-        how = (f'docker.service {state_word}; {len(containers)} container(s) read from '
-               f'{data_root}/containers; docker.socket {socket_word or "(no answer)"}')
-        has_store = ctx.trust.stat(data_root) is not None
-        if has_store and socket_word not in ('masked', 'not-found'):
-            details.append(f'the store {data_root} is stopped and docker.socket is {socket_word}, not masked')
-    else:
-        measured = f'docker.service is {state_word or "(no answer)"}: run again when it settles'
-        return Result('PF1', 'REFUSE', 'docker', expected, measured, ())
-    mounts = _mount_info(ctx)
-    for c in containers:
-        details += container_findings(ctx, c, allowed, mounts)
-    status = 'REFUSE' if details else 'PASS'
-    return Result('PF1', status, 'docker', expected, f'{how}; {len(details)} finding(s)', tuple(details))
+    details += [list_problem] if list_problem else []
+    how = f'docker.service {state}'
+    if state != 'active':
+        socket = unit_state(ctx.command('systemctl', 'is-enabled', 'docker.socket'))
+        how += f'; docker.socket {socket or "(no answer)"}'
+        if socket not in ('masked', 'not-found'):
+            details.append(f'docker.service is {state} and docker.socket is {socket or "(no answer)"}, not masked: '
+                           'a client call would start the daemon')
+        details += [f'{proc}: a dockerd runs while docker.service is {state}' for proc in dockerd_processes(ctx.host)]
+    roots = docker_data_roots(ctx)
+    count = 0
+    for root, _where in roots:
+        containers, problems = stored_containers(ctx, root)
+        details += problems
+        count += len(containers) + len(problems)
+        for c in containers:
+            details += container_findings(ctx, root, c, allowed)
+    disk = 'the files dockerd last wrote; the daemon runs' if state == 'active' else 'the files dockerd wrote'
+    how += (f'; {count} container(s) read from disk under {", ".join(f"{r} ({w})" for r, w in roots)} ({disk}; '
+            f'no docker client runs); {len(details)} finding(s)')
+    return Result('PF1', 'REFUSE' if details else 'PASS', 'docker', expected, how, tuple(details))
 
 
 # --------------------------------------------------------------------------------------------------------------
 # PF2: unix sockets that accept
 # --------------------------------------------------------------------------------------------------------------
 
-#: The allow-list. `{uid}` is the agent's uid. A pattern ending in `/*` covers every
-#: socket below that directory.
+#: The allow-list. A pattern ending in `/*` covers every socket below that directory.
 SOCKET_ALLOW = (
-    '/run/user/{uid}/*', '/tmp/tmux-{uid}/*', '/run/purplemux/agent.sock',
+    '/run/purplemux/agent.sock',
     '/run/dbus/system_bus_socket', '/var/run/dbus/system_bus_socket',
     '/run/systemd/journal/*',
     '/run/snapd.socket', '/run/snapd-snap.socket',
@@ -927,8 +1784,15 @@ SOCKET_ALLOW = (
     '/run/systemd/userdb/*',
     '/run/systemd/resolve/*',
 )
-#: Filesystem sockets added after a review of a host report. Empty: an unknown socket refuses.
-SOCKET_REVIEWED: Tuple[str, ...] = ()
+#: The agent's own runtime directories (`{uid}` is the agent's uid). A socket there passes only when the agent's
+#: uid owns it, with its path resolved; any other socket there gets the normal rule.
+AGENT_SOCKET_DIRS = ('/run/user/{uid}', '/tmp/tmux-{uid}')
+#: Filesystem sockets added after a review, each by its exact path, with the reason. Never a pattern.
+SOCKET_REVIEWED: Dict[str, str] = {
+    '/run/systemd/notify': 'PID 1 reads sd_notify datagrams here. It takes the sender from the kernel '
+                           '(SCM_CREDENTIALS) and acts only on a message from a process of a unit whose NotifyAccess= '
+                           'admits it; it ignores any other sender.',
+}
 #: Abstract socket names (without the leading @) added after a review of a host report. Empty: every abstract
 #: socket refuses, because the kernel checks no permission on an abstract name.
 ABSTRACT_REVIEWED: Tuple[str, ...] = ()
@@ -936,15 +1800,51 @@ ABSTRACT_REVIEWED: Tuple[str, ...] = ()
 _ACCEPTCON = 0x10000
 
 
-def _socket_allowed(path: str, uid: int) -> bool:
-    for pattern in SOCKET_ALLOW + SOCKET_REVIEWED:
-        pattern = pattern.replace('{uid}', str(uid))
-        if pattern.endswith('/*'):
-            if path.startswith(pattern[:-1]):
-                return True
-        elif path == pattern:
+class UnixSocket(NamedTuple):
+    flags: int
+    kind: int
+    state: str
+    inode: str
+    path: str
+
+
+def unix_table(text: str) -> List[UnixSocket]:
+    out = []
+    for number, line in enumerate(text.splitlines()[1:], start=2):
+        fields = line.split(None, 7)  # the path is the rest of the line: it can hold a space
+        try:
+            if len(fields) < 7 or not fields[6].isdigit():
+                raise ValueError(line)
+            out.append(UnixSocket(int(fields[3], 16), int(fields[4], 16), fields[5], fields[6],
+                                  fields[7] if len(fields) > 7 else ''))
+        except ValueError as err:
+            raise HostError(f'/proc/net/unix line {number} does not parse') from err
+    return out
+
+
+def _accepts(sock: UnixSocket) -> bool:
+    """A stream or seqpacket socket that listens; or a datagram socket with a name, which receives from any sender
+    that can reach the name. Its St column reads 01 or 03 on a receiving socket (measured), so the state does not
+    decide it."""
+    listens = sock.kind in (1, 5) and bool(sock.flags & _ACCEPTCON) and sock.state == '01'
+    return listens or sock.kind == 2
+
+
+def _socket_allowed(path: str) -> bool:
+    for pattern in SOCKET_ALLOW:
+        if path == pattern or (pattern.endswith('/*') and path.startswith(pattern[:-1])):
             return True
     return False
+
+
+def _agent_own_socket(ctx: Ctx, path: str) -> bool:
+    uid = ctx.me().uid
+    folders = [folder.replace('{uid}', str(uid)) for folder in AGENT_SOCKET_DIRS]
+    if not any(path != folder and _within(path, folder) for folder in folders):
+        return False
+    final, _ = ctx.trust.resolve(path)
+    st = ctx.trust.stat(final) if final else None
+    return bool(st and final and st.uid == uid and any(_within(final, folder) for folder in folders))
 
 
 def _socket_owners(ctx: Ctx) -> Dict[str, str]:
@@ -964,50 +1864,61 @@ def _socket_owners(ctx: Ctx) -> Dict[str, str]:
     return owners
 
 
+def other_network_namespaces(host: Host) -> List[str]:
+    """One line for each network namespace other than the host's (PID 1's) that a process sits in. This version
+    reads the host's socket table only, so each one refuses as not built."""
+    home = host.readlink('/proc/1/ns/net')
+    if home is None:
+        raise HostError('/proc/1/ns/net is not there')
+    found: Dict[str, List[str]] = {}
+    for proc in processes(host):
+        space = host.readlink(f'/proc/{proc.pid}/ns/net')
+        if space is not None and space != home:
+            found.setdefault(space, []).append(f'{proc.pid} {proc.name}')
+    return [f'{space} (pids {", ".join(pids[:5])}{", ..." if len(pids) > 5 else ""}): a network namespace other '
+            'than the host\'s; its socket table is not read in this version (not built)'
+            for space, pids in sorted(found.items())]
+
+
+def _socket_finding(ctx: Ctx, path: str) -> Optional[str]:
+    if path.startswith('@'):
+        if path[1:] in ABSTRACT_REVIEWED:
+            return None
+        return 'an abstract socket that is not reviewed (any process can connect)'
+    if not path.startswith('/'):
+        return 'a relative path, so it cannot be checked'
+    if path in SOCKET_REVIEWED or _socket_allowed(path) or _agent_own_socket(ctx, path):
+        return None
+    may, why = ctx.trust.agent_may(path, W)
+    return f'the agent can connect: {why}' if may else None
+
+
 def check_pf2(ctx: Ctx) -> Result:
-    expected = ('every unix socket that accepts is on the allow-list, or the agent cannot connect to it; every '
-                'abstract name is reviewed')
+    expected = ('every unix socket that accepts is on the allow-list, a reviewed path, the agent\'s own socket in its '
+                'own runtime directory, or one the agent cannot connect to; every abstract name is reviewed; no '
+                'process sits in another network namespace')
     text = ctx.host.read('/proc/net/unix')
     if text is None:
         raise HostError('/proc/net/unix is not there')
+    table = unix_table(text)
     owners = _socket_owners(ctx)
+    details = other_network_namespaces(ctx.host)
     seen: Set[str] = set()
-    details: List[str] = []
-    accepting = 0
-    for line in text.splitlines()[1:]:
-        fields = line.split(None, 7)  # the path is the rest of the line: it can hold a space
-        if len(fields) < 7:
+    for sock in table:
+        if not _accepts(sock) or not sock.path or sock.path in seen:
             continue
-        flags, kind, state, inode = int(fields[3], 16), int(fields[4], 16), fields[5], fields[6]
-        path = fields[7] if len(fields) > 7 else ''
-        listens = kind in (1, 5) and flags & _ACCEPTCON and state == '01'
-        # A datagram socket with a name receives from any sender that can reach the name. Its St column reads 01
-        # or 03 on a receiving socket (measured), so the state does not decide it.
-        receives = kind == 2
-        if not (listens or receives) or not path or path in seen:
-            continue
-        seen.add(path)
-        accepting += 1
-        who = f' [{owners[inode]}]' if inode in owners else ''
-        if path.startswith('@'):
-            if path[1:] not in ABSTRACT_REVIEWED:
-                details.append(f'{path}{who}: an abstract socket that is not reviewed (any process can connect)')
-            continue
-        if not path.startswith('/'):
-            details.append(f'{path}{who}: a relative path, so it cannot be checked')
-            continue
-        if _socket_allowed(path, ctx.agent.uid):
-            continue
-        may, why = ctx.trust.agent_may(path, W)
-        if may:
-            details.append(f'{path}{who}: the agent can connect: {why}')
+        seen.add(sock.path)
+        why = _socket_finding(ctx, sock.path)
+        if why:
+            who = f' [{owners[sock.inode]}]' if sock.inode in owners else ''
+            details.append(f'{sock.path}{who}: {why}')
     status = 'REFUSE' if details else 'PASS'
     return Result('PF2', status, 'sockets', expected,
-                  f'{accepting} socket(s) that accept; {len(details)} the agent can reach off the list', tuple(details))
+                  f'{len(seen)} socket(s) that accept; {len(details)} finding(s)', tuple(details))
 
 
 # --------------------------------------------------------------------------------------------------------------
-# PF5: paths that root acts on
+# PF5: paths that root acts on (a partial scan: not built in this version)
 # --------------------------------------------------------------------------------------------------------------
 
 #: systemd's system unit search path, highest precedence first.
@@ -1027,6 +1938,8 @@ APT_HOOK = re.compile(r'([A-Za-z:]*(?:Pre-Invoke|Post-Invoke(?:-Success)?|Pre-In
                       r'\s*(\{(?:[^{}]|\{[^{}]*\})*\}|"[^"]*")', re.IGNORECASE)
 SSHD_COMMANDS = re.compile(r'^\s*(AuthorizedKeysCommand|AuthorizedPrincipalsCommand)\s+(.+)$', re.IGNORECASE)
 REVIEW_TREE = '/var/lib/purplemux-review'
+PF5_PENDING = ('review r1 findings 7 to 9 (root\'s search paths and preload, every path key, the user rule) come in '
+               'the next change')
 
 
 def command_paths(text: str) -> List[str]:
@@ -1252,6 +2165,7 @@ def tree(ctx: Ctx, base: str) -> List[str]:
 
 
 def check_pf5(ctx: Ctx) -> Result:
+    """A partial scan that always refuses as not built: its findings are real, its silence is not a verdict."""
     expected = ('the agent cannot write, replace or create any path under /etc, any path a root unit, root cron '
                 'line, udev rule, pam_exec, ld.so.conf, apt hook or sshd command names, or any path under '
                 f'{REVIEW_TREE}')
@@ -1270,9 +2184,9 @@ def check_pf5(ctx: Ctx) -> Result:
         unsafe = ctx.trust.control(path)
         if unsafe:
             details.append(f'{path} ({source}): {unsafe}')
-    measured = (f'{len(checked)} path(s) checked; {len(details)} the agent controls; skipped as not root: '
-                f'{units.skipped_users} unit line(s), {cron_skipped} cron line(s)')
-    return Result('PF5', 'REFUSE' if details else 'PASS', 'root paths', expected, measured, tuple(details))
+    measured = (f'a partial scan, not a verdict ({PF5_PENDING}): {len(checked)} path(s) checked; {len(details)} the '
+                f'agent controls; skipped as not root: {units.skipped_users} unit line(s), {cron_skipped} cron line(s)')
+    return Result('PF5', 'REFUSE', 'not built', expected, measured, tuple(details))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -1283,15 +2197,83 @@ CHECKS: Dict[str, Callable[[Ctx], Result]] = {name: not_built(name) for name in 
 CHECKS.update({'PF1': check_pf1, 'PF2': check_pf2, 'PF5': check_pf5})
 
 
-def self_check(ctx: Ctx, ran: Iterable[str]) -> List[str]:
-    """The interpreter, this program's files and the binaries it ran before it knew the agent's gids must be
-    root's alone: else root runs the agent's code."""
+def invocation_problem() -> Optional[str]:
+    flags = (('-I', sys.flags.isolated), ('-S', sys.flags.no_site), ('-B', sys.flags.dont_write_bytecode))
+    missing = [flag for flag, on in flags if not on]
+    return f'run it as {INVOCATION} ...: {" ".join(missing)} missing' if missing else None
+
+
+def self_check(host: Host) -> List[str]:
+    """The interpreter, this program's files, their cached files and every mapped file must be root's alone:
+    else root runs code that someone else can change."""
+    trust = PathTrust(host, None)
     out = []
-    for path in sorted(set(ctx.host.self_paths()) | set(ran)):
-        why = ctx.trust.control(path)
+    for path in host.self_paths():
+        if path.endswith(' (deleted)'):
+            out.append(f'{path}: mapped from a file that is gone')
+            continue
+        why = trust.root_only(path)
         if why:
-            out.append(f'{path}: {why}')
+            out.append(_label(path, why))
     return out
+
+
+def _select(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Tuple[List[str], str]:
+    if args.only is None:
+        return list(GATES[args.gate]), args.gate.upper()
+    checks = [c.strip().upper() for c in args.only.split(',') if c.strip()]
+    unknown = [c for c in checks if c not in CHECKS]
+    if unknown:
+        parser.error(f'unknown checks: {", ".join(unknown)}')
+    return checks, 'only:' + ','.join(checks)
+
+
+def _report(host: Host, agent: Agent, checks: List[str], gate: str) -> int:
+    ctx = Ctx(host, agent)
+    groups = ','.join(f'{g}({agent.group_names.get(g, "?")}:{"+".join(sorted(agent.sources[g]))})' for g in agent.gids)
+    emit(f'{VERSION} mode={host.mode} agent={agent.name} uid={agent.uid} gids={groups} gate={gate}')
+    results = [identity_result(agent)] + [run_check(ctx, name, CHECKS[name]) for name in checks]
+    for result in results:
+        for line in render(result):
+            emit(line)
+    refused = [r.check for r in results if r.status == 'REFUSE']
+    reported = [r.check for r in results if r.status == 'REPORT']
+    verdict = 'REFUSE' if refused else 'PASS'
+    emit(f'RESULT {verdict} gate={gate} refused={",".join(refused) or "-"} reported={",".join(reported) or "-"} '
+         f'mode={host.mode}')
+    return 1 if refused else 0
+
+
+def _run(args: argparse.Namespace, checks: List[str], gate: str) -> int:
+    if args.fixture:
+        with open(args.fixture, encoding='utf-8') as fh:
+            host: Host = FixtureHost(json.load(fh))
+    else:
+        host = RealHost()
+
+    def stop(reason: str, lines: Sequence[str] = ()) -> int:
+        emit(f'{VERSION} mode={host.mode} agent={args.agent_user}')
+        for line in lines:
+            emit(line)
+        emit(f'RESULT REFUSE gate={gate} reason="{reason}" mode={host.mode}')
+        return 2
+
+    problem = invocation_problem()
+    if problem:
+        return stop(problem)
+    if not checks:
+        return stop('no checks to run')
+    try:
+        untrusted = self_check(host)
+    except HostError as err:
+        untrusted = [str(err)]
+    if untrusted:
+        return stop('the checker\'s own files are not root\'s alone', [f'  SELF {line}' for line in untrusted])
+    try:
+        agent = read_agent(host, args.agent_user)
+    except HostError as err:
+        return stop(f'the agent user could not be read: {err}', [f'  AGENT {line}' for line in err.details])
+    return _report(host, agent, checks, gate)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1301,50 +2283,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument('--only', help='a comma-separated list of checks, for a re-run of one; never the install gate')
     parser.add_argument('--fixture', help='a manifest of a described host (tests only)')
     args = parser.parse_args(argv)
-
-    if args.fixture:
-        with open(args.fixture, encoding='utf-8') as fh:
-            host: Host = FixtureHost(json.load(fh))
-    else:
-        host = RealHost()
-    checks = list(GATES[args.gate])
-    gate = args.gate.upper()
-    if args.only:
-        checks = [c.strip().upper() for c in args.only.split(',') if c.strip()]
-        unknown = [c for c in checks if c not in CHECKS]
-        if unknown:
-            parser.error(f'unknown checks: {", ".join(unknown)}')
-        gate = 'only:' + ','.join(checks)
-
+    checks, gate = _select(parser, args)
     try:
-        agent, ran = read_agent(host, args.agent_user)
-    except HostError as err:
-        print(f'{VERSION} mode={host.mode} agent={args.agent_user}')
-        print(f'RESULT REFUSE gate={gate} reason="the agent user could not be read: {err}" mode={host.mode}')
+        return _run(args, checks, gate)
+    except Exception as err:  # a defect in the frame stops the run with a RESULT line, never a bare traceback
+        emit(f'RESULT REFUSE gate={gate} reason="internal error: {type(err).__name__}: {err}" mode=unknown')
         return 2
-    ctx = Ctx(host, agent)
-    groups = ','.join(f'{g}({agent.group_names.get(g, "?")}:{"+".join(sorted(agent.sources[g]))})' for g in agent.gids)
-    print(f'{VERSION} mode={host.mode} agent={agent.name} uid={agent.uid} gids={groups} gate={gate}')
-    try:
-        untrusted = self_check(ctx, ran)
-    except HostError as err:
-        untrusted = [str(err)]
-    if untrusted:
-        for line in untrusted:
-            print(f'  SELF {line}')
-        print(f'RESULT REFUSE gate={gate} reason="the checker\'s own files are not root\'s alone" mode={host.mode}')
-        return 2
-
-    results = [run_check(ctx, name, CHECKS[name]) for name in checks]
-    for result in results:
-        for line in render(result):
-            print(line)
-    refused = [r.check for r in results if r.status == 'REFUSE']
-    reported = [r.check for r in results if r.status == 'REPORT']
-    verdict = 'REFUSE' if refused else 'PASS'
-    print(f'RESULT {verdict} gate={gate} refused={",".join(refused) or "-"} reported={",".join(reported) or "-"} '
-          f'mode={host.mode}')
-    return 1 if refused else 0
 
 
 if __name__ == '__main__':
