@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import {
   DEFAULT_FLEET_THRESHOLDS, deriveFleetRow, inboxOf, isAtPrompt, parseThresholdMinutes, sortFleetRows, unansweredFlag,
 } from '@/lib/fleet-status';
@@ -16,6 +15,7 @@ import type { ITab } from '@/types/terminal';
 import type { ILedgerItem } from '@/types/ledger';
 import { rotationCoverage, type ICoverageTab } from '@/lib/rotation-checkpoint';
 import { remoteResumeRecordOf } from '@/lib/remote-resume-record';
+import { transcriptSource } from '@/lib/path-validation';
 
 // The server half of the fleet status read model (ADR-0023): gathers the facts
 // the StatusManager, the watch, liveness and lease stores and the Mission
@@ -258,6 +258,12 @@ export const buildFleetView = async (deps: IFleetDeps, now = Date.now()): Promis
 /** Seat items are one per tab name, kept 92 days after close; far more than this is not a fleet this view serves. */
 const SEAT_ITEMS_LIMIT = 5_000;
 
+/**
+ * A tab transcript's mtime (S5b2-2d part 7c-2): a read of no bytes through its source, so the agent side answers under the
+ * transcript rule (a remote tab's copy is the server's own). An absent, refused or failed read rejects.
+ */
+export const transcriptMtime = async (file: string): Promise<number> => (await transcriptSource(file).tail(0, 0)).mtimeMs;
+
 const realDeps = async (): Promise<IFleetDeps> => {
   const [
     { getWorkspaces }, { collectAllTabs, readLayoutFile, resolveLayoutFile }, { isAgentPanelType },
@@ -294,7 +300,7 @@ const realDeps = async (): Promise<IFleetDeps> => {
     leases: () => listLeases(),
     openers: () => getMissionControlStore().openItemOpeners(),
     capture: (sessionName) => capturePaneContent(sessionName, { escapes: true }),
-    mtime: async (file) => (await fs.stat(file)).mtimeMs,
+    mtime: transcriptMtime,
     config: async (key) => valueOf(await fleetConfig, key)?.value ?? null,
     providerId: (tab) => getProviderByPanelType(tab.panelType)?.id ?? null,
     poolWouldRefuse: async () => (await import('@/lib/pool-service')).readPoolWouldRefuse(),

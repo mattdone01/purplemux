@@ -134,13 +134,27 @@ const realOrSelf = async (p: string): Promise<string> => fs.realpath(p).catch(()
  * judge of `tail` and of path-validation's check of a transcript not written yet. A root that cannot be resolved, a
  * root outside `home`, or a `rel` part that is not one safe name admits nothing.
  */
-export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => {
+export const readRuleJudge = (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => ruleJudgeWith(rule, LOCAL_RULE_REALS);
+
+/** How a judge resolves the real paths of a rule's folders: `strict` gives null when it cannot, `orSelf` the path itself. */
+export interface IRuleReals {
+  strict(p: string): Promise<string | null>;
+  orSelf(p: string): Promise<string>;
+}
+
+const LOCAL_RULE_REALS: IRuleReals = { strict: (p) => fs.realpath(p).catch(() => null), orSelf: realOrSelf };
+
+/**
+ * `readRuleJudge` with the rule's real paths resolved by `reals` (S5b2-2d part 7c-2): the server's check of a transcript
+ * not written yet asks the agent side, so it judges as the side's own tail does.
+ */
+export const ruleJudgeWith = async (rule: IAgentReadRule, reals: IRuleReals): Promise<(realPath: string) => boolean> => {
   const refuseAll = () => false;
   if (rule.rel && !rule.rel.every((part) => isSafeSegment(part))) return refuseAll;
-  const realRoot = await fs.realpath(rule.root).catch(() => null);
+  const realRoot = await reals.strict(rule.root);
   if (realRoot === null) return refuseAll;
-  if (rule.home !== undefined && !isInsideOrSame(await realOrSelf(rule.home), realRoot)) return refuseAll;
-  const isDenied = await deniedJudge(rule);
+  if (rule.home !== undefined && !isInsideOrSame(await reals.orSelf(rule.home), realRoot)) return refuseAll;
+  const isDenied = await deniedJudge(rule, reals);
   const exact = rule.rel ? path.join(realRoot, ...rule.rel) : null;
   return (realPath) => {
     const placed = exact !== null ? realPath === exact : isStrictlyInside(realRoot, realPath);
@@ -149,9 +163,9 @@ export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: st
 };
 
 /** Whether a real path is in a denied folder of `rule` and in none of its allowed folders. */
-const deniedJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => {
-  const denied = await Promise.all((rule.denied ?? []).map(realOrSelf));
-  const allowed = await Promise.all((rule.allowed ?? []).map(realOrSelf));
+const deniedJudge = async (rule: IAgentReadRule, reals: IRuleReals): Promise<(realPath: string) => boolean> => {
+  const denied = await Promise.all((rule.denied ?? []).map((p) => reals.orSelf(p)));
+  const allowed = await Promise.all((rule.allowed ?? []).map((p) => reals.orSelf(p)));
   return (realPath) => denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
 };
 
@@ -174,7 +188,7 @@ const tailTarget = async (
   if (!accept(location)) throw new PathConfinementError('symlink-escape', rule.root);
   const target = await fs.realpath(file);
   const linkHome = await realOrSelf(rule.linkHome);
-  const isDenied = await deniedJudge(rule);
+  const isDenied = await deniedJudge(rule, LOCAL_RULE_REALS);
   return {
     target,
     judge: (realPath) => accept(realPath) || (isStrictlyInside(linkHome, realPath) && !isDenied(realPath)),

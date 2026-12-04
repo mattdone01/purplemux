@@ -11,6 +11,7 @@ import { processGrokHookPayload, shouldEmitGrokHookEvent } from '@/lib/providers
 import { grokHookEvent, parseGrokToolActivity } from '@/lib/providers/grok/hook-payload';
 import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import type { IAgentHookMetaPatch } from '@/lib/providers/types';
+import { isCodexJsonlPath, refreshCodexRootReal } from '@/lib/path-validation';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
@@ -134,7 +135,8 @@ const handleClaudeHook = ({ body, replayedAt, occurredAt }: IHookDelivery): IHoo
 
 /**
  * A Codex hook's metadata with its transcript judged on real paths by the agent side (S10 review r1 F7, S5b2-2d). One
- * outside ~/.codex/sessions is dropped. One the agent side could not resolve stays: its words are inside, and each read
+ * outside ~/.codex/sessions is dropped; when the tab holds that same path (an earlier check that ended unread bound it,
+ * #198 r3), the tab's path is cleared. One the agent side could not resolve stays: its words are inside, and each read
  * of it is judged again on the opened file, so it shows read-failed. Dropped, the tab would show no transcript.
  */
 const withJudgedCodexTranscript = async (
@@ -150,7 +152,20 @@ const withJudgedCodexTranscript = async (
     return meta;
   }
   log.warn({ tmuxSession, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
-  return { ...meta, jsonlPath: undefined };
+  const held = getStatusManager().jsonlPathForTmuxSession(tmuxSession) === meta.jsonlPath;
+  return { ...meta, jsonlPath: held ? null : undefined };
+};
+
+/**
+ * The hook's wait for a root refresh (S5b2-2d part 7c-2). A live hook waits no longer than what is left of its one
+ * deadline (later_codex_unread_proof), on the caller's side: the shared refresh keeps its own ROOT_REAL_TIMEOUT_MS. A
+ * replay has no deadline and waits for the refresh's own limit.
+ */
+const rootRefreshWithin = (refresh: Promise<unknown>, deadline: number | null): Promise<unknown> => {
+  if (deadline === null) return refresh;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const left = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - performance.now())); });
+  return Promise.race([refresh, left]).finally(() => clearTimeout(timer));
 };
 
 const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
@@ -179,9 +194,17 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // Codex orchestrators record approval_policy "never"). A dialog-aware send guard is its own story.
   // A `codex exec` that the agent runs is dropped the same way under a tab bound to another session
   // (later_codex_nested_exec): it inherits the tab's generation and tmux session (subagent-hook.ts, rule 3).
+  // S5b2-2d part 7c-2: a transcript that is not under ~/.codex/sessions by the words or the real path known asks the
+  // agent side for the root's real path again, beside the rollout read and inside the same deadline, never after it.
+  const rootRefresh = typeof payload.transcript_path === 'string' && !isCodexJsonlPath(payload.transcript_path)
+    ? rootRefreshWithin(refreshCodexRootReal(), replayedAt === undefined ? deadline : null)
+    : null;
   let subagent: boolean;
   try {
-    subagent = await isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession));
+    [subagent] = await Promise.all([
+      isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession)),
+      rootRefresh,
+    ]);
   } catch (err) {
     if (!(err instanceof RolloutUnreadableError)) throw err;
     // Whose hook it is stays unknown (S5b2-2d 4b, consult ruling): applied, it could re-key the parent's tab; dropped, a

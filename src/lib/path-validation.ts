@@ -1,12 +1,16 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
-import { LOCAL_AGENT_FILES, readRuleJudge } from '@/lib/agent-side/local-files';
-import type { IAgentDirEntry, IAgentFilePin, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
-import { isSafeSegment, realOfDeepest } from '@/lib/confine';
+import { LOCAL_AGENT_FILES, ruleJudgeWith, type IRuleReals } from '@/lib/agent-side/local-files';
+import type { IAgentDirEntry, IAgentFilePin, IAgentFiles, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
+import { isSafeSegment } from '@/lib/confine';
 import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
+import { fillRootReals, knownRootRealPath, refreshRootReal, refreshRootRealSoon } from '@/lib/transcript-root-reals';
 import {
   failureCode, isAbsentRead, refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource,
 } from '@/lib/transcript-source';
+
+/** The remote transcript copies folder, the server's own (remote-transcript.ts, ADR-0022), from the server's home now. */
+const remoteCopiesDir = (): string => path.join(serverHome(), '.purplemux', 'remote-transcripts');
 
 /**
  * The transcript folders, from the homes as they are now (S5b2-2a): `agentHome()` and `serverHome()` resolve on each
@@ -20,7 +24,7 @@ const transcriptDirs = () => {
     grokSessions: path.join(agent, '.grok', 'sessions'),
     workspaces: path.join(agent, '.purplemux', 'workspaces'),
     // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
-    remote: path.join(serverHome(), '.purplemux', 'remote-transcripts'),
+    remote: remoteCopiesDir(),
   };
 };
 
@@ -29,12 +33,38 @@ export const CODEX_SESSIONS_DIR = transcriptDirs().codexSessions;
 /** The remote transcript copies folder when this module loaded (its importers' value, unchanged). */
 export const REMOTE_TRANSCRIPTS_DIR = transcriptDirs().remote;
 /**
- * `resolved` lies below `root`: by its words, or below the root's real path. A Codex hook names its transcript by the
- * real path through a linked ~/.codex, and the status manager takes it so (S10 review r1 F7); its reads must not blank
- * (#147 review r1 (4)). The rule still judges the opened file's real path against the root's real path.
+ * `resolved` lies below the agent root `root`: by its words, or below the root's real path. A Codex hook names its
+ * transcript by the real path through a linked ~/.codex, and the status manager takes it so (S10 review r1 F7); its
+ * reads must not blank (#147 review r1 (4)). The real path is the one the agent side last resolved
+ * (transcript-root-reals.ts, S5b2-2d part 7c-2); until it is known, only the words count. The rule's root stays the
+ * words root, and the agent side judges the opened file's real path against the root's real path.
  */
-const underRoot = (resolved: string, root: string): boolean =>
-  resolved.startsWith(root + path.sep) || resolved.startsWith(realOrSelf(root) + path.sep);
+const underRoot = (resolved: string, root: string): boolean => {
+  const real = knownRootRealPath(root);
+  return resolved.startsWith(root + path.sep) || (real !== null && resolved.startsWith(real + path.sep));
+};
+
+/** `resolved` lies below the remote copies folder, the server's own: by its words, or below its real path. */
+const underRemoteCopies = (resolved: string): boolean => {
+  const remote = remoteCopiesDir();
+  return resolved.startsWith(remote + path.sep) || resolved.startsWith(realOrSelf(remote) + path.sep);
+};
+
+/** The agent roots a transcript lies under (the remote copies are the server's own). */
+const agentTranscriptRoots = (): string[] => {
+  const dirs = transcriptDirs();
+  return [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions];
+};
+
+/**
+ * Resolves each agent transcript root's real path through the agent side, each at most ROOT_REAL_TIMEOUT_MS (S5b2-2d
+ * part 7c-2): the server's boot awaits it once the agent side is in place. A root whose answer came late is asked once
+ * more in the background (fillRootReals). It never rejects.
+ */
+export const fillTranscriptRootReals = (): Promise<void> => fillRootReals(agentTranscriptRoots());
+
+/** Asks again for the codex sessions root's real path (a codex hook whose path is not under it by the words known). */
+export const refreshCodexRootReal = (): Promise<unknown> => refreshRootReal(transcriptDirs().codexSessions);
 
 const CLAUDE_HOME_PROJECTS_SEGMENT = path.sep + path.join('claude-home', 'projects') + path.sep;
 const GROK_HOME_SESSIONS_SEGMENT = path.sep + path.join('grok-home', 'sessions') + path.sep;
@@ -70,7 +100,7 @@ export const isAllowedJsonlPath = (filePath: string): boolean => {
   const dirs = transcriptDirs();
   return (
     underRoot(resolved, dirs.claudeProjects) ||
-    underRoot(resolved, dirs.remote) ||
+    underRemoteCopies(resolved) ||
     underRoot(resolved, dirs.codexSessions) ||
     isWorkspaceClaudeJsonlPath(resolved) ||
     underRoot(resolved, dirs.grokSessions) ||
@@ -108,8 +138,11 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
     denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
     allowed: [dirs.remote, ...(user ? [] : [dirs.workspaces])],
   };
-  const fixed = [dirs.claudeProjects, dirs.remote, dirs.codexSessions, dirs.grokSessions]
-    .find((root) => underRoot(resolved, root));
+  // The remote copies first (#210 r2 (1)): an agent root linked over them never takes a copy's path, which the server
+  // reads with its own files.
+  const fixed = underRemoteCopies(resolved)
+    ? dirs.remote
+    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions].find((root) => underRoot(resolved, root));
   if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
@@ -154,14 +187,60 @@ export const claudeSubagentSource = (file: string): ITranscriptSource => {
 };
 
 /**
+ * Whose fs resolves the paths of a rule, as transcriptSource reads under it: a remote tab's copy is the server's own file
+ * (the agents' user cannot enter the server's state in service-user mode, #210 r1 (1)); every other root is the agents'.
+ */
+const filesOfRule = (rule: IAgentReadRule): IAgentFiles => (rule.root === transcriptDirs().remote ? LOCAL_AGENT_FILES : agentSide().files);
+
+/** The real paths of a rule's folders through `files`: the judge of that side's own tail sees the same. */
+const ruleRealsThrough = (files: IAgentFiles): IRuleReals => ({
+  strict: (p) => files.realpath(path.resolve(p)).catch(() => null),
+  orSelf: (p) => files.realpath(path.resolve(p)).catch(() => path.resolve(p)),
+});
+
+/**
+ * The real path of `file` through `files`, or of its deepest existing part with the rest appended: a file not written
+ * yet is judged through its folder (as confine.ts realOfDeepest). The walk stops at the rule's root, by its words or its
+ * real path known (#210 r1 (7)): a missing root answers the path itself, which no rule of that root passes. An error
+ * other than ENOENT rejects.
+ */
+const realOfDeepestThrough = async (files: IAgentFiles, file: string, rule: IAgentReadRule): Promise<string> => {
+  const target = path.resolve(file);
+  const roots = [rule.root, knownRootRealPath(rule.root)].filter((root): root is string => root !== null);
+  const tail: string[] = [];
+  let current = target;
+  for (;;) {
+    try {
+      return path.join(await files.realpath(current), ...tail);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(current);
+      if (!roots.some((root) => parent === root || parent.startsWith(root + path.sep))) return target;
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+};
+
+/**
  * S10: a transcript path a request names passes only when it has a rule (`transcriptReadRule`) and its real path (the
- * deepest existing part's, for a file not yet written) passes that rule, judged by the agent side's one judge.
+ * deepest existing part's, for a file not yet written) passes that rule, judged with the real paths of the side that
+ * reads it: the agent side, or the server for a remote tab's copy (S5b2-2d part 7c-2). A path that has no rule by the roots' real paths known asks for them again, at most once
+ * in ROOT_REFRESH_INTERVAL_MS, and is checked once more. A check the agent side cannot make refuses.
  */
 export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean> => {
-  const rule = transcriptReadRule(filePath);
+  let rule = transcriptReadRule(filePath);
+  if (rule === null && typeof filePath === 'string' && filePath.endsWith('.jsonl') && !filePath.includes('\0')) {
+    await Promise.all(agentTranscriptRoots().map((root) => refreshRootRealSoon(root)));
+    rule = transcriptReadRule(filePath);
+  }
   if (rule === null) return false;
-  const resolved = path.resolve(filePath as string);
-  return (await readRuleJudge(rule))(await realOfDeepest(resolved, path.parse(resolved).root));
+  try {
+    const files = filesOfRule(rule);
+    return (await ruleJudgeWith(rule, ruleRealsThrough(files)))(await realOfDeepestThrough(files, filePath as string, rule));
+  } catch {
+    return false;
+  }
 };
 
 /** The folders no agent-file read may reach (the server's state; with an agent user, the server's home), and the exception. */
