@@ -291,7 +291,13 @@ describe('background jobs', () => {
     h.deps.isPidAlive.mockResolvedValue(false);
     await h.tick();
     await h.tick();
-    // The job is seen alive: the run of skips ends there.
+    // A tick whose read answers (no exit code yet, inside the grace) ends the run of skips.
+    h.deps.readTail.mockResolvedValueOnce(null);
+    await h.tick();
+    await h.tick();
+    await h.tick();
+    expect(h.events).toEqual([]);
+    // The job is seen alive: the run of skips ends there too.
     h.deps.isPidAlive.mockResolvedValue(true);
     await h.tick();
     h.deps.isPidAlive.mockResolvedValue(false);
@@ -301,7 +307,7 @@ describe('background jobs', () => {
     await h.tick();
     expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-host-unreachable', failures: REMOTE_JOB_UNREACHABLE_BOUND })]);
     const skipWarns = logs.warn.mock.calls.filter(([, text]) => typeof text === 'string' && text.includes('could not be read'));
-    expect(skipWarns).toHaveLength(2);
+    expect(skipWarns).toHaveLength(3);
   });
 
   it('the exit-file grace starts at the first read that answers, not at a tick whose read could not run (7c-4 T4)', async () => {
