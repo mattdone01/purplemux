@@ -4,7 +4,8 @@ import type { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import type { IAgentExecRequest, IAgentPty, IAgentSide } from '@/lib/agent-side/types';
+import type { IAgentExecRequest, IAgentPty, IAgentPtyRequest, IAgentSide } from '@/lib/agent-side/types';
+import { PRISTINE_ENV } from '@/lib/pristine-env';
 
 // S5d review r1 F1: through the runner, a fault of the connection (ETIMEDOUT, EAGAIN) is no proof that a session is
 // gone. The attach that ends then closes 4001 (the client retries), never 1000 (the client closes the tab, and the tab
@@ -18,7 +19,7 @@ vi.mock('@/lib/agent-prompt-delivery', () => ({ sessionUsesTypedDelivery: async 
 vi.mock('@/lib/terminal-input', () => ({ withRecordedTerminalInput: async (_s: string, _d: string, work: () => Promise<void>) => work() }));
 
 /** A runner side: has-session answers by `presence`; the attach is a fake terminal whose exit the test fires. */
-const runnerSide = (state: { hasSession: () => Promise<void> }) => {
+const runnerSide = (state: { hasSession: () => Promise<void> }, kind: 'runner' | 'local' = 'runner', ptys: IAgentPtyRequest[] = []) => {
   let exit: ((event: { exitCode: number; signal?: number }) => void) | null = null;
   const term: IAgentPty = {
     pid: 7,
@@ -28,12 +29,15 @@ const runnerSide = (state: { hasSession: () => Promise<void> }) => {
   };
   const side = {
     ...LOCAL_AGENT_SIDE,
-    kind: 'runner',
+    kind,
     exec: async (request: IAgentExecRequest) => {
       if (request.args.includes('has-session')) await state.hasSession();
       return { stdout: '', stderr: '' };
     },
-    pty: () => term,
+    pty: (request: IAgentPtyRequest) => {
+      ptys.push(request);
+      return term;
+    },
   } as unknown as IAgentSide;
   return { side, end: (exitCode: number) => exit?.({ exitCode }) };
 };
@@ -73,5 +77,28 @@ describe('an attach through the runner ends (S5d r1 F1)', () => {
     end(0);
     await settle();
     expect(ws.close).toHaveBeenCalledWith(1000, 'Session exited');
+  });
+});
+
+// S8a-4 ruling: through the runner, tmux is found by the runner's own environment (TMUX_TMPDIR unset). The attach used
+// to add the SERVER's TMUX_TMPDIR, so an attach and an exec could name two sockets.
+describe('the attach environment (S8a-4)', () => {
+  it('through the runner, the attach adds nothing to the login-shell environment', async () => {
+    expect(PRISTINE_ENV.TMUX_TMPDIR).toBeTruthy();
+    const ptys: IAgentPtyRequest[] = [];
+    setAgentSide(runnerSide({ hasSession: async () => {} }, 'runner', ptys).side);
+    await connect();
+    expect(ptys).toHaveLength(1);
+    expect(ptys[0]).toMatchObject({ file: 'tmux', envBase: 'shell' });
+    // toEqual, not toMatchObject: an object pattern matches any object that holds more keys.
+    expect(ptys[0].env).toEqual({});
+  });
+
+  it('on the local side, the attach keeps the server\'s TMUX_TMPDIR, as before', async () => {
+    const ptys: IAgentPtyRequest[] = [];
+    setAgentSide(runnerSide({ hasSession: async () => {} }, 'local', ptys).side);
+    await connect();
+    expect(ptys[0]).toMatchObject({ envBase: 'shell' });
+    expect(ptys[0].env).toEqual({ TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR });
   });
 });
