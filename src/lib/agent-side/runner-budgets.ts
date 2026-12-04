@@ -48,9 +48,9 @@ const POOL_MAX = 1024;
 export type TRunnerStartEnv = Readonly<Record<string, string | undefined>>;
 
 /**
- * The size of the pool this process started with, as libuv reads UV_THREADPOOL_SIZE (measured by rcpt-R0 on mdserver1,
- * 4 Dec, with equal pbkdf2 jobs): unset, 4; else n = atoi(value) (leading space, a sign, digits; no digits is 0); 0 gives
- * 1; libuv keeps n in an unsigned int, so a negative wraps, and anything over 1024 is 1024.
+ * The size of the pool this process started with, as libuv reads UV_THREADPOOL_SIZE (measured with equal pbkdf2 jobs):
+ * unset, 4; else n = atoi(value) (leading space, a sign, digits; no digits is 0); 0 gives 1; libuv keeps n in an
+ * unsigned int, so a negative wraps, and anything over 1024 is 1024.
  */
 export const startedPoolSize = (env: TRunnerStartEnv): number => {
   const raw = env.UV_THREADPOOL_SIZE;
