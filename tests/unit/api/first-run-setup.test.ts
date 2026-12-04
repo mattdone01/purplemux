@@ -19,6 +19,7 @@ vi.mock('@/lib/access-filter', async (importOriginal) => ({
   updateAccessFromConfig: () => undefined,
 }));
 
+import { clearAuthCredentials } from '@/lib/auth-secret-holder';
 import { resetAuthSessionStoreForTests } from '@/lib/auth-session-store';
 import { CLIENT_HEADER, signClientHeader } from '@/lib/client-header';
 import { initConfigStore, readConfig } from '@/lib/config-store';
@@ -38,7 +39,7 @@ const call = async (route: 'setup' | 'login', method: string, body: unknown, add
 
 beforeAll(async () => {
   await initConfigStore();
-  delete process.env.INIT_PASSWORD;
+  clearAuthCredentials();
   delete process.env.__PMUX_BOUND_HOST;
   resetAuthSessionStoreForTests(path.join(mockHome.value, 'auth-first-run.sqlite'));
 });

@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getConfig, verifyPassword } from '@/lib/config-store';
 import { signSessionToken, buildCookieHeader, isSecureRequest } from '@/lib/auth';
+import { authPasswordHash } from '@/lib/auth-secret-holder';
 import { getAuthSessionStore } from '@/lib/auth-session-store';
 import {
   checkLoginSource,
@@ -42,7 +43,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
 
   const { password } = req.body ?? {};
-  const storedHash = process.env.AUTH_PASSWORD;
+  const storedHash = authPasswordHash();
 
   if (!password || !storedHash || !(await verifyPassword(password, storedHash))) {
     recordLoginFailure(client.remoteAddr);

@@ -4,6 +4,7 @@ import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_BURNDOWN_HISTORY } from '@/lib/burndown';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const auth = vi.hoisted(() => ({ allow: true, human: true }));
@@ -76,7 +77,7 @@ describe('burndown routes', () => {
     auth.allow = true;
     auth.human = true;
     portfolio.selection = null;
-    process.env.NEXTAUTH_SECRET = 'burndown-route-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'burndown-route-test-secret-at-least-32-bytes' });
   });
   afterEach(async () => {
     await fs.rm(mockHome.value, { recursive: true, force: true });

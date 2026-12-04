@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { signSessionToken } from '@/lib/auth';
 import { MissionControlStore } from '@/lib/mission-control-store';
 import type { TMissionProducerEvent } from '@/types/mission-control';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const holder = vi.hoisted(() => ({ store: null as unknown as MissionControlStore }));
 const runtime = vi.hoisted(() => ({ tick: vi.fn(async () => undefined) }));
@@ -38,7 +39,7 @@ let token = '';
 const identity = { tabId: 'tab-asker', providerId: 'claude', sessionId: 's-1', runtimeGeneration: null };
 
 beforeEach(async () => {
-  process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
+  setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'mission-control-test-secret-at-least-32-bytes' });
   token = await signSessionToken();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'purplemux-thread-routes-'));
   scratch.push(directory);

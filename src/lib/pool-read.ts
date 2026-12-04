@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import dns from 'dns/promises';
 import os from 'os';
 import { promisify } from 'util';

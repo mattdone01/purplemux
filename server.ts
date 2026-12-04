@@ -53,6 +53,8 @@ import { initLeases } from './src/lib/lease-sweeper';
 import { startCredentialForkSync } from './src/lib/workspace-home';
 import { autoResumeOnStartup } from './src/lib/auto-resume';
 import { initAuthCredentials } from './src/lib/auth-credentials';
+import { authSessionSecret } from './src/lib/auth-secret-holder';
+import { scrubProcessEnv } from './src/lib/child-env';
 import { initConfigStore, getConfig } from './src/lib/config-store';
 import { listInterfaceIps, resolveBindPlan } from './src/lib/network-access';
 import { getCurrentSpec, initAccessFilter, isBoundToLocalhostOnly, isRequestAllowed, setBoundHost } from './src/lib/access-filter';
@@ -396,14 +398,14 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
 
   await Promise.all([initConfigStore(), initShellPath()]);
 
+  // The credentials go to the in-memory holder, never to process.env; then no credential name stays in this
+  // process's environment, so no child or tmux call can inherit one.
   const credentials = await initAuthCredentials();
-  if (credentials) {
-    process.env.AUTH_PASSWORD = credentials.password;
-    process.env.NEXTAUTH_SECRET = credentials.secret;
-  }
+  scrubProcessEnv();
   startAuthSessions();
   // A key that differs from the last one recorded (first start, or a change made outside the server) is recorded.
-  if (process.env.NEXTAUTH_SECRET) getAuthSessionStore().noteKeyAtStart(process.env.NEXTAUTH_SECRET);
+  const sessionKey = authSessionSecret();
+  if (sessionKey) getAuthSessionStore().noteKeyAtStart(sessionKey);
 
   await scanSessions();
   await applyConfig();

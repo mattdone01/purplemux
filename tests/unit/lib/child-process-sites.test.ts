@@ -1,0 +1,187 @@
+import fs from 'fs';
+import path from 'path';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+import { CREDENTIAL_ENV_NAMES } from '@/lib/child-env';
+
+// S2 hardening: every child process the server starts goes through one helper. This test reads the syntax tree of
+// every server source file (src/ and server.ts), so a script held in a string (a generated hook or launcher) does not
+// count, and a new call site fails here until it uses the helper.
+
+const ROOT = path.resolve(__dirname, '../../..');
+const WRAPPER = 'src/lib/child-process.ts';
+const CHILD_PROCESS = new Set(['child_process', 'node:child_process']);
+
+const sourceFiles = (): string[] => {
+  const out: string[] = [path.join(ROOT, 'server.ts')];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(full);
+    }
+  };
+  walk(path.join(ROOT, 'src'));
+  return out;
+};
+
+interface IFound { file: string; line: number; text: string }
+
+const scan = (visit: (node: ts.Node, sf: ts.SourceFile, found: IFound[]) => void): IFound[] => {
+  const found: IFound[] = [];
+  for (const file of sourceFiles()) {
+    const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const walk = (node: ts.Node) => { visit(node, sf, found); ts.forEachChild(node, walk); };
+    walk(sf);
+  }
+  return found;
+};
+
+const at = (node: ts.Node, sf: ts.SourceFile): IFound => ({
+  file: path.relative(ROOT, sf.fileName),
+  line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+  text: node.getText(sf).slice(0, 120),
+});
+
+const specifierOf = (node: ts.Node): string | null => {
+  if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+    return node.moduleSpecifier.text;
+  }
+  if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])
+    && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+    return node.arguments[0].text;
+  }
+  return null;
+};
+
+const scanSources = (visit: (sf: ts.SourceFile) => IFound[]): IFound[] =>
+  sourceFiles().flatMap((file) => visit(ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true,
+    file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)));
+
+const CREDENTIAL_NAMES = new Set<string>(CREDENTIAL_ENV_NAMES);
+const ASSIGN_OPS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
+const isProcessEnv = (node: ts.Node, sf: ts.SourceFile, aliases: ReadonlySet<string>): boolean =>
+  node.getText(sf) === 'process.env' || (ts.isIdentifier(node) && aliases.has(node.text));
+
+/**
+ * The writes to process.env that could put a credential there: a credential name by property or string key, any
+ * computed key, Object.assign / defineProperty / defineProperties / Reflect.set on it, a new object for it, and a
+ * write through a local alias of it. A plain name that is not a credential (PORT) and a delete are not writes of one.
+ */
+const envWrites = (sf: ts.SourceFile): IFound[] => {
+  const found: IFound[] = [];
+  const aliases = new Set<string>();
+  const findAliases = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer?.getText(sf) === 'process.env') aliases.add(node.name.text);
+    ts.forEachChild(node, findAliases);
+  };
+  findAliases(sf);
+  const walk = (node: ts.Node) => {
+    if (ts.isBinaryExpression(node) && ASSIGN_OPS.has(node.operatorToken.kind)) {
+      const left = node.left;
+      if (left.getText(sf) === 'process.env') found.push(at(node, sf));
+      else if (ts.isPropertyAccessExpression(left) && isProcessEnv(left.expression, sf, aliases)) {
+        if (CREDENTIAL_NAMES.has(left.name.text) || aliases.has(left.expression.getText(sf))) found.push(at(node, sf));
+      } else if (ts.isElementAccessExpression(left) && isProcessEnv(left.expression, sf, aliases)) {
+        const key = left.argumentExpression;
+        if (!ts.isStringLiteralLike(key) || CREDENTIAL_NAMES.has(key.text)) found.push(at(node, sf));
+      }
+    }
+    if (ts.isCallExpression(node) && node.arguments.length > 0 && isProcessEnv(node.arguments[0], sf, aliases)
+      && ['Object.assign', 'Object.defineProperty', 'Object.defineProperties', 'Reflect.set', 'Reflect.defineProperty'].includes(node.expression.getText(sf))) {
+      found.push(at(node, sf));
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return found;
+};
+
+describe('every child process goes through the helper (src/lib/child-process.ts)', () => {
+  it('no server module but the helper loads child_process', () => {
+    const direct = scan((node, sf, found) => {
+      const spec = specifierOf(node);
+      if (spec && CHILD_PROCESS.has(spec) && path.relative(ROOT, sf.fileName) !== WRAPPER) found.push(at(node, sf));
+    });
+    expect(direct).toEqual([]);
+  });
+
+  it('the helper is used: the modules that start a child are the ones listed (a new one is added here on purpose)', () => {
+    const users = new Set(scan((node, sf, found) => {
+      if (specifierOf(node) === '@/lib/child-process') found.push(at(node, sf));
+    }).map((f) => f.file));
+    expect(users.size).toBeGreaterThanOrEqual(29);
+    for (const file of ['src/lib/tmux.ts', 'src/lib/remote-host.ts', 'src/lib/process-utils.ts', 'src/lib/git-status.ts']) expect(users).toContain(file);
+  });
+
+  it('every module that loads node-pty is found, and each of its spawn calls passes env through childEnv(...)', () => {
+    // S2 r1 F3: the sites are found from the import of node-pty, under any local name, not from the text "pty.spawn".
+    const modules: string[] = [];
+    const calls: Array<[string, string]> = [];
+    for (const file of sourceFiles()) {
+      const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+      const rel = path.relative(ROOT, file);
+      const namespaces = new Set<string>();
+      const spawns = new Set<string>();
+      let loads = false;
+      const collect = (node: ts.Node) => {
+        const spec = specifierOf(node);
+        if (spec === 'node-pty' || spec?.startsWith('node-pty/')) {
+          loads = true;
+          const clause = ts.isImportDeclaration(node) ? node.importClause : undefined;
+          if (clause?.name) namespaces.add(clause.name.text);
+          const bindings = clause?.namedBindings;
+          if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+          if (bindings && ts.isNamedImports(bindings)) {
+            for (const el of bindings.elements) if ((el.propertyName ?? el.name).text === 'spawn') spawns.add(el.name.text);
+          }
+          if (!ts.isImportDeclaration(node)) calls.push([rel, 'node-pty loaded by require or import(): not checkable']);
+        }
+        ts.forEachChild(node, collect);
+      };
+      collect(sf);
+      if (!loads) continue;
+      modules.push(rel);
+      const check = (node: ts.Node) => {
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          const isSpawn = (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && namespaces.has(callee.expression.text) && callee.name.text === 'spawn')
+            || (ts.isIdentifier(callee) && spawns.has(callee.text));
+          if (isSpawn) {
+            const options = node.arguments[2];
+            const env = options && ts.isObjectLiteralExpression(options)
+              ? options.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'env')
+              : undefined;
+            calls.push([rel, env ? env.initializer.getText(sf).split('(')[0] : 'no env']);
+          }
+        }
+        ts.forEachChild(node, check);
+      };
+      check(sf);
+    }
+    expect(modules).toEqual(['src/lib/install-server.ts', 'src/lib/terminal-server.ts']);
+    expect(calls).toEqual([
+      ['src/lib/install-server.ts', 'childEnv'],
+      ['src/lib/terminal-server.ts', 'childEnv'],
+    ]);
+  });
+
+  it('no server module writes a credential name into process.env, in any form the detector reads', () => {
+    expect(scanSources(envWrites)).toEqual([]);
+  });
+
+  it('the detector sees each write form (S2 r1 F4)', () => {
+    const found = (code: string) => envWrites(ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true));
+    expect(found('process.env.NEXTAUTH_SECRET = s;')).toHaveLength(1);
+    expect(found("process.env['PMUX_TOKEN'] = s;")).toHaveLength(1);
+    expect(found('process.env[name] = s;')).toHaveLength(1);
+    expect(found('Object.assign(process.env, { A: s });')).toHaveLength(1);
+    expect(found("Object.defineProperty(process.env, 'A', { value: s });")).toHaveLength(1);
+    expect(found('Object.defineProperties(process.env, {});')).toHaveLength(1);
+    expect(found("Reflect.set(process.env, 'A', s);")).toHaveLength(1);
+    expect(found('process.env = { ...process.env, A: s };')).toHaveLength(1);
+    expect(found('process.env.NEXTAUTH_SECRET ??= s; process.env.PMUX_TOKEN ||= s; process.env.AUTH_PASSWORD &&= s;')).toHaveLength(3);
+    expect(found('const env = process.env; env.A = s;')).toHaveLength(1);
+    expect(found("process.env.PORT = '1'; delete process.env.PMUX_TOKEN; const a = process.env[name];")).toEqual([]);
+  });
+});
