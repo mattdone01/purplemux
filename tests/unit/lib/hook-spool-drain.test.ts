@@ -1641,7 +1641,7 @@ describe('a live Codex hook whose process proof could not be read (later_codex_u
   const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
   const codexHook = (event: string, fields: Record<string, unknown> = {}) =>
     ({ hook_event_name: event, session_id: 'sess-c', transcript_path: CODEX_C_ROLLOUT, ...fields });
-  const UNREAD = { ok: false, reason: 'process-identity-unavailable' };
+  const UNREAD = { ok: false, reason: 'process-identity-unavailable' } as const;
 
   /** Tab c runs Codex in a turn; `live` posts a hook at `at` as the hook script does, `spool` writes the file it spools. */
   const codexTurn = async () => {
