@@ -2,8 +2,6 @@
 // that a wording-only reshape could fix, by id only. The database is opened read-only; the set holds no question text.
 //   tsx scripts/curator/reshape-set.ts [path/to/mission-control.sqlite]
 // The set is written under the running HOME's ~/.purplemux/curator/eval/, so an isolated instance builds its own.
-// The agent side, as the server boots it (S5d): the local side in single-user mode.
-import '@/lib/agent-side/install';
 import Database from 'better-sqlite3';
 import os from 'os';
 import path from 'path';
@@ -48,7 +46,9 @@ const main = async (): Promise<void> => {
 };
 
 if (process.argv[1]?.endsWith('reshape-set.ts')) {
-  main().catch((err) => {
+  // The agent side boots, as the server boots it (S5d), only when this runs as a script: a test imports
+  // reshapeCandidate alone.
+  import('@/lib/agent-side/install').then(main).catch((err) => {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   });

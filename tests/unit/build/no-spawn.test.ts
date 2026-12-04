@@ -186,8 +186,24 @@ describe('a tsx script that reaches the agent side boots it first', () => {
     ]));
   });
 
-  it('each one imports the boot before any other module', () => {
-    expect(reaching.filter((file) => runtimeSpecifiers(parse(file))[0] !== BOOT).map(rel)).toEqual([]);
+  /** A literal `import()` of the boot: a script that a test also imports boots in its entry guard. */
+  const importsBootLater = (sf: ts.SourceFile): boolean => {
+    let found = false;
+    const walk = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0]) && node.arguments[0].text === BOOT) found = true;
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+    return found;
+  };
+
+  it('each one imports the boot before any other module, or in its entry guard', () => {
+    const unbooted = reaching.filter((file) => {
+      const sf = parse(file);
+      return runtimeSpecifiers(sf)[0] !== BOOT && !importsBootLater(sf);
+    });
+    expect(unbooted.map(rel)).toEqual([]);
   });
 });
 
