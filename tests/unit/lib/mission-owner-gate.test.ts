@@ -353,9 +353,11 @@ describe('rule: the party record ends on the marker, under the records root', ()
       expect(tail).toHaveBeenCalledTimes(2);
     });
 
-    it('a later tail with another mtime, or empty before the first size, is changed while read', async () => {
+    it('a later tail with another size or mtime, or empty before the first size, is changed while read', async () => {
       const record = write('moved.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
       const later = [
+        // An append inside the same mtime tick: only the size moves.
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, size: next.size + 1 }),
         (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, mtimeMs: next.mtimeMs + 1 }),
         (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, data: Buffer.alloc(0), end: next.offset }),
       ];
