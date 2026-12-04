@@ -373,8 +373,10 @@ describe('Mission Control dashboard', () => {
         onBootstrap={() => {}}
       />,
     );
-    expect(html).toMatch(/text-ui-amber"[^>]*>.*?<span class="truncate">agent-unread<\/span><span class="text-muted-foreground">unknown<\/span>/);
-    expect(html).toMatch(/text-ui-gray"[^>]*>.*?<span class="truncate">agent-gone<\/span><span class="text-muted-foreground">offline<\/span>/);
+    // The chip's own icon: its class, then the svg's body up to the name, with no other element between.
+    const chip = (name: string) => html.match(new RegExp(`<svg[^>]*class="([^"]*)"[^>]*>(?:(?!<svg).)*?</svg><span class="truncate">${name}</span><span class="text-muted-foreground">([a-z]+)</span>`));
+    expect(chip('agent-unread')?.slice(1)).toEqual([expect.stringContaining('text-ui-amber'), 'unknown']);
+    expect(chip('agent-gone')?.slice(1)).toEqual([expect.stringContaining('text-ui-gray'), 'offline']);
   });
 
   it('shows a cut answered list as "N of M" with a link to History, and N alone when nothing is cut (ADR-0051 §1)', () => {
