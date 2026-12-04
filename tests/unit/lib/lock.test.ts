@@ -419,6 +419,29 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
     expect(await checkFiles()).toEqual([]);
   });
 
+  it('a link-back that fails otherwise while the name is taken keeps the checked guard beside it, never over it (#173 r2)', async () => {
+    const { takeOverLock } = await import('@/lib/lock');
+    const stale = await staleLock();
+    const pid = await liveHolder();
+    const fresh = JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, guard: 'b' });
+    const realReadFile = await guardSwappedWhileJudged(fresh);
+    const newest = JSON.stringify({ pid, startedAt: Date.now(), procStart: `linux:${kernelStart(pid)}`, guard: 'c' });
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (String(from).endsWith('.check')) {
+        await fs.writeFile(guardFile(), newest);
+        throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      }
+      return realLink(from, to);
+    });
+
+    expect(await takeOverLock(stale, record(4117))).toBe(false);
+    expect(await realReadFile(guardFile(), 'utf-8')).toBe(newest);
+    const kept = await checkFiles();
+    expect(kept).toHaveLength(1);
+    expect(await realReadFile(path.join(path.dirname(lockFile()), kept[0]), 'utf-8')).toBe(fresh);
+  });
+
   it('the stale lock is removed by content: a lock another start made since the re-read is put back, and this takeover yields (#173 r2)', async () => {
     const { takeOverLock } = await import('@/lib/lock');
     const stale = await staleLock();
