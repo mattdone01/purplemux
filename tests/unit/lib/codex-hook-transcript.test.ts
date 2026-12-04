@@ -107,9 +107,15 @@ describe('codexTranscriptPlace', () => {
   it('a NUL byte or a name too long to exist is outside, and the hook does not bind it', async () => {
     const long = path.join(dir, `${'n'.repeat(300)}.jsonl`);
     for (const file of [path.join(dir, 'a\0.jsonl'), long]) expect(await codexTranscriptPlace(file)).toBe('outside');
-    expect(await boundPath(path.join(dir, 'a\0.jsonl'))).toBeUndefined();
-    status.applyAgentHookMeta.mockClear();
-    expect(await boundPath(long)).toBeUndefined();
+    // The tab is bound to the hook's session: for another one, the rollout's first line is read before this (#197).
+    status.agentSessionIdForTmuxSession.mockReturnValue(SID);
+    try {
+      expect(await boundPath(path.join(dir, 'a\0.jsonl'))).toBeUndefined();
+      status.applyAgentHookMeta.mockClear();
+      expect(await boundPath(long)).toBeUndefined();
+    } finally {
+      status.agentSessionIdForTmuxSession.mockReturnValue(null);
+    }
   });
 
   it('a real path that does not come in a second is unread, and the hook stays bound', async () => {

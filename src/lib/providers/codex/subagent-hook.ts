@@ -1,6 +1,6 @@
 import { codexProvider } from '@/lib/providers/codex';
 import type { ICodexHookPayload } from '@/lib/providers/codex/hook-payload';
-import { isSubagentSessionMeta, readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { isSubagentSessionMeta, readRolloutFirstLine, RolloutUnreadableError, type TRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
 
 export { isSubagentSessionMeta } from '@/lib/providers/codex/session-meta-line';
 
@@ -28,12 +28,35 @@ export { isSubagentSessionMeta } from '@/lib/providers/codex/session-meta-line';
 const MAX_CACHED_TRANSCRIPTS = 512;
 const subagentByTranscript = new Map<string, boolean>();
 
-/** True when the transcript's session_meta marks a subagent; false when it marks a root or cannot be read. */
+/**
+ * The most a hook waits for its rollout's first line. The hook script's POST ends at HOOK_MAX_TIME_SECONDS (2 s), and a
+ * timeout after the connect is never spooled, so a slower read would lose the event (S5b2-2d 4b, consult ruling).
+ */
+export const ROLLOUT_READ_TIMEOUT_MS = 1_000;
+
+const readFirstLineBounded = async (transcriptPath: string): Promise<TRolloutFirstLine> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new RolloutUnreadableError('ETIMEDOUT', transcriptPath)), ROLLOUT_READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([readRolloutFirstLine(transcriptPath), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
+ * True when the transcript's session_meta marks a subagent; false when it marks a root, is not written yet, or is no
+ * rollout under ~/.codex/sessions. Rejects with RolloutUnreadableError when the agent side could not read it in time:
+ * whose hook it is stays unknown, and nothing is cached (S5b2-2d 4b).
+ */
 export const transcriptIsSubagent = async (transcriptPath: string): Promise<boolean> => {
   const cached = subagentByTranscript.get(transcriptPath);
   if (cached !== undefined) return cached;
-  const firstLine = await readTranscriptFirstLine(transcriptPath);
-  if (firstLine === null) return false; // not written yet, or unreadable: never cached
+  const read = await readFirstLineBounded(transcriptPath);
+  const firstLine = read.kind === 'read' ? read.line : null;
+  if (firstLine === null) return false; // absent, refused or empty: never cached
   try {
     JSON.parse(firstLine);
   } catch {
@@ -48,7 +71,10 @@ export const transcriptIsSubagent = async (transcriptPath: string): Promise<bool
   return subagent;
 };
 
-/** True when the hook is a native subagent's, which the dispatcher drops (rules above). */
+/**
+ * True when the hook is a native subagent's, which the dispatcher drops (rules above). Rejects with
+ * RolloutUnreadableError when only the rollout can say and it could not be read.
+ */
 export const isCodexSubagentHook = async (
   payload: ICodexHookPayload,
   tabSessionId: string | null,

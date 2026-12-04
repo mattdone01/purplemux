@@ -432,8 +432,8 @@ describe('a session named at connect', () => {
 });
 
 describe('a codex or grok tab, whose transcript is not in the Claude folder that the wait looks in', () => {
-  /** A client of the provider, whose session store cannot be listed. */
-  const connectTo = async (panelType: 'codex-cli' | 'grok-cli', status: 'running' | 'not-running') => {
+  /** A client of the provider, where a folder that `broken` names cannot be listed (by default none can). */
+  const connectTo = async (panelType: 'codex-cli' | 'grok-cli', status: 'running' | 'not-running', broken: (dir: string) => boolean = () => true, unread?: string) => {
     const provider = getProviderByPanelType(panelType);
     if (!provider) throw new Error(`no ${panelType} provider`);
     const running = status === 'running';
@@ -441,10 +441,14 @@ describe('a codex or grok tab, whose transcript is not in the Claude folder that
     vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(false);
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
       status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
+      ...(unread && { unread }),
     });
     vi.spyOn(provider, 'buildResumeCommand').mockResolvedValue('resume');
     const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
-    files.list = async () => { throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' }); };
+    files.list = async (dir, ...rest) => {
+      if (broken(dir)) throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' });
+      return LOCAL_AGENT_FILES.list(dir, ...rest);
+    };
     setAgentSide({ ...agentSide(), files });
     const ws = new FakeSocket();
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
@@ -463,6 +467,34 @@ describe('a codex or grok tab, whose transcript is not in the Claude folder that
 
   it('a running codex with no path and a store that cannot be listed: read-failed stays', async () => {
     await expectErrorStays(await connectTo('codex-cli', 'running'));
+  });
+
+  it('the same when the detection already said unread (#197)', async () => {
+    await expectErrorStays(await connectTo('codex-cli', 'running', () => true, 'EIO'));
+  });
+
+  it('a running codex whose transcript is absent is the empty init, also when the detection said unread a moment before', async () => {
+    for (const unread of [undefined, 'EIO']) {
+      const ws = await connectTo('codex-cli', 'running', () => false, unread);
+      expect(inits(ws)).toEqual([expect.objectContaining({ entries: [], sessionId })]);
+      expect(errors(ws)).toEqual([]);
+      ws.close();
+    }
+  });
+
+  it('a grok session that can be read is served at connect while another grok home cannot be listed (#198 r1 (1))', async () => {
+    // ~/.grok is looked in first, so its failure comes before the session is found.
+    const other = path.join(fx.home, '.grok');
+    const group = path.join(fx.home, '.purplemux', 'workspaces', 'ws-a', 'grok-home', 'sessions', `%2Fsrv%2Fchecks-${n}`, sessionId);
+    await fs.mkdir(group, { recursive: true });
+    await fs.mkdir(path.join(other, 'sessions'), { recursive: true });
+    await fs.writeFile(path.join(group, 'updates.jsonl'), `${JSON.stringify({ timestamp: 1_796_000_000, method: 'session/update', params: { sessionId, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'readable' } } } })}\n`);
+    const failed: string[] = [];
+    const ws = await connectTo('grok-cli', 'running', (dir) => dir.startsWith(other) && failed.push(dir) > 0);
+    await vi.waitFor(() => expect(served(ws, 'readable')).toHaveLength(1));
+    expect(failed).not.toEqual([]);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
   });
 
   it('a grok resume with a store that cannot be listed: read-failed stays', async () => {

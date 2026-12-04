@@ -6,6 +6,7 @@ import { processCodexHookPayload, shouldEmitCodexHookEvent } from '@/lib/provide
 import { codexHookEvents } from '@/lib/providers/codex/hook-events';
 import { codexTranscriptPlace } from '@/lib/providers/codex/hook-transcript';
 import { isCodexSubagentHook } from '@/lib/providers/codex/subagent-hook';
+import { RolloutUnreadableError } from '@/lib/providers/codex/session-meta-line';
 import { processGrokHookPayload, shouldEmitGrokHookEvent } from '@/lib/providers/grok/hook-handler';
 import { grokHookEvent, parseGrokToolActivity } from '@/lib/providers/grok/hook-payload';
 import { grokHookEvents } from '@/lib/providers/grok/hook-events';
@@ -168,7 +169,23 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // quiet while a subagent's prompt held the tab in needs-input and no longer does. None of this can
   // happen while Codex tabs launch with --yolo (dangerouslySkipPermissions, true on this host; the
   // Codex orchestrators record approval_policy "never"). A dialog-aware send guard is its own story.
-  if (await isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession))) {
+  let subagent: boolean;
+  try {
+    subagent = await isCodexSubagentHook(payload, statusManager.agentSessionIdForTmuxSession(tmuxSession));
+  } catch (err) {
+    if (!(err instanceof RolloutUnreadableError)) throw err;
+    // Whose hook it is stays unknown (S5b2-2d 4b, consult ruling): applied, it could re-key the parent's tab; dropped, a
+    // new root session could stay unbound. Nothing is applied yet, so a live hook answers 503 and its script spools it
+    // for the next drain. A replay still in doubt is history only: a deferred one would hold the root's own stop.
+    const event = typeof payload.hook_event_name === 'string' ? payload.hook_event_name : 'codex-hook';
+    if (replayedAt !== undefined) {
+      statusManager.recordSkippedReplay(tmuxSession, event, replayedAt, `rollout-unreadable ${err.code}`);
+      return NO_CONTENT;
+    }
+    log.warn({ tmuxSession, event, sessionId: payload.session_id, code: err.code }, 'codex hook not applied: its rollout could not be read');
+    return { status: 503, error: 'codex rollout unreadable' };
+  }
+  if (subagent) {
     log.debug(
       { tmuxSession, event: payload.hook_event_name, sessionId: payload.session_id, replayedAt },
       'codex subagent hook ignored: it does not describe the tab',

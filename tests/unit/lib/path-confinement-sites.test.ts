@@ -28,7 +28,7 @@ import { readTailReal } from '@/lib/liveness-manager';
 import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
 import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
-import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { readRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { parseSessionsQuery } from '@/pages/api/timeline/sessions-v2';
 import { readProjectStatusLineCommand } from '@/pages/api/status/statusline';
 
@@ -251,19 +251,19 @@ describe('codex hook: transcript_path becomes the tab transcript only under ~/.c
     const outside = write(path.join(scratch, 'secret.jsonl'), `${SECRET}\n`);
     const link = path.join(sessions, `link-${path.basename(scratch)}.jsonl`);
     fs.symlinkSync(outside, link);
-    expect(await readTranscriptFirstLine(rollout)).toBe('{"type":"session_meta"}');
-    expect(await readTranscriptFirstLine(outside)).toBeNull();
-    expect(await readTranscriptFirstLine(link)).toBeNull();
-    expect(await readTranscriptFirstLine(path.join(sessions, '..', '..', path.relative(os.homedir(), outside)))).toBeNull();
+    expect(await readRolloutFirstLine(rollout)).toEqual({ kind: 'read', line: '{"type":"session_meta"}' });
+    expect(await readRolloutFirstLine(outside)).toEqual({ kind: 'refused' });
+    expect(await readRolloutFirstLine(link)).toEqual({ kind: 'refused' });
+    expect(await readRolloutFirstLine(path.join(sessions, '..', '..', path.relative(os.homedir(), outside)))).toEqual({ kind: 'refused' });
   });
 
   it('the first-line reader takes a caller-chosen root, and reads nothing outside it', async () => {
     const root = path.join(scratch, 'own-sessions');
     const rollout = write(path.join(root, '2026', '12', '04', 'rollout-d.jsonl'), '{"type":"session_meta"}\n');
     const outside = write(path.join(scratch, 'other', 'rollout-e.jsonl'), `${SECRET}\n`);
-    expect(await readTranscriptFirstLine(rollout, root)).toBe('{"type":"session_meta"}');
-    expect(await readTranscriptFirstLine(outside, root)).toBeNull();
-    expect(await readTranscriptFirstLine(rollout)).toBeNull();
+    expect(await readRolloutFirstLine(rollout, root)).toEqual({ kind: 'read', line: '{"type":"session_meta"}' });
+    expect(await readRolloutFirstLine(outside, root)).toEqual({ kind: 'refused' });
+    expect(await readRolloutFirstLine(rollout)).toEqual({ kind: 'refused' });
   });
 });
 
