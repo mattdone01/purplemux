@@ -1,5 +1,5 @@
 import { StringDecoder } from 'string_decoder';
-import { MAX_CHUNK_BYTES, ProtocolError, STREAM_CREDIT_STEP, type IWireError } from '@/lib/agent-side/protocol';
+import { MAX_CHUNK_BYTES, ProtocolError, runnerCodeOf, STREAM_CREDIT_STEP, type IWireError } from '@/lib/agent-side/protocol';
 import type { IAgentDisposable, IAgentExecError, IAgentProcess, IAgentPty } from '@/lib/agent-side/types';
 
 // The server's end of a pty or process stream through the runner (service-user mode, S5d; design §R2-D1 F10). The
@@ -84,7 +84,7 @@ export class ServerStream {
 
   onPerr(err: IWireError): void {
     if (this.kind !== 'proc') throw new ProtocolError(`an error frame for terminal stream ${this.s}`);
-    const error = Object.assign(new Error(err.message), err.code === undefined ? {} : { code: err.code });
+    const error = Object.assign(new Error(err.message), err.code === undefined ? {} : { code: err.code }, runnerCodeOf(err));
     for (const listener of [...this.errorListeners]) listener(error);
   }
 
