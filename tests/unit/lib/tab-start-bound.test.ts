@@ -189,8 +189,11 @@ describe('the record file (session-starts.json)', () => {
     await fs.writeFile(startsFile(), '{not json');
     expect(recordedSessionStart('s1')).toBeNull();
     forgetLoadedSessionStarts();
-    await fs.writeFile(startsFile(), JSON.stringify({ bootId: 'boot-a', sessions: { s1: { start: 5, at: 1 }, s2: { start: '7', at: 1 }, s3: null } }));
-    expect([recordedSessionStart('s1'), recordedSessionStart('s2'), recordedSessionStart('s3')]).toEqual([null, '7', null]);
+    await fs.writeFile(startsFile(), JSON.stringify({
+      bootId: 'boot-a',
+      sessions: { s1: { start: 5, at: 1 }, s2: { start: '7', at: 1 }, s3: null, s4: { start: '1e3', at: 1 }, s5: { start: '7', at: 'x' } },
+    }));
+    expect(['s1', 's2', 's3', 's4', 's5'].map(recordedSessionStart)).toEqual([null, '7', null, null, null]);
   });
 
   it(`past ${SESSION_STARTS_MAX} records the oldest go first`, async () => {

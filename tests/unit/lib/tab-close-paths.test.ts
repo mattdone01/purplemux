@@ -169,6 +169,72 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
     });
   });
 
+  // #223 r2: every close passes the tab's start time (createdAt, else lastRestartAt), and every new tab records
+  // createdAt before its session is made, so the time is never after the tab's first process.
+  describe('the tab\'s start time (#223 r2)', () => {
+    const timedLayout = (): ILayoutData => {
+      const data = layout();
+      const panes = (data.root as { children: Array<{ tabs?: ITab[] }> }).children;
+      panes[0].tabs = panes[0].tabs!.map((tab) => (tab.id === 'tab-a1' ? { ...tab, createdAt: 11 } : tab.id === 'tab-a2' ? { ...tab, lastRestartAt: 22 } : tab));
+      panes[1].tabs = panes[1].tabs!.map((tab) => ({ ...tab, createdAt: 33 }));
+      return data;
+    };
+
+    it('closePaneInLayout passes each tab its start time; a tab with neither time passes none', async () => {
+      const store = await import('@/lib/layout-store');
+      await store.writeLayoutFile(timedLayout(), store.resolveLayoutFile(WS));
+      await store.closePaneInLayout(WS, 'pane-a');
+      expect(tmux.killSession.mock.calls).toEqual(expect.arrayContaining([
+        ['s-a1', { tabId: 'tab-a1', tabSinceMs: 11 }],
+        ['s-a2', { tabId: 'tab-a2', tabSinceMs: 22 }],
+      ]));
+    });
+
+    it('deleteWorkspace passes each tab its start time', async () => {
+      const workspaces = await import('@/lib/workspace-store');
+      const dir = path.join(mockHome.value, 'proj-timed');
+      await fs.mkdir(dir);
+      const ws = await workspaces.createWorkspace(dir);
+      const store = await import('@/lib/layout-store');
+      await store.writeLayoutFile(timedLayout(), store.resolveLayoutFile(ws.id));
+      tmux.killSession.mockClear();
+      expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
+      expect(tmux.killSession.mock.calls).toEqual(expect.arrayContaining([
+        ['s-a1', { tabId: 'tab-a1', tabSinceMs: 11 }],
+        ['s-a2', { tabId: 'tab-a2', tabSinceMs: 22 }],
+        ['s-b1', { tabId: 'tab-b1', tabSinceMs: 33 }],
+      ]));
+    });
+
+    /** The time each createSession call was made. */
+    const createTimes = (): number[] => {
+      const times: number[] = [];
+      tmux.createSession.mockImplementation(async () => { times.push(Date.now()); });
+      return times;
+    };
+
+    it('addTabToPane, createPane and a new workspace\'s default tab record createdAt before their session is made', async () => {
+      const workspaces = await import('@/lib/workspace-store');
+      const dir = path.join(mockHome.value, 'proj-new');
+      await fs.mkdir(dir);
+      const times = createTimes();
+      const before = Date.now();
+      // the workspace's create makes its default layout, with a default tab and its session
+      const ws = await workspaces.createWorkspace(dir);
+      const store = await import('@/lib/layout-store');
+      const layoutNew = await store.getLayout(ws.id, dir);
+      const [defaultTab] = store.collectAllTabs(layoutNew.root);
+      const added = await store.addTabToPane(ws.id, store.collectPanes(layoutNew.root)[0].id, 'x', dir);
+      const { tab: paneTab } = await store.createPane(ws.id, dir);
+      expect(times).toHaveLength(3);
+      const made = [defaultTab, added!, paneTab];
+      made.forEach((tab, i) => {
+        expect(tab.createdAt, tab.id).toBeGreaterThanOrEqual(before);
+        expect(tab.createdAt, tab.id).toBeLessThanOrEqual(times[i]);
+      });
+    });
+  });
+
   it('closeTab (CLI `tab close`) passes the tab id and returns the reap', async () => {
     const store = await import('@/lib/layout-store');
     expect(await store.closeTab(WS, 'pane-a', 'tab-a2')).toEqual({ ok: true, reap: REAP });
