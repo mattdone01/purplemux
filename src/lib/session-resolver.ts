@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { isAllowedJsonlPath } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal } from '@/lib/path-validation';
 import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
 import { findGrokSessionById } from '@/lib/providers/grok/session-store';
 import { parseSessionKey } from '@/lib/session-key';
@@ -107,7 +107,7 @@ const findClaudeTranscript = async (
  * Turns `<provider>:<global|wsId>:<sessionId>` into a transcript path. Clients
  * address sessions by key only — no filesystem path crosses the wire — so this
  * is the single place a key becomes a path, and every result is checked against
- * `isAllowedJsonlPath` before it is handed back.
+ * `isAllowedJsonlPathReal` before it is handed back.
  */
 export const resolveSessionKey = async (sessionKey: string): Promise<TSessionResolution> => {
   const parts = parseSessionKey(sessionKey);
@@ -131,7 +131,7 @@ export const resolveSessionKey = async (sessionKey: string): Promise<TSessionRes
   }
 
   if (!jsonlPath) return { ok: false, error: 'session-not-found' };
-  if (!isAllowedJsonlPath(jsonlPath)) return { ok: false, error: 'forbidden-path' };
+  if (!(await isAllowedJsonlPathReal(jsonlPath))) return { ok: false, error: 'forbidden-path' };
 
   return { ok: true, session: { sessionKey, provider, workspaceId, sessionId, jsonlPath } };
 };

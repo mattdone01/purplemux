@@ -2,7 +2,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { readEntriesBefore } from '@/lib/session-parser';
 import { readCodexEntriesBefore } from '@/lib/session-parser-codex';
 import { readGrokEntriesBefore } from '@/lib/session-parser-grok';
-import { isAllowedJsonlPath, isCodexJsonlPath, isGrokJsonlPath } from '@/lib/path-validation';
+import { isPathConfinementError } from '@/lib/confine';
+import { isAllowedJsonlPathReal, isCodexJsonlPath, isGrokJsonlPath, withVerifiedTranscript } from '@/lib/path-validation';
 
 const DEFAULT_LIMIT = 256;
 
@@ -12,12 +13,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const jsonlPath = req.query.jsonlPath as string;
+  const jsonlPath = typeof req.query.jsonlPath === 'string' ? req.query.jsonlPath : '';
   if (!jsonlPath) {
     return res.status(400).json({ error: 'jsonlPath parameter required' });
   }
 
-  if (!isAllowedJsonlPath(jsonlPath)) {
+  if (!(await isAllowedJsonlPathReal(jsonlPath))) {
     return res.status(403).json({ error: 'Path not allowed' });
   }
 
@@ -36,13 +37,20 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   // offset: grok numbers entries by update ordinal, so the same parameter names
   // the oldest seq the client already holds.
   const isCodex = isCodexJsonlPath(jsonlPath);
+  // S10: the bytes are read through the verified descriptor; the request's path only names the session.
+  const read = (ioPath: string) => {
+    if (isCodex) return readCodexEntriesBefore(jsonlPath, beforeByte, limit, untilByte, ioPath);
+    if (isGrokJsonlPath(jsonlPath)) return readGrokEntriesBefore(jsonlPath, beforeByte, limit, ioPath);
+    return readEntriesBefore(ioPath, beforeByte, limit);
+  };
   let result;
-  if (isCodex) {
-    result = await readCodexEntriesBefore(jsonlPath, beforeByte, limit, untilByte);
-  } else if (isGrokJsonlPath(jsonlPath)) {
-    result = await readGrokEntriesBefore(jsonlPath, beforeByte, limit);
-  } else {
-    result = await readEntriesBefore(jsonlPath, beforeByte, limit);
+  try {
+    result = await withVerifiedTranscript(jsonlPath, read);
+  } catch (err) {
+    if (isPathConfinementError(err)) return res.status(403).json({ error: 'Path not allowed' });
+    // A transcript not written yet reads as empty, as the readers answer for it; nothing is read by the request's path.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return res.status(200).json({ entries: [], startByteOffset: 0, hasMore: false, replaceEntries: isCodex });
   }
 
   return res.status(200).json({

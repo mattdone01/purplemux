@@ -39,6 +39,7 @@ import { leaseAuthority } from '@/lib/lease-http';
 import { holderFromCaller } from '@/lib/lease-store';
 import type { ILeaseHolder } from '@/types/lease';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
+import { handoffRefusal, handoffRoots } from '@/lib/handoff-path';
 import type { TRotateAt } from '@/types/context-lifecycle';
 
 const log = createLogger('api:cli:tabs');
@@ -326,6 +327,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       if (cwd !== undefined && !cwdCheckedOnHost) {
         const checkedCwd = await checkCwd(cwd, remoteHost);
         if (!checkedCwd.ok) return res.status(checkedCwd.status).json(checkedCwd.body);
+      }
+      // S10 review r1 F1: the handoff file is read back into the seat and written beside, so it stays in the seat's roots.
+      if (seat.options.handoffPath) {
+        const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
+        const refusal = await handoffRefusal(seat.options.handoffPath, roots, !!remoteHost);
+        if (refusal) return res.status(400).json({ error: refusal, code: 'path-not-allowed' });
       }
       const availability = await checkAgentAvailabilityForPanelType(resolvedType);
       if (!availability.ok) {

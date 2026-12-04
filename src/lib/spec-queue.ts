@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { segment } from '@/lib/confine';
 
 // The workspace spec queue (ADR-HFL-05 decision 7): product rules the owner stated in chat, filed by the curator with
 // their message id, for the next slice contract (ADR-HFL-07). One lock per host serialises the appends.
@@ -26,7 +27,7 @@ const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
 };
 
 export const specQueuePath = (workspaceId: string): string =>
-  path.join(os.homedir(), '.purplemux', 'workspaces', workspaceId, 'spec-queue.md');
+  path.join(os.homedir(), '.purplemux', 'workspaces', segment(workspaceId), 'spec-queue.md');
 
 const header = (workspaceId: string): string => `# Spec queue: ${workspaceId}
 

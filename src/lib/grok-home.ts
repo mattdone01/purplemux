@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import { createLogger } from '@/lib/logger';
 import { GROK_HOME, GROK_HOOKS_DIRNAME, GROK_SESSIONS_DIRNAME } from '@/lib/providers/grok/paths';
+import { segment } from '@/lib/confine';
 
 const log = createLogger('grok-home');
 
@@ -16,7 +17,7 @@ const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
  * counterpart of `CLAUDE_CONFIG_DIR` in `workspace-home.ts`.
  */
 export const workspaceGrokHomeDir = (wsId: string): string =>
-  path.join(WORKSPACES_DIR, wsId, 'grok-home');
+  path.join(WORKSPACES_DIR, segment(wsId), 'grok-home');
 
 /**
  * Real directories, private to the workspace — the isolation itself. Everything
