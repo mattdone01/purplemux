@@ -527,7 +527,7 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     const provider = getProviderByPanelType('claude-code');
     if (!provider) throw new Error('no claude provider');
     const none = { sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
-    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValueOnce({ status: 'not-running', ...none }).mockResolvedValue({ status: 'unknown', ...none });
     const ws = await connect(false);
     await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });
