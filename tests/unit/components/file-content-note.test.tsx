@@ -68,6 +68,17 @@ describe('FileContentNote', () => {
     );
   });
 
+  it('changed after the diff (later_diff_blob_ids): the label map\'s words in another locale, Refresh diff, never the token', () => {
+    const html = render(answer(null, { reason: 'changed-since-diff' }), { locale: 'ja' });
+    expect(text(html)).toContain(ja.fileReasonChangedSinceDiff);
+    expect(text(html)).toContain(ja.fileRefreshDiff);
+    expect(text(html)).not.toContain(ja.fileRetry);
+    expect(html).not.toContain('changed-since-diff');
+    expect(text(render(answer(null, { reason: 'changed-since-diff' })))).toBe(
+      'Whole file not shown; the changes below come from the diff. working tree: The file changed after the diff was read. Refresh diff',
+    );
+  });
+
   it('another locale gives its own words', () => {
     const html = render(answer(null, { reason: 'gone' }), { locale: 'ja' });
     expect(text(html)).toContain(ja.fileReasonGone);

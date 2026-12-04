@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { encodeFrame, MAX_FRAME_BYTES } from '@/lib/agent-side/protocol';
+import { execFrameOf, execRequestFits } from '@/lib/agent-side/runner-side';
 import { AGENT_FILE_REPLACED, type IAgentExecRequest, type IAgentExecResult, type IAgentTail } from '@/lib/agent-side/types';
 import { FILE_CONTENT_MAX_BYTES, type IFileContentUnavailable } from '@/lib/file-content-view';
 import { serverStateDir } from '@/lib/homes';
+import { parseMultiFileDiff } from '@/lib/parse-git-diff';
 
 // S5b2-2d part 7c-3: the diff view's whole files. The worktree side is read by the agents' user through the agent side,
 // under a read rule rooted at the repo top (#209 r1 (5)); a file that is there and cannot be read gives its reason key,
@@ -27,7 +30,7 @@ vi.mock('@/lib/homes', async (importOriginal) => {
   return { ...actual, agentHome: () => homes.agent ?? actual.agentHome() };
 });
 
-const { default: handler, gitShowFailure, worktreeFailure } = await import('@/pages/api/layout/file-content');
+const { default: handler, FILTERED_HASH_MAX_BYTES, gitShowFailure, worktreeFailure } = await import('@/pages/api/layout/file-content');
 
 interface IAnswer {
   oldContent: string;
@@ -485,5 +488,386 @@ describe('the reasons', () => {
   it('no reason carries a sentence or git\'s words: every key is one of the view\'s', () => {
     const body = JSON.stringify(gitShowFailure({ code: 128, stderr: 'fatal: secret words\n' }));
     expect(body).not.toContain('secret words');
+  });
+});
+
+// later_diff_blob_ids: the diff names the blob of each side (`--full-index`). A ref side with an id is that blob, so a commit
+// after the diff does not change it; the worktree side with an id is compared with it, by the hash of the bytes the route
+// read, so an edit after the diff is named and never shown beside hunks it does not match. An id is client input.
+describe('the blob ids of the diff (later_diff_blob_ids)', () => {
+  const ZERO = '0'.repeat(40);
+  const verb = (request: IAgentExecRequest) => request.args[2];
+  const idsOf = (file = 'a.txt') => {
+    const [parsed] = parseMultiFileDiff(git('diff', '--full-index', 'HEAD', '--', file).toString());
+    if (!parsed?.oldBlob || !parsed.newBlob) throw new Error(`no ids for ${file}`);
+    return { oldBlob: parsed.oldBlob, newBlob: parsed.newBlob };
+  };
+  const both = (ids: { oldBlob: string; newBlob: string }) => ({ oldPath: 'a.txt', newPath: 'a.txt', ...ids });
+
+  it('a commit after the diff: the old side is the blob the diff named, never the new HEAD\'s', async () => {
+    const ids = idsOf();
+    git('commit', '-q', '-a', '-m', 'two');
+    expect(await call(both(ids))).toEqual({
+      status: 200,
+      body: { oldContent: 'old\n', newContent: 'new\n', truncated: false, binary: false, unavailable: NONE },
+    });
+  });
+
+  it('(5) no ids (an older client, or a diff without --full-index): today\'s read, by the ref and the path', async () => {
+    git('commit', '-q', '-a', '-m', 'two');
+    const execs = withExec(() => null);
+    expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body).toMatchObject({ oldContent: 'new\n', newContent: 'new\n' });
+    expect(execs.filter((request) => !isRevParse(request)).map((request) => request.args.slice(2, 4)))
+      .toEqual([['cat-file', '-s'], ['show', 'HEAD:a.txt']]);
+  });
+
+  it('an edit after the diff: changed-since-diff, and neither side is shown', async () => {
+    const ids = idsOf();
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'newer\n');
+    expect((await call(both(ids))).body).toEqual({
+      oldContent: '', newContent: '', truncated: false, binary: false, unavailable: { old: null, new: { reason: 'changed-since-diff' } },
+    });
+  });
+
+  /** Writes the file after the diff was read, so the raw bytes are not the diff's blob. */
+  const editAfterDiff = (file: string, text: string | Buffer) => fs.writeFileSync(path.join(session.cwd, file), text);
+  /** A file with CRLF bytes under an eol=crlf rule: git's id is of the cleaned text, never of the raw bytes. */
+  const crlfFile = () => {
+    fs.writeFileSync(path.join(session.cwd, '.gitattributes'), '*.txt text eol=crlf\n');
+    fs.writeFileSync(path.join(session.cwd, 'c.txt'), 'a\r\nb\r\n');
+    git('add', '.gitattributes', 'c.txt');
+    git('commit', '-q', '-m', 'crlf');
+    fs.writeFileSync(path.join(session.cwd, 'c.txt'), 'a\r\nc\r\n');
+    return { oldPath: 'c.txt', newPath: 'c.txt', ...idsOf('c.txt') };
+  };
+
+  it('#222 r1 (1): the raw bytes are hashed in the process first: a match is the blob, and no git runs for it', async () => {
+    const ids = idsOf();
+    const execs = withExec(() => null);
+    expect((await call(both(ids))).body).toMatchObject({ newContent: 'new\n', unavailable: NONE });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
+  it('#222 r1 (1): a SHA-256 repo: the raw hash is the repo\'s own (64 hex), and a match runs no git', async () => {
+    const repo = path.join(root, 'repo256');
+    fs.mkdirSync(repo);
+    gitIn(repo, 'init', '-q', '--object-format=sha256');
+    gitIn(repo, 'config', 'user.email', 'test@example.invalid');
+    gitIn(repo, 'config', 'user.name', 'test');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'old\n');
+    gitIn(repo, 'add', 'a.txt');
+    gitIn(repo, 'commit', '-q', '-m', 'one');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'new\n');
+    session.cwd = repo;
+    const ids = idsOf();
+    expect(ids.newBlob).toHaveLength(64);
+    const execs = withExec(() => null);
+    expect((await call(both(ids))).body).toMatchObject({ oldContent: 'old\n', newContent: 'new\n', unavailable: NONE });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
+  it('#222 r1 (1): a committed CRLF blob under text=auto (git keeps CRLF, so its id is the raw bytes): shown, never a false change', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'w.txt'), 'a\r\nb\r\n');
+    git('add', 'w.txt');
+    git('commit', '-q', '-m', 'crlf blob');
+    fs.writeFileSync(path.join(session.cwd, '.gitattributes'), '* text=auto\n');
+    git('add', '.gitattributes');
+    git('commit', '-q', '-m', 'auto');
+    fs.writeFileSync(path.join(session.cwd, 'w.txt'), 'a\r\nc\r\n');
+    const ids = idsOf('w.txt');
+    // hash-object --path would clean the CRLF and name another id: the raw hash is the diff's.
+    const cleaned = execFileSync('git', ['-C', session.cwd, 'hash-object', '--path=w.txt', 'w.txt']).toString().trim();
+    expect(cleaned).not.toBe(ids.newBlob);
+    expect((await call({ oldPath: 'w.txt', newPath: 'w.txt', ...ids })).body).toMatchObject({ newContent: 'a\r\nc\r\n', unavailable: NONE });
+  });
+
+  it('an eol filter: CRLF bytes in the worktree hash as git cleans them, so the file is shown, never a false change', async () => {
+    const { body } = await call(crlfFile());
+    expect(body).toMatchObject({ newContent: 'a\r\nc\r\n', unavailable: NONE });
+  });
+
+  it('(3) with no raw match, the filtered hash runs through the agent side, on the bytes the route read: stdin, never a second open', async () => {
+    const query = crlfFile();
+    const execs = withExec((request) => {
+      // The file changes after the read and before the hash: the hash and the text are still the one read's.
+      if (verb(request) === 'hash-object') fs.writeFileSync(path.join(session.cwd, 'c.txt'), 'later\n');
+      return null;
+    });
+    expect((await call(query)).body).toMatchObject({ newContent: 'a\r\nc\r\n', unavailable: NONE });
+    const hashes = execs.filter((request) => verb(request) === 'hash-object');
+    expect(hashes).toHaveLength(1);
+    expect(hashes[0]).toMatchObject({ file: 'git', args: ['-C', session.cwd, 'hash-object', '--stdin', '--path=c.txt'] });
+    expect(Buffer.from(hashes[0].input ?? '')).toEqual(Buffer.from('a\r\nc\r\n'));
+  });
+
+  it('the compare is the filtered hash\'s answer: the diff\'s id is a match, another id a change, a non-id git\'s failure', async () => {
+    const ids = idsOf();
+    editAfterDiff('a.txt', 'newer\n');
+    withExec((request) => (verb(request) === 'hash-object' ? { stdout: `${ids.newBlob}\n`, stderr: '' } : null));
+    expect((await call(both(ids))).body).toMatchObject({ newContent: 'newer\n', unavailable: NONE });
+    withExec((request) => (verb(request) === 'hash-object' ? { stdout: `${'1'.repeat(40)}\n`, stderr: '' } : null));
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'changed-since-diff' });
+    withExec((request) => (verb(request) === 'hash-object' ? { stdout: 'many\n', stderr: '' } : null));
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'git-failed' });
+  });
+
+  it('a filtered hash that does not run is a read failure with its code; one that times out is named as a timeout', async () => {
+    const ids = idsOf();
+    editAfterDiff('a.txt', 'newer\n');
+    withExec((request) => (verb(request) === 'hash-object' ? Object.assign(new Error('x'), { code: 'EIO' }) : null));
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'read-failed', code: 'EIO' });
+    withExec((request) => (verb(request) === 'hash-object' ? Object.assign(new Error('x'), { code: 'ETIMEDOUT', killed: true }) : null));
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+  });
+
+  it('a link side: its text is the blob, so the raw hash alone decides; a link moved after the diff is a change; git never runs', async () => {
+    fs.symlinkSync('a.txt', path.join(session.cwd, 'l'));
+    git('add', 'l');
+    git('commit', '-q', '-m', 'link');
+    fs.rmSync(path.join(session.cwd, 'l'));
+    fs.symlinkSync('b.txt', path.join(session.cwd, 'l'));
+    const ids = idsOf('l');
+    let execs = withExec(() => null);
+    expect((await call({ oldPath: 'l', newPath: 'l', ...ids })).body).toMatchObject({ oldContent: 'a.txt', newContent: 'b.txt', unavailable: NONE });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+    fs.rmSync(path.join(session.cwd, 'l'));
+    fs.symlinkSync('c.txt', path.join(session.cwd, 'l'));
+    execs = withExec(() => null);
+    expect((await call({ oldPath: 'l', newPath: 'l', ...ids })).body.unavailable.new).toEqual({ reason: 'changed-since-diff' });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
+  it('a cwd in a subfolder: the filtered hash runs at the repo top, where the diff names the path from', async () => {
+    fs.mkdirSync(path.join(session.cwd, 'sub'));
+    fs.writeFileSync(path.join(session.cwd, 'sub', 'b.txt'), 'b\n');
+    git('add', 'sub/b.txt');
+    git('commit', '-q', '-m', 'b');
+    fs.writeFileSync(path.join(session.cwd, 'sub', 'b.txt'), 'b2\n');
+    const ids = idsOf('sub/b.txt');
+    editAfterDiff('sub/b.txt', 'b3\n');
+    const top = session.cwd;
+    session.cwd = path.join(top, 'sub');
+    const execs = withExec(() => null);
+    expect((await call({ oldPath: 'sub/b.txt', newPath: 'sub/b.txt', ...ids })).body.unavailable.new).toEqual({ reason: 'changed-since-diff' });
+    expect(execs.find((request) => verb(request) === 'hash-object')?.args).toEqual(['-C', top, 'hash-object', '--stdin', '--path=sub/b.txt']);
+  });
+
+  it('#222 r1 (2): over the frame bound with no raw match, the side reads as without ids: shown, and no git hash runs', async () => {
+    const big = Buffer.alloc(FILTERED_HASH_MAX_BYTES + 1, 0x61);
+    const ids = idsOf();
+    editAfterDiff('a.txt', big);
+    const execs = withExec(() => null);
+    const { body } = await call(both(ids));
+    expect(body.unavailable).toEqual(NONE);
+    expect(body.newContent).toHaveLength(FILTERED_HASH_MAX_BYTES + 1);
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
+  it('#222 r1 (2): at the bound the filtered hash still runs', async () => {
+    const ids = idsOf();
+    editAfterDiff('a.txt', Buffer.alloc(FILTERED_HASH_MAX_BYTES, 0x61));
+    const execs = withExec(() => null);
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'changed-since-diff' });
+    expect(execs.filter((request) => verb(request) === 'hash-object')).toHaveLength(1);
+  });
+
+  it('#222 r1 (6) M1: a side that is not shown (binary, over the limit) is not compared: no change is named for it', async () => {
+    const ids = idsOf();
+    editAfterDiff('a.txt', Buffer.from([0x61, 0x00, 0x62]));
+    let execs = withExec(() => null);
+    expect((await call(both(ids))).body).toMatchObject({ binary: true, unavailable: NONE });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+    editAfterDiff('a.txt', Buffer.alloc(FILE_CONTENT_MAX_BYTES + 1, 0x61));
+    execs = withExec(() => null);
+    expect((await call(both(ids))).body.unavailable.new).toEqual({ reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 1 });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
+  it('a ref side by id: one batch check (type and size), then the blob; never REF:path', async () => {
+    const ids = idsOf();
+    const execs = withExec(() => null);
+    await call({ oldPath: 'a.txt', oldBlob: ids.oldBlob });
+    const reads = execs.filter((request) => !isRevParse(request));
+    expect(reads.map((request) => request.args.slice(2))).toEqual([
+      ['cat-file', '--batch-check=%(objecttype) %(objectsize)'],
+      ['cat-file', 'blob', ids.oldBlob],
+    ]);
+    expect(String(reads[0].input)).toBe(`${ids.oldBlob}\n`);
+  });
+
+  it('a ref side by id over the limit: its size from the batch check, and the blob is never read', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'big.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES + 2048, 0x61));
+    git('add', 'big.txt');
+    git('commit', '-q', '-m', 'big');
+    fs.writeFileSync(path.join(session.cwd, 'big.txt'), 'small\n');
+    const ids = idsOf('big.txt');
+    const execs = withExec(() => null);
+    expect((await call({ oldPath: 'big.txt', oldBlob: ids.oldBlob })).body.unavailable.old)
+      .toEqual({ reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 2048 });
+    expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
+  });
+
+  it('(1) a well-formed id git does not have: not in the ref, so Refresh diff', async () => {
+    expect((await call({ oldPath: 'a.txt', oldBlob: 'd'.repeat(40) })).body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+  });
+
+  it('(1) an id of something that is not a blob is refused (400), never read', async () => {
+    const commit = git('rev-parse', 'HEAD').toString().trim();
+    const tree = git('rev-parse', 'HEAD^{tree}').toString().trim();
+    for (const id of [commit, tree]) {
+      const execs = withExec(() => null);
+      expect(await call({ oldPath: 'a.txt', oldBlob: id })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+      expect(execs.some((request) => request.args.includes('blob') || request.args.includes('show'))).toBe(false);
+    }
+  });
+
+  it.each([
+    ['abbreviated', '422c2b7'],
+    ['41 hex', 'a'.repeat(41)],
+    ['upper case', 'A'.repeat(40)],
+    ['not hex', 'g'.repeat(40)],
+    ['an option', `--${'a'.repeat(38)}`],
+    ['a ref name', 'HEAD'],
+    ['the repo\'s other length (SHA-256 in a SHA-1 repo)', 'a'.repeat(64)],
+  ])('(1) an id that is not full hex of the repo\'s length is refused (400): %s', async (_name, id) => {
+    expect(await call({ oldPath: 'a.txt', newPath: 'a.txt', oldBlob: id })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(await call({ oldPath: 'a.txt', newPath: 'a.txt', newBlob: id })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+  });
+
+  it.each([
+    ['a trailing newline', (id: string) => `${id}\n`],
+    ['two ids', (id: string) => `${id} ${id}`],
+    ['a leading space', (id: string) => ` ${id}`],
+  ])('#222 r1 (6): an id with %s is refused (400)', async (_name, shape) => {
+    const ids = idsOf();
+    expect(await call({ oldPath: 'a.txt', oldBlob: shape(ids.oldBlob) })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(await call({ newPath: 'a.txt', newBlob: shape(ids.newBlob) })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+  });
+
+  it('#222 r1 (6): an annotated tag\'s id is not a blob: refused (400), never read', async () => {
+    git('tag', '-a', '-m', 'a tag', 'v1');
+    const tag = git('rev-parse', 'v1').toString().trim();
+    expect(git('cat-file', '-t', tag).toString().trim()).toBe('tag');
+    const execs = withExec(() => null);
+    expect(await call({ oldPath: 'a.txt', oldBlob: tag })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
+  });
+
+  describe('#222 r1 (4): a fixed ref (a full commit id, as the history view sends) must name the id at the path', () => {
+    const fixed = () => {
+      const first = git('rev-parse', 'HEAD').toString().trim();
+      git('commit', '-q', '-a', '-m', 'two');
+      const second = git('rev-parse', 'HEAD').toString().trim();
+      const blobOf = (spec: string) => git('rev-parse', spec).toString().trim();
+      return { first, second, oldBlob: blobOf(`${first}:a.txt`), newBlob: blobOf(`${second}:a.txt`) };
+    };
+
+    it('the ids the commit names: both sides read', async () => {
+      const f = fixed();
+      expect((await call({ oldPath: 'a.txt', newPath: 'a.txt', oldRef: f.first, newRef: f.second, oldBlob: f.oldBlob, newBlob: f.newBlob })).body)
+        .toMatchObject({ oldContent: 'old\n', newContent: 'new\n', unavailable: NONE });
+    });
+
+    it('an id that is not the ref\'s blob at the path is refused (400), and never read', async () => {
+      const f = fixed();
+      const execs = withExec(() => null);
+      expect(await call({ oldPath: 'a.txt', oldRef: f.first, oldBlob: f.newBlob })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+      expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
+    });
+
+    it('a path the fixed ref does not hold: not in the ref', async () => {
+      const f = fixed();
+      expect((await call({ oldPath: 'none.txt', oldRef: f.first, oldBlob: f.oldBlob })).body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+    });
+
+    it('a symbolic ref (HEAD) is not checked: the id is the diff\'s, whatever HEAD names now', async () => {
+      const f = fixed();
+      expect((await call({ oldPath: 'a.txt', oldRef: 'HEAD', oldBlob: f.oldBlob })).body).toMatchObject({ oldContent: 'old\n' });
+    });
+  });
+
+  it('(1) two ids for one side (an array) are refused (400)', async () => {
+    const ids = idsOf();
+    expect(await call({ oldPath: 'a.txt', oldBlob: [ids.oldBlob, ids.oldBlob] as unknown as string }))
+      .toMatchObject({ status: 400, body: { code: 'bad-request' } });
+  });
+
+  it('(1) the hash length is read once per request, and only when an id is given', async () => {
+    const ids = idsOf();
+    const isFormat = (request: IAgentExecRequest) => request.args.includes('--show-object-format');
+    let execs = withExec(() => null);
+    await call(both(ids));
+    expect(execs.filter(isFormat)).toHaveLength(1);
+    execs = withExec(() => null);
+    await call({ oldPath: 'a.txt', newPath: 'a.txt' });
+    expect(execs.filter(isFormat)).toHaveLength(0);
+  });
+
+  it('(1) a hash length that cannot be read leaves the sides with ids unavailable, never read by guess', async () => {
+    const ids = idsOf();
+    withExec((request) => (request.args.includes('--show-object-format') ? Object.assign(new Error('x'), { code: 'EIO' }) : null));
+    expect((await call(both(ids))).body.unavailable).toEqual({ old: { reason: 'read-failed', code: 'EIO' }, new: { reason: 'read-failed', code: 'EIO' } });
+    withExec((request) => (request.args.includes('--show-object-format') ? { stdout: 'md5\n', stderr: '' } : null));
+    expect((await call(both(ids))).body.unavailable).toEqual({ old: { reason: 'git-failed' }, new: { reason: 'git-failed' } });
+  });
+
+  it('(1) the path rule still runs: a refused path is refused whatever the id, and the id is never looked up', async () => {
+    fs.mkdirSync(path.join(root, 'outside'));
+    fs.writeFileSync(path.join(root, 'outside', 'secret.txt'), 'new\n');
+    fs.symlinkSync(path.join(root, 'outside'), path.join(session.cwd, 'sub'));
+    const ids = idsOf();
+    // The worktree path leads out of the repo; the id is the one its bytes hash to, and it does not help.
+    const execs = withExec(() => null);
+    const { body } = await call({ newPath: 'sub/secret.txt', newBlob: ids.newBlob });
+    expect(body.newContent).toBe('');
+    expect(body.unavailable.new?.reason).toMatch(/^refused-/);
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+    // A ref path out of the repo is no side, as today: the id beside it is never looked up.
+    const refExecs = withExec(() => null);
+    expect((await call({ oldPath: '../x', oldBlob: ids.oldBlob, newPath: 'a.txt' })).body).toMatchObject({ oldContent: '', newContent: 'new\n' });
+    expect(refExecs.some((request) => verb(request) === 'cat-file')).toBe(false);
+  });
+
+  it('(2) the all-zero id is no such side: no lookup, no read, whatever the path', async () => {
+    const execs = withExec(() => null);
+    expect((await call({ oldPath: 'a.txt', oldBlob: ZERO, newPath: 'a.txt', newBlob: ZERO })).body).toEqual({
+      oldContent: '', newContent: '', truncated: false, binary: false, unavailable: NONE,
+    });
+    expect(execs).toEqual([]);
+  });
+
+  it('(2) an added file: the old side is the all-zero id, the new side is compared with its id', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'n.txt'), 'added\n');
+    const id = execFileSync('git', ['-C', session.cwd, 'hash-object', '--path=n.txt', 'n.txt']).toString().trim();
+    expect((await call({ oldPath: 'n.txt', oldBlob: ZERO, newPath: 'n.txt', newBlob: id })).body)
+      .toMatchObject({ oldContent: '', newContent: 'added\n', unavailable: NONE });
+  });
+});
+
+// #222 r1 (2): the filtered hash's stdin goes to the runner as base64 in one frame. The largest stdin the route gives it
+// fits, with a long repo top and a long path; a stdin past the bound does not, and the route then never asks.
+describe('the filtered hash fits one runner frame', () => {
+  const request = (bytes: number, top = `/${'t'.repeat(4095)}`, rel = `${'p/'.repeat(8191)}f`) => ({
+    file: 'git',
+    args: ['-C', top, 'hash-object', '--stdin', `--path=${rel}`],
+    input: Buffer.alloc(bytes, 0x61),
+    env: { LC_ALL: 'C' },
+    timeoutMs: 10_000,
+    maxBuffer: 4096,
+  });
+
+  it('the largest stdin, a 4 KiB top and a 16 KiB path: one frame, as the runner encodes it', () => {
+    const largest = request(FILTERED_HASH_MAX_BYTES);
+    expect(execRequestFits(largest)).toBe(true);
+    expect(encodeFrame({ ...execFrameOf(largest), id: Number.MAX_SAFE_INTEGER }).length).toBeLessThanOrEqual(MAX_FRAME_BYTES + 4);
+  });
+
+  it('a stdin that does not fit is refused by the same check', () => {
+    expect(execRequestFits(request(Math.ceil((MAX_FRAME_BYTES * 3) / 4)))).toBe(false);
+  });
+
+  it('the bound is most of a frame: a text file under it is compared, never left as without ids', () => {
+    expect(FILTERED_HASH_MAX_BYTES).toBeGreaterThan(700_000);
+    expect(FILTERED_HASH_MAX_BYTES).toBeLessThan(FILE_CONTENT_MAX_BYTES);
   });
 });
