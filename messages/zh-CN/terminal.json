@@ -23,6 +23,7 @@
   "resumeFailed": "无法恢复会话",
   "agentSwitchReadFailed": "无法读取代理会话，因此未重新启动代理。",
   "claudeNotStartedAgain": "Claude 已退出，但没有重新启动。",
+  "codexNotStartedAgain": "Codex 已退出，但没有重新启动。",
   "addFailed": "添加失败",
   "removeFailed": "移除失败",
   "openNewTab": "打开新标签页",

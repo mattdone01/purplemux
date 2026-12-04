@@ -13,11 +13,6 @@ interface IPrepareCodexBrowserLaunchInput {
   resumeSessionId: string | null;
 }
 
-interface ICodexLaunchTarget {
-  tabId: string;
-  sessionName: string;
-}
-
 interface ICodexLaunchSubmission {
   generation: string;
   phase: 'submitted';
@@ -76,8 +71,3 @@ export const submitCodexBrowserLaunch = async (
   }
   return data as ICodexLaunchSubmission;
 };
-
-export const isCodexLaunchTarget = (
-  intent: ICodexBrowserLaunchIntent,
-  target: ICodexLaunchTarget,
-): boolean => intent.tabId === target.tabId && intent.sessionName === target.sessionName;

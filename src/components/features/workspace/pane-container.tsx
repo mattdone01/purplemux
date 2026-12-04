@@ -20,12 +20,13 @@ import TerminalKeyBar from '@/components/features/workspace/terminal-key-bar';
 import { useShallow } from 'zustand/react/shallow';
 import { fetchClaudeLaunchCommand } from '@/lib/providers/claude/client';
 import {
-  isCodexLaunchTarget,
   prepareCodexBrowserLaunch,
   submitCodexBrowserLaunch,
   type ICodexBrowserLaunchIntent,
 } from '@/lib/codex-browser-launch';
-import { sendCodexQuitCommand } from '@/lib/agent-terminal-commands';
+import { launchCodex, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
+import { sessionEndStep } from '@/lib/session-end';
+import { sendWebPrompt } from '@/lib/web-prompt-client';
 import TerminalContainer from '@/components/features/workspace/terminal-container';
 import ClaudeCodePanel from '@/components/features/workspace/claude-code-panel';
 import CodexPanel from '@/components/features/workspace/codex-panel';
@@ -61,7 +62,7 @@ import {
 } from '@/lib/agent-check';
 import { runAgentModeSwitch } from '@/lib/agent-switch-check';
 import {
-  relaunchWaitingClaude,
+  relaunchWaitingAgent,
   restartClaude,
   retryClaude,
   showsTarget,
@@ -283,9 +284,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const addPendingMessageRef = useRef<((text: string, options?: { autoHide?: boolean; attachmentPlaceholder?: boolean }) => string) | undefined>(undefined);
   const removePendingMessageRef = useRef<((id: string) => void) | undefined>(undefined);
   const attachFilesRef = useRef<((files: File[]) => Promise<boolean> | void) | undefined>(undefined);
-  const pendingCodexRestartsRef = useRef<Map<string, ICodexBrowserLaunchIntent>>(new Map());
-  const relaunchClaudeRef = useRef<(opts: { record: boolean }) => Promise<void>>(async () => {});
-  const submitPendingCodexLaunchRef = useRef<(tabId: string, sessionName: string) => void>(() => {});
+  const relaunchAgentRef = useRef<(opts: { record: boolean }) => Promise<void>>(async () => {});
   const lastTitleRef = useRef('');
 
   const claudeCliState = useTabStore((s) => activeTabId ? s.tabs[activeTabId]?.cliState ?? 'inactive' : 'inactive');
@@ -488,8 +487,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       const process = parseCurrentCommand(title);
       useTabMetadataStore.getState().setTitle(tabId, formatted);
       useTabStore.getState().setCurrentProcess(tabId, process);
-      void relaunchClaudeRef.current({ record: false });
-      if (isShellProcess(title)) submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName);
+      void relaunchAgentRef.current({ record: false });
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (tab) {
         const prevCheckedAt = useTabStore.getState().tabs[tabId]?.agentProcessCheckedAt ?? 0;
@@ -539,31 +537,22 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [isFocused]);
 
-  const handleSessionEnded = useCallback(async () => {
+  const handleSessionEnded = useCallback(async (sessionName: string) => {
     if (closingTabIdRef.current) return;
 
-    const currentTabs = tabsRef.current;
-    const currentActiveTabId = activeTabIdRef.current;
-    const currentPaneCount = paneCountRef.current;
+    const step = sessionEndStep(tabsRef.current, activeTabIdRef.current, sessionName);
+    if (!step) return;
 
-    if (!currentActiveTabId) return;
-
-    const isLastTab = currentTabs.length === 1;
-    if (isLastTab && currentPaneCount > 1) {
+    if (tabsRef.current.length === 1 && paneCountRef.current > 1) {
       closePane(paneId);
       return;
     }
 
-    const sorted = [...currentTabs].sort((a, b) => a.order - b.order);
-    const idx = sorted.findIndex((t) => t.id === currentActiveTabId);
-    const adjacent = sorted[idx + 1] || sorted[idx - 1];
-    if (adjacent) {
-      switchTabInPane(paneId, adjacent.id);
-    }
+    if (step.showTabId) switchTabInPane(paneId, step.showTabId);
 
-    closingTabIdRef.current = currentActiveTabId;
+    closingTabIdRef.current = step.closeTabId;
     try {
-      await deleteTabInPane(paneId, currentActiveTabId);
+      await deleteTabInPane(paneId, step.closeTabId);
     } finally {
       closingTabIdRef.current = null;
     }
@@ -875,6 +864,12 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     };
   }, [activeTabId, activePanelType, activeTab?.sessionName, agentProcess, agentModePrompt?.tabId, handleAgentCheckResult]);
 
+  const readPane = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    const tab = tabsRef.current.find((item) => item.id === tabId);
+    return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
+  }, []);
+
   const {
     showPathInput,
     droppedFileHint,
@@ -885,15 +880,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   } = useFileDrop({
     sendStdin: (data) => wsActionsRef.current.sendStdin(data),
     focus,
+    pane: readPane,
     wsId: layoutWsId ?? undefined,
     tabId: activeTabId ?? undefined,
   });
-
-  const readPane = useCallback(() => {
-    const tabId = activeTabIdRef.current;
-    const tab = tabsRef.current.find((item) => item.id === tabId);
-    return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
-  }, []);
 
   // A panel that is gone shows no tab: what still waits in it builds and sends nothing.
   useEffect(() => () => { connectedSessionRef.current = null; }, []);
@@ -915,7 +905,18 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     }).then((response) => response.ok).catch(() => false);
   }, []);
 
-  const showClaudeStarting = useCallback((tabId: string) => useTabStore.getState().setSessionView(tabId, 'check'), []);
+  const showAgentStarting = useCallback((tabId: string) => useTabStore.getState().setSessionView(tabId, 'check'), []);
+
+  // Each guard and send of a codex launch is in codex-launch.ts, for both panels.
+  const codexActions = useMemo<ICodexLaunchActions>(() => ({
+    pane: readPane,
+    title: () => lastTitleRef.current,
+    agentRuns: (tabId) => useTabStore.getState().tabs[tabId]?.agentProcess === true,
+    send: sendStdin,
+    pressEnter: (intent) => sendWebPrompt(intent, ''),
+    submit: submitCodexBrowserLaunch,
+    showStarting: showAgentStarting,
+  }), [readPane, sendStdin, showAgentStarting]);
 
   const claudeActionsRef = useRef<IClaudeLaunchActions | null>(null);
   // #195 r1: each wait, guard and send of a claude command is in claude-launch.ts, for both panels.
@@ -925,22 +926,28 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     ensureInstalled: ensureAgentInstalled,
     buildClaudeCommand,
     send: sendStdin,
-    showStarting: showClaudeStarting,
+    showStarting: showAgentStarting,
     showNotStarted: (pending) => {
       useTabStore.getState().setSessionView(pending.tabId, 'session-list');
-      toast.error(t('claudeNotStartedAgain'), {
+      toast.error(t(pending.codex ? 'codexNotStartedAgain' : 'claudeNotStartedAgain'), {
         action: {
           label: t('retryAction'),
-          onClick: () => { if (claudeActionsRef.current) void retryClaude(pending, claudeActionsRef.current); },
+          onClick: () => {
+            if (pending.codex) void retryCodex(pending.codex, codexActions).catch(() => toast.error(t('codexLaunchFailed')));
+            else if (claudeActionsRef.current) void retryClaude(pending, claudeActionsRef.current);
+          },
         },
       });
     },
     recordLaunch: markAgentLaunch,
-  }), [buildClaudeCommand, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showClaudeStarting, t]);
+    submitCodex: async (intent) => {
+      await submitCodexBrowserLaunch(intent).catch(() => toast.error(t('codexLaunchFailed')));
+    },
+  }), [buildClaudeCommand, codexActions, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showAgentStarting, t]);
 
   useEffect(() => {
     claudeActionsRef.current = claudeActions;
-    relaunchClaudeRef.current = (opts) => relaunchWaitingClaude(claudeActions, opts);
+    relaunchAgentRef.current = (opts) => relaunchWaitingAgent(claudeActions, opts);
   }, [claudeActions]);
 
   const handleNewClaudeSession = useCallback(async () => {
@@ -956,30 +963,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     return prepareCodexBrowserLaunch({ workspaceId: layoutWsId, tabId: activeTabId, resumeSessionId });
   }, [activeTabId, layoutWsId]);
 
-  const submitPendingCodexLaunch = useCallback((tabId: string, sessionName: string) => {
-    const intent = pendingCodexRestartsRef.current.get(tabId);
-    if (!intent || !isCodexLaunchTarget(intent, { tabId, sessionName })) return;
-    pendingCodexRestartsRef.current.delete(tabId);
-    void submitCodexBrowserLaunch(intent).catch(() => toast.error(t('codexLaunchFailed')));
-  }, [t]);
-
-  useEffect(() => {
-    submitPendingCodexLaunchRef.current = submitPendingCodexLaunch;
-  }, [submitPendingCodexLaunch]);
-
-  const continueCodexBrowserLaunch = useCallback(async (intent: ICodexBrowserLaunchIntent) => {
-    useTabStore.getState().setSessionView(intent.tabId, 'check');
-    const targetsConnectedTerminal = isCodexLaunchTarget(intent, {
-      tabId: activeTabIdRef.current ?? '',
-      sessionName: connectedSessionRef.current ?? '',
-    });
-    if (targetsConnectedTerminal && agentProcess === true && !isShellProcess(lastTitleRef.current)) {
-      pendingCodexRestartsRef.current.set(intent.tabId, intent);
-      sendCodexQuitCommand(sendStdin);
-      return;
-    }
-    await submitCodexBrowserLaunch(intent);
-  }, [agentProcess, sendStdin]);
+  const continueCodexBrowserLaunch = useCallback(
+    (intent: ICodexBrowserLaunchIntent) => launchCodex(intent, codexActions),
+    [codexActions],
+  );
 
   const handleNewCodexSession = useCallback(async () => {
     if (status !== 'connected' || !activeTabId) return;
@@ -1133,9 +1120,9 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       }
     },
     buildClaudeCommand,
-    showStarting: showClaudeStarting,
+    showStarting: showAgentStarting,
     sendInterrupt: () => sendStdin('\x03'),
-  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, readPane, sendStdin, showClaudeStarting, status, t, tl]);
+  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, readPane, sendStdin, showAgentStarting, status, t, tl]);
 
   useEffect(() => {
     switchToAgentModeRef.current = switchToAgentMode;
@@ -1147,15 +1134,8 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
 
   useEffect(() => {
     if (agentProcess === true || status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
-    void relaunchWaitingClaude(claudeActions, { record: true });
+    void relaunchWaitingAgent(claudeActions, { record: true });
   }, [agentProcess, claudeActions, status]);
-
-  useEffect(() => {
-    if (!activeTabId || !pendingCodexRestartsRef.current.has(activeTabId) || agentProcess === true) return;
-    if (status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
-    if (!activeTab) return;
-    submitPendingCodexLaunch(activeTabId, activeTab.sessionName);
-  }, [activeTab, activeTabId, agentProcess, status, submitPendingCodexLaunch]);
 
   const splitGroupRef = useRef<GroupImperativeHandle>(null);
   const suppressTerminalSaveRef = useRef(false);

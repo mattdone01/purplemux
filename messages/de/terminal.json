@@ -23,6 +23,7 @@
   "resumeFailed": "Sitzung konnte nicht fortgesetzt werden",
   "agentSwitchReadFailed": "Die Agent-Sitzung konnte nicht gelesen werden, daher wurde der Agent nicht neu gestartet.",
   "claudeNotStartedAgain": "Claude wurde beendet, aber nicht wieder gestartet.",
+  "codexNotStartedAgain": "Codex wurde beendet, aber nicht wieder gestartet.",
   "addFailed": "Hinzufügen fehlgeschlagen",
   "removeFailed": "Entfernen fehlgeschlagen",
   "openNewTab": "Neuen Tab öffnen",

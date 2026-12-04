@@ -1,3 +1,4 @@
+import type { ICodexBrowserLaunchIntent } from '@/lib/codex-browser-launch';
 import { isShellProcess } from '@/lib/tab-title';
 import {
   forgetPendingRestart,
@@ -29,10 +30,12 @@ export interface IClaudeLaunchActions extends IClaudePrepareActions {
   send: (data: string) => boolean;
   /** The tab's view says that claude starts. */
   showStarting: (tabId: string) => void;
-  /** Claude quit, and its new command was not typed: the panel says so, with Retry (`retryClaude`). */
+  /** The agent quit, and its new command was not typed: the panel says so, with Retry. */
   showNotStarted: (pending: IPendingAgentRestart) => void;
   /** Records the launch on the server; false when it was not recorded. */
   recordLaunch: (tabId: string) => Promise<boolean>;
+  /** Submits a codex launch that waited; the panel shows a failure itself. */
+  submitCodex: (intent: ICodexBrowserLaunchIntent) => Promise<void>;
 }
 
 export const showsTarget = (target: IClaudeTarget, now: IClaudeTarget): boolean =>
@@ -75,12 +78,17 @@ export const restartClaude = async (target: IClaudeTarget, actions: IClaudeLaunc
 /**
  * Types the command that waits for the tab and session the pane shows, once there is a shell. With `record`, the launch
  * is recorded first. A command that cannot be typed now (the pane moved, a program runs, the socket is not open) waits
- * on; one that is too old, or whose launch was not recorded, is dropped with a message.
+ * on; one that is too old, or whose launch was not recorded, is dropped with a message. A codex launch has its record on
+ * the server, which types it into the launch's own tab.
  */
-export const relaunchWaitingClaude = async (actions: IClaudeLaunchActions, { record }: { record: boolean }): Promise<void> => {
+export const relaunchWaitingAgent = async (actions: IClaudeLaunchActions, { record }: { record: boolean }): Promise<void> => {
   const taken = takePendingRestart({ ...actions.pane(), title: actions.title() });
   if (!taken) return;
   const { pending, expired } = taken;
+  if (pending.codex && !expired) {
+    await actions.submitCodex(pending.codex);
+    return;
+  }
   if (expired || (record && !await actions.recordLaunch(pending.tabId))) {
     actions.showNotStarted(pending);
     return;

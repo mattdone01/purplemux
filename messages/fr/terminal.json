@@ -23,6 +23,7 @@
   "resumeFailed": "Impossible de reprendre la session",
   "agentSwitchReadFailed": "La session de l'agent n'a pas pu être lue, l'agent n'a donc pas été redémarré.",
   "claudeNotStartedAgain": "Claude s'est arrêté, mais il n'a pas été relancé.",
+  "codexNotStartedAgain": "Codex s'est arrêté, mais il n'a pas été relancé.",
   "addFailed": "Échec de l'ajout",
   "removeFailed": "Échec de la suppression",
   "openNewTab": "Ouvrir un nouvel onglet",

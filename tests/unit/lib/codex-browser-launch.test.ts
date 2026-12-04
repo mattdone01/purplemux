@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  isCodexLaunchTarget,
   prepareCodexBrowserLaunch,
   submitCodexBrowserLaunch,
   type ICodexBrowserLaunchIntent,
@@ -80,13 +79,5 @@ describe('submitCodexBrowserLaunch', () => {
     }));
 
     await expect(submitCodexBrowserLaunch(intent)).rejects.toThrow('Invalid Codex launch submission response');
-  });
-});
-
-describe('isCodexLaunchTarget', () => {
-  it('matches only the tab and tmux session captured when the intent was prepared', () => {
-    expect(isCodexLaunchTarget(intent, { tabId: 'tab-1', sessionName: intent.sessionName })).toBe(true);
-    expect(isCodexLaunchTarget(intent, { tabId: 'tab-2', sessionName: intent.sessionName })).toBe(false);
-    expect(isCodexLaunchTarget(intent, { tabId: 'tab-1', sessionName: 'other-session' })).toBe(false);
   });
 });

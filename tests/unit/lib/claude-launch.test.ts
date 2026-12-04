@@ -3,7 +3,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   prepareNewClaude,
-  relaunchWaitingClaude,
+  relaunchWaitingAgent,
   restartClaude,
   retryClaude,
   startClaude,
@@ -55,6 +55,7 @@ const makePanel = (over: Partial<IClaudeLaunchActions> = {}) => {
     showStarting: (tabId) => { log.push(`starting ${tabId}`); },
     showNotStarted: (pending) => { log.push(`not started ${pending.tabId}`); },
     recordLaunch: async (tabId) => { log.push(`record ${tabId}`); return state.recorded; },
+    submitCodex: async (intent) => { log.push(`submit ${intent.tabId} ${intent.generation}`); },
     ...over,
   };
   return { log, state, actions };
@@ -110,7 +111,7 @@ describe('the waiting claude commands', () => {
       log.length = 0;
       waitForShell(pendingIn(A, { sentAt: NOW - age }));
       expirePendingRestart('tab-a');
-      await relaunchWaitingClaude(actions, { record: false });
+      await relaunchWaitingAgent(actions, { record: false });
       expect(log).toEqual(messages);
       vi.setSystemTime(NOW - age);
       expect(inShell(A)).toBeNull();
@@ -222,16 +223,16 @@ describe('restartClaude', () => {
   });
 });
 
-describe('relaunchWaitingClaude', () => {
+describe('relaunchWaitingAgent', () => {
   it('another panel, mounted later, types the command of its tab once the shell is there', async () => {
     const first = makePanel();
     await restartClaude(A, first.actions);
     const second = makePanel();
-    await relaunchWaitingClaude(second.actions, { record: false });
+    await relaunchWaitingAgent(second.actions, { record: false });
     expect(second.log).toEqual([]);
     second.state.title = SHELL;
-    await relaunchWaitingClaude(second.actions, { record: false });
-    await relaunchWaitingClaude(second.actions, { record: false });
+    await relaunchWaitingAgent(second.actions, { record: false });
+    await relaunchWaitingAgent(second.actions, { record: false });
     expect(second.log).toEqual(['type tab-a "claude new\\r"']);
   });
 
@@ -239,7 +240,7 @@ describe('relaunchWaitingClaude', () => {
     const panel = makePanel();
     panel.state.title = SHELL;
     waitForShell(pendingIn(A));
-    void relaunchWaitingClaude(panel.actions, { record: false });
+    void relaunchWaitingAgent(panel.actions, { record: false });
     expect(panel.log).toEqual(['type tab-a "claude tab-a\\r"']);
   });
 
@@ -247,7 +248,7 @@ describe('relaunchWaitingClaude', () => {
     const panel = makePanel();
     panel.state.title = SHELL;
     waitForShell(pendingIn(A));
-    await relaunchWaitingClaude(panel.actions, { record: true });
+    await relaunchWaitingAgent(panel.actions, { record: true });
     expect(panel.log).toEqual(['record tab-a', 'type tab-a "claude tab-a\\r"']);
   });
 
@@ -255,8 +256,8 @@ describe('relaunchWaitingClaude', () => {
     const panel = makePanel();
     panel.state.title = SHELL;
     waitForShell(pendingIn(A, { sentAt: NOW - PENDING_RESTART_LIMIT_MS - 1 }));
-    await relaunchWaitingClaude(panel.actions, { record: true });
-    await relaunchWaitingClaude(panel.actions, { record: true });
+    await relaunchWaitingAgent(panel.actions, { record: true });
+    await relaunchWaitingAgent(panel.actions, { record: true });
     expect(panel.log).toEqual(['not started tab-a']);
   });
 
@@ -266,7 +267,7 @@ describe('relaunchWaitingClaude', () => {
     waitForShell(pending);
     expirePendingRestart('tab-a');
     state.title = SHELL;
-    await relaunchWaitingClaude(actions, { record: false });
+    await relaunchWaitingAgent(actions, { record: false });
     expect(log).toEqual(['not started tab-a']);
     await retryClaude(pending, actions);
     expect(log.slice(1)).toEqual(['installed', 'build tab-a S1', 'type tab-a "claude S1\\r"', 'starting tab-a']);
@@ -276,7 +277,7 @@ describe('relaunchWaitingClaude', () => {
     const panel = makePanel();
     Object.assign(panel.state, { title: SHELL, recorded: false });
     waitForShell(pendingIn(A));
-    await relaunchWaitingClaude(panel.actions, { record: true });
+    await relaunchWaitingAgent(panel.actions, { record: true });
     expect(panel.log).toEqual(['record tab-a', 'not started tab-a']);
     expect(inShell(A)).toBeNull();
   });
@@ -290,9 +291,32 @@ describe('relaunchWaitingClaude', () => {
     panel.state.title = SHELL;
     panel.actions.recordLaunch = async () => { Object.assign(panel.state, change); return true; };
     waitForShell(pendingIn(A));
-    await relaunchWaitingClaude(panel.actions, { record: true });
+    await relaunchWaitingAgent(panel.actions, { record: true });
     expect(panel.log).toEqual([]);
     expect(inShell(A)?.pending).toEqual(pendingIn(A));
+  });
+});
+
+describe('relaunchWaitingAgent with a codex launch', () => {
+  const codex = { command: 'codex', generation: 'gen-1', workspaceId: 'ws-1', ...A, resumeSessionId: null };
+
+  it.each([true, false])('submits it to the server once, types nothing and records nothing (record %s)', async (record) => {
+    const panel = makePanel();
+    waitForShell(pendingIn(A, { codex }));
+    await relaunchWaitingAgent(panel.actions, { record });
+    expect(panel.log).toEqual([]);
+    panel.state.title = SHELL;
+    await relaunchWaitingAgent(panel.actions, { record });
+    await relaunchWaitingAgent(panel.actions, { record });
+    expect(panel.log).toEqual(['submit tab-a gen-1']);
+  });
+
+  it('never submits an expired one: it says so', async () => {
+    const panel = makePanel();
+    panel.state.title = SHELL;
+    waitForShell(pendingIn(A, { codex, sentAt: NOW - PENDING_RESTART_LIMIT_MS - 1 }));
+    await relaunchWaitingAgent(panel.actions, { record: true });
+    expect(panel.log).toEqual(['not started tab-a']);
   });
 });
 
@@ -364,14 +388,14 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     expect(between(source, 'const handleNewClaudeSession = ', '}, [')).toContain('startClaude(readPane(), null, claudeActions)');
     expect(between(source, 'const handleRestartClaudeSession = ', '}, [')).toContain('restartClaude(readPane(), claudeActions)');
     const title = between(source, 'onTitleChange: (title) => {', 'fetch(');
-    expect(title.indexOf('relaunchClaudeRef.current({ record: false })')).toBeGreaterThan(title.indexOf('lastTitleRef.current = title;'));
-    expect(source).toContain('void relaunchWaitingClaude(claudeActions, { record: true });\n  }, [agentProcess, claudeActions, status]);');
+    expect(title.indexOf('relaunchAgentRef.current({ record: false })')).toBeGreaterThan(title.indexOf('lastTitleRef.current = title;'));
+    expect(source).toContain('void relaunchWaitingAgent(claudeActions, { record: true });\n  }, [agentProcess, claudeActions, status]);');
   });
 
   it('a claude that did not start again shows the session list of its own tab, and the message', () => {
     const body = between(source, 'showNotStarted: (pending) => {', 'recordLaunch:');
     expect(body.indexOf("useTabStore.getState().setSessionView(pending.tabId, 'session-list');")).toBeGreaterThanOrEqual(0);
-    expect(body).toMatch(/toast\.error\(tt?\('claudeNotStartedAgain'\)/);
+    expect(body).toMatch(/toast\.error\(tt?\(pending\.codex \? 'codexNotStartedAgain' : 'claudeNotStartedAgain'\)/);
   });
 
   it('a browser tab leaves no session connected, so the tab before it connects again and its waiting command is typed', () => {
@@ -386,10 +410,11 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     expect(source).toContain('useEffect(() => () => { connectedSessionRef.current = null; }, []);');
   });
 
-  it('every locale names the claude that did not start again', () => {
+  it('every locale names the agent that did not start again', () => {
     for (const locale of fs.readdirSync(path.join(ROOT, 'messages'))) {
       const terminal = JSON.parse(fs.readFileSync(path.join(ROOT, 'messages', locale, 'terminal.json'), 'utf8')) as Record<string, string>;
       expect(terminal.claudeNotStartedAgain, locale).toBeTruthy();
+      expect(terminal.codexNotStartedAgain, locale).toBeTruthy();
     }
   });
 });
