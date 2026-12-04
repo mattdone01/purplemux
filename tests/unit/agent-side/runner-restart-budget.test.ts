@@ -3,6 +3,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { TERMINAL_UNOPENED_WINDOW_MS } from '@/hooks/use-terminal-websocket';
 import { RUNNER_BOOT_WAIT_MS } from '@/lib/agent-side/boot';
@@ -42,7 +43,7 @@ const startRunner = (file: string): { child: ChildProcess; stderr: () => string 
   const child = spawn(
     process.execPath,
     [path.join(ROOT, 'node_modules/.bin/tsx'), '--tsconfig', path.join(ROOT, 'tsconfig.json'), path.join(ROOT, 'runner.ts')],
-    { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: file }, stdio: ['ignore', 'ignore', 'pipe'] },
+    { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: file, ...RUNNER_POOL_ENV }, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   child.stderr!.on('data', (chunk: Buffer) => {
     err += chunk.toString();

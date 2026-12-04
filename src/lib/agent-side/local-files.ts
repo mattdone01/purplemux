@@ -96,6 +96,17 @@ const read = async (file: string, options: { maxBytes?: number } = {}): Promise<
   }
 };
 
+/**
+ * `call` on each item, one after the other: one file call of the agent side holds at most one threadpool thread at a
+ * time, so the runner's mount lanes (runner-fs-lanes.ts) count its threads, and a failure settles the call only when
+ * nothing it started is still on the pool (#219 r1 (2)). The lists are a rule's few folders.
+ */
+const eachInTurn = async <T, R>(items: readonly T[], call: (item: T) => Promise<R>): Promise<R[]> => {
+  const out: R[] = [];
+  for (const item of items) out.push(await call(item));
+  return out;
+};
+
 /** The real path of `file`, or of its deepest existing part with the rest appended (handoff-path's `realOf`). */
 const realOf = (file: string): Promise<string> => {
   const resolved = path.resolve(/* turbopackIgnore: true */ file);
@@ -107,7 +118,7 @@ const isStrictlyInside = (root: string, target: string): boolean =>
 
 /** Why the real path `realPath` breaks `rule`, or null: strictly inside a real root, and in no denied folder. */
 export const confinedRefusal = async (realPath: string, rule: IAgentConfinedRule): Promise<string | null> => {
-  const realRoots = await Promise.all(rule.roots.map(realOf));
+  const realRoots = await eachInTurn(rule.roots, realOf);
   if (!realRoots.some((root) => isStrictlyInside(root, realPath))) return 'it is in none of the given roots';
   return deniedReason(realPath, rule.denied ?? [], rule.exempt);
 };
@@ -164,8 +175,8 @@ export const ruleJudgeWith = async (rule: IAgentReadRule, reals: IRuleReals): Pr
 
 /** Whether a real path is in a denied folder of `rule` and in none of its allowed folders. */
 const deniedJudge = async (rule: IAgentReadRule, reals: IRuleReals): Promise<(realPath: string) => boolean> => {
-  const denied = await Promise.all((rule.denied ?? []).map((p) => reals.orSelf(p)));
-  const allowed = await Promise.all((rule.allowed ?? []).map((p) => reals.orSelf(p)));
+  const denied = await eachInTurn(rule.denied ?? [], (p) => reals.orSelf(p));
+  const allowed = await eachInTurn(rule.allowed ?? [], (p) => reals.orSelf(p));
   return (realPath) => denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
 };
 
@@ -302,10 +313,46 @@ const list = async (dir: string): Promise<IAgentDirEntry[]> => {
   return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
 };
 
+/**
+ * A recursive rm as a walk of one call at a time (#219 r1 (2)). Node's own recursive rm starts a call per entry at once
+ * and settles at the first error while its siblings still run, so one lane slot could hold many pool threads and free
+ * itself early. Here a link is removed, never followed; an entry that is gone on the way is skipped, as Node's rm does;
+ * and the first other error ends the walk with nothing of it still running.
+ */
+const removeTree = async (target: string): Promise<void> => {
+  let isDir: boolean;
+  try {
+    isDir = (await fs.lstat(target)).isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (isDir) {
+    let names: string[];
+    try {
+      names = await fs.readdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    for (const name of names) await removeTree(path.join(target, name));
+  }
+  try {
+    await (isDir ? fs.rmdir(target) : fs.unlink(target));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+};
+
 const rm = async (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): Promise<void> => {
   fileCalls.rm(target, options);
   assertAgentPath(target);
-  if (!options.dir) return fs.rm(target, { recursive: options.recursive ?? false, force: options.force ?? false });
+  if (!options.dir && options.recursive) {
+    // The root missing is ENOENT unless `force`, as fs.rm says it; below the root, gone is gone.
+    if (!options.force) await fs.lstat(target);
+    return removeTree(target);
+  }
+  if (!options.dir) return fs.rm(target, { recursive: false, force: options.force ?? false });
   try {
     await fs.rmdir(target);
   } catch (error) {

@@ -88,9 +88,15 @@ export const unresolvedReason = (error: unknown): string => {
 const isInsideOrSame = (root: string, target: string): boolean =>
   target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
-/** The real path of each denied folder that exists; a folder that does not exist is also kept by its own name. */
-const realDenied = async (roots: readonly string[]): Promise<string[]> =>
-  (await Promise.all(roots.map(async (root) => [root, await fsp.realpath(root).catch(() => root)]))).flat();
+/**
+ * The real path of each denied folder that exists; a folder that does not exist is also kept by its own name. One at a
+ * time: on the agent side one file call holds at most one pool thread (the runner's mount lanes, #219 r1 (2)).
+ */
+const realDenied = async (roots: readonly string[]): Promise<string[]> => {
+  const out: string[] = [];
+  for (const root of roots) out.push(root, await fsp.realpath(root).catch(() => root));
+  return out;
+};
 
 /**
  * The denied folders as an agent-side rule takes them (S5b2-2d part 7c-4): each by its name and by the real path the
