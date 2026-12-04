@@ -598,14 +598,29 @@ describe('the tick: once per process, on globalThis', () => {
 describe('the tick also settles fleet standing-order proposals (ADR-0041 §1 amendment D7)', () => {
   it('runs the proposal pass after the rule\'s pass, whatever the rule holds: off, or a pass that failed', async () => {
     const order: string[] = [];
-    await runTickPasses(async () => { order.push('auto'); return []; }, async () => { order.push('proposals'); return []; });
-    await runTickPasses(async () => { order.push('auto-failed'); throw new Error('rule unreadable'); }, async () => { order.push('proposals'); return []; });
-    expect(order).toEqual(['auto', 'proposals', 'auto-failed', 'proposals']);
+    const grants = async () => { order.push('grants'); return []; };
+    await runTickPasses(async () => { order.push('auto'); return []; }, async () => { order.push('proposals'); return []; }, grants);
+    await runTickPasses(async () => { order.push('auto-failed'); throw new Error('rule unreadable'); }, async () => { order.push('proposals'); return []; }, grants);
+    expect(order).toEqual(['auto', 'proposals', 'grants', 'auto-failed', 'proposals', 'grants']);
     expect(log.error).toHaveBeenCalled();
   });
 
   it('a failed proposal pass is logged and never stops the tick', async () => {
-    await expect(runTickPasses(async () => [], async () => { throw new Error('store down'); })).resolves.toBeUndefined();
+    const order: string[] = [];
+    await expect(runTickPasses(async () => [], async () => { throw new Error('store down'); }, async () => { order.push('grants'); return []; }))
+      .resolves.toBeUndefined();
+    expect(order).toEqual(['grants']);
+  });
+});
+
+describe('the tick also settles role grants (mc-receipts R7)', () => {
+  it('runs the role-grant pass last, after a failed proposal pass too; its own failure is logged and never stops the tick', async () => {
+    const order: string[] = [];
+    await runTickPasses(async () => { order.push('auto'); return []; }, async () => { throw new Error('store down'); }, async () => { order.push('grants'); return []; });
+    expect(order).toEqual(['auto', 'grants']);
+    log.error.mockClear();
+    await expect(runTickPasses(async () => [], async () => [], async () => { throw new Error('fleet config unreadable'); })).resolves.toBeUndefined();
+    expect(log.error).toHaveBeenCalledWith(expect.anything(), 'role-grant pass failed');
   });
 });
 

@@ -132,11 +132,13 @@ export const SO_PROPOSAL_EVENT_PREFIX = 'system:so-proposal:';
 export const CURATOR_SPOT_CHECK_EVENT_PREFIX = 'system:curator-spot-check:';
 /** The spot check's item id prefix (`SPOT_CHECK_ITEM_PREFIX` of curator-spot-check.ts; a test pins the two equal). */
 export const CURATOR_SPOT_CHECK_ITEM_PREFIX = 'curator-spot-check-';
+/** The server's role-grant item (mc-receipts R7): only it opens one, and only it resolves one after the owner's answer. */
+export const ROLE_GRANT_EVENT_PREFIX = 'system:role-grant:';
 /** The `attention.resolved` the store writes when a follow-up resolves its target (ADR-0037 amendment D2): no request takes one. */
 export const FOLLOW_UP_EVENT_PREFIX = 'system:follow-up:';
 const RESERVED_EVENT_ID_PREFIXES = [
   'system:migration:', 'system:rebind:', 'answer:auto:', NEEDS_DECISION_EVENT_PREFIX, CURATOR_ORDER_EVENT_PREFIX, SO_PROPOSAL_EVENT_PREFIX,
-  FOLLOW_UP_EVENT_PREFIX, CURATOR_SPOT_CHECK_EVENT_PREFIX,
+  FOLLOW_UP_EVENT_PREFIX, CURATOR_SPOT_CHECK_EVENT_PREFIX, ROLE_GRANT_EVENT_PREFIX,
 ];
 export const FOLLOW_UP_UPDATE_REFUSAL = 'followsUp is set when an item opens; a link never changes';
 /**
@@ -146,10 +148,16 @@ export const FOLLOW_UP_UPDATE_REFUSAL = 'followsUp is set when an item opens; a 
 export const CURATOR_ORDER_ITEM_PREFIX = 'curator-so-';
 /** A Yes on a `so-proposal-` item files a fleet order: no tab or token may open or revise one, so none can change its class or add a default. */
 export const SO_PROPOSAL_ITEM_PREFIX = 'so-proposal-';
+/**
+ * A Yes on a `role-grant-` item writes a fleet key (mc-receipts R7): no tab or token may open or revise one, so none can
+ * change the key or the value the owner reads.
+ */
+export const ROLE_GRANT_ITEM_PREFIX = 'role-grant-';
 const RESERVED_ITEM_ID_PREFIXES: ReadonlyArray<{ itemPrefix: string; serverPrefix: string }> = [
   { itemPrefix: CURATOR_ORDER_ITEM_PREFIX, serverPrefix: CURATOR_ORDER_EVENT_PREFIX },
   { itemPrefix: SO_PROPOSAL_ITEM_PREFIX, serverPrefix: SO_PROPOSAL_EVENT_PREFIX },
   { itemPrefix: CURATOR_SPOT_CHECK_ITEM_PREFIX, serverPrefix: CURATOR_SPOT_CHECK_EVENT_PREFIX },
+  { itemPrefix: ROLE_GRANT_ITEM_PREFIX, serverPrefix: ROLE_GRANT_EVENT_PREFIX },
 ];
 const RESERVED_SUBMISSION_ID_PREFIX = 'auto:';
 
@@ -213,6 +221,14 @@ export const parseMissionEventBatch = (
     throw new MissionControlError(400, 'invalid-request', 'event ID uses a reserved namespace');
   }
   for (const event of events) {
+    // mc-receipts R7 r1 F2: the server settles a role grant; no request resolves one or follows one up. The store
+    // refuses the answer's ack, pin and unpin, and a cancel after the answer, where it can see the answer.
+    if (options.serverPrefix !== ROLE_GRANT_EVENT_PREFIX && event.type === 'attention.resolved' && event.payload.itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      throw new MissionControlError(403, 'forbidden', `attention.resolved on role grant ${event.payload.itemId} refused: only the server settles a role grant`);
+    }
+    if (event.type === 'attention.opened' && typeof event.payload.followsUp === 'string' && event.payload.followsUp.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      throw new MissionControlError(400, 'invalid-request', `followsUp names role grant ${event.payload.followsUp}: only the server settles a role grant, so no item follows one up`);
+    }
     if (event.type !== 'attention.opened' && event.type !== 'attention.updated') continue;
     // ADR-0037 amendment D2 rule 1: a link is written once, when the item opens; and an item cannot follow itself up.
     if (event.type === 'attention.updated' && Object.hasOwn(event.payload, 'followsUp')) {

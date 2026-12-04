@@ -54,6 +54,7 @@ import type {
 } from '@/types/mission-control';
 import { AUTO_ANSWERED_LIMIT } from '@/types/mission-control';
 import { MissionThreadStore, attachmentView } from '@/lib/mission-thread-store';
+import { questionSha256, type TRoleGrantState } from '@/lib/role-grant';
 import { aedtTime } from '@/components/features/mission-control/board-model';
 import {
   isMissionControlError,
@@ -98,7 +99,8 @@ import {
   isPinLive, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState, receiverOf, type IMissionReceiverView,
 } from '@/lib/mission-receipts';
 import {
-  FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
+  FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, ROLE_GRANT_EVENT_PREFIX, ROLE_GRANT_ITEM_PREFIX,
+  SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
 } from '@/lib/mission-control-validation';
 
 const DEFAULT_DB_PATH = path.join(os.homedir(), '.purplemux', 'mission-control.sqlite');
@@ -629,6 +631,63 @@ const soProposalFromRow = (row: ISoProposalRow): IMissionSoProposalRecord => ({
 const soProposalView = (row: ISoProposalRow | undefined): IMissionSoProposalView | null =>
   (row ? { state: row.state, orderId: row.order_id, reason: row.reason } : null);
 
+/** A role grant's record (mc-receipts R7): the key and value the owner's Yes writes, and how the grant ended. */
+export interface IMissionRoleGrantRecord {
+  itemId: string;
+  workspaceId: string;
+  openerTabId: string;
+  key: string;
+  /** null: the grant unsets the key. */
+  value: string | null;
+  /** The key's value when the item opened (null: unset). The write is a compare-and-set against it (R7 r1 F1). */
+  valueAtOpen: string | null;
+  /** The SHA-256 of the question the item opened with. */
+  questionSha256: string;
+  /** The SHA-256 of the item's question now: a difference means the stored question was edited. */
+  questionSha256Now: string | null;
+  state: TRoleGrantState;
+  answerId: string | null;
+  /** The refusal code (`ROLE_GRANT_REFUSAL_CODES`) or null: recorded, never shown. */
+  reasonCode: string | null;
+  /** The answer's actor, recorded for the audit; never shown. */
+  answerActor: string | null;
+  /** The fleet config version the Yes wrote, or null when it changed nothing. */
+  version: number | null;
+  createdAt: number;
+  decidedAt: number | null;
+}
+
+/** The record a role-grant item opens with: written in the item's transaction. */
+export type TMissionRoleGrantInput = Pick<IMissionRoleGrantRecord, 'openerTabId' | 'key' | 'value' | 'valueAtOpen'>;
+
+/** How a role grant ended, and the item's resolution when the item is still answered (null: leave the item). */
+export interface IMissionRoleGrantOutcome {
+  state: Exclude<TRoleGrantState, 'open'>;
+  answerId: string | null;
+  answerActor: string | null;
+  reasonCode: string | null;
+  version: number | null;
+  resolution: string | null;
+  decidedAt: number;
+}
+
+interface IRoleGrantRow {
+  item_id: string;
+  workspace_id: string;
+  opener_tab_id: string;
+  key: string;
+  value: string | null;
+  value_at_open: string | null;
+  question_sha256: string;
+  state: TRoleGrantState;
+  answer_id: string | null;
+  reason_code: string | null;
+  answer_actor: string | null;
+  version: number | null;
+  created_at: number;
+  decided_at: number | null;
+}
+
 /** The record a server proposal item opens with (ADR-0041 §1 amendment D7): written in the item's transaction. */
 export type TMissionSoProposalInput = Pick<IMissionSoProposalRecord, 'proposerTabId' | 'text' | 'scope' | 'checkName' | 'cites'>;
 
@@ -964,6 +1023,9 @@ export interface IMissionSnapshotOptions {
   receivers?: IMissionReceiverView | null;
 }
 
+/** Why a bulk closer leaves an open role grant alone (R7 r2 L1). */
+export const ROLE_GRANT_OPEN_SKIP = 'role grant with an open record: only its own settle or 24 h expiry closes it';
+
 export class MissionControlStore {
   private readonly database: Database.Database;
   /** The reply thread, attachments, read marks and history (ADR-0051). */
@@ -983,6 +1045,7 @@ export class MissionControlStore {
     this.ensureChangesTable();
     this.ensureSuggestionTable();
     this.ensureSoProposalTable();
+    this.ensureRoleGrantTable();
     this.ensureLinkTable();
     this.ensureNeedsDecisionLineTable();
     this.ensureOwnerItemTable();
@@ -1213,6 +1276,24 @@ export class MissionControlStore {
     // A table made before `reason_code` (story 02 r1) gains it; a column add is all a side table ever needs.
     const columns = (this.database.prepare('PRAGMA table_info(mission_so_proposals)').all() as Array<{ name: string }>).map((c) => c.name);
     if (!columns.includes('reason_code')) this.database.exec('ALTER TABLE mission_so_proposals ADD COLUMN reason_code TEXT');
+  };
+
+  /**
+   * A role grant (mc-receipts R7): an unversioned side table like the proposals, written in the item's transaction, so
+   * `user_version` stays 4 and a release from before it opens the file and ignores the table.
+   */
+  private ensureRoleGrantTable = (): void => {
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS mission_role_grants (
+        item_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, opener_tab_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
+        value_at_open TEXT, question_sha256 TEXT NOT NULL, state TEXT NOT NULL, answer_id TEXT, reason_code TEXT, answer_actor TEXT, version INTEGER,
+        created_at INTEGER NOT NULL, decided_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS mission_role_grants_state_idx ON mission_role_grants(state);
+    `);
+    // A table made before `value_at_open` (R7 r1) gains it; a column add is all a side table ever needs.
+    const columns = (this.database.prepare('PRAGMA table_info(mission_role_grants)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!columns.includes('value_at_open')) this.database.exec('ALTER TABLE mission_role_grants ADD COLUMN value_at_open TEXT');
   };
 
   /**
@@ -1883,6 +1964,7 @@ export class MissionControlStore {
       }
       if (itemRow.state === 'resolved' || itemRow.state === 'cancelled') return outcome('already-closed', `item is ${itemRow.state}`);
       if (itemRow.state !== 'answered') return outcome('skipped', `item is ${itemRow.state}; expected answered`);
+      if (this.roleGrantOpen(itemRow.id)) return outcome('skipped', ROLE_GRANT_OPEN_SKIP);
       if (itemRow.answer_id !== row.answerId) {
         return outcome('skipped', `current answer is ${itemRow.answer_id ?? 'none'}; the row names ${row.answerId}`);
       }
@@ -1918,12 +2000,18 @@ export class MissionControlStore {
   closeDeletedWorkspace = (input: IMissionDeletedCloseInput): IMissionDeletedClose => this.database.transaction((): IMissionDeletedClose => {
     const { workspaceId, at } = input;
     const named = input.itemIds && input.itemIds.length ? new Set(input.itemIds) : null;
-    const rows = (this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
+    const closable = (this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
       ORDER BY created_at, id`).all(workspaceId) as IItemRow[]).filter((row) => !named || named.has(row.id));
-    const skipped = named ? [...named].filter((id) => !rows.some((row) => row.id === id)).map((itemId) => {
-      const row = this.itemRow(itemId);
-      return { itemId, reason: !row ? 'not found' : row.workspace_id !== workspaceId ? `in ${row.workspace_id}` : `already ${row.state}` };
-    }) : [];
+    // R7 r2 L1: an open role grant is closed by its own settle or expiry, never in bulk.
+    const grants = closable.filter((row) => this.roleGrantOpen(row.id));
+    const rows = closable.filter((row) => !grants.includes(row));
+    const skipped = [
+      ...grants.map((row) => ({ itemId: row.id, reason: ROLE_GRANT_OPEN_SKIP })),
+      ...(named ? [...named].filter((id) => !closable.some((row) => row.id === id)).map((itemId) => {
+        const row = this.itemRow(itemId);
+        return { itemId, reason: !row ? 'not found' : row.workspace_id !== workspaceId ? `in ${row.workspace_id}` : `already ${row.state}` };
+      }) : []),
+    ];
     const answerRows = rows.flatMap((row) => {
       const answer = row.state === 'answered' && row.answer_id
         ? this.database.prepare('SELECT * FROM answers WHERE id = ?').get(row.answer_id) as IAnswerRow | undefined
@@ -2240,6 +2328,121 @@ export class MissionControlStore {
     (this.database.prepare(`SELECT * FROM mission_so_proposals WHERE state = 'open' ORDER BY created_at, item_id`).all() as ISoProposalRow[])
       .map(soProposalFromRow);
 
+  private roleGrantFromRow = (row: IRoleGrantRow): IMissionRoleGrantRecord => {
+    const item = this.itemRow(row.item_id);
+    return {
+      itemId: row.item_id,
+      workspaceId: row.workspace_id,
+      openerTabId: row.opener_tab_id,
+      key: row.key,
+      value: row.value,
+      valueAtOpen: row.value_at_open,
+      questionSha256: row.question_sha256,
+      questionSha256Now: item ? questionSha256(item.question_json) : null,
+      state: row.state,
+      answerId: row.answer_id,
+      reasonCode: row.reason_code,
+      answerActor: row.answer_actor,
+      version: row.version,
+      createdAt: row.created_at,
+      decidedAt: row.decided_at,
+    };
+  };
+
+  /** One role-grant record, or null (mc-receipts R7). */
+  roleGrant = (itemId: string): IMissionRoleGrantRecord | null => {
+    const row = this.database.prepare('SELECT * FROM mission_role_grants WHERE item_id = ?').get(itemId) as IRoleGrantRow | undefined;
+    return row ? this.roleGrantFromRow(row) : null;
+  };
+
+  /** True when the item is a role grant whose record is still open (R7 r2 L1: the bulk closers skip it). */
+  private roleGrantOpen = (itemId: string): boolean =>
+    itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)
+    && Boolean(this.database.prepare(`SELECT 1 FROM mission_role_grants WHERE item_id = ? AND state = 'open'`).get(itemId));
+
+  /** Every role grant still `open`, oldest first: the 60 s pass settles each. */
+  openRoleGrants = (): IMissionRoleGrantRecord[] =>
+    (this.database.prepare(`SELECT * FROM mission_role_grants WHERE state = 'open' ORDER BY created_at, item_id`).all() as IRoleGrantRow[])
+      .map(this.roleGrantFromRow);
+
+  /**
+   * Close an open role grant in one transaction (mc-receipts R7). The record closes only while it is `open`; then, when
+   * the outcome carries a resolution and the item is still answered, the item's own answer is acknowledged and closed
+   * and the item resolves with the server event `system:role-grant:resolve:<itemId>`. No other item, no change row and
+   * no other answer is written. False when the record was not open: another step decided it first.
+   */
+  settleRoleGrant = (itemId: string, outcome: IMissionRoleGrantOutcome): boolean => {
+    const transaction = this.database.transaction((): boolean => {
+      const closed = this.database.prepare(`UPDATE mission_role_grants SET state=?, answer_id=COALESCE(?, answer_id), answer_actor=?, reason_code=?,
+        version=?, decided_at=? WHERE item_id=? AND state='open'`)
+        .run(outcome.state, outcome.answerId, outcome.answerActor, outcome.reasonCode, outcome.version, outcome.decidedAt, itemId).changes === 1;
+      if (!closed || outcome.resolution === null) return closed;
+      const row = this.itemRow(itemId);
+      if (!row || row.state !== 'answered' || row.answer_id === null || row.answer_id !== outcome.answerId) return true;
+      const now = outcome.decidedAt;
+      // As `answer.acknowledged` does: the server took the answer, so no tab is owed its delivery.
+      this.database.prepare(`UPDATE deliveries SET state='acknowledged', next_attempt_at=NULL, acknowledged_at=?, updated_at=MAX(?,updated_at+1)
+        WHERE answer_id=? AND state<>'acknowledged'`).run(now, now, row.answer_id);
+      this.writeClosedMark(row.answer_id, row, 'resolved', now);
+      const revision = row.revision + 1;
+      this.database.prepare(`UPDATE attention_items SET revision=?, state='resolved', resolution=?, updated_at=? WHERE id=?`)
+        .run(revision, outcome.resolution, now, row.id);
+      this.insertServerEvent({
+        id: `${ROLE_GRANT_EVENT_PREFIX}resolve:${row.id}`,
+        workspaceId: row.workspace_id,
+        runId: row.run_id,
+        entityId: row.id,
+        revision,
+        type: 'attention.resolved',
+        payload: this.eventPayloadWithRouting({ itemId: row.id, resolution: outcome.resolution, actor: 'system:role-grant' },
+          'resolved', row.candidate_reason, parseJson<TMissionHumanReview>(row.human_review_json)),
+      }, now);
+      return true;
+    });
+    try {
+      return transaction();
+    } catch (error) {
+      if (isMissionControlError(error)) throw error;
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
+  };
+
+  /**
+   * The 24 h expiry of a role grant with no answer (R7 r1 F1): cancel the open item with the server event
+   * `system:role-grant:expire:<itemId>` and close the record `expired`, in one transaction. False when the item is no
+   * longer open or unanswered, or the record is not open: an answer or a cancel came first.
+   */
+  expireRoleGrant = (itemId: string, resolution: string, now = Date.now()): boolean => {
+    const transaction = this.database.transaction((): boolean => {
+      const record = this.database.prepare('SELECT state FROM mission_role_grants WHERE item_id = ?').get(itemId) as { state: string } | undefined;
+      const row = this.itemRow(itemId);
+      if (!record || record.state !== 'open' || !row || !['open', 'candidate'].includes(row.state) || row.answer_id) return false;
+      const revision = row.revision + 1;
+      this.database.prepare(`UPDATE attention_items SET revision=?, state='cancelled', resolution=?, updated_at=? WHERE id=?`)
+        .run(revision, resolution, now, row.id);
+      this.insertServerEvent({
+        id: `${ROLE_GRANT_EVENT_PREFIX}expire:${row.id}`,
+        workspaceId: row.workspace_id,
+        runId: row.run_id,
+        entityId: row.id,
+        revision,
+        type: 'attention.cancelled',
+        payload: this.eventPayloadWithRouting({ itemId: row.id, reason: resolution }, 'cancelled', row.candidate_reason,
+          parseJson<TMissionHumanReview>(row.human_review_json)),
+      }, now);
+      this.database.prepare(`UPDATE mission_role_grants SET state='expired', decided_at=? WHERE item_id=? AND state='open'`).run(now, row.id);
+      return true;
+    });
+    try {
+      return transaction();
+    } catch (error) {
+      if (isMissionControlError(error)) throw error;
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
+  };
+
   /** One answer by id, or null. */
   answerById = (answerId: string): IMissionAnswer | null => {
     const row = this.database.prepare('SELECT * FROM answers WHERE id = ?').get(answerId) as IAnswerRow | undefined;
@@ -2342,6 +2545,7 @@ export class MissionControlStore {
       questionMinVersion?: 1 | 2;
       soProposals?: ReadonlyMap<string, TMissionSoProposalInput>;
       ndLines?: ReadonlyMap<string, IMissionNeedsDecisionLineInput>;
+      roleGrants?: ReadonlyMap<string, TMissionRoleGrantInput>;
     } = {},
   ): IMissionApplyEventsResult => {
     const transaction = this.database.transaction(() => {
@@ -2363,7 +2567,7 @@ export class MissionControlStore {
           ? suppliedAuthority
           : { resolvedIdentity: suppliedAuthority, configuredOrchestratorTabId: null };
         committed.push(this.applyOneEvent(event, requestHash, authority, options.questionMinVersion ?? 1, options.soProposals?.get(event.eventId) ?? null,
-          options.ndLines?.get(event.eventId) ?? null, gateWarnings, receiptOwed));
+          options.ndLines?.get(event.eventId) ?? null, gateWarnings, receiptOwed, options.roleGrants?.get(event.eventId) ?? null));
       }
       const cursor = Number((this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS cursor FROM events').get() as { cursor: number }).cursor);
       // A replay rebuilds the same answer from the stored link, so the asker reads it either way.
@@ -2397,6 +2601,7 @@ export class MissionControlStore {
     ndLine: IMissionNeedsDecisionLineInput | null = null,
     gateWarnings: IOwnerGateFinding[] = [],
     receiptOwed: IMissionReceiptOwed[] = [],
+    roleGrant: TMissionRoleGrantInput | null = null,
   ): IMissionEvent => {
     const now = Date.now();
     const resolvedIdentity = authority.resolvedIdentity;
@@ -2493,6 +2698,7 @@ export class MissionControlStore {
       : event.payload.itemId;
     if (!itemId) throw new MissionControlError(404, 'not-found', `answer ${answerEvent ? event.payload.answerId : ''} not found`);
     const itemRow = this.itemRow(itemId);
+    if (itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)) this.requireRoleGrantTabEvent(event, itemRow);
 
     if (event.type === 'attention.opened') {
       if (event.expectedRevision !== 0) invalidMissionRequest('attention.opened requires revision 0');
@@ -2512,6 +2718,10 @@ export class MissionControlStore {
       // A proposal item and its record are one write (ADR-0041 §1 amendment D7): neither exists without the other.
       if (itemId.startsWith(SO_PROPOSAL_ITEM_PREFIX) !== (soProposal !== null)) {
         invalidMissionRequest(`a ${SO_PROPOSAL_ITEM_PREFIX} item opens only with its proposal record, and a record only with that item`);
+      }
+      // A role-grant item and its record are one write too (mc-receipts R7).
+      if (itemId.startsWith(ROLE_GRANT_ITEM_PREFIX) !== (roleGrant !== null)) {
+        invalidMissionRequest(`a ${ROLE_GRANT_ITEM_PREFIX} item opens only with its role-grant record, and a record only with that item`);
       }
       // `followsUp` is not a question field (ADR-0037 amendment D2, rule 1): it never reaches question_json or the hash.
       const { itemId: ignored, humanReview: reviewInput, followsUp, ownerItem, ...question } = event.payload;
@@ -2542,6 +2752,13 @@ export class MissionControlStore {
           (item_id,workspace_id,proposer_tab_id,text,scope,check_name,cites,state,answer_id,order_id,reason,created_at,decided_at)
           VALUES (?,?,?,?,?,?,?,'open',NULL,NULL,NULL,?,NULL)`)
           .run(itemId, event.workspaceId, soProposal.proposerTabId, soProposal.text, soProposal.scope, soProposal.checkName, soProposal.cites, now);
+      }
+      if (roleGrant) {
+        // The hash of the exact stored question: an edit of the item's question after this shows at the settle step.
+        this.database.prepare(`INSERT INTO mission_role_grants
+          (item_id,workspace_id,opener_tab_id,key,value,value_at_open,question_sha256,state,answer_id,reason_code,answer_actor,version,created_at,decided_at)
+          VALUES (?,?,?,?,?,?,?,'open',NULL,NULL,NULL,NULL,?,NULL)`)
+          .run(itemId, event.workspaceId, roleGrant.openerTabId, roleGrant.key, roleGrant.value, roleGrant.valueAtOpen, questionSha256(toJson(question)), now);
       }
       this.confirmBootstrap(run.id, now);
       const opened = this.insertEvent(event, itemId, 1, now, requestHash,
@@ -2677,10 +2894,29 @@ export class MissionControlStore {
   };
 
   /**
+   * After the owner's answer the server owns a role grant's closure (R7 r1 F2): no event of a tab resolves the item,
+   * acknowledges, pins or unpins its answer, at any state; a cancel is a withdrawal only before the answer. (A tab never
+   * opens or revises one: the validator reserves the id.)
+   */
+  private requireRoleGrantTabEvent = (event: TMissionProducerEvent, itemRow: IItemRow | undefined): void => {
+    if (event.type === 'attention.resolved' || event.type === 'answer.acknowledged' || event.type === 'answer.pinned' || event.type === 'answer.unpinned') {
+      throw new MissionControlError(403, 'forbidden', `${event.type} on role grant ${itemRow?.id ?? ''} refused: only the server settles a role grant `
+        + 'and closes its answer; nothing was written');
+    }
+    if (event.type === 'attention.cancelled' && itemRow?.answer_id) {
+      throw new MissionControlError(409, 'conflict', `attention.cancelled on role grant ${itemRow.id} refused: the owner answered it (answer `
+        + `${itemRow.answer_id}), so the server settles it; a cancel withdraws a grant only before the answer`);
+    }
+  };
+
+  /**
    * The target of a follow-up, checked against the edge cases of ADR-0037 amendment D2; a refusal throws and writes
    * nothing. The new item must reach the owner: a candidate is not yet a question to the owner.
    */
   private requireFollowUp = (input: IMissionFollowUpInput): IItemRow => {
+    if (input.followsUp.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      invalidMissionRequest(`followsUp names role grant ${input.followsUp}: only the server settles a role grant, so no item follows one up`);
+    }
     if (input.followsUp === input.itemId) {
       invalidMissionRequest(`followsUp names the item itself (${input.itemId}); it must name an earlier, answered item`);
     }

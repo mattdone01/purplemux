@@ -34,6 +34,7 @@ import {
   isValidBareHostName, isValidRemoteHostName, isValidTailnetSuffix, parseCallbackAllowHosts, parseRemoteHosts, scrumMasterCallbackRefusal,
 } from '@/lib/remote-host';
 import { REMOTE_TIMEOUT_DEFAULT_MS, REMOTE_TIMEOUT_KEY, REMOTE_TIMEOUT_MAX_MS, remoteTimeoutRefusal } from '@/lib/remote-timeouts';
+import { OWNER_ANSWER_ROLE, roleGrantRefusal } from '@/lib/role-grant';
 import { ROLE_NAME_MODE_KEY, roleNameModeRefusal } from '@/lib/role-holders';
 
 const log = createLogger('fleet-config');
@@ -580,6 +581,94 @@ const unsetChecked = async (
   });
   await audit(change!, caller, writer);
   return { key, version: change!.version, unset: change! };
+};
+
+export interface IOwnerAnswerWrite {
+  key: string;
+  /** null: unset the key. */
+  value: string | null;
+  /** The key's value when the item opened (null: unset): the write is a compare-and-set against it. */
+  expected: string | null;
+  answerId: string;
+  itemId: string;
+  /**
+   * R7 r2 L1: runs synchronously inside the fleet config lock, just before the write. A non-null return means the item
+   * or its grant record closed during the settle's awaits: nothing is written, and the result carries it as `closed`.
+   */
+  guard?: () => string | null;
+}
+
+export interface IOwnerAnswerWriteResult {
+  /** True when this call wrote a version. */
+  changed: boolean;
+  /** The key's version after the call (null: unset). */
+  version: number | null;
+  /** This answer's own write was already done (a settle lost to a restart): nothing written now. */
+  earlier: boolean;
+  /** Set when the key moved off `expected` and this answer did not move it: nothing was written. */
+  stale: { current: string | null } | null;
+  /** The guard's reason when it refused inside the lock: nothing was written. */
+  closed: string | null;
+}
+
+/**
+ * mc-receipts R7: the server writes a grantable key on the owner's Mission Control answer. The answer is the
+ * authority, so no caller's writer check runs; instead the key must be on the role-grant allow-list, and the value
+ * passes the checks a caller's write of that key passes. The setter is `{ admin: false, role: 'owner-answer',
+ * answerId }`, with one audit row per change.
+ *
+ * R7 r1 F1: a compare-and-set inside the fleet config lock. When the key holds the target and this answer set it, the
+ * write was done before (`earlier`): for a set, the value's own `setBy.answerId` says so, whatever the history's length
+ * (R7 r2); for an unset there is no value, so the last history change of the key says so. Otherwise the guard runs
+ * (R7 r2 L1: the item and record are still as the settle read them), and when the key does not hold `expected` (its
+ * value when the item opened), nothing is written (`stale`). So a replay writes once, and a grant never moves a role
+ * that changed after the owner read the item.
+ */
+export const writeByOwnerAnswer = async (
+  input: IOwnerAnswerWrite,
+  now: () => number = () => Date.now(),
+): Promise<IOwnerAnswerWriteResult> => {
+  const refusal = roleGrantRefusal(input.key, input.value);
+  if (refusal) throw new FleetConfigError('config-invalid', refusal);
+  const key = checkKey(input.key);
+  const value = input.value === null ? null : checkValue(input.value);
+  const setter: IFleetConfigSetter = { workspaceId: null, tabId: null, admin: false, role: OWNER_ANSWER_ROLE, answerId: input.answerId };
+  const reason = `owner answer ${input.answerId} on Mission Control item ${input.itemId}`.slice(0, REASON_MAX);
+  let earlier = false;
+  let stale: { current: string | null } | null = null;
+  let closed: string | null = null;
+  const byThisAnswer = (by: IFleetConfigSetter | undefined): boolean => by?.role === OWNER_ANSWER_ROLE && by.answerId === input.answerId;
+  const { state, change } = await mutateFleetConfig((s) => {
+    const held = valueOf(s, key);
+    const current = held?.value ?? null;
+    const setBy = held ? held.setBy : [...s.history].reverse().find((c) => c.key === key)?.by;
+    if (current === value && byThisAnswer(setBy)) {
+      earlier = true;
+      return { state: s, change: null };
+    }
+    closed = input.guard ? input.guard() : null;
+    if (closed !== null) return { state: s, change: null };
+    if (current !== input.expected) {
+      stale = { current };
+      return { state: s, change: null };
+    }
+    if (value === null) return current === null ? { state: s, change: null } : unsetValue(s, { key, reason }, setter, now());
+    checkOwnerGateValue(key, value);
+    return setValue(s, { key, value, reason }, setter, now());
+  });
+  if (change) {
+    await appendCoordinationAudit({
+      event: change.newValue === null ? 'fleet-config-unset' : 'fleet-config-set',
+      key: change.key,
+      oldValue: change.oldValue,
+      newValue: change.newValue,
+      version: change.version,
+      reason,
+      by: { ...setter, verified: false, identity: OWNER_ANSWER_ROLE },
+      itemId: input.itemId,
+    });
+  }
+  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null, earlier, stale, closed };
 };
 
 /** `?key=` answers one value (404 when unset); `?history=1` the change log, optionally for one key. */
