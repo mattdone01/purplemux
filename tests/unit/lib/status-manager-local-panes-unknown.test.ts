@@ -289,6 +289,27 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
       expect(about()).toHaveLength(2);
     });
 
+    it('a tab in state unknown gets the same two warnings from resolveUnknown, and none for an unread pane list (#200 r2 (3))', async () => {
+      const about = () => logged.warnings.filter((line) => line.includes('the processes of this tab'));
+      logged.warnings.length = 0;
+      unlisted();
+      const { entry, internal } = await setup('claude-code', 'unknown');
+      state.unknown = true;
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([]);
+      state.unknown = false;
+      for (let i = 0; i < 3; i += 1) await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([expect.stringContaining('could not be read')]);
+      state.unknown = true;
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toHaveLength(1);
+      state.unknown = false;
+      tmux.readChildPids.mockImplementation(async () => []);
+      await internal.resolveUnknown('tab-l');
+      expect(about()).toEqual([expect.stringContaining('could not be read'), expect.stringContaining('read again')]);
+      expect(entry.processesUnreadSince).toBeUndefined();
+    });
+
     it('the stuck nudge goes on from the transcript, once; with the pane unread too it does not (#200 r1 (2))', async () => {
       unlisted();
       const { manager } = await setup('claude-code', 'busy');
