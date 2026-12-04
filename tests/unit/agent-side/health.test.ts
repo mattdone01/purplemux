@@ -8,7 +8,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, setAgentSide } from '@/lib/agent-side';
 import { agentSideHealth } from '@/lib/agent-side/health';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { encodeFrame } from '@/lib/agent-side/protocol';
+import { encodeFrame, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import { RunnerAgentSide } from '@/lib/agent-side/runner-side';
@@ -50,7 +50,7 @@ const serve = async (): Promise<{ server: IRunnerServer; hello: () => Promise<ne
     client.on('error', () => {});
     client.resume();
     await new Promise<void>((resolve) => client.once('connect', () => resolve()));
-    client.write(encodeFrame({ t: 'hello', v: 1 }));
+    client.write(encodeFrame({ t: 'hello', v: PROTOCOL_VERSION }));
     await server.side.whenLive();
     return client;
   };

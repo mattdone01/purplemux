@@ -1,6 +1,7 @@
 import net from 'net';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
+  AGENT_TAIL_BUDGET_FULL,
   AGENT_UPLOAD_BUDGET_FULL,
   bytesOfBase64,
   checkServerMessage,
@@ -15,6 +16,8 @@ import {
   MAX_IN_FLIGHT,
   MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
+  MAX_PROCESS_TAILS,
+  MAX_TAILS,
   PROTOCOL_VERSION,
   ProtocolError,
   fileChunkBytes,
@@ -22,10 +25,12 @@ import {
   type IExecWire,
   type IFileWire,
   type ISignalWire,
+  type ITailWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
+import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
@@ -52,9 +57,18 @@ export interface IRunnerSessionOptions {
    * counts alone.
    */
   uploadBudget?: IRunnerUploadBudget;
+  /**
+   * The tails this process reads, across its sessions: a read that hangs keeps its buffer after its session ends (#172
+   * F4, as #164 r1 L1). startRunner gives every session the same one; a session with none counts alone.
+   */
+  tailBudget?: IRunnerTailBudget;
 }
 
 export interface IRunnerUploadBudget {
+  held: number;
+}
+
+export interface IRunnerTailBudget {
   held: number;
 }
 
@@ -237,6 +251,34 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       });
     };
 
+    /** The tails this session reads now (S5c-4): the server sends at most MAX_TAILS; one more breaks the protocol. */
+    const tails = new Set<number>();
+    /** The tails this process reads now, in every session: past MAX_PROCESS_TAILS, a tail is refused, never the connection. */
+    const tailBudget = options.tailBudget ?? { held: 0 };
+
+    /** A tail on this runner's own side: its bytes on fd 1, then its facts. A refusal sends no byte. */
+    const runTail = async (request: ITailWire): Promise<void> => {
+      if (tailBudget.held >= MAX_PROCESS_TAILS) {
+        options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: MAX_PROCESS_TAILS });
+        const message = `the runner reads ${MAX_PROCESS_TAILS} tails now`;
+        send({ t: 'res', id: request.id, ok: false, err: { message, code: AGENT_TAIL_BUDGET_FULL } });
+        return;
+      }
+      tailBudget.held += 1;
+      try {
+        const tail = await side.files.tail(request.path, {
+          offset: request.offset, maxBytes: request.maxBytes, rule: request.rule,
+          ...(request.expect === undefined ? {} : { expect: request.expect }),
+        });
+        sendOutput(request.id, 1, tail.data);
+        send({ t: 'res', id: request.id, ok: true, value: tailAnswerOf(tail) });
+      } catch (error) {
+        send({ t: 'res', id: request.id, ok: false, err: wireErrorOf(error) });
+      } finally {
+        tailBudget.held -= 1;
+      }
+    };
+
     const runSignal = async (request: ISignalWire): Promise<void> => {
       try {
         await side.signal({ pid: request.pid, signal: request.signal, group: request.group });
@@ -267,9 +309,14 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
           }
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
+          if (message.op === 'tail' && tails.size >= MAX_TAILS) throw new ProtocolError(`more than ${MAX_TAILS} tails in flight`);
           open.add(message.id);
           let run: Promise<void>;
-          if (message.op === 'watch') run = watches.watch(message);
+          if (message.op === 'tail') {
+            const id = message.id;
+            tails.add(id);
+            run = runTail(message).finally(() => tails.delete(id));
+          } else if (message.op === 'watch') run = watches.watch(message);
           else if (message.op === 'unwatch') run = Promise.resolve(watches.unwatch(message));
           else run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
           void run.finally(() => open.delete(message.id));
@@ -296,6 +343,7 @@ export interface IRunnerOptions extends IRunnerSessionOptions {
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const uploadBudget: IRunnerUploadBudget = { held: 0 };
+  const tailBudget: IRunnerTailBudget = { held: 0 };
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;
@@ -307,7 +355,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, { ...options, uploadBudget }).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {

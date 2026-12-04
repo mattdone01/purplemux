@@ -4,7 +4,9 @@ import path from 'path';
 import { execFileSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { readRuleJudge } from '@/lib/agent-side/local-files';
+import { filePinOf, readRuleJudge } from '@/lib/agent-side/local-files';
+import { samePin } from '@/lib/agent-side/tail-grammar';
+import { withBigintStat } from './bigint-stat-stub';
 import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentReadRule } from '@/lib/agent-side/types';
 
 // S5b2-2a: the agent side's `tail`, a bounded read from an offset (the consult ruling on the ticket). It judges the
@@ -39,7 +41,9 @@ describe('LocalAgentSide.files.tail: what it reads', () => {
     const st = await fs.stat(file, { bigint: true });
     const tail = await files.tail(file, { offset: 2, maxBytes: 5, rule: rule() });
     expect(tail.data.toString()).toBe('23456');
-    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString() } });
+    // a file written in the tick of its birth has a ctime equal to its birth on a coarse clock: it pins '0' (#172 r2)
+    const birth = st.birthtimeNs === st.ctimeNs ? '0' : st.birthtimeNs.toString();
+    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString(), birth } });
     expect(tail.mtimeMs).toBe(Number(st.mtimeMs));
   });
 
@@ -99,6 +103,122 @@ describe('LocalAgentSide.files.tail: the pin (consult ruling 4)', () => {
     // a pin is compared as written: both parts must match
     await expect(files.tail(`${file}.old`, { offset: 0, maxBytes: 1, rule: rule(), expect: { ...pin, dev: `${pin.dev}0` } }))
       .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+  });
+
+  const ns = (value: number | string) => BigInt(value);
+
+  it('the pin is unsigned: a dev or ino at 2^63 or more, which a bigint stat reads negative, pins and reads again (#172 F2)', async () => {
+    expect(filePinOf({ dev: ns(-1), ino: ns(-5), birthtimeNs: ns(0), ctimeNs: ns(7) }))
+      .toEqual({ dev: '18446744073709551615', ino: '18446744073709551611', birth: '0' });
+    expect(filePinOf({ dev: ns(1), ino: ns(2), birthtimeNs: ns(-2), ctimeNs: ns(7) }).birth).toBe('18446744073709551614');
+    expect(filePinOf({ dev: ns(2049), ino: ns('9223372036854775807'), birthtimeNs: ns('1796397180088473554'), ctimeNs: ns('1796397180088473555') }))
+      .toEqual({ dev: '2049', ino: '9223372036854775807', birth: '1796397180088473554' });
+    const file = await put(path.join(root, 'a.jsonl'), 'high inode');
+    const high = BigInt.asIntN(64, BigInt('0xc000000000000000'));
+    await withBigintStat(() => ({ ino: high }), async () => {
+      const { pin } = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect(pin.ino).toBe('13835058055282163712');
+      // the pin the side made is one the side takes back: no EINVAL on the next tail
+      expect((await files.tail(file, { offset: 0, maxBytes: 4, rule: rule(), expect: pin })).data.toString()).toBe('high');
+    });
+  });
+
+  it("a birth time equal to the ctime, which Node gives when statx is refused, pins '0' (#172 r2 R2-1)", () => {
+    expect(filePinOf({ dev: ns(1), ino: ns(2), birthtimeNs: ns(500), ctimeNs: ns(500) }).birth).toBe('0');
+    expect(filePinOf({ dev: ns(1), ino: ns(2), birthtimeNs: ns(500), ctimeNs: ns(501) }).birth).toBe('500');
+    expect(filePinOf({ dev: ns(1), ino: ns(2), birthtimeNs: ns(0), ctimeNs: ns(0) }).birth).toBe('0');
+  });
+
+  it('samePin: dev and ino always; the birth time when the earlier pin holds one (#172 r3 (b): one-sided)', () => {
+    const pin = { dev: '1', ino: '2', birth: '300' };
+    expect(samePin(pin, { ...pin })).toBe(true);
+    expect(samePin(pin, { ...pin, birth: '301' })).toBe(false);
+    // an earlier real birth and a current '0': a replacement read in the tick of its birth, so another file
+    expect(samePin(pin, { ...pin, birth: '0' })).toBe(false);
+    expect(samePin({ ...pin, birth: '0' }, pin)).toBe(true);
+    expect(samePin({ ...pin, birth: '0' }, { ...pin, birth: '0' })).toBe(true);
+    expect(samePin(pin, { ...pin, ino: '3' })).toBe(false);
+    expect(samePin({ ...pin, birth: '0' }, { ...pin, birth: '0', dev: '9' })).toBe(false);
+  });
+
+  it('the pin holds the birth time: a new file under the same dev and ino is another file (#172 F6)', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'first file');
+    // ext4 gives a removed file's inode to the next file at once; the stub makes that sure here, and keeps each ctime
+    // past its birth (a file written after its birth), so the real birth times are compared
+    await withBigintStat((st) => ({ dev: ns(7), ino: ns(9), ctimeNs: st.birthtimeNs + ns(1_000) }), async () => {
+      const before = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect(before.pin.birth).toBe((await fs.stat(file, { bigint: true })).birthtimeNs.toString());
+      await fs.unlink(file);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await put(file, 'second file');
+      const after = await fs.stat(file, { bigint: true });
+      if (after.birthtimeNs === ns(0)) return; // a file system with no birth time: the next test covers it
+      expect(after.birthtimeNs).not.toBe(ns(before.pin.birth));
+      await expect(files.tail(file, { offset: 0, maxBytes: 64, rule: rule(), expect: before.pin }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    });
+  });
+
+  it('where the file system keeps no birth time, the pin is dev and ino: birth 0 on both sides (#172 F6)', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'no birth');
+    await withBigintStat(() => ({ birthtimeNs: ns(0) }), async () => {
+      const { pin } = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect(pin.birth).toBe('0');
+      expect((await files.tail(file, { offset: 0, maxBytes: 2, rule: rule(), expect: pin })).data.toString()).toBe('no');
+      await expect(files.tail(file, { offset: 0, maxBytes: 2, rule: rule(), expect: { ...pin, ino: `${pin.ino}1` } }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    });
+  });
+
+  it('statx refused: the birth follows the ctime across an append, and the read goes on (#172 r2 R2-1)', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'one\n');
+    await withBigintStat((st) => ({ birthtimeNs: st.ctimeNs }), async () => {
+      const first = await files.tail(file, { offset: 0, maxBytes: 64, rule: rule() });
+      expect(first.pin.birth).toBe('0');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await fs.appendFile(file, 'two\n');
+      const next = await files.tail(file, { offset: first.end, maxBytes: 64, rule: rule(), expect: first.pin });
+      expect(next.data.toString()).toBe('two\n');
+    });
+  });
+
+  it('a mixed pin: one taken with a birth time against a stat that has none now is refused (#172 r3 (b)); an earlier \'0\' reads on; a real differing birth is refused', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'mixed');
+    const real = await withBigintStat((st) => ({ ctimeNs: st.birthtimeNs + ns(1_000) }), () => files.tail(file, { offset: 0, maxBytes: 0, rule: rule() }));
+    expect(real.pin.birth).not.toBe('0');
+    // the fallback switches on midway: this stat gives the ctime as the birth. The earlier pin fails closed (the cost of
+    // the one-sided check), and a pin taken now reads on
+    await withBigintStat((st) => ({ birthtimeNs: st.ctimeNs }), async () => {
+      await expect(files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: real.pin }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+      const again = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect((await files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: again.pin })).data.toString()).toBe('mixed');
+    });
+    // a pin taken with a birth of '0' reads a file that has one now
+    await withBigintStat((st) => ({ ctimeNs: st.birthtimeNs + ns(1_000) }), async () => {
+      expect((await files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: { ...real.pin, birth: '0' } })).data.toString()).toBe('mixed');
+      await expect(files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: { ...real.pin, birth: String(ns(real.pin.birth) + ns(1)) } }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    });
+  });
+});
+
+describe('LocalAgentSide.files.tail: a size past Number.MAX_SAFE_INTEGER (#172 F1)', () => {
+  it('a sparse file of 10 PiB is refused with EOVERFLOW before a byte is read; MAX_SAFE_INTEGER itself is read', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'sparse');
+    await withBigintStat(() => ({ size: BigInt(10) * BigInt(2) ** BigInt(50) }), async () => {
+      for (const offset of [0, 'end'] as const) {
+        await expect(files.tail(file, { offset, maxBytes: 0, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+        await expect(files.tail(file, { offset, maxBytes: 8, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+      }
+    });
+    await withBigintStat(() => ({ size: BigInt(Number.MAX_SAFE_INTEGER) + BigInt(1) }), async () => {
+      await expect(files.tail(file, { offset: 'end', maxBytes: 0, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+    });
+    await withBigintStat(() => ({ size: BigInt(Number.MAX_SAFE_INTEGER) }), async () => {
+      expect(await files.tail(file, { offset: 'end', maxBytes: 0, rule: rule() }))
+        .toMatchObject({ offset: Number.MAX_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER });
+    });
   });
 });
 

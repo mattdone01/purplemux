@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
-  AGENT_UPLOAD_BUDGET_FULL, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_FILE_BYTES, MAX_IN_FLIGHT, MAX_UPLOAD_BYTES_IN_FLIGHT,
+  AGENT_UPLOAD_BUDGET_FULL, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_FILE_BYTES, MAX_IN_FLIGHT, MAX_UPLOAD_BYTES_IN_FLIGHT, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
@@ -73,7 +73,7 @@ const connect = (timings: Partial<IRunnerTimings> = {}) => {
   const logs: Array<[string, Record<string, unknown>]> = [];
   const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), { ...RUNNER_TIMINGS, ...timings });
   opened.push(connection);
-  socket.feed({ t: 'hello', v: 1 });
+  socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
   return { socket, connection, logs };
 };
 

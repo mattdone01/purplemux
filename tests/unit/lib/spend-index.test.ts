@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSpendView } from '@/lib/spend/spend-model';
+import { withBigintStat } from './bigint-stat-stub';
 import type { ISpendUsage } from '@/types/spend';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
@@ -162,6 +163,96 @@ describe('spend index', () => {
     await fs.rename(replacement, file);
     await index.runSpendIndexPass();
     expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 990 + LINE_TOKENS);
+  });
+
+  it('reads a file put in place under the same inode again from 0, though it grew past the old size (#172 r2)', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1' }), assistant({ id: 'm2' })]);
+    const index = await load();
+    // ext4 gives the removed file's inode to the next file at once: the stub makes it sure, and keeps each ctime past its
+    // birth (a written file), so the birth times are compared
+    await withBigintStat((st) => ({ dev: BigInt(7), ino: BigInt(9), ctimeNs: st.birthtimeNs + BigInt(1_000) }), async () => {
+      await index.runSpendIndexPass();
+      expect(tokens(index.spendIndexUsage())).toBe(2 * LINE_TOKENS);
+      await fs.unlink(file);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await write(file, [assistant({ id: 'x1', input: 1000 }), assistant({ id: 'x2' }), assistant({ id: 'x3' })]);
+      await index.runSpendIndexPass();
+    });
+    // only the new file's three lines: the old ino and size check read on from the old offset, past x1
+    expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 990 + 2 * LINE_TOKENS);
+    const entry = JSON.parse(await fs.readFile(indexFile(), 'utf-8')).files[file];
+    expect(entry.pin).toMatchObject({ dev: '7', ino: '9' });
+    expect(entry.pin.birth).not.toBe('0');
+  });
+
+  it('a file put in place with the same inode, size and mtime is not unchanged: its birth time differs (#172 r2)', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1', input: 10 })]);
+    const index = await load();
+    await withBigintStat((st) => ({ dev: BigInt(7), ino: BigInt(9), ctimeNs: st.birthtimeNs + BigInt(1_000) }), async () => {
+      await index.runSpendIndexPass();
+      const { mtime } = await fs.stat(file);
+      await fs.unlink(file);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // the same length, the same mtime: only the pin's birth time tells the files apart
+      await write(file, [assistant({ id: 'm9', input: 90 })]);
+      await fs.utimes(file, mtime, mtime);
+      expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
+    });
+    expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 80);
+  });
+
+  it('an entry written before the pin keeps the ino check once, and the pass stores the pin of an unchanged file (#172 r3 (c))', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1' })]);
+    let index = await load();
+    await index.runSpendIndexPass();
+    const saved = JSON.parse(await fs.readFile(indexFile(), 'utf-8'));
+    delete saved.files[file].pin;
+    await fs.writeFile(indexFile(), JSON.stringify(saved));
+    resetGlobals();
+    index = await load();
+    expect((await index.runSpendIndexPass()).filesParsed).toBe(0);
+    // unchanged, so not read: the pass stores the file's pin all the same
+    const pinned = JSON.parse(await fs.readFile(indexFile(), 'utf-8')).files[file];
+    expect(pinned.pin).toMatchObject({ ino: String((await fs.stat(file)).ino) });
+    expect(pinned.offset).toBe(saved.files[file].offset);
+    await fs.appendFile(file, `${assistant({ id: 'm2' })}\n`);
+    expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
+    expect(tokens(index.spendIndexUsage())).toBe(2 * LINE_TOKENS);
+    expect(JSON.parse(await fs.readFile(indexFile(), 'utf-8')).files[file].pin).toMatchObject({ ino: String((await fs.stat(file)).ino) });
+  });
+
+  it('an entry written before the pin whose file was put in place under another inode is read again from 0', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1' })]);
+    let index = await load();
+    await index.runSpendIndexPass();
+    const saved = JSON.parse(await fs.readFile(indexFile(), 'utf-8'));
+    delete saved.files[file].pin;
+    await fs.writeFile(indexFile(), JSON.stringify(saved));
+    resetGlobals();
+    index = await load();
+    const replacement = `${file}.new`;
+    await write(replacement, [assistant({ id: 'x1', input: 1000 }), assistant({ id: 'x2' })]);
+    await fs.rename(replacement, file);
+    expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
+    // the new file whole: a changed entry takes no pin before its read, so the ino check sees another file
+    expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 990 + LINE_TOKENS);
+  });
+
+  it('an index whose pin breaks the pin grammar is damaged: moved aside and rebuilt', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1' })]);
+    await (await load()).runSpendIndexPass();
+    const saved = JSON.parse(await fs.readFile(indexFile(), 'utf-8'));
+    saved.files[file].pin = { ...saved.files[file].pin, birth: '-1' };
+    await fs.writeFile(indexFile(), JSON.stringify(saved));
+    resetGlobals();
+    const index = await load();
+    await index.loadSpendIndex();
+    expect(index.spendIndexStatus()).toMatchObject({ state: 'indexing', error: expect.stringContaining('moved to spend-index.json.corrupt-') });
   });
 
   it('keeps the usage of a transcript that left the disk, inside the 92-day window', async () => {

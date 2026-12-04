@@ -70,8 +70,11 @@ export const realOrSelf = (p: string): string => {
   }
 };
 
-/** The server's own home. */
-export const serverHome = (): string => os.homedir();
+/**
+ * The server's own home, normalized: a HOME with a trailing slash or a `.` part is the same folder, and a read rule
+ * that names it must pass the agent tail grammar (S5c-4: tail-grammar.ts takes only normalized absolute paths).
+ */
+export const serverHome = (): string => path.resolve(/* turbopackIgnore: true */ os.homedir());
 
 const cache: { key?: string; home?: string } = {};
 
