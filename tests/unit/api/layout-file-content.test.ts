@@ -519,6 +519,12 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     expect(execs.some((request) => request.args.includes('blob') || request.args.includes('show') || request.args.includes(BATCH_ARG))).toBe(false);
   });
 
+  it('a git failure in the id check is the failure (Retry), never a change since the diff', async () => {
+    const ids = idsOf();
+    withExec((request) => (request.args.includes('--verify') ? Object.assign(new Error('timed out'), { code: 'ETIMEDOUT', killed: true }) : null));
+    expect((await call({ oldPath: 'a.txt', oldBlob: ids.oldBlob })).body.unavailable.old).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+  });
+
   it('HEAD moved and the index still names the id: the id is read', async () => {
     const ids = idsOf();
     git('commit', '-q', '-a', '-m', 'two');
