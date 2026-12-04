@@ -424,6 +424,9 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     const ws = await connect(false);
     await vi.waitFor(() => expect(inits(ws)).toEqual([expect.objectContaining({ entries: [], totalEntries: 0, jsonlPath: file })]), { timeout: 3000 });
     expect(errors(ws)).toEqual([]);
+    // no watch of a file not written yet: the session's own watch sees it appear
+    expect(registeredWatchers().has(file)).toBe(false);
+    expect(fileWatches(file)).toEqual([]);
     ws.close();
   });
 });
