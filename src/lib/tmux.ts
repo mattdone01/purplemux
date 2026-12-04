@@ -514,7 +514,8 @@ export const killSessionOnHost = async (host: string | null, name: string, opts:
 export const killSession = async (name: string, opts: IKillSessionOptions = {}): Promise<IReapResult | null> => {
   const host = await sessionHostOf(name);
   if (host) return killRemoteSession(host, name, opts);
-  const alive = await hasSession(name);
+  // An unknown presence throws (RemoteHostError): the close is refused and the tab kept, never read as gone.
+  const alive = await hasSessionOrUnreachable(name);
   if (!alive && !opts.tabId) return null;
 
   log.debug(`killSession start: ${name} (session ${alive ? 'alive' : 'gone'})`);
@@ -548,7 +549,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 5; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGTERM): ${name}`);
       return reap;
     }
@@ -572,7 +573,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 3; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGKILL): ${name}`);
       return reap;
     }
@@ -601,6 +602,11 @@ export const resolveExistingDir = async (preferred?: string): Promise<string> =>
   }
 };
 
+/**
+ * false: the session is absent, or its presence is unknown (an agent side or a host that did not answer). It is "not
+ * usable now", never proof of absence: a site that creates, revives, reaps or confirms a reap reads `sessionPresence` or
+ * `hasSessionOrUnreachable` (S5d r1 gate; tests/unit/lib/has-session-sites.test.ts lists the plain readers).
+ */
 export const hasSession = async (name: string): Promise<boolean> => {
   try {
     await runTmux(name, ['has-session', '-t', name]);
@@ -649,7 +655,8 @@ export const sessionPresence = async (name: string): Promise<TSessionPresence> =
 export const hasSessionOrUnreachable = async (name: string): Promise<boolean> => {
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
-    const host = (await sessionHostOf(name)) ?? 'unknown';
+    const host = await sessionHostOf(name);
+    if (!host) throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host`);
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';

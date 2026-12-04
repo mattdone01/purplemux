@@ -1,6 +1,6 @@
 import { withOrchestrationMappingsRead } from '@/lib/orchestration-mapping-lock';
 import { readLayoutFile, resolveLayoutFile, collectAllTabs } from '@/lib/layout-store';
-import { hasSession, createSession, getPaneCurrentCommand, getSessionPanePid } from '@/lib/tmux';
+import { sessionPresence, createSession, getPaneCurrentCommand, getSessionPanePid } from '@/lib/tmux';
 import { getWorkspaces } from '@/lib/workspace-store';
 import { getProviderByPanelType, getProviderByProcessName } from '@/lib/providers';
 import type { IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
@@ -136,12 +136,21 @@ export const executeAutoResume = async (targets: IAutoResumeTarget[]): Promise<v
 const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<void> => {
   // Phase 1: Sequential session creation — first createSession cold-starts tmux server, so avoid race
   let hasNewSession = false;
+  const ready: IAutoResumeTarget[] = [];
   for (const target of targets) {
-    if (!(await hasSession(target.tmuxSession))) {
+    const presence = await sessionPresence(target.tmuxSession);
+    // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
+    // resume keys into a pane this pass cannot see (S5d r1 gate).
+    if (presence === 'unknown') {
+      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
+      continue;
+    }
+    if (presence === 'absent') {
       log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
       await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
       hasNewSession = true;
     }
+    ready.push(target);
   }
 
   // Phase 2: Wait for shell initialization if new sessions were created (once)
@@ -150,7 +159,7 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<vo
   }
 
   // Phase 3: Send resume commands in parallel
-  await Promise.allSettled(targets.map((target) => sendResumeKeys(target)));
+  await Promise.allSettled(ready.map((target) => sendResumeKeys(target)));
 };
 
 const g = globalThis as unknown as { __ptLocalAutoResume?: Promise<void> };

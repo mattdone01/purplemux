@@ -27,7 +27,9 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('@/lib/tmux', () => ({
   ...tmux,
-  hasSessionOrUnreachable: vi.fn(async () => true),
+  // The local revive and the pre-kill read: the session is gone after the reap, so the revive creates it.
+  hasSessionOrUnreachable: vi.fn(async () => false),
+  sessionPresence: vi.fn(async () => 'absent'),
   listSessions: vi.fn(async () => []),
   resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
   sendKeys: vi.fn(async () => {}),

@@ -13,6 +13,8 @@ const tmux = vi.hoisted(() => ({
   killSession: vi.fn(),
   assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}),
   listSessions: vi.fn(async (): Promise<string[]> => []),
+  createSession: vi.fn(async () => {}),
+  hasSessionOrUnreachable: vi.fn(async (_name: string) => true),
 }));
 
 vi.mock('@/lib/logger', () => {
@@ -24,8 +26,9 @@ vi.mock('os', async (importOriginal) => {
   return { ...actual, default: { ...actual, homedir: () => mockHome.value }, homedir: () => mockHome.value };
 });
 vi.mock('@/lib/tmux', () => ({
-  createSession: vi.fn(async () => {}),
+  createSession: tmux.createSession,
   hasSession: vi.fn(async () => true),
+  hasSessionOrUnreachable: tmux.hasSessionOrUnreachable,
   killSession: tmux.killSession,
   assertRemoteHostsAnswer: tmux.assertRemoteHostsAnswer,
   listSessions: tmux.listSessions,
@@ -436,6 +439,43 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
       } finally {
         off();
       }
+    });
+  });
+
+  describe('a local session whose presence is unknown (S5d r1 gate, part 2)', () => {
+    const agentSideSilent = async (session: string) =>
+      new (await import('@/lib/remote-host')).RemoteHostError('unknown', `the agent side did not answer; ${session} may still run on this host`);
+    const tabIds = async () => {
+      const store = await import('@/lib/layout-store');
+      const saved = await store.readLayoutFile(store.resolveLayoutFile(WS));
+      return saved ? store.collectAllTabs(saved.root).map((t) => t.id) : [];
+    };
+
+    it('closeTab refuses the close and keeps the tab when the kill cannot tell the session is gone', async () => {
+      tmux.killSession.mockRejectedValueOnce(await agentSideSilent('s-a2'));
+      const store = await import('@/lib/layout-store');
+      const { RemoteHostError } = await import('@/lib/remote-host');
+      await expect(store.closeTab(WS, 'pane-a', 'tab-a2')).rejects.toBeInstanceOf(RemoteHostError);
+      expect(await tabIds()).toContain('tab-a2');
+    });
+
+    it('the revive of a local tab throws before any create', async () => {
+      tmux.hasSessionOrUnreachable.mockRejectedValueOnce(await agentSideSilent('s-a1'));
+      const store = await import('@/lib/layout-store');
+      const { RemoteHostError } = await import('@/lib/remote-host');
+      await expect(store.restartTabSessionUnguarded(WS, 'pane-a', 'tab-a1')).rejects.toBeInstanceOf(RemoteHostError);
+      expect(tmux.hasSessionOrUnreachable).toHaveBeenCalledWith('s-a1');
+      expect(tmux.createSession).not.toHaveBeenCalled();
+    });
+
+    it('the revive of a local tab that tmux says is gone creates it, and one that is present does not', async () => {
+      const store = await import('@/lib/layout-store');
+      tmux.hasSessionOrUnreachable.mockResolvedValueOnce(true);
+      expect(await store.restartTabSessionUnguarded(WS, 'pane-a', 'tab-a1')).toEqual({ found: true, cwdLost: false });
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      tmux.hasSessionOrUnreachable.mockResolvedValueOnce(false);
+      expect((await store.restartTabSessionUnguarded(WS, 'pane-a', 'tab-a1')).found).toBe(true);
+      expect(tmux.createSession).toHaveBeenCalledTimes(1);
     });
   });
 });
