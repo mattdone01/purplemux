@@ -136,7 +136,7 @@ export const buildNudgeMessage = (
     case 'inactive':
       return `${NUDGE_PREFIX} ${who} is INACTIVE (agent process gone). Respawn the tab or mark its task blocked.${detail ? ` ${detail}` : ''}`;
     case 'stuck':
-      return `${NUDGE_PREFIX} ${who} has been busy with no activity for a long time — possibly stalled. ${capture} — decide: keep waiting, interrupt and re-prompt, or respawn.`;
+      return `${NUDGE_PREFIX} ${who} has been busy with no activity for a long time — possibly stalled.${detail ? ` ${detail}` : ''} ${capture} — decide: keep waiting, interrupt and re-prompt, or respawn.`;
     // Liveness nudges come from registered probes/pids, not tab state. The tab
     // can look perfectly healthy while its background work is dead — that
     // exact gap once cost 7 silent hours.

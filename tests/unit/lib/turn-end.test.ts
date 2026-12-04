@@ -13,7 +13,7 @@ import {
   readTurnEnd,
 } from '@/lib/turn-end';
 
-const input = (tail: string | null | undefined, open = 0, jobs = 0, transcript = true, watches = 0) => ({
+const input = (tail: string | null | undefined, open: number | null = 0, jobs = 0, transcript = true, watches = 0) => ({
   tail,
   transcript,
   openBackgroundTasks: open,
@@ -197,6 +197,15 @@ describe('classifyTurnEnd', () => {
 
   it('is ready-for-review with no marker and nothing open', () => {
     expect(classifyTurnEnd(input('All good.'))).toEqual({ kind: 'ready-for-review', transcript: true });
+  });
+
+  // later_turn_end_unknown_tasks: a background count that could not be read is never "nothing open".
+  it('is waiting with no marker and a background count that could not be read, never ready-for-review', () => {
+    expect(classifyTurnEnd(input('All good.', null))).toEqual({ kind: 'waiting', openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 });
+  });
+
+  it('lets a marker win over a background count that could not be read', () => {
+    expect(classifyTurnEnd(input('DONE: x', null))).toEqual({ kind: 'turn-marker', lines: ['DONE: x'] });
   });
 
   it('marks the no-transcript fallback', () => {
