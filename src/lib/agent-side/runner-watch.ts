@@ -29,8 +29,8 @@ interface IEntry {
   armed: boolean;
 }
 
-/** Codes that mean the runner went away, not that the path refused: the watch waits for the next runner. */
-const TRANSPORT_CODES = new Set(['ERUNNERLOST', 'ERUNNERDOWN']);
+/** After a full queue (`busy`, nothing sent), the arm is tried again this much later on the same runner. */
+export const WATCH_BUSY_RETRY_MS = 1_000;
 
 const codedError = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
@@ -145,40 +145,58 @@ export class RunnerWatchRegistry {
     entry.armed = false;
     this.byW.set(w, entry);
     const current = () => this.entries.get(entry.key) === entry && entry.w === w && entry.connection === connection;
-    connection.armWatch(w, entry.request).then(() => {
-      if (!current()) return;
-      entry.armed = true;
-      // One fire per arm: a first arm settles ready (the caller reads then); a re-arm calls onChange once.
-      for (const subscriber of [...entry.subscribers]) {
-        if (subscriber.settle) {
-          const { resolve } = subscriber.settle;
-          subscriber.settle = null;
-          resolve();
-        } else if (entry.subscribers.has(subscriber)) {
-          call(subscriber.handlers.onChange);
+    // The connection classifies the end of the arm by its own state and timer, never by a code the runner sent
+    // (#153 r1 F4), and says `armed` in the same read as the ok answer (F2).
+    connection.armWatch(w, entry.request, {
+      armed: () => {
+        if (!current()) return;
+        entry.armed = true;
+        // One fire per arm: a first arm settles ready (the caller reads then); a re-arm calls onChange once.
+        for (const subscriber of [...entry.subscribers]) {
+          if (subscriber.settle) {
+            const { resolve } = subscriber.settle;
+            subscriber.settle = null;
+            resolve();
+          } else if (entry.subscribers.has(subscriber)) {
+            call(subscriber.handlers.onChange);
+          }
         }
-      }
-    }, (error: NodeJS.ErrnoException) => {
-      if (!current()) return;
-      if (TRANSPORT_CODES.has(String(error?.code))) {
-        // The runner went away: the next one arms it.
-        this.forget(entry);
-        return;
-      }
-      if (error?.code === 'ETIMEDOUT') {
-        // No answer in time: the connection ends this arm (an unwatch), and a new one starts on the same runner.
+      },
+      failed: (why) => {
+        if (!current()) return;
+        if (why === 'lost') {
+          // The runner went away: the next one arms it.
+          this.forget(entry);
+          return;
+        }
         this.byW.delete(w);
-        if (connection.isOpen && this.connection === connection) this.arm(entry, connection);
-        else this.forget(entry);
-        return;
-      }
-      // The path refused (ENOENT, EACCES, ELIMIT, ...): a first arm rejects ready; an armed watch is lost.
-      this.drop(entry);
-      for (const subscriber of entry.subscribers) {
-        if (subscriber.settle) subscriber.settle.reject(error);
-        else call(subscriber.handlers.onLost);
-        subscriber.settle = null;
-      }
+        if (!(connection.isOpen && this.connection === connection)) {
+          this.forget(entry);
+          return;
+        }
+        // No answer in time (the connection ended that arm with an unwatch): a new arm now. A full queue sent nothing:
+        // a new arm a little later. Neither is a refusal.
+        if (why === 'timeout') {
+          this.arm(entry, connection);
+          return;
+        }
+        entry.w = 0;
+        setTimeout(() => {
+          if (this.entries.get(entry.key) === entry && entry.w === 0 && entry.connection === connection && connection.isOpen) {
+            this.arm(entry, connection);
+          }
+        }, WATCH_BUSY_RETRY_MS);
+      },
+      refused: (error) => {
+        if (!current()) return;
+        // The path refused (ENOENT, EACCES, ELIMIT, ...): a first arm rejects ready; an armed watch is lost.
+        this.drop(entry);
+        for (const subscriber of entry.subscribers) {
+          if (subscriber.settle) subscriber.settle.reject(error);
+          else call(subscriber.handlers.onLost);
+          subscriber.settle = null;
+        }
+      },
     });
   }
 

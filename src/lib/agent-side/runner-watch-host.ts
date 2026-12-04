@@ -11,7 +11,12 @@ interface IHeldWatch {
   armed: boolean;
   /** An event came since the last tick. */
   changed: boolean;
+  /** The side ended the watch before its ok answer: the answer is an error, not an ok (#153 r1 F5). */
+  lostArming: boolean;
 }
+
+/** The answer to a watch the side ended while it armed. */
+export const WATCH_LOST_ARMING_CODE = 'EWATCHLOST';
 
 export class RunnerWatchHost {
   private readonly watches = new Map<number, IHeldWatch>();
@@ -29,10 +34,17 @@ export class RunnerWatchHost {
     return this.watches.size;
   }
 
-  /** Arms `request.w`; settles when its answer is sent. A `w` the server already uses breaks the protocol. */
-  async watch(request: IWatchWire): Promise<void> {
+  /**
+   * Arms `request.w`; the promise settles when its answer is sent. A `w` the server already uses breaks the protocol:
+   * that throws here, synchronously, so the session ends (#153 r1 F3).
+   */
+  watch(request: IWatchWire): Promise<void> {
+    if (this.watches.has(request.w)) throw new ProtocolError(`watch ${request.w} is already in use`);
+    return this.arm(request);
+  }
+
+  private async arm(request: IWatchWire): Promise<void> {
     const { id, w } = request;
-    if (this.watches.has(w)) throw new ProtocolError(`watch ${w} is already in use`);
     if (this.watches.size >= MAX_WATCHES) {
       this.send({ t: 'res', id, ok: false, err: { message: `the runner holds ${MAX_WATCHES} watches`, code: 'ELIMIT' } });
       return;
@@ -40,6 +52,7 @@ export class RunnerWatchHost {
     const held: IHeldWatch = {
       armed: false,
       changed: false,
+      lostArming: false,
       handle: this.side.watch(
         { path: request.path, kind: request.kind, ...(request.name === undefined ? {} : { name: request.name }) },
         {
@@ -52,6 +65,7 @@ export class RunnerWatchHost {
             if (this.watches.get(w) !== held) return;
             this.watches.delete(w);
             if (held.armed) this.send({ t: 'lost', w });
+            else held.lostArming = true;
           },
         },
       ),
@@ -64,8 +78,14 @@ export class RunnerWatchHost {
       this.send({ t: 'res', id, ok: false, err: this.wireErrorOf(error) });
       return;
     }
+    if (held.lostArming) {
+      // The side ended it while it armed: no watch is held, so the answer is an error.
+      held.handle.close();
+      this.send({ t: 'res', id, ok: false, err: { message: 'the watch ended while it armed', code: WATCH_LOST_ARMING_CODE } });
+      return;
+    }
     if (this.watches.get(w) !== held) {
-      // Ended (an unwatch, or lost) while it armed: the server reads nothing from this answer.
+      // Ended by an unwatch while it armed: the server reads nothing from this answer.
       held.handle.close();
       this.send({ t: 'res', id, ok: true });
       return;

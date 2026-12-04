@@ -1,14 +1,16 @@
 import { EventEmitter } from 'events';
 import fs from 'fs';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { encodeFrame, FrameReader, MAX_WATCHES, ProtocolError, type IWatchWire } from '@/lib/agent-side/protocol';
-import { startRunner } from '@/lib/agent-side/runner';
+import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RunnerAgentSide, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
-import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
+import { RunnerWatchHost, WATCH_LOST_ARMING_CODE } from '@/lib/agent-side/runner-watch-host';
+import { WATCH_BUSY_RETRY_MS } from '@/lib/agent-side/runner-watch';
 import type { IAgentSide, IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
 
 // S5c-3: watches through the runner (S5 Q2 ruling (a)). The runner sends content-free events, one pending bit per watch
@@ -83,7 +85,7 @@ describe('the server side of a runner watch (a fake runner)', () => {
     expect(onChange.mock.calls.every((args) => args.length === 0)).toBe(true);
   });
 
-  it('accepts an event in the same chunk as the ok answer: the arm\'s own read covers it', async () => {
+  it('accepts an event in the same chunk as the ok answer, and delivers it (one armed state, r1 F2)', async () => {
     const { side, socket, logs } = fakeRunner();
     const onChange = vi.fn();
     const watch = side.watch(FILE, { onChange });
@@ -92,8 +94,9 @@ describe('the server side of a runner watch (a fake runner)', () => {
     socket.emit('data', Buffer.concat([encodeFrame({ t: 'res', id: request.id, ok: true }), encodeFrame({ t: 'chg', w: request.w })]));
     await watch.ready;
     expect(dropReason(logs)).toBeUndefined();
-    socket.feed({ t: 'chg', w: request.w });
     expect(onChange).toHaveBeenCalledTimes(1);
+    socket.feed({ t: 'chg', w: request.w });
+    expect(onChange).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -312,6 +315,100 @@ describe('the server side of a runner watch (a fake runner)', () => {
     expect(socket.destroyed).toBe(false);
   });
 
+  it('r1 F1: an unwatch with no answer in time keeps the id closing: an honest event later does not drop the runner', async () => {
+    const { side, socket, logs } = fakeRunner(undefined, { fileAnswerMs: 30 });
+    const watch = side.watch(FILE, { onChange: vi.fn() });
+    await turn();
+    const [request] = socket.requests('watch');
+    socket.feed({ t: 'res', id: request.id, ok: true });
+    await watch.ready;
+    watch.close();
+    const [unwatch] = socket.requests('unwatch');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    socket.feed({ t: 'chg', w: request.w });
+    socket.feed({ t: 'lost', w: request.w });
+    expect(dropReason(logs)).toBeUndefined();
+    // The late answer ends it: after that, an event for the id is a lie.
+    socket.feed({ t: 'res', id: unwatch.id, ok: true });
+    socket.feed({ t: 'chg', w: request.w });
+    expect(dropReason(logs)).toBe(`watch ${request.w} is not armed`);
+  });
+
+  it('r1 F1: an arm and its unwatch, both past their deadline: the late events are ignored', async () => {
+    const { side, socket, logs } = fakeRunner(undefined, { fileAnswerMs: 30 });
+    const watch = side.watch(FILE, { onChange: vi.fn() });
+    await turn();
+    const [late] = socket.requests('watch');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(socket.requests('unwatch').map((frame) => frame.w)).toContain(late.w);
+    socket.feed({ t: 'res', id: late.id, ok: true });
+    socket.feed({ t: 'chg', w: late.w });
+    expect(dropReason(logs)).toBeUndefined();
+    watch.close();
+  });
+
+  it('r1 F2: a lost in the same read as the ok answer reaches onLost, and the next watch is a new runner watch', async () => {
+    const { side, socket } = fakeRunner();
+    const handlers = { onChange: vi.fn(), onLost: vi.fn() };
+    const watch = side.watch(FILE, handlers);
+    await turn();
+    const [request] = socket.requests('watch');
+    socket.emit('data', Buffer.concat([encodeFrame({ t: 'res', id: request.id, ok: true }), encodeFrame({ t: 'lost', w: request.w })]));
+    await watch.ready;
+    expect(handlers.onLost).toHaveBeenCalledTimes(1);
+    const second = side.watch(FILE, { onChange: vi.fn() });
+    await turn();
+    expect(socket.requests('watch')).toHaveLength(2);
+    second.close();
+  });
+
+  it.each(['ERUNNERLOST', 'ERUNNERDOWN', 'ETIMEDOUT', 'EAGAIN'])(
+    'r1 F4: a %s the runner sends is its refusal: ready rejects, and nothing arms again',
+    async (code) => {
+      const { side, socket } = fakeRunner();
+      const watch = side.watch(FILE, { onChange: vi.fn() });
+      await turn();
+      const [request] = socket.requests('watch');
+      socket.feed({ t: 'res', id: request.id, ok: false, err: { message: 'from the runner', code } });
+      await expect(watch.ready).rejects.toMatchObject({ code });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(socket.requests('watch')).toHaveLength(1);
+    },
+  );
+
+  it('r1 F4: a full queue (this server\'s EAGAIN) is not a refusal: the arm is tried again later', async () => {
+    const { side, socket, connection } = fakeRunner();
+    const calls: Promise<unknown>[] = [];
+    // 64 in flight and the queue full.
+    for (let i = 0; i < 64 + 4096; i += 1) {
+      const call = connection.exec({ file: 'x', args: [], timeoutMs: 60_000, maxBuffer: 16, encoding: 'buffer' });
+      call.catch(() => {});
+      calls.push(call);
+    }
+    const settled = vi.fn();
+    const watch = side.watch(FILE, { onChange: vi.fn() });
+    void watch.ready.then(settled, settled);
+    await turn();
+    expect(socket.requests('watch')).toEqual([]);
+    // Answer every exec as it goes out, so the queue empties.
+    const answered = new Set<unknown>();
+    while (connection.inFlight > 0) {
+      for (const frame of socket.requests('exec')) {
+        if (answered.has(frame.id)) continue;
+        answered.add(frame.id);
+        socket.feed({ t: 'res', id: frame.id, ok: true });
+      }
+    }
+    expect(answered.size).toBe(64 + 4096);
+    await new Promise((resolve) => setTimeout(resolve, WATCH_BUSY_RETRY_MS + 100));
+    expect(settled).not.toHaveBeenCalled();
+    const [request] = socket.requests('watch');
+    expect(request).toBeDefined();
+    socket.feed({ t: 'res', id: request.id, ok: true });
+    await watch.ready;
+    watch.close();
+  }, 10_000);
+
   it('output or a value for a watch call is a lie', async () => {
     const { side, socket, logs } = fakeRunner();
     side.watch(FILE, { onChange: () => {} });
@@ -418,6 +515,38 @@ describe('the runner side of a watch', () => {
     expect(sent.at(-1)).toEqual({ t: 'res', id: 2, ok: true });
   });
 
+  it('r1 F5: a watch the side ends while it arms is answered with an error, never an ok', async () => {
+    const { side, made } = handSide();
+    const sent: Record<string, unknown>[] = [];
+    const host = new RunnerWatchHost(side, (message) => sent.push(message as Record<string, unknown>), wireError);
+    const answered = host.watch(watchWire(1, 7));
+    made[0].handlers.onLost?.();
+    made[0].arm();
+    await answered;
+    expect(sent).toEqual([{ t: 'res', id: 1, ok: false, err: { message: 'the watch ended while it armed', code: WATCH_LOST_ARMING_CODE } }]);
+    expect(made[0].closed).toBe(true);
+    expect(host.size).toBe(0);
+  });
+
+  it('r1 F3: a watch id in use ends the runner session at once, while the first still arms', async () => {
+    const { side } = handSide();
+    const socketPath = `\0pmux-s5c3-dup-${process.pid}`;
+    const accepted = new Promise<net.Socket>((resolve) => {
+      const listener = net.createServer((socket) => resolve(socket));
+      listener.listen(socketPath);
+      cleanups.push(() => listener.close());
+    });
+    const runnerEnd = net.createConnection(socketPath);
+    const serverEnd = await accepted;
+    cleanups.push(() => { serverEnd.destroy(); runnerEnd.destroy(); });
+    const logs: TLogLine[] = [];
+    const session = runRunnerSession(runnerEnd, { log: (event, fields) => logs.push([event, fields]), side });
+    serverEnd.write(encodeFrame(watchWire(1, 7)));
+    serverEnd.write(encodeFrame(watchWire(2, 7)));
+    await session;
+    expect(logs).toEqual([['runner-protocol-error', { reason: 'watch 7 is already in use' }]]);
+  });
+
   it('refuses past the cap with ELIMIT, and a watch id in use breaks the protocol', async () => {
     const { side, made } = handSide();
     const sent: Record<string, unknown>[] = [];
@@ -426,7 +555,7 @@ describe('the runner side of a watch', () => {
     await host.watch(watchWire(MAX_WATCHES + 1, MAX_WATCHES + 1));
     expect(sent).toEqual([{ t: 'res', id: MAX_WATCHES + 1, ok: false, err: { message: `the runner holds ${MAX_WATCHES} watches`, code: 'ELIMIT' } }]);
     expect(made).toHaveLength(MAX_WATCHES);
-    await expect(host.watch(watchWire(9_999, 1))).rejects.toBeInstanceOf(ProtocolError);
+    expect(() => host.watch(watchWire(9_999, 1))).toThrow(ProtocolError);
     host.closeAll();
     expect(made.every((entry) => entry.closed)).toBe(true);
   });
