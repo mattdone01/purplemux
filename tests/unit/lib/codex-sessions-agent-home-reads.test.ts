@@ -258,7 +258,7 @@ describe('the codex session detection (detectActiveSession)', () => {
 });
 
 describe('the codex session watch (watchSessionsDir) over an unreadable store', () => {
-  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] }); });
   afterEach(() => { vi.useRealTimers(); });
 
   /** Runs one poll and waits for the detection it starts. */
@@ -312,6 +312,55 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     vi.mocked(readChildPids).mockImplementationOnce(async () => { await held; return []; });
     return release;
   };
+
+  /** A resumed codex whose day folders could not be listed at the watch's first poll. */
+  const watchUnread = async () => {
+    vi.setSystemTime(NOW);
+    const file = await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    proc.children = [200];
+    proc.args.set(200, `codex resume ${OLD}`);
+    const list = await failOn('list', () => true, 'EIO');
+    const { watchSessionsDir } = await detection();
+    const seen: { sessionId: string | null; jsonlPath: string | null; unread?: string }[] = [];
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info); }, { skipInitial: true, tmuxSession: 'pt-x' });
+    await poll(() => expect(seen).toEqual([expect.objectContaining({ sessionId: OLD, jsonlPath: null, unread: 'EIO' })]));
+    return { file, list, seen, watcher };
+  };
+
+  it('a rollout that could not be read is looked up again at each poll, and reported once it reads (#197 r1 (2))', async () => {
+    const { file, list, seen, watcher } = await watchUnread();
+    const before = list.mock.calls.length;
+    await poll(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    await settle();
+    expect(seen).toHaveLength(1);
+    list.mockRestore();
+    await poll(() => expect(seen).toHaveLength(2));
+    expect(seen[1]).toMatchObject({ status: 'running', sessionId: OLD, jsonlPath: file, pid: 200 });
+    expect(seen[1].unread).toBeUndefined();
+    const after = vi.spyOn(await sideFiles(), 'list');
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(after).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(2);
+    watcher.stop();
+  });
+
+  it('a late lookup of an unread rollout never follows the session a hook reported meanwhile', async () => {
+    const { list, seen, watcher } = await watchUnread();
+    list.mockRestore();
+    const files = await sideFiles();
+    const real = files.list.bind(files);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const slow = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    await poll(() => expect(slow).toHaveBeenCalled());
+    const { codexHookEvents } = await import('@/lib/providers/codex/hook-events');
+    codexHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: NEW, jsonlPath: rollout(NEW), pid: null, startedAt: null, cwd: CWD });
+    release();
+    await settle();
+    expect(seen.map((info) => info.sessionId)).toEqual([OLD, NEW]);
+    watcher.stop();
+  });
 
   it('a process state that could not be read is no end; the end is reported once the state is known', async () => {
     const { watcher, seen } = await watchRunning();

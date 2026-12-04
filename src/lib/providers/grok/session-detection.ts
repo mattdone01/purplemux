@@ -162,22 +162,30 @@ export const watchSessions = (
   let currentSessionId: string | null = null;
   // The grok this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
   let endUnreported = false;
+  // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
+  let unreadInfo: ISessionInfo | null = null;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
     if (info.pid) currentPid = info.pid;
     if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
+    unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
   };
 
   // A hook lands before the transcript file exists, so the id it carries is
   // resolved to a path here rather than trusted to be complete.
   const handleSessionInfo = async (tmuxSession: string, info: ISessionInfo) => {
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
-    const jsonlPath = info.jsonlPath
-      ?? (info.sessionId ? await resolveGrokJsonlPath(info.sessionId) : null);
+    let resolved: ISessionInfo = info;
+    if (!info.jsonlPath && info.sessionId) {
+      try {
+        resolved = { ...info, jsonlPath: (await findGrokSessionByIdOrFail(info.sessionId))?.jsonlPath ?? null };
+      } catch (error) {
+        resolved = { ...info, unread: failureCode(error) };
+      }
+    }
     if (stopped) return;
-    const resolved: ISessionInfo = { ...info, jsonlPath };
     rememberInfo(resolved);
     onChange(resolved);
   };
@@ -206,6 +214,17 @@ export const watchSessions = (
       if (stopped) return;
       // A later poll or a hook reported the end, or the next session, while this detection ran.
       if (!endUnreported && !info.sessionId) return;
+      rememberInfo(info);
+      onChange(info);
+      return;
+    }
+    const unread = unreadInfo;
+    if (unread?.sessionId) {
+      const ref = await findGrokSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
+      // Still unread, or a hook or another poll answered meanwhile.
+      if (stopped || ref === 'unread' || unreadInfo !== unread) return;
+      const info: ISessionInfo = { ...unread, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
+      delete info.unread;
       rememberInfo(info);
       onChange(info);
       return;

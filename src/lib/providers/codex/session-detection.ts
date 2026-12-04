@@ -348,6 +348,8 @@ export const watchSessionsDir = (
   let currentJsonlPath: string | null = null;
   // The codex this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
   let endUnreported = false;
+  // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
+  let unreadInfo: ISessionInfo | null = null;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
@@ -355,6 +357,7 @@ export const watchSessionsDir = (
     if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
     currentJsonlPath = info.jsonlPath;
+    unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
   };
 
   const hasNewSessionInfo = (info: ISessionInfo): boolean =>
@@ -390,6 +393,18 @@ export const watchSessionsDir = (
       if (stopped) return;
       // A later poll or a hook reported the end, or the next session, while this detection ran.
       if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
+      rememberInfo(info);
+      onChange(info);
+      return;
+    }
+
+    const unread = unreadInfo;
+    if (unread?.sessionId) {
+      const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
+      // Still unread, or a hook or another poll answered meanwhile.
+      if (stopped || meta === 'unread' || unreadInfo !== unread) return;
+      const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
+      delete info.unread;
       rememberInfo(info);
       onChange(info);
       return;

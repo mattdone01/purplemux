@@ -1278,6 +1278,9 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     if (jsonlPath) {
       conn.currentJsonlPath = jsonlPath;
       await subscribeAndUpdateSummary(ws, jsonlPath, effectiveSessionId, conn.sessionName, provider);
+    } else if (sessionInfo.unread !== undefined) {
+      // The transcript of a running session could not be looked up (#197 r1 (2)): unknown, never an empty one.
+      sendJson(ws, readFailedMessage(sessionInfo.unread));
     } else {
       sendEmptyInit(ws, effectiveSessionId);
     }
@@ -1335,6 +1338,12 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       if (newInfo.status === 'running' && !newInfo.jsonlPath) {
         if (newInfo.sessionId) {
           await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
+        }
+        if (newInfo.unread !== undefined) {
+          // The session's transcript could not be read at this poll (#197 r1 (2)): a client keeps the one it follows, one
+          // that follows none is told, and the watch looks again at each poll.
+          for (const c of wsConns) if (!c.currentJsonlPath) sendJson(c.ws, readFailedMessage(newInfo.unread));
+          return;
         }
         for (const c of wsConns) {
           if (c.currentJsonlPath) {
