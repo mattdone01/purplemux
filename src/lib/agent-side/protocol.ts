@@ -1,8 +1,8 @@
 import os from 'os';
 import path from 'path';
-import { fileRequestError, isAgentPath, type TFileCall } from '@/lib/agent-side/file-grammar';
+import { fileRequestError, isAgentPath, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
-import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE } from '@/lib/agent-side/types';
+import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -48,6 +48,15 @@ export const MAX_EXEC_BUFFER = 64 * 1024 * 1024;
 export const MAX_EXEC_TIMEOUT_MS = 60 * 60 * 1000;
 // The file-call bounds and grammar are shared with the local side (S5c-2 review r1 (3)).
 export { FILE_CALLS, isAgentPath, MAX_FILE_BYTES, MAX_LINK_TARGET, MAX_RULE_PATHS, type TFileCall } from '@/lib/agent-side/file-grammar';
+/**
+ * The most bytes of writes (and confined creates) in flight to the runner at one time: sent and not yet answered
+ * (review #146 r1 gate). The runner buffers a write whole before it runs it, so without a total, 64 writes of 64 MiB
+ * hold 4 GiB. Two of the largest writes fit, so one large write never waits for a small one to end. The server queues a
+ * write past the total; the runner refuses one that the server sends past it anyway (AGENT_UPLOAD_BUDGET_FULL).
+ */
+export const MAX_UPLOAD_BYTES_IN_FLIGHT = 2 * MAX_FILE_BYTES;
+/** The code of the runner's refusal of a write past MAX_UPLOAD_BYTES_IN_FLIGHT: that write only, never the connection. */
+export const AGENT_UPLOAD_BUDGET_FULL = 'agent-upload-budget-full';
 /** A file call is answered within this. */
 export const FILE_ANSWER_MS = 30_000;
 /**
@@ -488,7 +497,12 @@ export interface IWireError {
   code?: number | string | null;
   signal?: NodeJS.Signals | null;
   killed?: boolean;
+  /** Set by this server's decoder only, never on the wire: the runner's own code when `code` is AGENT_UNKNOWN_CODE. */
+  runnerCode?: string;
 }
+
+/** The fields of a runner's error that an Error built from it carries besides its message and code. */
+export const runnerCodeOf = (wire: IWireError): { runnerCode?: string } => (wire.runnerCode === undefined ? {} : { runnerCode: wire.runnerCode });
 
 export type TRunnerMessage =
   | { t: 'hello'; v: number }
@@ -510,10 +524,18 @@ export type TRunnerMessage =
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
- * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, and a confined
- * create refused.
+ * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined create
+ * refused, and a write past the runner's total of write bytes in flight.
  */
-export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE]);
+export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_UPLOAD_BUDGET_FULL,
+]);
+
+/**
+ * The shape of a code a newer runner may send that this server does not know: a word of letters, digits, '-' and '_'
+ * that starts with a letter, never a path. A code in no such shape is still a lie.
+ */
+const UNKNOWN_CODE_SHAPE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 /** A `code` the protocol carries. */
 export const isWireErrorCode = (code: unknown): code is number | string =>
@@ -524,11 +546,13 @@ const checkWireError = (value: unknown): IWireError => {
   exactKeys(value, ['message'], ['code', 'signal', 'killed']);
   if (!isString(value.message) || value.message.length > MAX_ERROR_MESSAGE) throw new ProtocolError('bad err.message');
   const { code, signal, killed } = value;
-  if (code !== undefined && code !== null && !isWireErrorCode(code)) {
-    throw new ProtocolError('bad err.code');
-  }
+  const known = code === undefined || code === null || isWireErrorCode(code);
+  if (!known && !(isString(code) && UNKNOWN_CODE_SHAPE.test(code))) throw new ProtocolError('bad err.code');
   if (signal !== undefined && signal !== null && !isSignalName(signal)) throw new ProtocolError('bad err.signal');
   if (killed !== undefined && !isBool(killed)) throw new ProtocolError('bad err.killed');
+  // A code a newer runner knows and this server does not (later_wire_code_skew): the call fails with a generic error
+  // that carries the runner's code, and the connection stays.
+  if (!known) return { ...(value as unknown as IWireError), code: AGENT_UNKNOWN_CODE, runnerCode: code as string };
   return value as unknown as IWireError;
 };
 

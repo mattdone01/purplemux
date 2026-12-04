@@ -18,6 +18,8 @@ const SRC = path.join(ROOT, 'src');
 /** The files that may hold a /proc path, each with its reason. */
 const ALLOWED: Record<string, string> = {
   'src/lib/agent-side/local-proc.ts': 'the local side\'s process reads: the only reader',
+  'src/lib/agent-side/runner-tmux-view.ts':
+    'the runner\'s start guard (S8a-4 r1): it runs in the runner, as the agents\' uid, before its first dial and before any agent side exists',
   'src/lib/job-file-policy.ts': '`/proc` as a denied folder of a job file: no read',
 };
 

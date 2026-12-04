@@ -15,6 +15,8 @@ import { runnerGateUid, socketFd, startRunnerServer, startServiceUserRunnerServe
 const ROOT = path.resolve(__dirname, '../../..');
 const UID = process.getuid?.() ?? 0;
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 's5c-gate-'));
+// The socket's folder must be a 0755 folder of the server (S8a-4, runner-socket.ts): mkdtemp makes it 0700.
+fs.chmodSync(scratch, 0o755);
 let peercred: TPeerCredFn | null = null;
 let addonFile = '';
 
