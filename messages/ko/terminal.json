@@ -23,6 +23,8 @@
   "resumeFailed": "세션을 재개할 수 없습니다",
   "agentSwitchReadFailed": "에이전트 세션을 읽을 수 없어 에이전트를 다시 시작하지 않았습니다.",
   "claudeNotStartedAgain": "Claude가 종료되었지만 다시 시작되지 않았습니다.",
+  "codexNotStartedAgain": "Codex가 종료되었지만 다시 시작되지 않았습니다.",
+  "codexNotStartedAgainIn": "{tab}에서 Codex가 종료되었지만 다시 시작되지 않았습니다.",
   "addFailed": "추가 실패",
   "removeFailed": "제거 실패",
   "openNewTab": "새 탭 열기",

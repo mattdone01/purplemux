@@ -24,13 +24,13 @@ class FakeSocket {
 }
 
 type THook = ReturnType<typeof useTerminalWebSocket>;
-const Probe = ({ onHook }: { onHook: (hook: THook) => void }) => {
-  onHook(useTerminalWebSocket());
+const Probe = ({ onHook, onSessionEnded }: { onHook: (hook: THook) => void; onSessionEnded?: (sessionName: string) => void }) => {
+  onHook(useTerminalWebSocket({ onSessionEnded }));
   return null;
 };
-const mount = (): THook => {
+const mount = (onSessionEnded?: (sessionName: string) => void): THook => {
   const seen: THook[] = [];
-  renderToStaticMarkup(<Probe onHook={(hook) => { seen.push(hook); }} />);
+  renderToStaticMarkup(<Probe onHook={(hook) => { seen.push(hook); }} onSessionEnded={onSessionEnded} />);
   return seen[0];
 };
 const connectTo = (hook: THook, session: string): FakeSocket => {
@@ -97,5 +97,20 @@ describe('sendStdin says whether the text was sent', () => {
     socket.closeFromServer(1006);
     expect(hook.sendStdin('later')).toBe(false);
     expect(socket.sent).toEqual([encodeStdin('/exit\r')]);
+  });
+});
+
+describe('a session that ended', () => {
+  it('is named to the panel; the session of a socket that the pane left is not', () => {
+    const ended: string[] = [];
+    const hook = mount((sessionName) => { ended.push(sessionName); });
+    const first = connectTo(hook, 'pt-a');
+    first.open();
+    const second = connectTo(hook, 'pt-b');
+    second.open();
+    first.closeFromServer(1000);
+    expect(ended).toEqual([]);
+    second.closeFromServer(1000);
+    expect(ended).toEqual(['pt-b']);
   });
 });
