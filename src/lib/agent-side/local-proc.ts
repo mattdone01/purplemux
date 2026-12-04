@@ -162,6 +162,9 @@ export const environHasEntry = (raw: Buffer, name: string, value: string): boole
 /** `procFind` reads in parallel batches: a busy host has thousands of processes. */
 const FIND_BATCH = 64;
 
+/** How many passes over a process's threads a children read makes when threads exit during it. */
+const CHILDREN_PASSES = 3;
+
 /** The local reads, on `io`. */
 export const localProcOn = (io: ILocalProcIo) => {
   const statOf = async (base: string): Promise<IStat | 'gone' | null> => {
@@ -180,24 +183,44 @@ export const localProcOn = (io: ILocalProcIo) => {
     }
   };
 
-  const childrenOf = async (base: string): Promise<number[] | null> => {
+  /**
+   * One pass over the threads: each thread's children file, unioned (a child belongs to the thread that forked it).
+   * `retry` when a thread's file could not be read and the thread is no longer listed: it exited, and the kernel moved
+   * its children to a live thread that may already be read (later_children_partial_read). Null when a thread still
+   * listed could not be read, when there is no listing, or past the cap: never a list with a thread left out.
+   */
+  const childrenPass = async (base: string): Promise<number[] | 'retry' | null> => {
     const tasks = await orNull(() => io.readdir(`${base}/task`));
     if (!tasks) return null;
     const found = new Set<number>();
-    let readable = false;
     for (const tid of tasks) {
       if (!/^\d+$/.test(tid)) continue;
       const raw = await orNull(() => io.readFile(`${base}/task/${tid}/children`));
-      if (!raw) continue;
-      readable = true;
+      if (!raw) {
+        const now = await orNull(() => io.readdir(`${base}/task`));
+        return now && !now.includes(tid) ? 'retry' : null;
+      }
       for (const part of raw.toString('utf-8').trim().split(/\s+/)) {
         const child = Number(part);
         if (part && Number.isSafeInteger(child)) found.add(child);
       }
       if (found.size > AGENT_PROC_MAX_CHILDREN) return null;
     }
-    // No children list read: the kernel has none (CONFIG_PROC_CHILDREN off), or the process ended; the caller falls back.
-    return readable ? [...found].sort((a, b) => a - b) : null;
+    return [...found].sort((a, b) => a - b);
+  };
+
+  /**
+   * The process's children: the union of one pass in which every thread was read. A thread that exits during a pass
+   * starts the pass again, at most CHILDREN_PASSES times. A list is a snapshot: a child forked after its thread was
+   * read is not in it, as with any single read. Null is unknown (a kernel with no children file, a thread that cannot be
+   * read, the process gone, threads that keep exiting): the caller falls back (readChildPids: pgrep).
+   */
+  const childrenOf = async (base: string): Promise<number[] | null> => {
+    for (let pass = 0; pass < CHILDREN_PASSES; pass++) {
+      const read = await childrenPass(base);
+      if (read !== 'retry') return read;
+    }
+    return null;
   };
 
   const argvOf = async (base: string): Promise<string[] | null> => {
