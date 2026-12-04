@@ -49,6 +49,11 @@ export interface IAgentExecError extends Error {
   killed?: boolean;
   stdout?: string | Buffer;
   stderr?: string | Buffer;
+  /**
+   * The child exited 0 after the timeout's SIGTERM, so stdout is whole. The call still timed out and is no answer, except
+   * to a caller that accepts a late answer (the login-shell PATH probe, #202 r1 (2)).
+   */
+  exitedZeroAfterTimeout?: boolean;
 }
 
 /** A child with piped stdio that the caller reads as it runs. */

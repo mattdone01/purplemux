@@ -51,6 +51,7 @@ import { acquireLock, releaseLock, registerLockCleanup } from './src/lib/lock';
 import { scanSessions, applyConfig } from './src/lib/tmux';
 import { initWorkspaceStore, getWorkspaces, writeAllWorkspacePrompts } from './src/lib/workspace-store';
 import { initTabTokens } from './src/lib/tab-token';
+import { startLocalTabEnvSweep } from './src/lib/local-tab-env';
 import { initLeases } from './src/lib/lease-sweeper';
 import { startCredentialForkSync } from './src/lib/workspace-home';
 import { autoResumeOnStartup, localAutoResumeDone } from './src/lib/auto-resume';
@@ -423,6 +424,7 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   await applyConfig();
   await initWorkspaceStore();
   await initTabTokens();
+  startLocalTabEnvSweep();
   startCredentialForkSync();
   await autoResumeOnStartup();
   // Hooks spool what they cannot deliver while no server answers; the status

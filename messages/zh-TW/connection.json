@@ -2,6 +2,8 @@
   "connecting": "連線中...",
   "reconnecting": "重新連線中...（{count}/{max}）",
   "lostAttachRunner": "代理執行器無法使用。正在重試...",
+  "lostAttachTmux": "此主機上的 tmux 沒有回應。正在重試...",
+  "lostAttachTmuxMissing": "此主機未安裝 tmux。正在重試...",
   "lostAttachRemote": "遠端主機沒有回應。正在重試...",
   "lostAttachSession": "終端機與工作階段的連線已中斷。正在重試...",
   "lostAttachUnknown": "重新連線中... 原因不明。",
