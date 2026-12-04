@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { findTab } from '@/lib/cli-utils';
@@ -15,6 +14,7 @@ import {
   codexProvider,
 } from '@/lib/providers/codex';
 import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { agentStat } from '@/lib/path-validation';
 import type {
   IAgentLaunchConfig,
   ICodexActiveLaunch,
@@ -134,8 +134,10 @@ const observationBoundaryForResume = async (
   try {
     const session = await findCodexSessionById(resumeSessionId);
     if (!session?.jsonlPath) return null;
-    const stat = await fs.stat(session.jsonlPath);
-    if (!stat.isFile()) return null;
+    // Through the agent side (S5b2-2d). A rollout absent, unreadable or no file leaves no boundary: the model observation
+    // of a resumed launch is then unknown (observation-unavailable), never a model read from before the launch.
+    const stat = await agentStat(session.jsonlPath);
+    if (stat?.kind !== 'file') return null;
     return {
       sessionId: resumeSessionId,
       jsonlPath: session.jsonlPath,

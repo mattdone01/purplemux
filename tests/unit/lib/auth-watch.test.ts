@@ -144,12 +144,45 @@ describe('the AWS SSO cache reader (ADR-0041)', () => {
     await expect(readSsoToken('dev', T0)).rejects.toThrow(/^the SSO cache file is unreadable: (?!ENOENT)\S+/);
   });
 
-  it('an AWS config the agent side refuses is unreadable by its code, not ENOENT', async () => {
+  /** The AWS config moves to `target`, and links, one for each `via` path, lead to it from its own place. */
+  const linkConfig = (target: string, ...via: string[]) => {
     const config = path.join(home, '.aws', 'config');
-    const moved = path.join(home, 'config-elsewhere');
-    fs.renameSync(config, moved);
-    fs.symlinkSync(moved, config);
-    await expect(findSsoProfile('dev')).rejects.toThrow(/^the AWS config is unreadable: (?!ENOENT)\S+/);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(config, target);
+    let to = target;
+    for (const link of [...via, config]) {
+      fs.symlinkSync(to, link);
+      to = link;
+    }
+  };
+
+  it('reads a config that a dotfile manager links inside the home, through a chain of links too', async () => {
+    linkConfig(path.join(home, 'dotfiles', 'aws', 'config'), path.join(home, 'config-link'));
+    expect(await findSsoProfile('dev')).toEqual({ profile: 'dev', cacheKey: sha1('corp'), via: 'sso-session' });
+    expect(await readSsoToken('dev', T0)).toEqual({ state: 'absent' });
+  });
+
+  it('a config link to a target outside the home, or in the server state, is unreadable by its code, not ENOENT', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-aws-outside-'));
+    try {
+      const target = path.join(outside, 'config');
+      linkConfig(target);
+      await expect(findSsoProfile('dev')).rejects.toThrow(/^the AWS config is unreadable: (?!ENOENT)\S+/);
+      const state = path.join(home, '.purplemux', 'aws-config');
+      fs.mkdirSync(path.dirname(state), { recursive: true });
+      fs.copyFileSync(target, state);
+      fs.rmSync(path.join(home, '.aws', 'config'));
+      fs.symlinkSync(state, path.join(home, '.aws', 'config'));
+      await expect(findSsoProfile('dev')).rejects.toThrow(/^the AWS config is unreadable: (?!ENOENT)\S+/);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a config link that leads nowhere is refused as an absent config', async () => {
+    linkConfig(path.join(home, 'gone'));
+    fs.rmSync(path.join(home, 'gone'));
+    await expect(findSsoProfile('dev')).rejects.toThrow(/^the AWS config is unreadable: ENOENT/);
   });
 });
 

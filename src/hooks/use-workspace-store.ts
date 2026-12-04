@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { toast } from 'sonner';
 import { t } from '@/lib/i18n';
+import { isReadFailedBody } from '@/lib/timeline-read-failure';
 import { getVisuallyOrderedWorkspaces } from '@/lib/workspace-order';
 import type { IWorkspace, IWorkspaceGroup, TPanelType } from '@/types/terminal';
 import type { IWorkspaceDeleteRequest } from '@/types/mission-control';
@@ -243,6 +244,8 @@ const useWorkspaceStore = create<IWorkspaceState>((set, get) => ({
       });
       if (!res.ok) {
         const data = await res.json();
+        // The agent check could not be read (S5b2-2d): a sentence, never the contract's word.
+        if (isReadFailedBody(data)) throw new Error(t('toolsRequired', 'preflightFailedDescription'));
         throw new Error(data.error || t('workspace', 'createFailed'));
       }
       const ws: IWorkspace = await res.json();

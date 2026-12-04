@@ -8,6 +8,7 @@ import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { claudeProvider } from '@/lib/providers/claude';
 import { runCodexPreflight, invalidateCodexPreflight } from '@/lib/providers/codex/preflight';
 import { checkGrokLogin, invalidateGrokPreflight, runGrokPreflight } from '@/lib/providers/grok/preflight';
+import { loginFields } from '@/types/preflight';
 import { parseSemanticVersion } from '@/lib/process-utils';
 
 const execFile = promisify(execFileCb);
@@ -183,6 +184,7 @@ export const getRuntimePreflightStatus = async (): Promise<IRuntimePreflightResu
       version: claudeFull.version,
       binaryPath: claudeFull.binaryPath,
       loggedIn: claudeFull.loggedIn,
+      ...(claudeFull.unread ? { unread: claudeFull.unread } : {}),
     },
     codex: {
       installed: codex.installed,
@@ -193,7 +195,7 @@ export const getRuntimePreflightStatus = async (): Promise<IRuntimePreflightResu
       installed: grok.installed,
       version: grok.version,
       binaryPath: grok.binaryPath,
-      loggedIn: grokLoggedIn,
+      ...loginFields(grokLoggedIn),
     },
   };
 };
