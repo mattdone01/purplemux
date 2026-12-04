@@ -2721,10 +2721,11 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
        own close failed). A record without it (an implicit delete, a record from before R2b, a close-deleted record)
        leaves the items to the orphaned line and close-deleted.
     Both owner-chat lines read their count again when they are typed (R2c), so a line that waited for a busy or unheld
-       holder never reports work a close already ended: the orphaned line counts the workspace's open orphaned owner
-       answers, the workspace-deleted line what the delete closed. At 0 the line is not typed (inbox outcome
+       holder does not report work that a close before the paste ended: the orphaned line counts the workspace's open
+       orphaned owner answers, the workspace-deleted line what the delete closed. At 0 the line is not typed (inbox outcome
        "preflight:mission-count-zero") and its step reads "dropped:count-zero"; otherwise the line names the counts of
-       that moment. A workspace listing that cannot be read leaves the line queued for the next attempt.
+       that moment. A workspace listing that cannot be read leaves the line queued for the next attempt; after 30
+       refusals or 24 h the inbox holds the line and does not try it again.
     baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
        step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
        line gives the counts and is skipped when both are 0.

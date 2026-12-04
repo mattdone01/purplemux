@@ -68,8 +68,8 @@ afterEach(async () => {
 
 const identity = { tabId: 'tab-orch', providerId: 'claude' as const, sessionId: 's-1', runtimeGeneration: 'l-1' };
 
-/** A workspace with a run and one owner answer (no receipt) per item id. */
-const seedWorkspace = async (name: string, itemIds: string[]): Promise<string> => {
+/** A workspace with a run and one item per id; each item holds one owner answer (no receipt) unless `answered` is false. */
+const seedWorkspace = async (name: string, itemIds: string[], answered = true): Promise<string> => {
   const workspaces = await import('@/lib/workspace-store');
   const dir = path.join(mockHome.value, `proj-${name}`);
   await fs.mkdir(dir);
@@ -86,7 +86,7 @@ const seedWorkspace = async (name: string, itemIds: string[]): Promise<string> =
         humanReview: { humanNeed: 'decision', humanReason: 'Only the owner chooses.', handling: 'Checked.', reviewerTabId: 'tab-orch' },
       },
     }], new Map([[`ev-open-${itemId}`, { resolvedIdentity: identity, configuredOrchestratorTabId: 'tab-orch' }]]));
-    mc.submitAnswer(itemId, { submissionId: `sub-${itemId}`, expectedRevision: 1, optionIds: ['yes'], text: '', actionCompleted: false }, 'user');
+    if (answered) mc.submitAnswer(itemId, { submissionId: `sub-${itemId}`, expectedRevision: 1, optionIds: ['yes'], text: '', actionCompleted: false }, 'user');
   }
   return ws.id;
 };
@@ -164,11 +164,18 @@ describe('the orphaned line reads its count when it is typed (R2c)', () => {
     await watchdog.tick();
     const line = orphanedLines()[0];
     expect(line.line).toContain('holds 3 open owner answers');
+    const answerOf = (itemId: string): string => mc.attentionItem(itemId)?.answerId as string;
+    const named = ['fel-1', 'fel-2', 'fel-3'].find((itemId) => line.line.includes(answerOf(itemId))) as string;
+    expect(named).toBeDefined();
 
-    closeByRecord(wsId, ['fel-1', 'fel-2']);
+    // Close the item the queued line names and one other, so that the line must name the one left.
+    const left = named === 'fel-3' ? 'fel-1' : 'fel-3';
+    closeByRecord(wsId, ['fel-1', 'fel-2', 'fel-3'].filter((itemId) => itemId !== left));
     const verdict = await watchdog.preflight(line);
     expect(verdict).toEqual({ ok: true, line: expect.stringContaining(`workspace ${wsId} is gone and holds 1 open owner answer (1 with no receipt)`) });
-    expect(verdict.ok && verdict.line).not.toContain('fel-1');
+    const typed = verdict.ok ? verdict.line ?? '' : '';
+    expect(typed).not.toContain(answerOf(named));
+    expect(typed).toContain(answerOf(left));
     expect(stepOutcome(`w:${wsId}:orphaned`)?.outcome).toBe(`queued:${line.id}`);
   });
 
@@ -263,6 +270,19 @@ describe('the workspace-deleted line reads its count when it is typed (R2c)', ()
     const line = queued.find((item) => item.dedupeKey === `mission:ws-deleted:${wsId}`) as IInboxItem;
     expect(line.line).toContain('0 open questions and 1 owner answer with no receipt were closed');
     expect(await watchdog.preflight(line)).toEqual({ ok: true });
+  });
+
+  it('a delete that closed only open questions (no owner answer) is typed, not dropped (R2c r1)', async () => {
+    const wsId = await seedWorkspace('Invented-Questions', ['que-1'], false);
+    const workspaces = await import('@/lib/workspace-store');
+    vi.spyOn(mc, 'closeDeletedWorkspace').mockImplementationOnce(() => { throw new Error('SQLITE_BUSY'); });
+    expect(await workspaces.deleteWorkspace(wsId, { closeMissionWork: true })).toBe(true);
+    const watchdog = await newWatchdog();
+    await watchdog.tick();
+    const line = queued.find((item) => item.dedupeKey === `mission:ws-deleted:${wsId}`) as IInboxItem;
+    expect(line.line).toContain('1 open question and 0 owner answers with no receipt were closed');
+    expect(await watchdog.preflight(line)).toEqual({ ok: true });
+    expect(stepOutcome(`w:${wsId}:deleted`)?.outcome).toBe(`queued:${line.id}`);
   });
 
   it('a delete line whose workspace shows nothing the delete closed types nothing', async () => {
