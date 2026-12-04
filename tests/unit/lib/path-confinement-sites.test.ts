@@ -15,7 +15,8 @@ import { execFileSync } from 'child_process';
 import { isPathConfinementError, openVerified, realpathInside, realpathInsideSync, segment, serverStateDir } from '@/lib/confine';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { workspaceGrokHomeDir } from '@/lib/grok-home';
-import { handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { handoffCreateRule, handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
 import { resolveLayoutDir } from '@/lib/layout-store';
 import { mirrorPathFor, sidecarPath } from '@/lib/remote-transcript';
 import { statsFilePath } from '@/lib/session-stats';
@@ -24,7 +25,8 @@ import { orderFilePath } from '@/lib/standing-orders-store';
 import { workspaceHomeDir } from '@/lib/workspace-home';
 import { agentUid, jobFileRefusal, openJobFile } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
-import { isAllowedJsonlPathReal, withVerifiedTranscript } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
+import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
 import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { parseSessionsQuery } from '@/pages/api/timeline/sessions-v2';
@@ -464,23 +466,35 @@ describe('workspace transcripts: the fixed grammar on real paths (S10 review r1 
   });
 });
 
-describe('withVerifiedTranscript reads the checked file through its descriptor (S10 review r2 D)', () => {
-  it('a folder swapped for a link inside the read still reads the checked bytes', async () => {
+describe('a transcript source reads only the checked file (S10 review r2 D; S5b2-2a)', () => {
+  it('a folder swapped for a link between two reads refuses the second read, and sends none of its bytes', async () => {
     const project = path.join(os.homedir(), '.claude', 'projects', '-d-repo');
     const file = write(path.join(project, '0f9e2c4a-dddd-2222-3333-444455556666.jsonl'), 'checked bytes\n');
     const outside = path.join(scratch, 'd-outside');
     write(path.join(outside, path.basename(file)), SECRET);
-    const [ioPath, bytes] = await withVerifiedTranscript(file, async (io) => {
-      fs.renameSync(project, `${project}-old`);
-      fs.symlinkSync(outside, project);
-      return [io, fs.readFileSync(io, 'utf-8')] as const;
-    });
-    expect(ioPath).toMatch(/^\/proc\/self\/fd\/\d+$/);
-    expect(bytes).toBe('checked bytes\n');
-    // the request's path itself now names the other file
-    expect(fs.readFileSync(file, 'utf-8')).toBe(SECRET);
-    fs.unlinkSync(project);
-    fs.renameSync(`${project}-old`, project);
+    const source = transcriptSource(file);
+    expect((await source.range(0)).data.toString('utf-8')).toBe('checked bytes\n');
+    fs.renameSync(project, `${project}-old`);
+    fs.symlinkSync(outside, project);
+    try {
+      await expect(source.tail(0, 64)).rejects.toMatchObject({ name: 'PathConfinementError' });
+      expect(source.refused).toBe(true);
+      // the request's path itself now names the other file
+      expect(fs.readFileSync(file, 'utf-8')).toBe(SECRET);
+    } finally {
+      fs.unlinkSync(project);
+      fs.renameSync(`${project}-old`, project);
+    }
+  });
+
+  it('a file put in place of the checked one, inside the root, is another file: refused before a byte is read', async () => {
+    const file = write(path.join(os.homedir(), '.claude', 'projects', '-e-repo', 's.jsonl'), 'checked bytes\n');
+    const source = transcriptSource(file);
+    await source.tail(0, 0);
+    fs.renameSync(file, `${file}.old`);
+    write(file, SECRET);
+    await expect(source.tail(0, 64)).rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    expect(source.refused).toBe(true);
   });
 });
 
@@ -522,6 +536,25 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     // a remote seat: the same rule on normalized paths
     expect(await handoffRoots('ws-h', '/srv/wt', ['/home/u/code'], true)).toEqual(['/home/u/code', seatsDir('ws-h')]);
     expect(await handoffRoots('ws-h', '/home/u/code/wt', ['/home/u/code'], true)).toEqual(['/home/u/code/wt', '/home/u/code', seatsDir('ws-h')]);
+  });
+
+  it('a stored folder that is not in normal form (// or a trailing /.) is a root in normal form (S5c-2 review r2 (2))', async () => {
+    const repo = path.join(scratch, 'repo-n');
+    fs.mkdirSync(path.join(repo, 'wt'), { recursive: true });
+    const stored = [`${scratch}//repo-n`, `${repo}/.`, `${repo}/`];
+    for (const dir of stored) {
+      expect(await handoffRoots('ws-h', `${repo}//wt/.`, [dir]), dir).toEqual([path.join(repo, 'wt'), repo, seatsDir('ws-h')]);
+      expect(await handoffRoots('ws-h', null, [dir], true), dir).toEqual([repo, seatsDir('ws-h')]);
+    }
+    // The create rule the agent side takes holds only normal paths, so its grammar never refuses a stored folder; a
+    // relative TMUX_TMPDIR (the tmux socket folder is a denied one) is resolved too.
+    vi.stubEnv('TMUX_TMPDIR', 'tmux-relative');
+    const rule = await handoffCreateRule(await handoffRoots('ws-h', null, stored));
+    vi.unstubAllEnvs();
+    expect([...rule.roots, ...(rule.denied ?? [])].every((dir) => path.isAbsolute(dir) && path.normalize(dir) === dir && !dir.endsWith('/'))).toBe(true);
+    const handoff = path.join(repo, 'handoff.md');
+    await LOCAL_AGENT_SIDE.files.createConfined(handoff, 'h', rule);
+    expect(fs.readFileSync(handoff, 'utf-8')).toBe('h');
   });
 
   it('a workspace directory never opens a denied folder: the server state outside this seats folder, /proc, /dev', async () => {

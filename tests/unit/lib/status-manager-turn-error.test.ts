@@ -75,7 +75,9 @@ const setup = async () => {
 };
 
 const transcript = async (fixture: string, extra: unknown[] = []): Promise<string> => {
-  const file = path.join(mockHome.value, `t-${Math.random().toString(36).slice(2)}.jsonl`);
+  // under the transcript roots, where an agent writes it: the status manager reads a transcript only there (S5b2-2a)
+  const file = path.join(mockHome.value, '.claude', 'projects', '-t', `t-${Math.random().toString(36).slice(2)}.jsonl`);
+  await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, (await fs.readFile(path.join(FIXTURES, fixture), 'utf-8')) + extra.map((e) => JSON.stringify(e) + '\n').join(''));
   return file;
 };

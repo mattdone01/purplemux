@@ -1,8 +1,8 @@
-import fs from 'fs/promises';
 import { z } from 'zod';
 import { EMPTY_PENDING, sliceFromNextLine, splitCompleteLines } from '@/lib/buffer-lines';
 import { createLogger } from '@/lib/logger';
 import { PENDING_ENTRY_ID, assignEntryIdentity, entryIdFor, type IEntryOrigin } from '@/lib/entry-identity';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import { uploadPathToImageUrl } from '@/lib/uploads-store';
 import type {
   IIncrementalResult,
@@ -1080,36 +1080,23 @@ const parseLines = (
   return { entries: mergeToolResults(entries), entryLineOffsets, summary, errorCount };
 };
 
+// Every read below is a tail through the agent side (`ITranscriptSource`, S5b2-2a): no reader opens the file itself.
+
 const readChunk = async (
-  filePath: string, from: number, to: number,
+  source: ITranscriptSource, from: number, to: number,
 ): Promise<{ content: string; validFrom: number }> => {
-  const readSize = to - from;
-  if (readSize <= 0) return { content: '', validFrom: from };
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(readSize);
-    const { bytesRead } = await handle.read(buffer, 0, readSize, from);
-    const bytes = buffer.subarray(0, bytesRead);
-    if (from === 0) return { content: bytes.toString('utf-8'), validFrom: 0 };
-    return sliceFromNextLine(bytes, from) ?? { content: '', validFrom: to };
-  } finally {
-    await handle.close();
-  }
+  if (to - from <= 0) return { content: '', validFrom: from };
+  const { data: bytes } = await source.range(from, to);
+  if (from === 0) return { content: bytes.toString('utf-8'), validFrom: 0 };
+  return sliceFromNextLine(bytes, from) ?? { content: '', validFrom: to };
 };
 
 const readExactChunk = async (
-  filePath: string, from: number, to: number,
+  source: ITranscriptSource, from: number, to: number,
 ): Promise<{ content: string; validFrom: number }> => {
-  const readSize = to - from;
-  if (readSize <= 0) return { content: '', validFrom: from };
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(readSize);
-    await handle.read(buffer, 0, readSize, from);
-    return { content: buffer.toString('utf-8'), validFrom: from };
-  } finally {
-    await handle.close();
-  }
+  if (to - from <= 0) return { content: '', validFrom: from };
+  const { data } = await source.range(from, to);
+  return { content: data.toString('utf-8'), validFrom: from };
 };
 
 const splitLinesWithOffsets = (content: string, startOffset: number): { lines: string[]; lineOffsets: number[] } => {
@@ -1168,23 +1155,21 @@ const sliceChunkResult = (
 };
 
 const readCodexRange = async (
-  filePath: string,
+  source: ITranscriptSource,
   fromByte: number,
   toByte: number,
   displayFromByte = fromByte,
-  ioPath = filePath,
 ): Promise<IChunkReadResult> => {
   const empty = emptyChunk();
   try {
-    const stat = await fs.stat(ioPath);
-    const fileSize = stat.size;
+    const fileSize = await source.size();
     const from = Math.max(0, Math.min(fromByte, fileSize));
     const to = Math.max(from, Math.min(toByte, fileSize));
     if (to <= from) return { ...empty, fileSize };
 
-    const { content, validFrom } = await readExactChunk(ioPath, from, to);
+    const { content, validFrom } = await readExactChunk(source, from, to);
     const state = createState();
-    const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(filePath));
+    const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(source.path));
     const displayEntries = result.entries.filter((_, idx) => {
       const entryOffset = result.entryLineOffsets[idx] ?? validFrom;
       return entryOffset >= displayFromByte;
@@ -1203,15 +1188,15 @@ const readCodexRange = async (
 };
 
 export class CodexParser {
-  private readonly jsonlPath: string;
+  private readonly source: ITranscriptSource;
   private readonly sessionId: string;
   private lastOffset = 0;
   private pendingBuffer: Buffer = EMPTY_PENDING;
   private state: ICodexParseState;
 
-  constructor(jsonlPath: string) {
-    this.jsonlPath = jsonlPath;
-    this.sessionId = codexSessionIdFromJsonlPath(jsonlPath);
+  constructor(source: ITranscriptSource) {
+    this.source = source;
+    this.sessionId = codexSessionIdFromJsonlPath(source.path);
     this.state = createState();
   }
 
@@ -1227,21 +1212,20 @@ export class CodexParser {
   }
 
   async parseAll(): Promise<IParseResult> {
-    this.lastOffset = 0;
-    this.pendingBuffer = EMPTY_PENDING;
-    this.state = createState();
-    let stat: { size: number };
+    this.reset();
+    let data: Buffer;
     try {
-      stat = await fs.stat(this.jsonlPath);
+      ({ data } = await this.source.range(0));
     } catch {
       return { entries: [], entryLineOffsets: [], lastOffset: 0, totalLines: 0, errorCount: 0 };
     }
-    if (stat.size === 0) {
+    if (data.length === 0) {
       return { entries: [], entryLineOffsets: [], lastOffset: 0, totalLines: 0, errorCount: 0 };
     }
-    const content = await fs.readFile(this.jsonlPath, 'utf-8');
-    const { entries, entryLineOffsets, summary, errorCount, totalLines } = parseContentWithOffsets(content, 0, this.state, this.sessionId);
-    this.lastOffset = Buffer.byteLength(content, 'utf-8');
+    const { entries, entryLineOffsets, summary, errorCount, totalLines } = parseContentWithOffsets(
+      data.toString('utf-8'), 0, this.state, this.sessionId,
+    );
+    this.lastOffset = data.length;
     return {
       entries,
       entryLineOffsets,
@@ -1252,19 +1236,17 @@ export class CodexParser {
     };
   }
 
-  /** `ioPath`: the path the bytes are read through (a verified descriptor's, S10); it names this parser's file. */
-  async parseTail(maxEntries: number, ioPath: string = this.jsonlPath): Promise<IChunkReadResult> {
+  async parseTail(maxEntries: number): Promise<IChunkReadResult> {
     const empty = emptyChunk();
     this.reset();
     try {
-      const stat = await fs.stat(ioPath);
-      const fileSize = stat.size;
+      const fileSize = await this.source.size();
       if (fileSize === 0) return empty;
 
       let chunkSize = CHUNK_SIZE;
       while (true) {
         const from = Math.max(0, fileSize - chunkSize);
-        const { content, validFrom } = await readChunk(ioPath, from, fileSize);
+        const { content, validFrom } = await readChunk(this.source, from, fileSize);
         if (!content) {
           if (from === 0) return empty;
           chunkSize *= 2;
@@ -1287,38 +1269,24 @@ export class CodexParser {
     }
   }
 
-  /** `ioPath`: the path the new bytes are read through (a verified descriptor's, S10); it names this parser's file. */
-  async parseIncremental(ioPath: string = this.jsonlPath): Promise<IIncrementalResult> {
-    let handle;
+  /**
+   * The entries appended since the last read (S5b2-2a). The offset moves to the end of the bytes read (consult ruling
+   * 2). A rewritten file (consult ruling 3) resets the parser and gives `rewritten`: the caller parses its tail again.
+   */
+  async parseIncremental(): Promise<IIncrementalResult> {
     try {
-      handle = await fs.open(ioPath, 'r');
-    } catch {
-      return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
-    }
-
-    try {
-      const stat = await handle.stat();
-      const size = stat.size;
-
-      if (size < this.lastOffset) {
-        await handle.close();
+      const next = await this.source.next(this.lastOffset);
+      if (next.rewritten) {
         this.reset();
-        const all = await this.parseAll();
-        return { newEntries: all.entries, newOffset: all.lastOffset, pendingBuffer: EMPTY_PENDING };
+        return { newEntries: [], newOffset: 0, pendingBuffer: EMPTY_PENDING, rewritten: true };
       }
-
-      if (this.lastOffset >= size) {
+      if (next.data.length === 0) {
         return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
       }
 
-      const buffer = Buffer.alloc(size - this.lastOffset);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, this.lastOffset);
-
       // Bytes, not text: the remainder of the previous read may hold the lead
       // bytes of a character whose continuation only arrives now.
-      const bytes = this.pendingBuffer.length > 0
-        ? Buffer.concat([this.pendingBuffer, buffer.subarray(0, bytesRead)])
-        : buffer.subarray(0, bytesRead);
+      const bytes = this.pendingBuffer.length > 0 ? Buffer.concat([this.pendingBuffer, next.data]) : next.data;
       const contentStart = this.lastOffset - this.pendingBuffer.length;
       const { content, pending } = splitCompleteLines(
         bytes,
@@ -1327,18 +1295,12 @@ export class CodexParser {
       const { lines: segments, lineOffsets } = splitLinesWithOffsets(content, contentStart);
 
       const { entries } = parseLines(segments, this.state, { lineOffsets, sessionId: this.sessionId });
-      this.lastOffset = size;
+      this.lastOffset = next.end;
       this.pendingBuffer = pending;
-      return { newEntries: entries, newOffset: size, pendingBuffer: pending };
+      return { newEntries: entries, newOffset: next.end, pendingBuffer: pending };
     } catch (err) {
-      log.warn({ err: err instanceof Error ? err.message : err, path: this.jsonlPath }, 'codex incremental parse failed');
+      log.warn({ err: err instanceof Error ? err.message : err, path: this.source.path }, 'codex incremental parse failed');
       return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
-    } finally {
-      try {
-        await handle.close();
-      } catch {
-        /* already closed */
-      }
     }
   }
 
@@ -1356,11 +1318,11 @@ export class CodexParser {
   }
 
   get path(): string {
-    return this.jsonlPath;
+    return this.source.path;
   }
 }
 
-export const createCodexParser = (jsonlPath: string): CodexParser => new CodexParser(jsonlPath);
+export const createCodexParser = (source: ITranscriptSource): CodexParser => new CodexParser(source);
 
 export const parseCodexContent = (content: string, byteBase = 0, sessionId = ''): ITimelineEntry[] => {
   const state = createState();
@@ -1368,36 +1330,33 @@ export const parseCodexContent = (content: string, byteBase = 0, sessionId = '')
 };
 
 export const readTailCodexEntries = async (
-  filePath: string,
+  source: ITranscriptSource,
   maxEntries: number,
 ): Promise<IChunkReadResult> => {
-  const parser = createCodexParser(filePath);
+  const parser = createCodexParser(source);
   return parser.parseTail(maxEntries);
 };
 
 export const readCodexEntriesBefore = async (
-  filePath: string,
+  source: ITranscriptSource,
   beforeByte: number,
   maxEntries: number,
   untilByte?: number,
-  /** The path the bytes are read through (a verified descriptor's, S10); `filePath` still names the session. */
-  ioPath = filePath,
 ): Promise<IChunkReadResult> => {
   const empty = emptyChunk();
   try {
     if (beforeByte <= 0) return empty;
-    const stat = await fs.stat(ioPath);
-    const fileSize = stat.size;
+    const fileSize = await source.size();
     const currentStart = Math.max(0, Math.min(beforeByte, fileSize));
     const rangeEnd = Math.max(currentStart, Math.min(untilByte ?? fileSize, fileSize));
 
     let chunkSize = CHUNK_SIZE;
     while (true) {
       const from = Math.max(0, currentStart - chunkSize);
-      const { content, validFrom } = await readChunk(ioPath, from, currentStart);
+      const { content, validFrom } = await readChunk(source, from, currentStart);
       if (content) {
         const state = createState();
-        const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(filePath));
+        const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(source.path));
         if (result.entries.length >= maxEntries || from === 0) {
           const parseStartByteOffset = from === 0 ? 0 : validFrom;
           const previousPage = sliceChunkResult(
@@ -1406,11 +1365,11 @@ export const readCodexEntriesBefore = async (
             parseStartByteOffset,
             maxEntries,
           );
-          return readCodexRange(filePath, parseStartByteOffset, rangeEnd, previousPage.startByteOffset, ioPath);
+          return readCodexRange(source, parseStartByteOffset, rangeEnd, previousPage.startByteOffset);
         }
       }
       if (from === 0) {
-        return readCodexRange(filePath, 0, rangeEnd, 0, ioPath);
+        return readCodexRange(source, 0, rangeEnd, 0);
       }
       chunkSize *= 2;
     }

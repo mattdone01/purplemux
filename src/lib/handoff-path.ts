@@ -28,21 +28,25 @@ const realOf = (file: string): Promise<string> => {
   return realOfDeepest(resolved, path.parse(resolved).root);
 };
 
+/** An absolute folder in its normal form: a stored `//` or a trailing `/.` is gone (the agent side takes no other). */
+const normalFolder = (dir: string): string => path.resolve(/* turbopackIgnore: true */ dir);
+
 /**
  * The roots a seat's handoff file may be in: the workspace directories, the cwd only when it lies in one of them (real
  * paths here; normalized paths for a `remote` seat, whose links the server cannot resolve), absolute ones only, each
- * once; the seats folder is always the last.
+ * once and in normal form (S5c-2 review r2 (2): a stored `/a//b` passes the agent side's path grammar); the seats folder
+ * is always the last.
  */
 export const handoffRoots = async (
   workspaceId: string, cwd: string | null | undefined, directories: readonly string[], remote = false,
 ): Promise<string[]> => {
-  const dirs = directories.filter((dir) => path.isAbsolute(dir));
+  const dirs = directories.filter((dir) => path.isAbsolute(dir)).map(normalFolder);
   const judge = remote ? async (dir: string) => path.resolve(/* turbopackIgnore: true */ dir) : realOf;
   let cwdRoot: string[] = [];
   if (typeof cwd === 'string' && path.isAbsolute(cwd)) {
     const at = await judge(cwd);
     const within = await Promise.all(dirs.map(async (dir) => isInsideOrSame(await judge(dir), at)));
-    if (within.some(Boolean)) cwdRoot = [cwd];
+    if (within.some(Boolean)) cwdRoot = [normalFolder(cwd)];
   }
   return [...new Set([...cwdRoot, ...dirs])].concat(seatsDir(workspaceId));
 };
@@ -65,8 +69,8 @@ const localRefusal = async (realTarget: string, roots: readonly string[]): Promi
  * folders of a job file, and the seats folder they do not refuse. The agent side judges the opened file by it.
  */
 export const handoffCreateRule = async (roots: readonly string[]): Promise<IAgentConfinedRule> => ({
-  roots,
-  denied: deniedJobRoots(),
+  roots: roots.map(normalFolder),
+  denied: deniedJobRoots().map(normalFolder),
   exempt: await exemptSeats(await Promise.all(roots.map(realOf))),
 });
 

@@ -3,7 +3,7 @@ import { setAgentSide } from '@/lib/agent-side';
 import { isAgentSideDown } from '@/lib/agent-side/refusing';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { sessionPresence } from '@/lib/tmux';
+import { listSessions, sessionPresence } from '@/lib/tmux';
 
 // S5d: in service-user mode a local tmux call goes to the runner. A call that no agent side could take (no runner,
 // a lost runner, nothing installed) says nothing about the session: its presence is 'unknown', so a terminal retries
@@ -69,6 +69,45 @@ describe('sessionPresence of a local session, through the agent side', () => {
     await server.listening;
     setAgentSide(server.side);
     expect(await sessionPresence(LOCAL)).toBe('unknown');
+  });
+});
+
+describe('listSessions through the agent side (S5d r1 gate: unknown for each caller)', () => {
+  it('the pt- sessions when tmux lists them', async () => {
+    setAgentSide(sideThat(async () => ({ stdout: 'pt-ws-a-pane-p-tab-1\nother\npt-ws-b-pane-q-tab-2\n', stderr: '' })));
+    expect(await listSessions()).toEqual(['pt-ws-a-pane-p-tab-1', 'pt-ws-b-pane-q-tab-2']);
+  });
+
+  it('an empty list when tmux itself says there is no server, through the runner', async () => {
+    setAgentSide(sideThat(async () => { throw coded(1, 'no server running on /tmp/tmux-1000/purple\n'); }));
+    expect(await listSessions()).toEqual([]);
+  });
+
+  it.each([
+    ['ETIMEDOUT on the runner connection', coded('ETIMEDOUT')],
+    ['EAGAIN (the runner is full)', coded('EAGAIN')],
+    ['tmux killed by its timeout', Object.assign(coded(1, 'no server running on /tmp/tmux-1000/purple'), { killed: true, signal: 'SIGTERM' })],
+    ['a failure with no word from tmux', coded(1)],
+  ])('through the runner, unknown (null, never an empty list) on %s', async (_name, error) => {
+    setAgentSide(sideThat(async () => { throw error; }));
+    expect(await listSessions()).toBeNull();
+  });
+
+  it.each(['ERUNNERDOWN', 'ERUNNERLOST', 'ENOAGENTSIDE'])('unknown when the call fails %s, on either side', async (code) => {
+    setAgentSide(sideThat(async () => { throw coded(code); }));
+    expect(await listSessions()).toBeNull();
+    setAgentSide(sideThat(async () => { throw coded(code); }, 'local'));
+    expect(await listSessions()).toBeNull();
+  });
+
+  it('unknown with nothing installed', async () => {
+    setAgentSide(null);
+    expect(await listSessions()).toBeNull();
+  });
+
+  it('the local side keeps its answer: any tmux failure is an empty list', async () => {
+    setAgentSide(sideThat(async () => { throw coded('ETIMEDOUT'); }, 'local'));
+    expect(await listSessions()).toEqual([]);
   });
 });
 

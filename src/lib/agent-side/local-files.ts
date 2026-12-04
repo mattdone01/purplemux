@@ -2,15 +2,21 @@ import { randomBytes } from 'crypto';
 import type { Dirent, Stats } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { createChecked, realOfDeepest } from '@/lib/confine';
+import { createChecked, isSafeSegment, openChecked, realOfDeepest } from '@/lib/confine';
+import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
+import { listTooLarge } from '@/lib/agent-side/file-grammar';
+import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES,
-  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentStat, type IAgentWriteOptions, type TAgentFileKind,
+  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
+  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
+  type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
 // The local agent side's files (S5b1): the fs calls the agent-home writers made before, behind IAgentFiles. Every path
-// is absolute and NUL-free; the callers keep their S10 checks (`segment`, `confine`) on how they build a path.
+// is absolute and NUL-free; the callers keep their S10 checks (`segment`, `confine`) on how they build a path. Each
+// call first passes the grammar the runner side uses (file-grammar.ts through `fileCalls`, S5c-2 review r1 (3)), so
+// a call refused in one mode is refused in the other, with code EINVAL.
 
 /**
  * Throws unless `file` is an absolute, normalized path with no NUL byte and no `..` part (S5b1 review r1 F4): the path
@@ -38,6 +44,7 @@ const tooLarge = (file: string, maxBytes: number): NodeJS.ErrnoException =>
 
 /** The file as UTF-8, read up to one byte past `maxBytes`, so a file that grows while it is read is still refused. */
 const read = async (file: string, options: { maxBytes?: number } = {}): Promise<string> => {
+  fileCalls.read(file, options);
   const maxBytes = options.maxBytes ?? AGENT_READ_MAX_BYTES;
   const handle = await fs.open(assertAgentPath(file), 'r');
   try {
@@ -74,6 +81,7 @@ export const confinedRefusal = async (realPath: string, rule: IAgentConfinedRule
 };
 
 const createConfined = async (file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void> => {
+  fileCalls.createConfined(file, data, rule);
   assertAgentPath(file);
   const accept = async (realPath: string) => (await confinedRefusal(realPath, rule)) === null;
   const handle = await createChecked(file, accept, rule.roots[0] ?? '', rule.mode ?? 0o600);
@@ -85,6 +93,67 @@ const createConfined = async (file: string, data: string | Buffer, rule: IAgentC
     throw error;
   }
   await handle.close();
+};
+
+const realOrSelf = async (p: string): Promise<string> => fs.realpath(p).catch(() => path.resolve(/* turbopackIgnore: true */ p));
+
+/**
+ * The judge of a read rule (S5b2-2a): a predicate on a real path, with the rule's real paths resolved once. The one
+ * judge of `tail` and of path-validation's check of a transcript not written yet. A root that cannot be resolved, a
+ * root outside `home`, or a `rel` part that is not one safe name admits nothing.
+ */
+export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => {
+  const refuseAll = () => false;
+  if (rule.rel && !rule.rel.every((part) => isSafeSegment(part))) return refuseAll;
+  const realRoot = await fs.realpath(rule.root).catch(() => null);
+  if (realRoot === null) return refuseAll;
+  if (rule.home !== undefined && !isInsideOrSame(await realOrSelf(rule.home), realRoot)) return refuseAll;
+  const denied = await Promise.all((rule.denied ?? []).map(realOrSelf));
+  const allowed = await Promise.all((rule.allowed ?? []).map(realOrSelf));
+  const exact = rule.rel ? path.join(realRoot, ...rule.rel) : null;
+  return (realPath) => {
+    const placed = exact !== null ? realPath === exact : isStrictlyInside(realRoot, realPath);
+    const refused = denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
+    return placed && !refused;
+  };
+};
+
+/** The file a tail opened is not the one the caller pinned (`code` AGENT_FILE_REPLACED). */
+const replaced = (file: string): NodeJS.ErrnoException =>
+  Object.assign(new Error(`${file} is no longer the file read before`), { code: AGENT_FILE_REPLACED });
+
+const checkTailRequest = ({ offset, maxBytes }: IAgentTailRequest): void => {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > AGENT_TAIL_MAX_BYTES) {
+    throw new RangeError(`tail maxBytes must be an integer from 0 to ${AGENT_TAIL_MAX_BYTES}: ${String(maxBytes)}`);
+  }
+  if (offset !== 'end' && (!Number.isSafeInteger(offset) || offset < 0)) {
+    throw new RangeError(`tail offset must be 'end' or an integer from 0: ${String(offset)}`);
+  }
+};
+
+const tail = async (file: string, request: IAgentTailRequest): Promise<IAgentTail> => {
+  assertAgentPath(file);
+  checkTailRequest(request);
+  const accept = await readRuleJudge(request.rule);
+  const { handle } = await openChecked(file, (realPath) => accept(realPath), request.rule.root);
+  try {
+    const st = await handle.stat({ bigint: true });
+    const pin = { dev: st.dev.toString(), ino: st.ino.toString() };
+    if (request.expect && (request.expect.dev !== pin.dev || request.expect.ino !== pin.ino)) throw replaced(file);
+    const size = Number(st.size);
+    const start = request.offset === 'end' ? Math.max(0, size - request.maxBytes) : request.offset;
+    const want = Math.max(0, Math.min(request.maxBytes, size - start));
+    const data = Buffer.alloc(want);
+    let got = 0;
+    while (got < want) {
+      const { bytesRead } = await handle.read(data, got, want - got, start + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return { data: data.subarray(0, got), offset: start, end: start + got, size, mtimeMs: Number(st.mtimeMs), pin };
+  } finally {
+    await handle.close();
+  }
 };
 
 const kindOf = (entry: Stats | Dirent): TAgentFileKind => {
@@ -114,6 +183,7 @@ const writeAtomic = async (file: string, data: string | Buffer, mode: number | u
 };
 
 const write = async (file: string, data: string | Buffer, options: IAgentWriteOptions = {}): Promise<void> => {
+  fileCalls.write(file, data, options);
   assertAgentPath(file);
   if (options.atomic && options.exclusive) throw new TypeError('an atomic write cannot be exclusive');
   if (options.atomic) return writeAtomic(file, data, options.mode);
@@ -121,15 +191,21 @@ const write = async (file: string, data: string | Buffer, options: IAgentWriteOp
 };
 
 const stat = async (file: string, options: { follow?: boolean } = {}): Promise<IAgentStat> => {
+  fileCalls.stat(file, options);
   const st = options.follow === false ? await fs.lstat(assertAgentPath(file)) : await fs.stat(assertAgentPath(file));
   return { kind: kindOf(st), size: st.size, mode: st.mode & 0o7777, mtimeMs: st.mtimeMs };
 };
 
-const list = async (dir: string): Promise<IAgentDirEntry[]> =>
-  (await fs.readdir(assertAgentPath(dir), { withFileTypes: true }))
-    .map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+const list = async (dir: string): Promise<IAgentDirEntry[]> => {
+  fileCalls.list(dir);
+  const entries = await fs.readdir(assertAgentPath(dir), { withFileTypes: true });
+  // More entries than a list answers (S5c-2 review r1 (2)); the runner side refuses the same.
+  if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, entries.length);
+  return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+};
 
 const rm = async (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): Promise<void> => {
+  fileCalls.rm(target, options);
   assertAgentPath(target);
   if (!options.dir) return fs.rm(target, { recursive: options.recursive ?? false, force: options.force ?? false });
   try {
@@ -146,10 +222,21 @@ export const LOCAL_AGENT_FILES: IAgentFiles = {
   list,
   rm,
   mkdir: async (dir, options = {}) => {
+    fileCalls.mkdir(dir, options);
     await fs.mkdir(assertAgentPath(dir), { recursive: options.recursive ?? false, mode: options.mode });
   },
-  symlink: async (target, link) => fs.symlink(target, assertAgentPath(link)),
-  rename: async (from, to) => fs.rename(assertAgentPath(from), assertAgentPath(to)),
-  chmod: async (target, mode) => fs.chmod(assertAgentPath(target), mode),
+  symlink: async (target, link) => {
+    fileCalls.symlink(target, link);
+    return fs.symlink(target, assertAgentPath(link));
+  },
+  rename: async (from, to) => {
+    fileCalls.rename(from, to);
+    return fs.rename(assertAgentPath(from), assertAgentPath(to));
+  },
+  chmod: async (target, mode) => {
+    fileCalls.chmod(target, mode);
+    return fs.chmod(assertAgentPath(target), mode);
+  },
   createConfined,
+  tail,
 };

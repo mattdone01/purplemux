@@ -9,9 +9,13 @@ import {
   MAX_ERROR_MESSAGE,
   MAX_EXEC_BUFFER,
   MAX_FRAME_BYTES,
+  MAX_FILE_BYTES,
   MAX_FRAME_DEPTH,
+  MAX_LIST_CHUNK,
   ProtocolError,
+  isWireErrorCode,
 } from '@/lib/agent-side/protocol';
+import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
 
 // The runner protocol's frames and shapes (S5c; design §R2-D1 F10): every limit and every shape rule, from both sides.
 
@@ -179,5 +183,93 @@ describe('the runner\'s frames, as the server checks them', () => {
     ['a frame with no type', { id: 3 }],
   ])('refuses %s', (_name, message) => {
     expect(() => checkRunnerMessage(message as Record<string, unknown>)).toThrow(ProtocolError);
+  });
+});
+
+describe('file frames (S5c-2)', () => {
+  const req = (fields: Record<string, unknown>) => ({ t: 'req', id: 1, op: 'file', ...fields });
+  const VALID: Record<string, Record<string, unknown>> = {
+    read: { call: 'read', path: '/a', maxBytes: 10 },
+    write: { call: 'write', path: '/a', size: 3, mode: 0o600, atomic: true },
+    stat: { call: 'stat', path: '/a', follow: false },
+    list: { call: 'list', path: '/' },
+    rm: { call: 'rm', path: '/a', recursive: true, force: false, dir: false },
+    mkdir: { call: 'mkdir', path: '/a', recursive: true, mode: 0o700 },
+    symlink: { call: 'symlink', path: '/a', target: '../relative/is/fine' },
+    rename: { call: 'rename', path: '/a', to: '/b' },
+    chmod: { call: 'chmod', path: '/a', mode: 0o644 },
+    createConfined: { call: 'createConfined', path: '/r/a', size: 0, roots: ['/r'], denied: ['/r/x'], exempt: '/r/x/y', mode: 0o600 },
+  };
+
+  it.each(Object.entries(VALID))('takes a %s request with its exact keys', (_call, fields) => {
+    expect(checkServerMessage(req(fields))).toMatchObject(fields);
+  });
+
+  it.each(Object.keys(VALID))('a %s request with a missing required key or an extra key is refused', (call) => {
+    expect(() => checkServerMessage(req({ ...VALID[call], extra: 1 }))).toThrow(ProtocolError);
+    const required = Object.keys(VALID[call]).filter((key) => key !== 'call' && key !== 'path'
+      && !(call === 'write' && ['mode', 'atomic'].includes(key)) && !(call === 'mkdir' && key === 'mode')
+      && !(call === 'createConfined' && ['denied', 'exempt', 'mode'].includes(key)));
+    for (const key of required) {
+      const { [key]: _dropped, ...rest } = VALID[call];
+      expect(() => checkServerMessage(req(rest)), `${call} without ${key}`).toThrow(ProtocolError);
+    }
+  });
+
+  it.each([
+    ['an unknown call', { call: 'unlinkAt', path: '/a' }, 'bad call'],
+    ['a call name from the prototype', { call: 'constructor', path: '/a' }, 'bad call'],
+    ['a relative path', { ...VALID.list, path: 'a' }, 'bad path'],
+    ['a path with ..', { ...VALID.list, path: '/a/../b' }, 'bad path'],
+    ['a path that is not normal', { ...VALID.list, path: '/a//b' }, 'bad path'],
+    ['a path with NUL', { ...VALID.list, path: '/a\0' }, 'bad path'],
+    ['a size past 64 MiB', { ...VALID.write, size: MAX_FILE_BYTES + 1 }, 'bad size'],
+    ['a negative size', { ...VALID.write, size: -1 }, 'bad size'],
+    ['a maxBytes of 0', { ...VALID.read, maxBytes: 0 }, 'bad maxBytes'],
+    ['a mode past 0o7777', { ...VALID.chmod, mode: 0o10000 }, 'bad mode'],
+    ['a boolean that is a string', { ...VALID.rm, force: 'yes' }, 'bad force'],
+    ['atomic and exclusive', { ...VALID.write, exclusive: true }, 'atomic and exclusive'],
+    ['an empty link target', { ...VALID.symlink, target: '' }, 'bad target'],
+    ['a link target over 4096', { ...VALID.symlink, target: 'x'.repeat(4097) }, 'bad target'],
+    ['a rename target with ..', { ...VALID.rename, to: '/a/..' }, 'bad to'],
+    ['no roots', { ...VALID.createConfined, roots: [] }, 'bad roots'],
+    ['a relative root', { ...VALID.createConfined, roots: ['r'] }, 'bad roots'],
+    ['a relative denied folder', { ...VALID.createConfined, denied: ['x'] }, 'bad denied'],
+    ['a relative exempt folder', { ...VALID.createConfined, exempt: 'x' }, 'bad exempt'],
+  ])('refuses %s', (_name, fields, reason) => {
+    expect(() => checkServerMessage(req(fields))).toThrow(reason);
+  });
+
+  it('a win chunk is canonical base64 of 1 to 64 KiB, with its exact keys', () => {
+    const b64 = (bytes: number) => Buffer.alloc(bytes, 1).toString('base64');
+    expect(checkServerMessage({ t: 'win', id: 1, b64: b64(MAX_CHUNK_BYTES) })).toMatchObject({ t: 'win', id: 1 });
+    expect(() => checkServerMessage({ t: 'win', id: 1, b64: b64(MAX_CHUNK_BYTES + 1) })).toThrow(ProtocolError);
+    expect(() => checkServerMessage({ t: 'win', id: 1, b64: '' })).toThrow(ProtocolError);
+    expect(() => checkServerMessage({ t: 'win', id: 0, b64: b64(1) })).toThrow('bad id');
+    expect(() => checkServerMessage({ t: 'win', id: 1, b64: b64(1), size: 1 })).toThrow(ProtocolError);
+  });
+
+  it('a list answer: a count up to the cap, then chunks of 1 to 512 entries, each with exact keys', () => {
+    expect(checkRunnerMessage({ t: 'ls', id: 1, count: 0 })).toEqual({ t: 'ls', id: 1, count: 0 });
+    expect(checkRunnerMessage({ t: 'ls', id: 1, count: AGENT_LIST_MAX_ENTRIES })).toMatchObject({ count: AGENT_LIST_MAX_ENTRIES });
+    for (const count of [AGENT_LIST_MAX_ENTRIES + 1, -1, 1.5, '1']) expect(() => checkRunnerMessage({ t: 'ls', id: 1, count })).toThrow('bad list count');
+    expect(() => checkRunnerMessage({ t: 'ls', id: 1, count: 1, more: 1 })).toThrow('unknown key more');
+    const entries = (n: number) => Array.from({ length: n }, (_, i) => ({ name: `n${i}`, kind: 'file' }));
+    expect(checkRunnerMessage({ t: 'ent', id: 1, entries: entries(MAX_LIST_CHUNK) })).toMatchObject({ t: 'ent' });
+    for (const bad of [[], entries(MAX_LIST_CHUNK + 1), { a: 1 }]) expect(() => checkRunnerMessage({ t: 'ent', id: 1, entries: bad })).toThrow('bad list chunk');
+    expect(() => checkRunnerMessage({ t: 'ent', id: 0, entries: entries(1) })).toThrow('bad id');
+  });
+
+  it('a list chunk of 512 entries of the longest names fits one frame, every character escaped', () => {
+    const name = '\u0001'.repeat(255);
+    const frame = { t: 'ent', id: 1, entries: Array.from({ length: MAX_LIST_CHUNK }, () => ({ name, kind: 'symlink' })) };
+    expect(encodeFrame(frame).length).toBeLessThanOrEqual(MAX_FRAME_BYTES + 4);
+  });
+
+  it('an answer may carry a value; the error codes are errno names, numbers and the three file codes only', () => {
+    expect(checkRunnerMessage({ t: 'res', id: 1, ok: true, value: [{ name: 'a', kind: 'file' }] })).toMatchObject({ ok: true });
+    for (const code of ['ENOENT', 'ERR_FS_EISDIR', -2, 'agent-file-too-large', 'agent-list-too-large', 'path-outside-root']) expect(isWireErrorCode(code)).toBe(true);
+    for (const code of ['enoent', '../../etc', 'path-outside', 2.5, '', 'constructor']) expect(isWireErrorCode(code)).toBe(false);
+    expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'path-outside-root' } })).not.toThrow();
   });
 });

@@ -5,9 +5,11 @@ import {
   DEAD_AFTER_MS,
   DEAD_CHECK_MS,
   encodeFrame,
+  FILE_ANSWER_MS,
   FrameReader,
   HEARTBEAT_MS,
   HELLO_WITHIN_MS,
+  MAX_CHUNK_BYTES,
   MAX_IN_FLIGHT,
   MAX_STREAMS,
   ProtocolError,
@@ -19,6 +21,7 @@ import type {
   IAgentExecError,
   IAgentExecRequest,
   IAgentExecResult,
+  IAgentDirEntry,
   IAgentFiles,
   IAgentProcess,
   IAgentProcessRequest,
@@ -26,11 +29,13 @@ import type {
   IAgentPtyRequest,
   IAgentSide,
   IAgentSignalRequest,
+  IAgentStat,
   IAgentWatch,
   IAgentWatchHandlers,
   IAgentWatchRequest,
 } from '@/lib/agent-side/types';
 import { processOfStream, ptyOfStream, ServerStream, type TStreamKind } from '@/lib/agent-side/runner-streams';
+import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWire, type IListAnswer, type TFileRequest } from '@/lib/agent-side/file-wire';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
 // one accepted socket; the RunnerAgentSide is the IAgentSide the server uses, and sends each call to the live
@@ -54,6 +59,7 @@ export interface IRunnerTimings {
   helloWithinMs: number;
   answerGraceMs: number;
   signalAnswerMs: number;
+  fileAnswerMs: number;
 }
 
 export const RUNNER_TIMINGS: IRunnerTimings = {
@@ -62,6 +68,7 @@ export const RUNNER_TIMINGS: IRunnerTimings = {
   helloWithinMs: HELLO_WITHIN_MS,
   answerGraceMs: ANSWER_GRACE_MS,
   signalAnswerMs: SIGNAL_ANSWER_MS,
+  fileAnswerMs: FILE_ANSWER_MS,
 };
 
 /** The most calls that wait for a free slot, past the 64 in flight; one more is refused (EAGAIN). */
@@ -104,20 +111,29 @@ const deadStream = (kind: TStreamKind): ServerStream => {
 };
 
 interface IPending {
-  kind: 'exec' | 'signal';
+  kind: 'exec' | 'signal' | 'file';
+  /** A file call: the request its answer is checked against (§R3-5). */
+  file?: TFileRequest;
+  /** A list call's answer so far: its declared count and the entries in (review r1 (2)). */
+  list?: IListAnswer;
   /** The call's deadline, from its submit: it covers the wait in the queue and the run. */
   timer?: NodeJS.Timeout;
-  resolve: (value: IAgentExecResult | undefined) => void;
+  resolve: (value: unknown) => void;
   reject: (error: IAgentExecError) => void;
   out: [Buffer[], Buffer[]];
   sizes: [number, number];
-  /** The most bytes of stdout, and of stderr, the runner may send: maxBuffer, times 3 for text (UTF-16 to UTF-8). */
+  /**
+   * The most bytes of stdout, and of stderr, the runner may send: maxBuffer, times 3 for text (UTF-16 to UTF-8); a
+   * read's bound; 0 for a call that sends none.
+   */
   limit: number;
   encoding: 'utf-8' | 'buffer';
 }
 
 interface IQueued {
   frame: Record<string, unknown>;
+  /** The bytes of a write: `win` chunks that follow the request. */
+  data?: Buffer;
   pending: IPending;
   /** Tells the deadline the id the call got when it went out. */
   start?: (id: number) => void;
@@ -236,6 +252,13 @@ export class RunnerConnection {
     return this.submit(frame, { kind: 'signal', limit: 0, encoding: 'buffer' }, this.timings.signalAnswerMs) as Promise<void>;
   }
 
+  /** An agent file call (S5c-2). Rejects EINVAL for a path or field the runner would refuse. */
+  file(call: IFileCallWire): Promise<unknown> {
+    const frame = { t: 'req', ...call.request };
+    const data = call.data === undefined || Buffer.isBuffer(call.data) ? call.data : Buffer.from(call.data, 'utf-8');
+    return this.submit(frame, { kind: 'file', file: call.request, limit: readLimitOf(call.request), encoding: 'buffer' }, this.timings.fileAnswerMs, data);
+  }
+
   /** Ends the connection; every open and waiting call rejects (ERUNNERLOST). */
   close(reason: string): void {
     this.drop(reason);
@@ -255,9 +278,10 @@ export class RunnerConnection {
 
   private submit(
     frame: Record<string, unknown>,
-    shape: Pick<IPending, 'kind' | 'limit' | 'encoding'>,
+    shape: Pick<IPending, 'kind' | 'limit' | 'encoding' | 'file'>,
     deadlineMs: number,
-  ): Promise<IAgentExecResult | undefined> {
+    data?: Buffer,
+  ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (this.closed) {
         reject(codedError('ERUNNERLOST', 'the runner connection is closed'));
@@ -276,7 +300,7 @@ export class RunnerConnection {
         return;
       }
       const pending: IPending = { ...shape, resolve, reject, out: [[], []], sizes: [0, 0] };
-      const queued: IQueued = { frame, pending };
+      const queued: IQueued = { frame, pending, data };
       let id: number | null = null;
       pending.timer = setTimeout(() => {
         const timedOut = codedError('ETIMEDOUT', `no answer from the runner in ${deadlineMs} ms`);
@@ -302,6 +326,10 @@ export class RunnerConnection {
     queued.start?.(id);
     this.pending.set(id, queued.pending);
     this.send({ ...queued.frame, id });
+    const data = queued.data ?? Buffer.alloc(0);
+    for (let at = 0; at < data.length; at += MAX_CHUNK_BYTES) {
+      this.send({ t: 'win', id, b64: data.subarray(at, at + MAX_CHUNK_BYTES).toString('base64') });
+    }
   }
 
   /** The call `id` passed its deadline: it alone rejects; its id stays a tombstone until the runner answers it. */
@@ -366,13 +394,33 @@ export class RunnerConnection {
     const pending = this.pending.get(message.id);
     if (!pending) throw new ProtocolError(`id ${message.id} is not an open request`);
     if (message.t === 'out') {
-      if (pending.kind !== 'exec') throw new ProtocolError(`output for signal request ${message.id}`);
+      if (pending.kind === 'signal') throw new ProtocolError(`output for signal request ${message.id}`);
+      if (pending.kind === 'file' && pending.file?.call !== 'read') throw new ProtocolError(`output for a ${pending.file?.call} call`);
+      if (pending.kind === 'file' && message.fd !== 1) throw new ProtocolError(`stderr for a file call ${message.id}`);
       const index = message.fd - 1;
       pending.sizes[index] += message.bytes.length;
       if (pending.sizes[index] > pending.limit) throw new ProtocolError(`output past maxBuffer for request ${message.id}`);
       pending.out[index].push(message.bytes);
       return;
     }
+    if (message.t === 'ls') {
+      if (pending.file?.call !== 'list') throw new ProtocolError(`a list count for ${pending.file?.call ?? pending.kind} request ${message.id}`);
+      if (pending.list) throw new ProtocolError(`a second list count for request ${message.id}`);
+      pending.list = { count: message.count, entries: [] };
+      return;
+    }
+    if (message.t === 'ent') {
+      const list = pending.list;
+      if (!list) throw new ProtocolError(`list entries before their count for request ${message.id}`);
+      if (list.entries.length + message.entries.length > list.count) throw new ProtocolError(`list entries past the count of request ${message.id}`);
+      for (const entry of message.entries) list.entries.push(checkListEntry(entry));
+      return;
+    }
+    // The answer is checked before the call leaves the open set, so a lie drops the runner and rejects the call.
+    const result = pending.kind === 'file' && message.ok
+      ? fileResultOf(pending.file!, { hasValue: Object.hasOwn(message, 'value'), value: message.value, bytes: Buffer.concat(pending.out[0]), list: pending.list })
+      : undefined;
+    if (pending.kind !== 'file' && message.ok && Object.hasOwn(message, 'value')) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
     this.pending.delete(message.id);
     clearTimeout(pending.timer);
     const decode = (index: 0 | 1): string | Buffer => {
@@ -380,7 +428,9 @@ export class RunnerConnection {
       return pending.encoding === 'buffer' ? bytes : bytes.toString('utf-8');
     };
     if (message.ok) {
-      pending.resolve(pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : undefined);
+      pending.resolve(pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : result);
+    } else if (pending.kind === 'file') {
+      pending.reject(fileErrorOf(message.err));
     } else {
       pending.reject(errorOf(message.err, pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : {}));
     }
@@ -418,28 +468,45 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
     ...output,
   }) as IAgentExecError;
 
-/** Agent files through the runner come with S5c-2: until then each call rejects, and none reaches a local file. */
-const filesNotYet = (): Promise<never> =>
-  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent files through the runner come with S5c-2'));
+/** A file call's error as fs throws it: the message and the `code` a caller compares (ENOENT, EEXIST, ...). */
+const fileErrorOf = (wire: IWireError): Error =>
+  Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code });
 
-export const RUNNER_FILES_NOT_YET: IAgentFiles = {
-  read: filesNotYet,
-  write: filesNotYet,
-  stat: filesNotYet,
-  list: filesNotYet,
-  rm: filesNotYet,
-  mkdir: filesNotYet,
-  symlink: filesNotYet,
-  rename: filesNotYet,
-  chmod: filesNotYet,
-  createConfined: filesNotYet,
-};
+/** A tail through the runner has no wire call yet: it rejects, and the caller reads the transcript as unreadable. */
+const tailNotYet = (): Promise<never> =>
+  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent tail reads through the runner are not served yet'));
 
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
-  readonly files: IAgentFiles = RUNNER_FILES_NOT_YET;
   private connection: RunnerConnection | null = null;
+
+  /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
+  readonly files: IAgentFiles = {
+    read: (file, options) => this.file(() => fileCalls.read(file, options)) as Promise<string>,
+    write: (file, data, options) => this.file(() => fileCalls.write(file, data, options)) as Promise<void>,
+    stat: (file, options) => this.file(() => fileCalls.stat(file, options)) as Promise<IAgentStat>,
+    list: (dir) => this.file(() => fileCalls.list(dir)) as Promise<IAgentDirEntry[]>,
+    rm: (target, options) => this.file(() => fileCalls.rm(target, options)) as Promise<void>,
+    mkdir: (dir, options) => this.file(() => fileCalls.mkdir(dir, options)) as Promise<void>,
+    symlink: (target, link) => this.file(() => fileCalls.symlink(target, link)) as Promise<void>,
+    rename: (from, to) => this.file(() => fileCalls.rename(from, to)) as Promise<void>,
+    chmod: (target, mode) => this.file(() => fileCalls.chmod(target, mode)) as Promise<void>,
+    createConfined: (file, data, rule) => this.file(() => fileCalls.createConfined(file, data, rule)) as Promise<void>,
+    tail: tailNotYet,
+  };
+
+  /** Builds the call (the shared grammar refuses EINVAL, as the local side does), then sends it to the live runner. */
+  private file(build: () => IFileCallWire): Promise<unknown> {
+    let call: IFileCallWire;
+    try {
+      call = build();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const live = this.live;
+    return live ? live.file(call) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
+  }
 
   /** The connection that serves the calls from now on. */
   attach(connection: RunnerConnection): void {
@@ -477,9 +544,12 @@ export class RunnerAgentSide implements IAgentSide {
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
   }
 
-  /** A watch through the runner comes with S5c-2 (it fires once on every arm, r2 B): until then `ready` rejects. */
+  /**
+   * A watch through the runner comes in a later part, before service-user mode turns on (the S8 gate list; it fires once
+   * on every arm, #141 r2 B): until then `ready` rejects.
+   */
   watch(_request: IAgentWatchRequest, _handlers: IAgentWatchHandlers): IAgentWatch {
-    const ready = Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent watches through the runner come with S5c-2'));
+    const ready = Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent watches through the runner come in a later part'));
     ready.catch(() => {});
     return { ready, close: () => {} };
   }

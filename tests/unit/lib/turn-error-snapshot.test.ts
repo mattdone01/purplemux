@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { readClaudeRuntimeSnapshot } from '@/lib/providers/claude/runtime-snapshot';
 import { readCodexRuntimeSnapshot } from '@/lib/providers/codex/runtime-snapshot';
 import { summarizeGrokEntries } from '@/lib/providers/grok/runtime-snapshot';
+import { sourceOf } from './transcript-source-helper';
 
 const FIXTURES = path.join(__dirname, '../../fixtures/turn-errors');
 const fixture = (name: string) => path.join(FIXTURES, name);
@@ -18,7 +19,7 @@ const copyWith = async (name: string, extra: unknown[]): Promise<string> => {
 
 describe('lastTurnError — Claude Code 2.1.283 (structured fields only)', () => {
   it('classifies the recorded server_error stop (W4, 2026-09-26 01:30Z) as api-error', async () => {
-    const snapshot = await readClaudeRuntimeSnapshot(fixture('claude-server-error-2.1.283.jsonl'), { force: true });
+    const snapshot = await readClaudeRuntimeSnapshot(sourceOf(fixture('claude-server-error-2.1.283.jsonl')), { force: true });
     expect(snapshot.lastTurnError).toEqual({
       class: 'api-error',
       code: 'server_error',
@@ -28,7 +29,7 @@ describe('lastTurnError — Claude Code 2.1.283 (structured fields only)', () =>
   });
 
   it('classifies authentication_failed as auth-failure: escalated at once, resumed only after recovery (PMUX-REMOTE-RESILIENCE fix 1)', async () => {
-    const snapshot = await readClaudeRuntimeSnapshot(fixture('claude-authentication-failed.jsonl'), { force: true });
+    const snapshot = await readClaudeRuntimeSnapshot(sourceOf(fixture('claude-authentication-failed.jsonl')), { force: true });
     expect(snapshot.lastTurnError).toMatchObject({ class: 'auth-failure', code: 'authentication_failed' });
   });
 
@@ -49,11 +50,11 @@ describe('lastTurnError — Claude Code 2.1.283 (structured fields only)', () =>
       { type: 'user', timestamp: '2026-11-13T00:00:00.000Z', message: { content: 'go' } },
       { type: 'assistant', isApiErrorMessage: true, error: code, uuid: 'e-1', timestamp: '2026-11-13T00:00:01.000Z', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
     ]);
-    expect((await readClaudeRuntimeSnapshot(file, { force: true })).lastTurnError).toMatchObject({ class: cls, code });
+    expect((await readClaudeRuntimeSnapshot(sourceOf(file), { force: true })).lastTurnError).toMatchObject({ class: cls, code });
   });
 
   it('never reads the usage WARNING footer as an error, as a captured pane or as a quote', async () => {
-    const snapshot = await readClaudeRuntimeSnapshot(fixture('claude-usage-warning-footer-negative.jsonl'), { force: true });
+    const snapshot = await readClaudeRuntimeSnapshot(sourceOf(fixture('claude-usage-warning-footer-negative.jsonl')), { force: true });
     expect(snapshot.lastTurnError).toBeNull();
     expect(snapshot.lastAssistantTail).toContain("You've used 92% of your session limit");
   });
@@ -62,18 +63,18 @@ describe('lastTurnError — Claude Code 2.1.283 (structured fields only)', () =>
     const file = await copyWith('claude-usage-warning-footer-negative.jsonl', [
       { type: 'assistant', timestamp: '2026-09-26T06:00:00.000Z', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'API Error: Server error mid-response — quoting W4' }] }, uuid: 'a-9' },
     ]);
-    expect((await readClaudeRuntimeSnapshot(file, { force: true })).lastTurnError).toBeNull();
+    expect((await readClaudeRuntimeSnapshot(sourceOf(file), { force: true })).lastTurnError).toBeNull();
   });
 
   it('has no turn error once a clean answer or a new prompt follows the error', async () => {
     const clean = await copyWith('claude-server-error-2.1.283.jsonl', [
       { type: 'user', timestamp: '2026-09-26T01:31:00.000Z', message: { content: '[purplemux resume r-abcd12] the last turn ended on an API error — continue from where it was cut off' } },
     ]);
-    expect((await readClaudeRuntimeSnapshot(clean, { force: true })).lastTurnError).toBeNull();
+    expect((await readClaudeRuntimeSnapshot(sourceOf(clean), { force: true })).lastTurnError).toBeNull();
     const answered = await copyWith('claude-server-error-2.1.283.jsonl', [
       { type: 'assistant', timestamp: '2026-09-26T01:32:00.000Z', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'DONE: resumed' }] }, uuid: 'a-10' },
     ]);
-    expect((await readClaudeRuntimeSnapshot(answered, { force: true })).lastTurnError).toBeNull();
+    expect((await readClaudeRuntimeSnapshot(sourceOf(answered), { force: true })).lastTurnError).toBeNull();
   });
 });
 
@@ -83,7 +84,7 @@ describe('lastTurnError — Codex task_complete.error', () => {
     ['codex-server-overloaded.jsonl', 'api-error', 'server_overloaded', /at capacity/],
     ['codex-other-401.jsonl', 'auth-failure', 'other', /401 Unauthorized/],
   ])('classifies %s as %s', async (name, cls, code, text) => {
-    const snapshot = await readCodexRuntimeSnapshot(fixture(name), { force: true });
+    const snapshot = await readCodexRuntimeSnapshot(sourceOf(fixture(name)), { force: true });
     expect(snapshot.lastTurnError).toMatchObject({ class: cls, code, text: expect.stringMatching(text) });
     expect(snapshot.lastTurnError?.turnId).toEqual(expect.any(String));
   });
@@ -93,19 +94,19 @@ describe('lastTurnError — Codex task_complete.error', () => {
       { timestamp: '2026-09-16T09:20:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: '[purplemux resume r-abcd12] …' } },
       { timestamp: '2026-09-16T09:20:30.000Z', type: 'event_msg', payload: { type: 'agent_message', message: 'DONE: resumed' } },
     ]);
-    expect((await readCodexRuntimeSnapshot(early, { force: true })).lastTurnError).toBeNull();
+    expect((await readCodexRuntimeSnapshot(sourceOf(early), { force: true })).lastTurnError).toBeNull();
   });
 
   it('has no turn error for a clean task_complete or once a new prompt starts', async () => {
     const next = await copyWith('codex-server-overloaded.jsonl', [
       { timestamp: '2026-09-16T09:20:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'retry' } },
     ]);
-    expect((await readCodexRuntimeSnapshot(next, { force: true })).lastTurnError ?? null).toBeNull();
+    expect((await readCodexRuntimeSnapshot(sourceOf(next), { force: true })).lastTurnError ?? null).toBeNull();
     const clean = await copyWith('codex-server-overloaded.jsonl', [
       { timestamp: '2026-09-16T09:20:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'retry' } },
       { timestamp: '2026-09-16T09:21:00.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't2', last_agent_message: 'DONE: ok' } },
     ]);
-    expect((await readCodexRuntimeSnapshot(clean, { force: true })).lastTurnError).toBeNull();
+    expect((await readCodexRuntimeSnapshot(sourceOf(clean), { force: true })).lastTurnError).toBeNull();
   });
 });
 

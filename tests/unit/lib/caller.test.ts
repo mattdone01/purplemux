@@ -285,6 +285,22 @@ describe('resolveCaller', () => {
       expect(caller).toMatchObject({ tabId: 'tab-adopted', verified: false });
     });
 
+    it('an unknown session list sweeps nothing: the token of a running tab no layout names stays (S5d r1 gate)', async () => {
+      const { ensureTabToken, initTabTokens, resolveTabToken } = await import('@/lib/tab-token');
+      const { listSessions } = await import('@/lib/tmux');
+      const token = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-running' }, 'pt-ws-a-pane-1-tab-running');
+      vi.mocked(listSessions).mockResolvedValueOnce(null);
+      await initTabTokens();
+      expect(resolveTabToken(token)?.tabId).toBe('tab-running');
+      // The same sweep on a known list that names the session keeps it too; on a known list without it, the token goes.
+      vi.mocked(listSessions).mockResolvedValueOnce(['pt-ws-a-pane-1-tab-running']);
+      await initTabTokens();
+      expect(resolveTabToken(token)?.tabId).toBe('tab-running');
+      vi.mocked(listSessions).mockResolvedValueOnce([]);
+      await initTabTokens();
+      expect(resolveTabToken(token)).toBeNull();
+    });
+
     it('rebinds the orphan\'s tab token to the adopted tab at the boot sweep', async () => {
       const { ensureTabToken, initTabTokens } = await import('@/lib/tab-token');
       const { resolveCaller } = await import('@/lib/caller');

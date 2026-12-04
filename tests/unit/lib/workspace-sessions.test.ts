@@ -34,6 +34,15 @@ describe('workspace sessions (G3, fault d)', () => {
     ]);
   });
 
+  it('an unknown session list closes nothing and reports one failure that says why (S5d r1 gate)', async () => {
+    const killSession = vi.fn(async () => null);
+    expect(await closeWorkspaceSessions('ws-ab', new Set(), { listSessions: async () => null, killSession })).toEqual([{
+      session: null, tabId: null, outcome: 'failed',
+      error: 'the session list is unknown (the agent side did not answer); no session of this workspace was closed',
+    }]);
+    expect(killSession).not.toHaveBeenCalled();
+  });
+
   it('no session of the workspace: nothing is closed', async () => {
     const killSession = vi.fn(async () => null);
     expect(await closeWorkspaceSessions('ws-ab', new Set(), { listSessions: async () => [], killSession })).toEqual([]);

@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 import { countMessages } from '@/pages/api/timeline/message-counts';
+import { sourceOf } from '../lib/transcript-source-helper';
 
 describe('countMessages', () => {
   it('counts Codex user and assistant event messages', async () => {
@@ -45,7 +46,7 @@ describe('countMessages', () => {
 
     await fs.writeFile(jsonlPath, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
 
-    await expect(countMessages(jsonlPath)).resolves.toMatchObject({
+    await expect(countMessages(sourceOf(jsonlPath))).resolves.toMatchObject({
       userCount: 1,
       assistantCount: 1,
       toolCount: 1,
