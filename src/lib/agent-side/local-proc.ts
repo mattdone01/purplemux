@@ -186,8 +186,11 @@ export const localProcOn = (io: ILocalProcIo) => {
   /**
    * One pass over the threads: each thread's children file, unioned (a child belongs to the thread that forked it).
    * `retry` when a thread's file could not be read and the thread is no longer listed: it exited, and the kernel moved
-   * its children to a live thread that may already be read (later_children_partial_read). Null when a thread still
-   * listed could not be read, when there is no listing, or past the cap: never a list with a thread left out.
+   * its children to a live thread that may already be read (later_children_partial_read). `retry` too when a thread read
+   * in the pass is no longer listed at its end: a thread that exits as it is read opens and reads empty (#220 r1 (1)).
+   * Null when a thread still listed could not be read, when there is no listing, or past the cap: never a list with a
+   * thread left out. Limit: a group leader that exits while its other threads run stays listed (a zombie); its children
+   * move to a sibling with no thread leaving the listing, so a sibling read before that is short, and no check sees it.
    */
   const childrenPass = async (base: string): Promise<number[] | 'retry' | null> => {
     const tasks = await orNull(() => io.readdir(`${base}/task`));
@@ -206,6 +209,9 @@ export const localProcOn = (io: ILocalProcIo) => {
       }
       if (found.size > AGENT_PROC_MAX_CHILDREN) return null;
     }
+    const after = await orNull(() => io.readdir(`${base}/task`));
+    if (!after) return null;
+    if (tasks.some((tid) => /^\d+$/.test(tid) && !after.includes(tid))) return 'retry';
     return [...found].sort((a, b) => a - b);
   };
 

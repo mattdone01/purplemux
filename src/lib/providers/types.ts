@@ -41,6 +41,12 @@ export interface IAgentSessionWatchOptions {
    * any hook (#214 r2 (1)). The claude watch does not read it: its baseline alone is the caller's detect.
    */
   callerShowsRunning?: boolean;
+  /**
+   * The session that the tab's last hook named for the agent that runs, from the status manager
+   * (later_connect_hook_session). A codex or grok watch starts with it as the session that a hook named, so a poll that
+   * reads the arguments' session gives only its process. The claude watch does not read it.
+   */
+  hookSession?: { sessionId: string; jsonlPath: string | null };
 }
 
 export interface IAgentSessionDetectionOptions {
@@ -52,7 +58,14 @@ export interface ISubscription {
   stop: () => void;
 }
 
-export type ISessionWatcher = ISubscription;
+export interface ISessionWatcher extends ISubscription {
+  /**
+   * The caller's own lookup of `sessionId`'s transcript failed with the code `unread`: when the watch shows that session,
+   * its next poll looks it up again and reports it, with its transcript or with none. Another session, or a lookup of
+   * it that is already due, changes nothing. Codex and grok offer it; claude's watch waits for the file itself.
+   */
+  lookAgain?: (sessionId: string, unread: string) => void;
+}
 
 export interface IAgentPreflight {
   installed: boolean;

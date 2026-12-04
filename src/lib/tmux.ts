@@ -542,8 +542,11 @@ const killRemoteSession = async (host: string, name: string, opts: IKillSessionO
     throw new RemoteHostError(host, `could not close ${name} on ${host} (${describeRemoteFailure(err)}). The session may still run there; retry when the host answers, or remove ${host} from remote.hosts to drop the tab without a reap`);
   }
   const reap = parseRemoteReap(stdout);
-  if (!reap.sessionGone) log.warn({ host, session: name }, 'remote tmux session still present after the reap');
-  if (opts.tabId && (reap.killed.length > 0 || reap.survivors.length > 0)) {
+  if (reap.sessionUnknown) log.warn({ host, session: name }, 'remote tmux session state unknown after the reap');
+  else if (!reap.sessionGone) log.warn({ host, session: name }, 'remote tmux session still present after the reap');
+  // An unread reap is logged and audited as the local one is (tab-reaper reapTabForClose, #220 r1 (2)).
+  if (reap.unread) log.warn({ host, session: name, tabId: opts.tabId, unread: reap.unread }, REAP_UNREAD_LOG[reap.unread]);
+  if (opts.tabId && (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unread)) {
     await appendCoordinationAudit({
       event: 'tab-reap',
       tabId: opts.tabId,
@@ -552,6 +555,7 @@ const killRemoteSession = async (host: string, name: string, opts: IKillSessionO
       keepProcesses: !!opts.keepProcesses,
       killed: reap.killed,
       survivors: reap.survivors,
+      ...(reap.unread ? { unread: reap.unread } : {}),
     });
   }
   return reap;

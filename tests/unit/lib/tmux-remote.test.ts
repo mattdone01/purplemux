@@ -641,6 +641,35 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-reap', tabId: 'tab-remote1', host: 'host-b' }));
   });
 
+  // #220 r1 (2): an unread remote reap is logged and audited, with the field, as the local reapTabForClose does.
+  it.each(['targets', 'protected-set'] as const)('an unread reap (%s) is logged and audited even when nothing was signalled', async (unread) => {
+    const { REAP_UNREAD_LOG } = await import('@/lib/tab-reaper');
+    replies.fn = () => ({ stdout: `marker\tpresent\nunread\t${unread}\nsession\tgone\n` });
+    logs.warn = [];
+    const { killSession } = await import('@/lib/tmux');
+    expect(await killSession(REMOTE, { tabId: 'tab-remote1' })).toMatchObject({ unread, killed: [], survivors: [] });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-reap', tabId: 'tab-remote1', host: 'host-b', unread, killed: [] }));
+    expect(logs.warn.some((line) => line.includes(REAP_UNREAD_LOG[unread]) && line.includes(`"unread":"${unread}"`))).toBe(true);
+  });
+
+  it('a reap that read everything and signalled nothing writes no audit and no unread line', async () => {
+    replies.fn = () => ({ stdout: 'marker\tpresent\nsession\tgone\n' });
+    logs.warn = [];
+    const { killSession } = await import('@/lib/tmux');
+    await killSession(REMOTE, { tabId: 'tab-remote1' });
+    expect(audit).not.toHaveBeenCalled();
+    expect(logs.warn).toEqual([]);
+  });
+
+  it('#220 r1 (5): a session the reap cannot name gone or present is logged as unknown, never as still present', async () => {
+    replies.fn = () => ({ stdout: 'marker\tpresent\nsession\tunknown\n' });
+    logs.warn = [];
+    const { killSession } = await import('@/lib/tmux');
+    expect(await killSession(REMOTE, { tabId: 'tab-remote1' })).toMatchObject({ sessionGone: false, sessionUnknown: true });
+    expect(logs.warn.some((line) => line.includes('remote tmux session state unknown after the reap'))).toBe(true);
+    expect(logs.warn.some((line) => line.includes('still present'))).toBe(false);
+  });
+
   it('keep-processes asks the script for the pane group only', async () => {
     replies.fn = () => ({ stdout: 'marker\tunknown\nsession\tgone\n' });
     const { killSession } = await import('@/lib/tmux');
