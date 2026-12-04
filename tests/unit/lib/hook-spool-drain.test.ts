@@ -1637,6 +1637,76 @@ describe('a lost turn end never leaves a tab busy (PMUX-STUCK-BUSY)', () => {
   });
 });
 
+// later_codex_nested_exec, PROOF FIRST (lead ruling: reproduce before any change). A `codex exec` that the agent runs in
+// its shell inherits PURPLEMUX_CODEX_GENERATION and TMUX, so IF its hooks reach the hook script they post with the tab's
+// session and generation. Its rollout's session_meta, measured 4 Dec 2026 on mdserver1 (codex-cli 0.160.1, three exec
+// rollouts): source "exec", thread_source "user", originator "codex_exec": the subagent rule reads it as a root.
+describe('REPRO later_codex_nested_exec: the hooks of a codex exec that the agent runs', () => {
+  const OLD = '0190a1b2-c3d4-7e5f-8a6b-0000000000a1';
+  const NESTED = '0190a1b2-c3d4-7e5f-8a6b-0000000000a2';
+  const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
+  const rollout = (id: string) => path.join(state.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T02-00-00-${id}.jsonl`);
+  const hook = (event: string, id: string, fields: Record<string, unknown> = {}) => ({ hook_event_name: event, session_id: id, transcript_path: rollout(id), ...fields });
+  const writeRollout = async (id: string, meta: Record<string, unknown>) => {
+    await fs.mkdir(path.dirname(rollout(id)), { recursive: true });
+    await fs.writeFile(rollout(id), `${JSON.stringify({ type: 'session_meta', payload: { id, ...meta } })}\n`);
+  };
+
+  /** Tab c runs its root Codex session OLD, in a turn (busy); NESTED is a `codex exec` the agent started in its shell. */
+  const nestedRun = async () => {
+    await writeRollout(OLD, { source: 'cli', thread_source: 'user', originator: 'codex_cli_rs' });
+    await writeRollout(NESTED, { source: 'exec', thread_source: 'user', originator: 'codex_exec' });
+    const { manager } = await managerWithPaste();
+    await manager.init();
+    const entry: ITabStatusEntry = {
+      cliState: 'busy', workspaceId: 'ws-1', tabName: 'c', tmuxSession: 'tmux-c', panelType: 'codex-cli',
+      agentProviderId: 'codex', agentSessionId: OLD, jsonlPath: rollout(OLD), lastEvent: null, eventSeq: 0,
+    };
+    manager.registerTab('c', entry);
+    const { dispatchHook } = await import('@/lib/hook-dispatch');
+    return {
+      manager, entry,
+      live: (body: unknown, at: number) => dispatchHook({ query: { ...QUERY, occurredAt: String(at) }, body }),
+      spool: (body: unknown, at: number) => spoolEvent(at, body, new URLSearchParams(QUERY).toString(), 'tmux-c'),
+    };
+  };
+
+  it('live: its SessionStart re-keys the tab to the nested session, and its Stop ends the root\'s turn', async () => {
+    const { entry, live } = await nestedRun();
+    const at = Date.now() - 3_000;
+    await live(hook('UserPromptSubmit', OLD, { prompt: 'run the build' }), at - 1_000);
+    expect(entry.cliState).toBe('busy');
+    await live(hook('SessionStart', NESTED, { source: 'startup' }), at);
+    expect(entry).toMatchObject({ agentSessionId: NESTED, jsonlPath: rollout(NESTED) });
+    await live(hook('Stop', NESTED), at + 500);
+    expect(entry.lastEvent).toMatchObject({ name: 'stop' });
+    await waitFor(() => expect(entry.cliState).not.toBe('busy'));
+  });
+
+  it('replayed: the drain does the same', async () => {
+    const { manager, entry, live, spool } = await nestedRun();
+    const at = Date.now() - 5_000;
+    await live(hook('UserPromptSubmit', OLD, { prompt: 'run the build' }), at - 1_000);
+    await spool(hook('SessionStart', NESTED, { source: 'startup' }), at);
+    await spool(hook('Stop', NESTED), at + 500);
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: NESTED, jsonlPath: rollout(NESTED) });
+    expect(entry.lastEvent).toMatchObject({ name: 'stop', at: at + 500 });
+    await waitFor(() => expect(entry.cliState).not.toBe('busy'));
+  });
+
+  it('control: a native subagent\'s hooks are dropped, live and replayed', async () => {
+    const { manager, entry, live, spool } = await nestedRun();
+    await writeRollout(NESTED, { thread_source: 'subagent' });
+    const at = Date.now() - 5_000;
+    await live(hook('UserPromptSubmit', OLD, { prompt: 'go' }), at - 1_000);
+    await live(hook('SessionStart', NESTED, { source: 'startup' }), at);
+    await spool(hook('Stop', NESTED), at + 500);
+    await manager.drainHookSpool();
+    expect(entry).toMatchObject({ agentSessionId: OLD, jsonlPath: rollout(OLD), cliState: 'busy' });
+  });
+});
+
 describe('a live Codex hook whose process proof could not be read (later_codex_unread_proof)', () => {
   const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
   const codexHook = (event: string, fields: Record<string, unknown> = {}) =>
