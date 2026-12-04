@@ -25,6 +25,7 @@ const AGENT_SIDE_IMPL: Record<string, string> = {
  * (`_output/mc-receipts/S5e-inventory.md`, server home); the value names what it writes.
  */
 const SERVER_STORE: Record<string, string> = {
+  'src/lib/agent-side/runner-socket.ts': 'the runner socket folder (made 0755) and a socket that a dead server left',
   'src/lib/auth-session-store.ts': 'auth sessions, a secret',
   'src/lib/board-goal-store.ts': 'workspaces/<ws>/board-goal.json',
   'src/lib/burndown-store.ts': 'workspaces/<ws>/burndown.json',
@@ -142,6 +143,7 @@ type TReads = [sites: number, what: string];
  * can also read an agent's file (spend-index does). The value names what it reads.
  */
 const SERVER_TAIL_READS: Record<string, TReads> = {
+  'src/lib/agent-side/runner-socket.ts': [1, 'the runner socket folder, opened to check and set its mode by the descriptor'],
   'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
   'src/lib/lock.ts': [1, 'pmux.lock (an exclusive create)'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
