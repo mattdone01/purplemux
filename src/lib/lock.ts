@@ -3,6 +3,7 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import http from 'http';
+import { randomUUID } from 'crypto';
 import { createLogger } from '@/lib/logger';
 import { serverHome } from '@/lib/homes';
 import { LOCAL_PROC } from '@/lib/agent-side/local-proc';
@@ -156,35 +157,34 @@ const parseLock = (raw: string): ILockData | null => {
   }
 };
 
-/** A file's identity: the guard's remover checks it is still the file it judged or made. */
-interface IFileId {
-  dev: number;
-  ino: number;
-}
-
-const idOf = async (file: string): Promise<IFileId | null> =>
-  fsp.lstat(file).then(({ dev, ino }) => ({ dev, ino }), () => null);
-
-const sameFile = (a: IFileId | null, b: IFileId | null): boolean => a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
-
 /** link() is not offered by this filesystem: the create falls back to an exclusive open and a write. */
 const NO_LINK = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 
+/** False once this process met a filesystem with no link(): its own creates, and another start's, can be seen empty. */
+let linkOffered = true;
+
+const isNoLink = (err: unknown): boolean => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code !== undefined && NO_LINK.has(code);
+};
+
 /**
  * Creates `file` whole (#168 r2): the content goes to a temp file beside it, which is then link()ed to `file`, so no
- * reader sees it empty. Its identity on success; null when the file exists (EEXIST), whoever made it.
+ * reader sees it empty. false when the file exists (EEXIST), whoever made it. The temp file never stays, even when its
+ * own write fails (ENOSPC).
  */
-const createWhole = async (file: string, content: string): Promise<IFileId | null> => {
-  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  await fsp.writeFile(temp, content, { flag: 'wx', mode: 0o600 });
+const createWhole = async (file: string, content: string): Promise<boolean> => {
+  const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    const id = await idOf(temp);
+    await fsp.writeFile(temp, content, { flag: 'wx', mode: 0o600 });
     await fsp.link(temp, file);
-    return id;
+    return true;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') return null;
-    if (code && NO_LINK.has(code)) return createByOpen(file, content);
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    if (isNoLink(err)) {
+      linkOffered = false;
+      return createByOpen(file, content);
+    }
     throw err;
   } finally {
     await fsp.unlink(temp).catch(() => {});
@@ -192,26 +192,60 @@ const createWhole = async (file: string, content: string): Promise<IFileId | nul
 };
 
 /** The create where link() is not offered: an exclusive open, then the write (a reader can see it empty meanwhile). */
-const createByOpen = async (file: string, content: string): Promise<IFileId | null> => {
+const createByOpen = async (file: string, content: string): Promise<boolean> => {
   let fd: fsp.FileHandle;
   try {
     fd = await fsp.open(file, 'wx', 0o600);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
     throw err;
   }
   try {
     await fd.writeFile(content);
-    const { dev, ino } = await fd.stat();
-    return { dev, ino };
   } finally {
     await fd.close();
+  }
+  return true;
+};
+
+/**
+ * Removes `file` only if its content is `expected` (#173 r1): an inode number is no identity (ext4 gives a removed
+ * file's number to the next new one at once). The file is first renamed to a name of its own, so no other start can
+ * change it between the check and the removal; a file that is not the one expected is put back with link(), which
+ * never overwrites. 'removed'; 'gone' (no file); 'kept' (another content, put back where it can be).
+ */
+const removeIfContent = async (file: string, expected: string): Promise<'removed' | 'gone' | 'kept'> => {
+  const moved = `${file}.${randomUUID()}.check`;
+  try {
+    await fsp.rename(file, moved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'gone';
+    throw err;
+  }
+  let keepMoved = false;
+  try {
+    if ((await fsp.readFile(moved, 'utf-8').catch(() => null)) === expected) return 'removed';
+    try {
+      await fsp.link(moved, file);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (isNoLink(err) && !(await fsp.access(file).then(() => true, () => false))) {
+        await fsp.rename(moved, file);
+        keepMoved = true;
+      } else if (code === 'EEXIST') {
+        log.warn(`${file} was made again while another one was checked; the checked one is dropped`);
+      } else {
+        throw err;
+      }
+    }
+    return 'kept';
+  } finally {
+    if (!keepMoved) await fsp.unlink(moved).catch(() => {});
   }
 };
 
 /** Creates the lock; false when another start made it first (EEXIST). */
-const writeLockData = async (data: ILockData): Promise<boolean> =>
-  (await createWhole(LOCK_FILE, JSON.stringify(data, null, 2) + '\n')) !== null;
+const writeLockData = async (data: ILockData): Promise<boolean> => createWhole(LOCK_FILE, JSON.stringify(data, null, 2) + '\n');
 
 /** EPERM is a live process another user owns, never a dead one. */
 const isPidAlive = (pid: number): boolean => {
@@ -234,8 +268,8 @@ const probeOf = async (pid: number): Promise<IHolderProbe> => ({
   now: Date.now(),
 });
 
-/** The guard's writer: a starter in its takeover, judged as a lock's holder is. */
-type TGuardWriter = Pick<ILockData, 'pid' | 'startedAt' | 'procStart' | 'bootId'>;
+/** The guard's writer: a starter in its takeover, judged as a lock's holder is; `guard` is its own random value. */
+type TGuardWriter = Pick<ILockData, 'pid' | 'startedAt' | 'procStart' | 'bootId'> & { guard?: string };
 
 const parseGuard = (raw: string): TGuardWriter | null => {
   try {
@@ -249,12 +283,12 @@ const parseGuard = (raw: string): TGuardWriter | null => {
 /**
  * Removes a guard whose writer is gone (#168 r2): dead, ended, from another boot, or its pid now another process. A
  * writer that is alive, or cannot be judged, keeps its guard, however old: a stalled starter never loses it. A guard
- * with no writer record (an older release made it empty) is cleared once it is LEGACY_GUARD_STALE_MS old. The guard is
- * removed only if it is still the file judged. true: the guard is gone, so a new one can be made.
+ * with no writer record (an older release made it empty) is cleared once it is LEGACY_GUARD_STALE_MS old; where this
+ * filesystem offers no link(), an empty guard can be a live start's create in progress, so it waits
+ * HEALTH_FALLBACK_AFTER_MS (#173 r1). The guard is removed only if it still holds the record judged (by content: #173 r1).
+ * true: the guard is gone, so a new one can be made.
  */
 const clearGoneGuard = async (): Promise<boolean> => {
-  const judged = await idOf(takeoverGuardFile());
-  if (!judged) return true;
   const raw = await fsp.readFile(takeoverGuardFile(), 'utf-8').catch(() => null);
   if (raw === null) return true;
   const writer = parseGuard(raw);
@@ -263,20 +297,19 @@ const clearGoneGuard = async (): Promise<boolean> => {
     if (verdict.verdict !== 'stale') return false;
     log.warn(`Takeover guard of pid=${writer.pid} found (its writer ${verdict.reason}), clearing it`);
   } else {
+    const bound = linkOffered ? LEGACY_GUARD_STALE_MS : HEALTH_FALLBACK_AFTER_MS;
     const age = await fsp.lstat(takeoverGuardFile()).then((st) => Date.now() - st.mtimeMs, () => null);
-    if (age === null || age < LEGACY_GUARD_STALE_MS) return false;
+    if (age === null || age < bound) return false;
   }
-  if (!sameFile(await idOf(takeoverGuardFile()), judged)) return false;
-  await fsp.unlink(takeoverGuardFile()).catch(() => {});
-  return true;
+  return (await removeIfContent(takeoverGuardFile(), raw)) !== 'kept';
 };
 
 /**
  * Replaces the lock record `staleRaw` with `data`, under a short-lived guard file (#168 r1, r2): one starter at a time
  * re-reads the lock, removes it only if it still holds the record judged stale, and creates its own. The guard names
- * its writer (this process), so another start clears it only when this process is gone, and this process removes
- * only its own guard (the same file). false: another start holds the guard, changed the record, or created the lock
- * first; that start owns it.
+ * its writer (this process) and carries a value of its own, so another start clears it only when this process is gone,
+ * and this process removes only a guard that still carries its value. false: another start holds the guard, changed
+ * the record, or created the lock first; that start owns it.
  */
 export const takeOverLock = async (staleRaw: string | null, data: ILockData): Promise<boolean> => {
   const ownStart = await processStartOf(process.pid);
@@ -286,20 +319,21 @@ export const takeOverLock = async (staleRaw: string | null, data: ILockData): Pr
     startedAt: Date.now(),
     ...(ownStart ? { procStart: ownStart.token } : {}),
     ...(bootId ? { bootId } : {}),
+    guard: randomUUID(),
   };
   const content = JSON.stringify(writer);
-  let mine = await createWhole(takeoverGuardFile(), content);
-  if (!mine) {
+  if (!(await createWhole(takeoverGuardFile(), content))) {
     if (!(await clearGoneGuard())) return false;
-    mine = await createWhole(takeoverGuardFile(), content);
-    if (!mine) return false;
+    if (!(await createWhole(takeoverGuardFile(), content))) return false;
   }
   try {
     if ((await readLockRaw()) !== staleRaw) return false;
     if (staleRaw !== null) await fsp.unlink(LOCK_FILE).catch(() => {});
     return await writeLockData(data);
   } finally {
-    if (sameFile(await idOf(takeoverGuardFile()), mine)) await fsp.unlink(takeoverGuardFile()).catch(() => {});
+    if ((await fsp.readFile(takeoverGuardFile(), 'utf-8').catch(() => null)) === content) {
+      await removeIfContent(takeoverGuardFile(), content).catch(() => {});
+    }
   }
 };
 

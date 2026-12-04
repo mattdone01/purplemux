@@ -215,6 +215,7 @@ describe.skipIf(!linux)('acquireLock and a lock another process holds (later_loc
   it('no readable start (a hidden /proc): kept while young, then the health check decides', async () => {
     const { acquireLock, HEALTH_FALLBACK_AFTER_MS } = await import('@/lib/lock');
     killAnswers(NO_SUCH_PID, 'EPERM');
+    vi.spyOn(os, 'uptime').mockReturnValue(30 * 86_400);
 
     const young = { pid: NO_SUCH_PID, port: await silentPort(), startedAt: Date.now() - 60_000 };
     await writeLock(young);
@@ -287,7 +288,7 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
 
     expect(await takeOverLock(stale, record(4109))).toBe(true);
     expect(seen.map((raw) => JSON.parse(raw) as unknown)).toEqual([
-      expect.objectContaining({ pid: process.pid, procStart: `linux:${kernelStart(process.pid)}`, bootId: hostBootId() }),
+      expect.objectContaining({ pid: process.pid, procStart: `linux:${kernelStart(process.pid)}`, bootId: hostBootId(), guard: expect.stringMatching(/^[0-9a-f-]{36}$/) }),
     ]);
   });
 
@@ -336,6 +337,8 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
     const { takeOverLock } = await import('@/lib/lock');
     const stale = await staleLock();
     killAnswers(NO_SUCH_PID, 'EPERM');
+    // A host up 30 days: the writer's start is after the boot on any CI VM (#173 r1, item 2).
+    vi.spyOn(os, 'uptime').mockReturnValue(30 * 86_400);
     await writeGuard({ pid: NO_SUCH_PID, startedAt: Date.now() - 600_000 }, 600_000);
     expect(await takeOverLock(stale, record(4110))).toBe(false);
   });
@@ -372,6 +375,18 @@ describe.skipIf(!linux)('takeOverLock: one starter at a time, under a guard file
     await writeGuard('', 60_000);
     expect(await takeOverLock(stale, record(4107))).toBe(true);
     expect((await readLock()).pid).toBe(4107);
+  });
+
+  it('where the filesystem offers no link(), an empty guard can be a live create: it waits the health bound, not 10 s', async () => {
+    const { takeOverLock, HEALTH_FALLBACK_AFTER_MS } = await import('@/lib/lock');
+    vi.spyOn(fs, 'link').mockRejectedValue(Object.assign(new Error('EPERM'), { code: 'EPERM' }));
+    const stale = await staleLock();
+    await writeGuard('', 60_000);
+    expect(await takeOverLock(stale, record(4112))).toBe(false);
+
+    await writeGuard('', HEALTH_FALLBACK_AFTER_MS + 10_000);
+    expect(await takeOverLock(stale, record(4112))).toBe(true);
+    expect((await readLock()).pid).toBe(4112);
   });
 
   it('the takeover removes only its own guard: a guard another start made since is left', async () => {
@@ -428,6 +443,18 @@ describe.skipIf(!linux)('a new lock is created whole (#168 r2)', () => {
     await acquireLock(8022);
     expect(await readLock()).toMatchObject({ pid: process.pid, port: 8022 });
     expect(await fs.readdir(path.dirname(lockFile()))).toEqual(['pmux.lock']);
+  });
+
+  it('a temp write that fails (ENOSPC) is thrown, and leaves no temp file (#173 r1, item 3)', async () => {
+    const { acquireLock } = await import('@/lib/lock');
+    const realWriteFile = fs.writeFile.bind(fs);
+    vi.spyOn(fs, 'writeFile').mockImplementation((async (file: string) => {
+      await realWriteFile(file, '{"pid":', { flag: 'wx' });
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    }) as typeof fs.writeFile);
+    await fs.mkdir(path.dirname(lockFile()), { recursive: true });
+    await expect(acquireLock(8022)).rejects.toThrow('ENOSPC');
+    expect(await fs.readdir(path.dirname(lockFile()))).toEqual([]);
   });
 
   it('a link() failure of another kind is thrown, and leaves no temp file', async () => {
