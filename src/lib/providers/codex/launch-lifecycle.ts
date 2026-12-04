@@ -42,8 +42,9 @@ const TREE_READ_REASONS: ReadonlySet<string> = new Set([
   'competing-agent-process',
 ]);
 /**
- * The proof's one "cannot tell": a process, its identity or its children could not be read. It is asked again at once, and
- * a generation held for it is proven again later (`revalidateHeldCodexRuntime`). It never says that the agent is gone.
+ * The proof's one "cannot tell": the pane, a process, its identity or its children could not be read. It is asked again
+ * at once, and an active generation held for it is proven again later (`revalidateHeldCodexRuntime`). It never says
+ * that the agent is gone.
  */
 export const CODEX_PROCESS_UNREAD = 'process-identity-unavailable';
 const MAX_PROCESS_TREE_NODES = 128;
@@ -400,7 +401,8 @@ const verifyProcessProofOnce = async (
 ): Promise<TCodexRuntimeVerification> => {
   if (launcherPid === childPid) return { ok: false, reason: 'invalid-process-identity' };
   const panePid = await getSessionPanePid(tab.sessionName);
-  if (panePid === null) return { ok: false, reason: 'pane-process-unavailable' };
+  // tmux gives no pid for a pane that is gone and for one it could not read: cannot tell.
+  if (panePid === null) return { ok: false, reason: CODEX_PROCESS_UNREAD };
   const descendants = await collectDescendants(panePid);
   if (descendants === 'unknown') return { ok: false, reason: CODEX_PROCESS_UNREAD };
   if (!descendants) return { ok: false, reason: 'ambiguous-process-tree' };

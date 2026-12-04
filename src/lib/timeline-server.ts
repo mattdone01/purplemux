@@ -1281,8 +1281,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       sendEmptyInit(ws, effectiveSessionId);
     }
   } else if (sessionInfo.status === 'unknown' || startState === 'unknown') {
-    // S5b2-2d: the agent side could not read the session store or the pane's processes, so the session is unknown: read-failed with Retry,
-    // never an empty init (later_timeline_empty_on_error).
+    // S5b2-2d: the agent side could not read the session store or the pane's processes, so the session is unknown:
+    // read-failed with Retry, never an empty init (later_timeline_empty_on_error).
     sendJson(ws, readFailedMessage('unreadable'));
   } else if (!isAgentStarting) {
     sendEmptyInit(ws, '', sessionInfo.status === 'running');

@@ -513,6 +513,24 @@ describe('Codex managed launch lifecycle', () => {
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
     });
 
+    it('a pane whose pid tmux does not give once is asked again, and confirmed', async () => {
+      const generation = await submitted();
+      mocks.panePid.mockResolvedValueOnce(null);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
+    });
+
+    it.each(['the pane', 'the processes'])('an active generation held because %s could not be read is proven again later', async (what) => {
+      const generation = await submitted();
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
+      if (what === 'the pane') mocks.panePid.mockResolvedValue(null);
+      else unlisted(10, Infinity);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
+      expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('held');
+      mocks.panePid.mockResolvedValue(10);
+      unlisted(10, 0);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'revalidated' });
+    });
+
     it('a launcher whose direct children alone fail to list is unread too', async () => {
       const generation = await submitted();
       // The walk lists 20 first, then the proof lists it again for the direct child.
