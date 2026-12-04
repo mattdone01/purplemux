@@ -3,7 +3,8 @@ import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
-  agentSideFiles, bindings, calleeCall, FS_NEUTRAL, fsBindings, fsReadSites, fsUsesOutside, fsWrites, FS_MODULES, isDeclarationName,
+  agentSideFiles, bindings, calleeCall, FS_NEUTRAL, fsBindings, fsReadSites, fsUsesOutside, fsWriteCalls, fsWrites, fsWriteSites, FS_MODULES,
+  isDeclarationName,
   memberSites, memberUses, READ_CALLS, reexportsFs, siteText, sqliteOpens, WATCH_CALLS, WRITE_CALLS, type IBindings, type TIsFs,
 } from './member-scan';
 
@@ -17,77 +18,257 @@ import {
 const ROOT = path.resolve(__dirname, '../../..');
 const SRC = path.join(ROOT, 'src');
 
-/** The agent side's own implementation: the fs calls that IAgentFiles stands for. */
-const AGENT_SIDE_IMPL: Record<string, string> = {
-  'src/lib/agent-side/local-files.ts': 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
-  'src/lib/confine.ts': 'createChecked, the S10 confined create behind createConfined',
+/**
+ * Every fs write in src (later_write_sites, #194 r2), as FS_READS lists the reads: each module with each of its sites, by
+ * the call and the paths it writes as the source writes them (both of a rename, a copy or a link; an `open` with a write
+ * flag). A site on no entry fails, as an entry with no site does, so a new write to a path in the agents' home fails
+ * here even in a module that already writes the server's own state. The classes are the reads' (TReadClass): server
+ * (the server's own state, which stays with the server in service-user mode; each was reviewed against the S5e
+ * inventory, `_output/mc-receipts/S5e-inventory.md`), agent-side (the local side's own code), given (a path its
+ * caller gives: the function is in WRITE_HELPERS, and each caller is classed in WRITE_HELPER_CALLS), and S5b2-2d (an
+ * agent's file the server still writes with its own fs: none is left, and a new one must move or go here).
+ */
+const FS_WRITES: Record<string, readonly TReadEntry[]> = {
+  'src/lib/agent-side/local-files.ts': [
+    ['agent-side', 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
+      'chmod(assertAgentPath(target))', 'chmod(tmp)', 'mkdir(assertAgentPath(dir))', 'open(file) with a write flag',
+      'rename(assertAgentPath(from), assertAgentPath(to))', 'rename(tmp, file)', 'rm(target)', 'rm(tmp)', 'rmdir(target) ×2',
+      'symlink(target, assertAgentPath(link))', 'unlink(file)', 'unlink(target)', 'writeFile(tmp)'],
+  ],
+  'src/lib/agent-side/runner-socket.ts': [
+    ['given', 'placeRunnerSocket: the runner socket its caller gives, and its folder (the mkdir runs only when the folder is absent)',
+      'mkdir(folder)', 'unlink(file)'],
+  ],
+  'src/lib/auth-session-store.ts': [
+    ['server', 'auth sessions, a secret',
+      'chmodSync(databasePath)', 'mkdirSync(path.dirname(databasePath))'],
+  ],
+  'src/lib/board-goal-store.ts': [
+    ['server', 'workspaces/<ws>/board-goal.json',
+      'mkdir(path.dirname(filePath))', 'rename(tmpFile, filePath)', 'unlink(goalPath(wsId))', 'unlink(tmpFile)',
+      'writeFile(tmpFile)'],
+  ],
+  'src/lib/burndown-store.ts': [
+    ['server', 'workspaces/<ws>/burndown.json',
+      'mkdir(path.dirname(filePath))', 'rename(tmpFile, filePath)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/cli-token.ts': [['server', 'cli-token, a secret', 'mkdirSync(path.dirname(TOKEN_FILE))', 'writeFileSync(TOKEN_FILE)']],
+  'src/lib/config-store.ts': [
+    ['server', 'config.json',
+      'mkdir(BASE_DIR)', 'rename(tmpFile, CONFIG_FILE)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/confine.ts': [
+    ['given', 'createChecked: the path its caller gives (the local side, behind createConfined)',
+      'open(file) with a write flag', 'unlink(realPath ?? file)'],
+  ],
+  'src/lib/coordination-audit.ts': [
+    ['server', 'audit/',
+      'appendFile(file)', 'mkdir(path.dirname(file))', 'rename(`${file}.${i}`, `${file}.${i + 1}`)', 'rename(file, `${file}.1`)',
+      'rm(`${file}.${AUDIT_KEEP}`)'],
+  ],
+  'src/lib/curator-store.ts': [
+    ['server', 'curator/',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/deploy-announce.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/event-scope-store.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/fleet-config-store.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/fleet-cost/fleet-cost-service.ts': [['server', 'its JSON', 'rename(tmp, file)', 'writeFile(tmp)']],
+  'src/lib/flow-store.ts': [
+    ['server', 'workspaces/<ws>/flow.json',
+      'link(filePath, aside)', 'mkdir(path.dirname(filePath))', 'rename(tmpFile, filePath)', 'unlink(tmpFile)',
+      'writeFile(tmpFile)'],
+  ],
+  'src/lib/github-board/service.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/grant-store.ts': [
+    ['server', 'owner-grants.json, a secret',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/inbox-store.ts': [
+    ['server', 'the inbox store',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/keybindings-store.ts': [['server', 'its JSON under .purplemux', 'mkdir(BASE_DIR)', 'writeFile(FILE_PATH)']],
+  'src/lib/layout-store.ts': [
+    ['given', 'readLayoutFile and writeLayoutFile: the layout file their caller gives, its .bak, its .tmp and its folder',
+      'copyFile(filePath, filePath.replace(/\\.json$/, \'.json.bak\'))', 'mkdir(path.dirname(filePath))', 'rename(tmpFile, filePath)',
+      'unlink(tmpFile)', 'writeFile(tmpFile)'],
+    ['server', 'workspaces/<ws>/: the layout folder of a removed workspace', 'rm(resolveLayoutDir(wsId))'],
+  ],
+  'src/lib/lease-store.ts': [
+    ['server', 'the lease store',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/ledger-store.ts': [['server', 'a SQLite store', 'chmodSync(databasePath)', 'mkdirSync(path.dirname(databasePath))']],
+  'src/lib/ledger-token.ts': [
+    ['server', 'ledger-tokens.json, a secret',
+      'mkdirSync(path.dirname(target))', 'renameSync(tmp, target)', 'writeFileSync(tmp)'],
+  ],
+  'src/lib/liveness-store.ts': [
+    ['server', 'workspaces/<ws>/liveness.json',
+      'mkdir(dir)', 'rename(tmpFile, filePath)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/lock.ts': [
+    ['server', 'pmux.lock and its takeover guard',
+      'link(moved, file)', 'link(temp, file)', 'mkdir(BASE_DIR)', 'open(file) with a write flag', 'rename(file, moved)',
+      'rename(moved, file)', 'unlink(moved)', 'unlink(temp)', 'unlinkSync(LOCK_FILE)', 'writeFile(temp)'],
+  ],
+  'src/lib/message-history-store.ts': [
+    ['server', 'workspaces/<ws>/message-history.json',
+      'mkdir(dir)', 'rename(tmpFile, filePath)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/mission-attachment-files.ts': [
+    ['given', 'writeAttachmentFile and removeAttachmentFile: the attachment root and the stored file their caller gives',
+      'mkdirSync(directory)', 'renameSync(temporary, target)', 'rmSync(file)', 'writeFileSync(temporary)'],
+  ],
+  'src/lib/mission-control-store.ts': [
+    ['server', 'a SQLite store',
+      'chmodSync(databasePath)', 'mkdirSync(path.dirname(databasePath))'],
+  ],
+  'src/lib/notes-store.ts': [
+    ['server', 'the notes store',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/orchestrator-presence-store.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'rm(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/providers/codex/prompt.ts': [
+    ['server', 'workspaces/<ws>/codex-prompt.md: only the server reads it (the #134 r1 ruling F5)',
+      'mkdir(path.dirname(filePath))', 'writeFile(filePath)'],
+  ],
+  'src/lib/push-subscriptions.ts': [
+    ['server', 'its JSON under .purplemux',
+      'mkdir(BASE_DIR)', 'rename(tmp, SUBS_FILE)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/quick-prompts-store.ts': [['server', 'its JSON under .purplemux', 'mkdir(BASE_DIR)', 'writeFile(FILE_PATH)']],
+  'src/lib/rate-limits-cache.ts': [
+    ['server', 'the rate-limit cache',
+      'mkdir(path.dirname(RATE_LIMITS_FILE))', 'writeFile(RATE_LIMITS_FILE)'],
+  ],
+  'src/lib/remote-transcript.ts': [
+    ['server', 'remote-transcripts/',
+      'appendFile(localPath) ×2', 'mkdir(path.dirname(localPath)) ×2', 'rm(path.join(remoteTranscriptRoot(), segment(tabId)))',
+      'writeFile(localPath)', 'writeFile(sidecarPath(tabId))'],
+  ],
+  'src/lib/service-token.ts': [
+    ['server', 'the service token, a secret',
+      'chmodSync(tmp)', 'mkdirSync(path.dirname(file))', 'renameSync(tmp, file)', 'writeFileSync(tmp)'],
+  ],
+  'src/lib/session-history.ts': [
+    ['server', 'its JSON under .purplemux',
+      'copyFile(SESSION_HISTORY_FILE, SESSION_HISTORY_FILE.replace(/\\.json$/, \'.json.bak\'))',
+      'rename(tmpFile, SESSION_HISTORY_FILE)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/session-stats.ts': [
+    ['server', 'session-stats/',
+      'mkdir(SESSION_STATS_DIR)', 'rename(tmp, target)', 'unlink(statsFilePath(sessionId))', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/sidebar-items-store.ts': [['server', 'its JSON under .purplemux', 'mkdir(BASE_DIR)', 'writeFile(FILE_PATH)']],
+  'src/lib/spec-queue.ts': [
+    ['server', 'spec-queue.md',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/spend/session-tabs-store.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(STORE_FILE))', 'rename(tmp, STORE_FILE)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/spend/spend-index.ts': [
+    ['server', 'stats/ (the spend index)',
+      'mkdir(STATS_DIR)', 'rename(INDEX_FILE, aside)', 'rename(INDEX_TMP_FILE, INDEX_FILE)', 'unlink(INDEX_TMP_FILE)',
+      'writeFile(INDEX_TMP_FILE)'],
+  ],
+  'src/lib/standing-orders-store.ts': [
+    ['server', 'the standing-orders store',
+      'mkdir(path.dirname(target))', 'rename(tmp, target)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/standup-store.ts': [
+    ['server', 'workspaces/<ws>/standups',
+      'mkdir(dir)', 'rename(tmpFile, filePath)', 'unlink(tmpFile)', 'writeFile(tmpFile)'],
+  ],
+  'src/lib/stats/daily-report-builder.ts': [
+    ['server', 'stats/ (its cache)',
+      'mkdir(CACHE_DIR)', 'writeFile(path.join(CACHE_DIR, `${report.date}.json`))'],
+  ],
+  'src/lib/stats/stats-cache.ts': [['server', 'stats/', 'mkdir(CACHE_DIR)', 'writeFile(CACHE_PATH)']],
+  'src/lib/tab-token.ts': [
+    ['server', 'tab-tokens.json, a secret',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'renameSync(file, aside)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/turn-error-holds.ts': [['server', 'its JSON', 'mkdir(path.dirname(target))', 'rename(tmp, target)', 'writeFile(tmp)']],
+  'src/lib/vapid-keys.ts': [
+    ['server', 'the push keys, a secret',
+      'mkdir(BASE_DIR)', 'rename(tmp, VAPID_FILE)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/watch-store.ts': [
+    ['server', 'the watch store',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/workspace-deletions.ts': [
+    ['server', 'its JSON',
+      'mkdir(path.dirname(file))', 'rename(tmp, file)', 'unlink(tmp)', 'writeFile(tmp)'],
+  ],
+  'src/lib/workspace-store.ts': [
+    ['server', 'workspaces.json and the layout folders (a workspace directory: workspace-directory.ts)',
+      'copyFile(WORKSPACES_FILE, WORKSPACES_FILE.replace(/\\.json$/, \'.json.bak\'))',
+      'mkdir(path.join(BASE_DIR, \'workspaces\'))', 'mkdir(resolveLayoutDir(wsId)) ×2', 'rename(tmpFile, LEGACY_LAYOUT_FILE)',
+      'rename(tmpFile, WORKSPACES_FILE)', 'unlink(tmpFile) ×2', 'writeFile(tmpFile) ×2'],
+  ],
+  'src/lib/workspace-token.ts': [
+    ['server', 'workspace-tokens.json, a secret',
+      'fchmodSync(fd)', 'mkdirSync(dir)', 'openSync(tmp) with a write flag', 'renameSync(tmp, TOKENS_FILE)', 'writeSync(fd)'],
+  ],
+  'src/pages/api/stats/uptime.ts': [['server', 'stats/', 'mkdir(CACHE_DIR)', 'writeFile(CACHE_PATH)']],
 };
 
-/**
- * The server's own state: these stay with the server in service-user mode. Each was reviewed against the S5e inventory
- * (`_output/mc-receipts/S5e-inventory.md`, server home); the value names what it writes.
- */
-const SERVER_STORE: Record<string, string> = {
-  'src/lib/agent-side/runner-socket.ts':
-    '/run/purplemux, the system unit\'s RuntimeDirectory (the mkdir runs only when the folder is absent), and a socket that a dead server left',
-  'src/lib/auth-session-store.ts': 'auth sessions, a secret',
-  'src/lib/board-goal-store.ts': 'workspaces/<ws>/board-goal.json',
-  'src/lib/burndown-store.ts': 'workspaces/<ws>/burndown.json',
-  'src/lib/cli-token.ts': 'cli-token, a secret',
-  'src/lib/config-store.ts': 'config.json',
-  'src/lib/coordination-audit.ts': 'audit/',
-  'src/lib/curator-store.ts': 'curator/',
-  'src/lib/deploy-announce.ts': 'its JSON',
-  'src/lib/event-scope-store.ts': 'its JSON',
-  'src/lib/fleet-config-store.ts': 'its JSON',
-  'src/lib/fleet-cost/fleet-cost-service.ts': 'its JSON',
-  'src/lib/flow-store.ts': 'workspaces/<ws>/flow.json',
-  'src/lib/github-board/service.ts': 'its JSON',
-  'src/lib/grant-store.ts': 'owner-grants.json, a secret',
-  'src/lib/inbox-store.ts': 'the inbox store',
-  'src/lib/keybindings-store.ts': 'its JSON under .purplemux',
-  'src/lib/layout-store.ts': 'workspaces/<ws>/layout.json',
-  'src/lib/lease-store.ts': 'the lease store',
-  'src/lib/ledger-store.ts': 'a SQLite store',
-  'src/lib/ledger-token.ts': 'ledger-tokens.json, a secret',
-  'src/lib/liveness-store.ts': 'workspaces/<ws>/liveness.json',
-  'src/lib/lock.ts': 'pmux.lock and its takeover guard',
-  'src/lib/message-history-store.ts': 'workspaces/<ws>/message-history.json',
-  'src/lib/mission-attachment-files.ts': 'mission-attachments/',
-  'src/lib/mission-control-store.ts': 'a SQLite store',
-  'src/lib/notes-store.ts': 'the notes store',
-  'src/lib/orchestrator-presence-store.ts': 'its JSON',
-  'src/lib/providers/codex/prompt.ts': 'workspaces/<ws>/codex-prompt.md: only the server reads it (the #134 r1 ruling F5)',
-  'src/lib/push-subscriptions.ts': 'its JSON under .purplemux',
-  'src/lib/quick-prompts-store.ts': 'its JSON under .purplemux',
-  'src/lib/rate-limits-cache.ts': 'the rate-limit cache',
-  'src/lib/remote-transcript.ts': 'remote-transcripts/',
-  'src/lib/service-token.ts': 'the service token, a secret',
-  'src/lib/session-history.ts': 'its JSON under .purplemux',
-  'src/lib/session-stats.ts': 'session-stats/',
-  'src/lib/sidebar-items-store.ts': 'its JSON under .purplemux',
-  'src/lib/spec-queue.ts': 'spec-queue.md',
-  'src/lib/spend/session-tabs-store.ts': 'its JSON',
-  'src/lib/spend/spend-index.ts': 'stats/ (the spend index)',
-  'src/lib/standing-orders-store.ts': 'the standing-orders store',
-  'src/lib/standup-store.ts': 'workspaces/<ws>/standups',
-  'src/lib/stats/daily-report-builder.ts': 'stats/ (its cache)',
-  'src/lib/stats/stats-cache.ts': 'stats/',
-  'src/lib/tab-token.ts': 'tab-tokens.json, a secret',
-  'src/lib/turn-error-holds.ts': 'its JSON',
-  'src/lib/vapid-keys.ts': 'the push keys, a secret',
-  'src/lib/watch-store.ts': 'the watch store',
-  'src/lib/workspace-deletions.ts': 'its JSON',
-  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory: workspace-directory.ts)',
-  'src/lib/workspace-token.ts': 'workspace-tokens.json, a secret',
-  'src/pages/api/stats/uptime.ts': 'stats/',
+/** The functions that write a path they are given with fs in the server's own process, by module. */
+const WRITE_HELPERS: Record<string, Readonly<Record<string, IReadHelper>>> = {
+  'src/lib/agent-side/runner-socket.ts': { placeRunnerSocket: { paths: [0] } },
+  'src/lib/confine.ts': { createChecked: { paths: [0] } },
+  // readLayoutFile writes too: a damaged file is copied to .bak beside it (a path the derivation does not follow).
+  'src/lib/layout-store.ts': {
+    readLayoutFile: { paths: [0], serverPath: 'resolveLayoutFile' }, writeLayoutFile: { paths: [1], serverPath: 'resolveLayoutFile' },
+  },
+  'src/lib/mission-attachment-files.ts': { writeAttachmentFile: { paths: [0] }, removeAttachmentFile: { paths: [0] } },
 };
 
-/**
- * Writes to the agents' home not yet on agentSide().files, each with the part that moves it (S5b2, S5e). It is empty at
- * S5b1: the review r1 F1 sites moved here. A new agent-home write goes on it with its owning part, or moves now.
- */
-const AGENT_PENDING: Record<string, string> = {};
+/** Exported functions that the derivation finds to write a path of a parameter, and that are no write helper: each says why. */
+const DERIVED_NOT_WRITE_HELPERS: Record<string, string> = {
+  publishFlow: 'a workspace id and a time, in a path under workspaces/<ws>/ that the store makes (resolveFlowPath)',
+};
+
+/** Every use of a write helper in src, its own module included, classed as FS_WRITES classes a write. */
+const WRITE_HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
+  'src/lib/agent-side/local-files.ts': [['agent-side', 'the local side makes its confined file', 'createChecked(file)']],
+  'src/lib/agent-side/runner-server.ts': [['server', 'the runner socket the server listens on', 'placeRunnerSocket(options.path)']],
+  'src/lib/layout-store.ts': [
+    ['server', 'workspaces/<ws>/layout.json: filePath is resolveLayoutFile(wsId) in each, or the path writeLayoutFile is given (its callers are listed)',
+      'readLayoutFile(filePath) ×13', 'writeLayoutFile(filePath) ×11'],
+  ],
+  'src/lib/mission-thread-service.ts': [
+    ['server', 'mission-attachments/ (attachmentRoot(): defaultAttachmentRoot() under .purplemux, or a test\'s root) and the files the store lists in it',
+      'removeAttachmentFile(file)', 'removeAttachmentFile(orphan)', 'writeAttachmentFile(attachmentRoot())'],
+  ],
+  'src/lib/workspace-store.ts': [
+    ['server', 'the legacy layout file and workspaces/<ws>/layout.json',
+      'readLayoutFile(LEGACY_LAYOUT_FILE)', 'readLayoutFile(layoutFile)', 'writeLayoutFile(layoutFile) ×2'],
+  ],
+};
+
+/** The one module that holds an agent-side write: the local side, which runs as the agents' user. */
+const AGENT_SIDE_WRITERS = ['src/lib/agent-side/local-files.ts'];
 
 /** The agent-home writers converted in S5b1: no fs module at all. */
 const AGENT_ONLY = [
@@ -713,8 +894,14 @@ const pathOrigins = (expr: ts.Expression, seen: Set<ts.Node> = new Set()): ts.No
 /** The parameters of a function that reach an fs read, by their index. */
 type TReadParams = ReadonlySet<number>;
 
-/** A module with its fs read calls, for the helper pass. */
-interface IReadModule extends INameModule { reads: ReadonlyMap<ts.CallExpression, string> }
+/**
+ * A module with its fs read calls, for the helper pass. `paths`, when given, names the arguments each call reaches: a
+ * write call's (writtenPaths); without it every argument of an fs call counts, as for the reads.
+ */
+interface IReadModule extends INameModule {
+  reads: ReadonlyMap<ts.CallExpression, string>;
+  paths?: ReadonlyMap<ts.CallExpression, ReadonlySet<number>>;
+}
 
 /** The read parameters of the function `call` calls: one of `local`, an import, a default import or a namespace member. */
 const helperOf = (call: ts.CallExpression, m: INameModule, helpers: ReadonlyMap<string, TReadParams>, local: ReadonlyMap<string, TReadParams>): TReadParams | undefined => {
@@ -752,7 +939,8 @@ const deriveReadHelpers = (modules: readonly IReadModule[]): Map<string, TReadPa
           for (const { call, origins } of fn.calls) {
             const target = m.reads.has(call) ? null : helperOf(call, m, helpers, local);
             if (target === undefined) continue;
-            for (const origin of origins.filter((_, at) => target === null || target.has(at)).flat()) {
+            const reaches = target ?? m.paths?.get(call) ?? null;
+            for (const origin of origins.filter((_, at) => reaches === null || reaches.has(at)).flat()) {
               const index = fn.parameters.indexOf(origin);
               const reached = local.get(fn.name) ?? new Set<number>();
               if (index < 0 || reached.has(index)) continue;
@@ -796,10 +984,11 @@ const agentHomeHelperReads = (m: INameModule, helpers: ReadonlyMap<string, TRead
   });
 };
 
-/** The fs reads of `m` whose path is seen to come from the agents' home, as `siteText`. */
+/** The fs calls of `m` whose path is seen to come from the agents' home, as `siteText`: a read's first argument, a write's `paths`. */
 const agentHomeFsReads = (m: IReadModule, names: ReadonlySet<string>): string[] => {
   const own = closeOver(m.decls, m, names, new Set());
-  return [...m.reads].filter(([call]) => call.arguments.slice(0, 1).some((arg) => pathOrigins(arg).some((origin) => isHomeOrigin(origin, m, names, own))))
+  const judged = (call: ts.CallExpression) => call.arguments.filter((_, at) => (m.paths?.get(call) ?? new Set([0])).has(at));
+  return [...m.reads].filter(([call]) => judged(call).some((arg) => pathOrigins(arg).some((origin) => isHomeOrigin(origin, m, names, own))))
     .map(([, site]) => site);
 };
 
@@ -860,6 +1049,15 @@ interface IScan {
   files: Map<string, ts.SourceFile>;
   reexporters: Set<string>;
   writes: Map<string, string[]>;
+  /** Every fs write of each module, as `fsWriteSites` gives it. */
+  writeSites: Map<string, string[]>;
+  /** Every use of a write helper (WRITE_HELPERS) of each module, as `siteText`. */
+  writeHelperUses: Map<string, string[]>;
+  /** The derived write helpers, by exported name. */
+  derivedWriteHelpers: Map<string, TReadParams>;
+  /** The fs writes, and the write helper calls, that the derivation sees an agent-home path in, by module. */
+  homeFsWrites: Map<string, string[]>;
+  homeHelperWrites: Map<string, string[]>;
   /** Every fs read and sqlite open of each module, as `siteText`. */
   reads: Map<string, string[]>;
   /** Every use of a read helper (READ_HELPERS) of each module, as `siteText`. */
@@ -956,6 +1154,9 @@ const scanTree = (): IScan => {
     if (grew) for (const [file, sf] of files) fsb.set(file, fsBindings(sf, isFsFrom(file)));
   }
   const writes = new Map<string, string[]>();
+  const writeSites = new Map<string, string[]>();
+  const writeHelperUses = new Map<string, string[]>();
+  const writeModules: IReadModule[] = [];
   const reads = new Map<string, string[]>();
   const helperUses = new Map<string, string[]>();
   const modules = new Map<string, string[]>();
@@ -969,12 +1170,23 @@ const scanTree = (): IScan => {
     modules.set(name, b.modules);
     const found = loadsFs ? fsWrites(sf, b) : [];
     if (found.length) writes.set(name, found);
+    const written = loadsFs ? fsWriteSites(sf, b) : [];
+    if (written.length) writeSites.set(name, written);
+    const writeUses = Object.entries(WRITE_HELPERS).flatMap(([helper, names]) => helperUsesOf(sf, helper, names));
+    if (writeUses.length) writeHelperUses.set(name, writeUses);
+    const writeCalls = loadsFs ? fsWriteCalls(sf, b) : new Map();
     const read = [...(loadsFs ? fsReadSites(sf, b) : []), ...sqliteOpens(sf)];
     if (read.length) reads.set(name, read);
     const uses = Object.entries(READ_HELPERS).flatMap(([helper, names]) => helperUsesOf(sf, helper, names));
     if (uses.length) helperUses.set(name, uses);
     if (['transcript-source', 'path-validation'].some((module) => namesModule(sf, module)) && sourceReads(sf).length) readers.add(name);
-    readModules.push({ ...nameModule(sf, resolveRel), reads: loadsFs ? fsReadCalls(sf, b) : new Map() });
+    const named = nameModule(sf, resolveRel);
+    readModules.push({ ...named, reads: loadsFs ? fsReadCalls(sf, b) : new Map() });
+    writeModules.push({
+      ...named,
+      reads: new Map([...writeCalls].map(([call, { site }]) => [call, site])),
+      paths: new Map([...writeCalls].map(([call, { paths }]) => [call, paths])),
+    });
   }
   const agentHomeNames = deriveAgentHomeNames(readModules);
   const derivedHelpers = deriveReadHelpers(readModules);
@@ -983,7 +1195,16 @@ const scanTree = (): IScan => {
     return found.length ? [[m.sf.fileName, found]] : [];
   }));
   const homeFsReads = new Map(readModules.map((m) => [m.sf.fileName, agentHomeFsReads(m, agentHomeNames)]));
-  return { files, reexporters, writes, reads, helperUses, agentHomeNames, derivedHelpers, homeHelperReads, homeFsReads, modules, readers };
+  const derivedWriteHelpers = deriveReadHelpers(writeModules);
+  const homeFsWrites = new Map(writeModules.map((m) => [m.sf.fileName, agentHomeFsReads(m, agentHomeNames)]));
+  const homeHelperWrites = new Map(writeModules.flatMap((m): Array<[string, string[]]> => {
+    const found = agentHomeHelperReads(m, derivedWriteHelpers, agentHomeNames).map((call) => call.expression.getText(m.sf).split('.').at(-1) as string);
+    return found.length ? [[m.sf.fileName, found]] : [];
+  }));
+  return {
+    files, reexporters, writes, writeSites, writeHelperUses, derivedWriteHelpers, homeFsWrites, homeHelperWrites, reads, helperUses,
+    agentHomeNames, derivedHelpers, homeHelperReads, homeFsReads, modules, readers,
+  };
 };
 
 let scan: IScan;
@@ -1026,26 +1247,58 @@ beforeAll(() => {
   scan = scanTree();
 }, 120_000);
 
-describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
-  it('each module that writes with fs is a server store, an agent write still to move, or the agent side itself', () => {
-    const listed = new Set([...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_STORE), ...Object.keys(AGENT_PENDING)]);
-    const unlisted = [...scan.writes.entries()].filter(([file]) => !listed.has(file)).map(([, found]) => found);
-    expect(unlisted).toEqual([]);
+/** The sites of `file` in the write lists that are of one of `classes`. */
+const writeSitesOf = (file: string, ...classes: TReadClass[]): string[] =>
+  [...(FS_WRITES[file] ?? []), ...(WRITE_HELPER_CALLS[file] ?? [])].filter(([whose]) => classes.includes(whose)).flatMap(([, , ...sites]) => sites);
+
+describe('every fs write in src is listed by its call and path (S5b1 review r1 F2, later_write_sites)', () => {
+  it('each fs write is on FS_WRITES by its call and the paths it writes, and each entry is in the tree', () => {
+    expect(byModule(scan.writeSites)).toEqual(listed(FS_WRITES));
   });
 
-  it('each listed module still writes (no stale entry), and no module is on two lists', () => {
-    const entries = [...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_STORE), ...Object.keys(AGENT_PENDING)];
-    expect(entries.filter((file) => !scan.writes.has(file))).toEqual([]);
-    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
+  it('each use of a write helper is on WRITE_HELPER_CALLS by its call and path, and each entry is in the tree', () => {
+    expect(byModule(scan.writeHelperUses)).toEqual(listed(WRITE_HELPER_CALLS));
+  });
+
+  it('the site scan sees every module that the write scan sees', () => {
+    expect([...scan.writes.keys()].sort()).toEqual([...scan.writeSites.keys()].sort());
+  });
+
+  it('only the local side holds an agent-side write, and no write is left to move (S5b2-2d)', () => {
+    const lists = [...Object.keys(FS_WRITES), ...Object.keys(WRITE_HELPER_CALLS)];
+    expect([...new Set(lists.filter((file) => writeSitesOf(file, 'agent-side').length > 0))].sort()).toEqual(AGENT_SIDE_WRITERS);
+    expect(lists.filter((file) => writeSitesOf(file, AGENT_HOME_PART).length > 0)).toEqual([]);
+  });
+
+  it('a module that writes a path it is given names its write helpers, and each helper is an export of its module', () => {
+    const given = [...new Set([...Object.keys(FS_WRITES), ...Object.keys(WRITE_HELPER_CALLS)])].filter((file) => writeSitesOf(file, 'given').length > 0);
+    expect(given.filter((file) => !(file in WRITE_HELPERS))).toEqual([]);
+    const stale = Object.entries(WRITE_HELPERS).flatMap(([file, helpers]) => {
+      const exported = new Set(topDeclarations(scan.files.get(path.join(ROOT, file)) as ts.SourceFile).filter((d) => d.exported).map((d) => d.name));
+      return Object.keys(helpers).filter((name) => !exported.has(name)).map((name) => `${file} ${name}`);
+    });
+    expect(stale).toEqual([]);
+  });
+
+  it('each exported function that the derivation finds to write a parameter is a write helper, or says why it is none', () => {
+    const helpers = new Set(Object.values(WRITE_HELPERS).flatMap((names) => Object.keys(names)));
+    expect([...scan.derivedWriteHelpers.keys()].filter((name) => !helpers.has(name) && !(name in DERIVED_NOT_WRITE_HELPERS))).toEqual([]);
+    expect(Object.keys(DERIVED_NOT_WRITE_HELPERS).filter((name) => helpers.has(name) || !scan.derivedWriteHelpers.has(name))).toEqual([]);
+  });
+
+  it('an fs write of a path that comes from the agents\' home is agent-side, and no write helper is handed one', () => {
+    expect(misclassed(scan.homeFsWrites, FS_WRITES)).toEqual([]);
+    expect([...scan.homeHelperWrites.keys()]).toEqual([]);
+  });
+
+  it('a module whose writes are all the server\'s makes no agent-side file call: a module is one side or the other (S5b1 r2, S5b2)', () => {
+    const servers = Object.entries(FS_WRITES).filter(([, entries]) => entries.every(([whose]) => whose === 'server')).map(([file]) => file);
+    const mixed = servers.flatMap((file) => agentSideFiles(scan.files.get(path.join(ROOT, file)) as ts.SourceFile));
+    expect(mixed).toEqual([]);
   });
 
   it('scans the server entry too (review r2 (2))', () => {
     expect(scan.modules.has('server.ts')).toBe(true);
-  });
-
-  it('a server store makes no agent-side file call: a module is one side or the other (S5b1 r2, S5b2)', () => {
-    const mixed = Object.keys(SERVER_STORE).flatMap((file) => agentSideFiles(scan.files.get(path.join(ROOT, file)) as ts.SourceFile));
-    expect(mixed).toEqual([]);
   });
 
   it('no module re-exports fs', () => {
@@ -1059,6 +1312,7 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
   it.each(CONVERTED_WITH_READS)('%s makes no fs write and is on no write list', (file) => {
     expect(scan.modules.has(file)).toBe(true);
     expect(scan.writes.get(file) ?? []).toEqual([]);
+    expect(file in FS_WRITES).toBe(false);
   });
 });
 
@@ -1072,13 +1326,13 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
   });
 
   it('each entry says what its files are', () => {
-    const blank = [FS_READS, HELPER_CALLS].flatMap((list) =>
+    const blank = [FS_READS, HELPER_CALLS, FS_WRITES, WRITE_HELPER_CALLS].flatMap((list) =>
       Object.entries(list).flatMap(([file, entries]) => entries.filter(([, what]) => what.trim() === '').map(([whose]) => `${file} ${whose}`)));
     expect(blank).toEqual([]);
   });
 
   it('a site text is of one class in a module, so its count is one class\'s', () => {
-    const twice = [FS_READS, HELPER_CALLS].flatMap((list) => Object.entries(list).flatMap(([file, entries]) => {
+    const twice = [FS_READS, HELPER_CALLS, FS_WRITES, WRITE_HELPER_CALLS].flatMap((list) => Object.entries(list).flatMap(([file, entries]) => {
       const texts = entries.flatMap(([, , ...sites]) => sites.map((site) => site.replace(/ ×\d+$/, '')));
       return texts.filter((text, at) => texts.indexOf(text) !== at).map((text) => `${file} ${text}`);
     }));

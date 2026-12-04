@@ -408,6 +408,43 @@ export const memberSites = (
 export const fsReadSites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
   memberSites(sf, b, READ_CALLS, (use, member) => siteText(sf, use, member));
 
+/** The fs writes that take two paths: the site shows both. */
+const TWO_PATH_WRITES = new Set(['rename', 'renameSync', 'copyFile', 'copyFileSync', 'cp', 'cpSync', 'link', 'linkSync', 'symlink', 'symlinkSync']);
+
+/**
+ * The arguments a write call writes (later_write_sites): a rename both (it removes the first), a copy and a link the
+ * second (the first is read, or stored as the link's target), any other write its first.
+ */
+export const writtenPaths = (member: string): ReadonlySet<number> => {
+  if (member.startsWith('rename')) return new Set([0, 1]);
+  return TWO_PATH_WRITES.has(member) ? new Set([1]) : new Set([0]);
+};
+
+/** The text of one write site: `siteText` with both paths of a two-path write, and an open with a write flag marked so. */
+const writeSiteText = (sf: ts.SourceFile, use: ts.Node, member: string): string | null => {
+  if (OPEN_CALLS.has(member)) return openWrites(use) ? `${siteText(sf, use, member)} with a write flag` : null;
+  return siteText(sf, use, member, TWO_PATH_WRITES.has(member) ? [0, 1] : [0]);
+};
+
+/**
+ * Each fs write in `sf` (later_write_sites), as `siteText` with its paths: `writeFile(p)`, `rename(a, b)`, `open(p) with
+ * a write flag`. A value that leaves a member access is a site of its own, as for the reads.
+ */
+export const fsWriteSites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
+  memberSites(sf, b, WRITES_AND_OPENS, (use, member) => writeSiteText(sf, use, member));
+
+/** Each fs write call of `sf`, with its site text and the arguments it writes (`writtenPaths`): the derivation's input. */
+export const fsWriteCalls = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): Map<ts.CallExpression, { site: string; paths: ReadonlySet<number> }> => {
+  const calls = new Map<ts.CallExpression, { site: string; paths: ReadonlySet<number> }>();
+  memberUses(sf, b, WRITES_AND_OPENS, (use, member) => {
+    const call = calleeCall(use);
+    const site = writeSiteText(sf, use, member);
+    if (call && site !== null) calls.set(call, { site, paths: writtenPaths(member) });
+    return null;
+  });
+  return calls;
+};
+
 const SQLITE_MODULES = new Set(['better-sqlite3', 'node:sqlite', 'sqlite']);
 
 /**
