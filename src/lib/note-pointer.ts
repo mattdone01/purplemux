@@ -4,6 +4,7 @@ import { checkComposerReady, paneAsSeen, plainPaneShowsOptionList } from '@/lib/
 import { COORDINATOR_WINDOW_MS } from '@/lib/coordinator-window';
 import type { IClientTabStatusEntry } from '@/types/status';
 import { composerHolds } from '@/lib/tmux';
+import { RemoteHostError } from '@/lib/remote-host';
 import type { ITab } from '@/types/terminal';
 
 // `note point` (G7 step 0): a verified coordinator types ONE fixed line that names its own undelivered note into the
@@ -122,7 +123,15 @@ export const pointerRefusal = async (
   const current = await deps.findTab(workspaceId, tab.id);
   if (!current) return { code: 'tab-not-found', reason: 'target-tab-gone' };
   if (current.sessionName !== tab.sessionName) return { code: 'tab-not-found', reason: 'target-changed' };
-  if (!(await deps.hasSession(current.sessionName))) return { code: 'session-not-running', reason: 'session-not-running' };
+  let running: boolean;
+  try {
+    running = await deps.hasSession(current.sessionName);
+  } catch (err) {
+    // The agent side or the host did not answer: the session may still run, so "cannot take it now", never "dead".
+    if (err instanceof RemoteHostError) return { code: 'note-point-not-ready', reason: 'session-presence-unknown' };
+    throw err;
+  }
+  if (!running) return { code: 'session-not-running', reason: 'session-not-running' };
   if (!isAgentPanelType(current.panelType)) return { code: 'note-point-not-ready', reason: 'target-not-agent' };
   const policy = await checkPolicy();
   if (!policy.ok) return { code: 'note-point-not-ready', reason: `policy:${policy.error ?? 'refused'}` };
@@ -202,7 +211,7 @@ export const notePointPort = (deps: INotePointTargetDeps): INotePointPort => ({
 
 /** The server's port: the inbox dispatcher's own target dependencies, so the two paths read one tab the same way. */
 export const defaultNotePointPort = async (): Promise<INotePointPort> => {
-  const [{ defaultInboxDeps }, { deliverPromptText }, { pressEnter }, { recordOrchestrationSubmission }] = await Promise.all([
+  const [{ defaultInboxDeps }, { deliverPromptText }, { pressEnter, hasSessionOrUnreachable }, { recordOrchestrationSubmission }] = await Promise.all([
     import('@/lib/inbox-dispatcher'),
     import('@/lib/agent-prompt-delivery'),
     import('@/lib/tmux'),
@@ -211,7 +220,8 @@ export const defaultNotePointPort = async (): Promise<INotePointPort> => {
   const inbox = await defaultInboxDeps();
   return notePointPort({
     findTab: inbox.findTab,
-    hasSession: inbox.hasSession,
+    // Unknown throws (RemoteHostError): pointerRefusal reads it as not ready, never as a dead session (#152 r1 (6)).
+    hasSession: hasSessionOrUnreachable,
     status: inbox.status,
     halted: inbox.halted,
     capture: inbox.capture,

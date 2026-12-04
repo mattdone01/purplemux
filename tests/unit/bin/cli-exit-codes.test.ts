@@ -356,6 +356,19 @@ describe('tab send exit codes match the labels of a caller that retries (mainten
   });
 });
 
+describe('remote-host-unreachable names the side that did not answer (#152 r1 (5))', () => {
+  it.each([
+    ['a session with no host: this host\'s agent side', 'unknown', "this host's agent side did not answer — retry, bounded, once it answers", 'over ssh'],
+    ['a remote host: ssh', 'host-b', 'the remote host did not answer over ssh — retry, bounded, once it answers', 'agent side'],
+  ])('%s', async (_name, host, hint, absent) => {
+    reply = json(503, { error: 'not answered', code: 'remote-host-unreachable', host });
+    const { code, stderr } = await cli(['tab', 'send', '-w', 'WS', 'tab-x', 'hi']);
+    expect(code).toBe(6);
+    expect(stderr).toContain(`remote-host-unreachable (${hint})`);
+    expect(stderr).not.toContain(absent);
+  });
+});
+
 describe('the code → exit table', () => {
   // The pinned table in architecture.md "CLI exit-code contract". Later
   // stories add routes that return these codes; the CLI already maps them.

@@ -368,6 +368,20 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     }
   });
 
+  it('a drop marker and a spooled prompt-submit leave no tab busy: the stale tail is not replayed (#156 r1 (1))', async () => {
+    const { manager, applied } = await managerWithPaste();
+    await manager.init();
+    manager.registerTab('w', { cliState: 'idle', workspaceId: 'ws-1', tabName: 'w', tmuxSession: 'tmux-w', panelType: 'claude-code' });
+    state.tabs = [tab('w')];
+    const { HOOK_SPOOL_DROPPED_FILENAME } = await import('@/lib/hook-scripts');
+    await spoolEvent(Date.now() - 5_000, claudePrompt());
+    await fs.writeFile(path.join(spoolDir(), HOOK_SPOOL_DROPPED_FILENAME), 'x');
+    await manager.drainHookSpool();
+    expect(applied).toHaveLength(0);
+    expect(internalsOf(manager).tabs.get('w')!.cliState).not.toBe('busy');
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
   it('a poll never waits for a drain: with a drain that hangs the poll completes, and a later poll starts no second drain', async () => {
     const { manager } = await managerWithPaste();
     await manager.init();
@@ -1008,6 +1022,49 @@ describe('drainHookSpool (ADR-0020)', () => {
     expect(await drain(apply, { now })).toMatchObject({ applied: 0, bad: 0 });
     expect(apply).toHaveBeenCalledTimes(1);
     expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toHaveLength(1);
+  });
+
+  // A file another remover took while the drain held its name: skip that one file, never fail the drain (the lead, for
+  // the spool bound; tests drafted by rcpt-R0).
+  it('a file removed while its replay threw is gone, not bad, and the drain goes on', async () => {
+    const now = Date.now();
+    const removed = await spoolEvent(now - 2_000, claudeStop('tmux-t'), '', 'tmux-t');
+    await spoolEvent(now - 1_000, claudeStop('tmux-u'), '', 'tmux-u');
+    const apply = vi.fn(async (d: IHookDelivery) => {
+      if ((d.body as { session: string }).session !== 'tmux-t') return;
+      await fs.rm(path.join(spoolDir(), removed));
+      throw new Error('boom');
+    });
+    expect(await drain(apply, { now })).toMatchObject({ applied: 1, bad: 0 });
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(await fs.readdir(spoolDir())).toEqual(['bad']);
+    expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toEqual([]);
+    expect(logs.lines.filter((line) => line.msg.startsWith('spooled hook event gone before its move to bad/: replay threw: boom'))).toHaveLength(1);
+  });
+
+  it('a file removed while its replay timed out is gone, not bad; the timeout still counts', async () => {
+    const now = Date.now();
+    const removed = await spoolEvent(now - 2_000, claudeStop('tmux-v'), '', 'tmux-v');
+    let release!: () => void;
+    const apply = vi.fn(async () => {
+      await fs.rm(path.join(spoolDir(), removed));
+      await new Promise<void>((resolve) => { release = resolve; });
+    });
+    expect(await drain(apply, { now, eventTimeoutMs: 30 })).toMatchObject({ applied: 0, timedOut: 1, bad: 0 });
+    expect(await fs.readdir(path.join(spoolDir(), 'bad'))).toEqual([]);
+    release();
+    await waitFor(() => expect(logs.lines.find((line) => line.msg.startsWith(`abandoned replay of ${removed} applied at +`)))
+      .toMatchObject({ fields: { removedFromBad: false } }));
+  });
+
+  it('any other failure of the move to bad/ still fails the drain', async () => {
+    const now = Date.now();
+    await spoolEvent(now - 1_000, claudeStop('tmux-w'), '', 'tmux-w');
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const rename = vi.spyOn(files, 'rename').mockRejectedValueOnce(Object.assign(new Error('EACCES: denied'), { code: 'EACCES' }));
+    await expect(drain(vi.fn(async () => { throw new Error('boom'); }), { now })).rejects.toMatchObject({ code: 'EACCES' });
+    rename.mockRestore();
   });
 
   it('drops a file past the replay window without dispatching it', async () => {
