@@ -401,8 +401,8 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   'src/lib/agent-side/runner-server.ts': [['server', 'the runner socket the server listens on', 'placeRunnerSocket(options.path)']],
   'src/lib/agent-side/runner-tmux-view.ts': [['agent-side', 'the start guard reads the host through it', 'HOST_READS as a value']],
   'src/lib/agent-side/runner.ts': [
-    ['agent-side', 'the runner serves the local side, and compares its own home: it runs as the agents\' user',
-      'LOCAL_AGENT_SIDE as a value', 'realOrSelf(linkHome)', 'realOrSelf(options.home ?? os.homedir())'],
+    ['agent-side', 'the runner serves the local side, and compares its own home through it: it runs as the agents\' user',
+      'LOCAL_AGENT_SIDE as a value'],
   ],
   'src/lib/confine.ts': [
     ['given', 'each goes on with what its own caller gives',

@@ -1,5 +1,6 @@
 import net from 'net';
 import os from 'os';
+import path from 'path';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
   AGENT_TAIL_BUDGET_FULL,
@@ -36,7 +37,6 @@ import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
 import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/runner-budgets';
 import { FsLanes, lanedSide } from '@/lib/agent-side/runner-fs-lanes';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
-import { realOrSelf } from '@/lib/homes';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
 // socket and runs what the server asks, as that user, on its own local agent side. It sends back bytes and exit
@@ -275,13 +275,18 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     const tails = new Set<number>();
     /** The tails this process reads now, in every session: past `tailLimit`, a tail is refused, never the connection. */
     const tailBudget = options.tailBudget ?? { held: 0 };
-    /** The real path of this runner's home: the one `linkHome` it reads with. */
-    const ownHome = realOrSelf(options.home ?? os.homedir());
+    /**
+     * A path's real path, or the path when it cannot be read: off this thread and in the lane of its mount, so a home on
+     * a mount that hangs holds a lane, never the thread (later_spawn_cwd_hung).
+     */
+    const realOrSelf = (target: string): Promise<string> => side.files.realpath(target).catch(() => target);
+    /** The real path of this runner's home: the one `linkHome` it reads with. Made normal first: the side reads no other. */
+    const ownHome = realOrSelf(path.resolve(options.home ?? os.homedir()));
 
     /** A tail on this runner's own side: its bytes on fd 1, then its facts. A refusal sends no byte. */
     const runTail = async (request: ITailWire): Promise<void> => {
       const { linkHome } = request.rule;
-      if (linkHome !== undefined && realOrSelf(linkHome) !== ownHome) {
+      if (linkHome !== undefined && (await realOrSelf(linkHome)) !== (await ownHome)) {
         options.log('runner-tail-refused', { id: request.id, reason: 'linkHome is not the runner home' });
         send({ t: 'res', id: request.id, ok: false, err: { message: 'the rule\'s linkHome is not this runner\'s home', code: 'EINVAL' } });
         return;
