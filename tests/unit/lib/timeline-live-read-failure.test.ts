@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { IAgentFiles, IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
+import type { ISessionInfo } from '@/types/timeline';
 
 // later_timeline_empty_on_error (GATES, from #172 r1 Q3), PR2: the live timeline. A transcript read that fails for a
 // reason other than a refusal or a file not written yet is an unknown read. The client gets `timeline:error` with code
@@ -457,6 +458,60 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     ws.close();
   });
 
+  it("a running session whose transcript could not be looked up is read-failed with the lookup's code, never an empty init (#197 r1 (2))", async () => {
+    const provider = getProviderByPanelType('codex-cli');
+    if (!provider) throw new Error('no codex provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'running', sessionId: sid(), jsonlPath: null, pid: 1, startedAt: null, cwd: null, unread: 'EIO' });
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    n += 1;
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=pt-ws-a-pane-b-tab-u${n}&panelType=codex-cli` } as never);
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('EIO')]));
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it.each(['codex-cli', 'grok-cli'])('%s: a session the watch reports unread keeps its subscription, and a new line arrives (#197 r1 (2))', async (panelType) => {
+    const provider = getProviderByPanelType(panelType);
+    if (!provider) throw new Error('no provider');
+    n += 1;
+    const sessionId = sid();
+    const file = panelType === 'codex-cli'
+      ? path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${sessionId}.jsonl`)
+      : path.join(fx.home, '.grok', 'sessions', `%2Frepo-${n}`, sessionId, 'updates.jsonl');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '');
+    const info = { status: 'running' as const, sessionId, jsonlPath: file, pid: 1, startedAt: null, cwd: '/repo' };
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue(info);
+    let report: (next: ISessionInfo) => unknown = () => {};
+    vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => { report = onChange; return { stop: () => {} }; });
+    useFaultySide();
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=pt-ws-a-pane-b-tab-k${n}&panelType=${panelType}` } as never);
+    await vi.waitFor(() => expect(openWatches(file)).toHaveLength(1));
+    ws.sent = [];
+
+    await report({ ...info, jsonlPath: null, unread: 'EIO' });
+    expect(openWatches(file)).toHaveLength(1);
+    expect(ws.sent).toEqual([]);
+
+    await fs.appendFile(file, panelType === 'codex-cli'
+      ? `${JSON.stringify({ timestamp: '2026-12-04T06:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'after the fault' } })}\n`
+      : `${JSON.stringify({ timestamp: 1_796_000_000, method: 'session/update', params: { sessionId, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'after the fault' } } } })}\n`);
+    openWatches(file)[0].handlers.onChange();
+    await vi.waitFor(() => expect(JSON.stringify(appends(ws))).toContain('after the fault'), { timeout: 3000 });
+
+    // A settled answer that the session has no transcript still ends the subscription, as before.
+    await report({ ...info, jsonlPath: null });
+    expect(openWatches(file)).toHaveLength(0);
+
+    // A client that follows no transcript is told that this one could not be read, never that the session waits.
+    ws.sent = [];
+    await report({ ...info, jsonlPath: null, unread: 'EIO' });
+    expect(ws.sent).toEqual([readFailed('EIO')]);
+    ws.close();
+  });
+
   it('a pane whose run state is unknown is read-failed, never an empty init (S5b2-2d 4c)', async () => {
     const provider = getProviderByPanelType('claude-code');
     if (!provider) throw new Error('no claude provider');
@@ -472,7 +527,7 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     const provider = getProviderByPanelType('claude-code');
     if (!provider) throw new Error('no claude provider');
     const none = { sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
-    vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
+    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(true);
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValueOnce({ status: 'not-running', ...none }).mockResolvedValue({ status: 'unknown', ...none });
     const ws = await connect(false);
     await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });

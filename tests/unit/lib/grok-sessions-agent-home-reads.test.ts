@@ -128,6 +128,20 @@ describe('the grok session detection over a store it cannot read', () => {
     expect(info.unread).toBeUndefined();
   });
 
+  it.each(['stat', 'list'] as const)('by id: a workspace home whose %s fails hides no session of another home (#197 r1 (1))', async (op) => {
+    runGrok(`grok --resume ${SESSION}`);
+    const other = path.join(workspacesDir(), 'ws-b', 'grok-home');
+    await fs.mkdir(other, { recursive: true });
+    await failOn(op, (file) => (op === 'stat' ? file === other : file === workspacesDir()));
+    // No home that can be listed has it: the one that could not be read may.
+    expect(await detect()).toMatchObject({ status: 'running', sessionId: SESSION, unread: 'EACCES' });
+    const held = op === 'stat' ? workspaceHome() : unscopedHome();
+    await seedSession(held);
+    const info = await detect();
+    expect(info).toMatchObject({ sessionId: SESSION, jsonlPath: transcript(held) });
+    expect(info.unread).toBeUndefined();
+  });
+
   it('by id: a session no home holds yet is a new one, never unread', async () => {
     runGrok(`grok --session-id ${SESSION}`);
     const info = await detect();
@@ -165,15 +179,84 @@ describe('the grok session detection over a store it cannot read', () => {
 });
 
 describe('the grok session watch', () => {
+  it('a transcript that could not be read is looked up again at each poll, and reported once it reads (#197 r1 (2))', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    runGrok(`grok --resume ${SESSION}`);
+    await seedSession(unscopedHome());
+    const list = await failOn('list', (dir) => dir === sessionsRoot(unscopedHome()), 'EIO');
+    const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+    const seen: ISessionInfo[] = [];
+    const watcher = watchSessions(PANE, (info) => { seen.push(info); }, { skipInitial: true, tmuxSession: 'pt-x' });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(seen).toEqual([expect.objectContaining({ sessionId: SESSION, unread: 'EIO' })]));
+    const before = list.mock.calls.length;
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    await settle();
+    expect(seen).toHaveLength(1);
+    list.mockRestore();
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(seen).toHaveLength(2));
+    expect(seen[1]).toMatchObject({ status: 'running', sessionId: SESSION, jsonlPath: transcript(unscopedHome()), pid: GROK });
+    expect(seen[1].unread).toBeUndefined();
+    // Settled: no more lookups, no more reports.
+    const after = await failOn('list', () => false);
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(after).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(2);
+    watcher.stop();
+  });
+
+  it('a late lookup of an unread transcript never follows the session a hook reported meanwhile', async () => {
+    const next = '01a00000-0000-7000-8000-00000000000b';
+    const { watcher, infos } = await watch();
+    const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
+    const hook = (sessionId: string, jsonlPath: string | null) =>
+      grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId, jsonlPath, pid: null, startedAt: null, cwd: null });
+    const list = await failOn('list', (dir) => dir === sessionsRoot(unscopedHome()), 'EIO');
+    hook(SESSION, null);
+    await vi.waitFor(() => expect(infos).toHaveLength(2));
+    list.mockRestore();
+    const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
+    const real = files.list.bind(files);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const slow = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(slow).toHaveBeenCalled());
+    hook(next, '/srv/next/updates.jsonl');
+    await vi.waitFor(() => expect(infos).toHaveLength(3));
+    release();
+    await settle();
+    expect(infos.map((info) => info.sessionId)).toEqual([SESSION, SESSION, next]);
+    watcher.stop();
+  });
+
+  it("a hook's session whose transcript could not be read is unread, and the next poll reports it", async () => {
+    const { watcher, infos } = await watch();
+    const list = await failOn('list', (dir) => dir === sessionsRoot(unscopedHome()), 'EIO');
+    const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
+    grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: SESSION, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    await vi.waitFor(() => expect(infos).toHaveLength(2));
+    expect(infos[1]).toMatchObject({ sessionId: SESSION, jsonlPath: null, unread: 'EIO' });
+    list.mockRestore();
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(infos).toHaveLength(3));
+    expect(infos[2]).toMatchObject({ sessionId: SESSION, jsonlPath: transcript(unscopedHome()) });
+    watcher.stop();
+  });
+
   const watch = async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     runGrok(`grok --resume ${SESSION}`);
     await seedSession(unscopedHome());
     const { watchSessions } = await import('@/lib/providers/grok/session-detection');
     const seen: string[] = [];
-    const watcher = watchSessions(PANE, (info) => { seen.push(info.status); }, { tmuxSession: 'pt-x' });
+    const infos: ISessionInfo[] = [];
+    const watcher = watchSessions(PANE, (info) => { seen.push(info.status); infos.push(info); }, { tmuxSession: 'pt-x' });
     await vi.waitFor(() => expect(seen).toEqual(['running']));
-    return { watcher, seen };
+    return { watcher, seen, infos };
   };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 

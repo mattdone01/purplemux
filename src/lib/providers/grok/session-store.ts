@@ -221,14 +221,26 @@ export const findGrokSessionById = async (sessionId: string): Promise<IGrokSessi
 };
 
 /**
+ * The homes a lookup can search, and why another may be missing (#197 r1 (1)): a workspace the agent side cannot read
+ * hides no other home, and its failure counts only when the homes listed here do not have the session.
+ */
+const homesForLookup = async (): Promise<{ homes: string[]; failures: unknown[] }> => {
+  try {
+    return { homes: await listGrokHomesOrFail(), failures: [] };
+  } catch (error) {
+    return { homes: await listGrokHomes(), failures: [error] };
+  }
+};
+
+/**
  * `findGrokSessionById` for a caller that must tell not found from unknown (S5b2-2d: the session-key resolver, the
  * detection): a session found in any home is decisive; without one, a home or a session folder the agent side cannot
- * list rejects, never no match.
+ * read rejects, never no match.
  */
 export const findGrokSessionByIdOrFail = async (sessionId: string): Promise<IGrokSessionRef | null> => {
   if (!isValidGrokSessionId(sessionId)) return null;
-  const failures: unknown[] = [];
-  for (const home of await listGrokHomesOrFail()) {
+  const { homes, failures } = await homesForLookup();
+  for (const home of homes) {
     const refs = await listGrokSessionsInHome(home).catch((error: unknown) => {
       failures.push(error);
       return [];
@@ -291,11 +303,8 @@ export const findGrokSessionByPid = async (
   home?: string,
 ): Promise<{ sessionId: string | null; ref: IGrokSessionRef | null; unread?: string } | null> => {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  let unread: string | undefined;
-  const homes = home ? [home] : await listGrokHomesOrFail().catch((err: unknown) => {
-    unread = failureCode(err);
-    return listGrokHomes();
-  });
+  const { homes, failures } = home ? { homes: [home], failures: [] } : await homesForLookup();
+  let unread = failures.length > 0 ? failureCode(failures[0]) : undefined;
   for (const candidate of homes) {
     const active = await readActiveSessions(candidate).catch((err: unknown) => {
       log.warn({ err, home: candidate }, 'grok active sessions unreadable: no match in this home');
