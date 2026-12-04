@@ -673,7 +673,7 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     await waitFor(() => server.side.live !== null);
     expect(runnerLogs.filter(([event]) => event === 'runner-threadpool-small')).toEqual([
       // the joined rows (later_runner_proc): under the floor every row is 1
-      ['runner-threadpool-small', { size: 4, need: 118, budgets: { files: 1, tails: 1, procs: 1, finds: 1 } }],
+      ['runner-threadpool-small', { size: 4, need: 122, budgets: { files: 1, tails: 1, procs: 1, finds: 1 } }],
     ]);
     const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
     const first = outcome(server.side.files.tail(path.join(root, 'a.jsonl'), request));

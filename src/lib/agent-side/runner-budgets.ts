@@ -1,3 +1,4 @@
+import { AGENT_PROC_FIND_ENVIRON_AT_ONCE } from '@/lib/agent-side/proc';
 import { MAX_FINDS, MAX_PROCESS_TAILS, MAX_PROCS } from '@/lib/agent-side/protocol';
 
 // The runner's thread budgets: the one table of how many threadpool threads each class of call may hold at one time
@@ -40,8 +41,11 @@ export const RUNNER_THREAD_BUDGETS = {
    * the held reads of the one before it end.
    */
   procs: 2 * MAX_PROCS,
-  /** `procFind` scans: two connections' worth of MAX_FINDS. */
-  finds: 2 * MAX_FINDS,
+  /**
+   * `procFind` scans: two connections' worth of MAX_FINDS, each holding at most AGENT_PROC_FIND_ENVIRON_AT_ONCE threads
+   * (its environ reads; its stat reads do not hold). findLimitsOf turns the row into scans.
+   */
+  finds: 2 * MAX_FINDS * AGENT_PROC_FIND_ENVIRON_AT_ONCE,
 } as const;
 
 export type TRunnerThreadClass = keyof typeof RUNNER_THREAD_BUDGETS;
@@ -112,6 +116,21 @@ export const scaleThreadRows = <K extends string>(size: number, table: TThreadRo
 
 /** The runner's rows for a pool of `size`. */
 export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => scaleThreadRows(size, RUNNER_THREAD_BUDGETS);
+
+/** What a finds row of threads allows: the scans in flight, and the environ reads each scan runs at once. */
+export interface IFindLimits {
+  finds: number;
+  environAtOnce: number;
+}
+
+/**
+ * The scans and the environ reads at once for a finds row of `row` threads (#223 r1 (1)): together they hold at most
+ * `row` threads, at every row from the floor up, and a row of one still runs one scan, one environ read at a time.
+ */
+export const findLimitsOf = (row: number): IFindLimits => ({
+  finds: Math.max(1, Math.floor(row / AGENT_PROC_FIND_ENVIRON_AT_ONCE)),
+  environAtOnce: Math.max(1, Math.min(AGENT_PROC_FIND_ENVIRON_AT_ONCE, row)),
+});
 
 /** What a runner process starts with: its pool, its rows, and whether the pool is under what the rows need. */
 export interface IRunnerThreads {

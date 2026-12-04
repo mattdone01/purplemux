@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import { agentSide, readAgentProc } from '@/lib/agent-side';
-import type { IAgentProcFindRequest, IAgentProcMatch, TAgentProcEnvName, TAgentSignal } from '@/lib/agent-side/types';
+import type { IAgentProcFindRequest, IAgentProcFindResult, TAgentProcEnvName, TAgentSignal } from '@/lib/agent-side/types';
 
 // A tab's processes die with the tab (ADR-0016, story 16). `killSession` signals
 // only the pane shell's process group; jobs started with `&` have their own
@@ -79,10 +79,10 @@ export type TEnvValues = Partial<Record<TAgentProcEnvName, string[]>>;
 export interface ITabReaperDeps {
   procAvailable: () => Promise<boolean>;
   /**
-   * The agent side's scan: the processes of its own euid, with their start times (`agentSide().procFind`). Rejects when
-   * the side cannot read them.
+   * The agent side's scan: the processes of its own euid, with their start times, and how many it could not read
+   * (`agentSide().procFind`). Rejects when the side cannot read them.
    */
-  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcMatch[]>;
+  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcFindResult>;
   /** The values of `names` in the process's environment, or null when it cannot be read. */
   readEnv: (pid: number, names: readonly TAgentProcEnvName[]) => Promise<TEnvValues | null>;
   /** comm and args of the process that `start` names; null when it is gone or the pid names another process. */
@@ -212,15 +212,25 @@ interface ICandidate {
  * Every process of the agent side's uid whose environment carries this tab's marker, with the start time the scan read.
  * The side matches the entry and filters the owner, so no environ value reaches the server. A scan the side cannot
  * make is null, never none: the descendants and the pane group kill still run, and the reap says it is incomplete.
+ * A scan that could not read some of the processes (#223 r1 (2): an environ it could not read may hold the marker)
+ * gives its matches and `unread`: the matches are reaped, and the reap says it is incomplete. `startedAfter` is the
+ * pane shell's start: an unread process older than it cannot hold the tab's marker, so the side does not count it.
  */
-const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<ICandidate[] | null> => {
-  let found: IAgentProcMatch[];
+const markedPids = async (
+  deps: ITabReaperDeps,
+  tabId: string,
+  startedAfter: string | null,
+): Promise<{ candidates: ICandidate[]; unread: boolean } | null> => {
+  let found: IAgentProcFindResult;
   try {
-    found = await deps.procFind({ env: { name: 'PMUX_TAB_ID', value: tabId } });
+    found = await deps.procFind({ env: { name: 'PMUX_TAB_ID', value: tabId }, ...(startedAfter === null ? {} : { startedAfter }) });
   } catch {
     return null;
   }
-  return found.filter((match) => match.pid !== deps.selfPid).map((match) => ({ pid: match.pid, start: match.startTime }));
+  return {
+    candidates: found.matches.filter((match) => match.pid !== deps.selfPid).map((match) => ({ pid: match.pid, start: match.startTime })),
+    unread: found.unread > 0,
+  };
 };
 
 const signal = async (deps: ITabReaperDeps, pid: number, sig: TAgentSignal): Promise<void> => {
@@ -362,6 +372,9 @@ export const reapTabProcesses = async (
     const paneEnv = await deps.readEnv(opts.panePid, ['PMUX_TAB_ID']);
     if (paneEnv) result.envMarker = hasTabId(paneEnv, opts.tabId) ? 'present' : 'absent';
   }
+  // The pane shell's start: the marker's origin, so the scans count no unread process older than it (#223 r1 (2), (F)).
+  // Unknown (no pane, a stat it cannot read), the scans have no bound.
+  const paneStart = opts.panePid !== null && !opts.keepProcesses ? await deps.startTime(opts.panePid) : null;
   const candidates: ICandidate[] = [];
   let targetsUnread = false;
   if (opts.panePid !== null) {
@@ -374,9 +387,9 @@ export const reapTabProcesses = async (
     }
   }
   if (!opts.keepProcesses) {
-    const marked = await markedPids(deps, opts.tabId);
-    if (marked === null) targetsUnread = true;
-    candidates.push(...(marked ?? []));
+    const marked = await markedPids(deps, opts.tabId, paneStart);
+    if (marked === null || marked.unread) targetsUnread = true;
+    candidates.push(...(marked?.candidates ?? []));
   }
 
   // Read AFTER the candidates: a server child started between the two reads is
@@ -402,9 +415,9 @@ export const reapTabProcesses = async (
 
   // Anything a target forked during the scan or the grace carries the marker too.
   if (!opts.keepProcesses) {
-    const marked = await markedPids(deps, opts.tabId);
-    if (marked === null) targetsUnread = true;
-    const late = await describeTargets(deps, (marked ?? []).filter(({ pid }) => eligible(pid)), targets);
+    const marked = await markedPids(deps, opts.tabId, paneStart);
+    if (marked === null || marked.unread) targetsUnread = true;
+    const late = await describeTargets(deps, (marked?.candidates ?? []).filter(({ pid }) => eligible(pid)), targets);
     for (const pid of late) await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
 

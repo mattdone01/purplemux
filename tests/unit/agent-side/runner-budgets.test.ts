@@ -2,8 +2,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { runnerProcessLimits, startRunner } from '@/lib/agent-side/runner';
+import { AGENT_PROC_FIND_ENVIRON_AT_ONCE } from '@/lib/agent-side/proc';
 import { MAX_FINDS, MAX_PROCESS_TAILS, MAX_PROCS } from '@/lib/agent-side/protocol';
 import {
+  findLimitsOf,
   RUNNER_CLASS_FLOOR,
   RUNNER_MOUNT_LANE_MAX,
   RUNNER_POOL_ENV,
@@ -24,15 +26,16 @@ import {
 const sumOf = (rows: Readonly<Record<string, number>>): number => Object.values(rows).reduce((sum, row) => sum + row, 0);
 
 describe('the runner thread budgets', () => {
-  it('the table: files 32, tails 16, procs 64, finds 4, 4 per mount per class, reserve 2, a pool of 128', () => {
-    expect(RUNNER_THREAD_BUDGETS).toEqual({ files: 32, tails: MAX_PROCESS_TAILS, procs: 2 * MAX_PROCS, finds: 2 * MAX_FINDS });
-    expect([MAX_PROCESS_TAILS, MAX_PROCS, MAX_FINDS]).toEqual([16, 32, 2]);
+  it('the table: files 32, tails 16, procs 64, finds 8 (4 scans of 2 threads), 4 per mount per class, reserve 2, a pool of 128', () => {
+    expect(RUNNER_THREAD_BUDGETS).toEqual({ files: 32, tails: MAX_PROCESS_TAILS, procs: 2 * MAX_PROCS, finds: 2 * MAX_FINDS * AGENT_PROC_FIND_ENVIRON_AT_ONCE });
+    expect([MAX_PROCESS_TAILS, MAX_PROCS, MAX_FINDS, AGENT_PROC_FIND_ENVIRON_AT_ONCE]).toEqual([16, 32, 2, 2]);
+    expect(RUNNER_THREAD_BUDGETS.finds).toBe(8);
     expect(RUNNER_MOUNT_LANE_MAX).toBe(4);
     expect(RUNNER_POOL_HEADROOM).toBe(2);
     expect(RUNNER_THREADPOOL_SIZE).toBe(128);
     expect(RUNNER_POOL_ENV).toEqual({ UV_THREADPOOL_SIZE: '128' });
-    // the joined sum: 32 + 16 + 64 + 4 and the reserve is 118, under the unit's 128
-    expect(runnerPoolNeed()).toBe(118);
+    // the lead's sum (#223 r1 (1)): 32 + 16 + 64 + 8 and the reserve is 122, under the unit's 128
+    expect(runnerPoolNeed()).toBe(122);
     expect(RUNNER_THREADPOOL_SIZE).toBeGreaterThanOrEqual(runnerPoolNeed());
   });
 
@@ -66,10 +69,10 @@ describe('the runner thread budgets', () => {
   });
 
   it.each([
-    // each class its floor of 1, then the room past the reserve and the floors (size - 6) split by (row - 1) over 112
-    [117, { files: 31, tails: 15, procs: 63, finds: 3 }],
-    [49, { files: 12, tails: 6, procs: 25, finds: 2 }],
-    [23, { files: 5, tails: 3, procs: 10, finds: 1 }],
+    // each class its floor of 1, then the room past the reserve and the floors (size - 6) split by (row - 1) over 116
+    [121, { files: 31, tails: 15, procs: 63, finds: 7 }],
+    [49, { files: 12, tails: 6, procs: 24, finds: 3 }],
+    [23, { files: 5, tails: 3, procs: 10, finds: 2 }],
     [16, { files: 3, tails: 2, procs: 6, finds: 1 }],
     [7, { files: 1, tails: 1, procs: 1, finds: 1 }],
     [6, { files: 1, tails: 1, procs: 1, finds: 1 }],
@@ -153,36 +156,57 @@ describe('the runner\'s table at the pools the #219 review named', () => {
   });
 });
 
+// #223 r1 (1): a marker scan holds up to AGENT_PROC_FIND_ENVIRON_AT_ONCE threads (its environ reads), so the finds row
+// is in threads, and the scans in flight come from it.
+describe('the find limits from the finds row (findLimitsOf)', () => {
+  it('the unit\'s row of 8 threads: 4 scans, 2 environ reads each', () => {
+    expect(findLimitsOf(RUNNER_THREAD_BUDGETS.finds)).toEqual({ finds: 4, environAtOnce: 2 });
+    expect(findLimitsOf(RUNNER_THREAD_BUDGETS.finds).finds).toBe(2 * MAX_FINDS);
+  });
+
+  it('at every row from the floor up, the scans hold at most the row, and a row of one still runs one scan', () => {
+    for (let row = RUNNER_CLASS_FLOOR; row <= 2 * RUNNER_THREAD_BUDGETS.finds; row += 1) {
+      const limits = findLimitsOf(row);
+      expect(limits.finds, `row ${row}`).toBeGreaterThanOrEqual(1);
+      expect(limits.environAtOnce, `row ${row}`).toBeGreaterThanOrEqual(1);
+      expect(limits.environAtOnce, `row ${row}`).toBeLessThanOrEqual(AGENT_PROC_FIND_ENVIRON_AT_ONCE);
+      expect(limits.finds * limits.environAtOnce, `row ${row}`).toBeLessThanOrEqual(row);
+    }
+    expect(findLimitsOf(1)).toEqual({ finds: 1, environAtOnce: 1 });
+    expect(findLimitsOf(3)).toEqual({ finds: 1, environAtOnce: 2 });
+  });
+});
+
 describe('the runner start reads its budgets once (runnerThreads, runnerProcessLimits, startRunner)', () => {
   it('runnerThreads: the size, the need, the rows and whether the pool is small', () => {
-    expect(runnerThreads(RUNNER_POOL_ENV)).toEqual({ size: 128, need: 118, budgets: RUNNER_THREAD_BUDGETS, small: false });
-    expect(runnerThreads({})).toEqual({ size: 4, need: 118, budgets: { files: 1, tails: 1, procs: 1, finds: 1 }, small: true });
+    expect(runnerThreads(RUNNER_POOL_ENV)).toEqual({ size: 128, need: 122, budgets: RUNNER_THREAD_BUDGETS, small: false });
+    expect(runnerThreads({})).toEqual({ size: 4, need: 122, budgets: { files: 1, tails: 1, procs: 1, finds: 1 }, small: true });
   });
 
   it('the unit\'s pool gives the rows as the limits and logs nothing', () => {
     const log = vi.fn();
     const full = runnerProcessLimits(RUNNER_POOL_ENV, log);
-    expect({ rows: full.lanes.rows, tailLimit: full.tailLimit, procLimit: full.procLimit, findLimit: full.findLimit })
-      .toEqual({ rows: { files: 32, tails: 16 }, tailLimit: 16, procLimit: 64, findLimit: 4 });
+    expect({ rows: full.lanes.rows, tailLimit: full.tailLimit, procLimit: full.procLimit, findLimit: full.findLimit, findEnvironAtOnce: full.findEnvironAtOnce })
+      .toEqual({ rows: { files: 32, tails: 16 }, tailLimit: 16, procLimit: 64, findLimit: 4, findEnvironAtOnce: 2 });
     expect(log).not.toHaveBeenCalled();
   });
 
   it('a smaller pool logs runner-threadpool-small once, with its size, the need and the rows, and scales every limit', () => {
     const log = vi.fn();
     const small = runnerProcessLimits({ UV_THREADPOOL_SIZE: '16' }, log);
-    expect({ rows: small.lanes.rows, tailLimit: small.tailLimit, procLimit: small.procLimit, findLimit: small.findLimit })
-      .toEqual({ rows: { files: 3, tails: 2 }, tailLimit: 2, procLimit: 6, findLimit: 1 });
-    expect(log.mock.calls).toEqual([['runner-threadpool-small', { size: 16, need: 118, budgets: { files: 3, tails: 2, procs: 6, finds: 1 } }]]);
+    expect({ rows: small.lanes.rows, tailLimit: small.tailLimit, procLimit: small.procLimit, findLimit: small.findLimit, findEnvironAtOnce: small.findEnvironAtOnce })
+      .toEqual({ rows: { files: 3, tails: 2 }, tailLimit: 2, procLimit: 6, findLimit: 1, findEnvironAtOnce: 1 });
+    expect(log.mock.calls).toEqual([['runner-threadpool-small', { size: 16, need: 122, budgets: { files: 3, tails: 2, procs: 6, finds: 1 } }]]);
     const none = vi.fn();
-    expect(runnerProcessLimits({}, none)).toMatchObject({ tailLimit: 1, procLimit: 1, findLimit: 1 });
+    expect(runnerProcessLimits({}, none)).toMatchObject({ tailLimit: 1, procLimit: 1, findLimit: 1, findEnvironAtOnce: 1 });
     expect(none).toHaveBeenCalledTimes(1);
   });
 
   it('startRunner logs runner-threadpool-small once, with the scaled rows, when its pool is under the need; never with the unit\'s pool', () => {
     const socketPath = path.join(os.tmpdir(), `pmux-budgets-${process.pid}-none.sock`);
     for (const [env, expected] of [
-      [{}, [['runner-threadpool-small', { size: 4, need: 118, budgets: { files: 1, tails: 1, procs: 1, finds: 1 } }]]],
-      [{ UV_THREADPOOL_SIZE: '16' }, [['runner-threadpool-small', { size: 16, need: 118, budgets: { files: 3, tails: 2, procs: 6, finds: 1 } }]]],
+      [{}, [['runner-threadpool-small', { size: 4, need: 122, budgets: { files: 1, tails: 1, procs: 1, finds: 1 } }]]],
+      [{ UV_THREADPOOL_SIZE: '16' }, [['runner-threadpool-small', { size: 16, need: 122, budgets: { files: 3, tails: 2, procs: 6, finds: 1 } }]]],
       [RUNNER_POOL_ENV, []],
     ] as const) {
       const logs: Array<[string, Record<string, unknown>]> = [];

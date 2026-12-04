@@ -412,12 +412,17 @@ export interface IProcWire {
   expectStart?: string;
 }
 
-/** One scan of the agents' processes (IAgentSide.procFind). The answer is `res` ok with the matches, or an error (E2BIG). */
+/**
+ * One scan of the agents' processes (IAgentSide.procFind). The answer is `res` ok with `{ matches, unread }`, or an
+ * error (E2BIG).
+ */
 export interface IProcFindWire {
   t: 'req';
   id: number;
   op: 'procFind';
   env?: { name: 'PMUX_TAB_ID'; value: string };
+  /** With `env` only: the start time an unread process must reach to count (IAgentProcFindRequest.startedAfter). */
+  startedAfter?: string;
 }
 
 export type TServerMessage =

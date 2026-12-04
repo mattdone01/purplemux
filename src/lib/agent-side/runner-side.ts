@@ -32,7 +32,7 @@ import type {
   IAgentFiles,
   IAgentProc,
   IAgentProcFindRequest,
-  IAgentProcMatch,
+  IAgentProcFindResult,
   IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
@@ -54,7 +54,7 @@ import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWir
 import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
 import { ProcFlights } from '@/lib/agent-side/runner-proc-flights';
 import {
-  procFindRequestOf, procFindResultOf, procRequestOf, procResultOf, type TProcFindRequest, type TProcRequest,
+  procFindRequestOf, procFindResultOf, procRequestOf, procResultOf, withoutUnasked, type TProcFindRequest, type TProcRequest,
 } from '@/lib/agent-side/proc-wire';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
@@ -398,9 +398,9 @@ export class RunnerConnection {
   }
 
   /** One scan of the agents' processes on the runner's side; the answer is checked (procFindResultOf). */
-  procFind(request: TProcFindRequest): Promise<IAgentProcMatch[]> {
+  procFind(request: TProcFindRequest): Promise<IAgentProcFindResult> {
     const frame = { t: 'req', ...request };
-    return this.submit(frame, { kind: 'find', limit: 0, encoding: 'buffer' }, this.timings.findAnswerMs) as Promise<IAgentProcMatch[]>;
+    return this.submit(frame, { kind: 'find', limit: 0, encoding: 'buffer' }, this.timings.findAnswerMs) as Promise<IAgentProcFindResult>;
   }
 
   /**
@@ -820,7 +820,7 @@ export class RunnerAgentSide implements IAgentSide {
     this.procFlights = new ProcFlights((wire, answerMs) => {
       const live = this.live;
       return live ? live.proc(wire, answerMs) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
-    }, procAnswerMs);
+    }, procAnswerMs, { isUnsent });
   }
 
   /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
@@ -949,11 +949,15 @@ export class RunnerAgentSide implements IAgentSide {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.procFlights.read(wire);
+    // The wire asks startTime when the caller expects one (#223 r1 (7)); a caller that did not ask it does not get it.
+    return this.procFlights.read(wire).then((record) => withoutUnasked(request, record));
   }
 
-  /** One scan of the agents' processes on the runner's side: the shared rule first, then the live runner. */
-  procFind(request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
+  /**
+   * One scan of the agents' processes on the runner's side: the shared rule first, then the live runner. The runner
+   * bounds the scan's reads by its own rows, so the options are never sent.
+   */
+  procFind(request: IAgentProcFindRequest): Promise<IAgentProcFindResult> {
     let wire: TProcFindRequest;
     try {
       wire = procFindRequestOf(request);

@@ -4,6 +4,8 @@ import fs from 'fs';
 import net from 'net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { localProcOn, type ILocalProcIo } from '@/lib/agent-side/local-proc';
+import { AGENT_PROC_ENV_VALUE_BYTES } from '@/lib/agent-side/proc';
 import {
   AGENT_PROC_BUDGET_FULL, encodeFrame, FrameReader, MAX_FINDS, MAX_PROCS, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
@@ -13,7 +15,7 @@ import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerAgentSide, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import type {
-  IAgentExecError, IAgentProc, IAgentProcFindRequest, IAgentProcMatch, IAgentProcRequest, IAgentSide,
+  IAgentExecError, IAgentProc, IAgentProcFindRequest, IAgentProcFindResult, IAgentProcRequest, IAgentSide,
 } from '@/lib/agent-side/types';
 
 // later_runner_proc: the agent process reads (`proc`) and scans (`procFind`) over the runner protocol (version 6). The
@@ -83,6 +85,9 @@ const dropReason = (logs: TLogLine[]): unknown => logs.find(([event]) => event =
 /** A value no rule may print: a lie that carries it must not bring it into a log. */
 const PRIVATE_VALUE = 'VALUE-XYZ-7';
 
+/** A scan that found nothing and read every process it looked at. */
+const NO_MATCH = { matches: [], unread: 0 };
+
 describe('a fake runner: a proc answer is exactly the read it asked for', () => {
   it('a read goes out as one frame, and a true answer resolves to a copy of it', async () => {
     const { socket, connection, logs } = connect();
@@ -147,16 +152,30 @@ describe('a fake runner: a proc answer is exactly the read it asked for', () => 
     expect(connection.procsInFlight).toBe(0);
   });
 
-  it('a scan: its matches, checked; a lie drops the runner', async () => {
+  it('a scan: its matches and its unread count, checked; the start bound goes on the wire', async () => {
     const { socket, connection, logs } = connect();
-    const scan = connection.procFind({ op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-1' } });
-    expect(socket.sentRequests()).toEqual([{ t: 'req', id: 1, op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-1' } }]);
-    socket.feed({ t: 'res', id: 1, ok: true, value: [{ pid: 300, startTime: '9' }, { pid: 301, startTime: '10' }] });
-    expect(await scan).toEqual([{ pid: 300, startTime: '9' }, { pid: 301, startTime: '10' }]);
+    const scan = connection.procFind({ op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-1' }, startedAfter: '41' });
+    expect(socket.sentRequests()).toEqual([
+      { t: 'req', id: 1, op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-1' }, startedAfter: '41' },
+    ]);
+    const value = { matches: [{ pid: 300, startTime: '9' }, { pid: 301, startTime: '10' }], unread: 2 };
+    socket.feed({ t: 'res', id: 1, ok: true, value });
+    expect(await scan).toEqual(value);
+    expect(dropReason(logs)).toBeUndefined();
+  });
+
+  it.each([
+    ['matches out of order', { matches: [{ pid: 301, startTime: '9' }, { pid: 300, startTime: '10' }], unread: 0 }, 'proc answer: match pid: not ascending pids above 1'],
+    ['the list of matches alone (protocol 5)', [{ pid: 300, startTime: '9' }], 'proc answer: scan: not matches and an unread count'],
+    ['no unread count', { matches: [] }, 'proc answer: scan: not matches and an unread count'],
+    ['an unread count that is text', { matches: [], unread: '1' }, 'proc answer: unread: not a count of processes'],
+    ['a negative unread count', { matches: [], unread: -1 }, 'proc answer: unread: not a count of processes'],
+  ])('a scan lie (%s) drops the runner', async (_name, value, reason) => {
+    const { socket, connection, logs } = connect();
     const lie = connection.procFind({ op: 'procFind' });
-    socket.feed({ t: 'res', id: 2, ok: true, value: [{ pid: 301, startTime: '9' }, { pid: 300, startTime: '10' }] });
+    socket.feed({ t: 'res', id: 1, ok: true, value });
     await expect(lie).rejects.toMatchObject({ code: 'ERUNNERLOST' });
-    expect(dropReason(logs)).toBe('proc answer: match pid: not ascending pids above 1');
+    expect(dropReason(logs)).toBe(reason);
   });
 });
 
@@ -170,8 +189,8 @@ describe(`a connection holds at most ${MAX_PROCS} proc reads and ${MAX_FINDS} sc
     // an id is given when a call goes out: the scan goes now, the waiting read after it
     const scan = connection.procFind({ op: 'procFind' });
     expect(socket.sentRequests().at(-1)).toMatchObject({ op: 'procFind', id: MAX_PROCS + 1 });
-    socket.feed({ t: 'res', id: MAX_PROCS + 1, ok: true, value: [] });
-    expect(await scan).toEqual([]);
+    socket.feed({ t: 'res', id: MAX_PROCS + 1, ok: true, value: NO_MATCH });
+    expect(await scan).toEqual(NO_MATCH);
     expect(socket.sentRequests()).toHaveLength(MAX_PROCS + 1);
     socket.feed({ t: 'res', id: 1, ok: true, value: { pid: 1000, gone: false, state: 'S' } });
     await reads[0];
@@ -187,7 +206,7 @@ describe(`a connection holds at most ${MAX_PROCS} proc reads and ${MAX_FINDS} sc
     const scans = Array.from({ length: MAX_FINDS + 1 }, () => connection.procFind({ op: 'procFind' }));
     cleanups.push(() => Promise.all(scans.map((scan) => scan.catch(() => {}))));
     expect(socket.sentRequests().map((frame) => frame.op)).toEqual(Array(MAX_FINDS).fill('procFind'));
-    socket.feed({ t: 'res', id: 1, ok: true, value: [] });
+    socket.feed({ t: 'res', id: 1, ok: true, value: NO_MATCH });
     await scans[0];
     expect(socket.sentRequests().map((frame) => frame.id)).toEqual([1, 2, 3]);
     connection.close('test end');
@@ -248,8 +267,8 @@ const heldSide = () => {
     proc: (request) => new Promise<IAgentProc>((resolve) => {
       reads.push({ request, end: () => resolve({ pid: request.pid, gone: false, state: 'S' } as IAgentProc) });
     }),
-    procFind: (request) => new Promise<IAgentProcMatch[]>((resolve) => {
-      reads.push({ request, end: () => resolve([]) });
+    procFind: (request) => new Promise<IAgentProcFindResult>((resolve) => {
+      reads.push({ request, end: () => resolve({ matches: [], unread: 0 }) });
     }),
   };
   return { side, reads };
@@ -265,21 +284,25 @@ describe.skipIf(process.platform !== 'linux')('the runner reads a process on its
         asked.push(request);
         return { pid: request.pid, gone: false, comm: 'bash' } as IAgentProc;
       },
-      procFind: async (request) => {
-        asked.push(request);
-        return [{ pid: 600, startTime: '5' }];
+      procFind: async (request, options) => {
+        asked.push(request, options);
+        return { matches: [{ pid: 600, startTime: '5' }], unread: 1 };
       },
     };
     const logs: TLogLine[] = [];
-    void runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side });
+    void runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side, findEnvironAtOnce: 1 });
     const frames = frameLog(pair.serverEnd);
     pair.serverEnd.write(procFrame(1, 600, ['comm']));
-    pair.serverEnd.write(encodeFrame({ t: 'req', id: 2, op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-7' } }));
+    pair.serverEnd.write(encodeFrame({ t: 'req', id: 2, op: 'procFind', env: { name: 'PMUX_TAB_ID', value: 'tab-7' }, startedAfter: '3' }));
     await waitFor(() => answers(frames).length === 2);
-    expect(asked).toEqual([{ pid: 600, fields: ['comm'] }, { env: { name: 'PMUX_TAB_ID', value: 'tab-7' } }]);
+    // the scan reads at most the environs at once that the session's finds row allows (#223 r1 (1))
+    expect(asked).toEqual([
+      { pid: 600, fields: ['comm'] },
+      { env: { name: 'PMUX_TAB_ID', value: 'tab-7' }, startedAfter: '3' }, { environAtOnce: 1 },
+    ]);
     expect(answers(frames).sort((a, b) => (a.id as number) - (b.id as number))).toEqual([
       { t: 'res', id: 1, ok: true, value: { pid: 600, gone: false, comm: 'bash' } },
-      { t: 'res', id: 2, ok: true, value: [{ pid: 600, startTime: '5' }] },
+      { t: 'res', id: 2, ok: true, value: { matches: [{ pid: 600, startTime: '5' }], unread: 1 } },
     ]);
     expect(logs).toEqual([]);
   });
@@ -384,6 +407,8 @@ describe.skipIf(process.platform !== 'linux')('process reads through a real runn
     const requests: IAgentProcRequest[] = [
       { pid: child.pid, fields: ['state', 'ppid', 'pgid', 'startTime', 'comm', 'argv', 'cwd', 'children', 'env'], env: ['PMUX_TAB_ID', 'TMUX'] },
       { pid: child.pid, fields: ['argv', 'startTime'], expectStart: start },
+      // the wire asks startTime too, checks it, and the side drops it again (#223 r1 (7))
+      { pid: child.pid, fields: ['argv'], expectStart: start },
       { pid: child.pid, fields: ['argv'], expectStart: String(BigInt(start) + BigInt(1)) },
       { pid: ended.pid!, fields: ['state', 'argv'] },
       { pid: 1, fields: ['state'] },
@@ -395,11 +420,58 @@ describe.skipIf(process.platform !== 'linux')('process reads through a real runn
     }
     const read = await server.side.proc(requests[0]);
     expect(read).toMatchObject({ pid: child.pid, gone: false, comm: 'sleep', argv: ['sleep', '30'], env: { PMUX_TAB_ID: [marker], TMUX: [] } });
-    const scan: IAgentProcFindRequest = { env: { name: 'PMUX_TAB_ID', value: marker } };
-    expect(await server.side.procFind(scan)).toEqual([{ pid: child.pid, startTime: start }]);
-    expect(await server.side.procFind(scan)).toEqual(await LOCAL_AGENT_SIDE.procFind(scan));
+    expect(await server.side.proc({ pid: child.pid, fields: ['argv'], expectStart: start })).toEqual({ pid: child.pid, gone: false, argv: ['sleep', '30'] });
+    // The unread count reads the whole host, so only its type is pinned here; proc.test.ts pins its rule (#223 r1 (2)).
+    const scan: IAgentProcFindRequest = { env: { name: 'PMUX_TAB_ID', value: marker }, startedAfter: start };
+    const found = await server.side.procFind(scan);
+    expect(found.matches).toEqual([{ pid: child.pid, startTime: start }]);
+    expect(Number.isSafeInteger(found.unread) && found.unread >= 0).toBe(true);
+    expect(found.matches).toEqual((await LOCAL_AGENT_SIDE.procFind(scan)).matches);
     expect(await outcome(server.side.procFind({ env: { name: 'HOME', value: 'x' } } as unknown as IAgentProcFindRequest)))
       .toEqual(await outcome(LOCAL_AGENT_SIDE.procFind({ env: { name: 'HOME', value: 'x' } } as unknown as IAgentProcFindRequest)));
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('the size rule through a real runner (#223 r1 (6))', () => {
+  it('a record past AGENT_PROC_ANSWER_BYTES reaches the server as unreadable (every field null), never gone, and the runner stays', async () => {
+    // 3 names of 16 values of 4,096 control bytes: each byte is 6 bytes of JSON, so about 1.2 MB, past the frame too.
+    const value = '\u0001'.repeat(AGENT_PROC_ENV_VALUE_BYTES);
+    const names = ['PMUX_TAB_ID', 'PMUX_URL', 'TMUX'] as const;
+    const environ = Buffer.from(`${names.flatMap((name) => Array.from({ length: 16 }, () => `${name}=${value}`)).join('\0')}\0`);
+    const io: ILocalProcIo = {
+      platform: 'linux',
+      euid: () => UID,
+      selfPid: process.pid,
+      readFile: async (file) => {
+        if (file === '/proc/4242/stat') return Buffer.from(`4242 (big) S 1 4242 ${Array(16).fill('0').join(' ')} 77 0 0\n`);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      readHead: async (file, max) => {
+        if (file !== '/proc/4242/environ') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return { data: environ.subarray(0, max), more: environ.length > max };
+      },
+      readlink: async () => '/w',
+      readdir: async () => ['4242'],
+      ownerUid: async () => UID,
+    };
+    const server = await realRunner({ ...LOCAL_AGENT_SIDE, proc: localProcOn(io).proc });
+    const all = await server.side.proc({ pid: 4242, fields: ['cwd', 'env'], env: [...names] });
+    expect(all).toEqual({ pid: 4242, gone: false, cwd: null, env: null });
+    expect((await server.side.proc({ pid: 4242, fields: ['env'], env: ['TMUX'] })).env?.TMUX).toHaveLength(16);
+    expect(server.side.live).not.toBeNull();
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('a scan through a real runner leaves out the runner itself (#223 r1 (8))', () => {
+  it('procFind({}) lists the runner\'s own processes but not the runner\'s pid', async () => {
+    // The runner runs in this test process: its pid is process.pid, and the sleeper is its child.
+    const server = await realRunner();
+    const child = await sleeper(`tab-runner-self-${process.pid}`);
+    const found = await server.side.procFind({});
+    const pids = found.matches.map(({ pid }) => pid);
+    expect(pids).toContain(child.pid);
+    expect(pids).not.toContain(process.pid);
+    expect((await LOCAL_AGENT_SIDE.procFind({})).matches.map(({ pid }) => pid)).not.toContain(process.pid);
   });
 });
 

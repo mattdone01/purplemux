@@ -5,12 +5,23 @@ import type { IAgentExecError, IAgentProc } from '@/lib/agent-side/types';
 // the target's memory lock, so a process in D state hangs it: the runner's thread stays held after the server's deadline,
 // and each further read of that pid would hold one more (64 held calls drop the runner, which ends every terminal). So:
 // - two identical reads of one pid (the same fields, env names and expectStart) share one read, held or not;
-// - a different read of a pid that has an `argv` or `env` read in flight or held waits behind it and takes no slot;
-// - each caller keeps its own deadline: only a read that reaches it fails (ETIMEDOUT), never a healthy one.
+// - a different `argv` or `env` read of a pid that has an `argv` or `env` read in flight or held waits behind it and
+//   takes no slot. A read of only state, startTime, ppid, pgid, children, cwd or comm takes no memory lock, so it
+//   never waits: it takes its own slot (#223 r1 (5), the lead's ruling 3 amended);
+// - each caller keeps its own deadline: only a read that reaches it fails (ETIMEDOUT), never a healthy one. A caller
+//   whose deadline passed leaves its read at once (#223 r1 (4)), so a held read keeps no caller that gave up.
 // When a held read ends (its late answer, or the end of the connection), its waiters and the reads behind it go again.
+// A read that never went out by its deadline (the queue was full) goes again for its callers that still wait (#223 r1
+// (3)): a caller that joined later keeps its own, later deadline.
 
 /** Sends one read to the runner, with its deadline; a read abandoned at the deadline rejects with `held`. */
 export type TProcSend = (request: TProcRequest, answerMs: number) => Promise<IAgentProc>;
+
+export interface IProcFlightsOptions {
+  clock?: IProcFlightClock;
+  /** Whether an error is the connection's own refusal of a call that never went out (runner-side.ts isUnsent). */
+  isUnsent?: (error: unknown) => boolean;
+}
 
 export interface IProcFlightClock {
   now: () => number;
@@ -56,12 +67,17 @@ const lateError = (ms: number): IAgentExecError =>
 
 export class ProcFlights {
   private readonly pids = new Map<number, IPidReads>();
+  private readonly clock: IProcFlightClock;
+  private readonly isUnsent: (error: unknown) => boolean;
 
   constructor(
     private readonly send: TProcSend,
     private readonly answerMs: number,
-    private readonly clock: IProcFlightClock = REAL_CLOCK,
-  ) {}
+    options: IProcFlightsOptions = {},
+  ) {
+    this.clock = options.clock ?? REAL_CLOCK;
+    this.isUnsent = options.isUnsent ?? (() => false);
+  }
 
   /** The reads of `pid` in flight or held, by key (for the tests and the board). */
   flightsOf(pid: number): number {
@@ -82,7 +98,7 @@ export class ProcFlights {
     });
   }
 
-  /** Joins an identical read, waits behind a gating read, or sends a new one. */
+  /** Joins an identical read, waits behind a gating read (a gating read only), or sends a new one. */
   private place(request: TProcRequest, waiter: IWaiter): void {
     const reads = this.pids.get(request.pid) ?? { flights: new Map<string, IFlight>(), behind: [] };
     this.pids.set(request.pid, reads);
@@ -92,7 +108,7 @@ export class ProcFlights {
       same.waiters.add(waiter);
       return;
     }
-    if ([...reads.flights.values()].some((flight) => flight.gates)) {
+    if (gatesOf(request) && [...reads.flights.values()].some((flight) => flight.gates)) {
       reads.behind.push({ request, waiter });
       return;
     }
@@ -120,6 +136,16 @@ export class ProcFlights {
             if (left.size > 0) this.launch(reads, key, request, left);
             this.release(reads, request.pid);
           });
+          return;
+        }
+        if (error?.code === 'ETIMEDOUT' && this.isUnsent(error)) {
+          // Never sent by the deadline of its first callers: the callers whose deadline is later send it again.
+          const now = this.clock.now();
+          const later = new Set([...flight.waiters].filter((waiter) => !waiter.settled && waiter.deadline > now));
+          for (const waiter of flight.waiters) if (!later.has(waiter)) this.settle(waiter, () => waiter.reject(error));
+          reads.flights.delete(key);
+          if (later.size > 0) this.launch(reads, key, request, later);
+          this.release(reads, request.pid);
           return;
         }
         for (const waiter of flight.waiters) this.settle(waiter, () => waiter.reject(error));
@@ -150,11 +176,23 @@ export class ProcFlights {
     if (reads.flights.size === 0 && reads.behind.length === 0 && this.pids.get(pid) === reads) this.pids.delete(pid);
   }
 
-  /** A caller's own deadline: its read fails, and every other read goes on. */
+  /**
+   * A caller's own deadline: its read fails and leaves its flight, and every other read goes on. The flight stays while
+   * the runner runs or holds it: an identical read still joins it.
+   */
   private expire(pid: number, waiter: IWaiter): void {
     this.settle(waiter, () => waiter.reject(lateError(this.answerMs)));
     const reads = this.pids.get(pid);
-    if (reads) this.forget(reads, pid);
+    if (!reads) return;
+    for (const flight of reads.flights.values()) flight.waiters.delete(waiter);
+    this.forget(reads, pid);
+  }
+
+  /** The callers that wait on the reads of `pid` now, in flights and behind them (for the tests). */
+  waitersOf(pid: number): number {
+    const reads = this.pids.get(pid);
+    if (!reads) return 0;
+    return [...reads.flights.values()].reduce((sum, flight) => sum + flight.waiters.size, 0) + reads.behind.length;
   }
 
   private settle(waiter: IWaiter, run: () => void): void {

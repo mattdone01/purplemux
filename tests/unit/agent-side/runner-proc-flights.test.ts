@@ -3,8 +3,9 @@ import type { TProcRequest } from '@/lib/agent-side/proc-wire';
 import { procFlightKey, ProcFlights, type IProcFlightClock } from '@/lib/agent-side/runner-proc-flights';
 import type { IAgentExecError, IAgentProc } from '@/lib/agent-side/types';
 
-// later_runner_proc D3: identical reads of one pid share one read, a different read waits behind a held argv or env
-// read inside its own deadline, and only a read that reaches its deadline fails.
+// later_runner_proc D3: identical reads of one pid share one read, a different argv or env read waits behind a held argv
+// or env read inside its own deadline (any other read never waits, #223 r1 (5)), and only a read that reaches its
+// deadline fails.
 
 const ANSWER_MS = 5_000;
 
@@ -45,10 +46,13 @@ interface ISent {
   fail: (error: Error) => void;
   /** Rejects as a read the runner still holds; the returned call ends the hold. */
   hold: () => () => void;
+  /** Rejects as a read that never went out by its deadline (the connection's queue was full). */
+  unsent: () => void;
 }
 
 const harness = () => {
   const sent: ISent[] = [];
+  const unsentErrors = new WeakSet<object>();
   const { clock, advance } = fakeClock();
   const flights = new ProcFlights((request, answerMs) => new Promise<IAgentProc>((resolve, reject) => {
     sent.push({
@@ -62,8 +66,13 @@ const harness = () => {
         reject(Object.assign(new Error(`no answer in ${answerMs} ms`), { code: 'ETIMEDOUT', held }) as IAgentExecError);
         return end;
       },
+      unsent: () => {
+        const error = Object.assign(new Error(`not sent in ${answerMs} ms`), { code: 'ETIMEDOUT' });
+        unsentErrors.add(error);
+        reject(error);
+      },
     });
-  }), ANSWER_MS, clock);
+  }), ANSWER_MS, { clock, isUnsent: (error) => typeof error === 'object' && error !== null && unsentErrors.has(error) });
   /** A read whose outcome the test reads later, without an unhandled rejection. */
   const read = (request: TProcRequest) => {
     const outcome: { value?: IAgentProc; error?: NodeJS.ErrnoException } = {};
@@ -162,7 +171,7 @@ describe('a different read of a pid waits behind its argv or env read', () => {
     const endHold = h.sent[0].hold();
     await settle();
     const joined = h.read(req(77, ['argv']));
-    const behind = h.read(req(77, ['state']));
+    const behind = h.read(req(77, ['env'], { env: ['TMUX'] }));
     await h.advance(1_000);
     endHold();
     await settle();
@@ -173,10 +182,10 @@ describe('a different read of a pid waits behind its argv or env read', () => {
     await settle();
     expect(joined.value).toEqual(rec(77));
     expect(h.sent).toHaveLength(3);
-    expect(h.sent[2].request.fields).toEqual(['state']);
-    h.sent[2].answer(rec(77, { state: 'R' }));
+    expect(h.sent[2].request.fields).toEqual(['env']);
+    h.sent[2].answer(rec(77, { env: { TMUX: [] } }));
     await settle();
-    expect(behind.value).toEqual(rec(77, { state: 'R' }));
+    expect(behind.value).toEqual(rec(77, { env: { TMUX: [] } }));
     expect(h.flights.flightsOf(77)).toBe(0);
   });
 
@@ -184,28 +193,140 @@ describe('a different read of a pid waits behind its argv or env read', () => {
     const h = harness();
     const a = h.read(req(77, ['argv']));
     const b = h.read(req(77, ['argv']));
-    const behind = h.read(req(77, ['cwd']));
+    const behind = h.read(req(77, ['env'], { env: ['TMUX'] }));
+    expect(h.sent).toHaveLength(1);
     h.sent[0].fail(Object.assign(new Error('no runner is connected'), { code: 'ERUNNERDOWN' }));
     await settle();
     expect(a.error).toMatchObject({ code: 'ERUNNERDOWN' });
     expect(b.error).toMatchObject({ code: 'ERUNNERDOWN' });
     expect(h.sent).toHaveLength(2);
-    expect(h.sent[1].request.fields).toEqual(['cwd']);
+    expect(h.sent[1].request.fields).toEqual(['env']);
     expect(behind.error).toBeUndefined();
   });
 
   it('a read behind another stays behind while a second argv or env read of the pid is in flight', async () => {
     const h = harness();
     h.read(req(77, ['argv']));
-    h.read(req(77, ['state']));
+    h.read(req(77, ['env'], { env: ['TMUX'] }));
     expect(h.sent).toHaveLength(1);
-    // the state read goes when the argv read answers; a new env read arriving now waits behind nothing but itself
+    // the env read goes when the argv read answers; a new argv read now waits behind the env read
     h.sent[0].answer(rec(77));
     await settle();
-    expect(h.sent.map(({ request }) => request.fields)).toEqual([['argv'], ['state']]);
-    h.read(req(77, ['env'], { env: ['TMUX'] }));
-    const behindEnv = h.read(req(77, ['comm']));
-    expect(h.sent.map(({ request }) => request.fields)).toEqual([['argv'], ['state'], ['env']]);
+    expect(h.sent.map(({ request }) => request.fields)).toEqual([['argv'], ['env']]);
+    const behindEnv = h.read(req(77, ['argv', 'comm']));
+    expect(h.sent.map(({ request }) => request.fields)).toEqual([['argv'], ['env']]);
     expect(behindEnv.value).toBeUndefined();
+  });
+});
+
+// #223 r1 (5), the lead's ruling 3 amended: only a read that takes the target's memory lock (argv, env) waits behind a
+// held argv or env read of the same pid. State, startTime, ppid, pgid, children, cwd and comm take their own slot.
+describe('a read that takes no memory lock never waits', () => {
+  it('behind a held argv read: state, startTime, ppid, pgid, children, cwd and comm go at once; env waits', async () => {
+    const h = harness();
+    h.read(req(77, ['argv']));
+    await h.advance(ANSWER_MS);
+    const endHold = h.sent[0].hold();
+    await settle();
+    const quick = (['state', 'startTime', 'ppid', 'pgid', 'children', 'cwd', 'comm'] as const).map((field) => h.read(req(77, [field])));
+    const both = h.read(req(77, ['state', 'cwd', 'comm']));
+    const env = h.read(req(77, ['env'], { env: ['TMUX'] }));
+    expect(h.sent.slice(1).map(({ request }) => request.fields)).toEqual([['state'], ['startTime'], ['ppid'], ['pgid'], ['children'], ['cwd'], ['comm'], ['state', 'cwd', 'comm']]);
+    h.sent.slice(1).forEach((sent, i) => sent.answer(rec(77, { argv: undefined, [sent.request.fields[0]]: null, ...(i === 7 ? {} : {}) })));
+    await settle();
+    expect(quick.every((read) => read.value !== undefined)).toBe(true);
+    expect(both.value).toBeDefined();
+    // the env read still waits behind the held argv read, and goes when the hold ends
+    expect(env.value).toBeUndefined();
+    expect(env.error).toBeUndefined();
+    endHold();
+    await settle();
+    expect(h.sent.at(-1)!.request.fields).toEqual(['env']);
+  });
+});
+
+// #223 r1 (4): a caller whose deadline passed leaves its read; a held read keeps no caller that gave up.
+describe('an expired caller leaves its read', () => {
+  it('identical reads that join a held read and expire leave no waiter behind', async () => {
+    const h = harness();
+    h.read(req(77, ['argv']));
+    await h.advance(ANSWER_MS);
+    const endHold = h.sent[0].hold();
+    await settle();
+    for (let i = 0; i < 20; i += 1) {
+      const proof = h.read(req(77, ['argv']));
+      expect(h.flights.waitersOf(77)).toBe(1);
+      await h.advance(ANSWER_MS);
+      expect(proof.error).toMatchObject({ code: 'ETIMEDOUT' });
+      expect(h.flights.waitersOf(77)).toBe(0);
+    }
+    expect(h.sent).toHaveLength(1);
+    expect(h.flights.flightsOf(77)).toBe(1);
+    endHold();
+    await settle();
+    expect(h.sent).toHaveLength(1);
+    expect(h.flights.flightsOf(77)).toBe(0);
+  });
+
+  it('a read behind a held read that expires leaves the queue', async () => {
+    const h = harness();
+    h.read(req(77, ['argv']));
+    await h.advance(ANSWER_MS);
+    h.sent[0].hold();
+    await settle();
+    const behind = h.read(req(77, ['env'], { env: ['TMUX'] }));
+    expect(h.flights.waitersOf(77)).toBe(1);
+    await h.advance(ANSWER_MS);
+    expect(behind.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(h.flights.waitersOf(77)).toBe(0);
+  });
+});
+
+// #223 r1 (3): a read that never went out by its deadline goes again for its callers whose deadline is later.
+describe('a read that was never sent', () => {
+  it('a caller that joined later keeps its own deadline: the read goes again for it alone', async () => {
+    const h = harness();
+    const first = h.read(req(77, ['argv']));
+    await h.advance(1_000);
+    const later = h.read(req(77, ['argv']));
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0].answerMs).toBe(ANSWER_MS);
+    await h.advance(ANSWER_MS - 1_000);
+    h.sent[0].unsent();
+    await settle();
+    expect(first.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(later.error).toBeUndefined();
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1].answerMs).toBe(1_000);
+    h.sent[1].answer(rec(77));
+    await settle();
+    expect(later.value).toEqual(rec(77));
+    expect(h.flights.flightsOf(77)).toBe(0);
+  });
+
+  it('with no caller left, nothing goes again, and the reads behind it go', async () => {
+    const h = harness();
+    const first = h.read(req(77, ['argv']));
+    const behind = h.read(req(77, ['env'], { env: ['TMUX'] }));
+    await h.advance(ANSWER_MS);
+    h.sent[0].unsent();
+    await settle();
+    expect(first.error).toMatchObject({ code: 'ETIMEDOUT' });
+    // the read behind had the same deadline: it failed at it too, so nothing more goes
+    expect(behind.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(h.sent).toHaveLength(1);
+    expect(h.flights.flightsOf(77)).toBe(0);
+  });
+
+  it('an ETIMEDOUT the runner answered (sent, not held) fails every caller and goes nowhere again', async () => {
+    const h = harness();
+    const first = h.read(req(77, ['argv']));
+    await h.advance(1_000);
+    const later = h.read(req(77, ['argv']));
+    h.sent[0].fail(Object.assign(new Error('the runner said so'), { code: 'ETIMEDOUT' }));
+    await settle();
+    expect(first.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(later.error).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(h.sent).toHaveLength(1);
   });
 });

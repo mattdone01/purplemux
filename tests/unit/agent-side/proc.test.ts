@@ -6,12 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
-  filterEnviron, HEAD_CHUNK_BYTES, localProcOn, NODE_PROC_IO, parseProcStat, readHeadFrom, type IHeadReader, type ILocalProcIo,
+  filterEnviron, HEAD_CHUNK_BYTES, limiter, localProcOn, NODE_PROC_IO, parseProcStat, readHeadFrom, type IHeadReader, type ILocalProcIo,
 } from '@/lib/agent-side/local-proc';
 import {
   AGENT_PROC_ARGV_BYTES,
   AGENT_PROC_ENV_VALUE_BYTES,
   AGENT_PROC_ENVIRON_BYTES,
+  AGENT_PROC_FIND_ENVIRON_AT_ONCE,
   AGENT_PROC_FIND_MAX,
   AGENT_PROC_MAX_CHILDREN,
   assertAgentProc,
@@ -149,6 +150,12 @@ describe('the proc rule (assertAgentProc, assertAgentProcFind): EINVAL before an
     ['a value that is no string', { env: { name: 'PMUX_TAB_ID', value: 42 } }],
     ['no request', null],
     ['a list', []],
+    ['a start bound with no marker', { startedAfter: '12' }],
+    ['a start bound that is a number', { env: { name: 'PMUX_TAB_ID', value: 'tab-a' }, startedAfter: 12 }],
+    ['a start bound with an exponent', { env: { name: 'PMUX_TAB_ID', value: 'tab-a' }, startedAfter: '1e3' }],
+    ['a start bound with a sign', { env: { name: 'PMUX_TAB_ID', value: 'tab-a' }, startedAfter: '-1' }],
+    ['an empty start bound', { env: { name: 'PMUX_TAB_ID', value: 'tab-a' }, startedAfter: '' }],
+    ['a start bound past 20 digits', { env: { name: 'PMUX_TAB_ID', value: 'tab-a' }, startedAfter: '1'.repeat(21) }],
   ])('procFind refuses %s with no read', async (_name, request) => {
     const fake = fakeIo({ 42: {} });
     await expect(fake.procFind(request as unknown as IAgentProcFindRequest)).rejects.toMatchObject({ code: 'EINVAL' });
@@ -184,9 +191,9 @@ const FORGED = Buffer.concat([
 describe('the environ filter (HARDEST INPUT 2)', () => {
   it('procFind finds the exact entry for tab-ab, and nothing for tab-a', async () => {
     const fake = fakeIo({ 42: { environ: FORGED, start: '500' } });
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([{ pid: 42, startTime: '500' }]);
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-a' } })).toEqual([]);
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-x' } })).toEqual([{ pid: 42, startTime: '500' }]);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [{ pid: 42, startTime: '500' }], unread: 0 });
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-a' } })).toEqual({ matches: [], unread: 0 });
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-x' } })).toEqual({ matches: [{ pid: 42, startTime: '500' }], unread: 0 });
   });
 
   it('proc returns both tab values in order and TMUX whole; the secret is in no result', async () => {
@@ -219,11 +226,11 @@ describe('the environ filter (HARDEST INPUT 2)', () => {
     expect(filterEnviron(long, ['PMUX_URL']).PMUX_URL).toEqual(['u'.repeat(AGENT_PROC_ENV_VALUE_BYTES)]);
   });
 
-  it('an environ over 4 MiB reads as null, and procFind skips it', async () => {
+  it('an environ over 4 MiB reads as null, and procFind counts it as not read (#223 r1 (2))', async () => {
     const big = Buffer.concat([nul('PMUX_TAB_ID=tab-ab'), Buffer.alloc(AGENT_PROC_ENVIRON_BYTES, 0x41)]);
     const fake = fakeIo({ 42: { environ: big } });
     expect((await fake.proc({ pid: 42, fields: ['env'], env: ['PMUX_TAB_ID'] })).env).toBeNull();
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([]);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [], unread: 1 });
   });
 });
 
@@ -318,6 +325,18 @@ describe('proc: the record', () => {
     });
   });
 
+  // #223 r1 (6): the size rule through the local side's own read. 3 names of 16 values of 4,096 control bytes: each
+  // byte is 6 bytes of JSON (\u0001), so the record is about 1.2 MB, past AGENT_PROC_ANSWER_BYTES (768 KiB).
+  it('a record past AGENT_PROC_ANSWER_BYTES reads as unreadable (every field null), never as gone; one name stays under it', async () => {
+    const value = '\u0001'.repeat(AGENT_PROC_ENV_VALUE_BYTES);
+    const names = ['PMUX_TAB_ID', 'PMUX_URL', 'TMUX'] as const;
+    const environ = nul(...names.flatMap((name) => Array.from({ length: 16 }, () => `${name}=${value}`)));
+    const fake = fakeIo({ 42: { environ, cwd: '/w' } });
+    expect(await fake.proc({ pid: 42, fields: ['cwd', 'env'], env: [...names] })).toEqual({ pid: 42, gone: false, cwd: null, env: null });
+    const one = await fake.proc({ pid: 42, fields: ['env'], env: ['TMUX'] });
+    expect(one.env?.TMUX).toHaveLength(16);
+  });
+
   it('a pid with no process reads as gone, every field null', async () => {
     const fake = fakeIo({});
     expect(await fake.proc({ pid: 42, fields: ['state', 'comm'] })).toEqual({ pid: 42, gone: true, state: null, comm: null });
@@ -350,21 +369,24 @@ describe('proc: the record', () => {
 describe('procFind: the owner filter and the bounds', () => {
   it('returns only processes of the side\'s own euid, never its own pid or a pid below 2, in ascending order', async () => {
     const fake = fakeIo({
-      1: {}, 7: {}, 300: {}, 20: {}, 21: { uid: 0 }, 22: { uid: 1001 }, 23: { stat: errno('EACCES') },
+      1: {}, 7: {}, 300: {}, 20: {}, 21: { uid: 0 }, 22: { uid: 1001 }, 23: { stat: errno('EACCES') }, 24: { uid: 0, stat: errno('EACCES') },
     });
-    expect((await fake.procFind({})).map((m) => m.pid)).toEqual([20, 300]);
+    const scan = await fake.procFind({});
+    expect(scan.matches.map((m) => m.pid)).toEqual([20, 300]);
+    // 23 is the side's own and its stat could not be read: counted; 24 is another user's: never counted
+    expect(scan.unread).toBe(1);
   });
 
   it('a marked process of another uid is never found, even with the marker (a root or ptrace-capable side)', async () => {
     const fake = fakeIo({ 21: { uid: 0, environ: nul('PMUX_TAB_ID=tab-ab') }, 22: { environ: nul('PMUX_TAB_ID=tab-ab') } });
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([{ pid: 22, startTime: '922' }]);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [{ pid: 22, startTime: '922' }], unread: 0 });
     expect(fake.reads).not.toContain('/proc/21/environ');
   });
 
   // #155 review r2 (3): the owner check comes before the stat reads, so another user's process costs no stat read.
   it('another user\'s process costs one owner check and no stat read', async () => {
     const fake = fakeIo({ 20: {}, 21: { uid: 0 }, 22: { uid: 1001, environ: nul('PMUX_TAB_ID=tab-ab') } });
-    expect((await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } }))).toEqual([]);
+    expect((await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } }))).toEqual({ matches: [], unread: 0 });
     for (const pid of [21, 22]) expect(fake.reads.filter((file) => file.startsWith(`/proc/${pid}`))).toEqual([`/proc/${pid}`]);
     expect(fake.reads.filter((file) => file === '/proc/20/stat')).toHaveLength(1);
   });
@@ -372,13 +394,45 @@ describe('procFind: the owner filter and the bounds', () => {
   it('a pid that turns to another owner between the owner check and the first stat read is not found', async () => {
     let checks = 0;
     const fake = fakeIo({ 22: { environ: nul('PMUX_TAB_ID=tab-ab') } }, { ownerUid: async () => ((checks += 1) === 1 ? 1000 : 0) });
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([]);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [], unread: 0 });
     expect(fake.reads).not.toContain('/proc/22/environ');
   });
 
   it('a pid reused during the scan is not found', async () => {
     const fake = fakeIo({ 22: { starts: ['1', '2'], environ: nul('PMUX_TAB_ID=tab-ab') } });
-    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual([]);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [], unread: 0 });
+  });
+
+  // #223 r1 (2): a process of the side's euid that the scan could not read may hold the marker: it is counted, so the
+  // reaper never reads the scan as every match. A gone process is no match and is not counted.
+  it.each([
+    ['an environ it may not read (not dumpable)', { environ: errno('EACCES') }, 1],
+    ['an environ over the cap', { environ: Buffer.alloc(AGENT_PROC_ENVIRON_BYTES + 1, 0x41) }, 1],
+    ['an environ of a process that exited (ENOENT)', { environ: errno('ENOENT') }, 0],
+    ['an environ of a process that exited (ESRCH)', { environ: errno('ESRCH') }, 0],
+    ['an environ without the marker', { environ: nul('HOME=/h') }, 0],
+    ['a first stat it may not read', { stat: errno('EACCES'), environ: nul('PMUX_TAB_ID=tab-ab') }, 1],
+    ['another user\'s environ it may not read', { uid: 0, environ: errno('EACCES') }, 0],
+  ] as Array<[string, IFake, number]>)('%s: unread %d', async (_name, proc, unread) => {
+    const fake = fakeIo({ 30: { environ: nul('PMUX_TAB_ID=tab-ab') }, 31: proc });
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [{ pid: 30, startTime: '930' }], unread });
+  });
+
+  it('a last stat it may not read is counted; a last stat of a process that exited is not', async () => {
+    let lastStat = errno('EACCES');
+    const procs: Record<number, IFake> = { 31: { environ: nul('PMUX_TAB_ID=tab-ab') } };
+    const fake = fakeIo(procs, {
+      readFile: async (file) => {
+        // the first stat answers; the stat after the environ read fails
+        if (file === '/proc/31/stat' && fake.reads.includes('/proc/31/environ')) throw lastStat;
+        return base.io.readFile(file);
+      },
+    });
+    const base = fakeIo(procs);
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [], unread: 1 });
+    lastStat = errno('ENOENT');
+    fake.reads.length = 0;
+    expect(await fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } })).toEqual({ matches: [], unread: 0 });
   });
 
   it(`rejects E2BIG past ${AGENT_PROC_FIND_MAX} matches`, async () => {
@@ -386,12 +440,195 @@ describe('procFind: the owner filter and the bounds', () => {
     for (let pid = 10; pid < 10 + AGENT_PROC_FIND_MAX + 1; pid += 1) procs[pid] = {};
     await expect(fakeIo(procs).procFind({})).rejects.toMatchObject({ code: 'E2BIG' });
     delete procs[10];
-    expect(await fakeIo(procs).procFind({})).toHaveLength(AGENT_PROC_FIND_MAX);
+    expect((await fakeIo(procs).procFind({})).matches).toHaveLength(AGENT_PROC_FIND_MAX);
   }, 60_000);
 
   it('a process table it cannot list rejects', async () => {
     const fake = fakeIo({}, { readdir: async () => { throw errno('EACCES'); } });
     await expect(fake.procFind({})).rejects.toMatchObject({ code: 'EACCES' });
+  });
+});
+
+// #223 r1 (2), ruling (F): an unread process of the side's euid counts only when it could hold this tab's marker: it
+// started at or after the pane shell (`startedAfter`; no bound without one), and the walk up its parents, over what the
+// scan read, meets this marker, or meets only unread processes up to pid 1, another user's process or a pid the scan
+// did not list. A readable parent without the marker ends the walk. The walk stops at FIND_WALK_MAX (64) and at a
+// cycle, and then it counts. The kinds are the ones measured on mdserver1 (5 Dec).
+describe('procFind: which unread processes count (ruling F)', () => {
+  const MARK = 'PMUX_TAB_ID=tab-ab';
+  const scan = { env: { name: 'PMUX_TAB_ID' as const, value: 'tab-ab' } };
+  const PANE = '1000';
+  const bounded = { ...scan, startedAfter: PANE };
+  const DENIED = errno('EACCES');
+  /** The pane shell (50, marked) and the host's old unread daemons: systemd --user (60), (sd-pam) (61), ssh-agent (62). */
+  const host = (): Record<number, IFake> => ({
+    50: { ppid: 40, start: PANE, environ: nul(MARK) },
+    40: { ppid: 1, start: '900', environ: nul('HOME=/h') },
+    60: { ppid: 1, start: '10', environ: DENIED },
+    61: { ppid: 60, start: '11', environ: DENIED },
+    62: { ppid: 1, start: '12', environ: DENIED },
+  });
+  const unreadOf = async (procs: Record<number, IFake>, request: IAgentProcFindRequest = bounded) => {
+    const found = await fakeIo(procs).procFind(request);
+    expect(found.matches.map(({ pid }) => pid)).toContain(50);
+    return found.unread;
+  };
+
+  it('the measured kinds give 0: old init-parented daemons, and another tab\'s sandboxed command under a readable parent', async () => {
+    expect(await unreadOf({
+      ...host(),
+      // another tab's sandboxed command: seconds old, not dumpable, under its readable python parent with another marker
+      70: { ppid: 1, start: '1500', environ: nul('PMUX_TAB_ID=tab-other') },
+      71: { ppid: 70, start: '1600', environ: DENIED },
+      // and under a readable parent with no marker at all
+      72: { ppid: 40, start: '1700', environ: DENIED },
+    })).toBe(0);
+  });
+
+  it('with no start bound, the old daemons count: the walk from each meets only unread processes up to pid 1', async () => {
+    expect(await unreadOf(host(), scan)).toBe(3);
+  });
+
+  it.each([
+    ['this tab\'s sandboxed command under the pane shell', { 80: { ppid: 50, start: '1100', environ: DENIED } }, 1],
+    ['this tab\'s sandboxed command under a marked child of the pane shell', {
+      81: { ppid: 50, start: '1100', environ: nul(MARK) }, 82: { ppid: 81, start: '1200', environ: DENIED },
+    }, 1],
+    ['an unread process under this tab\'s unread command', {
+      80: { ppid: 50, start: '1100', environ: DENIED }, 83: { ppid: 80, start: '1150', environ: DENIED },
+    }, 2],
+    ['an orphan of this tab under systemd --user', { 90: { ppid: 60, start: '1200', environ: DENIED } }, 1],
+    ['an orphan of this tab under pid 1', { 91: { ppid: 1, start: '1200', environ: DENIED } }, 1],
+    ['an orphan that started with the pane shell (the bound holds at equal)', { 91: { ppid: 1, start: PANE, environ: DENIED } }, 1],
+    // the parent whose stat it could not read counts too: its start is unknown, so no bound
+    ['an unreadable stat in the chain', { 92: { ppid: 93, start: '1300', environ: DENIED }, 93: { stat: DENIED } }, 2],
+    ['a parent of another user', { 95: { ppid: 96, start: '1300', environ: DENIED }, 96: { uid: 0 } }, 1],
+    ['a parent the scan did not list (gone)', { 97: { ppid: 555, start: '1300', environ: DENIED } }, 1],
+    ['a parent that is the side itself (never listed)', { 98: { ppid: 7, start: '1300', environ: DENIED } }, 1],
+    ['a cycle of two unread processes', {
+      100: { ppid: 101, start: '1300', environ: DENIED }, 101: { ppid: 100, start: '1300', environ: DENIED },
+    }, 2],
+    ['an environ over the cap under the pane shell', { 84: { ppid: 50, start: '1100', environ: Buffer.alloc(AGENT_PROC_ENVIRON_BYTES + 1, 0x41) } }, 1],
+  ] as Array<[string, Record<number, IFake>, number]>)('%s counts', async (_name, extra, unread) => {
+    expect(await unreadOf({ ...host(), ...extra })).toBe(unread);
+  });
+
+  it('an unread process that started before the pane shell does not count, even under the pane shell', async () => {
+    expect(await unreadOf({ ...host(), 85: { ppid: 50, start: '999', environ: DENIED } })).toBe(0);
+  });
+
+  it('a chain longer than the walk bound counts: only the 64 nearest a clean parent are read as clean', async () => {
+    // 70 unread processes c0..c69 (pid 200 + i, parent 201 + i), and a readable clean parent (270) at the top: c_i
+    // reaches it in 70 - 1 - i steps, so c0..c5 pass the bound of 64 and count, and c6..c69 do not.
+    const procs = host();
+    for (let i = 0; i < 70; i += 1) procs[200 + i] = { ppid: 201 + i, start: '1300', environ: DENIED };
+    procs[270] = { ppid: 1, start: '1250', environ: nul('HOME=/h') };
+    expect(await unreadOf(procs)).toBe(6);
+  });
+
+  it('a process with the marker whose last stat it could not read counts with no walk', async () => {
+    const procs: Record<number, IFake> = { ...host(), 86: { ppid: 40, start: '1100', environ: nul(MARK) } };
+    const base = fakeIo(procs);
+    const fake = fakeIo(procs, {
+      readFile: async (file) => {
+        if (file === '/proc/86/stat' && fake.reads.includes('/proc/86/environ')) throw errno('EACCES');
+        return base.io.readFile(file);
+      },
+    });
+    expect(await fake.procFind(bounded)).toEqual({ matches: [{ pid: 50, startTime: PANE }], unread: 1 });
+  });
+});
+
+// #223 r1 (1): each environ read takes the target's memory lock, so a process in D state holds a pool thread. A marker
+// scan runs at most AGENT_PROC_FIND_ENVIRON_AT_ONCE of them at one time (the runner passes less on a small row); its
+// stat reads still run in batches.
+describe('procFind: the environ reads at one time', () => {
+  /** Every queued promise job runs before this settles. */
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  const stuckIo = (count: number) => {
+    const procs: Record<number, IFake> = {};
+    for (let pid = 100; pid < 100 + count; pid += 1) procs[pid] = { environ: nul('PMUX_TAB_ID=tab-ab') };
+    const base = fakeIo(procs);
+    let inFlight = 0;
+    let most = 0;
+    let statsAtOnce = 0;
+    let mostStats = 0;
+    const held: Array<() => void> = [];
+    const fake = fakeIo(procs, {
+      readHead: async (file, max) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        // a process in D state: the read answers only when the test lets it
+        await new Promise<void>((resolve) => held.push(resolve));
+        inFlight -= 1;
+        return base.io.readHead(file, max);
+      },
+      readFile: async (file) => {
+        statsAtOnce += 1;
+        mostStats = Math.max(mostStats, statsAtOnce);
+        await Promise.resolve();
+        statsAtOnce -= 1;
+        return base.io.readFile(file);
+      },
+    });
+    const release = async (): Promise<void> => {
+      await turn();
+      held.splice(0).forEach((resolve) => resolve());
+      await turn();
+    };
+    return { fake, release, most: () => most, inFlight: () => inFlight, mostStats: () => mostStats };
+  };
+
+  it.each([
+    ['the default', undefined, AGENT_PROC_FIND_ENVIRON_AT_ONCE],
+    ['a row of one', 1, 1],
+  ])('%s: 40 marked processes whose environ reads hang hold at most %s threads', async (_name, environAtOnce, most) => {
+    const h = stuckIo(40);
+    const scan = h.fake.procFind({ env: { name: 'PMUX_TAB_ID', value: 'tab-ab' } }, environAtOnce === undefined ? {} : { environAtOnce });
+    await turn();
+    expect(h.inFlight()).toBe(most);
+    // the hang ends a few reads at a time: never more than the bound in flight, and every match is found
+    for (let round = 0; round < 60 && h.inFlight() > 0; round += 1) await h.release();
+    const found = await scan;
+    expect(h.most()).toBe(most);
+    expect(found.matches).toHaveLength(40);
+    expect(found.unread).toBe(0);
+    // the stat reads are not bound by it
+    expect(h.mostStats()).toBeGreaterThan(most);
+  });
+
+  it('a scan with no marker reads no environ', async () => {
+    const h = stuckIo(5);
+    expect((await h.fake.procFind({})).matches).toHaveLength(5);
+    expect(h.most()).toBe(0);
+  });
+
+  it('the limiter hands a freed slot to the first waiter: a call that comes in between never makes it two', async () => {
+    const run = limiter(1);
+    let running = 0;
+    let most = 0;
+    const gates: Array<() => void> = [];
+    const call = () => run(async () => {
+      running += 1;
+      most = Math.max(most, running);
+      await new Promise<void>((resolve) => gates.push(resolve));
+      running -= 1;
+    });
+    const first = call();
+    const second = call();
+    await Promise.resolve();
+    gates.shift()!();
+    // the first ends and hands its slot to the second; a third comes before the second runs
+    const third = call();
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(running).toBe(1);
+    while (gates.length > 0 || running > 0) {
+      gates.shift()?.();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    }
+    await Promise.all([first, second, third]);
+    expect(most).toBe(1);
   });
 });
 
@@ -502,8 +739,9 @@ describe.runIf(process.platform === 'linux')('the local side on the real /proc',
     }
     expect(read).toMatchObject({ pid, gone: false, ppid: process.pid, comm: 'sleep', argv: ['sleep', '30'], cwd: fs.realpathSync(os.tmpdir()), env: { PMUX_TAB_ID: [tab] } });
     expect(JSON.stringify(read)).not.toContain('s3cret');
-    expect(await LOCAL_AGENT_SIDE.procFind({ env: { name: 'PMUX_TAB_ID', value: tab } })).toEqual([{ pid, startTime: read.startTime }]);
-    expect((await LOCAL_AGENT_SIDE.procFind({})).map((m) => m.pid)).not.toContain(process.pid);
+    // unread is the host's own count (a process of this user that is not dumpable, say): only the matches are fixed here
+    expect((await LOCAL_AGENT_SIDE.procFind({ env: { name: 'PMUX_TAB_ID', value: tab } })).matches).toEqual([{ pid, startTime: read.startTime }]);
+    expect((await LOCAL_AGENT_SIDE.procFind({})).matches.map((m) => m.pid)).not.toContain(process.pid);
     expect((await LOCAL_AGENT_SIDE.proc({ pid, fields: ['state'], expectStart: `${read.startTime}1` })).gone).toBe(true);
   }, 15_000);
 });

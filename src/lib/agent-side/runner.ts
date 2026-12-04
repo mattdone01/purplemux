@@ -36,7 +36,7 @@ import {
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
 import { agentProcFindRequestOf, agentProcRequestOf } from '@/lib/agent-side/proc-wire';
-import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/runner-budgets';
+import { findLimitsOf, RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/runner-budgets';
 import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
@@ -86,8 +86,10 @@ export interface IRunnerSessionOptions {
   procBudget?: IRunnerProcBudget;
   /** The most proc reads in flight in this process: the procs row of runner-budgets.ts, scaled to its pool. */
   procLimit?: number;
-  /** The most proc scans in flight in this process: the finds row, scaled to its pool. */
+  /** The most proc scans in flight in this process: from the finds row, scaled to its pool (findLimitsOf). */
   findLimit?: number;
+  /** The most environ reads one scan runs at once: from the finds row (findLimitsOf). */
+  findEnvironAtOnce?: number;
   /**
    * This runner's own home (default `os.homedir()`: the runner runs as the agents' user): the only `linkHome` a tail
    * rule may name (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read
@@ -334,7 +336,9 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     const finds = new Set<number>();
     /** The ones this process runs now, in every session: past its limit, a call is refused, never the connection. */
     const procBudget = options.procBudget ?? { procs: 0, finds: 0 };
-    const limits = { procs: options.procLimit ?? RUNNER_THREAD_BUDGETS.procs, finds: options.findLimit ?? RUNNER_THREAD_BUDGETS.finds };
+    const fullFinds = findLimitsOf(RUNNER_THREAD_BUDGETS.finds);
+    const limits = { procs: options.procLimit ?? RUNNER_THREAD_BUDGETS.procs, finds: options.findLimit ?? fullFinds.finds };
+    const environAtOnce = options.findEnvironAtOnce ?? fullFinds.environAtOnce;
 
     /** A proc read or a scan on this runner's own side, which applies the request's rule and the answer's bound. */
     const runProc = async (request: IProcWire | IProcFindWire): Promise<void> => {
@@ -349,7 +353,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       try {
         const value = request.op === 'proc'
           ? await side.proc(agentProcRequestOf(request))
-          : await side.procFind(agentProcFindRequestOf(request));
+          : await side.procFind(agentProcFindRequestOf(request), { environAtOnce });
         send({ t: 'res', id: request.id, ok: true, value });
       } catch (error) {
         send({ t: 'res', id: request.id, ok: false, err: wireErrorOf(error) });
@@ -434,6 +438,7 @@ export interface IRunnerProcessLimits {
   tailLimit: number;
   procLimit: number;
   findLimit: number;
+  findEnvironAtOnce: number;
 }
 
 /**
@@ -443,11 +448,13 @@ export interface IRunnerProcessLimits {
 export const runnerProcessLimits = (env: TRunnerStartEnv, log: TRunnerProcessLog): IRunnerProcessLimits => {
   const threads = runnerThreads(env);
   if (threads.small) log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
+  const finds = findLimitsOf(threads.budgets.finds);
   return {
     lanes: new FsLanes({ budgets: threads.budgets, log }),
     tailLimit: threads.budgets.tails,
     procLimit: threads.budgets.procs,
-    findLimit: threads.budgets.finds,
+    findLimit: finds.finds,
+    findEnvironAtOnce: finds.environAtOnce,
   };
 };
 
@@ -461,6 +468,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const tailLimit = options.tailLimit ?? limits.tailLimit;
   const procLimit = options.procLimit ?? limits.procLimit;
   const findLimit = options.findLimit ?? limits.findLimit;
+  const findEnvironAtOnce = options.findEnvironAtOnce ?? limits.findEnvironAtOnce;
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;
@@ -472,7 +480,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit, procBudget, procLimit, findLimit }).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit, procBudget, procLimit, findLimit, findEnvironAtOnce }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {

@@ -28,6 +28,12 @@ export const AGENT_PROC_ENV_VALUES = 16;
 /** The most bytes of one kept value; a longer value is dropped. */
 export const AGENT_PROC_ENV_VALUE_BYTES = 4 * 1024;
 
+/**
+ * The most environ reads one marker `procFind` runs at one time (#223 r1 (1)): each takes the target's memory lock, so a
+ * process in D state holds its pool thread. Its stat reads do not take the lock and run in batches.
+ */
+export const AGENT_PROC_FIND_ENVIRON_AT_ONCE = 2;
+
 /** The most matches one `procFind` returns; more reject E2BIG. */
 export const AGENT_PROC_FIND_MAX = 16_384;
 
@@ -114,10 +120,10 @@ export const procRequestError = (fields: Record<string, unknown>): string | null
   return refusalOf(() => assertAgentProc(request as unknown as IAgentProcRequest));
 };
 
-/** Why the fields of a `procFind` frame (`op`, `env`; no `t`, `id`) break the grammar, or null. */
+/** Why the fields of a `procFind` frame (`op`, `env`, `startedAfter`; no `t`, `id`) break the grammar, or null. */
 export const procFindRequestError = (fields: Record<string, unknown>): string | null => {
   if (fields.op !== 'procFind') return 'bad op';
-  const keyError = keysError(fields, ['op'], ['env']);
+  const keyError = keysError(fields, ['op'], ['env', 'startedAfter']);
   if (keyError) return keyError;
   if (isPlainRecord(fields.env)) {
     const envError = keysError(fields.env, ['name', 'value'], []);
@@ -127,10 +133,17 @@ export const procFindRequestError = (fields: Record<string, unknown>): string | 
   return refusalOf(() => assertAgentProcFind(request as IAgentProcFindRequest));
 };
 
-/** Throws EINVAL unless the find's marker, when given, is PMUX_TAB_ID with a value AGENT_PROC_FIND_VALUE takes. */
+/**
+ * Throws EINVAL unless the find's marker, when given, is PMUX_TAB_ID with a value AGENT_PROC_FIND_VALUE takes, and its
+ * `startedAfter`, when given, is a decimal start time with a marker.
+ */
 export const assertAgentProcFind = (request: IAgentProcFindRequest): void => {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) throw einval('agent-side procFind needs a request');
-  const { env } = request;
+  const { env, startedAfter } = request;
+  if (startedAfter !== undefined) {
+    if (typeof startedAfter !== 'string' || !/^\d{1,20}$/.test(startedAfter)) throw einval(`agent-side procFind refuses the start time ${shown(startedAfter)}`);
+    if (env === undefined) throw einval('agent-side procFind: a start bound needs a marker');
+  }
   if (env === undefined) return;
   if (env === null || typeof env !== 'object' || env.name !== 'PMUX_TAB_ID') {
     throw einval(`agent-side procFind refuses the name ${shown((env as { name?: unknown } | null)?.name)}`);
