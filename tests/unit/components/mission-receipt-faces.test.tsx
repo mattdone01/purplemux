@@ -262,6 +262,75 @@ describe('"Your answers": answers of deleted workspaces fold into one line (R8)'
   });
 });
 
+// R8 review r1: the fold counts the served totals (F1), a pinned orphan folds (F2), workspaces sort by code unit (F3).
+describe('"Your answers": the fold from the served totals (R8 review r1)', () => {
+  const GONE: Array<[string, number]> = [['ws-2x5at2', 4], ['ws-L7eUOX', 37], ['ws-ldhziO', 46], ['ws-lxdAlh', 38], ['ws-o9gb_Q', 1], ['ws-zOfVyu', 79]];
+  const totals = { orphanedTotal: 205, orphanedByWorkspace: GONE.map(([workspaceId, count]) => ({ workspaceId, count })) };
+  const orphanIn = (snapshot: IMissionSnapshot, ids: string[], workspaceId: string): IMissionSnapshot => ({
+    ...snapshot, items: snapshot.items.map((entry) => (ids.includes(entry.id) ? { ...entry, workspaceId } : entry)),
+  });
+
+  it('a slimmed snapshot that serves none of 205: the section shows, the line says 205 in 6, each workspace its count', () => {
+    const snapshot = snapshotOf([], totals);
+    const html = render(<YourAnswersSection snapshot={snapshot} />);
+    expect(text(html)).toContain('205 answers in 6 deleted workspaces: waiting for a close');
+    const fold = html.slice(html.indexOf('data-your-answers-deleted'));
+    expect(fold.match(/data-deleted-workspace="([^"]+)"/g)?.map((attr) => attr.slice(24, -1))).toEqual(GONE.map(([workspaceId]) => workspaceId));
+    expect(text(fold)).toContain('ws-zOfVyu: 79 answers');
+    expect(text(fold)).toContain('ws-o9gb_Q: 1 answer');
+    expect(text(fold)).toContain('0 of 79 shown · See all 79 in History');
+    expect(fold).not.toContain('data-your-answer=');
+  });
+
+  it('2 of 205 served: the line still says 205 in 6, the 2 rows show, and the cut says so', () => {
+    const rows: Array<[string, IMissionAnswerReceipt]> = [
+      ['gone-1', receipt({ state: 'orphaned', answeredAt: NOW - 2 * MIN })],
+      ['gone-2', receipt({ state: 'orphaned', answeredAt: NOW - MIN })],
+    ];
+    const html = render(<YourAnswersSection snapshot={orphanIn(snapshotOf(rows, totals), ['gone-1', 'gone-2'], 'ws-zOfVyu')} />);
+    expect(text(html)).toContain('205 answers in 6 deleted workspaces: waiting for a close');
+    const group = html.match(/data-deleted-workspace="ws-zOfVyu"[\s\S]*?data-deleted-cut="ws-zOfVyu"[\s\S]*?<\/p>/)?.[0] ?? '';
+    expect(group.match(/data-your-answer=/g)).toHaveLength(2);
+    expect(text(group)).toContain('2 of 79 shown · See all 79 in History');
+  });
+
+  it('zero orphaned and no row: no section, no line', () => {
+    expect(render(<YourAnswersSection snapshot={snapshotOf([], { orphanedTotal: 0, orphanedByWorkspace: [] })} />)).toBe('');
+  });
+
+  it('a cut list never reads as empty: a received total with no served row still shows its heading and route', () => {
+    const html = render(<YourAnswersSection snapshot={snapshotOf([], { receivedNotDoneTotal: 3, orphanedTotal: 0, orphanedByWorkspace: [] })} />);
+    expect(text(html)).toContain('Received, not done 0 of 3');
+    expect(text(html)).toContain('See all 3 in History');
+  });
+
+  it('a pinned orphan (acknowledged, live pin) folds and is not in Pinned; the Pinned count agrees with pinnedTotal', () => {
+    const pin = { until: NOW + 2 * DAY, tool: 'release-tool', reason: null, at: NOW - DAY, tabId: 'tab-orch', unpinnedAt: null };
+    const acknowledged = { answeredAt: NOW - 2 * DAY, receivedAt: NOW - 2 * DAY, receivedVia: 'ack' as const, receivedBy: orch, acknowledgedAt: NOW - 2 * DAY, acknowledgedBy: orch, pin };
+    const snapshot = orphanIn(snapshotOf([
+      ['orphan-pinned', receipt({ state: 'orphaned', ...acknowledged })],
+      ['live-pinned', receipt({ state: 'pinned', ...acknowledged })],
+    ], { pinnedTotal: 1, orphanedTotal: 1, orphanedByWorkspace: [{ workspaceId: 'ws-gone', count: 1 }] }), ['orphan-pinned'], 'ws-gone');
+    const sections = yourAnswersSections(yourAnswers(snapshot), NOW);
+    expect(sections.deleted.map((entry) => entry.item.id)).toEqual(['orphan-pinned']);
+    expect(sections.pinned.map((entry) => entry.item.id)).toEqual(['live-pinned']);
+    const html = render(<YourAnswersSection snapshot={snapshot} />);
+    expect(text(html)).toContain('Pinned 1');
+    expect(text(html)).toContain('1 answer in 1 deleted workspace: waiting for a close');
+  });
+
+  it('workspaces sort by code unit, as the server and the phone sort (F3): upper case before lower case', () => {
+    const rows: Array<[string, IMissionAnswerReceipt]> = [
+      ['in-alpha', receipt({ state: 'orphaned', answeredAt: NOW - 2 * MIN })],
+      ['in-zeta', receipt({ state: 'orphaned', answeredAt: NOW - MIN })],
+    ];
+    const snapshot = orphanIn(orphanIn(snapshotOf(rows), ['in-alpha'], 'ws-alpha'), ['in-zeta'], 'ws-Zeta');
+    expect(yourAnswersSections(yourAnswers(snapshot), NOW).deleted.map((entry) => entry.item.workspaceId)).toEqual(['ws-Zeta', 'ws-alpha']);
+    const html = render(<YourAnswersSection snapshot={snapshot} />);
+    expect(html.match(/data-deleted-workspace="([^"]+)"/g)).toEqual(['data-deleted-workspace="ws-Zeta"', 'data-deleted-workspace="ws-alpha"']);
+  });
+});
+
 describe('"Your answers" (design §5, web)', () => {
   const pin = { until: NOW + 2 * DAY, tool: 'release-tool', reason: null, at: NOW - DAY, tabId: 'tab-orch', unpinnedAt: null };
   const rows: Array<[string, IMissionAnswerReceipt]> = [

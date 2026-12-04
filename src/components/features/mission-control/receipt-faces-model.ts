@@ -3,6 +3,8 @@ import { MISSION_AUTO_ANSWER_ACTOR } from '@/lib/attention-class';
 import {
   RECEIPT_LATE_MS,
   RECEIPT_OVERDUE_MS,
+  compareCodeUnits,
+  deletedWorkspacesFold,
   isDeletedWorkspaceAnswer,
   isPinLive,
   isRedReceiptState,
@@ -11,7 +13,7 @@ import {
   receiptStateAt,
   tabText,
 } from '@/lib/mission-receipts';
-import type { IReceiptLabel, IReceiptLabelContext } from '@/lib/mission-receipts';
+import type { IDeletedFoldGroup, IReceiptLabel, IReceiptLabelContext } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
 import type {
   IMissionDeleteCloses,
@@ -131,9 +133,14 @@ export interface IYourAnswersSections {
   deleted: IYourAnswer[];
 }
 
-export interface IDeletedWorkspaceGroup {
-  workspaceId: string;
+/** One deleted workspace of the opened fold: the served totals' count and heading, and the rows the snapshot served. */
+export interface IDeletedWorkspaceGroup extends IDeletedFoldGroup {
   entries: IYourAnswer[];
+}
+
+export interface IDeletedWorkspacesFold {
+  line: string | null;
+  groups: IDeletedWorkspaceGroup[];
 }
 
 /**
@@ -158,8 +165,10 @@ export const yourAnswers = (snapshot: IMissionSnapshot): IYourAnswer[] =>
   });
 
 /**
- * The three sections at the face's clock. With a receipt the stamps decide (an unknown state token is placed by its
- * received stamp); without one (an older server) the delivery decides, as before receipts.
+ * The sections at the face's clock. With a receipt its state decides, as on the phone (R8 review r1, F2): a deleted
+ * workspace's answer folds, a `pinned` one is Pinned, and the rest (an unknown state token too) go by the received
+ * stamp. The deleted and pinned states are disjoint, so the order of the tests carries no rule. Without a receipt (an
+ * older server) the delivery decides, as before receipts.
  */
 export const yourAnswersSections = (entries: readonly IYourAnswer[], now: number): IYourAnswersSections => {
   const sections: IYourAnswersSections = { notReceived: [], receivedNotDone: [], pinned: [], deleted: [] };
@@ -169,7 +178,7 @@ export const yourAnswersSections = (entries: readonly IYourAnswer[], now: number
       (entry.delivery?.state === 'acknowledged' ? sections.receivedNotDone : sections.notReceived).push(entry);
     } else if (isDeletedWorkspaceAnswer(receipt, now)) {
       sections.deleted.push(entry);
-    } else if (receipt.acknowledgedAt !== null && isPinLive(receipt.pin, now)) {
+    } else if (receiptStateAt(receipt, now) === 'pinned') {
       sections.pinned.push(entry);
     } else if (receipt.receivedAt === null) {
       sections.notReceived.push(entry);
@@ -181,19 +190,37 @@ export const yourAnswersSections = (entries: readonly IYourAnswer[], now: number
   sections.notReceived.sort((left, right) => red(left) - red(right) || answeredAtOf(left) - answeredAtOf(right) || left.item.id.localeCompare(right.item.id));
   sections.receivedNotDone.sort((left, right) => answeredAtOf(right) - answeredAtOf(left) || left.item.id.localeCompare(right.item.id));
   sections.pinned.sort((left, right) => (left.receipt?.pin?.until ?? 0) - (right.receipt?.pin?.until ?? 0) || left.item.id.localeCompare(right.item.id));
-  sections.deleted.sort((left, right) => left.item.workspaceId.localeCompare(right.item.workspaceId)
-    || answeredAtOf(left) - answeredAtOf(right) || left.item.id.localeCompare(right.item.id));
+  sections.deleted.sort((left, right) => compareCodeUnits(left.item.workspaceId, right.item.workspaceId)
+    || answeredAtOf(left) - answeredAtOf(right) || compareCodeUnits(left.item.id, right.item.id));
   return sections;
 };
 
-/** The deleted-workspace answers by workspace, in the section's order (R8: the folded line opens to these groups). */
-export const deletedWorkspaceGroups = (deleted: readonly IYourAnswer[]): IDeletedWorkspaceGroup[] =>
-  deleted.reduce<IDeletedWorkspaceGroup[]>((groups, entry) => {
-    const last = groups[groups.length - 1];
-    if (last && last.workspaceId === entry.item.workspaceId) last.entries.push(entry);
-    else groups.push({ workspaceId: entry.item.workspaceId, entries: [entry] });
-    return groups;
-  }, []);
+/**
+ * The fold (R8 review r1, F1): the line and each workspace's count from the served totals, and under each workspace the
+ * rows the snapshot served for it, in the section's order. The slim snapshot serves few orphaned rows, or none.
+ */
+export const deletedWorkspacesFoldOf = (
+  snapshot: Pick<IMissionSnapshot, 'orphanedTotal' | 'orphanedByWorkspace'>,
+  deleted: readonly IYourAnswer[],
+): IDeletedWorkspacesFold => {
+  const fold = deletedWorkspacesFold(snapshot, deleted.map((entry) => entry.item.workspaceId));
+  return {
+    line: fold.line,
+    groups: fold.groups.map((group) => ({ ...group, entries: deleted.filter((entry) => entry.item.workspaceId === group.workspaceId) })),
+  };
+};
+
+/**
+ * Whether "Your answers" has anything to show: a served row, or a served total that the slim snapshot cut to zero rows
+ * (R8 review r1, F1.3). A cut list never reads as empty.
+ */
+export const hasYourAnswers = (
+  snapshot: Pick<IMissionSnapshot, 'orphanedTotal' | 'receivedNotDoneTotal' | 'acknowledgedUnresolvedTotal' | 'pinnedTotal'>,
+  entries: readonly IYourAnswer[],
+): boolean =>
+  entries.length > 0
+  || [snapshot.orphanedTotal, snapshot.receivedNotDoneTotal ?? snapshot.acknowledgedUnresolvedTotal, snapshot.pinnedTotal]
+    .some((total) => typeof total === 'number' && total > 0);
 
 /** The label of one answer at [now]: the label map with a receipt, the neutral delivery word without one. */
 export const yourAnswerLabel = (entry: IYourAnswer, context: IReceiptLabelContext, now: number): IReceiptLabel =>

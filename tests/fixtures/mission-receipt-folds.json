@@ -1,5 +1,5 @@
 {
-  "about": "mc-receipts R8: which answers fold into the deleted-workspace line, and its wording. Shared by the web (src/lib/mission-receipts.ts) and the phone (copied byte for byte). Expected values are written by hand from the design, never from the code.",
+  "about": "mc-receipts R8: which answers fold into the deleted-workspace line, its wording, and (review r1, F1) the line and groups from the served totals. Shared by the web (src/lib/mission-receipts.ts) and the phone (copied byte for byte). Expected values are written by hand from the design, never from the code.",
   "fold": [
     {
       "name": "served orphaned folds",
@@ -248,6 +248,260 @@
       "answers": 205,
       "workspaces": 9,
       "text": "205 answers in 9 deleted workspaces: waiting for a close"
+    }
+  ],
+  "totals": [
+    {
+      "name": "the slimmed owner snapshot serves none of 205 over 6 workspaces: the line counts the totals",
+      "orphanedTotal": 205,
+      "orphanedByWorkspace": [
+        {
+          "workspaceId": "ws-2x5at2",
+          "count": 4
+        },
+        {
+          "workspaceId": "ws-L7eUOX",
+          "count": 37
+        },
+        {
+          "workspaceId": "ws-ldhziO",
+          "count": 46
+        },
+        {
+          "workspaceId": "ws-lxdAlh",
+          "count": 38
+        },
+        {
+          "workspaceId": "ws-o9gb_Q",
+          "count": 1
+        },
+        {
+          "workspaceId": "ws-zOfVyu",
+          "count": 79
+        }
+      ],
+      "served": [],
+      "line": "205 answers in 6 deleted workspaces: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-2x5at2",
+          "count": 4,
+          "shown": 0,
+          "heading": "ws-2x5at2: 4 answers",
+          "cut": "0 of 4 shown"
+        },
+        {
+          "workspaceId": "ws-L7eUOX",
+          "count": 37,
+          "shown": 0,
+          "heading": "ws-L7eUOX: 37 answers",
+          "cut": "0 of 37 shown"
+        },
+        {
+          "workspaceId": "ws-ldhziO",
+          "count": 46,
+          "shown": 0,
+          "heading": "ws-ldhziO: 46 answers",
+          "cut": "0 of 46 shown"
+        },
+        {
+          "workspaceId": "ws-lxdAlh",
+          "count": 38,
+          "shown": 0,
+          "heading": "ws-lxdAlh: 38 answers",
+          "cut": "0 of 38 shown"
+        },
+        {
+          "workspaceId": "ws-o9gb_Q",
+          "count": 1,
+          "shown": 0,
+          "heading": "ws-o9gb_Q: 1 answer",
+          "cut": "0 of 1 shown"
+        },
+        {
+          "workspaceId": "ws-zOfVyu",
+          "count": 79,
+          "shown": 0,
+          "heading": "ws-zOfVyu: 79 answers",
+          "cut": "0 of 79 shown"
+        }
+      ]
+    },
+    {
+      "name": "2 of 205 served: the line still says 205 in 6, and the cut shows",
+      "orphanedTotal": 205,
+      "orphanedByWorkspace": [
+        {
+          "workspaceId": "ws-2x5at2",
+          "count": 4
+        },
+        {
+          "workspaceId": "ws-L7eUOX",
+          "count": 37
+        },
+        {
+          "workspaceId": "ws-ldhziO",
+          "count": 46
+        },
+        {
+          "workspaceId": "ws-lxdAlh",
+          "count": 38
+        },
+        {
+          "workspaceId": "ws-o9gb_Q",
+          "count": 1
+        },
+        {
+          "workspaceId": "ws-zOfVyu",
+          "count": 79
+        }
+      ],
+      "served": [
+        "ws-zOfVyu",
+        "ws-zOfVyu"
+      ],
+      "line": "205 answers in 6 deleted workspaces: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-2x5at2",
+          "count": 4,
+          "shown": 0,
+          "heading": "ws-2x5at2: 4 answers",
+          "cut": "0 of 4 shown"
+        },
+        {
+          "workspaceId": "ws-L7eUOX",
+          "count": 37,
+          "shown": 0,
+          "heading": "ws-L7eUOX: 37 answers",
+          "cut": "0 of 37 shown"
+        },
+        {
+          "workspaceId": "ws-ldhziO",
+          "count": 46,
+          "shown": 0,
+          "heading": "ws-ldhziO: 46 answers",
+          "cut": "0 of 46 shown"
+        },
+        {
+          "workspaceId": "ws-lxdAlh",
+          "count": 38,
+          "shown": 0,
+          "heading": "ws-lxdAlh: 38 answers",
+          "cut": "0 of 38 shown"
+        },
+        {
+          "workspaceId": "ws-o9gb_Q",
+          "count": 1,
+          "shown": 0,
+          "heading": "ws-o9gb_Q: 1 answer",
+          "cut": "0 of 1 shown"
+        },
+        {
+          "workspaceId": "ws-zOfVyu",
+          "count": 79,
+          "shown": 2,
+          "heading": "ws-zOfVyu: 79 answers",
+          "cut": "2 of 79 shown"
+        }
+      ]
+    },
+    {
+      "name": "zero: no line",
+      "orphanedTotal": 0,
+      "orphanedByWorkspace": [],
+      "served": [],
+      "line": null,
+      "groups": []
+    },
+    {
+      "name": "one answer in one workspace, all served",
+      "orphanedTotal": 1,
+      "orphanedByWorkspace": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1
+        }
+      ],
+      "served": [
+        "ws-a"
+      ],
+      "line": "1 answer in 1 deleted workspace: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1,
+          "shown": 1,
+          "heading": "ws-a: 1 answer",
+          "cut": null
+        }
+      ]
+    },
+    {
+      "name": "a served row in a workspace the totals do not name still counts",
+      "orphanedTotal": 1,
+      "orphanedByWorkspace": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1
+        }
+      ],
+      "served": [
+        "ws-b",
+        "ws-a"
+      ],
+      "line": "2 answers in 2 deleted workspaces: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1,
+          "shown": 1,
+          "heading": "ws-a: 1 answer",
+          "cut": null
+        },
+        {
+          "workspaceId": "ws-b",
+          "count": 1,
+          "shown": 1,
+          "heading": "ws-b: 1 answer",
+          "cut": null
+        }
+      ]
+    },
+    {
+      "name": "an older server serves no totals: the served rows decide",
+      "orphanedTotal": null,
+      "orphanedByWorkspace": null,
+      "served": [
+        "ws-b",
+        "ws-a",
+        "ws-b"
+      ],
+      "line": "3 answers in 2 deleted workspaces: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1,
+          "shown": 1,
+          "heading": "ws-a: 1 answer",
+          "cut": null
+        },
+        {
+          "workspaceId": "ws-b",
+          "count": 2,
+          "shown": 2,
+          "heading": "ws-b: 2 answers",
+          "cut": null
+        }
+      ]
+    },
+    {
+      "name": "an older server and no folded row: no line",
+      "orphanedTotal": null,
+      "orphanedByWorkspace": null,
+      "served": [],
+      "line": null,
+      "groups": []
     }
   ]
 }

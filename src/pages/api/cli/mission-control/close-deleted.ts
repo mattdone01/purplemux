@@ -7,7 +7,7 @@ import { MissionControlError } from '@/lib/mission-control-errors';
 import { getMissionControlStore } from '@/lib/mission-control-store';
 import { defaultRoleHolderDeps, resolveRole } from '@/lib/role-holders';
 import { readWorkspaceDeletionsStrict, recordWorkspaceDeletion } from '@/lib/workspace-deletions';
-import { readWorkspaceIdsStrict } from '@/lib/workspace-store';
+import { readListedWorkspaceIds } from '@/lib/mission-receivers';
 
 const log = createLogger('mission-close-deleted');
 
@@ -15,7 +15,7 @@ const deps = (): ICloseDeletedDeps => ({
   now: () => Date.now(),
   store: getMissionControlStore,
   ownerChat: async () => resolveRole(await defaultRoleHolderDeps(), 'owner-chat'),
-  listedWorkspaceIds: readWorkspaceIdsStrict,
+  listedWorkspaceIds: readListedWorkspaceIds,
   deletions: readWorkspaceDeletionsStrict,
   recordDeletion: recordWorkspaceDeletion,
   lastKnownName: (workspaceId) => {

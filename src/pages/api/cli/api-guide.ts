@@ -2499,8 +2499,10 @@ GET /api/cli/mission-control?workspaceId=WS
   (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
-  done"; orphaned answers excluded), orphanedTotal. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts
-  pinned answers too.
+  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], every orphaned
+  answer in the store by workspace, workspace ids in code-unit order: the fold line "<orphanedTotal> answers in <its
+  length> deleted workspaces" reads these, not the served rows). acknowledgedUnresolvedTotal keeps its ADR-0051
+  meaning and counts pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
@@ -2627,8 +2629,9 @@ GET /api/cli/mission-control/attachments/<id>?workspaceId=WS   (purplemux missio
   X-Content-Type-Options: nosniff, Content-Disposition inline for png/jpg/webp and attachment otherwise.
 
 Owner (human session) routes, for the web page and the phone; mutations need the same origin:
-  GET  /api/mission-control                     every open item, answered items still in delivery, and the
-                                                20 newest closed items; adds "historyTotal", "unreadReplyItems",
+  GET  /api/mission-control                     every open item, every answered item not done whose answer is
+                                                not orphaned (any delivery state, pinned included), and the 20
+                                                newest of the rest (resolved, cancelled, orphaned answered); adds "historyTotal", "unreadReplyItems",
                                                 "answeredTotal", "acknowledgedUnresolvedTotal" (whole-store counts
                                                 of the lists the cut shortens: show "N of M"; the second counts
                                                 pinned answers too), and each item's

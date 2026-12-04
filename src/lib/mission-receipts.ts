@@ -164,6 +164,52 @@ const plural = (count: number, word: string): string => `${count} ${word}${count
 export const deletedWorkspacesLine = (answers: number, workspaces: number): string =>
   `${plural(answers, 'answer')} in ${plural(workspaces, 'deleted workspace')}: waiting for a close`;
 
+/** Code-unit order, as the server sorts `orphanedByWorkspace` and the phone's `compareTo` sorts (R8 review r1, F3). */
+export const compareCodeUnits = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
+
+/** One deleted workspace in the opened fold: its id (deleted, so no name), its count, and how many rows were served. */
+export interface IDeletedFoldGroup {
+  workspaceId: string;
+  count: number;
+  shown: number;
+  /** "<ws id>: <count> answers". */
+  heading: string;
+  /** "<shown> of <count> shown" when the snapshot served fewer rows than the count; else null. */
+  cut: string | null;
+}
+
+export interface IDeletedFold {
+  /** The folded line, or null when there is nothing to fold. */
+  line: string | null;
+  groups: IDeletedFoldGroup[];
+}
+
+/**
+ * The deleted-workspace fold (R8 review r1, F1): n and m come from the served totals (`orphanedTotal`,
+ * `orphanedByWorkspace`), never from the rows the slim snapshot happened to serve. A served row in a workspace the
+ * totals do not name still counts, and a workspace never counts fewer than the rows served for it, so the line never
+ * says less than the face shows. A server before R8 serves no `orphanedByWorkspace`: the served rows decide, as before.
+ * `servedWorkspaceIds` holds one workspace id per folded row the snapshot served.
+ */
+export const deletedWorkspacesFold = (
+  totals: { orphanedTotal?: number | null; orphanedByWorkspace?: ReadonlyArray<{ workspaceId: string; count: number }> | null },
+  servedWorkspaceIds: readonly string[],
+): IDeletedFold => {
+  const shown = new Map<string, number>();
+  for (const workspaceId of servedWorkspaceIds) shown.set(workspaceId, (shown.get(workspaceId) ?? 0) + 1);
+  const counts = new Map<string, number>(shown);
+  const served = Array.isArray(totals.orphanedByWorkspace) ? totals.orphanedByWorkspace : null;
+  for (const { workspaceId, count } of served ?? []) counts.set(workspaceId, Math.max(count, shown.get(workspaceId) ?? 0));
+  const groups = [...counts].filter(([, count]) => count > 0).sort(([left], [right]) => compareCodeUnits(left, right))
+    .map(([workspaceId, count]) => {
+      const rows = shown.get(workspaceId) ?? 0;
+      return { workspaceId, count, shown: rows, heading: `${workspaceId}: ${plural(count, 'answer')}`, cut: rows < count ? `${rows} of ${count} shown` : null };
+    });
+  const summed = groups.reduce((sum, group) => sum + group.count, 0);
+  const answers = served ? Math.max(totals.orphanedTotal ?? 0, summed) : summed;
+  return { line: answers > 0 && groups.length > 0 ? deletedWorkspacesLine(answers, groups.length) : null, groups };
+};
+
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
 const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
