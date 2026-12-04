@@ -9,6 +9,7 @@ import { startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
 import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
+import { HOOK_FLOORS_FILENAME } from '@/lib/hook-floors';
 import { drainHookSpool, HOOK_SPOOL_BAD_DIRNAME } from '@/lib/hook-spool';
 
 // S5c-2 review r2 (1): a spool, or its bad/ folder, past the list bound (AGENT_LIST_MAX_ENTRIES) can never be listed,
@@ -85,14 +86,20 @@ describe.each([
     await setUp();
     fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
     fs.writeFileSync(path.join(spool, HOOK_SPOOL_BAD_DIRNAME, event(1)), spooled(1));
+    // The server's floors file stays (r3 (2)): a restart after the reset still orders late events by it.
+    const floors = JSON.stringify({ 'tmux-w': 123 });
+    fs.writeFileSync(path.join(spool, HOOK_FLOORS_FILENAME), floors);
     overflow(spool);
     const apply = vi.fn(async () => {});
     const result = await drainHookSpool(apply, { dir: spool });
     expect(result.dropped).toBe(OVER);
     expect(result.applied).toBe(0);
     expect(apply).not.toHaveBeenCalled();
-    expect(fs.statSync(spool).isDirectory()).toBe(true);
-    expect(fs.readdirSync(spool)).toEqual([]);
+    expect(fs.statSync(spool).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(spool)).toEqual([HOOK_FLOORS_FILENAME]);
+    expect(fs.readFileSync(path.join(spool, HOOK_FLOORS_FILENAME), 'utf-8')).toBe(floors);
+    // Nothing is left aside.
+    expect(fs.readdirSync(path.dirname(spool))).toEqual(['hook-spool']);
     const lines = logs.lines.filter((line) => /more than a list reads/.test(line.msg));
     expect(lines).toHaveLength(1);
     expect(lines[0].fields).toMatchObject({ folder: 'hook-spool', dropped: OVER, max: AGENT_LIST_MAX_ENTRIES });
@@ -116,7 +123,16 @@ describe.each([
     expect(result.dropped).toBe(OVER + 1);
     expect(fs.readdirSync(badDir)).toEqual([]);
     expect(fs.statSync(badDir).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(spool).filter((name) => name.startsWith('.'))).toEqual([]);
     expect(logs.lines.filter((line) => /bad\/ held/.test(line.msg))).toHaveLength(1);
+  });
+
+  it('a spool with no floors file resets the same way', async () => {
+    await setUp();
+    overflow(spool);
+    expect((await drainHookSpool(vi.fn(async () => {}), { dir: spool })).dropped).toBe(OVER);
+    expect(fs.readdirSync(spool)).toEqual([]);
+    expect(fs.readdirSync(path.dirname(spool))).toEqual(['hook-spool']);
   });
 
   it('any other list failure still throws, and nothing is removed', async () => {
