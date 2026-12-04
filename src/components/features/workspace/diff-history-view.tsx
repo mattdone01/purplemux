@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslations } from 'next-intl';
+import { Button } from '@/components/ui/button';
+import { diffAnswerView, type TDiffAnswerView } from '@/lib/diff-scope-view';
 import { ArrowLeft, GitBranch, GitMerge } from 'lucide-react';
 import Spinner from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
@@ -50,6 +52,9 @@ const DiffHistoryView = ({ sessionName, refreshToken, viewMode }: IDiffHistoryVi
 
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [detail, setDetail] = useState<ICommitDetail | null>(null);
+  // later_diff_denied_folders: the commit's answer read as the local diff's is (diffAnswerView); a 404 stays not found.
+  const [detailView, setDetailView] = useState<TDiffAnswerView>({ kind: 'read', withheld: false });
+  const [detailRetry, setDetailRetry] = useState(0);
   const [detailLoading, setDetailLoading] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -136,18 +141,27 @@ const DiffHistoryView = ({ sessionName, refreshToken, viewMode }: IDiffHistoryVi
     const controller = new AbortController();
     setDetailLoading(true);
     fetch(`/api/layout/commit-diff?session=${sessionName}&hash=${selectedHash}`, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: ICommitDetail | null) => {
-        if (!controller.signal.aborted) setDetail(json);
+      .then(async (res) => {
+        if (res.status === 404) return { view: { kind: 'read', withheld: false } as TDiffAnswerView, json: null };
+        const json: unknown = res.ok ? await res.json() : null;
+        return { view: diffAnswerView(res.ok, json), json: res.ok ? (json as ICommitDetail) : null };
+      })
+      .then(({ view, json }) => {
+        if (controller.signal.aborted) return;
+        setDetailView(view);
+        setDetail(view.kind === 'read-failed' ? null : json);
       })
       .catch((err) => {
-        if ((err as Error).name !== 'AbortError') setDetail(null);
+        if ((err as Error).name !== 'AbortError') {
+          setDetailView({ kind: 'read-failed' });
+          setDetail(null);
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setDetailLoading(false);
       });
     return () => controller.abort();
-  }, [sessionName, selectedHash, refreshToken]);
+  }, [sessionName, selectedHash, refreshToken, detailRetry]);
 
   const aheadHashes = useMemo(() => {
     if (!upstreamHash) return new Set<string>();
@@ -201,20 +215,32 @@ const DiffHistoryView = ({ sessionName, refreshToken, viewMode }: IDiffHistoryVi
               <div className="flex h-full items-center justify-center">
                 <Spinner className="h-5 w-5 text-muted-foreground" />
               </div>
+            ) : detailView.kind === 'read-failed' ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <span>{t('diffReadFailed')}</span>
+                <Button variant="outline" size="sm" onClick={() => setDetailRetry((n) => n + 1)}>{t('fileRetry')}</Button>
+              </div>
+            ) : detailView.kind === 'refused' ? (
+              <div className="flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
+                {t(detailView.key)}
+              </div>
             ) : detail ? (
-              detail.diff ? (
-                <DiffFileList
-                  diff={detail.diff}
-                  viewMode={viewMode}
-                  sessionName={sessionName}
-                  oldRef={detail.commit.parents[0] ?? 'HEAD'}
-                  newRef={detail.commit.hash}
-                />
-              ) : (
-                <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                  {t('noChanges')}
-                </div>
-              )
+              <>
+                {detailView.withheld && <div className="px-3 pt-2 text-[11px] text-muted-foreground">{t('diffWithheld')}</div>}
+                {detail.diff ? (
+                  <DiffFileList
+                    diff={detail.diff}
+                    viewMode={viewMode}
+                    sessionName={sessionName}
+                    oldRef={detail.commit.parents[0] ?? 'HEAD'}
+                    newRef={detail.commit.hash}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                    {t('noChanges')}
+                  </div>
+                )}
+              </>
             ) : (
               <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                 {t('commitNotFound')}

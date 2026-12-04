@@ -14,7 +14,12 @@ import { classifyOrphans, type IOrphanEntry, type IOrphanHostFacts, type IOrphan
 
 const execAsync = promisify(execFile);
 // tmux and every pane start from a clean environment: a test run inside a tab must not lend its own marker to them.
-const CLEAN_ENV: NodeJS.ProcessEnv = { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' };
+// TMUX_TMPDIR: the run's own tmux folder (tests/setup/isolated-home.ts), so a test server's socket is never in the host's
+// /tmp/tmux-<uid> (later_test_tmp_leak).
+const CLEAN_ENV: NodeJS.ProcessEnv = {
+  NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp',
+  ...(process.env.TMUX_TMPDIR ? { TMUX_TMPDIR: process.env.TMUX_TMPDIR } : {}),
+};
 const run = (cmd: string, args: string[]) => execAsync(cmd, args, { env: CLEAN_ENV });
 
 const hasTool = (cmd: string): boolean => {

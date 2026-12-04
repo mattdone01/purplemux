@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
+import { PLAIN_DIFF, readDiffScope, repoFiltersOff, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('diff');
@@ -82,11 +83,21 @@ const getRepoMeta = async (cwd: string): Promise<IRepoMeta> => {
   };
 };
 
-const computeDiffHash = async (cwd: string) => {
-  const [{ stdout: headOut }, { stdout: statusOut }, { stdout: shortstatOut }] = await Promise.all([
+type TRuns = readonly (readonly string[])[];
+
+/**
+ * One git command over every run of the repo's scope (later_diff_denied_folders, diff-scope.ts), the outputs joined in
+ * run order: a repo with no denied folder under its top has one run with no pathspec, the whole repo as before.
+ */
+const eachRun = async (runs: TRuns, args: readonly string[], options: { cwd: string; timeout: number; maxBuffer?: number }): Promise<string> =>
+  (await Promise.all(runs.map((run) => execFile('git', withRun(args, run), options)))).map(({ stdout }) => stdout).join('');
+
+/** `off`: the repo's own filter drivers turned off (repoFiltersOff, #226 r2), before each diff and status. */
+const computeDiffHash = async (cwd: string, runs: TRuns, off: readonly string[]) => {
+  const [{ stdout: headOut }, statusOut, shortstatOut] = await Promise.all([
     execFile('git', ['rev-parse', 'HEAD'], { cwd, timeout: CMD_TIMEOUT }),
-    execFile('git', ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-    execFile('git', ['diff', 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, [...off, 'status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, [...off, 'diff', ...PLAIN_DIFF, 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
   ]);
   return createHash('sha1')
     .update(`${headOut.trim()}\n${statusOut}\n${shortstatOut}`)
@@ -124,6 +135,27 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(200).json({ isGitRepo: false, diff: '', hash: '' });
   }
 
+  // later_diff_denied_folders: the file view's read rule, on every git read below. A refused repo is never read.
+  let scope: Awaited<ReturnType<typeof readDiffScope>>;
+  try {
+    scope = await readDiffScope(cwd);
+  } catch (err) {
+    log.error(`diff scope failed: ${err instanceof Error ? err.message : err}`);
+    return res.status(500).json({ error: 'Failed to get diff' });
+  }
+  if ('refused' in scope.scope) {
+    return res.status(200).json({ isGitRepo: true, refused: scope.scope.refused, diff: '', hash: '' });
+  }
+  const { runs, withheld } = scope.scope;
+  const repoRoot = scope.top;
+  let off: string[];
+  try {
+    off = await repoFiltersOff(repoRoot);
+  } catch (err) {
+    log.error(`diff filter drivers failed: ${err instanceof Error ? err.message : err}`);
+    return res.status(500).json({ error: 'Failed to get diff' });
+  }
+
   let fetched = false;
   if (doFetch) {
     try {
@@ -137,7 +169,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   try {
     if (hashOnly) {
       const [hash, aheadBehind] = await Promise.all([
-        computeDiffHash(cwd),
+        computeDiffHash(cwd, runs, off),
         getAheadBehind(cwd),
       ]);
       return res.status(200).json({
@@ -149,19 +181,18 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       });
     }
 
-    // `--full-index` (both diffs): the index line names each side's whole blob id, which the file view reads by
+    // `--full-index` (the diffs): the index line names each side's whole blob id, which the file view reads by
     // (later_diff_blob_ids). The hunks are the same.
-    const [{ stdout: diff }, { stdout: statusOut }, hash, aheadBehind, meta, { stdout: repoRootOut }] = await Promise.all([
-      execFile('git', ['diff', '--full-index', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
-      execFile('git', ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-      computeDiffHash(cwd),
+    const [diff, statusOut, hash, aheadBehind, meta] = await Promise.all([
+      eachRun(runs, [...off, 'diff', ...PLAIN_DIFF, '--full-index', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
+      eachRun(runs, [...off, 'status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+      computeDiffHash(cwd, runs, off),
       getAheadBehind(cwd),
       getRepoMeta(cwd),
-      execFile('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: CMD_TIMEOUT }),
     ]);
 
-    // `--porcelain` names paths from the repo top, whatever the cwd, so the untracked diff runs there (#209 r1 (5)).
-    const repoRoot = repoRootOut.endsWith('\n') ? repoRootOut.slice(0, -1) : repoRootOut;
+    // `--porcelain` names paths from the repo top, whatever the cwd, so the untracked diff runs there (#209 r1 (5)); the
+    // status runs of the scope list no file it leaves out, so no such file is diffed.
     const untrackedFiles = statusOut
       .split('\n')
       .filter((line) => line.startsWith('??'))
@@ -170,7 +201,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     let fullDiff = diff;
     for (const file of untrackedFiles) {
       try {
-        const { stdout: fileDiff } = await execFile('git', ['diff', '--full-index', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
+        const { stdout: fileDiff } = await execFile('git', [...off, 'diff', ...PLAIN_DIFF, '--full-index', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
         fullDiff += fileDiff;
       } catch (err: unknown) {
         if (err && typeof err === 'object' && 'stdout' in err) {
@@ -191,6 +222,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       stash: meta.stash,
       headCommit: meta.headCommit,
       repoRoot,
+      withheld,
       fetched,
     });
   } catch (err) {

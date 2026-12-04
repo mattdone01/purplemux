@@ -26,6 +26,12 @@ import { fileURLToPath } from 'url';
 // stores the target and never opens it; a relative target is read against the link's folder). rename and link write
 // both paths.
 //
+// The temp guard (later_test_tmp_leak): every run has its own folder in the real temp directory, and os.tmpdir() in a
+// worker is that folder (tests/setup/isolated-home.ts). A write in the real temp directory outside it (a folder or a
+// file that the run would leave behind) is refused in the same way, with its own error text and its own record. A read
+// there is allowed. The limits above hold for it too: a child process inherits the run's TMPDIR, but a path it spells
+// itself is not checked.
+//
 // Read roots: where a host keeps node or its PATH under the home (nvm, ~/.local/bin, the node_modules/.bin folders that
 // npm puts on PATH), a command lookup reads there; and the repository holds the code under test. A read root allows
 // reads and metadata reads only; a write is refused.
@@ -76,6 +82,21 @@ export const homeGuardTest = (realHomes: readonly string[], allowedRoots: readon
     const abs = path.resolve(p);
     if (!homes.some((home) => isInsideOrSame(home, abs)) || allowed.some((root) => isInsideOrSame(root, abs))) return false;
     return write || !readable.some((root) => isInsideOrSame(root, abs));
+  };
+};
+
+/**
+ * The temp test (later_test_tmp_leak): a write on a path in one of the real temp directories `realTmps`, outside this
+ * run's folder `runTmp`. A temp directory itself is not refused (a `mkdir -p` of it makes nothing); a read is never
+ * refused.
+ */
+export const tmpGuardTest = (realTmps: readonly string[], runTmp: string): THomeGuardTest => {
+  const tmps = realTmps.flatMap(spellings);
+  const runs = spellings(runTmp);
+  return (p: string, write: boolean): boolean => {
+    if (!write) return false;
+    const abs = path.resolve(p);
+    return tmps.some((tmp) => abs !== tmp && isInsideOrSame(tmp, abs)) && !runs.some((run) => isInsideOrSame(run, abs));
   };
 };
 
@@ -152,6 +173,24 @@ export const recordHomeGuardViolation = (violation: IHomeGuardViolation): void =
 /** The refusals recorded since the last take, cleared. A test of the guard itself takes its own refusals. */
 export const takeHomeGuardViolations = (): IHomeGuardViolation[] => (g.__pmuxHomeGuardViolations ?? []).splice(0);
 
+const t = globalThis as unknown as { __pmuxTmpGuardViolations?: IHomeGuardViolation[] };
+
+/** Records one refusal of the temp guard in this worker's store. */
+export const recordTmpGuardViolation = (violation: IHomeGuardViolation): void => {
+  (t.__pmuxTmpGuardViolations ??= []).push(violation);
+};
+
+/** The temp guard's refusals recorded since the last take, cleared. */
+export const takeTmpGuardViolations = (): IHomeGuardViolation[] => (t.__pmuxTmpGuardViolations ?? []).splice(0);
+
+/** The failure for `found` temp-guard refusals by `who`, or null when there were none. */
+export const tmpGuardFailure = (found: readonly IHomeGuardViolation[], realTmps: string, who: string): string | null => {
+  if (found.length === 0) return null;
+  const shown = [...new Set(found.map((v) => `fs.${v.call} ${v.path}`))].slice(0, 5).join('; ');
+  return `${who} wrote ${found.length} time(s) in the real temp directory ${realTmps}, outside this run's folder. The guard `
+    + `refused each call. Use os.tmpdir(): it is this run's folder, which the run removes at its end. First: ${shown}`;
+};
+
 /** The failure for `found` refusals by `who` (a test, or a file outside its tests), or null when there were none. */
 export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHomes: string, who: string): string | null => {
   if (found.length === 0) return null;
@@ -162,7 +201,7 @@ export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHome
 
 type TFn = (...args: unknown[]) => unknown;
 type TTarget = Record<string, unknown>;
-type TDeny = (v: IHomeGuardViolation, args: unknown[]) => unknown;
+type TDeny = (error: NodeJS.ErrnoException, args: unknown[]) => unknown;
 type TPathsOf = (args: readonly unknown[]) => Array<string | null>;
 
 export const guardError = (call: string, p: string): NodeJS.ErrnoException =>
@@ -170,28 +209,47 @@ export const guardError = (call: string, p: string): NodeJS.ErrnoException =>
     code: 'EACCES', errno: -13, syscall: call, path: p,
   });
 
+export const tmpGuardError = (call: string, p: string): NodeJS.ErrnoException =>
+  Object.assign(new Error(`EACCES: a test called fs.${call} on ${p}, in the real temp directory outside this run's folder (tests/setup/home-guard.ts)`), {
+    code: 'EACCES', errno: -13, syscall: call, path: p,
+  });
+
+/** The temp guard of installHomeGuard: its test and where its refusals go. */
+export interface ITmpGuard {
+  refused: THomeGuardTest;
+  record: (violation: IHomeGuardViolation) => void;
+}
+
 /**
  * Wraps the covered calls of `fsModule` and `promises` in place (see the header). `refused` says whether a path is
  * refused; `record` gets each refusal. A refused call throws (Sync, stream and glob iterator forms), rejects (promises)
  * or calls back with the error (callback forms); `existsSync` and `exists` answer false. A wrapper keeps no property of
  * the original: `realpath.native` and `realpathSync.native` are wrapped too. Wrapping twice is a no-op. Returns the undo.
+ * `tmp`, when given, is the temp guard: a path the home test passes is asked of it, and its refusal is denied the same
+ * way, with tmpGuardError and its own record.
  */
 export const installHomeGuard = (
   fsModule: TTarget,
   promises: TTarget,
   refused: THomeGuardTest,
   record: (violation: IHomeGuardViolation) => void,
+  tmp?: ITmpGuard,
 ): (() => void) => {
   if (homeGuardInstalled(fsModule)) return () => {};
   const undo: Array<() => void> = [];
   const guarded = (original: TFn, call: string, base: string, pathsOf: TPathsOf, deny: TDeny): TFn => {
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
       const writes = (i: number) => (base === 'open' ? openWrites(args[1]) : !READS.has(base) && !(i === 0 && FIRST_PATH_READ.has(base)));
-      const hit = pathsOf(args).find((p, i): p is string => p !== null && refused(p, writes(i)));
-      if (hit === undefined) return original.apply(this, args);
-      const violation = { call, path: hit };
-      record(violation);
-      return deny(violation, args);
+      const paths = pathsOf(args);
+      const hit = paths.find((p, i): p is string => p !== null && refused(p, writes(i)));
+      if (hit !== undefined) {
+        record({ call, path: hit });
+        return deny(guardError(call, hit), args);
+      }
+      const inTmp = tmp ? paths.find((p, i): p is string => p !== null && tmp.refused(p, writes(i))) : undefined;
+      if (inTmp === undefined || !tmp) return original.apply(this, args);
+      tmp.record({ call, path: inTmp });
+      return deny(tmpGuardError(call, inTmp), args);
     };
     Object.defineProperty(wrapped, 'name', { value: original.name });
     return wrapped;
@@ -206,26 +264,26 @@ export const installHomeGuard = (
     target[name] = wrapped;
     undo.push(() => { target[name] = original; });
   };
-  const throwIt: TDeny = (v) => { throw guardError(v.call, v.path); };
-  const rejectIt: TDeny = (v) => Promise.reject(guardError(v.call, v.path));
-  const callBack = (answer: (v: IHomeGuardViolation) => unknown[]): TDeny => (v, args) => {
+  const throwIt: TDeny = (error) => { throw error; };
+  const rejectIt: TDeny = (error) => Promise.reject(error);
+  const callBack = (answer: (error: NodeJS.ErrnoException) => unknown[]): TDeny => (error, args) => {
     const cb = args.at(-1);
-    if (typeof cb !== 'function') throw guardError(v.call, v.path);
-    process.nextTick(() => (cb as TFn)(...answer(v)));
+    if (typeof cb !== 'function') throw error;
+    process.nextTick(() => (cb as TFn)(...answer(error)));
     return undefined;
   };
   for (const [names, count] of [[ONE_PATH, 1], [TWO_PATHS, 2]] as const) {
     for (const name of names) {
       const pathsOf = name === 'symlink' ? symlinkPaths : leadingPaths(count);
       wrap(fsModule, `${name}Sync`, `${name}Sync`, pathsOf, throwIt);
-      wrap(fsModule, name, name, pathsOf, callBack((v) => [guardError(v.call, v.path)]));
+      wrap(fsModule, name, name, pathsOf, callBack((error) => [error]));
       wrap(promises, name, `promises.${name}`, pathsOf, rejectIt);
     }
   }
   for (const name of STREAMS) wrap(fsModule, name, name, leadingPaths(1), throwIt);
   wrap(promises, 'watch', 'promises.watch', leadingPaths(1), throwIt);
   wrap(fsModule, 'globSync', 'globSync', globPaths, throwIt);
-  wrap(fsModule, 'glob', 'glob', globPaths, callBack((v) => [guardError(v.call, v.path)]));
+  wrap(fsModule, 'glob', 'glob', globPaths, callBack((error) => [error]));
   wrap(promises, 'glob', 'promises.glob', globPaths, throwIt);
   wrap(fsModule, 'openAsBlob', 'openAsBlob', leadingPaths(1), rejectIt);
   wrap(fsModule, 'existsSync', 'existsSync', leadingPaths(1), () => false);
