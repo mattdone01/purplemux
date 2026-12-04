@@ -13,7 +13,8 @@ import { TMUX_SOCKET } from '@/lib/tmux-socket';
 // every sandbox of the unit, a drop-in added after the install included (PF13 runs only at the install).
 // Then the live tmux server's own view: a stream socket that listens at /tmp/tmux-<uid>/purple in /proc/net/unix, held
 // by a tmux process of the runner's uid (read through /proc/<pid>/fd), must see the same file there as the runner (device
-// and inode, through /proc/<pid>/root), or no file in both views.
+// and inode, through /proc/<pid>/root). No file in both views refuses too (r3): tmux then answers 'no server running'
+// while the server lives, and each tab would close; `kill -USR1 <pid>` makes the tmux server create its socket again.
 // A /proc/net/unix line can be false: a socket path with a newline writes a line of its own, and another uid's listener
 // in its own mount namespace has a line too. Any uid can make such a line, so a line never refuses alone: a listener
 // with no tmux holder that the runner can read is not the agents' server, and gives a note. Only a tmux server of the
@@ -204,7 +205,13 @@ const checkOnce = (reads: IRunnerHostReads, file: string, notes: string[]): IRun
         expected: 'the same file in both views',
       };
     }
-    if (own.key === NO_FILE) notes.push(`the tmux server (pid ${pid}, socket inode ${inode}) has no file at ${file} in either view: its socket file is gone`);
+    if (own.key === NO_FILE) {
+      return {
+        reason: `the tmux server (pid ${pid}) listens, but its socket file is gone, so tmux finds no server: \`kill -USR1 ${pid}\` makes it create ${file} again (its folder must exist)`,
+        measured: `socket inode ${inode} listens; no file at ${file} in either view`,
+        expected: `the live tmux server's socket file at ${file}`,
+      };
+    }
   }
   return null;
 };

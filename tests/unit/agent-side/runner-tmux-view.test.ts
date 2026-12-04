@@ -258,11 +258,15 @@ describe('the runner start guard, step 2\': a sandbox, then the live tmux server
     expect(check(live({ procs: serverView('ENOENT') })).problem?.measured).toBe('this runner: 47:345; pid 3505: no file (device:inode)');
   });
 
-  it('no file in either view passes, with a note: the server\'s socket file is gone', () => {
-    expect(check(live({ own: 'ENOENT', procs: serverView('ENOENT') }))).toMatchObject({
-      problem: null,
-      notes: [`the tmux server (pid 3505, socket inode 4242) has no file at ${SOCK} in either view: its socket file is gone`],
+  it('no file in either view refuses (r3): tmux finds no server while it lives; the reason names kill -USR1', () => {
+    const gone = check(live({ own: 'ENOENT', procs: serverView('ENOENT') }));
+    expect(gone.problem).toEqual({
+      reason: `the tmux server (pid 3505) listens, but its socket file is gone, so tmux finds no server: \`kill -USR1 3505\` makes it create ${SOCK} again (its folder must exist)`,
+      measured: `socket inode 4242 listens; no file at ${SOCK} in either view`,
+      expected: `the live tmux server's socket file at ${SOCK}`,
     });
+    expect(gone.notes).toEqual([]);
+    expect(gone.calls.filter((call) => call === 'read /proc/net/unix')).toHaveLength(2);
   });
 
   it('a closed view refuses: the found server\'s, or the runner\'s own', () => {
@@ -306,7 +310,7 @@ describe('the runner start guard, step 2\': a sandbox, then the live tmux server
     expect(two('48:12')?.measured).toBe('this runner: 47:345; pid 7000: 48:12 (device:inode)');
   });
 
-  it.skipIf(process.platform !== 'linux')('on this host\'s /proc: a tmux-named process that listens there passes; with its file removed, a note', async () => {
+  it.skipIf(process.platform !== 'linux')('on this host\'s /proc: a tmux-named process that listens there passes; with its file removed, a refusal', async () => {
     const file = path.join(scratch, 'purple');
     const code = `process.title = 'tmux: server'; require('net').createServer().listen(${JSON.stringify(file)}, () => console.log('ready'));`;
     const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -322,9 +326,8 @@ describe('the runner start guard, step 2\': a sandbox, then the live tmux server
       expect(runnerTmuxServerProblem(uid, { file, note: (text) => notes.push(text) })).toBeNull();
       expect(notes).toEqual([]);
       fs.unlinkSync(file);
-      expect(runnerTmuxServerProblem(uid, { file, note: (text) => notes.push(text) })).toBeNull();
-      expect(notes).toHaveLength(1);
-      expect(notes[0]).toMatch(new RegExp(`^the tmux server \\(pid ${child.pid}, socket inode \\d+\\) has no file at ${file} in either view`));
+      expect(runnerTmuxServerProblem(uid, { file, note: (text) => notes.push(text) })?.reason).toContain(`\`kill -USR1 ${child.pid}\``);
+      expect(notes).toEqual([]);
     } finally {
       child.kill('SIGTERM');
     }
