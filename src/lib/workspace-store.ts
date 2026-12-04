@@ -535,7 +535,8 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
       }
       throw err;
     }
-    return withLock(async () => {
+    let recorded: { name: string; deletedAt: number } | null = null;
+    const deleted = await withLock(async () => {
     // A store that cannot be read is never written from an empty state (G3 r1 #2): the delete is refused.
     const data = await readWorkspacesForWrite();
     const idx = data.workspaces.findIndex((w) => w.id === workspaceId);
@@ -564,7 +565,9 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
 
     // The record first (G3 r1 #2): `tab orphans --reap` closes a session only of a recorded delete. A record whose
     // store write then fails names a workspace the store still lists, which the reap refuses as live.
-    await recordWorkspaceDeletion({ id: workspaceId, name: ws.name, deletedAt: Date.now() });
+    const deletedAt = Date.now();
+    await recordWorkspaceDeletion({ id: workspaceId, name: ws.name, deletedAt, recordedBy: 'delete' });
+    recorded = { name: ws.name, deletedAt };
     data.workspaces.splice(idx, 1);
     await writeWorkspacesFile(data);
 
@@ -590,6 +593,16 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
     log.info(`Deleted: ${workspaceId} (${ws.name})`);
     return true;
     });
+    // mc-receipts §8.2: after the store write and outside its lock, the delete closes the workspace's Mission Control
+    // items and runs. It never throws: a close that fails is finished by the receipt watchdog from the record above.
+    const done = recorded as { name: string; deletedAt: number } | null;
+    if (deleted && done) {
+      const { closeAtDelete, defaultDeleteCloseDeps } = await import('@/lib/mission-deleted-workspaces');
+      await defaultDeleteCloseDeps()
+        .then((deps) => closeAtDelete(deps, { workspaceId, name: done.name, deletedAt: done.deletedAt, actor: 'the owner' }))
+        .catch((err: unknown) => log.error(`workspace delete: the Mission Control close did not start (${err instanceof Error ? err.message : err}); the receipt watchdog finishes it`));
+    }
+    return deleted;
   });
 
 export const renameWorkspace = async (workspaceId: string, name: string): Promise<IWorkspace | null> =>

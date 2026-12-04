@@ -980,6 +980,203 @@
       "tone": "red"
     },
     {
+      "name": "closed: a record (design §8.1), named closer and text",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1794610800000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338440000,
+        "closedAs": "record",
+        "receiver": {
+          "tabId": null,
+          "reason": "no-live-receiver"
+        },
+        "steps": [],
+        "closeRecord": "superseded by the 2 Dec ruling",
+        "closedBy": "the Owner desk"
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Closed with a record by the Owner desk (Fri 4 Dec 09:54 AEDT): superseded by the 2 Dec ruling"
+      },
+      "state": "closed",
+      "label": "Closed with a record 09:54 AEDT by the Owner desk: superseded by the 2 Dec ruling",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: a record from an older server with no closer named",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1794610800000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338440000,
+        "closedAs": "record",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "closed",
+      "label": "Closed with a record 09:54 AEDT by the Owner desk",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: the workspace was deleted (design §8.2), never red",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796079600000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796295600000,
+        "closedAs": "workspace-deleted",
+        "receiver": {
+          "tabId": null,
+          "reason": "workspace-gone"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "closed",
+      "label": "Closed: workspace Payments deleted Thu 3 Dec",
+      "tone": "neutral"
+    },
+    {
+      "name": "closed: a close this build does not know is closed, with the neutral fallback",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1796338200000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338740000,
+        "closedAs": "merged",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Merged into another item"
+      },
+      "state": "closed",
+      "label": "Closed without done: Merged into another item",
+      "tone": "neutral"
+    },
+    {
+      "name": "orphaned: a received answer whose workspace is gone, not yet told",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1793746800000,
+        "deliveredAt": null,
+        "receivedAt": 1793746860000,
+        "receivedBy": null,
+        "receivedVia": "ack",
+        "acknowledgedAt": 1793746860000,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": null,
+          "reason": "workspace-gone"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted; the Owner desk is not told yet",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: never received, workspace gone, told at 09:20 (not red)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1794610800000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": null,
+          "reason": "workspace-gone"
+        },
+        "steps": [
+          {
+            "step": "orphaned",
+            "at": 1796336400000,
+            "outcome": "queued:i-abc",
+            "reason": null,
+            "targetTabId": "tab-owner"
+          },
+          {
+            "step": "orphaned",
+            "at": 1796337600000,
+            "outcome": "skipped:owner-chat-unheld",
+            "reason": null,
+            "targetTabId": null
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted; the Owner desk was told 09:20 AEDT",
+      "tone": "amber"
+    },
+    {
       "name": "an unknown served token reads as a word",
       "now": 1796338800000,
       "receipt": {

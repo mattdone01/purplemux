@@ -21,8 +21,39 @@ export const RECEIPT_OVERDUE_MS = DAY_MS;
 export const PIN_MAX_MS = 14 * DAY_MS;
 
 export const RECEIPT_STATES: readonly TMissionReceiptState[] = [
-  'done', 'closed', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',
+  'done', 'closed', 'orphaned', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',
 ];
+
+/** The receiver reason of an answer whose workspace a strict read of the workspace store does not list (design §8). */
+export const RECEIVER_WORKSPACE_GONE = 'workspace-gone';
+
+/**
+ * What a receiver read knows at one moment (design §3): the workspaces a strict read of the store lists (null: the
+ * read failed, so no workspace counts as gone), each workspace's enabled orchestrator, and whether a tab's agent is live.
+ */
+export interface IMissionReceiverView {
+  listed: ReadonlySet<string> | null;
+  orchestratorOf: (workspaceId: string) => string | null;
+  isLive: (workspaceId: string, tabId: string) => boolean;
+}
+
+/**
+ * The receiver (design §3): the run's bound tab when it is live; else the workspace's live orchestrator; else none.
+ * A workspace the strict read does not list has none (`workspace-gone`). With no view (a read that does not look at
+ * liveness), the bound tab or none, as R1 served it.
+ */
+export const receiverOf = (
+  workspaceId: string,
+  bindingTabId: string | null,
+  view: IMissionReceiverView | null,
+): IMissionAnswerReceipt['receiver'] => {
+  if (!view) return bindingTabId ? { tabId: bindingTabId, reason: 'binding' } : { tabId: null, reason: 'no-binding' };
+  if (view.listed !== null && !view.listed.has(workspaceId)) return { tabId: null, reason: RECEIVER_WORKSPACE_GONE };
+  if (bindingTabId && view.isLive(workspaceId, bindingTabId)) return { tabId: bindingTabId, reason: 'binding' };
+  const orchestrator = view.orchestratorOf(workspaceId);
+  if (orchestrator && view.isLive(workspaceId, orchestrator)) return { tabId: orchestrator, reason: 'orchestrator' };
+  return { tabId: null, reason: 'no-live-receiver' };
+};
 
 export const isReceiptState = (value: unknown): value is TMissionReceiptState =>
   typeof value === 'string' && (RECEIPT_STATES as readonly string[]).includes(value);
@@ -46,6 +77,8 @@ export const receiptState = (stamps: TReceiptStamps, now: number): TMissionRecei
   if (stamps.closedAs === 'resolved' || stamps.closedAs === 'followed-up') return 'done';
   // Any other close (cancelled, record, workspace-deleted, or a token a later release adds) is closed, never late.
   if (stamps.closedAs !== null) return 'closed';
+  // mc-receipts §8: an open answer whose workspace a strict read does not list; amber, never late.
+  if (stamps.receiver.reason === RECEIVER_WORKSPACE_GONE) return 'orphaned';
   const acknowledged = stamps.acknowledgedAt !== null;
   if (acknowledged && isPinLive(stamps.pin, now)) return 'pinned';
   if (stamps.receivedAt !== null) {
@@ -76,6 +109,7 @@ const TONES: Readonly<Record<TMissionReceiptState, TReceiptTone>> = {
   'pin-ended': 'amber',
   done: 'green',
   closed: 'neutral',
+  orphaned: 'amber',
 };
 
 /** Red is `late` and `no-receiver` only (design §5). */
@@ -97,6 +131,12 @@ const plural = (count: number, word: string): string => `${count} ${word}${count
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
 const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
 
+/** When the owner-chat holder was told of the answer's deleted workspace (step `orphaned`); null when not yet. */
+const orphanToldAt = (receipt: IMissionAnswerReceipt): number | null =>
+  receipt.steps.filter((step) => step.step === 'orphaned' && stepRan(step.outcome))
+    .reduce<number | null>((first, step) => (first === null || step.at < first ? step.at : first), null);
+
+/** The closed label (design §5): a record names its closer and text; a workspace delete names the workspace. */
 const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
   const ran = receipt.steps.filter((step) => stepRan(step.outcome));
   const lastOf = (match: (step: string) => boolean): number | null =>
@@ -128,7 +168,8 @@ const closedLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLabelConte
   const at = receipt.resolvedAt ?? now;
   const withText = (head: string, text: string | null): string => (text ? `${head}: ${text}` : head);
   switch (receipt.closedAs) {
-    case 'record': return withText(`Closed with a record ${aedtClock(at)} by the Owner desk`, context.resolution);
+    // R2b: the closer and the record text the close stored; an older server sends neither, and the item's resolution reads.
+    case 'record': return withText(`Closed with a record ${aedtClock(at)} by ${receipt.closedBy ?? 'the Owner desk'}`, receipt.closeRecord ?? context.resolution);
     case 'workspace-deleted': return context.workspaceName
       ? `Closed: workspace ${context.workspaceName} deleted ${aedtDate(at)}`
       : `Closed: its workspace was deleted ${aedtDate(at)}`;
@@ -170,6 +211,10 @@ export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLa
       }
       case 'done': return withText(`Done ${aedtClock(receipt.resolvedAt ?? now)}`, context.resolution);
       case 'closed': return closedLabel(receipt, context, now);
+      case 'orphaned': {
+        const told = orphanToldAt(receipt);
+        return told === null ? 'Workspace deleted; the Owner desk is not told yet' : `Workspace deleted; the Owner desk was told ${aedtClock(told)}`;
+      }
       default: return 'State not in the label map';
     }
   })();

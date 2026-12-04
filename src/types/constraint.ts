@@ -268,6 +268,8 @@ export interface IBoard extends IFinderResult {
   /** Stuck items after any holder filter, before the cap of 50 that `stuck` carries. */
   stuckTotal: number;
   needsYou: IBoardNeedsYou[] | null;
+  /** The owner's answers (mc-receipts, R2b); null when Mission Control cannot be read; absent from a server before it. */
+  receipts?: IBoardReceipts | null;
   /** Experiments with no verdict yet (ADR-HFL-03); null when the ledger cannot be read. */
   experiments: ILedgerExperiment[] | null;
   /** How long ago the finder computed this answer (`generatedAt`). */
@@ -276,6 +278,25 @@ export interface IBoard extends IFinderResult {
   staleSince: number | null;
   /** The local curator (ADR-0038): up or down, and each task's state; null when its state cannot be read. */
   curator: ICuratorBoard | null;
+}
+
+/** One owner answer on the board's receipts line (mc-receipts design §2, served by R2b). */
+export interface IBoardReceiptRow {
+  itemId: string;
+  answerId: string;
+  title: string;
+  answeredAt: number;
+  receivedAt: number | null;
+  /** The served receipt state. */
+  state: string;
+}
+
+/** The owner's answers on the board (mc-receipts design §2): not received over 2 min, and received not done over 24 h. */
+export interface IBoardReceipts {
+  notReceived: IBoardReceiptRow[];
+  overdue: IBoardReceiptRow[];
+  pinned: number;
+  counts: { notReceived: number; overdue: number; pinned: number };
 }
 
 export interface IFinderInputs {

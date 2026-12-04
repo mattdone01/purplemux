@@ -5,20 +5,23 @@ import type { IFinderResult } from '@/types/constraint';
 const NOW = Date.UTC(2026, 10, 3, 6, 0, 0);
 const HOUR = 3_600_000;
 
-const mc = vi.hoisted(() => ({ titles: vi.fn() }));
+const mc = vi.hoisted(() => ({ titles: vi.fn(), watch: vi.fn() }));
 const finder = vi.hoisted(() => ({ result: null as unknown as IFinderResult }));
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };
 });
-vi.mock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => ({ openItemTitles: mc.titles }) }));
+vi.mock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => ({ openItemTitles: mc.titles, watchAnswers: mc.watch }) }));
+vi.mock('@/lib/mission-receivers', () => ({ readReceiverView: async () => ({ listed: null, orchestratorOf: () => null, isLive: () => false }) }));
 vi.mock('@/lib/constraint-tick', () => ({ FINDER_STALE_MS: 120_000, readFinderResult: async () => finder.result }));
 
-const { readBoard } = await import('@/lib/board');
+const { boardReceipts, readBoard } = await import('@/lib/board');
 
 beforeEach(() => {
   mc.titles.mockReset();
+  mc.watch.mockReset();
+  mc.watch.mockReturnValue([]);
   finder.result = deriveConstraint({
     intervals: [], lastProducer: {}, firstEventAt: NOW - 30 * 24 * HOUR, tabWakes: null, ownerIssueSource: null,
     items: [
@@ -115,3 +118,61 @@ describe('readBoard', () => {
   });
 });
 
+
+const DAY = 24 * HOUR;
+type TWatch = import('@/lib/mission-control-store').IMissionWatchAnswer;
+type TState = import('@/types/mission-control').TMissionReceiptState;
+const watch = (id: string, state: TState, answeredAt: number, receivedAt: number | null, extra: Partial<TWatch> = {}): TWatch => ({
+  answerId: `ans-${id}`, itemId: `mc-${id}`, workspaceId: 'ws-a', runId: 'run-1', owner: true, title: `Item ${id}`,
+  receipt: {
+    state, answeredAt, deliveredAt: null, receivedAt, receivedBy: null, receivedVia: null, acknowledgedAt: null, acknowledgedBy: null,
+    receipts: [], pin: null, resolvedAt: null, closedAs: null, receiver: { tabId: null, reason: 'binding' }, steps: [],
+  },
+  ...extra,
+});
+
+describe('board receipts (mc-receipts §2)', () => {
+  it('lists not received oldest answer first and overdue oldest receipt first, and counts pinned; an orphan is in none', () => {
+    const rows = [
+      watch('late2', 'late', NOW - 10 * 60_000, null),
+      watch('late1', 'no-receiver', NOW - 20 * 60_000, null),
+      watch('over1', 'overdue', NOW - 3 * DAY, NOW - 3 * DAY + 60_000),
+      watch('over2', 'pin-ended', NOW - 5 * DAY, NOW - 2 * DAY),
+      watch('pin', 'pinned', NOW - 3 * DAY, NOW - 3 * DAY),
+      watch('wait', 'waiting', NOW - 60_000, null),
+      watch('recv', 'received', NOW - HOUR, NOW - HOUR),
+      watch('done', 'done', NOW - HOUR, NOW - HOUR),
+      watch('gone', 'orphaned', NOW - DAY, null, { workspaceId: 'ws-deleted' }),
+      watch('other', 'late', NOW - HOUR, null, { workspaceId: 'ws-b' }),
+      watch('agent', 'late', NOW - HOUR, null, { owner: false }),
+    ];
+    const receipts = boardReceipts(rows, 'ws-a');
+    expect(receipts.notReceived).toEqual([
+      { itemId: 'mc-late1', answerId: 'ans-late1', title: 'Item late1', answeredAt: NOW - 20 * 60_000, receivedAt: null, state: 'no-receiver' },
+      { itemId: 'mc-late2', answerId: 'ans-late2', title: 'Item late2', answeredAt: NOW - 10 * 60_000, receivedAt: null, state: 'late' },
+    ]);
+    expect(receipts.overdue.map((row) => [row.itemId, row.receivedAt])).toEqual([['mc-over1', NOW - 3 * DAY + 60_000], ['mc-over2', NOW - 2 * DAY]]);
+    expect(receipts.counts).toEqual({ notReceived: 2, overdue: 2, pinned: 1 });
+    expect(Object.keys(receipts).sort()).toEqual(['counts', 'notReceived', 'overdue', 'pinned']);
+  });
+
+  it('is all zero with no answers', () => {
+    expect(boardReceipts([], 'ws-a')).toEqual({ notReceived: [], overdue: [], pinned: 0, counts: { notReceived: 0, overdue: 0, pinned: 0 } });
+  });
+
+  it('readBoard serves the receipts of the asked workspace', async () => {
+    mc.titles.mockReturnValue([]);
+    mc.watch.mockReturnValue([watch('late', 'late', NOW - 10 * 60_000, null), watch('b', 'late', NOW - HOUR, null, { workspaceId: 'ws-b' })]);
+    const board = await readBoard('ws-a', NOW);
+    expect(board.receipts?.counts).toEqual({ notReceived: 1, overdue: 0, pinned: 0 });
+    expect(mc.watch).toHaveBeenCalledWith(NOW, expect.objectContaining({ listed: null }));
+  });
+
+  it('serves receipts null, never zero, when Mission Control cannot be read', async () => {
+    mc.titles.mockReturnValue([]);
+    mc.watch.mockImplementation(() => {
+      throw new Error('SQLITE_BUSY');
+    });
+    expect((await readBoard('ws-a', NOW)).receipts).toBeNull();
+  });
+});

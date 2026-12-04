@@ -96,7 +96,7 @@ export interface IAlertSource {
   detail?: string | null;
   /** Kind `flag` only: the raised flag, carried on the alert as served (ADR-0032). */
   flag?: IAlertFlag;
-  /** Kind `attention-opened` only: the opened Mission Control item, carried on the alert. */
+  /** Kinds `attention-opened`, `mission-reply` and `mission-unreceived`: the Mission Control item, carried on the alert. */
   itemId?: string;
   /** Kind `attention-opened` only: the item's title, the alert body. */
   itemTitle?: string | null;
@@ -141,6 +141,8 @@ const titleFor = (kind: TAlertKind): string => {
     // A NEEDS-DECISION line no Mission Control item could take, and no orchestrator can act on (ADR-0041 §2).
     case 'needs-decision': return 'Decision needed: no Mission Control item';
     case 'mission-reply': return 'Mission Control: new reply';
+    // mc-receipts §2: an owner answer no seat picked up after 5 min.
+    case 'mission-unreceived': return 'Mission Control: answer not picked up';
   }
 };
 
@@ -176,6 +178,8 @@ const bodyFor = (source: IAlertSource): string => {
       return cutAtWord(source.detail || source.tabName || source.tabId, NEEDS_DECISION_MAX_BODY);
     case 'mission-reply':
       return cutAtWord(firstLineOf(source.replyText) ?? 'The agent replied with an attachment.', MAX_BODY);
+    case 'mission-unreceived':
+      return cutAtWord(source.detail || 'An answer of yours has not been picked up.', MAX_BODY);
   }
 };
 
@@ -191,6 +195,7 @@ export const alertFor = (source: IAlertSource): TAlertDraft => ({
   body: bodyFor(source),
   at: source.at,
   ...(source.kind === 'flag' && source.flag ? { flag: { ...source.flag } } : {}),
-  ...((source.kind === 'attention-opened' || source.kind === 'mission-reply') && source.itemId ? { itemId: source.itemId } : {}),
+  ...((source.kind === 'attention-opened' || source.kind === 'mission-reply' || source.kind === 'mission-unreceived') && source.itemId
+    ? { itemId: source.itemId } : {}),
   ...(source.kind === 'attention-opened' && source.question ? { question: source.question } : {}),
 });

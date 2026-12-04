@@ -413,7 +413,7 @@ export interface IMissionAnswerRequest {
 
 /** The served state of one answer's receipt (mc-receipts §1); first match wins, computed by `mission-receipts.ts`. */
 export type TMissionReceiptState =
-  | 'done' | 'closed' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
+  | 'done' | 'closed' | 'orphaned' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
 
 /** How an answer was first received: a pull-read of `mission answers` by its receiver, or an ack. */
 export type TMissionReceivedVia = 'read' | 'ack';
@@ -461,7 +461,12 @@ export interface IMissionReceiptStep {
   targetTabId: string | null;
 }
 
-/** Who should receive the answer: the run's bound tab, or none. */
+/**
+ * Who should receive the answer (design §3): the run's bound tab when it is live (`binding`), else the workspace's live
+ * orchestrator (`orchestrator`), else none (`no-live-receiver`). `workspace-gone`: a strict read of the workspace
+ * store does not list the workspace (§8, the answer is `orphaned`). A read that did not look at liveness serves the
+ * bound tab (`binding`) or none (`no-binding`).
+ */
 export interface IMissionReceiptReceiver {
   tabId: string | null;
   reason: string;
@@ -481,6 +486,10 @@ export interface IMissionAnswerReceipt {
   pin: IMissionAnswerPin | null;
   resolvedAt: number | null;
   closedAs: TMissionClosedAs | null;
+  /** closedAs `record`: the record text the close carried (design §8); absent from an older server. */
+  closeRecord?: string | null;
+  /** closedAs `record`: who closed it, in words ("the Owner desk", "the admin token"); absent from an older server. */
+  closedBy?: string | null;
   receiver: IMissionReceiptReceiver;
   steps: IMissionReceiptStep[];
 }
@@ -694,6 +703,8 @@ export interface IMissionSnapshot {
    * `acknowledgedUnresolvedTotal` keeps its ADR-0051 meaning and counts pinned answers too.
    */
   receivedNotDoneTotal?: number;
+  /** mc-receipts §8: answers not closed whose workspace a strict read does not list (state orphaned); amber, in no other total. */
+  orphanedTotal?: number;
 }
 
 export interface IMissionEventsResponse {

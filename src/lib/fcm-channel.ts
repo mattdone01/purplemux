@@ -52,9 +52,10 @@ export interface IFcmChannelDeps {
  */
 /**
  * The kinds the owner waits on: Android delivers them at once on an idle phone. `mission-reply` joined in MC-3 review
- * r2: an agent's reply on a Mission Control item is an answer the owner asked for.
+ * r2: an agent's reply on a Mission Control item is an answer the owner asked for. `mission-unreceived` (mc-receipts §2): an
+ * owner answer no seat picked up after 5 min.
  */
-const HIGH_PRIORITY_KINDS: ReadonlySet<TAlertKind> = new Set<TAlertKind>(['needs-input', 'attention-opened', 'mission-reply']);
+const HIGH_PRIORITY_KINDS: ReadonlySet<TAlertKind> = new Set<TAlertKind>(['needs-input', 'attention-opened', 'mission-reply', 'mission-unreceived']);
 
 export const buildFcmMessage = (alert: IAlert, ctx: IAlertContext, token: string): IFcmMessage => {
   const data: Record<string, string> = {

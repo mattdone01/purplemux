@@ -28,9 +28,11 @@ interface IWorld {
   stranded: boolean;
   turnEndAt: number | null;
   recordFails?: boolean;
+  compacting?: boolean;
+  provider?: string;
 }
 
-const setup = (overrides: Partial<IWorld> = {}) => {
+const setup = (overrides: Partial<IWorld> = {}, extra: Partial<IInboxDispatcherDeps> = {}) => {
   const world: IWorld = {
     clock: T0, state: { items: [] }, cliState: 'idle', waiting: false, pane: EMPTY_CLAUDE, panelType: 'claude-code',
     tabPresent: true, gone: true, sessionName: 'pt-ws-1-pane-a-tab-w', alive: true, policy: { ok: true }, permission: false, halted: false, deliverFails: false, stranded: false, turnEndAt: null,
@@ -56,6 +58,8 @@ const setup = (overrides: Partial<IWorld> = {}) => {
       cliState: world.cliState,
       permissionRequest: world.permission ? { id: 'p' } : null,
       turnEnd: world.turnEndAt === null ? null : { kind: 'turn-marker', at: world.turnEndAt },
+      ...(world.compacting ? { compactingSince: world.clock - 1_000 } : {}),
+      agentProviderId: world.provider ?? 'claude',
     } as unknown as IClientTabStatusEntry),
     waitingAtPrompt: () => world.waiting,
     halted: () => world.halted,
@@ -72,7 +76,7 @@ const setup = (overrides: Partial<IWorld> = {}) => {
     isPending: async () => world.stranded,
     recordDelivered: (item) => { if (world.recordFails) throw new Error('ledger down'); recorded.push(item.id); },
   };
-  const dispatcher = new InboxDispatcher(deps);
+  const dispatcher = new InboxDispatcher({ ...deps, ...extra });
   const enqueue = (dedupeKey = 'k1', resumeId = 'r-abcd12') => {
     const result = enqueueInState(world.state, {
       kind: 'resume', targetWorkspaceId: 'ws-1', targetTabId: 'tab-w', dedupeKey, fields: { resumeId },
@@ -676,5 +680,72 @@ describe('a composer held by a prompt (G2 fault a)', () => {
       await dispatcher.tick();
     }
     expect(alarms).toEqual([]);
+  });
+});
+
+describe('mc-receipts §3: the reminder is typed into a busy Claude tab (busy-admitted mission notices)', () => {
+  const REMINDER = { event: 'reminder', answerId: '3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b', workspaceId: 'ws-1', count: 2, oldestAt: T0 - 300_000 };
+  const withReminder = (overrides: Partial<IWorld> = {}, extra: Partial<IInboxDispatcherDeps> = {}, dedupeKey = 'mission:reminder:tab-w') => {
+    const env = setup(overrides, extra);
+    const result = enqueueInState(env.world.state, {
+      kind: 'mission', targetWorkspaceId: 'ws-1', targetTabId: 'tab-w', dedupeKey, fields: REMINDER,
+    } as never, env.world.clock, () => 'i-rem');
+    env.world.state = result.state;
+    return env;
+  };
+  const run = async (env: ReturnType<typeof withReminder>, ticks = 1) => {
+    const unregister = registerInboxPreflight('mission', async () => ({ ok: true }));
+    try {
+      for (let i = 0; i < ticks; i += 1) await env.dispatcher.tick();
+    } finally {
+      unregister();
+    }
+  };
+
+  it('types the reminder into a busy Claude tab with an empty composer', async () => {
+    const env = withReminder({ cliState: 'busy' });
+    await run(env);
+    expect(env.deliver).toHaveBeenCalledOnce();
+    expect(env.deliver.mock.calls[0][1]).toMatch(/^\[purplemux mission 3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b\] reminder: 2 owner answers not read or acknowledged, oldest answered at 2026-09-26T05:55:00Z — /);
+    expect(env.item('i-rem').state).toBe('delivered');
+  });
+
+  it('a busy Codex tab waits: only a Claude composer takes a busy line', async () => {
+    const env = withReminder({ cliState: 'busy', panelType: 'codex-cli', provider: 'codex' });
+    await run(env);
+    expect(env.deliver).not.toHaveBeenCalled();
+    expect(env.item('i-rem')).toMatchObject({ state: 'queued', lastRefusal: 'composer-not-ready:busy' });
+  });
+
+  it('a permission prompt, a compaction and a usage halt each refuse', async () => {
+    const prompt = withReminder({ cliState: 'busy', permission: true });
+    await run(prompt);
+    const compaction = withReminder({ cliState: 'busy', compacting: true });
+    await run(compaction);
+    const halt = withReminder({ cliState: 'busy', halted: true });
+    await run(halt);
+    for (const env of [prompt, compaction, halt]) expect(env.deliver).not.toHaveBeenCalled();
+    expect([prompt.item('i-rem').lastRefusal, compaction.item('i-rem').lastRefusal, halt.item('i-rem').lastRefusal])
+      .toEqual([expect.stringMatching(/prompt|permission/), 'composer-not-ready:compacting', 'usage-limit-halt']);
+  });
+
+  it('half-typed text in the composer refuses: the line is never mixed into the owner\'s or agent\'s typing', async () => {
+    const env = withReminder({ cliState: 'busy', pane: TYPED_CLAUDE });
+    await run(env);
+    expect(env.deliver).not.toHaveBeenCalled();
+  });
+
+  it('G2 in block refuses every message, and the reminder still passes: G2 exempts purplemux\'s own notices', async () => {
+    const allowGate = vi.fn(async () => ({ ok: false, mode: 'block', reason: 'not-allowed' }) as never);
+    const env = withReminder({ cliState: 'busy' }, { allowGate });
+    await run(env);
+    expect(env.deliver).toHaveBeenCalledOnce();
+    expect(allowGate).not.toHaveBeenCalled();
+  });
+
+  it('another mission notice (line 3 to the Scrum Master) keeps the notice gate: not typed into a busy tab', async () => {
+    const env = withReminder({ cliState: 'busy' }, {}, 'mission:unreceived:3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b');
+    await run(env);
+    expect(env.deliver).not.toHaveBeenCalled();
   });
 });
