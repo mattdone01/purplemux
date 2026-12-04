@@ -591,6 +591,11 @@ export interface IOwnerAnswerWrite {
   expected: string | null;
   answerId: string;
   itemId: string;
+  /**
+   * R7 r2 L1: runs synchronously inside the fleet config lock, just before the write. A non-null return means the item
+   * or its grant record closed during the settle's awaits: nothing is written, and the result carries it as `closed`.
+   */
+  guard?: () => string | null;
 }
 
 export interface IOwnerAnswerWriteResult {
@@ -602,6 +607,8 @@ export interface IOwnerAnswerWriteResult {
   earlier: boolean;
   /** Set when the key moved off `expected` and this answer did not move it: nothing was written. */
   stale: { current: string | null } | null;
+  /** The guard's reason when it refused inside the lock: nothing was written. */
+  closed: string | null;
 }
 
 /**
@@ -610,10 +617,12 @@ export interface IOwnerAnswerWriteResult {
  * passes the checks a caller's write of that key passes. The setter is `{ admin: false, role: 'owner-answer',
  * answerId }`, with one audit row per change.
  *
- * R7 r1 F1: a compare-and-set inside the fleet config lock. When the last change of the key is this answer's own and
- * the key holds the target, the write was done before (`earlier`). Otherwise, when the key does not hold `expected`
- * (its value when the item opened), nothing is written (`stale`). So a replay writes once, and a grant never moves a
- * role that changed after the owner read the item.
+ * R7 r1 F1: a compare-and-set inside the fleet config lock. When the key holds the target and this answer set it, the
+ * write was done before (`earlier`): for a set, the value's own `setBy.answerId` says so, whatever the history's length
+ * (R7 r2); for an unset there is no value, so the last history change of the key says so. Otherwise the guard runs
+ * (R7 r2 L1: the item and record are still as the settle read them), and when the key does not hold `expected` (its
+ * value when the item opened), nothing is written (`stale`). So a replay writes once, and a grant never moves a role
+ * that changed after the owner read the item.
  */
 export const writeByOwnerAnswer = async (
   input: IOwnerAnswerWrite,
@@ -627,13 +636,18 @@ export const writeByOwnerAnswer = async (
   const reason = `owner answer ${input.answerId} on Mission Control item ${input.itemId}`.slice(0, REASON_MAX);
   let earlier = false;
   let stale: { current: string | null } | null = null;
+  let closed: string | null = null;
+  const byThisAnswer = (by: IFleetConfigSetter | undefined): boolean => by?.role === OWNER_ANSWER_ROLE && by.answerId === input.answerId;
   const { state, change } = await mutateFleetConfig((s) => {
-    const current = valueOf(s, key)?.value ?? null;
-    const last = [...s.history].reverse().find((c) => c.key === key);
-    if (current === value && last?.by.role === OWNER_ANSWER_ROLE && last.by.answerId === input.answerId) {
+    const held = valueOf(s, key);
+    const current = held?.value ?? null;
+    const setBy = held ? held.setBy : [...s.history].reverse().find((c) => c.key === key)?.by;
+    if (current === value && byThisAnswer(setBy)) {
       earlier = true;
       return { state: s, change: null };
     }
+    closed = input.guard ? input.guard() : null;
+    if (closed !== null) return { state: s, change: null };
     if (current !== input.expected) {
       stale = { current };
       return { state: s, change: null };
@@ -654,7 +668,7 @@ export const writeByOwnerAnswer = async (
       itemId: input.itemId,
     });
   }
-  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null, earlier, stale };
+  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null, earlier, stale, closed };
 };
 
 /** `?key=` answers one value (404 when unset); `?history=1` the change log, optionally for one key. */

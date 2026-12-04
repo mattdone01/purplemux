@@ -45,9 +45,9 @@ vi.mock('@/lib/role-grant-service', async (importOriginal) => {
   return { ...actual, settleRoleGrantSoon: (itemId: string) => { hook.settled.push(itemId); } };
 });
 
-import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
+import { FLEET_HISTORY_MAX, mutateFleetConfig, readFleetConfig, setValue, valueOf } from '@/lib/fleet-config-store';
 import { writeByOwnerAnswer } from '@/lib/fleet-config-http';
-import { MissionControlStore } from '@/lib/mission-control-store';
+import { MissionControlStore, ROLE_GRANT_OPEN_SKIP } from '@/lib/mission-control-store';
 import { applyMissionEventBatch } from '@/lib/mission-control-events';
 import { ROLE_GRANT_EVENT_PREFIX, parseMissionEventBatch } from '@/lib/mission-control-validation';
 import { OWNER_CHAT_KEY } from '@/lib/mission-owner-gate';
@@ -655,5 +655,107 @@ describe('F5 and F6', () => {
     h.now += 1000;
     const other = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
     expect(store.attentionItem(other.itemId)!.context).not.toContain('asks for the role for itself');
+  });
+});
+
+// ─── review r2 ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('R7 r2 L1: an item closed during the settle\'s awaits writes no key', () => {
+  it('P4 regression: a server path closes the item while the settle reads the role; the guard in the lock refuses', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    answer(itemId, ['yes']);
+    const ownerChatValue = h.roles.ownerChatValue;
+    let closedOnce = false;
+    h.roles = { ...h.roles, ownerChatValue: async () => {
+      if (!closedOnce) {
+        closedOnce = true;
+        const db = raw();
+        db.prepare(`UPDATE attention_items SET state = 'cancelled', resolution = 'Invented close during the awaits.' WHERE id = ?`).run(itemId);
+        db.close();
+      }
+      return ownerChatValue();
+    } };
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('refused');
+    expect(closedOnce).toBe(true);
+    expect(h.writes).toBe(1);
+    expect(await fleetValue()).toBeNull();
+    expect((await readFleetConfig()).history).toEqual([]);
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'refused', reasonCode: 'item-closed' });
+    expect(store.attentionItem(itemId)!.resolution).toBe('Invented close during the awaits.');
+  });
+
+  it('the guard runs in the write: a guard that refuses leaves the key as it was and says why', async () => {
+    const out = await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', expected: null, answerId: 'ans-g', itemId: 'item-g', guard: () => 'item closed before the settle' });
+    expect(out).toMatchObject({ changed: false, closed: 'item closed before the settle', stale: null, earlier: false });
+    expect((await readFleetConfig()).history).toEqual([]);
+  });
+
+  it('a close file skips an answered role grant with an open record; the settle then grants it', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    const { answer: a } = answer(itemId, ['yes']);
+    const row = { row: 1, itemId, workspaceId: 'ws-desk', answerId: a.id, record: 'Invented record.' };
+    const file = { id: 'invented-close', closedBy: { workspaceId: 'ws-x', tabId: 'tab-x' }, source: 'invented' } as Parameters<typeof store.applyCloseRow>[0];
+    expect(store.applyCloseRow(file, row, T0, new Set())).toEqual({ row: 1, itemId, outcome: 'skipped', detail: ROLE_GRANT_OPEN_SKIP });
+    expect(store.attentionItem(itemId)!.state).toBe('answered');
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('granted');
+  });
+
+  it('a deleted workspace\'s close skips an open role grant (open or answered) and closes its other items', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    store.applyEvents([tabEvent('e-other', {
+      type: 'attention.opened', expectedRevision: 0,
+      payload: { itemId: 'invented-other', kind: 'question', title: 'Invented', context: 'Invented.', storyIds: [],
+        options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], recommendation: 'yes', blockingScope: 'none', canContinue: true,
+        humanReview: { humanNeed: 'decision', humanReason: 'Invented.', handling: 'Invented.', reviewerTabId: 'tab-orch-ws-desk' } },
+    })], new Map([['e-other', { resolvedIdentity: live.identities.get('tab-orch-ws-desk')!, configuredOrchestratorTabId: 'tab-orch-ws-desk' }]]));
+    expect(store.attentionItem('invented-other')).not.toBeNull();
+    const all = store.closeDeletedWorkspace({ workspaceId: 'ws-desk', name: 'Invented Desk', closedAs: 'workspace-deleted', record: 'Invented: workspace deleted.', closer: null, at: T0 });
+    expect(all.closedItemIds).toEqual(['invented-other']);
+    expect(store.attentionItem('invented-other')!.state).toBe('cancelled');
+    expect(all.skipped).toContainEqual({ itemId, reason: ROLE_GRANT_OPEN_SKIP });
+    expect(store.attentionItem(itemId)!.state).toBe('open');
+    answer(itemId, ['yes']);
+    const named = store.closeDeletedWorkspace({
+      workspaceId: 'ws-desk', name: 'Invented Desk', closedAs: 'record', record: 'Invented.', closer: { tabId: 'tab-x', identity: 'owner-chat' }, itemIds: [itemId], at: T0,
+    });
+    expect(named).toMatchObject({ closedItemIds: [], skipped: [{ itemId, reason: ROLE_GRANT_OPEN_SKIP }] });
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('granted');
+    expect(await fleetValue()).toMatchObject({ value: 'ws-oc/tab-oc' });
+  });
+});
+
+describe('R7 r2 L2: expiry never takes an answered grant', () => {
+  it('P3: a Yes whose settle was deferred; past 24 h another open is refused, the record stays open, and the pass grants', async () => {
+    startRun('ws-desk');
+    startRun('ws-oc');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    answer(itemId, ['yes']);
+    h.now = store.roleGrant(itemId)!.createdAt + 25 * 3_600_000;
+    expect(await errorOf(openRoleGrant(h.deps(), launch('ws-oc', 'tab-oc'), { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' }))).toMatchObject({
+      code: 'role-grant-refused',
+      message: `role grant ${itemId} for ${OWNER_CHAT_KEY} is still open: wait for the owner's answer, or cancel the item`,
+    });
+    expect(store.roleGrant(itemId)!.state).toBe('open');
+    expect(store.attentionItem(itemId)!.state).toBe('answered');
+    expect(await runRoleGrantPass(h.deps())).toEqual([{ itemId, outcome: 'granted' }]);
+  });
+});
+
+describe('R7 r2 F6(c): the restart check reads the value\'s own setter', () => {
+  it('after more than the history keeps of other keys\' changes, a replay still finds this answer\'s write', async () => {
+    await seed('ws-oc/tab-oc', 'ans-mine');
+    for (let i = 0; i <= FLEET_HISTORY_MAX; i += 1) {
+      await mutateFleetConfig((s) => setValue(s, { key: 'invented.other-key', value: String(i) }, { workspaceId: null, tabId: null, admin: true }, T0 + i));
+    }
+    expect((await readFleetConfig()).history.some((c) => c.key === OWNER_CHAT_KEY)).toBe(false);
+    const out = await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', expected: null, answerId: 'ans-mine', itemId: 'item-seed' });
+    expect(out).toMatchObject({ changed: false, earlier: true, stale: null, closed: null, version: 1 });
   });
 });

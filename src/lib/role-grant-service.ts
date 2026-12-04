@@ -200,8 +200,8 @@ const close = async (deps: IRoleGrantDeps, record: IMissionRoleGrantRecord, outc
  * the checks run in order: the answer came from the owner's own session (`user`); the stored question is the one the
  * item opened with and quotes the record's payload; the key and value still pass; the item is still answered (the
  * server owns its closure, R7 r1 F2); the answer is the single Yes; G1 holds for the opener against the role as it is
- * now (R7 r1 F1). Then the write is a compare-and-set against the value at open, inside the fleet config lock. Any
- * failed check writes nothing. A transient failure throws and leaves the record open for the next pass.
+ * now (R7 r1 F1). Then the write is a compare-and-set against the value at open, inside the fleet config lock, and a
+ * guard in that lock reads the item and the record again (R7 r2 L1). Any failed check writes nothing. A transient failure throws and leaves the record open for the next pass.
  */
 export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<TRoleGrantOutcome> => withLock(async () => {
   const store = deps.store();
@@ -241,11 +241,18 @@ export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<T
   }
   let written: IOwnerAnswerWriteResult;
   try {
-    written = await deps.write({ key: record.key, value: record.value, expected: record.valueAtOpen, answerId: answer.id, itemId });
+    // R7 r2 L1: the item may close during the awaits above; this guard re-reads it inside the fleet config lock.
+    const guard = (): string | null => {
+      const itemNow = store.attentionItem(itemId);
+      const recordNow = store.roleGrant(itemId);
+      return itemNow?.state === 'answered' && itemNow.answerId === answer.id && recordNow?.state === 'open' ? null : ITEM_CLOSED_REASON;
+    };
+    written = await deps.write({ key: record.key, value: record.value, expected: record.valueAtOpen, answerId: answer.id, itemId, guard });
   } catch (err) {
     if (err instanceof FleetConfigError && err.code === 'config-invalid') return refuse('write-refused', err.message);
     throw err;
   }
+  if (written.closed !== null) return refuse('item-closed', written.closed);
   if (written.stale) return refuse('role-changed', roleChangedReason(roleNowWords(await resolveRole(deps.roles, 'owner-chat'))));
   const version = written.changed || written.earlier ? written.version : null;
   const readBack = roleShowLine(await resolveRole(deps.roles, 'owner-chat'));

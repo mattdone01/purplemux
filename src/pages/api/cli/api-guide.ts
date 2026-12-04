@@ -1183,7 +1183,8 @@ POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --uns
   The server owns the item's closure: a tab's attention.resolved, answer.acknowledged, answer.pinned or
   answer.unpinned on a role-grant- item is refused at any state (403 forbidden), and so is a followsUp that
   names one (400); a tab's attention.cancelled withdraws the grant before the answer and is refused after it
-  (409 conflict). The record keeps the key's value at open. An open grant with no answer expires at 24 h:
+  (409 conflict); a close file or a deleted workspace's close skips the item while its grant is open. The record
+  keeps the key's value at open. An open grant with no answer expires at 24 h:
   the item is cancelled "expired; nothing was written", and the key may be asked for again.
   On the owner's answer the server settles the grant once (the answer route, a cancel, and the 60 s pass):
   - an answer whose actor is not the owner's own web or phone session (an agent, the admin token, a curator,
@@ -1192,7 +1193,9 @@ POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --uns
     written" (a closed item keeps its own resolution);
   - No, or text alone: the item resolves and nothing is written; a cancel with no answer withdraws it;
   - Yes: the opener rule above runs again against the role as it is now, then the server writes the key as
-    itself, inside the fleet config lock, only if the key still holds its value at open (compare-and-set).
+    itself, inside the fleet config lock, only if the key still holds its value at open (compare-and-set) and the
+    item is still answered by this answer with its grant open (re-read in the lock; else "item closed before the
+    settle", nothing written).
     A changed key or a failed opener rule resolves "refused: the role changed since this item opened (now
     <holder>); nothing was written". The write: config history and config get: setBy { "admin": false,
     "role": "owner-answer", "answerId" }, shown owner-answer:<answerId>; one fleet-config-set or -unset audit
@@ -2572,7 +2575,7 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   "system:ws-deleted:<itemId>", the queued delivery held and a closed mark (closedAs "record"). Answer:
   { "workspaceId", "deleteRecord", "recordWritten", "close": { "closedItemIds", "openQuestions", "answersNoReceipt",
   "answers", "runs", "deliveries", "oldestAnswerId", "skipped": [{ "itemId", "reason" }] } }. A second call closes
-  nothing more.
+  nothing more. A role-grant- item whose grant record is open is skipped (its own settle or 24 h expiry closes it).
 
 ### The receipt watchdog (mc-receipts §3, §4, §8; R2b)
 
@@ -2618,7 +2621,8 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   item (cancelled, revision + 1, one server event "system:close-file:<id>:<itemId>", the delivery marked
   "closed-with-record:<id>", a closed mark "record", no change row) only when the item is answered, in that workspace,
   with that current answer, and only when a strict read of the workspace store does not list that workspace; a row of a
-  listed workspace is skipped, and an unreadable store skips every row. A skipped row is logged with what it measured.
+  listed workspace is skipped, and an unreadable store skips every row. A role-grant- item whose grant record is open is
+  skipped too (its own settle closes it). A skipped row is logged with what it measured.
   A file that does not parse is refused whole. Applying a file again changes nothing.
   DELETE /api/workspace/<id> (the web's human route) takes an optional JSON body { "closeMissionWork": true | false }
   (IWorkspaceDeleteRequest); any other value is refused 400 invalid-body and nothing is deleted. Only the delete

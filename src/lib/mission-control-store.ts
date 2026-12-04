@@ -1009,6 +1009,9 @@ export interface IMissionSnapshotOptions {
   receivers?: IMissionReceiverView | null;
 }
 
+/** Why a bulk closer leaves an open role grant alone (R7 r2 L1). */
+export const ROLE_GRANT_OPEN_SKIP = 'role grant with an open record: only its own settle or 24 h expiry closes it';
+
 export class MissionControlStore {
   private readonly database: Database.Database;
   /** The reply thread, attachments, read marks and history (ADR-0051). */
@@ -1943,6 +1946,7 @@ export class MissionControlStore {
       }
       if (itemRow.state === 'resolved' || itemRow.state === 'cancelled') return outcome('already-closed', `item is ${itemRow.state}`);
       if (itemRow.state !== 'answered') return outcome('skipped', `item is ${itemRow.state}; expected answered`);
+      if (this.roleGrantOpen(itemRow.id)) return outcome('skipped', ROLE_GRANT_OPEN_SKIP);
       if (itemRow.answer_id !== row.answerId) {
         return outcome('skipped', `current answer is ${itemRow.answer_id ?? 'none'}; the row names ${row.answerId}`);
       }
@@ -1978,12 +1982,18 @@ export class MissionControlStore {
   closeDeletedWorkspace = (input: IMissionDeletedCloseInput): IMissionDeletedClose => this.database.transaction((): IMissionDeletedClose => {
     const { workspaceId, at } = input;
     const named = input.itemIds && input.itemIds.length ? new Set(input.itemIds) : null;
-    const rows = (this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
+    const closable = (this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
       ORDER BY created_at, id`).all(workspaceId) as IItemRow[]).filter((row) => !named || named.has(row.id));
-    const skipped = named ? [...named].filter((id) => !rows.some((row) => row.id === id)).map((itemId) => {
-      const row = this.itemRow(itemId);
-      return { itemId, reason: !row ? 'not found' : row.workspace_id !== workspaceId ? `in ${row.workspace_id}` : `already ${row.state}` };
-    }) : [];
+    // R7 r2 L1: an open role grant is closed by its own settle or expiry, never in bulk.
+    const grants = closable.filter((row) => this.roleGrantOpen(row.id));
+    const rows = closable.filter((row) => !grants.includes(row));
+    const skipped = [
+      ...grants.map((row) => ({ itemId: row.id, reason: ROLE_GRANT_OPEN_SKIP })),
+      ...(named ? [...named].filter((id) => !closable.some((row) => row.id === id)).map((itemId) => {
+        const row = this.itemRow(itemId);
+        return { itemId, reason: !row ? 'not found' : row.workspace_id !== workspaceId ? `in ${row.workspace_id}` : `already ${row.state}` };
+      }) : []),
+    ];
     const answerRows = rows.flatMap((row) => {
       const answer = row.state === 'answered' && row.answer_id
         ? this.database.prepare('SELECT * FROM answers WHERE id = ?').get(row.answer_id) as IAnswerRow | undefined
@@ -2328,6 +2338,11 @@ export class MissionControlStore {
   };
 
   /** Every role grant still `open`, oldest first: the 60 s pass settles each. */
+  /** True when the item is a role grant whose record is still open (R7 r2 L1: the bulk closers skip it). */
+  private roleGrantOpen = (itemId: string): boolean =>
+    itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)
+    && Boolean(this.database.prepare(`SELECT 1 FROM mission_role_grants WHERE item_id = ? AND state = 'open'`).get(itemId));
+
   openRoleGrants = (): IMissionRoleGrantRecord[] =>
     (this.database.prepare(`SELECT * FROM mission_role_grants WHERE state = 'open' ORDER BY created_at, item_id`).all() as IRoleGrantRow[])
       .map(this.roleGrantFromRow);
@@ -2861,10 +2876,6 @@ export class MissionControlStore {
   };
 
   /**
-   * The target of a follow-up, checked against the edge cases of ADR-0037 amendment D2; a refusal throws and writes
-   * nothing. The new item must reach the owner: a candidate is not yet a question to the owner.
-   */
-  /**
    * After the owner's answer the server owns a role grant's closure (R7 r1 F2): no event of a tab resolves the item,
    * acknowledges, pins or unpins its answer, at any state; a cancel is a withdrawal only before the answer. (A tab never
    * opens or revises one: the validator reserves the id.)
@@ -2880,6 +2891,10 @@ export class MissionControlStore {
     }
   };
 
+  /**
+   * The target of a follow-up, checked against the edge cases of ADR-0037 amendment D2; a refusal throws and writes
+   * nothing. The new item must reach the owner: a candidate is not yet a question to the owner.
+   */
   private requireFollowUp = (input: IMissionFollowUpInput): IItemRow => {
     if (input.followsUp.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
       invalidMissionRequest(`followsUp names role grant ${input.followsUp}: only the server settles a role grant, so no item follows one up`);
