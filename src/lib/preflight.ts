@@ -2,7 +2,8 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import os from 'os';
 import { promisify } from 'util';
 import type { IRuntimePreflightResult } from '@/types/preflight';
-import { defaultShell as resolveDefaultShell } from '@/lib/shell-env';
+import { defaultShell as resolveDefaultShell, LOGIN_SHELL_BASE_PATH, LOGIN_SHELL_PICK } from '@/lib/shell-env';
+import { serviceUserMode } from '@/lib/service-user-mode';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { claudeProvider } from '@/lib/providers/claude';
 import { runCodexPreflight, invalidateCodexPreflight } from '@/lib/providers/codex/preflight';
@@ -17,17 +18,34 @@ let shellPathPromise: Promise<string> | null = null;
 
 const defaultShell = () => os.userInfo().shell || resolveDefaultShell();
 
+const PROBE_ENV = { DISABLE_AUTO_UPDATE: 'true', ZSH_TMUX_AUTOSTARTED: 'true' };
+
+/**
+ * Service-user mode (later_S8a4_notes item 2): the probe runs on the agent side as the agents' user, so it runs that
+ * user's login shell (the side's $SHELL, else its passwd entry), never the server's own shell, and a failed probe gives
+ * the PATH floor, never the server's PATH.
+ */
+const resolveAgentUserShellPath = async (): Promise<string> => {
+  try {
+    const { stdout } = await execFile('/bin/sh', ['-c', `${LOGIN_SHELL_PICK}exec "\${s:-/bin/sh}" -ilc 'echo -n "$PATH"'`], {
+      timeout: CMD_TIMEOUT,
+      envBase: 'shell',
+      env: PROBE_ENV,
+    });
+    return stdout.toString().trim();
+  } catch {
+    return LOGIN_SHELL_BASE_PATH;
+  }
+};
+
 const resolveShellPathAsync = async (): Promise<string> => {
+  if (serviceUserMode()) return resolveAgentUserShellPath();
   const shell = defaultShell();
   try {
     const { stdout } = await execFile(shell, ['-ilc', 'echo -n "$PATH"'], {
       timeout: CMD_TIMEOUT,
       envBase: 'shell',
-      env: {
-        SHELL: shell,
-        DISABLE_AUTO_UPDATE: 'true',
-        ZSH_TMUX_AUTOSTARTED: 'true',
-      },
+      env: { SHELL: shell, ...PROBE_ENV },
     });
     return stdout.toString().trim();
   } catch {

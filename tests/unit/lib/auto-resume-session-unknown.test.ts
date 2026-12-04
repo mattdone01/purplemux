@@ -24,7 +24,7 @@ const dispatch = vi.hoisted(() => ({
     return after(typed);
   }),
 }));
-const lifecycle = vi.hoisted(() => ({ isSessionRestarting: vi.fn((_name: string) => false) }));
+const lifecycle = vi.hoisted(() => ({ isSessionRestarting: vi.fn((_name: string) => false), sessionRestartsBegun: vi.fn((_name: string) => 0) }));
 const sideHolder = vi.hoisted(() => ({ side: null as unknown }));
 
 vi.mock('@/lib/tmux', () => tmux);

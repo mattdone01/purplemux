@@ -16,7 +16,9 @@ const tmux = vi.hoisted(() => ({
 const markAgentLaunch = vi.hoisted(() => vi.fn());
 const managed = vi.hoisted(() => ({
   prepareCodexManagedLaunch: vi.fn(),
+  prepareCodexManagedLaunchLocked: vi.fn(),
   submitCodexManagedLaunch: vi.fn(),
+  submitCodexManagedLaunchLocked: vi.fn(),
   waitForCodexManagedLaunch: vi.fn(),
 }));
 
@@ -41,15 +43,12 @@ vi.mock('@/lib/providers/codex/managed-launch', () => managed);
 describe('auto resume agent launch config', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    managed.prepareCodexManagedLaunch.mockResolvedValue({
-      ok: true,
-      launch: { generation: 'codex-generation' },
-    });
-    managed.submitCodexManagedLaunch.mockResolvedValue({
-      ok: true,
-      generation: 'codex-generation',
-      phase: 'submitted',
-    });
+    for (const prepare of [managed.prepareCodexManagedLaunch, managed.prepareCodexManagedLaunchLocked]) {
+      prepare.mockResolvedValue({ ok: true, launch: { generation: 'codex-generation' } });
+    }
+    for (const submit of [managed.submitCodexManagedLaunch, managed.submitCodexManagedLaunchLocked]) {
+      submit.mockResolvedValue({ ok: true, generation: 'codex-generation', phase: 'submitted' });
+    }
     managed.waitForCodexManagedLaunch.mockResolvedValue({
       ok: true,
       generation: 'codex-generation',
@@ -75,12 +74,14 @@ describe('auto resume agent launch config', () => {
       launchOptions: { model: 'gpt-5.6-sol', effort: 'high' },
     }]);
 
-    expect(managed.prepareCodexManagedLaunch).toHaveBeenCalledWith(
+    // The boot pass launches under the tab's target lock (later_resume_keys_lock), then confirms after it.
+    expect(managed.prepareCodexManagedLaunchLocked).toHaveBeenCalledWith(
       'ws-pins', 'tab-pins', '01a008c1-bb96-71d1-9769-b63ff478fd9f',
     );
-    expect(managed.submitCodexManagedLaunch).toHaveBeenCalledWith(
+    expect(managed.submitCodexManagedLaunchLocked).toHaveBeenCalledWith(
       'ws-pins', 'tab-pins', 'codex-generation',
     );
+    expect(managed.prepareCodexManagedLaunch).not.toHaveBeenCalled();
     expect(managed.waitForCodexManagedLaunch).toHaveBeenCalledWith(
       'ws-pins', 'tab-pins', 'codex-generation',
     );

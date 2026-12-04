@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, type IVerifiedFile } from '@/lib/confine';
 import { agentUser as agentUserOfEnv, serverHome } from '@/lib/homes';
+import { agentTmuxSocketDir, ownTmuxSocketDir } from '@/lib/tmux-socket-dir';
 
 /**
  * A background job's stderr and exit-code files (`tab bg add --stderr-file/--exit-code-file`, S10 review r1 F2). A
@@ -25,8 +26,15 @@ const AGENT_USER_ENV = 'PMUX_AGENT_USER';
 /** A blank name is no name, here as in homes.ts (S5e r1 F6). */
 const named = (agentUser: string | undefined): string | undefined => agentUser?.trim() || undefined;
 
-/** The tmux socket folder of this server, as tmux.ts names it. */
-const tmuxSocketDir = (): string => path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`);
+/**
+ * The tmux socket folders: the agents' (in service-user mode, /tmp/tmux-<agent uid>, as tmux.ts names it), and the
+ * server's own, which stays denied in every mode.
+ */
+const tmuxSocketDirs = (): string[] => {
+  const own = ownTmuxSocketDir(process.env, os.userInfo().uid);
+  const agents = agentTmuxSocketDir(process.env, os.userInfo().uid);
+  return agents === own ? [own] : [agents, own];
+};
 
 /** The folders a job file may never be in, before real paths: the list above, plus the home with an agent user. */
 export const deniedJobRoots = (agentUser: string | undefined = agentUserOfEnv()): string[] => [
@@ -35,7 +43,7 @@ export const deniedJobRoots = (agentUser: string | undefined = agentUserOfEnv())
   '/sys',
   '/dev',
   '/run/credentials',
-  tmuxSocketDir(),
+  ...tmuxSocketDirs(),
   ...(named(agentUser) ? [serverHome()] : []),
 ];
 
