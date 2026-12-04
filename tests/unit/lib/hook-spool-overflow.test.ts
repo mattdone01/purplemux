@@ -64,12 +64,14 @@ const useRunner = async (): Promise<void> => {
   setAgentSide(server.side);
 };
 
+/** The real readdir, taken before any spy: a second `overflow` must not call the first one's spy. */
+const realReaddir = fsp.readdir.bind(fsp);
+
 /** fs readdir reports one entry past the list bound for `folder`, and the real entries elsewhere. */
 const overflow = (folder: string) => {
-  const readdir = fsp.readdir.bind(fsp);
   return vi.spyOn(fsp, 'readdir').mockImplementation((async (target: fs.PathLike, options?: unknown) => {
     if (String(target) === folder) return new Array(OVER);
-    return readdir(target, options as never);
+    return realReaddir(target, options as never);
   }) as never);
 };
 

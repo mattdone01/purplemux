@@ -41,6 +41,8 @@ import { holderFromCaller } from '@/lib/lease-store';
 import type { ILeaseHolder } from '@/types/lease';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { handoffRefusal, handoffRoots } from '@/lib/handoff-path';
+import { agentUserRefusal, unresolvedReason } from '@/lib/job-file-policy';
+import { couldNotRun } from '@/lib/worker-event-validators';
 import type { TRotateAt } from '@/types/context-lifecycle';
 
 const log = createLogger('api:cli:tabs');
@@ -337,8 +339,22 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
       // S10 review r1 F1: the handoff file is read back into the seat and written beside, so it stays in the seat's roots.
       if (seat.options.handoffPath) {
-        const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
-        const refusal = await handoffRefusal(seat.options.handoffPath, roots, !!remoteHost);
+        const handoff = seat.options.handoffPath;
+        const notAllowed = (why: string) =>
+          res.status(400).json({ error: `handoff is not allowed: ${why}; got ${JSON.stringify(handoff)}`, code: 'path-not-allowed' });
+        // A PMUX_AGENT_USER that names no user: its own reason, before the agent side is asked (#217 r1 (4)).
+        const unknownUser = await agentUserRefusal();
+        if (unknownUser !== null) return notAllowed(unknownUser);
+        let refusal: string | null;
+        try {
+          const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
+          refusal = await handoffRefusal(handoff, roots, !!remoteHost);
+        } catch (err) {
+          // A side that could not run (S5b2-2d part 7c-4): the check is not made, so no seat is made. A real path the
+          // agents' user cannot resolve, or an agent user with no usable home, is a refusal with its reason (#217 r1 (5)).
+          if (couldNotRun(err)) return res.status(503).json({ error: 'read-failed', code: failureCode(err), handoff });
+          return notAllowed(unresolvedReason(err));
+        }
         if (refusal) return res.status(400).json({ error: refusal, code: 'path-not-allowed' });
       }
       const availability = await checkAgentAvailabilityForPanelType(resolvedType);

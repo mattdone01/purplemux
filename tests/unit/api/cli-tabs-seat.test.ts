@@ -94,6 +94,71 @@ describe('POST /api/cli/tabs: a seat (ADR-0036 §1)', () => {
     expect((await readTabs()).length).toBe(before);
   });
 
+  it('a handoff whose real path the agent side cannot give is 503 read-failed with the side\'s code, and creates nothing (7c-4)', async () => {
+    const before = (await readTabs()).length;
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const lost = Object.assign(new Error('runner lost'), { code: 'ERUNNERLOST' });
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, realpath: async () => { throw lost; } } });
+    try {
+      const handoff = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats', 'kit', 'handoff.md');
+      const r = await post({ handoff });
+      expect(r.status, JSON.stringify(r.body)).toBe(503);
+      expect(r.body).toEqual({ error: 'read-failed', code: 'ERUNNERLOST', handoff });
+    } finally {
+      setAgentSide(LOCAL_AGENT_SIDE);
+    }
+    expect((await readTabs()).length).toBe(before);
+    expect(status.registerSeat).not.toHaveBeenCalled();
+  });
+
+  it('#217 r1 (4): a PMUX_AGENT_USER that names no user is a 400 with its reason before any agent-side call, and creates nothing', async () => {
+    const before = (await readTabs()).length;
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const calls: string[] = [];
+    const files = Object.fromEntries(Object.entries(LOCAL_AGENT_SIDE.files).map(([name, call]) => [name, (...args: unknown[]) => {
+      calls.push(name);
+      return (call as (...a: unknown[]) => unknown)(...args);
+    }]));
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: files as unknown as typeof LOCAL_AGENT_SIDE.files });
+    vi.stubEnv('PMUX_AGENT_USER', 'no-such-user-217');
+    try {
+      const handoff = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats', 'kit', 'handoff.md');
+      const r = await post({ handoff });
+      expect(r.status, JSON.stringify(r.body)).toBe(400);
+      expect(r.body).toEqual({
+        error: `handoff is not allowed: PMUX_AGENT_USER=no-such-user-217 names no user on this host; got ${JSON.stringify(handoff)}`,
+        code: 'path-not-allowed',
+      });
+      expect(calls).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      setAgentSide(LOCAL_AGENT_SIDE);
+    }
+    expect((await readTabs()).length).toBe(before);
+    expect(status.registerSeat).not.toHaveBeenCalled();
+  });
+
+  it('#217 r1 (5): a handoff the agents\' user cannot resolve (EACCES) is a 400 with that reason, never 503', async () => {
+    const before = (await readTabs()).length;
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, realpath: async () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); } } });
+    try {
+      const handoff = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats', 'kit', 'handoff.md');
+      const r = await post({ handoff });
+      expect(r.status, JSON.stringify(r.body)).toBe(400);
+      expect(r.body).toEqual({
+        error: `handoff is not allowed: the agents' user cannot resolve its real path (EACCES); got ${JSON.stringify(handoff)}`,
+        code: 'path-not-allowed',
+      });
+    } finally {
+      setAgentSide(LOCAL_AGENT_SIDE);
+    }
+    expect((await readTabs()).length).toBe(before);
+  });
+
   it('a tab without --handoff is no seat', async () => {
     const r = await post({ name: 'lane' });
     expect(r.status).toBe(201);

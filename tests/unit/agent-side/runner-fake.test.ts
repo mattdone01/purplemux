@@ -1,10 +1,13 @@
 import { EventEmitter } from 'events';
+import { readFileSync } from 'fs';
+import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
 import { fileCalls, fileResultOf } from '@/lib/agent-side/file-wire';
+import { tailRequestOf } from '@/lib/agent-side/tail-wire';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
-import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE, heldOf } from '@/lib/agent-side/types';
+import { AGENT_FS_BUSY, AGENT_FS_NOT_ANSWERING, AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE, heldOf } from '@/lib/agent-side/types';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 
 // A runner that lies (S5c; design §R3-5): the server treats every byte from the runner as data, checks every frame,
@@ -82,6 +85,26 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     await expect(file).rejects.toMatchObject({ message: 'newer file', code: AGENT_UNKNOWN_CODE, runnerCode: 'agent-new-file-code' });
     expect(dropReason(logs)).toBeUndefined();
     expect(socket.destroyed).toBe(false);
+    expect(connection.isOpen).toBe(true);
+    const next = execOne(connection, 1_000);
+    socket.feed({ t: 'res', id: 3, ok: true });
+    await expect(next).resolves.toBeDefined();
+  });
+
+  it('the lane codes (EFSHUNG, EFSBUSY) pass the wire grammar any server has: the call rejects with the code, and the connection stays (later_runner_hung_fs, #165)', async () => {
+    // The server needs no knowledge of the codes: neither protocol.ts nor runner-side.ts names them.
+    for (const file of ['src/lib/agent-side/protocol.ts', 'src/lib/agent-side/runner-side.ts']) {
+      expect(readFileSync(path.join(__dirname, '../../..', file), 'utf8'), file).not.toMatch(/EFSHUNG|EFSBUSY|AGENT_FS_/);
+    }
+    const { socket, connection, logs } = connect();
+    const stat = connection.file(fileCalls.stat('/mnt/far/a'));
+    const tail = connection.tail(tailRequestOf('/mnt/far/b.jsonl', { offset: 0, maxBytes: 16, rule: { root: '/mnt/far' } }));
+    socket.feed({ t: 'res', id: 1, ok: false, err: { message: '/mnt/far not answering since 2026-12-04T20:00:00Z', code: AGENT_FS_NOT_ANSWERING } });
+    socket.feed({ t: 'res', id: 2, ok: false, err: { message: '/mnt/far: no tails slot came free in 5000 ms', code: AGENT_FS_BUSY } });
+    await expect(stat).rejects.toMatchObject({ code: 'EFSHUNG', message: '/mnt/far not answering since 2026-12-04T20:00:00Z' });
+    await expect(tail).rejects.toMatchObject({ code: 'EFSBUSY' });
+    await stat.catch((error: { runnerCode?: unknown }) => expect(error.runnerCode).toBeUndefined());
+    expect(logs.filter(([e]) => e === 'runner-unknown-code' || e === 'runner-dropped')).toEqual([]);
     expect(connection.isOpen).toBe(true);
     const next = execOne(connection, 1_000);
     socket.feed({ t: 'res', id: 3, ok: true });
