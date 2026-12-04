@@ -18,9 +18,9 @@
 # is quiet and listed as such, and a list without lastEvent counts every busy tab) → back up ~/.purplemux state → pre-install the release's hook scripts
 # (they spool the events that fire while no server answers; ADR-0020) → point `current` at
 # the release, `previous` at the old one → restart → health gate → rollback on
-# failure. An announced deploy that ends with no restart (refused, quiet timeout, interrupted) has the server send
-# each tab whose notice was delivered one closing line with the verdict (`deploy withdraw --no-restart`). The script
-# never types into a tab.
+# failure. An announced deploy that ends with no restart (refused, quiet timeout, interrupted, a failed reload) has the
+# server send each tab whose notice was delivered one closing line with the verdict (`deploy withdraw --no-restart`).
+# The script never types into a tab.
 #
 # Credential (token scoping): when deploy.deployer names the calling tab (PMUX_WORKSPACE_ID/PMUX_TAB_ID), every call
 # uses that tab's own PMUX_TAB_TOKEN, and the deploy lease is the tab's. Otherwise the script reads the admin token
@@ -195,6 +195,8 @@ tell_no_restart() {
   case "$verdict" in
     "refused ("*) kind=refused ;;
     quiet-timeout | lease-held | interrupted) kind="$verdict" ;;
+    # No restart was tried: a first install whose daemon-reload failed, then its rollback's daemon-reload too.
+    rollback-failed | rollback-unhealthy) kind=failed ;;
     *) return 0 ;;
   esac
   auth_cli deploy withdraw "$CLOSED_ANNOUNCE_ID" --no-restart "$kind" --detail "$verdict" \

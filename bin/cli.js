@@ -1748,8 +1748,8 @@ const cmdConfig = async (args) => {
 
 // Deploy announce (story 13, ADR-0017): the one broadcast path. The reason is
 // stored and shown by `deploy status`; recipients get the inbox's fixed line.
-const DEPLOY_USAGE = 'usage: deploy announce --in MINUTES --reason TEXT [--except-tab TAB_ID]... [--json] | deploy status ID [--json] | deploy withdraw ID [--no-restart refused|quiet-timeout|lease-held|interrupted [--detail TEXT]]';
-const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted'];
+const DEPLOY_USAGE = 'usage: deploy announce --in MINUTES --reason TEXT [--except-tab TAB_ID]... [--json] | deploy status ID [--json] | deploy withdraw ID [--no-restart refused|quiet-timeout|lease-held|interrupted|failed [--detail TEXT]]';
+const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted', 'failed'];
 
 const flagValues = (args, name) => {
   const values = [];
@@ -5195,9 +5195,10 @@ Commands:
   deploy withdraw ID [--no-restart VERDICT [--detail TEXT]]
                                            Take back the notices still waiting once the deploy is over (announcer
                                            authority); deploy-live.sh does this when it finishes. --no-restart
-                                           (refused|quiet-timeout|lease-held|interrupted): the deploy ended with no
-                                           restart, so each tab whose notice was delivered gets one closing line with
-                                           that verdict (once per deploy); --detail is shown by status, never typed.
+                                           (refused|quiet-timeout|lease-held|interrupted|failed): the deploy ended
+                                           with no restart, so each tab whose notice was delivered gets one closing
+                                           line with that verdict (once per deploy); --detail is shown by status,
+                                           never typed.
                                            A server that predates it exits 6 routes-absent
   watch pr OWNER/REPO#N --until merged|closed|head-moved|checks-settled [--ttl 24h] [--interval 120] [--label TEXT]
   watch ref OWNER/REPO@REF --until moved   (same options)

@@ -279,7 +279,13 @@ describe('deploy announcer', () => {
       for (const bad of [{ verdict: 'deployed' }, { verdict: 'Refused' }, { detail: 'x' }, 'refused', [], { verdict: 'refused', detail: 3 }, { verdict: 'refused', detail: 'x'.repeat(121) }]) {
         expect(await code(svc.withdraw(ADMIN, a.id, bad)), JSON.stringify(bad)).toBe('deploy-invalid');
       }
+      // not an object: named as such, not as a missing verdict
+      for (const bad of [[], 'refused', 7]) {
+        await expect(svc.withdraw(ADMIN, a.id, bad), JSON.stringify(bad)).rejects.toThrow('noRestart must be an object');
+      }
       expect(await code(svc.withdraw(caller('ws-a', 'tab-a1'), a.id, { verdict: 'refused' }))).toBe('forbidden');
+      // the request's grammar is judged before the caller, as the id is: a bad end is deploy-invalid for anyone
+      expect(await code(svc.withdraw(caller('ws-a', 'tab-a1'), a.id, { verdict: 'deployed' }))).toBe('deploy-invalid');
       // a refused call withdrew nothing and told no tab
       expect([...f.inbox.values()].map((i) => i.state)).toEqual(['delivered', 'queued', 'queued']);
       expect(f.sent).toHaveLength(3);

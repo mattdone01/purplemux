@@ -25,9 +25,10 @@ export interface IDeployAnnouncement {
 
 /**
  * How a deploy that announced a restart ended without one (later_deploy_withdraw_notice). `verdict` is typed into the
- * tabs; `detail` (the deploy's own verdict text, ≤ 120 characters) is shown by `deploy status`, never typed.
+ * tabs; `detail` (the deploy's own verdict text, ≤ 120 characters) is shown by `deploy status`, never typed. `failed`
+ * is a failure before any restart was tried (a first install whose daemon-reload fails, then its rollback's too).
  */
-export const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted'] as const;
+export const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted', 'failed'] as const;
 export type TDeployNoRestartVerdict = (typeof DEPLOY_NO_RESTART_VERDICTS)[number];
 
 export interface IDeployNoRestart {

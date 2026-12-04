@@ -722,6 +722,29 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(r.status, r.out).toBe(4);
       expect(field(r.out, 'VERDICT')).toBe('rolled-back');
       expect(noRestartCalls()).toEqual([]);
+
+      // a rollback that fails its own gate after the deploy's restart: the server restarted, so no closing line
+      h = makeHarness();
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.setHttp('api/health', 503, 'down', 1);
+      h.setHttp('api/health', 503, 'down', 2);
+      r = h.run([h.sha(), '--announce', '5']);
+      expect(r.status, r.out).toBe(4);
+      expect(field(r.out, 'VERDICT')).toBe('rollback-failed');
+      expect(restarts(h)).toBe(2);
+      expect(noRestartCalls()).toEqual([]);
+    });
+
+    it('a failed reload before any restart, then a failed rollback reload: the closing call names failed', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.flag('told', '3');
+      h.flag('reload-fail');
+      const { status, out } = h.run([h.sha(), '--announce', '5']);
+      expect(status, out).toBe(4);
+      expect(field(out, 'VERDICT')).toBe('rollback-failed');
+      expect(restarts(h)).toBe(0);
+      expect(noRestartCalls()).toEqual(['deploy withdraw d-fake1234 --no-restart failed --detail rollback-failed | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset']);
+      expect(field(out, 'ANNOUNCED')).toBe('3/3; no restart, told 3');
     });
 
     it('with no announcement there is nothing to close: a quiet timeout makes no withdraw call', () => {

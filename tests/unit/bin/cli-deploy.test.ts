@@ -182,9 +182,15 @@ describe('purplemux deploy — the installed CLI against the real deploy routes 
 
   it('withdraw refuses a verdict outside the enum and a --detail without --no-restart (exit 2), before any call', async () => {
     const a = JSON.parse((await cli(['deploy', 'announce', '--in', '5', '--reason', 'r', '--json'], admin)).stdout);
-    for (const args of [['--no-restart', 'deployed'], ['--no-restart', 'refused (X)'], ['--detail', 'x']]) {
+    for (const [args, says] of [
+      [['--no-restart', 'deployed'], '--no-restart takes one of'],
+      [['--no-restart', 'refused (X)'], '--no-restart takes one of'],
+      [['--detail', 'x'], '--detail goes with --no-restart'],
+    ] as const) {
       const r = await cli(['deploy', 'withdraw', a.id, ...args], admin);
       expect(r.code, args.join(' ')).toBe(2);
+      // the CLI's own refusal, before any call: not the server's
+      expect(r.stderr, args.join(' ')).toContain(says);
     }
     expect((await inbox()).map((i) => i.state)).toEqual(['queued', 'queued']);
   });

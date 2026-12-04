@@ -182,7 +182,7 @@ describe('inbox templates (ADR-0012)', () => {
         line: '[purplemux deploy d-abcd12] deploy withdrawn, no restart (verdict: quiet-timeout) — the restart announced for '
           + '~2026-09-26T06:00:00Z will not happen; purplemux keeps running; details: purplemux deploy status d-abcd12',
       });
-      for (const verdict of ['refused', 'lease-held', 'interrupted'] as const) {
+      for (const verdict of ['refused', 'lease-held', 'interrupted', 'failed'] as const) {
         expect(renderInboxLine('deploy', { ...WITHDRAWN, verdict }).line).toContain(`(verdict: ${verdict})`);
       }
     });
@@ -192,6 +192,9 @@ describe('inbox templates (ADR-0012)', () => {
         expect(() => renderInboxLine('deploy', { ...WITHDRAWN, verdict } as never), String(verdict)).toThrow(InboxFieldError);
       }
       expect(() => renderInboxLine('deploy', { ...WITHDRAWN, event: 'cancelled' } as never)).toThrow(InboxFieldError);
+      // an unknown event with every field of the restart notice is refused too, never typed as a restart notice
+      expect(() => renderInboxLine('deploy', { deployId: 'd-abcd12', restartAt: AT, inMinutes: 10, event: 'cancelled' } as never))
+        .toThrow('inbox field event is not a deploy event');
       expect(() => renderInboxLine('deploy', { ...WITHDRAWN, restartAt: 'soon' } as never)).toThrow(InboxFieldError);
       const restart = { deployId: 'd-abcd12', restartAt: AT, inMinutes: 10 };
       expect(renderInboxLine('deploy', { ...restart, event: 'restart' }).line).toBe(renderInboxLine('deploy', restart).line);
