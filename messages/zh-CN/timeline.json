@@ -12,6 +12,7 @@
   "notRunningHint2": "Claude Code即可查看时间线。",
   "loadMore": "加载更早的消息",
   "loadOlderFailed": "无法读取更早的消息。",
+  "timelineReadFailed": "无法读取时间线。",
   "readFailureRunner": "代理运行器未连接。",
   "readFailureTimeout": "读取耗时过长。",
   "readFailureAccess": "当前权限无法读取对话记录。",
