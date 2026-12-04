@@ -160,6 +160,41 @@ describe('a transcript named by its real path through a linked root (#147 review
     expect(await isAllowedJsonlPathReal(path.join(state, 'remote-transcripts', 'out', 'rollout-a.jsonl'))).toBe(false);
   });
 
+  it('a remote copy keeps the remote rule when an agent root is linked over the copies folder (#210 r2 (1))', async () => {
+    const state = path.join(fx.home, '.purplemux');
+    const copies = path.join(state, 'remote-transcripts');
+    const copy = path.join(copies, 'tab-a', 'sess.jsonl');
+    await fs.mkdir(path.dirname(copy), { recursive: true });
+    await fs.writeFile(copy, '{"a":1}\n');
+    // ~/.claude/projects is a link to the copies folder: its real path, once known, holds every copy
+    await fs.mkdir(path.join(fx.home, '.claude'), { recursive: true });
+    await fs.symlink(copies, path.join(fx.home, '.claude', 'projects'));
+    await fillTranscriptRootReals();
+    expect(transcriptReadRule(copy)?.root).toBe(copies);
+    sideWithRealpath((p) => (p === state || p.startsWith(state + path.sep)
+      ? Promise.reject(Object.assign(new Error(`EACCES: ${p}`), { code: 'EACCES' }))
+      : LOCAL_AGENT_FILES.realpath(p)));
+    expect(await isAllowedJsonlPathReal(copy)).toBe(true);
+    expect((await transcriptSource(copy).range(0)).data.toString()).toBe('{"a":1}\n');
+  });
+
+  it('an agent path is never judged by the server\'s files', async () => {
+    const asked: string[] = [];
+    sideWithRealpath((p) => {
+      asked.push(p);
+      return fs.realpath(p);
+    });
+    const server = vi.spyOn(LOCAL_AGENT_FILES, 'realpath');
+    try {
+      const notYet = path.join(fx.home, '.codex', 'sessions', '2026', '12', '05', 'rollout-c.jsonl');
+      for (const named of [realPath, lexicalPath, notYet]) expect(await isAllowedJsonlPathReal(named), named).toBe(true);
+      expect(server).not.toHaveBeenCalled();
+      expect(asked).toContain(realPath);
+    } finally {
+      server.mockRestore();
+    }
+  });
+
   it('a file not written yet is resolved through its folders up to the rule\'s root, never above it (#210 r1 (7))', async () => {
     await fs.rm(path.join(fx.home, '.codex'));
     const asked: string[] = [];

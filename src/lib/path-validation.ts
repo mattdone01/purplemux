@@ -138,8 +138,11 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
     denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
     allowed: [dirs.remote, ...(user ? [] : [dirs.workspaces])],
   };
-  const fixed = [dirs.claudeProjects, dirs.remote, dirs.codexSessions, dirs.grokSessions]
-    .find((root) => (root === dirs.remote ? underRemoteCopies(resolved) : underRoot(resolved, root)));
+  // The remote copies first (#210 r2 (1)): an agent root linked over them never takes a copy's path, which the server
+  // reads with its own files.
+  const fixed = underRemoteCopies(resolved)
+    ? dirs.remote
+    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions].find((root) => underRoot(resolved, root));
   if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);
