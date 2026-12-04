@@ -1,8 +1,9 @@
-import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, type IVerifiedFile } from '@/lib/confine';
+import { agentRealOfDeepest } from '@/lib/agent-real-path';
+import type { IAgentReadRule } from '@/lib/agent-side/types';
+import { serverStateDir } from '@/lib/confine';
 import { agentUser as agentUserOfEnv, serverHome } from '@/lib/homes';
 import { agentTmuxSocketDir, ownTmuxSocketDir } from '@/lib/tmux-socket-dir';
 
@@ -13,12 +14,13 @@ import { agentTmuxSocketDir, ownTmuxSocketDir } from '@/lib/tmux-socket-dir';
  * keys, logs), the kernel's files (/proc, /sys, /dev), systemd credentials, and the tmux socket folder. The check runs
  * on real paths when the job registers, and again on the opened descriptor when the tail is read.
  *
- * With `PMUX_AGENT_USER` (set by the install, when the agents run as their own user), the file must also belong to
- * that user and never to the server's, and the server's whole home is refused. Without PMUX_AGENT_USER (a single-user
- * install) the home is not refused.
+ * The agent side reads the file as the agents' user (S5b2-2d part 7c-4), so the kernel lets it open only what that user
+ * may open. With `PMUX_AGENT_USER` (set by the install, when the agents run as their own user) the server's whole home is
+ * denied too, and a PMUX_AGENT_USER that names no user refuses every file before the agent side is asked. Without
+ * PMUX_AGENT_USER (a single-user install) the home is not denied.
  *
- * The same rule judges a seat's handoff file (`seat-host-io.ts`, S10 review r2 A): `descriptorRefusal` on the opened
- * descriptor, with the workspace's seats folder exempt from the denied folders that hold it.
+ * The same denied folders judge a seat's handoff file (`handoff-path.ts`, S10 review r2 A), with the workspace's seats
+ * folder exempt from the denied folders that hold it.
  */
 
 const AGENT_USER_ENV = 'PMUX_AGENT_USER';
@@ -72,6 +74,18 @@ const isInsideOrSame = (root: string, target: string): boolean =>
 const realDenied = async (roots: readonly string[]): Promise<string[]> =>
   (await Promise.all(roots.map(async (root) => [root, await fsp.realpath(root).catch(() => root)]))).flat();
 
+/**
+ * The denied folders as an agent-side rule takes them (S5b2-2d part 7c-4): each by its name and by the real path the
+ * server resolves, absolute and in normal form, each once. The agent side resolves each again as the agents' user; a
+ * folder that user cannot resolve (the server's own state) is still denied by the server's real path of it.
+ */
+export const deniedJobFolders = async (agentUser: string | undefined = agentUserOfEnv()): Promise<string[]> =>
+  [...new Set((await realDenied(deniedJobRoots(agentUser))).map((dir) => path.resolve(/* turbopackIgnore: true */ dir)))];
+
+/** The rule of a job file's tail: anywhere (`/`) but the denied folders, judged by the agent side on the opened file. */
+export const jobFileReadRule = async (agentUser: string | undefined = agentUserOfEnv()): Promise<IAgentReadRule> =>
+  ({ root: '/', denied: await deniedJobFolders(agentUser) });
+
 const isStrictlyInside = (root: string, target: string): boolean => target !== root && isInsideOrSame(root, target);
 
 /**
@@ -85,22 +99,6 @@ export const deniedReason = async (realPath: string, roots: readonly string[], e
   return hit ? `it is in ${hit}, which a file a seat names may not be in` : null;
 };
 
-/**
- * Why the opened descriptor at `realPath` with `stat` may not be read, or null when it may: the denied folders (with
- * `exempt` as in `deniedReason`) and, with an agent user, the owner rule: the agent's uid and never the server's.
- */
-export const descriptorRefusal = async (
-  realPath: string, stat: fs.Stats, agentUser: string | undefined = agentUserOfEnv(), exempt?: string,
-): Promise<string | null> => {
-  const uid = await agentUid(agentUser);
-  if (uid === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
-  const denied = await deniedReason(realPath, deniedJobRoots(agentUser), exempt);
-  if (denied) return denied;
-  if (uid === undefined) return null;
-  if (stat.uid !== uid) return `it belongs to uid ${stat.uid}, not to ${AGENT_USER_ENV} (uid ${uid})`;
-  return stat.uid === process.getuid?.() ? 'it belongs to the server\'s user' : null;
-};
-
 /** The denied-folder rule alone, on a real path (no descriptor yet): for a check before a file is opened or made. */
 export const deniedPathReason = async (
   realPath: string, agentUser: string | undefined = agentUserOfEnv(), exempt?: string,
@@ -109,25 +107,19 @@ export const deniedPathReason = async (
 /**
  * Why `file` may not be a job file, or null when it may: an absolute path with no NUL whose real path (the deepest
  * existing parent's, for a file not yet written) is in no denied folder. With an agent user that cannot be resolved,
- * every file is refused.
+ * every file is refused, and nothing is asked.
+ *
+ * On this host the real path is the agents' user's (S5b2-2d part 7c-4): the file is the agent's, so the server's fs
+ * never resolves it. A real path the agent side cannot give rejects with its code (EACCES, ELOOP, ENOTDIR, a side that
+ * is down): no verdict is made without it. A job on a `remote` host is judged on its normalized path, with no call:
+ * this host cannot resolve that host's links, and the remote read runs as the agent's own account there.
  */
-export const jobFileRefusal = async (file: unknown, agentUser: string | undefined = agentUserOfEnv()): Promise<string | null> => {
+export const jobFileRefusal = async (
+  file: unknown, agentUser: string | undefined = agentUserOfEnv(), remote = false,
+): Promise<string | null> => {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return 'it must be an absolute path';
   if (file.includes('\0')) return 'it holds a NUL byte';
   if ((await agentUid(agentUser)) === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
-  const resolved = path.resolve(/* turbopackIgnore: true */ file);
-  return deniedReason(await realOfDeepest(resolved, path.parse(resolved).root), deniedJobRoots(agentUser));
-};
-
-/**
- * Opens a job file to read its tail, judged on the opened descriptor: a regular file, its real path in no denied
- * folder, and with an agent user, owned by that user and not by the server's. Null when it is refused or missing.
- */
-export const openJobFile = async (file: string, agentUser: string | undefined = agentUserOfEnv()): Promise<IVerifiedFile | null> => {
-  try {
-    return await openChecked(file, async (realPath, stat: fs.Stats) => (await descriptorRefusal(realPath, stat, agentUser)) === null);
-  } catch (error) {
-    if (isPathConfinementError(error) || (error as NodeJS.ErrnoException).code !== undefined) return null;
-    throw error;
-  }
+  const target = remote ? path.resolve(/* turbopackIgnore: true */ file) : await agentRealOfDeepest(file);
+  return deniedReason(target, deniedJobRoots(agentUser));
 };

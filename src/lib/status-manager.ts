@@ -26,7 +26,6 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { handoffRoots } from '@/lib/handoff-path';
 import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
@@ -92,7 +91,7 @@ import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtF
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
 import type { ISeatTab } from '@/types/context-lifecycle';
-import { createSeatHostIo, resolveSeatPlace } from '@/lib/seat-host-io';
+import { createSeatHostIo, resolveSeatPlace, seatHandoffRoots } from '@/lib/seat-host-io';
 
 import type { IPendingDigest, ITabEvent } from '@/types/tab-events';
 import type { IAgentSignal, IToolActivity } from '@/types/signals';
@@ -720,9 +719,12 @@ export class StatusManager {
     });
   }
 
-  /** The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`). */
+  /**
+   * The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`); a local seat's
+   * agent side that does not answer is `SeatHostUnreachable` (`seatHandoffRoots`, S5b2-2d part 7c-4).
+   */
   private async handoffRootsOf(seat: ISeatTab, cwd: string | null, remote: boolean): Promise<string[]> {
-    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
+    return seatHandoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
   }
 
   private contextLifecycleDeps(): IContextLifecycleDeps {

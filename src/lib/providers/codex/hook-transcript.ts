@@ -1,5 +1,6 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
+import { agentRealOfDeepest } from '@/lib/agent-real-path';
 import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
 
 /** The codes of a path that can have no real path: nothing there to resolve, a loop, or a name too long. Any other is unread. */
@@ -28,21 +29,10 @@ export const codexTranscriptPlace = async (file: string, deadline?: number): Pro
 };
 
 const resolvePlace = async (file: string): Promise<TTranscriptPlace> => {
-  const { files } = agentSide();
   try {
-    const root = await files.realpath(CODEX_SESSIONS_DIR);
-    const tail: string[] = [];
-    let current = path.resolve(file);
-    for (;;) {
-      try {
-        const real = path.join(await files.realpath(current), ...tail);
-        return real.startsWith(root + path.sep) ? 'inside' : 'outside';
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(current) === current) throw error;
-        tail.unshift(path.basename(current));
-        current = path.dirname(current);
-      }
-    }
+    const root = await agentSide().files.realpath(CODEX_SESSIONS_DIR);
+    const real = await agentRealOfDeepest(file);
+    return real.startsWith(root + path.sep) ? 'inside' : 'outside';
   } catch (error) {
     return NO_REAL_PATH.has((error as NodeJS.ErrnoException).code) ? 'outside' : 'unread';
   }

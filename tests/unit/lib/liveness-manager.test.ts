@@ -225,6 +225,43 @@ describe('background jobs', () => {
     expect(backgroundJobs).toEqual([]);
   });
 
+  it('a local read that could not run waits a tick with the grace untouched; the side back, bg-failed has its code (7c-4 T4)', async () => {
+    const h = harness();
+    await h.manager.registerJob(job({ stderrFile: '/tmp/j.err', exitCodeFile: '/tmp/j.exit' }));
+    h.deps.isPidAlive.mockResolvedValue(false);
+    const down = Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' });
+    h.deps.readTail.mockRejectedValue(down);
+    await h.tick();
+    // Long past the grace, still down: the files are unknown, never absent, so no event and the job stays.
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 10);
+    await h.tick();
+    expect(h.events).toEqual([]);
+    expect((await h.manager.statusForTab('tab-1')).backgroundJobs).toHaveLength(1);
+    // The exit code reads, the stderr read could not run: the job waits one more tick, again with no event.
+    h.deps.readTail.mockImplementation(async (file: string) => { if (file === '/tmp/j.exit') return '3\n'; throw down; });
+    await h.tick();
+    expect(h.events).toEqual([]);
+    h.deps.readTail.mockImplementation(async (file: string) => (file === '/tmp/j.exit' ? '3\n' : 'boom\n'));
+    await h.tick();
+    expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-failed', exitCode: 3, stderrTail: 'boom' })]);
+  });
+
+  it('the exit-file grace starts at the first read that answers, not at a tick whose read could not run (7c-4 T4)', async () => {
+    const h = harness();
+    await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
+    h.deps.isPidAlive.mockResolvedValue(false);
+    h.deps.readTail.mockRejectedValueOnce(Object.assign(new Error('runner lost'), { code: 'ERUNNERLOST' }));
+    await h.tick();
+    // The file is absent from here on: the grace starts now, so the job is not given up at once.
+    h.deps.readTail.mockResolvedValue(null);
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 10);
+    await h.tick();
+    expect(h.events).toEqual([]);
+    h.setNow(1_000_000 + BACKGROUND_EXIT_FILE_GRACE_MS * 11);
+    await h.tick();
+    expect(h.events).toEqual([expect.objectContaining({ kind: 'bg-exited-unknown' })]);
+  });
+
   it('reports alive jobs in statusForTab and stays silent', async () => {
     const h = harness();
     await h.manager.registerJob(job());

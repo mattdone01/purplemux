@@ -337,8 +337,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
       // S10 review r1 F1: the handoff file is read back into the seat and written beside, so it stays in the seat's roots.
       if (seat.options.handoffPath) {
-        const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
-        const refusal = await handoffRefusal(seat.options.handoffPath, roots, !!remoteHost);
+        let refusal: string | null;
+        try {
+          const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
+          refusal = await handoffRefusal(seat.options.handoffPath, roots, !!remoteHost);
+        } catch (err) {
+          // A real path the agent side cannot give (S5b2-2d part 7c-4): the check is not made, so no seat is made.
+          return res.status(503).json({ error: 'read-failed', code: failureCode(err), handoff: seat.options.handoffPath });
+        }
         if (refusal) return res.status(400).json({ error: refusal, code: 'path-not-allowed' });
       }
       const availability = await checkAgentAvailabilityForPanelType(resolvedType);

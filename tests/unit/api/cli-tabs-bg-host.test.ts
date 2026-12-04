@@ -5,6 +5,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IBackgroundJob } from '@/types/liveness';
 import type { ITab } from '@/types/terminal';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 
 const cli = vi.hoisted(() => ({
   authorizeWorkspace: vi.fn(),
@@ -119,5 +121,38 @@ describe('tab bg add: stderrFile and exitCodeFile are never in the server state 
     const out = await add({ stderrFile: 'job.err' });
     expect(out.statusCode).toBe(400);
     expect(out.body.error).toBe('stderrFile must be an absolute path');
+  });
+
+  describe('the files are judged where the job runs (S5b2-2d part 7c-4, T15)', () => {
+    afterEach(() => {
+      setAgentSide(LOCAL_AGENT_SIDE);
+    });
+
+    it('a local job whose file the agent side cannot resolve is not registered: 503 read-failed with the side\'s code', async () => {
+      setAgentSide(null);
+      const file = path.join(scratch, 'job.err');
+      const out = await add({ stderrFile: file });
+      expect(out.statusCode).toBe(503);
+      expect(out.body).toEqual({ error: 'read-failed', code: 'ENOAGENTSIDE', stderrFile: file });
+      expect(liveness.registerJob).not.toHaveBeenCalled();
+    });
+
+    it('a remote job\'s files are judged on their normalized text, with no call to this host\'s agent side', async () => {
+      setAgentSide(null);
+      const remote = async (body: Record<string, unknown>) => {
+        cli.authorizeWorkspaceInput.mockResolvedValue({ type: 'workspace', workspaceId: 'ws-1', tabId: 'tab-remote', tabVerified: true });
+        const { state: out, res } = fakeResponse();
+        const { default: handler } = await import('@/pages/api/cli/tabs/[tabId]/bg');
+        await handler({ method: 'POST', query: { workspaceId: 'ws-1', tabId: 'tab-remote' }, body: { pid: 157985, ...body } } as unknown as NextApiRequest, res);
+        return out as { statusCode: number; body: { code?: string; error?: string } };
+      };
+      expect((await remote({ stderrFile: '/srv/jobs/j.err', exitCodeFile: '/srv/jobs/j.exit' })).statusCode).toBe(200);
+      expect(liveness.registerJob).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-b-lan', stderrFile: '/srv/jobs/j.err' }));
+      for (const file of ['/proc/self/environ', '/srv/../proc/1/environ', path.join(state, 'cli-token')]) {
+        const out = await remote({ exitCodeFile: file });
+        expect(out.statusCode, file).toBe(400);
+        expect(out.body, file).toMatchObject({ code: 'path-not-allowed' });
+      }
+    });
   });
 });

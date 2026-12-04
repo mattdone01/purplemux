@@ -16,14 +16,14 @@ import { isPathConfinementError, openVerified, realpathInside, segment, serverSt
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { workspaceGrokHomeDir } from '@/lib/grok-home';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { handoffCreateRule, handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
+import { handoffCreateRule, handoffReadRule, handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
 import { resolveLayoutDir } from '@/lib/layout-store';
 import { mirrorPathFor, sidecarPath } from '@/lib/remote-transcript';
 import { statsFilePath } from '@/lib/session-stats';
 import { specQueuePath } from '@/lib/spec-queue';
 import { orderFilePath } from '@/lib/standing-orders-store';
 import { workspaceHomeDir } from '@/lib/workspace-home';
-import { agentUid, jobFileRefusal, openJobFile } from '@/lib/job-file-policy';
+import { agentUid, jobFileRefusal } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
 import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
 import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
@@ -86,6 +86,10 @@ describe('realpathInside: the root check on real paths', () => {
 });
 
 describe('job files: anywhere but the denied folders, judged on real paths and on the opened descriptor', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   const state = () => serverStateDir();
 
   it('a scratch file and a missing one pass; the state folder, the kernel files and the tmux folder do not', async () => {
@@ -132,8 +136,8 @@ describe('job files: anywhere but the denied folders, judged on real paths and o
   it('the read opens a regular file only: a FIFO is refused without waiting on it', async () => {
     const fifo = path.join(scratch, 'job.fifo');
     execFileSync('mkfifo', [fifo]);
-    expect(await openJobFile(fifo, '')).toBeNull();
-    expect(await openJobFile(path.join(scratch, 'missing.err'), '')).toBeNull();
+    expect(await readTailReal(fifo, 64)).toBeNull();
+    expect(await readTailReal(path.join(scratch, 'missing.err'), 64)).toBeNull();
   });
 
   it('a folder swapped for a link into the state folder after the registration is refused at the read', async () => {
@@ -144,17 +148,19 @@ describe('job files: anywhere but the denied folders, judged on real paths and o
     fs.renameSync(jobs, path.join(scratch, 'jobs-old'));
     fs.symlinkSync(state(), jobs);
     expect(await jobFileRefusal(file, '')).toMatch(/may not be in/);
-    expect(await openJobFile(file, '')).toBeNull();
+    expect(await readTailReal(file, 4096)).toBeNull();
   });
 
-  it('with an agent user, the file must belong to the agent and never to the server', async () => {
+  it('with an agent user there is no owner rule: the agent side reads, as the agents\' user, any file it may open (7c-4 (b))', async () => {
+    // The server's own uid owns this file, which S10's owner rule refused. The agent side opens it as the agents' user, so
+    // the kernel decides; the denied folders still hold (the server's home among them).
     const file = write(path.join(scratch, 'job.err'), 'x');
     const own = process.getuid?.() ?? 0;
-    expect(await openJobFile(file, String(own))).toBeNull();
-    expect(await openJobFile(file, String(own + 4242))).toBeNull();
-    const opened = await openJobFile(file, '');
-    expect(opened?.stat.isFile()).toBe(true);
-    await opened?.handle.close();
+    for (const user of [String(own), String(own + 4242)]) {
+      vi.stubEnv('PMUX_AGENT_USER', user);
+      expect(await jobFileRefusal(file), user).toBeNull();
+      expect(await readTailReal(file, 64), user).toBe('x');
+    }
   });
 });
 
@@ -589,13 +595,12 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     expect(await handoffRefusal(path.join(repo, 'state', 'state-file'), await handoffRoots('ws-h', repo, [repo]), false)).not.toBeNull();
   });
 
-  it('with an agent user, the opened handoff must belong to the agent and never to the server; the home is denied', async () => {
+  it('with an agent user the handoff has no owner rule (7c-4 (b)), and the server\'s home is denied', async () => {
     const repo = path.join(scratch, 'repo-u');
     const file = write(path.join(repo, 'handoff.md'), 'h');
     const roots = await handoffRoots('ws-h', null, [repo]);
-    const stat = fs.statSync(file);
     const own = process.getuid?.() ?? 0;
-    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(true);
+    expect(await handoffReadRule(fs.realpathSync(file), roots)).toMatchObject({ root: repo });
     // The agent home comes from a stubbed /etc/passwd (S5e r1 F7), never the host's file.
     const realRead = fs.readFileSync;
     const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: unknown[]) =>
@@ -603,14 +608,15 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
         : (realRead as (...a: unknown[]) => unknown)(target, ...rest)) as typeof fs.readFileSync);
     try {
     vi.stubEnv('PMUX_AGENT_USER', String(own));
-    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
+    // A file of the server's own uid: S10 refused it; the agent side reads it as the agents' user now.
+    expect(await handoffReadRule(fs.realpathSync(file), roots)).toMatchObject({ root: repo });
     // The server's home is denied. The roots are built while the agent user is one the stubbed passwd names: the seats
     // folder is in the agent home, and homes.ts fails closed on a user with no home.
     const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
     expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
     vi.stubEnv('PMUX_AGENT_USER', String(own + 4242));
-    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
-    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), { ...stat, uid: own + 4242 } as fs.Stats, roots)).toBe(true);
+    expect(await handoffReadRule(fs.realpathSync(file), roots)).toMatchObject({ root: repo });
+    expect(await handoffReadRule(path.join(os.homedir(), 'notes', 'h.md'), homeRoots)).toBeNull();
     expect(read).toHaveBeenCalledWith('/etc/passwd', 'utf-8');
     } finally {
       vi.unstubAllEnvs();

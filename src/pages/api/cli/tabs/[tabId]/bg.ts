@@ -5,6 +5,7 @@ import { getLivenessManager } from '@/lib/liveness-manager';
 import { jobFileRefusal } from '@/lib/job-file-policy';
 import type { IBackgroundJob } from '@/types/liveness';
 import { TAB_NOT_FOUND_BODY } from '@/lib/cli-error';
+import { failureCode } from '@/lib/transcript-source';
 
 const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -37,13 +38,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     }
     const stderrFile = body.stderrFile === undefined ? undefined : String(body.stderrFile);
     const exitCodeFile = body.exitCodeFile === undefined ? undefined : String(body.exitCodeFile);
-    for (const [name, file] of [['stderrFile', stderrFile], ['exitCodeFile', exitCodeFile]] as const) {
+    const jobFiles = [['stderrFile', stderrFile], ['exitCodeFile', exitCodeFile]] as const;
+    for (const [name, file] of jobFiles) {
       if (file !== undefined && !path.isAbsolute(file)) {
         return res.status(400).json({ error: `${name} must be an absolute path` });
-      }
-      const refusal = file === undefined ? null : await jobFileRefusal(file);
-      if (refusal) {
-        return res.status(400).json({ error: `${name} is not allowed: ${refusal}; got ${JSON.stringify(file)}`, code: 'path-not-allowed' });
       }
     }
 
@@ -64,6 +62,22 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       });
     }
     const host = (caller ?? target).tab.host ?? null;
+
+    // The job files are judged where the job runs (S5b2-2d part 7c-4): on this host, on the agents' user's real paths;
+    // on a remote host, on their normalized text, with no call here, as the remote read runs as the agent's own account.
+    for (const [name, file] of jobFiles) {
+      if (file === undefined) continue;
+      let refusal: string | null;
+      try {
+        refusal = await jobFileRefusal(file, undefined, host !== null);
+      } catch (err) {
+        // The agent side gave no real path: the check is not made, so the job is not registered.
+        return res.status(503).json({ error: 'read-failed', code: failureCode(err), [name]: file });
+      }
+      if (refusal) {
+        return res.status(400).json({ error: `${name} is not allowed: ${refusal}; got ${JSON.stringify(file)}`, code: 'path-not-allowed' });
+      }
+    }
 
     const job: IBackgroundJob = {
       workspaceId,
