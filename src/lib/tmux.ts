@@ -522,7 +522,14 @@ export const killSessionOnHost = async (host: string | null, name: string, opts:
 export const killSession = async (name: string, opts: IKillSessionOptions = {}): Promise<IReapResult | null> => {
   const host = await sessionHostOf(name);
   if (host) return killRemoteSession(host, name, opts);
-  const alive = await hasSession(name);
+  // An unknown presence throws (RemoteHostError): the close is refused and the tab kept, never read as gone.
+  let alive: boolean;
+  try {
+    alive = await hasSessionOrUnreachable(name);
+  } catch (err) {
+    if (err instanceof RemoteHostError) throw new RemoteHostError(err.host, `${err.message}; nothing was closed`, true);
+    throw err;
+  }
   if (!alive && !opts.tabId) return null;
 
   log.debug(`killSession start: ${name} (session ${alive ? 'alive' : 'gone'})`);
@@ -556,7 +563,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 5; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGTERM): ${name}`);
       return reap;
     }
@@ -580,7 +587,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 3; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGKILL): ${name}`);
       return reap;
     }
@@ -609,6 +616,11 @@ export const resolveExistingDir = async (preferred?: string): Promise<string> =>
   }
 };
 
+/**
+ * false: the session is absent, or its presence is unknown (an agent side or a host that did not answer). It is "not
+ * usable now", never proof of absence: a site that creates, revives, reaps or confirms a reap reads `sessionPresence` or
+ * `hasSessionOrUnreachable` (S5d r1 gate; tests/unit/lib/has-session-sites.test.ts lists the plain readers).
+ */
 export const hasSession = async (name: string): Promise<boolean> => {
   try {
     await runTmux(name, ['has-session', '-t', name]);
@@ -657,7 +669,8 @@ export const sessionPresence = async (name: string): Promise<TSessionPresence> =
 export const hasSessionOrUnreachable = async (name: string): Promise<boolean> => {
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
-    const host = (await sessionHostOf(name)) ?? 'unknown';
+    const host = await sessionHostOf(name);
+    if (!host) throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host`);
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';
@@ -822,6 +835,19 @@ export const assertRemoteHostsAnswer = async (sessionNames: readonly string[]): 
       await runSsh(host, 'true', { timeoutMs: CMD_TIMEOUT });
     } catch (err) {
       throw new RemoteHostError(host, `remote host ${host} did not answer over ssh (${describeRemoteFailure(err)}); nothing was closed`);
+    }
+  }
+};
+
+/**
+ * Every local session in `sessionNames` has a known presence (#152 r1 (4)): one unknown refuses the whole close before
+ * any kill, as `assertRemoteHostsAnswer` does for a remote host. Remote sessions are that function's.
+ */
+export const assertLocalSessionsKnown = async (sessionNames: readonly string[]): Promise<void> => {
+  for (const name of sessionNames) {
+    if (await sessionHostOf(name)) continue;
+    if ((await sessionPresence(name)) === 'unknown') {
+      throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host; nothing was closed`, true);
     }
   }
 };

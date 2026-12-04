@@ -103,6 +103,27 @@ describe.skipIf(!supported)('remote orphan scripts, run for real', { timeout: 30
     return found;
   };
 
+  /**
+   * The `claude` processes in a session's pane tree, read from /proc (cheap; the scan reads every process on the host).
+   * A child whose cmdline is its parent's is a fork not yet exec'd (a loop's `sleep`), not an agent: it is not counted.
+   */
+  const agentsUnder = async (session: string): Promise<number> => {
+    const { stdout } = await run('tmux', ['-L', sock, 'display-message', '-p', '-t', `=${session}:`, '#{pane_pid}']);
+    const read = (path: string) => { try { return fs.readFileSync(path, 'utf-8'); } catch { return ''; } };
+    let count = 0;
+    const walk = (pid: string, parentCmdline = '') => {
+      const cmdline = read(`/proc/${pid}/cmdline`);
+      if (cmdline.split('\0')[0] === 'claude' && cmdline !== parentCmdline) count += 1;
+      let tasks: string[] = [];
+      try { tasks = fs.readdirSync(`/proc/${pid}/task`); } catch { /* gone */ }
+      for (const task of tasks) {
+        for (const kid of read(`/proc/${pid}/task/${task}/children`).trim().split(/\s+/).filter(Boolean)) walk(kid, cmdline);
+      }
+    };
+    walk(stdout.trim());
+    return count;
+  };
+
   const start = async () => {
     await run('tmux', ['-L', sock, '-f', '/dev/null', 'new-session', '-d', '-s', ownedSession, '-x', '80', '-y', '24',
       `env PMUX_TAB_ID=${owned} PMUX_URL=${url} PMUX_TAB_TOKEN=${SECRET} bash -c '${AGENT_LOOP}'`]);
@@ -196,11 +217,15 @@ describe.skipIf(!supported)('remote orphan scripts, run for real', { timeout: 30
       fs.writeFileSync(pathMod.join(dir, 'pane.sh'),
         `bash -c 'exec -a claude bash ${dir}/parent.sh' &\nsleep 0.5\nbash -c 'exec -a claude bash ${dir}/loop.sh' &\nwait\n`);
       await run('tmux', ['-L', sock, '-f', '/dev/null', 'new-session', '-d', '-s', ownedSession, '-x', '80', '-y', '24', `bash ${dir}/pane.sh`]);
+      // Wait on /proc until all three agents run, then scan. One scan reads every process on the host and takes seconds
+      // under a loaded suite, so polling the scan from the start raced the pane's startup against the timeout. The scan
+      // is still asked again: a loop's fork not yet exec'd can be in its snapshot.
+      await vi.waitFor(async () => expect(await agentsUnder(ownedSession)).toBe(3), { timeout: 10_000, interval: 50 });
       let facts: IOrphanHostFacts | null = null;
       await vi.waitFor(async () => {
         facts = factsOf(await runScript(REMOTE_ORPHAN_SCAN_SCRIPT, [sock, url]));
         expect(facts.processes.filter((p) => p.agent && p.heldBy === ownedSession)).toHaveLength(3);
-      }, { timeout: 10_000, interval: 200 });
+      }, { timeout: 15_000, interval: 200 });
       const agents = facts!.processes.filter((p) => p.agent).sort((a, b) => b.ageMs - a.ageMs || a.pid - b.pid);
       const sub = agents.find((p) => p.agentAbove)!;
       const tops = agents.filter((p) => !p.agentAbove);

@@ -19,6 +19,7 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('@/lib/tmux', () => ({
   createSession: vi.fn(async () => {}),
+  assertLocalSessionsKnown: vi.fn(async () => {}),
   hasSession: vi.fn(async () => true),
   killSession: vi.fn(async () => {}),
   listSessions: vi.fn(async () => []),
