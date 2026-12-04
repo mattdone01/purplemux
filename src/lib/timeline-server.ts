@@ -333,7 +333,7 @@ const readInitEntries = async (
 ): Promise<IChunkReadResult> => {
   const parser = fw.streamParser;
   if (!parser) return readTailEntries(ioPath, maxEntries);
-  if (isNewWatcher) return parser.parseTail(maxEntries);
+  if (isNewWatcher) return parser.parseTail(maxEntries, ioPath);
   return fw.isCodex
     ? readTailCodexEntries(ioPath, maxEntries)
     : readTailGrokEntries(ioPath, maxEntries);

@@ -1252,18 +1252,19 @@ export class CodexParser {
     };
   }
 
-  async parseTail(maxEntries: number): Promise<IChunkReadResult> {
+  /** `ioPath`: the path the bytes are read through (a verified descriptor's, S10); it names this parser's file. */
+  async parseTail(maxEntries: number, ioPath: string = this.jsonlPath): Promise<IChunkReadResult> {
     const empty = emptyChunk();
     this.reset();
     try {
-      const stat = await fs.stat(this.jsonlPath);
+      const stat = await fs.stat(ioPath);
       const fileSize = stat.size;
       if (fileSize === 0) return empty;
 
       let chunkSize = CHUNK_SIZE;
       while (true) {
         const from = Math.max(0, fileSize - chunkSize);
-        const { content, validFrom } = await readChunk(this.jsonlPath, from, fileSize);
+        const { content, validFrom } = await readChunk(ioPath, from, fileSize);
         if (!content) {
           if (from === 0) return empty;
           chunkSize *= 2;

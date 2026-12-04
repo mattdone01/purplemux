@@ -435,7 +435,8 @@ export class GrokParser {
     return this.jsonlPath;
   }
 
-  async parseTail(maxEntries: number): Promise<IChunkReadResult> {
+  /** `ioPath`: the path the bytes are read through (a verified descriptor's, S10); it names this parser's file. */
+  async parseTail(maxEntries: number, ioPath: string = this.jsonlPath): Promise<IChunkReadResult> {
     this.reset();
     let bytes: Buffer;
     try {
@@ -443,7 +444,7 @@ export class GrokParser {
       // mid-record, and a cut inside a multi-byte character decodes to U+FFFD,
       // which re-encodes at 3 bytes. Measuring that decode overshoots the real
       // size, so the next incremental read would start past bytes it never saw.
-      bytes = await fs.readFile(this.jsonlPath);
+      bytes = await fs.readFile(ioPath);
     } catch {
       return emptyChunk();
     }
@@ -488,7 +489,7 @@ export class GrokParser {
       // the old content no longer describe it, so the parse restarts.
       if (size < this.lastOffset) {
         this.reset();
-        const tail = await this.parseTail(Number.MAX_SAFE_INTEGER);
+        const tail = await this.parseTail(Number.MAX_SAFE_INTEGER, ioPath);
         return { newEntries: tail.entries, newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
       }
       if (this.lastOffset >= size) {
