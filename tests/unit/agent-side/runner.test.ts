@@ -139,6 +139,14 @@ describe.skipIf(process.platform !== 'linux')('exec through the runner', () => {
     expect(logs.some(([e]) => e === 'runner-dropped')).toBe(false);
   });
 
+  it('text counts its bytes against maxBuffer, as execFile does; a cut character at the end reads U+FFFD (review r2 N2)', async () => {
+    const { server } = await ready();
+    // 4 characters of 3 bytes: 12 bytes, so maxBuffer 11 overflows, and the cut keeps 11 - 0 characters of the chunk.
+    await expect(exec(server, { file: 'printf', args: ['€€€€'], maxBuffer: 11 })).rejects.toMatchObject({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+    expect((await exec(server, { file: 'printf', args: ['€€€€'], maxBuffer: 12 })).stdout).toBe('€€€€');
+    expect((await exec(server, { file: 'printf', args: ['a\\342\\202'] })).stdout).toBe('a\uFFFD');
+  });
+
   it('carries output larger than a frame, in 64 KiB chunks, to the byte', async () => {
     const { server } = await ready();
     const { stdout } = await exec(server, { file: 'head', args: ['-c', String(3 * MB), '/dev/urandom'], maxBuffer: 4 * MB, encoding: 'buffer' });
