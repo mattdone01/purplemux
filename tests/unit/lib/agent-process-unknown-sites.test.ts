@@ -19,7 +19,7 @@ const READERS = [
  * too, so a reader that is renamed or passed on as a value is counted), and what the file does on unknown.
  */
 const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string }> = {
-  'src/lib/process-utils.ts': { names: { processState: 1, readChildPids: 1, readProcChildren: 2 }, onUnknown: 'readChildPids asks pgrep, then answers null' },
+  'src/lib/process-utils.ts': { names: { processState: 1, readChildPids: 1, readProcChildren: 2 }, onUnknown: 'readChildPids asks pgrep when the kernel list is unknown or partial (later_children_partial_read), then answers null' },
   'src/lib/agent-run-state.ts': {
     names: { agentRunState: 1, findAgentProcess: 2, paneProcesses: 1, processState: 2, readChildPids: 3 },
     onUnknown: 'complete is false, and the run state is unknown unless a process matched',
