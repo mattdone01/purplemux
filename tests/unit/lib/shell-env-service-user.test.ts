@@ -41,7 +41,7 @@ const EXTRA = { PMUX_TAB_ID: 'tab-A', PMUX_WORKSPACE_ID: 'ws-a' };
 const sentinelValues = Object.values(SENTINEL);
 
 /** The test's own copy of the backslash-free quoting: each `'` is `'"'"'`. */
-const plainQuote = (s: string): string => `'${s.replace(/'/g, `'"'"'`)}'`;
+const plainQuote = (s: string): string => `'${s.replace(/['\\]/g, (c) => (c === "'" ? `'"'"'` : `'\\\\'`))}'`;
 
 /**
  * A default shell that quotes as fish does (a backslash before `'` or `\` inside single quotes is an escape) and has
@@ -126,10 +126,10 @@ describe('a local pane\'s command in service-user mode', () => {
 describe('the service-user command, run as tmux runs it: through the default shell', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  const EXPECTED = 'args=-l home=/home/agent user=agent path=/usr/bin:/bin:/usr/sbin:/sbin term=xterm-256color '
-    + 'token=t-123 tab=tab-A odd=a\'b\\c"d tz=unset';
+  const expected = (odd: string): string => 'args=-l home=/home/agent user=agent path=/usr/bin:/bin:/usr/sbin:/sbin '
+    + `term=xterm-256color token=t-123 tab=tab-A odd=${odd} tz=unset`;
 
-  const runThrough = (defaultShell: (dir: string) => string) => {
+  const runThrough = (defaultShell: (dir: string) => string, odd = 'a\'b\\c"d') => {
     vi.stubEnv('PMUX_AGENT_USER', 'agent');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-env-'));
     try {
@@ -138,7 +138,7 @@ describe('the service-user command, run as tmux runs it: through the default she
       const envFile = path.join(dir, 'tab-env');
       fs.writeFileSync(envFile, 'PMUX_TAB_TOKEN=t-123\n');
       const tmuxSide: NodeJS.ProcessEnv = { HOME: '/home/agent', USER: 'agent', LOGNAME: 'agent', SHELL: shell, PATH: '/usr/bin:/bin', TZ: 'agent-tz', NODE_ENV: 'test' };
-      const command = buildShellLaunchCommand({ ...EXTRA, PMUX_ODD: 'a\'b\\c"d' }, envFile);
+      const command = buildShellLaunchCommand({ ...EXTRA, PMUX_ODD: odd }, envFile);
       const run = spawnSync(defaultShell(dir), ['-c', command], { env: tmuxSide, encoding: 'utf-8' });
       return { run, removed: !fs.existsSync(envFile) };
     } finally {
@@ -155,15 +155,30 @@ describe('the service-user command, run as tmux runs it: through the default she
   it('a POSIX default shell: the pane gets the tmux side\'s HOME and shell, the tab env from its file, and the file is removed', () => {
     const { run, removed } = runThrough(() => '/bin/sh');
     expect(run.stderr).toBe('');
-    expect(run.stdout.trim()).toBe(EXPECTED);
+    expect(run.stdout.trim()).toBe(expected('a\'b\\c"d'));
     expect(removed).toBe(true);
   });
 
   it('a default shell with no ${...} form and fish\'s quoting starts the same pane', () => {
     const { run, removed } = runThrough(fake);
     expect(run.stderr).toBe('');
-    expect(run.stdout.trim()).toBe(EXPECTED);
+    expect(run.stdout.trim()).toBe(expected('a\'b\\c"d'));
     expect(removed).toBe(true);
+  });
+
+  // #170 r2: a value's own backslash, at the end, before a quote, and doubled, reaches the pane as it is.
+  it.each([['a\\'], ['x\\\'y'], ['a\\\\b']])('the value %s reaches the pane unchanged through /bin/sh and the fish-like shell', (odd) => {
+    for (const shell of [() => '/bin/sh', fake]) {
+      const { run, removed } = runThrough(shell, odd);
+      expect(run.stderr).toBe('');
+      expect(run.stdout.trim()).toBe(expected(odd));
+      expect(removed).toBe(true);
+    }
+  });
+
+  it('a value with a newline is refused with a reason', () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    expect(() => buildShellLaunchCommand({ ...EXTRA, PMUX_ODD: 'a\nb' })).toThrow('holds a newline');
   });
 
   it('that fake shell refuses the command unwrapped: the wrap is what makes it parse', () => {

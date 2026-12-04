@@ -72,11 +72,14 @@ const REMOTE_INHERITED_KEYS = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'XDG_
 const TMUX_SIDE_SHELL = '"${SHELL:-/bin/sh}"';
 
 /**
- * A single-quoted word with no backslash: each `'` is written `'"'"'`. sh, bash, zsh, fish and csh read it as the
- * same word (fish reads a backslash before `'` or another backslash inside single quotes as an escape, so the
- * `'\\''` form is not safe there).
+ * A word that sh, bash, zsh, fish and csh read alike: single quotes, with each `'` written `'"'"'` and each backslash
+ * written outside the quotes as `'\\'` (fish reads `\'` and `\\` inside single quotes as escapes; an unquoted `\\` is
+ * one backslash in every one of them). A newline has no such form: it is refused (#170 r2).
  */
-const plainQuote = (s: string): string => `'${s.replace(/'/g, `'"'"'`)}'`;
+const plainQuote = (s: string): string => {
+  if (s.includes('\n')) throw new Error('a pane command value holds a newline, which no quoting reads alike in every shell');
+  return `'${s.replace(/['\\]/g, (c) => (c === "'" ? `'"'"'` : `'\\\\'`))}'`;
+};
 
 /**
  * A local pane's command in service-user mode (later_S8a4_notes item 2, consult-S8a4-2-pane-env.md ruling (a)
