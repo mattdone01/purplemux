@@ -114,10 +114,12 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     expect(skew(other.logs)).toEqual([]);
     expect(dropReason(other.logs)).toBe('stream 9 is not open');
     await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    // A process error frame counts too.
     const fresh = connect();
-    const late = execOne(fresh.connection, 1_000);
-    fresh.socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'newer', code: 'agent-third-code' } });
-    await expect(late).rejects.toMatchObject({ runnerCode: 'agent-third-code' });
+    const proc = fresh.connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    proc.onError(() => {});
+    fresh.socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    fresh.socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'agent-third-code' } });
     expect(skew(fresh.logs)).toEqual([['runner-unknown-code', { pid: 4242, runnerCode: 'agent-third-code' }]]);
   });
 
