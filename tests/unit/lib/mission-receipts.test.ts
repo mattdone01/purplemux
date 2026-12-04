@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RECEIPT_PLACEHOLDER,
   RECEIPT_STATES,
+  faceNow,
   isRedReceiptState,
   parseReceiptMode,
   pinFieldsRefusal,
@@ -13,6 +14,7 @@ import {
   receiptState,
   receiptStateAt,
   receiptTextRefusal,
+  receiptTime,
   type IReceiptLabelContext,
 } from '@/lib/mission-receipts';
 import type { IMissionAnswerReceipt } from '@/types/mission-control';
@@ -43,9 +45,32 @@ describe('mission receipts: the shared vectors (design §1, §5)', () => {
   });
 
   it('the server rule and the face rule agree on every known served state', () => {
-    for (const vector of vectors.filter((v) => (RECEIPT_STATES as readonly string[]).includes(v.receipt.state))) {
+    // `orphaned` is served, never computed from the stamps (design §8.2): the face keeps it until done or closed.
+    for (const vector of vectors.filter((v) => (RECEIPT_STATES as readonly string[]).includes(v.receipt.state) && v.receipt.state !== 'orphaned')) {
       expect(receiptState(vector.receipt, vector.now), vector.name).toBe(receiptStateAt(vector.receipt, vector.now));
     }
+  });
+
+  it('a served orphaned stays orphaned until done or closed, and turns nothing red', () => {
+    const orphaned = vectors.filter((v) => v.receipt.state === 'orphaned');
+    expect(orphaned.length).toBeGreaterThanOrEqual(3);
+    for (const vector of orphaned) {
+      const shown = receiptStateAt(vector.receipt, vector.now);
+      expect(shown, vector.name).toBe(vector.receipt.closedAs === null ? 'orphaned' : 'closed');
+      expect(isRedReceiptState(shown)).toBe(false);
+    }
+  });
+
+  it('a time on another AEDT day carries its date (R4 review r1, finding 3)', () => {
+    expect(receiptTime(Date.UTC(2026, 11, 3, 12, 50), Date.UTC(2026, 11, 3, 13, 30))).toBe('Thu 3 Dec 23:50 AEDT');
+    expect(receiptTime(Date.UTC(2026, 11, 3, 13, 50), Date.UTC(2026, 11, 3, 23, 0))).toBe('00:50 AEDT');
+  });
+
+  it('the face clock never runs behind the server read (R4 review r1, finding 4)', () => {
+    expect(faceNow(1_000, 5_000)).toBe(5_000);
+    expect(faceNow(9_000, 5_000)).toBe(9_000);
+    expect(faceNow(9_000, undefined)).toBe(9_000);
+    expect(faceNow(9_000, null)).toBe(9_000);
   });
 
   it('red is late and no-receiver only', () => {

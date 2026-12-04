@@ -314,6 +314,8 @@ export interface IMissionItemDetail {
   comments: IMissionComment[];
   workspaceName: string | null;
   readAt: number | null;
+  /** When the server read the item; the face's clock never runs behind it (mc-receipts R4 r1, finding 4). Absent from an older server. */
+  generatedAt?: number;
 }
 
 /** One item a workspace delete closes (mc-receipts design §8.2). */
@@ -428,7 +430,7 @@ export interface IMissionAnswerRequest {
 
 /** The served state of one answer's receipt (mc-receipts §1); first match wins, computed by `mission-receipts.ts`. */
 export type TMissionReceiptState =
-  | 'done' | 'closed' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
+  | 'done' | 'closed' | 'orphaned' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
 
 /** How an answer was first received: a pull-read of `mission answers` by its receiver, or an ack. */
 export type TMissionReceivedVia = 'read' | 'ack';

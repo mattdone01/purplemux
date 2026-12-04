@@ -20,7 +20,7 @@ import {
   yourAnswersSections,
 } from '@/components/features/mission-control/receipt-faces-model';
 import type { IDeleteCloses, IYourAnswer } from '@/components/features/mission-control/receipt-faces-model';
-import { isRedReceiptState, receiptLabel } from '@/lib/mission-receipts';
+import { faceNow, isRedReceiptState, receiptLabel } from '@/lib/mission-receipts';
 import type { IReceiptLabel, IReceiptLabelContext, TReceiptTone } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
 import type { IMissionAnswerReceipt, IMissionSnapshot } from '@/types/mission-control';
@@ -39,16 +39,19 @@ export const nextClockReadAt = (receipts: readonly IMissionAnswerReceipt[], now:
 
 /**
  * The face's clock (design §5): `waiting` turns `late` at answeredAt + 120 s between polls. The face reads the clock
- * again at the next turn of [receipts], and at least once a minute while any answer shows.
+ * again at the next turn of [receipts], and at least once a minute while any answer shows. It never runs behind
+ * [serverAt], the read's `generatedAt` (R4 review r1, finding 4): a browser clock that runs slow never hides a served red.
  */
-export const useReceiptNow = (receipts: readonly IMissionAnswerReceipt[]): number => {
-  const [now, setNow] = useState(() => Date.now());
+export const useReceiptNow = (receipts: readonly IMissionAnswerReceipt[], serverAt?: number | null): number => {
+  const [deviceNow, setNow] = useState(() => Date.now());
+  const now = faceNow(deviceNow, serverAt);
   const at = receipts.length === 0 ? null : nextClockReadAt(receipts, now);
   useEffect(() => {
     if (at === null) return undefined;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, at - Date.now()));
+    // `at` is on the face's clock, which may run ahead of the device's by the server's lead: wait out that gap too.
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, at - now));
     return () => clearTimeout(timer);
-  }, [at]);
+  }, [at, now]);
   return now;
 };
 
@@ -111,11 +114,13 @@ export const ReceiptStampPanel = ({
 /** The item page's answers: one clock for all of them, so a waiting answer turns late on the open page. */
 export const ReceiptClock = ({
   receipts,
+  serverAt,
   children,
 }: {
   receipts: readonly IMissionAnswerReceipt[];
+  serverAt?: number;
   children: (now: number) => ReactNode;
-}) => <>{children(useReceiptNow(receipts))}</>;
+}) => <>{children(useReceiptNow(receipts, serverAt))}</>;
 
 const YourAnswerRow = ({ entry, workspaceName, now }: { entry: IYourAnswer; workspaceName: string; now: number }) => {
   const label = yourAnswerLabel(entry, { workspaceName, resolution: entry.item.resolution }, now);
@@ -147,7 +152,7 @@ const SubHeading = ({ title, count, id }: { title: string; count: string; id: st
  */
 export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
   const entries = yourAnswers(snapshot);
-  const now = useReceiptNow(entries.flatMap((entry) => (entry.receipt ? [entry.receipt] : [])));
+  const now = useReceiptNow(entries.flatMap((entry) => (entry.receipt ? [entry.receipt] : [])), snapshot.generatedAt);
   if (entries.length === 0) return null;
   const sections = yourAnswersSections(entries, now);
   const name = (workspaceId: string) => snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;

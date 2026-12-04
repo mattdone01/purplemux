@@ -422,7 +422,7 @@
         "resolution": null
       },
       "state": "received",
-      "label": "Received 10:00 AEDT by Orchestrator (tab-orch) · no receipt yet",
+      "label": "Received Thu 3 Dec 10:00 AEDT by Orchestrator (tab-orch) · no receipt yet",
       "tone": "green"
     },
     {
@@ -1208,6 +1208,348 @@
       "state": "received",
       "label": "Received 09:40 AEDT by a tab not recorded",
       "tone": "green"
+    },
+    {
+      "name": "received: yesterday reads its date and time",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796280900000,
+        "deliveredAt": 1796280900000,
+        "receivedAt": 1796281200000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796281200000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [
+          {
+            "text": "Merging after CI",
+            "at": 1796281200000,
+            "tabId": "tab-orch"
+          }
+        ],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received Thu 3 Dec 18:00 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "received: today reads the time only",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796331300000,
+        "deliveredAt": 1796331300000,
+        "receivedAt": 1796331600000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796331600000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [
+          {
+            "text": "Merging after CI",
+            "at": 1796331600000,
+            "tabId": "tab-orch"
+          }
+        ],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Received 08:00 AEDT by Orchestrator (tab-orch)",
+      "tone": "green"
+    },
+    {
+      "name": "received: 23:50 AEDT yesterday is another AEDT day, though the same UTC day",
+      "now": 1796304600000,
+      "receipt": {
+        "state": "received",
+        "answeredAt": 1796302140000,
+        "deliveredAt": 1796302140000,
+        "receivedAt": 1796302200000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "read",
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "received",
+      "label": "Read Thu 3 Dec 23:50 AEDT by Orchestrator (tab-orch) · no receipt yet",
+      "tone": "green"
+    },
+    {
+      "name": "done: resolved yesterday reads its date",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "done",
+        "answeredAt": 1796248800000,
+        "deliveredAt": 1796248800000,
+        "receivedAt": 1796249100000,
+        "receivedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receivedVia": "ack",
+        "acknowledgedAt": 1796249100000,
+        "acknowledgedBy": {
+          "tabId": "tab-orch",
+          "tabName": "Orchestrator",
+          "identity": "launch"
+        },
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796283000000,
+        "closedAs": "resolved",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Shipped"
+      },
+      "state": "done",
+      "label": "Done Thu 3 Dec 18:30 AEDT: Shipped",
+      "tone": "green"
+    },
+    {
+      "name": "late: the alarm ran yesterday and reads its date",
+      "now": 1796304600000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796299200000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "alarm",
+            "at": 1796299500000,
+            "outcome": "delivered:push-1",
+            "reason": null,
+            "targetTabId": null
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 90 min · you were alerted Thu 3 Dec 23:05 AEDT",
+      "tone": "red"
+    },
+    {
+      "name": "orphaned: no step attached claims nothing about the Owner desk",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": []
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: the Owner desk line ran today",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "w:ws-pay:orphaned",
+            "at": 1796335200000,
+            "outcome": "queued:i-1",
+            "reason": null,
+            "targetTabId": "tab-owner"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted; the Owner desk was told 09:00 AEDT",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: a skipped Owner desk step is not a claim",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "w:ws-pay:orphaned",
+            "at": 1796335200000,
+            "outcome": "skipped:owner-chat-unheld",
+            "reason": null,
+            "targetTabId": null
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: a close wins over a served orphaned",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796337000000,
+        "closedAs": "workspace-deleted",
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "w:ws-pay:orphaned",
+            "at": 1796335200000,
+            "outcome": "skipped:owner-chat-unheld",
+            "reason": null,
+            "targetTabId": null
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "closed",
+      "label": "Closed: workspace Payments deleted Fri 4 Dec",
+      "tone": "neutral"
     }
   ]
 }

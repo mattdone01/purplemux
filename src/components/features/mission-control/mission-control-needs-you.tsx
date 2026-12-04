@@ -155,7 +155,7 @@ export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
   const name = (workspaceId: string) => snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;
   // A row carries its answer's state chip (design §5); an item with no answer, or a server with no receipt, has none.
   const answerOf = (item: IMissionAttentionItem) => snapshot.answers.find((answer) => answer.id === item.answerId) ?? null;
-  const now = useReceiptNow(recent.flatMap((item) => answerOf(item)?.receipt ?? []));
+  const now = useReceiptNow(recent.flatMap((item) => answerOf(item)?.receipt ?? []), snapshot.generatedAt);
   return (
     <div className="min-w-0 space-y-3" data-recent-section>
       <SectionHeading title="Recent" count={recent.length} description="The last answered, resolved or cancelled items. Open one to read or add to its thread." />

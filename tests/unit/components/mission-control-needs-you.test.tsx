@@ -150,7 +150,9 @@ describe('Needs you on the Mission Control answers view', () => {
     // ADR-0051 §7: an answered item is no card to answer; it shows once, under Recent.
     expect(html).not.toContain('data-mission-item="answered"');
     expect(html).toContain('data-recent-item="answered"');
-    expect(html.split('Already answered')).toHaveLength(2);
+    // Once in Recent and once in "Your answers" (mc-receipts R3: an answered item is the owner's answer until done).
+    expect(html.split('Already answered')).toHaveLength(3);
+    expect(html).toContain('data-your-answer="answered"');
     const order = ['Acme-ledger oldest question', 'Pay older question', 'Pay newer question'].map((title) => html.indexOf(title));
     expect(order.every((position) => position > -1)).toBe(true);
     expect(order).toEqual([...order].sort((left, right) => left - right));

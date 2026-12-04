@@ -311,7 +311,7 @@ export const MissionItemView = ({
     }
     return <div className="space-y-3" data-item-page={itemId}>{back}{body}</div>;
   }
-  const { item, answers, comments, workspaceName } = state.data;
+  const { item, answers, comments, workspaceName, generatedAt } = state.data;
   return (
     <article className="min-w-0 space-y-5" data-item-page={itemId}>
       {back}
@@ -336,7 +336,7 @@ export const MissionItemView = ({
           {answers.length === 0 ? (
             <p className="text-sm text-muted-foreground" data-no-answer>Not answered{item.state === 'cancelled' ? '; the agent cancelled the question' : ''}.</p>
           ) : (
-            <ReceiptClock receipts={answers.flatMap((answer) => answer.receipt ?? [])}>
+            <ReceiptClock receipts={answers.flatMap((answer) => answer.receipt ?? [])} serverAt={generatedAt}>
               {(now) => answers.map((answer) => (
                 <div key={answer.id} className="space-y-2 rounded-lg border p-3" data-answer={answer.id}>
                   <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">

@@ -2471,7 +2471,8 @@ GET /api/cli/mission-control?workspaceId=WS
   "path" is the file on the server host. This read is never slimmed: it holds every item.
   It writes nothing: reading the snapshot never stamps an answer received (mc-receipts).
   Each answer carries "receipt" (mc-receipts §1), its stamps at generatedAt:
-  { "state": "waiting" | "late" | "no-receiver" | "received" | "overdue" | "pinned" | "pin-ended" | "done" | "closed",
+  { "state": "waiting" | "late" | "no-receiver" | "received" | "overdue" | "pinned" | "pin-ended" | "done" | "closed"
+      | "orphaned" (served only: its workspace is gone, design §8.2),
     "answeredAt", "deliveredAt", "receivedAt", "receivedBy": { "tabId", "tabName", "identity" } | null,
     "receivedVia": "read" | "ack" | null, "acknowledgedAt", "acknowledgedBy": {...} | null,
     "receipts": [{ "text", "at", "tabId" }], "pin": { "until", "tool", "reason", "at", "tabId", "unpinnedAt" } | null,

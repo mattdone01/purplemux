@@ -379,3 +379,26 @@ describe('the workspace delete dialog names what the delete closes (design §8.2
     expect(named).toContain('Hold it (answer, not done)');
   });
 });
+
+describe('a browser clock behind the server never hides a served red (R4 review r1, finding 4)', () => {
+  const late = receipt({ state: 'late', answeredAt: NOW - 10 * MIN });
+
+  it('"Your answers" reads the snapshot time as its floor', () => {
+    vi.setSystemTime(NOW - 10 * MIN);
+    const html = render(<YourAnswersSection snapshot={snapshotOf([['late', late]], { generatedAt: NOW })} />);
+    expect(text(html)).toContain('Not received after 10 min');
+    expect(html).toContain('data-receipt-red="true"');
+  });
+
+  it('the item page reads the item read time as its floor; an older server with no time uses the browser clock', () => {
+    vi.setSystemTime(NOW - 10 * MIN);
+    const data: IMissionItemDetail = {
+      schemaVersion: 1, item: item('item-a'), answers: [answer('item-a', late)], deliveries: [], comments: [], workspaceName: 'Payments', readAt: null,
+    };
+    const floored = render(<MissionItemView itemId="item-a" state={{ kind: 'data', data: { ...data, generatedAt: NOW }, refreshError: null }}
+      composer={null} onRetry={() => {}} />);
+    expect(floored).toContain('data-receipt-red="true"');
+    const older = text(render(<MissionItemView itemId="item-a" state={{ kind: 'data', data, refreshError: null }} composer={null} onRetry={() => {}} />));
+    expect(older).toContain('Sent · waiting for receipt');
+  });
+});
