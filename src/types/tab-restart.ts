@@ -11,6 +11,8 @@ export type TRestartResumeSkipped = 'clear' | 'no-session' | 'remote' | 'cwd-los
 export interface IRestartReaped {
   killed: number;
   survivors: number;
+  /** The reap could not read a list it needed (later_reap_protected_set): not every process is known to be gone. */
+  unread?: 'protected-set' | 'targets';
 }
 
 export interface IRestartTabAnswer {

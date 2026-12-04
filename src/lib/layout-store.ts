@@ -536,7 +536,9 @@ const requireAbandonedRuntime = async (sessionName: string, reap: IReapResult | 
   // A remote reap ran the same marker scan on its Linux host (ADR-0022 §9). Its own has-session after
   // the kill is tmux's word that the session is gone; otherwise tmux is asked again.
   const confirmedGone = reap?.reaper === 'remote' && reap.sessionGone === true;
-  if (!reap || (reap.reaper !== 'linux' && reap.reaper !== 'remote') || reap.survivors.length
+  // A reap whose list could not be read, or a target it cannot read, killed not known all (later_reap_protected_set,
+  // #212 r1 (1)): a busy tab is kept, as a restart is not confirmed.
+  if (!reap || (reap.reaper !== 'linux' && reap.reaper !== 'remote') || reap.survivors.length || reap.unread || reap.unknown.length
     || (!confirmedGone && (await observeSessionStrict(sessionName)).state !== 'absent')) {
     throw new Error('Pending work retained: process reap or session absence is unconfirmed');
   }

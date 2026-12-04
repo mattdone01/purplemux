@@ -74,11 +74,26 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, default: { ...actual, execFile }, execFile };
 });
 // This host's /proc never answers for a test pane: a local pane's descendants come from pgrep, which the
-// child_process mock above answers (and can hold).
-vi.mock('@/lib/process-utils', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/process-utils')>()),
-  readProcChildren: async () => null,
-}));
+// child_process mock above answers (and can hold). The walk reads children through readChildPids (#212), whose own
+// /proc read this mock cannot reach, so readChildPids is the pgrep half of the real one: exit 1 with no stderr is none.
+vi.mock('@/lib/process-utils', async (importOriginal) => {
+  const { execFile } = await import('child_process');
+  const { promisify } = await import('util');
+  const pgrep = promisify(execFile) as unknown as (cmd: string, args: string[], opts: object) => Promise<{ stdout: string }>;
+  return {
+    ...(await importOriginal<typeof import('@/lib/process-utils')>()),
+    readProcChildren: async () => null,
+    readChildPids: async (pid: number): Promise<number[] | null> => {
+      try {
+        const { stdout } = await pgrep('pgrep', ['-P', String(pid)], {});
+        return stdout.trim().split('\n').map((line) => parseInt(line, 10)).filter((n) => !Number.isNaN(n));
+      } catch (err) {
+        const e = err as { code?: unknown; killed?: boolean; stderr?: string };
+        return e.code === 1 && !e.killed && !(e.stderr ?? '').trim() ? [] : null;
+      }
+    },
+  };
+});
 vi.mock('os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('os')>();
   return { ...actual, default: { ...actual, hostname: () => 'control-host' }, hostname: () => 'control-host' };
