@@ -306,6 +306,14 @@ export const pushRemotePrompt = async (host: string, workspaceId: string, prompt
  * own tab token: never the workspace token, never a claude or grok home. The kit's `callback-url` gets the same URL,
  * for the hook of every tab on the host.
  */
+/**
+ * What a create tells its caller: `cwdFallback` when a remote host lacked the cwd and the pane started in HOME
+ * (a revival, ADR-0052). A local create resolves the cwd before it starts, so it is always false.
+ */
+export interface ICreatedSession {
+  cwdFallback: boolean;
+}
+
 const createRemoteSession = async (
   host: string,
   name: string,
@@ -315,7 +323,7 @@ const createRemoteSession = async (
   identity: ITabIdentity | undefined,
   trustCwd: string | undefined,
   revival: boolean,
-): Promise<void> => {
+): Promise<ICreatedSession> => {
   const env: Record<string, string> = {};
   let tabEnv: { tabId: string; content: string } | undefined;
   let callbackUrl: string | undefined;
@@ -352,10 +360,12 @@ const createRemoteSession = async (
     // A fresh create of a named cwd refuses a cwd the host lacks; a revival keeps the HOME fallback (review r4).
     cwdMissing: trust?.named && !revival ? 'refuse' : 'home',
   });
+  let cwdFallback = false;
   try {
     const { stderr } = await runSsh(host, 'sh -s', { timeoutMs: CMD_TIMEOUT * 2, input: script });
     const fallback = stderr.split('\n').find((line) => line.startsWith('pmux: cwd ') && line.endsWith(REMOTE_CWD_FALLBACK_NOTE));
     if (fallback) log.warn(`remote ${revival ? 'revival' : 'create'} of ${name} on ${host}: ${fallback.slice('pmux: '.length)}`);
+    cwdFallback = fallback !== undefined;
   } catch (err) {
     // The guard runs before any file is written: a name that exists leaves everything as it was.
     if ((err as { code?: unknown }).code === REMOTE_SESSION_EXISTS_EXIT) {
@@ -377,6 +387,7 @@ const createRemoteSession = async (
     throw new Error(`remote session ${name} on ${host} was not created (${describeRemoteFailure(err)})`);
   }
   log.debug(`remote tmux session created: ${name} on ${host} (cols: ${cols}, rows: ${rows})`);
+  return { cwdFallback };
 };
 
 /** True when the local tmux server has this session; false when it has not or does not answer. */
@@ -394,7 +405,7 @@ export const createSession = async (
    * (a revival keeps the HOME fallback for a cwd the host lost); ignored for a local session.
    */
   opts?: { trustCwd?: string; revival?: boolean },
-): Promise<void> => {
+): Promise<ICreatedSession> => {
   const host = await sessionHostOf(name);
   if (host) return createRemoteSession(host, name, cols, rows, cwd, identity, opts?.trustCwd, !!opts?.revival);
   // tmux 서버 global env cache를 우회하기 위해 `env -i $SHELL -l`을 명령으로 직접 넘긴다.
@@ -431,6 +442,7 @@ export const createSession = async (
   }
   await applyConfig();
   log.debug(`tmux session created: ${name} (cols: ${cols}, rows: ${rows})`);
+  return { cwdFallback: false };
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -909,6 +921,22 @@ export const getPaneCurrentCommand = async (
     const { stdout } = await runTmux(sessionName, ['list-panes', '-t', sessionName, '-F', '#{pane_current_command}']);
     return stdout.trim() || null;
   } catch {
+    return null;
+  }
+};
+
+/**
+ * A remote pane's foreground command for a decision to type (ADR-0052): an ssh that failed or timed out throws
+ * `RemoteHostError`, so the host is retried; never a null that reads as "not a shell". Any other failure (the session
+ * went) is null.
+ */
+export const remotePaneCommand = async (sessionName: string): Promise<string | null> => {
+  const host = await sessionHostOf(sessionName);
+  try {
+    const { stdout } = await runTmux(sessionName, ['list-panes', '-t', sessionName, '-F', '#{pane_current_command}']);
+    return stdout.trim() || null;
+  } catch (err) {
+    if (host && isSshFailure(err)) throw new RemoteHostError(host, `remote host ${host} did not answer (${describeRemoteFailure(err)})`);
     return null;
   }
 };
