@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { argPath, executableRoots, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation } from '../setup/home-guard';
+import { argPath, executableRoots, homeGuardFailure, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation } from '../setup/home-guard';
 import { HOME_ROOT_ENV, REAL_HOME_ENV, SCRUBBED_ENV } from '../setup/isolated-home';
 
 // later_test_home_isolation: the guard that refuses, in every test worker, an fs call on a path under the real home.
@@ -128,6 +128,18 @@ describe('homeGuardTest', () => {
     expect(refused(path.join(home, '.nvm', 'node', 'bin', 'npx'), false)).toBe(false);
     expect(refused(path.join(home, '.nvm', 'node', 'bin', 'npx'), true)).toBe(true);
     expect(refused(path.join(home, '.purplemux', 'port'), false)).toBe(true);
+  });
+});
+
+describe('homeGuardFailure', () => {
+  it('passes no refusal, and names the count, the home and the first five distinct calls of any other', () => {
+    expect(homeGuardFailure([], '/home/ann', 'this test')).toBeNull();
+    const found = [1, 2, 3, 4, 5, 6, 6].map((n) => ({ call: 'readFileSync', path: `/home/ann/.purplemux/f${n}` }));
+    const failure = homeGuardFailure(found, '/home/ann', 'this test');
+    expect(failure).toMatch(/^this test called fs 7 time\(s\) on a path under the real home \/home\/ann\. The guard refused each call\./);
+    expect(failure).toContain('First: fs.readFileSync /home/ann/.purplemux/f1; ');
+    expect(failure).toContain('/f5');
+    expect(failure).not.toContain('/f6');
   });
 });
 

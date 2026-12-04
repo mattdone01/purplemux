@@ -114,6 +114,14 @@ export const recordHomeGuardViolation = (violation: IHomeGuardViolation): void =
 /** The refusals recorded since the last take, cleared. A test of the guard itself takes its own refusals. */
 export const takeHomeGuardViolations = (): IHomeGuardViolation[] => (g.__pmuxHomeGuardViolations ?? []).splice(0);
 
+/** The failure for `found` refusals by `who` (a test, or a file outside its tests), or null when there were none. */
+export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHome: string, who: string): string | null => {
+  if (found.length === 0) return null;
+  const shown = [...new Set(found.map((v) => `fs.${v.call} ${v.path}`))].slice(0, 5).join('; ');
+  return `${who} called fs ${found.length} time(s) on a path under the real home ${realHome}. The guard refused each call. `
+    + `Use the worker's temporary HOME, os.tmpdir() or a mock. First: ${shown}`;
+};
+
 type TFn = (...args: unknown[]) => unknown;
 type TTarget = Record<string, unknown>;
 
