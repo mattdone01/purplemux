@@ -445,6 +445,18 @@ describe.skipIf(process.platform !== 'linux')('the runner counts write bytes for
     expect(server.side.live).toBe(second);
   }, 60_000);
 
+  it('a refused write that ends with its session frees nothing: it was never counted (#164 r2)', async () => {
+    const pair = await socketPair();
+    const uploadBudget = { held: MAX_UPLOAD_BYTES_IN_FLIGHT };
+    const done = runRunnerSession(pair.runnerEnd, { log: () => {}, side: LOCAL_AGENT_SIDE, uploadBudget });
+    pair.serverEnd.write(encodeFrame({ t: 'req', id: 1, op: 'file', call: 'write', path: '/home/agent/refused', size: 2 }));
+    pair.serverEnd.write(encodeFrame({ t: 'win', id: 1, b64: Buffer.from('a').toString('base64') }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    pair.serverEnd.destroy();
+    await done;
+    expect(uploadBudget.held).toBe(MAX_UPLOAD_BYTES_IN_FLIGHT);
+  });
+
   it('a session that ends before a write\'s chunks all came frees that write\'s bytes', async () => {
     const pair = await socketPair();
     const uploadBudget = { held: 0 };
