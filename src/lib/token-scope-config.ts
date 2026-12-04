@@ -162,6 +162,20 @@ export const noteAdminTokenUse = (measured: string, now: number = Date.now()): v
   else if (use.report) log.info(`admin token used: ${measured}, ${use.report.count} more in ${use.report.seconds} s`);
 };
 
+/**
+ * Count one service-token call: the first (name, call) logs a line, then one line a minute with the count. A refused
+ * call (`routeId` null) is a warning on its own key, with `detail` naming the token's routes. Counted in every mode:
+ * the service log is not part of the token-file gate.
+ */
+export const noteServiceUse = (name: string, measured: string, routeId: string | null, detail: string, now: number = Date.now()): void => {
+  const refused = routeId === null;
+  const use = countUse(`svc ${name} ${refused ? 'refused ' : ''}${measured}`, now);
+  const what = refused ? `refused ${measured}; ${detail}` : `${measured} (${routeId})`;
+  const write = refused ? log.warn.bind(log) : log.info.bind(log);
+  if (use.first) write(`service ${name}: ${what}`);
+  else if (use.report) write(`service ${name}: ${what}, ${use.report.count} more in ${use.report.seconds} s`);
+};
+
 export const tokenFileRefusalText = (kind: 'admin' | 'workspace', measured: string): string =>
   `${TOKEN_FILE_MODE_KEY} is block: a ${kind} token read from a file is refused for ${measured}; `
   + 'run inside a purplemux tab (PMUX_TAB_TOKEN), or pass a service token (--token-file)';

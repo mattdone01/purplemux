@@ -8,7 +8,7 @@ const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 /**
  * GET `[?day=YYYY-MM-DD]` — this workspace's Claude transcripts in the spend index, with their buckets (of that UTC day
  * only, when given), keyed by transcript path (token scoping, S6c: in place of a read of the index file). Read scope on
- * the workspace. 503 `spend-index-unavailable` while the index is not loaded: absent, never an empty reading.
+ * the workspace; a service token only on a workspace named at issue. 503 `spend-index-unavailable` while the index is not loaded: absent, never an empty reading.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -17,7 +17,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
-  if (!(await authorizeWorkspace(req, res, workspaceId))) return;
+  if (!(await authorizeWorkspace(req, res, workspaceId, { bound: true }))) return;
   const day = typeof req.query.day === 'string' && req.query.day ? req.query.day : null;
   if (day !== null && !DAY_RE.test(day)) return res.status(400).json({ error: 'day must be YYYY-MM-DD', code: 'invalid-request' });
   if (!(await workspaceExists(workspaceId))) return res.status(404).json({ error: 'Workspace not found', code: 'not-found' });

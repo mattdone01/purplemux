@@ -5,7 +5,8 @@
 # can see at a terminal what each agent is actually doing without opening the UI.
 #
 # Usage:
-#   pmux-board.sh [-w WS_ID]        one shot (all workspaces if -w omitted)
+#   pmux-board.sh [-w WS_ID]        one shot; without -w, every workspace the token reads (a tab or
+#                                   workspace token: its own workspace; the host token file: all of them)
 #   watch -n 5 pmux-board.sh -w WS  live board
 # Requires: jq, curl, a running purplemux.
 #

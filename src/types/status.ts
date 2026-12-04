@@ -248,6 +248,8 @@ export interface IWorkspaceStandup {
   blockers: IStandupBlocker[];
   needsHuman: boolean;
   next: string[];
+  /** Set by the server when a service token reported it: `svc:<name>`. Absent on a tab's own report. */
+  reportedBy?: string;
 }
 
 export interface IStandupUpdateMessage {

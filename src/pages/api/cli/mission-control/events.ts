@@ -28,11 +28,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     if (!caller) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
     const { scope } = caller;
     const body = req.body as { events?: unknown } | null;
-    // The sign-in keeper's one narrow write (S6c): only its own sign-in item events, only in its bound workspace.
+    // The sign-in keeper's one narrow write (S6c): only its own sign-in item events, only in a workspace named at issue.
     // `resolveCliScope` already held the token to its routes, so a service caller here holds `sign-in-events`.
     if (scope.type === 'service') {
-      if (scope.workspaceId !== workspaceId) {
-        throw new MissionControlError(403, 'forbidden', `service ${scope.name} writes only the events of ${scope.workspaceId ?? 'no workspace'}`);
+      if (!scope.workspaces.includes(workspaceId)) {
+        throw new MissionControlError(403, 'forbidden', `service ${scope.name} writes only the events of ${scope.workspaces.join(', ') || 'no workspace'}`);
       }
       const verdict = checkSignInBatch(body?.events, workspaceId);
       if (!verdict.ok) {

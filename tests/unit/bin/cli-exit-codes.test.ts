@@ -600,10 +600,10 @@ describe('the S6c reads', () => {
     expect(absent.stdout).toBe('');
   });
 
-  it('sends --workspace on a service token issue', async () => {
-    reply = json(200, { token: 'pmsv_v2-devpush_' + '0'.repeat(64), record: { name: 'v2-devpush', routes: ['answer-record'], workspaceId: 'ws-a' } });
-    expect((await cli(['service-token', 'issue', 'v2-devpush', '--routes', 'answer-record', '--workspace', 'ws-a'])).code).toBe(0);
-    expect(requests.at(-1)?.body).toMatchObject({ name: 'v2-devpush', routes: ['answer-record'], workspaceId: 'ws-a' });
+  it('sends --workspaces on a service token issue that holds a bound read', async () => {
+    reply = json(200, { token: 'pmsv_v2-devpush_' + '0'.repeat(64), record: { name: 'v2-devpush', routes: ['answer-record'], workspaces: ['ws-a'] } });
+    expect((await cli(['service-token', 'issue', 'v2-devpush', '--routes', 'answer-record', '--workspaces', 'ws-a'])).code).toBe(0);
+    expect(requests.at(-1)?.body).toMatchObject({ name: 'v2-devpush', routes: ['answer-record'], workspaces: ['ws-a'] });
   });
 });
 

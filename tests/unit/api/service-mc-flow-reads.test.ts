@@ -113,25 +113,28 @@ describe('the S6c reads', () => {
   });
 
   describe('issue', () => {
-    it('refuses a workspace-bound route without --workspace, and a malformed workspace', () => {
+    it('refuses a workspace-bound route without --workspaces, and a malformed workspace', () => {
       expect(() => issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin' }))
-        .toThrow(/answer-record reads one workspace's own records: bind the token to it/);
-      expect(() => issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaceId: 'tab-a' }))
-        .toThrow(/is not a workspace id/);
-      const { record } = issue({ name: 'v2-devpush', routes: ['answer-record', 'leases'], createdBy: 'admin', workspaceId: 'ws-a' });
-      expect(record.workspaceId).toBe('ws-a');
+        .toThrow('answer-record needs --workspaces ws-a,ws-b: the workspaces it reaches');
+      expect(() => issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws a'] }))
+        .toThrow(/is not 1\.\.64 of/);
+      const { record } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws-a'] });
+      expect(record.workspaces).toEqual(['ws-a']);
     });
 
-    it('keeps the binding across a restart, and drops a stored entry that holds a bound route with no binding', async () => {
-      issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaceId: 'ws-a' });
+    it('keeps the list across a restart; a stored entry with a bound route and no list reaches no workspace', async () => {
+      issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws-a'] });
       const file = path.join(mockHome.value, '.purplemux', 'service-tokens.json');
       const stored = JSON.parse(await fs.readFile(file, 'utf-8'));
       stored.forged = { ...stored['v2-devpush'], name: 'forged' };
-      delete stored.forged.workspaceId;
+      delete stored.forged.workspaces;
       await fs.writeFile(file, JSON.stringify(stored));
       delete (globalThis as Record<string, unknown>).__ptServiceTokens;
-      const { listServiceTokens } = await import('@/lib/service-token');
-      expect(listServiceTokens().map((t) => [t.name, t.workspaceId])).toEqual([['v2-devpush', 'ws-a']]);
+      const { listServiceTokens, serviceReachesWorkspace } = await import('@/lib/service-token');
+      const listed = Object.fromEntries(listServiceTokens().map((t) => [t.name, t]));
+      expect(listed['v2-devpush'].workspaces).toEqual(['ws-a']);
+      expect(serviceReachesWorkspace(listed['v2-devpush'], 'ws-a')).toBe(true);
+      expect(serviceReachesWorkspace(listed.forged, 'ws-a')).toBe(false);
     });
   });
 
@@ -140,7 +143,7 @@ describe('the S6c reads', () => {
     const url = (id: string) => `/api/cli/mission-control/answers/${id}/record`;
 
     it('serves a token bound to the answer\'s workspace the record, without the free text', async () => {
-      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws-a'] });
       const got = await call(await route(), url('ans-a'), token, { answerId: 'ans-a' });
       expect(got).toMatchObject({ status: 200 });
       expect(got.body).toEqual({
@@ -154,7 +157,7 @@ describe('the S6c reads', () => {
     });
 
     it('refuses another workspace\'s answer, and answers 404 for an unknown one', async () => {
-      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws-a'] });
       expect((await call(await route(), url('ans-b'), token, { answerId: 'ans-b' })).status).toBe(403);
       expect(await call(await route(), url('nope'), token, { answerId: 'nope' })).toMatchObject({ status: 404, body: { code: 'not-found' } });
     });
@@ -178,7 +181,7 @@ describe('the S6c reads', () => {
       db.prepare(`INSERT INTO mission_auto_answers (answer_id, item_id, workspace_id, rule, rule_version, applied_option_id, at, note)
         VALUES ('ans-a', 'item-a', 'ws-a', 'r', 1, 'yes', 7, '')`).run();
       db.close();
-      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-devpush', routes: ['answer-record'], createdBy: 'admin', workspaces: ['ws-a'] });
       expect((await call(await route(), url('ans-a'), token, { answerId: 'ans-a' })).body.autoAnswers).toBe(1);
     });
   });
@@ -187,16 +190,17 @@ describe('the S6c reads', () => {
     const route = async () => (await import('@/pages/api/cli/mission-control/human-review-count')).default;
     const url = '/api/cli/mission-control/human-review-count';
 
-    it('counts every workspace for an unbound token, and one for a bound token that names its own', async () => {
+    it('counts every workspace or one for a service token, and refuses a tab a count of every workspace', async () => {
       const fleet = issue({ name: 'host-metrics', routes: ['human-review-count'], createdBy: 'admin' }).token;
       expect((await call(await route(), url, fleet, { since: '0' })).body).toEqual({ count: 2, since: 0, workspaceId: null });
       expect((await call(await route(), url, fleet, { since: String(Date.now() + 60_000) })).body.count).toBe(0);
-      const bound = issue({ name: 'v2-count', routes: ['human-review-count'], createdBy: 'admin', workspaceId: 'ws-a' }).token;
-      const refused = await call(await route(), url, bound, { since: '0' });
+      expect((await call(await route(), url, fleet, { since: '0', workspaceId: 'ws-a' })).body).toEqual({ count: 1, since: 0, workspaceId: 'ws-a' });
+      const { ensureTabToken } = await import('@/lib/tab-token');
+      const tabToken = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-a' }, 'pt-ws-a-pane-1-tab-a');
+      const refused = await call(await route(), url, tabToken, { since: '0' });
       expect(refused).toMatchObject({ status: 403 });
       expect(String(refused.body.error)).toContain('name workspaceId=ws-a');
-      expect((await call(await route(), url, bound, { since: '0', workspaceId: 'ws-a' })).body).toEqual({ count: 1, since: 0, workspaceId: 'ws-a' });
-      expect((await call(await route(), url, bound, { since: '0', workspaceId: 'ws-b' })).status).toBe(403);
+      expect((await call(await route(), url, tabToken, { since: '0', workspaceId: 'ws-a' })).body.count).toBe(1);
     });
 
     it('needs since as epoch milliseconds', async () => {
@@ -236,7 +240,7 @@ describe('the S6c reads', () => {
         db.close();
       }
     };
-    const keeper = () => issue({ name: 'sso-keeper', routes: ['watches', 'mission-snapshot', 'sign-in-events'], createdBy: 'admin', workspaceId: 'ws-a' }).token;
+    const keeper = () => issue({ name: 'sso-keeper', routes: ['watches', 'mission-snapshot', 'sign-in-events'], createdBy: 'admin', workspaces: ['ws-a'] }).token;
 
     it('applies the keeper\'s own sign-in item event in its bound workspace', async () => {
       const got = await post(keeper(), 'ws-a', [opened()]);
@@ -263,8 +267,8 @@ describe('the S6c reads', () => {
     });
 
     it('is a bound route: an unbound issue is refused, and a token without the route is refused at the catalogue', async () => {
-      expect(() => issue({ name: 'sso-loose', routes: ['sign-in-events'], createdBy: 'admin' })).toThrow(/bind the token/);
-      const reader = issue({ name: 'snap-only', routes: ['mission-snapshot'], createdBy: 'admin', workspaceId: 'ws-a' }).token;
+      expect(() => issue({ name: 'sso-loose', routes: ['sign-in-events'], createdBy: 'admin' })).toThrow('sign-in-events needs --workspaces');
+      const reader = issue({ name: 'snap-only', routes: ['mission-snapshot'], createdBy: 'admin' }).token;
       expect((await post(reader, 'ws-a', [opened()])).status).toBe(401);
     });
   });
@@ -312,7 +316,7 @@ describe('the S6c reads', () => {
         '/p/ws-a.jsonl': entry('ws-a', [bucket('2026-12-04', 's1'), bucket('2026-12-03', 's1')]),
         '/p/ws-b.jsonl': entry('ws-b', [bucket('2026-12-04', 's2')]),
       } }));
-      const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index', 'session-bindings'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index', 'session-bindings'], createdBy: 'admin', workspaces: ['ws-a'] });
       const { default: route } = await import('@/pages/api/cli/workspaces/[workspaceId]/spend-index');
       const got = await call(route, '/api/cli/workspaces/ws-a/spend-index', token, { workspaceId: 'ws-a', day: '2026-12-04' });
       expect(got.status).toBe(200);
@@ -324,7 +328,7 @@ describe('the S6c reads', () => {
 
     it('answers 503 while the index cannot be read: absent, never empty', async () => {
       await fs.mkdir(indexFile(), { recursive: true }); // a directory where the file goes: unreadable
-      const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index'], createdBy: 'admin', workspaces: ['ws-a'] });
       const { default: route } = await import('@/pages/api/cli/workspaces/[workspaceId]/spend-index');
       expect(await call(route, '/api/cli/workspaces/ws-a/spend-index', token, { workspaceId: 'ws-a' }))
         .toMatchObject({ status: 503, body: { code: 'spend-index-unavailable' } });
@@ -337,7 +341,7 @@ describe('the S6c reads', () => {
         'claude:s1': { workspaceId: 'ws-a', tabId: 'tab-a', ...seen },
         'claude:s2': { workspaceId: 'ws-b', tabId: 'tab-b', ...seen },
       } }));
-      const { token } = issue({ name: 'v2-flow-board', routes: ['session-bindings'], createdBy: 'admin', workspaceId: 'ws-a' });
+      const { token } = issue({ name: 'v2-flow-board', routes: ['session-bindings'], createdBy: 'admin', workspaces: ['ws-a'] });
       const { default: route } = await import('@/pages/api/cli/workspaces/[workspaceId]/session-bindings');
       const got = await call(route, '/api/cli/workspaces/ws-a/session-bindings', token, { workspaceId: 'ws-a' });
       expect(got).toMatchObject({ status: 200, body: { workspaceId: 'ws-a', bindings: { 'claude:s1': { tabId: 'tab-a' } } } });
@@ -348,11 +352,12 @@ describe('the S6c reads', () => {
         .toMatchObject({ status: 503, body: { code: 'session-bindings-unavailable' } });
     });
 
-    it('confines a bound token on an older workspace route too: no grant or peer widens it', async () => {
-      const { token } = issue({ name: 'v2-board', routes: ['board'], createdBy: 'admin', workspaceId: 'ws-a' });
+    it('narrows only the bound routes: a fleet route the same token holds stays fleet-wide', async () => {
+      const { token } = issue({ name: 'v2-board', routes: ['board', 'session-bindings'], createdBy: 'admin', workspaces: ['ws-a'] });
       const { default: board } = await import('@/pages/api/cli/workspaces/[workspaceId]/board');
-      expect((await call(board, '/api/cli/workspaces/ws-a/board', token, { workspaceId: 'ws-a' })).status).toBe(200);
-      expect((await call(board, '/api/cli/workspaces/ws-b/board', token, { workspaceId: 'ws-b' })).status).toBe(403);
+      const { default: bindings } = await import('@/pages/api/cli/workspaces/[workspaceId]/session-bindings');
+      expect((await call(board, '/api/cli/workspaces/ws-b/board', token, { workspaceId: 'ws-b' })).status).toBe(200);
+      expect((await call(bindings, '/api/cli/workspaces/ws-b/session-bindings', token, { workspaceId: 'ws-b' })).status).toBe(403);
     });
   });
 });

@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { canAccessWorkspace } from '@/lib/cli-utils';
+import { canAccessBoundWorkspace } from '@/lib/cli-utils';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 import { getMissionControlStore } from '@/lib/mission-control-store';
@@ -14,7 +14,7 @@ const ANSWER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
  * auto-answer count and the item's change revisions. Never the request's free text, a sign-in field or a token.
  *
  * Read scope on the item's workspace: a tab or workspace token of it (or a grant), the admin token, or a service token
- * bound to it. An answer of another workspace is refused, never served; an unknown answer is 404.
+ * whose workspaces (named at issue) hold it. An answer of another workspace is refused, never served; an unknown answer is 404.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   setMissionHeaders(res);
@@ -23,13 +23,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   try {
-    const answerId = typeof req.query.answerId === 'string' ? req.query.answerId : '';
-    if (!ANSWER_ID_RE.test(answerId)) throw new MissionControlError(400, 'invalid-request', 'answerId is not an answer id');
+    // The caller first: a token off this route is refused before its input is read.
     const scope = resolveCliScope(req, { response: res });
     if (!scope) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
+    const answerId = typeof req.query.answerId === 'string' ? req.query.answerId : '';
+    if (!ANSWER_ID_RE.test(answerId)) throw new MissionControlError(400, 'invalid-request', 'answerId is not an answer id');
     const record = getMissionControlStore().answerRecord(answerId);
     if (!record) throw new MissionControlError(404, 'not-found', `answer ${answerId} not found`);
-    if (!(await canAccessWorkspace(scope, record.workspaceId))) {
+    if (!(await canAccessBoundWorkspace(scope, record.workspaceId))) {
       throw new MissionControlError(403, 'forbidden', 'The answer\'s workspace is outside this token scope');
     }
     return res.status(200).json(scope.type === 'service' ? redactForService(record) : record);

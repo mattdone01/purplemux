@@ -262,6 +262,23 @@ describe('Mission Control runtime discovery', () => {
     expect(workspace.candidates[0].evidence.confidence).toBe('provisional');
   });
 
+  it('carries a service-written standup\'s writer on the run and candidate evidence, and adds nothing for a tab\'s own', async () => {
+    mocks.standups = [standup({ blockers: [{ what: 'Choice', needs: 'Choose A or B' }], reportedBy: 'svc:status-push' })];
+    const [workspace] = await discoverMissionControlWorkspaces();
+    expect(workspace.run?.evidence).toMatchObject({ source: 'standup', reportedBy: 'svc:status-push' });
+    expect(workspace.candidates[0].evidence).toMatchObject({ source: 'standup', reportedBy: 'svc:status-push' });
+
+    mocks.standups = [standup({ blockers: [{ what: 'Choice', needs: 'Choose A or B' }] })];
+    const [own] = await discoverMissionControlWorkspaces();
+    expect(own.run?.evidence).not.toHaveProperty('reportedBy');
+    expect(own.candidates[0].evidence).not.toHaveProperty('reportedBy');
+
+    // A stored value that is not svc:<name> is not evidence of a writer.
+    mocks.standups = [standup({ blockers: [{ what: 'Choice', needs: 'Choose A or B' }], reportedBy: 'the owner' })];
+    const [odd] = await discoverMissionControlWorkspaces();
+    expect(odd.candidates[0].evidence).not.toHaveProperty('reportedBy');
+  });
+
   it('does not revive an older question that disappeared from the latest standup', async () => {
     mocks.standups = [
       standup({ at: NOW, headline: 'Decision applied', blockers: [] }),

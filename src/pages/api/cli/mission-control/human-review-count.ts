@@ -10,8 +10,8 @@ import { resolveCliScope } from '@/lib/workspace-token';
  * GET `?since=<epoch ms>[&workspaceId=WS]` — how many items carry a human review and were created at or after `since`
  * (token scoping, S6c, in place of a read of the store file). A count only: no item, question or answer.
  *
- * With `workspaceId`: read scope on that workspace. Without it, every workspace: the admin token or an unbound service
- * token only; a bound service token is refused and names its own workspace.
+ * With `workspaceId`: read scope on that workspace. Without it, every workspace: the admin token or a service token only
+ * (a count, as the fleet lists are); a tab or workspace token is refused and names its own workspace.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   setMissionHeaders(res);
@@ -20,17 +20,16 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   try {
+    // The caller first: a token off this route is refused before its input is read.
+    const scope = resolveCliScope(req, { response: res });
+    if (!scope) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
     const rawSince = typeof req.query.since === 'string' ? req.query.since : '';
     if (!/^\d{1,16}$/.test(rawSince)) throw new MissionControlError(400, 'invalid-request', 'since is required: epoch milliseconds');
     const since = Number(rawSince);
     const workspaceId = typeof req.query.workspaceId === 'string' && req.query.workspaceId ? req.query.workspaceId : null;
-    const scope = resolveCliScope(req, { response: res });
-    if (!scope) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
     if (workspaceId === null) {
-      const fleet = scope.type === 'admin' || (scope.type === 'service' && scope.workspaceId === undefined);
-      if (!fleet) {
-        const own = scope.workspaceId;
-        throw new MissionControlError(403, 'forbidden', `a count of every workspace needs the admin token or an unbound service token${own ? `; name workspaceId=${own}` : ''}`);
+      if (scope.type !== 'admin' && scope.type !== 'service') {
+        throw new MissionControlError(403, 'forbidden', `a count of every workspace needs the admin token or a service token; name workspaceId=${scope.workspaceId}`);
       }
     } else {
       if (!(await canAccessWorkspace(scope, workspaceId))) throw new MissionControlError(403, 'forbidden', 'Workspace is outside this token scope');

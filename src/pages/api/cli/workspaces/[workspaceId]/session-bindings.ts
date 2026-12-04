@@ -5,7 +5,7 @@ import { workspaceExists } from '@/lib/spend/spend-service';
 
 /**
  * GET — this workspace's session-to-tab bindings, keyed `<provider>:<sessionId>` (token scoping, S6c: in place of a read
- * of the bindings file). Read scope on the workspace. A binding of another workspace is never served; a file that
+ * of the bindings file). Read scope on the workspace; a service token only on a workspace named at issue. A binding of another workspace is never served; a file that
  * does not read is 503 `session-bindings-unavailable`, never an empty list.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
@@ -15,7 +15,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
-  if (!(await authorizeWorkspace(req, res, workspaceId))) return;
+  if (!(await authorizeWorkspace(req, res, workspaceId, { bound: true }))) return;
   if (!(await workspaceExists(workspaceId))) return res.status(404).json({ error: 'Workspace not found', code: 'not-found' });
   let all: Awaited<ReturnType<typeof readSessionTabs>>;
   try {

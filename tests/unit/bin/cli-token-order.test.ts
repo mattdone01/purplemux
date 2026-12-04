@@ -78,7 +78,7 @@ describe('the CLI token order', () => {
   it('presents PMUX_TAB_TOKEN over every other token, and reads no token file', async () => {
     writeHomeFile('cli-token', 'admin-from-file');
     const file = path.join(home, 'svc.token');
-    fs.writeFileSync(file, `${SERVICE}\n`);
+    fs.writeFileSync(file, `${SERVICE}\n`, { mode: 0o600 });
     const { code } = await cli(['workspaces', '--token-file', file], { PMUX_TAB_TOKEN: 'tab-tok', PMUX_TOKEN: 'ws-tok' });
     expect(code).toBe(0);
     expect(requests[0].headers['x-pmux-token']).toBe('tab-tok');
@@ -88,7 +88,7 @@ describe('the CLI token order', () => {
   it('presents a --token-file service token over PMUX_TOKEN, and passes no flag to the command', async () => {
     writeHomeFile('cli-token', 'admin-from-file');
     const file = path.join(home, 'svc.token');
-    fs.writeFileSync(file, `${SERVICE}\n`);
+    fs.writeFileSync(file, `${SERVICE}\n`, { mode: 0o600 });
     const { code } = await cli(['workspaces', `--token-file=${file}`], { PMUX_TOKEN: 'ws-tok' });
     expect(code).toBe(0);
     expect(requests[0].headers['x-pmux-token']).toBe(SERVICE);
@@ -130,18 +130,45 @@ describe('the CLI token order', () => {
     expect(requests).toHaveLength(0);
   });
 
-  it.each([
+  it.each<[string, (dir: string) => string, string]>([
     ['a missing file', (dir: string) => path.join(dir, 'absent.token'), 'cannot read'],
     ['a file without a service token', (dir: string) => {
       const f = path.join(dir, 'bad.token');
-      fs.writeFileSync(f, 'not-a-service-token');
+      fs.writeFileSync(f, 'not-a-service-token', { mode: 0o600 });
       return f;
     }, 'does not hold a service token'],
+    // Any group or other bit: one policy with the board collector and the Python helper.
+    ...[0o644, 0o640, 0o604, 0o660].map((mode) => [`a service token file of mode ${mode.toString(8).padStart(4, '0')}`, (dir: string) => {
+      const f = path.join(dir, `loose-${mode.toString(8)}.token`);
+      fs.writeFileSync(f, `${SERVICE}\n`, { mode });
+      fs.chmodSync(f, mode);
+      return f;
+    }, 'token-file-mode'] as [string, (dir: string) => string, string]),
   ])('refuses --token-file with %s (exit 2), and sends nothing', async (_label, make, words) => {
     const { code, stderr } = await cli(['workspaces', '--token-file', make(home)], { PMUX_TOKEN: 'ws-tok' });
     expect(code).toBe(2);
     expect(stderr).toContain(words);
     expect(requests).toHaveLength(0);
+  });
+
+  it('names the mode and the fix when it refuses a loose token file, and never prints the token', async () => {
+    const file = path.join(home, 'svc.token');
+    fs.writeFileSync(file, `${SERVICE}\n`, { mode: 0o644 });
+    fs.chmodSync(file, 0o644);
+    const { code, stderr } = await cli(['workspaces', '--token-file', file], { PMUX_TAB_TOKEN: 'tab-tok' });
+    expect(code).toBe(2);
+    expect(stderr).toContain(`token-file-mode`);
+    expect(stderr).toContain(`--token-file ${file} is mode 0644; a service token file must be owner only (chmod 600)`);
+    expect(stderr).not.toContain(SERVICE);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('takes a token file of mode 0400', async () => {
+    const file = path.join(home, 'svc.token');
+    fs.writeFileSync(file, `${SERVICE}\n`, { mode: 0o400 });
+    const { code } = await cli(['workspaces', '--token-file', file], { PMUX_TOKEN: 'ws-tok' });
+    expect(code).toBe(0);
+    expect(requests[0].headers['x-pmux-token']).toBe(SERVICE);
   });
 
   it('refuses a bare --token-file (exit 2)', async () => {
@@ -152,7 +179,7 @@ describe('the CLI token order', () => {
 
   it('leaves --token-file to ledger, whose flag names a ledger token file', async () => {
     const file = path.join(home, 'svc.token');
-    fs.writeFileSync(file, `${SERVICE}\n`);
+    fs.writeFileSync(file, `${SERVICE}\n`, { mode: 0o600 });
     const { code, stderr } = await cli(['ledger', 'show', '-w', 'ws-a', '--token-file', file], { PMUX_TOKEN: 'ws-tok' });
     // The ledger's own reader took the flag: it parses a ledger token file (JSON), so a service token is not one.
     expect(code).toBe(2);
@@ -185,6 +212,18 @@ describe('service-token commands', () => {
     expect(fs.statSync(out).mode & 0o777).toBe(0o600);
     expect(stdout).not.toContain(SERVICE);
     expect(stdout).toContain(out);
+  });
+
+  it('issue sends --workspaces as a list, and prints the workspaces beside the routes', async () => {
+    reply = (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: SERVICE, record: { name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a', 'ws-b'] } }));
+    };
+    const out = path.join(home, 'cfg', 'svc-status-push.token');
+    const { code, stdout } = await cli(['service-token', 'issue', 'status-push', '--routes', 'standup-report', '--workspaces', 'ws-a,ws-b', '--out', out], { PMUX_TOKEN: 'admin' });
+    expect(code).toBe(0);
+    expect(requests[0].body).toEqual({ name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a', 'ws-b'], replace: false });
+    expect(stdout).toContain('(routes: standup-report; workspaces: ws-a, ws-b)');
   });
 
   it('issue refuses an --out file that exists, before any request', async () => {
