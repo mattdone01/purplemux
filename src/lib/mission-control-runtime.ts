@@ -255,11 +255,6 @@ export type TMissionTargetObservation =
   | { state: 'not-live' }
   | { state: 'unknown'; reason: string };
 
-const inspectLiveTab = async (workspaceId: string, tabId: string): Promise<ILiveTab | null> => {
-  const observed = await inspectTab(workspaceId, tabId);
-  return observed !== null && 'tab' in observed ? observed : null;
-};
-
 const PROCESSES_UNREAD = 'the processes of the agent\'s pane could not be read';
 
 /** The tab's live agent, null when it is not live, or `{ unknown }` when a host cannot tell (ADR-0049 §6, S5d r1 gate). */
@@ -312,12 +307,16 @@ export const observeMissionTarget = async (workspaceId: string, tabId: string): 
   return { state: 'live', identity: missionIdentityFor(observed.tab, observed.providerId, observed.sessionId) };
 };
 
+/**
+ * The identity of a tab that is proven live, else null: for a caller that only goes on with a proven one and asks again
+ * (the rebind). Null is not "not live": a caller that acts on that uses `observeMissionTarget` (#200 r1 (1)).
+ */
 export const resolveMissionTargetIdentity = async (
   workspaceId: string,
   tabId: string,
 ): Promise<Omit<IMissionBinding, 'generation'> | null> => {
-  const live = await inspectLiveTab(workspaceId, tabId);
-  return live ? missionIdentityFor(live.tab, live.providerId, live.sessionId) : null;
+  const observed = await observeMissionTarget(workspaceId, tabId);
+  return observed.state === 'live' ? observed.identity : null;
 };
 
 /** A service-written standup's writer rides its evidence; a tab's own report adds nothing. */

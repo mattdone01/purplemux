@@ -10,13 +10,17 @@ import type { IMissionBinding, TMissionProducerEvent } from '@/types/mission-con
 // tab, as the events route passes it) and the workspace record. Only the live-tab identity read and the workspace
 // record are stood in for, as in so-proposal.test.ts.
 
-const live = vi.hoisted(() => ({ store: null as unknown, identities: new Map<string, Omit<IMissionBinding, 'generation'>>() }));
+const live = vi.hoisted(() => ({ store: null as unknown, identities: new Map<string, Omit<IMissionBinding, 'generation'>>(), unread: new Set<string>() }));
 vi.mock('@/lib/mission-control-store', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/mission-control-store')>();
   return { ...actual, getMissionControlStore: () => live.store };
 });
 vi.mock('@/lib/mission-control-runtime', () => ({
-  resolveMissionTargetIdentity: vi.fn(async (_ws: string, tabId: string) => live.identities.get(tabId) ?? null),
+  observeMissionTarget: vi.fn(async (_ws: string, tabId: string) => {
+    if (live.unread.has(tabId)) return { state: 'unknown', reason: 'the processes of the agent\'s pane could not be read' };
+    const identity = live.identities.get(tabId);
+    return identity ? { state: 'live', identity } : { state: 'not-live' };
+  }),
 }));
 vi.mock('@/lib/workspace-store', () => ({
   getWorkspaceById: vi.fn(async (id: string) => ({ id, orchestration: { enabled: true, orchestratorTabId: 'tab-orch' } })),
@@ -39,6 +43,7 @@ beforeEach(async () => {
   directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'pmux-owner-action-'));
   store = new MissionControlStore(path.join(directory, 'mission.sqlite'));
   live.store = store;
+  live.unread.clear();
   live.identities = new Map([['tab-orch', identityOf('tab-orch')], ['tab-worker', identityOf('tab-worker')]]);
 });
 
@@ -222,4 +227,39 @@ describe('a candidate tells its opener the owner cannot see it (G2)', () => {
     expect(itemOf('item-open').state).toBe('open');
     expect(result).not.toHaveProperty('ownerCannotSee');
   });
+});
+
+describe('an agent whose state could not be read (#200 r1 (1))', () => {
+  const REFUSED = { status: 503, code: 'target-unknown' };
+
+  it('run.started is refused as unknown, to be sent again, never as not live; the same batch is applied once it reads', async () => {
+    live.unread.add('tab-orch');
+    await expect(startRun()).rejects.toMatchObject(REFUSED);
+    expect(store.snapshot().runs).toEqual([]);
+    live.unread.clear();
+    await startRun();
+    expect(store.snapshot().runs).toHaveLength(1);
+  });
+
+  it('a reviewed item and the orchestrator\'s own action are refused the same way; nothing is written', async () => {
+    await startRun();
+    live.unread.add('tab-orch');
+    const action = openAction('ev-act', 'item-act');
+    const reviewed = {
+      ...action, payload: { ...action.payload, humanReview: { humanNeed: 'external-action', humanReason: 'Only the owner.', handling: 'Checked.', reviewerTabId: 'tab-orch' } },
+    };
+    await expect(applyMissionEventBatch('ws-a', [action], { tabId: 'tab-orch', identity: 'launch' })).rejects.toMatchObject(REFUSED);
+    await expect(applyMissionEventBatch('ws-a', [reviewed], { tabId: 'tab-worker', identity: 'launch' })).rejects.toMatchObject(REFUSED);
+    expect(store.snapshot().items).toEqual([]);
+  });
+
+  it.each([['a worker tab', { tabId: 'tab-worker', identity: 'launch' }], ['an orchestrator that is not proven', { tabId: 'tab-orch', identity: 'session' }]] as const)(
+    'an unreviewed action of %s needs no identity, so it stays a candidate',
+    async (_who, opener) => {
+      await startRun();
+      live.unread.add(opener.tabId);
+      await applyMissionEventBatch('ws-a', [openAction('ev-act', 'item-act')], opener);
+      expect(itemOf('item-act').state).toBe('candidate');
+    },
+  );
 });
