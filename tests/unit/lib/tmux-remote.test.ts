@@ -77,6 +77,8 @@ vi.mock('@/lib/coordination-audit', () => ({ appendCoordinationAudit: audit }));
 
 const scanBackoff = () => (globalThis as unknown as { __ptRemoteScanBackoff?: Map<string, number> }).__ptRemoteScanBackoff;
 
+const presenceStates = () => (globalThis as unknown as { __ptRemotePresence?: Map<string, unknown> }).__ptRemotePresence;
+
 const REMOTE = 'pt-ws-r-pane-p-tab-remote1';
 const LOCAL = 'pt-ws-l-pane-p-tab-local1';
 
@@ -97,6 +99,7 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     fleet.hostCallback = null;
     workspaceDirs.map = new Map();
     scanBackoff()?.clear();
+    presenceStates()?.clear();
   });
 
   it('session presence: tmux\'s own "no such session" is absent; ssh failing or timing out is unknown, never absent', async () => {
@@ -111,6 +114,78 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(await sessionPresence(REMOTE)).toBe('unknown');
     await expect(hasSessionOrUnreachable(REMOTE)).rejects.toMatchObject({ name: 'RemoteHostError', host: 'host-b' });
     expect(remoteCommand(calls.list[0])).toBe(`'tmux' '-L' 'pmux-host-a' 'has-session' '-t' '=${REMOTE}'`);
+  });
+
+  describe('a host\'s unknown presence, reused by the reads that opt in (later_presence_cache)', () => {
+    const TABS = ['pt-ws-r-pane-p-tab-remote2', 'pt-ws-r-pane-p-tab-remote3', 'pt-ws-r-pane-p-tab-remote4'];
+    const sshCalls = () => calls.list.filter((call) => call.cmd === 'ssh').length;
+    const hostGone = () => ({ code: 255, stderr: 'ssh: connect to host host-b port 22: No route to host' });
+    const opted = { reuseHostUnknown: true } as const;
+
+    beforeEach(() => {
+      for (const name of TABS) hostOf.map.set(name, 'host-b');
+    });
+
+    it('N tabs of a gone host that ask at once run one probe; within the window none; after it, one again', async () => {
+      const { sessionPresence, REMOTE_PRESENCE_UNKNOWN_MS } = await import('@/lib/tmux');
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      try {
+        replies.fn = hostGone;
+        expect(await Promise.all([REMOTE, ...TABS].map((name) => sessionPresence(name, opted)))).toEqual(['unknown', 'unknown', 'unknown', 'unknown']);
+        expect(sshCalls()).toBe(1);
+        now.mockReturnValue(1_000_000 + REMOTE_PRESENCE_UNKNOWN_MS - 1);
+        expect(await Promise.all(TABS.map((name) => sessionPresence(name, opted)))).toEqual(['unknown', 'unknown', 'unknown']);
+        expect(sshCalls()).toBe(1);
+        now.mockReturnValue(1_000_000 + REMOTE_PRESENCE_UNKNOWN_MS);
+        replies.fn = () => ({ stdout: '' });
+        expect(await sessionPresence(TABS[0], opted)).toBe('present');
+        expect(sshCalls()).toBe(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('a read that does not opt in always probes, and its answer moves the window for the rest', async () => {
+      const { sessionPresence, hasSessionOrUnreachable } = await import('@/lib/tmux');
+      replies.fn = hostGone;
+      expect(await sessionPresence(REMOTE, opted)).toBe('unknown');
+      // Send, status, restart and reap decisions read without the option: each asks the host.
+      expect(await sessionPresence(REMOTE)).toBe('unknown');
+      await expect(hasSessionOrUnreachable(REMOTE)).rejects.toMatchObject({ name: 'RemoteHostError', host: 'host-b' });
+      expect(sshCalls()).toBe(3);
+      // The host is back: tmux's own answer to any read ends the window, so the next opted read asks again.
+      replies.fn = () => ({ stdout: '' });
+      expect(await sessionPresence(REMOTE)).toBe('present');
+      expect(await sessionPresence(TABS[0], opted)).toBe('present');
+      expect(sshCalls()).toBe(5);
+    });
+
+    it('only unknown is reused: present and absent belong to one session, so a waiting read asks for its own', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      replies.fn = (_cmd, args) => (args.at(-1)?.includes(`=${TABS[0]}'`) ? { code: 1, stderr: `can't find session: ${TABS[0]}` } : { stdout: '' });
+      expect(await Promise.all([sessionPresence(REMOTE, opted), sessionPresence(TABS[0], opted)])).toEqual(['present', 'absent']);
+      expect(await sessionPresence(TABS[0], opted)).toBe('absent');
+      expect(sshCalls()).toBe(3);
+    });
+
+    it('the window is per host: another host is still asked', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      const OTHER = 'pt-ws-r-pane-p-tab-other1';
+      hostOf.map.set(OTHER, 'host-c');
+      replies.fn = (_cmd, args) => (args.includes('host-b') ? hostGone() : { stdout: '' });
+      expect(await sessionPresence(REMOTE, opted)).toBe('unknown');
+      expect(await sessionPresence(OTHER, opted)).toBe('present');
+      expect(calls.list.filter((call) => call.cmd === 'ssh').map((call) => call.args[call.args.indexOf('--') + 1])).toEqual(['host-b', 'host-c']);
+    });
+
+    it('a local session ignores the option: no ssh, tmux on this host', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      replies.fn = hostGone;
+      expect(await sessionPresence(REMOTE, opted)).toBe('unknown');
+      replies.fn = () => ({ stdout: '' });
+      expect(await sessionPresence(LOCAL, opted)).toBe('present');
+      expect(calls.list.at(-1)?.cmd).toBe('tmux');
+    });
   });
 
   it('a multi-tab close asks every remote host first; one that does not answer refuses, an unregistered one is skipped', async () => {

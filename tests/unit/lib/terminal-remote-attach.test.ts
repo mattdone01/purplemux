@@ -91,6 +91,8 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     expect(ws.close).toHaveBeenCalledWith(4001, 'Remote attach lost');
     expect(ws.close).not.toHaveBeenCalledWith(1000, expect.anything());
     expect(fx.kill).not.toHaveBeenCalled();
+    // A lost attach only retries on unknown, so it may take the host's recent unknown (later_presence_cache).
+    expect(fx.presence).toHaveBeenLastCalledWith(REMOTE, { reuseHostUnknown: true });
   });
 
   it('an ssh that exits while tmux still has the session (killed client, sshd limit): 4001', async () => {
@@ -114,6 +116,8 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     const ws = await connect(REMOTE);
     expect(ws.close).toHaveBeenCalledWith(4001, 'Remote host unreachable');
     expect(fx.spawn).not.toHaveBeenCalled();
+    // A connect only retries on unknown, so it may take the host's recent unknown (later_presence_cache).
+    expect(fx.presence).toHaveBeenLastCalledWith(REMOTE, { reuseHostUnknown: true });
     fx.presence.mockResolvedValue('absent');
     const gone = await connect(REMOTE);
     expect(gone.close).toHaveBeenCalledWith(1011, 'Session not found');
@@ -125,7 +129,7 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     fx.presence.mockResolvedValue('absent');
     fx.exit!({ exitCode: 0 });
     await settle();
-    expect(fx.presence).toHaveBeenCalledWith(LOCAL);
+    expect(fx.presence).toHaveBeenCalledWith(LOCAL, { reuseHostUnknown: true });
     expect(ws.close).toHaveBeenCalledWith(1000, 'Session exited');
 
     fx.presence.mockResolvedValue('present');

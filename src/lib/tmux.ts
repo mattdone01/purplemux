@@ -653,7 +653,7 @@ export type TSessionPresence = 'present' | 'absent' | 'unknown';
  * the runner only tmux's own word is absence, as on a remote host (S5d r1 F1).
  * So a terminal retries (4001) and never reads a runner fault as a closed tab.
  */
-export const sessionPresence = async (name: string): Promise<TSessionPresence> => {
+export const sessionPresence = async (name: string, opts: ISessionPresenceOptions = {}): Promise<TSessionPresence> => {
   const host = await sessionHostOf(name);
   if (!host) {
     try {
@@ -666,11 +666,74 @@ export const sessionPresence = async (name: string): Promise<TSessionPresence> =
       return 'absent';
     }
   }
+  return remoteSessionPresence(host, name, opts.reuseHostUnknown === true);
+};
+
+export interface ISessionPresenceOptions {
+  /**
+   * A remote session: take the host's recent `unknown` (REMOTE_PRESENCE_UNKNOWN_MS) without a probe, and wait for a
+   * probe of the host already running before this one starts (later_presence_cache). Only a read whose `unknown` just
+   * means "try again later" opts in: the terminal's attach and its lost attach. A local session ignores it.
+   */
+  reuseHostUnknown?: boolean;
+}
+
+/**
+ * How long a remote host's `unknown` presence is reused by the reads that opt in (later_presence_cache). N tabs of a
+ * gone host each retry their attach every 16 s, on one schedule, so each round was N ssh calls of up to CMD_TIMEOUT.
+ * With this, a round is one call, and a host that is back is seen at most this much later.
+ */
+export const REMOTE_PRESENCE_UNKNOWN_MS = 10_000;
+
+interface IRemotePresenceState {
+  /** Until when the host's last probe answer, `unknown`, is reused. 0: its last answer was tmux's own. */
+  unknownUntil: number;
+  /** The probe of the host now running; it settles after this state holds its answer. */
+  running: Promise<TSessionPresence> | null;
+}
+
+const gPresence = globalThis as unknown as { __ptRemotePresence?: Map<string, IRemotePresenceState> };
+if (!gPresence.__ptRemotePresence) gPresence.__ptRemotePresence = new Map();
+const remotePresenceStates = gPresence.__ptRemotePresence;
+
+const hostUnknownNow = (state: IRemotePresenceState): boolean => state.unknownUntil > Date.now();
+
+/**
+ * One remote presence probe. Every probe records its answer for the host: `unknown` starts the reuse window, tmux's
+ * own answer (present or absent) ends it. Only a read that opts in takes a reused `unknown`; the reads that create,
+ * revive, reap or refuse a send always probe. Only `unknown` is reused, never present or absent: those are per session.
+ */
+const remoteSessionPresence = async (host: string, name: string, reuseHostUnknown: boolean): Promise<TSessionPresence> => {
+  let state = remotePresenceStates.get(host);
+  if (!state) {
+    state = { unknownUntil: 0, running: null };
+    remotePresenceStates.set(host, state);
+  }
+  if (reuseHostUnknown) {
+    if (hostUnknownNow(state)) return 'unknown';
+    // One round of waiting at most: the running probe's answer is in the state when it settles.
+    if (state.running) {
+      await state.running;
+      if (hostUnknownNow(state)) return 'unknown';
+    }
+  }
+  const held = state;
+  const running = (async (): Promise<TSessionPresence> => {
+    let presence: TSessionPresence;
+    try {
+      await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
+      presence = 'present';
+    } catch (err) {
+      presence = isTmuxAbsence(err) ? 'absent' : 'unknown';
+    }
+    held.unknownUntil = presence === 'unknown' ? Date.now() + REMOTE_PRESENCE_UNKNOWN_MS : 0;
+    return presence;
+  })();
+  held.running = running;
   try {
-    await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
-    return 'present';
-  } catch (err) {
-    return isTmuxAbsence(err) ? 'absent' : 'unknown';
+    return await running;
+  } finally {
+    if (held.running === running) held.running = null;
   }
 };
 
