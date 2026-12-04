@@ -23,6 +23,8 @@
   "resumeFailed": "無法恢復工作階段",
   "agentSwitchReadFailed": "無法讀取代理工作階段，因此未重新啟動代理。",
   "claudeNotStartedAgain": "Claude 已結束，但沒有重新啟動。",
+  "codexNotStartedAgain": "Codex 已結束，但沒有重新啟動。",
+  "codexNotStartedAgainIn": "Codex 已在 {tab} 結束，但沒有重新啟動。",
   "addFailed": "新增失敗",
   "removeFailed": "移除失敗",
   "openNewTab": "開啟新分頁",

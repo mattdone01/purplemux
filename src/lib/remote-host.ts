@@ -213,6 +213,16 @@ export const isTmuxAbsence = (err: unknown): boolean => {
   return (e.stderr ?? '').split('\n').some((line) => TMUX_ABSENCE.test(line.trim()));
 };
 
+/**
+ * The tmux client's word when its server ended during the call (exit 1). It comes when the last session has just been
+ * killed, and it says nothing yet: the next call finds the server gone, or a new one.
+ */
+export const isTmuxServerExit = (err: unknown): boolean => {
+  const e = err as IRemoteExecError | null;
+  if (!e || e.code !== 1 || e.killed || e.signal) return false;
+  return (e.stderr ?? '').split('\n').some((line) => line.trim() === 'server exited unexpectedly');
+};
+
 export const sshArgv = (host: string, remoteCommand: string, opts: { tty?: boolean; connectTimeoutS?: number } = {}): string[] => {
   if (!isValidRemoteHostName(host)) throw new Error(`invalid remote host name: ${JSON.stringify(host)}`);
   return [

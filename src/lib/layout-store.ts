@@ -261,6 +261,10 @@ export const crossCheckLayout = async (
           log.debug(`crossCheck: agent tab session recreated: ${tab.sessionName} (cwd: ${cwd})`);
           await createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id });
           return true;
+        }).catch((err: unknown) => {
+          // One create that failed stops no other tab; the auto-resume asks for this one again (#202 r1 (1)).
+          log.warn(`crossCheck: the create of ${tab.sessionName} failed: ${err instanceof Error ? err.message : err}`);
+          return false;
         });
         if (created) changed = true;
       }

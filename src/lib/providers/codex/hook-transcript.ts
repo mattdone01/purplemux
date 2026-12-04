@@ -9,8 +9,8 @@ const NO_REAL_PATH: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP'
 type TTranscriptPlace = 'inside' | 'outside' | 'unread';
 
 /**
- * How long a live hook's check may hold the tab's lock. One call over the runner can take 30 s, and holds add up. With
- * the rollout read before it (ROLLOUT_READ_TIMEOUT_MS, 1 s) it ends at 1.5 s: the hook script's POST is cut at 2 s, and
+ * How long a replayed hook's check may take. One call over the runner can take 30 s. A live hook's check takes what is
+ * left of its request's one deadline instead (CODEX_HOOK_DEADLINE_MS, 1.5 s): the hook script's POST is cut at 2 s, and
  * an event cut after the connect is never spooled.
  */
 export const TRANSCRIPT_PLACE_TIMEOUT_MS = 500;
@@ -20,11 +20,12 @@ export const TRANSCRIPT_PLACE_TIMEOUT_MS = 500;
  * `inside` ~/.codex/sessions, `outside` it (a link out of it included), or `unread` when the agent side could not
  * resolve it in time. A file not written yet is judged through its deepest existing folder.
  */
-export const codexTranscriptPlace = async (file: string): Promise<TTranscriptPlace> => {
+export const codexTranscriptPlace = async (file: string, deadline?: number): Promise<TTranscriptPlace> => {
   if (file.includes('\0')) return 'outside';
+  const bound = deadline === undefined ? TRANSCRIPT_PLACE_TIMEOUT_MS : Math.max(0, deadline - performance.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ended = false;
-  const late = new Promise<TTranscriptPlace>((resolve) => { timer = setTimeout(() => resolve('unread'), TRANSCRIPT_PLACE_TIMEOUT_MS); });
+  const late = new Promise<TTranscriptPlace>((resolve) => { timer = setTimeout(() => resolve('unread'), bound); });
   return Promise.race([resolvePlace(file, () => ended), late]).finally(() => {
     ended = true;
     clearTimeout(timer);

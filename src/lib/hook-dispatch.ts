@@ -15,6 +15,8 @@ import { isCodexJsonlPath, refreshCodexRootReal } from '@/lib/path-validation';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
+  CODEX_HOOK_DEADLINE_MS,
+  CODEX_PROCESS_UNREAD,
   withReplayedCodexHookGeneration,
   withValidatedCodexHookGeneration,
   withValidatedLegacyCodexHook,
@@ -137,9 +139,13 @@ const handleClaudeHook = ({ body, replayedAt, occurredAt }: IHookDelivery): IHoo
  * #198 r3), the tab's path is cleared. One the agent side could not resolve stays: its words are inside, and each read
  * of it is judged again on the opened file, so it shows read-failed. Dropped, the tab would show no transcript.
  */
-const withJudgedCodexTranscript = async (tmuxSession: string, meta: IAgentHookMetaPatch): Promise<IAgentHookMetaPatch> => {
+const withJudgedCodexTranscript = async (
+  tmuxSession: string,
+  meta: IAgentHookMetaPatch,
+  deadline?: number,
+): Promise<IAgentHookMetaPatch> => {
   if (typeof meta.jsonlPath !== 'string') return meta;
-  const place = await codexTranscriptPlace(meta.jsonlPath);
+  const place = await codexTranscriptPlace(meta.jsonlPath, deadline);
   if (place === 'inside') return meta;
   if (place === 'unread') {
     log.warn({ tmuxSession, jsonlPath: meta.jsonlPath }, 'codex hook transcript could not be resolved: bound, judged at each read');
@@ -150,7 +156,21 @@ const withJudgedCodexTranscript = async (tmuxSession: string, meta: IAgentHookMe
   return { ...meta, jsonlPath: held ? null : undefined };
 };
 
+/**
+ * The hook's wait for a root refresh (S5b2-2d part 7c-2). A live hook waits no longer than what is left of its one
+ * deadline (later_codex_unread_proof), on the caller's side: the shared refresh keeps its own ROOT_REAL_TIMEOUT_MS. A
+ * replay has no deadline and waits for the refresh's own limit.
+ */
+const rootRefreshWithin = (refresh: Promise<unknown>, deadline: number | null): Promise<unknown> => {
+  if (deadline === null) return refresh;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const left = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - performance.now())); });
+  return Promise.race([refresh, left]).finally(() => clearTimeout(timer));
+};
+
 const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
+  // One deadline for the whole live request, the rollout read and the process proof included (later_codex_unread_proof).
+  const deadline = performance.now() + CODEX_HOOK_DEADLINE_MS;
   const payload = bodyRecord(body);
   const tmuxSession = queryString(query, 'tmuxSession');
   if (!tmuxSession) {
@@ -175,7 +195,7 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // S5b2-2d part 7c-2: a transcript that is not under ~/.codex/sessions by the words or the real path known asks the
   // agent side for the root's real path again, beside the rollout read and inside the same deadline, never after it.
   const rootRefresh = typeof payload.transcript_path === 'string' && !isCodexJsonlPath(payload.transcript_path)
-    ? refreshCodexRootReal()
+    ? rootRefreshWithin(refreshCodexRootReal(), replayedAt === undefined ? deadline : null)
     : null;
   let subagent: boolean;
   try {
@@ -204,7 +224,7 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     return NO_CONTENT;
   }
   const { result, translation } = processCodexHookPayload(payload);
-  const judgedMeta = async () => translation.meta && await withJudgedCodexTranscript(tmuxSession, translation.meta);
+  const judgedMeta = async (until?: number) => translation.meta && await withJudgedCodexTranscript(tmuxSession, translation.meta, until);
   const applyHook = (meta: IAgentHookMetaPatch | null | undefined) => {
     const applied = meta
       ? statusManager.applyAgentHookMeta('codex', tmuxSession, meta, replayedAt ?? occurredAt)
@@ -237,14 +257,23 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     if (!replayed.ok) statusManager.recordSkippedReplay(tmuxSession, eventName, replayedAt, replayed.reason);
     return NO_CONTENT;
   }
-  // Judged inside the tab's lock: a slow check there keeps the order in which the tab's hooks arrived (#198 r1 (2)).
-  const judgeAndApply = async () => applyHook(await judgedMeta());
+  // Judged inside the tab's lock: a slow check there keeps the order in which the tab's hooks arrived (#198 r1 (2)). It
+  // takes what is left of the request's one deadline (later_codex_unread_proof): a check that runs out is unread, which
+  // keeps the transcript bound and judged at each read.
+  const judgeAndApply = async () => applyHook(await judgedMeta(deadline));
   const guarded = generation
-    ? await withValidatedCodexHookGeneration(tmuxSession, generation, judgeAndApply)
+    ? await withValidatedCodexHookGeneration(tmuxSession, generation, judgeAndApply, deadline)
     : await withValidatedLegacyCodexHook(tmuxSession, {
         sessionId: translation.meta?.sessionId ?? null,
         jsonlPath: translation.meta?.jsonlPath,
       }, judgeAndApply);
+  // The proof could not be read in time: nothing is applied or held. The script spools the hook on the 503, and the next
+  // drain applies it through the replay gate. A final refusal would lose it, and a lost Stop loses the turn end.
+  if (!guarded.ok && guarded.reason === CODEX_PROCESS_UNREAD) {
+    const cause = 'cause' in guarded ? guarded.cause : undefined;
+    log.warn({ tmuxSession, event: payload.hook_event_name, cause }, 'codex hook not applied: its process proof could not be read');
+    return { status: 503, error: 'codex process proof unread' };
+  }
   if (!guarded.ok || !guarded.value.applied) {
     log.debug({
       tmuxSession,

@@ -38,7 +38,7 @@ describe('workspace sessions (G3, fault d)', () => {
     const killSession = vi.fn(async () => null);
     expect(await closeWorkspaceSessions('ws-ab', new Set(), { listSessions: async () => null, killSession })).toEqual([{
       session: null, tabId: null, outcome: 'failed',
-      error: 'the session list is unknown (the agent side did not answer); no session of this workspace was closed',
+      error: 'the session list is unknown (tmux did not answer); no session of this workspace was closed',
     }]);
     expect(killSession).not.toHaveBeenCalled();
   });
