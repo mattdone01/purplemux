@@ -1,7 +1,7 @@
 import { prepareCodexBrowserLaunch, type ICodexBrowserLaunchIntent } from '@/lib/codex-browser-launch';
 import { showsTarget, type IClaudeTarget } from '@/lib/claude-launch';
 import { isShellProcess } from '@/lib/tab-title';
-import { dropPendingRestart, forgetPendingRestart, waitForShell } from '@/lib/waiting-agent-restarts';
+import { dropPendingRestart, forgetPendingRestart, waitForShell, type IPendingAgentRestart } from '@/lib/waiting-agent-restarts';
 
 /** Codex reads an Enter that comes with its text as a new line, so the Enter comes this long after it. */
 export const CODEX_QUIT_SUBMIT_DELAY_MS = 80;
@@ -43,7 +43,8 @@ export const launchCodex = async (intent: ICodexBrowserLaunchIntent, actions: IC
     return;
   }
   if (!actions.send('/quit')) throw new Error('The terminal is not connected');
-  const pending = { tabId, sessionName, command, resumeSessionId, sentAt: Date.now(), codex: intent };
+  // The count starts at the prepare, as the server's does (#203 r1 (2)): never later than the server's own end of it.
+  const pending = { tabId, sessionName, command, resumeSessionId, sentAt: intent.preparedAt, codex: intent };
   waitForShell(pending);
   actions.showStarting(tabId);
   await new Promise((resolve) => setTimeout(resolve, CODEX_QUIT_SUBMIT_DELAY_MS));
@@ -56,9 +57,22 @@ export const launchCodex = async (intent: ICodexBrowserLaunchIntent, actions: IC
   }
 };
 
-/** The Retry after codex quit and was not started again: only while the pane shows a shell in the same tab and session. */
+/**
+ * The Retry after codex quit and was not started again. The pane may show another tab: the server types the new launch
+ * only into the launch's own tab, and only into a shell there (#203 r1 (3)).
+ */
 export const retryCodex = async (intent: ICodexBrowserLaunchIntent, actions: ICodexLaunchActions): Promise<void> => {
-  if (!showsTarget(intent, actions.pane()) || !isShellProcess(actions.title())) return;
   const { workspaceId, tabId, resumeSessionId } = intent;
   await submitNow(await prepareCodexBrowserLaunch({ workspaceId, tabId, resumeSessionId }), actions);
+};
+
+/** The message of an agent that quit and was not started again, with the tab's name when the panel has the tab. */
+export const notStartedMessage = (
+  pending: IPendingAgentRestart,
+  tabs: readonly { id: string; name: string }[],
+  t: (key: string, values?: Record<string, string>) => string,
+): string => {
+  if (!pending.codex) return t('claudeNotStartedAgain');
+  const name = tabs.find((tab) => tab.id === pending.tabId)?.name;
+  return name ? t('codexNotStartedAgainIn', { tab: name }) : t('codexNotStartedAgain');
 };

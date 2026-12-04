@@ -5,6 +5,8 @@ export interface ICodexBrowserLaunchIntent {
   tabId: string;
   sessionName: string;
   resumeSessionId: string | null;
+  /** The page's time before the prepare: the server stops a prepared launch a fixed time after its own prepare. */
+  preparedAt: number;
 }
 
 interface IPrepareCodexBrowserLaunchInput {
@@ -27,6 +29,7 @@ export const prepareCodexBrowserLaunch = async (
   if (!nonEmptyString(input.workspaceId) || !nonEmptyString(input.tabId)) {
     throw new Error('Codex launch requires a workspace and tab');
   }
+  const preparedAt = Date.now();
   const res = await fetch('/api/codex/launch-command', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -34,7 +37,7 @@ export const prepareCodexBrowserLaunch = async (
   });
   if (!res.ok) throw new Error('Failed to prepare Codex launch');
 
-  const data = await res.json() as Partial<ICodexBrowserLaunchIntent>;
+  const data = await res.json() as Partial<Omit<ICodexBrowserLaunchIntent, 'preparedAt'>>;
   if (
     !nonEmptyString(data.command)
     || !nonEmptyString(data.generation)
@@ -48,7 +51,7 @@ export const prepareCodexBrowserLaunch = async (
   ) {
     throw new Error('Invalid Codex launch intent response');
   }
-  return data as ICodexBrowserLaunchIntent;
+  return { ...(data as Omit<ICodexBrowserLaunchIntent, 'preparedAt'>), preparedAt };
 };
 
 export const submitCodexBrowserLaunch = async (

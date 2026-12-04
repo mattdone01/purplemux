@@ -42,7 +42,7 @@ afterEach(() => { vi.useRealTimers(); });
 /** A panel that shows tab-a with a running claude, and records what is typed, with the tab it goes to. */
 const makePanel = (over: Partial<IClaudeLaunchActions> = {}) => {
   const log: string[] = [];
-  const state = { pane: { ...A } as { tabId: string | null; sessionName: string | null }, title: CLAUDE, open: true, recorded: true };
+  const state = { pane: { ...A } as { tabId: string | null; sessionName: string | null }, title: CLAUDE, open: true, recorded: true, submitted: true };
   const actions: IClaudeLaunchActions = {
     pane: () => ({ ...state.pane }),
     title: () => state.title,
@@ -55,7 +55,7 @@ const makePanel = (over: Partial<IClaudeLaunchActions> = {}) => {
     showStarting: (tabId) => { log.push(`starting ${tabId}`); },
     showNotStarted: (pending) => { log.push(`not started ${pending.tabId}`); },
     recordLaunch: async (tabId) => { log.push(`record ${tabId}`); return state.recorded; },
-    submitCodex: async (intent) => { log.push(`submit ${intent.tabId} ${intent.generation}`); },
+    submitCodex: async (intent) => { log.push(`submit ${intent.tabId} ${intent.generation}`); return state.submitted; },
     ...over,
   };
   return { log, state, actions };
@@ -298,7 +298,7 @@ describe('relaunchWaitingAgent', () => {
 });
 
 describe('relaunchWaitingAgent with a codex launch', () => {
-  const codex = { command: 'codex', generation: 'gen-1', workspaceId: 'ws-1', ...A, resumeSessionId: null };
+  const codex = { command: 'codex', generation: 'gen-1', workspaceId: 'ws-1', ...A, resumeSessionId: null, preparedAt: NOW };
 
   it.each([true, false])('submits it to the server once, types nothing and records nothing (record %s)', async (record) => {
     const panel = makePanel();
@@ -309,6 +309,15 @@ describe('relaunchWaitingAgent with a codex launch', () => {
     await relaunchWaitingAgent(panel.actions, { record });
     await relaunchWaitingAgent(panel.actions, { record });
     expect(panel.log).toEqual(['submit tab-a gen-1']);
+  });
+
+  it('a submit that the server refused says so, with Retry, and nothing waits', async () => {
+    const panel = makePanel();
+    Object.assign(panel.state, { title: SHELL, submitted: false });
+    waitForShell(pendingIn(A, { codex }));
+    await relaunchWaitingAgent(panel.actions, { record: false });
+    expect(panel.log).toEqual(['submit tab-a gen-1', 'not started tab-a']);
+    expect(inShell(A)).toBeNull();
   });
 
   it('never submits an expired one: it says so', async () => {
@@ -395,7 +404,7 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
   it('a claude that did not start again shows the session list of its own tab, and the message', () => {
     const body = between(source, 'showNotStarted: (pending) => {', 'recordLaunch:');
     expect(body.indexOf("useTabStore.getState().setSessionView(pending.tabId, 'session-list');")).toBeGreaterThanOrEqual(0);
-    expect(body).toMatch(/toast\.error\(tt?\(pending\.codex \? 'codexNotStartedAgain' : 'claudeNotStartedAgain'\)/);
+    expect(body).toMatch(/toast\.error\(notStartedMessage\(pending, tabsRef\.current, tt?\)/);
   });
 
   it('a browser tab leaves no session connected, so the tab before it connects again and its waiting command is typed', () => {
@@ -415,6 +424,7 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
       const terminal = JSON.parse(fs.readFileSync(path.join(ROOT, 'messages', locale, 'terminal.json'), 'utf8')) as Record<string, string>;
       expect(terminal.claudeNotStartedAgain, locale).toBeTruthy();
       expect(terminal.codexNotStartedAgain, locale).toBeTruthy();
+      expect(terminal.codexNotStartedAgainIn, locale).toContain('{tab}');
     }
   });
 });

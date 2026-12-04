@@ -24,6 +24,7 @@
   "agentSwitchReadFailed": "The agent session could not be read, so the agent was not restarted.",
   "claudeNotStartedAgain": "Claude quit, but it was not started again.",
   "codexNotStartedAgain": "Codex quit, but it was not started again.",
+  "codexNotStartedAgainIn": "Codex quit in {tab}, but it was not started again.",
   "addFailed": "Failed to add",
   "removeFailed": "Failed to remove",
   "openNewTab": "Open new tab",

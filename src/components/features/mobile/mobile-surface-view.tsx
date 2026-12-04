@@ -37,7 +37,7 @@ import {
   submitCodexBrowserLaunch,
   type ICodexBrowserLaunchIntent,
 } from '@/lib/codex-browser-launch';
-import { launchCodex, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
+import { launchCodex, notStartedMessage, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
 import { sessionEndStep } from '@/lib/session-end';
 import { sendWebPrompt } from '@/lib/web-prompt-client';
 import { toast } from 'sonner';
@@ -536,7 +536,7 @@ const MobileSurfaceView = ({
     showStarting: showAgentStarting,
     showNotStarted: (pending) => {
       useTabStore.getState().setSessionView(pending.tabId, 'session-list');
-      toast.error(tt(pending.codex ? 'codexNotStartedAgain' : 'claudeNotStartedAgain'), {
+      toast.error(notStartedMessage(pending, tabsRef.current, tt), {
         action: {
           label: tt('retryAction'),
           onClick: () => {
@@ -547,9 +547,7 @@ const MobileSurfaceView = ({
       });
     },
     recordLaunch: markAgentLaunch,
-    submitCodex: async (intent) => {
-      await submitCodexBrowserLaunch(intent).catch(() => toast.error(tt('codexLaunchFailed')));
-    },
+    submitCodex: (intent) => submitCodexBrowserLaunch(intent).then(() => true, () => false),
   }), [buildClaudeCommand, codexActions, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showAgentStarting, tt]);
 
   useEffect(() => {

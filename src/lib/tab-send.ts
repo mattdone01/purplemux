@@ -281,6 +281,8 @@ export const awaitSendReadiness = async (
 export interface ITabSendDeps extends ISendReadinessDeps {
   paste: (sessionName: string, content: string) => Promise<void>;
   pasteWithoutSubmit: (sessionName: string, content: string) => Promise<void>;
+  /** One Enter, nothing else: no paste and no turn (`submitOnly`). */
+  pressEnter: (sessionName: string) => Promise<void>;
   isContentPendingInComposer: (sessionName: string, content: string) => Promise<boolean>;
 }
 
@@ -329,6 +331,12 @@ export const performTabSend = async (
   }
 
   const target = readiness.target;
+
+  // An Enter only, as the page sends after a codex `/quit` (#203 r1 (1)): no paste, and no turn that nothing closes.
+  if (request.submitOnly) {
+    await deps.pressEnter(target.sessionName);
+    return { status: 200, body: { status: 'sent', submitted: true, cliState: target.cliState } };
+  }
 
   if (!request.submit) {
     await deps.pasteWithoutSubmit(target.sessionName, request.content);

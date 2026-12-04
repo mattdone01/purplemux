@@ -6,7 +6,11 @@ import type { TCliState } from '@/types/timeline';
 const tmux = vi.hoisted(() => ({
   hasSession: vi.fn(async () => true),
   isContentPendingInComposer: vi.fn(async () => false),
+  sendRawKeys: vi.fn(async () => {}),
+  sendBracketedPasteText: vi.fn(async () => {}),
 }));
+const activity = vi.hoisted(() => ({ recordOrchestrationSubmission: vi.fn(async () => {}) }));
+vi.mock('@/lib/orchestration-activity', () => activity);
 
 const delivery = vi.hoisted(() => ({
   deliverPrompt: vi.fn(async () => {}),
@@ -124,6 +128,25 @@ describe('POST /api/tabs/[tabId]/send', () => {
     expect(response.statusCode).toBe(503);
     expect(response.body).toMatchObject({ code: 'remote-host-unreachable', host: 'host-b' });
     expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+  });
+
+  // #203 r1 (1): the page's Enter after a codex `/quit`. A paste or a turn here would be one that nothing closes.
+  it('an Enter only: one Enter key, no paste, no turn', async () => {
+    const response = await call({ content: '', submit: true, submitOnly: true, expectedSessionName: SESSION_NAME });
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toEqual({ status: 'sent', submitted: true, cliState: 'idle' });
+    expect(tmux.sendRawKeys.mock.calls).toEqual([[SESSION_NAME, 'Enter']]);
+    expect(delivery.deliverPrompt).not.toHaveBeenCalled();
+    expect(delivery.deliverPromptText).not.toHaveBeenCalled();
+    expect(tmux.sendBracketedPasteText).not.toHaveBeenCalled();
+    expect(activity.recordOrchestrationSubmission).not.toHaveBeenCalled();
+    expect(tmux.isContentPendingInComposer).not.toHaveBeenCalled();
+  });
+
+  it('an Enter only for a session the tab no longer has: refused, and nothing is sent', async () => {
+    const response = await call({ content: '', submit: true, submitOnly: true, expectedSessionName: 'pmux-other' });
+    expect(response.statusCode).toBe(404);
+    expect(tmux.sendRawKeys).not.toHaveBeenCalled();
   });
 
   it('pastes the content and reports it submitted with the tab state', async () => {

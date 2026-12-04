@@ -24,7 +24,7 @@ import {
   submitCodexBrowserLaunch,
   type ICodexBrowserLaunchIntent,
 } from '@/lib/codex-browser-launch';
-import { launchCodex, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
+import { launchCodex, notStartedMessage, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
 import { sessionEndStep } from '@/lib/session-end';
 import { sendWebPrompt } from '@/lib/web-prompt-client';
 import TerminalContainer from '@/components/features/workspace/terminal-container';
@@ -929,7 +929,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     showStarting: showAgentStarting,
     showNotStarted: (pending) => {
       useTabStore.getState().setSessionView(pending.tabId, 'session-list');
-      toast.error(t(pending.codex ? 'codexNotStartedAgain' : 'claudeNotStartedAgain'), {
+      toast.error(notStartedMessage(pending, tabsRef.current, t), {
         action: {
           label: t('retryAction'),
           onClick: () => {
@@ -940,9 +940,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       });
     },
     recordLaunch: markAgentLaunch,
-    submitCodex: async (intent) => {
-      await submitCodexBrowserLaunch(intent).catch(() => toast.error(t('codexLaunchFailed')));
-    },
+    submitCodex: (intent) => submitCodexBrowserLaunch(intent).then(() => true, () => false),
   }), [buildClaudeCommand, codexActions, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showAgentStarting, t]);
 
   useEffect(() => {

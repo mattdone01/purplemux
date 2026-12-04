@@ -5,7 +5,7 @@ import {
   type ICodexBrowserLaunchIntent,
 } from '@/lib/codex-browser-launch';
 
-const intent: ICodexBrowserLaunchIntent = {
+const served = {
   command: 'node launcher.js --generation gen-1 --tab-id tab-1',
   generation: 'gen-1',
   workspaceId: 'ws-1',
@@ -13,6 +13,7 @@ const intent: ICodexBrowserLaunchIntent = {
   sessionName: 'pmux-ws-1-pane-1-tab-1',
   resumeSessionId: 'session-b',
 };
+const intent: ICodexBrowserLaunchIntent = { ...served, preparedAt: 1_700_000_000_000 };
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -22,15 +23,18 @@ describe('prepareCodexBrowserLaunch', () => {
   it('retains the complete server-issued launch identity', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => intent,
+      json: async () => { vi.setSystemTime(intent.preparedAt + 900); return served; },
     });
     vi.stubGlobal('fetch', fetchMock);
+    vi.useFakeTimers({ now: intent.preparedAt });
 
+    // The page's time is the one before the request: never later than the server's own prepare.
     await expect(prepareCodexBrowserLaunch({
       workspaceId: 'ws-1',
       tabId: 'tab-1',
       resumeSessionId: 'session-b',
     })).resolves.toEqual(intent);
+    vi.useRealTimers();
     expect(fetchMock).toHaveBeenCalledWith('/api/codex/launch-command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -41,7 +45,7 @@ describe('prepareCodexBrowserLaunch', () => {
   it('rejects a response that could redirect the requested tab or session intent', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ ...intent, tabId: 'tab-2' }),
+      json: async () => ({ ...served, tabId: 'tab-2' }),
     }));
 
     await expect(prepareCodexBrowserLaunch({

@@ -24,6 +24,7 @@
   "agentSwitchReadFailed": "No se pudo leer la sesión del agente, por lo que el agente no se reinició.",
   "claudeNotStartedAgain": "Claude se cerró, pero no se volvió a iniciar.",
   "codexNotStartedAgain": "Codex se cerró, pero no se volvió a iniciar.",
+  "codexNotStartedAgainIn": "Codex se cerró en {tab}, pero no se volvió a iniciar.",
   "addFailed": "Error al añadir",
   "removeFailed": "Error al eliminar",
   "openNewTab": "Abrir nueva pestaña",

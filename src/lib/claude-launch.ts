@@ -34,8 +34,8 @@ export interface IClaudeLaunchActions extends IClaudePrepareActions {
   showNotStarted: (pending: IPendingAgentRestart) => void;
   /** Records the launch on the server; false when it was not recorded. */
   recordLaunch: (tabId: string) => Promise<boolean>;
-  /** Submits a codex launch that waited; the panel shows a failure itself. */
-  submitCodex: (intent: ICodexBrowserLaunchIntent) => Promise<void>;
+  /** Submits a codex launch that waited; false when the server refused it. */
+  submitCodex: (intent: ICodexBrowserLaunchIntent) => Promise<boolean>;
 }
 
 export const showsTarget = (target: IClaudeTarget, now: IClaudeTarget): boolean =>
@@ -86,7 +86,8 @@ export const relaunchWaitingAgent = async (actions: IClaudeLaunchActions, { reco
   if (!taken) return;
   const { pending, expired } = taken;
   if (pending.codex && !expired) {
-    await actions.submitCodex(pending.codex);
+    // A refused submit is a codex that quit and did not start again: the message, Retry and the session list (#203 r1 (2)).
+    if (!await actions.submitCodex(pending.codex)) actions.showNotStarted(pending);
     return;
   }
   if (expired || (record && !await actions.recordLaunch(pending.tabId))) {

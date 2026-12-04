@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ICodexBrowserLaunchIntent } from '@/lib/codex-browser-launch';
-import { CODEX_QUIT_SUBMIT_DELAY_MS, launchCodex, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
+import { CODEX_QUIT_SUBMIT_DELAY_MS, launchCodex, notStartedMessage, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
 import { forgetPendingRestart, takePendingRestart, waitForShell } from '@/lib/waiting-agent-restarts';
 
 // The pane can show another tab between the text and its Enter. Nothing of one tab's launch may reach the other tab.
@@ -10,7 +10,7 @@ const SHELL = 'bash|~/code';
 const CODEX = 'codex|~/code';
 const A = { tabId: 'tab-a', sessionName: 'pt-a' };
 const B = { tabId: 'tab-b', sessionName: 'pt-b' };
-const intent: ICodexBrowserLaunchIntent = { ...A, command: 'codex', generation: 'gen-1', workspaceId: 'ws-1', resumeSessionId: 's-1' };
+const intent: ICodexBrowserLaunchIntent = { ...A, command: 'codex', generation: 'gen-1', workspaceId: 'ws-1', resumeSessionId: 's-1', preparedAt: NOW - 5_000 };
 const waiting = () => takePendingRestart({ ...A, title: SHELL });
 const claudeWaits = () => waitForShell({ ...A, command: 'claude', resumeSessionId: null, sentAt: NOW });
 
@@ -52,7 +52,8 @@ describe('launchCodex', () => {
     await vi.advanceTimersByTimeAsync(1);
     await done;
     expect(log).toEqual(['type tab-a "/quit"', 'starting tab-a', 'type tab-a "\\r"']);
-    expect(waiting()).toEqual({ pending: { ...A, command: 'codex', resumeSessionId: 's-1', sentAt: NOW, codex: intent }, expired: false });
+    // Its age counts from the prepare, as the server's does.
+    expect(waiting()).toEqual({ pending: { ...A, command: 'codex', resumeSessionId: 's-1', sentAt: NOW - 5_000, codex: intent }, expired: false });
   });
 
   it.each([
@@ -103,7 +104,8 @@ describe('launchCodex', () => {
 });
 
 describe('retryCodex', () => {
-  const prepared = { ...intent, generation: 'gen-2' };
+  const { preparedAt: _preparedAt, ...served } = intent;
+  const prepared = { ...served, generation: 'gen-2' };
   const stubPrepare = () => {
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: true, json: async () => prepared }));
     vi.stubGlobal('fetch', fetchMock);
@@ -127,12 +129,23 @@ describe('retryCodex', () => {
     expect(log).toEqual(['starting tab-a', 'submit tab-a gen-2']);
   });
 
-  it.each([['a program runs', {}], ['the pane shows another tab', { title: SHELL, pane: { ...B } }]])('does nothing when %s', async (_name, change) => {
-    const fetchMock = stubPrepare();
+  // The server types only into the launch's own tab, and only into a shell there (#203 r1 (3)).
+  it.each([['a program runs', {}], ['the pane shows another tab', { title: SHELL, pane: { ...B } }]])('gives the launch to the server when %s, and types nothing', async (_name, change) => {
+    stubPrepare();
     const { log, state, actions } = makePanel();
     Object.assign(state, change);
     await retryCodex(intent, actions);
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(log).toEqual([]);
+    expect(log).toEqual(['starting tab-a', 'submit tab-a gen-2']);
+  });
+});
+
+describe('notStartedMessage', () => {
+  const t = (key: string, values?: Record<string, string>) => `${key}${values ? ` ${JSON.stringify(values)}` : ''}`;
+  const pending = { ...A, command: 'codex', resumeSessionId: null, sentAt: NOW };
+
+  it('names the tab of a codex that did not start again; a tab the panel lacks gets the plain message; claude its own', () => {
+    expect(notStartedMessage({ ...pending, codex: intent }, [{ id: 'tab-a', name: 'build' }], t)).toBe('codexNotStartedAgainIn {"tab":"build"}');
+    expect(notStartedMessage({ ...pending, codex: intent }, [{ id: 'tab-b', name: 'other' }], t)).toBe('codexNotStartedAgain');
+    expect(notStartedMessage(pending, [{ id: 'tab-a', name: 'build' }], t)).toBe('claudeNotStartedAgain');
   });
 });

@@ -56,7 +56,7 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
 
   it('keeps no codex launch of its own: the shared list gives it, its failure is shown, and Retry prepares it again', () => {
     const actions = between(source, 'const claudeActions = useMemo', ']);');
-    expect(actions).toMatch(/submitCodex: async \(intent\) => \{\s+await submitCodexBrowserLaunch\(intent\)\.catch\(\(\) => toast\.error\(tt?\('codexLaunchFailed'\)\)\);/);
+    expect(actions).toContain('submitCodex: (intent) => submitCodexBrowserLaunch(intent).then(() => true, () => false),');
     expect(actions).toMatch(/if \(pending\.codex\) void retryCodex\(pending\.codex, codexActions\)\.catch\(\(\) => toast\.error\(tt?\('codexLaunchFailed'\)\)\);/);
     expect(source).not.toContain('new Map<string, ICodexBrowserLaunchIntent>');
   });
