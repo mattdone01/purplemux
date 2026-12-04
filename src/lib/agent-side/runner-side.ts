@@ -356,6 +356,7 @@ export const RUNNER_FILES_NOT_YET: IAgentFiles = {
   rename: filesNotYet,
   chmod: filesNotYet,
   createConfined: filesNotYet,
+  tail: filesNotYet,
 };
 
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */

@@ -14,7 +14,6 @@ const ALLOWED: Record<string, string> = {
   'cli/workspaces.ts': 'directories: absolute by design, the owner picks any directory (PR Decision 6)',
   'layout/file-content.ts': 'oldPath/newPath: sanitizeRepoPath, then readFileConfined or a parent realpathInside for a link',
   'status/statusline.ts': 'project_dir: workspaceProjectDir (realpathInside a workspace directory)',
-  'timeline/message-counts.ts': 'jsonlPath: withVerifiedTranscript (path-validation.ts)',
   'timeline/sessions-v2.ts': 'workspaceId: isSafeSegment, then the confined session resolver',
 };
 

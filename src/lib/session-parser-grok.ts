@@ -1,8 +1,8 @@
-import fs from 'fs/promises';
 import { EMPTY_PENDING, splitCompleteLines } from '@/lib/buffer-lines';
 import { createLogger } from '@/lib/logger';
 import { summarizeToolCall, summarizeToolResult } from '@/lib/session-parser';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import type {
   IChunkReadResult,
   IIncrementalResult,
@@ -402,16 +402,16 @@ const emptyChunk = (): IChunkReadResult => ({
  * conversation per file, which keeps that bounded.
  */
 export class GrokParser {
-  private readonly jsonlPath: string;
+  private readonly source: ITranscriptSource;
   private readonly sessionId: string;
   private lastOffset = 0;
   private pendingBuffer: Buffer = EMPTY_PENDING;
   private ordinal = 0;
   private state: IGrokParseState;
 
-  constructor(jsonlPath: string) {
-    this.jsonlPath = jsonlPath;
-    this.sessionId = grokSessionIdFromJsonlPath(jsonlPath) ?? '';
+  constructor(source: ITranscriptSource) {
+    this.source = source;
+    this.sessionId = grokSessionIdFromJsonlPath(source.path) ?? '';
     this.state = createGrokParseState(this.sessionId);
   }
 
@@ -432,11 +432,11 @@ export class GrokParser {
   }
 
   get path(): string {
-    return this.jsonlPath;
+    return this.source.path;
   }
 
-  /** `ioPath`: the path the bytes are read through (a verified descriptor's, S10); it names this parser's file. */
-  async parseTail(maxEntries: number, ioPath: string = this.jsonlPath): Promise<IChunkReadResult> {
+  /** Every read is a tail through the agent side (`ITranscriptSource`, S5b2-2a). */
+  async parseTail(maxEntries: number): Promise<IChunkReadResult> {
     this.reset();
     let bytes: Buffer;
     try {
@@ -444,7 +444,7 @@ export class GrokParser {
       // mid-record, and a cut inside a multi-byte character decodes to U+FFFD,
       // which re-encodes at 3 bytes. Measuring that decode overshoots the real
       // size, so the next incremental read would start past bytes it never saw.
-      bytes = await fs.readFile(ioPath);
+      ({ data: bytes } = await this.source.range(0));
     } catch {
       return emptyChunk();
     }
@@ -474,55 +474,42 @@ export class GrokParser {
     };
   }
 
-  /** `ioPath`: the path the new bytes are read through (a verified descriptor's, S10); it names this parser's file. */
-  async parseIncremental(ioPath: string = this.jsonlPath): Promise<IIncrementalResult> {
-    let handle;
+  /**
+   * The entries appended since the last read (S5b2-2a). A rewritten file (consult ruling 3: shorter, or the bytes before
+   * the offset changed; a rewind or a compaction) resets the parse and gives `rewritten`, since ordinals from the old
+   * content no longer describe it: the caller parses it again from the start.
+   */
+  async parseIncremental(): Promise<IIncrementalResult> {
     try {
-      handle = await fs.open(ioPath, 'r');
-    } catch {
-      return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
-    }
-
-    try {
-      const { size } = await handle.stat();
-      // A shrink means a rewind or a compaction rewrote the file; ordinals from
-      // the old content no longer describe it, so the parse restarts.
-      if (size < this.lastOffset) {
+      const next = await this.source.next(this.lastOffset);
+      if (next.rewritten) {
         this.reset();
-        const tail = await this.parseTail(Number.MAX_SAFE_INTEGER, ioPath);
-        return { newEntries: tail.entries, newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
+        return { newEntries: [], newOffset: 0, pendingBuffer: EMPTY_PENDING, rewritten: true };
       }
-      if (this.lastOffset >= size) {
+      if (next.data.length === 0) {
         return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
       }
-
-      const buffer = Buffer.alloc(size - this.lastOffset);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, this.lastOffset);
-      const bytes = this.pendingBuffer.length > 0
-        ? Buffer.concat([this.pendingBuffer, buffer.subarray(0, bytesRead)])
-        : buffer.subarray(0, bytesRead);
+      const bytes = this.pendingBuffer.length > 0 ? Buffer.concat([this.pendingBuffer, next.data]) : next.data;
       const { content, pending } = splitCompleteLines(bytes, (line) => tryParse(line) !== undefined);
 
       const { entries, nextOrdinal } = parseGrokLines(content.split('\n'), this.ordinal, this.state);
       this.ordinal = nextOrdinal;
-      this.lastOffset = size;
+      this.lastOffset = next.end;
       this.pendingBuffer = pending;
-      return { newEntries: entries, newOffset: size, pendingBuffer: pending };
+      return { newEntries: entries, newOffset: next.end, pendingBuffer: pending };
     } catch (err) {
-      log.warn({ err: err instanceof Error ? err.message : err, path: this.jsonlPath }, 'grok incremental parse failed');
+      log.warn({ err: err instanceof Error ? err.message : err, path: this.source.path }, 'grok incremental parse failed');
       return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
-    } finally {
-      await handle.close().catch(() => {});
     }
   }
 }
 
-export const createGrokParser = (jsonlPath: string): GrokParser => new GrokParser(jsonlPath);
+export const createGrokParser = (source: ITranscriptSource): GrokParser => new GrokParser(source);
 
 export const readTailGrokEntries = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   maxEntries: number,
-): Promise<IChunkReadResult> => createGrokParser(jsonlPath).parseTail(maxEntries);
+): Promise<IChunkReadResult> => createGrokParser(source).parseTail(maxEntries);
 
 /**
  * Older entries for `/api/timeline/entries`. grok's `seq` is an ordinal, so the
@@ -530,22 +517,20 @@ export const readTailGrokEntries = async (
  * from a byte range.
  */
 export const readGrokEntriesBefore = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   beforeSeq: number,
   maxEntries: number,
-  /** The path the bytes are read through (a verified descriptor's, S10); `jsonlPath` still names the session. */
-  ioPath = jsonlPath,
 ): Promise<IChunkReadResult> => {
   let bytes: Buffer;
   try {
-    bytes = await fs.readFile(ioPath);
+    ({ data: bytes } = await source.range(0));
   } catch {
     return emptyChunk();
   }
   // Same rule as `parseTail`: the size comes off the Buffer, and a trailing
   // record torn mid-character is held back rather than parsed into U+FFFD.
   const { content } = splitCompleteLines(bytes, (line) => tryParse(line) !== undefined);
-  const all = parseGrokContent(content, grokSessionIdFromJsonlPath(jsonlPath) ?? '');
+  const all = parseGrokContent(content, grokSessionIdFromJsonlPath(source.path) ?? '');
   const older = all.filter((entry) => (entry.seq ?? 0) < beforeSeq);
   const entries = older.slice(-maxEntries);
   return {

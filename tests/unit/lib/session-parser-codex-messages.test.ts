@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CodexParser, parseCodexContent } from '@/lib/session-parser-codex';
+import { sourceOf } from './transcript-source-helper';
 
 const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({
   timestamp: '2026-09-09T08:00:00.000Z', type, payload,
@@ -54,7 +55,7 @@ describe('Codex public response messages', () => {
     try {
       const file = path.join(dir, 'session.jsonl');
       await fs.writeFile(file, event('Checking.'));
-      const parser = new CodexParser(file);
+      const parser = new CodexParser(sourceOf(file));
       expect((await parser.parseAll()).entries).toHaveLength(1);
       await fs.appendFile(file, response('Checking.') + response('Done.', { phase: 'final_answer' }));
       const increment = await parser.parseIncremental();
@@ -70,7 +71,7 @@ describe('Codex public response messages', () => {
     try {
       const file = path.join(dir, 'session.jsonl');
       await fs.writeFile(file, response('Earlier progress.'));
-      const parser = new CodexParser(file);
+      const parser = new CodexParser(sourceOf(file));
       await parser.parseAll();
 
       const commentary = response(

@@ -1,7 +1,7 @@
-import fs from 'fs/promises';
 import type { IAgentRuntimeSnapshot, ITurnError } from '@/lib/providers/types';
 import { classifyTurnErrorText } from '@/lib/providers/turn-error-class';
 import { TURN_TAIL_CHARS } from '@/lib/turn-end';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import type { ICurrentAction } from '@/types/status';
 import type { TToolName } from '@/types/timeline';
 
@@ -309,26 +309,22 @@ const scanCodexLines = (lines: string[], elapsed: number): IAgentRuntimeSnapshot
   };
 };
 
-const readTailLines = async (jsonlPath: string, fileSize: number): Promise<string[]> => {
+const readTailLines = async (source: ITranscriptSource, fileSize: number): Promise<string[]> => {
   const readSize = Math.min(fileSize, JSONL_TAIL_SIZE);
-  const handle = await fs.open(jsonlPath, 'r');
-  try {
-    const buffer = Buffer.alloc(readSize);
-    const { bytesRead } = await handle.read(buffer, 0, readSize, fileSize - readSize);
-    const lines = buffer.subarray(0, bytesRead).toString('utf-8').split('\n');
-    if (fileSize > readSize && lines.length > 0) lines.shift();
-    return lines.filter((line) => line.trim());
-  } finally {
-    await handle.close();
-  }
+  const { data } = await source.tail(fileSize - readSize, readSize);
+  const lines = data.toString('utf-8').split('\n');
+  if (fileSize > readSize && lines.length > 0) lines.shift();
+  return lines.filter((line) => line.trim());
 };
 
 export const readCodexRuntimeSnapshot = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   options: { force?: boolean } = {},
 ): Promise<IAgentRuntimeSnapshot> => {
+  const jsonlPath = source.path;
   try {
-    const stat = await fs.stat(jsonlPath);
+    // A tail of no bytes is the stat, of the same file the read below sees (the source's pin, S5b2-2a).
+    const stat = await source.tail(0, 0);
     if (stat.size === 0) return { ...emptySnapshot(), idle: true };
 
     const cached = cache.get(jsonlPath);
@@ -340,7 +336,7 @@ export const readCodexRuntimeSnapshot = async (
       return { ...cached, idle, stale: !idle };
     }
 
-    const lines = await readTailLines(jsonlPath, stat.size);
+    const lines = await readTailLines(source, stat.size);
     const snapshot = scanCodexLines(lines, Date.now() - stat.mtimeMs);
     if (cache.size >= MAX_JSONL_CACHE) {
       cache.delete(cache.keys().next().value!);

@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import { describe, expect, it } from 'vitest';
 import { CodexParser, parseCodexContent, readCodexEntriesBefore, readTailCodexEntries } from '@/lib/session-parser-codex';
 import { UPLOADS_DIR } from '@/lib/uploads-store';
+import { sourceOf } from './transcript-source-helper';
 
 const codexUserLine = (idx: number) => JSON.stringify({
   timestamp: `2026-05-02T07:37:${String(idx).padStart(2, '0')}.000Z`,
@@ -72,7 +73,7 @@ describe('parseCodexContent', () => {
         'utf-8',
       );
 
-      const initial = await readTailCodexEntries(jsonlPath, 3);
+      const initial = await readTailCodexEntries(sourceOf(jsonlPath), 3);
       expect(initial.hasMore).toBe(true);
       expect(initial.startByteOffset).toBeGreaterThan(0);
       expect(initial.entries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual([
@@ -81,7 +82,7 @@ describe('parseCodexContent', () => {
         'message 10',
       ]);
 
-      const expanded = await readCodexEntriesBefore(jsonlPath, initial.startByteOffset, 2);
+      const expanded = await readCodexEntriesBefore(sourceOf(jsonlPath), initial.startByteOffset, 2);
       expect(expanded.hasMore).toBe(true);
       expect(expanded.entries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual([
         'message 6',
@@ -124,14 +125,14 @@ describe('parseCodexContent', () => {
 
       await fs.writeFile(jsonlPath, lines.join('\n') + '\n', 'utf-8');
 
-      const initial = await readTailCodexEntries(jsonlPath, 1);
+      const initial = await readTailCodexEntries(sourceOf(jsonlPath), 1);
       expect(initial.entries).toHaveLength(1);
       expect(initial.entries[0]).toMatchObject({
         type: 'exec-command-stream',
         command: 'pnpm test',
       });
 
-      const expanded = await readCodexEntriesBefore(jsonlPath, initial.startByteOffset, 1);
+      const expanded = await readCodexEntriesBefore(sourceOf(jsonlPath), initial.startByteOffset, 1);
       expect(expanded.entries).toHaveLength(2);
       expect(expanded.entries[0]).toMatchObject({ type: 'user-message', text: 'older 2' });
       expect(expanded.entries[1]).toMatchObject({
@@ -186,13 +187,13 @@ describe('parseCodexContent', () => {
       }));
       await fs.writeFile(jsonlPath, lines.join('\n') + '\n', 'utf-8');
 
-      const initial = await readTailCodexEntries(jsonlPath, 2);
+      const initial = await readTailCodexEntries(sourceOf(jsonlPath), 2);
       expect(initial.entries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual([
         'mixed 한글 😀 3',
         '最後のメッセージ 4',
       ]);
 
-      const expanded = await readCodexEntriesBefore(jsonlPath, initial.startByteOffset, 2);
+      const expanded = await readCodexEntriesBefore(sourceOf(jsonlPath), initial.startByteOffset, 2);
       expect(expanded.entries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual(messages);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
@@ -203,7 +204,7 @@ describe('parseCodexContent', () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-incremental-'));
     const jsonlPath = path.join(dir, 'session.jsonl');
     try {
-      const parser = new CodexParser(jsonlPath);
+      const parser = new CodexParser(sourceOf(jsonlPath));
       await fs.writeFile(jsonlPath, '', 'utf-8');
 
       const partial = JSON.stringify({
@@ -230,11 +231,12 @@ describe('parseCodexContent', () => {
     }
   });
 
-  it('resets incremental state when the Codex JSONL file is truncated', async () => {
+  // S5b2-2a (consult ruling 3): a rewritten file is reported and the parser reset; the caller parses its tail again.
+  it('reports a truncated Codex JSONL file as rewritten and resets its incremental state', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-truncate-'));
     const jsonlPath = path.join(dir, 'session.jsonl');
     try {
-      const parser = new CodexParser(jsonlPath);
+      const parser = new CodexParser(sourceOf(jsonlPath));
       await fs.writeFile(
         jsonlPath,
         [
@@ -252,11 +254,28 @@ describe('parseCodexContent', () => {
 
       await fs.writeFile(jsonlPath, codexUserLine(9) + '\n', 'utf-8');
       const second = await parser.parseIncremental();
-      expect(second.newEntries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual([
-        'message 9',
-      ]);
+      expect(second).toMatchObject({ newEntries: [], rewritten: true, newOffset: 0 });
       expect(second.pendingBuffer).toHaveLength(0);
-      expect(second.newOffset).toBe(Buffer.byteLength(codexUserLine(9) + '\n', 'utf-8'));
+      expect(parser.offset).toBe(0);
+      const again = await parser.parseTail(10);
+      expect(again.entries.map((entry) => entry.type === 'user-message' ? entry.text : '')).toEqual(['message 9']);
+      expect(parser.offset).toBe(Buffer.byteLength(codexUserLine(9) + '\n', 'utf-8'));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a Codex file rewritten under the same inode, longer than before, as rewritten', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-rewrite-'));
+    const jsonlPath = path.join(dir, 'session.jsonl');
+    try {
+      await fs.writeFile(jsonlPath, [codexUserLine(1), codexUserLine(2)].join('\n') + '\n', 'utf-8');
+      const parser = new CodexParser(sourceOf(jsonlPath));
+      await parser.parseIncremental();
+      const { ino } = await fs.stat(jsonlPath);
+      await fs.writeFile(jsonlPath, [codexUserLine(7), codexUserLine(8), codexUserLine(9)].join('\n') + '\n', 'utf-8');
+      expect((await fs.stat(jsonlPath)).ino).toBe(ino);
+      expect(await parser.parseIncremental()).toMatchObject({ newEntries: [], rewritten: true });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
@@ -286,7 +305,7 @@ describe('parseCodexContent', () => {
 
       await fs.writeFile(jsonlPath, lines.join('\n') + '\n', 'utf-8');
 
-      const initial = await readTailCodexEntries(jsonlPath, 1);
+      const initial = await readTailCodexEntries(sourceOf(jsonlPath), 1);
       expect(initial.entries).toHaveLength(1);
       expect(initial.entries[0]).toMatchObject({
         type: 'exec-command-stream',
@@ -294,7 +313,7 @@ describe('parseCodexContent', () => {
         status: 'success',
       });
 
-      const expanded = await readCodexEntriesBefore(jsonlPath, initial.startByteOffset, 3);
+      const expanded = await readCodexEntriesBefore(sourceOf(jsonlPath), initial.startByteOffset, 3);
       expect(expanded.entries.at(-1)).toMatchObject({
         type: 'exec-command-stream',
         command: 'pnpm test',

@@ -257,7 +257,9 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     for (const call of Object.values(server.side.files)) {
       await expect((call as () => Promise<unknown>)()).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     }
-    expect(Object.keys(server.side.files)).toHaveLength(10);
+    expect(Object.keys(server.side.files).sort()).toEqual(
+      ['chmod', 'createConfined', 'list', 'mkdir', 'read', 'rename', 'rm', 'stat', 'symlink', 'tail', 'write'],
+    );
     expect(() => server.side.process()).toThrow(/S5d/);
     expect(() => server.side.pty()).toThrow(/S5d/);
   });
