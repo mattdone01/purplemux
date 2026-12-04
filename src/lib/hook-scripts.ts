@@ -64,6 +64,8 @@ export const HOOK_TMUX_TIMEOUT_SECONDS = 1;
  *   127, and any exit this rule does not name;
  * - an empty code, and every non-2xx answer: the hook route answers 3xx, 4xx and 5xx only before it applies
  *   anything (a redirect, 405, 400, 403, a missing tmuxSession, a failure), so a replay cannot repeat an event.
+ *   The drain does not replay a 401 or 403 (`0:401`, `0:403`): the route refused the token, and a replay would apply
+ *   what it refused (token scoping).
  *
  * Each rule came from a lost tab: 2026-11-09, a remote callback name did not resolve (curl 6, nothing spooled);
  * PMUX-REMOTE-URL r3, a callback URL that ended in `/` answered 308 to `//api/status/hook`; r4, a host with no
@@ -178,7 +180,8 @@ HOOK_HEADERS
 }`;
 
 /**
- * The prologue every script shares. The event time is taken first, so a
+ * The prologue every script shares. The token is the tab's own `PMUX_TAB_TOKEN`, which the server accepts for that
+ * tab's session only; the host token file is read only when the variable is unset. The event time is taken first, so a
  * spooled event carries when it happened, not when the POST gave up. It is
  * `%s%N` cut to milliseconds, never `%3N`: uutils `date` (Ubuntu 26.04)
  * prints `%3N` as untruncated, unpadded nanoseconds. A `date` without `%N`
@@ -195,7 +198,10 @@ SPOOL_SKIP_EVENT=""
 HOOK_SPOOL_DIR=""
 HOOK_BASE_URL=""
 [ -f "$PORT_FILE" ] && PORT=$(cat "$PORT_FILE")
-[ -f "$TOKEN_FILE" ] && TOKEN=$(cat "$TOKEN_FILE")
+# The tab's own token, for its own session; the host token file only where no tab token is set (old tabs, and the
+# global Codex hook outside purplemux).
+TOKEN="\${PMUX_TAB_TOKEN:-}"
+[ -z "$TOKEN" ] && [ -f "$TOKEN_FILE" ] && TOKEN=$(cat "$TOKEN_FILE")
 # \`timeout\` bounds tmux where coreutils has it (Linux); elsewhere tmux runs unbounded, as before.
 HOOK_TIMEOUT=""
 command -v timeout >/dev/null 2>&1 && HOOK_TIMEOUT="timeout ${HOOK_TMUX_TIMEOUT_SECONDS}"

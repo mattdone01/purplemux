@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // purplemux CLI — workspace-scoped HTTP API wrapper
-// Falls back to ~/.purplemux/{port,cli-token} when env vars absent.
+// Token order: PMUX_TAB_TOKEN > --token-file > PMUX_TOKEN > (old path) a token file on disk; see tokenFor.
 
 'use strict';
 
@@ -21,25 +21,23 @@ const URL_OVERRIDE = (process.env.PMUX_URL || '').replace(/\/+$/, '') || null;
 const PORT = process.env.PMUX_PORT || readFileOrNull(path.join(os.homedir(), '.purplemux', 'port'));
 const TAB_TOKEN = process.env.PMUX_TAB_TOKEN || null;
 const ENV_TOKEN = process.env.PMUX_TOKEN || null;
-const ADMIN_TOKEN = readFileOrNull(path.join(os.homedir(), '.purplemux', 'cli-token'));
 const BASE = URL_OVERRIDE || `http://localhost:${PORT}`;
 const SERVER_LABEL = URL_OVERRIDE ? `at ${URL_OVERRIDE}` : `on port ${PORT}`;
 
+/** A service token from `--token-file FILE` (`takeTokenFileFlag`); null when the command names none. */
+let FLAG_TOKEN = null;
+
 /**
- * The token to present for a request against `requestPath`.
+ * The token to present for a request against `requestPath`, and where it came from.
  *
- * Workspace mutations accept ONLY a token scoped to the target workspace, so
- * that a tab cannot type into another epic's worker. That rule would also
- * catch a human shell, which holds the global token and belongs to no
- * workspace — so when nothing scoped us, resolve the token of the workspace
- * the command already named in `-w` and present that.
+ * The order: `PMUX_TAB_TOKEN` (inside a tab: names the tab and its workspace, ADR-0010) > `--token-file FILE` (a
+ * service token: a timer or a tool outside any tab) > `PMUX_TOKEN`. These three are the CLI's own path.
  *
- * The order is the whole point: `PMUX_TAB_TOKEN` > `PMUX_TOKEN` > the `-w`
- * workspace's token on disk > the global token. The first two are set exactly
- * when a command runs INSIDE a tab. The tab token names the tab as well as its
- * workspace (ADR-0010); both stay confined to their own workspace and never
- * pick up a neighbour's token from disk. The lookup below is reached only by a
- * caller that was never scoped to begin with.
+ * Behind them, until every caller outside a tab holds a service token, the old path reads a token file on disk: the
+ * `-w` workspace's token, else the host token. A request that presents one says so (`X-Pmux-Token-Source: file`),
+ * and the server's `auth.token-file.mode` logs it (warn), refuses it (block) or lets it pass (off). At block, a tab
+ * without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches; a request with no file mark still passes.
+ * Without any of these the command exits 3 `no-token`.
  */
 const workspaceTokenFor = (workspaceId) => {
   if (!workspaceId) return null;
@@ -51,16 +49,23 @@ const workspaceTokenFor = (workspaceId) => {
   }
 };
 
-const tokenFor = (requestPath, body, method) => {
-  if (TAB_TOKEN) return TAB_TOKEN;
-  if (ENV_TOKEN) return ENV_TOKEN;
+const fileTokenFor = (requestPath, body, method) => {
   const match = /[?&]workspaceId=([^&]+)/.exec(requestPath || '');
   const pathMatch = !['GET', 'HEAD', 'OPTIONS'].includes(method)
     ? /^\/api\/cli\/workspaces\/([^/?]+)(?:\/|$)/.exec(requestPath || '') : null;
   const workspaceId = match ? decodeURIComponent(match[1])
     : pathMatch ? decodeURIComponent(pathMatch[1])
       : typeof body?.workspaceId === 'string' ? body.workspaceId : null;
-  return workspaceTokenFor(workspaceId) || ADMIN_TOKEN;
+  return workspaceTokenFor(workspaceId) || readFileOrNull(path.join(os.homedir(), '.purplemux', 'cli-token'));
+};
+
+const tokenFor = (requestPath, body, method) => {
+  if (TAB_TOKEN) return { token: TAB_TOKEN, source: 'env' };
+  if (FLAG_TOKEN) return { token: FLAG_TOKEN, source: 'flag' };
+  if (ENV_TOKEN) return { token: ENV_TOKEN, source: 'env' };
+  const token = fileTokenFor(requestPath, body, method);
+  if (token) return { token, source: 'file' };
+  return fail('no-token', 'no PMUX_TAB_TOKEN, PMUX_TOKEN or --token-file: run inside a purplemux tab, or pass a service token (--token-file FILE)');
 };
 
 let ownSession;
@@ -86,7 +91,9 @@ const ownSessionName = () => {
  * the token's own workspace, and a tab token makes it redundant.
  */
 const headersFor = (requestPath, extra, body, method) => {
-  const headers = { 'X-Pmux-Token': tokenFor(requestPath, body, method), ...(extra || {}) };
+  const { token, source } = tokenFor(requestPath, body, method);
+  const headers = { 'X-Pmux-Token': token, ...(extra || {}) };
+  if (source === 'file') headers['X-Pmux-Token-Source'] = 'file';
   const session = TAB_TOKEN ? null : ownSessionName();
   if (session) headers['X-Pmux-Session'] = session;
   return headers;
@@ -128,6 +135,11 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'not-acknowledged': EXIT.CONFLICT,
   'not-pinned': EXIT.CONFLICT,
   'receipt-required': EXIT.USAGE,
+  // Token scoping: the CLI found no token; a service token's issue, name or route list was wrong, exists or is gone.
+  'no-token': EXIT.CONFLICT,
+  'service-token-invalid': EXIT.USAGE,
+  'service-token-exists': EXIT.CONFLICT,
+  'service-token-not-found': EXIT.NOT_FOUND,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
@@ -327,7 +339,6 @@ const die = (msg) => {
 
 const requireEnv = () => {
   if (!PORT && !URL_OVERRIDE) fail('server-unreachable', 'PMUX_URL and PMUX_PORT not set and ~/.purplemux/port missing (is the server running?)');
-  if (!TAB_TOKEN && !ENV_TOKEN && !ADMIN_TOKEN) fail('server-unreachable', 'PMUX_TAB_TOKEN and PMUX_TOKEN not set and ~/.purplemux/cli-token missing (is the server running?)');
 };
 
 // Failures that happen before the request reaches the server: retrying cannot
@@ -401,12 +412,20 @@ const legacyCode = (body) => {
 const defectLines = (defects) => defects.map((d) => `  ${d.eventId ? `${d.eventId} ` : ''}${d.message}`).join('\n');
 
 const failFromResponse = (resp, body) => {
+  // A scope refusal (a service token off its routes, a token file under block) names what it measured in a header.
+  const refusal = resp.headers?.get?.('x-pmux-refusal');
+  if (refusal) process.stderr.write(`refusal: ${refusal}\n`);
   if (!body || typeof body !== 'object') return fail(null, `HTTP ${resp.status}`);
   if (Array.isArray(body.defects) && body.defects.length) process.stderr.write(`question defects:\n${defectLines(body.defects)}\n`);
   const code = typeof body.code === 'string' ? body.code : legacyCode(body);
   const message = typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
   // A refusal that names its fallback (ADR-0050: "use `purplemux tab send`; it queues") prints it on its own line.
   if (typeof body.hint === 'string' && body.hint) process.stderr.write(`hint: ${body.hint}\n`);
+  else if (resp.status === 403 && body.error === 'Forbidden' && !refusal && (TAB_TOKEN || ENV_TOKEN)) {
+    // A bare refusal: the server resolved no scope from the token this tab carries. After a workspace token
+    // rotation, only a relaunch gives the tab a new token. A refusal that names what it measured is not that case.
+    process.stderr.write("hint: the server does not accept this tab's token; if the workspace token was rotated, relaunch the tab to get a new one\n");
+  }
   return fail(code, code ? message : `${message} (HTTP ${resp.status})`, body);
 };
 
@@ -1978,6 +1997,8 @@ const NOTE_VALUE_FLAGS = ['--to-epic', '--to-workspace', '--to-role', '-w', '--w
   '--comment', '--supersede'];
 // mc-receipts R2: a role is resolved by the server from its one source, never from a workspace name.
 const ROLES = ['owner-chat', 'scrum-master', 'orchestrator'];
+// `role show` also answers the deployer role (token scoping); a note goes to the three above only.
+const SHOW_ROLES = [...ROLES, 'deployer'];
 // ADR-0050: a newer note or message of the same sender, target and key replaces an older one not yet read.
 const SUPERSEDE_KEY = /^[A-Za-z0-9._:-]{1,64}$/;
 const NOTE_BOOL_FLAGS = ['--open', '--to-me', '--from-me', '--owner-item'];
@@ -2128,10 +2149,10 @@ const cmdNote = async (args) => {
 };
 
 // mc-receipts R2 (design §2): who holds each role and where that was read. A name is a label, never an address.
-const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator] [-w WS] [--json]'
-  + ' | role grant owner-chat (--value WS/TAB | --unset) [--json]';
+const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator|deployer] [-w WS] [--json]'
+  + ' | role grant owner-chat|deployer (--value WS/TAB | --unset) [--json]';
 // mc-receipts R7: the roles a grant may set, and the fleet key each one is.
-const GRANT_KEYS = { 'owner-chat': 'mission.opener.owner-chat' };
+const GRANT_KEYS = { 'owner-chat': 'mission.opener.owner-chat', deployer: 'deploy.deployer' };
 
 const cmdRoleGrant = async (rest) => {
   const positional = stripBooleanFlags(stripFlags(rest, ['--value']), ['--unset', '--json']);
@@ -2158,7 +2179,7 @@ const cmdRole = async (args) => {
   const positional = stripBooleanFlags(stripFlags(rest, ['-w', '--workspace']), ['--json']);
   if (positional.length > 1) die(`unexpected argument: ${positional[1]} — ${ROLE_USAGE}`);
   const role = positional[0] || null;
-  if (role !== null && !ROLES.includes(role)) die(`saw role ${JSON.stringify(role)}; expected ${ROLES.join(', ')} — ${ROLE_USAGE}`);
+  if (role !== null && !SHOW_ROLES.includes(role)) die(`saw role ${JSON.stringify(role)}; expected ${SHOW_ROLES.join(', ')} — ${ROLE_USAGE}`);
   const wsId = flagValue(rest, '-w') || flagValue(rest, '--workspace') || process.env.PMUX_WORKSPACE_ID || null;
   requireEnv();
   const qs = new URLSearchParams();
@@ -4946,12 +4967,16 @@ Commands:
                                            holds exactly the line; else exit 1 not-verified (no receipt)
   role show [ROLE] [-w WS] [--json]        Who holds each role and its one source (mc-receipts): owner-chat (fleet key
                                            mission.opener.owner-chat), scrum-master (the portfolio selection's manager
-                                           tab), orchestrator (WS's enabled orchestrator; default your workspace). No
+                                           tab), orchestrator (WS's enabled orchestrator; default your workspace),
+                                           deployer (fleet key deploy.deployer: the tab that deploys this server). No
                                            source reads a workspace or tab name. A role nobody holds prints "nobody"
                                            and its reason. Exit 2 role-invalid
-  role grant owner-chat (--value WS/TAB | --unset) [--json]
-                                           A launch-verified tab asks the owner to set (or unset) the owner-chat key
-                                           mission.opener.owner-chat (mc-receipts R7). The server opens a confirm item
+  role grant owner-chat|deployer (--value WS/TAB | --unset) [--json]
+                                           A launch-verified tab asks the owner to set (or unset) the role's key:
+                                           owner-chat is mission.opener.owner-chat (mc-receipts R7); deployer is
+                                           deploy.deployer, whose launch-verified tab takes the deploy:purplemux lease,
+                                           announces and withdraws a deploy and lists every workspace's tabs, and does
+                                           nothing else (token scoping). The server opens a confirm item
                                            that quotes the exact key and value; only the owner's Yes in the owner's web or
                                            phone session writes it, as the server (config history: owner-answer:ID),
                                            and the item resolves with the setter and the role show line. While a tab
@@ -4964,6 +4989,14 @@ Commands:
                                            3 forbidden (admin token, not a launch tab, not the holder) or
                                            role-grant-refused (already holds it, nothing to unset, a grant is open,
                                            no run bound to your orchestrator)
+  service-token issue NAME --routes a,b [--replace] [--out FILE]
+                                           Issue a service token for a timer or tool outside a tab (token scoping):
+                                           admin token or web session only. Routes (one or more): tabs, tab-status,
+                                           workspaces, watches, leases, standing-orders, roles, note-send (to a role
+                                           only, as svc:NAME). Prints the token once, or writes it to a new 0600 FILE.
+                                           Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
+  service-token list [--json]              Every service token: name, routes, issuer, revoked (never the token)
+  service-token revoke NAME                Revoke it now. Exit 7 service-token-not-found
   event send --type review-ready|landed|blocked-on --to-epic SLUG (--json PAYLOAD | -f FILE | -f -)
                                            A verified worker tab announces a result inside its scope (ADR-0043). The
                                            server checks the evidence, then delivers it as a note to the epic's
@@ -5084,15 +5117,88 @@ Environment:
   PMUX_URL           Server base URL, e.g. http://myhost:8022 (a remote tab's CLI; wins over PMUX_PORT)
   PMUX_PORT          Server port (falls back to ~/.purplemux/port)
   PMUX_TAB_TOKEN     This tab's own token; names the calling tab (set in every tab created by the server)
-  PMUX_TOKEN         This tab's workspace token (ignored while PMUX_TAB_TOKEN is set; unset that to override)
+  PMUX_TOKEN         A workspace token: only a pane the server gave no tab token gets one (ignored while
+                     PMUX_TAB_TOKEN is set)
   PMUX_TAB_ID        This tab's id; the default TAB_ID of "orchestration on"
   PMUX_WORKSPACE_ID  This tab's workspace id
-  Token order: PMUX_TAB_TOKEN > PMUX_TOKEN > the -w workspace's token on disk > ~/.purplemux/cli-token
+  Token order: PMUX_TAB_TOKEN > --token-file FILE (a service token; anywhere on the line, except a ledger command's own flag) > PMUX_TOKEN. Behind them,
+  until every caller outside a tab holds a service token, a token file on disk (the -w workspace's, else the host's);
+  the request says so, and the server's auth.token-file.mode logs it (warn, the default), refuses it (block) or
+  passes it (off). At block, a tab without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches, and a
+  request with no file mark still passes. With no token at all: exit 3 no-token, nothing sent.
 `);
 };
 
+/**
+ * `service-token issue NAME --routes a,b [--replace] [--out FILE]`, `service-token list [--json]`,
+ * `service-token revoke NAME`. The server takes these from the admin token or a web session only. `issue` prints the
+ * token once, or writes it to FILE (mode 0600; an existing FILE is refused) and prints the path.
+ */
+const cmdServiceToken = async (args) => {
+  const [action, ...rest] = args;
+  if (action === 'list') {
+    const { body } = await api('GET', '/api/cli/service-tokens');
+    if (rest.includes('--json')) return out(body);
+    for (const t of body.tokens) {
+      process.stdout.write(`${t.name}\t${t.revokedAt ? `revoked ${t.revokedAt}` : 'live'}\t${t.routes.join(',')}\tissued ${t.createdAt} by ${t.createdBy}\n`);
+    }
+    if (!body.tokens.length) process.stdout.write('no service tokens\n');
+    process.stdout.write(`routes: ${body.routes.map((r) => `${r.id} (${r.method} ${r.summary})`).join('; ')}\n`);
+    return undefined;
+  }
+  if (action === 'revoke') {
+    const name = rest.find((a) => !a.startsWith('--'));
+    if (!name) die('service-token revoke needs NAME');
+    const { body } = await api('DELETE', `/api/cli/service-tokens?name=${encodeURIComponent(name)}`);
+    process.stdout.write(`revoked ${body.record.name}\n`);
+    return undefined;
+  }
+  if (action !== 'issue') die(`unknown service-token command: ${action || '(none)'}. Use issue, list or revoke.`);
+  const name = rest[0] && !rest[0].startsWith('--') ? rest[0] : null;
+  if (!name) die('service-token issue needs NAME');
+  const routes = flagValue(rest, '--routes');
+  if (!routes) die('service-token issue needs --routes a,b: the routes this token calls (service-token list shows them)');
+  const outFile = flagValue(rest, '--out');
+  if (outFile && fs.existsSync(outFile)) die(`--out ${outFile} exists; remove it first`);
+  const { body } = await api('POST', '/api/cli/service-tokens', {
+    name, ...(routes ? { routes: routes.split(',') } : {}), replace: rest.includes('--replace'),
+  });
+  if (!outFile) {
+    process.stdout.write(`${body.token}\n`);
+    return undefined;
+  }
+  fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(outFile, `${body.token}\n`, { mode: 0o600, flag: 'wx' });
+  process.stdout.write(`service token ${body.record.name} written to ${outFile} (routes: ${body.record.routes.join(', ')})\n`);
+  return undefined;
+};
+
+const SERVICE_TOKEN_RE = /^pmsv_[a-z][a-z0-9-]{1,31}_[0-9a-f]{64}$/;
+
+/**
+ * `--token-file FILE`, anywhere in the command: the service token a timer or a tool outside any tab presents. It is
+ * taken out of the arguments here, so no command sees it. `ledger` keeps its own `--token-file` (a ledger token).
+ */
+const takeTokenFileFlag = (args) => {
+  if (args[0] === 'ledger') return args;
+  const at = args.findIndex((a) => a === '--token-file' || a.startsWith('--token-file='));
+  if (at === -1) return args;
+  const inline = args[at].startsWith('--token-file=');
+  const file = inline ? args[at].slice('--token-file='.length) : args[at + 1];
+  if (!file || (!inline && file.startsWith('--'))) die('--token-file needs a file');
+  let token;
+  try {
+    token = fs.readFileSync(file, 'utf-8').trim();
+  } catch (err) {
+    return die(`--token-file: cannot read ${file}: ${err.code || err.message}`);
+  }
+  if (!SERVICE_TOKEN_RE.test(token)) die(`--token-file: ${file} does not hold a service token (pmsv_<name>_<64 hex>)`);
+  FLAG_TOKEN = token;
+  return [...args.slice(0, at), ...args.slice(at + (inline ? 1 : 2))];
+};
+
 const main = async () => {
-  const args = process.argv.slice(2);
+  const args = takeTokenFileFlag(process.argv.slice(2));
   const cmd = args[0];
   const sub = args[1];
   const rest = args.slice(2);
@@ -5145,6 +5251,8 @@ const main = async () => {
       return cmdNote(args.slice(1));
     case 'role':
       return cmdRole(args.slice(1));
+    case 'service-token':
+      return cmdServiceToken(args.slice(1));
     case 'event':
       return cmdEvent(args.slice(1));
     case 'done':

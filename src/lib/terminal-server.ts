@@ -7,12 +7,25 @@ import {
   defaultSessionName,
   exitCopyMode,
   sessionPresence,
+  listPasteBuffers,
+  readPasteBuffer,
+  deletePasteBuffer,
+  refreshRemoteConfig,
 } from './tmux';
 import { buildShellEnv } from '@/lib/shell-env';
 import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { withRecordedTerminalInput } from '@/lib/terminal-input';
-import { encodeStdout, encodeInputError, TAB_RESTARTING_CODE, TAB_RESTARTING_REASON } from '@/lib/terminal-protocol';
+import {
+  encodeStdout,
+  encodeInputError,
+  encodeSelectionText,
+  MSG_SELECTION_ARM,
+  MSG_SELECTION_COPY,
+  TAB_RESTARTING_CODE,
+  TAB_RESTARTING_REASON,
+} from '@/lib/terminal-protocol';
+import { createSelectionTracker } from '@/lib/terminal-selection';
 import { isSessionRestarting } from '@/lib/tab-lifecycle';
 import { reconcileTabCwd } from '@/lib/layout-store';
 import { createLogger } from '@/lib/logger';
@@ -324,6 +337,11 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
   });
   let currentCols = 80;
   let currentRows = 24;
+  const selection = createSelectionTracker({
+    list: () => listPasteBuffers(sessionName),
+    read: (name) => readPasteBuffer(sessionName, name),
+    remove: (name) => deletePasteBuffer(sessionName, name),
+  });
 
   const parseMessage = (raw: Buffer | ArrayBuffer) => {
     const data = new Uint8Array(
@@ -387,6 +405,23 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
         }
         break;
       }
+      case MSG_SELECTION_ARM: {
+        // In the input queue: the drag's own mouse reports wait until the buffers are noted.
+        inputQueue = inputQueue.then(() => selection.arm()).catch(() => {});
+        break;
+      }
+      case MSG_SELECTION_COPY: {
+        if (msg.payload.length < 4) break;
+        const requestId = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength).getUint32(0);
+        // After the queued input: the mouse-up that ends the drag is written before the wait starts.
+        void inputQueue
+          .then(() => selection.take())
+          .catch(() => '')
+          .then((text) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(encodeSelectionText(requestId, text));
+          });
+        break;
+      }
       case MSG_HEARTBEAT: {
         lastHeartbeat = Date.now();
         ws.send(new Uint8Array([MSG_HEARTBEAT]));
@@ -439,6 +474,8 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
       ws.close(1011, 'Session not found');
       return;
     }
+    // A remote tmux server may have outlived this server's restart: its first attach re-reads this tmux.conf.
+    if (remoteHost) await refreshRemoteConfig(remoteHost);
     if (ws.readyState !== WebSocket.OPEN) return;
     currentCols = urlCols > 0 ? urlCols : (pending.resize?.cols || 80);
     currentRows = urlRows > 0 ? urlRows : (pending.resize?.rows || 24);

@@ -4,12 +4,13 @@ import { FitAddon } from "@xterm/addon-fit";
 
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { ClipboardAddon, type IClipboardProvider } from "@xterm/addon-clipboard";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import type { ITerminalThemeColors } from "@/lib/terminal-themes";
 import { createMultilineUrlLinkProvider } from "@/lib/multiline-url-link-provider";
-import { copyToClipboard } from "@/lib/clipboard";
+import { PROGRAM_CLIPBOARD_MAX_CHARS, readProgramClipboardPrompt } from "@/lib/terminal-clipboard-policy";
+import { attachTerminalClipboard } from "@/lib/terminal-clipboard-wiring";
+import useProgramClipboardStore from "@/hooks/use-program-clipboard-store";
 import { DEFAULT_LINE_HEIGHT } from "@/lib/terminal-line-height";
 import isElectron from "@/hooks/use-is-electron";
 
@@ -21,9 +22,14 @@ interface IUseTerminalOptions {
   onResize?: (cols: number, rows: number) => void;
   onTitleChange?: (title: string) => void;
   customKeyEventHandler?: (event: KeyboardEvent) => boolean;
+  /** A mouse press that may start a tmux selection (the terminal socket notes the buffers). */
+  onSelectionArm?: () => void;
+  /** The drag ended: the text tmux copied, or '' (the terminal socket asks the server). */
+  requestSelection?: () => Promise<string>;
 }
 
 const COPY_TOAST_ID = 'terminal-copy';
+const PROGRAM_CLIPBOARD_TOAST_ID = 'terminal-program-clipboard';
 
 const DEFAULT_FONT_SIZE = 12;
 
@@ -69,7 +75,17 @@ const loadFonts = () => {
   return fontLoadPromise;
 };
 
-const useTerminal = ({ theme, fontSize = DEFAULT_FONT_SIZE, lineHeight = DEFAULT_LINE_HEIGHT, onInput, onResize, onTitleChange, customKeyEventHandler }: IUseTerminalOptions = {}) => {
+const useTerminal = ({
+  theme,
+  fontSize = DEFAULT_FONT_SIZE,
+  lineHeight = DEFAULT_LINE_HEIGHT,
+  onInput,
+  onResize,
+  onTitleChange,
+  customKeyEventHandler,
+  onSelectionArm,
+  requestSelection,
+}: IUseTerminalOptions = {}) => {
   const [containerNode, setContainerNode] = useState<HTMLDivElement | null>(null);
   const terminalRef = useCallback((node: HTMLDivElement | null) => {
     setContainerNode(node);
@@ -81,11 +97,11 @@ const useTerminal = ({ theme, fontSize = DEFAULT_FONT_SIZE, lineHeight = DEFAULT
   const [isReady, setIsReady] = useState(false);
   const t = useTranslations('terminal');
 
-  const callbacksRef = useRef({ theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, t });
+  const callbacksRef = useRef({ theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, onSelectionArm, requestSelection, t });
 
   useEffect(() => {
-    callbacksRef.current = { theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, t };
-  }, [theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, t]);
+    callbacksRef.current = { theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, onSelectionArm, requestSelection, t };
+  }, [theme, fontSize, lineHeight, onInput, onResize, onTitleChange, customKeyEventHandler, onSelectionArm, requestSelection, t]);
 
   const write = useCallback((data: Uint8Array) => {
     writeQueueRef.current.push(data);
@@ -164,6 +180,7 @@ const useTerminal = ({ theme, fontSize = DEFAULT_FONT_SIZE, lineHeight = DEFAULT
     let reFitTimer = 0;
     let resizeObserver: ResizeObserver | null = null;
     let cleanupTouch: (() => void) | null = null;
+    let cleanupClipboard: (() => void) | null = null;
 
     loadFonts().then(() => {
       if (disposed) return;
@@ -197,19 +214,21 @@ const useTerminal = ({ theme, fontSize = DEFAULT_FONT_SIZE, lineHeight = DEFAULT
       terminal.loadAddon(unicode11Addon);
       terminal.unicode.activeVersion = "11";
 
-      const clipboardProvider: IClipboardProvider = {
-        // OSC 52 read는 터미널 앱이 브라우저 클립보드를 훔쳐볼 수 있어 거부한다
-        readText: () => '',
-        writeText: async (_selection, text) => {
-          if (!text) return;
-          const ok = await copyToClipboard(text);
-          if (ok) {
-            toast.success(callbacksRef.current.t('copyPaneSuccess'), { id: COPY_TOAST_ID, duration: 1500 });
-          }
-          // 실패 시 브라우저 권한/포커스 이슈는 조용히 무시
+      // Clipboard writes need a user gesture: a program's OSC 52 never writes the clipboard, and a
+      // drag copy starts inside its mouse-up. Every clipboard path is in terminal-clipboard-wiring.ts.
+      cleanupClipboard = attachTerminalClipboard(terminal, {
+        container: containerNode,
+        window,
+        promptAllowed: () => readProgramClipboardPrompt(),
+        openPrompt: (text) => useProgramClipboardStore.getState().request(text),
+        notify: (outcome) => {
+          const key = outcome === 'blocked' ? 'programClipboardBlocked' : 'programClipboardTooLarge';
+          toast(callbacksRef.current.t(key, { max: PROGRAM_CLIPBOARD_MAX_CHARS }), { id: PROGRAM_CLIPBOARD_TOAST_ID, duration: 4000 });
         },
-      };
-      terminal.loadAddon(new ClipboardAddon(undefined, clipboardProvider));
+        onSelectionArm: () => callbacksRef.current.onSelectionArm?.(),
+        requestSelection: () => callbacksRef.current.requestSelection,
+        onCopied: () => toast.success(callbacksRef.current.t('copyPaneSuccess'), { id: COPY_TOAST_ID, duration: 1500 }),
+      });
 
       terminal.open(containerNode);
 
@@ -318,6 +337,7 @@ const useTerminal = ({ theme, fontSize = DEFAULT_FONT_SIZE, lineHeight = DEFAULT
       clearTimeout(reFitTimer);
       resizeObserver?.disconnect();
       cleanupTouch?.();
+      cleanupClipboard?.();
       terminalInstance.current?.dispose();
       terminalInstance.current = null;
       fitAddonRef.current = null;

@@ -61,6 +61,8 @@ interface ITermActions {
 interface IWsActions {
   sendStdin: (data: string) => void;
   sendResize: (cols: number, rows: number) => void;
+  armSelection: () => void;
+  requestSelection: () => Promise<string>;
 }
 
 interface IAgentModePrompt {
@@ -83,6 +85,8 @@ const NOOP_TERM_ACTIONS: ITermActions = {
 const NOOP_WS_ACTIONS: IWsActions = {
   sendStdin: () => {},
   sendResize: () => {},
+  armSelection: () => {},
+  requestSelection: () => Promise.resolve(''),
 };
 
 interface IMobileSurfaceViewProps {
@@ -256,6 +260,8 @@ const MobileSurfaceView = ({
 
   const { terminalRef, write, clear, reset, fit, focus, isReady, getBufferText } = useTerminal({
     theme: terminalTheme.colors,
+    onSelectionArm: () => wsActionsRef.current.armSelection(),
+    requestSelection: () => wsActionsRef.current.requestSelection(),
     fontSize: isAgentPanel ? undefined : MOBILE_FONT_SIZE,
     lineHeight: resolveLineHeight(configLineHeight, configLineHeightCustom),
     onInput: (data) => wsActionsRef.current.sendStdin(data),
@@ -354,6 +360,8 @@ const MobileSurfaceView = ({
     sendStdin,
     sendWebStdin,
     sendResize,
+    armSelection,
+    requestSelection,
   } = useTerminalWebSocket({
     onData: (data) => {
       termActionsRef.current.write(data);
@@ -375,7 +383,7 @@ const MobileSurfaceView = ({
 
   useEffect(() => {
     termActionsRef.current = { write, reset, fit, focus, getBufferText };
-    wsActionsRef.current = { sendStdin, sendResize };
+    wsActionsRef.current = { sendStdin, sendResize, armSelection, requestSelection };
   });
 
   useEffect(() => {

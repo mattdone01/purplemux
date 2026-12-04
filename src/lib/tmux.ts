@@ -13,6 +13,7 @@ import { GROK_HOOK_SCRIPT_PATH } from '@/lib/providers/grok/paths';
 import { ensureWorkspaceClaudeHome, workspaceDirectories, workspaceIdFromSessionName } from '@/lib/workspace-home';
 import { nearestWorkspaceDirectory } from '@/lib/workspace-trust';
 import { getWorkspaceToken } from '@/lib/workspace-token';
+import { serviceUserMode } from '@/lib/service-user-mode';
 import { ensureTabToken, type ITabIdentity } from '@/lib/tab-token';
 import { createLogger } from '@/lib/logger';
 import { isLinux } from '@/lib/platform';
@@ -57,6 +58,7 @@ import {
   RemoteKitBrokenError,
   buildRemoteCreateScript,
   buildRemoteKitProbeScript,
+  buildRemoteConfigScript,
   buildRemotePromptScript,
   readRemoteCliModules,
   remoteKitFiles,
@@ -107,13 +109,25 @@ export const listSessions = async (): Promise<string[]> => {
 };
 
 /**
+ * The workspace token reaches a pane only where the pane gets no tab token (no identity, or the mint failed), so such
+ * a pane keeps its workspace scope; a pane with its tab token needs none. In service-user mode no pane gets one.
+ *
+ * The token is minted for every pane all the same, as before token scoping: a shell outside a tab (`-w WS`) and the
+ * acceptance gate read it from `workspace-tokens.json` for a workspace mutation, which the admin token may not make.
+ */
+export const paneWorkspaceToken = (wsId: string, tab: Record<string, string>): Record<string, string> => {
+  const token = getWorkspaceToken(wsId);
+  return tab.PMUX_TAB_TOKEN || serviceUserMode() ? {} : { PMUX_TOKEN: token };
+};
+
+/**
  * Per-workspace environment for a pane's login shell.
  *
  * CLAUDE_CONFIG_DIR and GROK_HOME give the workspace its own session store per
  * agent, so two workspaces launched from the same directory no longer share
- * conversation history or resume lists. PMUX_TOKEN confines the CLI in this pane
- * to its own workspace — `bin/cli.js` already prefers the env var over the
- * global token file.
+ * conversation history or resume lists. PMUX_TAB_TOKEN names the tab and confines
+ * the CLI in this pane to its own workspace; PMUX_TOKEN only stands in for it
+ * when the pane gets no tab token (`paneWorkspaceToken`).
  *
  * The grok hook file is written here as well as at boot: a workspace created
  * after the server started has no home yet, and a pane that launched without
@@ -130,11 +144,12 @@ const workspaceEnv = async (sessionName: string, identity?: ITabIdentity, cwd?: 
     await writeGrokHookFile(grokHome, GROK_HOOK_SCRIPT_PATH).catch((err) => {
       log.warn(`grok hook install for ${wsId} failed: ${err instanceof Error ? err.message : err}`);
     });
+    const tab = await tabEnv(sessionName, identity);
     return {
       CLAUDE_CONFIG_DIR: claudeHome,
       GROK_HOME: grokHome,
-      PMUX_TOKEN: getWorkspaceToken(wsId),
-      ...(await tabEnv(sessionName, identity)),
+      ...paneWorkspaceToken(wsId, tab),
+      ...tab,
     };
   } catch (err) {
     // A pane that starts without isolation is far better than a pane that does
@@ -148,7 +163,7 @@ const workspaceEnv = async (sessionName: string, identity?: ITabIdentity, cwd?: 
  * The tab's own identity (ADR-0010). The caller names the tab because every
  * caller creates the session BEFORE the tab reaches the layout, so the layout
  * cannot answer yet. A failure here costs the tab its verified identity, not
- * its workspace scope: the CLI falls back to `PMUX_TOKEN`.
+ * its workspace scope: the pane gets `PMUX_TOKEN` in its place (`paneWorkspaceToken`).
  */
 const tabEnv = async (sessionName: string, identity?: ITabIdentity): Promise<Record<string, string>> => {
   if (!identity) return {};
@@ -239,6 +254,26 @@ export const probeRemoteKit = async (name: string): Promise<void> => {
     if ((err as { code?: unknown }).code === REMOTE_KIT_BROKEN_EXIT) throw kitProbeFailure(host, err);
     if (isSshFailure(err)) throw new RemoteHostError(host, `remote host ${host} did not answer over ssh (${describeRemoteFailure(err)}); nothing was killed`);
     throw new Error(`the kit probe for ${name} on ${host} failed (${describeRemoteFailure(err)}); nothing was killed`);
+  }
+};
+
+/** The hosts whose tmux server got this process's tmux.conf. */
+const remoteConfigSent = new Set<string>();
+
+/**
+ * Before the first attach to `host` after this server started: write this version's tmux.conf into the host's kit and
+ * re-read it into the host's tmux server, which may have outlived the restart with an older config (S11 r1: the copy
+ * rules and `set-clipboard off`). Fails open with a warning: the attach goes on, and the next attach tries again.
+ */
+export const refreshRemoteConfig = async (host: string): Promise<void> => {
+  if (remoteConfigSent.has(host)) return;
+  remoteConfigSent.add(host);
+  try {
+    const conf = await fs.readFile(TMUX_CONFIG_PATH, 'utf-8');
+    await runSsh(host, 'sh -s', { timeoutMs: CMD_TIMEOUT * 2, input: buildRemoteConfigScript(conf) });
+  } catch (err) {
+    remoteConfigSent.delete(host);
+    log.warn({ host, failure: describeRemoteFailure(err) }, 'tmux.conf not re-read on the remote host; the next attach tries again');
   }
 };
 
@@ -1024,6 +1059,22 @@ export const getPaneTitle = async (sessionName: string): Promise<string | null> 
 
 export const exitCopyMode = async (sessionName: string): Promise<void> => {
   await runTmux(sessionName, ['copy-mode', '-q', '-t', sessionName]).catch(() => {});
+};
+
+/** Every paste-buffer name on the tmux server that runs the session. */
+export const listPasteBuffers = async (sessionName: string): Promise<string[]> => {
+  const { stdout } = await runTmux(sessionName, ['list-buffers', '-F', '#{buffer_name}']);
+  return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+};
+
+/** One paste buffer's text, unchanged (`save-buffer` to stdout writes it raw). */
+export const readPasteBuffer = async (sessionName: string, bufferName: string): Promise<string> => {
+  const { stdout } = await runTmux(sessionName, ['save-buffer', '-b', bufferName, '-']);
+  return stdout;
+};
+
+export const deletePasteBuffer = async (sessionName: string, bufferName: string): Promise<void> => {
+  await runTmux(sessionName, ['delete-buffer', '-b', bufferName]);
 };
 
 /**

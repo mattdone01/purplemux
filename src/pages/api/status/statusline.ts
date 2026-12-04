@@ -3,7 +3,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { spawn } from '@/lib/child-process';
-import { verifyCliToken } from '@/lib/cli-token';
+import { authorizeStatusPost, measuredOf, sendStatusRefusal } from '@/lib/status-auth';
 import { writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
 import { broadcastSessionStats } from '@/lib/timeline-server';
@@ -184,16 +184,31 @@ const persistSessionStatsIfPresent = async (input: IClaudeStatusInput): Promise<
   }
 };
 
+/**
+ * A tab token reports only its own agent session: a `session_id` that another tab is bound to is refused. One no tab
+ * is bound to yet (a fresh `/clear`) passes, as it does for the admin token.
+ */
+const foreignAgentSession = (input: IClaudeStatusInput, session: string): string | null => {
+  if (typeof input.session_id !== 'string' || !input.session_id) return null;
+  const bound = getStatusManager().tmuxSessionForAgentSession(input.session_id);
+  return bound && bound !== session
+    ? `a tab token reports its own agent session only: session_id ${input.session_id} is bound to ${bound}, not ${session}`
+    : null;
+};
+
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed' });
   }
-  if (!verifyCliToken(req)) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
-
   const input = (req.body ?? {}) as IClaudeStatusInput;
+  const session = typeof req.query.session === 'string' && req.query.session ? req.query.session : null;
+  const auth = authorizeStatusPost(req.headers['x-pmux-token'], session, measuredOf(req));
+  if (!auth.ok) return sendStatusRefusal(res, auth.reason);
+  if (auth.via === 'tab') {
+    const refusal = foreignAgentSession(input, session!);
+    if (refusal) return sendStatusRefusal(res, refusal);
+  }
   recordContextIfPresent(input);
 
   await Promise.all([

@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Grok CLI를 설치하려면: npm i -g @openai/codex 또는 brew install --cask codex",
   "grokInactiveMessage": "Grok 세션이 시작되지 않았습니다",
-  "grokStartSession": "Grok 시작"
+  "grokStartSession": "Grok 시작",
+  "programClipboardTitle": "패널의 프로그램이 텍스트 복사를 요청했습니다",
+  "programClipboardDescription": "{chars}자, {lines}줄. 복사를 누르기 전에는 아무것도 복사되지 않습니다.",
+  "programClipboardCopy": "복사",
+  "programClipboardCancel": "취소",
+  "programClipboardBlocked": "패널의 프로그램이 텍스트 복사를 요청했지만 차단했습니다. 매번 확인하려면 설정 › 터미널 › 프로그램의 클립보드 요청을 켜세요.",
+  "programClipboardTooLarge": "프로그램이 {max, number}자가 넘는 텍스트 복사를 요청해 차단했습니다.",
+  "programClipboardFailed": "클립보드에 복사하지 못했습니다"
 }

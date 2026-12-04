@@ -35,6 +35,7 @@ import {
 import { cn } from '@/lib/utils';
 import useTerminalTheme from '@/hooks/use-terminal-theme';
 import useConfigStore from '@/hooks/use-config-store';
+import { readProgramClipboardPrompt, writeProgramClipboardPrompt } from '@/lib/terminal-clipboard-policy';
 import type { TGitAskProvider, TNoteSummaryProvider } from '@/hooks/use-config-store';
 import {
   LINE_HEIGHT_CUSTOM_MAX,
@@ -459,6 +460,12 @@ const TerminalTab = () => {
   const { mode, themeIds, setTerminalTheme, themes } = useTerminalTheme();
   const keyBarMode = useConfigStore((s) => s.terminalKeyBar);
   const setKeyBarMode = useConfigStore((s) => s.setTerminalKeyBar);
+  // Per browser (localStorage), never the server config: only this device's user turns it on.
+  const [programClipboardPrompt, setProgramClipboardPrompt] = useState(() => readProgramClipboardPrompt());
+  const onProgramClipboardPrompt = (on: boolean) => {
+    writeProgramClipboardPrompt(on);
+    setProgramClipboardPrompt(readProgramClipboardPrompt());
+  };
 
   const darkThemes = themes.filter((th) => th.variant === 'dark');
   const lightThemes = themes.filter((th) => th.variant === 'light');
@@ -496,6 +503,18 @@ const TerminalTab = () => {
             </Button>
           ))}
         </ButtonGroup>
+      </div>
+
+      <div className="flex items-center justify-between gap-4 border-t pt-6">
+        <div>
+          <p className="text-sm font-medium">{t('programClipboard')}</p>
+          <p className="text-sm text-muted-foreground">{t('programClipboardDescription')}</p>
+        </div>
+        <Switch
+          checked={programClipboardPrompt}
+          onCheckedChange={onProgramClipboardPrompt}
+          aria-label={t('programClipboard')}
+        />
       </div>
     </div>
   );

@@ -29,6 +29,7 @@ describe('role show', () => {
       expect.objectContaining({ role: 'scrum-master', status: 'held', source: 'portfolio-selection',
         holder: expect.objectContaining({ workspaceId: 'ws-SpQPPj', workspaceName: 'Flow', tabId: 'tab-dBMEnw' }) }),
       expect.objectContaining({ role: 'orchestrator', status: 'held', holder: expect.objectContaining({ workspaceId: 'ws-L-ii_b', tabId: 'tab-nQ-J-V' }) }),
+      expect.objectContaining({ role: 'deployer', status: 'unheld', reason: 'deployer-unset', source: 'fleet-config:deploy.deployer' }),
     ]);
   });
 
@@ -41,7 +42,7 @@ describe('role show', () => {
 
   it('refuses an unknown role or a malformed workspace id: 400 role-invalid', async () => {
     expect(await answerRoleShow(deps(), caller, { role: 'Scrum Master' })).toEqual({
-      status: 400, body: { code: 'role-invalid', error: 'role must be one of owner-chat, scrum-master, orchestrator, got "Scrum Master"' },
+      status: 400, body: { code: 'role-invalid', error: 'role must be one of owner-chat, scrum-master, orchestrator, deployer, got "Scrum Master"' },
     });
     expect((await answerRoleShow(deps(), caller, { role: 'orchestrator', workspaceId: 'Flow' })).body.code).toBe('role-invalid');
   });

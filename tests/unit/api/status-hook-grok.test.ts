@@ -9,7 +9,7 @@ const statusManager = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => statusManager }));
-vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true }));
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true, verifyTokenValue: () => true }));
 vi.mock('@/lib/access-filter', () => ({ isRequestAllowed: () => true }));
 
 const TMUX_SESSION = 'pt-ws-hook-pane-1';
@@ -73,6 +73,7 @@ describe('POST /api/status/hook?provider=grok', () => {
       query: { provider: 'grok', tmuxSession: TMUX_SESSION, ...query },
       body,
       socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'x-pmux-token': 'host-token' },
     } as unknown as NextApiRequest, res);
     return state;
   };
@@ -122,6 +123,7 @@ describe('POST /api/status/hook?provider=grok', () => {
       query: { provider: 'grok' },
       body: POST_TOOL_USE_BODY,
       socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'x-pmux-token': 'host-token' },
     } as unknown as NextApiRequest, res);
 
     expect(state.statusCode).toBe(400);

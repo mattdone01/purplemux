@@ -23,6 +23,7 @@ import { leaseAuthority } from '@/lib/lease-http';
 import { createLogger } from '@/lib/logger';
 import { ownerGateValueRefusal } from '@/lib/mission-owner-gate';
 import { receiptModeValueRefusal } from '@/lib/mission-receipts';
+import { tokenScopeValueRefusal } from '@/lib/token-scope-config';
 import { watchdogValueRefusal } from '@/lib/mission-watchdog-config';
 import { DELIVERY_SWITCH_KEYS, DELIVERY_SWITCH_PREFIXES } from '@/lib/delivery-switches';
 import { allowKeyTabId, checkAllowConfigValue, isAllowConfigKey } from '@/lib/tab-allowlist';
@@ -79,7 +80,7 @@ const setterOf = (caller: ICaller): IFleetConfigSetter => ({
  * not set for every other workspace (ADR-0027 ruling R2). `standup.` stays here: since F6 no such key is read,
  * and every write of one is refused.
  */
-export const ADMIN_ONLY_KEYS = /^(remote|tabs|attention|alerts|mission|pool|curator|standup|hook|turn-end|ledger\.chain-holds|tab-send|note)\.|^tab-address(\.|$)/;
+export const ADMIN_ONLY_KEYS = /^(remote|tabs|attention|alerts|mission|pool|curator|standup|hook|turn-end|ledger\.chain-holds|tab-send|note|auth|deploy)\.|^tab-address(\.|$)/;
 
 const POOL_SLOTS_KEY = /^pool\.slots\.[a-z0-9._-]+\.(gate|build|mutation|browser|test-service|tab)$/;
 
@@ -315,6 +316,12 @@ const checkNoteValue = (key: string, value: string): void => {
   if (refusal) throw new FleetConfigError('config-invalid', refusal);
 };
 
+/** Token scoping: `auth.token-file.mode` off, warn or block; `deploy.deployer` ws-.../tab-.... No other key under either prefix. */
+const checkTokenScopeValue = (key: string, value: string): void => {
+  const refusal = tokenScopeValueRefusal(key, value);
+  if (refusal) throw new FleetConfigError('config-invalid', refusal);
+};
+
 /** The GitHub board's keys (MC-1): a list of owner/name, and a GitHub login. */
 const checkGithubValue = (key: string, value: string): void => {
   try {
@@ -540,6 +547,7 @@ const setChecked = async (
     checkGithubValue(key, value);
     checkOwnerGateValue(key, value);
     checkNoteValue(key, value);
+    checkTokenScopeValue(key, value);
     return setValue(s, { key, value, expectedVersion, ...(writer.reason ? { reason: writer.reason } : {}) }, writer.setter, authority.now());
   });
   const stored = valueOf(state, key)!;
@@ -654,6 +662,7 @@ export const writeByOwnerAnswer = async (
     }
     if (value === null) return current === null ? { state: s, change: null } : unsetValue(s, { key, reason }, setter, now());
     checkOwnerGateValue(key, value);
+    checkTokenScopeValue(key, value);
     return setValue(s, { key, value, reason }, setter, now());
   });
   if (change) {

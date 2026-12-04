@@ -267,10 +267,36 @@ export const dispatchHook = async (delivery: IHookDelivery): Promise<IHookOutcom
     delivery = { ...delivery, occurredAt };
   }
   if (queryString(delivery.query, 'remote') === 'claude') return handleRemoteClaudeHook(delivery);
-  const provider = queryString(delivery.query, 'provider') ?? 'claude';
-  if (provider === 'codex') return handleCodexHook(delivery);
-  if (provider === 'grok') return handleGrokHook(delivery);
-  if (queryString(delivery.query, 'kind') === 'tool') return handleClaudeToolHook(delivery);
-  if (queryString(delivery.query, 'kind') === 'stop') return handleClaudeStopHook(delivery);
-  return handleClaudeHook(delivery);
+  switch (localHookHandler(delivery.query)) {
+    case 'codex': return handleCodexHook(delivery);
+    case 'grok': return handleGrokHook(delivery);
+    case 'claude-tool': return handleClaudeToolHook(delivery);
+    case 'claude-stop': return handleClaudeStopHook(delivery);
+    default: return handleClaudeHook(delivery);
+  }
+};
+
+type TLocalHookHandler = 'codex' | 'grok' | 'claude-tool' | 'claude-stop' | 'claude';
+
+/** The handler a local (not remote) delivery goes to: the one routing table that `dispatchHook` and the auth read. */
+export const localHookHandler = (query: IHookDelivery['query']): TLocalHookHandler => {
+  const provider = queryString(query, 'provider') ?? 'claude';
+  if (provider === 'codex' || provider === 'grok') return provider;
+  const kind = queryString(query, 'kind');
+  if (kind === 'tool') return 'claude-tool';
+  if (kind === 'stop') return 'claude-stop';
+  return 'claude';
+};
+
+/**
+ * The tmux session a local delivery's handler applies it to, or null when it names none: the query's `tmuxSession`
+ * for Codex and Grok, the query's `session` for a Claude tool or stop event, else the body's `session`. The hook
+ * route authorizes a tab token against this session, so it is read here, beside the routing, and nowhere else.
+ */
+export const localHookSession = (query: IHookDelivery['query'], body: unknown): string | null => {
+  const handler = localHookHandler(query);
+  const value = handler === 'codex' || handler === 'grok' ? queryString(query, 'tmuxSession')
+    : handler === 'claude' ? bodyRecord(body).session
+      : queryString(query, 'session');
+  return typeof value === 'string' && value ? value : null;
 };
