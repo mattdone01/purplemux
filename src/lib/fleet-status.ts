@@ -60,6 +60,8 @@ const waitsOf = (facts: IFleetTabFacts): IFleetWait[] => {
   for (const job of facts.liveJobs ?? []) waits.push({ kind: 'job', label: job.label || `pid ${job.pid}` });
   const open = facts.status?.turnEnd?.openBackgroundTasks;
   if (typeof open === 'number' && open > 0) waits.push({ kind: 'background', label: String(open) });
+  // A WAITING stop whose background work could not be counted.
+  if (open === null && facts.status?.turnEnd?.kind === 'waiting') waits.push({ kind: 'background', label: 'an unknown number of' });
   return waits;
 };
 

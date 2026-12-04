@@ -238,6 +238,13 @@ const POLL_INTERVAL_LARGE = 60_000;
 const TAB_COUNT_MEDIUM = 11;
 const TAB_COUNT_LARGE = 21;
 const BUSY_STUCK_MS = 10 * 60 * 1000;
+
+/**
+ * The provider's open background tasks for the turn-end classifier: null when it counts them and could not read them
+ * now (unknown, never 0). A provider that cannot observe them, and a stop with no snapshot, keep 0 as before.
+ */
+const backgroundCountOf = (snapshot: IAgentRuntimeSnapshot | null): number | null =>
+  snapshot?.openBackgroundTasks === null ? null : snapshot?.openBackgroundTasks ?? 0;
 /** The busy reconcile reads a tab's pane at most this often (PMUX-STUCK-BUSY). */
 const IDLE_RECONCILE_GAP_MS = 5 * 60 * 1000;
 /** A pane as the reconcile compares two reads of it: escapes and trailing blanks dropped, so only a redraw differs. */
@@ -824,7 +831,8 @@ export class StatusManager {
     if (!entry || !handle || !provider) return false;
     try {
       const snapshot = await provider.readRuntimeSnapshot(handle, { tasksSince: await this.agentProcessStartedAt(tabId, entry), withBackground: true });
-      if (snapshot.transcriptRead === false || snapshot.openBackgroundTasks === undefined || snapshot.openBackgroundTasks > 0) return false;
+      const open = snapshot.openBackgroundTasks;
+      if (snapshot.transcriptRead === false || open === undefined || open === null || open > 0) return false;
     } catch (err) {
       hookLog.debug({ tabId, err: String(err) }, 'background task read failed: no rotation');
       return false;
@@ -1068,7 +1076,7 @@ export class StatusManager {
         ? classifyTurnEnd({
             tail: snapshot.lastAssistantTail,
             transcript: true,
-            openBackgroundTasks: snapshot.openBackgroundTasks ?? 0,
+            openBackgroundTasks: backgroundCountOf(snapshot),
             liveRegisteredJobs,
             armedWatches,
           })
@@ -4110,7 +4118,7 @@ export class StatusManager {
       tail,
       // An empty snapshot from an unreadable transcript is not a read (story 37).
       transcript: snapshot !== null && snapshot.transcriptRead !== false,
-      openBackgroundTasks: snapshot?.openBackgroundTasks ?? 0,
+      openBackgroundTasks: backgroundCountOf(snapshot),
       liveRegisteredJobs,
       armedWatches,
     });
@@ -4153,7 +4161,9 @@ export class StatusManager {
         kind: 'waiting', at, seq: stopSeq,
         openBackgroundTasks: turnEnd.openBackgroundTasks, liveRegisteredJobs: turnEnd.liveRegisteredJobs, armedWatches: turnEnd.armedWatches,
       };
-      hookLog.debug({ tabId, ...entry.turnEnd }, 'stop with open background work: waiting, no nudge');
+      hookLog.debug({ tabId, ...entry.turnEnd }, turnEnd.openBackgroundTasks === null
+        ? 'stop whose background work could not be counted: waiting, no nudge'
+        : 'stop with open background work: waiting, no nudge');
       if (entry.cliState !== 'busy') this.applyCliState(tabId, entry, 'busy', { silent: true });
       this.persistToLayout(entry);
       this.persistTurnEnd(entry);

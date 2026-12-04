@@ -223,7 +223,8 @@ const withBackgroundWork = async (
       : null;
     return { ...snapshot, openBackgroundTasks: open.length, openBackgroundTaskKinds, backgroundActivityAt };
   } catch {
-    return snapshot;
+    // The count is unknown: never "nothing open".
+    return { ...snapshot, openBackgroundTasks: null };
   }
 };
 

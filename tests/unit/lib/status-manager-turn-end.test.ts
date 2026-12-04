@@ -899,6 +899,104 @@ describe('stop classification (ADR-0018)', () => {
     expect(manager.getAllForClient().worker.turnEnd).toMatchObject({ kind: 'ready-for-review', transcript: true, openBackgroundTasks: 0 });
   });
 
+  /** Claude's classification reads answer with a background ledger that could not be read (later_turn_end_unknown_tasks). */
+  const ledgerRefused = async () => {
+    const { getProviderByPanelType } = await import('@/lib/providers/registry');
+    const claude = getProviderByPanelType('claude-code')!;
+    const original = claude.readRuntimeSnapshot.bind(claude);
+    return vi.spyOn(claude, 'readRuntimeSnapshot').mockImplementation(async (handle, options) => {
+      const snapshot = await original(handle, options);
+      return options?.withBackground ? { ...snapshot, openBackgroundTasks: null, openBackgroundTaskKinds: undefined } : snapshot;
+    });
+  };
+
+  it('holds a stop whose background work could not be counted: waiting, busy, no nudge, never ready-for-review', async () => {
+    const { manager, paste } = await managerWithPaste();
+    const refused = await ledgerRefused();
+    try {
+      const entry = worker('claude-code', await writeLines('claude/u.jsonl', [claudeEnd('All set.')]));
+      manager.registerTab('worker', entry);
+      manager.updateTabFromHook('tmux-worker', 'stop');
+      await waitFor(() => expect(entry.turnEnd?.kind).toBe('waiting'));
+      await settle();
+      expect(entry.cliState).toBe('busy');
+      expect(entry.turnEnd).toMatchObject({ kind: 'waiting', openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 });
+      expect(paste).not.toHaveBeenCalled();
+      // A tab that waits on work no one could count goes quiet: the stall rule still reads it.
+      const looksStalled = (manager as unknown as { looksStalled: (id: string, e: ITabStatusEntry, n: number) => Promise<boolean> }).looksStalled.bind(manager);
+      expect(await looksStalled('worker', entry, entry.turnEnd!.at + 20 * MIN)).toBe(true);
+    } finally {
+      refused.mockRestore();
+    }
+  });
+
+  it('starts no rotation while the background work could not be counted: the restart would end it', async () => {
+    const { manager } = await managerWithPaste();
+    const entry = worker('claude-code', await writeLines('claude/rot.jsonl', [claudeEnd('All set.')]));
+    manager.registerTab('worker', entry);
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(entry.cliState).toBe('ready-for-review'));
+    const canRotate = (manager as unknown as { canRotate: (id: string) => Promise<boolean> }).canRotate.bind(manager);
+    expect(await canRotate('worker')).toBe(true);
+    const refused = await ledgerRefused();
+    try {
+      expect(await canRotate('worker')).toBe(false);
+    } finally {
+      refused.mockRestore();
+    }
+  });
+
+  it('lets an end line win over a background count that could not be read', async () => {
+    const { manager } = await managerWithPaste();
+    const refused = await ledgerRefused();
+    try {
+      const entry = worker('claude-code', await writeLines('claude/d.jsonl', [claudeEnd('Merged.\n\nDONE: shipped')]));
+      manager.registerTab('worker', entry);
+      manager.updateTabFromHook('tmux-worker', 'stop');
+      await waitFor(() => expect(entry.turnEnd?.kind).toBe('turn-marker'));
+      expect(entry.turnEnd).toMatchObject({ marker: ['DONE: shipped'] });
+    } finally {
+      refused.mockRestore();
+    }
+  });
+
+  it('rebuilds a tab after a restart as WAITING when its background work could not be counted', async () => {
+    const { manager } = await managerWithPaste();
+    const file = await writeLines('claude/ru.jsonl', [claudeEnd('All set.')]);
+    const ended = new Date('2026-09-26T05:00:00.000Z');
+    await fs.utimes(file, ended, ended);
+    const entry: ITabStatusEntry = { ...worker('claude-code', file), cliState: 'unknown', lastEvent: null, eventSeq: 0 };
+    manager.registerTab('worker', entry);
+    const tmux = await import('@/lib/tmux');
+    vi.mocked(tmux.getAllPanesInfo).mockResolvedValue(new Map([['tmux-worker', { pid: 999_999_999 }]]) as never);
+    const { getProviderByPanelType } = await import('@/lib/providers/registry');
+    const running = vi.spyOn(getProviderByPanelType('claude-code')!, 'agentRunState').mockResolvedValue('running');
+    const refused = await ledgerRefused();
+    try {
+      await (manager as unknown as { resolveUnknown: (id: string) => Promise<void> }).resolveUnknown('worker');
+    } finally {
+      refused.mockRestore();
+      running.mockRestore();
+      vi.mocked(tmux.getAllPanesInfo).mockResolvedValue(new Map());
+    }
+    expect(entry.cliState).toBe('busy');
+    expect(entry.turnEnd).toMatchObject({ kind: 'waiting', openBackgroundTasks: null });
+  });
+
+  it('a codex stop, whose provider counts no background work, stays ready-for-review', async () => {
+    const { manager } = await managerWithPaste();
+    const entry = worker('codex-cli', await writeLines('codex/c.jsonl', [
+      { timestamp: '2026-09-26T05:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'go' } },
+      { timestamp: '2026-09-26T05:01:00.000Z', type: 'event_msg', payload: { type: 'agent_message', message: 'All set.' } },
+      { timestamp: '2026-09-26T05:01:01.000Z', type: 'event_msg', payload: { type: 'task_complete' } },
+    ]));
+    manager.registerTab('worker', entry);
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(entry.turnEnd?.kind).toBe('ready-for-review'));
+    expect(entry.turnEnd).toMatchObject({ kind: 'ready-for-review', openBackgroundTasks: null });
+    expect(entry.cliState).toBe('ready-for-review');
+  });
+
   it('records an unreadable transcript as not read and the open count as unknown, never "read, 0 open"', async () => {
     const { manager, paste } = await managerWithPaste();
     const entry = worker('claude-code', path.join(mockHome.value, 'claude/missing.jsonl'));

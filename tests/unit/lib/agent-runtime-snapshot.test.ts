@@ -142,13 +142,13 @@ describe('Claude snapshot — background work and turn tail', () => {
     expect((await readClaudeRuntimeSnapshot(sourceOf(jsonlPath), { withActivity: true, withBackground: true })).backgroundActivityAt).toEqual(expect.any(Number));
   });
 
-  it('keeps no count when the ledger cannot be read, never zero open work (S5b2-2c)', async () => {
+  it('gives a null count when the ledger cannot be read, never zero open work (S5b2-2c, later_turn_end_unknown_tasks)', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-runtime-snapshot-out-'));
     const jsonlPath = path.join(dir, 'session.jsonl');
     await fs.writeFile(jsonlPath, `${JSON.stringify(started('bout1'))}\n${JSON.stringify(endTurn('waiting'))}\n`);
     // The test source reads the file; the ledger reads it through the agent side, which refuses a path off the roots.
     const snapshot = await readClaudeRuntimeSnapshot(sourceOf(jsonlPath), { force: true, withBackground: true });
-    expect(snapshot.openBackgroundTasks).toBeUndefined();
+    expect(snapshot.openBackgroundTasks).toBeNull();
     expect(snapshot.openBackgroundTaskKinds).toBeUndefined();
   });
 
