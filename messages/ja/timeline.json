@@ -50,5 +50,6 @@
   "toolUsageCount": "{count}回のツール使用",
   "diffShow": "差分を表示",
   "diffHide": "差分を隠す",
-  "closeAria": "閉じる"
+  "closeAria": "閉じる",
+  "imageNotLoaded": "画像を読み込めませんでした"
 }

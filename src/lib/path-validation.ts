@@ -239,6 +239,27 @@ export const agentStat = async (file: string): Promise<IAgentStat | null> => {
   }
 };
 
+/** The real path of an agent-home path as the agents' user resolves it, or null when it is absent; else rejects. */
+export const agentRealpath = async (file: string): Promise<string | null> => {
+  try {
+    return await agentSide().files.realpath(path.resolve(file));
+  } catch (error) {
+    if (isAbsentPath(error)) return null;
+    throw error;
+  }
+};
+
+/**
+ * The source that reads an upload (S5b2-2d part 7a): the opened file's real path strictly inside the uploads root's, a
+ * link in its last part refused, the limits of `agentFileReadRule`. With an agent user the root's real path must stay in
+ * the agent home; in a single-user install the uploads root lies in the server's state folder, so it is the exception.
+ */
+export const uploadSource = (root: string, file: string): ITranscriptSource => {
+  const limits = agentReadLimits();
+  const rule: IAgentReadRule = agentUser() ? { root, home: agentHome(), ...limits } : { root, ...limits, allowed: [root] };
+  return transcriptSourceWith(file, rule, () => agentSide().files);
+};
+
 /**
  * Whether an agent-home path is there, asked of the agent side (S5b2-2d; the 2d-4 consult ruling): true, false when
  * absent (ENOENT, ENOTDIR), or the code of a stat the side could not make, never false for it.

@@ -1,14 +1,22 @@
 import path from 'path';
 import type { ICaller } from '@/lib/caller';
 import { brandCodedError } from '@/lib/coded-error';
+import { failureCode } from '@/lib/transcript-source';
 import { TURN_VERDICTS, cleanReason, seatRoleOf, type ITurnEndRow, type TSeatRole, type TTurnVerdict } from '@/lib/turn-end-row';
 import type { TurnEndsTable } from '@/lib/turn-ends-store';
 import {
+  checkThrew,
+  couldNotRun,
   gateTreeValidator,
   gateVerdictValidator,
+  evidenceRoots,
+  GATE_LOG_MAX_BYTES,
+  isCommandNotRun,
   lastGateRun,
+  ranCommand,
   rangeValidator,
   resolveEvidence,
+  runCheck,
   type IEvidenceReader,
   type IResolvedEvidence,
   type IValidationContext,
@@ -18,7 +26,7 @@ import type { ICheckFailure, IEventScope, TWorkerEvent } from '@/types/worker-ev
 // `purplemux done` (F6, folding in F10 step 2; design check (2) ruling, 2026-11-10): one typed turn-end row per worker
 // turn, checked at write time with the ADR-0043 validators (range, gate-verdict, gate-tree; nothing else runs).
 
-export type TTurnEndErrorCode = 'turn-end-invalid' | 'turn-end-refused' | 'turn-end-no-turn' | 'forbidden';
+export type TTurnEndErrorCode = 'turn-end-invalid' | 'turn-end-refused' | 'turn-end-check-unavailable' | 'turn-end-no-turn' | 'forbidden';
 
 export class TurnEndError extends Error {
   constructor(readonly code: TTurnEndErrorCode, message: string, readonly details: { failures?: ICheckFailure[] } = {}) {
@@ -42,7 +50,8 @@ export interface ITurnEndDeps {
   table: () => TurnEndsTable;
   tab: (workspaceId: string, tabId: string) => ITurnEndTab | null;
   scopeOf: (workspaceId: string, tabId: string) => Promise<IEventScope | null>;
-  roots: (workspaceId: string) => Promise<string[]>;
+  /** The directories the evidence may lie in, as configured; the service resolves them with `reader`. */
+  evidenceDirs: (workspaceId: string) => Promise<string[]>;
   reader: IEvidenceReader;
 }
 
@@ -64,6 +73,14 @@ const NEEDS_REASON: ReadonlySet<TTurnVerdict> = new Set<TTurnVerdict>(['BLOCKED'
 
 const failureLines = (failures: readonly ICheckFailure[]): string =>
   failures.map((f) => `${f.check}: measured ${f.measured}; expected ${f.expected}`).join('\n');
+
+/** A check that could not run is no refusal of the evidence (S5b2-2d part 7a), as for a typed event. */
+const refusal = (failures: ICheckFailure[]): TurnEndError => {
+  const unavailable = failures.filter((f) => f.unavailable);
+  return unavailable.length
+    ? new TurnEndError('turn-end-check-unavailable', failureLines(unavailable), { failures: unavailable })
+    : new TurnEndError('turn-end-refused', failureLines(failures), { failures });
+};
 
 export class TurnEndService {
   constructor(private readonly deps: ITurnEndDeps) {}
@@ -101,7 +118,7 @@ export class TurnEndService {
     const head = input.head === undefined || input.head === null || input.head === '' ? null : input.head;
     if (head !== null && (typeof head !== 'string' || !FULL_SHA.test(head))) throw invalid(`head: measured ${JSON.stringify(head)}; expected a full 40-hex commit id`);
 
-    const checked = gateLog || head ? await this.check(workspaceId, input.cwd, head as string | null, gateLog) : null;
+    const checked = gateLog || head ? await this.checkOrUnavailable(workspaceId, input.cwd, head as string | null, gateLog) : null;
     const row: ITurnEndRow = {
       sessionId, turnId: turn.turnId, workspaceId, tabId, seatRole: seat, story, attempt: scope?.attempt ?? null,
       verdict: v, head: checked?.head ?? null, gateLog: checked?.gateLog ?? null, gateVerdict: checked?.gateVerdict ?? null,
@@ -126,6 +143,17 @@ export class TurnEndService {
     return value;
   }
 
+  /** `check`, where an agent side that is down, or a command with no exit code, is a check that could not run: never a refusal. */
+  private async checkOrUnavailable(...args: Parameters<TurnEndService['check']>) {
+    try {
+      return await this.check(...args);
+    } catch (err) {
+      if (!couldNotRun(err)) throw err;
+      const why = isCommandNotRun(err) ? err.message : `the agent side did not answer (${failureCode(err)})`;
+      throw new TurnEndError('turn-end-check-unavailable', `${why}: the evidence was not checked`);
+    }
+  }
+
   /**
    * The repo is the git top level of the caller's cwd; the branch is its current branch; `head` defaults to that
    * branch's tip, so the range check cannot be skipped by leaving `--head` out (ruling (8), AC3).
@@ -133,30 +161,34 @@ export class TurnEndService {
   private async check(workspaceId: string, cwd: unknown, head: string | null, gateLog: string | null) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw invalid(`cwd: measured ${JSON.stringify(cwd)}; expected the caller's absolute working directory`);
     const { reader } = this.deps;
-    const top = await reader.run(['git', 'rev-parse', '--show-toplevel'], cwd);
+    const git = async (argv: string[], at: string) => ranCommand(argv, await reader.run(argv, at));
+    const top = await git(['git', 'rev-parse', '--show-toplevel'], cwd);
     const repo = top.code === 0 ? top.stdout.trim() : '';
     if (!repo) throw new TurnEndError('turn-end-refused', `repo: measured ${cwd} is not inside a git work tree; expected the story worktree`);
-    const branchRun = await reader.run(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], repo);
+    const branchRun = await git(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], repo);
     const branch = branchRun.code === 0 ? branchRun.stdout.trim() : '';
     if (!branch) throw new TurnEndError('turn-end-refused', `branch: measured a detached HEAD in ${repo}; expected a named branch`);
     const tip = await reader.revParse(repo, `refs/heads/${branch}`);
     const wanted = head ?? tip;
     if (!wanted) throw new TurnEndError('turn-end-refused', `head: measured no commit on ${branch}; expected the branch tip`);
-    const ctx: IValidationContext = { reader, roots: await this.deps.roots(workspaceId), patchIdCommand: { unavailable: 'not used by done' } };
+    const ctx: IValidationContext = { reader, ...await evidenceRoots(reader, await this.deps.evidenceDirs(workspaceId)), patchIdCommand: { unavailable: 'not used by done' } };
     const event = {
       type: 'review-ready',
       payload: { repo, branch, head: wanted, base: wanted, attempt: 1, key: '', gateLog: gateLog ?? repo, reviewDir: repo },
     } as unknown as TWorkerEvent;
     const resolved = gateLog ? await resolveEvidence({ type: 'landed', payload: { repo, gateLog } } as unknown as TWorkerEvent, ctx)
       : await resolveEvidence({ type: 'blocked-on', payload: { repo } } as unknown as TWorkerEvent, ctx);
-    if (!resolved.evidence) throw new TurnEndError('turn-end-refused', failureLines(resolved.failures), { failures: resolved.failures });
+    if (!resolved.evidence) throw refusal(resolved.failures);
     const evidence: IResolvedEvidence = resolved.evidence;
     const validators = gateLog ? [rangeValidator, gateVerdictValidator, gateTreeValidator] : [rangeValidator];
-    const failures = (await Promise.all(validators.map((validator) => validator.check(event, evidence, ctx)))).flat();
-    if (failures.length) throw new TurnEndError('turn-end-refused', failureLines(failures), { failures });
+    // As for a typed event, a check whose read fails is a failure that names the read (#196 r1 (1)), never a bare 500.
+    const failures = (await Promise.all(validators.map((validator) => runCheck(validator.id, () => validator.check(event, evidence, ctx))))).flat();
+    if (failures.length) throw refusal(failures);
     let gateVerdict: string | null = null;
     if (gateLog) {
-      const read = await reader.readText(evidence.gateLog!, 32 * 1024 * 1024);
+      const read = await reader.readText(evidence.gateLog!, GATE_LOG_MAX_BYTES).catch((err: unknown) => {
+        throw refusal([checkThrew('gate-verdict', err)]);
+      });
       gateVerdict = 'text' in read ? lastGateRun(read.text).verdict : null;
     }
     return { head: wanted, gateLog: evidence.gateLog ?? null, gateVerdict };
@@ -183,11 +215,7 @@ export const getTurnEndService = async (): Promise<TurnEndService> => {
     tab: (workspaceId, tabId) => getStatusManager().turnEndTab(workspaceId, tabId),
     scopeOf: async (workspaceId, tabId) =>
       (await scopeStore.readEventScopes()).scopes.find((s) => s.workspaceId === workspaceId && s.tabId === tabId) ?? null,
-    roots: async (workspaceId) => {
-      const given = [...((await workspaceStore.getWorkspaceById(workspaceId))?.directories ?? []), ...extra];
-      const real = await Promise.all(given.map((dir) => validators.fsEvidenceReader.realpath(dir)));
-      return [...new Set(real.filter((dir): dir is string => dir !== null))];
-    },
+    evidenceDirs: async (workspaceId) => [...((await workspaceStore.getWorkspaceById(workspaceId))?.directories ?? []), ...extra],
     reader: validators.fsEvidenceReader,
   });
   return g.__ptTurnEndService;
@@ -196,6 +224,7 @@ export const getTurnEndService = async (): Promise<TurnEndService> => {
 export const turnEndErrorStatus: Record<TTurnEndErrorCode, number> = {
   'turn-end-invalid': 400,
   'turn-end-refused': 422,
+  'turn-end-check-unavailable': 409,
   'turn-end-no-turn': 409,
   forbidden: 403,
 };

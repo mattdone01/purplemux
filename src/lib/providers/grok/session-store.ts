@@ -2,7 +2,7 @@ import path from 'path';
 import { listGrokHomes, listGrokHomesOrFail, workspaceIdForGrokHome } from '@/lib/grok-home';
 import { createLogger } from '@/lib/logger';
 import { agentDirEntries, agentFileSource, agentStat } from '@/lib/path-validation';
-import { isAbsentRead, transcriptText } from '@/lib/transcript-source';
+import { failureCode, isAbsentRead, transcriptText } from '@/lib/transcript-source';
 import {
   GROK_ACTIVE_SESSIONS_FILENAME,
   GROK_CWD_MARKER_FILENAME,
@@ -221,15 +221,34 @@ export const findGrokSessionById = async (sessionId: string): Promise<IGrokSessi
 };
 
 /**
- * `findGrokSessionById` for a caller that must tell not found from unknown (S5b2-2d, the session-key resolver): a
- * home or a session folder the agent side cannot list rejects, never no match.
+ * The homes a lookup can search, and why another may be missing (#197 r1 (1)): a workspace the agent side cannot read
+ * hides no other home, and its failure counts only when the homes listed here do not have the session.
+ */
+const homesForLookup = async (): Promise<{ homes: string[]; failures: unknown[] }> => {
+  try {
+    return { homes: await listGrokHomesOrFail(), failures: [] };
+  } catch (error) {
+    return { homes: await listGrokHomes(), failures: [error] };
+  }
+};
+
+/**
+ * `findGrokSessionById` for a caller that must tell not found from unknown (S5b2-2d: the session-key resolver, the
+ * detection): a session found in any home is decisive; without one, a home or a session folder the agent side cannot
+ * read rejects, never no match.
  */
 export const findGrokSessionByIdOrFail = async (sessionId: string): Promise<IGrokSessionRef | null> => {
   if (!isValidGrokSessionId(sessionId)) return null;
-  for (const home of await listGrokHomesOrFail()) {
-    const found = (await listGrokSessionsInHome(home)).find((ref) => ref.sessionId === sessionId);
+  const { homes, failures } = await homesForLookup();
+  for (const home of homes) {
+    const refs = await listGrokSessionsInHome(home).catch((error: unknown) => {
+      failures.push(error);
+      return [];
+    });
+    const found = refs.find((ref) => ref.sessionId === sessionId);
     if (found) return found;
   }
+  if (failures.length > 0) throw failures[0];
   return null;
 };
 
@@ -276,23 +295,31 @@ const readActiveSessions = async (home: string): Promise<IGrokActiveSession[]> =
  * Bind a grok process to its own session via `$GROK_HOME/active_sessions.json`.
  * Newest-session-for-cwd is not a substitute: two grok tabs in one workspace
  * share a cwd, and that heuristic attaches the tab without `--session-id` to
- * the neighbour's live conversation.
+ * the neighbour's live conversation. `unread` is the code of a read the agent side could not make (S5b2-2d): of the
+ * session's folder, or, with a null `sessionId`, of a home's active sessions when no other home names the pid.
  */
 export const findGrokSessionByPid = async (
   pid: number,
   home?: string,
-): Promise<{ sessionId: string; ref: IGrokSessionRef | null } | null> => {
+): Promise<{ sessionId: string | null; ref: IGrokSessionRef | null; unread?: string } | null> => {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  const homes = home ? [home] : await listGrokHomes();
+  const { homes, failures } = home ? { homes: [home], failures: [] } : await homesForLookup();
+  let unread = failures.length > 0 ? failureCode(failures[0]) : undefined;
   for (const candidate of homes) {
     const active = await readActiveSessions(candidate).catch((err: unknown) => {
       log.warn({ err, home: candidate }, 'grok active sessions unreadable: no match in this home');
+      unread ??= failureCode(err);
       return [];
     });
     const entry = active.find((row) => row.pid === pid);
     if (!entry) continue;
-    const ref = (await sessionsForLookup(candidate)).find((row) => row.sessionId === entry.sessionId) ?? null;
-    return { sessionId: entry.sessionId, ref };
+    try {
+      const ref = (await listGrokSessionsInHome(candidate)).find((row) => row.sessionId === entry.sessionId) ?? null;
+      return { sessionId: entry.sessionId, ref };
+    } catch (err) {
+      log.warn({ err, home: candidate }, 'grok sessions unreadable: the transcript of a running session is unknown');
+      return { sessionId: entry.sessionId, ref: null, unread: failureCode(err) };
+    }
   }
-  return null;
+  return unread === undefined ? null : { sessionId: null, ref: null, unread };
 };
