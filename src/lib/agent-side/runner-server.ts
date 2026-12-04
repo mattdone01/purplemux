@@ -40,8 +40,17 @@ export interface IRunnerServer {
    * not a stale socket of this server, a live server; runner-socket.ts), when the listen fails, or on a close first.
    */
   readonly listening: Promise<void>;
+  /**
+   * The runner pids refused for their protocol version, each with its count of refused connections (#172 r2): the first
+   * refusal of a pid is logged, and every later one, with its accept, is only counted.
+   */
+  versionRefusals(): ReadonlyMap<number, number>;
   close(): Promise<void>;
 }
+
+/** The most runner pids whose version refusals are counted; past it, the oldest pid is forgotten. */
+export const MAX_VERSION_REFUSED_PIDS = 64;
+const VERSION_REFUSAL = /^protocol version /;
 
 /** The descriptor of an accepted socket; the handle is Node's internal Pipe (a test pins its type). */
 export const socketFd = (socket: net.Socket): unknown => (socket as unknown as { _handle?: { fd?: unknown } })._handle?.fd;
@@ -52,6 +61,21 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
   const { log } = options;
   let current: RunnerConnection | null = null;
   let lastPid: number | null = null;
+  // A runner of another protocol version redials every RUNNER_REDIAL_MS and is refused at each hello: one line per pid.
+  const versionRefused = new Map<number, number>();
+  const connectionLog = (pid: number): TRunnerLog => (event, fields) => {
+    const reason = typeof fields.reason === 'string' ? fields.reason : '';
+    if (event === 'runner-dropped' && VERSION_REFUSAL.test(reason)) {
+      const seen = versionRefused.get(pid);
+      versionRefused.delete(pid);
+      versionRefused.set(pid, (seen ?? 0) + 1);
+      if (versionRefused.size > MAX_VERSION_REFUSED_PIDS) versionRefused.delete(versionRefused.keys().next().value as number);
+      if (seen !== undefined) return;
+      log(event, { ...fields, note: 'logged once for this runner pid; its later version refusals are counted, not logged' });
+      return;
+    }
+    log(event, fields);
+  };
 
   const refuse = (socket: net.Socket, reason: string, cred: { uid?: number; gid?: number; pid?: number } = {}): void => {
     log('runner-refused', { uid: cred.uid ?? null, gid: cred.gid ?? null, pid: cred.pid ?? null, reason });
@@ -80,10 +104,11 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
       refuse(socket, `a runner is connected (pid ${current.pid})`, cred);
       return;
     }
-    log('runner-accepted', { pid: cred.pid, uid: cred.uid });
+    // A pid already refused for its version is the same process, so the same version: its accept is not logged again.
+    if (!versionRefused.has(cred.pid)) log('runner-accepted', { pid: cred.pid, uid: cred.uid });
     if (lastPid !== null && lastPid !== cred.pid) log('runner-change', { oldPid: lastPid, newPid: cred.pid });
     lastPid = cred.pid;
-    const connection = new RunnerConnection(socket, cred.pid, log, options.timings ?? RUNNER_TIMINGS);
+    const connection = new RunnerConnection(socket, cred.pid, connectionLog(cred.pid), options.timings ?? RUNNER_TIMINGS);
     current = connection;
     connection.onReady(() => side.attach(connection));
     connection.onClose(() => {
@@ -114,6 +139,7 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
     side,
     server,
     listening,
+    versionRefusals: () => new Map(versionRefused),
     close: () =>
       new Promise((resolve) => {
         closing = true;

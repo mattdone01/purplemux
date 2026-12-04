@@ -9,7 +9,7 @@ import { vi } from 'vitest';
  * unchanged. The stub ends when `body` settles.
  */
 export const withBigintStat = async <T>(
-  change: (st: BigIntStats) => Partial<Pick<BigIntStats, 'size' | 'dev' | 'ino' | 'birthtimeNs'>>,
+  change: (st: BigIntStats) => Partial<Pick<BigIntStats, 'size' | 'dev' | 'ino' | 'birthtimeNs' | 'ctimeNs'>>,
   body: () => Promise<T>,
 ): Promise<T> => {
   const probe = await fs.open(os.tmpdir());

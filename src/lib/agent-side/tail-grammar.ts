@@ -51,10 +51,12 @@ const pinError = (pin: unknown): string | null => {
 };
 
 /**
- * Whether two pins name one file: the same dev, ino and birth time. Where the file system keeps no birth time both are
- * '0', so the check is dev and ino only there.
+ * Whether two pins name one file: the same dev and ino, and the same birth time when both pins hold one. A '0' birth
+ * (no birth time at that stat: see filePinOf) on either side leaves the check at dev and ino, so a process whose stat
+ * loses the birth time midway reads on as before, never as another file (#172 r2 R2-1).
  */
-export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean => a.dev === b.dev && a.ino === b.ino && a.birth === b.birth;
+export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean =>
+  a.dev === b.dev && a.ino === b.ino && (a.birth === '0' || b.birth === '0' || a.birth === b.birth);
 
 const isOffset = (value: unknown): boolean => value === 'end' || (Number.isSafeInteger(value) && (value as number) >= 0);
 const isMaxBytes = (value: unknown): boolean =>

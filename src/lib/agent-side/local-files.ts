@@ -153,12 +153,14 @@ export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: st
 /**
  * The pin of an opened file: the one place a pin is made. A bigint stat keeps dev and ino as signed 64-bit numbers, so
  * one at 2^63 or more reads negative; BigInt.asUintN gives it back as the unsigned number the kernel holds (#172 F2).
- * The birth time is statx btime, 0 where the file system keeps none (F6).
+ * The birth time is statx btime (F6). It is '0' where the stat gives no birth time: 0, or a birth equal to the ctime,
+ * which is what Node fills in when statx is refused (a seccomp profile, ENOSYS, or libuv's fallback once switched on
+ * for the process, #172 r2 R2-1). A file never changed since its birth also pins '0'; it loses only the extra check.
  */
-export const filePinOf = (st: Pick<BigIntStats, 'dev' | 'ino' | 'birthtimeNs'>): IAgentFilePin => ({
+export const filePinOf = (st: Pick<BigIntStats, 'dev' | 'ino' | 'birthtimeNs' | 'ctimeNs'>): IAgentFilePin => ({
   dev: BigInt.asUintN(64, st.dev).toString(),
   ino: BigInt.asUintN(64, st.ino).toString(),
-  birth: BigInt.asUintN(64, st.birthtimeNs).toString(),
+  birth: st.birthtimeNs === st.ctimeNs ? '0' : BigInt.asUintN(64, st.birthtimeNs).toString(),
 });
 
 /**

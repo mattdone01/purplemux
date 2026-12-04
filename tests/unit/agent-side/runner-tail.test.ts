@@ -11,7 +11,7 @@ import {
   MAX_PROCESS_TAILS, MAX_TAILS, ProtocolError, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
-import { startRunnerServer } from '@/lib/agent-side/runner-server';
+import { MAX_VERSION_REFUSED_PIDS, startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import { assertTailRequest, isPinNumber, tailRequestError } from '@/lib/agent-side/tail-grammar';
 import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
@@ -635,6 +635,59 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     expect(server.side.live).toBe(third);
     for (const release of hung) release();
   }, 30_000);
+
+  it('a runner of the old protocol version that redials: its refusal is logged once per pid, then counted (#172 r2)', async () => {
+    serverSeq += 1;
+    const socketPath = `\0pmux-s5c4-v1-${process.pid}-${serverSeq}`;
+    let pid = 91_000;
+    const logs: TLogLine[] = [];
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid, uid: UID, gid: 0 }), log: (event, fields) => logs.push([event, fields]), timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    const dialV1 = () => new Promise<void>((resolve) => {
+      const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: 1 })));
+      client.on('data', () => {});
+      client.on('error', () => {});
+      client.on('close', () => resolve());
+    });
+    for (let i = 0; i < 4; i += 1) await dialV1();
+    const lines = (event: string) => logs.filter(([e]) => e === event);
+    expect(lines('runner-dropped')).toEqual([['runner-dropped', {
+      pid: 91_000, reason: 'protocol version 1', note: 'logged once for this runner pid; its later version refusals are counted, not logged',
+    }]]);
+    expect(lines('runner-accepted')).toHaveLength(1);
+    expect(server.versionRefusals()).toEqual(new Map([[91_000, 4]]));
+    // another runner process is logged once too
+    pid = 91_001;
+    await dialV1();
+    await dialV1();
+    expect(lines('runner-dropped').map(([, f]) => f.pid)).toEqual([91_000, 91_001]);
+    expect(lines('runner-accepted')).toHaveLength(2);
+    expect(server.versionRefusals()).toEqual(new Map([[91_000, 4], [91_001, 2]]));
+    // a runner of this version on a pid with no refusal is accepted and logged as before
+    expect(server.side.live).toBeNull();
+  });
+
+  it(`the count keeps at most ${MAX_VERSION_REFUSED_PIDS} pids: the oldest is forgotten`, async () => {
+    serverSeq += 1;
+    const socketPath = `\0pmux-s5c4-v1cap-${process.pid}-${serverSeq}`;
+    let pid = 92_000;
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    for (let i = 0; i <= MAX_VERSION_REFUSED_PIDS; i += 1) {
+      pid = 92_000 + i;
+      await new Promise<void>((resolve) => {
+        const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: 1 })));
+        client.on('error', () => {});
+        client.on('close', () => resolve());
+      });
+    }
+    const refused = server.versionRefusals();
+    expect(refused.size).toBe(MAX_VERSION_REFUSED_PIDS);
+    expect(refused.has(92_000)).toBe(false);
+    expect(refused.get(92_000 + MAX_VERSION_REFUSED_PIDS)).toBe(1);
+  });
 
   it('a transcript source over the runner reads a file of many tails whole', async () => {
     const files = await runnerFiles();

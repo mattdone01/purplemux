@@ -11,7 +11,8 @@ import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import { GLOBAL_WORKSPACE_KEY, SPEND_SLOT_MS, spendFloor, utcDay } from '@/lib/spend/spend-model';
 import type { ISpendIndexStatus, ISpendUsage } from '@/types/spend';
 import { agentHome, serverHome } from '@/lib/homes';
-import { AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
+import { isPinNumber, samePin } from '@/lib/agent-side/tail-grammar';
+import { AGENT_TAIL_MAX_BYTES, type IAgentFilePin } from '@/lib/agent-side/types';
 import { agentDirEntries, claudeSubagentSource } from '@/lib/path-validation';
 import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
 
@@ -58,6 +59,8 @@ interface IClaudeFileEntry {
   size: number;
   mtimeMs: number;
   ino: number;
+  /** The file's pin (#172 r2): absent on an entry written before it, which keeps the ino check until its next read. */
+  pin?: IAgentFilePin;
   /** The end of the last complete line read. */
   offset: number;
   recentIds: string[];
@@ -73,6 +76,7 @@ interface ISessionFileEntry {
   size: number;
   mtimeMs: number;
   ino: number;
+  pin?: IAgentFilePin;
   usage: ISpendUsage | null;
   goneAt?: number;
 }
@@ -85,12 +89,30 @@ interface ISpendIndexFile {
   files: Record<string, TIndexEntry>;
 }
 
-/** What the index keys a file on: its size, its mtime and its inode (the source's pin, as a number as fs gave it). */
+/**
+ * What the index keys a file on: its size, its mtime and the source's pin. `ino` is the pin's inode as a number, which
+ * the index file keeps for entries written before the pin.
+ */
 interface IFileStat {
   size: number;
   mtimeMs: number;
   ino: number;
+  pin: IAgentFilePin;
 }
+
+/**
+ * Whether `entry` was read from the file `stat` names: samePin (dev, ino, and the birth time where both have one), so a
+ * file put in place of another under the same inode is read again from 0, whatever its size (#172 r2). An entry written
+ * before the pin keeps the ino check once; its next read stores the pin.
+ */
+const sameFile = (entry: { ino: number; pin?: IAgentFilePin }, stat: IFileStat): boolean =>
+  entry.pin ? samePin(entry.pin, stat.pin) : entry.ino === stat.ino;
+
+const isPin = (value: unknown): value is IAgentFilePin => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const pin = value as Record<string, unknown>;
+  return Object.keys(pin).length === 3 && isPinNumber(pin.dev) && isPinNumber(pin.ino) && isPinNumber(pin.birth);
+};
 
 interface ISpendFileRef {
   path: string;
@@ -157,6 +179,7 @@ const isEntry = (value: unknown): value is TIndexEntry => {
   const e = value as Record<string, unknown>;
   if (!isFiniteNumber(e.size) || !isFiniteNumber(e.mtimeMs) || !isFiniteNumber(e.ino)) return false;
   if (e.goneAt !== undefined && !isFiniteNumber(e.goneAt)) return false;
+  if (e.pin !== undefined && !isPin(e.pin)) return false;
   if (e.kind === 'claude') {
     return typeof e.workspaceId === 'string' && typeof e.sidechain === 'boolean' && isFiniteNumber(e.offset)
       && Array.isArray(e.recentIds) && Array.isArray(e.buckets);
@@ -322,9 +345,9 @@ const needsSlots = (entry: IClaudeFileEntry): boolean => entry.goneAt === undefi
 const indexClaudeFile = async (
   ref: ISpendFileRef, previous: IClaudeFileEntry | null, stat: IFileStat, source: ITranscriptSource,
 ): Promise<IClaudeFileEntry> => {
-  const restart = !previous || previous.ino !== stat.ino || stat.size < previous.size || needsSlots(previous);
+  const restart = !previous || !sameFile(previous, stat) || stat.size < previous.size || needsSlots(previous);
   const entry: IClaudeFileEntry = restart
-    ? { kind: 'claude', workspaceId: ref.workspaceId ?? GLOBAL_WORKSPACE_KEY, sidechain: ref.sidechain, size: 0, mtimeMs: 0, ino: stat.ino, offset: 0, recentIds: [], buckets: [], slotted: true }
+    ? { kind: 'claude', workspaceId: ref.workspaceId ?? GLOBAL_WORKSPACE_KEY, sidechain: ref.sidechain, size: 0, mtimeMs: 0, ino: stat.ino, pin: stat.pin, offset: 0, recentIds: [], buckets: [], slotted: true }
     : { ...previous, recentIds: [...previous.recentIds], buckets: previous.buckets.map((b) => ({ ...b })) };
   const buckets = new Map(entry.buckets.map((b) => [bucketKey(b.day, b.model, b.sessionId, b.slot), b]));
   const counted = new Set(entry.recentIds);
@@ -395,6 +418,7 @@ const indexClaudeFile = async (
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
   entry.ino = stat.ino;
+  entry.pin = stat.pin;
   entry.recentIds = order.slice(-SPEND_INDEX_DEFAULTS.recentIds);
   entry.buckets = [...buckets.values()];
   return entry;
@@ -452,11 +476,11 @@ const indexFile = async (
     return indexClaudeFile(ref, previous?.kind === 'claude' ? previous : null, stat, source);
   }
   const usage = ref.kind === 'codex' ? await indexCodexFile(ref) : await indexGrokFile(ref, stat.mtimeMs, source);
-  return { kind: ref.kind, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, usage };
+  return { kind: ref.kind, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, pin: stat.pin, usage };
 };
 
 const unchanged = (entry: TIndexEntry | undefined, stat: IFileStat): boolean =>
-  !!entry && entry.goneAt === undefined && entry.size === stat.size && entry.mtimeMs === stat.mtimeMs && entry.ino === stat.ino
+  !!entry && entry.goneAt === undefined && entry.size === stat.size && entry.mtimeMs === stat.mtimeMs && sameFile(entry, stat)
   && !(entry.kind === 'claude' && needsSlots(entry));
 
 type TStatOutcome =
@@ -473,7 +497,7 @@ const statTranscript = async (file: string): Promise<TStatOutcome> => {
   const source = spendSource(file);
   try {
     const { size, mtimeMs, pin } = await source.tail(0, 0);
-    return { kind: 'file', stat: { size, mtimeMs, ino: Number(pin.ino) }, source };
+    return { kind: 'file', stat: { size, mtimeMs, ino: Number(pin.ino), pin }, source };
   } catch (error) {
     return isAbsentRead(source, error) ? { kind: 'gone' } : { kind: 'unknown', error: error as Error };
   }
