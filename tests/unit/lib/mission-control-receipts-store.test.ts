@@ -515,3 +515,33 @@ describe('mission.receipt.mode on the events path (off | warn | block; G1 in blo
     await expect(setMode(RECEIPT_MODE_KEY, 'strict')).rejects.toThrow('mission.receipt.mode must be off, warn, block, got "strict"');
   });
 });
+
+describe('deleteCloses: what a workspace delete closes (mc-receipts R3, design §8.2)', () => {
+  it('names the open questions and the answers not done, each answer with whether an agent received it', () => {
+    const received = seedAnswer('item-a');
+    as(ORCH, ack(received, 'ack-a', 'On it'));
+    vi.setSystemTime(T0 + MIN);
+    seedAnswer('item-b');
+    const done = seedAnswer('item-d');
+    as(ORCH, ack(done, 'ack-d'), { ...envelope('resolve-d', 2), type: 'attention.resolved', payload: { itemId: 'item-d', resolution: 'Shipped' } });
+    const open: TMissionProducerEvent = { ...envelope('ev-open-item-c', 0), type: 'attention.opened', payload: { itemId: 'item-c', ...question, title: 'Pick a port', humanReview } };
+    store.applyEvents([open], new Map([[open.eventId, reviewAuthority]]));
+
+    expect(store.deleteCloses('ws-a')).toEqual({
+      workspaceId: 'ws-a',
+      questions: [{ itemId: 'item-c', title: 'Pick a port' }],
+      answers: [
+        { itemId: 'item-a', title: 'Choose a rollout', noReceipt: false },
+        { itemId: 'item-b', title: 'Choose a rollout', noReceipt: true },
+      ],
+    });
+    // Another workspace's items never appear; a workspace with none closes nothing.
+    expect(store.deleteCloses('ws-other')).toEqual({ workspaceId: 'ws-other', questions: [], answers: [] });
+  });
+
+  it('a read by the receiver counts as received', () => {
+    seedAnswer('item-a');
+    store.pendingAnswers('ws-a', { reader: { tabId: 'tab-orch', tabName: 'Orchestrator', identity: 'launch', receiverRunIds: new Set(['run-a']) } });
+    expect(store.deleteCloses('ws-a').answers).toEqual([{ itemId: 'item-a', title: 'Choose a rollout', noReceipt: false }]);
+  });
+});

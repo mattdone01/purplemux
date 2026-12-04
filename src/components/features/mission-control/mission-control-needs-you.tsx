@@ -12,8 +12,14 @@ import {
 } from '@/components/features/mission-control/answers-model';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import MissionControlAnswerCard, { FollowedByNote, MissionControlAutoAnswerCard } from '@/components/features/mission-control/mission-control-answer-card';
+import MissionControlAnswerCard, {
+  AnsweredByRuleBadge,
+  FollowedByNote,
+  MissionControlAutoAnswerCard,
+} from '@/components/features/mission-control/mission-control-answer-card';
 import { AnswersByClassStrip } from '@/components/features/mission-control/attention-class-view';
+import { ReceiptChip, YourAnswersSection, useReceiptNow } from '@/components/features/mission-control/receipt-faces';
+import { isRuleAnswer, yourAnswerLabel } from '@/components/features/mission-control/receipt-faces-model';
 import { ATTENTION_CLASS_KEYS, ATTENTION_CLASS_LABELS, attentionClassKey } from '@/lib/attention-class';
 import type { TAttentionClassKey } from '@/lib/attention-class';
 import { createMissionDraft, isMissionHumanInboxItem } from '@/components/features/mission-control/mission-control-utils';
@@ -151,6 +157,9 @@ export const ThreadLink = ({ item }: { item: IMissionAttentionItem }) => {
 export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
   const recent = recentClosedItems(snapshot);
   const name = (workspaceId: string) => snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;
+  // A row carries its answer's state chip (design §5); an item with no answer, or a server with no receipt, has none.
+  const answerOf = (item: IMissionAttentionItem) => snapshot.answers.find((answer) => answer.id === item.answerId) ?? null;
+  const now = useReceiptNow(recent.flatMap((item) => answerOf(item)?.receipt ?? []), snapshot.generatedAt);
   return (
     <div className="min-w-0 space-y-3" data-recent-section>
       <SectionHeading title="Recent" count={recent.length} description="The last answered, resolved or cancelled items. Open one to read or add to its thread." />
@@ -163,6 +172,14 @@ export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
               <Link href={itemPageUrl(item.id)} shallow className="block min-w-0 rounded-lg border p-3 hover:bg-muted/40">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <span className="rounded bg-muted px-1.5 py-0.5">{itemStateLabel(item.state)}</span>
+                  {answerOf(item)?.receipt && (
+                    <ReceiptChip label={yourAnswerLabel(
+                      { item, answer: answerOf(item), receipt: answerOf(item)?.receipt ?? null, delivery: null },
+                      { workspaceName: name(item.workspaceId), resolution: item.resolution },
+                      now,
+                    )} />
+                  )}
+                  {isRuleAnswer(item, answerOf(item)) && <AnsweredByRuleBadge />}
                   <span>{name(item.workspaceId)}</span>
                   <span>{aedtTime(item.updatedAt)}</span>
                   {(item.thread?.comments ?? 0) > 0 && <span className="inline-flex items-center gap-1"><MessageSquare className="h-3 w-3" />{item.thread?.comments}</span>}
@@ -272,6 +289,7 @@ const NeedsYouList = ({
           ))}
         </div>
       ))}
+      <YourAnswersSection snapshot={snapshot} />
       <AutoAnsweredSection entries={snapshot.autoAnswered} workspaces={snapshot.workspaces} />
       <RecentSection snapshot={snapshot} />
     </>

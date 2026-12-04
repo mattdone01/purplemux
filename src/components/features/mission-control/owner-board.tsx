@@ -13,6 +13,7 @@ import {
   aedtTime, ageText, answerCardUrl, blockedText, defaultWorkspace, pulseAge, sectionAge,
 } from '@/components/features/mission-control/board-model';
 import type { ISectionAge } from '@/components/features/mission-control/board-model';
+import { BoardAnswersLine } from '@/components/features/mission-control/receipt-faces';
 import useWorkspaceStore from '@/hooks/use-workspace-store';
 import { stageLabel, trendLabel } from '@/lib/constraint-labels';
 import { curatorTaskName } from '@/lib/curator-tasks';
@@ -122,6 +123,7 @@ const NeedsYouSection = ({ board, age, now }: { board: IBoard; age: ISectionAge;
   const unmeasured = board.inputs.ledger.state === 'ok' ? null : board.inputs.ledger.reason ?? board.inputs.ledger.state;
   return (
     <SectionFrame id="needs-you" title="Needs you" age={age} wide count={rows?.length ?? '—'}>
+      <BoardAnswersLine receipts={board.receipts} />
       {rows === null ? <Muted>Not measured: Mission Control could not be read.</Muted>
         : rows.length === 0 ? <Muted>No Mission Control item is open.</Muted> : (
           <ul className="divide-y">

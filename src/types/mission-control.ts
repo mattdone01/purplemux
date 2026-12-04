@@ -314,6 +314,23 @@ export interface IMissionItemDetail {
   comments: IMissionComment[];
   workspaceName: string | null;
   readAt: number | null;
+  /** When the server read the item; the face's clock never runs behind it (mc-receipts R4 r1, finding 4). Absent from an older server. */
+  generatedAt?: number;
+}
+
+/** One item a workspace delete closes (mc-receipts design §8.2). */
+export interface IMissionDeleteClosesItem {
+  itemId: string;
+  title: string;
+}
+
+/** `GET /api/mission-control/delete-closes`: what a delete of the workspace closes; the dialog names it, never blocks. */
+export interface IMissionDeleteCloses {
+  workspaceId: string;
+  /** Open and in-review questions, oldest first. */
+  questions: IMissionDeleteClosesItem[];
+  /** Answered items not yet done, oldest answer first; `noReceipt` when no agent received the answer. */
+  answers: Array<IMissionDeleteClosesItem & { noReceipt: boolean }>;
 }
 
 export type TMissionHistoryState = 'closed' | 'all' | 'open' | 'answered' | 'resolved' | 'cancelled';
@@ -413,7 +430,7 @@ export interface IMissionAnswerRequest {
 
 /** The served state of one answer's receipt (mc-receipts §1); first match wins, computed by `mission-receipts.ts`. */
 export type TMissionReceiptState =
-  | 'done' | 'closed' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
+  | 'done' | 'closed' | 'orphaned' | 'pinned' | 'received' | 'pin-ended' | 'overdue' | 'waiting' | 'no-receiver' | 'late';
 
 /** How an answer was first received: a pull-read of `mission answers` by its receiver, or an ack. */
 export type TMissionReceivedVia = 'read' | 'ack';

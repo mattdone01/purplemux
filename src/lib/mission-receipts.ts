@@ -21,7 +21,7 @@ export const RECEIPT_OVERDUE_MS = DAY_MS;
 export const PIN_MAX_MS = 14 * DAY_MS;
 
 export const RECEIPT_STATES: readonly TMissionReceiptState[] = [
-  'done', 'closed', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',
+  'done', 'closed', 'orphaned', 'pinned', 'received', 'pin-ended', 'overdue', 'waiting', 'no-receiver', 'late',
 ];
 
 export const isReceiptState = (value: unknown): value is TMissionReceiptState =>
@@ -41,7 +41,10 @@ export const pinEndedAt = (pin: Pick<IMissionAnswerPin, 'until' | 'unpinnedAt'> 
   return pin.unpinnedAt ?? pin.until;
 };
 
-/** The served state (design §1): the first rule that matches wins. */
+/**
+ * The served state (design §1): the first rule that matches wins. `orphaned` (design §8.2, R2b) is never computed from
+ * the stamps: the server serves it when a strict read does not list the answer's workspace; see `receiptStateAt`.
+ */
 export const receiptState = (stamps: TReceiptStamps, now: number): TMissionReceiptState => {
   if (stamps.closedAs === 'resolved' || stamps.closedAs === 'followed-up') return 'done';
   // Any other close (cancelled, record, workspace-deleted, or a token a later release adds) is closed, never late.
@@ -61,8 +64,19 @@ export const receiptState = (stamps: TReceiptStamps, now: number): TMissionRecei
  * The state a face shows at its own clock: a known served state is computed again from the stamps (the same rule, so
  * `waiting` turns `late` between polls); a token this build does not know is kept, and reads as unknown.
  */
-export const receiptStateAt = (receipt: Pick<IMissionAnswerReceipt, 'state'> & TReceiptStamps, now: number): string =>
-  (isReceiptState(receipt.state) ? receiptState(receipt, now) : String(receipt.state));
+export const receiptStateAt = (receipt: Pick<IMissionAnswerReceipt, 'state'> & TReceiptStamps, now: number): string => {
+  if (!isReceiptState(receipt.state)) return String(receipt.state);
+  const computed = receiptState(receipt, now);
+  // A served `orphaned` stays until the answer is done or closed: the stamps cannot see a deleted workspace.
+  return receipt.state === 'orphaned' && computed !== 'done' && computed !== 'closed' ? 'orphaned' : computed;
+};
+
+/**
+ * The face's clock (R4 review r1, finding 4): never behind the server's read, so a device clock that runs slow never
+ * hides a served red. `serverAt` is the snapshot's or the item read's `generatedAt`, when served.
+ */
+export const faceNow = (deviceNow: number, serverAt: number | null | undefined): number =>
+  (typeof serverAt === 'number' && serverAt > deviceNow ? serverAt : deviceNow);
 
 export type TReceiptTone = 'neutral' | 'red' | 'green' | 'amber' | 'blue' | 'dashed';
 
@@ -76,6 +90,7 @@ const TONES: Readonly<Record<TMissionReceiptState, TReceiptTone>> = {
   'pin-ended': 'amber',
   done: 'green',
   closed: 'neutral',
+  orphaned: 'amber',
 };
 
 /** Red is `late` and `no-receiver` only (design §5). */
@@ -84,8 +99,17 @@ export const isRedReceiptState = (state: string): boolean => state === 'late' ||
 /** `Thu 3 Dec`: the owner's date. */
 export const aedtDate = (ms: number): string => aedtTime(ms).split(' ').slice(0, 3).join(' ');
 
+const AEDT_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/**
+ * A time in a label (R4 review r1, finding 3): `10:00 AEDT` on today's AEDT date, else `Thu 3 Dec 10:00 AEDT`, so a
+ * time from another day never reads as today's.
+ */
+export const receiptTime = (at: number, now: number): string =>
+  (AEDT_DAY.format(at) === AEDT_DAY.format(now) ? aedtClock(at) : aedtTime(at));
+
 /** Who read or acknowledged: a tab, the admin token, or (an ack before this epic) a tab not recorded. */
-const tabText = (tab: IMissionReceiptTab | null): string => {
+export const tabText = (tab: IMissionReceiptTab | null): string => {
   if (tab === null) return 'a tab not recorded';
   if (tab.tabId === null) return tab.identity === 'admin' ? 'the admin token' : 'a tab not recorded';
   return tab.tabName ? `${tab.tabName} (${tab.tabId})` : tab.tabId;
@@ -96,18 +120,27 @@ const plural = (count: number, word: string): string => `${count} ${word}${count
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
 const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
+/** The once-per-workspace line to the owner-chat holder (design §8.2): `w:<ws>:orphaned`, when attached to the answer. */
+const isOrphanedStep = (step: string): boolean => step === 'orphaned' || step.endsWith(':orphaned');
+
+const lastRanAt = (receipt: IMissionAnswerReceipt, match: (step: string) => boolean): number | null =>
+  receipt.steps.filter((step) => stepRan(step.outcome) && match(step.step))
+    .reduce<number | null>((latest, step) => (latest === null || step.at > latest ? step.at : latest), null);
 
 const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
-  const ran = receipt.steps.filter((step) => stepRan(step.outcome));
-  const lastOf = (match: (step: string) => boolean): number | null =>
-    ran.filter((step) => match(step.step)).reduce<number | null>((latest, step) => (latest === null || step.at > latest ? step.at : latest), null);
-  const reminder = lastOf(isReminderStep);
-  const alarm = lastOf((step) => step === 'alarm');
+  const reminder = lastRanAt(receipt, isReminderStep);
+  const alarm = lastRanAt(receipt, (step) => step === 'alarm');
   return [
     `Not received after ${Math.max(0, Math.floor((now - receipt.answeredAt) / MINUTE_MS))} min`,
-    ...(reminder === null ? [] : [`reminder typed ${aedtClock(reminder)}`]),
-    ...(alarm === null ? [] : [`you were alerted ${aedtClock(alarm)}`]),
+    ...(reminder === null ? [] : [`reminder typed ${receiptTime(reminder, now)}`]),
+    ...(alarm === null ? [] : [`you were alerted ${receiptTime(alarm, now)}`]),
   ].join(' · ');
+};
+
+/** Orphaned (design §8.2): the Owner desk's line is claimed only when its step is attached and ran (R4 review r1, finding 2). */
+const orphanedLabel = (receipt: IMissionAnswerReceipt, now: number): string => {
+  const told = lastRanAt(receipt, isOrphanedStep);
+  return told === null ? 'Workspace deleted' : `Workspace deleted; the Owner desk was told ${receiptTime(told, now)}`;
 };
 
 /** What the owner's face says beside the answer: one text and one tone. */
@@ -128,7 +161,7 @@ const closedLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLabelConte
   const at = receipt.resolvedAt ?? now;
   const withText = (head: string, text: string | null): string => (text ? `${head}: ${text}` : head);
   switch (receipt.closedAs) {
-    case 'record': return withText(`Closed with a record ${aedtClock(at)} by the Owner desk`, context.resolution);
+    case 'record': return withText(`Closed with a record ${receiptTime(at, now)} by the Owner desk`, context.resolution);
     case 'workspace-deleted': return context.workspaceName
       ? `Closed: workspace ${context.workspaceName} deleted ${aedtDate(at)}`
       : `Closed: its workspace was deleted ${aedtDate(at)}`;
@@ -148,7 +181,7 @@ export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLa
       case 'late': return lateParts(receipt, now);
       case 'no-receiver': return `Not received: no live orchestrator in ${context.workspaceName ?? 'this workspace'}`;
       case 'received': {
-        const at = aedtClock(receipt.receivedAt as number);
+        const at = receiptTime(receipt.receivedAt as number, now);
         if (receipt.receivedVia === 'read' && receipt.acknowledgedAt === null) {
           return `Read ${at} by ${tabText(receipt.receivedBy)} · no receipt yet`;
         }
@@ -168,8 +201,9 @@ export const receiptLabel = (receipt: IMissionAnswerReceipt, context: IReceiptLa
         const pin = receipt.pin as IMissionAnswerPin;
         return `Pin for ${pin.tool} ended ${aedtDate(pinEndedAt(pin, now) as number)}; not done`;
       }
-      case 'done': return withText(`Done ${aedtClock(receipt.resolvedAt ?? now)}`, context.resolution);
+      case 'done': return withText(`Done ${receiptTime(receipt.resolvedAt ?? now, now)}`, context.resolution);
       case 'closed': return closedLabel(receipt, context, now);
+      case 'orphaned': return orphanedLabel(receipt, now);
       default: return 'State not in the label map';
     }
   })();

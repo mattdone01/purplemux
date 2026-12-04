@@ -262,12 +262,33 @@ export interface IBoardNeedsYou {
   blocked: IBoardBlocked | null;
 }
 
+/** One owner answer on the board's receipts line (mc-receipts design §2, served by R2b). */
+export interface IBoardReceiptRow {
+  itemId: string;
+  answerId: string;
+  title: string;
+  answeredAt: number;
+  receivedAt: number | null;
+  /** The served receipt state. */
+  state: string;
+}
+
+/** The owner's answers on the board (mc-receipts design §2): not received over 2 min, and received not done over 24 h. */
+export interface IBoardReceipts {
+  notReceived: IBoardReceiptRow[];
+  overdue: IBoardReceiptRow[];
+  pinned: number;
+  counts: { notReceived: number; overdue: number; pinned: number };
+}
+
 /** `GET .../board`: the finder's cached answer plus Mission Control's open items. */
 export interface IBoard extends IFinderResult {
   workspaceId: string;
   /** Stuck items after any holder filter, before the cap of 50 that `stuck` carries. */
   stuckTotal: number;
   needsYou: IBoardNeedsYou[] | null;
+  /** The owner's answers (mc-receipts, R2b); null when Mission Control cannot be read; absent from a server before it. */
+  receipts?: IBoardReceipts | null;
   /** Experiments with no verdict yet (ADR-HFL-03); null when the ledger cannot be read. */
   experiments: ILedgerExperiment[] | null;
   /** How long ago the finder computed this answer (`generatedAt`). */

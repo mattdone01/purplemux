@@ -47,7 +47,7 @@ export const readMissionHistory = async (query: IMissionHistoryQuery): Promise<I
 export const readMissionItemDetail = async (itemId: string, withPath: boolean): Promise<IMissionItemDetail> => {
   const detail = getMissionControlStore().itemDetail(itemId, withPath);
   if (!detail) throw new MissionControlError(404, 'not-found', `attention item ${itemId} not found`);
-  return { ...detail, workspaceName: (await workspaceNames())(detail.item.workspaceId) };
+  return { ...detail, workspaceName: (await workspaceNames())(detail.item.workspaceId), generatedAt: Date.now() };
 };
 
 /** The item a CLI argument names: an item id, or a comment id resolved to its item. Null when neither exists. */
