@@ -130,10 +130,14 @@ const claimedAtOf = (item: IInboxItem): number | null => {
   return typeof at === 'number' ? at : null;
 };
 
-/** The notice with no claim: a human retry types the line again, under a claim of its own. */
+/**
+ * The notice as a retry queues it: no claim, so the line is typed again under a claim of its own, and the mark that the
+ * line of the typing before may still be on the screen. In practice the CLI's `inbox retry` gets here: the human route
+ * refuses the holds a typing ends in (`transport-uncertain`, `stranded-in-composer`; `humanRetryRefusal`).
+ */
 const unclaimNotice = (item: IInboxItem): IInboxItem => {
-  if (item.noticeClaimedAt === undefined) return item;
-  const next = { ...item };
+  if (!isClaimedNotice(item)) return item;
+  const next: IInboxItem = { ...item, noticeMayShow: true };
   delete next.noticeClaimedAt;
   return next;
 };
@@ -152,8 +156,12 @@ export const claimNoticeInState = (
   return { state: replace(state, id, (i) => ({ ...i, noticeClaimedAt: now })), claimed: true };
 };
 
-/** The item's line reached the tab, or may be on its screen: delivered, or a notice claimed for its typing. */
-export const lineMayShow = (item: IInboxItem): boolean => item.state === 'delivered' || isClaimedNotice(item);
+/**
+ * The item's line reached the tab, or may be on its screen: delivered, or a notice claimed for its typing, now or before
+ * a retry removed the claim.
+ */
+export const lineMayShow = (item: IInboxItem): boolean =>
+  item.state === 'delivered' || isClaimedNotice(item) || (item.kind !== 'message' && item.noticeMayShow === true);
 
 /**
  * The boot pass for notices (later_notice_claim): a notice claimed when the server stopped may be on the screen, so it is
@@ -367,12 +375,19 @@ export const dropGoneTargetsInState = (
   return { state: dropped.length ? { items } : state, dropped };
 };
 
-/** A held item goes back to the queue once per call, with a fresh budget. */
+/**
+ * A held item goes back to the queue once per call, with a fresh budget. A notice in its typing (a recoverable hold the
+ * dispatcher claimed, its outcome not recorded yet) is refused: queued again with no claim, it could be dropped or typed
+ * twice while the tab shows it (later_notice_claim).
+ */
 export const retryInState = (state: IInboxState, id: string, now: number): { state: IInboxState; item: IInboxItem } => {
   const item = state.items.find((i) => i.id === id);
   if (!item) throw new InboxError('inbox-not-found', `inbox item ${id} not found`);
   if (item.state !== 'held') throw new InboxError('inbox-not-held', `inbox item ${id} is ${item.state}, not held`);
   if (isClaimedMessage(item)) throw new InboxError('inbox-not-held', `message ${id} was claimed for typing; it is never typed again`);
+  if (isClaimedNotice(item) && awaitsDelivery(item, now)) {
+    throw new InboxError('inbox-not-held', `notice ${id} is being typed now; retry it if it ends held`);
+  }
   const newer = state.items.find((i) => i.id !== id && i.state === 'queued' && i.dedupeKey === item.dedupeKey
     && i.targetWorkspaceId === item.targetWorkspaceId && i.targetTabId === item.targetTabId);
   if (newer) throw new InboxError('inbox-not-held', `a newer notice with this key is already queued: ${newer.id}`);

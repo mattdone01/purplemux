@@ -68,10 +68,16 @@ export interface IInboxItem {
   /**
    * A notice (every kind but `message`, which keeps `message.claimedAt`) claimed for its typing (later_notice_claim): set
    * under the store lock, inside the dispatch lock, after the preflight and just before the line is typed. From then on
-   * the line may be on the screen: the item is never typed again unless a human retries it (the retry removes the
-   * claim), and a refusal or the boot pass holds it `transport-uncertain`. Absent: never claimed.
+   * the line may be on the screen: the item is never typed again unless `inbox retry` queues it again, and a refusal or
+   * the boot pass holds it `transport-uncertain`. The retry is the CLI's: the human route refuses the holds a typing ends
+   * in (`humanRetryRefusal`). It removes the claim and sets {@link noticeMayShow}. Absent: never claimed, or retried since.
    */
   noticeClaimedAt?: number;
+  /**
+   * A retry removed this notice's claim, so the line of an earlier typing may still be on the screen. It is no claim: the
+   * notice waits and is typed as any other. Once set, it stays (`lineMayShow` reads it). Absent: no claim was removed.
+   */
+  noticeMayShow?: true;
 }
 
 /** What a reader is served (ADR-0050): the item with its delivery state; a message's body only as its size. */

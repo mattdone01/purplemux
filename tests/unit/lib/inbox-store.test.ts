@@ -640,13 +640,47 @@ describe('inbox store — a notice claimed for its typing (later_notice_claim)',
       .toMatchObject({ state: 'held', heldReason: 'transport-uncertain:outcome-unrecorded', noticeClaimedAt: T0 + 1 });
   });
 
-  it('a human retry queues a claimed hold again with no claim, so it is claimed again for its new typing', async () => {
-    const { holdInState, retryInState, claimNoticeInState } = await load();
+  it('a retry queues a claimed hold again with no claim, so it is claimed again for its new typing; the mark that its line may show stays', async () => {
+    const { holdInState, retryInState, claimNoticeInState, withdrawInState, lineMayShow, isClaimedNotice, enqueueInState } = await load();
     const { state, id } = await claimedQueued();
     const held = holdInState(state, id, 'stranded-in-composer', T0 + 2);
     const retried = retryInState(held, id, T0 + 3);
-    expect(retried.item).toMatchObject({ state: 'queued' });
+    expect(retried.item).toMatchObject({ state: 'queued', noticeMayShow: true });
     expect(retried.item).not.toHaveProperty('noticeClaimedAt');
-    expect(claimNoticeInState(retried.state, id, 'queued', T0 + 4).claimed).toBe(true);
+    // The mark is no claim: the notice waits, a withdraw drops it, and its line may still show from the first typing.
+    expect(isClaimedNotice(retried.item)).toBe(false);
+    expect(lineMayShow(retried.item)).toBe(true);
+    const dropped = withdrawInState(retried.state, id, 'deploy-withdrawn', T0 + 4).items[0];
+    expect(dropped).toMatchObject({ state: 'dropped', noticeMayShow: true });
+    expect(lineMayShow(dropped)).toBe(true);
+    const again = claimNoticeInState(retried.state, id, 'queued', T0 + 4);
+    expect(again.claimed).toBe(true);
+    // A second retry, of a hold with no new typing, keeps the mark of the first.
+    const reheld = holdInState(retried.state, id, 'composer-not-empty (30 refusals)', T0 + 5);
+    expect(lineMayShow(retryInState(reheld, id, T0 + 6).item)).toBe(true);
+    // A notice never typed gets no mark from a retry.
+    const plain = enqueueInState({ items: [] }, req({ dedupeKey: 'plain' }), T0, ids);
+    const plainRetried = retryInState(holdInState(plain.state, plain.item.id, 'composer-not-empty (30 refusals)', T0 + 1), plain.item.id, T0 + 2).item;
+    expect(plainRetried).not.toHaveProperty('noticeMayShow');
+    expect(lineMayShow(plainRetried)).toBe(false);
+    // On a message the mark counts for nothing, as a notice's claim does.
+    expect(lineMayShow({ ...plain.item, kind: 'message', noticeMayShow: true })).toBe(false);
+  });
+
+  it('a retry of a notice in its typing is refused on both routes; once its outcome is recorded, the CLI route accepts it', async () => {
+    const { enqueueInState, refuseInState, claimNoticeInState, holdInState, retryInState, retryHumanInState } = await load();
+    const budget = enqueueInState({ items: [] }, deployReq(), T0, ids);
+    let state = budget.state;
+    for (let i = 1; i <= 30; i++) state = refuseInState(state, budget.item.id, 'composer-not-empty', T0 + i);
+    const inFlight = claimNoticeInState(state, budget.item.id, 'held', T0 + 40).state;
+    for (const retry of [retryInState, retryHumanInState]) {
+      expect(() => retry(inFlight, budget.item.id, T0 + 41)).toThrow(expect.objectContaining({
+        code: 'inbox-not-held', message: `notice ${budget.item.id} is being typed now; retry it if it ends held`,
+      }));
+      // The same hold with no claim is retried as before.
+      expect(retry(state, budget.item.id, T0 + 41).item.state).toBe('queued');
+    }
+    const ended = holdInState(inFlight, budget.item.id, 'stranded-in-composer', T0 + 42);
+    expect(retryInState(ended, budget.item.id, T0 + 43).item).toMatchObject({ state: 'queued', noticeMayShow: true });
   });
 });

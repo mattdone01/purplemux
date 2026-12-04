@@ -15,7 +15,7 @@ vi.mock('@/lib/logger', () => {
 
 import { DeployAnnouncer } from '@/lib/deploy-announce';
 import { InboxDispatcher } from '@/lib/inbox-dispatcher';
-import { enqueueInState, withdrawInState } from '@/lib/inbox-store';
+import { enqueueInState, HELD_REPROBE_MS, INBOX_MAX_REFUSALS, refuseInState, retryHumanInState, retryInState, withdrawInState } from '@/lib/inbox-store';
 
 const T0 = Date.UTC(2026, 11, 4, 6, 0, 0);
 const EMPTY_CLAUDE = 'output\n────────\n❯ \n────────\n';
@@ -99,6 +99,15 @@ const world = (tabs: string[]) => {
   return {
     dispatcher, announcer, busy, stranded, failing, typed, noticeOf, closingLines,
     items: () => inbox.items,
+    /** `purplemux inbox retry ID` (the CLI route), and the owner's Retry in Mission Control (the human route). */
+    cliRetry: (id: string) => mutate((state) => { const r = retryInState(state, id, clock); return { state: r.state, value: r.item }; }),
+    humanRetry: (id: string) => mutate((state) => { const r = retryHumanInState(state, id, clock); return { state: r.state, value: r.item }; }),
+    /** The composer refused the notice until its budget was spent: a hold the dispatcher still types once it can. */
+    spendBudget: (id: string) => mutate((state) => {
+      let next = state;
+      for (let i = 0; i < INBOX_MAX_REFUSALS; i += 1) next = refuseInState(next, id, 'composer-not-empty', clock);
+      return { state: next, value: null };
+    }),
     duringPaste: (fn: (session: string) => Promise<void>) => { duringPaste = fn; },
     advance: (ms: number) => { clock += ms; },
     crashAfterNextPaste: () => { crashAfterPaste = true; pasted = false; },
@@ -169,5 +178,53 @@ describe('deploy withdraw --no-restart against a notice in its typing (later_not
       ['pt-tab-a', false],
       ['pt-tab-a', true],
     ]);
+  });
+
+  it('order A (#189 r1): a stranded notice is retried, and the withdraw lands before it is typed again. Its tab is still told', async () => {
+    const w = world(['tab-a']);
+    w.stranded.add('pt-tab-a');
+    const a = await w.announcer.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+    await w.dispatcher().tick();
+    expect(w.noticeOf('tab-a')).toMatchObject({ state: 'held', heldReason: 'stranded-in-composer', noticeClaimedAt: T0 });
+
+    // The human route refuses this hold; the CLI route queues it again, with no claim.
+    await expect(w.humanRetry(w.noticeOf('tab-a').id)).rejects.toMatchObject({ code: 'inbox-not-retryable' });
+    await w.cliRetry(w.noticeOf('tab-a').id);
+    expect(w.noticeOf('tab-a').state).toBe('queued');
+    expect(w.noticeOf('tab-a')).not.toHaveProperty('noticeClaimedAt');
+
+    expect(await w.announcer.withdraw(ADMIN, a.id, { verdict: 'refused' })).toEqual({ id: a.id, withdrawn: 1, told: 1 });
+    expect(w.noticeOf('tab-a')).toMatchObject({ state: 'dropped', droppedReason: 'deploy-over' });
+    w.stranded.clear();
+    w.advance(60_000);
+    await w.dispatcher().tick();
+    expect(w.typed.map(([session, line]) => [session, line.includes('deploy withdrawn, no restart')])).toEqual([
+      ['pt-tab-a', false],
+      ['pt-tab-a', true],
+    ]);
+  });
+
+  it('order B (#189 r1): a retry of a recoverable hold in its typing is refused, so the withdraw leaves the notice to its outcome and its tab is told', async () => {
+    for (const route of ['humanRetry', 'cliRetry'] as const) {
+      const w = world(['tab-a']);
+      const a = await w.announcer.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      const { id } = w.noticeOf('tab-a');
+      await w.spendBudget(id);
+      expect(w.noticeOf('tab-a')).toMatchObject({ state: 'held', heldReason: `composer-not-empty (${INBOX_MAX_REFUSALS} refusals)` });
+      w.advance(HELD_REPROBE_MS);
+      let answer: unknown = null;
+      let refusal: unknown = null;
+      w.duringPaste(async () => {
+        refusal = await w[route](id).then(() => null, (err: unknown) => err);
+        answer = await w.announcer.withdraw(ADMIN, a.id, { verdict: 'quiet-timeout' });
+      });
+      await w.dispatcher().tick();
+
+      expect(refusal, route).toMatchObject({ code: 'inbox-not-held', message: expect.stringContaining('is being typed') });
+      expect(answer, route).toEqual({ id: a.id, withdrawn: 0, told: 1 });
+      expect(w.noticeOf('tab-a'), route).toMatchObject({ state: 'delivered', droppedReason: null });
+      expect(w.typed, route).toHaveLength(1);
+      expect(w.closingLines().map((i) => i.targetTabId), route).toEqual(['tab-a']);
+    }
   });
 });
