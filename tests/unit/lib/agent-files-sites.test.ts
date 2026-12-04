@@ -211,11 +211,11 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
 /**
  * S5b2-2c: modules that read an agent file's bytes through the agent side and keep an fs metadata call on an agent path
  * (an existence check, a real path, a kind) for the part that moves metadata reads. They read no bytes with fs: no
- * whole-file read and no tail read.
+ * whole-file read and no tail read. Each entry holds exactly its fs read sites (r3 (1)).
  */
-const AGENT_READERS_WITH_METADATA: Record<string, string> = {
-  'src/lib/timeline-server.ts': 'existsSync of a transcript path, for its watch',
-  'src/lib/worker-event-validators.ts': 'realpath and stat of the evidence a worker names',
+const AGENT_READERS_WITH_METADATA: Record<string, TReads> = {
+  'src/lib/timeline-server.ts': [8, 'existsSync of a transcript path, for its watch'],
+  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names'],
 };
 
 /**
@@ -340,22 +340,23 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
 
 /**
  * Modules that name `agentHome` and read with fs, but read only the server's files or the host's: each says why. A
- * module that names the agent home and reads with fs is on this list, on the pending list, or the agent side.
+ * module that names the agent home and reads with fs is on this list, on the pending list, or the agent side. Each
+ * entry holds exactly its fs read sites of every kind (r3 (1)): a new read in one, of a server file or not, fails.
  */
-const AGENT_HOME_NAMED_SERVER_READS: Record<string, string> = {
-  'src/lib/layout-store.ts': 'it reads workspaces/<ws>/layout.json; agentWorkspaceDir only names a path',
-  'src/lib/providers/codex/index.ts': 'it reads workspaces/<ws>/codex-prompt.md; the agent home only through agentSide()',
-  'src/lib/spend/spend-index.ts': 'it reads stats/ (its index); transcripts through their source',
-  'src/lib/curator-service.ts': 'it reads curator/eval/ (the server\'s); transcripts through curator-sources',
-  'src/lib/tab-orphans-service.ts': 'it reads workspaces/<ws>/layout.json',
-  'src/lib/tab-token.ts': 'it reads tab-tokens.json under the server home',
-  'src/lib/tmux.ts': 'it reads the app\'s own tmux.conf and bin/ files',
-  'src/pages/api/stats/uptime.ts': 'it reads its stats/ cache; transcripts through the stats parsers',
-  'src/lib/stats/stats-cache.ts': 'it reads stats/cache.json; transcripts and their folders through the agent side',
-  'src/lib/stats/daily-report-builder.ts': 'it reads stats/daily-reports/ and its child\'s output; transcripts through their source',
-  'src/lib/tab-role.ts': 'it checks the server\'s own node folder (process.execPath) for npx',
-  'src/lib/workspace-home.ts': 'it reads workspaces.json (readServerJson); the agent home only through agentSide()',
-  'src/lib/workspace-store.ts': 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory',
+const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
+  'src/lib/layout-store.ts': [1, 'it reads workspaces/<ws>/layout.json; agentWorkspaceDir only names a path'],
+  'src/lib/providers/codex/index.ts': [1, 'it reads workspaces/<ws>/codex-prompt.md; the agent home only through agentSide()'],
+  'src/lib/spend/spend-index.ts': [1, 'it reads stats/ (its index); transcripts through their source'],
+  'src/lib/curator-service.ts': [1, 'it reads curator/eval/ (the server\'s); transcripts through curator-sources'],
+  'src/lib/tab-orphans-service.ts': [1, 'it reads workspaces/<ws>/layout.json'],
+  'src/lib/tab-token.ts': [1, 'it reads tab-tokens.json under the server home'],
+  'src/lib/tmux.ts': [3, 'it reads the app\'s own tmux.conf and bin/ files'],
+  'src/pages/api/stats/uptime.ts': [1, 'it reads its stats/ cache; transcripts through the stats parsers'],
+  'src/lib/stats/stats-cache.ts': [1, 'it reads stats/cache.json; transcripts and their folders through the agent side'],
+  'src/lib/stats/daily-report-builder.ts': [4, 'it reads stats/daily-reports/ and its child\'s output; transcripts through their source'],
+  'src/lib/tab-role.ts': [1, 'it checks the server\'s own node folder (process.execPath) for npx'],
+  'src/lib/workspace-home.ts': [1, 'it reads workspaces.json (readServerJson); the agent home only through agentSide()'],
+  'src/lib/workspace-store.ts': [8, 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory'],
 };
 
 /**
@@ -363,8 +364,15 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, string> = {
  * and to a fixed point over every module's top-level declarations, each const or function whose own text uses an
  * agent-home name (imported, by any binding form, or a declaration of the same module), such as
  * `GROK_HOME = path.join(agentHome(), '.grok')` and then `GROK_AUTH_PATH = path.join(GROK_HOME, ...)`. A name a module
- * exports joins the set. A computed import or a re-export under another name is not followed; the hand floor below
- * names the ones the reviews named, so a regression in the derivation fails the floor test.
+ * exports joins the set. The hand floor below names the ones the reviews named, so a regression in the derivation
+ * fails the floor test. Limits (r3 (2)): the pass does not follow
+ *   1. a class's static member (`static ROOT = path.join(agentHome(), ...)`);
+ *   2. an alias re-export (`export { X as Y }`, `export * from`);
+ *   3. a destructured export (`export const { a, b } = dirs()`);
+ *   4. a default export;
+ *   5. a path passed to a generic helper (confine.ts `realpathInsideSync`, called from status-manager.ts), which reads
+ *      it in a module that names no agent-home path.
+ * The exhaustive whole-file list still covers a whole-file read on any of these paths. Following them is S5b2-2d.
  */
 const AGENT_HOME_FLOOR = [
   'agentHome', 'listClaudeProjectsDirs', 'listWorkspaceClaudeHomes', 'listWorkspaceClaudeHomesOrFail', 'listWorkspaceGrokHomes',
@@ -636,6 +644,14 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     const counted = Object.fromEntries(Object.keys(AGENT_HOME_READS_PENDING).map((file) => [file, scan.anyReads.get(file)?.length ?? 0]));
     expect(counted).toEqual(Object.fromEntries(Object.entries(AGENT_HOME_READS_PENDING).map(([file, [sites]]) => [file, sites])));
     expect(Object.values(AGENT_HOME_READS_PENDING).filter(([sites, , part]) => sites === 0 || part !== AGENT_HOME_PART)).toEqual([]);
+  });
+
+  it('each reasoned entry (server reads that name the agent home, metadata readers) holds exactly its fs read sites', () => {
+    const listed = { ...AGENT_HOME_NAMED_SERVER_READS, ...AGENT_READERS_WITH_METADATA };
+    const counted = Object.fromEntries(Object.keys(listed).map((file) => [file, scan.anyReads.get(file)?.length ?? 0]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(listed).map(([file, [sites]]) => [file, sites])));
+    const entries = [...Object.keys(AGENT_HOME_NAMED_SERVER_READS), ...Object.keys(AGENT_READERS_WITH_METADATA), ...Object.keys(AGENT_HOME_READS_PENDING)];
+    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
   });
 
   it('a module that names the agent home and reads with fs is pending, the agent side, or says why it reads the server\'s', () => {
