@@ -88,6 +88,39 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     await expect(next).resolves.toBeDefined();
   });
 
+  it('the first unknown code of a connection logs one line naming the runner\'s code; a later one and a known code log none', async () => {
+    const skew = (logs: TLogLine[]) => logs.filter(([e]) => e === 'runner-unknown-code');
+    const { socket, connection, logs } = connect();
+    const known = execOne(connection, 1_000);
+    socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'gone', code: 'ENOENT' } });
+    await expect(known).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(skew(logs)).toEqual([]);
+    const first = execOne(connection, 1_000);
+    const second = execOne(connection, 1_000);
+    const child = connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    child.onError(() => {});
+    socket.feed({ t: 'res', id: 2, ok: false, err: { message: 'newer', code: 'agent-new-code' } });
+    socket.feed({ t: 'res', id: 3, ok: false, err: { message: 'newer', code: 'agent-other-code' } });
+    socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'agent-third-code' } });
+    await expect(first).rejects.toMatchObject({ runnerCode: 'agent-new-code' });
+    await expect(second).rejects.toMatchObject({ runnerCode: 'agent-other-code' });
+    expect(skew(logs)).toEqual([['runner-unknown-code', { pid: 4242, runnerCode: 'agent-new-code' }]]);
+
+    // One line per connection: a new connection logs its own first unknown code.
+    const other = connect();
+    const call = execOne(other.connection, 1_000);
+    other.socket.feed({ t: 'perr', s: 9, err: { message: 'm', code: 'agent-x' } });
+    expect(skew(other.logs)).toEqual([]);
+    expect(dropReason(other.logs)).toBe('stream 9 is not open');
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    const fresh = connect();
+    const late = execOne(fresh.connection, 1_000);
+    fresh.socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'newer', code: 'agent-third-code' } });
+    await expect(late).rejects.toMatchObject({ runnerCode: 'agent-third-code' });
+    expect(skew(fresh.logs)).toEqual([['runner-unknown-code', { pid: 4242, runnerCode: 'agent-third-code' }]]);
+  });
+
   it('output past the maxBuffer the server asked for', async () => {
     const { socket, connection, logs } = connect();
     const call = execOne(connection, 16);

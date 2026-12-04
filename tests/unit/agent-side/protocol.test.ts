@@ -287,8 +287,10 @@ describe('file frames (S5c-2)', () => {
     expect(checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'ENOENT' } })).toEqual({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'ENOENT' } });
   });
 
-  it('a code in no code shape is still a lie: a path, empty, too long, a fraction, a leading digit or dash', () => {
-    for (const code of ['../../etc', '/etc/passwd', 'a/b', '', 'X'.repeat(65), 'a'.repeat(65), 2.5, '1abc', '-x', 'a b', 'a.b', true, {}]) {
+  it('a code in no code shape is still a lie: a path, empty, too long, a fraction, a leading digit or dash, a control character', () => {
+    // No control character, at the end of a code or inside it (a multi-line match would take 'agent-x\n').
+    const controls = ['agent-x\n', 'a\u0000b', 'a\u001b[0m', 'ENOENT\n'];
+    for (const code of ['../../etc', '/etc/passwd', 'a/b', '', 'X'.repeat(65), 'a'.repeat(65), 2.5, '1abc', '-x', 'a b', 'a.b', true, {}, ...controls]) {
       expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code } }), String(code)).toThrow('bad err.code');
     }
     expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'agent-new-code', signal: 'NOPE' } })).toThrow('bad err.signal');
