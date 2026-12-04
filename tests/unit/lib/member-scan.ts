@@ -607,7 +607,7 @@ export const PROC_READ_CALLS = new Set([
 ]);
 
 /** The host-wide /proc files the server reads itself: no process's file. */
-export const PROC_HOST_FILES = new Set(['/proc/uptime', '/proc/mounts', '/proc/meminfo', '/proc/loadavg']);
+export const PROC_HOST_FILES = new Set(['/proc/uptime', '/proc/mounts', '/proc/meminfo', '/proc/loadavg', '/proc/sys/kernel/random/boot_id']);
 
 const PROC_HEAD = /^\/proc(\/|$)/;
 

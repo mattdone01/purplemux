@@ -28,6 +28,8 @@ const UID = process.getuid?.() ?? 0;
 const WAIT_MS = 300;
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 's5f-boot-'));
+// The socket's folder must be a 0755 folder of the server (S8a-4, runner-socket.ts): mkdtemp makes it 0700.
+fs.chmodSync(scratch, 0o755);
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 type TLogLine = [string, Record<string, unknown>];
@@ -148,7 +150,23 @@ describe('awaitServiceUserAgentSide', () => {
     const started = Date.now();
     await awaitServiceUserAgentSide(log, r.options());
     expect(Date.now() - started).toBeLessThan(WAIT_MS);
-    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EADDRINUSE' });
+    // S8a-4: a file that is not a socket refuses before the listen (EEXIST), and it stays.
+    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EEXIST' });
+    expect(r.exits).toEqual([3]);
+    expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
+  });
+
+  it('a listen that fails after the place check passed: a socket path over the limit, listen EINVAL, refused at once (S8a-4 r2)', async () => {
+    // The folder is a 0755 folder of the server and no file is at the path, so the place check passes; the socket path
+    // limit (108 bytes) then fails the listen itself, which only the server's error listener reports.
+    const file = path.join(scratch, `${'x'.repeat(120)}.sock`);
+    startOn(file);
+    const r = refusal();
+    const started = Date.now();
+    await awaitServiceUserAgentSide(log, r.options());
+    expect(Date.now() - started).toBeLessThan(WAIT_MS);
+    expect(logs.filter(([event]) => event === 'runner-socket-refused')).toEqual([]);
+    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EINVAL' });
     expect(r.exits).toEqual([3]);
     expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
   });
