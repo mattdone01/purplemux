@@ -36,6 +36,20 @@ describe('workspace deletion records (G3 r1 #2)', () => {
     expect((await fs.stat(file())).mode & 0o777).toBe(0o600);
   });
 
+  it('keeps the dialog\'s confirmation on a record, and refuses a file whose confirmation is not true (R2b r2 #1)', async () => {
+    const { readWorkspaceDeletionsStrict, recordWorkspaceDeletion } = await import('@/lib/workspace-deletions');
+    await recordWorkspaceDeletion({ id: 'ws-conf', name: 'Confirmed', deletedAt: 1, recordedBy: 'delete', closeMissionWork: true });
+    await recordWorkspaceDeletion({ id: 'ws-impl', name: 'Implicit', deletedAt: 2, recordedBy: 'delete' });
+    expect(await readWorkspaceDeletionsStrict()).toEqual([
+      { id: 'ws-conf', name: 'Confirmed', deletedAt: 1, recordedBy: 'delete', closeMissionWork: true },
+      { id: 'ws-impl', name: 'Implicit', deletedAt: 2, recordedBy: 'delete' },
+    ]);
+    for (const value of [false, 'true', 1]) {
+      await fs.writeFile(file(), JSON.stringify({ deletions: [{ id: 'ws-x', name: 'x', deletedAt: 1, recordedBy: 'delete', closeMissionWork: value }] }));
+      await expect(readWorkspaceDeletionsStrict()).rejects.toThrow('closeMissionWork?: true');
+    }
+  });
+
   it('keeps the newest WORKSPACE_DELETIONS_MAX records', async () => {
     const { WORKSPACE_DELETIONS_MAX, readWorkspaceDeletionsStrict, recordWorkspaceDeletion } = await import('@/lib/workspace-deletions');
     await fs.mkdir(path.dirname(file()), { recursive: true });

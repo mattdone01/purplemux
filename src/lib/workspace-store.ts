@@ -569,9 +569,12 @@ export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorks
     }
 
     // The record first (G3 r1 #2): `tab orphans --reap` closes a session only of a recorded delete. A record whose
-    // store write then fails names a workspace the store still lists, which the reap refuses as live.
+    // store write then fails names a workspace the store still lists, which the reap refuses as live. It carries the
+    // dialog's confirmation only when the owner gave it (R2b r2 #1): the watchdog finishes a failed close from no other.
     const deletedAt = Date.now();
-    await recordWorkspaceDeletion({ id: workspaceId, name: ws.name, deletedAt, recordedBy: 'delete' });
+    await recordWorkspaceDeletion({
+      id: workspaceId, name: ws.name, deletedAt, recordedBy: 'delete', ...(options.closeMissionWork === true ? { closeMissionWork: true as const } : {}),
+    });
     recorded = { name: ws.name, deletedAt };
     data.workspaces.splice(idx, 1);
     await writeWorkspacesFile(data);

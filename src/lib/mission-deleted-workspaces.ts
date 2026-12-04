@@ -9,7 +9,8 @@ import type { IInboxItem } from '@/types/inbox';
 // Items of a deleted workspace (mc-receipts design §8.2, option A). The delete is the owner's own act on a human-only
 // route, and the workspace's tokens die with it, so no seat can close its items later: the delete closes them in one
 // Mission Control transaction, and tells the owner-chat holder once when an open question or an answer with no receipt
-// closed. A close that fails is logged; the receipt watchdog finishes it, because G3's record proves the delete.
+// closed. A close that fails is logged; the receipt watchdog finishes it, because G3's record of a confirmed delete
+// (`closeMissionWork: true`) proves the owner asked for it. Only a delete the owner confirmed in the dialog calls this.
 
 const log = createLogger('mission-deleted-workspaces');
 
@@ -139,7 +140,7 @@ export const closeAtDelete = async (
     return close;
   } catch (err) {
     log.error({ workspaceId: input.workspaceId },
-      `workspace delete: the Mission Control close failed (${err instanceof Error ? err.message : String(err)}); the receipt watchdog finishes it from the delete record`);
+      `workspace delete: the Mission Control close failed (${err instanceof Error ? err.message : String(err)}); the receipt watchdog finishes it from the confirmed delete record`);
     return null;
   }
 };

@@ -52,6 +52,10 @@ export const RECEIPT_NOTICE_KEYS = {
   baseline: 'mission:baseline:',
 } as const;
 
+/** A G3 record the delete wrote after the owner confirmed in the dialog: the only one the watchdog closes from. */
+export const isConfirmedDelete = (record: IWorkspaceDeletion): boolean =>
+  record.recordedBy === 'delete' && record.closeMissionWork === true;
+
 /** The first start's own row: its absence, not an empty step table, marks the first start (R2b r1 #6). */
 export const BASELINE_KEY = 'f:baseline';
 
@@ -63,7 +67,7 @@ export type TWatchdogStore = Pick<MissionControlStore,
   | 'receiptStepOutcome' | 'markPendingReceiptSteps' | 'closeDeletedWorkspace' | 'workspacesWithOpenWork' | 'waitingWorkspaceSteps'
   | 'deletedWorkspaceItems'>;
 
-/** The 30-minute window of `now`: a receiver gets one repeat line, and the owner one push, per window (R2b r1 #4). */
+/** The 30-minute window of `now`: a receiver gets one repeat line, and the owner one repeat push, per window (R2b r1 #4, r2 #2). */
 export const repeatWindow = (now: number): number => Math.floor(now / REPEAT_EVERY_MS);
 
 /** An owner answer not picked up past its alarm time: what the owner's push counts. */
@@ -358,10 +362,11 @@ export class MissionReceiptWatchdog {
   }
 
   /**
-   * The 5-minute alarm and its 30-minute repeats: one owner push per 30-minute window (`o:push:<window>`, R2b r1 #4),
-   * naming the count of the owner's answers not picked up past their alarm (design §3 "No storm"), plus the phone
-   * fallback when on (R2b additions). An alarm in a window already pushed is `counted:<that row>`. Line 3 goes for
-   * every first alarm, to the Scrum Master, one per workspace.
+   * The 5-minute alarm and its 30-minute repeats (design §3 "No storm"), with the phone fallback when on (R2b
+   * additions). A first alarm always pushes, once per answer (R2b r2 #2). The 30-minute repeats share one owner push
+   * per window (`o:push:<window>`, R2b r1 #4); a pass that pushes for an alarm and has a repeat due takes that window
+   * too. A pass sends at most one push of each kind, naming the count of the owner's answers not picked up past their
+   * alarm and the oldest. Line 3 goes for every first alarm, to the Scrum Master, one per workspace.
    */
   private async alarms(
     store: TWatchdogStore,
@@ -372,25 +377,23 @@ export class MissionReceiptWatchdog {
     now: number,
   ): Promise<void> {
     const taken = alarms.filter((step) => this.begin(store, step, null, now));
-    const due = [...taken, ...repeats];
-    if (due.length) {
-      const pushKey = `o:push:${repeatWindow(now)}`;
-      let pushOutcome = `counted:${pushKey}`;
-      if (store.beginReceiptStep({ key: pushKey, answerId: null, workspaceId: '-', step: 'push', targetTabId: null, at: now })) {
-        const waiting = answers.filter((answer) => unreceivedPastAlarm(answer, now));
-        const pushed = (waiting.length ? waiting : due.map((step) => step.answer))
-          .filter((answer, index, all) => all.findIndex((other) => other.answerId === answer.answerId) === index)
-          .sort((a, b) => a.receipt.answeredAt - b.receipt.answeredAt);
-        pushOutcome = `delivered:${now}`;
-        try {
-          await this.pushUnreceived(pushed, switches, now);
-        } catch (err) {
-          pushOutcome = `failed:${errorText(err)}`;
-          log.warn(`mission-unreceived push failed: ${errorText(err)}`);
-        }
-        store.finishReceiptStep(pushKey, pushOutcome);
+    const pushKey = `o:push:${repeatWindow(now)}`;
+    const windowTaken = repeats.length > 0
+      && store.beginReceiptStep({ key: pushKey, answerId: null, workspaceId: '-', step: 'push', targetTabId: null, at: now });
+    if (taken.length > 0 || windowTaken) {
+      const waiting = answers.filter((answer) => unreceivedPastAlarm(answer, now));
+      const pushed = (waiting.length ? waiting : [...taken, ...repeats].map((step) => step.answer))
+        .filter((answer, index, all) => all.findIndex((other) => other.answerId === answer.answerId) === index)
+        .sort((a, b) => a.receipt.answeredAt - b.receipt.answeredAt);
+      let pushOutcome = `delivered:${now}`;
+      try {
+        await this.pushUnreceived(pushed, switches, now);
+      } catch (err) {
+        pushOutcome = `failed:${errorText(err)}`;
+        log.warn(`mission-unreceived push failed: ${errorText(err)}`);
       }
       for (const step of taken) store.finishReceiptStep(step.key, pushOutcome);
+      if (windowTaken) store.finishReceiptStep(pushKey, pushOutcome);
     }
     await this.tellScrumMaster(taken, now);
   }
@@ -489,8 +492,10 @@ export class MissionReceiptWatchdog {
   }
 
   /**
-   * Design §8: a workspace with open work that a strict read does not list. With G3's delete record, its close failed
-   * at the delete: it is finished here. Without one, step `w:<ws>:orphaned` types one line to the owner-chat holder,
+   * Design §8: a workspace with open work that a strict read does not list. With G3's delete record that carries the
+   * dialog's confirmation (`closeMissionWork: true`), its close failed at the delete: it is finished here. Without
+   * one (no record, an implicit delete, a record from before R2b or from close-deleted), step `w:<ws>:orphaned` types
+   * one line to the owner-chat holder,
    * once, and waits (`skipped:owner-chat-unheld`) while nobody holds the role. The backlog is never closed here.
    */
   private async deletedWorkspaces(store: TWatchdogStore, view: IMissionReceiverView, answers: readonly IMissionWatchAnswer[], now: number): Promise<void> {
@@ -506,9 +511,10 @@ export class MissionReceiptWatchdog {
       return;
     }
     for (const workspaceId of gone) {
-      // Only a record the delete itself wrote proves a close the delete owed. A record that `mission close-deleted`
-      // wrote is the owner-chat holder's: the items it left open stay open, and are told once, like any orphan.
-      const record = records.find((entry) => entry.id === workspaceId && entry.recordedBy !== 'close-deleted');
+      // Only a record the delete wrote with the owner's dialog confirmation proves a close the delete owed (R2b r2 #1).
+      // Any other record (an implicit delete, a record from before R2b, one that `mission close-deleted` wrote) leaves
+      // the items open: they are told once, like any orphan, and the owner-chat holder closes them.
+      const record = records.find((entry) => entry.id === workspaceId && isConfirmedDelete(entry));
       try {
         if (record) await this.finishClose(store, record, now);
         else await this.tellOrphaned(store, workspaceId, answers, now);

@@ -2555,13 +2555,17 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
        waits ("skipped:owner-chat-unheld") while nobody holds the role. The watchdog never closes that backlog.
     workspace-deleted, to the owner-chat holder, once, when a delete closed an open or candidate question or an
        answer with no receipt; it waits ("skipped:owner-chat-unheld") while nobody holds the role, and the watchdog
-       types it once the role is held, with the counts of what the delete closed. A workspace with a delete record
-       written by the delete whose close failed is closed by the watchdog.
+       types it once the role is held, with the counts of what the delete closed. The watchdog closes a deleted
+       workspace's items only from a G3 delete record that carries "closeMissionWork": true (a confirmed delete whose
+       own close failed). A record without it (an implicit delete, a record from before R2b, a close-deleted record)
+       leaves the items to the orphaned line and close-deleted.
     baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
        step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
        line gives the counts and is skipped when both are 0.
-  At the 5-minute alarm, and with each 30-minute repeat, one owner push per 30-minute window (step
-  "o:push:<floor(now/30 min)>"; an alarm in a window already pushed is "counted:<that step>"): kind "mission-unreceived" (FCM high
+  Each answer's first alarm (at 5 min) always pushes, once per answer. The 30-minute repeats share one owner push per
+  30-minute window (step "o:push:<floor(now/30 min)>"); a pass that pushes for an alarm with a repeat due takes that
+  window too. A pass sends one push of each kind, naming the count of the owner's answers not picked up past their
+  alarm: kind "mission-unreceived" (FCM high
   priority, itemId set), title "Mission Control: answer not picked up", body 'Your answer on "<title>" (<HH:MM AEDT>)
   has not been picked up after <m> min.', or '<n> of your answers have not been picked up; oldest "<title>"'. With
   the phone fallback on, the same alarm also sends kind "attention-opened" (itemId set) with the body exactly
@@ -2580,9 +2584,11 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   DELETE /api/workspace/<id> (the web's human route) takes an optional JSON body { "closeMissionWork": true | false }
   (IWorkspaceDeleteRequest); any other value is refused 400 invalid-body and nothing is deleted. Only the delete
   dialog sends closeMissionWork: true, the owner's confirmation: that delete closes the workspace's open, candidate and
-  answered items and its open runs ("Workspace <name> deleted <AEDT> by the owner"); a close that fails is logged and
-  finished by the watchdog. Any other delete (no body: the web's auto-delete of an empty workspace) closes nothing:
-  its answers read "orphaned", the owner-chat holder gets the orphaned line, and close-deleted closes them.
+  answered items and its open runs ("Workspace <name> deleted <AEDT> by the owner"), and its G3 delete record
+  (~/.purplemux/workspace-deletions.json) carries "closeMissionWork": true; a close that fails is logged and finished
+  by the watchdog from that record. Any other delete (no body: the web's auto-delete of an empty workspace) writes a
+  record without the field and closes nothing, then or later: its answers read "orphaned", the owner-chat holder gets
+  the orphaned line, and close-deleted closes them.
 
 ## Mission Control answers thread and attachments (ADR-0051)
 

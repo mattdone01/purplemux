@@ -403,7 +403,7 @@ describe('no storm (design §3)', () => {
 });
 
 describe('no storm per receiver and per owner (R2b r1 #4)', () => {
-  it('6 answers with 6 alarm times: one repeat line per receiver and one owner push per 30-min window, naming the count', async () => {
+  it('6 answers with 6 alarm times: each first alarm pushes; then one repeat line per receiver and one owner push per window', async () => {
     const h = harness();
     await boot(h);
     for (let i = 0; i < 6; i += 1) {
@@ -419,8 +419,10 @@ describe('no storm per receiver and per owner (R2b r1 #4)', () => {
       for (const push of h.pushes.slice(pushes)) if (push.kind === 'mission-unreceived') pushesAt.push(at);
     }
     const perWindow = (times: number[]) => times.reduce((map, at) => map.set(repeatWindow(at), (map.get(repeatWindow(at)) ?? 0) + 1), new Map<number, number>());
-    // Every 30-min window gets exactly one owner push; without the window it was one per distinct alarm time.
-    expect([...perWindow(pushesAt).values()]).toEqual([1, 1, 1, 1, 1]);
+    // The first window holds the 6 first alarms, one push each (R2b r2 #2); every later window holds one repeat push,
+    // where without the window it was one per distinct alarm time.
+    expect(pushesAt.filter((at) => at < T0 + 30 * MIN)).toEqual([5, 9, 13, 17, 21, 25].map((m) => T0 + m * MIN));
+    expect([...perWindow(pushesAt).values()]).toEqual([6, 1, 1, 1, 1]);
     // After the first reminders (the last retype is at 22 min), the receiver gets one repeat line per window.
     const repeatLines = linesAt.filter((at) => at >= T0 + 30 * MIN);
     expect([...perWindow(repeatLines).values()]).toEqual([1, 1, 1, 1]);
@@ -430,9 +432,46 @@ describe('no storm per receiver and per owner (R2b r1 #4)', () => {
     const rows = steps();
     expect(rows.filter((row) => row.key.startsWith('t:tab-orch:repeat:'))).toHaveLength(4);
     expect(rows.filter((row) => /^a:.+:repeat:/.test(row.key) && row.outcome.startsWith('counted:t:tab-orch:repeat:')).length).toBeGreaterThan(0);
+    // The repeat windows only: a first alarm takes no window row.
     expect(rows.filter((row) => row.key.startsWith('o:push:')).map((row) => row.key)).toEqual(
-      [0, 1, 2, 3, 4].map((w) => `o:push:${repeatWindow(T0) + w}`),
+      [1, 2, 3, 4].map((w) => `o:push:${repeatWindow(T0) + w}`),
     );
+  });
+
+  it('a second answer\'s first alarm pushes at its own 5 min, acked or not; the repeats share one push pair per window (R2b r2 #2)', async () => {
+    for (const ackFirst of [false, true]) {
+      const h = harness();
+      const pushesAt: number[] = [];
+      await boot(h, T0);
+      vi.setSystemTime(T0 + MIN);
+      const a = seedAnswer(`item-a-${ackFirst}`, 'ws-a', 'Invented A');
+      for (let at = T0 + MIN; at <= T0 + 95 * MIN; at += MIN) {
+        vi.setSystemTime(at);
+        if (at === T0 + 7 * MIN) seedAnswer(`item-b-${ackFirst}`, 'ws-a', 'Invented B');
+        if (ackFirst && at === T0 + 10 * MIN) act('ws-a', ack(a, `ev-ack-a-${ackFirst}`));
+        const before = h.pushes.length;
+        await passAt(h, at);
+        for (const push of h.pushes.slice(before)) if (push.kind === 'mission-unreceived') pushesAt.push(at);
+      }
+      const bodies = h.pushes.filter((push) => push.kind === 'mission-unreceived').map((push) => push.body);
+      if (!ackFirst) {
+        // A's alarm pushes at 6 min; B's own alarm pushes at 12 min, not held to the next window, and counts A too.
+        expect(pushesAt.filter((at) => at < T0 + 30 * MIN)).toEqual([T0 + 6 * MIN, T0 + 12 * MIN]);
+        expect(bodies[1]).toBe('2 of your answers have not been picked up; oldest "Invented A"');
+        // Repeats: A's at 36 and 66 min, B's at 42 and 72 min; one push pair per window, at the first repeat.
+        expect(pushesAt.filter((at) => at >= T0 + 30 * MIN)).toEqual([T0 + 36 * MIN, T0 + 66 * MIN]);
+      } else {
+        // A acknowledged at 10 min: B's own alarm still pushes at 12 min, naming B alone.
+        expect(pushesAt.filter((at) => at < T0 + 30 * MIN)).toEqual([T0 + 6 * MIN, T0 + 12 * MIN]);
+        expect(bodies[1]).toBe('Your answer on "Invented B" (09:07 AEDT) has not been picked up after 5 min.');
+        expect(pushesAt.filter((at) => at >= T0 + 30 * MIN)).toEqual([T0 + 42 * MIN, T0 + 72 * MIN]);
+      }
+      expect(h.pushes.filter((push) => push.kind === 'attention-opened')).toHaveLength(h.pushes.length / 2);
+      store.close();
+      fs.rmSync(file);
+      store = new MissionControlStore(file);
+      started = new Set();
+    }
   });
 
   it('a second receiver keeps its own repeat window row and gets its own repeat line', async () => {
@@ -597,11 +636,11 @@ describe('§8: deleted workspaces', () => {
     expect(h.lines.filter((line) => line.dedupeKey.startsWith('mission:orphaned:'))).toEqual([]);
   });
 
-  it('finishes a close the delete failed, from the delete record, and tells the owner-chat holder of the loss', async () => {
+  it('finishes a close the delete failed, from a confirmed delete record, and tells the owner-chat holder of the loss', async () => {
     const h = harness();
     await boot(h);
     const answerId = seedAnswer('gone-1', 'ws-gone');
-    h.deletions = [{ id: 'ws-gone', name: 'Invented Workspace', deletedAt: T0 + 30_000, recordedBy: 'delete' }];
+    h.deletions = [{ id: 'ws-gone', name: 'Invented Workspace', deletedAt: T0 + 30_000, recordedBy: 'delete', closeMissionWork: true }];
     await passAt(h, T0 + MIN);
     const item = store.attentionItem('gone-1');
     expect(item).toMatchObject({ state: 'cancelled', resolution: 'Workspace Invented Workspace deleted Fri 4 Dec 09:00 AEDT by the owner' });
@@ -612,6 +651,20 @@ describe('§8: deleted workspaces', () => {
     })]);
     await passAt(h, T0 + 2 * MIN);
     expect(h.lines).toHaveLength(1);
+  });
+
+  it.each([
+    ['an implicit delete (recordedBy delete, no confirmation)', { recordedBy: 'delete' as const }],
+    ['a record from before R2b (no recordedBy)', {}],
+  ])('%s closes nothing: the items stay answered and orphaned, told once (R2b r2 #1)', async (_label, fields) => {
+    const h = harness();
+    await boot(h);
+    seedAnswer('gone-1', 'ws-gone');
+    h.deletions = [{ id: 'ws-gone', name: 'Invented Workspace', deletedAt: T0, ...fields }];
+    await passAt(h, T0 + MIN);
+    await passAt(h, T0 + 2 * MIN);
+    expect(store.attentionItem('gone-1')?.state).toBe('answered');
+    expect(h.lines.map((line) => line.dedupeKey)).toEqual(['mission:orphaned:ws-gone']);
   });
 
   it('a record that close-deleted wrote closes nothing more: the items it left are told once, as orphans', async () => {
@@ -734,6 +787,20 @@ describe('the pinned owner item (brief invariant)', () => {
     h.watchdog.report({ kind: 'rebind', workspaceId: 'ws-a', runId: 'run-ws-a', generation: 9, at: Date.now() });
     await h.watchdog.tick();
     expect(pinnedFields()).toEqual(before);
+  });
+});
+
+describe('the pinned owner item in an implicitly deleted workspace (R2b r2 #1)', () => {
+  it('keeps its row, revision, updated_at and change rows after passes that read its workspace gone with a plain delete record', async () => {
+    seedPinned();
+    const before = pinnedFields();
+    const h = harness();
+    await boot(h);
+    h.view.listed = new Set(['ws-b']);
+    h.deletions = [{ id: 'ws-a', name: 'Invented A', deletedAt: T0, recordedBy: 'delete' }];
+    for (const at of [T0 + MIN, T0 + HOUR, T0 + DAY + MIN]) await passAt(h, at);
+    expect(pinnedFields()).toEqual(before);
+    expect(h.lines.filter((line) => line.dedupeKey.startsWith('mission:ws-deleted:'))).toEqual([]);
   });
 });
 
