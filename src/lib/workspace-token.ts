@@ -66,10 +66,11 @@ export type TCliScope =
    */
   | { type: 'workspace'; workspaceId: string; tabId?: string; tabVerified?: true; tabIdentity?: 'launch' | 'hook' }
   /**
-   * A named service token (`pmsv_<name>_…`): read-only, fleet-wide, and only on the routes it was issued for. The
-   * route check runs here, so a route sees this scope only when the token may call it.
+   * A named service token (`pmsv_<name>_…`): read-mostly, and only on the routes it was issued for. The route check
+   * runs here, so a route sees this scope only when the token may call it. A bound token (`workspaceId`, S6c) reads
+   * only that workspace on a route that names one; an unbound token reads fleet-wide.
    */
-  | { type: 'service'; name: string };
+  | { type: 'service'; name: string; workspaceId?: string };
 
 export const REFUSAL_HEADER = 'X-Pmux-Refusal';
 
@@ -129,7 +130,7 @@ export const resolveCliScope = (req: NextApiRequest, opts: { response?: NextApiR
     const decision = serviceRouteDecision(service, req.method, req.url);
     logServiceCall(service, decision);
     if (!decision.allowed) return refuse(response, serviceRefusalText(service, decision.measured));
-    return { type: 'service', name: service.name };
+    return service.workspaceId ? { type: 'service', name: service.name, workspaceId: service.workspaceId } : { type: 'service', name: service.name };
   }
 
   if (verifyTokenValue(value)) {

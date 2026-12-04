@@ -1712,13 +1712,35 @@ GET /api/cli/service-tokens   (CLI: service-token list [--json])
   ledger-items (GET .../workspaces/<ws>/ledger/items), mission-snapshot (GET /api/cli/mission-control, without
   sign-in fields, tokens or attachment host paths), note-send (POST /api/cli/notes, to a role only, sent as
   svc:<name>), standup-read (GET .../workspaces/<ws>/standup), standup-report (POST
-  .../workspaces/<ws>/standup, the one other write: schema-checked and logged with the name).
-POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true }
-  (CLI: service-token issue NAME --routes a,b [--replace] [--out FILE])
+  .../workspaces/<ws>/standup, the one other write: schema-checked and logged with the name),
+  human-review-count (GET /api/cli/mission-control/human-review-count). Bound to one workspace only
+  (workspaceId, required for them): answer-record (GET .../mission-control/answers/<id>/record), spend-index
+  (GET .../workspaces/<ws>/spend-index), session-bindings (GET .../workspaces/<ws>/session-bindings). A bound
+  token reads only its workspace on every route that names one; no grant or peer widens it.
+POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true,
+  "workspaceId"?: "ws-…" }  (CLI: service-token issue NAME --routes a,b [--workspace WS] [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
   -, starting with a letter. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
-  name without replace (replace revokes the old token in the same write). --out writes the token to a new
-  0600 file and refuses an existing one.
+  name without replace (replace revokes the old token in the same write); 400 when a bound route has no
+  workspaceId, or the workspace is not one of this server's. --out writes the token to a new 0600 file and
+  refuses an existing one.
+
+Reads for the timers that opened the server's files (token scoping, S6c):
+GET /api/cli/mission-control/answers/<answerId>/record   (CLI: mission answer-record ANSWER_ID)
+  { "answerId", "workspaceId", "actor", "request": { "source", "optionIds", "appliedRevision" }, "itemId",
+  "itemAnswerId", "question": { "title", "context" }, "autoAnswers", "changeRevisions": [n] }. Read scope on
+  the item's workspace; never the request's free text, a sign-in field or a token. 404 not-found for an
+  unknown answer; 403 for another workspace's answer; 503 storage-unavailable.
+GET /api/cli/mission-control/human-review-count?since=<epoch ms>[&workspaceId=WS]
+  (CLI: mission human-review-count --since MS [-w WS])  { "count", "since", "workspaceId" }: items with a
+  human review created at or after since. Without workspaceId: the admin token or an unbound service token.
+GET /api/cli/workspaces/<ws>/spend-index[?day=YYYY-MM-DD]   (CLI: spend index -w WS [--day D])
+  { "workspaceId", "day", "state", "indexedThrough", "files": { "<transcript path>": { "sidechain", "buckets":
+  [{ "day", "sessionId", "model", "input", "output", "cacheRead", "cacheCreation" }] } } }. 503
+  spend-index-unavailable while the index is not loaded: absent, never empty.
+GET /api/cli/workspaces/<ws>/session-bindings   (CLI: spend bindings -w WS)
+  { "workspaceId", "bindings": { "<provider>:<sessionId>": { "workspaceId", "tabId", "tabName"?, "firstSeenAt",
+  "lastSeenAt" } } }. 503 session-bindings-unavailable when the file does not read.
 DELETE /api/cli/service-tokens?name=NAME   (CLI: service-token revoke NAME)
   { "record" } with revokedAt set. 404 service-token-not-found (exit 7).
 

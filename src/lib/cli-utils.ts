@@ -25,8 +25,10 @@ export const canAccessWorkspace = async (scope: TCliScope, workspaceId: string):
   (await accessDecision(scope, workspaceId)).ok;
 
 export const accessDecision = async (scope: TCliScope, workspaceId: string): Promise<{ ok: boolean; grant: IGrant | null }> => {
-  // A service token reaches only the read routes it was issued for (`resolveCliScope`), and reads them fleet-wide.
-  if (scope.type === 'admin' || scope.type === 'service') return { ok: true, grant: null };
+  // A service token reaches only the read routes it was issued for (`resolveCliScope`). An unbound one reads them
+  // fleet-wide; a bound one (S6c) reads its own workspace only, and no grant or peer widens it.
+  if (scope.type === 'admin') return { ok: true, grant: null };
+  if (scope.type === 'service') return { ok: scope.workspaceId === undefined || scope.workspaceId === workspaceId, grant: null };
   if (scope.workspaceId === workspaceId) return { ok: true, grant: null };
   const target = await getWorkspaceById(workspaceId);
   if (target?.allowedPeers?.includes(scope.workspaceId)) return { ok: true, grant: null };

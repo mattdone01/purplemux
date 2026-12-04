@@ -10,6 +10,7 @@ import {
   revokeServiceToken,
 } from '@/lib/service-token';
 import { resolveCliScope } from '@/lib/workspace-token';
+import { getWorkspaceById } from '@/lib/workspace-store';
 
 const STATUS: Record<ServiceTokenError['code'], number> = {
   'service-token-invalid': 400,
@@ -44,7 +45,8 @@ const bodyOf = (req: NextApiRequest): Record<string, unknown> =>
 
 /**
  * GET — every service token without its hash, and the routes a token can be given.
- * POST `{ name, routes?, replace? }` — issue one; the answer carries the token once, and nothing keeps it.
+ * POST `{ name, routes?, replace?, workspaceId? }` — issue one (bound to one workspace with workspaceId); the answer
+ * carries the token once, and nothing keeps it.
  * DELETE `?name=` — revoke one.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
@@ -61,11 +63,15 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     }
     if (req.method === 'POST') {
       const body = bodyOf(req);
+      if (typeof body.workspaceId === 'string' && body.workspaceId && !(await getWorkspaceById(body.workspaceId))) {
+        return res.status(400).json({ error: `workspace ${body.workspaceId} is not a workspace of this server`, code: 'service-token-invalid' });
+      }
       const { token, record } = issueServiceToken({
         name: typeof body.name === 'string' ? body.name : '',
         routes: body.routes,
         replace: body.replace === true,
         createdBy: by,
+        workspaceId: body.workspaceId,
       });
       const { hash: _hash, ...view } = record;
       return res.status(200).json({ token, record: view });
