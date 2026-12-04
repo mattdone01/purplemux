@@ -440,6 +440,11 @@ export class RunnerConnection {
           // Still in the queue: it leaves the queue, never sent, and the connection stays. A write that waited for
           // upload bytes no longer holds back the writes behind it.
           this.queue.splice(this.queue.indexOf(queued), 1);
+          if (data?.length) {
+            // The only trace of a write that waited out its deadline for upload bytes (#164 r1 N2).
+            const tombstoneBytes = [...this.tombstones].reduce((sum, at) => sum + (this.uploadSizes.get(at) ?? 0), 0);
+            this.log('runner-upload-queue-timeout', { pid: this.pid, size: data.length, uploadBytes: this.uploadBytes, tombstoneBytes });
+          }
           reject(unsentError('ETIMEDOUT', message));
           this.startQueued();
           return;

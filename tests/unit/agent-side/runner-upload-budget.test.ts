@@ -70,10 +70,11 @@ afterEach(async () => {
 
 const connect = (timings: Partial<IRunnerTimings> = {}) => {
   const socket = new BudgetSocket();
-  const connection = new RunnerConnection(socket, 4242, () => {}, { ...RUNNER_TIMINGS, ...timings });
+  const logs: Array<[string, Record<string, unknown>]> = [];
+  const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), { ...RUNNER_TIMINGS, ...timings });
   opened.push(connection);
   socket.feed({ t: 'hello', v: 1 });
-  return { socket, connection };
+  return { socket, connection, logs };
 };
 
 /** One buffer per size, shared by the writes of the test: the server never changes it. */
@@ -204,7 +205,7 @@ describe('the server queue keeps the total of write bytes in flight', () => {
   });
 
   it('a waiting write that passes its deadline leaves the queue unsent, and the write behind it goes at once', async () => {
-    const { socket, connection } = connect({ fileAnswerMs: 150 });
+    const { socket, connection, logs } = connect({ fileAnswerMs: 150 });
     const a = write(connection, '/home/agent/a', MAX_FILE_BYTES);
     void a.catch(() => {});
     // 64 + 40 MiB out; 64 MiB more does not fit and waits; 1 byte waits behind it.
@@ -218,6 +219,10 @@ describe('the server queue keeps the total of write bytes in flight', () => {
     expect(socket.writesSent).toEqual(['/home/agent/a', '/home/agent/b', '/home/agent/behind']);
     expect(connection.uploadBytesInFlight).toBe(MAX_FILE_BYTES + 40 * MiB + 1);
     expect(socket.destroyed).toBe(false);
+    // One line is the trace of the cause (r1 N2): a and b passed their deadlines first, so their bytes are tombstones.
+    expect(logs.filter(([event]) => event === 'runner-upload-queue-timeout')).toEqual([
+      ['runner-upload-queue-timeout', { pid: 4242, size: MAX_FILE_BYTES, uploadBytes: MAX_FILE_BYTES + 40 * MiB, tombstoneBytes: MAX_FILE_BYTES + 40 * MiB }],
+    ]);
   });
 
   it('a sent write past its deadline keeps its bytes until the runner answers it (the runner still holds them)', async () => {
@@ -401,4 +406,54 @@ describe.skipIf(process.platform !== 'linux')('through a real runner', () => {
     expect(runnerLogs).not.toContain('runner-protocol-error');
     expect(server.side.live).toBe(live);
   }, 30_000);
+});
+
+describe.skipIf(process.platform !== 'linux')('the runner counts write bytes for the process, not the session (#164 r1 L1)', () => {
+  it('writes that hang past a reconnect still count: the next session refuses past the total and keeps its connection', async () => {
+    const hung: Array<() => void> = [];
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: { ...LOCAL_AGENT_SIDE.files, write: () => new Promise<void>((resolve) => hung.push(resolve)) },
+    };
+    const socketPath = `\0pmux-upload-reconnect-${process.pid}`;
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 90_002, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    const runnerLogs: Array<[string, Record<string, unknown>]> = [];
+    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20 });
+    cleanups.push(() => handle.stop());
+    await waitFor(() => server.side.live !== null);
+    const first = server.side.live!;
+    // Session 1: two writes of the largest size reach the side and hang there, holding the whole total.
+    const hanging = [1, 2].map((i) => settled(server.side.files.write(`/home/agent/h${i}`, bytes(MAX_FILE_BYTES))));
+    await waitFor(() => hung.length === 2, 10_000);
+    first.close('test: the connection ends while the writes run');
+    expect(await Promise.all(hanging)).toEqual(['ERUNNERLOST', 'ERUNNERLOST']);
+    await waitFor(() => server.side.live !== null && server.side.live !== first);
+    const second = server.side.live!;
+    // Session 2: the server's count starts at 0, so it sends; the runner still holds 128 MiB and refuses that write only.
+    expect(await settled(server.side.files.write('/home/agent/next', 'x'))).toBe(AGENT_UPLOAD_BUDGET_FULL);
+    expect(runnerLogs.find(([event]) => event === 'runner-upload-refused')?.[1]).toMatchObject({ size: 1, held: MAX_UPLOAD_BYTES_IN_FLIGHT });
+    expect(server.side.live).toBe(second);
+    expect(await settled(server.side.files.stat('/'))).toBe('ok');
+    // The hung writes settle: their bytes are free, and the next write runs.
+    for (const release of hung.splice(0)) release();
+    const next = server.side.files.write('/home/agent/after', 'y');
+    await waitFor(() => hung.length === 1);
+    hung[0]();
+    expect(await settled(next)).toBe('ok');
+    expect(server.side.live).toBe(second);
+  }, 60_000);
+
+  it('a session that ends before a write\'s chunks all came frees that write\'s bytes', async () => {
+    const pair = await socketPair();
+    const uploadBudget = { held: 0 };
+    const done = runRunnerSession(pair.runnerEnd, { log: () => {}, side: LOCAL_AGENT_SIDE, uploadBudget });
+    pair.serverEnd.write(encodeFrame({ t: 'req', id: 1, op: 'file', call: 'write', path: '/home/agent/part', size: MAX_FILE_BYTES }));
+    pair.serverEnd.write(encodeFrame({ t: 'win', id: 1, b64: Buffer.from('ab').toString('base64') }));
+    await waitFor(() => uploadBudget.held === MAX_FILE_BYTES);
+    pair.serverEnd.destroy();
+    await done;
+    expect(uploadBudget.held).toBe(0);
+  });
 });

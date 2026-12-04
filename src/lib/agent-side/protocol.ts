@@ -519,8 +519,8 @@ export type TRunnerMessage =
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
- * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, and a confined
- * create refused.
+ * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined create
+ * refused, and a write past the runner's total of write bytes in flight.
  */
 export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
   AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_UPLOAD_BUDGET_FULL,
