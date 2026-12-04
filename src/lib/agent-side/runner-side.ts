@@ -13,6 +13,7 @@ import {
   MAX_IN_FLIGHT,
   MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_STREAMS,
+  MAX_TAILS,
   ProtocolError,
   SIGNAL_ANSWER_MS,
   runnerCodeOf,
@@ -36,6 +37,8 @@ import type {
   IAgentSide,
   IAgentSignalRequest,
   IAgentStat,
+  IAgentTail,
+  IAgentTailRequest,
   IAgentWatch,
   IAgentWatchHandlers,
   IAgentWatchRequest,
@@ -43,6 +46,7 @@ import type {
 import { processOfStream, ptyOfStream, ServerStream, type TStreamKind } from '@/lib/agent-side/runner-streams';
 import { RunnerWatchRegistry } from '@/lib/agent-side/runner-watch';
 import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWire, type IListAnswer, type TFileRequest } from '@/lib/agent-side/file-wire';
+import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
 // one accepted socket; the RunnerAgentSide is the IAgentSide the server uses, and sends each call to the live
@@ -154,13 +158,15 @@ const deadStream = (kind: TStreamKind): ServerStream => {
 };
 
 interface IPending {
-  kind: 'exec' | 'signal' | 'file' | 'watch' | 'unwatch';
+  kind: 'exec' | 'signal' | 'file' | 'watch' | 'unwatch' | 'tail';
   /** A watch or unwatch call: its watch id. */
   w?: number;
   /** A watch call: told synchronously when its ok answer is read. */
   onArmed?: () => void;
   /** A file call: the request its answer is checked against (§R3-5). */
   file?: TFileRequest;
+  /** A tail: the request its answer is checked against (S5c-4). */
+  tail?: TTailRequest;
   /** A list call's answer so far: its declared count and the entries in (review r1 (2)). */
   list?: IListAnswer;
   /** The call's deadline, from its submit: it covers the wait in the queue and the run. */
@@ -221,6 +227,11 @@ export class RunnerConnection {
   private watchListener: ((w: number, event: 'chg' | 'lost') => void) | null = null;
   /** The watch id of each unwatch the server gave up on at its deadline, until its late answer. */
   private readonly lateUnwatches = new Map<number, number>();
+  /**
+   * The ids of the tails the runner holds (S5c-4): sent and not yet answered, those the server gave up on at their
+   * deadline included, since the runner still reads them. At most MAX_TAILS; a further tail waits in the queue.
+   */
+  private readonly tailsHeld = new Set<number>();
 
   constructor(
     private readonly socket: IRunnerSocket,
@@ -285,6 +296,16 @@ export class RunnerConnection {
     return this.pending.size + this.tombstones.size < MAX_IN_FLIGHT;
   }
 
+  /** The tails the runner holds now (tailsHeld). */
+  get tailsInFlight(): number {
+    return this.tailsHeld.size;
+  }
+
+  /** Whether `queued` may go out now: a free slot, and for a tail a free tail slot too. */
+  private canStart(queued: IQueued): boolean {
+    return this.ready && !this.closed && this.hasSlot && (queued.pending.kind !== 'tail' || this.tailsHeld.size < MAX_TAILS);
+  }
+
   onReady(listener: () => void): void {
     this.readyListeners.push(listener);
   }
@@ -325,6 +346,16 @@ export class RunnerConnection {
     const frame = { t: 'req', ...call.request };
     const data = call.data === undefined || Buffer.isBuffer(call.data) ? call.data : Buffer.from(call.data, 'utf-8');
     return this.submit(frame, { kind: 'file', file: call.request, limit: readLimitOf(call.request), encoding: 'buffer' }, this.timings.fileAnswerMs, data);
+  }
+
+  /**
+   * A bounded read of an agent file on the runner's side (S5c-4). Rejects EINVAL for a request the runner would refuse;
+   * the answer is checked against the request (tail-wire.ts) before the call resolves.
+   */
+  tail(request: TTailRequest): Promise<IAgentTail> {
+    const frame = { t: 'req', ...request };
+    const shape = { kind: 'tail' as const, tail: request, limit: request.maxBytes, encoding: 'buffer' as const };
+    return this.submit(frame, shape, this.timings.fileAnswerMs) as Promise<IAgentTail>;
   }
 
   /** Where the events of this connection's watches go. */
@@ -411,7 +442,7 @@ export class RunnerConnection {
 
   private submit(
     frame: Record<string, unknown>,
-    shape: Pick<IPending, 'kind' | 'limit' | 'encoding' | 'file' | 'w' | 'onArmed'>,
+    shape: Pick<IPending, 'kind' | 'limit' | 'encoding' | 'file' | 'tail' | 'w' | 'onArmed'>,
     deadlineMs: number,
     data?: Buffer,
   ): Promise<unknown> {
@@ -428,13 +459,13 @@ export class RunnerConnection {
         reject(error as IAgentExecError);
         return;
       }
-      const startsNow = this.ready && this.hasSlot && this.uploadFits(data?.length ?? 0);
+      const pending: IPending = { ...shape, resolve, reject, out: [[], []], sizes: [0, 0] };
+      const queued: IQueued = { frame, pending, data };
+      const startsNow = this.canStart(queued) && this.uploadFits(data?.length ?? 0);
       if (!startsNow && this.queue.length >= MAX_QUEUED) {
         reject(unsentError('EAGAIN', `the runner has ${MAX_QUEUED} calls waiting`));
         return;
       }
-      const pending: IPending = { ...shape, resolve, reject, out: [[], []], sizes: [0, 0] };
-      const queued: IQueued = { frame, pending, data };
       let id: number | null = null;
       pending.timer = setTimeout(() => {
         const message = `no answer from the runner in ${deadlineMs} ms`;
@@ -484,6 +515,7 @@ export class RunnerConnection {
     this.nextId += 1;
     queued.start?.(id);
     this.pending.set(id, queued.pending);
+    if (queued.pending.kind === 'tail') this.tailsHeld.add(id);
     this.send({ ...queued.frame, id });
     const data = queued.data ?? Buffer.alloc(0);
     if (data.length > 0) {
@@ -508,7 +540,7 @@ export class RunnerConnection {
 
   /**
    * Sends the queued calls that may go out, in their order. A write that does not fit stays, with every write behind it;
-   * a call with no bytes behind it still goes.
+   * a tail past MAX_TAILS stays (S5c-4). A call behind either still goes.
    */
   private startQueued(): void {
     let writeWaits = false;
@@ -518,6 +550,10 @@ export class RunnerConnection {
       const size = queued.data?.length ?? 0;
       if (size > 0 && (writeWaits || this.uploadBytes + size > MAX_UPLOAD_BYTES_IN_FLIGHT)) {
         writeWaits = true;
+        at += 1;
+        continue;
+      }
+      if (!this.canStart(queued)) {
         at += 1;
         continue;
       }
@@ -590,6 +626,7 @@ export class RunnerConnection {
       // A late frame for a call the server gave up on: discarded. Its answer frees the runner's slot.
       if (message.t === 'res') {
         this.tombstones.delete(message.id);
+        this.tailsHeld.delete(message.id);
         this.releaseUpload(message.id);
         // A late unwatch answer: the runner holds the watch no more.
         const w = this.lateUnwatches.get(message.id);
@@ -602,9 +639,11 @@ export class RunnerConnection {
     const pending = this.pending.get(message.id);
     if (!pending) throw new ProtocolError(`id ${message.id} is not an open request`);
     if (message.t === 'out') {
-      if (pending.kind !== 'exec' && pending.kind !== 'file') throw new ProtocolError(`output for ${pending.kind} request ${message.id}`);
+      if (pending.kind !== 'exec' && pending.kind !== 'file' && pending.kind !== 'tail') {
+        throw new ProtocolError(`output for ${pending.kind} request ${message.id}`);
+      }
       if (pending.kind === 'file' && pending.file?.call !== 'read') throw new ProtocolError(`output for a ${pending.file?.call} call`);
-      if (pending.kind === 'file' && message.fd !== 1) throw new ProtocolError(`stderr for a file call ${message.id}`);
+      if (pending.kind !== 'exec' && message.fd !== 1) throw new ProtocolError(`stderr for a ${pending.kind} call ${message.id}`);
       const index = message.fd - 1;
       pending.sizes[index] += message.bytes.length;
       if (pending.sizes[index] > pending.limit) throw new ProtocolError(`output past maxBuffer for request ${message.id}`);
@@ -625,11 +664,15 @@ export class RunnerConnection {
       return;
     }
     // The answer is checked before the call leaves the open set, so a lie drops the runner and rejects the call.
-    const result = pending.kind === 'file' && message.ok
-      ? fileResultOf(pending.file!, { hasValue: Object.hasOwn(message, 'value'), value: message.value, bytes: Buffer.concat(pending.out[0]), list: pending.list })
-      : undefined;
-    if (pending.kind !== 'file' && message.ok && Object.hasOwn(message, 'value')) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
+    const answer = { hasValue: Object.hasOwn(message, 'value'), value: message.ok ? message.value : undefined, bytes: Buffer.concat(pending.out[0]) };
+    let result: unknown;
+    if (pending.kind === 'file' && message.ok) result = fileResultOf(pending.file!, { ...answer, list: pending.list });
+    else if (pending.kind === 'tail' && message.ok) result = tailResultOf(pending.tail!, answer);
+    else if (message.ok && answer.hasValue) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
+    // An error answer carries no bytes for a tail: a refused read sends none (S5b2-2a).
+    if (pending.kind === 'tail' && !message.ok && answer.bytes.length > 0) throw new ProtocolError(`bytes for a refused tail ${message.id}`);
     this.pending.delete(message.id);
+    this.tailsHeld.delete(message.id);
     this.releaseUpload(message.id);
     clearTimeout(pending.timer);
     // A watch is armed from its ok answer on, here and in the registry at once: a frame later in the same read (a chg,
@@ -644,7 +687,7 @@ export class RunnerConnection {
     };
     if (message.ok) {
       pending.resolve(pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : result);
-    } else if (pending.kind === 'file') {
+    } else if (pending.kind === 'file' || pending.kind === 'tail') {
       pending.reject(fileErrorOf(message.err));
     } else {
       pending.reject(errorOf(message.err, pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : {}));
@@ -675,6 +718,7 @@ export class RunnerConnection {
     this.streams.clear();
     this.watchStates.clear();
     this.lateUnwatches.clear();
+    this.tailsHeld.clear();
     for (const listener of this.closeListeners) listener();
   }
 }
@@ -691,10 +735,6 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
 /** A file call's error as fs throws it: the message and the `code` a caller compares (ENOENT, EEXIST, ...). */
 const fileErrorOf = (wire: IWireError): Error =>
   Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code }, runnerCodeOf(wire));
-
-/** A tail through the runner has no wire call yet: it rejects, and the caller reads the transcript as unreadable. */
-const tailNotYet = (): Promise<never> =>
-  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent tail reads through the runner are not served yet'));
 
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */
 export class RunnerAgentSide implements IAgentSide {
@@ -720,8 +760,20 @@ export class RunnerAgentSide implements IAgentSide {
     rename: (from, to) => this.file(() => fileCalls.rename(from, to)) as Promise<void>,
     chmod: (target, mode) => this.file(() => fileCalls.chmod(target, mode)) as Promise<void>,
     createConfined: (file, data, rule) => this.file(() => fileCalls.createConfined(file, data, rule)) as Promise<void>,
-    tail: tailNotYet,
+    tail: (file, request) => this.tail(file, request),
   };
+
+  /** A tail on the runner's side (S5c-4): the shared grammar refuses as the local side does, then the live runner reads. */
+  private tail(file: string, request: IAgentTailRequest): Promise<IAgentTail> {
+    let wire: TTailRequest;
+    try {
+      wire = tailRequestOf(file, request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const live = this.live;
+    return live ? live.tail(wire) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
+  }
 
   /** Builds the call (the shared grammar refuses EINVAL, as the local side does), then sends it to the live runner. */
   private file(build: () => IFileCallWire): Promise<unknown> {

@@ -76,7 +76,8 @@ const lineTimestamp = (line: string): string | null => {
 
 /**
  * One pass over the transcript, read in bounded tails through the agent side (S5b2-2c). `startedAt` is the first
- * timestamp a line names: a tail carries no birth time, so the first stamped record stands for the file's start.
+ * timestamp a line names. The pin's birth time is not used: it is 0 where the file system keeps none, and a copied
+ * transcript gets a new one, so the first stamped record stands for the file's start.
  */
 const scanJsonl = async (source: ITranscriptSource): Promise<IJsonlScanResult> => {
   let startedAt: string | null = null;
@@ -123,7 +124,7 @@ const scanJsonl = async (source: ITranscriptSource): Promise<IJsonlScanResult> =
 /**
  * A transcript's meta, or null when the agent side cannot read it or it is absent (logged). The stat is a tail of no
  * bytes, so the stat and the scan see the same file (S5b2-2c). With no stamped record, the session starts at its last
- * activity: a tail carries no birth time.
+ * activity, not at the pin's birth time (scanJsonl says why).
  */
 export const parseSessionMeta = async (jsonlPath: string): Promise<ISessionMeta | null> => {
   const source = transcriptSource(jsonlPath);

@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadPeercred, type TPeerCredFn } from '@/lib/agent-side/peercred';
+import { PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { runnerGateUid, socketFd, startRunnerServer, startServiceUserRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 
 // The runner socket gate on kernel peer credentials (S5c; the S5 Q1 ruling, design §R3c-3). The addon is built from
@@ -117,21 +118,21 @@ describe.skipIf(process.platform !== 'linux')('the gate', () => {
     const { server, file } = await serve(UID);
     server.server.emit('error', Object.assign(new Error('accept failed'), { code: 'EMFILE' }));
     expect(logs).toEqual([['runner-server-error', { code: 'EMFILE', message: 'accept failed' }]]);
-    const proc = child(file, { t: 'hello', v: 1 });
+    const proc = child(file, { t: 'hello', v: PROTOCOL_VERSION });
     await waitFor(() => server.side.live !== null);
     expect(logs[1]).toEqual(['runner-accepted', { pid: proc.pid, uid: UID }]);
   });
 
   it('accepts the allowed uid, and logs the kernel\'s pid, not the one the hello claims', async () => {
     const { server, file } = await serve(UID);
-    const proc = child(file, { t: 'hello', v: 1 });
+    const proc = child(file, { t: 'hello', v: PROTOCOL_VERSION });
     await waitFor(() => server.side.live !== null);
     expect(logs[0]).toEqual(['runner-accepted', { pid: proc.pid, uid: UID }]);
   });
 
   it('a hello that claims an identity is a protocol error, after the kernel check gave the real one', async () => {
     const { file } = await serve(UID);
-    const proc = child(file, { t: 'hello', v: 1, uid: 0, pid: 1 });
+    const proc = child(file, { t: 'hello', v: PROTOCOL_VERSION, uid: 0, pid: 1 });
     await waitFor(() => events().includes('runner-dropped'));
     expect(logs).toEqual([
       ['runner-accepted', { pid: proc.pid, uid: UID }],
@@ -141,7 +142,7 @@ describe.skipIf(process.platform !== 'linux')('the gate', () => {
 
   it('refuses another uid before any frame is read: no accept, no protocol line', async () => {
     const { server, file } = await serve(UID + 1);
-    const proc = child(file, { t: 'hello', v: 1 }, 'junk that a read would drop as a bad frame');
+    const proc = child(file, { t: 'hello', v: PROTOCOL_VERSION }, 'junk that a read would drop as a bad frame');
     await new Promise((resolve) => proc.once('exit', resolve));
     expect(logs).toEqual([['runner-refused', { uid: UID, gid: process.getgid?.(), pid: proc.pid, reason: 'uid' }]]);
     expect(server.side.live).toBeNull();
@@ -152,7 +153,7 @@ describe.skipIf(process.platform !== 'linux')('the gate', () => {
       throw new Error('EBADF');
     };
     const { server, file } = await serve(UID, throwing);
-    const proc = child(file, { t: 'hello', v: 1 });
+    const proc = child(file, { t: 'hello', v: PROTOCOL_VERSION });
     await new Promise((resolve) => proc.once('exit', resolve));
     expect(logs).toEqual([['runner-refused', { uid: null, gid: null, pid: null, reason: 'peer credentials: EBADF' }]]);
     expect(server.side.live).toBeNull();

@@ -13,7 +13,7 @@ import {
   stopServiceUserAgentSide,
 } from '@/lib/agent-side/boot';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { encodeFrame } from '@/lib/agent-side/protocol';
+import { encodeFrame, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import type { TRunnerLog } from '@/lib/agent-side/runner-side';
@@ -64,7 +64,7 @@ const runner = async (file: string, hello = true): Promise<net.Socket> => {
   client.on('error', () => {});
   client.resume();
   await new Promise<void>((resolve) => client.once('connect', () => resolve()));
-  if (hello) client.write(encodeFrame({ t: 'hello', v: 1 }));
+  if (hello) client.write(encodeFrame({ t: 'hello', v: PROTOCOL_VERSION }));
   return client;
 };
 
