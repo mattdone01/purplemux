@@ -217,6 +217,16 @@ describe('linked settings and credentials (#180 r1: a dotfile manager links them
     expect(lines).toEqual([[{ file: userSettings(), code: 'path-outside-root' }, expect.stringMatching(LINK_OUT)]]);
   });
 
+  it('a refused settings file whose stat then fails is unreadable, never absent', async () => {
+    const target = path.join(await outside(), 'settings.json');
+    await writeFile(target, command('foreign-cmd'));
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(target, userSettings());
+    const files = await sideFiles();
+    vi.spyOn(files, 'stat').mockRejectedValue(Object.assign(new Error('EIO'), { code: 'EIO' }));
+    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'EIO' });
+  });
+
   it('a settings file linked into the server\'s state is refused', async () => {
     const target = path.join(mockHome.value, '.purplemux', 'other.json');
     await writeFile(target, command('state-cmd'));
