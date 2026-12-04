@@ -177,8 +177,10 @@ bootstrap over those days (`src/lib/board-forecast.ts`, pure); no close in 3 day
 **Pulse** (ADR-0034 §9). `GET /api/mission-control/pulse?workspaceId=all|WS` (human session; `{pulses: IPulse[]}` for
 all) and `GET /api/cli/workspaces/{ws}/pulse` (read scope; `purplemux board pulse -w WS [--json]`) answer `IPulse`
 (`src/types/pulse.ts`): 48 clock-hour bars of movement, each source's own state, the stall marker, work in progress
-with its basis, and priority now. Cached 60 s per workspace; each source read has a 10 s deadline, and reads on the sshfs `_output` mount run at most 2
-at a time behind a breaker ("<mount> not answering since <time>"). `scope` says whose
+with its basis, and priority now. Cached 60 s per workspace; each source read has a 10 s deadline. The agent side reads the
+project files (S5b2-2d part 7c-1): on the sshfs `_output` mount at most 2 calls at a time behind a breaker ("<mount> not
+answering since <time>"), elsewhere at most 4. An absent path counts as none; a path that cannot be read makes its source
+not measured, with the path and the code ("gates unreadable: <path> cannot be read (EACCES)"). `scope` says whose
 movement it is: an epic lease's records and repositories, or the workspace's own directories; a source read from a
 directory another workspace lists too carries `sharedWith` and is never counted (ADR-0034 §9).
 
