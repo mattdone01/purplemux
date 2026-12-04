@@ -345,6 +345,8 @@ export const watchSessionsDir = (
   let endUnreported = false;
   // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
+  // A lookup of this watch runs: no poll starts another, so a store that hangs holds one at a time (#197 r2 (1)).
+  let looking = false;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo) => {
@@ -368,33 +370,16 @@ export const watchSessionsDir = (
     codexHookEvents.on('session-info', handleSessionInfo);
   }
 
-  const poll = async () => {
-    if (stopped) return;
+  /** The session of the codex that runs: its first detection, its unread rollout again, or a session it had not yet. */
+  const look = async () => {
+    const unread = unreadInfo;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
       if (stopped) return;
       const settlesEnd = endUnreported && info.status !== 'unknown';
       rememberInfo(info);
       if (info.sessionId || info.jsonlPath || settlesEnd) onChange(info);
-      return;
-    }
-    // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
-    const state = await processState(currentPid);
-    if (stopped || state === 'unknown') return;
-    if (state === 'gone') {
-      currentPid = null;
-      endUnreported = true;
-      const info = await detectActiveSession(panePid);
-      if (stopped) return;
-      // A later poll or a hook reported the end, or the next session, while this detection ran.
-      if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
-      rememberInfo(info);
-      onChange(info);
-      return;
-    }
-
-    const unread = unreadInfo;
-    if (unread?.sessionId) {
+    } else if (unread?.sessionId) {
       const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
       if (stopped || meta === 'unread' || unreadInfo !== unread) return;
@@ -402,15 +387,38 @@ export const watchSessionsDir = (
       delete info.unread;
       rememberInfo(info);
       onChange(info);
-      return;
-    }
-
-    if (!currentSessionId && !currentJsonlPath) {
+    } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (hasNewSessionInfo(info)) {
+      if (stopped || !hasNewSessionInfo(info)) return;
+      rememberInfo(info);
+      onChange(info);
+    }
+  };
+
+  const poll = async () => {
+    if (stopped) return;
+    if (currentPid) {
+      // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
+      const state = await processState(currentPid);
+      if (stopped || state === 'unknown') return;
+      if (state === 'gone') {
+        currentPid = null;
+        endUnreported = true;
+        const info = await detectActiveSession(panePid);
+        if (stopped) return;
+        // A later poll or a hook reported the end, or the next session, while this detection ran.
+        if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
         rememberInfo(info);
         onChange(info);
+        return;
       }
+    }
+    if (looking) return;
+    looking = true;
+    try {
+      await look();
+    } finally {
+      looking = false;
     }
   };
 

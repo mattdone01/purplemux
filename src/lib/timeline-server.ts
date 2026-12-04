@@ -1339,9 +1339,16 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
           await updateTabAgentSessionId(sessionName, provider, newInfo.sessionId).catch(() => {});
         }
         if (newInfo.unread !== undefined) {
-          // The session's transcript could not be read at this poll (#197 r1 (2)): a client keeps the one it follows, one
-          // that follows none is told, and the watch looks again at each poll.
-          for (const c of wsConns) if (!c.currentJsonlPath) sendJson(c.ws, readFailedMessage(newInfo.unread));
+          // The session's transcript could not be read at this poll (#197 r1 (2), r2 (3)): a client keeps the one it
+          // follows when it is this session's; any other client is told. The watch looks again at each poll.
+          for (const c of wsConns) {
+            if (c.currentJsonlPath) {
+              if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) === newInfo.sessionId) continue;
+              unsubscribeFromFile(c.ws, c.currentJsonlPath);
+              c.currentJsonlPath = null;
+            }
+            sendJson(c.ws, readFailedMessage(newInfo.unread));
+          }
           return;
         }
         for (const c of wsConns) {

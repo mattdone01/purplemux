@@ -208,6 +208,142 @@ describe('the grok session watch', () => {
     watcher.stop();
   });
 
+  const NEXT = '01a00000-0000-7000-8000-00000000000b';
+  const emitHook = async (sessionId: string, jsonlPath: string | null) => {
+    const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
+    grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId, jsonlPath, pid: null, startedAt: null, cwd: null });
+  };
+  /** Every listing of the agent side waits for the release. */
+  const holdLists = async () => {
+    const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
+    const real = files.list.bind(files);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const list = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    return { list, release };
+  };
+
+  it('a lookup that never answers is asked once: no poll and no hook starts another while it runs (#197 r2 (1))', async () => {
+    const { watcher, infos } = await watch();
+    const { list } = await holdLists();
+    await emitHook(SESSION, null);
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    const calls = list.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) {
+      await emitHook(SESSION, null);
+      vi.advanceTimersToNextTimer();
+      await settle();
+    }
+    expect(list.mock.calls.length).toBe(calls);
+    expect(infos).toHaveLength(1);
+    watcher.stop();
+  });
+
+  it('a first detection that never answers is asked once too, and a hook meanwhile is answered after it', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    runGrok(`grok --resume ${SESSION}`);
+    await seedSession(unscopedHome());
+    const { list, release } = await holdLists();
+    const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+    const infos: ISessionInfo[] = [];
+    const watcher = watchSessions(PANE, (info) => { infos.push(info); }, { skipInitial: true, tmuxSession: 'pt-x' });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    const calls = list.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+    await emitHook(SESSION, null);
+    await settle();
+    expect(list.mock.calls.length).toBe(calls);
+    release();
+    await vi.waitFor(() => expect(infos).toHaveLength(2));
+    expect(infos[1]).toMatchObject({ sessionId: SESSION, jsonlPath: transcript(unscopedHome()) });
+    watcher.stop();
+  });
+
+  it.each([['with its transcript', '/srv/next/updates.jsonl'], ['without one', null]])(
+    "a late hook lookup never puts its session back over a later hook's, %s (#197 r2 (4))",
+    async (_what, jsonlPath) => {
+      const { watcher, infos } = await watch();
+      const { list, release } = await holdLists();
+      await emitHook(SESSION, null);
+      await vi.waitFor(() => expect(list).toHaveBeenCalled());
+      await emitHook(NEXT, jsonlPath);
+      release();
+      await vi.waitFor(() => expect(infos.at(-1)?.sessionId).toBe(NEXT));
+      await settle();
+      expect(infos.map((info) => info.sessionId)).toEqual([SESSION, NEXT]);
+      expect(infos[1].jsonlPath).toBe(jsonlPath);
+      watcher.stop();
+    },
+  );
+
+  it('a late hook lookup is dropped once a poll has reported the end (#197 r2 (4))', async () => {
+    const { watcher, infos } = await watch();
+    const { list, release } = await holdLists();
+    await emitHook(SESSION, null);
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    proc.children.clear();
+    proc.state = 'gone';
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(infos.at(-1)?.status).toBe('not-running'));
+    const reported = infos.length;
+    release();
+    await settle();
+    expect(infos).toHaveLength(reported);
+    watcher.stop();
+  });
+
+  it.each([['the first detection', false], ['a poll for a session the grok had not yet', true]])(
+    "%s that answers late never puts its session over a hook's (#197 r2 (4))",
+    async (_what, polled) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      runGrok('grok');
+      const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+      const { readChildPids } = await import('@/lib/process-utils');
+      const seen: (string | null)[] = [];
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const holdNext = () => {
+        vi.mocked(readChildPids).mockClear();
+        vi.mocked(readChildPids).mockImplementationOnce(async () => { await held; return [GROK]; });
+      };
+      if (!polled) holdNext();
+      const watcher = watchSessions(PANE, (info) => { seen.push(info.sessionId); }, { tmuxSession: 'pt-x' });
+      if (polled) {
+        await vi.waitFor(() => expect(seen).toEqual([null]));
+        holdNext();
+        vi.advanceTimersToNextTimer();
+      }
+      await vi.waitFor(() => expect(readChildPids).toHaveBeenCalled());
+      await seedSession(unscopedHome());
+      await seedActive(unscopedHome());
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      release();
+      await settle();
+      expect(seen).toEqual(polled ? [null, NEXT] : [NEXT]);
+      watcher.stop();
+    },
+  );
+
+  it("a late poll never puts the arguments' session back over a hook's, now or at the next poll (#197 r2 (4))", async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    runGrok(`grok --resume ${SESSION}`);
+    await seedSession(unscopedHome());
+    const { list, release } = await holdLists();
+    const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+    const seen: (string | null)[] = [];
+    const watcher = watchSessions(PANE, (info) => { seen.push(info.sessionId); }, { skipInitial: true, tmuxSession: 'pt-x' });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    await emitHook(NEXT, '/srv/next/updates.jsonl');
+    release();
+    await settle();
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual([NEXT]);
+    watcher.stop();
+  });
+
   it('a late lookup of an unread transcript never follows the session a hook reported meanwhile', async () => {
     const next = '01a00000-0000-7000-8000-00000000000b';
     const { watcher, infos } = await watch();

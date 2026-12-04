@@ -267,6 +267,8 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await vi.waitFor(settled);
   };
 
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
   it('reports the end of a codex that exited while ~/.codex was unreadable, once the store reads again (#191 r1 (5))', async () => {
     await fs.mkdir(sessionsRoot(), { recursive: true });
     proc.children = [200];
@@ -281,6 +283,8 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await poll(() => expect(seen).toEqual(['running', 'unknown']));
     const before = stat.mock.calls.length;
     await poll(() => expect(stat.mock.calls.length).toBeGreaterThan(before));
+    // That poll's detection ends first: a poll that meets a running one starts no other (#197 r2 (1)).
+    await settle();
     expect(seen).toEqual(['running', 'unknown']);
 
     stat.mockRestore();
@@ -303,7 +307,6 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await vi.waitFor(() => expect(seen).toEqual(['running']));
     return { watcher, seen };
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
   /** The next poll's detection of the pane waits for the release. */
   const holdDetection = async () => {
     const { readChildPids } = await import('@/lib/process-utils');
@@ -342,6 +345,32 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     await settle();
     expect(after).not.toHaveBeenCalled();
     expect(seen).toHaveLength(2);
+    watcher.stop();
+  });
+
+  it('a lookup that never answers is asked once: no poll starts another while it runs (#197 r2 (1))', async () => {
+    const { list, watcher } = await watchUnread();
+    list.mockRestore();
+    const hung = vi.spyOn(await sideFiles(), 'list').mockImplementation(() => new Promise(() => {}));
+    await poll(() => expect(hung).toHaveBeenCalled());
+    const calls = hung.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+    expect(hung.mock.calls.length).toBe(calls);
+    watcher.stop();
+  });
+
+  it('a first detection that never answers is asked once too', async () => {
+    vi.setSystemTime(NOW);
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    proc.children = [200];
+    proc.args.set(200, `codex resume ${OLD}`);
+    const hung = vi.spyOn(await sideFiles(), 'list').mockImplementation(() => new Promise(() => {}));
+    const { watchSessionsDir } = await detection();
+    const watcher = watchSessionsDir(100, () => {}, { skipInitial: true });
+    await poll(() => expect(hung).toHaveBeenCalled());
+    const calls = hung.mock.calls.length;
+    for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+    expect(hung.mock.calls.length).toBe(calls);
     watcher.stop();
   });
 

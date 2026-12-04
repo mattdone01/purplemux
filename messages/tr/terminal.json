@@ -22,6 +22,7 @@
   "resumeBlockedProcess": "Şu anda çalışan işlem: {name}",
   "resumeFailed": "Oturum devam ettirilemedi",
   "agentSwitchReadFailed": "Ajan oturumu okunamadı, bu nedenle ajan yeniden başlatılmadı.",
+  "claudeNotStartedAgain": "Claude kapandı ama yeniden başlatılmadı.",
   "addFailed": "Ekleme başarısız",
   "removeFailed": "Kaldırma başarısız",
   "openNewTab": "Yeni sekme aç",

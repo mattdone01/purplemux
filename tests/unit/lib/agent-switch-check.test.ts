@@ -7,13 +7,12 @@ import PaneAgentModePrompt from '@/components/features/workspace/pane-agent-mode
 import { applyAgentCheckResult, type IAgentCheckResponse } from '@/lib/agent-check';
 import {
   checkBeforeAgentSwitch,
-  isRestartFor,
   runAgentModeSwitch,
   SECOND_INTERRUPT_MS,
   type IAgentSwitchActions,
-  type IPendingAgentRestart,
 } from '@/lib/agent-switch-check';
 import type { TAgentPanelType } from '@/lib/agent-panel-types';
+import { forgetPendingRestart, takePendingRestart } from '@/lib/waiting-agent-restarts';
 
 // #188 r1 (1), r2: the agent-mode switch sends ^C twice and starts a new command. It asks check-agent first, and only
 // the prompt's own agent, known to run, is restarted. Both panels call `runAgentModeSwitch`.
@@ -26,7 +25,13 @@ const answer = (status: number, body: unknown) => async () => new Response(typeo
 const running = (over: Record<string, unknown> = {}) =>
   answer(200, { running: true, sessionId: 's-new', resumable: true, providerPanelType: 'claude-code', ...over });
 
-beforeEach(() => { store.setDetectedAgent.mockClear(); });
+/** The command that waits for tab-a, taken off the shared list. */
+const waitingForA = () => takePendingRestart({ tabId: 'tab-a', sessionName: 'pt-a', title: 'bash|~' })?.pending ?? null;
+
+beforeEach(() => {
+  store.setDetectedAgent.mockClear();
+  forgetPendingRestart('tab-a');
+});
 
 describe('checkBeforeAgentSwitch', () => {
   it('restarts only the agent of the prompt, with the session the check names', async () => {
@@ -63,7 +68,7 @@ describe('checkBeforeAgentSwitch', () => {
 const makePanel = (over: Partial<IAgentSwitchActions> = {}) => {
   const log: string[] = [];
   const pane = { tabId: 'tab-a', sessionName: 'pt-a', panelType: 'terminal' };
-  const state = { promptOpen: true, pending: null as IPendingAgentRestart | null, inFlight: [] as string[][] };
+  const state = { promptOpen: true, socketOpen: true, inFlight: [] as string[][] };
   const actions: IAgentSwitchActions = {
     connected: true,
     inFlight: new Set(),
@@ -75,10 +80,12 @@ const makePanel = (over: Partial<IAgentSwitchActions> = {}) => {
     showRefusal: (reason) => { log.push(`refused ${reason}`); },
     ensureInstalled: async (provider) => { log.push(`installed ${provider}`); return true; },
     launchCodex: async (id) => { log.push(`codex ${id}`); },
-    buildClaudeCommand: async (id) => { log.push(`build ${id}`); return `claude ${id}`; },
-    setPendingRestart: (pending) => { state.pending = pending; log.push(`pending ${pending.command}`); },
-    dropPendingRestart: (pending) => { if (state.pending === pending) state.pending = null; log.push('drop'); },
-    sendInterrupt: () => { log.push(`^C ${pane.tabId}/${pane.sessionName}`); },
+    buildClaudeCommand: async (tabId, id) => { log.push(`build ${tabId} ${id}`); return `claude ${id}`; },
+    showStarting: (tabId) => { log.push(`starting ${tabId}`); },
+    sendInterrupt: () => {
+      if (state.socketOpen) log.push(`^C ${pane.tabId}/${pane.sessionName}`);
+      return state.socketOpen;
+    },
     fetchCheck: running(),
     ...over,
   };
@@ -97,8 +104,30 @@ describe('runAgentModeSwitch', () => {
   it('restarts a running claude: the panel, the command of the fresh session, then two ^C', async () => {
     const panel = makePanel();
     await panel.run();
-    expect(panel.log).toEqual(['close', 'panel claude-code', 'installed claude', 'build s-new', 'pending claude s-new', '^C tab-a/pt-a', '^C tab-a/pt-a']);
-    expect(panel.state.pending).toEqual({ tabId: 'tab-a', sessionName: 'pt-a', command: 'claude s-new' });
+    expect(panel.log).toEqual(['close', 'panel claude-code', 'installed claude', 'build tab-a s-new', '^C tab-a/pt-a', 'starting tab-a', '^C tab-a/pt-a']);
+    expect(waitingForA()).toEqual({ tabId: 'tab-a', sessionName: 'pt-a', command: 'claude s-new', resumeSessionId: 's-new', sentAt: Date.now() - SECOND_INTERRUPT_MS });
+  });
+
+  it('keeps no command when the socket is not open for the first ^C, or for the second one', async () => {
+    const first = makePanel();
+    first.state.socketOpen = false;
+    await first.run();
+    expect(first.log).toEqual(['close', 'panel claude-code', 'installed claude', 'build tab-a s-new']);
+    expect(waitingForA()).toBeNull();
+    const second = makePanel({ showStarting: () => { second.state.socketOpen = false; } });
+    await second.run();
+    expect(second.log.filter((line) => line.startsWith('^C'))).toHaveLength(1);
+    expect(waitingForA()).toBeNull();
+  });
+
+  it.each([
+    ['tab', { tabId: 'tab-b' }],
+    ['session', { sessionName: 'pt-b' }],
+  ])('builds no command when the pane shows another %s after the install check', async (_name, moved) => {
+    const panel = makePanel();
+    panel.actions.ensureInstalled = async () => { Object.assign(panel.pane, moved); return true; };
+    await panel.run();
+    expect(panel.log).toEqual(['close', 'panel claude-code']);
   });
 
   it.each([
@@ -176,7 +205,7 @@ describe('runAgentModeSwitch', () => {
     panel.actions.buildClaudeCommand = async () => { Object.assign(panel.pane, moved); return 'claude'; };
     await panel.run();
     expect(panel.log.filter((line) => line.startsWith('^C'))).toEqual([]);
-    expect(panel.state.pending).toBeNull();
+    expect(waitingForA()).toBeNull();
   });
 
   it.each([
@@ -185,10 +214,10 @@ describe('runAgentModeSwitch', () => {
   ])('sends no second ^C to another %s, and drops the command', async (_name, moved) => {
     const panel = makePanel();
     const sendInterrupt = panel.actions.sendInterrupt;
-    panel.actions.sendInterrupt = () => { sendInterrupt(); Object.assign(panel.pane, moved); };
+    panel.actions.sendInterrupt = () => { const sent = sendInterrupt(); Object.assign(panel.pane, moved); return sent; };
     await panel.run();
     expect(panel.log.filter((line) => line.startsWith('^C'))).toEqual(['^C tab-a/pt-a']);
-    expect(panel.state.pending).toBeNull();
+    expect(waitingForA()).toBeNull();
   });
 
   it('sends nothing when claude is not installed or its command cannot be built', async () => {
@@ -196,7 +225,7 @@ describe('runAgentModeSwitch', () => {
     await absent.run();
     const failed = makePanel({ buildClaudeCommand: async () => null });
     await failed.run();
-    for (const panel of [absent, failed]) expect(panel.log.some((line) => /^(\^C|pending)/.test(line))).toBe(false);
+    for (const panel of [absent, failed]) expect(panel.log.some((line) => /^(\^C|starting)/.test(line))).toBe(false);
   });
 
   it('hands codex the fresh session, and changes only the panel of a running grok', async () => {
@@ -214,16 +243,6 @@ describe('runAgentModeSwitch', () => {
     await panel.run();
     expect(panel.log).toEqual(['close', 'panel claude-code']);
     expect(fetchCheck).not.toHaveBeenCalled();
-  });
-});
-
-describe('isRestartFor', () => {
-  it('gives a waiting command only to its own tab and session', () => {
-    const pending = { tabId: 'tab-a', sessionName: 'pt-a', command: 'claude' };
-    expect(isRestartFor(pending, 'tab-a', 'pt-a')).toBe(true);
-    expect(isRestartFor(pending, 'tab-b', 'pt-a')).toBe(false);
-    expect(isRestartFor(pending, 'tab-a', 'pt-b')).toBe(false);
-    expect(isRestartFor(null, 'tab-a', 'pt-a')).toBe(false);
   });
 });
 
@@ -263,18 +282,14 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     const body = between(source, 'const switchToAgentMode = useCallback', 'switchToAgentModeRef.current = switchToAgentMode;');
     expect(body).toContain('=> runAgentModeSwitch(prompt, {');
     expect(body).not.toContain('await checkBeforeAgentSwitch');
-    expect(body).toContain('const tabId = activeTabIdRef.current;');
-    expect(body).toContain('sessionName: connectedSessionRef.current');
+    expect(body).toContain('pane: readPane,');
+    const pane = between(source, 'const readPane = useCallback', '}, []);');
+    expect(pane).toContain('const tabId = activeTabIdRef.current;');
+    expect(pane).toContain('sessionName: connectedSessionRef.current');
     expect(body).toContain('READ_FAILURE_LABEL_KEYS[reason]');
     expect(body).toContain('switchToAgentModeRef.current(prompt)');
     expect(source.match(/sendStdin\('\\x03'\)/g)).toHaveLength(1);
     expect(source).toContain('switching={switchingTabIds.has(agentModePrompt.tabId)}');
-  });
-
-  it('a waiting command is typed only for its own tab and session', () => {
-    expect(source).toContain('isRestartFor(restart, tabId, activeTab.sessionName)');
-    expect(source).toContain('if (!isRestartFor(restart, activeTabIdRef.current, connectedSessionRef.current)) return;');
-    expect(source.match(/pendingLegacyRestartRef\.current;/g)).toHaveLength(2);
   });
 
   it('a check that could not read the session leaves the prompt as it is', () => {
