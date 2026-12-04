@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
-import { PLAIN_DIFF, readDiffScope, withRun } from '@/lib/diff-scope-read';
+import { PLAIN_DIFF, readDiffScope, repoFiltersOff, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('diff');
@@ -92,11 +92,12 @@ type TRuns = readonly (readonly string[])[];
 const eachRun = async (runs: TRuns, args: readonly string[], options: { cwd: string; timeout: number; maxBuffer?: number }): Promise<string> =>
   (await Promise.all(runs.map((run) => execFile('git', withRun(args, run), options)))).map(({ stdout }) => stdout).join('');
 
-const computeDiffHash = async (cwd: string, runs: TRuns) => {
+/** `off`: the repo's own filter drivers turned off (repoFiltersOff, #226 r2), before each diff and status. */
+const computeDiffHash = async (cwd: string, runs: TRuns, off: readonly string[]) => {
   const [{ stdout: headOut }, statusOut, shortstatOut] = await Promise.all([
     execFile('git', ['rev-parse', 'HEAD'], { cwd, timeout: CMD_TIMEOUT }),
-    eachRun(runs, ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-    eachRun(runs, ['diff', ...PLAIN_DIFF, 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, [...off, 'status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+    eachRun(runs, [...off, 'diff', ...PLAIN_DIFF, 'HEAD', '--shortstat'], { cwd, timeout: CMD_TIMEOUT }),
   ]);
   return createHash('sha1')
     .update(`${headOut.trim()}\n${statusOut}\n${shortstatOut}`)
@@ -147,6 +148,13 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
   const { runs, withheld } = scope.scope;
   const repoRoot = scope.top;
+  let off: string[];
+  try {
+    off = await repoFiltersOff(repoRoot);
+  } catch (err) {
+    log.error(`diff filter drivers failed: ${err instanceof Error ? err.message : err}`);
+    return res.status(500).json({ error: 'Failed to get diff' });
+  }
 
   let fetched = false;
   if (doFetch) {
@@ -161,7 +169,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   try {
     if (hashOnly) {
       const [hash, aheadBehind] = await Promise.all([
-        computeDiffHash(cwd, runs),
+        computeDiffHash(cwd, runs, off),
         getAheadBehind(cwd),
       ]);
       return res.status(200).json({
@@ -176,9 +184,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     // `--full-index` (the diffs): the index line names each side's whole blob id, which the file view reads by
     // (later_diff_blob_ids). The hunks are the same.
     const [diff, statusOut, hash, aheadBehind, meta] = await Promise.all([
-      eachRun(runs, ['diff', ...PLAIN_DIFF, '--full-index', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
-      eachRun(runs, ['status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
-      computeDiffHash(cwd, runs),
+      eachRun(runs, [...off, 'diff', ...PLAIN_DIFF, '--full-index', 'HEAD'], { cwd, timeout: CMD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 }),
+      eachRun(runs, [...off, 'status', '--porcelain', '-uall'], { cwd, timeout: CMD_TIMEOUT }),
+      computeDiffHash(cwd, runs, off),
       getAheadBehind(cwd),
       getRepoMeta(cwd),
     ]);
@@ -193,7 +201,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     let fullDiff = diff;
     for (const file of untrackedFiles) {
       try {
-        const { stdout: fileDiff } = await execFile('git', ['diff', ...PLAIN_DIFF, '--full-index', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
+        const { stdout: fileDiff } = await execFile('git', [...off, 'diff', ...PLAIN_DIFF, '--full-index', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
         fullDiff += fileDiff;
       } catch (err: unknown) {
         if (err && typeof err === 'object' && 'stdout' in err) {

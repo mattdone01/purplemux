@@ -3,7 +3,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
-import { PLAIN_DIFF, readDiffScope, withRun } from '@/lib/diff-scope-read';
+import { PLAIN_DIFF, readDiffScope, repoFiltersOff, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('commit-diff');
@@ -78,13 +78,15 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
     // later_diff_denied_folders: the file view's read rule on the history too: a commit's files in a denied folder are
     // left out, and a repo the rule cannot read is refused, never read.
-    const { scope } = await readDiffScope(cwd);
+    const { top, scope } = await readDiffScope(cwd);
     if ('refused' in scope) return res.status(200).json({ commit: meta, diff: '', refused: scope.refused });
+    // #226 r2: the repo's own filter drivers are off on every diff (a failure to read them is the read's failure).
+    const off = await repoFiltersOff(top);
 
     // `--full-index`: the index line names each side's whole blob id, which the file view reads by (later_diff_blob_ids).
     const diffArgs = parents.length === 0
-      ? ['-C', cwd, 'show', '--format=', ...PLAIN_DIFF, '--full-index', fullHash]
-      : ['-C', cwd, 'diff', ...PLAIN_DIFF, '--full-index', `${fullHash}^..${fullHash}`];
+      ? ['-C', cwd, ...off, 'show', '--format=', ...PLAIN_DIFF, '--full-index', fullHash]
+      : ['-C', cwd, ...off, 'diff', ...PLAIN_DIFF, '--full-index', `${fullHash}^..${fullHash}`];
 
     const outputs = await Promise.all(scope.runs.map((run) => execFile('git', withRun(diffArgs, run), {
       timeout: CMD_TIMEOUT,
@@ -95,8 +97,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     // #226 r1 (6): the line says files were left out only when this commit touched a left-out path: one name listing of
     // the left-out paths for the same commit.
     const namesArgs = parents.length === 0
-      ? ['-C', cwd, 'show', '--format=', '--name-only', ...PLAIN_DIFF, fullHash]
-      : ['-C', cwd, 'diff', '--name-only', ...PLAIN_DIFF, `${fullHash}^..${fullHash}`];
+      ? ['-C', cwd, ...off, 'show', '--format=', '--name-only', ...PLAIN_DIFF, fullHash]
+      : ['-C', cwd, ...off, 'diff', '--name-only', ...PLAIN_DIFF, `${fullHash}^..${fullHash}`];
     const withheld = scope.hidden.length > 0
       && (await execFile('git', withRun(namesArgs, scope.hidden), { timeout: CMD_TIMEOUT, maxBuffer: MAX_BUFFER })).stdout.trim() !== '';
 

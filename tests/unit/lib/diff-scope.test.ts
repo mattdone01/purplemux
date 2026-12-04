@@ -12,7 +12,7 @@ const AGENT: IScopeFolders = { denied: [STATE, '/h/u'], allowed: [] };
 
 describe('diffScope', () => {
   it('a repo with no denied folder under its top: one run with no pathspec, nothing withheld', () => {
-    expect(diffScope('/w/repo', '/w/repo/sub', SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [], icase: false });
+    expect(diffScope('/w/repo', '/w/repo/sub', SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [] });
   });
 
   it('the cwd outside the top (core.worktree elsewhere): refused, outside', () => {
@@ -23,11 +23,11 @@ describe('diffScope', () => {
 
   it('a home repo: the state folder is left out, and the workspaces folder in it is read in a second run', () => {
     expect(diffScope('/h/u', '/h/u/code', SINGLE)).toEqual({
-      runs: [[':(top)', ':(top,literal,exclude).purplemux'], [':(top,literal).purplemux/workspaces']],
+      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal,icase).purplemux/workspaces']],
       withheld: true,
       excluded: [STATE],
       reread: [WORKSPACES],
-      hidden: [':(top,literal).purplemux', ':(top,literal,exclude).purplemux/workspaces'], icase: false,
+      hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'],
     });
   });
 
@@ -37,53 +37,51 @@ describe('diffScope', () => {
   });
 
   it('a repo inside the workspaces folder (single-user): read as the file view reads it', () => {
-    expect(diffScope(`${WORKSPACES}/w1`, `${WORKSPACES}/w1`, SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [], icase: false });
+    expect(diffScope(`${WORKSPACES}/w1`, `${WORKSPACES}/w1`, SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [] });
   });
 
   it('with an agent user the server home is denied: a home repo is refused', () => {
     expect(diffScope('/h/u', '/h/u', AGENT)).toEqual({ refused: 'denied-repo' });
     expect(diffScope('/h/u/code', '/h/u/code', AGENT)).toEqual({ refused: 'denied-repo' });
     expect(diffScope('/h', '/h/other', AGENT)).toEqual({
-      runs: [[':(top)', ':(top,literal,exclude)u/.purplemux', ':(top,literal,exclude)u']],
+      runs: [[':(top)', ':(top,literal,exclude,icase)u/.purplemux', ':(top,literal,exclude,icase)u']],
       withheld: true,
       excluded: [STATE, '/h/u'],
       reread: [],
-      hidden: [':(top,literal)u/.purplemux', ':(top,literal)u'], icase: false,
+      hidden: [':(top,literal,icase)u/.purplemux', ':(top,literal,icase)u'],
     });
   });
 
   it('a folder by its name and by its real path: both are left out, once each', () => {
     const folders: IScopeFolders = { denied: [STATE, '/data/u/.purplemux', STATE], allowed: [] };
     expect(diffScope('/data/u', '/data/u', folders)).toEqual({
-      runs: [[':(top)', ':(top,literal,exclude).purplemux']],
+      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux']],
       withheld: true,
       excluded: ['/data/u/.purplemux'],
       reread: [],
-      hidden: [':(top,literal).purplemux'], icase: false,
+      hidden: [':(top,literal,icase).purplemux'],
     });
   });
 
   it('a folder name with glob characters is literal', () => {
     const folders: IScopeFolders = { denied: ['/w/r/st*'], allowed: [] };
-    expect(diffScope('/w/r', '/w/r', folders)).toMatchObject({ runs: [[':(top)', ':(top,literal,exclude)st*']] });
+    expect(diffScope('/w/r', '/w/r', folders)).toMatchObject({ runs: [[':(top)', ':(top,literal,exclude,icase)st*']] });
   });
 
   it('a denied folder inside an allowed one that is read again stays left out of that run', () => {
     const folders: IScopeFolders = { denied: ['/r/a', '/r/a/b/c'], allowed: ['/r/a/b'] };
     expect(diffScope('/r', '/r', folders)).toMatchObject({
-      runs: [[':(top)', ':(top,literal,exclude)a', ':(top,literal,exclude)a/b/c'], [':(top,literal)a/b', ':(top,literal,exclude)a/b/c']],
+      runs: [[':(top)', ':(top,literal,exclude,icase)a', ':(top,literal,exclude,icase)a/b/c'], [':(top,literal,icase)a/b', ':(top,literal,exclude,icase)a/b/c']],
     });
   });
   it('hidden: the left-out folders as positive pathspecs, less the re-read ones (the history\'s withheld listing)', () => {
-    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({ hidden: [':(top,literal).purplemux', ':(top,literal,exclude).purplemux/workspaces'] });
-    expect(diffScope('/h/u', '/h/u', SINGLE, true)).toMatchObject({ hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'] });
+    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({ hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'] });
     expect(diffScope('/w/r', '/w/r', SINGLE)).toMatchObject({ hidden: [] });
   });
 
-  it('core.ignorecase: the pathspecs carry icase', () => {
-    expect(diffScope('/h/u', '/h/u', SINGLE, true)).toMatchObject({
+  it('every pathspec carries icase, whatever the repo says (#226 r2: core.ignorecase is the repo\'s own)', () => {
+    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({
       runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal,icase).purplemux/workspaces']],
-      icase: true,
     });
   });
 });
@@ -102,12 +100,9 @@ describe('scopeHides: a path of the repo the diff left out', () => {
     expect(scopeHides(scope, file)).toBe(hidden);
   });
 
-  it('core.ignorecase: a path is compared without case', () => {
-    const folded = diffScope('/h/u', '/h/u', SINGLE, true);
-    if ('refused' in folded) throw new Error('read');
-    expect(scopeHides(folded, '/h/u/.PurpleMux/cli-token')).toBe(true);
-    expect(scopeHides(folded, '/h/u/.PURPLEMUX/Workspaces/w1/x')).toBe(false);
-    expect(scopeHides(scope, '/h/u/.PurpleMux/cli-token')).toBe(false);
+  it('a path is always compared without case (#226 r2)', () => {
+    expect(scopeHides(scope, '/h/u/.PurpleMux/cli-token')).toBe(true);
+    expect(scopeHides(scope, '/h/u/.PURPLEMUX/Workspaces/w1/x')).toBe(false);
   });
 
   it('a scope that leaves nothing out hides nothing', () => {

@@ -20,6 +20,7 @@ vi.mock('@/lib/tmux', () => ({
 const { default: diffHandler } = await import('@/pages/api/layout/diff');
 const { default: commitHandler } = await import('@/pages/api/layout/commit-diff');
 const { default: fileHandler } = await import('@/pages/api/layout/file-content');
+const { repoFiltersOff } = await import('@/lib/diff-scope-read');
 
 interface IDiffAnswer {
   isGitRepo: boolean;
@@ -132,8 +133,8 @@ describe('a home-level repo, single-user', () => {
     }
   });
 
-  it('core.ignorecase: the state folder is left out whatever the case of its name, in the diff and on a ref side', async () => {
-    git(home, 'config', 'core.ignorecase', 'true');
+  it('the state folder is left out whatever the case of its name, in the diff and on a ref side, even when the repo says case counts (#226 r2)', async () => {
+    git(home, 'config', 'core.ignorecase', 'false');
     write(path.join(home, '.PURPLEMUX', 'probe-case.json'), `{"v":"${MARK}-case"}\n`);
     made.push(path.join(home, '.PURPLEMUX'));
     expect((await call<IDiffAnswer>(diffHandler, {})).body.diff).not.toContain(MARK);
@@ -398,6 +399,100 @@ describe('repo config adds no content to a diff', () => {
     fs.writeFileSync(path.join(top, 'a.txt'), 'three\n');
     expect((await call<IDiffAnswer>(diffHandler, {})).body.diff).not.toContain(MARK);
     expect((await call<IDiffAnswer>(commitHandler, { hash })).body.diff).not.toContain(MARK);
+  });
+});
+
+// #226 r2 (probe P5): a filter driver of the repo's own config runs on the worktree content git diffs, so it can print
+// any file. Every diff and status run turns each one off; the user's own drivers (global, such as lfs) keep working.
+describe('the repo\'s own filter drivers are off', () => {
+  const filtered = () => {
+    const top = scratch('diff-denied-filter-');
+    initRepo(top);
+    fs.writeFileSync(path.join(top, '.gitattributes'), '*.txt filter=Probe\n');
+    fs.writeFileSync(path.join(top, 'a.txt'), 'one\n');
+    git(top, 'add', '.gitattributes', 'a.txt');
+    git(top, 'commit', '-q', '-m', 'one');
+    git(top, 'config', 'filter.Probe.clean', `cat '${path.join(state, 'probe-state.json')}'`);
+    git(top, 'config', 'filter.Probe.required', 'true');
+    session.cwd = top;
+    return top;
+  };
+
+  it('a clean filter that reads a state file: not in the local diff, a new file\'s diff or the history, and the read works', async () => {
+    const top = filtered();
+    fs.writeFileSync(path.join(top, 'a.txt'), 'two\n');
+    fs.writeFileSync(path.join(top, 'b.txt'), 'new\n');
+    const { status, body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(status).toBe(200);
+    expect(namesOf(body.diff)).toEqual(['a.txt', 'b.txt']);
+    expect(body.diff).toContain('+two');
+    expect(body.diff).toContain('+new');
+    expect(body.diff).not.toContain(MARK);
+    // The test's own add runs with the driver off, so the commit holds no state (committed content is the repo's own).
+    const off = ['-c', 'filter.Probe.clean=', '-c', 'filter.Probe.required=false'];
+    git(top, ...off, 'add', 'a.txt', 'b.txt');
+    git(top, ...off, 'commit', '-q', '-m', 'two');
+    const hash = git(top, 'rev-parse', 'HEAD').trim();
+    const history = await call<IDiffAnswer>(commitHandler, { hash });
+    expect(history.status).toBe(200);
+    expect(history.body.diff).not.toContain(MARK);
+  });
+
+  it('the hash: a state change through the filter does not move it', async () => {
+    const top = filtered();
+    fs.writeFileSync(path.join(top, 'a.txt'), 'two\n');
+    const first = (await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash;
+    // Two lines where one was: through the filter, the shortstat would count it.
+    write(path.join(state, 'probe-state.json'), `{"v":"${MARK}"}\n{"n":"two"}\n`);
+    expect((await call<IDiffAnswer>(diffHandler, { hashOnly: 'true' })).body.hash).toBe(first);
+  });
+
+  it('a driver whose name holds "=" cannot be turned off: a read failure, and nothing is read', async () => {
+    const top = filtered();
+    git(top, 'config', 'filter.a=b.clean', 'cat /dev/null');
+    fs.writeFileSync(path.join(top, 'a.txt'), 'two\n');
+    const { status, body } = await call<IDiffAnswer & { error?: string }>(diffHandler, {});
+    expect(status).toBe(500);
+    expect(JSON.stringify(body)).not.toContain(MARK);
+    git(top, 'commit', '-q', '--allow-empty', '-m', 'e');
+    const hash = git(top, 'rev-parse', 'HEAD').trim();
+    const history = await call<IDiffAnswer>(commitHandler, { hash });
+    expect(history.status).toBe(500);
+  });
+});
+
+describe('repoFiltersOff: the options that turn off each driver the repo defines', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('none in the repo: no options', async () => {
+    const top = scratch('diff-denied-nofilter-');
+    initRepo(top);
+    expect(await repoFiltersOff(top)).toEqual([]);
+  });
+
+  it('each local and worktree driver once, its name as written (a bare key too); a global driver is kept', async () => {
+    const top = scratch('diff-denied-filters-');
+    initRepo(top);
+    const global = path.join(top, '..', `${path.basename(top)}.gitconfig`);
+    fs.writeFileSync(global, '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n');
+    made.push(global);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', global);
+    git(top, 'config', 'filter.Mixed.Case.clean', 'x');
+    git(top, 'config', 'filter.Mixed.Case.smudge', 'y');
+    fs.appendFileSync(path.join(top, '.git', 'config'), '[filter "bare"]\n\tprocess\n');
+    git(top, 'config', 'extensions.worktreeConfig', 'true');
+    git(top, 'config', '--worktree', 'filter.wt.process', 'z');
+    const off = await repoFiltersOff(top);
+    const names = (field: string) => off.filter((arg) => arg.endsWith(`.${field}`)).map((arg) => arg.slice('filter.'.length, -`.${field}`.length));
+    expect(names('clean=')).toEqual(['Mixed.Case', 'bare', 'wt']);
+    expect(names('process=')).toEqual(['Mixed.Case', 'bare', 'wt']);
+    expect(names('required=false')).toEqual(['Mixed.Case', 'bare', 'wt']);
+    expect(off.filter((arg) => arg === '-c')).toHaveLength(9);
+    expect(off.join(' ')).not.toContain('lfs');
+  });
+
+  it('a git failure rejects: the caller answers a read failure, never the content', async () => {
+    await expect(repoFiltersOff(path.join(scratch('diff-denied-gone-'), 'missing'))).rejects.toThrow();
   });
 });
 

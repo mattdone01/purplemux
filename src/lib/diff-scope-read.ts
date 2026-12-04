@@ -51,24 +51,47 @@ export const readDiffScope = async (cwd: string): Promise<IRepoScope> => {
     throw new Error('git named no repo top');
   }
   const realCwd = await agentSide().files.realpath(cwd);
-  return { top, scope: diffScope(top, realCwd, await scopeFolders(), await ignoresCase(top)) };
+  return { top, scope: diffScope(top, realCwd, await scopeFolders()) };
 };
 
-/** core.ignorecase of the repo (#226 r1 (4)): unset is false (git exits 1); any other failure rejects. */
-const ignoresCase = async (top: string): Promise<boolean> => {
+/** The config scopes a repo writes itself: its own `.git/config` and the worktree's (#226 r2). */
+const REPO_SCOPES = new Set(['local', 'worktree']);
+
+/**
+ * git's global options that turn off each filter driver the repo itself defines (#226 r2): a clean filter or a filter
+ * process can print any file into the content git diffs or hashes, so every diff and status run passes
+ * `-c filter.<name>.clean= -c filter.<name>.process= -c filter.<name>.required=false` for each one. A driver of the
+ * user's own config (global or system, such as lfs) keeps working. git reads `-c` up to its first `=`, so a driver whose
+ * name holds one cannot be turned off: that rejects, and the caller answers a read failure, never the content.
+ * No filter driver in the repo is git's exit 1: no options.
+ */
+export const repoFiltersOff = async (top: string): Promise<string[]> => {
+  let listing: string;
   try {
-    const { stdout } = await execFile('git', ['-C', top, 'config', '--type=bool', '--get', 'core.ignorecase'], { timeout: CMD_TIMEOUT });
-    return stdout === 'true\n';
+    listing = (await execFile('git', ['-C', top, 'config', '-z', '--show-scope', '--get-regexp', '^filter\\.'], { timeout: CMD_TIMEOUT })).stdout;
   } catch (error) {
-    if ((error as { code?: unknown }).code === 1) return false;
+    if ((error as { code?: unknown }).code === 1) return [];
     throw error;
   }
+  // `-z`: each entry is `<scope>\0<key>\n<value>\0`, or `<scope>\0<key>\0` for a key with no value.
+  const fields = listing.split('\0');
+  const names = new Set<string>();
+  for (let at = 0; at + 1 < fields.length; at += 2) {
+    const key = fields[at + 1].split('\n', 1)[0];
+    const last = key.lastIndexOf('.');
+    if (!REPO_SCOPES.has(fields[at]) || last < 'filter.'.length) continue;
+    names.add(key.slice('filter.'.length, last));
+  }
+  return [...names].flatMap((name) => {
+    if (name.includes('=')) throw new Error('a repo filter driver whose name holds "=" cannot be turned off');
+    return ['-c', `filter.${name}.clean=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`];
+  });
 };
 
 /**
- * The options on every diff the panel runs (#226 r1 (3)): repo config adds no content. A submodule shows its commit ids
- * only (`diff.submodule=diff` would diff its worktree, which can be any folder), and no external diff or textconv driver
- * runs (either can print any file).
+ * The options on every diff the panel runs (#226 r1 (3)). A submodule shows its commit ids only (`diff.submodule=diff`
+ * would diff its worktree, which can be any folder), and no external diff or textconv driver runs (either can print any
+ * file). These do not stop a filter driver: `repoFiltersOff` does, on every diff and status run (#226 r2).
  */
 export const PLAIN_DIFF = ['--submodule=short', '--no-ext-diff', '--no-textconv'] as const;
 
