@@ -207,6 +207,15 @@ describe('a scan and a poll keep the entry of a transcript the side cannot read 
     await m.shutdown();
   });
 
+  it('a scan keeps a session that has no transcript path', async () => {
+    const m = await setUp();
+    m.tabs.get('tab-a')!.jsonlPath = null;
+    vi.spyOn(m, 'readTabMetadata').mockResolvedValue(metadata({ unreadable: true }));
+    await m.scanAll();
+    expect(m.tabs.get('tab-a')).toMatchObject({ ...kept, jsonlPath: null });
+    await m.shutdown();
+  });
+
   it.each([
     ['of another panel type', 'codex-cli', undefined, null],
     ['of another session than the layout binds', 'claude-code', OTHER, OTHER],

@@ -273,6 +273,9 @@ describe('the workspace homes\' watches (#188 r1 (2))', () => {
       await vi.waitFor(() => expect(watch.mock.calls.map(([request]) => request.path)).toEqual([sessionsDir(), wsSessions]));
       const refusedHome = await failOn('stat', (file) => file === wsHome);
       await vi.advanceTimersByTimeAsync(60_000);
+      // the sync's reads are real: it has decided once it asked for the sessions folder of the home it could not list
+      await vi.waitFor(() => expect(refusedHome.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([wsHome, wsSessions])));
+      await Promise.all(refusedHome.mock.results.map((result) => Promise.resolve(result.value).catch(() => {})));
       expect(closed).toEqual([]);
       refusedHome.mockRestore();
       await fs.rm(wsHome, { recursive: true });
