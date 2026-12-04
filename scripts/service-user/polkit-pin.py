@@ -1,7 +1,8 @@
 """Takes the pin of the stock polkit rules files of an Ubuntu release (preflight.py POLKIT_STOCK, check PF8) from the
 archive only, never from a host's dpkg records. Each step is checked against the step before it:
 
-  1. dists/<pocket>/InRelease of the release, -updates and -security: gpgv with the archive keyring.
+  1. dists/<pocket>/InRelease of the release, -updates and -security: gpgv with the archive keyring, and its Suite
+     must be that pocket (the archive key signs every suite, and the mirror is plain http).
   2. dists/<pocket>/Contents-<arch>.gz: its sha256 from the signed Release. It names the packages that ship a .rules
      file under a polkit rules folder.
   3. dists/<pocket>/<component>/binary-<arch>/Packages.gz: its sha256 from the signed Release. It names each version
@@ -199,6 +200,9 @@ def take_pin(suite: str, mirror: str, keyring: str, arch: str = 'amd64', get: Fe
     wanted: Set[str] = set()
     for pocket in pockets:
         releases[pocket] = signed_release(get(f'{mirror}/dists/{pocket}/InRelease'), keyring)
+        named = release_field(releases[pocket], 'Suite')
+        if named != pocket:  # another suite's InRelease is signed by the same key: it must not stand in for this one
+            raise PinError(f'{pocket}: the signed Release is for suite {named or "(none)"}, not {pocket}')
         sums = release_sums(releases[pocket])
         name = f'Contents-{arch}.gz'
         if name not in sums:

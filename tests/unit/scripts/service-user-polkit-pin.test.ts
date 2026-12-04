@@ -103,6 +103,8 @@ interface IArchive {
   /** An index the signed Release leaves out. */
   unlisted?: string;
   packages?: IPackage[];
+  /** The Suite each pocket's signed Release names (the pocket itself when not set). */
+  suiteOf?: (pocket: string) => string;
 }
 
 let work = '';
@@ -170,7 +172,7 @@ const archive = (opts: IArchive = {}): string => {
       }
       index(`${component}/binary-amd64/Packages.gz`, zlib.gzipSync(stanzas.join('\n')));
     }
-    const release = `Origin: Test\nSuite: ${pocket}\nDate: Fri, 04 Dec 2026 09:03:24 UTC\nSHA256:\n${sums.join('\n')}\n`;
+    const release = `Origin: Test\nSuite: ${opts.suiteOf ? opts.suiteOf(pocket) : pocket}\nDate: Fri, 04 Dec 2026 09:03:24 UTC\nSHA256:\n${sums.join('\n')}\n`;
     fs.writeFileSync(path.join(dists, 'Release'), release);
     gpg('--clearsign', '--output', path.join(dists, 'InRelease'), path.join(dists, 'Release'));
   }
@@ -268,6 +270,17 @@ describe('polkit-pin.py: the pin of PF8, taken from a signed archive (offline)',
     expect(r.stdout).toBe('');
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/^polkit-pin: gpgv refused the InRelease: /);
+  });
+
+  // #148 r2: the archive key signs every suite, and the mirror is plain http, so a validly signed InRelease of another
+  // suite could stand in for the one asked for and widen the pin.
+  it('refuses a signed Release whose Suite is not the pocket it asked for, or names none', () => {
+    expect(refused(archive({ suiteOf: (pocket) => (pocket === `${SUITE}-security` ? `${SUITE}-proposed` : pocket) }))).toBe(
+      `polkit-pin: ${SUITE}-security: the signed Release is for suite ${SUITE}-proposed, not ${SUITE}-security`,
+    );
+    expect(refused(archive({ suiteOf: (pocket) => (pocket === SUITE ? '' : pocket) }))).toBe(
+      `polkit-pin: ${SUITE}: the signed Release is for suite (none), not ${SUITE}`,
+    );
   });
 
   it('refuses a Contents, a Packages or a .deb whose sha256 is not the one the step before it names', () => {
