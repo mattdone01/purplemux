@@ -34,6 +34,12 @@ describe('status manager test teardowns (ENOTEMPTY)', () => {
     expect(found).toEqual([]);
   });
 
+  it('removeTempHome itself removes with retries', () => {
+    const helper = fs.readFileSync(path.join(LIB_TESTS, 'temp-home.ts'), 'utf-8');
+    expect(helper).toMatch(/fs\.rm\([^;]*recursive:\s*true/);
+    expect(recursiveRemovesWithoutRetry(helper)).toEqual([]);
+  });
+
   it('the scans see what they look for', () => {
     expect(unawaitedShutdowns('    manager.shutdown();\n    await manager.shutdown();\n    // manager.shutdown();')).toEqual(['    manager.shutdown();']);
     expect(unawaitedShutdowns('  await g.__ptStatusManager?.shutdown();')).toEqual([]);
