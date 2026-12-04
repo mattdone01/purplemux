@@ -23,7 +23,6 @@ const PLAIN_READERS: Record<string, { uses: number; onFalse: string }> = {
   'src/lib/scrum-master-access.ts': { uses: 1, onFalse: '403' },
   // Not a use of hasSession: the module's promise kept in a variable, which the scanner cannot follow. Its one use is pushRemotePrompt.
   'src/lib/workspace-prompt-refresh.ts': { uses: 1, onFalse: 'none' },
-  'src/pages/api/check-agent.ts': { uses: 1, onFalse: 'running: false' },
   'src/pages/api/git/sync.ts': { uses: 1, onFalse: '404' },
   'src/pages/api/layout/commit-diff.ts': { uses: 1, onFalse: '404' },
   'src/pages/api/layout/cwd.ts': { uses: 1, onFalse: '404' },

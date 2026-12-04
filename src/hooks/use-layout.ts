@@ -11,6 +11,7 @@ import useWorkspaceStore from '@/hooks/use-workspace-store';
 import useTabMetadataStore from '@/hooks/use-tab-metadata-store';
 import { resolveTabNameForPanelTypeChange } from '@/lib/tab-name';
 import { isAgentPanelType, panelTypeForProviderId } from '@/lib/agent-panel-types';
+import { forgetPendingRestart } from '@/lib/waiting-agent-restarts';
 import { splitCreateAnswer, wipWarningText } from '@/lib/wip-warning';
 import type { IFleetWip } from '@/types/fleet-status';
 import type { TSessionHistoryProvider } from '@/types/session-history';
@@ -532,6 +533,7 @@ const useLayoutStore = create<ILayoutState>((set, get) => ({
         headers: command ? { 'Content-Type': 'application/json' } : undefined,
         body: command ? JSON.stringify({ command }) : undefined,
       });
+      if (res.ok) forgetPendingRestart(tabId);
       return res.ok;
     } catch {
       toast.error(t('terminal', 'sessionRestartFailed'));
