@@ -217,6 +217,23 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
       expect(sshCalls()).toBe(2);
     });
 
+    it('a late unknown of an older probe does not move the window back: an answer started before the newest unknown keeps it', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      const settle: Array<(reply: TReply) => void> = [];
+      replies.fn = () => new Promise<TReply>((resolve) => { settle.push(resolve); });
+      const [first, middle, last] = [REMOTE, TABS[0], TABS[1]].map((name) => sessionPresence(name));
+      await vi.waitFor(() => expect(sshCalls()).toBe(3));
+      settle[2](hostGone());
+      expect(await last).toBe('unknown');
+      settle[0](hostGone());
+      expect(await first).toBe('unknown');
+      // The middle probe started before the newest unknown's probe: its answer is older news than that unknown.
+      settle[1]({ stdout: '' });
+      expect(await middle).toBe('present');
+      expect(await sessionPresence(TABS[2], opted)).toBe('unknown');
+      expect(sshCalls()).toBe(3);
+    });
+
     it('a clock that steps back ends the window: the next opted read asks (#187 r1 (2), the review\'s R2)', async () => {
       const { sessionPresence } = await import('@/lib/tmux');
       const now = vi.spyOn(Date, 'now').mockReturnValue(5_000_000_000);
