@@ -31,7 +31,7 @@ export const homeInPasswd = (user: string, passwd: string): string | null => {
     const fields = line.split(':');
     if (fields.length < 7 || fields[field] !== user) continue;
     const home = fields[5];
-    return path.isAbsolute(home) && path.resolve(home) === home && home !== path.sep ? home : null;
+    return path.resolve(/* turbopackIgnore: true */ home) === home && home !== path.sep ? home : null;
   }
   return null;
 };
@@ -40,7 +40,7 @@ export const homeInPasswd = (user: string, passwd: string): string | null => {
 export const resolveAgentHome = (user: string, server: string, passwd: string): string => {
   const home = homeInPasswd(user, passwd);
   if (home === null) throw new AgentHomeError(`${AGENT_USER_ENV}=${user} names no user with a home on this host`);
-  if (home === path.resolve(server)) {
+  if (home === path.resolve(/* turbopackIgnore: true */ server)) {
     throw new AgentHomeError(`${AGENT_USER_ENV}=${user} has the server's own home ${home}: its secrets would be the agents'`);
   }
   return home;
