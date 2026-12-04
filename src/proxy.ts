@@ -39,8 +39,11 @@ export const proxy = async (request: NextRequest) => {
   return response;
 };
 
+// Outside the proxy: the sign-in page, the API routes with their own checks, Next's own files, and the static files of
+// public/: a listed extension that ends the path, at the top or in avatars/ or splash/ (fonts/ is named whole). So a path
+// under /api is matched whatever it ends in. tests/unit/api/static-matcher.test.ts reads every route and public file.
 export const config = {
   matcher: [
-    '/((?!login|api/auth|api/install|api/cli/|api/status/hook|api/health|api/manifest|_next|favicon\\.ico|fonts|.*\\.(?:svg|png|ico|jpg|jpeg|webp|webmanifest|ttf|woff|woff2)).*)',
+    '/((?!login|api/auth|api/install|api/cli/|api/status/hook|api/health|api/manifest|_next|favicon\\.ico|fonts|(?:avatars/|splash/)?[\\w-]+\\.(?:svg|png|ico|jpg|jpeg|webp|webmanifest|ttf|woff|woff2)$).*)',
   ],
 };
