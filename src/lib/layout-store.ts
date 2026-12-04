@@ -632,12 +632,15 @@ export const restartTabSessionUnguarded = async (wsId: string, paneId: string, t
 
     // A remote cwd is checked by the remote tmux, which starts a missing one in HOME (ADR-0022 §8).
     const effectiveCwd = tab.host ? tab.cwd : await resolveExistingDir(tab.cwd);
-    const cwdLost = Boolean(tab.cwd && tab.cwd !== effectiveCwd);
 
     // A revival: a named cwd the host lost starts in HOME (logged), never a refusal (review r4).
-    await (tab.trustCwd
+    const created = await (tab.trustCwd
       ? createSession(tab.sessionName, 80, 24, effectiveCwd, { workspaceId: wsId, tabId: tab.id }, { trustCwd: tab.trustCwd, revival: true })
       : createSession(tab.sessionName, 80, 24, effectiveCwd, { workspaceId: wsId, tabId: tab.id }));
+    // A remote tab's cwd is lost when its host started the pane in HOME (ADR-0052): the session stays, and no agent
+    // session is resumed there, as for a local tab whose cwd is gone. Its recorded cwd stays: this host cannot name
+    // the directory the remote pane is in.
+    const cwdLost = tab.host ? created?.cwdFallback === true : Boolean(tab.cwd && tab.cwd !== effectiveCwd);
     if (command && !cwdLost) {
       prepareOrchestrationLaunch(tab);
       layout.updatedAt = new Date().toISOString();
@@ -645,7 +648,9 @@ export const restartTabSessionUnguarded = async (wsId: string, paneId: string, t
       await sendKeys(tab.sessionName, command);
     }
 
-    if (cwdLost) {
+    if (cwdLost && tab.host) {
+      log.warn(`remote tab cwd missing on ${tab.host}; the pane started in HOME: ${tab.sessionName} (was ${tab.cwd})`);
+    } else if (cwdLost) {
       log.warn(`tab cwd missing, falling back to ${effectiveCwd}: ${tab.sessionName} (was ${tab.cwd})`);
       tab.cwd = effectiveCwd;
       delete tab.lastCommand;

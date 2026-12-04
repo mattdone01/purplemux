@@ -609,8 +609,9 @@ POST /api/cli/tabs/<tabId>/restart?workspaceId=WS
   tab's own agentLaunchConfig (model, effort), cwd, scope, reportsTo and host. No tab-closing or
   tab-closed fires, so the tab's token, leases, watches, probes, notes, grants, reports-to links
   and Mission Control run binding stay. A hook-time token is replaced by a fresh launch token.
-  The agent resumes its last session where the provider can; clear starts a new one; a remote tab
-  restarts fresh. A terminal tab restarts its shell. The tab's registered background jobs die with
+  The agent resumes its last session where the provider can; clear starts a new one. A remote tab
+  resumes too, through its host's own kit line (ADR-0052): "remote" is no longer sent, and stays in
+  the type for an older client. A terminal tab restarts its shell. The tab's registered background jobs die with
   the reap and raise no failure; probes stay.
   Response: { "ok": true, "workspaceId", "tabId", "resumed": boolean,
               "resumeSkipped"?: "clear" | "no-session" | "remote" | "cwd-lost", "identity": "launch" | "hook" | "none",
@@ -622,7 +623,7 @@ POST /api/cli/tabs/<tabId>/restart?workspaceId=WS
   500 { "code": "restart-not-confirmed", "reaped" } (exit 1): a process or the session outlived the
   reap, or the restart failed after the kill (a remote host that stops answering, the tab gone),
   and nothing was relaunched. cwd-lost: the tab's cwd was gone, so the agent started fresh in the
-  nearest existing parent. An attached terminal is closed with 4002 "Tab restarting" (never 1000)
+  nearest existing parent (a remote tab: its host started the pane in HOME, and its recorded cwd stays). An attached terminal is closed with 4002 "Tab restarting" (never 1000)
   and re-attaches; a connect during the restart gets 4002. 403 forbidden (exit 3) for the admin token or another
   workspace. Each restart appends one "tab-restart" line to ~/.purplemux/audit/coordination.jsonl.
   The tab gains lastRestartAt in layout.json; the fleet row shows restartedAt.
@@ -823,6 +824,14 @@ GET /api/cli/tabs/<tabId>/status?workspaceId=WS
   "present" | "absent" | "unknown", "reason"? }: its agent process, walked on that host. Prove a
   remote tab dead with it before a respawn: "absent" or alive false is dead; "unknown" (the host did
   not answer) is not, and neither is exit 6 remote-host-unreachable (vel-D61).
+  A remote tab also carries "remoteResume" (ADR-0052), in every answer and in the 503 body too: what the
+  remote resume did after this server's last start. null when none ran since the tab's last launch, restart
+  or close; absent for a local tab. { "outcome": "live" | "resumed" | "skipped" | "retrying" | "failed",
+  "reason": string | null, "host", "at" (ms) }. live: the agent ran, nothing was typed. resumed: the resume
+  line was typed and claude was seen in the pane within 15 s. retrying: the host did not answer over ssh;
+  it is tried again at 30 s, 1, 2 and 5 min, then every 5 min, for 24 h. skipped and failed name the reason
+  (no session id; the id is held by another tab; claude is not on the host; the tab's directory is gone
+  there; another process runs in the pane; another path launched the tab). The fleet row carries the same.
   probes/backgroundJobs are the tab's registered liveness watch (see "Liveness watch"),
   so an idle tab that is HOLDING dead background work is distinguishable from an idle
   tab that is done.

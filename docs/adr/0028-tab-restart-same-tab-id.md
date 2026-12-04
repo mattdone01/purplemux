@@ -39,7 +39,8 @@ Option 3. `src/lib/tab-restart.ts` (new) exports `restartTab({workspaceId, tabId
    changes. Busy with `interrupt` → the restart proceeds and the audit line records the abandoned turn.
 4. **Remote tab** (ADR-0022). The host is probed first (`hasSessionOrUnreachable`); an unreachable host → 503
    `remote-host-unreachable` (exit 6), and nothing is killed. A remote agent restarts fresh only: the resume path is local
-   only (`auto-resume.ts`), so the answer says `resumed: false, resumeSkipped: 'remote'`.
+   only (`auto-resume.ts`), so the answer says `resumed: false, resumeSkipped: 'remote'`. *Amended by ADR-0052: a remote
+   agent resumes its session through its host's kit line; `'remote'` is no longer sent.*
 5. **Lifecycle signal.** Before the reap, `emitTabRestart({workspaceId, tabId, sessionName, restartId, phase:
    'restarting'})` (`src/lib/tab-lifecycle.ts`). The StatusManager retires the tab's watchdog checks as it does for
    `closing`, and retires the tab's registered background jobs with reason `tab-restart`. Probes and watches stay. Every

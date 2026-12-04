@@ -396,26 +396,47 @@ describe('restartTab (ADR-0028)', () => {
     expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
   });
 
-  it('a remote tab restarts on the same host, fresh only', async () => {
+  it('a remote tab restarts on the same host and resumes its session (ADR-0052)', async () => {
     tmux.killSession.mockResolvedValue({ ...REAP, reaper: 'remote', sessionGone: true });
     // Present before the reap, gone after it, as the remote tmux answers.
     tmux.hasSessionOrUnreachable.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    await writeLayout([claudeTab({ host: 'host-b' })]);
+    launcher.launchAgentInTab.mockResolvedValue({ kind: 'command', resumed: true });
+    await writeLayout([claudeTab({ host: 'host-b', trustCwd: '/srv/named' })]);
     const { restartTab } = await import('@/lib/tab-restart');
     const { sessionHostOf } = await import('@/lib/session-host');
 
     const result = await restartTab(input());
 
-    expect(result.body).toMatchObject({ ok: true, resumed: false, resumeSkipped: 'remote' });
+    expect(result.body).toMatchObject({ ok: true, resumed: true });
+    expect(result.body).not.toHaveProperty('resumeSkipped');
     expect(await sessionHostOf(session('tab-t'))).toBe('host-b');
     expect(tmux.hasSessionOrUnreachable).toHaveBeenCalledWith(session('tab-t'));
+    // The named cwd reaches the launch, so the kit's seed trusts it by name, not "$PWD".
     expect(launcher.launchAgentInTab).toHaveBeenCalledWith(
-      expect.objectContaining({ host: 'host-b' }),
-      expect.objectContaining({ resumeSessionId: null }),
+      expect.objectContaining({ host: 'host-b', trustCwd: '/srv/named' }),
+      expect.objectContaining({ resumeSessionId: SESSION_ID }),
     );
     // The identity is what makes createRemoteSession rewrite the prompt file and ship it: a remote restart
     // loads the standing orders active at the restart (ADR-0041; architect ruling on story 14 AC 2).
-    expect(tmux.createSession).toHaveBeenCalledWith(session('tab-t'), 80, 24, '/srv/r', { workspaceId: WS, tabId: 'tab-t' });
+    expect(tmux.createSession).toHaveBeenCalledWith(session('tab-t'), 80, 24, '/srv/r', { workspaceId: WS, tabId: 'tab-t' }, { trustCwd: '/srv/named', revival: true });
+  });
+
+  it('a remote tab whose host lost its cwd: the pane starts in HOME and the agent starts fresh, resumeSkipped cwd-lost', async () => {
+    tmux.killSession.mockResolvedValue({ ...REAP, reaper: 'remote', sessionGone: true });
+    tmux.hasSessionOrUnreachable.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    tmux.createSession.mockResolvedValueOnce({ cwdFallback: true } as never);
+    launcher.launchAgentInTab.mockResolvedValue({ kind: 'command', resumed: false });
+    await writeLayout([claudeTab({ host: 'host-b' })]);
+    const { restartTab } = await import('@/lib/tab-restart');
+
+    const result = await restartTab(input());
+
+    expect(result.body).toMatchObject({ ok: true, resumed: false, resumeSkipped: 'cwd-lost' });
+    expect(launcher.launchAgentInTab).toHaveBeenCalledWith(expect.objectContaining({ host: 'host-b' }), expect.objectContaining({ resumeSessionId: null }));
+    // The remote tab keeps its recorded cwd: this host cannot name the directory the pane is in.
+    const { readLayoutFile, resolveLayoutFile, collectAllTabs } = await import('@/lib/layout-store');
+    const layout = await readLayoutFile(resolveLayoutFile(WS));
+    expect(collectAllTabs(layout!.root).find((tab) => tab.id === 'tab-t')?.cwd).toBe('/srv/r');
   });
 
   // Story 12 review r1 finding 3 (measured): a restart kills the old session before its create runs, so a broken

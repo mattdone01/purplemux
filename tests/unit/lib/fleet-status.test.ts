@@ -334,6 +334,15 @@ describe('fleet status: helpers', () => {
   });
 });
 
+describe('remoteResume (ADR-0052)', () => {
+  it('carries a remote tab\'s resume record onto its row, and nothing for a tab with no field', () => {
+    const record = { outcome: 'live' as const, reason: null, host: 'host-b', at: NOW - MIN };
+    expect(deriveFleetRow(facts({ remoteResume: record }), NOW).remoteResume).toEqual(record);
+    expect(deriveFleetRow(facts({ remoteResume: null }), NOW).remoteResume).toBeNull();
+    expect(deriveFleetRow(facts(), NOW)).not.toHaveProperty('remoteResume');
+  });
+});
+
 describe('restartedAt (ADR-0028)', () => {
   it('carries the tab\'s last restart onto its row', () => {
     expect(deriveFleetRow(facts({ restartedAt: NOW - 3 * MIN }), NOW).restartedAt).toBe(NOW - 3 * MIN);
