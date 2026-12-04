@@ -19,12 +19,13 @@ import type {
 
 const HOUR_MS = 3_600_000;
 
-const Frame = ({ id, title, readAt, now, children }: { id: string; title: string; readAt: number | null; now: number; children: ReactNode }) => (
+/** A section with its read time. `checked`: the server looked, but made no call (a paused GitHub section). */
+const Frame = ({ id, title, readAt, now, checked = false, children }: { id: string; title: string; readAt: number | null; now: number; checked?: boolean; children: ReactNode }) => (
   <section aria-labelledby={`fleet-${id}-heading`} className="min-w-0 space-y-3 rounded-lg border bg-card/50 p-3 sm:p-4" data-fleet-section={id}>
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
       <h3 id={`fleet-${id}-heading`} className="text-sm font-semibold">{title}</h3>
       <span className="text-xs text-muted-foreground" data-read-at>
-        {readAt === null ? 'not read yet' : `read ${aedtTime(readAt)} (${ageText(now - readAt)} ago)`}
+        {readAt === null ? 'not read yet' : `${checked ? 'checked' : 'read'} ${aedtTime(readAt)} (${ageText(now - readAt)} ago)`}
       </span>
     </div>
     {children}
@@ -34,23 +35,42 @@ const Frame = ({ id, title, readAt, now, children }: { id: string; title: string
 const Muted = ({ children }: { children: ReactNode }) => <p className="break-words text-sm text-muted-foreground">{children}</p>;
 
 /** A section the server could not read: a refusal or a failure, with its reason; never an empty measurement. */
-const NotRead = ({ section, onRetry }: { section: Exclude<TFleetSection<object>, { state: 'read' }>; onRetry: () => void }) => {
+const NotRead = ({ section, onRetry, why }: { section: Exclude<TFleetSection<object>, { state: 'read' }>; onRetry: () => void; why?: string }) => {
   if (section.state === 'pending') return <Muted>Not read yet: the server reads this every 2 min.</Muted>;
   return (
     <div className={cn('flex flex-wrap items-start gap-2 text-sm', section.state === 'refused' ? 'text-ui-amber' : 'text-ui-red')} data-not-read={section.state}>
       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-      <span className="min-w-0 flex-1 break-words">{section.state === 'refused' ? 'Not readable' : 'Read failed'}: {section.reason}</span>
+      <span className="min-w-0 flex-1 break-words">{section.state === 'refused' ? 'Not readable' : 'Read failed'}: {why ?? section.reason}</span>
       {section.state === 'failed' && <Button size="sm" variant="outline" onClick={onRetry}><RefreshCw className="h-3.5 w-3.5" />Retry</Button>}
     </div>
   );
 };
 
-/** The GitHub section before any repo has figures, while the budget stops every read (FC1): why, never an empty measurement. */
-/** When the next GitHub call can run. A failed save names no time: the next call runs when a save works. */
-const nextCallText = (pause: { reason: string; until: number }): string => (pause.reason === 'unsaved'
-  ? 'The next call runs when a save of the count works.'
-  : `The next call is at ${aedtTime(pause.until)} or later.`);
+/** When the next GitHub call can run. A failed save or rate read names no time: the next call waits for it to work. */
+const NEXT_CALL_UNTIMED: Readonly<Record<string, string>> = {
+  unsaved: 'the next call runs when a save of the count works',
+  'no-rate': 'the next call runs when the shared budget reads',
+};
+const nextCallPhrase = (pause: { reason: string; until: number }): string => (Object.hasOwn(NEXT_CALL_UNTIMED, pause.reason)
+  ? NEXT_CALL_UNTIMED[pause.reason]
+  : `the next call is at ${aedtTime(pause.until)} or later`);
+const nextCallText = (pause: { reason: string; until: number }): string => {
+  const phrase = nextCallPhrase(pause);
+  return `${phrase[0].toUpperCase()}${phrase.slice(1)}.`;
+};
 
+/** Why a repo has no fresh figures, in words: a skip by its label and next call (AEDT), else the served reason. */
+export const ghRepoWhy = (row: Pick<IGhRepoRow, 'skip' | 'skipUntil' | 'reason'>): string => {
+  if (row.skip === null) return row.reason ?? 'no reason given';
+  return row.skipUntil === null ? ghSkipLabel(row.skip) : `${ghSkipLabel(row.skip)}; ${nextCallPhrase({ reason: row.skip, until: row.skipUntil })}`;
+};
+
+/** Why a pool repo leaves the pool's jobs not known this cycle, in words, never a UTC time (FC1 review r1, 5). */
+export const poolRowWhy = (row: IGhRepoRow): string => (row.state === 'read' && row.skip === null
+  ? `${row.repo}: the jobs of ${row.activeRunsUnread} run${row.activeRunsUnread === 1 ? '' : 's'} queued or running are not read yet`
+  : `${row.repo} not read this cycle: ${ghRepoWhy(row)}`);
+
+/** The GitHub section before any repo has figures, while the budget stops every read (FC1): why, never an empty measurement. */
 const GhPausedNote = ({ section }: { section: IGhPaused }) => (
   <div className="flex flex-wrap items-start gap-2 text-sm text-ui-amber" data-gh-paused={section.reason}>
     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -59,6 +79,12 @@ const GhPausedNote = ({ section }: { section: IGhPaused }) => (
     </span>
   </div>
 );
+
+/** A failed GitHub section with repo rows, in words: each repo and why, never a UTC time (FC1 review r1, 5). */
+const ghFailedWhy = (section: IFleetCostView['github']): string | undefined => {
+  if (section.state !== 'failed' || section.repos.length === 0) return undefined;
+  return section.repos.map((repo) => `${repo.repo}: ${ghRepoWhy(repo)}`).join('; ');
+};
 
 const readAtOf = (section: TFleetSection<object> | IGhPaused): number | null => (section.state === 'pending' ? null : section.readAt);
 
@@ -195,7 +221,9 @@ export const GithubSection = ({ github }: { github: IGhHostedView }) => {
       )}
       <p className="text-xs text-muted-foreground" data-pool-jobs>
         {github.poolJobsActive === null
-          ? `Pool jobs queued or running: not known — ${github.poolJobsWhy ?? 'no reason given'}. The idle rule waits for them.`
+          ? `Pool jobs queued or running: not known — ${github.poolJobsNotRead.length
+            ? github.poolJobsNotRead.map(poolRowWhy).join('; ')
+            : github.poolJobsWhy ?? 'no reason given'}. The idle rule waits for them.`
           : `Pool jobs queued or running now: ${github.poolJobsActive}.`}
       </p>
       {github.labels.length === 0 ? <Muted>No job in the readable repos in the covered window.</Muted> : (
@@ -305,10 +333,10 @@ export const FleetViewContent = ({ view, loading, error, now, onRetry }: IFleetV
       <Frame id="pool" title="CI runner pool (EC2, Dev)" readAt={readAtOf(view.pool)} now={now}>
         {view.pool.state === 'read' ? <PoolSection pool={view.pool} idleSince={view.idleSince} now={now} /> : <NotRead section={view.pool} onRetry={onRetry} />}
       </Frame>
-      <Frame id="github" title="GitHub-hosted runners" readAt={readAtOf(view.github)} now={now}>
+      <Frame id="github" title="GitHub-hosted runners" readAt={readAtOf(view.github)} now={now} checked={view.github.state === 'paused'}>
         {view.github.state === 'read'
           ? <GithubSection github={view.github} />
-          : view.github.state === 'paused' ? <GhPausedNote section={view.github} /> : <NotRead section={view.github} onRetry={onRetry} />}
+          : view.github.state === 'paused' ? <GhPausedNote section={view.github} /> : <NotRead section={view.github} onRetry={onRetry} why={ghFailedWhy(view.github)} />}
       </Frame>
       <Frame id="agents" title="Agent tabs by machine" readAt={readAtOf(view.agents)} now={now}>
         {view.agents.state === 'read' ? <AgentsSection hosts={view.agents.hosts} /> : <NotRead section={view.agents} onRetry={onRetry} />}

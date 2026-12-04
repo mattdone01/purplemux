@@ -38,6 +38,8 @@ export const alertLabel = (alert: string): string => own(ALERTS, alert) ?? 'Aler
 const GH_SKIPS: Readonly<Record<TGhSkip, string>> = {
   floor: "the shared GitHub budget is low (under the reader's floor)",
   cap: 'the reader used its own hourly cap of GitHub calls',
+  share: 'the repos other than the pool repo used their share of the hourly cap of GitHub calls (the rest is kept for the pool repo)',
+  'no-rate': 'the reader could not read the shared GitHub budget',
   'back-off': 'GitHub answered "rate limited", so the reader backs off',
   unsaved: 'the reader could not save its count of GitHub calls',
   'no-count': 'the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent',

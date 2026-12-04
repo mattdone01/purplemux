@@ -5,13 +5,13 @@ import { originName } from '@/lib/remote-host';
 import { parseFleetCostConfig, HOURS_PER_MONTH, STANDARD_FREE_ON_PUBLIC, type IFleetCostConfig } from '@/lib/fleet-cost/config';
 import { readBilled, readPoolBoxes, runAws, type TAwsRunner } from '@/lib/fleet-cost/aws-read';
 import { GhActionsReader, parseGhCache } from '@/lib/fleet-cost/gh-read';
-import { parseGhBudget, spentBudget } from '@/lib/fleet-cost/gh-budget';
+import { CYCLE_MS, parseGhBudget, spentBudget } from '@/lib/fleet-cost/gh-budget';
 import { agentHostRows, type IAgentTabFact } from '@/lib/fleet-cost/agent-hosts';
 import {
   buildHeadline, hostedTotal, isJobActive, isSelfHosted, labelRows, nextIdleSince, poolTotals,
 } from '@/lib/fleet-cost/estimate';
 import type {
-  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhHostedView, IGhPaused, IRunnerBox, IRunnerPoolView, TFleetSection,
+  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhRepoRow, IRunnerBox, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 import type { TPoolHostRead } from '@/types/pool';
 import type { TGhResult } from '@/lib/gh-api';
@@ -22,7 +22,8 @@ import { serverHome } from '@/lib/homes';
 
 const log = createLogger('fleet-cost');
 
-export const FLEET_COST_INTERVAL_MS = 2 * 60_000;
+/** The cycle the GitHub budget is sized for (gh-budget.ts POOL_RESERVE): one place sets it. */
+export const FLEET_COST_INTERVAL_MS = CYCLE_MS;
 /** Cost Explorer bills each call: whether billed cost is readable is asked at most once a day. */
 export const BILLED_READ_INTERVAL_MS = 24 * 3_600_000;
 /** A Cost Explorer read that failed (not refused) is asked again after an hour, not a day. */
@@ -113,14 +114,18 @@ export class FleetCostService {
     await this.saveBudget(this.gh.budgetBody()).catch(() => {});
   }
 
-  /** Pool jobs queued or running in the pool repos; null with why when any pool repo did not read (review r1, 3). */
-  private poolJobs(config: IFleetCostConfig): { active: number | null; why: string | null } {
-    if (!config.poolRepos.length) return { active: null, why: 'no pool repo is set (cost.gh.pool-repos)' };
+  /**
+   * Pool jobs queued or running in the pool repos; null when no pool repo is set (with why), or when any pool repo did
+   * not read this cycle or holds an active run whose jobs are not read (with its row, which the face words: review r1,
+   * 3; FC1 review r1, 5).
+   */
+  private poolJobs(config: IFleetCostConfig): { active: number | null; why: string | null; notRead: IGhRepoRow[] } {
+    if (!config.poolRepos.length) return { active: null, why: 'no pool repo is set (cost.gh.pool-repos)', notRead: [] };
     const { repos, jobs } = this.gh.view(config.poolRepos);
     // A repo the last cycle did not list shows its queued and running jobs as they were then: not known now (FC1).
-    const unread = repos.filter((repo) => repo.state !== 'read' || repo.skip !== null);
-    if (unread.length) return { active: null, why: unread.map((repo) => `${repo.repo} not read: ${repo.reason}`).join('; ') };
-    return { active: jobs.filter((job) => isSelfHosted(job, config.poolLabels) && isJobActive(job)).length, why: null };
+    const notRead = repos.filter((repo) => repo.state !== 'read' || repo.skip !== null || repo.activeRunsUnread > 0);
+    if (notRead.length) return { active: null, why: null, notRead };
+    return { active: jobs.filter((job) => isSelfHosted(job, config.poolLabels) && isJobActive(job)).length, why: null, notRead: [] };
   }
 
   /** One read of everything the poller owns; concurrent callers share it. */
@@ -146,7 +151,7 @@ export class FleetCostService {
           this.billed = await readBilled(config, this.deps.aws, now);
           this.billedAt = now;
         }
-        await this.gh.refresh(reposOf(config));
+        await this.gh.refresh(reposOf(config), config.poolRepos);
         this.ghReadAt = this.deps.now();
         const boxesUp = this.boxes && 'boxes' in this.boxes ? this.boxes.boxes.filter((box) => ['pending', 'running'].includes(box.state)).length : null;
         this.idleSince = nextIdleSince(this.idleSince, boxesUp, this.poolJobs(config).active, this.deps.now());
@@ -184,8 +189,8 @@ export class FleetCostService {
     };
   }
 
-  private githubSection(now: number): TFleetSection<IGhHostedView> | IGhPaused {
-    if (this.configFailure) return { state: 'failed', reason: this.configFailure, readAt: now };
+  private githubSection(now: number): IFleetCostView['github'] {
+    if (this.configFailure) return { state: 'failed', reason: this.configFailure, readAt: now, repos: [] };
     if (!this.config || this.ghReadAt === null) return { state: 'pending' };
     const config = this.config;
     const repos = reposOf(config);
@@ -199,7 +204,8 @@ export class FleetCostService {
     // No repo read: the section is a refusal or a failure, never a measurement of nothing (review r1, 3).
     if (read.repos.length === 0 || unread.length === read.repos.length) {
       const reason = read.repos.length ? read.repos.map((repo) => `${repo.repo}: ${repo.reason}`).join('; ') : 'no repository is watched';
-      return { state: read.repos.every((repo) => repo.state === 'refused') && read.repos.length ? 'refused' : 'failed', reason, readAt: this.ghReadAt };
+      if (read.repos.length && read.repos.every((repo) => repo.state === 'refused')) return { state: 'refused', reason, readAt: this.ghReadAt };
+      return { state: 'failed', reason, readAt: this.ghReadAt, repos: read.repos };
     }
     const labels = labelRows(read.jobs, config, now);
     const pool = this.poolJobs(config);
@@ -211,6 +217,7 @@ export class FleetCostService {
       labels,
       poolJobsActive: pool.active,
       poolJobsWhy: pool.why,
+      poolJobsNotRead: pool.notRead,
       coverage: {
         since24h: since(24 * 3_600_000),
         since7d: since(7 * 24 * 3_600_000),
