@@ -14,7 +14,7 @@ import { createLogger } from '@/lib/logger';
 
 type TEnv = Readonly<Record<string, string | undefined>>;
 
-/** The lanes' lines in the server's log: a mount that stops or starts to answer, and a pool under the need. */
+/** The lanes' lines in the server's log: a mount that stops or starts to answer, and (at its start) a pool under the need. */
 const serverLanesLog: TLanesLog = (event, fields) => {
   const logger = createLogger('agent-side');
   if (event === 'server-mount-answering') logger.info(fields, event);
@@ -22,15 +22,24 @@ const serverLanesLog: TLanesLog = (event, fields) => {
 };
 
 /**
- * The server's lanes in single-user mode (later_local_hung_fs), from the pool the server started with. The local side
+ * The server's lanes in single-user mode (later_local_hung_fs), from the pool the process started with. The local side
  * runs in the server's own process, so its file calls take the server's threads: the lanes bound them by mount and by
  * class, as in the runner, and the `server` row stays for the server's own pool work. A pool under the need scales the
- * rows down, and the server logs `server-threadpool-small` once.
+ * rows down. This logs nothing about the pool: every process that loads the agent side boots it (a CLI script under tsx
+ * too, on the default pool), and the pool is a fact of the server only, which reportServerThreadpool logs at its start.
  */
-export const serverProcessLanes = (env: TEnv, log: TLanesLog = serverLanesLog): FsLanes => {
+export const serverProcessLanes = (env: TEnv, log: TLanesLog = serverLanesLog): FsLanes =>
+  new FsLanes({ budgets: serverThreads(env).budgets, log, process: 'server' });
+
+/**
+ * At the server's start (server.ts): in single-user mode, a pool under the server's need logs `server-threadpool-small`
+ * once, with the rows the lanes got. Service-user mode: nothing, because the server runs no lanes. True when it logged.
+ */
+export const reportServerThreadpool = (log: TLanesLog = serverLanesLog, env: TEnv = process.env): boolean => {
+  if (agentUser(env)) return false;
   const threads = serverThreads(env);
   if (threads.small) log('server-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
-  return new FsLanes({ budgets: threads.budgets, log, process: 'server' });
+  return threads.small;
 };
 
 /**

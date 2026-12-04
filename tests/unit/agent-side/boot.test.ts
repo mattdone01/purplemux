@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, setAgentSide } from '@/lib/agent-side';
-import { bootAgentSide, serverProcessLanes, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
+import { bootAgentSide, reportServerThreadpool, serverProcessLanes, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
 import { FsLanes } from '@/lib/agent-side/runner-fs-lanes';
 import { SERVER_POOL_ENV, SERVER_THREAD_BUDGETS, serverThreads } from '@/lib/agent-side/thread-budgets';
 import { MountTable } from '@/lib/mount-table';
@@ -157,6 +157,21 @@ describe('loadLocalAgentSide', () => {
   });
 });
 
+describe('reportServerThreadpool (server.ts, at its start)', () => {
+  it('single-user mode on a pool under the need: one line with the rows the lanes got', () => {
+    const lines: Array<[string, Record<string, unknown>]> = [];
+    expect(reportServerThreadpool((event, fields) => lines.push([event, fields]), {})).toBe(true);
+    expect(lines).toEqual([['server-threadpool-small', { size: 4, need: 64, budgets: { files: 1, tails: 1, server: 1 } }]]);
+  });
+
+  it('with the key, or in service-user mode (no lanes in the server): nothing', () => {
+    const lines: string[] = [];
+    expect(reportServerThreadpool((event) => lines.push(event), SERVER_POOL_ENV)).toBe(false);
+    expect(reportServerThreadpool((event) => lines.push(event), { PMUX_AGENT_USER: 'pmux-agents' })).toBe(false);
+    expect(lines).toEqual([]);
+  });
+});
+
 describe('serverProcessLanes', () => {
   it('a server started with its pool of 64: no small-pool line, and the files row holds 32 calls in all mounts', async () => {
     const lines: Array<[string, Record<string, unknown>]> = [];
@@ -178,10 +193,12 @@ describe('serverProcessLanes', () => {
     expect(lanes).toBeInstanceOf(FsLanes);
   });
 
-  it('a server started with no key (libuv\'s pool of 4): the lanes get 1 file call and 1 tail, and the line is logged once', async () => {
+  it('a server started with no key (libuv\'s pool of 4): the lanes get 1 file call and 1 tail, and log nothing at boot', async () => {
     const lines: Array<[string, Record<string, unknown>]> = [];
     const lanes = serverProcessLanes({}, (event, fields) => lines.push([event, fields]));
-    expect(lines).toEqual([['server-threadpool-small', { size: 4, need: 64, budgets: { files: 1, tails: 1, server: 1 } }]]);
+    // A CLI script that loads the agent side boots these lanes too: the pool line is the server's, at its start.
+    expect(lines).toEqual([]);
+    expect(lanes.rows).toEqual({ files: 1, tails: 1 });
     let release: () => void = () => {};
     const first = lanes.run('files', '/a', () => new Promise<void>((resolve) => { release = resolve; }));
     let second = false;

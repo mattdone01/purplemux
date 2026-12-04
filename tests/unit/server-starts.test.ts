@@ -82,6 +82,13 @@ describe('every start of the server passes its threadpool size (later_local_hung
     expect(read('scripts/deploy-live.sh')).toContain(`POOL_LINE='Environment=${KEY}'`);
   });
 
+  it('the server names a small pool at its start, after its agent side is in place (the boot itself logs nothing)', () => {
+    const text = read('server.ts');
+    const report = text.indexOf('  reportServerThreadpool();');
+    expect(report).toBeGreaterThan(text.indexOf('  startServiceUserAgentSide(runnerLog);'));
+    expect(report).toBeGreaterThan(text.indexOf('export const start = async'));
+  });
+
   it('the bin leaves a CLI command on the default pool, and a value the caller set', () => {
     const text = read('bin/purplemux.js');
     expect(text).toContain("(!process.argv[2] || process.argv[2] === 'start') && process.env.UV_THREADPOOL_SIZE === undefined");
