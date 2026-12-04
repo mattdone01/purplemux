@@ -272,6 +272,21 @@ describe('the retry and the other passes that resume a tab (#152 r2)', () => {
     expect(launch.launchAgentInTab).toHaveBeenCalledTimes(1);
   });
 
+  it('a reset pass leaves a tab a retry pass holds now: no second presence read, no create, no second resume line', async () => {
+    const presence = held<'absent'>();
+    tmux.sessionPresence.mockImplementationOnce(() => presence.promise);
+    const { executeAutoResume, resumeUnknownAgain } = await import('@/lib/auto-resume');
+
+    const retry = resumeUnknownAgain([target('tab-u')]);
+    await vi.waitFor(() => expect(tmux.sessionPresence).toHaveBeenCalledTimes(1));
+    expect(await executeAutoResume([target('tab-u')])).toEqual([]);
+    expect(tmux.sessionPresence).toHaveBeenCalledTimes(1);
+    presence.release('absent');
+    expect(await retry).toEqual([]);
+    expect(tmux.createSession).toHaveBeenCalledTimes(1);
+    expect(launch.launchAgentInTab).toHaveBeenCalledTimes(1);
+  });
+
   it('a reset pass settles a tab the chain still holds pending: the chain drops it and asks nothing', async () => {
     vi.useFakeTimers();
     tmux.sessionPresence.mockResolvedValueOnce('unknown').mockResolvedValue('present');
