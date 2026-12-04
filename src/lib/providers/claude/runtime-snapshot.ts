@@ -222,9 +222,10 @@ const withBackgroundWork = async (
       ? await latestBackgroundActivityAt(jsonlPath, ledger, now, options.tasksSince)
       : null;
     return { ...snapshot, openBackgroundTasks: open.length, openBackgroundTaskKinds, backgroundActivityAt };
-  } catch {
-    // The count is unknown: never "nothing open".
-    return { ...snapshot, openBackgroundTasks: null };
+  } catch (err) {
+    // The count is unknown: never "nothing open". The reason goes with it, so the caller can log it once.
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return { ...snapshot, openBackgroundTasks: null, backgroundUnreadReason: code ?? (err instanceof Error ? err.message : String(err)) };
   }
 };
 

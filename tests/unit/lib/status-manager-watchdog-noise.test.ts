@@ -505,6 +505,32 @@ describe('a dead registered job speaks before a stall (behaviours 6 and 7)', () 
     await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([expect.stringContaining('possibly stalled')]));
   });
 
+  it('a busy tab WAITING 40 min on a background count that could not be read is STALLED, and the nudge says the count is unknown (#215 r1 (2))', async () => {
+    state.running = true;
+    const stop = busyLongAgo();
+    const { manager, entry, sent } = await setup({
+      ...stop,
+      turnEnd: { kind: 'waiting', at: stop.lastEvent.at, seq: 1, openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 },
+    });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([
+      expect.stringContaining('possibly stalled. It ended its turn with no end line, and its count of open background tasks could not be read.'),
+    ]));
+    // The same poll falls the stop back (15 min passed); the stuck nudge said it, so no idle nudge follows.
+    expect(entry).toMatchObject({ cliState: 'ready-for-review', turnEnd: { kind: 'ready-for-review', openBackgroundTasks: null, backgroundUnread: true, idleNudgeSentSeq: 1 } });
+    await timers(manager, Date.now() + 60 * MIN);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('control: a stuck nudge of a tab that waits on nothing unknown carries no count sentence', async () => {
+    state.running = true;
+    const { manager, sent } = await setup(busyLongAgo());
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0].message).not.toContain('could not be read');
+  });
+
   it('reports the dead job first and sends no stall in that pass; the report then gives the tab the no-open window', async () => {
     state.running = true;
     const { manager, sent } = await setup(busyLongAgo());

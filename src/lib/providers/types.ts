@@ -114,6 +114,8 @@ export interface IAgentRuntimeSnapshot {
    * unknown, never 0 (later_turn_end_unknown_tasks).
    */
   openBackgroundTasks?: number | null;
+  /** Why the ledger could not be read (an error code or message), when `openBackgroundTasks` is null. */
+  backgroundUnreadReason?: string;
   /**
    * Newest sign of life of that background work (task output files, subagent
    * transcripts, Monitor events, the transcript itself); null when nothing is

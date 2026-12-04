@@ -30,8 +30,9 @@ vi.mock('@/lib/needs-decision-opener', async (importOriginal) => ({
 
 // The file logger writes under the temp HOME, which each test removes; a write
 // still pending at removal surfaced as an unhandled ENOENT (gate 26-r1).
+const logs = vi.hoisted(() => ({ info: vi.fn((_fields: unknown, _message?: string) => {}) }));
 vi.mock('@/lib/logger', () => {
-  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  const logger = { trace: () => {}, debug: () => {}, info: logs.info, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };
 });
 vi.mock('os', async (importOriginal) => {
@@ -981,6 +982,176 @@ describe('stop classification (ADR-0018)', () => {
     }
     expect(entry.cliState).toBe('busy');
     expect(entry.turnEnd).toMatchObject({ kind: 'waiting', openBackgroundTasks: null });
+  });
+
+  /**
+   * Claude's background reads answer `ledger.count`: null is a refused ledger. `reads` counts the reads that asked for
+   * the background count (#215 r1).
+   */
+  const ledgerAnswers = async (ledger: { count: number | null }) => {
+    const { getProviderByPanelType } = await import('@/lib/providers/registry');
+    const claude = getProviderByPanelType('claude-code')!;
+    const original = claude.readRuntimeSnapshot.bind(claude);
+    const reads = { count: 0 };
+    const spy = vi.spyOn(claude, 'readRuntimeSnapshot').mockImplementation(async (handle, options) => {
+      const snapshot = await original(handle, options);
+      if (!options?.withBackground) return snapshot;
+      reads.count += 1;
+      return ledger.count === null
+        ? { ...snapshot, openBackgroundTasks: null, openBackgroundTaskKinds: undefined, backgroundUnreadReason: 'EACCES' }
+        : { ...snapshot, openBackgroundTasks: ledger.count, openBackgroundTaskKinds: { shell: ledger.count, agent: 0, monitor: 0 } };
+    });
+    return { spy, reads };
+  };
+
+  /** A claude tab whose stop waits on a count that could not be read. */
+  const unknownWait = async (ledger: { count: number | null }) => {
+    const { manager, paste } = await managerWithPaste();
+    const answers = await ledgerAnswers(ledger);
+    const entry = worker('claude-code', await writeLines('claude/uw.jsonl', [claudeEnd('All set.')]));
+    manager.registerTab('worker', entry);
+    manager.updateTabFromHook('tmux-worker', 'stop');
+    await waitFor(() => expect(entry.turnEnd?.kind).toBe('waiting'));
+    await settle();
+    expect(entry.turnEnd).toMatchObject({ openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 });
+    return { manager, paste, entry, at: entry.turnEnd!.at, ...answers };
+  };
+
+  it('reads an unknown count again on the poll, at most once a minute, and classifies the stop again when it reads (#215 r1 (1a))', async () => {
+    const ledger: { count: number | null } = { count: null };
+    const { manager, paste, entry, at, spy, reads } = await unknownWait(ledger);
+    try {
+      const before = reads.count;
+      await runTimers(manager, at + MIN);
+      expect(reads.count).toBe(before + 1);
+      // Inside the minute: no read.
+      await runTimers(manager, at + MIN + 30_000);
+      expect(reads.count).toBe(before + 1);
+      expect(entry).toMatchObject({ cliState: 'busy', turnEnd: { kind: 'waiting', openBackgroundTasks: null } });
+
+      // It reads now, with nothing open: the stop is ready-for-review, as it would have been, dated at the stop.
+      ledger.count = 0;
+      await runTimers(manager, at + 2 * MIN);
+      expect(reads.count).toBe(before + 2);
+      expect(entry.cliState).toBe('ready-for-review');
+      expect(entry.turnEnd).toMatchObject({ kind: 'ready-for-review', at, transcript: true, openBackgroundTasks: 0 });
+      expect(entry.turnEnd!.backgroundUnread).toBeUndefined();
+      expect(paste).not.toHaveBeenCalled();
+      // Its idle nudge is the plain one, at the usual window from the stop.
+      await runTimers(manager, at + 15 * MIN);
+      expect(paste).toHaveBeenCalledTimes(1);
+      expect(paste.mock.calls[0][1]).toContain('idle without an end line');
+      expect(paste.mock.calls[0][1]).not.toContain('could not be read');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the stop WAITING with the count when it reads open work, and reads no more (#215 r1 (1a))', async () => {
+    const ledger: { count: number | null } = { count: null };
+    const { manager, paste, entry, at, spy, reads } = await unknownWait(ledger);
+    try {
+      ledger.count = 2;
+      await runTimers(manager, at + MIN);
+      expect(entry).toMatchObject({ cliState: 'busy', turnEnd: { kind: 'waiting', at, openBackgroundTasks: 2 } });
+      const after = reads.count;
+      await runTimers(manager, at + 20 * MIN);
+      expect(reads.count).toBe(after);
+      expect(entry.cliState).toBe('busy');
+      expect(paste).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('falls back to ready-for-review 15 min after the stop while the count stays unknown, and its idle nudge says so (#215 r1 (1b))', async () => {
+    const { manager, paste, entry, at, spy } = await unknownWait({ count: null });
+    try {
+      await runTimers(manager, at + 15 * MIN - 1);
+      expect(entry).toMatchObject({ cliState: 'busy', turnEnd: { kind: 'waiting' } });
+      expect(paste).not.toHaveBeenCalled();
+
+      await runTimers(manager, at + 15 * MIN);
+      expect(entry.cliState).toBe('ready-for-review');
+      expect(entry.turnEnd).toMatchObject({
+        kind: 'ready-for-review', at, transcript: true, openBackgroundTasks: null, backgroundUnread: true,
+      });
+      await runTimers(manager, at + 16 * MIN);
+      expect(paste).toHaveBeenCalledTimes(1);
+      expect(paste.mock.calls[0][1]).toContain('idle without an end line');
+      expect(paste.mock.calls[0][1]).toContain('its count of open background tasks could not be read');
+      await runTimers(manager, at + 60 * MIN);
+      expect(paste).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('gives an orchestrator tab its heartbeat back once the unknown count falls back (#215 r1 (1b))', async () => {
+    const ws = { id: 'ws-1', name: 'ws', directories: [mockHome.value], orchestration: { enabled: true, orchestratorTabId: 'worker' } };
+    workspaceStore.getWorkspaceByIdCached.mockResolvedValue(ws);
+    workspaceStore.getWorkspacesCached.mockResolvedValue({ workspaces: [ws] });
+    const { manager, entry, at, spy } = await unknownWait({ count: null });
+    const keeper = (manager as unknown as { runOrchestratorKeeper: () => Promise<void> }).runOrchestratorKeeper.bind(manager);
+    const beats = () => manager.getOrchestrationNudges('ws-1').filter((n) => n.kind === 'heartbeat');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // WAITING is busy: the keeper types no heartbeat, however long it lasts.
+      for (const minutes of [1, 12, 14]) {
+        vi.setSystemTime(at + minutes * MIN);
+        await keeper();
+      }
+      expect(beats()).toEqual([]);
+
+      vi.setSystemTime(at + 15 * MIN);
+      await runTimers(manager, at + 15 * MIN);
+      expect(entry.cliState).toBe('ready-for-review');
+      await keeper();
+      vi.setSystemTime(at + 26 * MIN);
+      await keeper();
+      expect(beats()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      spy.mockRestore();
+    }
+  });
+
+  it('lets an end line that comes during the wait win: no re-read and no fallback act on its stop (#215 r1)', async () => {
+    const { manager, paste, entry, at, spy, reads } = await unknownWait({ count: null });
+    try {
+      await writeLines('claude/uw.jsonl', [claudeEnd('All set.'), claudeEnd('Merged.\n\nDONE: shipped')]);
+      manager.updateTabFromHook('tmux-worker', 'prompt-submit');
+      manager.updateTabFromHook('tmux-worker', 'stop');
+      await waitFor(() => expect(entry.turnEnd?.kind).toBe('turn-marker'));
+      await settle();
+      expect(entry.turnEnd).toMatchObject({ marker: ['DONE: shipped'] });
+      const after = reads.count;
+      await runTimers(manager, at + 15 * MIN);
+      await runTimers(manager, at + 60 * MIN);
+      expect(reads.count).toBe(after);
+      expect(entry.turnEnd).toMatchObject({ kind: 'turn-marker', marker: ['DONE: shipped'] });
+      expect(paste.mock.calls.filter(([, message]) => (message as string).includes('idle without an end line'))).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('logs a refused ledger once per tab and transcript, with its reason (#215 r1 (3))', async () => {
+    const refusals = () => logs.info.mock.calls.filter(([, message]) => message === 'background task ledger could not be read: the count is unknown');
+    const { manager, entry, at, spy } = await unknownWait({ count: null });
+    try {
+      await runTimers(manager, at + MIN);
+      await runTimers(manager, at + 3 * MIN);
+      expect(refusals()).toEqual([[expect.objectContaining({ tabId: 'worker', handle: entry.jsonlPath, reason: 'EACCES' }), expect.any(String)]]);
+      // Another transcript of the same tab is logged once more.
+      entry.jsonlPath = await writeLines('claude/uw2.jsonl', [claudeEnd('All set.')]);
+      await runTimers(manager, at + 5 * MIN);
+      await runTimers(manager, at + 7 * MIN);
+      expect(refusals()).toHaveLength(2);
+      expect(refusals()[1][0]).toMatchObject({ handle: entry.jsonlPath });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a codex stop, whose provider counts no background work, stays ready-for-review', async () => {
