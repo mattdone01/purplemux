@@ -73,7 +73,7 @@ describe('SessionStart source (L30)', () => {
 describe('a compaction is not a turn end (L30)', () => {
   const tab = (id: string): ITab => ({ id, name: id, order: 0, sessionName: `tmux-${id}`, panelType: 'claude-code' });
 
-  const setup = async () => {
+  const setup = async (over: Partial<ITabStatusEntry> = {}) => {
     const ws = { id: 'ws-1', name: 'ws', directories: ['/tmp'], orchestration: { enabled: true, orchestratorTabId: 'tab-o' } };
     workspaceStore.getWorkspaceByIdCached.mockResolvedValue(ws);
     workspaceStore.getWorkspacesCached.mockResolvedValue({ workspaces: [ws] });
@@ -91,6 +91,7 @@ describe('a compaction is not a turn end (L30)', () => {
     const entry: ITabStatusEntry = {
       cliState: 'busy', workspaceId: 'ws-1', tabName: 'w', tmuxSession: 'tmux-tab-w', panelType: 'claude-code', agentProviderId: 'claude',
       lastEvent: { name: 'prompt-submit', at: Date.now(), seq: 1 }, eventSeq: 1,
+      ...over,
     };
     manager.registerTab('tab-w', entry);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
@@ -113,6 +114,67 @@ describe('a compaction is not a turn end (L30)', () => {
     expect(entry.compactingSince).toBeNull();
     expect(entry.lastEvent).toMatchObject({ name: 'prompt-submit', seq: 1 });
     expect(paste).not.toHaveBeenCalled();
+  });
+
+  // later_idle_compaction_wait (PMUX-STUCK-BUSY, 5 Dec): a seat ends its turn to wait on its own armed watch; about
+  // 55 min later Claude compacts the idle context. The compaction must not end the wait: the tab stays deliverable,
+  // and the reconcile never logs a false "busy reconciled" for it.
+  describe('an idle compaction of a tab that waits on its own stop', () => {
+    const HOUR = 3_600_000;
+    const stoppedAt = () => Date.now() - 55 * 60_000;
+    const waiting = (at: number, host?: string): Partial<ITabStatusEntry> => ({
+      lastEvent: { name: 'stop', at, seq: 2 }, eventSeq: 2, turnEnd: { kind: 'waiting', at, seq: 2 }, ...(host ? { host } : {}),
+    });
+    type TReconcile = { reconcileIdlePrompt: (tabId: string, entry: ITabStatusEntry, now: number) => Promise<{ outcome: string }> };
+
+    it.each([['a local tab', undefined], ['a remote tab', 'ai-lan']])('%s keeps its WAITING record, stays deliverable, and is never reconciled', async (_name, host) => {
+      const at = stoppedAt();
+      const { manager, entry, paste, settle } = await setup(waiting(at, host));
+      expect(manager.isWaitingAtPrompt('tab-w')).toBe(true);
+      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'pre-compact' });
+      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+      await settle();
+      expect(entry.cliState).toBe('busy');
+      expect(entry.turnEnd).toEqual({ kind: 'waiting', at, seq: 2 });
+      expect(entry.lastEvent).toMatchObject({ name: 'stop', seq: 2 });
+      expect(entry.compactingSince).toBeNull();
+      expect(manager.isWaitingAtPrompt('tab-w')).toBe(true);
+      expect(manager.isAtPrompt('tab-w')).toBe(true);
+      // the reconcile skips it at any age: no synthetic stop, no "busy reconciled"
+      const reconcile = await (manager as unknown as TReconcile).reconcileIdlePrompt('tab-w', entry, Date.now() + HOUR);
+      expect(reconcile).toEqual({ outcome: 'skipped' });
+      expect(entry.lastEvent).toMatchObject({ name: 'stop', seq: 2 });
+      expect(paste).not.toHaveBeenCalled();
+    });
+
+    it('the inbox\'s state gate takes it after the compaction, as before it', async () => {
+      const { manager, entry } = await setup(waiting(stoppedAt()));
+      const { checkComposerReady } = await import('@/lib/composer-readiness');
+      const gate = () => checkComposerReady({
+        panelType: 'claude-code', status: entry, capture: async () => null, waitingAtPrompt: manager.isWaitingAtPrompt('tab-w'),
+      });
+      const before = await gate();
+      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+      const after = await gate();
+      expect(after).toEqual(before);
+      expect(after).not.toEqual({ ok: false, reason: 'composer-not-ready:busy' });
+    });
+
+    it('a WAITING record of an older stop is no wait: the compaction records compacting, as in a turn', async () => {
+      const at = stoppedAt();
+      const { manager, entry } = await setup({ lastEvent: { name: 'prompt-submit', at, seq: 3 }, eventSeq: 3, turnEnd: { kind: 'waiting', at, seq: 2 } });
+      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+      expect(entry.turnEnd).toMatchObject({ kind: 'compacting', seq: 3 });
+      expect(manager.isWaitingAtPrompt('tab-w')).toBe(false);
+    });
+
+    it('a truly busy tab is unchanged: a compaction in its turn records compacting and it is not at its prompt', async () => {
+      const { manager, entry } = await setup();
+      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+      expect(entry.turnEnd).toMatchObject({ kind: 'compacting', seq: 1 });
+      expect(manager.isWaitingAtPrompt('tab-w')).toBe(false);
+      expect(manager.isAtPrompt('tab-w')).toBe(false);
+    });
   });
 
   it.each([

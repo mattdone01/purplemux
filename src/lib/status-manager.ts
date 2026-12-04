@@ -472,6 +472,14 @@ export const orphanSweepDetail = (hosts: readonly IOrphanHostEntries[], workspac
   return `${parts.join(' | ')}. List: purplemux tab orphans [--host H]. Reap the first two kinds only: purplemux tab orphans --reap`;
 };
 
+/**
+ * The tab ended its turn to wait on its own work (an armed watch, a live job, open background work): its newest state
+ * event is a stop, and the WAITING record belongs to that stop. Such a tab is busy, takes inbox messages, and is never
+ * reconciled.
+ */
+const waitingOnStop = (entry: Pick<ITabStatusEntry, 'turnEnd' | 'lastEvent'>): boolean =>
+  entry.turnEnd?.kind === 'waiting' && entry.lastEvent?.name === 'stop' && entry.turnEnd.seq === entry.lastEvent.seq;
+
 export class StatusManager {
   private tabs = new Map<string, ITabStatusEntry>();
   private orchestrationPendingLaunches = new Set<string>();
@@ -1963,9 +1971,8 @@ export class StatusManager {
   isWaitingAtPrompt(tabId: string): boolean {
     const entry = this.tabs.get(tabId);
     if (!entry || entry.cliState !== 'busy') return false;
-    const turnEnd = entry.turnEnd;
     const stop = entry.lastEvent;
-    if (turnEnd?.kind !== 'waiting' || stop?.name !== 'stop' || turnEnd.seq !== stop.seq) return false;
+    if (!stop || !waitingOnStop(entry)) return false;
     return (entry.lastResumeOrStartedAt ?? 0) < stop.at;
   }
 
@@ -3040,8 +3047,7 @@ export class StatusManager {
    */
   private async reconcileIdlePrompt(tabId: string, entry: ITabStatusEntry, now: number): Promise<{ outcome: 'reconciled' | 'pending' | 'not-idle' | 'skipped'; stalled?: boolean }> {
     if (entry.panelType !== 'claude-code' || entry.cliState !== 'busy' || !entry.lastEvent) return { outcome: 'skipped' };
-    const waitingOnStop = entry.turnEnd?.kind === 'waiting' && entry.lastEvent.name === 'stop' && entry.turnEnd.seq === entry.lastEvent.seq;
-    if (waitingOnStop) return { outcome: 'skipped' };
+    if (waitingOnStop(entry)) return { outcome: 'skipped' };
     const readAt = this.idleReconcileReadAt.get(tabId);
     if (readAt !== undefined && now - readAt < IDLE_RECONCILE_GAP_MS) return { outcome: 'skipped' };
     const stalled = await this.looksStalled(tabId, entry, now);
@@ -3069,7 +3075,11 @@ export class StatusManager {
     this.idleReconcileScreen.delete(tabId);
     this.idleReconcileReadAt.set(tabId, now);
     if (first.screen !== screen) return { outcome: 'not-idle', stalled };
-    hookLog.info({ tabId, host: entry.host ?? null, lastEvent: entry.lastEvent.name, lastEventAt: entry.lastEvent.at, busySince: entry.busySince ?? null },
+    // turnEnd: the record the tab held, so a reader can tell a lost turn end from a wait the tab lost another way.
+    hookLog.info({
+      tabId, host: entry.host ?? null, lastEvent: entry.lastEvent.name, lastEventAt: entry.lastEvent.at, busySince: entry.busySince ?? null,
+      turnEnd: entry.turnEnd?.kind ?? null, turnEndAt: entry.turnEnd?.at ?? null,
+    },
       'busy reconciled: the transcript is quiet and the pane shows an idle prompt; a synthetic stop classifies the lost turn end (PMUX-STUCK-BUSY)');
     this.updateTabFromHook(entry.tmuxSession, 'stop');
     return { outcome: 'reconciled', stalled };
@@ -4613,8 +4623,13 @@ export class StatusManager {
       // No state change, no nudge, no relaunch stamp: the turn goes on.
       this.raiseHookFloor(tabId, now);
       this.noteWorkSign(tabId, now);
-      entry.turnEnd = { kind: 'compacting', at: now, seq: entry.lastEvent?.seq };
-      hookLog.debug({ tabId, source, cliState: entry.cliState }, 'compaction session-start: turn continues');
+      // An idle compaction of a tab that waits on its own stop keeps the wait (later_idle_compaction_wait): Claude
+      // compacts at its prompt about 55 min after the stop and starts no turn, so the tab stays deliverable and the
+      // reconcile keeps skipping it. Before this, the compacting record ended the wait, the inbox refused the tab, and
+      // the reconcile logged a false "busy reconciled". A compaction in the middle of a turn records `compacting` (L30).
+      const keptWait = waitingOnStop(entry);
+      if (!keptWait) entry.turnEnd = { kind: 'compacting', at: now, seq: entry.lastEvent?.seq };
+      hookLog.debug({ tabId, source, cliState: entry.cliState, keptWait }, keptWait ? 'idle compaction session-start: the wait goes on' : 'compaction session-start: turn continues');
       this.setCompacting(tabId, entry, null);
       if (replayedAt === undefined) reportMissionReceiverEvent({ kind: 'compact', workspaceId: entry.workspaceId, tabId, at: now });
       this.broadcastUpdate(tabId, entry);
