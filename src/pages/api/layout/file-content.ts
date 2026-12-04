@@ -204,9 +204,8 @@ const worktreeRoot = async (cwd: string): Promise<TWorktreeRoot> => {
   // git prints one absolute, normal path; anything else is not an answer, and never a root.
   if (!isAbsolute(top) || top.includes('\0') || top.includes('\n') || normalize(top) !== top) return { failure: failed('git-failed') };
   try {
-    // git prints the top's real path; the home is compared as named and as its real path, so a linked home is still wide.
-    const home = agentHome();
-    const wide = top === sep || top === home || top === await agentSide().files.realpath(home);
+    // git prints the top's real path, so the home is compared by its real path: a home named through a link is still wide.
+    const wide = top === sep || top === await agentSide().files.realpath(agentHome());
     return wide ? { top, root: await agentSide().files.realpath(cwd), wide } : { top, root: top, wide };
   } catch (error) {
     return { failure: worktreeFailure(error) };
