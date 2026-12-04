@@ -44,12 +44,29 @@ const COLS = 20;
 const ROWS = 6;
 const BOX = { left: 0, top: 0, width: 200, height: 120 };
 
-/** An xterm.js buffer that shows [rows] (ASCII only), at viewport 0. */
-const bufferOf = (rows: string[]) => ({
+/**
+ * An xterm.js buffer that shows [rows] (ASCII only), at viewport 0, in default colours. A cell whose
+ * column is in [concealed] is concealed (SGR 8); a cell whose column is in [boldRedOnRed] is bold, palette red on
+ * palette red.
+ */
+const P16 = 0x1000000;
+const bufferOf = (rows: string[], concealed: number[] = [], boldRedOnRed: number[] = []) => ({
   viewportY: 0,
   getLine: (y: number) => {
     const text = rows[y] ?? '';
-    return { getCell: (x: number) => ({ getChars: () => text[x] ?? '', getWidth: () => 1 }) };
+    return {
+      getCell: (x: number) => ({
+        getChars: () => text[x] ?? '',
+        getWidth: () => 1,
+        isInvisible: () => (concealed.includes(x) ? 1 : 0),
+        isInverse: () => 0,
+        isBold: () => (boldRedOnRed.includes(x) ? 1 : 0),
+        getFgColorMode: () => (boldRedOnRed.includes(x) ? P16 : 0),
+        getFgColor: () => (boldRedOnRed.includes(x) ? 1 : -1),
+        getBgColorMode: () => (boldRedOnRed.includes(x) ? P16 : 0),
+        getBgColor: () => (boldRedOnRed.includes(x) ? 1 : -1),
+      }),
+    };
   },
 });
 
@@ -61,6 +78,7 @@ const fakeTerminal = (mouseTrackingMode = 'drag') => {
     cols: COLS,
     rows: ROWS,
     buffer: { active: bufferOf(['hello world foo bar']) },
+    options: { theme: { foreground: '#e0e0e0', background: '#101010' } },
     parser: {
       registerOscHandler: (code: number, handler: (data: string) => boolean | Promise<boolean>) => {
         expect(code).toBe(52);
@@ -249,6 +267,31 @@ describe('copy verifies the selection: the server text must be the text shown be
     answer('other');
     await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
     expect(ctx.events).toEqual(['arm', 'refused:char']);
+  });
+
+  it('a drag over concealed text copies nothing, with one refusal', async () => {
+    // The drag covers columns 0-4, "hello"; "el" is concealed, so the user saw "h  lo".
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [1, 2]);
+    drag(ctx);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
+  });
+
+  it('reads the bold-colour option as xterm.js does: unset means bold red on red is drawn bright, and copies', async () => {
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [], [1, 2]);
+    drag(ctx);
+    await vi.waitFor(() => expect(ctx.events).toEqual(['arm', 'copied']));
+  });
+
+  it('with the bold-colour option off, bold red on red is drawn red on red: nothing is copied, one refusal', async () => {
+    const ctx = setup({ selection: async () => 'hello' });
+    (ctx.terminal.options as { drawBoldTextInBrightColors?: boolean }).drawBoldTextInBrightColors = false;
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [], [1, 2]);
+    drag(ctx);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
   });
 
   it('with no rendered screen to measure, nothing is copied', () => {

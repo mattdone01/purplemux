@@ -1,5 +1,5 @@
 import { ClipboardAddon } from '@xterm/addon-clipboard';
-import type { ITerminalAddon } from '@xterm/xterm';
+import type { ITerminalAddon, ITheme } from '@xterm/xterm';
 import { copyPendingText } from '@/lib/clipboard';
 import { createProgramClipboardProvider, type IProgramClipboardDeps } from '@/lib/terminal-clipboard-policy';
 import { endsDrag, startsTmuxSelection, type IPointerPoint } from '@/lib/terminal-drag-copy';
@@ -21,7 +21,8 @@ import {
  * - Copy-on-select: tmux keeps a mouse selection in a pmuxsel buffer (src/config/tmux.conf). The
  *   copy starts inside the mouse-up that ended the drag, so the write follows the user's gesture.
  * - Copy verifies the selection: the server's text is copied only if it is the text of the rows
- *   shown between the press cell and the release cell (src/lib/terminal-selection-verify.ts).
+ *   shown between the press cell and the release cell (src/lib/terminal-selection-verify.ts), and
+ *   every character of it was visible, in the theme the terminal draws with.
  *   Otherwise nothing is copied, and onCopyRefused gets what the check measured.
  *
  * `use-terminal.ts` calls this once per terminal and holds no clipboard write of its own.
@@ -34,6 +35,7 @@ export interface IClipboardTerminal {
   readonly cols: number;
   readonly rows: number;
   readonly buffer: { readonly active: IBufferLike };
+  readonly options: { readonly theme?: ITheme; readonly drawBoldTextInBrightColors?: boolean };
 }
 
 /** The mouse fields a press or a release needs. */
@@ -91,7 +93,11 @@ export const attachTerminalClipboard = (terminal: IClipboardTerminal, deps: ITer
     // No cells, no check: nothing is copied.
     if (!start.cell || !release) return;
     // The rows as shown now, before tmux ends its copy mode and draws the pane again.
-    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows);
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, {
+      theme: terminal.options.theme ?? {},
+      // xterm.js's default is on.
+      drawBoldTextInBrightColors: terminal.options.drawBoldTextInBrightColors ?? true,
+    });
     const text = checkedSelectionText(request(), screen, start.cell, release, deps.onCopyRefused);
     // No await before this call: the clipboard write must start inside the mouse-up.
     void copyPendingText(text).then((ok) => {
