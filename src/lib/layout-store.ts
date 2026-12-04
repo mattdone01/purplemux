@@ -3,7 +3,7 @@ import { withOrchestrationMappingRead, withOrchestrationMappingWrite } from '@/l
 import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { assertLocalSessionsKnown, assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
+import { assertLocalSessionsKnown, assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, sessionPresence, workspaceSessionName } from '@/lib/tmux';
 import { broadcastSync } from '@/lib/sync-server';
 import { isAgentPanelType as isAgentPanel, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { recordSessionTab } from '@/lib/spend/session-tabs-store';
@@ -33,6 +33,7 @@ import type { IReapResult } from '@/lib/tab-reaper';
 import { segment } from '@/lib/confine';
 import { agentHome, serverHome } from '@/lib/homes';
 import { removeAgentWorkspaceFiles } from '@/lib/agent-workspace-files';
+import { withSessionCreateGate } from '@/lib/session-create-gate';
 
 const log = createLogger('layout');
 
@@ -251,9 +252,15 @@ export const crossCheckLayout = async (
       if (tab.host) continue;
       if (!tmuxSet.has(tab.sessionName) && isAgentPanelType(tab.panelType)) {
         const cwd = tab.cwd || defaultCwd;
-        log.debug(`crossCheck: agent tab session recreated: ${tab.sessionName} (cwd: ${cwd})`);
-        await createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id });
-        changed = true;
+        // The list is a snapshot: under the session's create gate the presence is read again, so a boot resume or a
+        // revive that made the session since is not followed by a second create (later_resume_revive_race).
+        const created = await withSessionCreateGate(tab.sessionName, async () => {
+          if ((await sessionPresence(tab.sessionName)) !== 'absent') return false;
+          log.debug(`crossCheck: agent tab session recreated: ${tab.sessionName} (cwd: ${cwd})`);
+          await createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id });
+          return true;
+        });
+        if (created) changed = true;
       }
     }
   }
@@ -628,16 +635,23 @@ export const restartTabSessionUnguarded = async (wsId: string, paneId: string, t
     if (tab.host) registerSessionHost(tab.sessionName, tab.host);
     // A remote host or an agent side that does not answer is no proof the session is gone: never recreate over it (B2,
     // S5d r1 gate). The throw (RemoteHostError) reaches the caller before any create.
-    const exists = await hasSessionOrUnreachable(tab.sessionName);
-    if (exists) return { found: true, cwdLost: false };
+    // The presence read and the create run under the session's create gate: a boot resume or the boot reconcile that
+    // reads the same session as absent waits, then reads the session this revive made (later_resume_revive_race).
+    const revived = await withSessionCreateGate(tab.sessionName, async () => {
+      const exists = await hasSessionOrUnreachable(tab.sessionName);
+      if (exists) return null;
 
-    // A remote cwd is checked by the remote tmux, which starts a missing one in HOME (ADR-0022 §8).
-    const effectiveCwd = tab.host ? tab.cwd : await resolveExistingDir(tab.cwd);
+      // A remote cwd is checked by the remote tmux, which starts a missing one in HOME (ADR-0022 §8).
+      const cwd = tab.host ? tab.cwd : await resolveExistingDir(tab.cwd);
 
-    // A revival: a named cwd the host lost starts in HOME (logged), never a refusal (review r4).
-    const created = await (tab.trustCwd
-      ? createSession(tab.sessionName, 80, 24, effectiveCwd, { workspaceId: wsId, tabId: tab.id }, { trustCwd: tab.trustCwd, revival: true })
-      : createSession(tab.sessionName, 80, 24, effectiveCwd, { workspaceId: wsId, tabId: tab.id }));
+      // A revival: a named cwd the host lost starts in HOME (logged), never a refusal (review r4).
+      const made = await (tab.trustCwd
+        ? createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id }, { trustCwd: tab.trustCwd, revival: true })
+        : createSession(tab.sessionName, 80, 24, cwd, { workspaceId: wsId, tabId: tab.id }));
+      return { effectiveCwd: cwd, created: made };
+    });
+    if (!revived) return { found: true, cwdLost: false };
+    const { effectiveCwd, created } = revived;
     // A remote tab's cwd is lost when its host started the pane in HOME (ADR-0052): the session stays, and no agent
     // session is resumed there, as for a local tab whose cwd is gone. Its recorded cwd stays: this host cannot name
     // the directory the remote pane is in.

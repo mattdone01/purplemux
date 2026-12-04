@@ -10,6 +10,7 @@ import { agentSide } from '@/lib/agent-side';
 import { confirmCodexLaunch, launchAgentInTab } from '@/lib/agent-launch';
 import { withAgentDispatchThen } from '@/lib/agent-dispatch-policy';
 import { isSessionRestarting } from '@/lib/tab-lifecycle';
+import { withSessionCreateGate } from '@/lib/session-create-gate';
 import { agentLaunchConfigFromOptions, agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import type { IAgentLaunchOptions, ITab } from '@/types/terminal';
 
@@ -166,6 +167,19 @@ const g = globalThis as unknown as {
  */
 const claims = (): Set<string> => (g.__ptAutoResumeClaims ??= new Set());
 
+/**
+ * The target's presence and, when tmux says it is absent, its create: under the session's create gate, so the revive
+ * route or the boot reconcile never creates it a second time (later_resume_revive_race).
+ */
+const presenceThenCreate = (target: IAutoResumeTarget) => withSessionCreateGate(target.tmuxSession, async () => {
+  const presence = await sessionPresence(target.tmuxSession);
+  if (presence === 'absent') {
+    log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
+    await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
+  }
+  return presence;
+});
+
 /** Resumes `targets`; returns those whose session presence was unknown (no create, no keys) for a later pass. */
 export const executeAutoResume = async (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> =>
   withOrchestrationMappingsRead(targets.map((target) => target.workspaceId), () => executeAutoResumeLocked(targets));
@@ -181,7 +195,7 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IA
     const ready: IAutoResumeTarget[] = [];
     const unknown: IAutoResumeTarget[] = [];
     for (const target of mine) {
-      const presence = await sessionPresence(target.tmuxSession);
+      const presence = await presenceThenCreate(target);
       // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
       // resume keys into a pane this pass cannot see (S5d r1 gate).
       if (presence === 'unknown') {
@@ -189,11 +203,7 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IA
         unknown.push(target);
         continue;
       }
-      if (presence === 'absent') {
-        log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
-        await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
-        hasNewSession = true;
-      }
+      if (presence === 'absent') hasNewSession = true;
       ready.push(target);
     }
     // A target this pass settles leaves the retry chain: only one still unknown waits there.
@@ -314,12 +324,9 @@ const resumeOneLocked = ({ target, tab }: IAutoResumeEntry, releaseClaim: () => 
   withAgentDispatchThen(target.workspaceId, tab, async (): Promise<{ outcome: TRetryOutcome; confirm?: string }> => {
     // An open restart kills and revives this session, then launches its agent: no create and no resume line here.
     if (isSessionRestarting(target.tmuxSession)) return { outcome: 'restarting' };
-    const presence = await sessionPresence(target.tmuxSession);
+    const presence = await presenceThenCreate(target);
     if (presence === 'unknown') return { outcome: 'unknown' };
-    if (presence === 'absent') {
-      await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
-      await sleep(SHELL_READY_DELAY_MS);
-    }
+    if (presence === 'absent') await sleep(SHELL_READY_DELAY_MS);
     const sent = await sendResumeKeys(target, true);
     return { outcome: 'done', ...(sent.confirm ? { confirm: sent.confirm } : {}) };
   }, async ({ outcome, confirm }) => {
