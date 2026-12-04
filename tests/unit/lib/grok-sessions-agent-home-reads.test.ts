@@ -559,6 +559,27 @@ describe('the grok session watch', () => {
         watcher.stop();
       });
 
+      it('an ask during a running lookup of the same session keeps that lookup: its answer is reported', async () => {
+        const { watcher, infos } = await seededWith(SESSION);
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        // The first poll finds the process; the store reads of the next one wait for the release.
+        await polls(1);
+        const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const holds = (['list', 'stat', 'read'] as const).map((op) => {
+          const real = (files[op] as (...args: unknown[]) => Promise<unknown>).bind(files);
+          return vi.spyOn(files, op).mockImplementation((async (...args: unknown[]) => { await held; return real(...args); }) as never);
+        });
+        vi.advanceTimersToNextTimer();
+        await vi.waitFor(() => expect(holds.some((spy) => spy.mock.calls.length > 0)).toBe(true));
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        release();
+        await settle();
+        expect(infos).toEqual([expect.objectContaining({ sessionId: SESSION, jsonlPath: transcript(unscopedHome()) })]);
+        watcher.stop();
+      });
+
       it('another session than the one the watch shows is not looked up', async () => {
         const { watcher, infos } = await seededWith(NEXT);
         watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
