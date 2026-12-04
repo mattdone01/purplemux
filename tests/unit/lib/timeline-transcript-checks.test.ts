@@ -921,7 +921,8 @@ describe('a connect whose transcript lookup failed asks the session watch to loo
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
-    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    // Only the init: the cleared client is in the state that a connect which read gives, with no wait message on top.
+    expect(ws.sent).toEqual([expect.objectContaining({ type: 'timeline:init', sessionId, entries: [] })]);
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
