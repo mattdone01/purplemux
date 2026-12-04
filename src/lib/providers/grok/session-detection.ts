@@ -21,6 +21,7 @@ import {
   getProcessCwd,
   isProcessRunning,
 } from '@/lib/process-utils';
+import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
 
 const PID_POLL_INTERVAL = 10_000;
 
@@ -83,16 +84,15 @@ const toSessionInfo = (
   cwd: ref?.cwd ?? found.cwd,
 });
 
+export const grokRunState = async (
+  panePid: number,
+  preloadedChildPids?: number[],
+): Promise<TAgentRunState> => agentRunState(await collectDescendants(panePid, preloadedChildPids), matchesGrokArgs);
+
 export const isGrokRunning = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<boolean> => {
-  for (const pid of await collectDescendants(panePid, preloadedChildPids)) {
-    const args = await getProcessArgs(pid);
-    if (args && matchesGrokArgs(args)) return true;
-  }
-  return false;
-};
+): Promise<boolean> => await grokRunState(panePid, preloadedChildPids) === 'running';
 
 /**
  * The grok home a pane's agent runs under. `workspaceEnv` sets `GROK_HOME` to

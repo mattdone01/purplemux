@@ -96,6 +96,16 @@ afterEach(async () => {
 });
 
 describe('the claude session detection (providers/claude/session-detection)', () => {
+  it('a pane whose process arguments cannot be read is unknown with no pid file, and not running when that process is gone', async () => {
+    await fs.mkdir(sessionsDir(), { recursive: true });
+    proc.children = [101, 102];
+    proc.args.set(101, 'claude');
+    proc.args.set(102, null);
+    expect((await detect()).status).toBe('unknown');
+    proc.state = 'gone';
+    expect((await detect()).status).toBe('not-running');
+  });
+
   it('finds the running session through the agent side: its pid file, and its transcript', async () => {
     await runningSession();
     const files = await sideFiles();

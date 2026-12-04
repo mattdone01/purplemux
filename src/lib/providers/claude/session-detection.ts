@@ -14,6 +14,7 @@ import {
   isProcessRunning,
   processState,
 } from '@/lib/process-utils';
+import { agentRunState, type TAgentRunState } from '@/lib/agent-run-state';
 import { agentHome } from '@/lib/homes';
 import { agentDirEntries, agentFileSource, agentStat, transcriptPresence } from '@/lib/path-validation';
 import { readTranscript, transcriptText } from '@/lib/transcript-source';
@@ -67,11 +68,19 @@ export const toClaudeProjectName = (dirPath: string): string => {
   return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${hash}`;
 };
 
+/**
+ * S5b2-2d: a read the agent side cannot make. The session state it would decide is unknown, never not running, and
+ * nothing is removed on its account.
+ */
+const UNREADABLE = 'unreadable' as const;
+
 const getClaudeSessionFromArgs = async (
   childPids: number[],
-): Promise<{ pid: number; sessionId: string; cwd: string | null } | null> => {
+): Promise<{ pid: number; sessionId: string; cwd: string | null } | null | typeof UNREADABLE> => {
+  let unreadable = false;
   for (const pid of childPids) {
     const args = await getProcessArgs(pid);
+    if (args === null && await processState(pid) !== 'gone') unreadable = true;
     if (!args) continue;
     const match = args.match(/claude\s+--resume\s+([0-9a-f-]{36})/);
     if (match) {
@@ -79,14 +88,8 @@ const getClaudeSessionFromArgs = async (
       return { pid, sessionId: match[1], cwd };
     }
   }
-  return null;
+  return unreadable ? UNREADABLE : null;
 };
-
-/**
- * S5b2-2d: a read the agent side cannot make. The session state it would decide is unknown, never not running, and
- * nothing is removed on its account.
- */
-const UNREADABLE = 'unreadable' as const;
 
 const UNKNOWN_SESSION: ISessionInfo = { status: 'unknown', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
 
@@ -140,14 +143,11 @@ const isClaudeInstalled = async (): Promise<boolean | typeof UNREADABLE> => {
   }
 };
 
-export const isClaudeRunning = async (panePid: number, preloadedChildPids?: number[]): Promise<boolean> => {
-  const childPids = preloadedChildPids ?? await getChildPids(panePid);
-  for (const pid of childPids) {
-    const args = await getProcessArgs(pid);
-    if (args?.includes('claude')) return true;
-  }
-  return false;
-};
+export const claudeRunState = async (panePid: number, preloadedChildPids?: number[]): Promise<TAgentRunState> =>
+  agentRunState(preloadedChildPids ?? await getChildPids(panePid), (args) => args.includes('claude'));
+
+export const isClaudeRunning = async (panePid: number, preloadedChildPids?: number[]): Promise<boolean> =>
+  await claudeRunState(panePid, preloadedChildPids) === 'running';
 
 /**
  * The session of one claude-home whose pid file names a process of the pane. UNREADABLE when none was found but a
@@ -253,6 +253,7 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
   }
 
   const fromArgs = await getClaudeSessionFromArgs(allPids);
+  if (fromArgs === UNREADABLE) return UNKNOWN_SESSION;
   if (fromArgs?.cwd) {
     const projectName = toClaudeProjectName(fromArgs.cwd);
     let jsonlPath: string | null = null;

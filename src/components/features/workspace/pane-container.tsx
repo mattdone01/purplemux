@@ -59,7 +59,7 @@ import {
   type IAgentCheckResponse,
   type TAgentPanelType,
 } from '@/lib/agent-check';
-import { checkBeforeAgentSwitch } from '@/lib/agent-switch-check';
+import { isRestartFor, runAgentModeSwitch, type IPendingAgentRestart } from '@/lib/agent-switch-check';
 import { isReadFailedBody, READ_FAILURE_LABEL_KEYS } from '@/lib/timeline-read-failure';
 
 
@@ -275,7 +275,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const addPendingMessageRef = useRef<((text: string, options?: { autoHide?: boolean; attachmentPlaceholder?: boolean }) => string) | undefined>(undefined);
   const removePendingMessageRef = useRef<((id: string) => void) | undefined>(undefined);
   const attachFilesRef = useRef<((files: File[]) => Promise<boolean> | void) | undefined>(undefined);
-  const pendingLegacyRestartRef = useRef<string | null>(null);
+  const pendingLegacyRestartRef = useRef<IPendingAgentRestart | null>(null);
   const pendingCodexRestartsRef = useRef<Map<string, ICodexBrowserLaunchIntent>>(new Map());
   const submitPendingCodexLaunchRef = useRef<(tabId: string, sessionName: string) => void>(() => {});
   const lastTitleRef = useRef('');
@@ -319,6 +319,13 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
 
   const agentModeShownTabsRef = useRef<Set<string>>(new Set());
   const [agentModePrompt, setAgentModePrompt] = useState<IAgentModePrompt | null>(null);
+  const agentModePromptRef = useRef<IAgentModePrompt | null>(null);
+  const agentSwitchesRef = useRef(new Set<string>());
+  const [switchingTabIds, setSwitchingTabIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  useEffect(() => {
+    agentModePromptRef.current = agentModePrompt;
+  }, [agentModePrompt]);
 
   const handleAgentCheckResult = useCallback((tabId: string, data: IAgentCheckResponse) => {
     // A check the server could not finish names no state (S5b2-2d): the prompt stays as it is.
@@ -473,10 +480,10 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
       const process = parseCurrentCommand(title);
       useTabMetadataStore.getState().setTitle(tabId, formatted);
       useTabStore.getState().setCurrentProcess(tabId, process);
-      if (isShellProcess(title) && pendingLegacyRestartRef.current) {
-        const cmd = pendingLegacyRestartRef.current;
+      const restart = pendingLegacyRestartRef.current;
+      if (isShellProcess(title) && isRestartFor(restart, tabId, activeTab.sessionName)) {
         pendingLegacyRestartRef.current = null;
-        wsActionsRef.current.sendStdin(`${cmd}\r`);
+        wsActionsRef.current.sendStdin(`${restart.command}\r`);
       }
       if (isShellProcess(title)) submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName);
       const tab = tabsRef.current.find((t) => t.id === tabId);
@@ -895,9 +902,11 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
 
   const handleRestartClaudeSession = useCallback(async () => {
     if (status !== 'connected' || !activeTabId) return;
+    const sessionName = connectedSessionRef.current;
+    if (!sessionName) return;
     if (!await ensureAgentInstalled('claude')) return;
     try {
-      pendingLegacyRestartRef.current = await buildClaudeCommand(null);
+      pendingLegacyRestartRef.current = { tabId: activeTabId, sessionName, command: await buildClaudeCommand(null) };
     } catch {
       toast.error(t('resumeFailed'));
       return;
@@ -1072,52 +1081,49 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   }, [activeTabId, ensureAgentInstalled, handleNewClaudeSession, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId]);
 
   const switchToAgentModeRef = useRef<(prompt: IAgentModePrompt) => Promise<void>>(async () => {});
-  const switchToAgentMode = useCallback(async (prompt: IAgentModePrompt) => {
-    if (!activeTabId || prompt.tabId !== activeTabId) return;
-    // S5b2-2d (#188 r1 (1)): the switch restarts the agent, so it asks once more what runs in the pane. A check that
-    // could not read the session refuses the restart: the prompt stays, and the reason comes with Retry.
-    if (status === 'connected') {
-      const sessionName = activeTab?.sessionName;
-      if (!sessionName) return;
-      const check = await checkBeforeAgentSwitch(sessionName);
-      if (activeTabIdRef.current !== prompt.tabId) return;
-      if (check.kind === 'refused') {
-        toast.error(t('agentSwitchReadFailed'), {
-          description: tl(READ_FAILURE_LABEL_KEYS[check.reason]),
-          action: { label: t('retryAction'), onClick: () => void switchToAgentModeRef.current(prompt) },
-        });
-        return;
-      }
-    }
-    setAgentModePrompt(null);
-    handleSwitchPanelType(prompt.panelType);
-    if (status !== 'connected') return;
-
-    const resumeSessionId = prompt.resumable ? prompt.sessionId : null;
-
-    if (prompt.panelType === 'codex-cli') {
-      if (!await ensureAgentInstalled('codex')) return;
+  // S5b2-2d (#188 r1 (1), r2): the order and the guards of the switch are in `runAgentModeSwitch`, for both panels.
+  const switchToAgentMode = useCallback((prompt: IAgentModePrompt) => runAgentModeSwitch(prompt, {
+    connected: status === 'connected',
+    inFlight: agentSwitchesRef.current,
+    onInFlightChange: setSwitchingTabIds,
+    pane: () => {
+      const tabId = activeTabIdRef.current;
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
+    },
+    isPromptOpen: () => agentModePromptRef.current?.tabId === prompt.tabId,
+    closePrompt: () => setAgentModePrompt(null),
+    changePanel: handleSwitchPanelType,
+    showRefusal: (reason) => toast.error(t('agentSwitchReadFailed'), {
+      description: tl(READ_FAILURE_LABEL_KEYS[reason]),
+      action: { label: t('retryAction'), onClick: () => void switchToAgentModeRef.current(prompt) },
+    }),
+    ensureInstalled: ensureAgentInstalled,
+    launchCodex: async (resumeSessionId) => {
       try {
         const intent = await prepareCodexLaunch(resumeSessionId);
         await continueCodexBrowserLaunch(intent);
       } catch {
         toast.error(t('codexLaunchFailed'));
-        return;
       }
-      return;
-    }
-
-    if (!await ensureAgentInstalled('claude')) return;
-    try {
-      pendingLegacyRestartRef.current = await buildClaudeCommand(resumeSessionId);
-    } catch {
-      toast.error(t('resumeFailed'));
-      return;
-    }
-    useTabStore.getState().setSessionView(activeTabId, 'check');
-    sendStdin('\x03');
-    setTimeout(() => sendStdin('\x03'), 300);
-  }, [activeTabId, activeTab?.sessionName, status, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, sendStdin, t, tl, buildClaudeCommand, continueCodexBrowserLaunch]);
+    },
+    buildClaudeCommand: async (resumeSessionId) => {
+      try {
+        return await buildClaudeCommand(resumeSessionId);
+      } catch {
+        toast.error(t('resumeFailed'));
+        return null;
+      }
+    },
+    setPendingRestart: (pending) => {
+      pendingLegacyRestartRef.current = pending;
+      useTabStore.getState().setSessionView(pending.tabId, 'check');
+    },
+    dropPendingRestart: (pending) => {
+      if (pendingLegacyRestartRef.current === pending) pendingLegacyRestartRef.current = null;
+    },
+    sendInterrupt: () => sendStdin('\x03'),
+  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, sendStdin, status, t, tl]);
 
   useEffect(() => {
     switchToAgentModeRef.current = switchToAgentMode;
@@ -1128,16 +1134,15 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   }, [agentModePrompt, switchToAgentMode]);
 
   useEffect(() => {
-    if (!pendingLegacyRestartRef.current || agentProcess === true) return;
+    const restart = pendingLegacyRestartRef.current;
+    if (!restart || agentProcess === true) return;
     if (status !== 'connected') return;
     if (!isShellProcess(lastTitleRef.current)) return;
-    const cmd = pendingLegacyRestartRef.current;
+    if (!isRestartFor(restart, activeTabIdRef.current, connectedSessionRef.current)) return;
     pendingLegacyRestartRef.current = null;
-    const tabId = activeTabIdRef.current;
-    if (!tabId) return;
-    const sessionName = connectedSessionRef.current;
+    const { tabId, sessionName, command } = restart;
     void markAgentLaunch(tabId).then((recorded) => {
-      if (recorded && activeTabIdRef.current === tabId && connectedSessionRef.current === sessionName) sendStdin(`${cmd}\r`);
+      if (recorded && activeTabIdRef.current === tabId && connectedSessionRef.current === sessionName) sendStdin(`${command}\r`);
     });
   }, [agentProcess, status, sendStdin, markAgentLaunch]);
 
@@ -1505,6 +1510,7 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
           <PaneAgentModePrompt
             modeName={agentModePrompt.displayName}
             onSwitch={handleSwitchToAgentMode}
+            switching={switchingTabIds.has(agentModePrompt.tabId)}
             onDismiss={() => setAgentModePrompt(null)}
           />
         )}
