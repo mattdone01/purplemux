@@ -30,7 +30,7 @@ vi.mock('@/lib/remote-transcript', async (importOriginal) => ({
 }));
 vi.mock('@/lib/session-host', () => ({ sessionHostOf: async (s: string) => (s.endsWith('tab-r') ? 'host-b' : null) }));
 vi.mock('@/lib/tab-token', () => ({ resolveTabToken: (t: string) => tokens.map[t] ?? null }));
-vi.mock('@/lib/cli-token', () => ({ verifyCliToken: (req: NextApiRequest) => req.headers['x-pmux-token'] === 'global' }));
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: (req: NextApiRequest) => req.headers['x-pmux-token'] === 'global', verifyTokenValue: (value: unknown) => value === 'global' }));
 vi.mock('@/lib/access-filter', () => ({ isRequestAllowed: () => true }));
 
 const SID = '0f9e2c4a-1111-2222-3333-444455556666';

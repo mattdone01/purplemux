@@ -1,4 +1,4 @@
-import type { ICaller } from '@/lib/caller';
+import { readsFleet, type ICaller } from '@/lib/caller';
 import { createLogger } from '@/lib/logger';
 import {
   StandingOrderError, orderChangeLine, type IOrderInput, type IStandingOrder, type IStandingOrderFile,
@@ -89,7 +89,7 @@ export interface IStandingOrderList {
 /** A tab reads the fleet's orders and its own workspace's; admin reads one workspace (-w) or every file. */
 export const listStandingOrders = async (caller: ICaller, workspaceId: string | null, all: boolean): Promise<IStandingOrderList> => {
   const ws = workspaceId ?? caller.workspaceId;
-  if (!caller.admin && ws !== caller.workspaceId) throw new StandingOrderError('forbidden', 'a tab reads the fleet orders and its own workspace\'s');
+  if (!readsFleet(caller) && ws !== caller.workspaceId) throw new StandingOrderError('forbidden', 'a tab reads the fleet orders and its own workspace\'s');
   const files = ws ? await Promise.all([readOrderFile(FLEET), readOrderFile(ws)]) : await readAllOrderFiles();
   const orders = files.flatMap((file) => file.orders.map((order) => ({ ...order, owner: file.owner })));
   return { orders: all ? orders : orders.filter((order) => order.state === 'active') };

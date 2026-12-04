@@ -15,7 +15,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   const scope = resolveCliScope(req, { response: res });
-  if (!scope) return res.status(403).json({ error: 'Forbidden', code: 'forbidden' });
+  if (!scope || scope.type === 'service') return res.status(403).json({ error: 'Forbidden', code: 'forbidden' });
   const listed = listAllGrants();
   if (!listed.ok) return res.status(500).json({ error: listed.error, code: 'grant-store-unreadable' });
   const grants = listed.grants.filter((g) => scope.type === 'admin'

@@ -2,7 +2,9 @@ import { createHash } from 'crypto';
 import { fenceFor } from '@/lib/markdown-fence';
 import { ROLE_GRANT_ITEM_PREFIX } from '@/lib/mission-control-validation';
 import { OWNER_CHAT_KEY, ownerGateValueRefusal } from '@/lib/mission-owner-gate';
+import type { TRole } from '@/lib/role-holders';
 import { SESSION_SUBJECT } from '@/lib/session-subject';
+import { DEPLOYER_KEY, tokenScopeValueRefusal } from '@/lib/token-scope-config';
 
 // A fleet role key the owner grants by answering one Mission Control item (mc-receipts R7). The owner types no
 // command (G37) and no agent uses the admin token, so the server writes the key as itself on the owner's Yes. Pure:
@@ -10,8 +12,22 @@ import { SESSION_SUBJECT } from '@/lib/session-subject';
 // runtime is `role-grant-service.ts`.
 
 /** The grantable set: a fixed allow-list in code. A key outside it is refused at open and again at the write. */
-export const GRANTABLE_KEYS = [OWNER_CHAT_KEY] as const;
+export const GRANTABLE_KEYS = [OWNER_CHAT_KEY, DEPLOYER_KEY] as const;
 export type TGrantableKey = (typeof GRANTABLE_KEYS)[number];
+
+/** The role each key names, and what holding it allows: the item says so before the owner answers. */
+export const GRANTABLE_ROLES: Record<TGrantableKey, { role: TRole; allows: string }> = {
+  [OWNER_CHAT_KEY]: {
+    role: 'owner-chat',
+    allows: 'opens Mission Control items for you in block mode of the owner gate (rule 5), takes notes sent to the owner-chat role, and closes the answered items of deleted workspaces',
+  },
+  [DEPLOYER_KEY]: {
+    role: 'deployer',
+    allows: 'with its own launch-bound tab token: takes the deploy:purplemux lease, announces and withdraws a deploy of this server, and lists the tabs of every workspace. Nothing else: no other lease, no fleet config write, no admin route',
+  },
+};
+
+export const roleOfKey = (key: TGrantableKey): TRole => GRANTABLE_ROLES[key].role;
 
 /** An open grant with no answer expires 24 h after it opened (R7 r1 F1): a squatted grant cannot hold the key. */
 export const ROLE_GRANT_TTL_MS = 24 * 60 * 60_000;
@@ -46,7 +62,7 @@ export const roleGrantRefusal = (key: unknown, value: unknown): string | null =>
   if (value === null) return null;
   if (typeof value !== 'string') return `value must be <workspaceId>/<tabId> (ws-.../tab-...) or null to unset, got ${shown(value)}`;
   if (value !== value.trim()) return `${key} must be <workspaceId>/<tabId> with no space around it, got ${JSON.stringify(value)}`;
-  return ownerGateValueRefusal(key, value);
+  return ownerGateValueRefusal(key, value) ?? tokenScopeValueRefusal(key, value);
 };
 
 /** The payload exactly as the item quotes it and the record holds it: `{"key":…,"value":…}`. */
@@ -92,11 +108,14 @@ const clip = (text: string, max: number): string => (text.length <= max ? text :
 export const buildRoleGrantQuestion = (draft: IRoleGrantDraft): Record<string, unknown> => {
   const set = draft.value !== null;
   const current = fenceFor(draft.current);
+  const grantable = isGrantableKey(draft.key) ? GRANTABLE_ROLES[draft.key] : null;
+  const role = grantable?.role ?? draft.key;
+  const label = `${role.charAt(0).toUpperCase()}${role.slice(1)}`;
   return {
     formatVersion: 2,
     kind: 'question',
-    title: clip(set ? `Owner-chat role: grant it to ${draft.value}` : 'Owner-chat role: unset it', 80),
-    decision: set ? 'Grant the owner-chat role as quoted below?' : 'Unset the owner-chat role as quoted below?',
+    title: clip(set ? `${label} role: grant it to ${draft.value}` : `${label} role: unset it`, 80),
+    decision: set ? `Grant the ${role} role as quoted below?` : `Unset the ${role} role as quoted below?`,
     whyNow: 'Only your answer may write this key: no agent may use the admin token, and you type no command.',
     answerType: 'confirm',
     options: [
@@ -112,6 +131,7 @@ export const buildRoleGrantQuestion = (draft: IRoleGrantDraft): Record<string, u
     context: [
       payloadBlock(draft),
       '',
+      ...(grantable ? [`What the ${role} role allows: it ${grantable.allows}.`, ''] : []),
       'Who holds the role now (role show):',
       '',
       `${current}text`,

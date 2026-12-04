@@ -447,10 +447,11 @@ describe('server unreachable', () => {
     expect(code).toBe(6);
   });
 
-  it('exits 6 when no token is configured at all', async () => {
+  it('exits 3 no-token when no token is configured at all', async () => {
     const { code, stderr } = await cli(['workspaces'], { PMUX_TOKEN: '' });
-    expect(code).toBe(6);
-    expect(stderr).toContain('server-unreachable');
+    expect(code).toBe(3);
+    expect(stderr).toContain('no-token');
+    expect(stderr).toContain('--token-file');
     expect(requests).toHaveLength(0);
   });
 

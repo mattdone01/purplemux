@@ -1,4 +1,5 @@
 import type { TInboxKind } from '@/types/inbox';
+import { SERVICE_NAME_RE } from '@/lib/service-name';
 
 // One fixed template per notice kind (ADR-0012). `deliverPrompt` submits the
 // line as a user turn, so the line carries NO caller-supplied text: only
@@ -85,8 +86,10 @@ export const noteFromWords = (from: {
   tabId: string | null;
   human: boolean;
   owner: boolean;
+  service?: string;
 }): string => {
   if (from.human) return 'human';
+  if (from.service) return `svc:${from.service}`;
   if (from.workspaceId === null) return 'admin';
   const party = `${from.workspaceId}/${from.tabId === null ? 'workspace' : from.tabId}`;
   return from.owner ? `owner (${party})` : party;
@@ -95,6 +98,7 @@ export const noteFromWords = (from: {
 /**
  * `fromWorkspaceId: null` is an admin-token or human sender; `fromHuman` disambiguates them.
  * `fromOwner` marks a note sent under an owner grant (ADR-0029); it needs a sender workspace.
+ * `fromService` names the service token of a note it sent (no sender workspace); the line says `svc:<name>`.
  * `fromTabId: null` is a workspace token with no tab.
  * `event` defaults to `delivered`; `reminder` goes to the recipient, `unacked`, `undelivered`, `expired` and `bounced`
  * to the sender. `reason` is required on `bounced` alone. `afterMinutes` is the `undelivered` notice's own delay (15
@@ -102,7 +106,7 @@ export const noteFromWords = (from: {
  * `delivered` or `reminder` line with the list command in place of the note's own show and ack commands.
  */
 export interface INoteFields { noteId: string; fromWorkspaceId: string | null; fromTabId: string | null;
-  fromHuman?: boolean; fromOwner?: boolean; sentAt: number; event?: TNoteEvent; reason?: TNoteBounceReason;
+  fromHuman?: boolean; fromOwner?: boolean; fromService?: string; sentAt: number; event?: TNoteEvent; reason?: TNoteBounceReason;
   afterMinutes?: number; ownerItem?: boolean; listHint?: boolean }
 
 /** NR-2' (design ruling E): the fixed tail of a recipient note line while `notes.list-hint.<wsId>` is on. */
@@ -191,6 +195,9 @@ const noteHead = (f: INoteFields): { id: string; from: string; owner: boolean } 
   if (f.fromOwner !== undefined && typeof f.fromOwner !== 'boolean') {
     throw new InboxFieldError('inbox field fromOwner must be boolean');
   }
+  if (f.fromService !== undefined && (typeof f.fromService !== 'string' || !SERVICE_NAME_RE.test(f.fromService))) {
+    throw new InboxFieldError('inbox field fromService must be a service name');
+  }
   const human = f.fromHuman === true;
   const owner = !human && f.fromOwner === true;
   if (owner && f.fromWorkspaceId === null) throw new InboxFieldError('inbox field fromOwner needs fromWorkspaceId');
@@ -200,7 +207,8 @@ const noteHead = (f: INoteFields): { id: string; from: string; owner: boolean } 
       workspaceId: field('fromWorkspaceId', f.fromWorkspaceId, 'workspaceId'),
       tabId: f.fromTabId === null ? null : field('fromTabId', f.fromTabId, 'tabId'),
     };
-  return { id, from: noteFromWords({ ...checked, human, owner }), owner };
+  const service = !human && f.fromWorkspaceId === null ? f.fromService : undefined;
+  return { id, from: noteFromWords({ ...checked, human, owner, service }), owner };
 };
 
 type TRenderer<K extends TInboxKind> = (fields: IInboxFields[K]) => { recordId: string; line: string };

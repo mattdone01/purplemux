@@ -325,6 +325,17 @@ class Instance {
     return result;
   }
 
+  /**
+   * The test instance's workspace token for `ws`, as an old tab's pane held it. A tab this server launches carries
+   * its own tab token and no PMUX_TOKEN, so a check that stands in for an older tab sets the token itself.
+   */
+  workspaceToken(ws) {
+    const tokens = JSON.parse(fs.readFileSync(path.join(this.state.home, '.purplemux', 'workspace-tokens.json'), 'utf8'));
+    const token = tokens[ws];
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]+$/.test(token)) throw new Error(`no workspace token for ${ws} in the test instance`);
+    return token;
+  }
+
   /** Type `command` into a terminal tab; wait for the exit code it writes. */
   async inTab(ws, tab, command, { timeoutMs = 30000, session = null } = {}) {
     if (session) return this.isolatedShellCommand(session, command, { timeoutMs });
@@ -774,9 +785,9 @@ const wave1 = async (inst, { bashGuard }) => {
   check('identity-env', 'a tab carries PMUX_TAB_ID and PMUX_TAB_TOKEN', env.rc === 0 && env.out === tabs.A1, `exit ${env.rc}, PMUX_TAB_ID=${env.out}`, `exit 0, PMUX_TAB_ID=${tabs.A1}`);
 
   // ---- a tab from before story 01 (every live tab at the first deploy): only the workspace token,
-  // the tab named by its tmux session. Its lease writes must still work, unverified (ADR-0010).
+  // the tab named by its tmux session. A new pane holds no PMUX_TOKEN, so the check sets the old one. Its lease writes must still work, unverified (ADR-0010).
   const legacyName = `acc:legacy-${nonce}`;
-  const legacy = await inst.inTab(wsA, tabs.A1, `env -u PMUX_TAB_TOKEN -u PMUX_TAB_ID ${inst.tabCli(['lease', 'acquire', legacyName, '--ttl', '5m'])}`);
+  const legacy = await inst.inTab(wsA, tabs.A1, `env -u PMUX_TAB_TOKEN -u PMUX_TAB_ID PMUX_TOKEN=${inst.workspaceToken(wsA)} ${inst.tabCli(['lease', 'acquire', legacyName, '--ttl', '5m'])}`);
   const legacyLease = (parseJson((await inst.cli(['lease', 'list', '--json'])).out)?.leases || []).find((l) => l.name === legacyName);
   await inst.cli(['lease', 'break', legacyName, '--reason', 'acceptance cleanup']);
   check(

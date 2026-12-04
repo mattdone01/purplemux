@@ -18,7 +18,12 @@ export interface ICaller {
    * `admin` and is never evidence of a human.
    */
   admin: boolean;
+  /** The name of a service token (`type: 'service'`): read-only, fleet-wide, never a tab or a human. */
+  service?: string;
 }
+
+/** Reads every workspace's lists: the admin token, or a service token on a route it was issued for. */
+export const readsFleet = (caller: Pick<ICaller, 'admin' | 'service'>): boolean => caller.admin || !!caller.service;
 
 /** Read-only: never creates a layout, unlike `getLayout`. */
 const findTabById = async (workspaceId: string, tabId: string): Promise<ITab | null> => {
@@ -43,6 +48,9 @@ export const resolveCaller = async (req: NextApiRequest, response?: NextApiRespo
   if (!scope) return null;
   if (scope.type === 'admin') {
     return { scope, workspaceId: null, tabId: null, tabName: null, verified: false, identity: 'none', admin: true };
+  }
+  if (scope.type === 'service') {
+    return { scope, workspaceId: null, tabId: null, tabName: null, verified: false, identity: 'none', admin: false, service: scope.name };
   }
 
   const base = { scope, workspaceId: scope.workspaceId, admin: false };

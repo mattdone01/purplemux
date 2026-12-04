@@ -38,6 +38,12 @@ describe('inbox templates (ADR-0012)', () => {
     expect(renderInboxLine(kind, VALID[kind] as never).line).toBe(line);
   });
 
+  it('names a service token sender svc:<name>, and refuses a fromService that is not a service name', () => {
+    expect(renderInboxLine('note', { ...VALID.note, fromWorkspaceId: null, fromTabId: null, fromService: 'board-collect' }).line)
+      .toBe('[purplemux note n-AbC123] from svc:board-collect at 2026-09-26T06:00:00Z — purplemux note show n-AbC123, then purplemux note ack n-AbC123');
+    expect(() => renderInboxLine('note', { ...VALID.note, fromWorkspaceId: null, fromTabId: null, fromService: 'Board Collect' })).toThrow(InboxFieldError);
+  });
+
   it('names an admin sender and a tab-less workspace sender without any caller text', () => {
     expect(renderInboxLine('note', { ...VALID.note, fromWorkspaceId: null, fromTabId: null }).line)
       .toBe('[purplemux note n-AbC123] from admin at 2026-09-26T06:00:00Z — purplemux note show n-AbC123, then purplemux note ack n-AbC123');

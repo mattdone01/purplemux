@@ -371,7 +371,8 @@ export class NotesService {
         ? { status: 'routed', recipient: { workspaceId: targetWorkspaceId, tabId } }
         : { status: 'undeliverable', reason: 'target-coordinator-unavailable' };
     }
-    if (note.admission?.mode !== 'coordinator' && note.admission?.mode !== 'owner' && note.admission?.mode !== 'event') {
+    if (note.admission?.mode !== 'coordinator' && note.admission?.mode !== 'owner' && note.admission?.mode !== 'event'
+      && note.admission?.mode !== 'service') {
       return {
         status: 'policyblocked',
         reason: note.admission ? 'cross-workspace-admission-required' : 'legacy-cross-workspace-admission-missing',
@@ -395,6 +396,7 @@ export class NotesService {
       dedupeKey: `note:${note.id}:${event}:${to.tabId}`,
       fields: { noteId: note.id, fromWorkspaceId: note.from.workspaceId, fromTabId: note.from.tabId,
         fromHuman: note.admission?.mode === 'human', fromOwner: note.admission?.mode === 'owner', sentAt: note.createdAt, event,
+        ...(note.admission?.mode === 'service' && note.from.service ? { fromService: note.from.service } : {}),
         ...reason, ...(event === 'undelivered' ? { afterMinutes: Math.round(undeliveredNoticeMs(note) / 60_000) } : {}),
         ...(listHint ? { listHint: true } : {}) },
     };
@@ -410,6 +412,11 @@ export class NotesService {
   }
 
   private async admissionFor(caller: ICaller, to: INote['to'], now: number, r: IReads): Promise<INoteAdmission> {
+    // A service token (a timer) sends to a role only; the role's holder is the server's own address, never one it names.
+    if (caller.service) {
+      if (!to.role) throw new NoteError('forbidden', `service token ${caller.service} sends to a role only (--to-role); measured: ${to.epic ? `--to-epic ${to.epic}` : `--to-workspace ${to.workspaceId}`}`);
+      return { mode: 'service', sender: { workspaceId: null, tabId: null }, service: caller.service, authorizedAt: now };
+    }
     const targetWorkspaceId = to.workspaceId
       ?? (to.epic ? (await r.epicHolder(to.epic))?.workspaceId ?? null : null)
       ?? (to.role ? await this.roleWorkspace(to.role, to.roleWorkspaceId ?? null, r) : null);
@@ -1033,6 +1040,7 @@ export class NotesService {
           identity: !caller || caller.admin ? 'none' : caller.identity,
           epic,
           ...(humanActor ? { humanActor } : {}),
+          ...(caller?.service ? { service: caller.service } : {}),
         },
         to,
         subject,

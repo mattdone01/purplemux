@@ -305,6 +305,7 @@ export const viewOf = (note: INote, notice: Pick<IInboxItem, 'state'> | null): I
     tabId: note.from.tabId,
     human: note.admission?.mode === 'human',
     owner: note.admission?.mode === 'owner',
+    service: note.admission?.mode === 'service' ? note.from.service : undefined,
   });
   const state = presentedState(note, notice);
   return {
