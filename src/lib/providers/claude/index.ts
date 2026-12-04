@@ -1,6 +1,7 @@
 import path from 'path';
 import {
   detectActiveSession as detectClaudeSession,
+  claudeRunState,
   isClaudeRunning,
   watchSessionsDir,
 } from '@/lib/providers/claude/session-detection';
@@ -82,6 +83,7 @@ export const claudeProvider: IAgentProvider = {
 
   detectActiveSession: (panePid, childPids) => detectClaudeSession(panePid, childPids),
   isAgentRunning: (panePid, childPids) => isClaudeRunning(panePid, childPids),
+  agentRunState: (panePid, childPids) => claudeRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchSessionsDir(panePid, onChange, options),
 
   buildResumeCommand: (sessionId, { workspaceId, model, effort, role, previewOrigin, pgService }) =>

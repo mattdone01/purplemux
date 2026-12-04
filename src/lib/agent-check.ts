@@ -4,6 +4,7 @@ import {
   providerIdForPanelType,
   type TAgentPanelType,
 } from '@/lib/agent-panel-types';
+import { isReadFailedBody } from '@/lib/timeline-read-failure';
 
 export type { TAgentPanelType };
 export { isAgentPanelType };
@@ -23,10 +24,15 @@ export interface IAgentCheckOutcome {
   checkedAt: number;
 }
 
+/**
+ * The tab's detected agent from a check-agent answer. A check the server could not finish (503 read-failed, S5b2-2d)
+ * names no state: the last known one stays, and the answer gives null.
+ */
 export const applyAgentCheckResult = (
   tabId: string,
   data: IAgentCheckResponse,
-): IAgentCheckOutcome => {
+): IAgentCheckOutcome | null => {
+  if (isReadFailedBody(data)) return null;
   const checkedAt = typeof data.checkedAt === 'number' ? data.checkedAt : Date.now();
   if (data.running === true && isAgentPanelType(data.providerPanelType)) {
     const providerId = typeof data.providerId === 'string' && data.providerId

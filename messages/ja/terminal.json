@@ -21,6 +21,7 @@
   "resumeBlocked": "ターミナルで別のプロセスが実行中です",
   "resumeBlockedProcess": "現在実行中のプロセス: {name}",
   "resumeFailed": "セッションを再開できません",
+  "agentSwitchReadFailed": "エージェントのセッションを読み取れなかったため、エージェントは再起動されませんでした。",
   "addFailed": "追加に失敗しました",
   "removeFailed": "削除に失敗しました",
   "openNewTab": "新しいタブを開く",

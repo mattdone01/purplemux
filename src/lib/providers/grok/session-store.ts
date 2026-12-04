@@ -220,6 +220,19 @@ export const findGrokSessionById = async (sessionId: string): Promise<IGrokSessi
   return null;
 };
 
+/**
+ * `findGrokSessionById` for a caller that must tell not found from unknown (S5b2-2d, the session-key resolver): a
+ * home or a session folder the agent side cannot list rejects, never no match.
+ */
+export const findGrokSessionByIdOrFail = async (sessionId: string): Promise<IGrokSessionRef | null> => {
+  if (!isValidGrokSessionId(sessionId)) return null;
+  for (const home of await listGrokHomesOrFail()) {
+    const found = (await listGrokSessionsInHome(home)).find((ref) => ref.sessionId === sessionId);
+    if (found) return found;
+  }
+  return null;
+};
+
 /** The newest session grok recorded for `cwd`, in `home` when one is named. */
 export const findLatestGrokSessionForCwd = async (
   cwd: string,

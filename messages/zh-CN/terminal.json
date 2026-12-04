@@ -21,6 +21,7 @@
   "resumeBlocked": "终端中有其他进程正在运行",
   "resumeBlockedProcess": "当前运行的进程：{name}",
   "resumeFailed": "无法恢复会话",
+  "agentSwitchReadFailed": "无法读取代理会话，因此未重新启动代理。",
   "addFailed": "添加失败",
   "removeFailed": "移除失败",
   "openNewTab": "打开新标签页",
