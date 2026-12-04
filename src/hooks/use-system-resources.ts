@@ -4,7 +4,8 @@ import isElectron from '@/hooks/use-is-electron';
 interface ISystemResources {
   cpu: number;
   memory: { used: number };
-  tmuxSessions: number;
+  /** null: the server could not list the sessions. */
+  tmuxSessions: number | null;
 }
 
 const getElectronAPI = () =>
@@ -25,13 +26,13 @@ const useSystemResources = (intervalMs = 3000) => {
       try {
         const [metrics, tmux] = await Promise.all([
           api.getSystemResources(),
-          fetch('/api/system/tmux-sessions').then((r) => r.json()) as Promise<{ count: number }>,
+          fetch('/api/system/tmux-sessions').then((r) => r.json()) as Promise<{ count: number | null }>,
         ]);
         if (mounted) {
           setResources({
             cpu: metrics.cpu,
             memory: metrics.memory,
-            tmuxSessions: tmux.count,
+            tmuxSessions: typeof tmux.count === 'number' ? tmux.count : null,
           });
         }
       } catch {

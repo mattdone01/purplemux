@@ -19,7 +19,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   try {
     return await withOrchestrationReset(async () => {
       const sessions = await listSessions();
-      log.info(`tmux reset requested — killing ${sessions.length} session(s)`);
+      log.info(`tmux reset requested — killing ${sessions === null ? 'an unknown number of' : sessions.length} session(s)`);
       await killServer();
 
       await scanSessions();
@@ -29,7 +29,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       await getStatusManager().rescan();
 
       log.info('tmux re-initialized after reset');
-      return res.status(200).json({ killed: sessions.length });
+      return res.status(200).json({ killed: sessions === null ? null : sessions.length });
     });
   } catch (err) {
     log.error(`tmux reset failed: ${err instanceof Error ? err.message : err}`);

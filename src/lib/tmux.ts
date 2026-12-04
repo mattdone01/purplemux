@@ -92,7 +92,13 @@ const runTmux = async (sessionName: string, args: string[]): Promise<{ stdout: s
   return execFile('tmux', ['-L', TMUX_SOCKET, ...args], { timeout: CMD_TIMEOUT });
 };
 
-export const listSessions = async (): Promise<string[]> => {
+/**
+ * This server's `pt-` sessions, or null when the list is unknown (the S5d r1 gate before service-user mode): no agent
+ * side took the call, or through the runner a failure that is not tmux's own "no server". tmux's own absence is an
+ * empty list. A local call keeps its old answer, an empty list on any failure, as `sessionPresence` does. A caller
+ * that would create, adopt, revoke or close on the list does nothing on null.
+ */
+export const listSessions = async (): Promise<string[] | null> => {
   try {
     const { stdout } = await execFile(
       'tmux',
@@ -104,7 +110,9 @@ export const listSessions = async (): Promise<string[]> => {
       .split('\n')
       .map((line) => line.trim())
       .filter((name) => name.startsWith('pt-'));
-  } catch {
+  } catch (err) {
+    if (isAgentSideDown(err)) return null;
+    if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? [] : null;
     return [];
   }
 };
@@ -812,11 +820,11 @@ export const cleanDeadSessions = async (): Promise<void> => {};
 export const scanSessions = async (): Promise<void> => {
   await cleanDeadSessions();
   const sessions = await listSessions();
-  if (sessions.length > 0) {
-    sessions.forEach((name) => {
-      log.debug(`existing tmux session found: ${name}`);
-    });
+  if (sessions === null) {
+    log.warn('tmux session scan: the session list is unknown (the agent side did not answer)');
+    return;
   }
+  for (const name of sessions) log.debug(`existing tmux session found: ${name}`);
 };
 
 const readShellCwd = async (pid: number): Promise<string | null> => {
