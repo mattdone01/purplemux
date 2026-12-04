@@ -226,7 +226,8 @@ interface IUseTerminalWebSocketOptions {
   onConnected?: (open: ITerminalOpen) => void;
   /** The first frame after a run of lost attaches: the attach holds again. */
   onReattached?: () => void;
-  onSessionEnded?: () => void;
+  /** The session of this terminal ended. The pane may show a tab without a terminal by then. */
+  onSessionEnded?: (sessionName: string) => void;
 }
 
 const useTerminalWebSocket = ({
@@ -344,7 +345,7 @@ const useTerminalWebSocket = ({
         const { action } = step;
         if (action.kind === 'session-ended') {
           setStatus('session-ended');
-          callbacksRef.current.onSessionEnded?.();
+          callbacksRef.current.onSessionEnded?.(sessionName);
           return;
         }
 
