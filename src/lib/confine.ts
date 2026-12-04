@@ -217,6 +217,32 @@ export const openChecked = async (
   }
 };
 
+/**
+ * Makes a NEW file for writing and judges the OPENED descriptor (S10 review r2 B): `O_CREAT | O_EXCL | O_NOFOLLOW`, so
+ * the open never reuses or follows a file or link already at `file`; then the descriptor's real path must pass
+ * `accept`. A refusal closes the descriptor, removes the file it made, and throws a PathConfinementError.
+ */
+export const createChecked = async (
+  file: string,
+  accept: (realPath: string) => boolean | Promise<boolean>,
+  root = '',
+): Promise<fsp.FileHandle> => {
+  if (file.includes('\0')) throw new PathConfinementError('nul', root);
+  if (!path.isAbsolute(file)) throw new PathConfinementError('outside-root', root);
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', root);
+    throw error;
+  }
+  const realPath = await descriptorRealPath(handle, file, await handle.stat());
+  if (realPath !== null && (await accept(realPath))) return handle;
+  await handle.close();
+  await fsp.unlink(realPath ?? file).catch(() => undefined);
+  throw new PathConfinementError('symlink-escape', root);
+};
+
 /** The real path of each root that exists; a root that cannot be resolved holds nothing. */
 const realRoots = async (roots: readonly string[]): Promise<string[]> =>
   (await Promise.all(roots.map((root) => fsp.realpath(path.resolve(/* turbopackIgnore: true */ root)).catch(() => null))))

@@ -473,10 +473,11 @@ export class GrokParser {
     };
   }
 
-  async parseIncremental(): Promise<IIncrementalResult> {
+  /** `ioPath`: the path the new bytes are read through (a verified descriptor's, S10); it names this parser's file. */
+  async parseIncremental(ioPath: string = this.jsonlPath): Promise<IIncrementalResult> {
     let handle;
     try {
-      handle = await fs.open(this.jsonlPath, 'r');
+      handle = await fs.open(ioPath, 'r');
     } catch {
       return { newEntries: [], newOffset: this.lastOffset, pendingBuffer: this.pendingBuffer };
     }

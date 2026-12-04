@@ -6,8 +6,9 @@ import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { describeRemoteFailure, isSshFailure, runSsh, runSshBuffer, shQuote } from '@/lib/remote-host';
 import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoint';
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
-import { openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
-import { handoffRefusal, isLocalHandoffAllowed } from '@/lib/handoff-path';
+import { randomBytes } from 'crypto';
+import { createChecked, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
+import { handoffRefusal, isHandoffDescriptorAllowed, isLocalHandoffAllowed } from '@/lib/handoff-path';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -86,12 +87,12 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   /**
    * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. On this host
    * the file is opened through `openChecked` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
-   * be a regular file that `isLocalHandoffAllowed`, so a link or a swapped folder never brings another file's text into
-   * the seat.
+   * be a regular file that `isHandoffDescriptorAllowed` (the roots, the denied folders and the owner rule of a job file),
+   * so a link or a swapped folder never brings another file's text into the seat.
    */
   const readFile = async (host: string | null, file: string, roots: readonly string[]): Promise<string> => {
     if (!host) {
-      const { handle } = await openChecked(file, (realPath) => isLocalHandoffAllowed(realPath, roots), roots[0] ?? '');
+      const { handle } = await openChecked(file, (realPath, stat) => isHandoffDescriptorAllowed(realPath, stat, roots), roots[0] ?? '');
       try {
         return decode(await handle.readFile());
       } finally {
@@ -116,19 +117,26 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
 
   /**
    * Written whole or not at all: a temporary file beside it, then a rename. On this host the file must pass
-   * `isLocalHandoffAllowed` on real paths before the folder is made and again after (S10 review r1 F1); the rename
-   * replaces a link in the last part, never follows it.
+   * `isLocalHandoffAllowed` on real paths before the folder is made (S10 review r1 F1). The temporary file has a random
+   * name and is made with `createChecked` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass the same rule
+   * before a byte is written (r2 B). The rename replaces a link in the last part, never follows it.
    */
   const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
       const folder = path.dirname(file);
-      const allowed = async (): Promise<boolean> =>
-        isLocalHandoffAllowed(path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file)), roots);
-      if (!path.isAbsolute(file) || !(await allowed())) throw new PathConfinementError('outside-root', roots[0] ?? '');
+      const realTarget = path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file));
+      if (!path.isAbsolute(file) || !(await isLocalHandoffAllowed(realTarget, roots))) throw new PathConfinementError('outside-root', roots[0] ?? '');
       await fs.mkdir(folder, { recursive: true });
-      if (!(await allowed())) throw new PathConfinementError('symlink-escape', roots[0] ?? '');
-      const temporary = `${file}.tmp.${process.pid}`;
-      await fs.writeFile(temporary, content, { mode: 0o600 });
+      const temporary = path.join(/* turbopackIgnore: true */ folder, `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
+      const handle = await createChecked(temporary, (realPath) => isLocalHandoffAllowed(realPath, roots), roots[0] ?? '');
+      try {
+        await handle.writeFile(content);
+      } catch (err) {
+        await handle.close();
+        await fs.unlink(temporary).catch(() => undefined);
+        throw err;
+      }
+      await handle.close();
       await fs.rename(temporary, file);
       return;
     }

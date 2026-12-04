@@ -707,8 +707,8 @@ export class StatusManager {
   }
 
   /** The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`). */
-  private async handoffRootsOf(seat: ISeatTab, cwd: string | null): Promise<string[]> {
-    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? []);
+  private async handoffRootsOf(seat: ISeatTab, cwd: string | null, remote: boolean): Promise<string[]> {
+    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
   }
 
   private contextLifecycleDeps(): IContextLifecycleDeps {
@@ -725,7 +725,7 @@ export class StatusManager {
       })).delivered,
       readHandoff: async (file, seat) => {
         const { host, cwd } = await this.seatPlace(seat);
-        return hostIo.readFile(host, file, await this.handoffRootsOf(seat, cwd));
+        return hostIo.readFile(host, file, await this.handoffRootsOf(seat, cwd, host !== null));
       },
       gitFacts: async (seat, expectedHead) => {
         const { host, cwd } = await this.seatPlace(seat);
@@ -733,7 +733,7 @@ export class StatusManager {
       },
       placeCheckpoint: async (seat, checkpoint, restoreHandoff) => {
         const { host, cwd } = await this.seatPlace(seat);
-        return hostIo.placeCheckpoint(host, checkpoint, restoreHandoff, await this.handoffRootsOf(seat, cwd));
+        return hostIo.placeCheckpoint(host, checkpoint, restoreHandoff, await this.handoffRootsOf(seat, cwd, host !== null));
       },
       checkpoints: {
         put: (checkpoint, at) => getLedgerStore().checkpoints.put(checkpoint, at),

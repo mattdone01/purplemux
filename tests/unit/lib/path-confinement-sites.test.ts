@@ -15,7 +15,7 @@ import { execFileSync } from 'child_process';
 import { isPathConfinementError, openVerified, realpathInside, realpathInsideSync, segment, serverStateDir } from '@/lib/confine';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { workspaceGrokHomeDir } from '@/lib/grok-home';
-import { handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
+import { handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
 import { resolveLayoutDir } from '@/lib/layout-store';
 import { mirrorPathFor, sidecarPath } from '@/lib/remote-transcript';
 import { statsFilePath } from '@/lib/session-stats';
@@ -24,7 +24,7 @@ import { orderFilePath } from '@/lib/standing-orders-store';
 import { workspaceHomeDir } from '@/lib/workspace-home';
 import { agentUid, jobFileRefusal, openJobFile } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
-import { isAllowedJsonlPathReal } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal, withVerifiedTranscript } from '@/lib/path-validation';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
 import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { parseSessionsQuery } from '@/pages/api/timeline/sessions-v2';
@@ -100,7 +100,7 @@ describe('job files: anywhere but the denied folders, judged on real paths and o
       path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`, 'default'),
       path.join(scratch, '..', '..', path.relative('/', state()), 'config.json'),
     ]) {
-      expect(await jobFileRefusal(denied, ''), denied).toMatch(/a job file may not be in/);
+      expect(await jobFileRefusal(denied, ''), denied).toMatch(/a file a seat names may not be in/);
     }
   });
 
@@ -395,9 +395,9 @@ describe('path builders with a static root: an id is one name (S10 review r1 F5)
     ['sidecarPath', (id) => sidecarPath(id)],
   ];
 
-  it.each(BUILDERS.flatMap(([name, build]) => BAD.map((bad) => [name, build, bad] as const)))(
+  it.each(BUILDERS.flatMap(([name, build]) => BAD.map((bad) => [name, bad, build] as const)))(
     '%s refuses %j',
-    (_name, build, bad) => {
+    (_name, bad, build) => {
       let thrown: unknown;
       try {
         build(bad);
@@ -455,17 +455,37 @@ describe('workspace transcripts: the fixed grammar on real paths (S10 review r1 
   });
 });
 
-describe('the seat handoff stays in the seat roots (S10 review r1 F1)', () => {
-  it('a file in the cwd, a workspace directory or the seats folder passes; the five escape forms do not', async () => {
+describe('withVerifiedTranscript reads the checked file through its descriptor (S10 review r2 D)', () => {
+  it('a folder swapped for a link inside the read still reads the checked bytes', async () => {
+    const project = path.join(os.homedir(), '.claude', 'projects', '-d-repo');
+    const file = write(path.join(project, '0f9e2c4a-dddd-2222-3333-444455556666.jsonl'), 'checked bytes\n');
+    const outside = path.join(scratch, 'd-outside');
+    write(path.join(outside, path.basename(file)), SECRET);
+    const [ioPath, bytes] = await withVerifiedTranscript(file, async (io) => {
+      fs.renameSync(project, `${project}-old`);
+      fs.symlinkSync(outside, project);
+      return [io, fs.readFileSync(io, 'utf-8')] as const;
+    });
+    expect(ioPath).toMatch(/^\/proc\/self\/fd\/\d+$/);
+    expect(bytes).toBe('checked bytes\n');
+    // the request's path itself now names the other file
+    expect(fs.readFileSync(file, 'utf-8')).toBe(SECRET);
+    fs.unlinkSync(project);
+    fs.renameSync(`${project}-old`, project);
+  });
+});
+
+describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', () => {
+  it('a file in a workspace directory, a cwd inside one, or the seats folder passes; the five escape forms do not', async () => {
     const repo = path.join(scratch, 'repo');
     const other = path.join(scratch, 'other-dir');
-    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(path.join(repo, 'wt'), { recursive: true });
     fs.mkdirSync(other, { recursive: true });
     write(path.join(scratch, 'outside', 'secret.md'), SECRET);
     fs.symlinkSync(path.join(scratch, 'outside'), path.join(repo, 'link'));
-    const roots = handoffRoots('ws-h', repo, [repo, other]);
-    expect(roots).toEqual([repo, other, seatsDir('ws-h')]);
-    expect(await handoffRefusal(path.join(repo, '.v2', 'seats', 'kit', 'handoff.md'), roots, false)).toBeNull();
+    const roots = await handoffRoots('ws-h', path.join(repo, 'wt'), [repo, other]);
+    expect(roots).toEqual([path.join(repo, 'wt'), repo, other, seatsDir('ws-h')]);
+    expect(await handoffRefusal(path.join(repo, 'wt', '.v2', 'seats', 'kit', 'handoff.md'), roots, false)).toBeNull();
     expect(await handoffRefusal(path.join(other, 'handoff.md'), roots, false)).toBeNull();
     expect(await handoffRefusal(path.join(seatsDir('ws-h'), 'kit', 'handoff.md'), roots, false)).toBeNull();
     // checkSeatOptions normalizes the path first, so a parent segment, decoded or not, reaches the check resolved
@@ -481,12 +501,26 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1)', () => {
     expect(checkSeatOptions(`${repo}/h\0.md`, undefined)).toMatchObject({ ok: false });
   });
 
-  it('a workspace directory on the home folder never opens the server state, only this workspace\'s seats folder', async () => {
+  it('a cwd counts as a root only when its real path lies in a workspace directory (r2 A)', async () => {
+    const repo = path.join(scratch, 'repo-a');
+    fs.mkdirSync(path.join(repo, 'wt'), { recursive: true });
+    fs.mkdirSync(path.join(scratch, 'elsewhere'), { recursive: true });
+    fs.symlinkSync(path.join(scratch, 'elsewhere'), path.join(repo, 'wt-link'));
+    expect(await handoffRoots('ws-h', '/etc', [repo])).toEqual([repo, seatsDir('ws-h')]);
+    expect(await handoffRoots('ws-h', path.join(repo, 'wt-link'), [repo])).toEqual([repo, seatsDir('ws-h')]);
+    expect(await handoffRoots('ws-h', repo, [repo])).toEqual([repo, seatsDir('ws-h')]);
+    expect(await handoffRefusal('/etc/hostname', await handoffRoots('ws-h', '/etc', [repo]), false)).toMatch(/none of the seat's roots/);
+    // a remote seat: the same rule on normalized paths
+    expect(await handoffRoots('ws-h', '/srv/wt', ['/home/u/code'], true)).toEqual(['/home/u/code', seatsDir('ws-h')]);
+    expect(await handoffRoots('ws-h', '/home/u/code/wt', ['/home/u/code'], true)).toEqual(['/home/u/code/wt', '/home/u/code', seatsDir('ws-h')]);
+  });
+
+  it('a workspace directory never opens a denied folder: the server state outside this seats folder, /proc, /dev', async () => {
     const home = os.homedir();
     expect(home).not.toBe(process.env.PMUX_TEST_REAL_HOME);
     const state = serverStateDir();
     write(path.join(state, 'state-file'), SECRET);
-    const roots = handoffRoots('ws-h', home, [home]);
+    const roots = await handoffRoots('ws-h', home, [home]);
     expect(await handoffRefusal(path.join(home, 'notes', 'handoff.md'), roots, false)).toBeNull();
     expect(await handoffRefusal(path.join(seatsDir('ws-h'), 'kit', 'handoff.md'), roots, false)).toBeNull();
     for (const form of [
@@ -497,19 +531,43 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1)', () => {
       seatsDir('ws-h'),
       state,
     ]) {
-      expect(await handoffRefusal(form, roots, false), form).toMatch(/not in the server's state/);
+      expect(await handoffRefusal(form, roots, false), form).toMatch(/a file a seat names may not be in/);
+    }
+    const rootRoots = await handoffRoots('ws-h', null, ['/']);
+    for (const form of ['/proc/self/environ', '/dev/null', '/sys/kernel/notes']) {
+      expect(await handoffRefusal(form, rootRoots, false), form).toMatch(/a file a seat names may not be in/);
     }
     // a link from the cwd into the server state is judged on its real path
     const repo = path.join(scratch, 'repo-to-state');
     fs.mkdirSync(repo, { recursive: true });
     fs.symlinkSync(state, path.join(repo, 'state'));
-    expect(await handoffRefusal(path.join(repo, 'state', 'state-file'), handoffRoots('ws-h', repo, [home]), false)).not.toBeNull();
+    expect(await handoffRefusal(path.join(repo, 'state', 'state-file'), await handoffRoots('ws-h', repo, [repo]), false)).not.toBeNull();
+  });
+
+  it('with an agent user, the opened handoff must belong to the agent and never to the server; the home is denied', async () => {
+    const repo = path.join(scratch, 'repo-u');
+    const file = write(path.join(repo, 'handoff.md'), 'h');
+    const roots = await handoffRoots('ws-h', null, [repo]);
+    const stat = fs.statSync(file);
+    const own = process.getuid?.() ?? 0;
+    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(true);
+    try {
+    vi.stubEnv('PMUX_AGENT_USER', String(own));
+    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
+    vi.stubEnv('PMUX_AGENT_USER', String(own + 4242));
+    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
+    expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), { ...stat, uid: own + 4242 } as fs.Stats, roots)).toBe(true);
+    const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
+    expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('a remote handoff is judged on its normalized path', async () => {
-    const roots = handoffRoots('ws-h', '/srv/wt', []);
+    const roots = await handoffRoots('ws-h', '/srv/wt', ['/srv']);
     expect(await handoffRefusal('/srv/wt/.v2/seats/kit/handoff.md', roots, true)).toBeNull();
-    expect(await handoffRefusal('/srv/other/handoff.md', roots, true)).toMatch(/handoff must be inside/);
+    expect(await handoffRefusal('/other/handoff.md', roots, true)).toMatch(/handoff must be inside/);
   });
 });
 

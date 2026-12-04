@@ -11,9 +11,12 @@ import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, typ
  * keys, logs), the kernel's files (/proc, /sys, /dev), systemd credentials, and the tmux socket folder. The check runs
  * on real paths when the job registers, and again on the opened descriptor when the tail is read.
  *
- * Once the agents run as their own user (`PMUX_AGENT_USER`, set by the install), the file must also belong to that
- * user and never to the server's, and the server's whole home is refused. Today one user runs both, so the home is
- * not refused: the seats' scratch folders (~/.cache/claude-tmp) are under it.
+ * With `PMUX_AGENT_USER` (set by the install, when the agents run as their own user), the file must also belong to
+ * that user and never to the server's, and the server's whole home is refused. Without PMUX_AGENT_USER (a single-user
+ * install) the home is not refused.
+ *
+ * The same rule judges a seat's handoff file (`seat-host-io.ts`, S10 review r2 A): `descriptorRefusal` on the opened
+ * descriptor, with the workspace's seats folder exempt from the denied folders that hold it.
  */
 
 const AGENT_USER_ENV = 'PMUX_AGENT_USER';
@@ -56,12 +59,39 @@ const isInsideOrSame = (root: string, target: string): boolean =>
 const realDenied = async (roots: readonly string[]): Promise<string[]> =>
   (await Promise.all(roots.map(async (root) => [root, await fsp.realpath(root).catch(() => root)]))).flat();
 
-/** The reason `realPath` is refused, or null: it is one of the denied folders or inside one. */
-const deniedReason = async (realPath: string, roots: readonly string[]): Promise<string | null> => {
+const isStrictlyInside = (root: string, target: string): boolean => target !== root && isInsideOrSame(root, target);
+
+/**
+ * The reason `realPath` is refused, or null: it is one of the denied folders or inside one. `exempt` is a real folder
+ * that a denied folder holding it does not refuse (the handoff's seats folder in the server state).
+ */
+const deniedReason = async (realPath: string, roots: readonly string[], exempt?: string): Promise<string | null> => {
   const denied = await realDenied(roots);
-  const hit = denied.find((root) => isInsideOrSame(root, realPath));
-  return hit ? `it is in ${hit}, which a job file may not be in` : null;
+  const hit = denied.find((root) =>
+    isInsideOrSame(root, realPath) && !(exempt !== undefined && isInsideOrSame(root, exempt) && isStrictlyInside(exempt, realPath)));
+  return hit ? `it is in ${hit}, which a file a seat names may not be in` : null;
 };
+
+/**
+ * Why the opened descriptor at `realPath` with `stat` may not be read, or null when it may: the denied folders (with
+ * `exempt` as in `deniedReason`) and, with an agent user, the owner rule: the agent's uid and never the server's.
+ */
+export const descriptorRefusal = async (
+  realPath: string, stat: fs.Stats, agentUser: string | undefined = process.env[AGENT_USER_ENV], exempt?: string,
+): Promise<string | null> => {
+  const uid = await agentUid(agentUser);
+  if (uid === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
+  const denied = await deniedReason(realPath, deniedJobRoots(agentUser), exempt);
+  if (denied) return denied;
+  if (uid === undefined) return null;
+  if (stat.uid !== uid) return `it belongs to uid ${stat.uid}, not to ${AGENT_USER_ENV} (uid ${uid})`;
+  return stat.uid === process.getuid?.() ? 'it belongs to the server\'s user' : null;
+};
+
+/** The denied-folder rule alone, on a real path (no descriptor yet): for a check before a file is opened or made. */
+export const deniedPathReason = async (
+  realPath: string, agentUser: string | undefined = process.env[AGENT_USER_ENV], exempt?: string,
+): Promise<string | null> => deniedReason(realPath, deniedJobRoots(agentUser), exempt);
 
 /**
  * Why `file` may not be a job file, or null when it may: an absolute path with no NUL whose real path (the deepest
@@ -81,15 +111,8 @@ export const jobFileRefusal = async (file: unknown, agentUser: string | undefine
  * folder, and with an agent user, owned by that user and not by the server's. Null when it is refused or missing.
  */
 export const openJobFile = async (file: string, agentUser: string | undefined = process.env[AGENT_USER_ENV]): Promise<IVerifiedFile | null> => {
-  const uid = await agentUid(agentUser);
-  if (uid === null) return null;
-  const roots = deniedJobRoots(agentUser);
   try {
-    return await openChecked(file, async (realPath, stat: fs.Stats) => {
-      if ((await deniedReason(realPath, roots)) !== null) return false;
-      if (uid === undefined) return true;
-      return stat.uid === uid && stat.uid !== process.getuid?.();
-    });
+    return await openChecked(file, async (realPath, stat: fs.Stats) => (await descriptorRefusal(realPath, stat, agentUser)) === null);
   } catch (error) {
     if (isPathConfinementError(error) || (error as NodeJS.ErrnoException).code !== undefined) return null;
     throw error;

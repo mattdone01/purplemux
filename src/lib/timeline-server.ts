@@ -16,7 +16,8 @@ import { workspaceIdForGrokHome } from '@/lib/grok-home';
 import { GrokParser, createGrokParser, readTailGrokEntries } from './session-parser-grok';
 import { isCodexJsonlPath, isGrokJsonlPath } from './path-validation';
 import { isSafeSegment } from './confine';
-import { open as fsOpen, stat as fsStat } from 'fs/promises';
+import { access as fsAccess, open as fsOpen } from 'fs/promises';
+import { constants as fsConstants } from 'fs';
 import { createReadStream } from 'fs';
 import { createInterface } from 'readline';
 import { getSessionPanePid, checkTerminalProcess, sendKeys, getSessionCwd, getPaneTitle } from './tmux';
@@ -113,9 +114,10 @@ interface IFileWatcher {
   isGrok: boolean;
   /**
    * S10: the dev and ino of the transcript a client named, read from the verified descriptor at subscribe. Every read
-   * first checks that the path still names that file, so a folder swapped for a link after the check is not followed.
+   * goes through `withPinnedRead`, so a folder swapped for a link after the check is not followed. Undefined for a
+   * watch the server started on a path it found itself.
    */
-  pin?: IFilePin | null;
+  pin?: IFilePin;
 }
 
 interface IFilePin {
@@ -123,11 +125,62 @@ interface IFilePin {
   ino: number;
 }
 
-/** Whether `jsonlPath` still names the pinned file; true when there is no pin (a server-internal watch). */
-const stillPinned = async (jsonlPath: string, pin: IFilePin | null | undefined): Promise<boolean> => {
-  if (!pin) return true;
-  const st = await fsStat(jsonlPath).catch(() => null);
-  return st === null || (st.dev === pin.dev && st.ino === pin.ino);
+const samePin = (a: IFilePin, b: IFilePin): boolean => a.dev === b.dev && a.ino === b.ino;
+
+/**
+ * The file `jsonlPath` names now, opened without following a link in the last part and without waiting on a FIFO,
+ * with the dev and ino of the OPENED descriptor; null when it cannot be opened, stated, or is not a regular file.
+ */
+const openPinned = async (jsonlPath: string): Promise<{ handle: Awaited<ReturnType<typeof fsOpen>>; pin: IFilePin } | null> => {
+  let handle: Awaited<ReturnType<typeof fsOpen>>;
+  try {
+    handle = await fsOpen(jsonlPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    const st = await handle.stat();
+    if (st.isFile()) return { handle, pin: { dev: st.dev, ino: st.ino } };
+  } catch {
+    // a failed stat refuses, as a failed open does
+  }
+  await handle.close();
+  return null;
+};
+
+type TPinnedRead<T> = { ok: true; value: T } | { ok: false };
+
+/**
+ * S10 review r2 C: one read of a watched transcript. A watch the server started reads its path. A client's watch
+ * opens the path (`openPinned`) and compares the descriptor's dev and ino with the pin; a failed open or stat, or
+ * another file, refuses. The read goes through the descriptor (`/proc/self/fd/<fd>`) while it stays open, and the
+ * path is checked again after it, so a read that a swap reached is never sent.
+ */
+const withPinnedRead = async <T>(fw: IFileWatcher, read: (ioPath: string) => Promise<T>): Promise<TPinnedRead<T>> => {
+  const pin = fw.pin;
+  if (!pin) return { ok: true, value: await read(fw.jsonlPath) };
+  const opened = await openPinned(fw.jsonlPath);
+  if (!opened) return { ok: false };
+  try {
+    if (!samePin(opened.pin, pin)) return { ok: false };
+    const procPath = `/proc/self/fd/${opened.handle.fd}`;
+    const onProc = await fsAccess(procPath).then(() => true, () => false);
+    const value = await read(onProc ? procPath : fw.jsonlPath);
+    const after = await openPinned(fw.jsonlPath);
+    await after?.handle.close();
+    return after && samePin(after.pin, pin) ? { ok: true, value } : { ok: false };
+  } finally {
+    await opened.handle.close();
+  }
+};
+
+/** The client's watch ends: its path no longer names the file checked at subscribe. */
+const refusePinned = (fw: IFileWatcher) => {
+  log.warn({ jsonlPath: fw.jsonlPath }, 'a watched transcript no longer names the file checked at subscribe: watch stopped');
+  for (const ws of fw.connections) sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+  fw.connections.clear();
+  fw.pendingChange = false;
+  removeFileWatcher(fw.jsonlPath);
 };
 
 type TTranscriptCheck = { ok: true; pin: IFilePin | null } | { ok: false };
@@ -276,22 +329,17 @@ const readInitEntries = async (
   fw: IFileWatcher,
   isNewWatcher: boolean,
   maxEntries: number,
+  ioPath: string = fw.jsonlPath,
 ): Promise<IChunkReadResult> => {
   const parser = fw.streamParser;
-  if (!parser) return readTailEntries(fw.jsonlPath, maxEntries);
+  if (!parser) return readTailEntries(ioPath, maxEntries);
   if (isNewWatcher) return parser.parseTail(maxEntries);
   return fw.isCodex
-    ? readTailCodexEntries(parser.path, maxEntries)
-    : readTailGrokEntries(parser.path, maxEntries);
+    ? readTailCodexEntries(ioPath, maxEntries)
+    : readTailGrokEntries(ioPath, maxEntries);
 };
 
 const processFileChange = async (fw: IFileWatcher) => {
-  if (!(await stillPinned(fw.jsonlPath, fw.pin))) {
-    log.warn({ jsonlPath: fw.jsonlPath }, 'a watched transcript no longer names the file checked at subscribe: watch stopped');
-    for (const ws of fw.connections) sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
-    removeFileWatcher(fw.jsonlPath);
-    return;
-  }
   if (fw.processing) {
     fw.pendingChange = true;
     return;
@@ -299,9 +347,15 @@ const processFileChange = async (fw: IFileWatcher) => {
   fw.processing = true;
   try {
     const prevOffset = fw.offset;
-    const { newEntries, newOffset, pendingBuffer } = fw.streamParser
-      ? await fw.streamParser.parseIncremental()
-      : await parseIncremental(fw.jsonlPath, fw.offset, fw.pendingBuffer);
+    const parser = fw.streamParser;
+    const read = await withPinnedRead(fw, (ioPath) => parser
+      ? parser.parseIncremental(ioPath)
+      : parseIncremental(ioPath, fw.offset, fw.pendingBuffer));
+    if (!read.ok) {
+      refusePinned(fw);
+      return;
+    }
+    const { newEntries, newOffset, pendingBuffer } = read.value;
     fw.pendingBuffer = pendingBuffer;
     if (fw.streamParser) fw.offset = newOffset;
     if (newEntries.length > 0) {
@@ -324,8 +378,9 @@ const processFileChange = async (fw: IFileWatcher) => {
           fw.initOffsets.delete(ws);
           if (prevOffset < initOffset) {
             partialReads.push(
-              readBoundedEntries(fw.jsonlPath, initOffset, newOffset)
-                .then((entries) => {
+              withPinnedRead(fw, (ioPath) => readBoundedEntries(ioPath, initOffset, newOffset))
+                .then((bounded) => {
+                  const entries = bounded.ok ? bounded.value : [];
                   if (entries.length > 0 && canSend(ws)) {
                     const partialMsg: TTimelineServerMessage = { type: 'timeline:append', entries };
                     ws.send(JSON.stringify(partialMsg));
@@ -472,7 +527,8 @@ const subscribeToFile = async (
   provider: IAgentProvider,
   pin?: IFilePin | null,
 ): Promise<string | undefined> => {
-  if (!existsSync(jsonlPath)) {
+  // A client's file that did not exist at its check (pin null) is served as not written yet, never read unchecked.
+  if (pin === null || !existsSync(jsonlPath)) {
     sendJson(ws, { type: 'timeline:init', entries: [], sessionId: sessionId ?? '', totalEntries: 0, startByteOffset: 0, hasMore: false, jsonlPath });
     return undefined;
   }
@@ -508,17 +564,21 @@ const subscribeToFile = async (
     fileWatchers.set(jsonlPath, fw);
   }
 
+  const refuse = () => {
+    if (isNewWatcher) removeFileWatcher(jsonlPath);
+    sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+    return undefined;
+  };
   if (pin) {
+    // The pin is set at the first client's successful open; a later client must name the same file.
     if (!fw.pin) fw.pin = pin;
-    if (fw.pin.dev !== pin.dev || fw.pin.ino !== pin.ino || !(await stillPinned(jsonlPath, fw.pin))) {
-      if (isNewWatcher) removeFileWatcher(jsonlPath);
-      sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
-      return undefined;
-    }
+    if (!samePin(fw.pin, pin)) return refuse();
   }
+  const initRead = await withPinnedRead(fw, (ioPath) => readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES, ioPath));
+  if (!initRead.ok) return refuse();
   fw.connections.add(ws);
 
-  const result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES);
+  const result = initRead.value;
 
   if (result.errorCount > 0) {
     sendJson(ws, {

@@ -326,7 +326,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
       // S10 review r1 F1: the handoff file is read back into the seat and written beside, so it stays in the seat's roots.
       if (seat.options.handoffPath) {
-        const roots = handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories);
+        const roots = await handoffRoots(workspaceId, isCwdShape(cwd) ? cwd : ws.directories[0], ws.directories, !!remoteHost);
         const refusal = await handoffRefusal(seat.options.handoffPath, roots, !!remoteHost);
         if (refusal) return res.status(400).json({ error: refusal, code: 'path-not-allowed' });
       }

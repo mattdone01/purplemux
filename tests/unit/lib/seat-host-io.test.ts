@@ -4,7 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { buildCheckpoint, GIT_FACTS_SCRIPT, sha256 } from '@/lib/rotation-checkpoint';
-import { serverStateDir } from '@/lib/confine';
+import { createChecked, serverStateDir } from '@/lib/confine';
 import { handoffRoots, seatsDir } from '@/lib/handoff-path';
 import { checkpointCopyPath, createSeatHostIo, HandoffTooLarge, resolveSeatPlace, type ISeatHostIoDeps } from '@/lib/seat-host-io';
 import type { ISeatTab } from '@/types/context-lifecycle';
@@ -176,6 +176,44 @@ describe('seat host io', () => {
       await expect(io.readFile(null, path.join(root, 'seats', 'handoff.md'), [root])).rejects.toThrow(/path refused/);
     });
 
+    it('the temporary file has a random name and O_EXCL: a link planted beside the handoff is never followed (r2 B)', async () => {
+      const io = createSeatHostIo(deps);
+      const root = path.join(dir, 'repo');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(root, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(outside, 'victim'), 'untouched\n');
+      // the old predictable name, and a link at the handoff's own name
+      await fs.symlink(path.join(outside, 'victim'), path.join(root, `h.md.tmp.${process.pid}`));
+      await fs.symlink(path.join(outside, 'victim'), path.join(root, 'h.md'));
+      await io.writeFile(null, path.join(root, 'h.md'), 'ok', [root]);
+      expect(await fs.readFile(path.join(outside, 'victim'), 'utf-8')).toBe('untouched\n');
+      expect((await fs.lstat(path.join(root, 'h.md'))).isFile()).toBe(true);
+      expect(await fs.readFile(path.join(root, 'h.md'), 'utf-8')).toBe('ok');
+      // no temporary file is left behind
+      expect((await fs.readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    });
+
+    it('createChecked refuses an existing file or link, and a descriptor outside the rule, and removes what it made', async () => {
+      const root = path.join(dir, 'repo');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(root, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      const inRoot = (real: string) => real.startsWith(`${root}${path.sep}`);
+      await fs.writeFile(path.join(root, 'taken'), 'x');
+      await expect(createChecked(path.join(root, 'taken'), inRoot)).rejects.toMatchObject({ code: 'EEXIST' });
+      await fs.symlink(path.join(outside, 'new'), path.join(root, 'dangling'));
+      await expect(createChecked(path.join(root, 'dangling'), inRoot)).rejects.toMatchObject({ code: 'EEXIST' });
+      await expect(fs.stat(path.join(outside, 'new'))).rejects.toMatchObject({ code: 'ENOENT' });
+      // a folder that is a link out: the open lands outside, the descriptor check refuses and removes the file
+      await fs.symlink(outside, path.join(root, 'out'));
+      await expect(createChecked(path.join(root, 'out', 'f.tmp'), inRoot)).rejects.toThrow(/path refused/);
+      expect(await fs.readdir(outside)).toEqual([]);
+      const handle = await createChecked(path.join(root, 'fresh.tmp'), inRoot);
+      expect((await handle.stat()).mode & 0o777).toBe(0o600);
+      await handle.close();
+    });
+
     it('with the home folder as a root, the server state is never read or written outside the seats folder', async () => {
       const io = createSeatHostIo(deps);
       const home = os.homedir();
@@ -183,7 +221,7 @@ describe('seat host io', () => {
       const state = serverStateDir();
       await fs.mkdir(state, { recursive: true });
       await fs.writeFile(path.join(state, 'state-file'), 'server-only\n');
-      const roots = handoffRoots('ws-h', home, [home]);
+      const roots = await handoffRoots('ws-h', home, [home]);
       await expect(io.readFile(null, path.join(state, 'state-file'), roots)).rejects.toThrow(/path refused/);
       await expect(io.writeFile(null, path.join(state, 'state-file'), 'x', roots)).rejects.toThrow(/path refused/);
       expect(await fs.readFile(path.join(state, 'state-file'), 'utf-8')).toBe('server-only\n');
