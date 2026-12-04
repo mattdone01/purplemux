@@ -801,12 +801,62 @@ describe('PF5: paths that root acts on', () => {
       ]);
     }
 
+    // systemd ignores a User= outside [Service], so root still runs the line (#190 r1).
+    for (const folder of ['service.d', 'job-.service.d', 'job-run.service.d']) {
+      const ignored = baseHost();
+      ignored.file('/lib/systemd/system/job-run.service', '[Service]\nExecStart=/home/mdone/job\n');
+      ignored.file(`/etc/systemd/system/${folder}/user.conf`, '[Unit]\nUser=mdone\n');
+      expect(pf5(ignored).details('PF5'), folder).toEqual([
+        '  PF5 /home/mdone/job (ExecStart in /lib/systemd/system/job-run.service): /home/mdone (0750 1000:1000) is owned by the agent',
+      ]);
+    }
+
     // A type drop-in (service.d) applies to every service, root's included: its User= does not skip its Exec lines.
     const typed = baseHost();
     typed.file('/etc/systemd/system/service.d/all.conf', '[Service]\nUser=mdone\nExecStartPre=/home/mdone/pre\n');
     expect(pf5(typed).details('PF5')).toEqual([
       '  PF5 /home/mdone/pre (ExecStartPre in /etc/systemd/system/service.d/all.conf): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
+  });
+
+  it('judges an instance that only a drop-in folder names, with the files of its template, and refuses an alias\'s drop-ins (#190 r1)', () => {
+    const E = '/etc/systemd/system';
+    const line = '  PF5 /home/mdone/job (ExecStart in /etc/systemd/system/job-x@.service): /home/mdone (0750 1000:1000) is owned by the agent';
+    // Each folder gives some instance of the template root in place of the agent.
+    for (const folder of ['job-x@one.service.d', 'job-@one.service.d', 'job-@.service.d']) {
+      const h = baseHost();
+      h.file(`${E}/job-x@.service`, '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+      h.link(`${E}/multi-user.target.wants/job-x@one.service`, '../job-x@.service');
+      const r = pf5(h);
+      expect(r.details('PF5'), folder).toEqual([]);
+      expect(r.line('PF5'), folder).toContain('1 unit Exec line(s)');
+      h.file(`${E}/${folder}/u.conf`, '[Service]\nUser=\n');
+      expect(pf5(h).details('PF5'), folder).toEqual([line]);
+    }
+    // An instance that stays the agent's: its line is skipped, and counted once with its template's.
+    const own = baseHost();
+    own.file(`${E}/job-x@.service`, '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+    own.file(`${E}/job-x@one.service.d/pre.conf`, '[Service]\nExecStartPre=/home/mdone/pre\n');
+    const r = pf5(own);
+    expect(r.details('PF5')).toEqual([]);
+    expect(r.line('PF5')).toContain('2 unit Exec line(s)');
+    // Its own drop-in is checked even when a folder of higher precedence shadows it.
+    own.file(`${E}/job-@one.service.d/w.conf`, '[Service]\n');
+    own.file('/usr/lib/systemd/system/job-x@one.service.d/w.conf', '[Service]\nWorkingDirectory=/home/mdone/work\n');
+    expect(pf5(own).details('PF5')).toEqual([
+      '  PF5 /home/mdone/work (WorkingDirectory in /usr/lib/systemd/system/job-x@one.service.d/w.conf): /home/mdone (0750 1000:1000) is owned by the agent',
+    ]);
+
+    for (const folder of ['al-x.service.d', 'al-.service.d']) {
+      const h = baseHost();
+      h.file(`${E}/job.service`, '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+      h.link(`${E}/al-x.service`, 'job.service');
+      expect(pf5(h).details('PF5'), folder).toEqual([]);
+      h.file(`${E}/${folder}/u.conf`, '[Service]\nUser=\n');
+      expect(pf5(h).details('PF5'), folder).toEqual([
+        `  PF5 ${E}/${folder}/u.conf: it applies to job.service through its alias al-x.service, and this checker does not read an alias's drop-ins: move it to job.service.d`,
+      ]);
+    }
   });
 
   it('skips the Exec lines of an agent or dynamic unit only when the unit grants nothing more (r2, ruling 2)', () => {
@@ -1451,9 +1501,200 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     ]);
     expect(r.line('PF1')).toContain('1 config file(s) and docker.socket, extra.socket, other.socket;');
 
-    // An empty Sockets= in a drop-in clears the names before it.
+    // An empty Sockets= clears nothing (systemd has no reset for it), and a later Sockets= adds names.
     h.file('/etc/systemd/system/docker.service.d/no-extra.conf', '[Service]\nSockets=\n');
-    expect(pf1(h).details('PF1')).toEqual([`  PF1 other.socket ListenStream: the daemon serves its API at 2381: ${why}`]);
+    h.file('/etc/systemd/system/docker.service.d/zz-more.conf', '[Service]\nSockets=more.socket\n');
+    h.file('/etc/systemd/system/more.socket', '[Socket]\nListenStream=2384\n');
+    expect(pf1(h).details('PF1')).toEqual(
+      [['extra.socket', '0.0.0.0:2380'], ['more.socket', '2384'], ['other.socket', '2381']].map(
+        ([unit, at]) => `  PF1 ${unit} ListenStream: the daemon serves its API at ${at}: ${why}`,
+      ),
+    );
+  });
+
+  /** A live docker.service, and socket units that this block's cases add. */
+  function dockerHost(service = '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n'): FakeHost {
+    return active(stateM()).file('/lib/systemd/system/docker.service', service);
+  }
+  const served = (unit: string, at: string): string =>
+    `  PF1 ${unit} ListenStream: the daemon serves its API at ${at}: only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root`;
+
+  it('applies a unit\'s lines as systemd does: only its own section, and only a Service= that ends in .service (#190 r1)', () => {
+    const withDropin = (text: string): string[] => {
+      const h = dockerHost();
+      h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=2381\nService=docker.service\n');
+      h.file('/etc/systemd/system/my-.socket.d/z.conf', text);
+      return pf1(h).details('PF1');
+    };
+    // systemd ignores each of these lines, so the socket is still docker's and its port is still open.
+    for (const ignored of [
+      '[Socket]\nService=\n',
+      '[Socket]\nService=docker\n',
+      '[Unit]\nListenStream=\n',
+      '[Install]\nService=other.service\n',
+      '[X-Mine]\nListenStream=\n',
+      '[socket]\nListenStream=\n',
+      'ListenStream=\n',
+      // A header with no closing bracket ends the file.
+      '[Unit\n[Socket]\nListenStream=\n',
+    ]) {
+      expect(withDropin(ignored), ignored).toEqual([served('my-x.socket', '2381')]);
+    }
+    // systemd applies these: the port is cleared, or the socket goes to another service.
+    for (const applied of ['[Socket]\nListenStream=\n', '[Unit]\nDescription=x\n[Socket]\nService=other.service\n', '\ufeff[Socket]\r\nListenStream=\r\n']) {
+      expect(withDropin(applied), applied).toEqual([]);
+    }
+  });
+
+  it('drops comment lines before it joins continued lines, as systemd does (#190 r1)', () => {
+    const tcp = dockerHost('[Service]\nExecStart=/usr/bin/dockerd \\\n# a note\n  ; another\n  -H tcp://0.0.0.0:2375\n');
+    expect(pf1(tcp).details('PF1')).toEqual([served('docker.service', 'tcp://0.0.0.0:2375').replace('ListenStream', 'ExecStart')]);
+    // A comment that ends in a backslash does not take the next line with it, and an escaped backslash joins nothing.
+    for (const text of ['[Socket]\n# a note \\\nListenStream=2375\n', '[Socket]\nFileDescriptorName=a\\\\\nListenStream=2375\n']) {
+      const h = dockerHost();
+      h.file('/lib/systemd/system/docker.socket', text);
+      expect(pf1(h).details('PF1'), text).toEqual([served('docker.socket', '2375')]);
+    }
+  });
+
+  it('judges an instance that only a drop-in folder names, and reads a template as any of its instances loads it (#190 r1)', () => {
+    const h = dockerHost();
+    h.file('/etc/systemd/system/my-x@.socket', '[Socket]\nListenStream=/run/%i.sock\nService=docker.service\n');
+    h.link('/etc/systemd/system/sockets.target.wants/my-x@one.socket', '../my-x@.socket');
+    expect(pf1(h).details('PF1')).toEqual([]);
+    // The instance's own folder, and a dash prefix's folder for the same instance.
+    h.file('/etc/systemd/system/my-x@one.socket.d/p.conf', '[Socket]\nListenStream=2375\n');
+    h.file('/etc/systemd/system/my-@two.socket.d/p.conf', '[Socket]\nListenStream=2376\n');
+    expect(pf1(h).details('PF1')).toEqual([served('my-x@one.socket', '2375'), served('my-x@two.socket', '2376')]);
+    // A folder for every instance of the prefix applies to each instance: one a .wants link names, or one started by hand.
+    h.file('/etc/systemd/system/my-@.socket.d/q.conf', '[Socket]\nListenStream=2377\n');
+    expect(pf1(h).details('PF1')).toContain(served('my-x@.socket', '2377'));
+    // A folder of an instance that no template serves is no unit.
+    const none = dockerHost();
+    none.file('/etc/systemd/system/gone@one.socket.d/p.conf', '[Socket]\nService=docker.service\nListenStream=2378\n');
+    expect(pf1(none).details('PF1')).toEqual([]);
+  });
+
+  it('follows an alias of docker.service, and refuses a socket unit with drop-ins under an alias name (#190 r1)', () => {
+    const E = '/etc/systemd/system';
+    // Service= names a link to docker.service; with no Service=, the socket's own service name does.
+    for (const service of ['Service=dkr.service\n', '']) {
+      const h = dockerHost();
+      h.link('/lib/systemd/system/dkr.service', 'docker.service');
+      h.file(`${E}/dkr.socket`, `[Socket]\nListenStream=2375\n${service}`);
+      expect(pf1(h).details('PF1'), service).toEqual([served('dkr.socket', '2375')]);
+    }
+    // docker.service is itself the alias: its settings, and the target's drop-ins, are read under the target's name.
+    const turned = active(stateM());
+    turned.link(`${E}/docker.service`, '/lib/systemd/system/engine.service');
+    turned.file('/lib/systemd/system/engine.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n');
+    turned.file(`${E}/engine.service.d/tcp.conf`, '[Service]\nExecStart=\nExecStart=/usr/bin/dockerd -H tcp://0.0.0.0:2375\n');
+    turned.file(`${E}/x.socket`, '[Socket]\nListenStream=2376\nService=engine.service\n');
+    expect(pf1(turned).details('PF1')).toEqual([
+      served('docker.service', 'tcp://0.0.0.0:2375').replace('ListenStream', 'ExecStart'),
+      served('x.socket', '2376'),
+    ]);
+
+    // A drop-in under an alias's name (its own, its dash prefix's, or an instance's of an alias template) applies to the unit.
+    const why = (file: string, alias: string, unit: string): string =>
+      `  PF1 ${file}: it applies to ${unit} through its alias ${alias}, and this checker does not read an alias's drop-ins: move it to ${unit}.d`;
+    const port = '[Socket]\nListenStream=2375\n';
+    for (const folder of ['al-x.socket.d', 'al-.socket.d']) {
+      const h = dockerHost();
+      h.file('/lib/systemd/system/real.socket', '[Socket]\nListenStream=/run/r.sock\n');
+      h.file(`${E}/real.socket.d/q.conf`, '[Socket]\nService=docker.service\n');
+      h.link(`${E}/al-x.socket`, '/lib/systemd/system/real.socket');
+      expect(pf1(h).details('PF1'), folder).toEqual([]);
+      h.file(`${E}/${folder}/p.conf`, port);
+      expect(pf1(h).details('PF1'), folder).toEqual([why(`${E}/${folder}/p.conf`, 'al-x.socket', 'real.socket')]);
+    }
+    // An alias template: a folder of one instance, of one instance of its dash prefix, and of every instance of the prefix.
+    for (const folder of ['al-x@one.socket.d', 'al-@one.socket.d', 'al-@.socket.d']) {
+      const h = dockerHost();
+      h.file('/lib/systemd/system/real@.socket', '[Socket]\nListenStream=/run/%i.sock\n');
+      h.link(`${E}/al-x@.socket`, '/lib/systemd/system/real@.socket');
+      h.file(`${E}/${folder}/p.conf`, port);
+      expect(pf1(h).details('PF1'), folder).toEqual([why(`${E}/${folder}/p.conf`, 'al-x@.socket', 'real@.socket')]);
+    }
+
+    // No alias: a link to a file outside the search path is a unit of its own name, and a folder that both names share is read.
+    const linked = dockerHost();
+    linked.file('/opt/real.socket', '[Socket]\nListenStream=/run/r.sock\nService=docker.service\n');
+    linked.link(`${E}/al-x.socket`, '/opt/real.socket');
+    linked.file(`${E}/al-.socket.d/p.conf`, port);
+    expect(pf1(linked).details('PF1')).toEqual([served('al-x.socket', '2375')]);
+    const shared = dockerHost();
+    shared.file('/lib/systemd/system/al-real.socket', '[Socket]\nListenStream=/run/r.sock\nService=docker.service\n');
+    shared.link(`${E}/al-x.socket`, '/lib/systemd/system/al-real.socket');
+    shared.file(`${E}/al-.socket.d/p.conf`, port);
+    expect(pf1(shared).details('PF1')).toEqual([served('al-real.socket', '2375')]);
+  });
+
+  it('expands the specifiers in a Service= or Sockets= name, and takes one it cannot know as docker\'s (#190 r1)', () => {
+    const E = '/etc/systemd/system';
+    const cases: Array<[string, string, boolean]> = [
+      // [the socket unit, its Service=, whether the socket is docker.service's]
+      ['docker@x.socket', '%p.service', true],
+      ['my-docker.socket', '%j.service', true],
+      ['x@docker.socket', '%i.service', true],
+      ['my@.socket', '%i.service', true],
+      ['docker-x.socket', '%p.service', false],
+      ['docker-x.socket', '%N.service', false],
+      ['my@one.socket', 'my@%i.service', false],
+      ['my.socket', '%H.service', true],
+      ['my.socket', 'other-%H.service', false],
+    ];
+    for (const [unit, service, docker] of cases) {
+      const h = dockerHost();
+      h.file(`${E}/${unit}`, `[Socket]\nListenStream=2375\nService=${service}\n`);
+      expect(pf1(h).details('PF1'), `${unit} ${service}`).toEqual(docker ? [served(unit, '2375')] : []);
+    }
+    // Service= can name an alias of docker.service through a specifier too.
+    const alias = dockerHost();
+    alias.link('/lib/systemd/system/dkr.service', 'docker.service');
+    alias.file(`${E}/dkr@x.socket`, '[Socket]\nListenStream=2375\nService=%p.service\n');
+    expect(pf1(alias).details('PF1')).toEqual([served('dkr@x.socket', '2375')]);
+    const sockets = dockerHost('[Service]\nSockets=%p-api.socket\nExecStart=/usr/bin/dockerd -H fd://\n');
+    sockets.file(`${E}/docker-api.socket`, '[Socket]\nListenStream=2376\n');
+    sockets.file(`${E}/other-api.socket`, '[Socket]\nListenStream=2377\n');
+    expect(pf1(sockets).details('PF1')).toEqual([served('docker-api.socket', '2376')]);
+  });
+
+  it('refuses when a listed unit file or drop-in is gone at its read; a mask and a dangling link are empty (#190 r1)', () => {
+    const h = dockerHost();
+    h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=/run/x.sock\nService=docker.service\n');
+    h.file('/etc/systemd/system/my-.socket.d/p.conf', '[Socket]\nListenStream=2375\n');
+    const gone = (file: string): string[] => ['entry = preflight.FixtureHost._entry',
+      `preflight.FixtureHost._entry = lambda self, path: None if path == '${file}' else entry(self, path)`];
+    const out = runPatchedOut(h, gone('/etc/systemd/system/my-.socket.d/p.conf'), 'PF1');
+    expect(out).toMatch(/^PF1 REFUSE .*\/etc\/systemd\/system\/my-\.socket\.d\/p\.conf was listed, and is gone/m);
+    const empty = dockerHost();
+    empty.paths['/dev/null'] = { kind: 'char', uid: 0, gid: 0, mode: '0666' };
+    empty.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=/run/x.sock\nService=docker.service\n');
+    empty.link('/etc/systemd/system/my-x.socket.d/mask.conf', '/dev/null');
+    empty.link('/etc/systemd/system/my-x.socket.d/dangling.conf', '/etc/nowhere.conf');
+    const r = pf1(empty);
+    expect(r.line('PF1')).not.toContain('is gone');
+    expect(r.details('PF1').filter((d) => d.includes('serves its API'))).toEqual([]);
+  });
+
+  it('applies drop-ins by file name across folders, and only a name that ends in .conf and is not hidden (#190 r1)', () => {
+    const set = '[Socket]\nListenStream=2381\n';
+    const reset = '[Socket]\nListenStream=\nListenStream=/run/my.sock\n';
+    const withFiles = (files: Record<string, string>): string[] => {
+      const h = dockerHost();
+      h.file('/etc/systemd/system/my-x.socket', '[Socket]\nListenStream=/run/my.sock\nService=docker.service\n');
+      for (const [file, text] of Object.entries(files)) h.file(`/etc/systemd/system/${file}`, text);
+      return pf1(h).details('PF1');
+    };
+    // The file name decides, not the folder: a reset in the less specific folder wins when its name is later.
+    expect(withFiles({ 'my-x.socket.d/10.conf': set, 'my-.socket.d/20.conf': reset })).toEqual([]);
+    expect(withFiles({ 'my-x.socket.d/20.conf': set, 'my-.socket.d/10.conf': reset })).toEqual([served('my-x.socket', '2381')]);
+    expect(withFiles({ 'my-x.socket.d/20.conf': reset, 'my-.socket.d/10.conf': set })).toEqual([]);
+    for (const name of ['z.conf~', 'z.txt', 'conf', '.z.conf']) {
+      expect(withFiles({ 'my-x.socket.d/a.conf': set, [`my-x.socket.d/${name}`]: reset }), name).toEqual([served('my-x.socket', '2381')]);
+      expect(withFiles({ [`my-x.socket.d/${name}`]: set }), name).toEqual([]);
+    }
   });
 
   it('applies the drop-ins of each dash prefix of a dashed socket unit, as systemd does (later_S8a4_notes)', () => {
@@ -2037,6 +2278,19 @@ out = {
     'mapped': any('.so' in p for p in host.self_paths()),
     'bytecode': sys.dont_write_bytecode,
 }
+# A unit search path with a drop-in folder that is a link, an instance folder behind a link, and an alias.
+for folder in ('etc', 'lib', 'kept'):
+    os.makedirs(f'{base}/u/{folder}')
+for name, text in (('lib/job-x@.service', ''), ('lib/real.socket', ''), ('kept/a.conf', '[Service]\nUser=\n')):
+    with open(f'{base}/u/{name}', 'w') as fh:
+        fh.write(text)
+os.symlink('../kept', f'{base}/u/etc/job-@one.service.d')
+os.symlink('../lib/real.socket', f'{base}/u/etc/al.socket')
+pf.UNIT_DIRS = (f'{base}/u/etc', f'{base}/u/lib')
+units = pf.Ctx(pf.RealHost(), None)
+out['dropins'] = {unit: [p.replace(base, '<base>') for p in files] for unit, files in pf.unit_files(units).dropins.items()}
+out['instances'] = pf.unit_instances(units)
+out['aliases'] = pf.unit_aliases(units)
 pf.READ_LIMIT = 16
 try:
     host.read(f'{base}/big')
@@ -2120,6 +2374,10 @@ print(json.dumps(out))
       ['/run/x', ['rw'], 'tmpfs', '/', '0:51'],
     ]);
     expect(out.bad_mountinfo).toBe('mountinfo line 1 does not parse');
+    // A drop-in folder that is a link is listed as systemd follows it, so the instance it names is judged.
+    expect(out.dropins).toEqual({ 'job-@one.service': ['<base>/u/etc/job-@one.service.d/a.conf'] });
+    expect(out.instances).toEqual(['job-x@one.service']);
+    expect(out.aliases).toEqual({ 'al.socket': 'real.socket' });
   });
 });
 

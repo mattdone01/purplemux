@@ -1525,6 +1525,25 @@ class Container(NamedTuple):
     mounts: Tuple[Mount, ...]
 
 
+#: An instance that no file names: `*` is in no unit's name.
+ANY_INSTANCE = '*'
+
+
+def unit_instance(unit: str) -> str:
+    """The instance of a unit name (`one` of my@one.socket), or '' for a plain unit and for a template."""
+    return unit.rpartition('.')[0].partition('@')[2]
+
+
+def is_template(unit: str) -> bool:
+    return unit.rpartition('.')[0].partition('@')[1:] == ('@', '')
+
+
+def with_instance(unit: str, instance: str) -> str:
+    """The instance [instance] of the template that [unit] is, or is an instance of."""
+    stem, _, kind = unit.rpartition('.')
+    return f'{stem.partition("@")[0]}@{instance}.{kind}'
+
+
 def dropin_names(unit: str) -> List[str]:
     """The unit names whose drop-in folders (<name>.d) apply to [unit], most specific first, as systemd expands them
     (src/shared/dropin.c, unit_file_find_dirs, v259): the name; its template, if it is an instance; then the name
@@ -1547,23 +1566,116 @@ def dropin_names(unit: str) -> List[str]:
     return names + dropin_names(f'{prefix}@{instance}.{kind}' if at and instance else f'{prefix}.{kind}')
 
 
+def _applies(folder: str, unit: str) -> bool:
+    """Whether the drop-in folder <folder>.d applies to [unit]. For a template: to the instance that the folder names,
+    or to every instance."""
+    name = with_instance(unit, unit_instance(folder) or ANY_INSTANCE) if is_template(unit) else unit
+    return folder in dropin_names(name)
+
+
+def unit_instances(ctx: Ctx) -> List[str]:
+    """The instances that have drop-ins of their own and no unit file of their own: each one that a drop-in folder
+    names (my-x@one.socket.d, or the dash prefix form my-@one.socket.d) and a template serves. Any other instance, one
+    in a .wants folder or one started by hand, loads what its template is read with (unit_sources)."""
+    found = unit_files(ctx)
+    out = {with_instance(template, unit_instance(folder)) for template in found.fragments if is_template(template)
+           for folder in found.dropins if unit_instance(folder) and folder.endswith('.' + template.rpartition('.')[2])
+           and _applies(folder, template)}
+    return sorted(out - set(found.fragments))
+
+
+def unit_aliases(ctx: Ctx) -> Dict[str, str]:
+    """Each alias, and the unit name that its link names, as systemd maps them (src/shared/unit-file.c, v259): a link
+    to a path in the search path is an alias of that path's name. A link to any other path is no alias: the file there
+    is loaded under the link's name."""
+    if 'unit_aliases' not in ctx.host.memo:
+        aliases: Dict[str, str] = {}
+        bases = set(UNIT_DIRS) | {ctx.trust.resolve(base)[0] or base for base in UNIT_DIRS}
+        for name, files in unit_files(ctx).fragments.items():
+            target = ctx.host.readlink(files[0])
+            if not target:
+                continue
+            parent = posixpath.join(posixpath.dirname(files[0]), posixpath.dirname(target))
+            folder = ctx.trust.resolve(parent)[0] or posixpath.normpath(parent)
+            main = posixpath.basename(target)
+            if unit_instance(name) and is_template(main):
+                main = with_instance(main, unit_instance(name))
+            if main != name and any(_within(folder, base) for base in bases):
+                aliases[name] = main
+        ctx.host.memo['unit_aliases'] = aliases
+    return ctx.host.memo['unit_aliases']
+
+
+def main_unit(ctx: Ctx, unit: str) -> str:
+    """The unit that systemd loads for the name [unit]: an alias is followed to the unit it names, and an instance with
+    no file of its own follows its template's alias."""
+    aliases, fragments = unit_aliases(ctx), unit_files(ctx).fragments
+    name = unit
+    for _ in range(MAX_LINKS):
+        template = with_instance(name, '') if unit_instance(name) and name not in fragments else name
+        if template not in aliases:
+            return name
+        name = aliases[template] if template == name else with_instance(aliases[template], unit_instance(name))
+    raise HostError(f'{unit}: too many links')
+
+
+def may_name(ctx: Ctx, value: str, unit: str, target: str) -> bool:
+    """Whether the unit name [value] in a setting of [unit] can name the unit [target] under any of its names. The
+    specifiers made of the unit's own name are expanded; any other specifier, and the instance of a template, can be
+    any text."""
+    stem = unit.rpartition('.')[0]
+    prefix = stem.partition('@')[0]
+    known = {'%': '%', 'p': prefix, 'j': prefix.rpartition('-')[2]}
+    if not is_template(unit):
+        known.update(n=unit, N=stem, i=unit_instance(unit))
+    parts = [known.get(part[1]) if at % 2 else part  # the odd ones are specifiers
+             for at, part in enumerate(re.split('(%.)', value))]
+    if None not in parts:
+        return main_unit(ctx, ''.join(part or '' for part in parts)) == target
+    pattern = ''.join('.*' if part is None else re.escape(part) for part in parts)
+    names = [target] + [alias for alias in unit_aliases(ctx) if main_unit(ctx, alias) == target]
+    return any(re.fullmatch(pattern, name) for name in names)
+
+
+def alias_dropins(ctx: Ctx) -> List[Tuple[str, str]]:
+    """(unit, finding) for each drop-in that applies to a socket or service unit only through an alias of it: systemd
+    applies the drop-ins of every name of a unit, in no fixed order among the aliases, so this checker does not read
+    them and refuses (#190 r1)."""
+    found = unit_files(ctx)
+    out = []
+    for alias in sorted(unit_aliases(ctx)):
+        unit = main_unit(ctx, alias)
+        if not unit.endswith(('.service', '.socket')):
+            continue
+        out += [(unit, f'{file}: it applies to {unit} through its alias {alias}, and this checker does not read an '
+                       f'alias\'s drop-ins: move it to {unit}.d')
+                for folder, files in sorted(found.dropins.items()) for file in files
+                if _applies(folder, alias) and not _applies(folder, unit)]
+    return out
+
+
 def unit_sources(ctx: Ctx, unit: str) -> Tuple[Optional[str], List[str]]:
     """The unit file systemd loads for [unit] (for an instance with no file of its own, its template's), and its
     drop-ins in the order systemd applies them: by file name, and a name in two folders counts once, from the folder
-    systemd lists first (src/shared/dropin.c and conf-files.c, v259). It lists, for each folder of the search path,
-    highest precedence first, the drop-in folder of each of dropin_names(unit); then the type's folder (socket.d) in
-    each folder of the search path, last."""
-    stem, _, kind = unit.rpartition('.')
-    prefix, at, instance = stem.partition('@')
-    files = [posixpath.join(base, name) for name in [unit] + ([f'{prefix}@.{kind}'] if at and instance else [])
+    systemd lists first (src/shared/dropin.c and conf-files.c, v259; a hidden file does not count). It lists, for each
+    folder of the search path, highest precedence first, the drop-in folder of each of dropin_names(unit); then the
+    type's folder (socket.d) in each folder of the search path, last.
+
+    An alias is read under the name of the unit it names (main_unit). Drop-ins under an alias's own names are not
+    read: alias_dropins refuses them. systemd loads no template, only its instances, so a template is read as an
+    instance that no folder names."""
+    unit = main_unit(ctx, unit)
+    kind = unit.rpartition('.')[2]
+    files = [posixpath.join(base, name) for name in [unit] + ([with_instance(unit, '')] if unit_instance(unit) else [])
              for base in UNIT_DIRS]
     fragment = next((path for path in files if ctx.trust.stat(path) is not None), None)
-    folders = [posixpath.join(base, f'{name}.d') for base in UNIT_DIRS for name in dropin_names(unit)]
+    names = dropin_names(with_instance(unit, ANY_INSTANCE) if is_template(unit) else unit)
+    folders = [posixpath.join(base, f'{name}.d') for base in UNIT_DIRS for name in names]
     folders += [posixpath.join(base, f'{kind}.d') for base in UNIT_DIRS]
     dropins: Dict[str, str] = {}
     for folder in folders:
         for conf in ctx.host.listdir(folder) or []:
-            if conf.endswith('.conf'):
+            if conf.endswith('.conf') and not conf.startswith('.'):
                 dropins.setdefault(conf, posixpath.join(folder, conf))
     return fragment, [dropins[name] for name in sorted(dropins)]
 
@@ -1599,8 +1711,12 @@ def _expand(value: str, env: Dict[str, str]) -> List[str]:
 
 
 def _loaded_lines(ctx: Ctx, unit: str) -> List[Tuple[str, str]]:
+    """The lines of the unit's own section ([Socket] for a .socket unit), from its unit file and then each drop-in.
+    Each setting that a caller reads belongs to that section, and systemd ignores it anywhere else."""
     fragment, dropins = unit_sources(ctx, unit)
-    return [line for file in ([fragment] if fragment else []) + dropins for line in _unit_lines(ctx, file)]
+    own = unit.rpartition('.')[2].capitalize()
+    return [(line.key, line.value) for file in ([fragment] if fragment else []) + dropins
+            for line in parse_unit(_unit_text(ctx, file)) if line.section == own]
 
 
 def dockerd_words(ctx: Ctx) -> List[List[str]]:
@@ -1727,17 +1843,19 @@ def docker_data_roots(ctx: Ctx, config: DockerdConfig) -> Tuple[List[Tuple[str, 
 
 
 def docker_socket_units(ctx: Ctx) -> List[str]:
-    """The socket units that hand sockets to docker.service (re-check r3, F4): docker.socket, each socket unit whose
-    Service= is docker.service, and each unit that docker.service's Sockets= names (an empty Sockets= clears the
-    earlier names)."""
-    named: List[str] = []
-    for key, value in _loaded_lines(ctx, DOCKER_UNIT):
-        if key == 'Sockets':
-            named = named + value.split() if value else []
-    for unit in sorted(unit_files(ctx).fragments):
-        service = [value for key, value in _loaded_lines(ctx, unit) if key == 'Service'] if unit.endswith('.socket') \
-            else []
-        if service and service[-1] == DOCKER_UNIT:
+    """The socket units that hand sockets to docker.service (re-check r3, F4): docker.socket, each unit that
+    docker.service's Sockets= names (an empty Sockets= clears nothing), and each socket unit whose service is
+    docker.service under any of its names. A socket's service is its last Service= that ends in .service (systemd
+    ignores any other value, an empty one too), or else the service of its own name."""
+    words = [word for key, value in _loaded_lines(ctx, DOCKER_UNIT) if key == 'Sockets' for word in value.split()]
+    docker = main_unit(ctx, DOCKER_UNIT)
+    units = {main_unit(ctx, unit) for unit in [*unit_files(ctx).fragments, *unit_instances(ctx)]}
+    sockets = sorted(unit for unit in units if unit.endswith('.socket'))
+    named = [unit for word in words
+             for unit in ([u for u in sockets if may_name(ctx, word, DOCKER_UNIT, u)] if '%' in word else [word])]
+    for unit in sockets:
+        services = [value for key, value in _loaded_lines(ctx, unit) if key == 'Service' and value.endswith('.service')]
+        if may_name(ctx, services[-1] if services else unit[:-len('.socket')] + '.service', unit, docker):
             named.append(unit)
     return list(dict.fromkeys([DOCKER_SOCKET_UNIT] + named))
 
@@ -1801,8 +1919,10 @@ def plugin_findings(ctx: Ctx, root: str) -> Tuple[List[str], List[str]]:
 
 
 def _unit_files_of(ctx: Ctx, unit: str) -> List[str]:
+    """The files that configure [unit], an alias's own link first."""
     fragment, dropins = unit_sources(ctx, unit)
-    return ([fragment] if fragment else []) + dropins
+    links = unit_files(ctx).fragments[unit][:1] if unit in unit_aliases(ctx) else []
+    return links + ([fragment] if fragment else []) + dropins
 
 
 #: The files PF1 reads in each container folder and each volume folder.
@@ -2112,6 +2232,8 @@ def check_pf1(ctx: Ctx) -> Result:
     units = docker_socket_units(ctx)
     endpoints = docker_endpoints(ctx, config, units)
     details += [f for f in (endpoint_finding(value, where) for value, where in endpoints) if f]
+    details += [finding for unit, finding in alias_dropins(ctx)
+                if unit.endswith('.socket') or unit == main_unit(ctx, DOCKER_UNIT)]
     roots, root_problems = docker_data_roots(ctx, config)
     details += root_problems
     count = 0
@@ -2642,6 +2764,13 @@ class UnitFiles(NamedTuple):
 
 
 def unit_files(ctx: Ctx) -> UnitFiles:
+    """The unit files and drop-ins in the search path, listed once per run."""
+    if 'unit_files' not in ctx.host.memo:
+        ctx.host.memo['unit_files'] = _list_unit_files(ctx)
+    return ctx.host.memo['unit_files']
+
+
+def _list_unit_files(ctx: Ctx) -> UnitFiles:
     fragments: Dict[str, List[str]] = {}
     dropins: Dict[str, Dict[str, str]] = {}
     seen_dirs: Set[str] = set()
@@ -2652,14 +2781,15 @@ def unit_files(ctx: Ctx) -> UnitFiles:
         seen_dirs.add(final)
         for name in ctx.host.listdir(base) or []:
             path = posixpath.join(base, name)
-            st = ctx.trust.stat(path)
             if name.endswith(UNIT_SUFFIXES):
                 fragments.setdefault(name, []).append(path)
-            elif name.endswith('.d') and st and st.kind == 'dir':
-                found = dropins.setdefault(name[:-2], {})
-                for conf in ctx.host.listdir(path) or []:
-                    if conf.endswith('.conf'):
-                        found.setdefault(conf, posixpath.join(path, conf))
+            elif name.endswith('.d'):
+                confs = ctx.host.listdir(path)  # None for a file; systemd follows a link to a folder
+                if confs is not None:
+                    found = dropins.setdefault(name[:-2], {})
+                    for conf in confs:
+                        if conf.endswith('.conf'):
+                            found.setdefault(conf, posixpath.join(path, conf))
     return UnitFiles(fragments, {unit: [found[n] for n in sorted(found)] for unit, found in dropins.items()})
 
 
@@ -2668,20 +2798,60 @@ class UnitPaths(NamedTuple):
     skipped: int
 
 
+def _unit_text(ctx: Ctx, file: str) -> str:
+    """The text of a unit file or drop-in that a listing named. A mask (a link to /dev/null) and a dangling link are
+    empty. A file that is gone since the listing is not: its lines are unknown, so the check refuses."""
+    text = ctx.host.read(file)
+    if text is None and ctx.host.lstat(file) is None:
+        raise HostError(f'{file} was listed, and is gone: run again')
+    return text or ''
+
+
 def _unit_lines(ctx: Ctx, file: str) -> List[Tuple[str, str]]:
-    return parse_unit_lines(ctx.host.read(file) or '')
+    return parse_unit_lines(_unit_text(ctx, file))
+
+
+class UnitLine(NamedTuple):
+    section: Optional[str]  # '' before the first header; None after a header with no closing bracket
+    key: str
+    value: str
+
+
+#: One line end as systemd reads it (src/basic/fileio.c, read_line): \n, \r and NUL, each at most once.
+_UNIT_LINE_END = re.compile('(?:\r\n?|\n\r?)\0?|\0')
+_UNIT_SPACE = ' \t\n\r'
+
+
+def parse_unit(text: str) -> List[UnitLine]:
+    """The assignments of a unit file's text with their sections, as systemd reads them (src/shared/conf-parser.c,
+    v259). A comment line is dropped first, inside a continued line too. Then a line that ends in an odd number of
+    backslashes is joined with the next. A header with no closing bracket ends the file for systemd: the lines after
+    it have no section."""
+    out: List[UnitLine] = []
+    section: Optional[str] = ''
+    joined, bom, ended = '', False, False
+    for raw in _UNIT_LINE_END.split(text) + ['']:  # the last one ends a line that the file leaves open
+        if raw.lstrip(_UNIT_SPACE).startswith(('#', ';')):
+            continue
+        if not bom and raw.startswith('\ufeff'):
+            raw, bom = raw[1:], True
+        joined += raw
+        if (len(joined) - len(joined.rstrip('\\'))) % 2:
+            joined = joined[:-1] + ' '
+            continue
+        line, joined = joined.strip(_UNIT_SPACE), ''
+        if line.startswith('['):
+            ended = ended or not line.endswith(']')
+            section = None if ended else line[1:-1]
+        elif '=' in line:
+            key, _, value = line.partition('=')
+            out.append(UnitLine(section, key.strip(_UNIT_SPACE), value.strip(_UNIT_SPACE)))
+    return out
 
 
 def parse_unit_lines(text: str) -> List[Tuple[str, str]]:
-    """The (key, value) assignments of a unit file's text, a continued line joined."""
-    out = []
-    for raw in text.replace('\\\n', ' ').splitlines():
-        raw = raw.strip()
-        if '=' not in raw or raw.startswith(('#', ';', '[')):
-            continue
-        key, value = (part.strip() for part in raw.split('=', 1))
-        out.append((key, value))
-    return out
+    """The (key, value) assignments of a unit file's text in every section."""
+    return [(line.key, line.value) for line in parse_unit(text)]
 
 
 def _yes(value: str) -> bool:
@@ -2781,25 +2951,29 @@ def _skipped_exec(user: ServiceUser, key: str, prefix: str) -> bool:
 def unit_paths(ctx: Ctx) -> UnitPaths:
     """Each unit file and drop-in, and every absolute path on each of its lines (finding 8). The user comes from the
     unit file systemd loads and every drop-in that applies to it (unit_sources: its own, a dash prefix's and its
-    type's); only Exec lines are skipped by it. A shadowed unit file is checked too, under the same user rule. A
-    drop-in folder with no unit file of its name (a type or prefix folder such as `service.d`) counts as root."""
+    type's); only Exec lines are skipped by it. A shadowed unit file is checked too, under the same user rule. An
+    instance that only a drop-in folder names (unit_instances) is judged with every file it loads, its template's too.
+    Any other drop-in folder with no unit file of its name (a type or prefix folder such as `service.d`) counts as
+    root."""
     found = unit_files(ctx)
+    instances = set(unit_instances(ctx))
     out: List[Tuple[str, str]] = []
-    skipped = 0
-    for unit in sorted(set(found.fragments) | set(found.dropins)):
-        fragments = found.fragments.get(unit, [])
-        dropins = found.dropins.get(unit, [])
-        by_file = {file: _unit_lines(ctx, file) for file in fragments + dropins}
-        user = service_user(ctx, _loaded_lines(ctx, unit)) if fragments else ServiceUser('root', False)
+    skipped: Set[Tuple[str, int]] = set()  # a template's line counts once, however many instances skip it
+    for unit in sorted(set(found.fragments) | set(found.dropins) | instances):
+        files = found.fragments.get(unit, []) + found.dropins.get(unit, [])
+        files += _unit_files_of(ctx, unit) if unit in instances else []
+        by_file = {file: _unit_lines(ctx, file) for file in files}
+        loaded = unit in instances or unit in found.fragments
+        user = service_user(ctx, _loaded_lines(ctx, unit)) if loaded else ServiceUser('root', False)
         for file, lines in by_file.items():
             out.append((file, f'unit file of {unit}'))
-            for key, value in lines:
+            for at, (key, value) in enumerate(lines):
                 prefix = re.match(r'^[@\-:+!~]*', value).group(0) if key.startswith('Exec') else ''
                 if _skipped_exec(user, key, prefix):
-                    skipped += 1
+                    skipped.add((file, at))
                     continue
                 out += [(path, f'{key} in {file}') for path in command_paths(value[len(prefix):].lstrip('-'))]
-    return UnitPaths(out, skipped)
+    return UnitPaths(out, len(skipped))
 
 
 def cron_paths(ctx: Ctx) -> Tuple[List[Tuple[str, str]], int]:
@@ -2909,8 +3083,11 @@ def check_pf5(ctx: Ctx) -> Result:
         unsafe = ctx.trust.control(path)
         if unsafe:
             details.append(f'{path} ({source}): {unsafe}')
+    unread = [finding for _unit, finding in alias_dropins(ctx)]
     measured = (f'{len(checked)} path(s) checked; {len(details)} the agent controls; skipped as the agent\'s own or a '
-                f'dynamic user: {units.skipped} unit Exec line(s), {cron_skipped} cron line(s)')
+                f'dynamic user: {units.skipped} unit Exec line(s), {cron_skipped} cron line(s)'
+                + (f'; {len(unread)} drop-in(s) under an alias, not read' if unread else ''))
+    details += unread
     return Result('PF5', 'REFUSE' if details else 'PASS', 'root paths', expected, measured, tuple(details))
 
 
