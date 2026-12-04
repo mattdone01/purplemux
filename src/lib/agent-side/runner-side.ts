@@ -35,6 +35,7 @@ import type {
   IAgentWatchRequest,
 } from '@/lib/agent-side/types';
 import { processOfStream, ptyOfStream, ServerStream, type TStreamKind } from '@/lib/agent-side/runner-streams';
+import { RunnerWatchRegistry } from '@/lib/agent-side/runner-watch';
 import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWire, type IListAnswer, type TFileRequest } from '@/lib/agent-side/file-wire';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
@@ -111,7 +112,9 @@ const deadStream = (kind: TStreamKind): ServerStream => {
 };
 
 interface IPending {
-  kind: 'exec' | 'signal' | 'file';
+  kind: 'exec' | 'signal' | 'file' | 'watch' | 'unwatch';
+  /** A watch or unwatch call: its watch id. */
+  w?: number;
   /** A file call: the request its answer is checked against (§R3-5). */
   file?: TFileRequest;
   /** A list call's answer so far: its declared count and the entries in (review r1 (2)). */
@@ -158,6 +161,13 @@ export class RunnerConnection {
   private readonly readyListeners: Array<() => void> = [];
   private readonly closeListeners: Array<() => void> = [];
   private readonly timers: NodeJS.Timeout[] = [];
+  /**
+   * The watches of this connection (S5 Q2 ruling (a)): `arming` until the ok answer, `armed` after it, `closing` from an
+   * unwatch until its answer. An event is accepted for an armed watch and ignored for a closing one; for any other id
+   * it is a lie.
+   */
+  private readonly watchStates = new Map<number, 'arming' | 'armed' | 'closing'>();
+  private watchListener: ((w: number, event: 'chg' | 'lost') => void) | null = null;
 
   constructor(
     private readonly socket: IRunnerSocket,
@@ -259,6 +269,37 @@ export class RunnerConnection {
     return this.submit(frame, { kind: 'file', file: call.request, limit: readLimitOf(call.request), encoding: 'buffer' }, this.timings.fileAnswerMs, data);
   }
 
+  /** Where the events of this connection's watches go. */
+  onWatchEvent(listener: (w: number, event: 'chg' | 'lost') => void): void {
+    this.watchListener = listener;
+  }
+
+  /** Arms watch `w` on the runner; resolves when it is armed, rejects with the refusal (ENOENT, EACCES, ELIMIT). */
+  armWatch(w: number, request: IAgentWatchRequest): Promise<void> {
+    const frame = {
+      t: 'req', op: 'watch', w, path: request.path, kind: request.kind, ...(request.name === undefined ? {} : { name: request.name }),
+    };
+    if (!this.closed) this.watchStates.set(w, 'arming');
+    const answer = this.submit(frame, { kind: 'watch', w, limit: 0, encoding: 'buffer' }, this.timings.fileAnswerMs) as Promise<void>;
+    answer.catch((error: IAgentExecError) => {
+      if (this.watchStates.get(w) !== 'arming') return;
+      // No answer in time: the runner may still arm it, so it is ended there; a refusal leaves nothing armed.
+      if (error.code === 'ETIMEDOUT') this.unwatch(w);
+      else this.watchStates.delete(w);
+    });
+    return answer;
+  }
+
+  /** Ends watch `w`: from now on its events are ignored, until the runner answers that it holds it no more. */
+  unwatch(w: number): void {
+    if (this.closed || !this.watchStates.has(w)) return;
+    this.watchStates.set(w, 'closing');
+    const settle = () => {
+      if (this.watchStates.get(w) === 'closing') this.watchStates.delete(w);
+    };
+    this.submit({ t: 'req', op: 'unwatch', w }, { kind: 'unwatch', w, limit: 0, encoding: 'buffer' }, this.timings.fileAnswerMs).then(settle, settle);
+  }
+
   /** Ends the connection; every open and waiting call rejects (ERUNNERLOST). */
   close(reason: string): void {
     this.drop(reason);
@@ -278,7 +319,7 @@ export class RunnerConnection {
 
   private submit(
     frame: Record<string, unknown>,
-    shape: Pick<IPending, 'kind' | 'limit' | 'encoding' | 'file'>,
+    shape: Pick<IPending, 'kind' | 'limit' | 'encoding' | 'file' | 'w'>,
     deadlineMs: number,
     data?: Buffer,
   ): Promise<unknown> {
@@ -383,6 +424,14 @@ export class RunnerConnection {
       else stream.onPerr(message.err);
       return;
     }
+    if (message.t === 'chg' || message.t === 'lost') {
+      const state = this.watchStates.get(message.w);
+      if (state === 'closing') return;
+      if (state !== 'armed') throw new ProtocolError(`watch ${message.w} is not armed`);
+      if (message.t === 'lost') this.watchStates.delete(message.w);
+      this.watchListener?.(message.w, message.t);
+      return;
+    }
     if (this.tombstones.has(message.id)) {
       // A late frame for a call the server gave up on: discarded. Its answer frees the runner's slot.
       if (message.t === 'res') {
@@ -394,7 +443,7 @@ export class RunnerConnection {
     const pending = this.pending.get(message.id);
     if (!pending) throw new ProtocolError(`id ${message.id} is not an open request`);
     if (message.t === 'out') {
-      if (pending.kind === 'signal') throw new ProtocolError(`output for signal request ${message.id}`);
+      if (pending.kind !== 'exec' && pending.kind !== 'file') throw new ProtocolError(`output for ${pending.kind} request ${message.id}`);
       if (pending.kind === 'file' && pending.file?.call !== 'read') throw new ProtocolError(`output for a ${pending.file?.call} call`);
       if (pending.kind === 'file' && message.fd !== 1) throw new ProtocolError(`stderr for a file call ${message.id}`);
       const index = message.fd - 1;
@@ -423,6 +472,8 @@ export class RunnerConnection {
     if (pending.kind !== 'file' && message.ok && Object.hasOwn(message, 'value')) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
     this.pending.delete(message.id);
     clearTimeout(pending.timer);
+    // A watch is armed from its ok answer on: an event in the same chunk, after the answer, is accepted.
+    if (pending.kind === 'watch' && message.ok && this.watchStates.get(pending.w!) === 'arming') this.watchStates.set(pending.w!, 'armed');
     const decode = (index: 0 | 1): string | Buffer => {
       const bytes = Buffer.concat(pending.out[index]);
       return pending.encoding === 'buffer' ? bytes : bytes.toString('utf-8');
@@ -456,6 +507,7 @@ export class RunnerConnection {
     }
     for (const stream of [...this.streams.values()]) stream.lost('ERUNNERLOST', `the runner connection ended: ${reason}`);
     this.streams.clear();
+    this.watchStates.clear();
     for (const listener of this.closeListeners) listener();
   }
 }
@@ -503,14 +555,19 @@ export class RunnerAgentSide implements IAgentSide {
     return live ? live.file(call) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
   }
 
-  /** The connection that serves the calls from now on. */
+  /** The watches, armed on each runner in turn (S5 Q2 ruling (a)). */
+  private readonly watches = new RunnerWatchRegistry();
+
+  /** The connection that serves the calls from now on; every watch is armed on it. */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
+    this.watches.attach(connection);
   }
 
-  /** Drops `connection` if it is the live one. */
+  /** Drops `connection` if it is the live one; its watches wait for the next runner. */
   detach(connection: RunnerConnection): void {
     if (this.connection === connection) this.connection = null;
+    this.watches.detach(connection);
   }
 
   get live(): RunnerConnection | null {
@@ -540,12 +597,10 @@ export class RunnerAgentSide implements IAgentSide {
   }
 
   /**
-   * A watch through the runner comes in a later part, before service-user mode turns on (the S8 gate list; it fires once
-   * on every arm, #141 r2 B): until then `ready` rejects.
+   * A watch on the runner's side (S5c-3). Its `ready` settles when the watch is first armed; with no runner it waits for
+   * one, and never rejects for the runner's absence. On every later arm (a new runner) each handler gets one onChange.
    */
-  watch(_request: IAgentWatchRequest, _handlers: IAgentWatchHandlers): IAgentWatch {
-    const ready = Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent watches through the runner come in a later part'));
-    ready.catch(() => {});
-    return { ready, close: () => {} };
+  watch(request: IAgentWatchRequest, handlers: IAgentWatchHandlers): IAgentWatch {
+    return this.watches.watch(request, handlers);
   }
 }

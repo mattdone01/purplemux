@@ -1,6 +1,6 @@
 import os from 'os';
 import path from 'path';
-import { fileRequestError, type TFileCall } from '@/lib/agent-side/file-grammar';
+import { fileRequestError, isAgentPath, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
 import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
@@ -59,6 +59,13 @@ export const MAX_LIST_CHUNK = 512;
 export const ANSWER_GRACE_MS = 10_000;
 /** A signal is answered within this. */
 export const SIGNAL_ANSWER_MS = 5_000;
+/**
+ * The most watches armed on one connection (S5 Q2 ruling (a) 2), apart from the 256 streams. A watch past it is refused
+ * with ELIMIT.
+ */
+export const MAX_WATCHES = 512;
+/** The runner sends at most one `chg` for a watch in each tick of this length: one pending bit per watch (Q2 3). */
+export const WATCH_TICK_MS = 10;
 /** The protocol version in the hello. */
 export const PROTOCOL_VERSION = 1;
 /** The longest error message a runner may send; the runner cuts a longer one. */
@@ -194,6 +201,10 @@ const isPositiveInt = (value: unknown, max: number): value is number => Number.i
 const isCwd = (value: unknown): value is string =>
   isString(value) && (value === AGENT_HOME_CWD || (path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')));
 
+/** One directory entry name, as the local side's `assertEntryName` takes it. */
+const isEntryName = (value: unknown): value is string =>
+  isString(value) && value !== '' && value !== '.' && value !== '..' && !value.includes('/') && !value.includes('\0');
+
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** The bytes of a base64 field; throws for text that is not canonical base64. */
@@ -296,7 +307,31 @@ export type TStreamWire =
   | { t: 'kill'; s: number; signal: NodeJS.Signals | null }
   | { t: 'end' | 'release' | 'close'; s: number };
 
-export type TServerMessage = { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | TOpenWire | TStreamWire;
+/**
+ * Arm a watch (S5 Q2 ruling (a)): `w` is the server's id for it, never used again on the connection. The answer is `res`
+ * ok when it is armed, or an error (ENOENT, EACCES, ELIMIT). After the ok, and only then, the runner sends `chg` and
+ * `lost` for `w`.
+ */
+export interface IWatchWire {
+  t: 'req';
+  id: number;
+  op: 'watch';
+  w: number;
+  path: string;
+  kind: 'file' | 'dir';
+  name?: string;
+}
+
+/** End the watch `w`, armed or still arming. After its answer the runner sends nothing more for `w`. */
+export interface IUnwatchWire {
+  t: 'req';
+  id: number;
+  op: 'unwatch';
+  w: number;
+}
+
+export type TServerMessage =
+  | { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | IWatchWire | IUnwatchWire | TOpenWire | TStreamWire;
 
 const checkEnvBase = (value: unknown): TAgentEnvBase => {
   if (value === 'own' || value === 'shell') return value;
@@ -423,6 +458,19 @@ export const checkServerMessage = (message: Record<string, unknown>): TServerMes
     if (message.encoding !== 'utf-8' && message.encoding !== 'buffer') throw new ProtocolError('bad encoding');
     return message as unknown as IExecWire;
   }
+  if (message.op === 'watch') {
+    exactKeys(message, ['t', 'id', 'op', 'w', 'path', 'kind'], ['name']);
+    if (!isId(message.w)) throw new ProtocolError('bad watch id');
+    if (!isAgentPath(message.path)) throw new ProtocolError('bad path');
+    if (message.kind !== 'file' && message.kind !== 'dir') throw new ProtocolError('bad kind');
+    if (message.name !== undefined && !(message.kind === 'dir' && isEntryName(message.name))) throw new ProtocolError('bad name');
+    return message as unknown as IWatchWire;
+  }
+  if (message.op === 'unwatch') {
+    exactKeys(message, ['t', 'id', 'op', 'w']);
+    if (!isId(message.w)) throw new ProtocolError('bad watch id');
+    return message as unknown as IUnwatchWire;
+  }
   if (message.op === 'signal') {
     exactKeys(message, ['t', 'id', 'op', 'pid', 'signal', 'group']);
     if (!Number.isSafeInteger(message.pid) || (message.pid as number) <= 1) throw new ProtocolError('bad pid');
@@ -453,7 +501,10 @@ export type TRunnerMessage =
   | { t: 'opened'; s: number; pid: number }
   | { t: 'data'; s: number; fd: 1 | 2; bytes: Buffer }
   | { t: 'exit'; s: number; code: number | null; signal: number | NodeJS.Signals | null }
-  | { t: 'perr'; s: number; err: IWireError };
+  | { t: 'perr'; s: number; err: IWireError }
+  /** A watch event (Q2 ruling (a) 3): exactly the watch id, no content. */
+  | { t: 'chg'; w: number }
+  | { t: 'lost'; w: number };
 
 /** An errno name or a Node error code: what a caller compares `code` with. */
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -545,6 +596,11 @@ export const checkRunnerMessage = (message: Record<string, unknown>): TRunnerMes
       }
       return { t: 'exit', s: message.s, code: code as number | null, signal: signal as number | NodeJS.Signals | null };
     }
+    case 'chg':
+    case 'lost':
+      exactKeys(message, ['t', 'w']);
+      if (!isId(message.w)) throw new ProtocolError('bad watch id');
+      return message.t === 'chg' ? { t: 'chg', w: message.w } : { t: 'lost', w: message.w };
     case 'perr':
       exactKeys(message, ['t', 's', 'err']);
       if (!isId(message.s)) throw new ProtocolError('bad stream id');
