@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { filterEnviron } from '@/lib/agent-side/local-proc';
+import { defaultReaperDeps } from '@/lib/tab-reaper';
 import {
+  ORPHAN_ENV_NAMES,
   ORPHAN_MIN_AGE_MS,
   classifyOrphans,
   collectLocalOrphanFacts,
+  defaultOrphanScanDeps,
+  envMarks,
   orphanReapAudit,
-  readEnvironMarks,
   reapLocalOrphans,
   reapRefusal,
   suspectForTab,
@@ -44,13 +50,13 @@ const fakeProc = (procs: Record<number, IFakeProc>, opts: { protectedPids?: numb
   let clock = 0;
   const deps: IOrphanScanDeps = {
     procAvailable: async () => true,
-    listPids: async () => [...alive],
-    readEnviron: async (pid) => (alive.has(pid) && procs[pid].environ ? env(...procs[pid].environ!) : alive.has(pid) ? env() : null),
-    ownerUid: async (pid) => (alive.has(pid) ? procs[pid].uid ?? 1000 : null),
-    describe: async (pid) => ({ pid, comm: procs[pid]?.comm ?? '', args: (procs[pid]?.argv ?? []).join(' ') }),
+    // The side's scan: its own euid (1000) only.
+    procFind: async () => [...alive].filter((pid) => (procs[pid].uid ?? 1000) === 1000).map((pid) => ({ pid, startTime: starts.get(pid)! })),
+    readEnv: async (pid, names) => (alive.has(pid) ? filterEnviron(env(...(procs[pid].environ ?? [])), names) : null),
+    describe: async (pid, start) => (starts.get(pid) === start ? { pid, comm: procs[pid]?.comm ?? '', args: (procs[pid]?.argv ?? []).join(' ') } : null),
     descendants: async () => [],
     processGroup: async (pid) => pid,
-    isAlive: (pid) => alive.has(pid),
+    isAlive: async (pid) => alive.has(pid),
     startTime: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : null),
     protectedPids: async () => opts.protectedPids ?? [],
     serverDescendants: async () => opts.serverDescendants ?? [],
@@ -61,7 +67,6 @@ const fakeProc = (procs: Record<number, IFakeProc>, opts: { protectedPids?: numb
     sleep: async (ms) => { clock += ms; },
     now: () => clock,
     selfPid: 2,
-    uid: 1000,
     parentPid: async (pid) => (opts.unreadableParents?.includes(pid) ? null : alive.has(pid) || procs[pid] ? procs[pid]?.ppid ?? null : null),
     comm: async (pid) => (alive.has(pid) ? procs[pid].comm ?? 'sh' : null),
     argv: async (pid) => (alive.has(pid) ? procs[pid].argv ?? [procs[pid].comm ?? 'sh'] : null),
@@ -127,18 +132,25 @@ const kindsOf = (entries: IOrphanEntry[]) =>
 const targetsOf = (entries: IOrphanEntry[]): IOrphanReapTarget[] =>
   entries.filter((e): e is IOrphanReapTarget['entry'] => e.kind === 'unowned-tab' || e.kind === 'duplicate-agent').map((entry) => ({ entry }));
 
-describe('readEnvironMarks (the environ guard)', () => {
+describe('envMarks (the environ guard)', () => {
+  const marks = (urls: string[], socket: string | null, ...entries: string[]) => envMarks(filterEnviron(env(...entries), ORPHAN_ENV_NAMES), urls, socket);
+
   it('keeps the tab id, compares PMUX_URL, and reads TMUX only for a marked process', () => {
-    expect(readEnvironMarks(env('PMUX_TAB_ID=tab-aaaa', `TMUX=${SOCKET},1,0`, `PMUX_URL=${URL_OURS}`), [URL_OURS], SOCKET))
+    expect(marks([URL_OURS], SOCKET, 'PMUX_TAB_ID=tab-aaaa', `TMUX=${SOCKET},1,0`, `PMUX_URL=${URL_OURS}`))
       .toEqual({ tabId: 'tab-aaaa', urlMatch: true, socketMatch: true });
-    expect(readEnvironMarks(env(`TMUX=${SOCKET},1,0`, 'PMUX_URL=http://elsewhere:1'), [URL_OURS], SOCKET))
+    expect(marks([URL_OURS], SOCKET, `TMUX=${SOCKET},1,0`, 'PMUX_URL=http://elsewhere:1'))
       .toEqual({ tabId: null, urlMatch: false, socketMatch: false });
-    expect(readEnvironMarks(env('PMUX_TAB_ID=tab-aaaa', `TMUX=${SOCKET}x,1,0`), [URL_OURS], SOCKET).socketMatch).toBe(false);
-    expect(readEnvironMarks(env('XPMUX_TAB_ID=tab-aaaa'), [URL_OURS], SOCKET).tabId).toBeNull();
+    expect(marks([URL_OURS], SOCKET, 'PMUX_TAB_ID=tab-aaaa', `TMUX=${SOCKET}x,1,0`).socketMatch).toBe(false);
+    expect(marks([URL_OURS], SOCKET, 'XPMUX_TAB_ID=tab-aaaa').tabId).toBeNull();
+  });
+
+  it('takes the last tab id and the last TMUX, as the whole environ did', () => {
+    expect(marks([], SOCKET, 'PMUX_TAB_ID=tab-old', 'PMUX_TAB_ID=tab-new', 'TMUX=/x,1,0', `TMUX=${SOCKET},2,0`))
+      .toEqual({ tabId: 'tab-new', urlMatch: false, socketMatch: true });
   });
 
   it('a value that is no tab id reads as "?", never as the value', () => {
-    expect(readEnvironMarks(env(`PMUX_TAB_ID=${SECRET} with spaces`), [], null).tabId).toBe('?');
+    expect(marks([], null, `PMUX_TAB_ID=${SECRET} with spaces`).tabId).toBe('?');
   });
 });
 
@@ -195,6 +207,29 @@ describe('collectLocalOrphanFacts and classifyOrphans (fake /proc)', () => {
   it('on another host every agent of a local tab is outside its pane', async () => {
     const { facts } = await collect();
     expect(kindsOf(classifyOrphans('host-a', facts, owned))).toContain('duplicate-agent:102');
+  });
+
+  it('S5b2-2b: a scan the agent side cannot make is no facts (null), never an empty host', async () => {
+    const fake = fakeProc(fleet());
+    fake.deps.procFind = async () => { throw Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }); };
+    expect(await collectLocalOrphanFacts(fake.deps, scopeOf())).toBeNull();
+    const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
+    setAgentSide({ ...LOCAL_AGENT_SIDE, proc: refused, procFind: refused });
+    const real = defaultOrphanScanDeps(defaultReaperDeps({ descendants: async () => [], tmuxServerPid: async () => null }));
+    expect(await collectLocalOrphanFacts({ ...real, procAvailable: async () => true }, scopeOf())).toBeNull();
+  });
+
+  it('S5b2-2b: a pid reused after the scan found it is not a fact of that scan', async () => {
+    const fake = fakeProc(fleet());
+    const procFind = fake.deps.procFind;
+    fake.deps.procFind = async (request) => {
+      const found = await procFind(request);
+      fake.starts.set(111, 'start-other-process');
+      return found;
+    };
+    const facts = await collectLocalOrphanFacts(fake.deps, scopeOf());
+    expect(facts!.processes.map((p) => p.pid)).not.toContain(111);
+    expect(facts!.processes.map((p) => p.pid)).toContain(110);
   });
 
   it('never reads the server, its ancestors or descendants, or the tmux server', async () => {

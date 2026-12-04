@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { readAgentProc } from '@/lib/agent-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { isLinux } from '@/lib/platform';
@@ -18,43 +18,17 @@ export const isProcessRunning = (pid: number): Promise<boolean> =>
 /**
  * A process's children from the kernel, without spawning a process: each thread's
  * `/proc/<pid>/task/<tid>/children`, unioned, because a child belongs to the thread that forked
- * it (a Codex or node parent forks from worker threads). Ascending, like `pgrep -P`. `[]` for a
- * process that is gone; `null` when the kernel exposes no children lists (CONFIG_PROC_CHILDREN
- * off), so the caller falls back to `pgrep`.
+ * it (a Codex or node parent forks from worker threads). The agent side reads them (S5b2-2b).
+ * Ascending, like `pgrep -P`. `[]` for a process that is gone; `null` when the kernel exposes no
+ * children lists (CONFIG_PROC_CHILDREN off) or the side cannot read them, so the caller falls back
+ * to `pgrep`.
  *
  * Measured 2026-09-29 (load ~140): a walk of a 437-node tree took 68 ms this way and 80.6 s with
  * one `pgrep -P` per node, and the Codex hook's process proof runs such a walk under its tab lock.
  */
 export const readProcChildren = async (pid: number): Promise<number[] | null> => {
-  let tasks: string[];
-  try {
-    tasks = await fs.readdir(`/proc/${pid}/task`);
-  } catch {
-    return [];
-  }
-  const found = new Set<number>();
-  let readable = false;
-  await Promise.all(tasks.map(async (tid) => {
-    try {
-      const raw = await fs.readFile(`/proc/${pid}/task/${tid}/children`, 'utf-8');
-      readable = true;
-      for (const part of raw.trim().split(/\s+/)) {
-        const child = parseInt(part, 10);
-        if (!Number.isNaN(child)) found.add(child);
-      }
-    } catch {
-      // the thread exited, or the kernel has no children lists
-    }
-  }));
-  if (!readable) {
-    try {
-      await fs.access(`/proc/${pid}`);
-    } catch {
-      return [];
-    }
-    return null;
-  }
-  return [...found].sort((a, b) => a - b);
+  const read = await readAgentProc({ pid, fields: ['children'] });
+  return read.gone ? [] : read.children ?? null;
 };
 
 export const getChildPids = async (parentPid: number): Promise<number[]> => {
@@ -71,13 +45,7 @@ export const getChildPids = async (parentPid: number): Promise<number[]> => {
 };
 
 export const getProcessCwd = async (pid: number): Promise<string | null> => {
-  if (isLinux) {
-    try {
-      return await fs.readlink(`/proc/${pid}/cwd`);
-    } catch {
-      return null;
-    }
-  }
+  if (isLinux) return (await readAgentProc({ pid, fields: ['cwd'] })).cwd ?? null;
   try {
     const { stdout } = await execFile('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { timeout: PROCESS_READ_TIMEOUT_MS });
     const line = stdout.split('\n').find((l) => l.startsWith('n/'));
@@ -108,14 +76,8 @@ export const getProcessArgs = async (
 /** Exact argv tokens where the host exposes them; process proof must not parse ps text. */
 export const getProcessArgv = async (pid: number): Promise<string[] | null> => {
   if (!isLinux) return null;
-  try {
-    const raw = await fs.readFile(`/proc/${pid}/cmdline`);
-    if (raw.length === 0) return null;
-    const argv = raw.toString('utf8').split('\0').filter((part) => part.length > 0);
-    return argv.length > 0 ? argv : null;
-  } catch {
-    return null;
-  }
+  const { argv } = await readAgentProc({ pid, fields: ['argv'] });
+  return argv && argv.length > 0 ? argv : null;
 };
 
 export const getProcessStartTimeMs = async (
@@ -173,14 +135,13 @@ export const observeProviderProcess = async (rootPid: number, provider: TAgentPr
       for (const process of processes) if (descendants.has(process.parent) && !descendants.has(process.pid)) { descendants.add(process.pid); changed = true; }
       if (descendants.size > 512) return { state: 'unknown', reason: 'process inventory bound exceeded' };
     }
-    for (const process of processes.filter((entry) => descendants.has(entry.pid))) {
-      const argv = await getProcessArgv(process.pid);
-      if (!argv) return { state: 'unknown', reason: 'process identity unreadable or changed' };
-      if (matchesProviderProcess(provider, argv, process.command)) {
-        const stat = await fs.readFile(`/proc/${process.pid}/stat`, 'utf8');
-        const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-        if (!started) return { state: 'unknown', reason: 'process start identity unavailable' };
-        return { state: 'present', identity: `${process.pid}:${started}:${provider}` };
+    for (const entry of processes.filter((candidate) => descendants.has(candidate.pid))) {
+      // One read of the agent side: argv and the start time of the same process.
+      const read = await readAgentProc({ pid: entry.pid, fields: ['argv', 'startTime'] });
+      if (read.gone || !read.argv?.length) return { state: 'unknown', reason: 'process identity unreadable or changed' };
+      if (matchesProviderProcess(provider, read.argv, entry.command)) {
+        if (!read.startTime) return { state: 'unknown', reason: 'process start identity unavailable' };
+        return { state: 'present', identity: `${entry.pid}:${read.startTime}:${provider}` };
       }
     }
     return { state: 'absent', reason: `strict process inventory contains no ${provider} provider` };
@@ -192,14 +153,10 @@ export const observeProviderProcess = async (rootPid: number, provider: TAgentPr
 /** A fresh background-job observation; permissions and unsupported hosts stay unknown. */
 export const observeProcessExistence = async (pid: number): Promise<TStrictRuntimeObservation> => {
   if (!isLinux || !Number.isSafeInteger(pid) || pid <= 0) return { state: 'unknown', reason: 'process identity unavailable' };
-  try {
-    const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    if (!fields[19]) return { state: 'unknown', reason: 'process identity malformed' };
-    if (fields[0] === 'Z' || fields[0] === 'X') return { state: 'absent', reason: 'process exited' };
-    return { state: 'present', identity: `${pid}:${fields[19]}` };
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? { state: 'absent', reason: 'process absent' } : { state: 'unknown', reason: 'process identity unreadable' };
-  }
+  // A read the agent side cannot make is unknown, never absent.
+  const read = await readAgentProc({ pid, fields: ['state', 'startTime'] });
+  if (read.gone) return { state: 'absent', reason: 'process absent' };
+  if (!read.state || !read.startTime) return { state: 'unknown', reason: 'process identity unreadable' };
+  if (read.state === 'Z' || read.state === 'X') return { state: 'absent', reason: 'process exited' };
+  return { state: 'present', identity: `${pid}:${read.startTime}` };
 };

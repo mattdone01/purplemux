@@ -261,6 +261,9 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     expect(Object.keys(server.side.files).sort()).toEqual(
       ['chmod', 'createConfined', 'list', 'mkdir', 'read', 'rename', 'rm', 'stat', 'symlink', 'tail', 'write'],
     );
+    // S5b2-2b: process reads through the runner come with S5c-2: until then they reject, and none reads a local /proc.
+    await expect(server.side.proc({ pid: 4242, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    await expect(server.side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
     // A watch through the runner comes with S5c-2: until then its ready rejects, and no handler runs (#141).
     const onChange = vi.fn();

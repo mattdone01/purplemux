@@ -12,6 +12,8 @@ import {
   type IProbeRunResult,
 } from '@/lib/liveness-manager';
 import type { IBackgroundJob, ILivenessProbe, TLivenessEvent } from '@/types/liveness';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 
 vi.mock('@/lib/liveness-store', () => ({
   readAllLiveness: vi.fn(async () => ({ probes: [], jobs: [] })),
@@ -66,7 +68,7 @@ const harness = (): IHarness => {
     runCommand: vi.fn<(c: string, cwd: string | undefined, t: number) => Promise<IProbeRunResult>>(
       async () => ({ stdout: '0\n', stderr: '', exitCode: 0 }),
     ),
-    isPidAlive: vi.fn<(pid: number) => boolean>(() => true),
+    isPidAlive: vi.fn<(pid: number) => Promise<boolean>>(async () => true),
     readTail: vi.fn<(file: string, maxBytes: number) => Promise<string | null>>(async () => null),
     resolveCwd: async () => '/tmp',
     now: () => now,
@@ -205,7 +207,7 @@ describe('background jobs', () => {
   it('emits bg-failed once with a strict nonzero exit code and stderr tail, then forgets the pid', async () => {
     const h = harness();
     await h.manager.registerJob(job({ stderrFile: '/tmp/j.err', exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockImplementation(async (file: string) =>
       file === '/tmp/j.exit' ? '137\n' : 'line1\nline2\nfatal: attest failed\n');
 
@@ -237,7 +239,7 @@ describe('background jobs', () => {
     await h.manager.registerProbe(probe({ label: 'ongoing' }));
     await h.manager.registerProbe(probe({ label: 'other' }));
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValue('0\n');
 
     await h.tick();
@@ -252,7 +254,7 @@ describe('background jobs', () => {
   it.each(['137 trailing', 'exit 137', '1.5', '1e2'])('rejects malformed exit code %j', async (exitOutput) => {
     const h = harness();
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValue(exitOutput);
 
     await h.tick();
@@ -268,7 +270,7 @@ describe('background jobs', () => {
     const h = harness();
     const exitOutput = `x${' '.repeat(63)}0`;
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockImplementation(async (_file: string, maxBytes: number) => exitOutput.slice(-maxBytes));
 
     await h.tick();
@@ -284,7 +286,7 @@ describe('background jobs', () => {
   it('allows a bounded grace period for a delayed exit file', async () => {
     const h = harness();
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValueOnce(null).mockResolvedValueOnce('0\n');
 
     await h.tick();
@@ -299,7 +301,7 @@ describe('background jobs', () => {
   it('emits bg-exited-unknown once when exit/stderr files remain missing after grace', async () => {
     const h = harness();
     await h.manager.registerJob(job({ stderrFile: '/tmp/gone.err', exitCodeFile: '/tmp/gone.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValue(null);
     await h.tick();
     expect(h.events).toEqual([]);
@@ -317,7 +319,7 @@ describe('background jobs', () => {
     const bothReading = deferred<void>();
     let reads = 0;
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockImplementation(async () => {
       reads += 1;
       if (reads === 2) bothReading.resolve();
@@ -341,7 +343,7 @@ describe('background jobs', () => {
     const reading = deferred<void>();
     const replacement = job({ label: 'replacement', registeredAt: 1_000_001, exitCodeFile: '/tmp/new.exit' });
     await h.manager.registerJob(job({ label: 'original', exitCodeFile: '/tmp/old.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockImplementation(async () => {
       reading.resolve();
       return exitRead.promise;
@@ -389,7 +391,7 @@ describe('a job that died unseen reports once (behaviour 6)', () => {
     const store = await import('@/lib/liveness-store');
     vi.mocked(store.readAllLiveness).mockResolvedValueOnce({ probes: [], jobs: [job({ pid: 777, exitCodeFile: '/tmp/gate.exit' })] });
     const h = harness();
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValue('0\n');
 
     await h.tick();
@@ -401,7 +403,7 @@ describe('a job that died unseen reports once (behaviour 6)', () => {
 
   it('reports a job whose pid is gone before any watcher looks, with an unknown status when it left no exit file', async () => {
     const h = harness();
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     await h.manager.registerJob(job());
     await h.tick();
     await h.tick();
@@ -412,7 +414,7 @@ describe('a job that died unseen reports once (behaviour 6)', () => {
     const h = harness();
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
     await h.manager.registerJob(job({ tabId: 'tab-2', pid: 5151 }));
-    h.deps.isPidAlive.mockImplementation((pid: number) => pid === 5151);
+    h.deps.isPidAlive.mockImplementation(async (pid: number) => pid === 5151);
     h.deps.readTail.mockResolvedValue('0\n');
     const seen: TLivenessEvent[] = [];
 
@@ -428,7 +430,7 @@ describe('a job that died unseen reports once (behaviour 6)', () => {
   it('reconcileJobs names a dead job whose exit file is still inside its grace as pending, not reported', async () => {
     const h = harness();
     await h.manager.registerJob(job({ exitCodeFile: '/tmp/j.exit' }));
-    h.deps.isPidAlive.mockReturnValue(false);
+    h.deps.isPidAlive.mockResolvedValue(false);
     h.deps.readTail.mockResolvedValue(null);
     const seen: TLivenessEvent[] = [];
     expect(await h.manager.reconcileJobs('tab-1', (e) => seen.push(e))).toEqual({ reported: 0, pendingDead: 1 });
@@ -439,23 +441,37 @@ describe('a job that died unseen reports once (behaviour 6)', () => {
 });
 
 describe('isPidAliveReal: a zombie is an exit (behaviour 6)', () => {
-  it('reads the procfs state: Z and X are exits, a running or sleeping pid is alive, a gone pid is dead', () => {
-    expect(isPidAliveReal(process.pid, () => 'S')).toBe(true);
-    expect(isPidAliveReal(process.pid, () => 'R')).toBe(true);
-    expect(isPidAliveReal(process.pid, () => 'Z')).toBe(false);
-    expect(isPidAliveReal(process.pid, () => 'X')).toBe(false);
+  it('reads the procfs state: Z and X are exits, a running or sleeping pid is alive, a gone pid is dead', async () => {
+    expect(await isPidAliveReal(process.pid, async () => 'S')).toBe(true);
+    expect(await isPidAliveReal(process.pid, async () => 'R')).toBe(true);
+    expect(await isPidAliveReal(process.pid, async () => 'Z')).toBe(false);
+    expect(await isPidAliveReal(process.pid, async () => 'X')).toBe(false);
     // No procfs: the kill verdict stands.
-    expect(isPidAliveReal(process.pid, () => null)).toBe(true);
-    expect(isPidAliveReal(2 ** 22 + 12345, () => 'S')).toBe(false);
+    expect(await isPidAliveReal(process.pid, async () => null)).toBe(true);
+    expect(await isPidAliveReal(2 ** 22 + 12345, async () => 'S')).toBe(false);
   });
 
-  it('parses the state after a command name that holds spaces and parentheses', () => {
+  it('parses the state after a command name that holds spaces and parentheses', async () => {
     expect(procStateOf('4242 (gate (r1) wait) Z 1 4242 4242 0 -1')).toBe('Z');
     expect(procStateOf('4242 (sleep) S 1 4242')).toBe('S');
     expect(procStateOf('garbage')).toBeNull();
     expect(procStateOf('4242 (x)')).toBeNull();
-    expect(readProcState(process.pid)).toMatch(/^[RSDTtWXZIKP]$/);
-    expect(readProcState(2 ** 22 + 12345)).toBeNull();
+    expect(await readProcState(process.pid)).toMatch(/^[RSDTtWXZIKP]$/);
+    expect(await readProcState(2 ** 22 + 12345)).toBeNull();
+  });
+
+  it('S5b2-2b: a state the agent side cannot read leaves the kill verdict standing (unreadable, never gone)', async () => {
+    setAgentSide({ ...LOCAL_AGENT_SIDE, proc: async () => { throw Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }); } });
+    expect(await readProcState(process.pid)).toBeNull();
+    expect(await isPidAliveReal(process.pid)).toBe(true);
+    expect(await isPidAliveReal(2 ** 22 + 12345)).toBe(false);
+  });
+
+  it('S5b2-2b: the state comes from the agent side, for the pid asked', async () => {
+    const asked: unknown[] = [];
+    setAgentSide({ ...LOCAL_AGENT_SIDE, proc: async (request) => { asked.push(request); return { pid: request.pid, gone: false, state: 'Z' }; } });
+    expect(await readProcState(4242)).toBe('Z');
+    expect(asked).toEqual([{ pid: 4242, fields: ['state'] }]);
   });
 
   it.runIf(process.platform === 'linux')('sees a real unreaped child as dead although kill(pid, 0) still succeeds', async () => {
@@ -464,9 +480,9 @@ describe('isPidAliveReal: a zombie is an exit (behaviour 6)', () => {
     const parent = spawn('/bin/sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
     try {
       const pid = await new Promise<number>((resolve) => parent.stdout!.once('data', (d: Buffer) => resolve(Number(String(d).trim()))));
-      await vi.waitFor(() => expect(readProcState(pid)).toBe('Z'), { timeout: 5000, interval: 50 });
+      await vi.waitFor(async () => expect(await readProcState(pid)).toBe('Z'), { timeout: 5000, interval: 50 });
       expect(() => process.kill(pid, 0)).not.toThrow();
-      expect(isPidAliveReal(pid)).toBe(false);
+      expect(await isPidAliveReal(pid)).toBe(false);
     } finally {
       parent.kill('SIGKILL');
     }

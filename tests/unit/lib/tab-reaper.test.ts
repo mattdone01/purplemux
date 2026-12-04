@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultReaperDeps, environHasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, type ITabReaperDeps } from '@/lib/tab-reaper';
+import { defaultReaperDeps, hasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, type ITabReaperDeps } from '@/lib/tab-reaper';
 import { getDescendantPids, getTmuxServerPid, killSession } from '@/lib/tmux';
 import { auditFile } from '@/lib/coordination-audit';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import type { IAgentSignalRequest } from '@/lib/agent-side/types';
+import { filterEnviron } from '@/lib/agent-side/local-proc';
+import type { IAgentProcRequest, IAgentSignalRequest } from '@/lib/agent-side/types';
 
 const realDeps = () => defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid });
 // In these tests the "pane" is a child of the test process, which plays the
@@ -26,13 +27,56 @@ describe('the default reaper deps (S5b2)', () => {
   });
 });
 
-describe('environHasTabId', () => {
-  it('matches the exact entry only', () => {
-    expect(environHasTabId(env('HOME=/h', 'PMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(true);
-    expect(environHasTabId(env('PMUX_TAB_ID=tab-abc'), 'tab-ab')).toBe(false);
-    expect(environHasTabId(env('PMUX_TAB_ID=tab-a'), 'tab-ab')).toBe(false);
-    expect(environHasTabId(env('XPMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(false);
-    expect(environHasTabId(env('NOTE=PMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(false);
+describe('hasTabId (the pane marker, on the values the agent side filtered)', () => {
+  const marker = (...entries: string[]) => filterEnviron(env(...entries), ['PMUX_TAB_ID']);
+  it('matches the exact value only, any value of the name', () => {
+    expect(hasTabId(marker('HOME=/h', 'PMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(true);
+    expect(hasTabId(marker('PMUX_TAB_ID=tab-x', 'PMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(true);
+    expect(hasTabId(marker('PMUX_TAB_ID=tab-abc'), 'tab-ab')).toBe(false);
+    expect(hasTabId(marker('PMUX_TAB_ID=tab-a'), 'tab-ab')).toBe(false);
+    expect(hasTabId(marker('XPMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(false);
+    expect(hasTabId(marker('NOTE=PMUX_TAB_ID=tab-ab'), 'tab-ab')).toBe(false);
+    expect(hasTabId(null, 'tab-ab')).toBe(false);
+  });
+});
+
+describe('the default reaper deps read through the agent side (S5b2-2b)', () => {
+  const sideWith = (proc: (request: IAgentProcRequest) => Promise<unknown>, procFind?: () => Promise<unknown>) => {
+    const asked: IAgentProcRequest[] = [];
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => { asked.push(request); return proc(request) as never; },
+      procFind: async () => (procFind ? procFind() : []) as never,
+    });
+    return asked;
+  };
+  const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
+
+  it('describe reads with the scan\'s start time, and a reused pid (gone) describes as null', async () => {
+    const asked = sideWith(async (request) => (request.expectStart === '100'
+      ? { pid: request.pid, gone: false, comm: 'sleep\n', argv: ['sleep', '120'] }
+      : { pid: request.pid, gone: true, comm: null, argv: null }));
+    expect(await realDeps().describe(4242, '100')).toEqual({ pid: 4242, comm: 'sleep', args: 'sleep 120' });
+    expect(await realDeps().describe(4242, '200')).toBeNull();
+    expect(asked[0]).toEqual({ pid: 4242, fields: ['comm', 'argv'], expectStart: '100' });
+  });
+
+  it('a side that refuses: unreadable, never gone (no start time, so no signal; describe keeps the target)', async () => {
+    sideWith(refused, refused);
+    const deps = realDeps();
+    expect(await deps.startTime(4242)).toBeNull();
+    expect(await deps.describe(4242, '100')).toEqual({ pid: 4242, comm: '', args: '' });
+    expect(await deps.isAlive(4242)).toBe(true);
+    expect(await deps.readEnv(4242, ['PMUX_TAB_ID'])).toBeNull();
+    expect(await deps.processGroup(4242)).toBeNull();
+    await expect(deps.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+  });
+
+  it('isAlive: a gone pid, a zombie and a dead process are not alive', async () => {
+    for (const [answer, alive] of [[{ gone: true, state: null }, false], [{ gone: false, state: 'Z' }, false], [{ gone: false, state: 'X' }, false], [{ gone: false, state: 'S' }, true]] as const) {
+      sideWith(async (request) => ({ pid: request.pid, ...answer }));
+      expect(await realDeps().isAlive(4242)).toBe(alive);
+    }
   });
 });
 
@@ -51,13 +95,16 @@ describe('reapTabProcesses (fake /proc)', () => {
     const signals: string[] = [];
     const deps: ITabReaperDeps = {
       procAvailable: async () => opts.proc ?? true,
-      listPids: async () => [...alive],
-      readEnviron: async (pid) => (alive.has(pid) && opts.procs[pid]?.environ ? env(...opts.procs[pid].environ!) : null),
-      ownerUid: async (pid) => (alive.has(pid) ? opts.procs[pid]?.uid ?? 1000 : null),
-      describe: async (pid) => ({ pid, comm: `p${pid}`, args: `cmd ${pid}` }),
+      // The side's scan: its own euid (1000) only, the exact marker entry, with each start time.
+      procFind: async (request) => [...alive]
+        .filter((pid) => (opts.procs[pid]?.uid ?? 1000) === 1000)
+        .filter((pid) => !request.env || (opts.procs[pid]?.environ ?? []).includes(`${request.env.name}=${request.env.value}`))
+        .map((pid) => ({ pid, startTime: starts.get(pid)! })),
+      readEnv: async (pid, names) => (alive.has(pid) && opts.procs[pid]?.environ ? filterEnviron(env(...opts.procs[pid].environ!), names) : null),
+      describe: async (pid, start) => (alive.has(pid) && starts.get(pid) === start ? { pid, comm: `p${pid}`, args: `cmd ${pid}` } : null),
       descendants: async () => opts.descendants ?? [],
       processGroup: async (pid) => opts.procs[pid]?.pgid ?? pid,
-      isAlive: (pid) => alive.has(pid),
+      isAlive: async (pid) => alive.has(pid),
       startTime: async (pid) => (alive.has(pid) ? starts.get(pid) ?? null : null),
       protectedPids: async () => opts.protectedPids ?? [],
       serverDescendants: async () => opts.serverDescendants ?? [],
@@ -71,7 +118,6 @@ describe('reapTabProcesses (fake /proc)', () => {
       sleep: async (ms) => { clock += ms; },
       now: () => clock,
       selfPid: 1,
-      uid: 1000,
     };
     return { deps, signals, alive, starts };
   };
@@ -193,14 +239,44 @@ describe('reapTabProcesses (fake /proc)', () => {
   it('never SIGTERMs a pid reused between the scan and the first signal', async () => {
     const { deps, signals, starts } = fake({ procs: { 20: { environ: ['PMUX_TAB_ID=tab-t'] } } });
     const describe = deps.describe;
-    deps.describe = async (pid) => {
-      const described = await describe(pid);
+    deps.describe = async (pid, start) => {
+      const described = await describe(pid, start);
       starts.set(pid, 'start-other-process');
       return described;
     };
     const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: null });
     expect(signals).toEqual([]);
     expect(result.survivors).toEqual([]);
+  });
+
+  it('HARDEST INPUT 3: a pid reused between the scan and the read (another start time) reads as gone and is never signalled', async () => {
+    const procs: Parameters<typeof fake>[0]['procs'] = { 20: { environ: ['PMUX_TAB_ID=tab-t'] } };
+    const { deps, signals, starts } = fake({ procs });
+    const procFind = deps.procFind;
+    deps.procFind = async (request) => {
+      const found = await procFind(request);
+      // 20 exited after the scan; the pid now names another process, without the marker.
+      starts.set(20, 'start-other-process');
+      procs[20] = { environ: ['HOME=/h'] };
+      return found;
+    };
+    const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: null });
+    expect(signals).toEqual([]);
+    expect(result).toMatchObject({ killed: [], survivors: [] });
+  });
+
+  it('a scan the agent side cannot make adds no marked pid: the descendants are still reaped (unreadable, never gone)', async () => {
+    const { deps, signals } = fake({ procs: { 10: { environ: ['PMUX_TAB_ID=tab-t'] }, 11: {}, 20: { environ: ['PMUX_TAB_ID=tab-t'] } }, descendants: [11] });
+    deps.procFind = async () => { throw Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }); };
+    const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+    expect(result.killed.map((p) => p.pid)).toEqual([11]);
+    expect(signals.some((s) => s.endsWith(':20'))).toBe(false);
+  });
+
+  it('a marked process of another uid is never found (the side filters on its own euid)', async () => {
+    const { deps, signals } = fake({ procs: { 20: { environ: ['PMUX_TAB_ID=tab-t'], uid: 0 } } });
+    expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: null })).toMatchObject({ killed: [], survivors: [] });
+    expect(signals).toEqual([]);
   });
 
   it('continues a stopped job so it acts on SIGTERM inside the grace (nit)', async () => {
@@ -211,12 +287,12 @@ describe('reapTabProcesses (fake /proc)', () => {
   });
 
   it('SIGKILLs a marked process forked during the grace (one rescan)', async () => {
-    const { deps, signals, alive, starts } = fake({ procs: { 21: { environ: ['PMUX_TAB_ID=tab-t'], ignoresTerm: true } } });
-    const readEnviron = deps.readEnviron;
-    deps.readEnviron = async (pid) => (pid === 23 && alive.has(23) ? env('PMUX_TAB_ID=tab-t') : readEnviron(pid));
+    const procs: Parameters<typeof fake>[0]['procs'] = { 21: { environ: ['PMUX_TAB_ID=tab-t'], ignoresTerm: true } };
+    const { deps, signals, alive, starts } = fake({ procs });
     const sleep = deps.sleep;
     deps.sleep = async (ms) => {
       if (!starts.has(23)) {
+        procs[23] = { environ: ['PMUX_TAB_ID=tab-t'] };
         alive.add(23);
         starts.set(23, 'start-23');
       }
@@ -257,13 +333,12 @@ describe('reapTabForClose (the close step every path runs)', () => {
     const alive = new Set(marked ? [20] : []);
     return {
       procAvailable: async () => true,
-      listPids: async () => [...alive],
-      readEnviron: async () => env('PMUX_TAB_ID=tab-t'),
-      ownerUid: async () => 1000,
+      procFind: async () => [...alive].map((pid) => ({ pid, startTime: 's' })),
+      readEnv: async () => ({ PMUX_TAB_ID: ['tab-t'] }),
       describe: async (pid) => ({ pid, comm: 'sleep', args: 'sleep 120' }),
       descendants: async () => [],
       processGroup: async (pid) => pid,
-      isAlive: (pid) => alive.has(pid),
+      isAlive: async (pid) => alive.has(pid),
       startTime: async (pid) => (alive.has(pid) ? 's' : null),
       protectedPids: async () => [],
       serverDescendants: async () => [],
@@ -271,7 +346,6 @@ describe('reapTabForClose (the close step every path runs)', () => {
       sleep: async () => {},
       now: () => 0,
       selfPid: 1,
-      uid: 1000,
     };
   };
 
@@ -429,6 +503,16 @@ describe.runIf(process.platform === 'linux')('reapTabProcesses (real processes, 
       .filter((entry) => entry.event === 'tab-reap' && entry.tabId === id);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ session, sessionAlive: false });
+  });
+
+  it('S5b2-2b: an agent side that cannot read signals nothing: the marked process lives (unreadable, never gone)', { timeout: 15_000 }, async () => {
+    const id = tabId();
+    const mine = await pane(id, 'setsid nohup sleep 120 >/dev/null 2>&1 & echo "orphan $!" >> "$PIDS_FILE"\necho ready >> "$PIDS_FILE"');
+    const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
+    setAgentSide({ ...LOCAL_AGENT_SIDE, proc: refused, procFind: refused });
+    const result = await reapTabProcesses(paneDeps(), { tabId: id, panePid: null });
+    expect(result).toMatchObject({ reaper: 'linux', killed: [], survivors: [] });
+    expect(alive(mine.pids.orphan)).toBe(true);
   });
 
   it('protects the server\'s own parent in the real /proc sources', async () => {

@@ -1,8 +1,8 @@
 // Watches the WORK, not the pane. A tab that is idle-holding while its
 // background job is dead looks identical to an idle healthy one — these
 // registrations are how the watchdog tells them apart.
+import { readAgentProc } from '@/lib/agent-side';
 import { execFile } from '@/lib/child-process';
-import { readFileSync } from 'fs';
 import { createLogger } from '@/lib/logger';
 import { openJobFile } from '@/lib/job-file-policy';
 import {
@@ -46,7 +46,7 @@ export interface IProbeRunResult {
 
 export interface ILivenessManagerDeps {
   runCommand: (command: string, cwd: string | undefined, timeoutMs: number) => Promise<IProbeRunResult>;
-  isPidAlive: (pid: number) => boolean;
+  isPidAlive: (pid: number) => Promise<boolean>;
   readTail: (file: string, maxBytes: number) => Promise<string | null>;
   resolveCwd: (workspaceId: string) => Promise<string | undefined>;
   now: () => number;
@@ -243,9 +243,9 @@ export class LivenessManager {
   }
 
   /** A job's state from what is known now: a remote job reads its last verdict, never this host's procfs. */
-  private jobState(job: IBackgroundJob, runtime: IJobRuntime): TBackgroundJobState {
+  private async jobState(job: IBackgroundJob, runtime: IJobRuntime): Promise<TBackgroundJobState> {
     if (this.unresolvedHosts.has(job)) return 'unknown';
-    if (!job.host) return this.deps.isPidAlive(job.pid) ? 'alive' : 'exited';
+    if (!job.host) return (await this.deps.isPidAlive(job.pid)) ? 'alive' : 'exited';
     return typeof runtime.remote === 'string' ? 'unknown' : runtime.remote.state;
   }
 
@@ -299,7 +299,7 @@ export class LivenessManager {
     const backgroundJobs: IBackgroundJobStatus[] = [];
     for (const { job, runtime } of this.jobs.values()) {
       if (job.tabId !== tabId) continue;
-      const state = this.jobState(job, runtime);
+      const state = await this.jobState(job, runtime);
       backgroundJobs.push({
         pid: job.pid,
         label: job.label,
@@ -341,7 +341,7 @@ export class LivenessManager {
     }, tabId);
     let pendingDead = 0;
     for (const { job, runtime } of this.jobs.values()) {
-      if (job.tabId === tabId && this.jobState(job, runtime) === 'exited') pendingDead += 1;
+      if (job.tabId === tabId && (await this.jobState(job, runtime)) === 'exited') pendingDead += 1;
     }
     return { reported, pendingDead };
   }
@@ -408,7 +408,7 @@ export class LivenessManager {
   private async checkJobs(emit: (event: TLivenessEvent) => void, onlyTabId?: string): Promise<void> {
     for (const [key, { job, runtime }] of [...this.jobs]) {
       if (onlyTabId !== undefined && job.tabId !== onlyTabId) continue;
-      const state = this.jobState(job, runtime);
+      const state = await this.jobState(job, runtime);
       // Unknown keeps the exit-file grace as it stands: only an answer from the host moves it.
       if (state === 'unknown') continue;
       if (state === 'alive') {
@@ -544,13 +544,8 @@ export const procStateOf = (stat: string): string | null => {
   return stat.slice(close + 1).trim().charAt(0) || null;
 };
 
-export const readProcState = (pid: number): string | null => {
-  try {
-    return procStateOf(readFileSync(`/proc/${pid}/stat`, 'utf-8'));
-  } catch {
-    return null;
-  }
-};
+/** The state letter, read through the agent side (S5b2-2b); null when the pid is gone or the side cannot read it. */
+export const readProcState = async (pid: number): Promise<string | null> => (await readAgentProc({ pid, fields: ['state'] })).state ?? null;
 
 /**
  * Whether a registered pid is still running. `kill(pid, 0)` also succeeds for a
@@ -559,14 +554,14 @@ export const readProcState = (pid: number): string | null => {
  * reported instead of holding its tab forever. Without procfs the kill verdict
  * stands.
  */
-export const isPidAliveReal = (pid: number, procState: (pid: number) => string | null = readProcState): boolean => {
+export const isPidAliveReal = async (pid: number, procState: (pid: number) => Promise<string | null> = readProcState): Promise<boolean> => {
   try {
     process.kill(pid, 0);
   } catch (err) {
     // EPERM means the pid exists but belongs to someone else — still alive.
     if ((err as NodeJS.ErrnoException).code !== 'EPERM') return false;
   }
-  const state = procState(pid);
+  const state = await procState(pid);
   return state !== 'Z' && state !== 'X';
 };
 

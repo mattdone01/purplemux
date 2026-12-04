@@ -1,8 +1,6 @@
 import fs from 'fs/promises';
-import { readFileSync } from 'fs';
-import os from 'os';
-import { agentSide } from '@/lib/agent-side';
-import type { TAgentSignal } from '@/lib/agent-side/types';
+import { agentSide, readAgentProc } from '@/lib/agent-side';
+import type { IAgentProcFindRequest, IAgentProcMatch, TAgentProcEnvName, TAgentSignal } from '@/lib/agent-side/types';
 
 // A tab's processes die with the tab (ADR-0016, story 16). `killSession` signals
 // only the pane shell's process group; jobs started with `&` have their own
@@ -11,9 +9,11 @@ import type { TAgentSignal } from '@/lib/agent-side/types';
 // poll outlived its merged PR by ~20 h.
 //
 // The tab-owned set is (a) every descendant of the pane pid and (b) every
-// process of the server's uid whose environment holds exactly
+// process of the agent side's uid whose environment holds exactly
 // `PMUX_TAB_ID=<tabId>` (story 01 puts it in every tab's environment; it
-// survives re-parenting). Never a pattern match (C-341).
+// survives re-parenting). Never a pattern match (C-341). Every read of an agent
+// process goes through the agent side (S5b2-2b): a runner reads them in
+// service-user mode, and a read it cannot make finds nothing, never "gone".
 //
 // Never signalled, whatever they carry: pid 0 and 1, the server itself, its
 // ancestors (a server started from inside a tab is a child of that tab's
@@ -47,19 +47,25 @@ export interface IReapResult {
   sessionGone?: boolean;
 }
 
+/** The values of some environ names of one process. */
+export type TEnvValues = Partial<Record<TAgentProcEnvName, string[]>>;
+
 export interface ITabReaperDeps {
   procAvailable: () => Promise<boolean>;
-  listPids: () => Promise<number[]>;
-  /** The raw NUL-separated environment, or null when it cannot be read. */
-  readEnviron: (pid: number) => Promise<Buffer | null>;
-  /** The owning uid, or null when the process is gone. */
-  ownerUid: (pid: number) => Promise<number | null>;
-  describe: (pid: number) => Promise<IReapedProcess>;
+  /**
+   * The agent side's scan: the processes of its own euid, with their start times (`agentSide().procFind`). Rejects when
+   * the side cannot read them.
+   */
+  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcMatch[]>;
+  /** The values of `names` in the process's environment, or null when it cannot be read. */
+  readEnv: (pid: number, names: readonly TAgentProcEnvName[]) => Promise<TEnvValues | null>;
+  /** comm and args of the process that `start` names; null when it is gone or the pid names another process. */
+  describe: (pid: number, start: string) => Promise<IReapedProcess | null>;
   descendants: (pid: number) => Promise<number[]>;
   /** The process group id, or null when the process is gone. */
   processGroup: (pid: number) => Promise<number | null>;
   /** Running or sleeping; a zombie (exited, not yet reaped by its parent) is not alive. */
-  isAlive: (pid: number) => boolean;
+  isAlive: (pid: number) => Promise<boolean>;
   /** The process start time (/proc/<pid>/stat field 22), or null when it is gone: a pid's identity. */
   startTime: (pid: number) => Promise<string | null>;
   /** Pids never signalled: the server's ancestors and the tmux server. */
@@ -75,32 +81,13 @@ export interface ITabReaperDeps {
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   selfPid: number;
-  uid: number;
 }
 
-/** Exact entry match: `PMUX_TAB_ID=tab-ab` never matches `PMUX_TAB_ID=tab-abc`. */
-export const environHasTabId = (environ: Buffer, tabId: string): boolean => {
-  const wanted = `PMUX_TAB_ID=${tabId}`;
-  return environ.toString('utf-8').split('\0').includes(wanted);
-};
+/** Exact value match: `tab-ab` never matches `tab-abc`. Any value of the name counts, as the whole environ did. */
+export const hasTabId = (env: TEnvValues | null, tabId: string): boolean => !!env?.PMUX_TAB_ID?.includes(tabId);
 
-/** The fields of /proc/<pid>/stat after the parenthesised comm, which may itself contain spaces. */
-const statFields = (raw: string): string[] => raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-
-const readText = async (file: string): Promise<string | null> => {
-  try {
-    return await fs.readFile(file, 'utf-8');
-  } catch {
-    return null;
-  }
-};
-
-/** The parent pid (/proc/<pid>/stat field 4), or null. */
-export const parentPid = async (pid: number): Promise<number | null> => {
-  const raw = await readText(`/proc/${pid}/stat`);
-  const ppid = raw ? Number(statFields(raw)[1]) : NaN;
-  return Number.isInteger(ppid) ? ppid : null;
-};
+/** The parent pid (/proc/<pid>/stat field 4), read through the agent side; null when it is gone or cannot be read. */
+export const parentPid = async (pid: number): Promise<number | null> => (await readAgentProc({ pid, fields: ['ppid'] })).ppid ?? null;
 
 /** Every ancestor of `pid` up to init. */
 const ancestorsOf = async (pid: number): Promise<number[]> => {
@@ -129,44 +116,21 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
       return false;
     }
   },
-  listPids: async () => (await fs.readdir('/proc')).filter((name) => /^\d+$/.test(name)).map(Number),
-  readEnviron: async (pid) => {
-    try {
-      return await fs.readFile(`/proc/${pid}/environ`);
-    } catch {
-      return null;
-    }
-  },
-  ownerUid: async (pid) => {
-    try {
-      return (await fs.stat(`/proc/${pid}`)).uid;
-    } catch {
-      return null;
-    }
-  },
-  describe: async (pid) => {
-    const comm = (await readText(`/proc/${pid}/comm`))?.trim() ?? '';
-    const cmdline = (await readText(`/proc/${pid}/cmdline`)) ?? '';
-    return { pid, comm, args: cmdline.split('\0').filter(Boolean).join(' ').slice(0, MAX_ARGS_CHARS) };
+  procFind: (request) => agentSide().procFind(request),
+  readEnv: async (pid, names) => (await readAgentProc({ pid, fields: ['env'], env: names })).env ?? null,
+  describe: async (pid, start) => {
+    const read = await readAgentProc({ pid, fields: ['comm', 'argv'], expectStart: start });
+    if (read.gone) return null;
+    return { pid, comm: read.comm?.trim() ?? '', args: (read.argv ?? []).join(' ').slice(0, MAX_ARGS_CHARS) };
   },
   descendants,
-  processGroup: async (pid) => {
-    const raw = await readText(`/proc/${pid}/stat`);
-    const pgid = raw ? Number(statFields(raw)[2]) : NaN;
-    return Number.isInteger(pgid) ? pgid : null;
+  processGroup: async (pid) => (await readAgentProc({ pid, fields: ['pgid'] })).pgid ?? null,
+  // A process the side cannot read is not known to be gone; the start-time check then leaves it unsignalled.
+  isAlive: async (pid) => {
+    const read = await readAgentProc({ pid, fields: ['state'] });
+    return !read.gone && read.state !== 'Z' && read.state !== 'X';
   },
-  isAlive: (pid) => {
-    try {
-      const state = statFields(readFileSync(`/proc/${pid}/stat`, 'utf-8'))[0];
-      return state !== 'Z' && state !== 'X';
-    } catch {
-      return false;
-    }
-  },
-  startTime: async (pid) => {
-    const raw = await readText(`/proc/${pid}/stat`);
-    return raw ? statFields(raw)[19] ?? null : null;
-  },
+  startTime: async (pid) => (await readAgentProc({ pid, fields: ['startTime'] })).startTime ?? null,
   serverDescendants: () => descendants(process.pid),
   protectedPids: async () => {
     const tmux = await tmuxServerPid().catch(() => null);
@@ -176,27 +140,27 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),
   selfPid: process.pid,
-  uid: os.userInfo().uid,
 });
 
-/** Every same-uid pid whose environment carries this tab's marker. */
-const SCAN_BATCH = 64;
+/** A candidate: a pid, with the start time its scan read when the scan read one (a marked process). */
+interface ICandidate {
+  pid: number;
+  start?: string;
+}
 
-const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<number[]> => {
-  const found: number[] = [];
-  const pids = (await deps.listPids()).filter((pid) => pid !== deps.selfPid);
-  // A busy host has thousands of processes; read them in parallel batches so the
-  // scan does not eat into the 3 s grace the close is bounded by.
-  for (let i = 0; i < pids.length; i += SCAN_BATCH) {
-    const batch = pids.slice(i, i + SCAN_BATCH);
-    const hits = await Promise.all(batch.map(async (pid) => {
-      if ((await deps.ownerUid(pid)) !== deps.uid) return null;
-      const environ = await deps.readEnviron(pid);
-      return environ && environHasTabId(environ, tabId) ? pid : null;
-    }));
-    for (const pid of hits) if (pid !== null) found.push(pid);
+/**
+ * Every process of the agent side's uid whose environment carries this tab's marker, with the start time the scan read.
+ * The side matches the entry and filters the owner, so no environ value reaches the server. A scan the side cannot
+ * make finds nothing: the descendants and the pane group kill still run.
+ */
+const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<ICandidate[]> => {
+  let found: IAgentProcMatch[];
+  try {
+    found = await deps.procFind({ env: { name: 'PMUX_TAB_ID', value: tabId } });
+  } catch {
+    return [];
   }
-  return found;
+  return found.filter((match) => match.pid !== deps.selfPid).map((match) => ({ pid: match.pid, start: match.startTime }));
 };
 
 const signal = async (deps: ITabReaperDeps, pid: number, sig: TAgentSignal): Promise<void> => {
@@ -222,20 +186,22 @@ interface ITarget {
 
 /** Still the process the scan found: alive and the same start time. */
 const isSameAlive = async (deps: ITabReaperDeps, pid: number, target: ITarget): Promise<boolean> =>
-  deps.isAlive(pid) && (await deps.startTime(pid)) === target.start;
+  (await deps.isAlive(pid)) && (await deps.startTime(pid)) === target.start;
 
 /** Signal only if the pid still names the scanned process (never a reused pid). */
 const signalTarget = async (deps: ITabReaperDeps, pid: number, target: ITarget, sig: TAgentSignal): Promise<void> => {
   if ((await deps.startTime(pid)) === target.start) await signal(deps, pid, sig);
 };
 
-const describeTargets = async (deps: ITabReaperDeps, pids: Iterable<number>, into: Map<number, ITarget>): Promise<number[]> => {
+const describeTargets = async (deps: ITabReaperDeps, candidates: Iterable<ICandidate>, into: Map<number, ITarget>): Promise<number[]> => {
   const added: number[] = [];
-  for (const pid of pids) {
+  for (const { pid, start: scanned } of candidates) {
     if (into.has(pid)) continue;
-    const start = await deps.startTime(pid);
+    const start = scanned ?? await deps.startTime(pid);
     if (start === null) continue; // gone before it was signalled
-    const described = await deps.describe(pid);
+    // Read with the scan's start time: a pid reused since the scan reads as gone, and is never signalled.
+    const described = await deps.describe(pid, start);
+    if (described === null) continue;
     into.set(pid, { entry: { pid, comm: printable(described.comm), args: printable(described.args) }, start });
     added.push(pid);
   }
@@ -304,15 +270,15 @@ export const reapTabProcesses = async (
   result.reaper = 'linux';
 
   if (opts.panePid !== null) {
-    const paneEnviron = await deps.readEnviron(opts.panePid);
-    if (paneEnviron) result.envMarker = environHasTabId(paneEnviron, opts.tabId) ? 'present' : 'absent';
+    const paneEnv = await deps.readEnv(opts.panePid, ['PMUX_TAB_ID']);
+    if (paneEnv) result.envMarker = hasTabId(paneEnv, opts.tabId) ? 'present' : 'absent';
   }
-  const candidates: number[] = [];
+  const candidates: ICandidate[] = [];
   if (opts.panePid !== null) {
     for (const pid of await deps.descendants(opts.panePid)) {
       // --keep-processes is today's behaviour: the pane's own process group only.
       if (opts.keepProcesses && (await deps.processGroup(pid)) !== opts.panePid) continue;
-      candidates.push(pid);
+      candidates.push({ pid });
     }
   }
   if (!opts.keepProcesses) candidates.push(...(await markedPids(deps, opts.tabId)));
@@ -325,7 +291,7 @@ export const reapTabProcesses = async (
   const eligible = (pid: number) => Number.isInteger(pid) && pid > 1 && !protectedSet.has(pid);
 
   const targets = new Map<number, ITarget>();
-  const first = await describeTargets(deps, candidates.filter(eligible), targets);
+  const first = await describeTargets(deps, candidates.filter(({ pid }) => eligible(pid)), targets);
   for (const pid of first) {
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGTERM');
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGCONT'); // a stopped job only sees SIGTERM once continued
@@ -336,7 +302,7 @@ export const reapTabProcesses = async (
 
   // Anything a target forked during the scan or the grace carries the marker too.
   if (!opts.keepProcesses) {
-    const late = await describeTargets(deps, (await markedPids(deps, opts.tabId)).filter(eligible), targets);
+    const late = await describeTargets(deps, (await markedPids(deps, opts.tabId)).filter(({ pid }) => eligible(pid)), targets);
     for (const pid of late) await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
 

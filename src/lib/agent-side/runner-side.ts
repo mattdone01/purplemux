@@ -20,6 +20,10 @@ import type {
   IAgentExecRequest,
   IAgentExecResult,
   IAgentFiles,
+  IAgentProc,
+  IAgentProcFindRequest,
+  IAgentProcMatch,
+  IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
   IAgentPty,
@@ -476,6 +480,15 @@ export class RunnerAgentSide implements IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty {
     const live = this.live;
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
+  }
+
+  /** Process reads through the runner come with S5c-2: until then each call rejects, and none reads a local /proc. */
+  proc(_request: IAgentProcRequest): Promise<IAgentProc> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come with S5c-2'));
+  }
+
+  procFind(_request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come with S5c-2'));
   }
 
   /** A watch through the runner comes with S5c-2 (it fires once on every arm, r2 B): until then `ready` rejects. */
