@@ -964,6 +964,31 @@ describe('checks-wave3.cjs judgements (story 23)', () => {
     expect(wave3.judgeDeployWithdrawal(alreadyDelivered, [{ itemId: 'a', state: 'dropped' }, { itemId: 'b', state: 'dropped' }], 2)).toBe(false);
   });
 
+  it('judgeDeployEnd: no notice waits, and exactly the tabs that may show one have a delivered closing line', () => {
+    const recipients = ['a', 'b', 'c'].map((t) => ({ itemId: `i-${t}`, tabId: t }));
+    const notice = (t: string, state: string, more: object = {}) => ({ id: `i-${t}`, targetTabId: t, state, ...more });
+    const line = (t: string, state = 'delivered') => ({ id: `c-${t}`, targetTabId: t, state });
+    const claimed = { noticeClaimedAt: 5 };
+    const judge = (notices: object[], closing: object[], told: number) => wave3.judgeDeployEnd(recipients, notices, closing, { withdrawn: 0, told });
+
+    // b was in its typing: delivered after the answer, and told. c's typing failed, and the withdraw dropped it: told too.
+    const notices = [notice('a', 'dropped'), notice('b', 'delivered', claimed), notice('c', 'dropped', claimed)];
+    expect(judge(notices, [line('c'), line('b')], 2)).toBe(true);
+    expect(judge([notice('a', 'dropped'), notice('b', 'dropped'), notice('c', 'dropped')], [], 0)).toBe(true);
+    expect(judge([notice('a', 'dropped', { noticeMayShow: true }), notices[1], notices[2]], [line('a'), line('b'), line('c')], 3)).toBe(true);
+
+    // A notice that still waits, claimed or not.
+    for (const state of ['queued', 'held']) expect(judge([notices[0], notice('b', state, claimed), notices[2]], [line('b'), line('c')], 2)).toBe(false);
+    // A notice the withdraw missed, typed later: its tab has no closing line.
+    expect(judge([notice('a', 'delivered', claimed), notices[1], notices[2]], [line('b'), line('c')], 2)).toBe(false);
+    // A closing line too many, one not delivered, a told count that differs, and a recipient with no notice.
+    expect(judge(notices, [line('a'), line('b'), line('c')], 3)).toBe(false);
+    expect(judge(notices, [line('b', 'queued'), line('c')], 2)).toBe(false);
+    expect(judge(notices, [line('b'), line('c')], 1)).toBe(false);
+    expect(judge(notices.slice(1), [line('b'), line('c')], 2)).toBe(false);
+    expect(wave3.judgeDeployEnd(recipients, notices, [line('b'), line('c')], null)).toBe(false);
+  });
+
   it('judgeWatchLine: needs the watch prefix, the target with its text, and the cleared tail', () => {
     const line = '[purplemux watch w-abcd1] o/r#1 is MERGED (aaaaaaaa) — watch cleared';
     expect(wave3.judgeWatchLine(line, 'o/r#1', 'is MERGED (aaaaaaaa)').ok).toBe(true);
