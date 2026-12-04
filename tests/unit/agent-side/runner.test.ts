@@ -304,6 +304,7 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
       ['stat', () => files.stat('/tmp/s5c2')],
       ['list', () => files.list('/tmp')],
       ['realpath', () => files.realpath('/tmp/s5c2')],
+      ['readlink', () => files.readlink('/tmp/s5c2')],
       ['rm', () => files.rm('/tmp/s5c2')],
       ['mkdir', () => files.mkdir('/tmp/s5c2')],
       ['symlink', () => files.symlink('x', '/tmp/s5c2')],

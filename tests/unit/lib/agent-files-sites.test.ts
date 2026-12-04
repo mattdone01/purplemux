@@ -167,6 +167,7 @@ const TRANSCRIPT_READERS = [
   'src/lib/worker-event-validators.ts',
   'src/lib/uploads-store.ts',
   'src/pages/api/uploads/[...path].ts',
+  'src/pages/api/layout/file-content.ts',
   // S5b2-2d part 7c-2
   'src/lib/fleet-status-snapshot.ts',
 ];
@@ -196,7 +197,8 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/agent-side/load-local.ts': [['server', 'the app\'s own bundle of the local side', 'existsSync(bundled)']],
   'src/lib/agent-side/local-files.ts': [
     ['agent-side', 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
-      'lstat(assertAgentPath(file))', 'lstat(file)', 'open(file)', 'readdir(assertAgentPath(dir))', 'realpath(assertAgentPath(file))',
+      'lstat(assertAgentPath(file))', 'lstat(file)', 'open(file)', 'readdir(assertAgentPath(dir))', 'readlink(assertAgentPath(file))',
+      'realpath(assertAgentPath(file))',
       'realpath(file)', 'realpath(p) ×2', 'realpath(path.dirname(file))', 'stat(assertAgentPath(file))'],
   ],
   'src/lib/agent-side/local-proc.ts': [
@@ -336,9 +338,6 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/workspace-token.ts': [
     ['server', 'workspace-tokens.json and its folder (a durable write)', 'openSync(dir)', 'openSync(tmp)', 'readFileSync(TOKENS_FILE)'],
   ],
-  'src/pages/api/layout/file-content.ts': [
-    ['S5b2-2d', 'a file under a session\'s cwd (the diff view\'s worktree side)', 'lstat(resolved)', 'readlink(resolved)'],
-  ],
   'src/pages/api/stats/cache-status.ts': [['server', 'stats/cache.json', 'access(CACHE_PATH)']],
   'src/pages/api/stats/uptime.ts': [['server', 'stats/ (its uptime cache)', 'readFile(CACHE_PATH)']],
 };
@@ -437,10 +436,6 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   ],
   'src/pages/api/cli/tabs/[tabId]/bg.ts': [
     ['S5b2-2d', 'the stderr and exit-code files an agent registers with its job', 'jobFileRefusal(file)'],
-  ],
-  'src/pages/api/layout/file-content.ts': [
-    ['S5b2-2d', 'a file under a session\'s cwd (the diff view\'s worktree side)',
-      'readFileConfined(cwd, relative(cwd, resolved))', 'realpathInside(cwd, dirname(resolved))'],
   ],
 };
 
@@ -1119,7 +1114,6 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
       'src/lib/liveness-manager.ts': 1,
       'src/lib/seat-host-io.ts': 2,
       'src/pages/api/cli/tabs/[tabId]/bg.ts': 1,
-      'src/pages/api/layout/file-content.ts': 4,
     });
   });
 
