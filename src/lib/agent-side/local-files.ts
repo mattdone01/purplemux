@@ -5,12 +5,14 @@ import path from 'path';
 import { createChecked, isSafeSegment, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
 import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
+import { LISTS_ENTRY_TYPES, sharedMountTable } from '@/lib/mount-table';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { assertTailRequest, samePin } from '@/lib/agent-side/tail-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
   AGENT_FILE_REPLACED, AGENT_NOT_REGULAR, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
-  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFilePin, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
+  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFilePin, type IAgentFiles, type IAgentListOptions, type IAgentReadRule, type IAgentStat,
+  type IAgentTail,
   type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
@@ -305,12 +307,38 @@ const stat = async (file: string, options: { follow?: boolean } = {}): Promise<I
   return { kind: kindOf(st), size: st.size, mode: st.mode & 0o7777, mtimeMs: st.mtimeMs };
 };
 
-const list = async (dir: string): Promise<IAgentDirEntry[]> => {
+/**
+ * A folder's entries (later_list_dirent_fanout). Node's readdir with types starts one lstat per entry whose type the
+ * listing does not name, all at once, in one call: on a mount that hangs, one lane slot would then hold many pool
+ * threads. So the types come from the listing only on a file system that names them and cannot hang
+ * (LISTS_ENTRY_TYPES, by the type the mount table gives). Elsewhere, or with no type known, the names come first, then
+ * one lstat at a time, as the rm walk does (#219): an entry gone on the way is skipped, and the first other error ends
+ * the call with nothing of it still running.
+ */
+const list = async (dir: string, options: IAgentListOptions = {}): Promise<IAgentDirEntry[]> => {
   fileCalls.list(dir);
-  const entries = await fs.readdir(assertAgentPath(dir), { withFileTypes: true });
-  // More entries than a list answers (S5c-2 review r1 (2)); the runner side refuses the same.
-  if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, entries.length);
-  return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+  const target = assertAgentPath(dir);
+  const fsType = options.fsType === undefined ? sharedMountTable().typeOf(target) : options.fsType;
+  if (fsType !== null && LISTS_ENTRY_TYPES.has(fsType)) {
+    const entries = await fs.readdir(target, { withFileTypes: true });
+    // More entries than a list answers (S5c-2 review r1 (2)); the runner side refuses the same.
+    if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, entries.length);
+    return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+  }
+  const names = await fs.readdir(target);
+  if (names.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, names.length);
+  const entries: IAgentDirEntry[] = [];
+  for (const name of names) {
+    let entry: Stats;
+    try {
+      entry = await fs.lstat(path.join(target, assertEntryName(name)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    entries.push({ name, kind: kindOf(entry) });
+  }
+  return entries;
 };
 
 /**

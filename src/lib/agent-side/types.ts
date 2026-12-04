@@ -279,14 +279,21 @@ export interface IAgentTail {
  * with the errno error fs gives (`code` ENOENT, EEXIST, ...), so a caller's checks of `code` keep their meaning on both
  * sides. The caller keeps its own path checks (S10's `segment` and `confine`); the side adds the path rule.
  */
+export interface IAgentListOptions {
+  fsType?: string | null;
+}
+
 export interface IAgentFiles {
   /** A text file's content (UTF-8); rejects with `code` `agent-file-too-large` past `maxBytes` (8 MiB by default). */
   read(file: string, options?: { maxBytes?: number }): Promise<string>;
   write(file: string, data: string | Buffer, options?: IAgentWriteOptions): Promise<void>;
   /** Follows a link unless `follow` is false (lstat). */
   stat(file: string, options?: { follow?: boolean }): Promise<IAgentStat>;
-  /** The names in a directory, each with its own kind (a link is a link). */
-  list(dir: string): Promise<IAgentDirEntry[]>;
+  /**
+   * The names in a directory, each with its own kind (a link is a link). `fsType`: the type of the mount that holds it,
+   * as the caller's mount table names it, null when unknown; absent, the side asks its own table. The wire carries none.
+   */
+  list(dir: string, options?: IAgentListOptions): Promise<IAgentDirEntry[]>;
   /**
    * The real path of `file` as the agents' user resolves it: every link followed (S5b2-2d part 5, workspace trust). The
    * path must exist; ENOENT, EACCES, ELOOP and ENOTDIR reject with their code.
