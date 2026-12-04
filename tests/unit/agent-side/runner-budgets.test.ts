@@ -11,6 +11,9 @@ import {
   RUNNER_THREADPOOL_SIZE,
   runnerPoolNeed,
   runnerThreadBudgets,
+  RUNNER_CLASS_FLOOR,
+  runnerPoolFloor,
+  scaleThreadRows,
   runnerThreads,
   startedPoolSize,
 } from '@/lib/agent-side/runner-budgets';
@@ -48,7 +51,32 @@ describe('the runner thread budgets', () => {
   });
 
   it('the floor rule: the default pool of 4 holds every row at its floor and the headroom', () => {
-    expect(Object.keys(RUNNER_THREAD_BUDGETS).length + RUNNER_POOL_HEADROOM).toBeLessThanOrEqual(startedPoolSize({}));
+    expect(runnerPoolFloor()).toBe(Object.keys(RUNNER_THREAD_BUDGETS).length * RUNNER_CLASS_FLOOR + RUNNER_POOL_HEADROOM);
+    expect(runnerPoolFloor()).toBeLessThanOrEqual(startedPoolSize({}));
+  });
+
+  it.each([
+    ['the runner\'s table', RUNNER_THREAD_BUDGETS],
+    ['a four-class table (files 32, tails 16, procs 64, finds 4)', { files: 32, tails: 16, procs: 64, finds: 4 } as unknown as typeof RUNNER_THREAD_BUDGETS],
+  ])('at every pool, %s: each row at least its floor, the headroom free from the floor rule up, the table at its need, no row falls', (_name, table) => {
+    const need = runnerPoolNeed(table);
+    let last: Record<string, number> | null = null;
+    for (let size = 1; size <= need + 8; size += 1) {
+      const rows = scaleThreadRows(size, table) as Record<string, number>;
+      expect(Object.keys(rows)).toEqual(Object.keys(table));
+      for (const value of Object.values(rows)) expect(value).toBeGreaterThanOrEqual(RUNNER_CLASS_FLOOR);
+      const held = Object.values(rows).reduce((sum, value) => sum + value, 0);
+      if (size >= runnerPoolFloor(table)) expect(held).toBeLessThanOrEqual(size - RUNNER_POOL_HEADROOM);
+      if (size >= need) expect(rows).toEqual(table);
+      if (last) for (const [name, value] of Object.entries(rows)) expect(value).toBeGreaterThanOrEqual(last[name]);
+      last = rows;
+    }
+  });
+
+  it('the old proportional form broke the reserve on a four-class table at a pool of 6; this one holds it', () => {
+    const table = { files: 32, tails: 16, procs: 64, finds: 4 } as unknown as typeof RUNNER_THREAD_BUDGETS;
+    expect(scaleThreadRows(6, table)).toEqual({ files: 1, tails: 1, procs: 1, finds: 1 });
+    expect(scaleThreadRows(7, table)).toEqual({ files: 1, tails: 1, procs: 1, finds: 1 });
   });
 
   it('a pool that holds the rows keeps the table', () => {
@@ -57,7 +85,7 @@ describe('the runner thread budgets', () => {
     expect(runnerThreadBudgets(1024)).toEqual(RUNNER_THREAD_BUDGETS);
   });
 
-  it('a small pool scales each row in proportion (rounded down, at least 1), so the rows never take the headroom', () => {
+  it('a small pool gives each row its floor, then splits the rest by (row - floor), so the rows never take the headroom', () => {
     expect(runnerThreadBudgets(49)).toEqual({ files: 31, tails: 15 });
     expect(runnerThreadBudgets(16)).toEqual({ files: 9, tails: 4 });
     expect(runnerThreadBudgets(4)).toEqual({ files: 1, tails: 1 });

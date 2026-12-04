@@ -61,26 +61,36 @@ export const startedPoolSize = (env: TRunnerStartEnv): number => {
   return n < 0 || n > POOL_MAX ? POOL_MAX : n;
 };
 
+/** The fewest threads a row ever gets: a class at its floor still serves one call at a time. */
+export const RUNNER_CLASS_FLOOR = 1;
+
 /**
- * The rows for a pool of `size`: the table when it holds their sum and the headroom; else each row scaled down in
- * proportion to what is left past the headroom, rounded down, and at least 1, so a small pool refuses sooner and is
- * never emptied by one class.
- *
- * The floor rule (#219 r1 (7)): with every row at its floor of 1, the rows hold one thread per class. So the headroom
- * stays free only while the pool is at least the number of rows plus RUNNER_POOL_HEADROOM; a smaller pool can be held
- * whole. A row added here keeps that true for the pool libuv gives by default (4), or the runner's start says why not.
+ * The floor rule (#219 r1 (7)): the smallest pool whose rows, each at RUNNER_CLASS_FLOOR, leave RUNNER_POOL_HEADROOM
+ * free. Under it, the rows at their floors can hold the whole pool; a row added to a table keeps the default pool (4)
+ * at or over this, or the runner's start says why not.
  */
-export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => {
-  const need = runnerPoolNeed();
-  if (size >= need) return { ...RUNNER_THREAD_BUDGETS };
-  const room = Math.max(0, size - RUNNER_POOL_HEADROOM);
-  const sum = need - RUNNER_POOL_HEADROOM;
+export const runnerPoolFloor = (table: TRunnerThreadBudgets = RUNNER_THREAD_BUDGETS): number =>
+  Object.keys(table).length * RUNNER_CLASS_FLOOR + RUNNER_POOL_HEADROOM;
+
+/**
+ * The rows of `table` for a pool of `size`. A pool that holds the table's need keeps the table. Else each row gets its
+ * floor first, and the room past the headroom and the floors is split by (row - floor), rounded down. So from
+ * runnerPoolFloor(table) up the rows never take the headroom, and no row falls as the pool grows.
+ */
+export const scaleThreadRows = (size: number, table: TRunnerThreadBudgets = RUNNER_THREAD_BUDGETS): TRunnerThreadBudgets => {
+  const need = runnerPoolNeed(table);
+  if (size >= need) return { ...table };
+  const rows = Object.entries(table) as Array<[TRunnerThreadClass, number]>;
+  const floors = rows.length * RUNNER_CLASS_FLOOR;
+  const room = Math.max(0, size - RUNNER_POOL_HEADROOM - floors);
+  const over = need - RUNNER_POOL_HEADROOM - floors;
   const scaled = {} as TRunnerThreadBudgets;
-  for (const [name, row] of Object.entries(RUNNER_THREAD_BUDGETS) as Array<[TRunnerThreadClass, number]>) {
-    scaled[name] = Math.max(1, Math.floor((row * room) / sum));
-  }
+  for (const [name, row] of rows) scaled[name] = RUNNER_CLASS_FLOOR + Math.floor(((row - RUNNER_CLASS_FLOOR) * room) / over);
   return scaled;
 };
+
+/** The runner's rows for a pool of `size`. */
+export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => scaleThreadRows(size);
 
 /** What a runner process starts with: its pool, its rows, and whether the pool is under what the rows need. */
 export interface IRunnerThreads {

@@ -199,8 +199,8 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/agent-side/load-local.ts': [['server', 'the app\'s own bundle of the local side', 'existsSync(bundled)']],
   'src/lib/agent-side/local-files.ts': [
     ['agent-side', 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
-      'lstat(assertAgentPath(file))', 'lstat(file)', 'open(file)', 'readdir(assertAgentPath(dir))', 'readlink(assertAgentPath(file))',
-      'realpath(assertAgentPath(file))',
+      'lstat(assertAgentPath(file))', 'lstat(file)', 'lstat(target) ×2', 'open(file)', 'readdir(assertAgentPath(dir))', 'readdir(target)',
+      'readlink(assertAgentPath(file))', 'realpath(assertAgentPath(file))',
       'realpath(file)', 'realpath(p) ×2', 'realpath(path.dirname(file))', 'stat(assertAgentPath(file))'],
   ],
   'src/lib/agent-side/local-proc.ts': [
