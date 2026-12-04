@@ -17,13 +17,15 @@ const GATE_START_SLACK_MS = DAY_MS;
 const LANDINGS_TAIL_BYTES = 512 * 1024;
 const GATE_TAIL_BYTES = 16 * 1024;
 
-// Every fs call goes through `pulseFs` (the sshfs limiter and breaker, `pulse-fs.ts`); an absent
-// path reads as absent, a mount that does not answer is never read as absence.
+// Every file call goes through `pulseFs` (the agent side, behind the limiter and the sshfs breaker, `pulse-fs.ts`). An
+// absent path reads as absent; a path that cannot be read, or a mount that does not answer, fails the source with its reason.
 const exists = async (target: string): Promise<boolean> => pulseFs.stat(target).then(() => true, orAbsent(false));
 
 const mtimeOf = async (target: string): Promise<number | null> => pulseFs.stat(target).then((stat) => stat.mtimeMs, orAbsent(null));
 
 const tailOf = (file: string, bytes: number): Promise<string> => pulseFs.tail(file, bytes);
+
+const namesIn = async (dir: string): Promise<string[]> => (await pulseFs.list(dir).catch(orAbsent([]))).map((entry) => entry.name);
 
 // ── commits ──────────────────────────────────────────────────────────────────
 
@@ -328,7 +330,7 @@ const v2Paths = async (dirs: readonly string[], rel: string): Promise<string[]> 
 const recordsFrom = (library: { found: string[] }, v2: string[]): string[] => [...v2, ...library.found];
 
 const filesIn = async (dir: string, accept: (name: string) => boolean): Promise<string[]> =>
-  (await pulseFs.readdir(dir).catch(orAbsent([] as string[]))).filter(accept).map((name) => path.join(dir, name));
+  (await namesIn(dir)).filter(accept).map((name) => path.join(dir, name));
 
 /**
  * Gates finished, pass or fail: library `gate.sh` logs in the scope's `_output/<epic>/evidence/gates/`
@@ -372,8 +374,8 @@ export const readReviews = async (targets: IPulseTargets, since: number): Promis
   }
   const laneDirs: string[] = [];
   for (const root of receiptRoots) {
-    const lanes = await pulseFs.readdirTypes(root).catch(orAbsent([]));
-    await Promise.all(lanes.filter((entry) => entry.isDirectory()).map(async (entry) => {
+    const lanes = await pulseFs.list(root).catch(orAbsent([]));
+    await Promise.all(lanes.filter((entry) => entry.kind === 'dir').map(async (entry) => {
       const lane = path.join(root, entry.name);
       if (((await mtimeOf(lane)) ?? 0) >= since) laneDirs.push(lane);
     }));

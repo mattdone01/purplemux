@@ -149,8 +149,8 @@ export const readEpicInfo = async (slug: string, allDirectories: readonly string
   if (status && outputDir) {
     const parsed = parseEpicStatus(status);
     // Each story file `stories/<key>.md` names a story too; its branch is `story/<key>`.
-    const files = (await pulseFs.readdir(path.join(outputDir, 'stories')).catch(orAbsent([] as string[])))
-      .filter((name) => name.endsWith('.md')).map((name) => `story/${name.slice(0, -3)}`);
+    const files = (await pulseFs.list(path.join(outputDir, 'stories')).catch(orAbsent([])))
+      .map((entry) => entry.name).filter((name) => name.endsWith('.md')).map((name) => `story/${name.slice(0, -3)}`);
     const storyRefs = [...new Set([...parsed.storyBranches, ...files])].map(headRef);
     for (const repo of parsed.repos) {
       if (repo.integrationBranch && path.isAbsolute(repo.path)) repos.push({ dir: repo.path, refs: [headRef(repo.integrationBranch)], storyRefs });

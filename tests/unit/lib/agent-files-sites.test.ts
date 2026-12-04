@@ -279,9 +279,8 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/providers/codex/index.ts': [['server', 'workspaces/<ws>/codex-prompt.md', 'readFile(promptPath)']],
   'src/lib/providers/codex/prompt.ts': [['server', 'workspaces/<ws>/codex-prompt.md', 'readFile(filePath)']],
   'src/lib/pulse-fs.ts': [
-    ['server', 'the host\'s mount table', 'readFileSync(\'/proc/mounts\')'],
-    ['S5b2-2d', 'the pulse: <workspace directory>/_output and /.v2, the agents\' project folders, and the mount they lie on. orAbsent turns a read the server may not make into an absent file',
-      'open(target)', 'readFile(target)', 'readdir(target) ×2', 'stat(mount)', 'stat(target)'],
+    ['server', 'the host\'s mount table, to know which reads go through the sshfs breaker; the pulse reads the agents\' project folders through the agent side (7c-1)',
+      'readFileSync(\'/proc/mounts\')'],
   ],
   'src/lib/push-subscriptions.ts': [['server', 'its JSON under .purplemux', 'readFile(SUBS_FILE)']],
   'src/lib/quick-prompts-store.ts': [['server', 'its JSON under .purplemux', 'readFile(FILE_PATH) ×2']],
@@ -471,6 +470,7 @@ const METADATA_READ = /^(stat|lstat|access|exists|readdir|realpath|readlink)(Syn
  * listing of an agent folder or a stat of one is a finding. The value names the files.
  */
 const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; what: string }> = {
+  'src/lib/pulse-fs.ts': { paths: ["'/proc/mounts'"], what: 'the host\'s mount table' },
   'src/lib/providers/codex/index.ts': { paths: ['promptPath'], what: 'workspaces/<ws>/codex-prompt.md, the server\'s own' },
   'src/lib/spend/spend-index.ts': { paths: ['INDEX_FILE', 'INDEX_TMP_FILE', 'STATS_DIR'], what: 'stats/ (the spend index)' },
   'src/lib/stats/stats-cache.ts': { paths: ['CACHE_PATH', 'CACHE_DIR'], what: 'stats/cache.json' },
@@ -1124,7 +1124,6 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
       'src/lib/handoff-path.ts': 1,
       'src/lib/liveness-manager.ts': 1,
       'src/lib/path-validation.ts': 3,
-      'src/lib/pulse-fs.ts': 6,
       'src/lib/seat-host-io.ts': 2,
       'src/pages/api/cli/tabs/[tabId]/bg.ts': 1,
       'src/pages/api/layout/file-content.ts': 4,

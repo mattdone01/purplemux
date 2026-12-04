@@ -25,6 +25,23 @@ export class PathConfinementError extends Error {
 export const isPathConfinementError = (error: unknown): error is PathConfinementError =>
   typeof error === 'object' && error !== null && (error as { code?: unknown }).code === CODE;
 
+const REFUSALS: ReadonlySet<string> = new Set<TConfineRefusal>([
+  'not-a-string', 'empty', 'nul', 'absolute', 'dot-segment', 'outside-root', 'symlink-escape', 'not-a-file',
+]);
+
+/**
+ * The reason of a PathConfinementError on either side: the local side's error carries `reason`; one that a runner sent
+ * is rebuilt from its code and its message (`path refused: <reason>`), so only the message names it. Null for any other
+ * error, and for a refusal that names no known reason.
+ */
+export const confinementReason = (error: unknown): TConfineRefusal | null => {
+  if (!isPathConfinementError(error)) return null;
+  const own: unknown = (error as { reason?: unknown }).reason;
+  if (typeof own === 'string' && REFUSALS.has(own)) return own as TConfineRefusal;
+  const named = /^path refused: ([a-z-]+)$/.exec(String((error as { message?: unknown }).message))?.[1];
+  return named !== undefined && REFUSALS.has(named) ? (named as TConfineRefusal) : null;
+};
+
 // Next routes import this module, so Turbopack traces its path operations. Every root and part here is an argument
 // (an argument-built path can make the tracer take the whole project into .next/standalone, which scripts/post-build.js
 // refuses). The paths are runtime data, never project files, so each carries Next's own turbopackIgnore marker, as

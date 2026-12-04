@@ -1,10 +1,10 @@
 import { EventEmitter } from 'events';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
 import { fileCalls, fileResultOf } from '@/lib/agent-side/file-wire';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
-import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
+import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE, heldOf } from '@/lib/agent-side/types';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 
 // A runner that lies (S5c; design §R3-5): the server treats every byte from the runner as data, checks every frame,
@@ -190,6 +190,34 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     socket.feed({ t: 'res', id: 1, ok: true });
     expect(reqs()).toBe(MAX_IN_FLIGHT + 1);
     expect(connection.isOpen).toBe(true);
+  });
+
+  it('an abandoned call carries `held`: it settles at the late answer, and not before (#204 r1 (1))', async () => {
+    const { socket, connection } = connect({ fileAnswerMs: 10 });
+    const error = await connection.file(fileCalls.stat('/home/agent/ws/a')).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'ETIMEDOUT' });
+    const held = heldOf(error);
+    expect(held).toBeInstanceOf(Promise);
+    const settled = vi.fn();
+    void held!.then(settled);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).not.toHaveBeenCalled();
+    socket.feed({ t: 'res', id: 1, ok: true, value: { kind: 'file', size: 1, mode: 0o644, mtimeMs: 1 } });
+    await held;
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it('every `held` settles when the connection ends; a call that was never sent carries none (#204 r1 (1))', async () => {
+    const { connection } = connect({ fileAnswerMs: 10 });
+    const errors = await Promise.all([1, 2].map(() => connection.file(fileCalls.stat('/home/agent/ws/a')).catch((e: unknown) => e)));
+    const helds = errors.map(heldOf);
+    expect(helds.every((held) => held instanceof Promise)).toBe(true);
+    connection.close('test');
+    await Promise.all(helds);
+    const unsent = connect({ fileAnswerMs: 10 }, false);
+    const queued = await unsent.connection.file(fileCalls.stat('/home/agent/ws/a')).catch((e: unknown) => e);
+    expect(queued).toMatchObject({ code: 'ETIMEDOUT' });
+    expect(heldOf(queued)).toBeNull();
   });
 
   it('a call waiting in the queue has its deadline from submit: it leaves the queue, and the connection stays (review r1 F2)', async () => {
