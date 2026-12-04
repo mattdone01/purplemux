@@ -517,7 +517,12 @@ export const createWorkspace = async (
     return workspace;
   });
 
-export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
+export interface IDeleteWorkspaceOptions {
+  /** The dialog's explicit confirmation (R2b r1, finding 2): only then does the delete close Mission Control work. */
+  closeMissionWork?: boolean;
+}
+
+export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorkspaceOptions = {}): Promise<boolean> =>
   withOrchestrationMappingWrite(workspaceId, async () => {
     // Remote tabs first, outside the store lock (ADR-0022, review r1 B3): a host that does not
     // answer refuses the delete before any tab is reaped or any file changes.
@@ -535,7 +540,8 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
       }
       throw err;
     }
-    return withLock(async () => {
+    let recorded: { name: string; deletedAt: number } | null = null;
+    const deleted = await withLock(async () => {
     // A store that cannot be read is never written from an empty state (G3 r1 #2): the delete is refused.
     const data = await readWorkspacesForWrite();
     const idx = data.workspaces.findIndex((w) => w.id === workspaceId);
@@ -563,8 +569,13 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
     }
 
     // The record first (G3 r1 #2): `tab orphans --reap` closes a session only of a recorded delete. A record whose
-    // store write then fails names a workspace the store still lists, which the reap refuses as live.
-    await recordWorkspaceDeletion({ id: workspaceId, name: ws.name, deletedAt: Date.now() });
+    // store write then fails names a workspace the store still lists, which the reap refuses as live. It carries the
+    // dialog's confirmation only when the owner gave it (R2b r2 #1): the watchdog finishes a failed close from no other.
+    const deletedAt = Date.now();
+    await recordWorkspaceDeletion({
+      id: workspaceId, name: ws.name, deletedAt, recordedBy: 'delete', ...(options.closeMissionWork === true ? { closeMissionWork: true as const } : {}),
+    });
+    recorded = { name: ws.name, deletedAt };
     data.workspaces.splice(idx, 1);
     await writeWorkspacesFile(data);
 
@@ -590,6 +601,18 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
     log.info(`Deleted: ${workspaceId} (${ws.name})`);
     return true;
     });
+    // mc-receipts §8.2: after the store write and outside its lock, a delete the owner confirmed in the dialog closes
+    // the workspace's Mission Control items and runs. It never throws: a close that fails is finished by the receipt
+    // watchdog from the record above. Any other delete (the web's auto-delete of an empty workspace, a script) closes
+    // nothing (R2b r1, finding 2): its items read orphaned, and the owner-chat holder closes them with close-deleted.
+    const done = recorded as { name: string; deletedAt: number } | null;
+    if (deleted && done && options.closeMissionWork === true) {
+      const { closeAtDelete, defaultDeleteCloseDeps } = await import('@/lib/mission-deleted-workspaces');
+      await defaultDeleteCloseDeps()
+        .then((deps) => closeAtDelete(deps, { workspaceId, name: done.name, deletedAt: done.deletedAt, actor: 'the owner' }))
+        .catch((err: unknown) => log.error(`workspace delete: the Mission Control close did not start (${err instanceof Error ? err.message : err}); the receipt watchdog finishes it`));
+    }
+    return deleted;
   });
 
 export const renameWorkspace = async (workspaceId: string, name: string): Promise<IWorkspace | null> =>

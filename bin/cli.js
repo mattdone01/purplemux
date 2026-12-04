@@ -164,6 +164,8 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'note-role-name': EXIT.CONFLICT,
   'role-unheld': EXIT.CONFLICT,
   'role-invalid': EXIT.USAGE,
+  // mc-receipts §8.2: close-deleted names a workspace the store still lists.
+  'workspace-listed': EXIT.CONFLICT,
   'note-point-too-soon': EXIT.CONFLICT,
   'note-point-spent': EXIT.CONFLICT,
   'note-point-not-ready': EXIT.NOT_READY,
@@ -1002,6 +1004,7 @@ const cmdMission = async (args) => {
   const sub = args[0];
   const rest = args.slice(1);
   if (sub === 'receipts') return missionReceipts(rest);
+  if (sub === 'close-deleted') return missionCloseDeleted(rest);
   const wsId = missionWorkspace(rest);
   const endpoint = `/api/cli/mission-control?workspaceId=${encodeURIComponent(wsId)}`;
   if (sub === 'snapshot') {
@@ -1176,6 +1179,53 @@ const missionReceipts = async (rest) => {
   const { body } = await api('GET', `/api/cli/mission-control/receipts?${query}`);
   if (rest.includes('--json')) return out(body);
   return printReceipts(body);
+};
+
+// `mission close-deleted --workspace WS (--list | --record TEXT [--item ID]...) [--json]` (mc-receipts §8.2): a deleted
+// workspace's items: --list shows the open ones and those a delete or a record closed. The owner-chat holder or the
+// admin token only. --list writes nothing.
+const missionCloseDeleted = async (rest) => {
+  const wsId = flagValue(rest, '--workspace');
+  if (!wsId) die('mission close-deleted needs --workspace WS (the deleted workspace; -w is not read here)');
+  const list = rest.includes('--list');
+  const record = flagValue(rest, '--record');
+  if (list === Boolean(record)) die('mission close-deleted needs one of --list or --record TEXT');
+  const itemIds = flagValues(rest, '--item');
+  if (list && itemIds.length) die('--item goes with --record');
+  if (list) {
+    const { body } = await api('GET', `/api/cli/mission-control/close-deleted?workspaceId=${encodeURIComponent(wsId)}`);
+    if (rest.includes('--json')) return out(body);
+    const deleted = body.deleteRecord ? `deleted ${boardTime(body.deleteRecord.deletedAt)}` : 'no delete record (deleted before G3)';
+    // R2b r1 finding 1: the items a delete or close-deleted closed are listed too, each marked; an older server
+    // serves no closedByDelete, and its items are all open.
+    const open = body.items.filter((item) => !item.closedByDelete);
+    const closed = body.items.filter((item) => item.closedByDelete);
+    const lines = [`workspace ${wsId} (${body.name || 'name not known'}): ${deleted}; ${open.length} item(s) not closed, ${closed.length} closed by the delete or a record`];
+    const received = (item) => (item.receipt
+      ? `received ${item.receipt.receivedAt === null ? 'never' : boardTime(item.receipt.receivedAt)}`
+      : 'no answer');
+    for (const item of open) {
+      const receipt = item.receipt ? `${item.receipt.state}, ${received(item)}` : 'no answer';
+      lines.push(`  ${item.itemId}  [${item.state}]  answer ${item.answerId || '—'} (${receipt})  ${item.title}`);
+    }
+    for (const item of closed) {
+      const how = item.closedByDelete.closedAs === 'record' ? 'closed with a record' : 'closed by the delete';
+      lines.push(`  ${item.itemId}  [${how} ${boardTime(item.closedByDelete.at)}]  answer ${item.answerId || '—'} (${received(item)})  ${item.title}`);
+    }
+    if (open.length) lines.push(`close them: purplemux mission close-deleted --workspace ${wsId} --record "<why>" [--item ID]...`);
+    process.stdout.write(`${lines.join('\n')}\n`);
+    return undefined;
+  }
+  const { body } = await api('POST', '/api/cli/mission-control/close-deleted', { workspaceId: wsId, record, ...(itemIds.length ? { itemIds } : {}) });
+  if (rest.includes('--json')) return out(body);
+  const c = body.close;
+  const lines = [
+    `workspace ${wsId}: closed ${c.closedItemIds.length} item(s) (${c.answers} answer(s), ${c.answersNoReceipt} with no receipt; ${c.openQuestions} open question(s)), ${c.runs} run(s), ${c.deliveries} delivery(ies) held`,
+    body.recordWritten ? `delete record written (recordedBy close-deleted, name ${body.deleteRecord.name})` : 'delete record already present',
+  ];
+  for (const skip of c.skipped) lines.push(`  not closed: ${skip.itemId} (${skip.reason})`);
+  process.stdout.write(`${lines.join('\n')}\n`);
+  return undefined;
 };
 
 // ADR-0051 §6: the thread of an item, its reply, and its files. The first word after the subcommand is the id.
@@ -3701,9 +3751,31 @@ const boardTime = (ms) => {
 
 // A finder answer older than two ticks says so on every face: a hung tick is not a fresh board.
 // A down curator rides on the line too (ADR-0038 §6): the owner's bare status ask is answered with it.
+// The owner's answers ride on it too (mc-receipts §2) when one is not received or not done.
 const boardLineText = (board) => {
-  const line = board.staleSince === null || board.staleSince === undefined ? board.line : `${board.line} · stale since ${boardTime(board.staleSince)}`;
-  return board.curator && board.curator.health.state === 'down' ? `${line} · curator down` : line;
+  let line = board.staleSince === null || board.staleSince === undefined ? board.line : `${board.line} · stale since ${boardTime(board.staleSince)}`;
+  if (board.curator && board.curator.health.state === 'down') line = `${line} · curator down`;
+  const counts = board.receipts ? board.receipts.counts : null;
+  return counts && counts.notReceived + counts.overdue > 0
+    ? `${line} · answers: ${counts.notReceived} not received, ${counts.overdue} not done` : line;
+};
+
+// mc-receipts §2: the owner's answers, oldest first. An older server sends no `receipts`: the board says so, never 0.
+const boardReceiptsText = (board) => {
+  if (board.receipts === undefined) return ['answers: not served (the server predates receipts)'];
+  if (board.receipts === null) return ['answers: unknown (Mission Control unreadable)'];
+  const { counts, notReceived, overdue } = board.receipts;
+  const now = board.generatedAt + board.ageMs;
+  const lines = [`answers: ${counts.notReceived} not received over 2 min · ${counts.overdue} received, not done over 24 h · ${counts.pinned} pinned`];
+  for (const item of notReceived) {
+    lines.push(`  ${item.itemId}  ${item.title} · answered ${boardTime(item.answeredAt)}, not received`
+      + `${item.state === 'no-receiver' ? ' (no live receiver)' : ''}`);
+  }
+  for (const item of overdue) {
+    lines.push(`  ${item.itemId}  ${item.title} · received ${boardTime(item.receivedAt)}, not done after ${Math.floor((now - item.receivedAt) / 86_400_000)} d`
+      + `${item.state === 'pin-ended' ? ' (pin ended)' : ''}`);
+  }
+  return lines;
 };
 
 const boardInput = (name, input) => `${name} ${input.state}${input.reason ? ` (${input.reason})` : ''}`;
@@ -3739,6 +3811,7 @@ const boardText = (board) => {
     }
     lines.push(`  ${item.id}  ${item.title} · ${blocked}`);
   }
+  lines.push(...boardReceiptsText(board));
   process.stdout.write(`${lines.join('\n')}\n`);
   if (ledgerUnknown) {
     // Not measured is not none: an unread ledger never prints as "0 stuck".
@@ -4581,9 +4654,11 @@ Commands:
   board show [-w WS] [--json|--line|--mine] The constraint finder's board (ADR-0034, refreshed every 60 s; -w
                                            defaults to PMUX_WORKSPACE_ID): the
                                            constraint (24 h, critical items first), its trend, owner and clear
-                                           input; Mission Control's open items; stuck items oldest first; anomalies
-                                           over threshold; each input's state. --line: goal, items left,
-                                           constraint, trend on one line. --mine: only the items the calling tab
+                                           input; Mission Control's open items; the owner's answers not
+                                           received over 2 min and not done over 24 h, each in AEDT; stuck
+                                           items oldest first; anomalies over threshold; each input's state.
+                                           --line: goal, items left, constraint, trend on one line, and
+                                           " · answers: <a> not received, <b> not done" when either is above 0. --mine: only the items the calling tab
                                            holds (needs PMUX_TAB_TOKEN). Read scope on WS
   board pulse [-w WS] [--json]             Hourly movement, last 48 h (ADR-0034 §9): one mark per hour from
                                            ledger changes, commits, gates (pass/fail), review rounds, v2 LANDED
@@ -4670,6 +4745,13 @@ Commands:
                                            The owner's answers of one AEDT day by receipt: received within 2 min, late,
                                            not received, overdue over 24 h, pinned, done. --fleet: the admin token or the
                                            selected Scrum Master
+  mission close-deleted --workspace WS (--list | --record TEXT [--item ID]...) [--json]
+                                           A deleted workspace's items (mc-receipts §8.2). --list prints each item not
+                                           closed with its state, answer and receipt, then each item a delete or a record
+                                           closed, marked with how and when (AEDT); it writes nothing. --record closes every
+                                           item (or only each --item), each with the record, writing the workspace's
+                                           delete record when it has none. The owner-chat holder or the admin token only;
+                                           a workspace the store lists is refused (workspace-listed, exit 3)
   mc ask -w WS --json @DRAFT [--follows-up ID] [--fix]
                                            Check one attention.opened/attention.updated event's question against the
                                            server's format rules (ADR-0037), then post it. Defects print one per line

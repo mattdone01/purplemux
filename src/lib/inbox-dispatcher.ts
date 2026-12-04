@@ -155,7 +155,7 @@ export class InboxDispatcher {
     if (item.lastRefusal === NATIVE_PROMPT && status && !status.permissionRequest) return true;
     const turnEndAt = status?.turnEnd?.at;
     const turnEndedSince = typeof turnEndAt === 'number' && turnEndAt > (item.lastAttemptAt ?? 0);
-    if (item.kind === 'message') {
+    if (item.kind === 'message' || (isBusyAdmittedMission(item) && status?.agentProviderId === 'claude')) {
       if (!isMessageReadyState(this.deps.status(item.targetTabId))) return false;
       return (item.lastRefusal ?? '').startsWith(STATE_REFUSAL) || turnEndedSince;
     }
@@ -425,12 +425,16 @@ export class InboxDispatcher {
         if (!policy.ok) return { outcome: 'refused', reason: `policy:${policy.error ?? 'refused'}` };
         if (this.deps.halted(item.targetTabId)) return { outcome: 'refused', reason: 'usage-limit-halt' };
         let captured: string | null = null;
-        const readiness = await checkComposerReady({
-          panelType: current.panelType,
-          status: this.deps.status(item.targetTabId),
-          waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
-          capture: async () => (captured = await this.deps.capture(current.sessionName)),
-        });
+        const capture = async () => (captured = await this.deps.capture(current.sessionName));
+        // mc-receipts §3: an answer line and its reminder take the message gate on a Claude tab, busy included.
+        const readiness = isBusyAdmittedMission(item) && current.panelType === 'claude-code'
+          ? await busyAdmittedReadiness(this.deps.status(item.targetTabId), current.panelType, capture)
+          : await checkComposerReady({
+            panelType: current.panelType,
+            status: this.deps.status(item.targetTabId),
+            waitingAtPrompt: this.deps.waitingAtPrompt(item.targetTabId),
+            capture,
+          });
         if (!readiness.ok) return { outcome: 'refused', reason: readiness.reason, ...(await this.heldPrompt(readiness.reason, current, captured)) };
         // F6 change 3: a coordinator's window, after readiness and before the still-queued check and the preflight, so
         // a deferral claims nothing (a mission row, a note lock) and spends no refusal budget (design ruling, change 2).
@@ -537,6 +541,27 @@ const isRecipientNoteNotice = (item: IInboxItem): boolean => item.kind === 'note
 /** How many notes the items name: a note's line and its reminder count once. */
 const countNotes = (items: readonly IInboxItem[]): number =>
   new Set(items.map((i) => RECIPIENT_NOTE_KEY.exec(i.dedupeKey)?.[1] ?? i.id)).size;
+
+/**
+ * mc-receipts §3 "Busy included": the answer line (line 1) and its reminder (line 2) are typed into a Claude tab that is
+ * idle, ready, waiting or busy, at an empty composer: the ADR-0050 message gate. Never into a permission prompt, a
+ * startup prompt, a compaction, a usage-limit halt (checked before) or a composer with text. Codex and Grok wait for a
+ * ready composer, as every other notice does: ADR-0050 measured Claude only.
+ */
+export const BUSY_ADMITTED_MISSION_KEYS = ['mission:delivery:', 'mission:reminder:'] as const;
+
+export const isBusyAdmittedMission = (item: Pick<IInboxItem, 'kind' | 'dedupeKey'>): boolean =>
+  item.kind === 'mission' && BUSY_ADMITTED_MISSION_KEYS.some((prefix) => item.dedupeKey.startsWith(prefix));
+
+const busyAdmittedReadiness = async (
+  status: IClientTabStatusEntry | undefined,
+  panelType: ITab['panelType'],
+  capture: () => Promise<string | null>,
+): Promise<{ ok: true } | { ok: false; reason: string }> => {
+  const refusal = messageStateRefusal(status);
+  if (refusal) return { ok: false, reason: refusal };
+  return readComposerScreen(panelType, await capture().catch(() => null));
+};
 
 /** The states a message is typed in: a notice's, and a plain `busy` (ADR-0050). */
 const isMessageReadyState = (status: IClientTabStatusEntry | undefined): boolean =>

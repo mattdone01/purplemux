@@ -174,6 +174,8 @@ to an exit code through one table:
      3  refused (tab address --role, R2)         role-unheld (nobody holds the role)        after a holder is set;
                                                                                             or note send --to-role
      2  usage error (role show, R2)              role-invalid                               fix the command
+     3  refused (mission close-deleted, R2b)     workspace-listed (the store lists the      no: it is not a deleted
+                                                 workspace; nothing closed)                 workspace
      3  refused (send, steer, address: G2)       allow-list-refused (the target tab's list  no: send a listed line,
                                                  names neither the sender nor the line, or  or ask the tab's owner
                                                  the tab has a list in block mode for an
@@ -2126,6 +2128,13 @@ GET /api/mission-control/board[?workspaceId=all|WS]    (human session; all answe
                         "tasks": [{ "task", "state": "shadow" | "routing", "routingHere", "promptVersion", "shadowSince" | null,
                                     "shadowEndsAt" | null, "promotedAt" | null, "promotedPromptVersion" | null }],
                         "agreement": null | [{ "task", "calls", "compared", "agreed" }] } }
+  "receipts": null | { "notReceived": [answer], "overdue": [answer], "pinned", "counts": { "notReceived", "overdue", "pinned" } }
+  answer: { "itemId", "answerId", "title", "answeredAt", "receivedAt" | null, "state" }.
+  receipts (mc-receipts §2): the workspace's owner answers not received over 2 min (oldest answer first) and received,
+  not done over 24 h (oldest receipt first); pinned counts live pins. null: Mission Control could not be read; absent:
+  a server before receipts. An orphaned answer (deleted workspace) is in none of them: see orphanedTotal. \`board show\` prints "answers: <a> not received over 2 min ·
+  <b> received, not done over 24 h · <c> pinned" and one line per answer; \`--line\` appends
+  " · answers: <a> not received, <b> not done" when a + b > 0.
   curator (ADR-0038): health "down" means the tunnel or the model does not answer and the rules route;
   \`board show\` prints "curator down" and \`--line\` appends " · curator down".
   row: { "key", "wip", "waitingHours", "p50Hours" | null, "p90Hours" | null, "throughput", "trend" | null, "previousWaitingHours" }.
@@ -2477,14 +2486,21 @@ GET /api/cli/mission-control?workspaceId=WS
     "receivedVia": "read" | "ack" | null, "acknowledgedAt", "acknowledgedBy": {...} | null,
     "receipts": [{ "text", "at", "tabId" }], "pin": { "until", "tool", "reason", "at", "tabId", "unpinnedAt" } | null,
     "resolvedAt", "closedAs": "resolved" | "followed-up" | "cancelled" | "record" | "workspace-deleted" | null,
-    "receiver": { "tabId" | null, "reason" }, "steps": [...] }
+    "closeRecord" | null, "closedBy" | null, "receiver": { "tabId" | null, "reason" }, "steps": [...] }
+  receiver.reason: "binding" (the run's bound tab), "orchestrator" (the bound tab is not live), "no-live-receiver",
+  "workspace-gone" (a strict read of the workspace store does not list the workspace) or "no-binding". closeRecord and
+  closedBy are set for closedAs "record" only: the record text, and "the Owner desk" or "the admin token". "orphaned"
+  (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
+  total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
+  "targetTabId", "reason" }.
   A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
   only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
   "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
   (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
-  done"). acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
+  done"; orphaned answers excluded), orphanedTotal. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts
+  pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
@@ -2500,6 +2516,79 @@ GET /api/cli/mission-control/receipts?workspaceId=WS | fleet=1 [&day=YYYY-MM-DD]
   "total": ownerAnswers, receivedOnTime (within 2 min), receivedLate, notReceived (now, not
   closed), overdue, pinned, done. fleet=1 needs the admin token (every workspace) or the selected
   Scrum Master's verified tab (its selection's workspaces). It writes nothing.
+
+GET  /api/cli/mission-control/close-deleted?workspaceId=WS        (purplemux mission close-deleted --workspace WS --list)
+POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?}   (... --record TEXT [--item ID]...)
+  The items of a deleted workspace (design §8.2). Only the admin token or the tab that holds the owner-chat role
+  (mission.opener.owner-chat): anyone else 403 forbidden, naming the caller and the holder. A workspace a strict read of
+  the store lists is refused 409 workspace-listed (exit 3); a store or a delete record file that cannot be read, 503
+  storage-unavailable: an absence after a failed read is not a delete. GET writes nothing: { "workspaceId", "name",
+  "deleteRecord" | null, "items": [{ "itemId", "title", "state", "answerId" | null, "receipt" | null,
+  "closedByDelete": { "closedAs": "workspace-deleted" | "record", "at" } | null }] }: first the open items (each open
+  answer "orphaned", closedByDelete null), then the items a delete or close-deleted closed (event
+  "system:ws-deleted:<itemId>"), each marked. POST: record is one line of 1..500 characters. With no G3 delete record it writes one
+  ("recordedBy": "close-deleted", the name from the last bootstrap view, else "unknown"); then it cancels the open,
+  candidate and answered items (only itemIds, when given; with none, the workspace's open runs too), each with the
+  resolution "Closed with a record by <the Owner desk | the admin token> (<AEDT time>): <record>", one server event
+  "system:ws-deleted:<itemId>", the queued delivery held and a closed mark (closedAs "record"). Answer:
+  { "workspaceId", "deleteRecord", "recordWritten", "close": { "closedItemIds", "openQuestions", "answersNoReceipt",
+  "answers", "runs", "deliveries", "oldestAnswerId", "skipped": [{ "itemId", "reason" }] } }. A second call closes
+  nothing more.
+
+### The receipt watchdog (mc-receipts §3, §4, §8; R2b)
+
+  A server worker (every 15 s) over the owner's answers and their stored stamps; every due time comes from the stamps,
+  so a restart loses nothing. Each step is one row of mission_receipt_steps, written "pending" before its action and
+  given its outcome after; a key that exists is never acted again, and a "pending" row found at boot becomes
+  "uncertain". It types fixed mission lines (server-made fields only):
+    2. reminder, to the receiver tab, 2 min after the answer when not received, at once on a compaction, a session
+       restart in the same tab or a rebind of the run, and every 30 min after the alarm. One line per receiver per pass,
+       and one repeat line per receiver per 30-minute window (step "t:<tabId>:repeat:<floor(now/30 min)>"); another
+       answer's repeat in that window is "counted:<that step>".
+       It is typed into a busy Claude tab (the message gate: never into a prompt, a compaction, a halted tab or a
+       composer that holds text); a Codex or Grok tab waits for its notice gate.
+    3. to the Scrum Master (the role, never a workspace name), once, at the 5-minute alarm; one per workspace per pass.
+       reason: no-live-receiver | receiver-busy | not-read.
+    4. nudge, once per receiver tab per AEDT day, while an owner answer is received and not done over 24 h.
+    5. receipt due, to the tab that read an answer and sent no ack 5 min later.
+    orphaned, to the owner-chat holder, once per deleted workspace with open owner answers and no G3 delete record; it
+       waits ("skipped:owner-chat-unheld") while nobody holds the role. The watchdog never closes that backlog.
+    workspace-deleted, to the owner-chat holder, once, when a delete closed an open or candidate question or an
+       answer with no receipt; it waits ("skipped:owner-chat-unheld") while nobody holds the role, and the watchdog
+       types it once the role is held, with the counts of what the delete closed. The watchdog closes a deleted
+       workspace's items only from a G3 delete record that carries "closeMissionWork": true (a confirmed delete whose
+       own close failed). A record without it (an implicit delete, a record from before R2b, a close-deleted record)
+       leaves the items to the orphaned line and close-deleted.
+    baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
+       step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
+       line gives the counts and is skipped when both are 0.
+  Each answer's first alarm (at 5 min) always pushes, once per answer. The 30-minute repeats share one owner push per
+  30-minute window (step "o:push:<floor(now/30 min)>"); a pass that pushes for an alarm with a repeat due takes that
+  window too. A pass sends one push of each kind, naming the count of the owner's answers not picked up past their
+  alarm: kind "mission-unreceived" (FCM high
+  priority, itemId set), title "Mission Control: answer not picked up", body 'Your answer on "<title>" (<HH:MM AEDT>)
+  has not been picked up after <m> min.', or '<n> of your answers have not been picked up; oldest "<title>"'. With
+  the phone fallback on, the same alarm also sends kind "attention-opened" (itemId set) with the body exactly
+  "your answer on <title> has not been picked up": the title only, never the answer text or an amount.
+  Fleet keys (admin token only): mission.watchdog = on | off (unset: on; off types and pushes nothing, the faces still
+  read red); mission.watchdog.phone-fallback = on | off (unset: on). Any other value is refused 400 config-invalid; an
+  invalid stored value runs as on.
+  Close files (design §8.1): each ~/.purplemux/mission-closes/*.json is applied at the server start, before the first
+  Mission Control pass and the watchdog: { "schema": 1, "id", "closedBy": { "role": "owner-chat", "workspaceId",
+  "tabId", "name" }, "source", "closes": [{ "row", "itemId", "workspaceId", "answerId", "record" }] }. A row closes its
+  item (cancelled, revision + 1, one server event "system:close-file:<id>:<itemId>", the delivery marked
+  "closed-with-record:<id>", a closed mark "record", no change row) only when the item is answered, in that workspace,
+  with that current answer, and only when a strict read of the workspace store does not list that workspace; a row of a
+  listed workspace is skipped, and an unreadable store skips every row. A skipped row is logged with what it measured.
+  A file that does not parse is refused whole. Applying a file again changes nothing.
+  DELETE /api/workspace/<id> (the web's human route) takes an optional JSON body { "closeMissionWork": true | false }
+  (IWorkspaceDeleteRequest); any other value is refused 400 invalid-body and nothing is deleted. Only the delete
+  dialog sends closeMissionWork: true, the owner's confirmation: that delete closes the workspace's open, candidate and
+  answered items and its open runs ("Workspace <name> deleted <AEDT> by the owner"), and its G3 delete record
+  (~/.purplemux/workspace-deletions.json) carries "closeMissionWork": true; a close that fails is logged and finished
+  by the watchdog from that record. Any other delete (no body: the web's auto-delete of an empty workspace) writes a
+  record without the field and closes nothing, then or later: its answers read "orphaned", the owner-chat holder gets
+  the orphaned line, and close-deleted closes them.
 
 ## Mission Control answers thread and attachments (ADR-0051)
 
@@ -2913,6 +3002,7 @@ CLI equivalents:
   purplemux mission unpin -w WS --answer ANSWER
   purplemux mission resolve -w WS --item ITEM --resolution TEXT
   purplemux mission receipts [-w WS | --fleet] [--day YYYY-MM-DD] [--json]
+  purplemux mission close-deleted --workspace WS (--list | --record TEXT [--item ID]...) [--json]
   By default answers reads the server's pending view (and stamps the receiver's first read
   received; an older server: the snapshot, which stamps nothing), each with its item revision,
   run binding generation, receipt and ackCommand. --all includes history; --unresolved lists the

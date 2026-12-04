@@ -275,7 +275,7 @@ export interface IOrchestrationNudgeMessage {
   nudge: IOrchestrationNudge;
 }
 
-export type TAlertKind = 'needs-input' | 'review' | 'standup-needs-human' | 'orchestrator-stalled' | 'orchestrator-missing' | 'work-stalled' | 'bg-job-died' | 'bg-job-unknown' | 'bg-host-unreachable' | 'flag' | 'attention-opened' | 'needs-decision' | 'mission-reply';
+export type TAlertKind = 'needs-input' | 'review' | 'standup-needs-human' | 'orchestrator-stalled' | 'orchestrator-missing' | 'work-stalled' | 'bg-job-died' | 'bg-job-unknown' | 'bg-host-unreachable' | 'flag' | 'attention-opened' | 'needs-decision' | 'mission-reply' | 'mission-unreceived';
 
 export type TAlertProviderId = 'claude' | 'codex' | 'grok';
 

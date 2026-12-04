@@ -178,7 +178,80 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
     const ws = await workspaces.createWorkspace(dir, 'Beta-Data');
     expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
     const { readWorkspaceDeletionsStrict } = await import('@/lib/workspace-deletions');
-    expect(await readWorkspaceDeletionsStrict()).toEqual([{ id: ws.id, name: 'Beta-Data', deletedAt: expect.any(Number) }]);
+    expect(await readWorkspaceDeletionsStrict()).toEqual([{ id: ws.id, name: 'Beta-Data', deletedAt: expect.any(Number), recordedBy: 'delete' }]);
+  });
+
+  it('only the dialog\'s delete (closeMissionWork: true) closes the workspace\'s Mission Control items (§8.2; R2b r1 #2)', async () => {
+    const g = globalThis as Record<string, unknown>;
+    delete g.__ptMissionControlStore;
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, 'proj-mc');
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir, 'Invented-MC');
+    const { getMissionControlStore } = await import('@/lib/mission-control-store');
+    const mc = getMissionControlStore();
+    try {
+      const identity = { tabId: 'tab-orch', providerId: 'claude' as const, sessionId: 's-1', runtimeGeneration: 'l-1' };
+      const env = (eventId: string, expectedRevision: number, bindingGeneration = 1) =>
+        ({ eventId, schemaVersion: 1 as const, workspaceId: ws.id, runId: 'run-mc', expectedRevision, producerAt: Date.now(), bindingGeneration });
+      mc.applyEvents([{ ...env('ev-start', 0, 0), type: 'run.started', payload: { objective: 'Ship', tabId: 'tab-orch' } }], new Map([['ev-start', identity]]));
+      mc.applyEvents([{
+        ...env('ev-open', 0), type: 'attention.opened',
+        payload: {
+          itemId: 'item-mc', kind: 'question', title: 'Invented question', context: 'Invented.', storyIds: [],
+          options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], recommendation: 'yes', blockingScope: 'story', canContinue: true,
+          humanReview: { humanNeed: 'decision', humanReason: 'Only the owner chooses.', handling: 'Checked.', reviewerTabId: 'tab-orch' },
+        },
+      }], new Map([['ev-open', { resolvedIdentity: identity, configuredOrchestratorTabId: 'tab-orch' }]]));
+      mc.submitAnswer('item-mc', { submissionId: 'sub-mc', expectedRevision: 1, optionIds: ['yes'], text: '', actionCompleted: false }, 'user');
+      expect(await workspaces.deleteWorkspace('ws-not-there', { closeMissionWork: true })).toBe(false);
+      expect(mc.attentionItem('item-mc')?.state).toBe('answered');
+      expect(await workspaces.deleteWorkspace(ws.id, { closeMissionWork: true })).toBe(true);
+      expect(mc.attentionItem('item-mc')).toMatchObject({ state: 'cancelled', resolution: expect.stringMatching(/^Workspace Invented-MC deleted .+ AEDT by the owner$/) });
+      expect(mc.snapshot().runs.find((r) => r.id === 'run-mc')?.state).toBe('cancelled');
+    } finally {
+      mc.close();
+      delete g.__ptMissionControlStore;
+    }
+  });
+
+  it.each([
+    ['no body (the web auto-delete of an empty workspace)', undefined],
+    ['closeMissionWork: false', { closeMissionWork: false }],
+  ] as const)('a delete with %s closes nothing: the items read orphaned (R2b r1 #2)', async (_label, options) => {
+    const g = globalThis as Record<string, unknown>;
+    delete g.__ptMissionControlStore;
+    const workspaces = await import('@/lib/workspace-store');
+    const dir = path.join(mockHome.value, `proj-mc-implicit-${options === undefined ? 'none' : 'false'}`);
+    await fs.mkdir(dir);
+    const ws = await workspaces.createWorkspace(dir, 'Invented-Implicit');
+    const { getMissionControlStore } = await import('@/lib/mission-control-store');
+    const mc = getMissionControlStore();
+    try {
+      const identity = { tabId: 'tab-orch', providerId: 'claude' as const, sessionId: 's-1', runtimeGeneration: 'l-1' };
+      const env = (eventId: string, expectedRevision: number, bindingGeneration = 1) =>
+        ({ eventId, schemaVersion: 1 as const, workspaceId: ws.id, runId: 'run-imp', expectedRevision, producerAt: Date.now(), bindingGeneration });
+      mc.applyEvents([{ ...env('ev-start', 0, 0), type: 'run.started', payload: { objective: 'Ship', tabId: 'tab-orch' } }], new Map([['ev-start', identity]]));
+      mc.applyEvents([{
+        ...env('ev-open', 0), type: 'attention.opened',
+        payload: {
+          itemId: 'item-imp', kind: 'question', title: 'Invented question', context: 'Invented.', storyIds: [],
+          options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], recommendation: 'yes', blockingScope: 'story', canContinue: true,
+          humanReview: { humanNeed: 'decision', humanReason: 'Only the owner chooses.', handling: 'Checked.', reviewerTabId: 'tab-orch' },
+        },
+      }], new Map([['ev-open', { resolvedIdentity: identity, configuredOrchestratorTabId: 'tab-orch' }]]));
+      mc.submitAnswer('item-imp', { submissionId: 'sub-imp', expectedRevision: 1, optionIds: ['yes'], text: '', actionCompleted: false }, 'user');
+      expect(await workspaces.deleteWorkspace(ws.id, options)).toBe(true);
+      expect(mc.attentionItem('item-imp')).toMatchObject({ state: 'answered', revision: 2 });
+      expect(mc.snapshot().runs.find((r) => r.id === 'run-imp')?.state).not.toBe('cancelled');
+      // The strict read no longer lists it: the answer reads orphaned, left to the orphaned line and close-deleted.
+      const gone = { listed: new Set<string>(), orchestratorOf: () => null, isLive: () => false };
+      expect(mc.watchAnswers(Date.now(), gone).map((a) => [a.itemId, a.receipt.state])).toEqual([['item-imp', 'orphaned']]);
+      expect(mc.deletedWorkspaceItems(ws.id, Date.now()).map((i) => i.itemId)).toEqual(['item-imp']);
+    } finally {
+      mc.close();
+      delete g.__ptMissionControlStore;
+    }
   });
 
   it('a workspace store that does not parse refuses create and delete, and is left as it was (r1 #2)', async () => {

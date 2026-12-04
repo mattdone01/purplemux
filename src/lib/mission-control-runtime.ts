@@ -12,6 +12,11 @@ import { getChildPids } from '@/lib/process-utils';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
+import { applyCloseFiles, defaultCloseFileDeps } from '@/lib/mission-close-files';
+import { isReceiptNotice } from '@/lib/mission-receipt-watchdog';
+import type { IMissionReceiverView } from '@/lib/mission-receipts';
+import { reportMissionReceiverEvent } from '@/lib/mission-receiver-events';
+import { readReceiverView } from '@/lib/mission-receivers';
 import { backOffRemoteHost, getAllPanesInfo, remoteHostBackedOff } from '@/lib/tmux';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
@@ -95,6 +100,12 @@ export interface IMissionRuntimeDeps {
   clearInterval: (timer: ReturnType<typeof setInterval>) => void;
   /** Owner comments on an item's thread (ADR-0051 §4). Absent: no comment is delivered. */
   comments?: MissionCommentDelivery;
+  /** mc-receipts §8.1: apply the close files, once, before the first pass. Absent: none is applied. */
+  closeFiles?: () => Promise<unknown>;
+  /** mc-receipts §3: who receives each answer now, for the snapshot's receipts. Absent: each names its bound tab. */
+  receivers?: () => Promise<IMissionReceiverView | null>;
+  /** mc-receipts §3: the receipt watchdog's paste-time check of its own lines. Absent: they are refused. */
+  receiptPreflight?: (item: IInboxItem) => ReturnType<TInboxPreflight>;
 }
 
 /**
@@ -522,6 +533,12 @@ const defaultDeps: IMissionRuntimeDeps = {
   },
   setInterval: (callback, ms) => setInterval(callback, ms),
   clearInterval: (timer) => clearInterval(timer),
+  closeFiles: () => applyCloseFiles(defaultCloseFileDeps(getMissionControlStore)),
+  receivers: () => readReceiverView().catch((error) => {
+    log.warn({ err: error }, 'Mission Control receiver read failed; receipts name the bound tab');
+    return null;
+  }),
+  receiptPreflight: async (item) => (await import('@/lib/mission-receipt-watchdog-runtime')).getMissionReceiptWatchdog().preflight(item),
   comments: new MissionCommentDelivery({
     thread: () => getMissionControlStore().thread,
     now: () => Date.now(),
@@ -558,8 +575,23 @@ export class MissionControlRuntime {
 
   async start(): Promise<void> {
     if (this.timer) return;
+    // A second start while the close files apply joins the first: one interval, one recovery.
+    this.starting ??= this.begin().finally(() => {
+      this.starting = null;
+    });
+    await this.starting;
+  }
+
+  private starting: Promise<void> | null = null;
+
+  private async begin(): Promise<void> {
     this.stopping = false;
     this.deps.getStore();
+    // mc-receipts §8.1: the close files first, so no snapshot and no watchdog baseline sees their answers as red.
+    await this.deps.closeFiles?.().catch((error) => {
+      log.error({ err: error }, 'Mission Control close files not applied');
+    });
+    if (this.stopping) return;
     this.timer = this.deps.setInterval(() => {
       void this.tick().catch((error) => {
         log.error({ err: error }, 'Mission Control worker pass failed');
@@ -593,7 +625,8 @@ export class MissionControlRuntime {
   }
 
   async snapshot(workspaceId?: string, options?: IMissionSnapshotOptions): Promise<IMissionSnapshot> {
-    const views = await this.deps.workspaceViews();
+    const [views, receivers] = await Promise.all([this.deps.workspaceViews(), this.deps.receivers?.() ?? Promise.resolve(null)]);
+    if (receivers) return this.deps.getStore().snapshot(views, workspaceId, { ...options, receivers });
     return options ? this.deps.getStore().snapshot(views, workspaceId, options) : this.deps.getStore().snapshot(views, workspaceId);
   }
 
@@ -638,6 +671,13 @@ export class MissionControlRuntime {
 
   private logRebound(workspaceId: string, cause: TMissionRebindCause, events: IMissionEvent[]): void {
     if (events.length === 0) return;
+    // mc-receipts §4: an answer the old orchestrator may have lost gets one reminder in the new one at once.
+    for (const event of events) {
+      const generation = (event.payload as { binding?: { generation?: unknown } }).binding?.generation;
+      if (event.type === 'run.rebound' && event.runId && typeof generation === 'number') {
+        reportMissionReceiverEvent({ kind: 'rebind', workspaceId, runId: event.runId, generation, at: event.committedAt });
+      }
+    }
     log.info({ workspaceId, cause, runIds: events.map((event) => event.runId) }, 'Mission Control runs rebound to the orchestrator');
   }
 
@@ -814,6 +854,9 @@ export class MissionControlRuntime {
   async preflight(item: IInboxItem): Promise<{ ok: true } | { ok: false; reason: string; retry?: boolean }> {
     if (isCommentNotice(item)) {
       return this.deps.comments ? this.deps.comments.preflight(item) : { ok: false, reason: 'mission-record-not-waiting' };
+    }
+    if (isReceiptNotice(item)) {
+      return this.deps.receiptPreflight ? this.deps.receiptPreflight(item) : { ok: false, reason: 'mission-record-not-waiting' };
     }
     const store = this.deps.getStore();
     const marker = markerFor(item.id);

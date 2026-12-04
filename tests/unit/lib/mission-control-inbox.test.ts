@@ -74,6 +74,7 @@ const world = (file: string) => {
   let pasted = false;
   const identities = new Map<string, Omit<IMissionBinding, 'generation'>>([[binding.tabId, identity]]);
   const busy = new Set<string>();
+  const prompted = new Set<string>();
   const deliver = vi.fn(async (_session: string, _line: string) => {
     pasted = true;
   });
@@ -91,7 +92,7 @@ const world = (file: string) => {
     findTab: async (_workspaceId, tabId) => tab(tabId),
     tabGone: async () => false,
     hasSession: async () => true,
-    status: (tabId) => ({ cliState: busy.has(tabId) ? 'busy' : 'idle', permissionRequest: null }) as never,
+    status: (tabId) => ({ cliState: busy.has(tabId) ? 'busy' : 'idle', permissionRequest: prompted.has(tabId) ? { id: 'p' } : null }) as never,
     waitingAtPrompt: () => false,
     halted: () => false,
     capture: async () => 'done\n❯ ',
@@ -136,6 +137,7 @@ const world = (file: string) => {
     deliver,
     identities,
     busy,
+    prompted,
     dispatcher: () => new InboxDispatcher(dispatcherDeps),
     runtime,
     advance: (ms: number) => { clock += ms; },
@@ -276,17 +278,32 @@ describe('Mission Control through the inbox (story 12, ruling A′)', () => {
     store.close();
   });
 
-  it('an orchestrator busy for 24 h leaves the answer held with the readiness reason, and nothing typed', async () => {
+  it('a busy Claude orchestrator with an empty composer gets the answer line at once (mc-receipts §3, line 1)', async () => {
     const w = world(databasePath());
     const store = new MissionControlStore(w.file);
     seedAnswer(store);
     const runtime = w.runtime(store);
     await runtime.tick();
     w.busy.add(binding.tabId);
+    await w.dispatcher().tick();
+    expect(w.deliver).toHaveBeenCalledOnce();
+    expect(w.items()[0].state).toBe('delivered');
+    store.close();
+  });
+
+  it('an orchestrator held at a prompt for 24 h leaves the answer held with the readiness reason, and nothing typed', async () => {
+    const w = world(databasePath());
+    const store = new MissionControlStore(w.file);
+    seedAnswer(store);
+    const runtime = w.runtime(store);
+    await runtime.tick();
+    w.busy.add(binding.tabId);
+    w.prompted.add(binding.tabId);
     const dispatcher = w.dispatcher();
 
     await dispatcher.tick();
-    expect(w.items()[0].lastRefusal).toMatch(/busy/);
+    const reason = w.items()[0].lastRefusal as string;
+    expect(reason).toBeTruthy();
     w.advance(24 * 60 * 60 * 1000 + 1);
     await dispatcher.tick();
     await runtime.tick();
@@ -295,7 +312,7 @@ describe('Mission Control through the inbox (story 12, ruling A′)', () => {
     expect(w.items()[0].state).toBe('held');
     const row = store.snapshot().deliveries[0];
     expect(row.state).toBe('held');
-    expect(row.lastError).toMatch(/busy.*undelivered after 24 h/);
+    expect(row.lastError).toMatch(/undelivered after 24 h/);
     store.close();
   });
 

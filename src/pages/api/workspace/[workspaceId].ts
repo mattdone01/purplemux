@@ -1,5 +1,6 @@
 import { authorizeHumanMutation } from '@/lib/human-mutation';
 import type { NextApiRequest, NextApiResponse } from 'next';
+import type { IWorkspaceDeleteRequest } from '@/types/mission-control';
 import {
   WorkspaceStoreUnreadableError,
   deleteWorkspace,
@@ -14,14 +15,28 @@ import { sendOrchestrationError } from '@/lib/orchestration-http';
 import { RemoteHostError } from '@/lib/remote-host';
 import { remoteHostUnreachableBody } from '@/lib/cli-error';
 
+// mc-receipts R2b r1, finding 2: only the delete dialog's explicit `closeMissionWork: true` closes Mission Control work.
+// A refusal names what it measured beside what it expected.
+const parseCloseMissionWork = (body: unknown): { value: boolean } | { error: string } => {
+  if (body === undefined || body === null || body === '') return { value: false };
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    return { error: `the DELETE body must be a JSON object, got ${Array.isArray(body) ? 'an array' : typeof body}` };
+  }
+  const value = (body as IWorkspaceDeleteRequest).closeMissionWork;
+  if (value === undefined || typeof value === 'boolean') return { value: value === true };
+  return { error: `closeMissionWork must be true or false, got ${JSON.stringify(value)}` };
+};
+
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (['POST', 'PATCH', 'DELETE', 'PUT'].includes(req.method ?? '') && !(await authorizeHumanMutation(req, res))) return;
   const workspaceId = req.query.workspaceId as string;
 
   if (req.method === 'DELETE') {
+    const closeMissionWork = parseCloseMissionWork(req.body);
+    if ('error' in closeMissionWork) return res.status(400).json({ error: closeMissionWork.error, code: 'invalid-body' });
     let found: boolean;
     try {
-      found = await deleteWorkspace(workspaceId);
+      found = await deleteWorkspace(workspaceId, { closeMissionWork: closeMissionWork.value });
     } catch (err) {
       if (err instanceof RemoteHostError) return res.status(503).json(remoteHostUnreachableBody(err));
       // G3 r1 #2: a store that cannot be read is never rewritten; the delete is refused, nothing changed.

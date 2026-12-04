@@ -204,4 +204,40 @@ describe('inbox templates (ADR-0012)', () => {
     expect(() => renderInboxLine('__proto__' as TInboxKind, {} as never)).toThrow(InboxFieldError);
     expect(() => renderInboxLine('note', null as never)).toThrow(InboxFieldError);
   });
+
+  describe('mc-receipts R2b: the watchdog\'s lines (design §2 lines 2-5, §3, §8)', () => {
+    const ID = '3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b';
+    const REC = `wsdel-${'ab'.repeat(16)}`;
+    it.each([
+      [{ event: 'reminder', answerId: ID, workspaceId: 'ws-fOvEfz', count: 1, oldestAt: AT },
+        `[purplemux mission ${ID}] reminder: 1 owner answer not read or acknowledged, oldest answered at 2026-09-26T06:00:00Z — purplemux mission answers -w ws-fOvEfz; ack each now with --receipt`],
+      [{ event: 'unreceived', answerId: ID, workspaceId: 'ws-fOvEfz', answeredAt: AT, minutes: 5, reason: 'no-live-receiver' },
+        `[purplemux mission ${ID}] the owner's answer of 2026-09-26T06:00:00Z in ws-fOvEfz is not received after 5 min (no-live-receiver) — purplemux mission receipts -w ws-fOvEfz`],
+      [{ event: 'nudge', answerId: ID, workspaceId: 'ws-fOvEfz', count: 3, oldestReceivedAt: AT },
+        `[purplemux mission ${ID}] 3 owner answers received and not done over 24 h, oldest received at 2026-09-26T06:00:00Z — purplemux mission answers -w ws-fOvEfz --unresolved; resolve each when done, or pin it`],
+      [{ event: 'receipt-due', answerId: ID, readAt: AT },
+        `[purplemux mission ${ID}] you read the owner's answer at 2026-09-26T06:00:00Z and sent no receipt — ack it with --receipt "<what you will do>"`],
+      [{ event: 'orphaned', answerId: ID, workspaceId: 'ws-fOvEfz', count: 2, noReceipt: 1 },
+        `[purplemux mission ${ID}] workspace ws-fOvEfz is gone and holds 2 open owner answers (1 with no receipt) — purplemux mission close-deleted --workspace ws-fOvEfz --list`],
+      [{ event: 'workspace-deleted', recordId: REC, workspaceId: 'ws-fOvEfz', openQuestions: 1, answersNoReceipt: 2 },
+        `[purplemux mission ${REC}] workspace ws-fOvEfz deleted: 1 open question and 2 owner answers with no receipt were closed — purplemux mission close-deleted --workspace ws-fOvEfz --list`],
+      [{ event: 'baseline', recordId: `baseline-${'cd'.repeat(16)}`, notReceived: 18, overdue: 4 },
+        `[purplemux mission baseline-${'cd'.repeat(16)}] receipt watchdog first start: 18 owner answers not received and 4 received, not done over 24 h; their reminders and nudges run from now — purplemux mission receipts --fleet`],
+    ])('renders %o', (fields, line) => {
+      expect(renderInboxLine('mission', fields as never).line).toBe(line);
+    });
+
+    it('refuses a reason outside the server enum, a count that is not a whole number, and a bad id', () => {
+      const bad = [
+        { event: 'unreceived', answerId: ID, workspaceId: 'ws-fOvEfz', answeredAt: AT, minutes: 5, reason: 'the seat is asleep' },
+        { event: 'reminder', answerId: ID, workspaceId: 'ws-fOvEfz', count: 1.5, oldestAt: AT },
+        { event: 'reminder', answerId: ID, workspaceId: 'ws-fOvEfz', count: -1, oldestAt: AT },
+        { event: 'orphaned', answerId: ID, workspaceId: 'ws a', count: 1, noReceipt: 0 },
+        { event: 'workspace-deleted', recordId: 'wsdel-short', workspaceId: 'ws-fOvEfz', openQuestions: 0, answersNoReceipt: 1 },
+        { event: 'receipt-due', answerId: 'answer-17', readAt: AT },
+        ...HOSTILE.map((text) => ({ event: 'nudge', answerId: ID, workspaceId: text, count: 1, oldestReceivedAt: AT })),
+      ];
+      for (const fields of bad) expect(() => renderInboxLine('mission', fields as never)).toThrow(InboxFieldError);
+    });
+  });
 });

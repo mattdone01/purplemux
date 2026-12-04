@@ -980,6 +980,38 @@
       "tone": "red"
     },
     {
+      "name": "closed: a record names the closer and the record text the close stored (R2b)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "closed",
+        "answeredAt": 1794610800000,
+        "deliveredAt": null,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": 1796338440000,
+        "closedAs": "record",
+        "receiver": {
+          "tabId": null,
+          "reason": "no-live-receiver"
+        },
+        "steps": [],
+        "closeRecord": "superseded by the 2 Dec ruling",
+        "closedBy": "the admin token"
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": "Closed with a record by the Owner desk (Fri 4 Dec 09:54 AEDT): superseded by the 2 Dec ruling"
+      },
+      "state": "closed",
+      "label": "Closed with a record 09:54 AEDT by the admin token: superseded by the 2 Dec ruling",
+      "tone": "neutral"
+    },
+    {
       "name": "an unknown served token reads as a word",
       "now": 1796338800000,
       "receipt": {

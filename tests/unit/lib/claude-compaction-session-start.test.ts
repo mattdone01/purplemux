@@ -143,4 +143,38 @@ describe('a compaction is not a turn end (L30)', () => {
     await vi.waitFor(() => expect(paste).toHaveBeenCalledTimes(1), { timeout: 5000 });
     expect(entry.cliState).toBe('idle');
   });
+
+  describe('mc-receipts §4: the receipt watchdog hears of a compaction and a restart', () => {
+    const listen = async () => {
+      const { onMissionReceiverEvent } = await import('@/lib/mission-receiver-events');
+      const seen: Array<{ kind: string; workspaceId: string; tabId?: string }> = [];
+      const off = onMissionReceiverEvent((event) => seen.push(event));
+      return { seen, off };
+    };
+
+    it('reports compact at post-compact and at a compaction session start, never a restart', async () => {
+      const { manager } = await setup();
+      const { seen, off } = await listen();
+      try {
+        manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'pre-compact' });
+        expect(seen).toEqual([]);
+        manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'post-compact' });
+        manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+      } finally {
+        off();
+      }
+      expect(seen.map((event) => [event.kind, event.workspaceId, event.tabId])).toEqual([['compact', 'ws-1', 'tab-w'], ['compact', 'ws-1', 'tab-w']]);
+    });
+
+    it('reports restart at a plain session start in the same tab', async () => {
+      const { manager } = await setup();
+      const { seen, off } = await listen();
+      try {
+        manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'startup' });
+      } finally {
+        off();
+      }
+      expect(seen.map((event) => [event.kind, event.tabId])).toEqual([['restart', 'tab-w']]);
+    });
+  });
 });

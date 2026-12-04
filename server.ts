@@ -14,6 +14,7 @@ import { handleSyncConnection, gracefulSyncShutdown } from './src/lib/sync-serve
 import { handleStatusConnection, gracefulStatusShutdown } from './src/lib/status-server';
 import { getStatusManager } from './src/lib/status-manager';
 import { getMissionControlRuntime } from './src/lib/mission-control-runtime';
+import { startMissionReceiptWatchdog, stopMissionReceiptWatchdog } from './src/lib/mission-receipt-watchdog-runtime';
 import { startAutoAnswerTick, stopAutoAnswerTick } from './src/lib/mission-control-auto-answer-tick';
 import { startInbox, stopInbox } from './src/lib/inbox-dispatcher';
 import { startMessagingDirectory } from './src/lib/messaging-directory';
@@ -127,6 +128,7 @@ const shutdownWs = async () => {
   await stopInbox();
   await stopFlagAlerts();
   await stopConstraintFinder();
+  await stopMissionReceiptWatchdog();
   await getMissionControlRuntime().stop();
   await stopSpend();
   stopLedgerRetention();
@@ -424,6 +426,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   // The Mission Control coordination panel's optional host signals (story 20).
   startHostSignals();
   await getMissionControlRuntime().start();
+  // mc-receipts §3: after the runtime, whose start applied the close files, so no baseline counts their answers.
+  await startMissionReceiptWatchdog();
   // The bookkeeping auto-answer rule: off until the admin sets its fleet-config key (ADR-0031).
   startAutoAnswerTick();
   // The constraint finder's 60 s tick caches each workspace's board; its breached anomalies reach the flag tick (ADR-0034).

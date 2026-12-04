@@ -11,6 +11,17 @@ export interface IWorkspaceDeletion {
   name: string;
   /** Epoch ms. */
   deletedAt: number;
+  /**
+   * mc-receipts §8.2: who wrote the record. `delete`: the delete itself; `close-deleted`: `mission close-deleted`, for a
+   * workspace deleted before G3 kept records (its name from the last bootstrap view, else `unknown`). Absent on older records.
+   */
+  recordedBy?: 'delete' | 'close-deleted';
+  /**
+   * mc-receipts R2b r2 #1: `true` only on a record the delete wrote after the owner confirmed in the delete dialog
+   * (`closeMissionWork: true`). Only such a record lets the receipt watchdog finish a close that failed at the delete;
+   * a record without it (an implicit delete, every record from before R2b) leaves the items to the orphaned path.
+   */
+  closeMissionWork?: true;
 }
 
 /** Records kept, newest last: a reap needs the deletes of the sessions still running, not every delete ever made. */
@@ -21,7 +32,9 @@ export const workspaceDeletionsFile = (): string => path.join(os.homedir(), '.pu
 const isDeletion = (v: unknown): v is IWorkspaceDeletion => {
   if (!v || typeof v !== 'object') return false;
   const d = v as Record<string, unknown>;
-  return typeof d.id === 'string' && /^ws-[A-Za-z0-9_-]{1,32}$/.test(d.id) && typeof d.name === 'string' && Number.isSafeInteger(d.deletedAt);
+  return typeof d.id === 'string' && /^ws-[A-Za-z0-9_-]{1,32}$/.test(d.id) && typeof d.name === 'string' && Number.isSafeInteger(d.deletedAt)
+    && (d.recordedBy === undefined || d.recordedBy === 'delete' || d.recordedBy === 'close-deleted')
+    && (d.closeMissionWork === undefined || d.closeMissionWork === true);
 };
 
 /** Absent file = no recorded delete; an unreadable or malformed file throws, never reads as empty. */
@@ -41,7 +54,7 @@ export const readWorkspaceDeletionsStrict = async (): Promise<IWorkspaceDeletion
     throw new Error(`${file} is not valid JSON: ${err instanceof Error ? err.message : err}`);
   }
   const list = (parsed as { deletions?: unknown } | null)?.deletions;
-  if (!Array.isArray(list) || !list.every(isDeletion)) throw new Error(`${file} is malformed: { deletions: [{ id, name, deletedAt }] } expected`);
+  if (!Array.isArray(list) || !list.every(isDeletion)) throw new Error(`${file} is malformed: { deletions: [{ id, name, deletedAt, recordedBy?, closeMissionWork?: true }] } expected`);
   return list;
 };
 

@@ -231,7 +231,8 @@ const Sidebar = () => {
     const store = useWorkspaceStore.getState();
     store.markPendingDelete(id);
     try {
-      const success = await store.deleteWorkspace(id);
+      // The dialog is the owner's explicit confirmation: only this delete closes Mission Control work (R2b r1, #2).
+      const success = await store.deleteWorkspace(id, { closeMissionWork: true });
 
       if (!success) {
         setDeletingIds((prev) => {
