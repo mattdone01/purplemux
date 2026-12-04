@@ -1255,7 +1255,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
           }
         }
       }
-    }, { skipInitial: true, tmuxSession: sessionName });
+    }, { skipInitial: true, tmuxSession: sessionName, baseline: sessionInfo });
     sessionWatchers.set(wsKey, sw);
   }
 

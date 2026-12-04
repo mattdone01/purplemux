@@ -254,3 +254,23 @@ describe('the wait for a transcript not written yet', () => {
     ws.close();
   });
 });
+
+describe('the tab session watcher at connect (r3 1)', () => {
+  it('a connect for a stopped session, with its session id given, gets no session-ended and writes no null session', async () => {
+    useFakeSide();
+    const layout = await import('@/lib/layout-store');
+    vi.mocked(layout.updateTabAgentSessionId).mockClear();
+    vi.mocked(layout.updateTabAgentSummary).mockClear();
+    n += 1;
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, {
+      url: `/api/timeline?session=pt-ws-a-pane-b-tab-h${n}&panelType=claude-code&agentSessionId=${sid()}`,
+    } as never);
+    await vi.waitFor(() => expect(armed.filter((a) => a.request.path.endsWith('sessions')).length).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(ws.sent.filter((m) => m.type === 'timeline:session-changed')).toEqual([]);
+    expect(vi.mocked(layout.updateTabAgentSessionId).mock.calls.filter((call) => call[2] === null)).toEqual([]);
+    expect(vi.mocked(layout.updateTabAgentSummary).mock.calls.filter((call) => call[2] === null)).toEqual([]);
+    ws.close();
+  });
+});

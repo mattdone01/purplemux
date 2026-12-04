@@ -223,10 +223,14 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
   return { status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
 };
 
+/** Whether two detects name the same session state: the status, the session, its transcript and its process. */
+const sameSession = (a: ISessionInfo, b: ISessionInfo): boolean =>
+  a.status === b.status && a.sessionId === b.sessionId && a.jsonlPath === b.jsonlPath && a.pid === b.pid;
+
 export const watchSessionsDir = (
   panePid: number,
   onChange: (info: ISessionInfo) => void,
-  options?: { skipInitial?: boolean },
+  options?: { skipInitial?: boolean; baseline?: ISessionInfo },
 ): ISessionWatcher => {
   const watchers = new Map<string, IAgentWatch>();
   let pidPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -234,6 +238,11 @@ export const watchSessionsDir = (
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let currentPid: number | null = null;
   let stopped = false;
+  let firstSync = true;
+  // What the caller already knows (r3 1): its own detect, or the initial detect this watcher reports. Without either,
+  // the first sync takes one just before it arms.
+  const initialDetect = options?.skipInitial ? null : detectActiveSession(panePid);
+  let baseline: Promise<ISessionInfo> | null = options?.baseline ? Promise.resolve(options.baseline) : initialDetect;
 
   const pollPid = async () => {
     if (stopped || !currentPid) return;
@@ -263,9 +272,12 @@ export const watchSessionsDir = (
   // claude-home), so watches are reconciled periodically instead of being
   // established once. A dir that gains its watch may already contain the
   // session file (written before the watch armed), hence the re-detect after
-  // adding, the first sync's too (r2 B).
+  // adding (r2 B). On the first sync that detect is reported only when it
+  // differs from the baseline, the state the caller already holds (r3 1).
   const syncWatchers = async () => {
     if (stopped) return;
+    const first = firstSync;
+    firstSync = false;
     const dirs = (await candidateClaudeHomes()).map((home) => path.join(home, 'sessions'));
     const wanted = new Set(dirs);
 
@@ -278,6 +290,8 @@ export const watchSessionsDir = (
     if (stopped) return;
     // S5b2: each watch goes through the agent side. The map holds a handle from the call on, so a sync that overlaps
     // this one does not arm the same dir twice. A refused or lost watch leaves the map; the next sync retries.
+    if (first && !baseline) baseline = Promise.resolve(await detectActiveSession(panePid));
+    if (stopped) return;
     const arming: Promise<boolean>[] = [];
     for (const dir of dirs) {
       if (watchers.has(dir)) continue;
@@ -294,16 +308,23 @@ export const watchSessionsDir = (
       }));
     }
     const added = (await Promise.all(arming)).some(Boolean);
-
-    if (added && !stopped) handleSessionDirChange();
+    if (!added || stopped) return;
+    if (!first || !baseline) {
+      handleSessionDirChange();
+      return;
+    }
+    const [before, after] = await Promise.all([baseline, detectActiveSession(panePid)]);
+    if (stopped || sameSession(before, after)) return;
+    if (after.pid) currentPid = after.pid;
+    onChange(after);
   };
 
   void syncWatchers();
   syncTimer = setInterval(() => void syncWatchers(), WATCH_SYNC_INTERVAL);
   pidPollTimer = setInterval(pollPid, PID_POLL_INTERVAL);
 
-  if (!options?.skipInitial) {
-    detectActiveSession(panePid).then((info) => {
+  if (initialDetect) {
+    initialDetect.then((info) => {
       if (stopped) return;
       if (info.pid) currentPid = info.pid;
       onChange(info);

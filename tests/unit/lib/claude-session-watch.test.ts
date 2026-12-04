@@ -73,13 +73,56 @@ describe('Claude watchSessionsDir on the agent side', () => {
     expect(armed.every((a) => a.closed)).toBe(true);
   });
 
-  it('the first sync re-detects once its watches are armed, so a session written before arming is seen (r2 B)', async () => {
+  /** Real time past the 200 ms debounce and its detect: an absence check waits this long. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 600));
+
+  const stoppedInfo = { status: 'not-running' as const, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+
+  it('the first sync reports nothing when the detect after arming equals the caller\'s baseline (r3 1)', async () => {
+    vi.useRealTimers();
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true, baseline: stoppedInfo });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
+  it('the first sync reports nothing when no baseline is given and nothing changed while it armed', async () => {
+    vi.useRealTimers();
     const armed = fakeSide();
     const onChange = vi.fn();
     const watcher = watchSessionsDir(4242, onChange, { skipInitial: true });
     await vi.waitFor(() => expect(armed).toHaveLength(2));
-    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
+  it('a change between the baseline and arming is reported once by the first sync (r2 B, r3 1)', async () => {
+    vi.useRealTimers();
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    const before = { ...stoppedInfo, status: 'running' as const, sessionId: 'gone', jsonlPath: '/x/gone.jsonl', pid: 77 };
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true, baseline: before });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
     await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ status: 'not-running' }));
+    await settle();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    watcher.stop();
+  });
+
+  it('without skipInitial, the initial detect is the baseline: one report, not two', async () => {
+    vi.useRealTimers();
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange);
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(onChange).toHaveBeenCalledTimes(1);
     watcher.stop();
   });
 

@@ -56,6 +56,8 @@ export interface IValueSpec {
   inner: ReadonlySet<string>;
   /** Other roots: a global (`process`, `globalThis.process`), or a call (`agentSide()`). */
   isRoot?: (node: ts.Expression, b: IBindings) => boolean;
+  /** A value that holds a tracked value under `member` (`globalThis.process`): a destructure of it is followed. */
+  holder?: { is: (node: ts.Expression) => boolean; member: string };
 }
 
 export interface IBindings {
@@ -135,6 +137,20 @@ export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
         const member = el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
           ? el.propertyName.text : (ts.isIdentifier(el.name) ? el.name.text : '');
         if (ts.isIdentifier(el.name) && member) changed = bindName(b, member, el.name.text) || changed;
+        // A nested destructure of an inner member (`{ promises: { rm } } = fs`) holds the value again.
+        else if (spec.inner.has(member)) changed = bindValue(el.name) || changed;
+      }
+    }
+    return changed;
+  };
+  /** `{ process: <name or pattern> } = globalThis`: the element under the holder's member holds the value (r3 nit). */
+  const bindHeld = (name: ts.BindingName): boolean => {
+    let changed = false;
+    if (!ts.isObjectBindingPattern(name)) return false;
+    for (const el of name.elements) {
+      const key = el.propertyName ?? el.name;
+      if (!el.dotDotDotToken && (ts.isIdentifier(key) || ts.isStringLiteral(key)) && key.text === spec.holder?.member) {
+        changed = bindValue(el.name) || changed;
       }
     }
     return changed;
@@ -142,6 +158,7 @@ export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
   const declare = (name: ts.BindingName, init: ts.Expression): boolean => {
     let changed = false;
     if (isValue(init, b)) return bindValue(name);
+    if (spec.holder?.is(init)) return bindHeld(name);
     const member = memberOf(init, b);
     if (member !== null && ts.isIdentifier(name)) changed = bindName(b, member, name.text) || changed;
     return changed;
@@ -463,6 +480,7 @@ const PROCESS_SPEC: IValueSpec = {
   isModule: (specifier) => PROCESS_MODULES.has(specifier),
   inner: new Set(['default']),
   isRoot: isProcessRoot,
+  holder: { is: (node) => isHolder(node), member: 'process' },
 };
 
 /** The process bindings of `sf`. */
@@ -471,18 +489,39 @@ export const processBindings = (sf: ts.SourceFile): IBindings => bindings(sf, PR
 const isZero = (node: ts.Expression | undefined): boolean => !!node && ts.isNumericLiteral(strip(node)) && (strip(node) as ts.NumericLiteral).text === '0';
 
 /**
- * Whether `node` is the server's own pid (r2 A1): `<process>.pid` itself, or a name the scope walk resolves to a
+ * Whether `node` is process, resolved by the scope walk and never by a name (r3 nit): a process root, its `default`,
+ * a load of the process module, a default or namespace import of it, or a `const` that holds one of those.
+ */
+const isProcessByScope = (node: ts.Expression, depth = 0): boolean => {
+  const value = strip(node);
+  if (depth > 8) return false;
+  if (isProcessRoot(value) || isLoad(value, PROCESS_SPEC.isModule)) return true;
+  if (isMemberAccess(value)) return memberName(value) === 'default' && isProcessByScope(value.expression, depth + 1);
+  if (!ts.isIdentifier(value) || isDeclarationName(value)) return false;
+  const binder = binderOf(value);
+  if (binder && ts.isImportDeclaration(binder)) {
+    const clause = binder.importClause;
+    const named = clause?.namedBindings;
+    return PROCESS_SPEC.isModule(literalText(binder.moduleSpecifier) ?? '')
+      && (clause?.name?.text === value.text || (!!named && ts.isNamespaceImport(named) && named.name.text === value.text));
+  }
+  return !!binder && ts.isVariableDeclaration(binder) && isConst(binder) && !!binder.initializer
+    && isProcessByScope(binder.initializer, depth + 1);
+};
+
+/**
+ * Whether `node` is the server's own pid (r2 A1): `<process>.pid` itself (process resolved by scope), or a name the scope walk resolves to a
  * `const` that holds it (`const { pid } = process`, `const me = process.pid`). A name match elsewhere in the file is not.
  */
-const isOwnPid = (node: ts.Expression, b: IBindings, depth = 0): boolean => {
+const isOwnPid = (node: ts.Expression, depth = 0): boolean => {
   const value = strip(node);
-  if (isMemberAccess(value)) return memberName(value) === 'pid' && isValue(value.expression, b);
+  if (isMemberAccess(value)) return memberName(value) === 'pid' && isProcessByScope(value.expression);
   if (!ts.isIdentifier(value) || depth > 8) return false;
   const binder = constBinder(value);
   if (!binder) return false;
-  if (ts.isVariableDeclaration(binder)) return !!binder.initializer && isOwnPid(binder.initializer, b, depth + 1);
+  if (ts.isVariableDeclaration(binder)) return !!binder.initializer && isOwnPid(binder.initializer, depth + 1);
   const taken = destructured(binder);
-  return !!taken && taken.member === 'pid' && isValue(taken.from, b);
+  return !!taken && taken.member === 'pid' && isProcessByScope(taken.from);
 };
 
 /**
@@ -492,7 +531,7 @@ const isOwnPid = (node: ts.Expression, b: IBindings, depth = 0): boolean => {
 export const processKills = (sf: ts.SourceFile, b: IBindings = processBindings(sf)): string[] =>
   memberUses(sf, b, new Set(['kill']), (use) => {
     const call = calleeCall(use);
-    if (call && (isZero(call.arguments[1]) || (call.arguments[0] && isOwnPid(call.arguments[0], b)))) return null;
+    if (call && (isZero(call.arguments[1]) || (call.arguments[0] && isOwnPid(call.arguments[0])))) return null;
     return ' with a signal';
   });
 
