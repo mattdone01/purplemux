@@ -170,20 +170,14 @@ const parseArgs = (argv) => {
   return result;
 };
 
-// The tab's own token first; the host token file only where the pane has no token (marked, for the server's gate).
+// The pane's own token only: the tab's token, else its workspace token (token scoping). The launcher runs in an agent
+// pane, so it never reads the host token file; a pane with neither token stops here and asks for a relaunch.
 const tokenHeaders = () => {
-  const headers = { 'content-type': 'application/json' };
   const envToken = process.env.PMUX_TAB_TOKEN || process.env.PMUX_TOKEN;
-  if (envToken) {
-    headers['x-pmux-token'] = envToken;
-    return headers;
+  if (!envToken) {
+    throw new Error('this pane has no PMUX_TAB_TOKEN or PMUX_TOKEN: close the tab and open it again from purplemux');
   }
-  const fileToken = readTrim(path.join(baseDir, 'cli-token'));
-  if (fileToken) {
-    headers['x-pmux-token'] = fileToken;
-    headers['x-pmux-token-source'] = 'file';
-  }
-  return headers;
+  return { 'content-type': 'application/json', 'x-pmux-token': envToken };
 };
 
 const fetchArgs = async (payload) => {

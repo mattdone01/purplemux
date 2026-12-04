@@ -147,14 +147,27 @@ describe('codex launch command', () => {
     expect(result.tokenSources).toEqual([null, null]);
   });
 
-  it('reads the host token file only with no token in its environment, and marks it as read from a file', async () => {
+  it('never reads the host token file: a pane with no token of its own stops before any request (token scoping)', async () => {
     const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
     await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
     await fs.writeFile(path.join(mockHome.value, '.purplemux', 'cli-token'), 'host-file-token');
     const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, pinned, { status: 200, args: [] }, {});
+    expect(result.exitCode).not.toBe(0);
+    expect(result.requests).toEqual([]);
+    expect(result.codexArgs).toBeNull();
+    expect(result.stderr).toContain('this pane has no PMUX_TAB_TOKEN or PMUX_TOKEN');
+    expect(result.stderr).not.toContain('host-file-token');
+    expect(CODEX_LAUNCHER_SCRIPT_CONTENT).not.toContain('cli-token');
+  });
+
+  it('sends the workspace token when the pane has no tab token, unmarked', async () => {
+    const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
+    await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
+    await fs.writeFile(path.join(mockHome.value, '.purplemux', 'cli-token'), 'host-file-token');
+    const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, pinned, { status: 200, args: [] });
     expect(result.exitCode).toBe(0);
-    expect(result.requests.map((r) => r.workspaceToken)).toEqual(['host-file-token', 'host-file-token']);
-    expect(result.tokenSources).toEqual(['file', 'file']);
+    expect(result.requests.map((r) => r.workspaceToken)).toEqual(['workspace-token', 'workspace-token']);
+    expect(result.tokenSources).toEqual([null, null]);
   });
 
   it('uses a server generation for runtime args and reports the spawned process identities', async () => {
