@@ -218,8 +218,7 @@ export interface IAgentProvider {
   isValidSessionId(id: unknown): id is string;
 
   detectActiveSession(panePid: number, childPids?: number[], options?: IAgentSessionDetectionOptions): Promise<ISessionInfo>;
-  isAgentRunning(panePid: number, childPids?: number[]): Promise<boolean>;
-  /** `isAgentRunning` with the third answer: `unknown` when the process arguments could not be read. */
+  /** Whether the agent runs in the pane; `unknown` when its processes could not be listed or read, never "not running". */
   agentRunState(panePid: number, childPids?: number[]): Promise<TAgentRunState>;
   watchSessions(
     panePid: number,

@@ -30,7 +30,7 @@ Two detection paths:
 
 | Path | Trigger | Server check | Sets value |
 | --- | --- | --- | --- |
-| Terminal WS `onTitleChange` | tmux title change | `/api/check-claude` → `isClaudeRunning()` | `true` / `false` |
+| Terminal WS `onTitleChange` | tmux title change | `/api/check-claude` → `provider.agentRunState()` | `true` / `false` |
 | Timeline WS | Session file change | `detectActiveSession()` | `true` / `false` |
 
 Both paths write to the same `agentProcess` field; the `agentProcessCheckedAt` server timestamp prevents stale updates.
@@ -472,7 +472,7 @@ The only state that can be lost across a server restart is `busy` (Claude might 
 
 For tabs converted to `unknown` from `busy`, only definitive signals are used to promote:
 
-1. **Claude process check** — `isClaudeRunning(panePid)` fails → confirm `idle` (silent, no push)
+1. **Agent process check** — `provider.agentRunState(panePid)` is `not-running` → confirm `idle` (silent, no push); `unknown` (the processes could not be read) keeps the tab `unknown`, and a later poll asks again
 2. **JSONL tail check** — `checkJsonlIdle` returns `idle && !stale && lastAssistantSnippet` → confirm `ready-for-review` (silent)
 3. **Otherwise** → keep `unknown`, wait for the next hook
 
@@ -483,6 +483,8 @@ JSONL watcher is also started in the `unknown` state — it does not change `cli
 ### Busy Stuck Safety Net
 
 If a `busy` state lasts longer than `BUSY_STUCK_MS` (**10 minutes**) and the agent process has died, silently recover to `idle`. Performed inside the metadata poll loop. Designed to handle dropped `stop` hooks (e.g. SIGKILL).
+
+If the pane reads and its processes cannot be listed or read, whether the agent runs is unknown: the state is kept, and the stuck check below goes on from the transcript and the pane. The server logs one warning when a tab's processes become unreadable and one when they read again (`processesUnreadSince`). While they are unread and tmux reports a shell in the foreground, nothing is typed into the tab by `tab send`, the inbox, a note pointer or a nudge (`shellOverUnreadAgent`, refusal `agent-unread`): the kept state may be a dead agent's.
 
 If the agent still runs, a Claude tab whose transcript is quiet (`looksStalled`) and whose pane shows an idle prompt (`paneShowsIdleClaudePrompt`: an empty framed composer, no option list, no `esc to interrupt`) lost its `stop`: once the pane reads idle twice, one poll apart, with the same screen, `reconcileIdlePrompt` applies one synthetic live `stop`, classified as a real one (waiting, turn error, end-line marker, else `ready-for-review`), and logs `busy reconciled`. A registered job that died speaks first. It runs outside the one-stuck-nudge latch, decides at most every 5 minutes, skips a tab WAITING on its own stop, and holds the stuck nudge while a remote pane read is pending (PMUX-STUCK-BUSY).
 
@@ -657,7 +659,7 @@ Constants live in `src/lib/status-keepalive.ts`.
 tmux title change → onTitleChange
   ├─ formatTabTitle → updates tab display name
   └─ fetch /api/check-claude
-      └─ isClaudeRunning(panePid)
+      └─ provider.agentRunState(panePid)
           └─ setAgentProcess(tabId, true | false)
               (auto-transitions: check→timeline on true, timeline→session-list on false)
 ```
@@ -741,7 +743,7 @@ With `hooks=debug` you see, for example:
 | `src/lib/hook-dispatch.ts` | `dispatchHook`: the hook route's handler, shared by live POSTs and spool replay |
 | `src/lib/hook-spool.ts` | `drainHookSpool`: replays `~/.purplemux/hook-spool/` in time order |
 | `src/pages/api/status/hook.ts` | Hook API endpoint (x-pmux-token required) |
-| `src/lib/session-detection.ts` | `detectActiveSession`, `isClaudeRunning` |
+| `src/lib/providers/claude/session-detection.ts` | `detectActiveSession`, `claudeRunState` |
 | `src/pages/api/check-claude.ts` | Claude process detection API |
 | `src/lib/layout-store.ts` | `updateTabCliStatus`, etc. (layout JSON writes) |
 | `src/lib/logger.ts` | `LOG_LEVELS` parsing + per-group pino child |

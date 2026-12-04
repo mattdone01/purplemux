@@ -517,11 +517,12 @@ export const compareCodexModelSettings = (
   return 'match';
 };
 
+/** Only a codex known to run is observed: unknown reads `runtime-unavailable`, whose status is `unknown`, as gone does. */
 const isCodexRuntimeAlive = async (tab: ITab): Promise<boolean> => {
   try {
     if (!(await hasSession(tab.sessionName))) return false;
     const panePid = await getSessionPanePid(tab.sessionName);
-    return panePid !== null && await codexProvider.isAgentRunning(panePid);
+    return panePid !== null && await codexProvider.agentRunState(panePid) === 'running';
   } catch {
     return false;
   }

@@ -28,13 +28,6 @@ export const processState = (pid: number): Promise<'running' | 'gone' | 'unknown
     });
   });
 
-export const isProcessRunning = (pid: number): Promise<boolean> =>
-  new Promise((resolve) => {
-    execFileCb('ps', ['-p', String(pid)], { timeout: PROCESS_READ_TIMEOUT_MS }, (err) => {
-      resolve(!err);
-    });
-  });
-
 /**
  * A process's children from the kernel, without spawning a process: each thread's
  * `/proc/<pid>/task/<tid>/children`, unioned, because a child belongs to the thread that forked
@@ -51,7 +44,10 @@ export const readProcChildren = async (pid: number): Promise<number[] | null> =>
   return read.gone ? [] : read.children ?? null;
 };
 
-/** A process's children; `null` when neither the kernel nor `pgrep` could say (#188 r2 (1)). */
+/**
+ * A process's children; `null` when neither the kernel nor `pgrep` could say (#188 r2 (1)). The one reader: a caller
+ * decides what unknown means, and never reads it as no children (S5b2-2d 4c, agent-process-unknown-sites.test.ts).
+ */
 export const readChildPids = async (parentPid: number): Promise<number[] | null> => {
   if (isLinux) {
     const children = await readProcChildren(parentPid);
@@ -65,8 +61,6 @@ export const readChildPids = async (parentPid: number): Promise<number[] | null>
     return foundNone(error, String(error.stderr ?? '')) ? [] : null;
   }
 };
-
-export const getChildPids = async (parentPid: number): Promise<number[]> => (await readChildPids(parentPid)) ?? [];
 
 export const getProcessCwd = async (pid: number): Promise<string | null> => {
   if (isLinux) return (await readAgentProc({ pid, fields: ['cwd'] })).cwd ?? null;

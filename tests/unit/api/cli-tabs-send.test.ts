@@ -31,7 +31,7 @@ const cliUtils = vi.hoisted(() => ({
 }));
 
 const live = vi.hoisted(() => ({
-  entries: {} as Record<string, { cliState: TCliState; startupPrompt?: { kind: 'folder-trust' | 'external-imports'; since: number } | null }>,
+  entries: {} as Record<string, { cliState: TCliState; shellOverUnreadAgent?: true; startupPrompt?: { kind: 'folder-trust' | 'external-imports'; since: number } | null }>,
   waiting: new Set<string>(),
   evidence: {} as Record<string, import('@/types/status').ISubmitEvidence>,
   /** The agent's prompt-submit hook fires when the typing ends (vel-RETRO-R3); false: no turn starts. */
@@ -458,6 +458,14 @@ describe('POST /api/cli/tabs/[tabId]/send', () => {
       expect(response.body).toMatchObject({ code: 'readiness-timeout', cliState: 'idle', screen: 'composer-not-empty' });
       expect(delivery.deliverPrompt).not.toHaveBeenCalled();
     });
+  });
+
+  it('refuses a kept idle over a shell whose agent could not be read, and types nothing (#200 r1 (3))', async () => {
+    live.entries = { [TAB_ID]: { cliState: 'idle', shellOverUnreadAgent: true } };
+    const response = await call({ content: 'here is your brief', waitMs: 0 });
+    expect(response.statusCode).toBe(409);
+    expect(response.body).toMatchObject({ code: 'readiness-timeout', cliState: 'idle', screen: 'agent-unread' });
+    expect(delivery.deliverPrompt).not.toHaveBeenCalled();
   });
 
   it('refuses a booting agent, names the tab and its state, and pastes nothing', async () => {

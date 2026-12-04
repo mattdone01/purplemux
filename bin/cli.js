@@ -238,6 +238,7 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'event-out-of-scope': EXIT.CONFLICT,
   'event-stale': EXIT.CONFLICT,
   'event-no-recipient': EXIT.NOT_READY,
+  'target-unknown': EXIT.NOT_READY,
   'event-check-unavailable': EXIT.CONFLICT,
   'turn-end-invalid': EXIT.USAGE,
   'turn-end-refused': EXIT.CONFLICT,

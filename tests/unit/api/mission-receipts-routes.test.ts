@@ -21,7 +21,7 @@ vi.mock('@/lib/mission-control-store', async (importOriginal) => {
 });
 vi.mock('@/lib/caller', () => ({ resolveCaller: vi.fn(async () => callers.next) }));
 vi.mock('@/lib/cli-utils', () => ({ canAccessWorkspace: vi.fn(async () => true) }));
-vi.mock('@/lib/mission-control-runtime', () => ({ resolveMissionTargetIdentity: liveness.resolve }));
+vi.mock('@/lib/mission-control-runtime', () => ({ observeMissionTarget: liveness.resolve }));
 vi.mock('@/lib/workspace-store', () => ({
   getWorkspaceById: vi.fn(async (id: string) => ({ id, name: id, orchestration: { enabled: true, orchestratorTabId: 'tab-orch' } })),
   getWorkspaces: vi.fn(async () => ({ workspaces: [{ id: 'ws-a', name: 'Payments' }, { id: 'ws-b', name: 'Treasury' }] })),
@@ -72,7 +72,7 @@ beforeEach(() => {
   store.applyEvents([open], new Map([[open.eventId, { resolvedIdentity: identity, configuredOrchestratorTabId: BOUND }]]));
   answerId = store.submitAnswer('item-a', { submissionId: 'sub-a', expectedRevision: 1, optionIds: ['gradual'], text: '', actionCompleted: false }, 'user').answer.id;
   liveness.resolve.mockReset();
-  liveness.resolve.mockResolvedValue(identity);
+  liveness.resolve.mockResolvedValue({ state: 'live', identity });
   scrum.snapshot.mockReset();
   scrum.snapshot.mockResolvedValue(null);
 });
@@ -139,7 +139,7 @@ describe('GET /api/cli/mission-control/answers: who stamps received (design §3)
   });
 
   it('the orchestrator stamps when the bound tab is not live', async () => {
-    liveness.resolve.mockResolvedValue(null);
+    liveness.resolve.mockResolvedValue({ state: 'not-live' });
     const result = await call('answers', tab('tab-orch'), { workspaceId: 'ws-a' });
     expect((result.body as { readStamped: string[] }).readStamped).toEqual([answerId]);
     expect(readMarks()).toEqual([`read:${answerId}:tab-orch`]);
@@ -147,6 +147,14 @@ describe('GET /api/cli/mission-control/answers: who stamps received (design §3)
 
   it('a liveness check that throws counts as live: the orchestrator stamps nothing, and the read answers', async () => {
     liveness.resolve.mockRejectedValue(new Error('tmux gone'));
+    const result = await call('answers', tab('tab-orch'), { workspaceId: 'ws-a' });
+    expect(result.status).toBe(200);
+    expect((result.body as { readStamped: string[] }).readStamped).toEqual([]);
+    expect(readMarks()).toEqual([]);
+  });
+
+  it('a bound tab whose processes could not be read counts as live: the orchestrator stamps nothing (#200 r1 (1))', async () => {
+    liveness.resolve.mockResolvedValue({ state: 'unknown', reason: 'the processes of the agent\'s pane could not be read' });
     const result = await call('answers', tab('tab-orch'), { workspaceId: 'ws-a' });
     expect(result.status).toBe(200);
     expect((result.body as { readStamped: string[] }).readStamped).toEqual([]);

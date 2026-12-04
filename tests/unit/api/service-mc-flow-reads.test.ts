@@ -27,8 +27,8 @@ vi.mock('@/lib/sync-server', () => ({ broadcastSync: vi.fn() }));
 // The orchestrator tab's live session is the run's binding, so a human review it names is current (the r1 probe's setup).
 vi.mock('@/lib/mission-control-runtime', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/mission-control-runtime')>()),
-  resolveMissionTargetIdentity: async (_workspaceId: string, tabId: string) => (tabId === 'tab-a'
-    ? { tabId: 'tab-a', providerId: 'claude', sessionId: 'session-1', runtimeGeneration: 'launch-1' } : null),
+  observeMissionTarget: async (_workspaceId: string, tabId: string) => (tabId === 'tab-a'
+    ? { state: 'live', identity: { tabId: 'tab-a', providerId: 'claude', sessionId: 'session-1', runtimeGeneration: 'launch-1' } } : { state: 'not-live' }),
 }));
 vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/mission-control-store')>()),

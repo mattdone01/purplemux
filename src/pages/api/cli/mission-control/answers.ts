@@ -4,7 +4,7 @@ import { canAccessWorkspace } from '@/lib/cli-utils';
 import { createLogger } from '@/lib/logger';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
-import { resolveMissionTargetIdentity } from '@/lib/mission-control-runtime';
+import { observeMissionTarget } from '@/lib/mission-control-runtime';
 import { getMissionControlStore, type IMissionAnswerReader } from '@/lib/mission-control-store';
 import { isAnswerReceiver } from '@/lib/mission-receipts';
 import { attachmentView } from '@/lib/mission-thread-store';
@@ -64,9 +64,10 @@ const readerOf = async (
   for (const [runId, bindingTabId] of runs) {
     // The bound tab's liveness is read only when it decides: the reader is the orchestrator, not the bound tab.
     const decides = readerTabId === orchestratorTabId && bindingTabId !== null && bindingTabId !== readerTabId;
-    // A check that fails counts as live: the orchestrator's read then stamps nothing, never a receipt it cannot prove.
+    // Only a bound tab known not to be live leaves the answer to the orchestrator (#200 r1 (1)). One whose state is
+    // unknown, or whose check fails, counts as live: the read then stamps nothing, never a receipt it cannot prove.
     const bindingLive = decides
-      ? await resolveMissionTargetIdentity(workspaceId, bindingTabId).then((identity) => identity !== null).catch(() => true)
+      ? await observeMissionTarget(workspaceId, bindingTabId).then((observed) => observed.state !== 'not-live').catch(() => true)
       : true;
     if (isAnswerReceiver({ readerTabId, bindingTabId, orchestratorTabId, bindingLive })) receiverRunIds.add(runId);
   }

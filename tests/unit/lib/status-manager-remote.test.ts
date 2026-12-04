@@ -6,7 +6,7 @@ import type { ITab } from '@/types/terminal';
 // alone (shell idle, anything else running); no port scan, no process walk runs on its pid.
 
 const state = vi.hoisted(() => ({ command: 'bash', tab: null as ITab | null, pane: true, answered: true }));
-const tmux = vi.hoisted(() => ({ getListeningPorts: vi.fn(async () => [8080]), getChildPids: vi.fn(async () => []) }));
+const tmux = vi.hoisted(() => ({ getListeningPorts: vi.fn(async () => [8080]) }));
 
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
@@ -38,7 +38,6 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
     { answeredRemoteHosts: new Set(state.answered ? ['host-b'] : []) },
   )),
   getListeningPorts: tmux.getListeningPorts,
-  getChildPids: tmux.getChildPids,
   getPaneTitle: vi.fn(async () => ''),
 }));
 vi.mock('@/lib/notification-dispatcher', () => ({

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IWorkspaceStandup } from '@/types/status';
-import type { ILayoutData, IWorkspace } from '@/types/terminal';
+import type { ILayoutData, ITab, IWorkspace } from '@/types/terminal';
 
 const mocks = vi.hoisted(() => ({
   workspaces: [] as IWorkspace[],
@@ -17,6 +17,9 @@ const mocks = vi.hoisted(() => ({
   capture: vi.fn(),
   deliverPrompt: vi.fn(),
   agentRunning: true,
+  processesUnread: false,
+  runStateRejects: false,
+  verifyCodex: vi.fn(),
   halted: new Set<string>(),
   observe: vi.fn(),
   remoteAlive: vi.fn(),
@@ -57,17 +60,23 @@ vi.mock('@/lib/tmux', async () => {
   const actual = await vi.importActual<typeof import('@/lib/tmux')>('@/lib/tmux');
   return { ...actual, getAllPanesInfo: mocks.getAllPanesInfo };
 });
-vi.mock('@/lib/process-utils', () => ({ getChildPids: vi.fn(async () => []) }));
+vi.mock('@/lib/providers/codex/launch-lifecycle', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/providers/codex/launch-lifecycle')>()),
+  verifyCodexActiveRuntime: mocks.verifyCodex,
+}));
 vi.mock('@/lib/orchestration-runtime', () => ({ observeOrchestrationProcess: mocks.observe }));
 vi.mock('@/lib/status-manager', () => ({
   getStatusManager: () => ({ getAllForClient: () => mocks.statuses, isHaltedByUsageLimit: (tabId: string) => mocks.halted.has(tabId), remoteAgentAlive: mocks.remoteAlive }),
 }));
 vi.mock('@/lib/providers/registry', () => ({
-  getProviderByPanelType: (panelType: string | undefined) => panelType === 'claude-code'
+  getProviderByPanelType: (panelType: string | undefined) => panelType === 'claude-code' || panelType === 'codex-cli'
     ? {
-        id: 'claude',
+        id: panelType === 'codex-cli' ? 'codex' : 'claude',
         matchesProcess: (command: string) => command === 'claude',
-        isAgentRunning: vi.fn(async () => mocks.agentRunning),
+        agentRunState: vi.fn(async () => {
+          if (mocks.runStateRejects) throw new Error('no answer');
+          return mocks.processesUnread ? 'unknown' : mocks.agentRunning ? 'running' : 'not-running';
+        }),
         isValidSessionId: (value: unknown) => typeof value === 'string' && value.length > 0,
       }
     : null,
@@ -142,6 +151,7 @@ describe('Mission Control runtime discovery', () => {
     ]);
     mocks.standups = [standup({ blockers: [{ what: 'Old choice', needs: 'Choose A or B' }] })];
     mocks.agentRunning = true;
+    mocks.processesUnread = false;
     mocks.capture.mockResolvedValue('completed\n❯\u00a0');
     mocks.deliverPrompt.mockResolvedValue(undefined);
     mocks.findTab.mockImplementation(async () => ({ tab: mocks.layout?.root.type === 'pane' ? mocks.layout.root.tabs[0] : null }));
@@ -281,6 +291,62 @@ describe('Mission Control runtime discovery', () => {
       const [workspace] = await discoverMissionControlWorkspaces();
       expect(workspace.activity).toBe('dormant');
       expect(workspace.evidence.confidence).toBe('confirmed');
+    });
+  });
+
+  // S5b2-2d 4c: the pane reads, and its processes could not be listed or read.
+  describe('the processes of a local pane cannot be read', () => {
+    const UNREAD = { state: 'unknown', reason: "the processes of the agent's pane could not be read" };
+
+    it('the paste-time view is unknown, never not live; a pane known to run no agent is not live', async () => {
+      mocks.processesUnread = true;
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual(UNREAD);
+      mocks.processesUnread = false;
+      mocks.agentRunning = false;
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'not-live' });
+    });
+
+    it('discovery reads the agents as unknown (null), never stopped, and the workspace as unknown, never dormant', async () => {
+      mocks.processesUnread = true;
+      const [workspace] = await discoverMissionControlWorkspaces();
+      expect(workspace.agents.length).toBeGreaterThan(0);
+      expect(workspace.agents.map((agent) => agent.alive)).toEqual(workspace.agents.map(() => null));
+      expect(workspace.activity).toBe('unknown');
+      expect(workspace.evidence.confidence).toBe('unknown');
+      expect(workspace.identities).toEqual([]);
+    });
+
+    it('a run state that rejects reads as unknown too', async () => {
+      mocks.runStateRejects = true;
+      try {
+        const [workspace] = await discoverMissionControlWorkspaces();
+        expect(workspace.agents.map((agent) => agent.alive)).toEqual(workspace.agents.map(() => null));
+        expect(workspace.activity).toBe('unknown');
+      } finally {
+        mocks.runStateRejects = false;
+      }
+    });
+
+    it('a codex whose process proof could not be read is unknown; any other failed proof is not live', async () => {
+      const orch = {
+        id: 'orch', sessionName: 'pt-ws-one-pane-orch', name: 'orch', order: 0, panelType: 'codex-cli',
+        codexLaunchRuntime: { active: { generation: 'codex-g1', phase: 'active' } },
+      } as unknown as ITab;
+      mocks.layout = { ...mocks.layout!, root: { type: 'pane', id: 'pane-one', activeTabId: 'orch', tabs: [orch] } };
+      mocks.findTab.mockResolvedValue({ workspaceId: 'ws-one', paneId: 'pane-one', tab: orch });
+      mocks.statuses = { orch: { workspaceId: 'ws-one', agentProviderId: 'codex', agentSessionId: 'session-orch', cliState: 'busy' } };
+      mocks.panes.set('pt-ws-one-pane-orch', { command: 'codex', path: '/repo', pid: 10, windowActivity: NOW / 1_000 });
+      const alive = async () => (await discoverMissionControlWorkspaces())[0].agents.map((agent) => agent.alive);
+
+      mocks.verifyCodex.mockResolvedValue({ ok: false, reason: 'process-identity-unavailable' });
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual(UNREAD);
+      expect(await alive()).toEqual([null]);
+      mocks.verifyCodex.mockResolvedValue({ ok: false, reason: 'process-lineage-mismatch' });
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'not-live' });
+      expect(await alive()).toEqual([false]);
+      mocks.verifyCodex.mockResolvedValue({ ok: true });
+      expect(await observeMissionTarget('ws-one', 'orch')).toMatchObject({ state: 'live' });
+      expect(await alive()).toEqual([true]);
     });
   });
 
