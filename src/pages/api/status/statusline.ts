@@ -2,7 +2,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { spawn } from '@/lib/child-process';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import { authorizeStatusPost, measuredOf, sendStatusRefusal } from '@/lib/status-auth';
 import { writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
@@ -87,27 +88,25 @@ const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<str
   return null;
 };
 
-const runUserCommand = (cmd: string, input: string): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const child = spawn('sh', ['-c', cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d: Buffer) => {
-      stdout += d.toString();
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      stderr += d.toString();
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code !== 0 && stderr) {
-        log.debug({ code, stderr }, 'user statusLine exited non-zero');
-      }
-      resolve(stdout);
-    });
-    child.stdin.write(input);
-    child.stdin.end();
-  });
+/** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
+const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
+
+/**
+ * The user's statusLine command's stdout, also when it exits non-zero or a signal ends it (S5a r1 F2): its partial
+ * output is the answer, as before. Only a command that never ran (no exit code, no signal) rejects.
+ */
+export const runUserCommand = async (cmd: string, input: string): Promise<string> => {
+  try {
+    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input, maxBuffer: STATUS_LINE_MAX_BUFFER });
+    return String(stdout);
+  } catch (err) {
+    const failed = err as IAgentExecError;
+    if (typeof failed.code !== 'number' && !failed.signal) throw err;
+    const stderr = String(failed.stderr ?? '');
+    if (stderr) log.debug({ code: failed.code, signal: failed.signal, stderr }, 'user statusLine did not exit 0');
+    return String(failed.stdout ?? '');
+  }
+};
 
 const writeRateLimitsIfPresent = async (input: IClaudeStatusInput): Promise<void> => {
   const fiveHour = input.rate_limits?.five_hour ?? null;

@@ -1,4 +1,4 @@
-import { spawn } from '@/lib/child-process';
+import { agentSide } from '@/lib/agent-side';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -102,7 +102,7 @@ const firstLine = (text: string): string => {
  */
 export const runShellBounded = (command: string, limits: IShellLimits): Promise<{ stdout: string } | { error: string }> =>
   new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', command], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = agentSide().process({ file: '/bin/sh', args: ['-c', command], detached: true, stdin: 'ignore' });
     const out: Buffer[] = [];
     let outBytes = 0;
     let stderr = '';
@@ -113,34 +113,26 @@ export const runShellBounded = (command: string, limits: IShellLimits): Promise<
       clearTimeout(timer);
       resolve(result);
     };
-    const signalGroup = (signal: NodeJS.Signals) => {
-      if (!child.pid) return;
-      try {
-        process.kill(-child.pid, signal);
-      } catch {
-        // ESRCH: the group has already exited.
-      }
-    };
     const stop = (why: string) => {
       if (settled) return;
-      signalGroup('SIGTERM');
+      // The child is detached, so `signal` reaches its whole group.
+      child.signal('SIGTERM');
       // Release our ends of the pipes: a grandchild that left the group must not hold them open.
-      child.stdout.destroy();
-      child.stderr.destroy();
-      setTimeout(() => signalGroup('SIGKILL'), limits.graceMs).unref?.();
+      child.release();
+      setTimeout(() => child.signal('SIGKILL'), limits.graceMs).unref?.();
       finish({ error: why });
     };
     const timer = setTimeout(() => stop(`timed out after ${limits.timeoutMs / 1000} s`), limits.timeoutMs);
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.onStdout((chunk) => {
       outBytes += chunk.length;
       if (outBytes > limits.maxBytes) stop(`output exceeded ${limits.maxBytes} bytes`);
       else out.push(chunk);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.onStderr((chunk) => {
       if (stderr.length < 4096) stderr += chunk.toString('utf-8');
     });
-    child.on('error', (err) => finish({ error: `could not start: ${err.message}` }));
-    child.on('close', (code, signal) => {
+    child.onError((err) => finish({ error: `could not start: ${err.message}` }));
+    child.onExit((code, signal) => {
       if (code === 0) finish({ stdout: Buffer.concat(out).toString('utf-8') });
       else finish({ error: `${code !== null ? `exit ${code}` : `signal ${signal}`}${firstLine(stderr)}` });
     });

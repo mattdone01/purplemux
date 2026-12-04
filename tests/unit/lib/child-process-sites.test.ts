@@ -4,12 +4,14 @@ import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { CREDENTIAL_ENV_NAMES } from '@/lib/child-env';
 
-// S2 hardening: every child process the server starts goes through one helper. This test reads the syntax tree of
-// every server source file (src/ and server.ts), so a script held in a string (a generated hook or launcher) does not
-// count, and a new call site fails here until it uses the helper.
+// S2 hardening, moved behind the agent side by S5a: every child process the server starts goes through one module,
+// the local agent side, and every caller reaches it through agentSide() or the execFile facade (src/lib/child-process.ts).
+// This test reads the syntax tree of every server source file (src/ and server.ts), so a script held in a string (a
+// generated hook or launcher) does not count, and a new call site fails here until it uses the agent side.
 
 const ROOT = path.resolve(__dirname, '../../..');
-const WRAPPER = 'src/lib/child-process.ts';
+const WRAPPER = 'src/lib/agent-side/local.ts';
+const FACADE = '@/lib/child-process';
 const CHILD_PROCESS = new Set(['child_process', 'node:child_process']);
 
 const sourceFiles = (): string[] => {
@@ -50,6 +52,23 @@ const specifierOf = (node: ts.Node): string | null => {
   if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])
     && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
     return node.arguments[0].text;
+  }
+  return null;
+};
+
+const BACK_DOOR_STRINGS = new Set(['child_process', 'node:child_process', 'node-pty', 'cluster', 'node:cluster']);
+
+/**
+ * A way around the import rule (S5a r1 F4): one of those module names as a string literal (a computed require or
+ * import, a type import), `createRequire`, `process.mainModule` or `module.require`. A generated script held in a
+ * template string is not code of this process and is not read.
+ */
+const backDoorOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
+  if (ts.isStringLiteral(node) && BACK_DOOR_STRINGS.has(node.text)) return `string '${node.text}'`;
+  if (ts.isIdentifier(node) && node.text === 'createRequire') return 'createRequire';
+  if (ts.isPropertyAccessExpression(node)) {
+    if (node.name.text === 'mainModule') return 'mainModule';
+    if (node.name.text === 'require' && node.expression.getText(sf) === 'module') return 'module.require';
   }
   return null;
 };
@@ -97,8 +116,8 @@ const envWrites = (sf: ts.SourceFile): IFound[] => {
   return found;
 };
 
-describe('every child process goes through the helper (src/lib/child-process.ts)', () => {
-  it('no server module but the helper loads child_process', () => {
+describe('every child process goes through the local agent side (src/lib/agent-side/local.ts)', () => {
+  it('no server module but the local agent side loads child_process', () => {
     const direct = scan((node, sf, found) => {
       const spec = specifierOf(node);
       if (spec && CHILD_PROCESS.has(spec) && path.relative(ROOT, sf.fileName) !== WRAPPER) found.push(at(node, sf));
@@ -106,12 +125,71 @@ describe('every child process goes through the helper (src/lib/child-process.ts)
     expect(direct).toEqual([]);
   });
 
-  it('the helper is used: the modules that start a child are the ones listed (a new one is added here on purpose)', () => {
+  it('no other module names child_process, node-pty or cluster in a string, or reaches a loader around the import (S5a r1 F4)', () => {
+    const found = scan((node, sf, out) => {
+      if (path.relative(ROOT, sf.fileName) === WRAPPER) return;
+      const hit = backDoorOf(node, sf);
+      if (hit) out.push({ ...at(node, sf), text: hit });
+    });
+    expect(found).toEqual([]);
+  });
+
+  it('the back-door detector sees each form', () => {
+    const hits = (code: string) => {
+      const sf = ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (node: ts.Node) => { const hit = backDoorOf(node, sf); if (hit) out.push(hit); ts.forEachChild(node, walk); };
+      walk(sf);
+      return out;
+    };
+    expect(hits("const m = 'child_process'; const n = \"node:child_process\"; const p = 'node-pty'; const c = 'node:cluster';")).toHaveLength(4);
+    expect(hits("type T = typeof import('child_process');")).toHaveLength(1);
+    expect(hits("import { createRequire } from 'module'; const r = createRequire(x);")).toHaveLength(2);
+    expect(hits('process.mainModule; module.require(x);')).toHaveLength(2);
+    expect(hits('const s = `require("node:child_process")`; const t = "child_process_x";')).toEqual([]);
+  });
+
+  it('the agent side is used: the modules that start a child are the ones listed (a new one is added here on purpose)', () => {
     const users = new Set(scan((node, sf, found) => {
-      if (specifierOf(node) === '@/lib/child-process') found.push(at(node, sf));
+      const spec = specifierOf(node);
+      if (spec === FACADE || spec === '@/lib/agent-side') found.push(at(node, sf));
     }).map((f) => f.file));
     expect(users.size).toBeGreaterThanOrEqual(29);
-    for (const file of ['src/lib/tmux.ts', 'src/lib/remote-host.ts', 'src/lib/process-utils.ts', 'src/lib/git-status.ts']) expect(users).toContain(file);
+    for (const file of [
+      'src/lib/tmux.ts', 'src/lib/remote-host.ts', 'src/lib/process-utils.ts', 'src/lib/git-status.ts', 'src/lib/host-signals.ts',
+      'src/pages/api/status/statusline.ts', 'src/lib/terminal-server.ts', 'src/lib/install-server.ts', 'src/lib/stats/daily-report-builder.ts',
+    ]) expect(users).toContain(file);
+  });
+
+  it('every child_process call in the local agent side passes env through childEnv(...)', () => {
+    const calls = scan((node, sf, found) => {
+      if (path.relative(ROOT, sf.fileName) !== WRAPPER || !ts.isCallExpression(node)) return;
+      const callee = node.expression;
+      if (!ts.isPropertyAccessExpression(callee) || callee.expression.getText(sf) !== 'cp') return;
+      const options = node.arguments.find(ts.isObjectLiteralExpression);
+      const env = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'env');
+      found.push({ ...at(node, sf), text: `${callee.name.text}: ${env ? env.initializer.getText(sf).split('(')[0] : 'no env'}` });
+    }).map((f) => f.text);
+    expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv']);
+  });
+
+  it("no module uses the return value of the facade's execFile (it returns no child: stdin goes in the request)", () => {
+    const misuse = scan((node, sf, found) => {
+      if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== FACADE) return;
+      const bindings = node.importClause?.namedBindings;
+      const local = bindings && ts.isNamedImports(bindings)
+        ? bindings.elements.find((el) => (el.propertyName ?? el.name).text === 'execFile')?.name.text
+        : undefined;
+      if (!local) return;
+      const walk = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === local && !ts.isExpressionStatement(n.parent)) {
+          found.push(at(n.parent, sf));
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(sf);
+    });
+    expect(misuse).toEqual([]);
   });
 
   it('every module that loads node-pty is found, and each of its spawn calls passes env through childEnv(...)', () => {
@@ -159,11 +237,8 @@ describe('every child process goes through the helper (src/lib/child-process.ts)
       };
       check(sf);
     }
-    expect(modules).toEqual(['src/lib/install-server.ts', 'src/lib/terminal-server.ts']);
-    expect(calls).toEqual([
-      ['src/lib/install-server.ts', 'childEnv'],
-      ['src/lib/terminal-server.ts', 'childEnv'],
-    ]);
+    expect(modules).toEqual([WRAPPER]);
+    expect(calls).toEqual([[WRAPPER, 'childEnv']]);
   });
 
   it('no server module writes a credential name into process.env, in any form the detector reads', () => {

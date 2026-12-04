@@ -1,12 +1,12 @@
 import { WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
-import * as pty from 'node-pty';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentDisposable, IAgentPty } from '@/lib/agent-side/types';
 import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
 import { sessionClientOfSocket } from '@/lib/session-client';
 import { buildShellEnv } from '@/lib/shell-env';
-import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
 import { createLogger } from '@/lib/logger';
@@ -40,7 +40,7 @@ const LINUX_INSTALL_COMMANDS: Record<string, string> = Object.freeze({
 const INSTALL_COMMANDS: Record<string, string> =
   process.platform === 'linux' ? LINUX_INSTALL_COMMANDS : MAC_INSTALL_COMMANDS;
 
-let activeConn: { ws: WebSocket; pty: pty.IPty } | null = null;
+let activeConn: { ws: WebSocket; pty: IAgentPty } | null = null;
 
 const cleanup = () => {
   if (!activeConn) return;
@@ -48,17 +48,13 @@ const cleanup = () => {
   activeConn = null;
 
   try {
-    if ('destroy' in conn.pty) {
-      (conn.pty as pty.IPty & { destroy: () => void }).destroy();
-    } else {
-      conn.pty.kill();
-    }
+    conn.pty.destroy();
   } catch {
     // already exited
   }
 };
 
-const disposeAll = (disposables: pty.IDisposable[]) => {
+const disposeAll = (disposables: IAgentDisposable[]) => {
   for (const d of disposables) d.dispose();
   disposables.length = 0;
 };
@@ -92,17 +88,16 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
   const cols = parseInt(url.searchParams.get('cols') || '', 10) || 80;
   const rows = parseInt(url.searchParams.get('rows') || '', 10) || 24;
 
-  let ptyProcess: pty.IPty;
+  let ptyProcess: IAgentPty;
   try {
-    ptyProcess = pty.spawn(shell, ['-il'], {
+    ptyProcess = agentSide().pty({
+      file: shell,
+      args: ['-il'],
       name: 'xterm-256color',
       cols,
       rows,
       cwd: PRISTINE_ENV.HOME || '/',
-      env: childEnv({
-        ...buildShellEnv(),
-        SHELL: shell,
-      }),
+      env: { ...buildShellEnv(), SHELL: shell },
     });
   } catch (err) {
     log.error(`pty spawn failed: ${err instanceof Error ? err.message : err}`);
@@ -113,7 +108,7 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
   activeConn = { ws, pty: ptyProcess };
   log.info(`install session started: ${command} (pid: ${ptyProcess.pid})`);
 
-  const disposables: pty.IDisposable[] = [];
+  const disposables: IAgentDisposable[] = [];
 
   disposables.push(
     ptyProcess.onData((data: string) => {

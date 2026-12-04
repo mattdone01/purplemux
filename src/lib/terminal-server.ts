@@ -1,6 +1,7 @@
 import { IncomingMessage } from 'http';
 import { WebSocket } from 'ws';
-import * as pty from 'node-pty';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentDisposable, IAgentPty } from '@/lib/agent-side/types';
 import {
   createSession,
   killSession,
@@ -13,7 +14,6 @@ import {
   refreshRemoteConfig,
 } from './tmux';
 import { buildShellEnv } from '@/lib/shell-env';
-import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { withRecordedTerminalInput } from '@/lib/terminal-input';
 import {
@@ -70,7 +70,7 @@ const terminalAttachEnv = (): NodeJS.ProcessEnv => ({
 
 interface IActiveConnection {
   ws: WebSocket;
-  pty: pty.IPty;
+  pty: IAgentPty;
   sessionName: string;
   /** The remote host of the session; null for a local one. */
   remoteHost: string | null;
@@ -78,7 +78,7 @@ interface IActiveConnection {
   heartbeatTimer: ReturnType<typeof setInterval>;
   cleaned: boolean;
   detaching: boolean;
-  disposables: pty.IDisposable[];
+  disposables: IAgentDisposable[];
   backpressurePaused: boolean;
   capturePaused: boolean;
   currentCols: number;
@@ -100,16 +100,18 @@ export const getLastTerminalOutput = (sessionName: string): number | undefined =
   terminalOutputTimestamps.get(sessionName);
 
 /** A remote session attaches through `ssh -tt <host> tmux … attach-session` (ADR-0022 §10). */
-const attachToSession = (sessionName: string, cols: number, rows: number, host: string | null = null): pty.IPty => {
+const attachToSession = (sessionName: string, cols: number, rows: number, host: string | null = null): IAgentPty => {
   const [file, args] = host
     ? ['ssh', sshArgv(host, remoteTmuxCommand(['-u', 'attach-session', '-t', sessionName]), { tty: true })]
     : ['tmux', ['-u', '-L', TMUX_SOCKET, 'attach-session', '-t', sessionName]];
-  return pty.spawn(file, args, {
+  return agentSide().pty({
+    file,
+    args,
     name: 'xterm-256color',
     cols,
     rows,
     cwd: PRISTINE_ENV.HOME || '/',
-    env: childEnv(terminalAttachEnv()),
+    env: terminalAttachEnv(),
   });
 };
 
@@ -135,11 +137,7 @@ const cleanup = (conn: IActiveConnection, sessionExited = false) => {
   }
 
   try {
-    if ('destroy' in conn.pty) {
-      (conn.pty as pty.IPty & { destroy: () => void }).destroy();
-    } else {
-      conn.pty.kill();
-    }
+    conn.pty.destroy();
   } catch {
     // PTY already exited
   }
@@ -261,11 +259,7 @@ export const gracefulShutdown = (): Promise<void> => {
       // kill → native exit event → onExit callback above → done.
       // Existing onData disposable is ignored because cleaned=true.
       try {
-        if ('destroy' in conn.pty) {
-          (conn.pty as pty.IPty & { destroy: () => void }).destroy();
-        } else {
-          conn.pty.kill();
-        }
+        conn.pty.destroy();
       } catch {
         done();
       }
@@ -326,7 +320,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
   }
 
   const pending = { resize: null as { cols: number; rows: number } | null };
-  let ptyProcess: pty.IPty | null = null;
+  let ptyProcess: IAgentPty | null = null;
   let conn: IActiveConnection | null = null;
   let lastHeartbeat = Date.now();
   let sessionName = '';
