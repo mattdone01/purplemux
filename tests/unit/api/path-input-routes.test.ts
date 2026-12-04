@@ -19,7 +19,8 @@ const ALLOWED: Record<string, string> = {
 
 const REQUEST_INPUT = /\breq\.(query|body|headers)\b/;
 const FS_OR_PATH_IMPORT = /from '(fs|fs\/promises|path)'/;
-const PATH_OR_FILE_CALL = /\b(path\.(join|resolve)|join|resolve|readFile|readFileSync|createReadStream|open|stat|lstat|readdir|writeFile|mkdir|rm|unlink|access|existsSync)\s*\(/;
+// The agent side's reads of a path (path-validation.ts) count as file calls: a request's path reaches them too.
+const PATH_OR_FILE_CALL = /\b(path\.(join|resolve)|join|resolve|readFile|readFileSync|createReadStream|open|stat|lstat|readdir|writeFile|mkdir|rm|unlink|access|existsSync|agentStat|agentPresence|agentDirEntries|agentFileSource)\s*\(/;
 /** A path built straight from the request, in one expression: never allowed, listed or not. */
 const DIRECT_BUILD = /\b(?:path\.)?(?:join|resolve)\([^)]*\breq\.(?:query|body|headers)\b/;
 
