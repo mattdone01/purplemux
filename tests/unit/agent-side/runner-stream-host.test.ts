@@ -107,6 +107,17 @@ describe('the runner holds a stream to its credit', () => {
     expect(ptys[0].calls.filter((c) => c === 'pause' || c === 'resume')).toEqual(['pause', 'resume']);
   });
 
+  it('a chunk never passes the credit left, when the credit is not a whole number of chunks', () => {
+    const { host, sent, ptys } = harness();
+    host.open(PTY);
+    ptys[0].emit('a'.repeat(100 * KB));
+    ptys[0].emit('b'.repeat(200 * KB));
+    expect(dataBytes(sent)).toBe(STREAM_CREDIT_STEP);
+    expect(host.creditOf(1)).toBe(0);
+    const sizes = sent.filter((m) => m.t === 'data').map((m) => Buffer.from(m.b64 as string, 'base64').length);
+    expect(sizes).toEqual([64 * KB, 36 * KB, 64 * KB, 64 * KB, 28 * KB]);
+  });
+
   it('the exit waits for the bytes before it', () => {
     const { host, sent, ptys } = harness();
     host.open(PTY);
