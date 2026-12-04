@@ -4,7 +4,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import type { IAgentWatch } from '@/lib/agent-side/types';
 import type { ISessionInfo } from '@/types/timeline';
-import type { ISessionWatcher } from '@/lib/providers/types';
+import type { IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
 import { getShellPath } from '@/lib/preflight';
 import { listWorkspaceClaudeHomesOrFail } from '@/lib/workspace-home';
 import {
@@ -280,7 +280,7 @@ const sameSession = (a: ISessionInfo, b: ISessionInfo): boolean =>
 export const watchSessionsDir = (
   panePid: number,
   onChange: (info: ISessionInfo) => void,
-  options?: { skipInitial?: boolean; baseline?: ISessionInfo },
+  options?: IAgentSessionWatchOptions,
 ): ISessionWatcher => {
   const watchers = new Map<string, IAgentWatch>();
   let pidPollTimer: ReturnType<typeof setInterval> | null = null;

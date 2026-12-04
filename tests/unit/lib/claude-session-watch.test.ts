@@ -98,6 +98,21 @@ describe('Claude watchSessionsDir on the agent side', () => {
     watcher.stop();
   });
 
+  it('a claude that still starts (no PID file yet), with the options a starting connect gives: no end (#214 r2 (1))', async () => {
+    vi.useRealTimers();
+    proc.children = [4243];
+    proc.args = 'claude';
+    proc.state = 'running';
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    // The timeline's connect: its own detect as the baseline, and the agent the client was told starts.
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true, baseline: stoppedInfo, callerShowsRunning: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
   it('the first sync reports nothing when no baseline is given and nothing changed while it armed', async () => {
     vi.useRealTimers();
     const armed = fakeSide();

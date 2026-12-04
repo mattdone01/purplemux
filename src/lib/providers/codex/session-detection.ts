@@ -341,10 +341,10 @@ export const watchSessionsDir = (
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
   let currentJsonlPath: string | null = null;
-  // The caller shows a codex that runs: the last answer given, or the caller's own state at the start. A detection that
-  // settles that no codex runs is then the end, whatever came between: a hook never takes the end away
-  // (later_watch_end_report).
-  let showsRunning = options?.baseline?.status === 'running';
+  // The caller shows a codex that runs: the last answer given, or at the start the caller's detect or an agent that the
+  // client was told starts. A detection that settles that no codex runs is then the end, whatever came between: a hook
+  // never takes the end away (later_watch_end_report).
+  let showsRunning = options?.callerShowsRunning === true || options?.baseline?.status === 'running';
   // A hook named the session of the codex that runs. Its arguments name only the session it started with, so no
   // detection replaces the hook's session until the watch sees that codex end (a resume, then /new).
   let hookNamed = false;

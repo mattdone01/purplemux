@@ -473,6 +473,17 @@ describe('the grok session watch', () => {
     watcher.stop();
   });
 
+  it('the end of a grok that the client was told starts is reported, though no hook came (#214 r2 (1))', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+    const seen: string[] = [];
+    const baseline = { status: 'not-running' as const, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    const watcher = watchSessions(PANE, (info) => { seen.push(info.status); }, { skipInitial: true, tmuxSession: 'pt-x', baseline, callerShowsRunning: true });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(seen).toEqual(['not-running']));
+    watcher.stop();
+  });
+
   it('the end of the session that the caller shows is reported, though the watch never saw that grok', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const { watchSessions } = await import('@/lib/providers/grok/session-detection');
@@ -520,6 +531,32 @@ describe('the grok session watch', () => {
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
       expect(seen).toEqual([NEXT]);
       expect(readChildPids).not.toHaveBeenCalled();
+      watcher.stop();
+    });
+
+    it("a hook with no session after a named hook never lets the arguments' session back (#214 r2 (2))", async () => {
+      const { watcher, seen } = await resumed();
+      const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      vi.advanceTimersToNextTimer(); await settle();
+      grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEXT, 'running']);
+      watcher.stop();
+    });
+
+    it('every answer unknown after the hook: the watch keeps the hook session and reports nothing, then one end', async () => {
+      const { watcher, seen } = await resumed();
+      const { readChildPids } = await import('@/lib/process-utils');
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      vi.mocked(readChildPids).mockResolvedValue(null);
+      for (let i = 0; i < 5; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEXT]);
+      vi.mocked(readChildPids).mockReset();
+      vi.mocked(readChildPids).mockImplementation(async (pid: number) => (proc.children.has(pid) ? proc.children.get(pid) ?? null : []));
+      proc.children.set(PANE, []);
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEXT, 'not-running']);
       watcher.stop();
     });
 
