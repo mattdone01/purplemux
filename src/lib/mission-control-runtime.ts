@@ -344,9 +344,11 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       const provider = getProviderByPanelType(tab.panelType);
       const status = statuses[tab.id];
       const pane = panes.get(tab.sessionName);
-      let alive = false;
+      let alive: boolean | null = false;
       // A remote tab: the poll's rule over this scan, no ssh of discovery's own (ADR-0049 §6); preflight proves it fresh.
       if (tab.host) alive = tab.panelType === 'claude-code' && await getStatusManager().remoteAgentAlive(tab, pane).catch(() => false);
+      // A local pane this scan could not read: unknown, never "offline" (#157 r1).
+      else if (paneUnread(panes, tab)) alive = null;
       else if (provider && pane?.pid && processMatchesPanelType(tab.panelType, pane.command)) {
         const childPids = await getChildPids(pane.pid).catch(() => []);
         alive = await provider.isAgentRunning(pane.pid, childPids).catch(() => false);
@@ -371,8 +373,8 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
       };
     }));
 
-    const hasBusyAgent = agents.some((agent) => agent.alive && agent.cliState === 'busy');
-    const hasWaitingAgent = agents.some((agent) => agent.alive && agent.cliState === 'needs-input');
+    const hasBusyAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'busy');
+    const hasWaitingAgent = agents.some((agent) => agent.alive === true && agent.cliState === 'needs-input');
     const standupIsRecent = !!latestStandup
       && isSubstantiveStandup(latestStandup)
       && latestProgressAt !== null
@@ -387,7 +389,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
           ? 'waiting'
           : 'dormant';
     const lastActivityAt = maxTimestamp(agents.map((agent) => agent.lastActivityAt));
-    const stale = agents.some((agent) => agent.alive
+    const stale = agents.some((agent) => agent.alive === true
       && agent.cliState === 'busy'
       && agent.lastActivityAt !== null
       && now - agent.lastActivityAt > STALE_BUSY_MS);
@@ -399,7 +401,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
     };
 
     const verifiedLiveIdentities = agents.flatMap((agent): Array<Omit<IMissionBinding, 'generation'>> => {
-      if (!agent.alive || !agent.sessionId || agent.providerId === 'unknown') return [];
+      if (agent.alive !== true || !agent.sessionId || agent.providerId === 'unknown') return [];
       const tab = tabs.find((candidate) => candidate.id === agent.tabId);
       const provider = getProviderByPanelType(tab?.panelType);
       const status = statuses[agent.tabId];

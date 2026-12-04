@@ -267,6 +267,15 @@ describe('Mission Control runtime discovery', () => {
       expect(workspace.evidence.confidence).toBe('unknown');
     });
 
+    it('discovery reads each local agent\'s liveness as unknown (null), never offline, and binds no orchestrator (#157 r1)', async () => {
+      mocks.getAllPanesInfo.mockImplementation(async () => unknownScan());
+      const [workspace] = await discoverMissionControlWorkspaces();
+      expect(workspace.agents.map((agent) => agent.alive)).toEqual(workspace.agents.map(() => null));
+      expect(workspace.agents.length).toBeGreaterThan(0);
+      expect(workspace.identities).toEqual([]);
+      expect(workspace.reconciliation).toBeNull();
+    });
+
     it('a known empty list is dormant, as before', async () => {
       mocks.getAllPanesInfo.mockImplementation(async () => Object.assign(new Map(), { answeredRemoteHosts: new Set<string>() }));
       const [workspace] = await discoverMissionControlWorkspaces();

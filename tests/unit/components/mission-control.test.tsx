@@ -354,6 +354,29 @@ describe('Mission Control dashboard', () => {
     expect(html).not.toContain('<details open');
   });
 
+  it('shows an agent whose liveness is unknown (alive null) as unknown, never offline (#157 r1)', () => {
+    const data = snapshot();
+    const base = data.workspaces[0].agents[0];
+    data.workspaces[0].agents = [
+      { ...base, tabId: 'tab-u', name: 'agent-unread', cliState: null, alive: null },
+      { ...base, tabId: 'tab-o', name: 'agent-gone', cliState: null, alive: false },
+    ];
+    const html = renderToStaticMarkup(
+      <MissionControlDashboard
+        snapshot={data}
+        drafts={{}}
+        refreshing={false}
+        bootstrapPending={false}
+        bootstrapError={null}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onBootstrap={() => {}}
+      />,
+    );
+    expect(html).toMatch(/text-ui-amber"[^>]*>.*?<span class="truncate">agent-unread<\/span><span class="text-muted-foreground">unknown<\/span>/);
+    expect(html).toMatch(/text-ui-gray"[^>]*>.*?<span class="truncate">agent-gone<\/span><span class="text-muted-foreground">offline<\/span>/);
+  });
+
   it('shows a cut answered list as "N of M" with a link to History, and N alone when nothing is cut (ADR-0051 §1)', () => {
     const dashboard = (data: IMissionSnapshot) => renderToStaticMarkup(
       <MissionControlDashboard snapshot={data} drafts={{}} refreshing={false} bootstrapPending={false} bootstrapError={null}

@@ -546,6 +546,8 @@ export class StatusManager {
   private orphanResumesEscalated = new Set<string>();
   /** Remote tabs moved from inactive to unknown because their host did not answer (fix 3), with when they went inactive. */
   private readonly unreadInactive = new Map<string, number | null>();
+  /** Local tabs `resolveUnknown` left unknown on an unread pane list (S5d): the poll resolves them once it reads. */
+  private readonly unreadLocalDeferred = new Set<string>();
   /**
    * Remote tabs the process probe moved to inactive from a resting state, with what they showed then
    * (PMUX-REMOTE-SEND). A later answered read that proves the agent still runs gives that state back.
@@ -1008,8 +1010,12 @@ export class StatusManager {
         }
       : null, !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession }));
     // A host not read (remote, or this one's unknown list): the tab stays unknown until a hook or a read pane says
-    // (review r3 B1, S5d r1 gate).
-    if (agentRunning === null) return;
+    // (review r3 B1, S5d r1 gate). A local one is marked for the poll, which has no host to key the re-read on.
+    if (agentRunning === null) {
+      if (!remoteHost && this.tabs.get(tabId) === entry) this.unreadLocalDeferred.add(tabId);
+      return;
+    }
+    this.unreadLocalDeferred.delete(tabId);
     // Inactive before its host stopped answering (fix 3): an agent still absent is that same exit, nudged once already.
     const wasInactive = this.unreadInactive.has(tabId);
     const inactiveSince = this.unreadInactive.get(tabId) ?? null;
@@ -1588,8 +1594,11 @@ export class StatusManager {
         const tabSummary = provider ? provider.readSummary(tab) : null;
         if (existing.cliState === 'busy' || existing.cliState === 'needs-input') {
           // A remote pane's title came with the scan, one ssh per host (review r3 C1); a host the scan did not
-          // read keeps the last summary and costs no call. A local title is one local tmux call.
-          const paneTitle = tab.host ? (paneInfo?.host ? paneInfo.title ?? null : undefined) : await getPaneTitle(tab.sessionName);
+          // read keeps the last summary and costs no call. A local title is one local tmux call, and an unread local
+          // pane list keeps the last summary too (#157 r1).
+          const paneTitle = tab.host
+            ? (paneInfo?.host ? paneInfo.title ?? null : undefined)
+            : paneUnread ? undefined : await getPaneTitle(tab.sessionName);
           current();
           if (paneTitle !== undefined) {
             const liveSummary = provider?.parsePaneTitle(paneTitle) ?? null;
@@ -1657,8 +1666,10 @@ export class StatusManager {
           }
         }
 
-        // A remote tab left unknown while its host was not read is resolved once its pane reads again.
-        if (existing.cliState === 'unknown' && tab.host && !paneUnread) {
+        // A remote tab left unknown while its host was not read, or a local one left unknown while this host's pane
+        // list was not read (#157 r1), is resolved once its pane reads again.
+        if (existing.cliState === 'unknown' && !paneUnread && (tab.host || this.unreadLocalDeferred.has(tab.id))) {
+          this.unreadLocalDeferred.delete(tab.id);
           this.resolveUnknown(tab.id).catch((err) => log.warn('resolveUnknown failed: %s', err));
         }
 
@@ -1815,6 +1826,7 @@ export class StatusManager {
         this.inactiveSeenAt.delete(tabId);
         this.inactiveSince.delete(tabId);
         this.unreadInactive.delete(tabId);
+        this.unreadLocalDeferred.delete(tabId);
         this.probeInactive.delete(tabId);
         this.orphanHolds.delete(tabId);
         this.pollBoundSessions.delete(tabId);
@@ -2507,7 +2519,10 @@ export class StatusManager {
     }
     const prevBusySince = entry.busySince;
     // Out of unknown by any other path than its resolution (a hook, the mid-turn read): the inactive it stood for is gone.
-    if (prevState === 'unknown' && newState !== 'unknown') this.unreadInactive.delete(tabId);
+    if (prevState === 'unknown' && newState !== 'unknown') {
+      this.unreadInactive.delete(tabId);
+      this.unreadLocalDeferred.delete(tabId);
+    }
     if (newState !== 'inactive') this.probeInactive.delete(tabId);
     if (newState !== 'unknown' && this.orphanHolds.delete(tabId)) updateTabOrphanHold(entry.tmuxSession, null).catch(() => {});
     entry.cliState = newState;
@@ -4651,6 +4666,7 @@ export class StatusManager {
     this.workSignAt.delete(tabId);
     this.inactiveSince.delete(tabId);
     this.unreadInactive.delete(tabId);
+    this.unreadLocalDeferred.delete(tabId);
     this.probeInactive.delete(tabId);
     this.jobEventAt.delete(tabId);
     this.clearBackoffResume(tabId);

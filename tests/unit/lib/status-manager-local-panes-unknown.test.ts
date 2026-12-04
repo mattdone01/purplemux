@@ -60,7 +60,12 @@ vi.mock('@/lib/session-host', async (importOriginal) => ({
 
 await Promise.all([import('@/lib/providers'), import('@/lib/status-manager')]);
 
-type TManager = { tabs: Map<string, ITabStatusEntry>; resolveUnknown: (id: string) => Promise<void>; scanAllTabs: () => Promise<void> };
+type TManager = {
+  tabs: Map<string, ITabStatusEntry>;
+  resolveUnknown: (id: string) => Promise<void>;
+  scanAllTabs: () => Promise<void>;
+  unreadLocalDeferred: Set<string>;
+};
 
 const T0 = new Date('2026-12-04T12:00:00Z').getTime();
 
@@ -124,6 +129,57 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
     state.unknown = false;
     await internal.resolveUnknown('tab-l');
     expect(entry.cliState).not.toBe('unknown');
+  });
+
+  it('a tab left unknown on an unread list is resolved by the poll once the list reads (#157 r1)', async () => {
+    state.unknown = true;
+    state.command = 'bash';
+    const { manager, entry, internal } = await setup('claude-code', 'unknown');
+    // The boot scan's own resolve (a scan before the runner's first hello) defers the tab.
+    await internal.resolveUnknown('tab-l');
+    expect(entry.cliState).toBe('unknown');
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(true);
+    // A poll on a list still unknown leaves it.
+    await manager.poll();
+    expect(entry.cliState).toBe('unknown');
+    state.unknown = false;
+    await manager.poll();
+    await vi.waitFor(() => expect(entry.cliState).not.toBe('unknown'));
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(false);
+  });
+
+  it('the poll resolves no local unknown tab it did not defer (a kept hold stays the poll\'s rule, as before)', async () => {
+    state.command = 'bash';
+    const { manager, entry, internal } = await setup('claude-code', 'unknown');
+    const resolve = vi.spyOn(internal, 'resolveUnknown');
+    await manager.poll();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(entry.cliState).toBe('unknown');
+  });
+
+  it('a tab removed from the layout leaves no deferred mark', async () => {
+    state.unknown = true;
+    state.command = 'bash';
+    const { manager, internal } = await setup('claude-code', 'unknown');
+    await internal.resolveUnknown('tab-l');
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(true);
+    state.tab = null;
+    await manager.poll();
+    expect(internal.tabs.has('tab-l')).toBe(false);
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(false);
+  });
+
+  it('a busy tab reads no local pane title while the list is unknown (#157 r1)', async () => {
+    const { getPaneTitle } = await import('@/lib/tmux');
+    state.unknown = true;
+    const { manager, entry } = await setup('claude-code', 'busy');
+    vi.mocked(getPaneTitle).mockClear();
+    await manager.poll();
+    expect(getPaneTitle).not.toHaveBeenCalled();
+    expect(entry.cliState).toBe('busy');
+    state.unknown = false;
+    await manager.poll();
+    expect(getPaneTitle).toHaveBeenCalledWith(SESSION);
   });
 
   it('a terminal tab keeps its status, ports and process; no port scan runs', async () => {
