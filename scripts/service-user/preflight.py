@@ -1465,15 +1465,23 @@ HOST_FIELDS = ('Privileged', 'PidMode', 'IpcMode', 'UTSMode', 'UsernsMode', 'Cap
 MOUNT_FIELDS = ('Type', 'Destination', 'RW')
 #: Mount types with no host path behind them.
 NO_HOST_PATH = ('tmpfs', 'image', 'npipe')
-#: dockerd flags that name its data root or its config file.
-DOCKERD_FLAGS = {'--data-root': 'data-root', '--graph': 'data-root', '-g': 'data-root', '--config-file': 'config-file',
-                 '--host': 'host', '-H': 'host'}
-#: The only API endpoints that pass: socket activation (docker.socket hands over its sockets) and a unix socket,
+#: dockerd's long flags that PF1 reads: the data root, the config file, the API endpoints and the user remap.
+DOCKERD_FLAGS = {'--data-root': 'data-root', '--graph': 'data-root', '--config-file': 'config-file', '--host': 'host',
+                 '--userns-remap': 'userns-remap'}
+#: dockerd's one-letter flags that take a value (pflag), with what PF1 reads from it: -H an endpoint, -g the old
+#: graph root; -G, -l, -p, -b and -s are read past. Any other letter takes no value (-D, -v), so the walk goes on to
+#: the next letter: a letter that is not known reads more of the word, which is the safe side.
+DOCKERD_SHORT_VALUES = {'H': 'host', 'g': 'data-root', 'G': '', 'l': '', 'p': '', 'b': '', 's': ''}
+#: With userns-remap, dockerd keeps its state in <data-root>/<uid>.<gid>, the remapped root's ids (moby
+#: setupRemappedRoot).
+REMAPPED_ROOT = re.compile(r'^[0-9]+[.][0-9]+$')
+#: The only API endpoints that pass: socket activation (a socket unit hands over its sockets) and a unix socket,
 #: whose path PF2 checks. Any other (tcp://, ssh://, a bare address) serves root to whoever reaches it.
 SAFE_ENDPOINTS = ('fd://', 'unix://')
 DOCKER_SOCKET_UNIT = 'docker.socket'
 SOCKET_LISTEN_KEYS = ('ListenStream', 'ListenSequentialPacket', 'ListenDatagram')
-#: The empty folders dockerd makes under <data-root>/plugins at each start. Anything else there is a plugin.
+#: The empty folders dockerd makes under <data-root>/plugins at each start: tmp, and the content store's
+#: storage/ingest (moby plugin.NewManager). Anything else there is a plugin.
 PLUGIN_SCAFFOLD = ('tmp', 'storage')
 
 
@@ -1573,21 +1581,47 @@ def dockerd_cmdlines(host: Host) -> List[Tuple[str, List[str]]]:
     return out
 
 
+def _next_word(words: List[str], index: int, where: str) -> str:
+    if index >= len(words):
+        raise HostError(f'{where} ends at {words[index - 1]}')
+    return words[index]
+
+
+def _short_flags(words: List[str], index: int, where: str, found: Dict[str, List[str]]) -> int:
+    """One single-dash word as pflag reads it (`-DH tcp://x`, `-DHtcp://x`, `-H=tcp://x`): letter by letter, up to a
+    letter that takes a value. The value is the rest of the word (after one `=`), else the next word. Returns the
+    index of the last word read."""
+    word = words[index]
+    for at in range(1, len(word)):
+        letter = word[at]
+        if letter not in DOCKERD_SHORT_VALUES:
+            continue
+        rest = word[at + 1:]
+        if rest.startswith('=') and len(rest) > 1:
+            rest = rest[1:]
+        if not rest:
+            index += 1
+            rest = _next_word(words, index, where)
+        if DOCKERD_SHORT_VALUES[letter]:
+            found.setdefault(DOCKERD_SHORT_VALUES[letter], []).append(rest)
+        break
+    return index
+
+
 def _dockerd_flags(words: List[str], where: str) -> Dict[str, List[str]]:
     found: Dict[str, List[str]] = {}
-    index = 0
+    index = 1  # words[0] is the program
     while index < len(words):
         word = words[index]
-        name, eq, value = word.partition('=')
-        if name in DOCKERD_FLAGS:
-            if not eq:
-                index += 1
-                if index >= len(words):
-                    raise HostError(f'{where} ends at {word}')
-                value = words[index]
-            found.setdefault(DOCKERD_FLAGS[name], []).append(value)
-        elif word[:2] in ('-g', '-H') and len(word) > 2:
-            found.setdefault('data-root' if word[1] == 'g' else 'host', []).append(word[2:])
+        if word.startswith('--'):
+            name, eq, value = word.partition('=')
+            if name in DOCKERD_FLAGS:
+                if not eq:
+                    index += 1
+                    value = _next_word(words, index, where)
+                found.setdefault(DOCKERD_FLAGS[name], []).append(value)
+        elif word.startswith('-') and len(word) > 1:
+            index = _short_flags(words, index, where, found)
         index += 1
     return found
 
@@ -1620,22 +1654,53 @@ def dockerd_config(ctx: Ctx) -> DockerdConfig:
     return DockerdConfig(flags, files)
 
 
-def docker_data_roots(config: DockerdConfig) -> List[Tuple[str, str]]:
-    """Each data root dockerd may use, with where it is named: --data-root (or -g, --graph) on a command line, and
-    data-root (or the old graph) in a config file. Every root named counts. None named: /var/lib/docker."""
-    roots = [(value, where) for where, flags in config.flags for value in flags.get('data-root', [])]
-    roots += [(settings[key], f'{path} {key}') for path, settings in config.files for key in ('data-root', 'graph')
-              if settings.get(key)]
+def _named(config: DockerdConfig, flag: str, keys: Sequence[str]) -> List[Tuple[Any, str]]:
+    """(value, where) of a setting on each command line and in each config file."""
+    found: List[Tuple[Any, str]] = [(value, where) for where, flags in config.flags for value in flags.get(flag, [])]
+    found += [(settings[key], f'{path} {key}') for path, settings in config.files for key in keys if settings.get(key)]
+    return found
+
+
+def docker_data_roots(ctx: Ctx, config: DockerdConfig) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Each data root dockerd may use, with where it is named, and a problem for each root that PF1 cannot find.
+    --data-root (or -g, --graph) on a command line, and data-root (or the old graph) in a config file: every root named
+    counts; none named: /var/lib/docker. Each <uid>.<gid> folder in a root is a root too: userns-remap keeps the state
+    there (re-check r3, F1). With userns-remap set, a root with no such folder refuses."""
+    roots = _named(config, 'data-root', ('data-root', 'graph'))
     for value, where in roots:
         if not isinstance(value, str) or not value.startswith('/'):
             raise HostError(f'{where} names the data root {value!r}, which is not an absolute path')
-    found = [(clean(value), where) for value, where in roots] or [(DEFAULT_DATA_ROOT, 'the default')]
-    return list(dict.fromkeys(found))
+    named = list(dict.fromkeys((clean(value), where) for value, where in roots)) or [(DEFAULT_DATA_ROOT, 'the default')]
+    remap = [where for value, where in _named(config, 'userns-remap', ('userns-remap',)) if value]
+    found, problems = [], []
+    for root, where in named:
+        remapped = sorted(n for n in ctx.host.listdir(root) or [] if REMAPPED_ROOT.match(n))
+        found += [(root, where)] + [(posixpath.join(root, n), f'{where}, remapped') for n in remapped]
+        if remap and not remapped:
+            problems.append(f'userns-remap is set ({", ".join(remap)}), and {root} holds no <uid>.<gid> folder: the '
+                            'remapped data root cannot be found')
+    return list(dict.fromkeys(found)), problems
 
 
-def docker_endpoints(ctx: Ctx, config: DockerdConfig) -> List[Tuple[str, str]]:
+def docker_socket_units(ctx: Ctx) -> List[str]:
+    """The socket units that hand sockets to docker.service (re-check r3, F4): docker.socket, each socket unit whose
+    Service= is docker.service, and each unit that docker.service's Sockets= names (an empty Sockets= clears the
+    earlier names)."""
+    named: List[str] = []
+    for key, value in _loaded_lines(ctx, DOCKER_UNIT):
+        if key == 'Sockets':
+            named = named + value.split() if value else []
+    for unit in sorted(unit_files(ctx).fragments):
+        service = [value for key, value in _loaded_lines(ctx, unit) if key == 'Service'] if unit.endswith('.socket') \
+            else []
+        if service and service[-1] == DOCKER_UNIT:
+            named.append(unit)
+    return list(dict.fromkeys([DOCKER_SOCKET_UNIT] + named))
+
+
+def docker_endpoints(ctx: Ctx, config: DockerdConfig, units: List[str]) -> List[Tuple[str, str]]:
     """(endpoint, where) for every API endpoint dockerd is told to serve: -H/--host on a command line, `hosts` in a
-    config file, and each Listen line of the loaded docker.socket (an empty one clears the earlier ones). With none
+    config file, and each Listen line of each socket unit in [units] (an empty one clears the earlier ones). With none
     named, dockerd serves unix:///var/run/docker.sock."""
     found = [(value, where) for where, flags in config.flags for value in flags.get('host', [])]
     for path, settings in config.files:
@@ -1645,15 +1710,17 @@ def docker_endpoints(ctx: Ctx, config: DockerdConfig) -> List[Tuple[str, str]]:
         if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
             raise HostError(f'{path} hosts is not a list of text')
         found += [(value, f'{path} hosts') for value in hosts]
-    listens: List[Tuple[str, str]] = []
-    for key, value in _loaded_lines(ctx, DOCKER_SOCKET_UNIT):
-        if key in SOCKET_LISTEN_KEYS:
-            listens = listens + [(value, f'{DOCKER_SOCKET_UNIT} {key}')] if value else []
-    return found + listens
+    for unit in units:
+        listens: List[Tuple[str, str]] = []
+        for key, value in _loaded_lines(ctx, unit):
+            if key in SOCKET_LISTEN_KEYS:
+                listens = listens + [(value, f'{unit} {key}')] if value else []
+        found += listens
+    return found
 
 
 def endpoint_finding(value: str, where: str) -> Optional[str]:
-    if where.startswith(f'{DOCKER_SOCKET_UNIT} '):
+    if where.rsplit(' ', 1)[-1] in SOCKET_LISTEN_KEYS:
         safe = value.startswith('/')  # a socket unit's path is a unix socket, which PF2 checks; a port is not
     else:
         safe = value.startswith(SAFE_ENDPOINTS[0]) or (
@@ -1664,11 +1731,12 @@ def endpoint_finding(value: str, where: str) -> Optional[str]:
             'who reaches another endpoint is root')
 
 
-def plugin_findings(ctx: Ctx, root: str) -> List[str]:
+def plugin_findings(ctx: Ctx, root: str) -> Tuple[List[str], List[str]]:
     """A plugin under <data-root>/plugins: dockerd runs it as root, and this checker does not judge plugins. The
-    empty folders dockerd makes there at start do not count; a file anywhere below them does."""
+    empty folders dockerd makes there at start do not count; a file anywhere below them does. Also each of those
+    folders, which must be root's alone."""
     base = posixpath.join(root, 'plugins')
-    out = []
+    out, folders = [], []
     for name in ctx.host.listdir(base) or []:
         path = posixpath.join(base, name)
         if name not in PLUGIN_SCAFFOLD:
@@ -1683,7 +1751,50 @@ def plugin_findings(ctx: Ctx, root: str) -> List[str]:
             if st.kind != 'dir':
                 out.append(f'{current}: a file under the plugin folders, so a plugin was installed')
                 continue
+            folders.append(current)
             stack += [posixpath.join(current, n) for n in ctx.host.listdir(current) or []]
+    return out, folders
+
+
+def _unit_files_of(ctx: Ctx, unit: str) -> List[str]:
+    fragment, dropins = unit_sources(ctx, unit)
+    return ([fragment] if fragment else []) + dropins
+
+
+#: The files PF1 reads in each container folder and each volume folder.
+STORE_FILES = {'containers': ('config.v2.json', 'hostconfig.json'), 'volumes': ('opts.json',)}
+
+
+def pf1_reads(ctx: Ctx, config: DockerdConfig, roots: List[Tuple[str, str]], units: List[str]) -> List[str]:
+    """Every file and folder that PF1 reads, or whose absence it reads (re-check r3, F2): the unit files and drop-ins
+    of docker.service and of its socket units, docker.service's environment files, each config file named, and in
+    each data root the root, its containers, volumes and plugins folders, each container and volume folder and the
+    files PF1 reads there."""
+    reads = _unit_files_of(ctx, DOCKER_UNIT)
+    reads += [value.lstrip('-') for key, value in _loaded_lines(ctx, DOCKER_UNIT) if key == 'EnvironmentFile' and value]
+    for unit in units:
+        reads += _unit_files_of(ctx, unit)
+    reads += [v for _, flags in config.flags for v in flags.get('config-file', [])] or [DAEMON_JSON]
+    for root, _ in roots:
+        reads += [root, posixpath.join(root, 'plugins')]
+        for folder, files in STORE_FILES.items():
+            base = posixpath.join(root, folder)
+            reads.append(base)
+            for name in ctx.host.listdir(base) or []:
+                item = posixpath.join(base, name)
+                reads += [item] + [posixpath.join(item, file) for file in files]
+    return list(dict.fromkeys(reads))
+
+
+def read_findings(ctx: Ctx, reads: Iterable[str]) -> List[str]:
+    """Each place where a path that PF1 reads is not root's alone (root_only, the strict form). A path whose reason
+    an earlier one already gave is not listed again: a folder that fails fails each path below it."""
+    out, seen = [], set()
+    for path in reads:
+        why = ctx.trust.root_only(path)
+        if why and why not in seen:
+            seen.add(why)
+            out.append(f'{_label(path, why)}: PF1 reads it, so it must be root\'s alone')
     return out
 
 
@@ -1789,7 +1900,7 @@ def read_allow_list(ctx: Ctx) -> Tuple[Set[Tuple[str, str]], Optional[str]]:
     st = ctx.trust.stat(ALLOW_LIST)
     if st is None:
         return set(), None
-    unsafe = ctx.trust.control(ALLOW_LIST)
+    unsafe = ctx.trust.root_only(ALLOW_LIST)
     if st.kind != 'file' or st.uid != 0 or unsafe:
         why = f'{st.kind}, {mode_text(st)}; {unsafe}' if unsafe else f'{st.kind}, {mode_text(st)}'
         return set(), f'{ALLOW_LIST} is not a file of root\'s alone ({why}); it counts as empty'
@@ -1932,7 +2043,8 @@ def dockerd_processes(host: Host) -> List[str]:
 
 
 def check_pf1(ctx: Ctx) -> Result:
-    expected = ('the API served only at fd:// or unix://<path>; no plugin; no running or restart-policy container '
+    expected = ('every file and folder it reads is root\'s alone; the API served only at fd:// or unix://<path>; no '
+                'plugin; no running or restart-policy container '
                 'off the owner\'s list (name and image ID), no privileged or host-namespace container, no added '
                 'capability or device, no mount the agent can write or run setuid files from, no bind of a socket, /, '
                 '/etc, /root or /var/lib/purplemux, no volume the checker cannot judge; a daemon that is not active '
@@ -1953,20 +2065,26 @@ def check_pf1(ctx: Ctx) -> Result:
                            'a client call would start the daemon')
         details += [f'{proc}: a dockerd runs while docker.service is {state}' for proc in dockerd_processes(ctx.host)]
     config = dockerd_config(ctx)
-    endpoints = docker_endpoints(ctx, config)
+    units = docker_socket_units(ctx)
+    endpoints = docker_endpoints(ctx, config, units)
     details += [f for f in (endpoint_finding(value, where) for value, where in endpoints) if f]
-    roots = docker_data_roots(config)
+    roots, root_problems = docker_data_roots(ctx, config)
+    details += root_problems
     count = 0
+    scaffold: List[str] = []
     for root, _where in roots:
-        details += plugin_findings(ctx, root)
+        found, folders = plugin_findings(ctx, root)
+        details += found
+        scaffold += folders
         containers, problems = stored_containers(ctx, root)
         details += problems
         count += len(containers) + len(problems)
         for c in containers:
             details += container_findings(ctx, root, c, allowed)
+    details += read_findings(ctx, pf1_reads(ctx, config, roots, units) + scaffold)
     disk = 'the files dockerd last wrote; the daemon runs' if state == 'active' else 'the files dockerd wrote'
     how += (f'; {len(endpoints)} API endpoint(s) named in {len(config.flags)} command line(s), '
-            f'{len(config.files)} config file(s) and {DOCKER_SOCKET_UNIT}; '
+            f'{len(config.files)} config file(s) and {", ".join(units)}; '
             f'{count} container(s) read from disk under {", ".join(f"{r} ({w})" for r, w in roots)} ({disk}; '
             f'no docker client runs); {len(details)} finding(s)')
     return Result('PF1', 'REFUSE' if details else 'PASS', 'docker', expected, how, tuple(details))
@@ -1996,11 +2114,12 @@ SOCKET_REVIEWED: Dict[str, str] = {
                            '(SCM_CREDENTIALS) and acts only on a message from a process of a unit whose NotifyAccess= '
                            'admits it; it ignores any other sender.',
 }
-#: TCP listeners added after a review of a host report (design R3c-5): port -> each (executable path, sha256) that may
-#: hold it. It ships empty. The first host report will name at least sshd (22), systemd-resolved (53), tailscaled, the
-#: purplemux server and docker-proxy for each published port; a reviewed commit adds them, and an upgrade that changes
-#: a binary's sha256 makes PF2 refuse again.
-TCP_REVIEWED: Dict[int, Tuple[Tuple[str, str], ...]] = {}
+#: TCP listeners added after a review of a host report (design R3c-5): port -> each (executable path, sha256, uids)
+#: that may hold it; uids as the report prints them (`0`, or each distinct uid of the four, `101,0`). It ships empty.
+#: The first host report will name at least sshd (22), systemd-resolved (53), tailscaled, the purplemux server and
+#: docker-proxy for each published port; a reviewed commit adds them, and an upgrade that changes a binary's sha256,
+#: or a holder that runs as another uid, makes PF2 refuse again.
+TCP_REVIEWED: Dict[int, Tuple[Tuple[str, str, str], ...]] = {}
 
 _ACCEPTCON = 0x10000
 _TCP_LISTEN = '0A'
@@ -2108,7 +2227,7 @@ def _other_holders(ctx: Ctx, holders: List[Proc]) -> Optional[str]:
 def _agent_own_socket(ctx: Ctx, path: str, holders: List[Proc]) -> bool:
     uid = ctx.me().uid
     folders = [folder.replace('{uid}', str(uid)) for folder in AGENT_SOCKET_DIRS]
-    if not any(path != folder and _within(path, folder) for folder in folders):
+    if not any(_within(path, folder) for folder in folders):
         return False
     final, _ = ctx.trust.resolve(path)
     st = ctx.trust.stat(final) if final else None
@@ -2256,16 +2375,17 @@ def _exe(ctx: Ctx, proc: Proc) -> Tuple[str, Optional[str]]:
 
 
 def _tcp_finding(ctx: Ctx, listener: TcpListener, holders: List[Proc]) -> Optional[str]:
-    """OP4 (design R3c-5): a TCP listener passes when every holder runs only as the agent, or when the executable of
-    each other holder is pinned, with its sha256, for that port."""
+    """OP4 (design R3c-5): a TCP listener passes when it has at least one holder and every holder runs only as the
+    agent, or when each other holder's executable, sha256 and uids are pinned for that port (re-check r3, F6)."""
     if not holders:
-        return 'held by no process in /proc, so its program cannot be checked'
+        return ('held by no process in /proc (a kernel listener, such as nfsd, ksmbd or LIO), so its program cannot be '
+                'checked')
     unpinned = []
     for proc in holders:
         if _only_agent(ctx, proc):
             continue
         path, digest = _exe(ctx, proc)
-        if digest is None or (path, digest) not in TCP_REVIEWED.get(listener.port, ()):
+        if digest is None or (path, digest, _uids(proc)) not in TCP_REVIEWED.get(listener.port, ()):
             unpinned.append(f'{proc.pid} {proc.name} (uid {_uids(proc)}; {path}; sha256 {digest or "not read"})')
     if not unpinned:
         return None
@@ -2782,8 +2902,6 @@ def check_pf3(ctx: Ctx) -> Result:
         prefs = json.loads(found.out[found.out.index('{'):])
     except ValueError as err:
         raise HostError('tailscale debug prefs: output that is not JSON') from err
-    if not isinstance(prefs, dict):
-        raise HostError('tailscale debug prefs: output that is not an object')
     # Only these two fields are read or printed.
     operator = str(prefs.get('OperatorUser') or '')
     ssh = bool(prefs.get('RunSSH'))
