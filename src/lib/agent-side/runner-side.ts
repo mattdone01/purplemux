@@ -759,6 +759,7 @@ export class RunnerAgentSide implements IAgentSide {
     stat: (file, options) => this.file(() => fileCalls.stat(file, options)) as Promise<IAgentStat>,
     list: (dir) => this.file(() => fileCalls.list(dir)) as Promise<IAgentDirEntry[]>,
     realpath: (file) => this.file(() => fileCalls.realpath(file)) as Promise<string>,
+    readlink: (file) => this.file(() => fileCalls.readlink(file)) as Promise<string>,
     rm: (target, options) => this.file(() => fileCalls.rm(target, options)) as Promise<void>,
     mkdir: (dir, options) => this.file(() => fileCalls.mkdir(dir, options)) as Promise<void>,
     symlink: (target, link) => this.file(() => fileCalls.symlink(target, link)) as Promise<void>,

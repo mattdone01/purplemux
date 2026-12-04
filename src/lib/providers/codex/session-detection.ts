@@ -1,13 +1,13 @@
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { agentDirEntries, agentStat } from '@/lib/path-validation';
-import { isSubagentSessionMeta, readRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { readRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { failureCode } from '@/lib/transcript-source';
 import type { ISessionInfo } from '@/types/timeline';
-import type { IAgentSessionDetectionOptions, IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
+import type { IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
 import { codexHookEvents } from '@/lib/providers/codex/hook-events';
 import { runCodexPreflight } from '@/lib/providers/codex/preflight';
-import { getProcessCwd, getProcessStartTimeMs, processState } from '@/lib/process-utils';
+import { getProcessCwd, processState } from '@/lib/process-utils';
 import { agentRunState, findAgentProcess, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 import { agentHome } from '@/lib/homes';
 
@@ -15,7 +15,6 @@ const CODEX_DIR = path.join(agentHome(), '.codex');
 const SESSIONS_ROOT = path.join(CODEX_DIR, 'sessions');
 const PID_POLL_INTERVAL = 10_000;
 const SESSION_SCAN_DAYS = 30;
-const SESSION_PROCESS_GRACE_MS = 60_000;
 const CODEX_SESSION_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const CODEX_RESUME_ARG_RE = new RegExp(
   `(?:^|\\s)(?:resume|--resume-session-id)(?:=|\\s+)["']?(${CODEX_SESSION_ID_RE})["']?(?=\\s|$)`,
@@ -56,8 +55,6 @@ const matchesCodexArgs = (args: string): boolean => args.includes('codex');
 interface ICodexSessionMeta {
   sessionId: string;
   jsonlPath: string;
-  /** A native subagent's rollout (its session_meta says so): never a tab's own session. */
-  subagent?: boolean;
   cwd: string | null;
   startedAt: number | null;
   mtimeMs: number | null;
@@ -67,7 +64,7 @@ type TCodexDetectedSessionMeta = Omit<ICodexSessionMeta, 'jsonlPath'> & {
   jsonlPath: string | null;
 };
 
-interface IFindLatestCodexSessionOptions {
+interface ICodexSessionLookupOptions {
   sessionsRoot?: string;
   daysBack?: number;
   now?: Date;
@@ -112,7 +109,6 @@ const readCodexSessionMeta = async (jsonlPath: string, sessionsRoot: string): Pr
     return {
       sessionId: parsed.payload.id,
       jsonlPath,
-      subagent: isSubagentSessionMeta(firstLine),
       cwd: parsed.payload.cwd ?? null,
       startedAt: startedAt !== null && Number.isFinite(startedAt) ? startedAt : null,
       mtimeMs: null,
@@ -141,51 +137,6 @@ const rolloutNames = async (dir: string): Promise<string[]> => {
   }
 };
 
-/**
- * The latest root session (not a subagent's) whose cwd is `cwd`, by rollout mtime, newest first, through the agent side
- * (S5b2-2d). Strict: a day folder it cannot list, or a rollout newer than the match that it cannot stat or read, rejects
- * with CodexSessionsUnreadableError: that rollout may be the latest one, so no older session stands in for it.
- */
-export const findLatestCodexSessionForCwdOrFail = async (
-  cwd: string,
-  {
-    sessionsRoot = SESSIONS_ROOT,
-    daysBack = SESSION_SCAN_DAYS,
-    now = new Date(),
-  }: IFindLatestCodexSessionOptions = {},
-): Promise<ICodexSessionMeta | null> => {
-  const candidates: { jsonlPath: string; mtimeMs: number }[] = [];
-
-  for (let i = 0; i < daysBack; i++) {
-    const date = new Date(now);
-    date.setDate(now.getDate() - i);
-    const dir = dayDirPath(sessionsRoot, date);
-
-    const names = await rolloutNames(dir);
-    await Promise.all(names.map(async (name) => {
-      const jsonlPath = path.join(dir, name);
-      let stat;
-      try {
-        stat = await agentStat(jsonlPath);
-      } catch (error) {
-        throw unreadable(error);
-      }
-      // A rollout gone while scanning, or a name that is no file, is no candidate.
-      if (stat?.kind === 'file') candidates.push({ jsonlPath, mtimeMs: stat.mtimeMs });
-    }));
-  }
-
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  for (const candidate of candidates) {
-    const meta = await readCodexSessionMeta(candidate.jsonlPath, sessionsRoot);
-    // A native subagent shares its root's cwd and writes more recently: never the tab's session.
-    if (meta?.cwd === cwd && !meta.subagent) return { ...meta, mtimeMs: candidate.mtimeMs };
-  }
-
-  return null;
-};
-
 /** The lenient form of a strict lookup: a store it cannot read is no session (logged). For the callers not yet moved. */
 const orNull = async <T>(lookup: Promise<T | null>, what: string): Promise<T | null> => {
   try {
@@ -196,11 +147,6 @@ const orNull = async <T>(lookup: Promise<T | null>, what: string): Promise<T | n
     return null;
   }
 };
-
-export const findLatestCodexSessionForCwd = (
-  cwd: string,
-  options: IFindLatestCodexSessionOptions = {},
-): Promise<ICodexSessionMeta | null> => orNull(findLatestCodexSessionForCwdOrFail(cwd, options), 'latest session for a cwd');
 
 /**
  * The session `sessionId`, through the agent side (S5b2-2d). A session found is decisive (its rollout names the id
@@ -213,7 +159,7 @@ export const findCodexSessionByIdOrFail = async (
     sessionsRoot = SESSIONS_ROOT,
     daysBack = SESSION_SCAN_DAYS,
     now = new Date(),
-  }: IFindLatestCodexSessionOptions = {},
+  }: ICodexSessionLookupOptions = {},
 ): Promise<ICodexSessionMeta | null> => {
   let failure: CodexSessionsUnreadableError | null = null;
   for (let i = 0; i < daysBack; i++) {
@@ -247,23 +193,11 @@ export const findCodexSessionByIdOrFail = async (
 
 export const findCodexSessionById = (
   sessionId: string,
-  options: IFindLatestCodexSessionOptions = {},
+  options: ICodexSessionLookupOptions = {},
 ): Promise<ICodexSessionMeta | null> => orNull(findCodexSessionByIdOrFail(sessionId, options), 'session by id');
 
 const extractResumeSessionId = (args: string): string | null =>
   args.match(CODEX_RESUME_ARG_RE)?.[1] ?? null;
-
-const isLikelySessionForProcess = async (
-  pid: number,
-  meta: ICodexSessionMeta,
-): Promise<boolean> => {
-  if (meta.startedAt === null) return false;
-  const processStartedAt = await getProcessStartTimeMs(pid, { timeoutMs: 1_000 });
-  if (!processStartedAt) return true;
-
-  const earliestSessionTime = processStartedAt - SESSION_PROCESS_GRACE_MS;
-  return meta.startedAt >= earliestSessionTime;
-};
 
 const toRunningSessionInfo = (
   found: { pid: number; cwd: string | null },
@@ -285,7 +219,6 @@ export const codexRunState = async (
 export const detectActiveSession = async (
   panePid: number,
   preloadedChildPids?: number[],
-  options: IAgentSessionDetectionOptions = {},
 ): Promise<ISessionInfo> => {
   // ~/.codex through the agent side (S5b2-2d): absent is not initialized (or not installed); a stat the side cannot make
   // is unknown, which the pane keeps only when no codex runs in it.
@@ -320,14 +253,8 @@ export const detectActiveSession = async (
     }
   }
 
-  if (options.allowCwdFallback && found.cwd) {
-    // A newer rollout the side cannot read means the latest session is unknown: no session is attached.
-    const meta = await findLatestCodexSessionForCwd(found.cwd);
-    if (meta && await isLikelySessionForProcess(found.pid, meta)) {
-      return toRunningSessionInfo(found, meta);
-    }
-  }
-
+  // No session id in the arguments: running with no session until a hook names one. Never the newest rollout of the cwd
+  // (later_codex_cwd_lookup_exec): two tabs can share a cwd, and a subagent or a codex exec run writes there too.
   return toRunningSessionInfo(found);
 };
 
@@ -341,8 +268,15 @@ export const watchSessionsDir = (
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
   let currentJsonlPath: string | null = null;
-  // The codex this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
-  let endUnreported = false;
+  // The caller shows a codex that runs: the last answer given, or at the start the caller's detect or an agent that the
+  // client was told starts. A detection that settles that no codex runs is then the end, whatever came between: a hook
+  // never takes the end away (later_watch_end_report).
+  let showsRunning = options?.callerShowsRunning === true || options?.baseline?.status === 'running';
+  // A hook named the session of the codex that runs. Its arguments name only the session it started with, so no
+  // detection replaces the hook's session until the watch sees that codex end (a resume, then /new).
+  let hookNamed = false;
+  // Hooks in the order they came: a detection that started before one gives only its process (#197 r2 (4)).
+  let hooks = 0;
   // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
   // A lookup of this watch runs: no poll starts another, so a store that hangs holds one at a time (#197 r2 (1)).
@@ -351,7 +285,7 @@ export const watchSessionsDir = (
 
   const rememberInfo = (info: ISessionInfo) => {
     if (info.pid) currentPid = info.pid;
-    if (info.status !== 'unknown') endUnreported = false;
+    if (info.status !== 'running' && info.status !== 'unknown') hookNamed = false;
     currentSessionId = info.sessionId;
     currentJsonlPath = info.jsonlPath;
     unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
@@ -360,10 +294,31 @@ export const watchSessionsDir = (
   const hasNewSessionInfo = (info: ISessionInfo): boolean =>
     info.sessionId !== currentSessionId || info.jsonlPath !== currentJsonlPath;
 
+  const report = (info: ISessionInfo) => {
+    // An unknown answer changes nothing that the caller shows.
+    if (info.status !== 'unknown') showsRunning = info.status === 'running';
+    onChange(info);
+  };
+
+  /** No codex runs, and the answer says so: not an answer that could not be read. */
+  const settlesNone = (info: ISessionInfo): boolean => info.status !== 'running' && info.status !== 'unknown';
+
+  /**
+   * A detection that a hook came after, or that finds the codex whose session a hook named: only its process is news.
+   * True when it took the detection so.
+   */
+  const keepsHookSession = (info: ISessionInfo, hooksBefore: number): boolean => {
+    if (hooksBefore === hooks && !(hookNamed && info.status === 'running')) return false;
+    if (info.status === 'running' && info.pid) currentPid = info.pid;
+    return true;
+  };
+
   const handleSessionInfo = (tmuxSession: string, info: ISessionInfo) => {
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
+    hooks += 1;
     rememberInfo(info);
-    onChange(info);
+    if (info.sessionId) hookNamed = true;
+    report(info);
   };
 
   if (watchedSession) {
@@ -373,12 +328,14 @@ export const watchSessionsDir = (
   /** The session of the codex that runs: its first detection, its unread rollout again, or a session it had not yet. */
   const look = async () => {
     const unread = unreadInfo;
+    const hooksBefore = hooks;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
-      if (stopped) return;
-      const settlesEnd = endUnreported && info.status !== 'unknown';
+      // An answer that could not be read changes nothing that the watch remembers (#214 r1 (1)).
+      if (stopped || info.status === 'unknown' || keepsHookSession(info, hooksBefore)) return;
+      const settlesEnd = showsRunning && settlesNone(info);
       rememberInfo(info);
-      if (info.sessionId || info.jsonlPath || settlesEnd) onChange(info);
+      if (info.sessionId || info.jsonlPath || settlesEnd) report(info);
     } else if (unread?.sessionId) {
       const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
@@ -386,12 +343,12 @@ export const watchSessionsDir = (
       const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (stopped || !hasNewSessionInfo(info)) return;
+      if (stopped || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     }
   };
 
@@ -402,14 +359,15 @@ export const watchSessionsDir = (
       const state = await processState(currentPid);
       if (stopped || state === 'unknown') return;
       if (state === 'gone') {
+        // The codex whose session a hook named has ended.
         currentPid = null;
-        endUnreported = true;
+        hookNamed = false;
+        const hooksBefore = hooks;
         const info = await detectActiveSession(panePid);
-        if (stopped) return;
-        // A later poll or a hook reported the end, or the next session, while this detection ran.
-        if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
+        // A hook came meanwhile, or a later poll reported the end.
+        if (stopped || keepsHookSession(info, hooksBefore) || (settlesNone(info) && !showsRunning)) return;
         rememberInfo(info);
-        onChange(info);
+        report(info);
         return;
       }
     }
@@ -426,9 +384,9 @@ export const watchSessionsDir = (
 
   if (!options?.skipInitial) {
     detectActiveSession(panePid).then((info) => {
-      if (stopped) return;
+      if (stopped || keepsHookSession(info, 0)) return;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     });
   }
 

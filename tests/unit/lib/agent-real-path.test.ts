@@ -86,3 +86,55 @@ describe('agentRealOfDeepest', () => {
     expect(asked).toEqual(['/a/b', '/a', '/']);
   });
 });
+
+describe('agentRealOfDeepest options (#217 r1 (6): the one walk, with #210\'s stop at the rule\'s root)', () => {
+  it('files: asks the side given, never agentSide()', async () => {
+    const { side, asked } = sideWith(async () => { throw errno('EACCES'); });
+    setAgentSide(side);
+    const given: string[] = [];
+    const files = { ...LOCAL_AGENT_SIDE.files, realpath: async (file: string) => {
+      given.push(file);
+      if (file === '/agents/work') return '/elsewhere/work';
+      throw errno('ENOENT');
+    } };
+    expect(await agentRealOfDeepest('/agents/work/new/h.md', { files })).toBe('/elsewhere/work/new/h.md');
+    expect(given).toEqual(['/agents/work/new/h.md', '/agents/work/new', '/agents/work']);
+    expect(asked).toEqual([]);
+  });
+
+  it('stopAt: a missing root answers the path itself in normal form, and asks nothing above the root', async () => {
+    const { side, asked } = sideWith(async () => { throw errno('ENOENT'); });
+    setAgentSide(side);
+    expect(await agentRealOfDeepest('/agents/root//a/./b.jsonl', { stopAt: ['/agents/root'] })).toBe('/agents/root/a/b.jsonl');
+    expect(asked).toEqual(['/agents/root/a/b.jsonl', '/agents/root/a', '/agents/root']);
+  });
+
+  it('stopAt: the walk goes up through a root named by its real path, and stops past every root', async () => {
+    const { side, asked } = sideWith(async (file) => {
+      if (file === '/real/root') return '/real/root';
+      throw errno('ENOENT');
+    });
+    setAgentSide(side);
+    expect(await agentRealOfDeepest('/real/root/new/x.jsonl', { stopAt: ['/words/root', '/real/root'] })).toBe('/real/root/new/x.jsonl');
+    expect(asked).toEqual(['/real/root/new/x.jsonl', '/real/root/new', '/real/root']);
+    asked.length = 0;
+    expect(await agentRealOfDeepest('/other/x.jsonl', { stopAt: ['/words/root', '/real/root'] })).toBe('/other/x.jsonl');
+    expect(asked).toEqual(['/other/x.jsonl']);
+  });
+
+  it('stopAt: a root by whole parts only (/agents/ro is not inside /agents/r), and a root with a trailing separator', async () => {
+    const { side, asked } = sideWith(async () => { throw errno('ENOENT'); });
+    setAgentSide(side);
+    expect(await agentRealOfDeepest('/agents/ro/x', { stopAt: ['/agents/r'] })).toBe('/agents/ro/x');
+    expect(asked).toEqual(['/agents/ro/x']);
+    asked.length = 0;
+    expect(await agentRealOfDeepest('/agents/r/x', { stopAt: ['/agents/r/'] })).toBe('/agents/r/x');
+    expect(asked).toEqual(['/agents/r/x', '/agents/r']);
+  });
+
+  it('stopAt: only ENOENT walks up; another code rejects as before', async () => {
+    const { side } = sideWith(async () => { throw errno('ELOOP'); });
+    setAgentSide(side);
+    await expect(agentRealOfDeepest('/agents/root/a', { stopAt: ['/agents/root'] })).rejects.toMatchObject({ code: 'ELOOP' });
+  });
+});

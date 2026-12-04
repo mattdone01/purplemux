@@ -129,6 +129,16 @@ describe('sweepOrphans', () => {
     expect(tmux.reapRemoteOrphans).not.toHaveBeenCalled();
   });
 
+  it('a local scan whose protected set was not listed is reported unread with why, never empty, and reaps nothing', async () => {
+    const { ProtectedSetUnreadError } = await import('@/lib/tab-reaper');
+    const { collectLocalOrphanFacts } = await import('@/lib/tab-orphans');
+    vi.mocked(collectLocalOrphanFacts).mockRejectedValueOnce(new ProtectedSetUnreadError());
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'local', mayReap: () => true });
+    expect(hosts).toEqual([{ host: 'local', status: 'unread', error: new ProtectedSetUnreadError().message, orphans: [] }]);
+    expect(audit.appendCoordinationAudit).not.toHaveBeenCalled();
+  });
+
   it('a host outside remote.hosts is refused', async () => {
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     await expect(sweepOrphans({ host: 'host-z' })).rejects.toMatchObject({ code: 'remote-host-invalid' });
@@ -294,6 +304,21 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
     expect(hosts[0].reapedSessions?.[0]).toMatchObject({ session: DEAD, outcome: 'unknown', killed: [], survivors: [] });
+  });
+
+  it.each(['protected-set', 'targets'] as const)('a session whose reap could not read its %s list is unknown with why, never closed (#212 r1 (2))', async (unread) => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [], unread } as never);
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toEqual({
+      session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'unknown', killed: [], survivors: [], unread,
+    });
+    // The shell the session held is not reported gone with it: nothing says the reap reached it.
+    expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).not.toBe('session-closed');
+    expect(audit.appendCoordinationAudit).toHaveBeenCalledWith({
+      event: 'tab-orphan-session-reap', host: 'host-a', session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_',
+      outcome: 'unknown', killed: [], survivors: [], unread,
+    });
   });
 
   it('on this server\'s host the close names no remote host', async () => {

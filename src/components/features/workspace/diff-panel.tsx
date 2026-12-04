@@ -169,6 +169,11 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
     setHistoryRefreshToken((n) => n + 1);
   }, [fetchDiff]);
 
+  /** The diff's files read again, with no remote fetch: a file view's action when its file is not there now. */
+  const refreshLocalDiff = useCallback(() => {
+    fetchDiff();
+  }, [fetchDiff]);
+
   const handleTabChange = useCallback((tab: TDiffTab) => {
     onSettingsChange?.({ activeTab: tab });
   }, [onSettingsChange]);
@@ -507,7 +512,7 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
                 </div>
               </div>
             )}
-            {diff && <DiffFileList diff={diff} viewMode={viewMode} sessionName={sessionName} />}
+            {diff && <DiffFileList diff={diff} viewMode={viewMode} sessionName={sessionName} onRefreshDiff={refreshLocalDiff} />}
           </>
         )}
       </div>

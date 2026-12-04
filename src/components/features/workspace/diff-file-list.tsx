@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTheme } from 'next-themes';
+import { useTranslations } from 'next-intl';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import { DiffView, DiffModeEnum, getLang } from '@git-diff-view/react';
 import { parseMultiFileDiff, getDisplayName, buildFileDiffString, type IGitDiffFile } from '@/lib/parse-git-diff';
+import {
+  errorCodeOf,
+  fileContentView,
+  type IFileContentAnswer,
+  type IFileContentNoteLine,
+  type IFileContentView,
+} from '@/lib/file-content-view';
 import useConfigStore from '@/hooks/use-config-store';
 import useIsMobile from '@/hooks/use-is-mobile';
 
@@ -14,6 +22,11 @@ interface IDiffFileListProps {
   sessionName: string;
   oldRef?: string;
   newRef?: string;
+  /**
+   * Reads the diff again: the action for a file that is not in its worktree or ref now (the card reads its files again
+   * too, since a diff that reads the same keeps the card). Absent: no such button.
+   */
+  onRefreshDiff?: () => void;
 }
 
 const DIFF_FONT_SIZE: Record<string, number> = {
@@ -22,7 +35,7 @@ const DIFF_FONT_SIZE: Record<string, number> = {
   'x-large': 15,
 };
 
-const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = 'WORKTREE' }: IDiffFileListProps) => {
+const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = 'WORKTREE', onRefreshDiff }: IDiffFileListProps) => {
   const { resolvedTheme } = useTheme();
   const theme: 'light' | 'dark' = resolvedTheme === 'light' ? 'light' : 'dark';
   const isMobile = useIsMobile();
@@ -93,6 +106,7 @@ const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = '
             theme={theme}
             isMobile={isMobile}
             diffFontSize={diffFontSize}
+            onRefreshDiff={onRefreshDiff}
           />
         );
       })}
@@ -112,12 +126,56 @@ interface IFileDiffCardProps {
   theme: 'light' | 'dark';
   isMobile: boolean;
   diffFontSize: number;
+  onRefreshDiff?: () => void;
 }
 
-interface IFileContent {
-  oldContent: string;
-  newContent: string;
+/** One line of the note, in the face's words: the side's name, then its reason (never a code or git's words). */
+const NoteLine = ({ line }: { line: IFileContentNoteLine }) => {
+  const t = useTranslations('diff');
+  const side = line.side === null ? null : line.side === 'worktree' ? t('fileSideWorktree') : line.side.ref;
+  return (
+    <li className="break-words">
+      {side !== null && <span className="font-mono">{side}: </span>}
+      {t(line.key, line.values)}
+    </li>
+  );
+};
+
+interface IFileContentNoteProps {
+  note: NonNullable<IFileContentView['note']>;
+  action: IFileContentView['action'];
+  onRetry: () => void;
+  /** Absent (the history view): a note whose action is a refresh shows no button. */
+  onRefreshDiff?: () => void;
 }
+
+/** Why the whole file is not shown: a heading, a line per side or for the request, and the one action that can help. */
+export const FileContentNote = ({ note, action, onRetry, onRefreshDiff }: IFileContentNoteProps) => {
+  const t = useTranslations('diff');
+  const button = action === 'retry' ? { label: t('fileRetry'), onClick: onRetry }
+    : action === 'refresh' && onRefreshDiff ? { label: t('fileRefreshDiff'), onClick: onRefreshDiff }
+      : null;
+  return (
+    <div role="status" data-testid="file-content-note" className="flex items-start gap-2 border-b border-border px-3 py-1 text-[11px] text-muted-foreground">
+      <div className="min-w-0">
+        <span>{t(note.heading)}</span>
+        <ul>
+          {note.lines.map((line, i) => <NoteLine key={i} line={line} />)}
+        </ul>
+      </div>
+      {button && (
+        <button
+          type="button"
+          data-testid="file-content-action"
+          onClick={button.onClick}
+          className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-foreground hover:bg-accent"
+        >
+          {button.label}
+        </button>
+      )}
+    </div>
+  );
+};
 
 const FileDiffCard = ({
   file,
@@ -131,12 +189,14 @@ const FileDiffCard = ({
   theme,
   isMobile,
   diffFontSize,
+  onRefreshDiff,
 }: IFileDiffCardProps) => {
   const renderable = !file.isBinary && file.hunks.length > 0;
   const lang = getLang(displayName);
 
-  const [content, setContent] = useState<IFileContent | null>(null);
+  const [view, setView] = useState<IFileContentView | null>(null);
   const [fetched, setFetched] = useState(false);
+  const content = view?.content ?? null;
 
   const oldPath = file.isNew || file.oldName === '/dev/null' ? '' : file.oldName;
   const newPath = file.isDeleted || file.newName === '/dev/null' ? '' : file.newName;
@@ -151,14 +211,18 @@ const FileDiffCard = ({
     if (newPath) params.set('newPath', newPath);
 
     fetch(`/api/layout/file-content?${params.toString()}`, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { oldContent: string; newContent: string; truncated: boolean; binary: boolean } | null) => {
+      .then(async (res) => {
+        // A failed request's body names its code beside its error text; a body that does not parse names none.
+        const outcome = res.ok
+          ? { kind: 'answer' as const, answer: (await res.json()) as IFileContentAnswer }
+          : { kind: 'http' as const, status: res.status, code: errorCodeOf(await res.json().catch(() => null)) };
         setFetched(true);
-        if (!data || data.truncated || data.binary) return;
-        setContent({ oldContent: data.oldContent, newContent: data.newContent });
+        setView(fileContentView(outcome, oldRef, newRef));
       })
       .catch((err) => {
-        if ((err as Error).name !== 'AbortError') setFetched(true);
+        if ((err as Error).name === 'AbortError') return;
+        setFetched(true);
+        setView(fileContentView({ kind: 'network' }, oldRef, newRef));
       });
 
     return () => controller.abort();
@@ -200,6 +264,14 @@ const FileDiffCard = ({
           {file.deletions > 0 && <span className="text-ui-red">-{file.deletions}</span>}
         </span>
       </button>
+      {!isCollapsed && view?.note && (
+        <FileContentNote
+          note={view.note}
+          action={view.action}
+          onRetry={() => { setView(null); setFetched(false); }}
+          onRefreshDiff={onRefreshDiff && (() => { setView(null); setFetched(false); onRefreshDiff(); })}
+        />
+      )}
       {!isCollapsed && (
         data ? (
           <DiffView

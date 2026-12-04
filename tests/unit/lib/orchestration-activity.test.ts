@@ -49,7 +49,7 @@ beforeEach(async () => {
   for (const key of ['__purplemuxWorkspacesContentCache', '__ptWorkspacesMemo']) delete (globalThis as Record<string, unknown>)[key];
   fixture.send.mockResolvedValue(undefined); fixture.type.mockResolvedValue(undefined); fixture.submit.mockResolvedValue(undefined);
   fixture.spawn.mockImplementation(() => ({ pid: 42, write: fixture.write, resize: vi.fn(), destroy: vi.fn(), onData: () => ({ dispose: vi.fn() }), onExit: () => ({ dispose: vi.fn() }) }));
-  fixture.reap.mockResolvedValue({ reaper: 'linux', envMarker: 'present', killed: [], survivors: [] });
+  fixture.reap.mockResolvedValue({ reaper: 'linux', envMarker: 'present', killed: [], survivors: [], unknown: [] });
   fixture.session.mockResolvedValue({ state: 'absent', reason: 'exact session absent' });
   fixture.process.mockResolvedValue({ state: 'present', identity: 'provider:123:456' });
   layout = await import('@/lib/layout-store'); activity = await import('@/lib/orchestration-activity');
@@ -177,7 +177,7 @@ describe('persisted pending lifecycle evidence through real layout and recovery 
     await expect(layout.closeTab('ws-a', 'pane-a', 'tab-old')).rejects.toThrow('unconfirmed');
     expect((await readTab()).orchestrationActivity?.turn).toBeDefined();
     const entered = deferred(); const release = deferred();
-    fixture.reap.mockImplementationOnce(async () => { entered.resolve(); await release.promise; return { reaper: 'linux', survivors: [], killed: [] }; });
+    fixture.reap.mockImplementationOnce(async () => { entered.resolve(); await release.promise; return { reaper: 'linux', survivors: [], killed: [], unknown: [] }; });
     const closing = layout.closeTab('ws-a', 'pane-a', 'tab-old'); await entered.promise;
     const restart = layout.restartTabSession('ws-a', 'pane-a', 'tab-old', 'claude');
     release.resolve(); expect(await closing).toMatchObject({ ok: true }); expect(await restart).toBe(false);

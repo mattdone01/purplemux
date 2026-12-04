@@ -629,6 +629,17 @@ describe('tab close', () => {
     expect(requests[0].url).toBe('/api/cli/tabs/tab-x?workspaceId=WS');
   });
 
+  // later_reap_protected_set: a reap whose listing failed is never printed as a clean one.
+  it.each([
+    ['protected-set', 'reap: skipped (the server\'s own processes could not be listed): the reaper signalled nothing; the pane\'s process group and its session were closed; `purplemux tab orphans --reap` can reap what is left'],
+    ['targets', 'reap: incomplete (a list of the tab\'s processes could not be read): a process it did not list was not signalled; `purplemux tab orphans --reap` can reap what is left'],
+  ])('names a reap whose listing failed (%s)', async (unread, line) => {
+    reply = json(200, { ok: true, reaper: 'linux', envMarker: 'present', killed: [], survivors: [], unknown: [], unread });
+    const { code, stdout } = await cli(['tab', 'close', '-w', 'WS', 'tab-x']);
+    expect(code).toBe(0);
+    expect(stdout).toBe(`ok\n${line}\n`);
+  });
+
   it('asks for keepProcesses with --keep-processes, and names an absent marker and an unavailable reaper', async () => {
     reply = json(200, { ok: true, reaper: 'unavailable', envMarker: 'absent', killed: [], survivors: [] });
     const { stdout } = await cli(['tab', 'close', '-w', 'WS', 'tab-x', '--keep-processes']);
