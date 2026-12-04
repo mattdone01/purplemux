@@ -3,7 +3,7 @@ import { listTooLargeCount } from '@/lib/agent-side/file-grammar';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry } from '@/lib/agent-side/types';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
-import { HOOK_SPOOL_DIRNAME } from '@/lib/hook-scripts';
+import { HOOK_SPOOL_DIRNAME, HOOK_SPOOL_DROPPED_FILENAME } from '@/lib/hook-scripts';
 import { HOOK_FLOORS_FILENAME } from '@/lib/hook-floors';
 import type { IHookDelivery } from '@/lib/hook-dispatch';
 import { agentHome } from '@/lib/homes';
@@ -169,8 +169,8 @@ const listSpool = async (dir: string): Promise<ISpoolListing> => {
   const listing: ISpoolListing = { entries: [], unnamed: [], temporaries: [] };
   for (const dirent of dirents) {
     if (dirent.kind !== 'file') continue;
-    // The server's own floors file (ADR-0020) is neither an event nor a temporary.
-    if (dirent.name === HOOK_FLOORS_FILENAME) continue;
+    // The server's own floors file (ADR-0020) and the hooks' drop marker are neither events nor temporaries.
+    if (dirent.name === HOOK_FLOORS_FILENAME || dirent.name === HOOK_SPOOL_DROPPED_FILENAME) continue;
     // Other dot files are temporaries, still being written or orphaned.
     if (dirent.name.startsWith('.')) {
       listing.temporaries.push(dirent.name);
@@ -184,11 +184,42 @@ const listSpool = async (dir: string): Promise<ISpoolListing> => {
   return listing;
 };
 
-const quarantine = async (dir: string, name: string, reason: string): Promise<void> => {
+/**
+ * The events the hooks did not write past their spool bound (HOOK_SPOOL_WRITER_MAX): the drop marker's size, logged
+ * once, and the marker removed. A hook that marks between the stat and the rm loses its count; the drop is still logged.
+ */
+const takeWriterDropped = async (dir: string): Promise<number> => {
+  const marker = path.join(dir, HOOK_SPOOL_DROPPED_FILENAME);
+  let count: number;
+  try {
+    const stat = await agentSide().files.stat(marker);
+    if (stat.kind !== 'file') return 0;
+    count = stat.size;
+  } catch (err) {
+    if (isMissing(err)) return 0;
+    throw err;
+  }
+  await agentSide().files.rm(marker, { force: true });
+  if (count > 0) log.warn({ dropped: count }, `hook spool: the hooks dropped ${count} events at the spool bound, unwritten`);
+  return count;
+};
+
+/**
+ * Moves a spool file to `bad/`; returns whether it moved. A file already gone (another remover took it while the drain
+ * held its name) is skipped with a log line, never a failed drain: one file, not the whole spool.
+ */
+const quarantine = async (dir: string, name: string, reason: string): Promise<boolean> => {
   const badDir = path.join(dir, HOOK_SPOOL_BAD_DIRNAME);
   await agentSide().files.mkdir(badDir, { recursive: true, mode: 0o700 });
-  await agentSide().files.rename(path.join(dir, name), path.join(badDir, name));
+  try {
+    await agentSide().files.rename(path.join(dir, name), path.join(badDir, name));
+  } catch (err) {
+    if (!isMissing(err)) throw err;
+    log.info({ file: name, reason }, `spooled hook event gone before its move to ${HOOK_SPOOL_BAD_DIRNAME}/: ${reason}`);
+    return false;
+  }
   log.warn({ file: name, reason }, `spooled hook event moved to ${HOOK_SPOOL_BAD_DIRNAME}/: ${reason}`);
+  return true;
 };
 
 /** Remove every entry of `dir` whose mtime is older than `maxAgeMs`; returns how many. */
@@ -343,7 +374,24 @@ export const drainHookSpool = async (
     result.dropped = await resetOverflowed(dir, count, [HOOK_FLOORS_FILENAME]);
     return result;
   }
-  const { entries, unnamed, temporaries } = listing;
+  const { unnamed, temporaries } = listing;
+  let { entries } = listing;
+  const writerDropped = await takeWriterDropped(dir);
+  result.dropped += writerDropped;
+  if (writerDropped > 0) {
+    // The hooks dropped the NEWEST events at their bound, so the local events left are a stale tail (#156 r1 (1)): a
+    // replay would apply an old state as the current one (a dropped stop leaves a tab busy). None is replayed, as after a
+    // long outage; the poll and resolveUnknown recover each tab. A pulled remote event has its own host's spool.
+    const stale = entries.filter((entry) => !entry.remote);
+    for (let at = 0; at < stale.length; at += 64) {
+      await Promise.all(stale.slice(at, at + 64).map((entry) => agentSide().files.rm(path.join(dir, entry.name), { force: true })));
+    }
+    if (stale.length > 0) {
+      log.warn({ dropped: stale.length, writerDropped }, `hook spool: dropped the ${stale.length} local events left after the hooks' drops, unreplayed (a stale tail)`);
+    }
+    result.dropped += stale.length;
+    entries = entries.filter((entry) => entry.remote);
+  }
   result.prunedTmp = await pruneOlderThan(dir, temporaries, now, HOOK_SPOOL_TMP_MAX_AGE_MS);
   const bad = await pruneBad(dir, now);
   result.prunedBad = bad.pruned;
@@ -352,8 +400,7 @@ export const drainHookSpool = async (
     log.info({ prunedTmp: result.prunedTmp, prunedBad: result.prunedBad }, 'hook spool pruned');
   }
   for (const name of unnamed) {
-    await quarantine(dir, name, 'name is not <epoch-ms>-<pid>-<rand>.json');
-    result.bad += 1;
+    if (await quarantine(dir, name, 'name is not <epoch-ms>-<pid>-<rand>.json')) result.bad += 1;
   }
   if (entries.length === 0) return result;
 
@@ -388,8 +435,7 @@ export const drainHookSpool = async (
     }
     const spooled = parseSpooledHook(text);
     if (!spooled) {
-      await quarantine(dir, entry.name, 'not a spooled hook event (JSON with at, session, query, body)');
-      result.bad += 1;
+      if (await quarantine(dir, entry.name, 'not a spooled hook event (JSON with at, session, query, body)')) result.bad += 1;
       continue;
     }
     if (entry.remote && now - (spooled.pulledAt ?? spooled.at) > maxAgeMs) {
@@ -432,8 +478,7 @@ export const drainHookSpool = async (
     const outcome = await replayBounded(() => apply(delivery), timeoutMs, entry.name, badPath);
     if (outcome.kind === 'threw') {
       const { err } = outcome;
-      await quarantine(dir, entry.name, `replay threw: ${err instanceof Error ? err.message : String(err)}`);
-      result.bad += 1;
+      if (await quarantine(dir, entry.name, `replay threw: ${err instanceof Error ? err.message : String(err)}`)) result.bad += 1;
       continue;
     }
     if (outcome.kind === 'timed-out') {
@@ -444,8 +489,7 @@ export const drainHookSpool = async (
       outcome.late(quarantined, () => {
         if (abandonedReplays.get(session) === marker) abandonedReplays.delete(session);
       });
-      await quarantined;
-      result.bad += 1;
+      if (await quarantined) result.bad += 1;
       result.timedOut += 1;
       deferredSessions.add(spooled.session);
       continue;
