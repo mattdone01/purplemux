@@ -86,7 +86,8 @@ const checks = async (inst, { parseJson, within, sleep, brief, readIf }, results
   const { scratch, home, port } = inst.state;
   const io = path.join(scratch, 'io');
   fs.mkdirSync(io, { recursive: true });
-  const handoff = path.join(scratch, 'seats', nonce, 'handoff.md');
+  // In the workspace's directory: the server refuses a handoff file outside the seat's roots (handoff-path.ts).
+  const handoff = path.join(scratch, 'work', 'a', 'seats', nonce, 'handoff.md');
   fs.mkdirSync(path.dirname(handoff), { recursive: true });
   const composer = path.join(io, `rotate-composer-${nonce}.txt`);
   const firstSink = path.join(io, `rotate-first-${nonce}.txt`);

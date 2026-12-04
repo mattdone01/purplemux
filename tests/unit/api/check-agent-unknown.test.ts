@@ -12,6 +12,7 @@ import { checkBeforeAgentSwitch } from '@/lib/agent-switch-check';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 type TRead = string | { code?: number | string; stderr?: string };
+const tmux = vi.hoisted(() => ({ presence: 'present', panePid: 100 as number | null, host: null as string | null }));
 const proc = vi.hoisted(() => ({ children: new Map<number, unknown>(), args: new Map<number, unknown>(), alive: new Map<number, unknown>() }));
 
 vi.mock('@/lib/logger', () => {
@@ -25,8 +26,12 @@ vi.mock('os', async (importOriginal) => {
 vi.mock('@/lib/platform', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/platform')>()), isLinux: false }));
 vi.mock('@/lib/tmux', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tmux')>()),
-  hasSession: vi.fn(async () => true),
-  getSessionPanePid: vi.fn(async () => 100),
+  sessionPresence: vi.fn(async () => tmux.presence),
+  getSessionPanePid: vi.fn(async () => tmux.panePid),
+}));
+vi.mock('@/lib/session-host', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/session-host')>()),
+  sessionHostOf: vi.fn(async () => tmux.host),
 }));
 vi.mock('@/lib/child-process', async (importOriginal) => {
   const NONE = { code: 1, stderr: '' };
@@ -76,6 +81,7 @@ const transcript = () => path.join(mockHome.value, '.claude', 'projects', CWD.re
 
 beforeEach(async () => {
   vi.resetModules();
+  Object.assign(tmux, { presence: 'present', panePid: 100, host: null });
   for (const reads of [proc.children, proc.args, proc.alive]) reads.clear();
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-check-agent-'));
   await fs.mkdir(path.join(mockHome.value, '.claude', 'sessions'), { recursive: true });
@@ -176,6 +182,21 @@ describe('GET /api/check-agent with the real providers', () => {
     expect(answer).toEqual({ status: 503, body: { error: 'read-failed', code: 'EIO' } });
     const check = await checkBeforeAgentSwitch('pt-x', panelType, async () => new Response(JSON.stringify(answer.body), { status: answer.status }));
     expect(check).toEqual({ kind: 'refused', reason: 'unknown' });
+  });
+
+  it('answers 503 when tmux did not say whether the session is there, and not running when it is absent', async () => {
+    child('claude\n');
+    tmux.presence = 'unknown';
+    expect(await get()).toEqual(READ_FAILURE);
+    tmux.presence = 'absent';
+    expect(await get()).toMatchObject(NOT_RUNNING);
+  });
+
+  it('answers 503 when the pane pid of a session on this host cannot be read; a remote session has none here', async () => {
+    tmux.panePid = null;
+    expect(await get()).toEqual(READ_FAILURE);
+    tmux.host = 'host-b';
+    expect(await get()).toMatchObject(NOT_RUNNING);
   });
 
   it('answers not running for a shell with no child, and 503 when its children cannot be listed', async () => {
