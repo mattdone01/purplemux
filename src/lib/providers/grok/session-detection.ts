@@ -155,8 +155,13 @@ export const watchSessions = (
   let stopped = false;
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
-  // The grok this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
-  let endUnreported = false;
+  // The caller shows a grok that runs: the last answer given, or the caller's own state at the start. A detection that
+  // settles that no grok runs is then the end, whatever came between: a hook never takes the end away
+  // (later_watch_end_report).
+  let showsRunning = options?.baseline?.status === 'running';
+  // A hook named the session of the grok that runs. Its arguments name only the session it started with, so no
+  // detection replaces the hook's session until the watch sees that grok end (a resume, then /new).
+  let hookNamed = false;
   // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
   // Polls and hooks in the order they came, and the latest one that named a session or settled that no grok runs: an
@@ -170,10 +175,26 @@ export const watchSessions = (
   let waiting: { info: ISessionInfo; ask: number } | null = null;
   const watchedSession = options?.tmuxSession;
 
+  /** No grok runs, and the answer says so: not an answer that could not be read. */
+  const settlesNone = (info: ISessionInfo): boolean => info.status !== 'running' && info.status !== 'unknown';
+
+  const report = (info: ISessionInfo) => {
+    // An unknown answer changes nothing that the caller shows.
+    if (info.status !== 'unknown') showsRunning = info.status === 'running';
+    onChange(info);
+  };
+
+  /** A detection that finds the grok whose session a hook named: only its process is news. True when it took it so. */
+  const keepsHookSession = (info: ISessionInfo): boolean => {
+    if (!hookNamed || info.status !== 'running') return false;
+    if (info.pid) currentPid = info.pid;
+    return true;
+  };
+
   const rememberInfo = (info: ISessionInfo, ask: number) => {
     if (info.sessionId || (info.status !== 'running' && info.status !== 'unknown')) answered = ask;
     if (info.pid) currentPid = info.pid;
-    if (info.status !== 'unknown') endUnreported = false;
+    if (settlesNone(info)) hookNamed = false;
     currentSessionId = info.sessionId;
     unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
   };
@@ -181,7 +202,8 @@ export const watchSessions = (
   const settleHook = (info: ISessionInfo, ask: number) => {
     if (stopped || ask < answered) return;
     rememberInfo(info, ask);
-    onChange(info);
+    if (info.sessionId) hookNamed = true;
+    report(info);
   };
 
   const lookUpWaiting = async () => {
@@ -237,9 +259,10 @@ export const watchSessions = (
         if (info.pid) currentPid = info.pid;
         return;
       }
-      const settlesEnd = endUnreported && info.status !== 'unknown';
+      if (keepsHookSession(info)) return;
+      const settlesEnd = showsRunning && settlesNone(info);
       rememberInfo(info, ask);
-      if (info.sessionId || settlesEnd) onChange(info);
+      if (info.sessionId || settlesEnd) report(info);
     } else if (unread?.sessionId) {
       const ref = await findGrokSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
@@ -247,12 +270,12 @@ export const watchSessions = (
       const info: ISessionInfo = { ...unread, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info, ask);
-      onChange(info);
+      report(info);
     } else if (!currentSessionId) {
       const info = await detect();
       if (stopped || ask < answered || info.sessionId === currentSessionId) return;
       rememberInfo(info, ask);
-      onChange(info);
+      report(info);
     }
   };
 
@@ -263,14 +286,16 @@ export const watchSessions = (
       const state = await processState(currentPid);
       if (stopped || state === 'unknown') return;
       if (state === 'gone') {
+        // The grok whose session a hook named has ended.
         currentPid = null;
-        endUnreported = true;
+        hookNamed = false;
         asked += 1;
         const ask = asked;
         const info = await detect();
-        if (stopped || ask < answered) return;
+        // A hook or a later poll answered meanwhile, or a later poll reported the end.
+        if (stopped || ask < answered || keepsHookSession(info) || (settlesNone(info) && !showsRunning)) return;
         rememberInfo(info, ask);
-        onChange(info);
+        report(info);
         return;
       }
     }
@@ -290,9 +315,9 @@ export const watchSessions = (
     asked += 1;
     const ask = asked;
     detect().then((info) => {
-      if (stopped || ask < answered) return;
+      if (stopped || ask < answered || keepsHookSession(info)) return;
       rememberInfo(info, ask);
-      onChange(info);
+      report(info);
     });
   }
 

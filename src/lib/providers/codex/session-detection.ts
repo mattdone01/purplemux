@@ -341,8 +341,15 @@ export const watchSessionsDir = (
   let currentPid: number | null = null;
   let currentSessionId: string | null = null;
   let currentJsonlPath: string | null = null;
-  // The codex this watcher knew has ended, and no settled answer reported it yet (S5b2-2d).
-  let endUnreported = false;
+  // The caller shows a codex that runs: the last answer given, or the caller's own state at the start. A detection that
+  // settles that no codex runs is then the end, whatever came between: a hook never takes the end away
+  // (later_watch_end_report).
+  let showsRunning = options?.baseline?.status === 'running';
+  // A hook named the session of the codex that runs. Its arguments name only the session it started with, so no
+  // detection replaces the hook's session until the watch sees that codex end (a resume, then /new).
+  let hookNamed = false;
+  // Hooks in the order they came: a detection that started before one gives only its process (#197 r2 (4)).
+  let hooks = 0;
   // The last answer, while it names a session whose rollout could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
   // A lookup of this watch runs: no poll starts another, so a store that hangs holds one at a time (#197 r2 (1)).
@@ -351,7 +358,7 @@ export const watchSessionsDir = (
 
   const rememberInfo = (info: ISessionInfo) => {
     if (info.pid) currentPid = info.pid;
-    if (info.status !== 'unknown') endUnreported = false;
+    if (info.status !== 'running' && info.status !== 'unknown') hookNamed = false;
     currentSessionId = info.sessionId;
     currentJsonlPath = info.jsonlPath;
     unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
@@ -360,10 +367,31 @@ export const watchSessionsDir = (
   const hasNewSessionInfo = (info: ISessionInfo): boolean =>
     info.sessionId !== currentSessionId || info.jsonlPath !== currentJsonlPath;
 
+  const report = (info: ISessionInfo) => {
+    // An unknown answer changes nothing that the caller shows.
+    if (info.status !== 'unknown') showsRunning = info.status === 'running';
+    onChange(info);
+  };
+
+  /** No codex runs, and the answer says so: not an answer that could not be read. */
+  const settlesNone = (info: ISessionInfo): boolean => info.status !== 'running' && info.status !== 'unknown';
+
+  /**
+   * A detection that a hook came after, or that finds the codex whose session a hook named: only its process is news.
+   * True when it took the detection so.
+   */
+  const keepsHookSession = (info: ISessionInfo, hooksBefore: number): boolean => {
+    if (hooksBefore === hooks && !(hookNamed && info.status === 'running')) return false;
+    if (info.status === 'running' && info.pid) currentPid = info.pid;
+    return true;
+  };
+
   const handleSessionInfo = (tmuxSession: string, info: ISessionInfo) => {
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
+    hooks += 1;
     rememberInfo(info);
-    onChange(info);
+    if (info.sessionId) hookNamed = true;
+    report(info);
   };
 
   if (watchedSession) {
@@ -373,12 +401,13 @@ export const watchSessionsDir = (
   /** The session of the codex that runs: its first detection, its unread rollout again, or a session it had not yet. */
   const look = async () => {
     const unread = unreadInfo;
+    const hooksBefore = hooks;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
-      if (stopped) return;
-      const settlesEnd = endUnreported && info.status !== 'unknown';
+      if (stopped || keepsHookSession(info, hooksBefore)) return;
+      const settlesEnd = showsRunning && settlesNone(info);
       rememberInfo(info);
-      if (info.sessionId || info.jsonlPath || settlesEnd) onChange(info);
+      if (info.sessionId || info.jsonlPath || settlesEnd) report(info);
     } else if (unread?.sessionId) {
       const meta = await findCodexSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
@@ -386,12 +415,12 @@ export const watchSessionsDir = (
       const info: ISessionInfo = { ...unread, jsonlPath: meta?.jsonlPath ?? null, startedAt: meta?.startedAt ?? null, cwd: meta?.cwd ?? unread.cwd };
       delete info.unread;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (stopped || !hasNewSessionInfo(info)) return;
+      if (stopped || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     }
   };
 
@@ -402,14 +431,15 @@ export const watchSessionsDir = (
       const state = await processState(currentPid);
       if (stopped || state === 'unknown') return;
       if (state === 'gone') {
+        // The codex whose session a hook named has ended.
         currentPid = null;
-        endUnreported = true;
+        hookNamed = false;
+        const hooksBefore = hooks;
         const info = await detectActiveSession(panePid);
-        if (stopped) return;
-        // A later poll or a hook reported the end, or the next session, while this detection ran.
-        if (!endUnreported && !info.sessionId && !info.jsonlPath) return;
+        // A hook came meanwhile, or a later poll reported the end.
+        if (stopped || keepsHookSession(info, hooksBefore) || (settlesNone(info) && !showsRunning)) return;
         rememberInfo(info);
-        onChange(info);
+        report(info);
         return;
       }
     }
@@ -426,9 +456,9 @@ export const watchSessionsDir = (
 
   if (!options?.skipInitial) {
     detectActiveSession(panePid).then((info) => {
-      if (stopped) return;
+      if (stopped || keepsHookSession(info, 0)) return;
       rememberInfo(info);
-      onChange(info);
+      report(info);
     });
   }
 
