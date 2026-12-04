@@ -22,7 +22,8 @@ const SITES: Record<string, string> = {
   'src/lib/mission-control-runtime.ts discoverMissionControlWorkspaces': 'activity, confidence and each agent\'s liveness are unknown',
 };
 
-const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux', inner: new Set(['default']) };
+// './tmux': a module beside tmux.ts imports it by path (terminal-server.ts).
+const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux' || specifier === './tmux', inner: new Set(['default']) };
 
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

@@ -35,6 +35,7 @@ const refusedWatch = (): IAgentWatch => {
 
 export const REFUSING_AGENT_SIDE: IAgentSide = {
   kind: 'none',
+  isLive: () => false,
   exec: rejects,
   signal: rejects,
   process: throws,

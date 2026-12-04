@@ -36,7 +36,8 @@ const PLAIN_READERS: Record<string, { uses: number; onFalse: string }> = {
   'src/pages/api/tmux/send-input.ts': { uses: 1, onFalse: '404' },
 };
 
-const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux', inner: new Set(['default']) };
+// './tmux': a module beside tmux.ts imports it by path (terminal-server.ts).
+const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux' || specifier === './tmux', inner: new Set(['default']) };
 
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
