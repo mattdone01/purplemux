@@ -4,7 +4,7 @@ import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_F
 import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
 import { fileCalls, fileResultOf } from '@/lib/agent-side/file-wire';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
-import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
+import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 
 // A runner that lies (S5c; design §R3-5): the server treats every byte from the runner as data, checks every frame,
@@ -70,6 +70,57 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
     expect(dropReason(logs)).toBe(reason);
     expect(socket.destroyed).toBe(true);
+  });
+
+  it('a code this server does not know rejects the call with a generic error carrying it; the connection stays (later_wire_code_skew)', async () => {
+    const { socket, connection, logs } = connect();
+    const exec = execOne(connection, 1_000);
+    const file = connection.file(fileCalls.stat('/home/agent/a'));
+    socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'newer', code: 'agent-new-code', killed: false } });
+    socket.feed({ t: 'res', id: 2, ok: false, err: { message: 'newer file', code: 'agent-new-file-code' } });
+    await expect(exec).rejects.toMatchObject({ message: 'newer', code: AGENT_UNKNOWN_CODE, runnerCode: 'agent-new-code' });
+    await expect(file).rejects.toMatchObject({ message: 'newer file', code: AGENT_UNKNOWN_CODE, runnerCode: 'agent-new-file-code' });
+    expect(dropReason(logs)).toBeUndefined();
+    expect(socket.destroyed).toBe(false);
+    expect(connection.isOpen).toBe(true);
+    const next = execOne(connection, 1_000);
+    socket.feed({ t: 'res', id: 3, ok: true });
+    await expect(next).resolves.toBeDefined();
+  });
+
+  it('the first unknown code of a connection logs one line naming the runner\'s code; a later one and a known code log none', async () => {
+    const skew = (logs: TLogLine[]) => logs.filter(([e]) => e === 'runner-unknown-code');
+    const { socket, connection, logs } = connect();
+    const known = execOne(connection, 1_000);
+    socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'gone', code: 'ENOENT' } });
+    await expect(known).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(skew(logs)).toEqual([]);
+    const first = execOne(connection, 1_000);
+    const second = execOne(connection, 1_000);
+    const child = connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    child.onError(() => {});
+    socket.feed({ t: 'res', id: 2, ok: false, err: { message: 'newer', code: 'agent-new-code' } });
+    socket.feed({ t: 'res', id: 3, ok: false, err: { message: 'newer', code: 'agent-other-code' } });
+    socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'agent-third-code' } });
+    await expect(first).rejects.toMatchObject({ runnerCode: 'agent-new-code' });
+    await expect(second).rejects.toMatchObject({ runnerCode: 'agent-other-code' });
+    expect(skew(logs)).toEqual([['runner-unknown-code', { pid: 4242, runnerCode: 'agent-new-code' }]]);
+
+    // One line per connection: a new connection logs its own first unknown code.
+    const other = connect();
+    const call = execOne(other.connection, 1_000);
+    other.socket.feed({ t: 'perr', s: 9, err: { message: 'm', code: 'agent-x' } });
+    expect(skew(other.logs)).toEqual([]);
+    expect(dropReason(other.logs)).toBe('stream 9 is not open');
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    // A process error frame counts too.
+    const fresh = connect();
+    const proc = fresh.connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    proc.onError(() => {});
+    fresh.socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    fresh.socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'agent-third-code' } });
+    expect(skew(fresh.logs)).toEqual([['runner-unknown-code', { pid: 4242, runnerCode: 'agent-third-code' }]]);
   });
 
   it('output past the maxBuffer the server asked for', async () => {
@@ -298,6 +349,18 @@ describe('a fake runner on a stream: every lie drops the connection, and the str
     expect(child.pid).toBe(4242);
     expect(seen).toEqual([['out', 'o'], ['err', 'e'], ['error', 'EPIPE'], ['exit', null, 'SIGTERM']]);
     expect(connection.openStreams).toBe(0);
+  });
+
+  it('a process error with a code this server does not know carries it as runnerCode; the stream and connection stay', () => {
+    const { socket, connection, logs } = connect();
+    const child = connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    const seen: unknown[] = [];
+    child.onError((e) => seen.push([(e as NodeJS.ErrnoException).code, (e as { runnerCode?: string }).runnerCode]));
+    socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'agent-new-code' } });
+    expect(seen).toEqual([[AGENT_UNKNOWN_CODE, 'agent-new-code']]);
+    expect(dropReason(logs)).toBeUndefined();
+    expect(connection.openStreams).toBe(1);
   });
 
   it('the runner goes: a terminal exits with -1, a process gets ERUNNERLOST, then its exit', () => {

@@ -155,6 +155,13 @@ export const AGENT_LIST_MAX_ENTRIES = 131_072;
 export const AGENT_LIST_TOO_LARGE = 'agent-list-too-large';
 
 /**
+ * The `code` of a runner's error whose own code this server does not know: a newer runner on the same PROTOCOL_VERSION
+ * may send a code added after this server was built. The error carries the runner's code as `runnerCode`; a caller that
+ * compares `code` sees a failure of no known kind, never a code it would read as a different one.
+ */
+export const AGENT_UNKNOWN_CODE = 'agent-unknown-code';
+
+/**
  * Where `createConfined` may make its file (the S10 rules, as plain data a runner can apply): the OPENED file's real path
  * must be strictly inside the real path of one of `roots`, and in none of `denied` (each by its name and its real path)
  * unless it is strictly inside `exempt`, a folder that a denied folder holds.
