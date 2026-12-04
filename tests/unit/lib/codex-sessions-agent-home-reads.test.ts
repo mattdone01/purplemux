@@ -515,6 +515,32 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
       watcher.stop();
     });
 
+    it('names the arguments\' session for a codex that already runs at the poll that finds the hook\'s codex gone', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      vi.advanceTimersToNextTimer();
+      await settle();
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual([NEW, OLD]));
+      watcher.stop();
+    });
+
+    it('names the arguments\' session again after an end that the watch saw with no process of its own', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      proc.children = [];
+      await poll(() => expect(seen).toEqual([NEW, 'not-running']));
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual([NEW, 'not-running', OLD]));
+      watcher.stop();
+    });
+
     it('names the arguments\' session again for the next codex, once the hook\'s codex has ended', async () => {
       const { watchSessionsDir } = await resumed();
       const seen: (string | null)[] = [];

@@ -452,6 +452,27 @@ describe('the grok session watch', () => {
     watcher.stop();
   });
 
+  it('reports no end of a grok that it never named to the caller: the saved session of a stopped tab stays', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    runGrok('grok');
+    const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+    const { readChildPids } = await import('@/lib/process-utils');
+    const onChange = vi.fn();
+    const baseline = { status: 'not-running' as const, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    const watcher = watchSessions(PANE, onChange, { skipInitial: true, tmuxSession: 'pt-x', baseline });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(readChildPids).toHaveBeenCalled());
+    await settle();
+    proc.state = 'gone';
+    proc.children.set(PANE, []);
+    vi.mocked(readChildPids).mockClear();
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(readChildPids).toHaveBeenCalled());
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
   it('the end of the session that the caller shows is reported, though the watch never saw that grok', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const { watchSessions } = await import('@/lib/providers/grok/session-detection');
@@ -482,6 +503,32 @@ describe('the grok session watch', () => {
       await emitHook(NEXT, '/srv/next/updates.jsonl');
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
       expect(seen).toEqual([NEXT]);
+      watcher.stop();
+    });
+
+    it("names the arguments' session for a grok that already runs at the poll that finds the hook's grok gone", async () => {
+      const { watcher, seen } = await resumed();
+      const { processState } = await import('@/lib/process-utils');
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      vi.advanceTimersToNextTimer();
+      await settle();
+      vi.mocked(processState).mockResolvedValueOnce('gone');
+      proc.children.set(PANE, [GROK + 1]);
+      proc.args.set(GROK + 1, `grok --resume ${SESSION}`);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual([NEXT, SESSION]));
+      watcher.stop();
+    });
+
+    it("names the arguments' session again after an end that the watch saw with no process of its own", async () => {
+      const { watcher, seen } = await resumed();
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      proc.children.set(PANE, []);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual([NEXT, 'not-running']));
+      runGrok(`grok --resume ${SESSION}`);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual([NEXT, 'not-running', SESSION]));
       watcher.stop();
     });
 

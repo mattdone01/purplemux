@@ -292,8 +292,8 @@ export const watchSessions = (
         asked += 1;
         const ask = asked;
         const info = await detect();
-        // A hook or a later poll answered meanwhile, or a later poll reported the end.
-        if (stopped || ask < answered || keepsHookSession(info) || (settlesNone(info) && !showsRunning)) return;
+        // A hook or a later poll answered meanwhile; or the caller was never told that this grok runs.
+        if (stopped || ask < answered || (settlesNone(info) && !showsRunning)) return;
         rememberInfo(info, ask);
         report(info);
         return;
@@ -315,7 +315,7 @@ export const watchSessions = (
     asked += 1;
     const ask = asked;
     detect().then((info) => {
-      if (stopped || ask < answered || keepsHookSession(info)) return;
+      if (stopped || ask < answered) return;
       rememberInfo(info, ask);
       report(info);
     });
