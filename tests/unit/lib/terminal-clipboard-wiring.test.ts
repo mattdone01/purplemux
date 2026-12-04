@@ -340,6 +340,16 @@ describe('structure: the clipboard paths stay in the named helpers', () => {
     expect(hook.match(/attachTerminalClipboard\(/g)).toHaveLength(1);
   });
 
+  it('the copy-refused notice writes nothing; use-terminal.ts hands it toast.error and COPY_TOAST_ID', () => {
+    const notice = read('src/lib/terminal-copy-refused.ts');
+    expect(notice).not.toMatch(RAW_WRITE);
+    expect(notice).not.toMatch(/copyToClipboard|copyPendingText/);
+    expect(notice).toMatch(/notice\.t\('copySelectionMismatch'\)/);
+    expect(read('src/hooks/use-terminal.ts')).toMatch(
+      /onCopyRefused: \(check\) =>\s+notifyCopyRefused\(check, \{\s+t: \(key\) => callbacksRef\.current\.t\(key\),\s+toastError: \(message, options\) => toast\.error\(message, options\),\s+toastId: COPY_TOAST_ID,/,
+    );
+  });
+
   it('the program clipboard dialog writes only through copyToClipboard, after the store confirms', () => {
     const dialog = read('src/components/features/workspace/program-clipboard-dialog.tsx');
     expect(dialog).not.toMatch(RAW_WRITE);
