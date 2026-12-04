@@ -11,7 +11,9 @@ import {
 } from '@/lib/claude-launch';
 import {
   dropPendingRestart,
+  expirePendingRestart,
   forgetPendingRestart,
+  forgetPendingRestartOfSession,
   PENDING_RESTART_LIMIT_MS,
   putBackPendingRestart,
   takePendingRestart,
@@ -86,6 +88,27 @@ describe('the waiting claude commands', () => {
     waitForShell(pendingIn(A));
     expect(takePendingRestart({ ...A, title: SHELL }, NOW + PENDING_RESTART_LIMIT_MS + 1)?.expired).toBe(true);
     expect(inShell(A)).toBeNull();
+  });
+
+  it('an agent session that started in the tab expires the command at once, in that tab only; a newer command is good', () => {
+    waitForShell(pendingIn(A));
+    waitForShell(pendingIn(B));
+    expirePendingRestart('tab-a');
+    expirePendingRestart('tab-unknown');
+    expect(inShell(A)).toEqual({ pending: pendingIn(A), expired: true });
+    expect(inShell(B)?.expired).toBe(false);
+    waitForShell(pendingIn(A));
+    expirePendingRestart('tab-a');
+    waitForShell(pendingIn(A, { command: 'claude newer' }));
+    expect(inShell(A)?.expired).toBe(false);
+  });
+
+  it('a restart of one session drops the command of that session only', () => {
+    waitForShell(pendingIn(A));
+    waitForShell(pendingIn(B));
+    forgetPendingRestartOfSession('pt-a');
+    expect(inShell(A)).toBeNull();
+    expect(inShell(B)?.pending).toEqual(pendingIn(B));
   });
 
   it('a drop or a put-back leaves a newer command of the same tab; a put-back keeps its age', () => {
@@ -222,6 +245,18 @@ describe('relaunchWaitingClaude', () => {
     expect(panel.log).toEqual(['not started tab-a']);
   });
 
+  it('a late session start of the old claude: the command is not typed, and Retry starts the same session', async () => {
+    const { log, state, actions } = makePanel();
+    const pending = pendingIn(A, { resumeSessionId: 'S1' });
+    waitForShell(pending);
+    expirePendingRestart('tab-a');
+    state.title = SHELL;
+    await relaunchWaitingClaude(actions, { record: false });
+    expect(log).toEqual(['not started tab-a']);
+    await retryClaude(pending, actions);
+    expect(log.slice(1)).toEqual(['installed', 'build tab-a S1', 'type tab-a "claude S1\\r"', 'starting tab-a']);
+  });
+
   it('says so when the launch was not recorded', async () => {
     const panel = makePanel();
     Object.assign(panel.state, { title: SHELL, recorded: false });
@@ -316,6 +351,20 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     const title = between(source, 'onTitleChange: (title) => {', 'fetch(');
     expect(title.indexOf('relaunchClaudeRef.current({ record: false })')).toBeGreaterThan(title.indexOf('lastTitleRef.current = title;'));
     expect(source).toContain('void relaunchWaitingClaude(claudeActions, { record: true });\n  }, [agentProcess, claudeActions, status]);');
+  });
+
+  it('a claude that did not start again shows the session list of its own tab, and the message', () => {
+    const body = between(source, 'showNotStarted: (pending) => {', 'recordLaunch:');
+    expect(body.indexOf("useTabStore.getState().setSessionView(pending.tabId, 'session-list');")).toBeGreaterThanOrEqual(0);
+    expect(body).toMatch(/toast\.error\(tt?\('claudeNotStartedAgain'\)/);
+  });
+
+  it('a browser tab leaves no session connected, so the tab before it connects again and its waiting command is typed', () => {
+    const effect = between(source, "if (tab.panelType === 'web-browser') {", 'connect(tab.sessionName');
+    const browser = between(effect, "if (tab.panelType === 'web-browser') {", 'return;');
+    expect(browser).toContain('connectedSessionRef.current = null;');
+    expect(browser).toContain("lastTitleRef.current = '';");
+    expect(effect.indexOf('reset()')).toBeGreaterThan(effect.indexOf('if (connectedSessionRef.current === tab.sessionName) return;'));
   });
 
   it('a panel that is gone shows no session', () => {

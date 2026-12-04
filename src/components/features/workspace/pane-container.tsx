@@ -622,16 +622,19 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     const tab = tabs.find((t) => t.id === activeTabId);
     if (!tab) return;
     if (tab.panelType === 'web-browser') {
+      // The tab that the pane showed connects again when it comes back: its title comes again, and a claude command that
+      // waits for its shell is typed (#195 r2 (2)). The terminal stays hidden until then.
+      if (connectedSessionRef.current !== null) setSessionSwitching(true);
+      connectedSessionRef.current = null;
       lastTitleRef.current = '';
       return;
     }
     if (connectedSessionRef.current === tab.sessionName) return;
 
-    if (connectedSessionRef.current !== null) {
-      setSessionSwitching(true);
-      reset();
-      lastTitleRef.current = '';
-    }
+    if (connectedSessionRef.current !== null) setSessionSwitching(true);
+    // Always: after a browser tab the terminal still holds the text of the tab before it.
+    reset();
+    lastTitleRef.current = '';
 
     const tabStore = useTabStore.getState();
     const existingTabState = tabStore.tabs[activeTabId];

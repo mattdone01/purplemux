@@ -17,26 +17,40 @@ export const PENDING_RESTART_LIMIT_MS = 60_000;
  * The waiting commands, one per tab (#188 r3 (4)), for every panel of the page (#195 r1 (3)). A phone mounts a new panel
  * for each tab, and a desktop for each workspace: a list inside a panel was lost there, and its claude never came back.
  */
-const waiting = new Map<string, IPendingAgentRestart>();
+const waiting = new Map<string, { pending: IPendingAgentRestart; overtaken: boolean }>();
 
 /** Call it only after the quit was really sent. A newer command replaces the tab's older one. */
 export const waitForShell = (pending: IPendingAgentRestart): void => {
-  waiting.set(pending.tabId, pending);
+  waiting.set(pending.tabId, { pending, overtaken: false });
 };
 
 /** Puts a taken command back, its age unchanged, unless a newer one waits for the tab. */
 export const putBackPendingRestart = (pending: IPendingAgentRestart): void => {
-  if (!waiting.has(pending.tabId)) waiting.set(pending.tabId, pending);
+  if (!waiting.has(pending.tabId)) waitForShell(pending);
 };
 
 /** Drops this waiting command, if it still waits; a newer one of the same tab stays. */
 export const dropPendingRestart = (pending: IPendingAgentRestart): void => {
-  if (waiting.get(pending.tabId) === pending) waiting.delete(pending.tabId);
+  if (waiting.get(pending.tabId)?.pending === pending) waiting.delete(pending.tabId);
 };
 
-/** The tab closed, restarted, or runs a new agent: no command waits for its shell any more. */
+/** The tab closed, or its restart was accepted, or a newer command was typed: no command waits for its shell any more. */
 export const forgetPendingRestart = (tabId: string): void => {
   waiting.delete(tabId);
+};
+
+/** The terminal of the session closed because its tab restarts: the new pane gets its own launch (#195 r2 (1)). */
+export const forgetPendingRestartOfSession = (sessionName: string): void => {
+  for (const [tabId, { pending }] of waiting) if (pending.sessionName === sessionName) waiting.delete(tabId);
+};
+
+/**
+ * An agent session started in the tab. It is a new agent, or a late event of the one that was told to quit, so the
+ * command is kept but counts as expired: it is never typed, and the person gets the message and Retry (#195 r2 (3)).
+ */
+export const expirePendingRestart = (tabId: string): void => {
+  const entry = waiting.get(tabId);
+  if (entry) entry.overtaken = true;
 };
 
 /**
@@ -47,8 +61,10 @@ export const takePendingRestart = (
   pane: { tabId: string | null; sessionName: string | null; title: string },
   now: number = Date.now(),
 ): { pending: IPendingAgentRestart; expired: boolean } | null => {
-  const pending = pane.tabId === null ? undefined : waiting.get(pane.tabId);
-  if (!pending || pending.sessionName !== pane.sessionName || !isShellProcess(pane.title)) return null;
+  const entry = pane.tabId === null ? undefined : waiting.get(pane.tabId);
+  if (!entry) return null;
+  const { pending, overtaken } = entry;
+  if (pending.sessionName !== pane.sessionName || !isShellProcess(pane.title)) return null;
   waiting.delete(pending.tabId);
-  return { pending, expired: now - pending.sentAt > PENDING_RESTART_LIMIT_MS };
+  return { pending, expired: overtaken || now - pending.sentAt > PENDING_RESTART_LIMIT_MS };
 };

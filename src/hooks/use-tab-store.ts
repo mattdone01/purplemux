@@ -6,7 +6,7 @@ import type { IPermissionRequest } from '@/types/codex-permission';
 import type { ISessionMetaData } from '@/hooks/use-session-meta';
 import { deriveAgentCliState } from '@/lib/agent-state-transition';
 import { providerIdForPanelType } from '@/lib/agent-panel-types';
-import { forgetPendingRestart } from '@/lib/waiting-agent-restarts';
+import { expirePendingRestart, forgetPendingRestart } from '@/lib/waiting-agent-restarts';
 
 export type TSessionView = 'session-list' | 'check' | 'timeline';
 
@@ -124,9 +124,9 @@ const preserveDetectedAgentFields = (
   };
 };
 
-/** A session that began after the tab's last known event is a new agent process: no older command waits for its shell. */
-const forgetRestartOfNewSession = (tabId: string, knownSeq: number | undefined, event: ILastEvent | null | undefined): void => {
-  if (event?.name === 'session-start' && knownSeq !== undefined && event.seq > knownSeq) forgetPendingRestart(tabId);
+/** A session that began after the tab's last known event: a command that waits for the tab's shell is not typed any more. */
+const expireRestartOfNewSession = (tabId: string, knownSeq: number | undefined, event: ILastEvent | null | undefined): void => {
+  if (event?.name === 'session-start' && knownSeq !== undefined && event.seq > knownSeq) expirePendingRestart(tabId);
 };
 
 const useTabStore = create<ITabStore>((set, get) => ({
@@ -299,7 +299,7 @@ const useTabStore = create<ITabStore>((set, get) => ({
 
   // 서버 경로: 초기 sync. 최근 로컬 업데이트된 탭은 로컬 전용 필드만 보존하고 서버 상태는 반영
   syncAllFromServer: (serverTabs) => {
-    for (const [tabId, entry] of Object.entries(serverTabs)) forgetRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, entry.lastEvent);
+    for (const [tabId, entry] of Object.entries(serverTabs)) expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, entry.lastEvent);
     set((state) => {
       const now = Date.now();
       const next: Record<string, ITabState> = {};
@@ -330,7 +330,7 @@ const useTabStore = create<ITabStore>((set, get) => ({
 
   updateFromServer: (tabId, update) => {
     if (update.cliState === null) forgetPendingRestart(tabId);
-    else forgetRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, update.lastEvent);
+    else expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq, update.lastEvent);
     set((state) => {
       if (update.cliState === null) {
         const { [tabId]: _removed, ...rest } = state.tabs;
@@ -364,7 +364,7 @@ const useTabStore = create<ITabStore>((set, get) => ({
   },
 
   applyHookEvent: (tabId, event) => {
-    forgetRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq ?? 0, event);
+    expireRestartOfNewSession(tabId, get().tabs[tabId]?.eventSeq ?? 0, event);
     set((state) => {
       const prev = state.tabs[tabId];
       if (!prev) return state;

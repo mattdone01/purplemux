@@ -4,11 +4,13 @@ import useTabStore from '@/hooks/use-tab-store';
 import type { ILastEvent } from '@/types/status';
 import { forgetPendingRestart, takePendingRestart, waitForShell } from '@/lib/waiting-agent-restarts';
 
-// #195 r1 (2): a claude command that waits for a shell goes when its tab closes or runs a new agent session.
+// #195 r1 (2), r2 (3): a claude command that waits for a shell goes when its tab closes. When an agent session starts in
+// the tab, the command is not typed any more, but it is kept for the message and Retry.
 
 const event = (name: ILastEvent['name'], seq: number): ILastEvent => ({ name, at: 1, seq });
 const update = (over: Record<string, unknown> = {}) => ({ cliState: 'idle' as const, workspaceId: 'ws', ...over });
-const stillWaits = () => takePendingRestart({ tabId: 'tab-a', sessionName: 'pt-a', title: 'bash|~' }) !== null;
+const inShell = () => takePendingRestart({ tabId: 'tab-a', sessionName: 'pt-a', title: 'bash|~' });
+const stillWaits = () => inShell()?.expired === false;
 
 beforeEach(() => {
   forgetPendingRestart('tab-a');
@@ -21,12 +23,18 @@ describe('a waiting claude command and the tab store', () => {
   it.each([
     ['the tab is removed', () => useTabStore.getState().removeTab('tab-a')],
     ['the server says that the tab is gone', () => useTabStore.getState().updateFromServer('tab-a', update({ cliState: null }) as never)],
+  ])('goes when %s', (_name, act) => {
+    act();
+    expect(inShell()).toBeNull();
+  });
+
+  it.each([
     ['a new session starts (event)', () => useTabStore.getState().applyHookEvent('tab-a', event('session-start', 5))],
     ['a new session starts (update)', () => useTabStore.getState().updateFromServer('tab-a', update({ lastEvent: event('session-start', 5), eventSeq: 5 }))],
     ['a new session started (sync)', () => useTabStore.getState().syncAllFromServer({ 'tab-a': update({ lastEvent: event('session-start', 5), eventSeq: 5 }) })],
-  ])('goes when %s', (_name, act) => {
+  ])('is kept, but expired, when %s', (_name, act) => {
     act();
-    expect(stillWaits()).toBe(false);
+    expect(inShell()).toMatchObject({ pending: { command: 'claude' }, expired: true });
   });
 
   it.each([
