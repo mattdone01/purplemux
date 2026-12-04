@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  RUNNER_CLASS_FLOOR,
   RUNNER_POOL_ENV,
   RUNNER_POOL_HEADROOM,
   RUNNER_THREAD_BUDGETS,
   RUNNER_THREADPOOL_SIZE,
+  runnerPoolFloor,
   runnerPoolNeed,
   runnerThreadBudgets,
   runnerThreads,
+  scaleThreadRows,
   startedPoolSize,
 } from '@/lib/agent-side/runner-budgets';
 import { MAX_FINDS, MAX_PROCS } from '@/lib/agent-side/protocol';
@@ -55,22 +58,88 @@ describe('the thread budgets (runnerThreadBudgets)', () => {
   });
 
   it.each([
-    // room = size - 2, each row floor(row * room / 68), at least 1
+    // each class its floor of 1, then the rest past the reserve and the floors, size - 4, split by row - 1 over 66
     [runnerPoolNeed() - 1, { procs: 63, finds: 3 }],
-    [36, { procs: 32, finds: 2 }],
+    [36, { procs: 31, finds: 2 }],
+    [6, { procs: 2, finds: 1 }],
     [4, { procs: 1, finds: 1 }],
     [2, { procs: 1, finds: 1 }],
     [1, { procs: 1, finds: 1 }],
-  ])('a pool of %d scales the rows down in proportion, each at least 1: %j', (size, rows) => {
+  ])('a pool of %d: each class its floor, then the rest in proportion: %j', (size, rows) => {
     expect(runnerThreadBudgets(size)).toEqual(rows);
   });
+});
 
-  it('a scaled pool never gives the classes more than the pool past its headroom, unless each row is at its floor of 1', () => {
-    for (let size = 1; size < runnerPoolNeed(); size += 1) {
-      const rows = runnerThreadBudgets(size);
-      const sum = rows.procs + rows.finds;
-      expect(sum <= Math.max(0, size - RUNNER_POOL_HEADROOM) || (rows.finds === 1 && rows.procs === 1), `size ${size}`).toBe(true);
+// The rule of the floor and the reserve (the #219 review, lead i-4Mt8fRlvQv), at every pool under the need: on this
+// table, and on the joined table of #219 (files, tails) and this PR (procs, finds), whichever merges second.
+const JOINED = { files: 32, tails: 16, procs: RUNNER_THREAD_BUDGETS.procs, finds: RUNNER_THREAD_BUDGETS.finds } as const;
+const sumOf = (rows: Readonly<Record<string, number>>): number => Object.values(rows).reduce((sum, row) => sum + row, 0);
+
+describe.each([
+  ['this table', RUNNER_THREAD_BUDGETS as Readonly<Record<string, number>>],
+  ['the table joined with #219', JOINED as Readonly<Record<string, number>>],
+])('the rule of the floor and the reserve at small pools: %s', (_name, table) => {
+  const need = runnerPoolNeed(table);
+  const floor = runnerPoolFloor(table);
+  const classes = Object.keys(table).length;
+  const sizes = Array.from({ length: need + 2 }, (_, i) => i + 1);
+
+  it('the smallest pool that keeps both is the floors and the reserve', () => {
+    expect(floor).toBe(classes * RUNNER_CLASS_FLOOR + RUNNER_POOL_HEADROOM);
+    expect(RUNNER_CLASS_FLOOR).toBe(1);
+  });
+
+  it('the floor: every class keeps at least its floor at every pool, and never more than its row', () => {
+    for (const size of sizes) {
+      for (const [name, row] of Object.entries(scaleThreadRows(size, table))) {
+        expect(row, `${name} at ${size}`).toBeGreaterThanOrEqual(RUNNER_CLASS_FLOOR);
+        expect(row, `${name} at ${size}`).toBeLessThanOrEqual(table[name]);
+      }
     }
+  });
+
+  it('the reserve: from the floors and the reserve up, the classes never hold the reserve', () => {
+    for (const size of sizes.filter((size) => size >= floor)) {
+      expect(sumOf(scaleThreadRows(size, table)), `pool ${size}`).toBeLessThanOrEqual(size - RUNNER_POOL_HEADROOM);
+    }
+  });
+
+  it('a smaller pool keeps the floors first: each class holds its floor, and the reserve is what is left', () => {
+    for (const size of sizes.filter((size) => size < floor)) {
+      const rows = scaleThreadRows(size, table);
+      expect(Object.values(rows), `pool ${size}`).toEqual(Array(classes).fill(RUNNER_CLASS_FLOOR));
+      expect(Math.max(0, size - sumOf(rows)), `pool ${size}`).toBeLessThan(RUNNER_POOL_HEADROOM);
+    }
+    // a pool with no more threads than classes is held whole by the classes
+    for (const size of sizes.filter((size) => size <= classes)) {
+      expect(sumOf(scaleThreadRows(size, table)), `pool ${size}`).toBeGreaterThanOrEqual(size);
+    }
+  });
+
+  it('no class gets more threads in a smaller pool, and the pool that holds the need gives the table', () => {
+    for (const size of sizes.slice(1)) {
+      const smaller = scaleThreadRows(size - 1, table);
+      for (const [name, row] of Object.entries(scaleThreadRows(size, table))) {
+        expect(smaller[name], `${name} at ${size - 1} and ${size}`).toBeLessThanOrEqual(row);
+      }
+    }
+    expect(scaleThreadRows(need, table)).toEqual(table);
+    expect(scaleThreadRows(need, table)).not.toBe(table);
+  });
+});
+
+describe('the joined table at the pools the #219 review named', () => {
+  it('a pool of 4 (libuv\'s default) is held whole by the four classes, one thread each', () => {
+    expect(scaleThreadRows(4, JOINED)).toEqual({ files: 1, tails: 1, procs: 1, finds: 1 });
+  });
+
+  it('a pool of 6 keeps the reserve: one thread each, never a second for the largest row', () => {
+    expect(scaleThreadRows(6, JOINED)).toEqual({ files: 1, tails: 1, procs: 1, finds: 1 });
+  });
+
+  it('the unit\'s pool of 128 holds the joined need of 118', () => {
+    expect(runnerPoolNeed(JOINED)).toBe(118);
+    expect(scaleThreadRows(RUNNER_THREADPOOL_SIZE, JOINED)).toEqual(JOINED);
   });
 });
 
