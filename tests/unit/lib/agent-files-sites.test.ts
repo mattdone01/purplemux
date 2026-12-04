@@ -159,6 +159,8 @@ const TRANSCRIPT_READERS = [
   'src/pages/api/timeline/history.ts',
   // S5b2-2d
   'src/lib/stats/facets-parser.ts',
+  'src/lib/claude-usage-poller.ts',
+  'src/pages/api/status/statusline.ts',
   'src/lib/aws-sso-cache.ts',
 ];
 
@@ -268,6 +270,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/pulse-fs.ts': [2, '/proc/mounts and the pulse reads, server-only (the S5b2-2 brief)'],
   'src/lib/push-subscriptions.ts': [1, 'its JSON under .purplemux'],
   'src/lib/quick-prompts-store.ts': [2, 'its JSON under .purplemux'],
+  'src/lib/rate-limits-cache.ts': [1, 'rate-limits.json, the server\'s rate-limit cache (S5b2-2d: it moved to the server home)'],
   'src/lib/remote-transcript.ts': [1, 'a remote transcript\'s sidecar, the server\'s copy'],
   'src/lib/service-token.ts': [1, 'the service tokens file'],
   'src/lib/session-history.ts': [1, 'session-history.json'],
@@ -318,14 +321,8 @@ const AGENT_HOME_PART = 'S5b2-2d';
  * one fails, as a stale entry does. The list must be empty before service-user mode.
  */
 const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, part: typeof AGENT_HOME_PART]> = {
-  'src/lib/claude-usage-poller.ts': [1, '~/.claude/.credentials.json', AGENT_HOME_PART],
   'src/lib/providers/claude/session-detection.ts': [6, '~/.claude/sessions/*.json (the pid files)', AGENT_HOME_PART],
   'src/lib/session-resolver.ts': [4, 'the stat and listing of transcript folders under the agent home', AGENT_HOME_PART],
-  'src/pages/api/status/statusline.ts': [1, '~/.claude/settings.json and a project\'s .claude settings', AGENT_HOME_PART],
-  // Found by the whole-read accounting beside the seven the review named:
-  'src/lib/rate-limits-cache.ts': [1, '~/.purplemux/rate-limits.json (statusline-script.ts: agentHome)', AGENT_HOME_PART],
-  'src/lib/rate-limits-watcher.ts': [1, '~/.purplemux/rate-limits.json, on each change', AGENT_HOME_PART],
-  'src/lib/server-port.ts': [1, '~/.purplemux/port under the agent home', AGENT_HOME_PART],
   // Found by the agent-home namers check (facts and folders, no bytes):
   'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
   'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
@@ -349,7 +346,6 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
   'src/lib/providers/codex/index.ts': [1, 'it reads workspaces/<ws>/codex-prompt.md; the agent home only through agentSide()'],
   'src/lib/spend/spend-index.ts': [1, 'it reads stats/ (its index); transcripts through their source'],
   'src/lib/curator-service.ts': [1, 'it reads curator/eval/ (the server\'s); transcripts through curator-sources'],
-  'src/lib/tab-orphans-service.ts': [1, 'it reads workspaces/<ws>/layout.json'],
   'src/lib/tab-token.ts': [1, 'it reads tab-tokens.json under the server home'],
   'src/lib/tmux.ts': [3, 'it reads the app\'s own tmux.conf and bin/ files'],
   'src/pages/api/stats/uptime.ts': [1, 'it reads its stats/ cache; transcripts through the stats parsers'],
@@ -380,7 +376,7 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
  */
 const AGENT_HOME_FLOOR = [
   'agentHome', 'listClaudeProjectsDirs', 'listWorkspaceClaudeHomes', 'listWorkspaceClaudeHomesOrFail', 'listWorkspaceGrokHomes',
-  'workspaceHomeDir', 'agentWorkspaceDir', 'RATE_LIMITS_FILE', 'STATUSLINE_SCRIPT_PATH', 'CODEX_SESSIONS_DIR', 'GROK_HOME',
+  'workspaceHomeDir', 'agentWorkspaceDir', 'STATUSLINE_SCRIPT_PATH', 'CODEX_SESSIONS_DIR', 'GROK_HOME',
   'GROK_AUTH_PATH', 'GROK_BIN_DIR', 'GROK_HOOK_SCRIPT_PATH', 'HOOK_SPOOL_DIR', 'localTabEnvDir', 'awsConfigFile',
   'evaluatorEvidenceRoot', 'workspacesRoot', 'headlessChromePath',
 ];
@@ -699,7 +695,7 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     expect(named("import { agentHome as h } from '../homes'; h();")).toBe(true);
     expect(named("import { serverHome } from '@/lib/homes'; serverHome();")).toBe(false);
     expect(named("import { listClaudeProjectsDirs } from '@/lib/workspace-home'; listClaudeProjectsDirs();")).toBe(true);
-    expect(named("import { RATE_LIMITS_FILE as f } from './statusline-script'; read(f);")).toBe(true);
+    expect(named("import { STATUSLINE_SCRIPT_PATH as f } from './statusline-script'; read(f);")).toBe(true);
   });
 });
 

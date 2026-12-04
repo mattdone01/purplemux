@@ -161,7 +161,7 @@ describe('purplemux deploy — the installed CLI against the real deploy routes 
     expect((await cli(['deploy', 'withdraw', a.id], holderC)).code).toBe(3);
   });
 
-  it('withdraw --no-restart tells each tab whose notice was delivered, once, with the verdict; status shows the end', async () => {
+  it('withdraw --no-restart tells each tab whose notice was delivered or may show, once, with the verdict; status shows the end', async () => {
     const a = JSON.parse((await cli(['deploy', 'announce', '--in', '5', '--reason', 'r', '--json'], admin)).stdout);
     const { mutateInbox, deliverInState } = await import('@/lib/inbox-store');
     await mutateInbox((st) => ({ state: deliverInState(st, a.recipients[0].itemId, Date.now()), value: null }));

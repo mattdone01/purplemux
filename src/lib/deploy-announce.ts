@@ -4,7 +4,7 @@ import { nanoid } from 'nanoid';
 import type { ICaller } from '@/lib/caller';
 import { brandCodedError } from '@/lib/coded-error';
 import { createLogger } from '@/lib/logger';
-import type { IEnqueueRequest } from '@/lib/inbox-store';
+import { lineMayShow, type IEnqueueRequest } from '@/lib/inbox-store';
 import type { IDeployRow } from '@/types/coordination';
 import type { IInboxItem } from '@/types/inbox';
 import type { ILease } from '@/types/lease';
@@ -304,13 +304,13 @@ export class DeployAnnouncer {
    * admin token or the deploy lease holder, as for announce.
    *
    * With `noRestart` (later_deploy_withdraw_notice), the deploy ended with no restart: after the withdrawal, every tab
-   * whose notice was delivered gets one closing line, so no tab waits for, or reports, a restart that never was. Withdraw
-   * first, then read the states: a notice recorded delivered by then is told. Known gap (#181 r1 (1), queued as
-   * later_notice_claim): the dispatcher types a notice after its still-waiting check and records the delivery later, so
-   * a withdraw inside that typing window records the notice dropped while the tab shows it, and that tab gets no closing
-   * line. The cost is one missing closing line, never a wrong action. A notice claim before the typing closes it. The end is
-   * recorded once; a second call tells no tab again and answers the first call's count. `told` is in the answer only
-   * on this path, so a caller can tell a server that predates it, which answers without `told`.
+   * whose notice line reached it, or may be on its screen, gets one closing line, so no tab waits for, or reports, a
+   * restart that never was. Withdraw first, then read the items: a notice delivered by then is told, and so is a notice
+   * claimed for its typing (later_notice_claim). The dispatcher claims a notice just before it types it, and the
+   * withdraw leaves a claim in flight to its outcome, so a notice typed while the withdraw lands is told and its closing
+   * line queues behind it. A claimed notice held after its typing (`transport-uncertain`, `stranded-in-composer`) is
+   * told too. The end is recorded once; a second call tells no tab again and answers the first call's count. `told` is in
+   * the answer only on this path, so a caller can tell a server that predates it, which answers without `told`.
    */
   async withdraw(caller: ICaller, id: unknown, rawNoRestart?: unknown): Promise<{ id: string; withdrawn: number; told?: number }> {
     if (!isDeployId(id)) throw new DeployError('deploy-not-found', `no deploy announcement ${String(id)}`);
@@ -325,18 +325,21 @@ export class DeployAnnouncer {
     return { id, withdrawn, told };
   }
 
-  /** Sends the closing line to each recipient whose notice was delivered, once per announcement; the count told. */
+  /** Sends the closing line to each recipient whose notice line may show (`lineMayShow`), once per announcement; the count told. */
   private async tellNoRestart(id: string, end: { verdict: TDeployNoRestartVerdict; detail: string | null }): Promise<number> {
     return this.deps.mutate(async (state) => {
       const at = this.deps.now();
       const found = state.announcements.find((a) => a.id === id);
       if (!found) throw new DeployError('deploy-not-found', `no deploy announcement ${id}`);
       if (found.noRestart) return { state, value: found.noRestart.told };
-      const states = new Map((await this.deps.inboxItems()).map((i) => [i.id, i.state]));
-      const delivered = found.recipients.filter((r) => states.get(r.itemId) === 'delivered');
+      const items = new Map((await this.deps.inboxItems()).map((i) => [i.id, i]));
+      const shown = found.recipients.filter((r) => {
+        const item = items.get(r.itemId);
+        return item !== undefined && lineMayShow(item);
+      });
       // A failed enqueue throws before the end is recorded: a retry tells again, and the inbox's dedupe key keeps a
       // closing line still queued from being queued twice.
-      for (const r of delivered) {
+      for (const r of shown) {
         await this.deps.enqueue({
           kind: 'deploy',
           targetWorkspaceId: r.workspaceId,
@@ -345,7 +348,7 @@ export class DeployAnnouncer {
           fields: { event: 'withdrawn', deployId: id, restartAt: found.restartAt, verdict: end.verdict },
         });
       }
-      const noRestart: IDeployNoRestart = { verdict: end.verdict, detail: end.detail, at, told: delivered.length };
+      const noRestart: IDeployNoRestart = { verdict: end.verdict, detail: end.detail, at, told: shown.length };
       const announcements = state.announcements.map((a) => (a.id === id ? { ...a, noRestart } : a));
       return { state: { announcements }, value: noRestart.told };
     });

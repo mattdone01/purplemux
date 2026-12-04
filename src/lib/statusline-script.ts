@@ -3,7 +3,6 @@ import { agentHome } from '@/lib/homes';
 
 const BASE_DIR = path.join(agentHome(), '.purplemux');
 export const STATUSLINE_SCRIPT_PATH = path.join(BASE_DIR, 'statusline.sh');
-export const RATE_LIMITS_FILE = path.join(BASE_DIR, 'rate-limits.json');
 
 /**
  * Claude runs this with its status JSON on stdin. The token is the tab's own `PMUX_TAB_TOKEN`, sent with the tab's tmux

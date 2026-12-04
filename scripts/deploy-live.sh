@@ -19,8 +19,8 @@
 # (they spool the events that fire while no server answers; ADR-0020) → point `current` at
 # the release, `previous` at the old one → restart → health gate → rollback on
 # failure. An announced deploy that ends with no restart (refused, quiet timeout, interrupted, a failed reload) has the
-# server send each tab whose notice was delivered one closing line with the verdict (`deploy withdraw --no-restart`).
-# The script never types into a tab.
+# server send each tab whose notice was delivered, or may be on its screen, one closing line with the verdict
+# (`deploy withdraw --no-restart`). The script never types into a tab.
 #
 # Credential (token scoping): when deploy.deployer names the calling tab (PMUX_WORKSPACE_ID/PMUX_TAB_ID), every call
 # uses that tab's own PMUX_TAB_TOKEN, and the deploy lease is the tab's. Otherwise the script reads the admin token
@@ -188,8 +188,9 @@ close_announcement() {
 }
 
 # The deploy announced a restart and ends with none (later_deploy_withdraw_notice): the server sends each tab whose
-# notice was delivered one closing line, so no seat waits for, or reports, a restart that never was. The line types the
-# verdict's kind, a server enum; the verdict itself is the detail `deploy status` shows. Runs while the lease is held.
+# notice was delivered, or may be on its screen, one closing line, so no seat waits for, or reports, a restart that never
+# was. The line types the verdict's kind, a server enum; the verdict itself is the detail `deploy status` shows. Runs
+# while the lease is held.
 tell_no_restart() {
   local verdict="$1" kind rc=0
   [[ -n "$CLOSED_ANNOUNCE_ID" ]] || return 0

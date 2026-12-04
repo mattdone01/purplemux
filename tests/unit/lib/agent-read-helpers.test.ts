@@ -158,7 +158,7 @@ describe('agentFileSource', () => {
 });
 
 describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
-  it('every rule it makes passes the grammar a runner checks, with and without an agent user and `home`', () => {
+  it('every rule it makes passes the grammar a runner checks, with and without an agent user, `home`, `link` and `within`', () => {
     // An invented agent user whose home is a temporary folder: the test reads no real passwd entry or home.
     const realReadFileSync = fsSync.readFileSync;
     vi.spyOn(fsSync, 'readFileSync').mockImplementation(((file: fsSync.PathOrFileDescriptor, ...rest: unknown[]) =>
@@ -172,9 +172,9 @@ describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
         process.env.HOME = path.join(dir, 'home');
         expect(agentFileReadRule('/etc/hosts').allowed?.length, user).toBe(user ? 0 : 1);
         for (const file of [path.join(dir, 'home', '.claude', 'history.jsonl'), '/etc/hosts', path.join(dir, 'a b', '.x'), 'rel/x.json']) {
-          for (const home of [false, true]) {
-            const rule = agentFileReadRule(file, { home });
-            expect(readRuleError(rule), `${file} home=${home} user=${user}`).toBeNull();
+          for (const options of [{}, { home: true }, { home: true, link: true }, { link: true, within: dir }]) {
+            const rule = agentFileReadRule(file, options);
+            expect(readRuleError(rule), `${file} ${JSON.stringify(options)} user=${user}`).toBeNull();
             const wire = tailRequestOf(path.resolve(file), { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
             expect(checkServerMessage({ t: 'req', id: 1, ...wire })).toEqual({ t: 'req', id: 1, ...wire });
           }
@@ -186,9 +186,50 @@ describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
     }
   });
 
+  it('a linkHome that is no agent path is refused (S5b2-2d)', () => {
+    expect(readRuleError({ root: '/tmp/r', linkHome: 'home' })).toBe('bad rule linkHome');
+    expect(readRuleError({ root: '/tmp/r', linkHome: '/tmp/h' })).toBeNull();
+  });
+
   it("the root itself is no file: its rule's empty last part is refused (EINVAL), never read", () => {
     expect(readRuleError(agentFileReadRule('/'))).toBe('bad rule rel');
     expect(() => tailRequestOf('/', { offset: 0, maxBytes: 1, rule: agentFileReadRule('/') })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+  });
+});
+
+describe('who reads with a link home (S5b2-2d, #180 r2 (5))', () => {
+  const ROOT = path.resolve(__dirname, '../../..');
+  const sources = async (rel: string): Promise<string[]> => {
+    const out: string[] = [];
+    for (const entry of await fs.readdir(path.join(ROOT, rel), { withFileTypes: true })) {
+      const child = path.join(rel, entry.name);
+      if (entry.isDirectory()) out.push(...await sources(child));
+      else if (/\.(ts|tsx)$/.test(entry.name)) out.push(child);
+    }
+    return out;
+  };
+  /** A call of agentFileSource or agentFileReadRule whose statement names the `link` option. */
+  const LINK_OPTION = /\bagentFile(?:Source|ReadRule)\([^;]*\blink\b/;
+  /** The modules that may name the rule's `linkHome`: the agent side that applies it, and the helper that sets it. */
+  const LINK_HOME_MODULES = [
+    'src/lib/agent-side/local-files.ts', 'src/lib/agent-side/protocol.ts', 'src/lib/agent-side/runner.ts',
+    'src/lib/agent-side/tail-grammar.ts', 'src/lib/agent-side/tail-wire.ts', 'src/lib/agent-side/types.ts',
+    'src/lib/path-validation.ts',
+  ];
+
+  it('only the credentials read and the statusline settings read follow a final link in the home', async () => {
+    const files = await sources('src');
+    const texts = await Promise.all(files.map(async (file) => [file, await fs.readFile(path.join(ROOT, file), 'utf-8')] as const));
+    const callers = texts.filter(([file, text]) => file !== 'src/lib/path-validation.ts' && LINK_OPTION.test(text));
+    expect(callers.map(([file]) => file).sort()).toEqual([
+      'src/lib/claude-usage-poller.ts', 'src/pages/api/status/statusline.ts',
+    ]);
+    expect(texts.filter(([, text]) => /\blinkHome\b/.test(text)).map(([file]) => file).sort()).toEqual(LINK_HOME_MODULES);
+  });
+
+  it('the link option sets linkHome to the agent home, and nothing else does', () => {
+    expect(agentFileReadRule(path.join(os.homedir(), '.claude', 'settings.json'), { home: true }).linkHome).toBeUndefined();
+    expect(agentFileReadRule(path.join(os.homedir(), '.claude', 'settings.json'), { home: true, link: true }).linkHome).toBe(path.resolve(os.homedir()));
   });
 });
 

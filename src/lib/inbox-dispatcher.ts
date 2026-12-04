@@ -4,12 +4,15 @@ import { HELD_SCREEN_REASONS, promptTextOf, type ComposerHoldTracker, type IComp
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
 import {
   awaitsDelivery,
+  claimNoticeInState,
   deferInState,
   deliverInState,
   dropForTabInState,
   dropGoneTargetsInState,
   dueItems,
+  holdClaimedNoticesInState,
   holdInState,
+  isClaimedNotice,
   mutateInbox,
   refuseInState,
   sweepInState,
@@ -230,7 +233,7 @@ export class InboxDispatcher {
           case 'held': return { state: holdInState(state, item.id, attempt.reason, now), value: null };
           case 'dropped': return { state: dropForTabInState(state, item.targetWorkspaceId, item.targetTabId, attempt.reason, now).state, value: null };
           case 'refused': return { state: refuseInState(state, item.id, attempt.reason, now), value: null };
-          // This item only: its owner refused it at paste time.
+          // This item only: its owner refused it at paste time (before its claim: nothing was typed).
           case 'rejected': return { state: withdrawInState(state, item.id, attempt.reason, now), value: null };
           case 'withdrawn': return { state, value: null };
           case 'deferred': return { state: deferInState(state, item.id, attempt.until, attempt.reason, now), value: null };
@@ -314,14 +317,15 @@ export class InboxDispatcher {
   }
 
   /**
-   * The boot pass for messages: an item claimed when the server stopped may already be on the screen, so it is held
-   * `transport-uncertain`, never typed again blind (ADR-0050).
+   * The boot pass for claims: a message (ADR-0050) or a notice (later_notice_claim) claimed when the server stopped may
+   * already be on the screen, so it is held `transport-uncertain`, never typed again blind.
    */
-  async holdClaimedMessages(): Promise<IInboxItem[]> {
+  async holdClaimed(): Promise<IInboxItem[]> {
     const now = this.deps.now();
     return this.deps.mutate((state) => {
-      const result = holdClaimedMessagesInState(state, now);
-      return { state: result.state, value: result.held };
+      const messages = holdClaimedMessagesInState(state, now);
+      const notices = holdClaimedNoticesInState(messages.state, now);
+      return { state: notices.state, value: [...messages.held, ...notices.held] };
     });
   }
 
@@ -449,11 +453,12 @@ export class InboxDispatcher {
             return { outcome: 'deferred', until: now + DIGEST_FIRST_RETRY_MS, reason: `${WINDOW_DEFERRAL}digest-first` };
           }
         }
-        // Its owner may have withdrawn it since this tick picked it (a closed episode).
-        const stillWaiting = await this.deps.mutate((state) => ({
-          state,
-          value: state.items.find((i) => i.id === item.id)?.state === item.state,
-        }));
+        // Its owner may have withdrawn it since this tick picked it (a closed episode). A claimed one is a typing whose
+        // outcome was never recorded (a stop after the claim): it is never typed again (later_notice_claim).
+        const stillWaiting = await this.deps.mutate((state) => {
+          const current = state.items.find((i) => i.id === item.id);
+          return { state, value: current?.state === item.state && !isClaimedNotice(current) };
+        });
         if (!stillWaiting) return { outcome: 'withdrawn' };
         // G2 fault b: the other recipient notes queued for a coordinator are counted in one line, checked first so the
         // head's preflight is the one that holds its lock through the record.
@@ -473,6 +478,13 @@ export class InboxDispatcher {
           rendered = verdict.line;
         }
         const line = covers.length ? renderNoteBacklogLine(countNotes([item, ...covers])) : rendered ?? item.line;
+        // later_notice_claim: claimed for its typing, after the preflight, so no refusal follows the claim. A withdraw from
+        // now on leaves it to the typing's outcome (delivered, or held), and the line is never recorded dropped unseen.
+        const claimed = await this.deps.mutate((state) => {
+          const result = claimNoticeInState(state, item.id, item.state, this.deps.now());
+          return { state: result.state, value: result.claimed };
+        });
+        if (!claimed) return { outcome: 'withdrawn' };
         try {
           await this.deps.deliver(current.sessionName, line);
         } catch (err) {
@@ -710,10 +722,10 @@ export const startInbox = async (options: IStartInboxOptions = {}): Promise<void
     log.warn(`inbox boot pass skipped: ${err instanceof Error ? err.message : err}`);
   }
   try {
-    const held = await dispatcher.holdClaimedMessages();
-    if (held.length) log.info({ held: held.map((i) => i.id) }, 'inbox boot pass: messages claimed before the stop are held');
+    const held = await dispatcher.holdClaimed();
+    if (held.length) log.info({ held: held.map((i) => i.id) }, 'inbox boot pass: items claimed before the stop are held');
   } catch (err) {
-    log.warn(`inbox boot pass for messages skipped: ${err instanceof Error ? err.message : err}`);
+    log.warn(`inbox boot pass for claimed items skipped: ${err instanceof Error ? err.message : err}`);
   }
   if (g.__ptInboxRuntime !== runtime) return;
   let gateOpen = !options.firstTickAfter;

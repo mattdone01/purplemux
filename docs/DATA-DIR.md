@@ -37,7 +37,7 @@ File permissions are `0600` for anything containing a secret (config, tokens, la
 │   ├── evaluator-chrome-mcp # an evaluator tab's chrome-devtools MCP launcher (generated, 0755; ADR-0040)
 │   └── evaluator-mcp-filter.cjs # drops the client's MCP roots for that launcher (generated, 0644; ADR-0040)
 ├── evaluator/               # evaluator screenshots and files, one {tabId}/ per tab, outside every repository (ADR-0040)
-├── rate-limits.json         # latest statusline JSON written by statusline.sh
+├── rate-limits.json         # the server's rate-limit cache, in the server home (statusline route, codex reader, usage poller)
 ├── session-history.json     # completed Claude session log (cross-workspace)
 ├── session-tabs.json        # agent session → tab bindings for spend (ADR-0030; 0600)
 ├── quick-prompts.json       # custom quick prompts + disabled builtins
@@ -209,7 +209,7 @@ the authoritative ACP session-update stream. purplemux reads it and never writes
 
 ### `rate-limits.json`
 
-Claude CLI writes its statusline JSON via stdin → `statusline.sh` → `POST /api/status/statusline` → server persists here. Watched by `rate-limits-watcher.ts` (debounced 500 ms); updates drive the rate-limit UI. Schema: `ts`, `model`, `five_hour`, `seven_day`, `context`, `cost`.
+The server's own rate-limit cache, under the server home (`rate-limits-cache.ts`); no agent reads or writes it. Claude CLI writes its statusline JSON via stdin → `statusline.sh` → `POST /api/status/statusline`, and the server persists the windows here; the codex rate-limit reader and the claude usage poller write here too. `rate-limits-watcher.ts` hears each write in the server process (no file watch), reads the file once at start, and broadcasts once per new `ts`, at most every 500 ms; updates drive the rate-limit UI. Schema: `ts`, then one entry per provider (`claude`, `codex`), each with `ts`, `five_hour`, `seven_day` and, for claude, `scoped`.
 
 ### `session-history.json` — `src/lib/session-history.ts`
 
