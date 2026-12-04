@@ -117,6 +117,18 @@ const announceProgress = (status) => {
 };
 
 /** Whether a roles answer (GET /api/cli/roles?role=deployer) names this tab as the held deployer (token scoping). */
+/**
+ * The FUSE mount points of a `/proc/<pid>/mounts` text (later_restart_hung_mount), each once: the type is `fuse` or starts
+ * with it (`fuse.sshfs`, `fuseblk`). The point is decoded as src/lib/mount-table.ts decodes it: the kernel escapes a space,
+ * a tab, a newline and a backslash as three octal digits.
+ */
+const fuseMounts = (text) => [...new Set(text.split('\n').flatMap((line) => {
+  const [, point, type] = line.split(' ');
+  return point && type && type.startsWith('fuse')
+    ? [point.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)))]
+    : [];
+}))];
+
 const isDeployer = (body, workspaceId, tabId) => {
   const roles = body && Array.isArray(body.roles) ? body.roles : [];
   const held = roles.find((r) => r && r.role === 'deployer' && r.status === 'held');
@@ -187,6 +199,10 @@ const commands = {
       console.log(0);
     }
   },
+  // fuse-mounts MOUNTS_FILE -> each FUSE mount point, ended by a NUL (a point can hold a newline)
+  'fuse-mounts': ([file]) => {
+    for (const point of fuseMounts(fs.readFileSync(file, 'utf-8'))) process.stdout.write(`${point}\0`);
+  },
   // backup SRC DST BETTER_SQLITE3_MODULE
   backup: ([src, dst, modulePath]) => backupSqlite(src, dst, modulePath),
 };
@@ -206,4 +222,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress, isDeployer };
+module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress, isDeployer, fuseMounts };

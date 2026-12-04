@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { parseMounts } from '@/lib/mount-table';
 
 interface ITab {
   tabId: string;
@@ -36,6 +37,7 @@ interface IHelpers {
   waitingTabs: (input: IQuietInput) => IWaiting[];
   pickWorkspaceToken: (tabs: ITab[], tokens: Record<string, string>) => { workspaceId: string; token: string } | null;
   backupSqlite: (src: string, dst: string, modulePath: string) => Promise<void>;
+  fuseMounts: (text: string) => string[];
 }
 
 const requireFromTest = createRequire(import.meta.url);
@@ -243,5 +245,30 @@ describe('deploy-live helpers: SQLite backup', () => {
     expect(copy.prepare('SELECT COUNT(*) AS n FROM t').get()).toEqual({ n: 50 });
     copy.close();
     live.close();
+  });
+});
+
+describe('fuseMounts (later_restart_hung_mount)', () => {
+  // One table with each of the kernel's four escapes (a space, a tab, a newline, a backslash), a mount listed twice, and
+  // types that are and are not FUSE.
+  const TABLE = [
+    '/dev/sda1 / ext4 rw,relatime 0 0',
+    'me@far:/srv /mnt/my\\040far fuse.sshfs rw,nosuid,nodev 0 0',
+    'me@far:/srv /mnt/tab\\011here fuse.sshfs rw 0 0',
+    'me@far:/srv /mnt/new\\012line fuse.sshfs rw 0 0',
+    '/dev/sdb1 /mnt/back\\134slash fuseblk rw 0 0',
+    'me@far:/srv /mnt/my\\040far fuse.sshfs rw 0 0',
+    'tmpfs /tmp tmpfs rw 0 0',
+    '',
+  ].join('\n');
+
+  it('reads a mount table as src/lib/mount-table.ts does: the FUSE points, decoded the same, each once', () => {
+    const fromMountTable = [...new Set(parseMounts(TABLE).filter((m) => m.type.startsWith('fuse')).map((m) => m.point))];
+    expect(helpers.fuseMounts(TABLE)).toEqual(fromMountTable);
+    expect(helpers.fuseMounts(TABLE)).toEqual(['/mnt/my far', '/mnt/tab\there', '/mnt/new\nline', '/mnt/back\\slash']);
+  });
+
+  it('a table with no FUSE mount gives none', () => {
+    expect(helpers.fuseMounts('/dev/sda1 / ext4 rw 0 0\nproc /proc proc rw 0 0\n')).toEqual([]);
   });
 });
