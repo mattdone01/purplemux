@@ -2,7 +2,7 @@ import { EventEmitter } from 'events';
 import type { IncomingMessage } from 'http';
 import type { WebSocket } from 'ws';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, REMOTE_HOST_UNREACHABLE_REASON, RUNNER_UNAVAILABLE_REASON } from '@/lib/terminal-protocol';
+import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, REMOTE_HOST_UNREACHABLE_REASON, TMUX_UNANSWERED_REASON } from '@/lib/terminal-protocol';
 
 // ADR-0022 review r1 B1: a remote attach whose ssh exits is NOT the session's end. 1000 makes the
 // client close the tab, which reaps the live remote work; only tmux on the host saying the session
@@ -157,14 +157,14 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     expect(alive.close).not.toHaveBeenCalledWith(1000, expect.anything());
   });
 
-  it('S5d: a local session with no runner to ask is unknown: 4001 at connect and at a pty exit, never 1011 or 1000', async () => {
+  it('a local session that tmux does not answer for is unknown (through the runner: terminal-runner-presence.test.ts): 4001 at connect and at a pty exit, never 1011 or 1000', async () => {
     fx.presence.mockResolvedValue('unknown');
     const ws = await connect(LOCAL);
-    expect(ws.close).toHaveBeenCalledWith(4001, 'Runner unavailable');
+    expect(ws.close).toHaveBeenCalledWith(4001, 'tmux did not answer');
     expect(fx.spawn).not.toHaveBeenCalled();
     await settle();
     expect(ws.close).toHaveBeenCalledTimes(1);
-    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON);
+    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, TMUX_UNANSWERED_REASON);
     expect(stdoutFrames(ws)).toEqual([]);
 
     fx.presence.mockResolvedValue('present');

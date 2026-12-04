@@ -15,6 +15,7 @@ import { withSendProofGate } from '@/lib/send-proof-gate';
 import { withSessionCreateGate } from '@/lib/session-create-gate';
 import { agentLaunchConfigFromOptions, agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import type { IAgentLaunchOptions, ITab } from '@/types/terminal';
+import { unanswered } from '@/lib/unanswered-side';
 
 const log = createLogger('auto-resume');
 
@@ -272,16 +273,24 @@ const readAndCreate = async (mine: IAutoResumeTarget[]): Promise<IPassRead> => {
   const read: IPassRead = { ready: [], unknown: [], hasNewSession: false, begunAtRead: new Map() };
   for (const target of mine) {
     read.begunAtRead.set(target.tabId, sessionRestartsBegun(target.tmuxSession));
-    const presence = await presenceThenCreate(target);
+    let presence: Awaited<ReturnType<typeof presenceThenCreate>>;
+    try {
+      presence = await presenceThenCreate(target);
+    } catch (err) {
+      // One create that failed or timed out stops no other tab: this one is asked again, as the retry pass does (#202 r1 (1)).
+      log.warn(`auto-resume: the create of ${target.tmuxSession} failed; asked again later: ${err instanceof Error ? err.message : err}`);
+      read.unknown.push(target);
+      continue;
+    }
     if (presence === 'restarting') {
       log.info(`auto-resume skipped: ${target.tmuxSession} is restarting; the restart launches its agent`);
       unknownChain().pending.delete(target.tabId);
       continue;
     }
-    // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
+    // An unknown presence (the agent side or tmux did not answer) is no proof the session is gone: no second session, and no
     // resume keys into a pane this pass cannot see (S5d r1 gate).
     if (presence === 'unknown') {
-      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
+      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (${unanswered()})`);
       read.unknown.push(target);
       continue;
     }
@@ -358,7 +367,7 @@ const runUnknownChain = async (chain: IUnknownChain, deps: IUnknownRetryDeps): P
       const left = [...chain.pending.values()];
       chain.gaveUp.push(...left);
       chain.pending.clear();
-      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} still unknown`);
+      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} not resumed; each was unknown, or its create failed (the lines above say which)`);
     }
   }
 };

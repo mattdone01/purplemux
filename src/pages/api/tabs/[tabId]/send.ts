@@ -7,7 +7,7 @@ import { findTab } from '@/lib/cli-utils';
 import { getStatusManager } from '@/lib/status-manager';
 import { parseSendRequest, performTabSend, resolveTabCliState } from '@/lib/tab-send';
 import { recordOrchestrationSubmission } from '@/lib/orchestration-activity';
-import { hasSessionOrUnreachable, isContentPendingInComposer, sendBracketedPasteText } from '@/lib/tmux';
+import { hasSessionOrUnreachable, isContentPendingInComposer, sendBracketedPasteText, sendRawKeys } from '@/lib/tmux';
 import { RemoteHostError } from '@/lib/remote-host';
 import { remoteHostUnreachableBody } from '@/lib/cli-error';
 import { deliverPrompt, deliverPromptText } from '@/lib/agent-prompt-delivery';
@@ -55,6 +55,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
           if (parsed.request.literalPaste) await sendBracketedPasteText(sessionName, content);
           else await deliverPromptText(sessionName, content);
         },
+        pressEnter: (sessionName) => sendRawKeys(sessionName, 'Enter'),
         isContentPendingInComposer,
       },
       parsed.request,

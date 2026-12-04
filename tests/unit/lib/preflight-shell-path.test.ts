@@ -85,4 +85,24 @@ describe('the login-shell PATH probe', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // #202 r1 (2): an interactive bash ignores the timeout's SIGTERM, prints the whole PATH, then exits 0.
+  it.each(['agent', ''])('takes the PATH of a probe that exited 0 after its timeout (PMUX_AGENT_USER=%j)', async (user) => {
+    vi.stubEnv('PMUX_AGENT_USER', user);
+    side.answer = async () => {
+      throw Object.assign(new Error('Command timed out after 5000 ms'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM', stdout: '/late/bin:/usr/bin\n', exitedZeroAfterTimeout: true });
+    };
+    expect((await probe()).path).toBe('/late/bin:/usr/bin');
+  });
+
+  it.each([
+    ['a timeout that did not exit 0', { stdout: '/partial/bin' }],
+    ['an exit 0 after the timeout with nothing printed', { stdout: '\n', exitedZeroAfterTimeout: true }],
+  ])('falls back on %s', async (_name, over) => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    side.answer = async () => {
+      throw Object.assign(new Error('Command timed out after 5000 ms'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM', ...over });
+    };
+    expect((await probe()).path).toBe(LOGIN_SHELL_BASE_PATH);
+  });
 });

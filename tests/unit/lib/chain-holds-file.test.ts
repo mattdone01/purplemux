@@ -59,6 +59,17 @@ describe('readChainHoldsFile', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
 
+  it('a FIFO refusal that a runner sent (code and message only) reads the same (#204 r1 (4))', async () => {
+    const before = agentSide();
+    const sent = Object.assign(new Error('path refused: not-a-file'), { code: 'path-outside-root' });
+    setAgentSide({ ...before, files: { ...before.files, tail: async () => { throw sent; } } });
+    try {
+      await expect(readChainHoldsFile(file('runner.txt', 'x'))).rejects.toThrow(/^not a regular file$/);
+    } finally {
+      setAgentSide(before);
+    }
+  });
+
   // S5b2-2c: an agent writes the hold list, so the agent side reads it; a read it cannot make is never "no file".
   it('refuses a link in place of the hold list: unreadable, never an absent list', async () => {
     const link = join(dir, 'linked.txt');

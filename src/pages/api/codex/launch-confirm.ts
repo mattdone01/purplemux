@@ -51,7 +51,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return confirmed;
   });
   if (!result.ok) {
-    return res.status(result.state === 'not-found' ? 404 : 409).json({
+    // Unread: nothing changed, and the launcher sends the receipt again (later_codex_unread_proof).
+    const status = result.state === 'not-found' ? 404 : result.state === 'unread' ? 503 : 409;
+    return res.status(status).json({
       error: 'Codex launch confirmation rejected',
       state: result.state,
       reason: result.reason,

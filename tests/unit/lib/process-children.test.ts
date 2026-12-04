@@ -67,7 +67,7 @@ describe.skipIf(!isLinux)('readChildPids on Linux', () => {
     // Answers at once (as a failed spawn), so a regression fails on the assertion, not a timeout.
     const execFile = vi.fn((...args: unknown[]) => {
       const callback = args[args.length - 1];
-      if (typeof callback === 'function') callback(new Error('spawned'), '', '');
+      if (typeof callback === 'function') queueMicrotask(() => callback(new Error('spawned'), '', ''));
       return { stdin: { on: () => {}, end: () => {} } };
     });
     vi.doMock('child_process', async (original) => ({ ...(await original<typeof import('child_process')>()), execFile }));
@@ -111,8 +111,8 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
   const mockNoChildrenFiles = (pgrepOut: string) => {
     const execFile = vi.fn((...args: unknown[]) => {
       const callback = args[args.length - 1];
-      // Node's execFile contract: (error, stdout, stderr), and the call returns the child.
-      if (typeof callback === 'function') callback(null, pgrepOut, '');
+      // Node's execFile contract: the call returns the child, then the callback gets (error, stdout, stderr).
+      if (typeof callback === 'function') queueMicrotask(() => callback(null, pgrepOut, ''));
       return { stdin: { on: () => {}, end: () => {} } };
     });
     vi.doMock('child_process', async (original) => ({ ...(await original<typeof import('child_process')>()), execFile }));
@@ -158,6 +158,18 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
     expect(execFile).toHaveBeenCalled();
     expect(await getProcessCwd(process.pid)).toBeNull();
     expect(await getProcessArgv(process.pid)).toBeNull();
+  });
+
+  it('later_codex_unread_proof: the argv of a process that is gone is empty, never unread; a running one is its argv', async () => {
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const local = (await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE;
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: true, argv: null }) });
+    const { getProcessArgv } = await import('@/lib/process-utils');
+    expect(await getProcessArgv(4242)).toEqual([]);
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: false, argv: ['codex', 'resume'] }) });
+    expect(await getProcessArgv(4242)).toEqual(['codex', 'resume']);
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: false, argv: null }) });
+    expect(await getProcessArgv(4242)).toBeNull();
   });
 
   it('getDescendantPids (tmux) uses pgrep for the frontier', async () => {

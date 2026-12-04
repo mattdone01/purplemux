@@ -203,6 +203,8 @@ export class RunnerConnection {
    * 64 until the runner answers it; a late frame for one is discarded. 64 of them drop the runner.
    */
   private readonly tombstones = new Set<number>();
+  /** For each tombstone: settles the `held` promise its caller got, at its late answer or at the end of the connection. */
+  private readonly tombstoneEnds = new Map<number, () => void>();
   private readonly queue: IQueued[] = [];
   /**
    * The bytes of each write sent and not yet answered (a tombstone's too: the runner still holds them), and their sum,
@@ -533,6 +535,7 @@ export class RunnerConnection {
     if (!pending) return;
     this.pending.delete(id);
     this.tombstones.add(id);
+    error.held = new Promise<void>((resolve) => this.tombstoneEnds.set(id, resolve));
     if (pending.kind === 'unwatch') this.lateUnwatches.set(id, pending.w!);
     pending.reject(error);
     if (this.tombstones.size >= MAX_IN_FLIGHT) this.drop(`${MAX_IN_FLIGHT} requests never answered`);
@@ -626,6 +629,8 @@ export class RunnerConnection {
       // A late frame for a call the server gave up on: discarded. Its answer frees the runner's slot.
       if (message.t === 'res') {
         this.tombstones.delete(message.id);
+        this.tombstoneEnds.get(message.id)?.();
+        this.tombstoneEnds.delete(message.id);
         this.tailsHeld.delete(message.id);
         this.releaseUpload(message.id);
         // A late unwatch answer: the runner holds the watch no more.
@@ -719,6 +724,11 @@ export class RunnerConnection {
     this.watchStates.clear();
     this.lateUnwatches.clear();
     this.tailsHeld.clear();
+    // Every call the runner was still running is over for its callers on this connection. The runner may still hold a
+    // thread for one (a read on a hung mount); a runner that dials again keeps those threads, so a caller's bound on
+    // held calls is per connection (#204 r2).
+    for (const end of this.tombstoneEnds.values()) end();
+    this.tombstoneEnds.clear();
     for (const listener of this.closeListeners) listener();
   }
 }

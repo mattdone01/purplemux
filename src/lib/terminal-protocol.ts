@@ -27,8 +27,11 @@ export const TAB_RESTARTING_REASON = 'Tab restarting';
  * Not 1011: the client reads that as "not found" and restarts the session. The client retries a 4001.
  */
 export const REMOTE_ATTACH_LOST_CODE = 4001;
-/** The reasons of a 4001 before an attach: the presence probe had no runner, or no remote host, to ask. */
+/** The reasons of a 4001 before an attach: the presence probe got no answer from the runner, from tmux on this host, or from the remote host. */
 export const RUNNER_UNAVAILABLE_REASON = 'Runner unavailable';
+export const TMUX_UNANSWERED_REASON = 'tmux did not answer';
+/** The same close when the tmux binary of this host was not found: nothing can answer until it is installed. */
+export const TMUX_MISSING_REASON = 'tmux is not installed';
 export const REMOTE_HOST_UNREACHABLE_REASON = 'Remote host unreachable';
 /** The reasons of a 4001 after an attach: it ended while the session may still run. */
 export const ATTACH_LOST_REASON = 'Attach lost';
