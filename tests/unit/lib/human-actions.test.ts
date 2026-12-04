@@ -133,6 +133,10 @@ describe('human action outcomes', () => {
       expect(outcome.kind !== 'done' && outcome.text).toMatch(/^Not retried: /);
       expect(outcome.kind !== 'done' && outcome.text).not.toContain(reason);
     }
+    // Every cause of inbox-not-held is a retry that was refused; the item may still be held (later_notice_claim).
+    const claimed = 'notice i-1 was claimed for typing; its outcome is recorded within about 2 minutes';
+    expect(actionOutcome(409, { code: 'inbox-not-held', error: claimed }))
+      .toEqual({ kind: 'refused', code: 'inbox-not-held', text: `Not retried: ${claimed}` });
     expect(actionOutcome(409, { code: 'inbox-not-retryable', reason: 'new-thing', error: 'refused' }))
       .toMatchObject({ kind: 'refused', text: 'Not retried: refused' });
   });

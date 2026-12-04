@@ -35,7 +35,7 @@ export interface IDeployNoRestart {
   verdict: TDeployNoRestartVerdict;
   detail: string | null;
   at: number;
-  /** The tabs whose restart notice was delivered: each was sent the closing line. */
+  /** The tabs whose restart notice was delivered, or may be on the screen: each was sent the closing line. */
   told: number;
 }
 

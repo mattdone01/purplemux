@@ -74,6 +74,24 @@ describe('inbox runtime wiring', () => {
     expect(await states(store)).toEqual({ 'tab-a': 'held', 'tab-b': 'queued' });
   });
 
+  it('boot pass: a notice claimed when the server stopped is held transport-uncertain; an unclaimed one still waits (later_notice_claim)', async () => {
+    const store = await seed();
+    await writeLayout(['tab-a', 'tab-b']);
+    const c = await store.enqueueNotice({ kind: 'resume', targetWorkspaceId: 'ws-1', targetTabId: 'tab-b', dedupeKey: 'c', fields: { resumeId: 'r-cccc33' } });
+    const claimedAt = Date.now();
+    expect(await store.mutateInbox((s) => {
+      const { state, claimed } = store.claimNoticeInState(s, c.item.id, 'queued', claimedAt);
+      return { state, value: claimed };
+    })).toBe(true);
+
+    await (await import('@/lib/inbox-dispatcher')).startInbox();
+    const items = (await store.readInboxState()).items;
+    expect(items.find((i) => i.id === c.item.id)).toMatchObject({
+      state: 'held', heldReason: 'transport-uncertain:server-stopped', noticeClaimedAt: claimedAt,
+    });
+    expect(items.find((i) => i.dedupeKey === 'b')).toMatchObject({ state: 'queued', heldReason: null });
+  });
+
   it('drops a closed tab\'s notices on its tab-closed event, and stops listening after stopInbox', async () => {
     const store = await seed();
     await writeLayout(['tab-a', 'tab-b']);

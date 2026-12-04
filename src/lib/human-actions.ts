@@ -86,7 +86,7 @@ const ACTION_REFUSAL_LABEL: Record<string, string> = {
   'note-target-missing': 'No such target',
   'note-cap': 'Too many open notes',
   'inbox-not-found': 'Notice not found',
-  'inbox-not-held': 'Notice no longer held',
+  'inbox-not-held': 'Not retried',
   'lease-not-found': 'Lease not found',
 };
 

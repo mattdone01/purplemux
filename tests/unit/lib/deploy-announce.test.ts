@@ -232,7 +232,7 @@ describe('deploy announcer', () => {
       expect((await svc.status(ADMIN, a.id)).noRestart).toEqual({ verdict: 'refused', detail: 'refused (BACKUP-FAILED)', at: T0, told: 1 });
     });
 
-    it('a notice recorded delivered between the withdraw and the read is told; a dropped or pruned one is not (one typed in the dispatcher\'s window is not: later_notice_claim)', async () => {
+    it('a notice recorded delivered between the withdraw and the read is told; a dropped or pruned one is not (the typing window itself: deploy-notice-claim.test.ts)', async () => {
       const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
       f.inbox.set('i-item2', { id: 'i-item2', state: 'dropped' } as IInboxItem);
       f.inbox.delete('i-item3');
@@ -251,6 +251,18 @@ describe('deploy announcer', () => {
       expect(await racing.withdraw(ADMIN, a.id, { verdict: 'quiet-timeout' })).toEqual({ id: a.id, withdrawn: 0, told: 1 });
       expect(f.sent.slice(3).map((c) => c.targetTabId)).toEqual(['tab-a1']);
       expect(f.store.announcements[0].noRestart).toMatchObject({ verdict: 'quiet-timeout', detail: null, told: 1 });
+    });
+
+    it('tells each tab whose line may show: a notice claimed for its typing, in flight or held and dropped since (later_notice_claim)', async () => {
+      const a = await svc.announce(ADMIN, { inMinutes: 5, reason: 'r' });
+      // tab-a1: in flight (claimed, queued), so the withdraw leaves it. tab-b1: claimed, then held and dropped.
+      // tab-c: never claimed.
+      f.inbox.set('i-item1', { id: 'i-item1', kind: 'deploy', state: 'queued', noticeClaimedAt: T0 } as IInboxItem);
+      f.inbox.set('i-item2', { id: 'i-item2', kind: 'deploy', state: 'dropped', noticeClaimedAt: T0 } as IInboxItem);
+      f.inbox.set('i-item3', { id: 'i-item3', kind: 'deploy', state: 'dropped' } as IInboxItem);
+      const inFlight = new DeployAnnouncer({ ...f.deps(), withdraw: async () => false });
+      expect(await inFlight.withdraw(ADMIN, a.id, { verdict: 'refused' })).toEqual({ id: a.id, withdrawn: 0, told: 2 });
+      expect(f.sent.slice(3).map((c) => c.targetTabId)).toEqual(['tab-a1', 'tab-b1']);
     });
 
     it('tells once: a second no-restart withdraw sends nothing and answers the first count', async () => {
