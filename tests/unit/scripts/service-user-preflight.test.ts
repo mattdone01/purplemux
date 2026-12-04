@@ -818,6 +818,12 @@ describe('PF5: paths that root acts on', () => {
     expect(pf5(typed).details('PF5')).toEqual([
       '  PF5 /home/mdone/pre (ExecStartPre in /etc/systemd/system/service.d/all.conf): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
+    // A type drop-in is listed under its folder's name, not under a unit that it applies to.
+    typed.file('/usr/lib/systemd/system/app.service', '[Service]\nExecStart=/usr/bin/true\n');
+    typed.file('/usr/lib/systemd/system/service.d/open.conf', '[Service]\n', { mode: '0666' });
+    expect(pf5(typed).details('PF5')).toContain(
+      '  PF5 /usr/lib/systemd/system/service.d/open.conf (unit file of service): /usr/lib/systemd/system/service.d/open.conf (0666 0:0) gives the agent write',
+    );
   });
 
   it('judges an instance that only a drop-in folder names, with the files of its template, and refuses an alias\'s drop-ins (#190 r1)', () => {
@@ -1667,6 +1673,10 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       // An empty ExecStart= with nothing after it, and no ExecStart= in the unit's own file: dockerd's defaults.
       ['ExecStart=/usr/bin/dockerd --data-root=/srv/empty', 'ExecStart=', plugin,
         (host) => host.dir('/var/lib/docker/plugins/x').dir('/srv/empty')],
+      // One command line reads a config file that names a root; the other reads one that names none, so it uses the default.
+      ['ExecStart=/usr/bin/dockerd', 'ExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json', plugin,
+        (host) => host.file('/etc/docker/daemon.json', '{"data-root": "/srv/empty"}').file('/etc/docker/alt.json', '{}')
+          .dir('/var/lib/docker/plugins/x').dir('/srv/empty')],
       ['', 'ExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json', json,
         (host) => host.file('/etc/docker/daemon.json', `{"hosts": ["${tcp}"]}`).file('/etc/docker/alt.json', '{}')],
     ];
@@ -1683,6 +1693,15 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     own.file('/etc/docker/daemon.json', `{"hosts": ["${tcp}"]}`);
     own.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json --data-root=/srv/empty\n');
     expect(pf1(own).details('PF1')).toEqual([]);
+    // A variable that the unit's own file sets has no empty default.
+    const set = active(baseHost()).dir('/var/lib/docker/plugins/x').dir('/srv/empty');
+    set.file('/lib/systemd/system/docker.service', '[Service]\nEnvironment=ROOT=/srv/empty\nExecStart=/usr/bin/dockerd --data-root=${ROOT}\n');
+    expect(pf1(set).line('PF1')).toMatch(/^PF1 PASS /);
+    // Two values of a variable give two command lines, and a finding that both give is listed once.
+    const twice = active(baseHost());
+    twice.file('/lib/systemd/system/docker.service', `[Service]\nEnvironment=OPTS=--debug\nExecStart=/usr/bin/dockerd -H ${tcp} $OPTS\n`);
+    twice.file(`${E}/docker.service.d/z.conf`, '[Service]\nEnvironment=OPTS=\n');
+    expect(pf1(twice).details('PF1').filter((line) => line === exec)).toHaveLength(1);
   });
 
   it('drops comment lines before it joins continued lines, as systemd does (#190 r1)', () => {
