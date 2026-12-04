@@ -94,7 +94,7 @@ describe('the claude credentials (claude-usage-poller)', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     expect(await pollClaudeUsageOnce()).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith({ code: 'EACCES' }, 'claude credentials unreadable: no usage poll this round');
+    expect(warn).toHaveBeenCalledWith({ code: 'EACCES' }, 'claude credentials unreadable: no usage poll until they are readable');
     tail.mockRestore();
     vi.spyOn(await sideFiles(), 'tail').mockRejectedValue(Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' }));
     expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'ENOAGENTSIDE' });
@@ -167,6 +167,182 @@ describe('the statusline settings (statusline route)', () => {
     await writeFile(userSettings(), command('user-cmd'));
     await failTail(userSettings(), 'EIO');
     await expect(read()).rejects.toMatchObject({ code: 'EIO' });
+  });
+});
+
+describe('linked settings and credentials (#180 r1: a dotfile manager links them)', () => {
+  const claude = () => path.join(mockHome.value, '.claude');
+  const userSettings = () => path.join(claude(), 'settings.json');
+  const credentials = () => path.join(claude(), '.credentials.json');
+  const project = () => path.join(mockHome.value, 'repo');
+  const projectSettings = (name = 'settings.json') => path.join(project(), '.claude', name);
+  const command = (cmd: string) => JSON.stringify({ statusLine: { type: 'command', command: cmd } });
+  const read = async (projectDir = project()) => {
+    const { readUserStatusLineCommand } = await import('@/pages/api/status/statusline');
+    return readUserStatusLineCommand({ workspace: { project_dir: projectDir } });
+  };
+  const LINK_OUT = /outside the agent home .*Keep the file, or the target of its link, inside the agent home/;
+  const outsideDirs: string[] = [];
+  const outside = async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-link-out-'));
+    outsideDirs.push(dir);
+    return dir;
+  };
+
+  beforeEach(async () => {
+    await fs.mkdir(project(), { recursive: true });
+    workspaces.dirs = [project()];
+  });
+
+  afterEach(async () => {
+    for (const dir of outsideDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('a settings file linked to a file inside the agent home is read', async () => {
+    const target = path.join(mockHome.value, 'dotfiles', 'claude-settings.json');
+    await writeFile(target, command('user-cmd'));
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(target, userSettings());
+    expect(await read()).toBe('user-cmd');
+  });
+
+  it('a settings file linked out of the agent home is refused, with one line that names the cause and the remedy', async () => {
+    const target = path.join(await outside(), 'settings.json');
+    await writeFile(target, command('foreign-cmd'));
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(target, userSettings());
+    await expect(read()).rejects.toMatchObject({ name: 'StatusLineSettingsUnreadableError', file: userSettings(), code: 'path-outside-root' });
+    await expect(read()).rejects.toMatchObject({ code: 'path-outside-root' });
+    const lines = warn.mock.calls.filter(([, message]) => LINK_OUT.test(String(message)));
+    expect(lines).toEqual([[{ file: userSettings(), code: 'path-outside-root' }, expect.stringMatching(LINK_OUT)]]);
+  });
+
+  it('a settings file linked into the server\'s state is refused', async () => {
+    const target = path.join(mockHome.value, '.purplemux', 'other.json');
+    await writeFile(target, command('state-cmd'));
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(target, userSettings());
+    await expect(read()).rejects.toMatchObject({ code: 'path-outside-root' });
+  });
+
+  it('a link with no target is absent', async () => {
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(path.join(mockHome.value, 'dotfiles', 'gone.json'), userSettings());
+    expect(await read()).toBeNull();
+  });
+
+  it('~/.claude linked out of the agent home: the settings and the credentials are refused, never absent', async () => {
+    const away = await outside();
+    await writeFile(path.join(away, 'settings.json'), command('foreign-cmd'));
+    await writeFile(path.join(away, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-away' } }));
+    await fs.symlink(away, claude());
+    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'path-outside-root' });
+    expect(warn.mock.calls.filter(([, message]) => LINK_OUT.test(String(message)))).toHaveLength(1);
+    const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
+    expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'path-outside-root' });
+  });
+
+  it('a link into the home is refused when it sits in a ~/.claude that links out (the link must sit in its place)', async () => {
+    const target = path.join(mockHome.value, 'dotfiles', 'claude-settings.json');
+    await writeFile(target, command('user-cmd'));
+    const away = await outside();
+    await fs.symlink(target, path.join(away, 'settings.json'));
+    await fs.symlink(away, claude());
+    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'path-outside-root' });
+  });
+
+  it('~/.claude linked to a folder inside the agent home reads as before', async () => {
+    const dotfiles = path.join(mockHome.value, 'dotfiles', 'claude');
+    await writeFile(path.join(dotfiles, 'settings.json'), command('user-cmd'));
+    await fs.symlink(dotfiles, claude());
+    expect(await read()).toBe('user-cmd');
+  });
+
+  it('credentials linked inside the home are read; linked out of it, or into the server\'s state, are unreadable', async () => {
+    const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
+    const inHome = path.join(mockHome.value, 'dotfiles', 'creds.json');
+    await writeFile(inHome, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-home' } }));
+    await fs.mkdir(claude(), { recursive: true });
+    await fs.symlink(inHome, credentials());
+    expect(await readClaudeCredentials()).toEqual({ kind: 'token', token: 'tok-home' });
+    await fs.rm(credentials());
+    const state = path.join(mockHome.value, '.purplemux', 'creds.json');
+    await writeFile(state, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-state' } }));
+    await fs.symlink(state, credentials());
+    expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'path-outside-root' });
+  });
+
+  it('a project settings file linked inside the home is read; linked out of it stops the search', async () => {
+    const inHome = path.join(mockHome.value, 'dotfiles', 'project.json');
+    await writeFile(inHome, command('project-cmd'));
+    await writeFile(userSettings(), command('user-cmd'));
+    await fs.mkdir(path.dirname(projectSettings()), { recursive: true });
+    await fs.symlink(inHome, projectSettings());
+    expect(await read()).toBe('project-cmd');
+    const target = path.join(await outside(), 'project.json');
+    await writeFile(target, command('foreign-cmd'));
+    await fs.symlink(target, projectSettings('settings.local.json'));
+    await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'path-outside-root' });
+  });
+
+  it('a folder in place of a settings file is absent: the next file is read', async () => {
+    await fs.mkdir(projectSettings('settings.local.json'), { recursive: true });
+    await writeFile(projectSettings(), command('project-cmd'));
+    expect(await read()).toBe('project-cmd');
+    await fs.rm(projectSettings(), { force: true });
+    await writeFile(userSettings(), command('user-cmd'));
+    expect(await read()).toBe('user-cmd');
+  });
+
+  it('a project whose settings folder cannot be read stops the search, never the user\'s command', async () => {
+    await writeFile(userSettings(), command('user-cmd'));
+    const dir = path.dirname(projectSettings());
+    await fs.mkdir(dir, { recursive: true });
+    await fs.chmod(dir, 0o000);
+    try {
+      await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'EACCES' });
+    } finally {
+      await fs.chmod(dir, 0o755);
+    }
+  });
+
+  it('a project outside every workspace directory is not read, and the user\'s command runs', async () => {
+    const away = await outside();
+    await writeFile(path.join(away, '.claude', 'settings.json'), command('foreign-cmd'));
+    await writeFile(userSettings(), command('user-cmd'));
+    expect(await read(away)).toBe('user-cmd');
+  });
+
+  it('a refusal is logged once per file: another tab\'s clean read does not log it again', async () => {
+    const other = path.join(mockHome.value, 'other');
+    await fs.mkdir(other, { recursive: true });
+    workspaces.dirs = [project(), other];
+    await writeFile(userSettings(), command('user-cmd'));
+    await writeFile(projectSettings(), command('project-cmd'));
+    await failTail(projectSettings(), 'EIO');
+    const refusals = () => warn.mock.calls.filter(([fields]) => (fields as { file?: string }).file === projectSettings());
+    await expect(read()).rejects.toMatchObject({ code: 'EIO' });
+    expect(await read(other)).toBe('user-cmd');
+    await expect(read()).rejects.toMatchObject({ code: 'EIO' });
+    expect(refusals()).toHaveLength(1);
+  });
+});
+
+describe('the unreadable credentials log (#180 r1 (6))', () => {
+  it('logs once per run of unreadable rounds, and again after a readable round', async () => {
+    const credentials = path.join(mockHome.value, '.claude', '.credentials.json');
+    await writeFile(credentials, JSON.stringify({ claudeAiOauth: {} }));
+    const { pollClaudeUsageOnce } = await import('@/lib/claude-usage-poller');
+    const lines = () => warn.mock.calls.filter(([, message]) => String(message).startsWith('claude credentials'));
+    const tail = await failTail(credentials, 'EACCES');
+    await pollClaudeUsageOnce();
+    await pollClaudeUsageOnce();
+    expect(lines()).toHaveLength(1);
+    tail.mockRestore();
+    expect(await pollClaudeUsageOnce()).toBe(false);
+    await failTail(credentials, 'EACCES');
+    await pollClaudeUsageOnce();
+    expect(lines()).toHaveLength(2);
   });
 });
 

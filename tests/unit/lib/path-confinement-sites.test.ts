@@ -30,7 +30,7 @@ import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
 import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { parseSessionsQuery } from '@/pages/api/timeline/sessions-v2';
-import { workspaceProjectDir } from '@/pages/api/status/statusline';
+import { readProjectStatusLineCommand } from '@/pages/api/status/statusline';
 
 const SECRET = 'outside-the-root';
 let scratch = '';
@@ -199,21 +199,23 @@ describe('liveness: a job file tail is read anywhere but the server state, and n
 });
 
 describe('statusline: project_dir is read only inside a registered workspace directory', () => {
-  it('the workspace directory and a folder below it are kept; a directory elsewhere and a link out are not', async () => {
+  it('the workspace directory and a folder below it are read; a directory elsewhere and a link out are not (S5b2-2d)', async () => {
     const repo = path.join(scratch, 'repo');
-    fs.mkdirSync(path.join(repo, 'worktree'), { recursive: true });
+    const command = (cmd: string) => JSON.stringify({ statusLine: { command: cmd } });
+    write(path.join(repo, '.claude', 'settings.json'), command('repo-cmd'));
+    write(path.join(repo, 'worktree', '.claude', 'settings.local.json'), command('worktree-cmd'));
     const elsewhere = path.join(scratch, 'elsewhere');
-    write(path.join(elsewhere, '.claude', 'settings.json'), JSON.stringify({ statusLine: { command: 'echo pwned' } }));
+    write(path.join(elsewhere, '.claude', 'settings.json'), command('echo pwned'));
     fs.symlinkSync(elsewhere, path.join(repo, 'link'));
     const directories = async () => [repo];
-    expect(await workspaceProjectDir(repo, directories)).toBe(repo);
-    expect(await workspaceProjectDir(path.join(repo, 'worktree'), directories)).toBe(path.join(repo, 'worktree'));
-    expect(await workspaceProjectDir(elsewhere, directories)).toBeNull();
-    expect(await workspaceProjectDir(path.join(repo, 'link'), directories)).toBeNull();
-    expect(await workspaceProjectDir(path.join(repo, '..', 'elsewhere'), directories)).toBeNull();
-    expect(await workspaceProjectDir('repo', directories)).toBeNull();
-    expect(await workspaceProjectDir(undefined, directories)).toBeNull();
-    expect(await workspaceProjectDir(repo, async () => [])).toBeNull();
+    expect(await readProjectStatusLineCommand(repo, directories)).toBe('repo-cmd');
+    expect(await readProjectStatusLineCommand(path.join(repo, 'worktree'), directories)).toBe('worktree-cmd');
+    expect(await readProjectStatusLineCommand(elsewhere, directories)).toBeNull();
+    expect(await readProjectStatusLineCommand(path.join(repo, 'link'), directories)).toBeNull();
+    expect(await readProjectStatusLineCommand(path.join(repo, '..', 'elsewhere'), directories)).toBeNull();
+    expect(await readProjectStatusLineCommand('repo', directories)).toBeNull();
+    expect(await readProjectStatusLineCommand(undefined, directories)).toBeNull();
+    expect(await readProjectStatusLineCommand(repo, async () => [])).toBeNull();
   });
 });
 

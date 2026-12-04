@@ -8,12 +8,13 @@ import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
 import { broadcastSessionStats } from '@/lib/timeline-server';
 import { createLogger } from '@/lib/logger';
 import { getStatusManager } from '@/lib/status-manager';
-import { realpathInside } from '@/lib/confine';
+import { isPathConfinementError, PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
-import { agentHome } from '@/lib/homes';
-import { agentFileSource } from '@/lib/path-validation';
-import { readTranscript, transcriptText, type TTranscriptRead } from '@/lib/transcript-source';
+import { agentHome, isInsideOrSame } from '@/lib/homes';
+import { agentFileSource, type IAgentFileReadOptions } from '@/lib/path-validation';
+import { failureCode, isAbsentRead, transcriptText } from '@/lib/transcript-source';
+import { isAgentSideDown } from '@/lib/agent-side';
 
 const log = createLogger('statusline');
 
@@ -47,49 +48,6 @@ interface IClaudeStatusInput {
   exceeds_200k_tokens?: boolean;
 }
 
-/**
- * The project directory the payload names, when it is a registered workspace's directory or inside one, on real
- * paths (S10). Its `.claude/settings*.json` names a command this route runs, so a directory outside every workspace
- * (`/tmp/x`) is never read: the statusline falls back to the user's own settings.
- */
-export const workspaceProjectDir = async (
-  projectDir: unknown,
-  directories: () => Promise<readonly string[]>,
-): Promise<string | null> => {
-  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
-  for (const directory of await directories()) {
-    if (await realpathInside(directory, projectDir)) return projectDir;
-  }
-  log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
-  return null;
-};
-
-const workspaceDirectories = async (): Promise<string[]> =>
-  (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
-
-export const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
-  const projectDir = await workspaceProjectDir(input.workspace?.project_dir, workspaceDirectories);
-  const candidates: string[] = [];
-  if (projectDir) {
-    candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));
-    candidates.push(path.join(projectDir, '.claude', 'settings.json'));
-  }
-  const userSettings = path.join(agentHome(), '.claude', 'settings.json');
-  candidates.push(userSettings);
-
-  for (const file of candidates) {
-    const raw = await readSettingsFile(file, { home: file === userSettings });
-    if (raw === null) continue;
-    try {
-      const cmd = JSON.parse(raw)?.statusLine?.command;
-      if (typeof cmd === 'string' && cmd.trim()) return cmd;
-    } catch {
-      // A file that does not parse names no command: the next one may.
-    }
-  }
-  return null;
-};
-
 /** A settings file the agent side could not read: the command it names is unknown, so none runs (S5b2-2d). */
 export class StatusLineSettingsUnreadableError extends Error {
   constructor(readonly file: string, readonly code: string) {
@@ -98,25 +56,118 @@ export class StatusLineSettingsUnreadableError extends Error {
   }
 }
 
+/** One settings file's read: its text, absent, placed outside the rule's folder, or unreadable with its cause. */
+type TSettingsRead =
+  | { kind: 'read'; value: string }
+  | { kind: 'absent' }
+  | { kind: 'outside' }
+  | { kind: 'unreadable'; code: string; linkedOut: boolean };
+
 /**
- * One settings file's text, read through the agent side (S5b2-2d): null when it is absent. Any other failure rejects
- * with a StatusLineSettingsUnreadableError: a file before the next one in the order can name the command, so the next
- * file is never read in its place.
+ * One settings file, read through the agent side (S5b2-2d). A file that is not there, or a folder in its place, is
+ * absent. A file the rule places outside its folder is `outside`. A final link may point anywhere inside the agent home
+ * (a dotfile manager's link); a link out of it, or into the server's state, is unreadable, as is every other failure.
  */
-const readSettingsFile = async (file: string, options: { home: boolean }): Promise<string | null> => {
-  let read: TTranscriptRead<string>;
+const readSettings = async (file: string, options: IAgentFileReadOptions): Promise<TSettingsRead> => {
+  const source = agentFileSource(file, { ...options, link: true });
   try {
-    read = await readTranscript(agentFileSource(file, options), transcriptText);
+    return { kind: 'read', value: await transcriptText(source) };
   } catch (error) {
-    throw new StatusLineSettingsUnreadableError(file, (error as { code?: string } | null)?.code ?? 'unreadable');
+    if (isPathConfinementError(error) && error.reason === 'not-a-file') return { kind: 'absent' };
+    if (!isAgentSideDown(error) && isAbsentRead(source, error)) return { kind: 'absent' };
+    if (isPathConfinementError(error) && error.reason === 'symlink-escape') return { kind: 'outside' };
+    return { kind: 'unreadable', code: failureCode(error), linkedOut: isPathConfinementError(error) };
   }
-  if (read.kind === 'absent') return null;
-  if (read.kind === 'unreadable') throw new StatusLineSettingsUnreadableError(file, read.code);
-  return read.value;
 };
 
-/** The last unreadable file and code logged: the route runs on each status tick, so a refusal is logged once. */
-let lastUnreadable = '';
+/**
+ * The last unreadable code logged per settings file (S5b2-2d): the route runs on each status tick of every tab, so a
+ * file is logged once per code, and its entry clears only when that file reads cleanly.
+ */
+const loggedUnreadable = new Map<string, string>();
+
+const settingsRead = (file: string) => { loggedUnreadable.delete(file); };
+
+/** Logs an unreadable settings file once per code, and throws: a later file never names the command in its place. */
+const settingsUnreadable = (file: string, code: string, linkedOut: boolean): never => {
+  if (loggedUnreadable.get(file) !== code) {
+    loggedUnreadable.set(file, code);
+    if (linkedOut) {
+      log.warn({ file, code }, 'statusline settings file is outside the agent home (it, or its folder, links out of it): '
+        + 'no user command runs. Keep the file, or the target of its link, inside the agent home.');
+    } else {
+      log.warn({ file, code }, 'statusline settings unreadable: no user command runs');
+    }
+  }
+  throw new StatusLineSettingsUnreadableError(file, code);
+};
+
+/** The command one settings text names, or null when it names none or does not parse. */
+const commandIn = (raw: string): string | null => {
+  try {
+    const cmd = JSON.parse(raw)?.statusLine?.command;
+    return typeof cmd === 'string' && cmd.trim() ? cmd : null;
+  } catch {
+    return null;
+  }
+};
+
+const PROJECT_SETTINGS = ['settings.local.json', 'settings.json'] as const;
+
+/**
+ * The command a project's `.claude/settings*.json` names. Its files are read only inside a registered workspace
+ * directory, on real paths (S10): each is read through the agent side with a workspace directory as its rule's root,
+ * so the agent side judges the opened file (S5b2-2d), never the server. A file placed outside every directory is not
+ * read and the project names no command; a file the side cannot read rejects (StatusLineSettingsUnreadableError).
+ */
+export const readProjectStatusLineCommand = async (
+  projectDir: unknown,
+  directories: () => Promise<readonly string[]>,
+): Promise<string | null> => {
+  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
+  const resolved = path.resolve(projectDir);
+  // The directory that holds the project by name is tried first: it is the one that usually admits it.
+  const ordered = [...await directories()].sort((a, b) =>
+    Number(isInsideOrSame(path.resolve(b), resolved)) - Number(isInsideOrSame(path.resolve(a), resolved)));
+  for (const name of PROJECT_SETTINGS) {
+    const file = path.join(resolved, '.claude', name);
+    let placed = false;
+    for (const directory of ordered) {
+      const read = await readSettings(file, { within: directory });
+      if (read.kind === 'outside') continue;
+      placed = true;
+      if (read.kind === 'unreadable') settingsUnreadable(file, read.code, read.linkedOut);
+      settingsRead(file);
+      const cmd = read.kind === 'read' ? commandIn(read.value) : null;
+      if (cmd) return cmd;
+      break;
+    }
+    if (!placed) {
+      log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
+      return null;
+    }
+  }
+  return null;
+};
+
+const workspaceDirectories = async (): Promise<string[]> =>
+  (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
+
+/**
+ * The statusLine command in force: the project's local settings, its settings, then the user's own (S5b2-2d: read
+ * through the agent side). A file that cannot be read stops the search with a StatusLineSettingsUnreadableError.
+ */
+export const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
+  const fromProject = await readProjectStatusLineCommand(input.workspace?.project_dir, workspaceDirectories);
+  if (fromProject) return fromProject;
+  const userSettings = path.join(agentHome(), '.claude', 'settings.json');
+  const read = await readSettings(userSettings, { home: true });
+  // The user's file sits exactly where its rule places it: a refusal of its place is the home linking out (unknown).
+  if (read.kind === 'outside') return settingsUnreadable(userSettings, PATH_CONFINEMENT_CODE, true);
+  if (read.kind === 'unreadable') return settingsUnreadable(userSettings, read.code, read.linkedOut);
+  settingsRead(userSettings);
+  return read.kind === 'read' ? commandIn(read.value) : null;
+};
 
 /** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
 const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
@@ -254,19 +305,13 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
   try {
     const userCmd = await readUserStatusLineCommand(input);
-    lastUnreadable = '';
     if (userCmd) {
       const out = await runUserCommand(userCmd, JSON.stringify(input));
       return res.status(200).send(out);
     }
   } catch (err) {
-    if (err instanceof StatusLineSettingsUnreadableError) {
-      const key = `${err.file}\0${err.code}`;
-      if (key !== lastUnreadable) log.warn({ file: err.file, code: err.code }, 'statusline settings unreadable: no user command runs');
-      lastUnreadable = key;
-    } else {
-      log.debug({ err }, 'user statusLine failed');
-    }
+    // An unreadable settings file was logged where it was read, once per file and code.
+    if (!(err instanceof StatusLineSettingsUnreadableError)) log.debug({ err }, 'user statusLine failed');
   }
 
   return res.status(204).end();

@@ -55,6 +55,16 @@ describe('the rate-limit cache is a server store (S5b2-2d)', () => {
     expect(heard).toHaveLength(1);
   });
 
+  it('tells no listener of a write that failed', async () => {
+    // A file where the cache's folder goes: the write cannot make the folder, so it rejects.
+    await fs.writeFile(path.dirname(cacheFile()), 'not a folder');
+    const { cache } = await load();
+    const heard = vi.fn();
+    cache.onRateLimitsWritten(heard);
+    await expect(cache.writeProviderRateLimits('claude', claude(7))).rejects.toThrow();
+    expect(heard).not.toHaveBeenCalled();
+  });
+
   it('tells no listener of a write it did not make (an older codex entry)', async () => {
     const { cache } = await load();
     await cache.writeProviderRateLimits('codex', { ts: 9, five_hour: null, seven_day: null });

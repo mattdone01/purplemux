@@ -2,7 +2,7 @@ import { randomBytes } from 'crypto';
 import { constants as fsConstants, type Dirent, type Stats } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { createChecked, isSafeSegment, openChecked, realOfDeepest } from '@/lib/confine';
+import { createChecked, isPathConfinementError, isSafeSegment, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
 import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
@@ -139,13 +139,45 @@ export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: st
   const realRoot = await fs.realpath(rule.root).catch(() => null);
   if (realRoot === null) return refuseAll;
   if (rule.home !== undefined && !isInsideOrSame(await realOrSelf(rule.home), realRoot)) return refuseAll;
-  const denied = await Promise.all((rule.denied ?? []).map(realOrSelf));
-  const allowed = await Promise.all((rule.allowed ?? []).map(realOrSelf));
+  const isDenied = await deniedJudge(rule);
   const exact = rule.rel ? path.join(realRoot, ...rule.rel) : null;
   return (realPath) => {
     const placed = exact !== null ? realPath === exact : isStrictlyInside(realRoot, realPath);
-    const refused = denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
-    return placed && !refused;
+    return placed && !isDenied(realPath);
+  };
+};
+
+/** Whether a real path is in a denied folder of `rule` and in none of its allowed folders. */
+const deniedJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => boolean> => {
+  const denied = await Promise.all((rule.denied ?? []).map(realOrSelf));
+  const allowed = await Promise.all((rule.allowed ?? []).map(realOrSelf));
+  return (realPath) => denied.some((root) => isInsideOrSame(root, realPath)) && !allowed.some((root) => isInsideOrSame(root, realPath));
+};
+
+/**
+ * The file a tail opens, and its judge (S5b2-2d). With `linkHome`, a final link is followed when the link itself sits
+ * where the rule places a file: its real target is then judged by `accept`, or by being strictly inside `linkHome` and
+ * in no denied folder. A link placed elsewhere is refused as before (`symlink-escape`); a target out of both is
+ * `link-escape`. A link with no target gives ENOENT, as an absent file does.
+ */
+const tailTarget = async (
+  file: string,
+  rule: IAgentReadRule,
+  accept: (realPath: string) => boolean,
+): Promise<{ target: string; judge: (realPath: string) => boolean; linked: boolean }> => {
+  const plain = { target: file, judge: accept, linked: false };
+  if (rule.linkHome === undefined) return plain;
+  const link = await fs.lstat(file);
+  if (!link.isSymbolicLink()) return plain;
+  const location = path.join(await fs.realpath(path.dirname(file)), path.basename(file));
+  if (!accept(location)) throw new PathConfinementError('symlink-escape', rule.root);
+  const target = await fs.realpath(file);
+  const linkHome = await realOrSelf(rule.linkHome);
+  const isDenied = await deniedJudge(rule);
+  return {
+    target,
+    judge: (realPath) => accept(realPath) || (isStrictlyInside(linkHome, realPath) && !isDenied(realPath)),
+    linked: true,
   };
 };
 
@@ -165,8 +197,13 @@ const checkTailRequest = ({ offset, maxBytes }: IAgentTailRequest): void => {
 const tail = async (file: string, request: IAgentTailRequest): Promise<IAgentTail> => {
   assertAgentPath(file);
   checkTailRequest(request);
-  const accept = await readRuleJudge(request.rule);
-  const { handle } = await openChecked(file, (realPath) => accept(realPath), request.rule.root);
+  const { target, judge, linked } = await tailTarget(file, request.rule, await readRuleJudge(request.rule));
+  const { handle } = await openChecked(target, (realPath) => judge(realPath), request.rule.root).catch((error: unknown) => {
+    if (linked && isPathConfinementError(error) && error.reason === 'symlink-escape') {
+      throw new PathConfinementError('link-escape', request.rule.root);
+    }
+    throw error;
+  });
   try {
     const st = await handle.stat({ bigint: true });
     const pin = { dev: st.dev.toString(), ino: st.ino.toString() };

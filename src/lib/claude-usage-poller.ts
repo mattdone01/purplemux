@@ -7,6 +7,7 @@ import { createLogger } from '@/lib/logger';
 import { readRateLimitsCache, writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import type { IRateLimitsCache, IRateLimitsData, IScopedRateLimitWindow } from '@/types/status';
 import { agentHome } from '@/lib/homes';
+import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { agentFileSource } from '@/lib/path-validation';
 import { readTranscript, transcriptText, type TTranscriptRead } from '@/lib/transcript-source';
 
@@ -64,7 +65,7 @@ export type TClaudeCredentials =
 export const readClaudeCredentials = async (): Promise<TClaudeCredentials> => {
   let read: TTranscriptRead<string>;
   try {
-    read = await readTranscript(agentFileSource(CREDENTIALS_FILE, { home: true }), transcriptText);
+    read = await readTranscript(agentFileSource(CREDENTIALS_FILE, { home: true, link: true }), transcriptText);
   } catch (error) {
     // The agent side is down (readTranscript throws for it): nothing could be read.
     return { kind: 'unreadable', code: (error as { code?: string } | null)?.code ?? 'unreadable' };
@@ -116,8 +117,9 @@ export const mergeScopedIntoCache = async (
 ): Promise<IRateLimitsCache | null> => {
   const cache = await readRateLimitsCache();
   const current = cache.claude;
-  // A fresh ts is what makes the file watcher broadcast the change; the
-  // sidebar would otherwise not see a scoped update until the next statusline.
+  // A fresh ts is what makes the watcher broadcast the change (it hears this
+  // write in process); the sidebar would otherwise not see a scoped update
+  // until the next statusline.
   const nextClaude: IRateLimitsData = {
     ts: nowMs / 1000,
     five_hour: current?.five_hour ?? null,
@@ -130,12 +132,22 @@ export const mergeScopedIntoCache = async (
   return writeProviderRateLimits('claude', nextClaude);
 };
 
+/** Whether the current run of unreadable credentials is logged: the poll logs it once per run, not every round. */
+let credentialsUnreadableLogged = false;
+
 export const pollClaudeUsageOnce = async (): Promise<boolean> => {
   const credentials = await readClaudeCredentials();
   if (credentials.kind === 'unreadable') {
-    log.warn({ code: credentials.code }, 'claude credentials unreadable: no usage poll this round');
+    if (!credentialsUnreadableLogged) {
+      credentialsUnreadableLogged = true;
+      log.warn({ code: credentials.code }, credentials.code === PATH_CONFINEMENT_CODE
+        ? 'claude credentials are outside the agent home (the file, or its folder, links out of it): no usage poll until '
+          + 'they are readable. Keep the file, or the target of its link, inside the agent home.'
+        : 'claude credentials unreadable: no usage poll until they are readable');
+    }
     return false;
   }
+  credentialsUnreadableLogged = false;
   if (credentials.kind === 'none') return false;
   const body = await fetchUsage(credentials.token);
   if (!body) return false;
