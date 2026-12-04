@@ -158,9 +158,12 @@ const OS_RELEASE =
   'VERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nHOME_URL="https://www.ubuntu.com/"\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n';
 const RELEASE = 'ubuntu 26.04 (resolute)';
 
-/** The marker PF12 reads in the CLI's help (preflight.py TOKEN_FILE_HELP), and the real CLI's help line that holds it
- * (bin/cli.js): if the help changes, the marker must change with it. */
-const TOKEN_FILE_HELP = /^TOKEN_FILE_HELP = '(.+)'$/m.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1] ?? '';
+/** The markers PF12 reads in the CLI's help (preflight.py TOKEN_FILE_MARKERS, oldest first), the newest one, and the
+ * real CLI's help line that holds it (bin/cli.js): if the help changes, a marker is added for it. */
+const TOKEN_FILE_MARKERS = [
+  ...(/^TOKEN_FILE_MARKERS = \((.*)\)$/m.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1] ?? '').matchAll(/'([^']+)'/g),
+].map((m) => m[1]);
+const TOKEN_FILE_HELP = TOKEN_FILE_MARKERS[TOKEN_FILE_MARKERS.length - 1] ?? '';
 const TOKEN_HELP_LINE =
   fs.readFileSync(path.resolve(__dirname, '../../../bin/cli.js'), 'utf8').split('\n').find((l) => TOKEN_FILE_HELP !== '' && l.includes(TOKEN_FILE_HELP)) ?? '';
 const CLI_WITH_FLAG = `const HELP = \`\n${TOKEN_HELP_LINE}\n\`;\n`;
@@ -2484,7 +2487,8 @@ describe('PF8: polkit', () => {
   const NOT_STOCK = (text: string): string => `not a stock file of the release, and the file (sha256 ${sha(text)}) is not reviewed`;
   const STOCK = '/usr/share/polkit-1/rules.d/50-default.rules';
   const CHANGED = (text: string): string =>
-    `changed stock file: md5 ${md5(text)} is not the md5 of any version of it in the release (a package update that changed it needs the pin taken again)`;
+    `changed stock file: md5 ${md5(text)} is not in the pin (the versions the release's indexes listed when it was taken): ` +
+    'upgrade the package, or take the pin again with scripts/service-user/polkit-pin.py';
   const NO_PIN = (release: string): string =>
     `  PF8 ${release} has no pin of its stock polkit rules files, so no rules file can pass as stock: the pin is taken from the release's archive packages, never from the host`;
 
@@ -2954,9 +2958,15 @@ describe('PF12: the agent\'s CLI and transcript folders (S8a-3)', () => {
   const outside = (path: string, real: string, home = '/home/mdone'): string =>
     `  PF12 (info) ${path} resolves to ${real}, outside the agent's home (${home}): under the flag the server reads no transcript there, so those sessions do not show`;
 
-  it('pins its marker to the real CLI: bin/cli.js prints the help line of the global --token-file flag that PF12 reads', () => {
-    expect(TOKEN_FILE_HELP).toBe('--token-file FILE (a service token');
+  it('pins its markers to the real CLI: bin/cli.js prints the newest one, in the help line of the global --token-file flag', () => {
+    expect(TOKEN_FILE_HELP).not.toBe('');
     expect(TOKEN_HELP_LINE).toContain(`PMUX_TAB_TOKEN > ${TOKEN_FILE_HELP}`);
+  });
+
+  it('keeps its markers append-only: each marker a release printed stays, in its place (review r1 F5)', () => {
+    // A release that rewords the help appends its line. Never remove or reorder a line here: an installed release may
+    // still print it.
+    expect(TOKEN_FILE_MARKERS.slice(0, 1)).toEqual(['--token-file FILE (a service token']);
   });
 
   it('passes a CLI with the global --token-file flag, read from its help text, and notes no folder inside the home', () => {
@@ -3045,6 +3055,80 @@ describe('PF12: the agent\'s CLI and transcript folders (S8a-3)', () => {
     h.link('/home/mdone/.codex', '/users/mdone/../other');
     h.dir('/home/other', own);
     expect(run(h, '--only', 'PF12').notes('PF12')).toEqual([outside('/users/mdone/.codex', '/home/other', '/home/mdone')]);
+  });
+
+  it('judges the home as a folder, not as text: a link to /home/mdone-data leaves /home/mdone (review r1 F3)', () => {
+    const h = fullHost();
+    delete h.paths['/home/mdone/.claude/projects'];
+    h.link('/home/mdone/.claude', '/home/mdone-data/claude');
+    h.dir('/home/mdone-data', own).dir('/home/mdone-data/claude', own).dir('/home/mdone-data/claude/projects', own);
+    expect(run(h, '--only', 'PF12').notes('PF12')).toEqual([
+      outside('/home/mdone/.claude/projects', '/home/mdone-data/claude/projects'),
+    ]);
+  });
+
+  it('notes a link out of the home to a path that is not there (a disk that is not mounted), by the path it names (review r1 F4)', () => {
+    const toNothing = (p: string, aim: string): string =>
+      `  PF12 (info) ${p} links to ${aim}, which is not there now, outside the agent's home (/home/mdone): under the flag ` +
+      'the server reads no transcript there, so those sessions do not show';
+    const h = fullHost();
+    // The top folder links to a disk that is not mounted; a transcript folder links to a folder that is not there; a
+    // link inside the home leads to a link out of it, to nothing.
+    delete h.paths['/home/mdone/.claude/projects'];
+    h.link('/home/mdone/.claude', '/mnt/gone/claude');
+    h.dir('/home/mdone/.codex', own).link('/home/mdone/.codex/sessions', '/data/codex');
+    h.link('/home/mdone/.grok', 'grok-link').link('/home/mdone/grok-link', '/srv/grok');
+    const r = run(h, '--only', 'PF12');
+    expect(r.notes('PF12')).toEqual([
+      toNothing('/home/mdone/.claude', '/mnt/gone/claude'),
+      toNothing('/home/mdone/.codex/sessions', '/data/codex'),
+      toNothing('/home/mdone/.grok', '/srv/grok'),
+    ]);
+    expect(r.details('PF12')).toEqual([]);
+    expect(r.code).toBe(0);
+    // A link to nothing inside the home is no note.
+    const inside = fullHost();
+    inside.link('/home/mdone/.grok', 'grok-later');
+    expect(run(inside, '--only', 'PF12').notes('PF12')).toEqual([]);
+  });
+
+  it('refuses when a link loop makes a transcript folder unknown (review r1 F7)', () => {
+    const h = fullHost();
+    h.link('/home/mdone/.grok', '.grok2').link('/home/mdone/.grok2', '.grok');
+    const r = run(h, '--only', 'PF12');
+    expect(r.line('PF12')).toBe(
+      'PF12 REFUSE could not measure: expected every read answers; measured /home/mdone/.grok: too many links',
+    );
+    expect(r.code).toBe(1);
+  });
+
+  it('refuses a cli.js that resolves onto procfs or sysfs, in the usual place or mounted elsewhere, and never reads it (review r1 F6)', () => {
+    const cases: [string, string][] = [
+      ['/proc/kmsg', 'proc at /proc'],
+      ['/sys/kernel/notes', 'sysfs at /sys'],
+      ['/mnt/p/kmsg', 'proc at /mnt/p'],
+    ];
+    for (const [target, where] of cases) {
+      const h = agentCli(fullHost(), null);
+      // The kernel file holds the flag's help line: read, it would pass.
+      h.dir('/proc', { mode: '0555' }).dir('/sys', { mode: '0555' }).dir('/sys/kernel', { mode: '0555' });
+      h.dir('/mnt', { mode: '0755' }).dir('/mnt/p', { mode: '0555' }).file(target, CLI_WITH_FLAG, { mode: '0400' });
+      h.file('/proc/self/mountinfo', '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n23 22 0:5 / /mnt/p rw - proc proc rw\n');
+      h.link(CODE, target);
+      const r = run(h, '--only', 'PF12');
+      expect(r.details('PF12')).toEqual([
+        `  PF12 ${CODE}, the code the CLI at ${CLI} loads, resolves to ${target}, on ${where}: the checker reads no file ` +
+          'there, because a read of a kernel file can take what it reads',
+      ]);
+      expect(r.line('PF12')).toContain(`measured ${CODE} is ${target}, not read;`);
+      expect(r.code).toBe(1);
+    }
+  });
+
+  it('refuses a cli.js that resolves to something that is not a file', () => {
+    const h = agentCli(fullHost(), null);
+    h.dir(CODE, own);
+    expect(run(h, '--only', 'PF12').details('PF12')).toEqual([`  PF12 ${CODE}, the code the CLI at ${CLI} loads, is not a file`]);
   });
 
   it('refuses when the agent\'s home is not there', () => {

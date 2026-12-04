@@ -3442,10 +3442,14 @@ RULES_REVIEWED: Dict[str, str] = {}
 #: Where the release is named (os-release(5)): the first file that reads.
 OS_RELEASE = ('/etc/os-release', '/usr/lib/os-release')
 #: The stock polkit rules files of each Ubuntu release, by VERSION_CODENAME: path -> the md5 of what polkitd reads
-#: there (for a link that the package ships, its target) in each package version of the release, -updates and
-#: -security pockets. Taken from the archive's .deb files, verified from the signed InRelease down, never from a
-#: host's dpkg records: root can rewrite those (S8a-2 r3), so a rewritten record no longer clears a planted rule. A
-#: later package version that changes a file refuses until the pin is taken again. A release with no pin refuses.
+#: there (for a link that the package ships, its target), in each package version that the indexes of the release,
+#: -updates and -security listed when the pin was taken. A superseded version is not in the pin. Taken from the
+#: archive's .deb files, verified from the signed InRelease down, never from a host's dpkg records: root can rewrite
+#: those (S8a-2 r3), so a rewritten record no longer clears a planted rule. A package older or newer than the pin
+#: refuses until it is upgraded or the pin is taken again. A release with no pin refuses.
+#: resolute: taken with `python3 -I scripts/service-user/polkit-pin.py resolute --python` (it prints this entry), from
+#: the indexes dated 23 Apr 2026 17:07Z (resolute), 04 Dec 2026 09:03Z (-updates) and 04 Dec 2026 05:43Z (-security):
+#: 67 .deb files, 50 paths, 53 md5 values.
 #: The limit of S1-design §R3-2 stands: root access planted elsewhere is not closed by this; only a reinstall from
 #: install media is the full answer.
 _STOCK_DIR = '/usr/share/polkit-1/rules.d'
@@ -3646,8 +3650,9 @@ def rules_file_problem(ctx: Ctx, file: str, pin: Dict[str, Tuple[str, ...]]) -> 
         digest = None if data is None else hashlib.md5(data).hexdigest()
         if digest in pin[file]:
             return 'stock', None
-        return 'refused', (f'changed stock file: md5 {digest or "not read"} is not the md5 of any version of it in '
-                           'the release (a package update that changed it needs the pin taken again)')
+        return 'refused', (f'changed stock file: md5 {digest or "not read"} is not in the pin (the versions the '
+                           'release\'s indexes listed when it was taken): upgrade the package, or take the pin again '
+                           'with scripts/service-user/polkit-pin.py')
     digest = ctx.host.sha256(file)
     if digest is not None and RULES_REVIEWED.get(file) == digest:
         return 'reviewed', None
@@ -4151,9 +4156,13 @@ def check_pf11(ctx: Ctx) -> Result:
 CLI_LINK = '.local/bin/purplemux'
 #: The code the CLI entry loads for each command: bin/purplemux.js requires ./cli.js from its own real folder.
 CLI_CODE = 'cli.js'
-#: The help line of the global --token-file flag in bin/cli.js (since #121). A CLI without it predates the flag: in
-#: release 55b6b72e2393 only the ledger commands take --token-file, so a note sent with a token file fails.
-TOKEN_FILE_HELP = '--token-file FILE (a service token'
+#: The help lines that mark the global --token-file flag in bin/cli.js (since #121), oldest first. A CLI with none of
+#: them predates the flag: in release 55b6b72e2393 only the ledger commands take --token-file, so a note sent with a
+#: token file fails. Append-only: a release that rewords the help adds its line here, and a line stays while a release
+#: that prints it can be installed.
+TOKEN_FILE_MARKERS = ('--token-file FILE (a service token',)
+#: The file systems whose files are kernel interfaces, not files: a read of one can take what it reads (/proc/kmsg).
+PSEUDO_FS = (('/proc', 'proc'), ('/sys', 'sysfs'))
 #: The folders under the agent's home that the server reads transcripts from (src/lib/path-validation.ts). With an
 #: agent user, a folder whose real path leaves the real agent home reads nothing (S5e r1 F1).
 TRANSCRIPT_ROOTS = ('.claude/projects', '.codex/sessions', '.grok/sessions', '.purplemux/workspaces')
@@ -4168,34 +4177,82 @@ def cli_problem(ctx: Ctx, home: str) -> Tuple[Optional[str], str]:
         return (f'no CLI at {link}, so a service token file has no CLI that reads it with --token-file',
                 f'no CLI at {link}')
     code = posixpath.join(posixpath.dirname(entry), CLI_CODE)
-    text = ctx.host.read(code)
-    if text is None:
+    real = ctx.trust.resolve(code)[0]
+    if real is None:
         return f'{code}, the code the CLI at {link} loads, is not there', f'{link} is {entry}; {code} not there'
-    if TOKEN_FILE_HELP not in text:
+    pseudo = pseudo_fs(ctx, real)
+    if pseudo is not None:
+        return (f'{code}, the code the CLI at {link} loads, resolves to {real}, on {pseudo}: the checker reads no '
+                'file there, because a read of a kernel file can take what it reads', f'{code} is {real}, not read')
+    text = ctx.host.read(real)
+    if text is None:
+        return f'{code}, the code the CLI at {link} loads, is not a file', f'{code} is {real}, not a file'
+    if not any(marker in text for marker in TOKEN_FILE_MARKERS):
         return (f'the CLI at {link} ({code}) predates the global --token-file flag (its help has no '
-                f'"{TOKEN_FILE_HELP}"), so each note a timer sends with a token file fails: install a release with the '
-                f'flag before a service token file is written', f'{code} without the flag')
+                f'"{TOKEN_FILE_MARKERS[-1]}"), so each note a timer sends with a token file fails: install a release '
+                'with the flag before a service token file is written', f'{code} without the flag')
     return None, f'{code} with the flag'
+
+
+def pseudo_fs(ctx: Ctx, real: str) -> Optional[str]:
+    """The procfs or sysfs that holds the real path [real] ('proc at /proc', say), or None. Both the usual places and
+    every such mount in the mount table count."""
+    kinds = {fstype for _point, fstype in PSEUDO_FS}
+    places = list(PSEUDO_FS) + [(m.point, m.fstype) for m in ctx.host.mounts() if m.fstype in kinds]
+    for point, fstype in places:
+        if _within(real, point):
+            return f'{fstype} at {point}'
+    return None
 
 
 def linked_roots(ctx: Ctx, home: str) -> List[str]:
     """A note for each transcript folder whose real path leaves the agent's real home: under the flag the server reads
-    no transcript there (S5e r1 F1). A link inside the home reads as before. For a folder that is not there yet, its top
-    folder (~/.claude, say) is judged: the folder is made where that one points."""
+    no transcript there (S5e r1 F1). A link inside the home reads as before. A link loop makes the measure unknown, so
+    PF12 refuses (HostError)."""
     real_home = ctx.trust.resolve(home)[0]
     if real_home is None:
         raise HostError(f'{home}, the agent\'s home, is not there')
     out = []
     for root in TRANSCRIPT_ROOTS:
-        real = None
-        for path in (posixpath.join(home, root), posixpath.join(home, root.split('/')[0])):
-            real = ctx.trust.resolve(path)[0]
-            if real is not None:
-                break
-        if real is not None and not _within(real, real_home):
-            out.append(f'{path} resolves to {real}, outside the agent\'s home ({real_home}): under the flag the server '
-                       'reads no transcript there, so those sessions do not show')
+        path, real, there = landing(ctx, home, real_home, root)
+        if _within(real, real_home):
+            continue
+        how = f'resolves to {real}' if there else f'links to {real}, which is not there now'
+        out.append(f'{path} {how}, outside the agent\'s home ({real_home}): under the flag the server reads no '
+                   'transcript there, so those sessions do not show')
     return out
+
+
+def landing(ctx: Ctx, home: str, real_home: str, root: str) -> Tuple[str, str, bool]:
+    """Where the transcript folder [root] under [home] lands: the path judged, its real path, and whether it is there.
+    The folders are walked from the home. At a folder that is not there, its parent is judged: the folder is made where
+    the parent points. At a link to nothing (a disk that is not mounted, say), the path that the link names is judged.
+    """
+    shown, real = home, real_home
+    for name in root.split('/'):
+        path = posixpath.join(shown, name)
+        found = ctx.trust.resolve(path)[0]
+        if found is not None:
+            shown, real = path, found
+            continue
+        if ctx.host.readlink(posixpath.join(real, name)) is None:
+            return shown, real, True
+        return path, named_by(ctx, posixpath.join(real, name)), False
+    return shown, real, True
+
+
+def named_by(ctx: Ctx, link: str) -> str:
+    """The path that the link to nothing at [link] names: each further link on the way is followed while the folder
+    that holds it is there. A loop raises HostError."""
+    at = link
+    for _hop in range(MAX_LINKS):
+        target = ctx.host.readlink(at)
+        if target is None:
+            return at
+        aim = posixpath.normpath(posixpath.join(posixpath.dirname(at), target))
+        parent = ctx.trust.resolve(posixpath.dirname(aim))[0]
+        at = aim if parent is None else posixpath.join(parent, posixpath.basename(aim))
+    raise HostError(f'{link}: too many links')
 
 
 def check_pf12(ctx: Ctx) -> Result:
