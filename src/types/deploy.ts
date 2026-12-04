@@ -19,6 +19,24 @@ export interface IDeployAnnouncement {
   restartAt: number;
   by: { workspaceId: string | null; tabId: string | null; admin: boolean };
   recipients: IDeployRecipient[];
+  /** Set when the deploy ended with no restart and the tabs already told were told so (`deploy withdraw --no-restart`). */
+  noRestart?: IDeployNoRestart;
+}
+
+/**
+ * How a deploy that announced a restart ended without one (later_deploy_withdraw_notice). `verdict` is typed into the
+ * tabs; `detail` (the deploy's own verdict text, ≤ 120 characters) is shown by `deploy status`, never typed. `failed`
+ * is a failure before any restart was tried (a first install whose daemon-reload fails, then its rollback's too).
+ */
+export const DEPLOY_NO_RESTART_VERDICTS = ['refused', 'quiet-timeout', 'lease-held', 'interrupted', 'failed'] as const;
+export type TDeployNoRestartVerdict = (typeof DEPLOY_NO_RESTART_VERDICTS)[number];
+
+export interface IDeployNoRestart {
+  verdict: TDeployNoRestartVerdict;
+  detail: string | null;
+  at: number;
+  /** The tabs whose restart notice was delivered: each was sent the closing line. */
+  told: number;
 }
 
 export interface IDeployAnnouncementsState {

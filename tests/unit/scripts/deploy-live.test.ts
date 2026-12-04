@@ -106,6 +106,12 @@ case "$1 $2" in
     [[ -e "$FAKE_STATE/term-after-announce" ]] && kill -TERM "$(ps -o ppid= $PPID | tr -d ' ')" 2>/dev/null
     exit 0 ;;
   "deploy withdraw")
+    if [[ " $* " == *" --no-restart "* ]]; then
+      echo "no-restart" >> "$FAKE_STATE/order.log"
+      code=$(cat "$FAKE_STATE/no-restart-exit" 2>/dev/null || echo 0)
+      if [[ "$code" != 0 ]]; then cat "$FAKE_STATE/no-restart-stderr" >&2 2>/dev/null; exit "$code"; fi
+      printf '{"id":"d-fake1234","withdrawn":0,"told":%s}' "$(cat "$FAKE_STATE/told" 2>/dev/null || echo 0)"; exit 0
+    fi
     echo "withdraw" >> "$FAKE_STATE/order.log"
     printf '{"id":"d-fake1234","withdrawn":%s}' "$(cat "$FAKE_STATE/withdrawn" 2>/dev/null || echo 0)"; exit 0 ;;
   "deploy status")
@@ -655,6 +661,128 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     const { status, out } = h.run([h.sha(), '--announce', '5', '--quiet-timeout', '0']);
     expect(status, out).toBe(3);
     expect(h.log('order')).toContain('withdraw');
+  });
+
+  describe('an announced deploy that ends with no restart tells the tabs already told (later_deploy_withdraw_notice)', () => {
+    const busy = () => h.setTabs([
+      { tabId: 'tab-B', workspaceId: 'ws-a', name: 'worker', panelType: 'claude-code', cliState: 'busy', lastEvent: { name: 'prompt-submit' }, busySince: 1 },
+    ]);
+    const noRestartCalls = () => h.log('purplemux').split('\n').filter((l) => l.includes('--no-restart'));
+
+    it('a quiet timeout: one closing call with the verdict, while the lease is held, after the withdrawal', () => {
+      announceStatus(['delivered', 'delivered', 'queued']);
+      h.flag('withdrawn', '1');
+      h.flag('told', '2');
+      busy();
+      const { status, out } = h.run([h.sha(), '--announce', '1', '--quiet-timeout', '0'], { DEPLOY_ANNOUNCE_WAIT_S: '1' });
+      expect(status, out).toBe(3);
+      expect(field(out, 'VERDICT')).toBe('quiet-timeout');
+      expect(field(out, 'ANNOUNCED')).toBe('2/3; 1 still waiting, withdrawn; no restart, told 2');
+      expect(noRestartCalls()).toEqual(['deploy withdraw d-fake1234 --no-restart quiet-timeout --detail quiet-timeout | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset']);
+      const order = h.log('order').split('\n').filter(Boolean);
+      expect(order.indexOf('no-restart')).toBeGreaterThan(order.indexOf('withdraw'));
+      const calls = h.log('purplemux').split('\n');
+      expect(calls.findIndex((l) => l.startsWith('lease release'))).toBeGreaterThan(calls.findIndex((l) => l.includes('--no-restart')));
+      expect(restarts(h)).toBe(0);
+    });
+
+    it('a refusal after the announcement closed (the backup): the kind is refused, the detail is the whole verdict', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.flag('told', '3');
+      fs.writeFileSync(path.join(h.home, '.purplemux', 'mission-control.sqlite'), '');
+      const { status, out } = h.run([h.sha(), '--announce', '5'], { DEPLOY_SQLITE_MODULE: path.join(h.root, 'no-such-module') });
+      expect(status, out).toBe(1);
+      expect(field(out, 'VERDICT')).toBe('refused (BACKUP-FAILED)');
+      expect(noRestartCalls()).toEqual(['deploy withdraw d-fake1234 --no-restart refused --detail refused (BACKUP-FAILED) | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset']);
+      expect(field(out, 'ANNOUNCED')).toBe('3/3; no restart, told 3');
+      expect(restarts(h)).toBe(0);
+    });
+
+    it('an interrupt while the announce call is in flight: the closing call names interrupted', () => {
+      announceStatus(['queued', 'queued', 'queued']);
+      h.flag('term-after-announce');
+      const { out } = h.run([h.sha(), '--announce', '5']);
+      expect(field(out, 'VERDICT')).toBe('interrupted');
+      expect(noRestartCalls()).toHaveLength(1);
+      expect(noRestartCalls()[0]).toContain('--no-restart interrupted --detail interrupted');
+      expect(field(out, 'ANNOUNCED')).toContain('no restart, told 0');
+    });
+
+    it('a deploy that restarted sends no closing line: deployed, and rolled back after a failed health gate', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      let r = h.run([h.sha(), '--announce', '5']);
+      expect(field(r.out, 'VERDICT')).toBe('deployed');
+      expect(noRestartCalls()).toEqual([]);
+      expect(field(r.out, 'ANNOUNCED')).toBe('3/3');
+
+      h = makeHarness();
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.setHttp('api/health', 503, 'down', 1);
+      r = h.run([h.sha(), '--announce', '5']);
+      expect(r.status, r.out).toBe(4);
+      expect(field(r.out, 'VERDICT')).toBe('rolled-back');
+      expect(noRestartCalls()).toEqual([]);
+
+      // a rollback that fails its own gate after the deploy's restart: the server restarted, so no closing line
+      h = makeHarness();
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.setHttp('api/health', 503, 'down', 1);
+      h.setHttp('api/health', 503, 'down', 2);
+      r = h.run([h.sha(), '--announce', '5']);
+      expect(r.status, r.out).toBe(4);
+      expect(field(r.out, 'VERDICT')).toBe('rollback-failed');
+      expect(restarts(h)).toBe(2);
+      expect(noRestartCalls()).toEqual([]);
+    });
+
+    it('a restart that fails, then a rollback restart that fails: a restart was tried, so no closing line (#181 r1 (2))', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.flag('restart-fail.1');
+      h.flag('restart-fail.2');
+      const { status, out } = h.run([h.sha(), '--announce', '5']);
+      expect(status, out).toBe(4);
+      expect(field(out, 'VERDICT')).toBe('rollback-failed');
+      expect(noRestartCalls()).toEqual([]);
+      expect(field(out, 'ANNOUNCED')).toBe('3/3');
+    });
+
+    it('a failed reload before any restart, then a failed rollback reload: the closing call names failed', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      h.flag('told', '3');
+      h.flag('reload-fail');
+      const { status, out } = h.run([h.sha(), '--announce', '5']);
+      expect(status, out).toBe(4);
+      expect(field(out, 'VERDICT')).toBe('rollback-failed');
+      expect(restarts(h)).toBe(0);
+      expect(noRestartCalls()).toEqual(['deploy withdraw d-fake1234 --no-restart failed --detail rollback-failed | PMUX_TOKEN=admin-token PMUX_TAB_TOKEN=unset']);
+      expect(field(out, 'ANNOUNCED')).toBe('3/3; no restart, told 3');
+    });
+
+    it('with no announcement there is nothing to close: a quiet timeout makes no withdraw call', () => {
+      busy();
+      const { status, out } = h.run([h.sha(), '--quiet-timeout', '0']);
+      expect(status, out).toBe(3);
+      expect(h.log('purplemux')).not.toContain('deploy withdraw');
+    });
+
+    it('a running server that predates the closing line is named, any other failure too; the verdict and exit stay', () => {
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      busy();
+      h.flag('no-restart-exit', '6');
+      h.flag('no-restart-stderr', 'error: routes-absent (no such route on this server) — the server predates the no-restart line\n');
+      let r = h.run([h.sha(), '--announce', '5', '--quiet-timeout', '0']);
+      expect(r.status, r.out).toBe(3);
+      expect(field(r.out, 'ANNOUNCED')).toBe('3/3; no restart, closing line unavailable (the running server predates it)');
+
+      h = makeHarness();
+      announceStatus(['delivered', 'delivered', 'delivered']);
+      busy();
+      h.flag('no-restart-exit', '1');
+      r = h.run([h.sha(), '--announce', '5', '--quiet-timeout', '0']);
+      expect(r.status, r.out).toBe(3);
+      expect(field(r.out, 'VERDICT')).toBe('quiet-timeout');
+      expect(field(r.out, 'ANNOUNCED')).toBe('3/3; no restart, closing line failed (exit 1)');
+    });
   });
 
   it('--announce against a server that predates it (routes-absent) deploys and says so; any other failure refuses before the restart', () => {
