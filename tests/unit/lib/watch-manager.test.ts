@@ -1043,4 +1043,22 @@ describe('the host watch list (W1): every watch on the host, read only, for the 
     ]));
     expect(ended).toHaveLength(2);
   });
+
+  it('logs the same line when a watch is cleared, its tab closes, or a pass finds its holder gone (r1 item 2)', async () => {
+    const m = managerFor(smOnly);
+    const cleared = await m.create(B, { kind: 'lease', target: 'merge:a/b', until: 'free' });
+    const closed = await m.create(B, { kind: 'lease', target: 'merge:c/d', until: 'free' });
+    f.live.add('ws-o/tab-o1');
+    const gone = await m.create(caller('ws-o', 'tab-o1'), { kind: 'lease', target: 'merge:e/f', until: 'free' });
+    f.now += 2 * MIN;
+    logs.info.length = 0;
+    await m.clear(B, cleared.id);
+    await m.removeTab('ws-b', 'tab-b');
+    f.live.delete('ws-o/tab-o1');
+    expect(await m.hydrate()).toBe(1);
+    const ended = logs.info.filter((l) => l.msg === 'watch ended').map((l) => l.fields);
+    const row = (w: { id: string; target: string }, how: string) =>
+      ({ watchId: w.id, kind: 'lease', until: 'free', ended: how, lifetimeS: 120, ttlS: WATCH_DEFAULT_TTL_S });
+    expect(ended).toEqual([row(cleared, 'cleared'), row(closed, 'holder-gone'), row(gone, 'holder-gone')]);
+  });
 });

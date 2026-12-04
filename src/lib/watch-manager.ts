@@ -193,6 +193,20 @@ export const prEnded = (p: IPullState): TFired | null => {
 /** An auth watch's baseline: the valid token it was created under, or null when it was raised on none. */
 export const authBaseline = (token: TSsoTokenState): string | null => (token.state === 'valid' ? `sso:${token.expiresAt}` : null);
 
+/**
+ * One line per watch that ends, however it ends, with how long it lived (W1): the evidence a change of the default
+ * expiry needs. `ended` is the notice (merged, expired, ...), 'dropped', 'cleared' or 'holder-gone'.
+ */
+const logEnded = (w: IWatch, how: string, now: number): void => {
+  log.info({ watchId: w.id, kind: w.kind, until: w.until, ended: how, lifetimeS: Math.max(0, Math.round((now - w.createdAt) / 1000)),
+    ttlS: Math.round((w.expiresAt - w.createdAt) / 1000) }, 'watch ended');
+};
+
+const endedAll = (before: IWatch[], keep: IWatch[], how: string, now: number): void => {
+  const kept = new Set(keep);
+  for (const w of before) if (!kept.has(w)) logEnded(w, how, now);
+};
+
 export class WatchManager {
   constructor(private readonly deps: IWatchDeps) {}
 
@@ -498,10 +512,8 @@ export class WatchManager {
   }
 
   private async apply(list: IWatch[], w: IWatch, outcome: TOutcome | 'expired' | 'dropped', now: number): Promise<IWatch[]> {
-    // One line per watch that ends, with how long it lived (W1): the evidence a change of the default expiry needs.
     const ended = (how: string) => {
-      log.info({ watchId: w.id, kind: w.kind, until: w.until, ended: how, lifetimeS: Math.max(0, Math.round((now - w.createdAt) / 1000)),
-        ttlS: Math.round((w.expiresAt - w.createdAt) / 1000) }, 'watch ended');
+      logEnded(w, how, now);
       return list.filter((x) => x.id !== w.id);
     };
     const replace = (x: IWatch) => list.map((y) => (y.id === w.id ? x : y));
@@ -564,6 +576,7 @@ export class WatchManager {
   async removeTab(workspaceId: string, tabId: string): Promise<number> {
     return this.deps.mutate(async (state) => {
       const keep = state.watches.filter((w) => !(w.workspaceId === workspaceId && w.tabId === tabId));
+      endedAll(state.watches, keep, 'holder-gone', this.deps.now());
       return { state: keep.length === state.watches.length ? state : { watches: keep }, value: state.watches.length - keep.length };
     });
   }
@@ -577,6 +590,7 @@ export class WatchManager {
     const open = new Set(live.tabs.map((t) => `${t.workspaceId}/${t.tabId}`));
     return this.deps.mutate(async (state) => {
       const keep = state.watches.filter((w) => open.has(`${w.workspaceId}/${w.tabId}`) || live.uncertainWorkspaceIds.has(w.workspaceId));
+      endedAll(state.watches, keep, 'holder-gone', this.deps.now());
       return { state: keep.length === state.watches.length ? state : { watches: keep }, value: state.watches.length - keep.length };
     });
   }
@@ -722,6 +736,7 @@ export class WatchManager {
       if (!caller.admin && !(caller.workspaceId === w.workspaceId && caller.tabId === w.tabId)) {
         throw new WatchError('forbidden', `watch ${id} belongs to ${w.workspaceId}/${w.tabId}; only that tab or admin clears it`);
       }
+      logEnded(w, 'cleared', this.deps.now());
       return { state: { watches: state.watches.filter((x) => x !== w) }, value: w };
     });
   }

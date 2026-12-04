@@ -1340,7 +1340,9 @@ DELETE /api/cli/watches/<id>
   The owner tab or admin (else 403). 404 watch-not-found (exit 7). Response: { "removed" }.
 GET /api/cli/watches/host
   Every watch on the host, read only (W1): the admin token, or the Scrum Master (the launch-verified
-  manager tab of the current portfolio selection); any other caller 403 forbidden (exit 3).
+  manager tab of the current portfolio selection); any other caller 403 forbidden (exit 3). The Scrum
+  Master reads every workspace's watches, because the cap is host-wide (as the lease register); other
+  SM reads stay within its selection.
   Response: { "github": { "host", "cap", "tabShare" }, "states": { "live", "holder-gone",
   "holder-unknown", "past-until" }, "watches": [{ "id", "kind", "target", "until", "workspaceId",
   "tabId", "github", "createdAt", "lastCheckedAt", "expiresAt", "ageSeconds", "expiresInSeconds",
