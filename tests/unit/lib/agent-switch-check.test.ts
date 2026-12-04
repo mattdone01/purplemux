@@ -7,9 +7,11 @@ import PaneAgentModePrompt from '@/components/features/workspace/pane-agent-mode
 import { applyAgentCheckResult, type IAgentCheckResponse } from '@/lib/agent-check';
 import {
   checkBeforeAgentSwitch,
-  isRestartFor,
+  dropPendingRestart,
+  prepareNewClaude,
   runAgentModeSwitch,
   SECOND_INTERRUPT_MS,
+  takePendingRestart,
   type IAgentSwitchActions,
   type IPendingAgentRestart,
 } from '@/lib/agent-switch-check';
@@ -217,13 +219,60 @@ describe('runAgentModeSwitch', () => {
   });
 });
 
-describe('isRestartFor', () => {
-  it('gives a waiting command only to its own tab and session', () => {
-    const pending = { tabId: 'tab-a', sessionName: 'pt-a', command: 'claude' };
-    expect(isRestartFor(pending, 'tab-a', 'pt-a')).toBe(true);
-    expect(isRestartFor(pending, 'tab-b', 'pt-a')).toBe(false);
-    expect(isRestartFor(pending, 'tab-a', 'pt-b')).toBe(false);
-    expect(isRestartFor(null, 'tab-a', 'pt-a')).toBe(false);
+describe('the waiting claude commands of a panel (#188 r3 (4))', () => {
+  const pendingA = { tabId: 'tab-a', sessionName: 'pt-a', command: 'claude a' };
+  const pendingB = { tabId: 'tab-b', sessionName: 'pt-b', command: 'claude b' };
+  const both = () => new Map([pendingA, pendingB].map((pending) => [pending.tabId, pending]));
+
+  it('gives each command once, to its own tab and session; the other tab keeps its own', () => {
+    const waiting = both();
+    expect(takePendingRestart(waiting, 'tab-b', 'pt-b')).toBe(pendingB);
+    expect(takePendingRestart(waiting, 'tab-b', 'pt-b')).toBeNull();
+    expect(takePendingRestart(waiting, 'tab-a', 'pt-a')).toBe(pendingA);
+  });
+
+  it('keeps a command that waits for another session, and gives none without a tab', () => {
+    const waiting = both();
+    expect(takePendingRestart(waiting, 'tab-a', 'pt-b')).toBeNull();
+    expect(takePendingRestart(waiting, 'tab-a', null)).toBeNull();
+    expect(takePendingRestart(waiting, null, 'pt-a')).toBeNull();
+    expect(waiting.size).toBe(2);
+  });
+
+  it('drops only the command it names: a newer one of the same tab stays', () => {
+    const waiting = both();
+    dropPendingRestart(waiting, { ...pendingA });
+    expect(waiting.get('tab-a')).toBe(pendingA);
+    dropPendingRestart(waiting, pendingA);
+    expect([...waiting.keys()]).toEqual(['tab-b']);
+  });
+});
+
+describe('prepareNewClaude', () => {
+  it('builds a new command for the tab and session the pane shows', async () => {
+    const panel = makePanel();
+    expect(await prepareNewClaude(panel.actions)).toEqual({ tabId: 'tab-a', sessionName: 'pt-a', command: 'claude null' });
+    expect(panel.log).toEqual(['installed claude', 'build null']);
+  });
+
+  it.each([
+    ['tab, during the install check', 'ensureInstalled', { tabId: 'tab-b' }],
+    ['session, during the install check', 'ensureInstalled', { sessionName: 'pt-b' }],
+    ['tab, while the command is built', 'buildClaudeCommand', { tabId: 'tab-b' }],
+    ['session, while the command is built', 'buildClaudeCommand', { sessionName: 'pt-b' }],
+  ] as const)('gives nothing to type when the pane shows another %s', async (_name, step, moved) => {
+    const panel = makePanel();
+    const real = panel.actions[step] as (arg: never) => Promise<unknown>;
+    Object.assign(panel.actions, { [step]: async (arg: never) => { Object.assign(panel.pane, moved); return real(arg); } });
+    expect(await prepareNewClaude(panel.actions)).toBeNull();
+  });
+
+  it('gives nothing when claude is not installed, the command cannot be built, or no session is connected', async () => {
+    expect(await prepareNewClaude(makePanel({ ensureInstalled: async () => false }).actions)).toBeNull();
+    expect(await prepareNewClaude(makePanel({ buildClaudeCommand: async () => null }).actions)).toBeNull();
+    const panel = makePanel({ pane: () => ({ tabId: 'tab-a', sessionName: null, panelType: 'claude-code' }) });
+    expect(await prepareNewClaude(panel.actions)).toBeNull();
+    expect(panel.log).toEqual([]);
   });
 });
 
@@ -263,8 +312,10 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
     const body = between(source, 'const switchToAgentMode = useCallback', 'switchToAgentModeRef.current = switchToAgentMode;');
     expect(body).toContain('=> runAgentModeSwitch(prompt, {');
     expect(body).not.toContain('await checkBeforeAgentSwitch');
-    expect(body).toContain('const tabId = activeTabIdRef.current;');
-    expect(body).toContain('sessionName: connectedSessionRef.current');
+    expect(body).toContain('pane: readPane,');
+    const pane = between(source, 'const readPane = useCallback', '}, []);');
+    expect(pane).toContain('const tabId = activeTabIdRef.current;');
+    expect(pane).toContain('sessionName: connectedSessionRef.current');
     expect(body).toContain('READ_FAILURE_LABEL_KEYS[reason]');
     expect(body).toContain('switchToAgentModeRef.current(prompt)');
     expect(source.match(/sendStdin\('\\x03'\)/g)).toHaveLength(1);
@@ -272,9 +323,19 @@ describe.each(['src/components/features/workspace/pane-container.tsx', 'src/comp
   });
 
   it('a waiting command is typed only for its own tab and session', () => {
-    expect(source).toContain('isRestartFor(restart, tabId, activeTab.sessionName)');
-    expect(source).toContain('if (!isRestartFor(restart, activeTabIdRef.current, connectedSessionRef.current)) return;');
-    expect(source.match(/pendingLegacyRestartRef\.current;/g)).toHaveLength(2);
+    expect(source).toContain('takePendingRestart(pendingClaudeRestartsRef.current, tabId, activeTab.sessionName)');
+    expect(source).toContain('takePendingRestart(pendingClaudeRestartsRef.current, activeTabIdRef.current, connectedSessionRef.current)');
+    expect(source.match(/pendingClaudeRestartsRef\.current/g)).toHaveLength(5);
+  });
+
+  it.each([
+    ['handleNewClaudeSession', 'sendStdin(`${next.command}\\r`)'],
+    ['handleRestartClaudeSession', "sendStdin('/exit\\r')"],
+  ])('%s types only what prepareNewClaude gave for the tab that still shows', (name, send) => {
+    const body = between(source, `const ${name} = useCallback`, '}, [');
+    expect(body).toMatch(/const next = await prepareClaude\(\);\s*if \(!next\) return;/);
+    expect(body.match(/await /g)).toHaveLength(1);
+    expect(body.indexOf(send)).toBeGreaterThan(body.indexOf('if (!next) return;'));
   });
 
   it('a check that could not read the session leaves the prompt as it is', () => {

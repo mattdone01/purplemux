@@ -56,13 +56,40 @@ export interface IPendingAgentRestart {
   command: string;
 }
 
-/** Whether a waiting command belongs to the tab and session that show a shell now (#188 r2 (4)). */
-export const isRestartFor = (
-  pending: IPendingAgentRestart | null,
+/** The waiting commands of one panel, one per tab: a restart in another tab replaces none (#188 r3 (4)). */
+export type TPendingAgentRestarts = Map<string, IPendingAgentRestart>;
+
+/** Takes the command that waits for the tab and session that show a shell now (#188 r2 (4)); any other one stays. */
+export const takePendingRestart = (
+  waiting: TPendingAgentRestarts,
   tabId: string | null,
   sessionName: string | null,
-): pending is IPendingAgentRestart =>
-  pending !== null && pending.tabId === tabId && pending.sessionName === sessionName;
+): IPendingAgentRestart | null => {
+  const pending = tabId === null ? undefined : waiting.get(tabId);
+  if (!pending || pending.sessionName !== sessionName) return null;
+  waiting.delete(pending.tabId);
+  return pending;
+};
+
+/** Drops this waiting command, if it still waits; a newer one of the same tab stays. */
+export const dropPendingRestart = (waiting: TPendingAgentRestarts, pending: IPendingAgentRestart): void => {
+  if (waiting.get(pending.tabId) === pending) waiting.delete(pending.tabId);
+};
+
+/**
+ * The claude command of a new session for the tab the pane shows now. Null when claude is not installed, the command
+ * could not be built, or the pane shows another tab or session by then: nothing may be typed into that one.
+ */
+export const prepareNewClaude = async (
+  actions: Pick<IAgentSwitchActions, 'pane' | 'ensureInstalled' | 'buildClaudeCommand'>,
+): Promise<IPendingAgentRestart | null> => {
+  const { tabId, sessionName } = actions.pane();
+  if (!tabId || !sessionName) return null;
+  if (!await actions.ensureInstalled('claude')) return null;
+  const command = await actions.buildClaudeCommand(null);
+  const now = actions.pane();
+  return command !== null && now.tabId === tabId && now.sessionName === sessionName ? { tabId, sessionName, command } : null;
+};
 
 /** What the desktop and the mobile panel each do in their own way. The order and the guards are `runAgentModeSwitch`'s. */
 export interface IAgentSwitchActions {

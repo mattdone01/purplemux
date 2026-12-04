@@ -47,7 +47,13 @@ import {
   type IAgentCheckResponse,
   type TAgentPanelType,
 } from '@/lib/agent-check';
-import { isRestartFor, runAgentModeSwitch, type IPendingAgentRestart } from '@/lib/agent-switch-check';
+import {
+  dropPendingRestart,
+  prepareNewClaude,
+  runAgentModeSwitch,
+  takePendingRestart,
+  type TPendingAgentRestarts,
+} from '@/lib/agent-switch-check';
 import { isReadFailedBody, READ_FAILURE_LABEL_KEYS } from '@/lib/timeline-read-failure';
 import { reloadForReconnectRecovery } from '@/lib/ws-reload-recovery';
 
@@ -183,7 +189,7 @@ const MobileSurfaceView = ({
   const focusInputRef = useRef<(() => void) | undefined>(undefined);
   const setInputValueRef = useRef<((v: string) => void) | undefined>(undefined);
 
-  const pendingLegacyRestartRef = useRef<IPendingAgentRestart | null>(null);
+  const pendingClaudeRestartsRef = useRef<TPendingAgentRestarts>(new Map());
   const pendingCodexRestartsRef = useRef<Map<string, ICodexBrowserLaunchIntent>>(new Map());
   const submitPendingCodexLaunchRef = useRef<(tabId: string, sessionName: string) => void>(() => {});
   const pendingAgentInputRef = useRef<{ text: string; provider: TGitAskProvider } | null>(null);
@@ -297,11 +303,8 @@ const MobileSurfaceView = ({
       lastTitleRef.current = title;
       const formatted = formatTabTitle(title, activeTab?.panelType);
       useTabMetadataStore.getState().setTitle(tabId, formatted);
-      const restart = pendingLegacyRestartRef.current;
-      if (isShellProcess(title) && isRestartFor(restart, tabId, activeTab.sessionName)) {
-        pendingLegacyRestartRef.current = null;
-        wsActionsRef.current.sendStdin(`${restart.command}\r`);
-      }
+      const restart = isShellProcess(title) ? takePendingRestart(pendingClaudeRestartsRef.current, tabId, activeTab.sessionName) : null;
+      if (restart) wsActionsRef.current.sendStdin(`${restart.command}\r`);
       if (isShellProcess(title)) submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName);
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (tab) {
@@ -499,32 +502,42 @@ const MobileSurfaceView = ({
     [activeTabId, layoutWsId],
   );
 
-  const handleNewClaudeSession = useCallback(async () => {
-    if (status !== 'connected' || !activeTabId) return;
-    if (!await ensureAgentInstalled('claude')) return;
+  const readPane = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    const tab = tabsRef.current.find((item) => item.id === tabId);
+    return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
+  }, []);
+
+  const buildClaudeCommandOrToast = useCallback(async (resumeSessionId: string | null) => {
     try {
-      const command = await buildClaudeCommand(null);
-      useTabStore.getState().setSessionView(activeTabId, 'check');
-      sendStdin(`${command}\r`);
+      return await buildClaudeCommand(resumeSessionId);
     } catch {
       toast.error(tt('resumeFailed'));
+      return null;
     }
-  }, [status, sendStdin, activeTabId, buildClaudeCommand, ensureAgentInstalled, tt]);
+  }, [buildClaudeCommand, tt]);
+
+  const prepareClaude = useCallback(
+    () => prepareNewClaude({ pane: readPane, ensureInstalled: ensureAgentInstalled, buildClaudeCommand: buildClaudeCommandOrToast }),
+    [buildClaudeCommandOrToast, ensureAgentInstalled, readPane],
+  );
+
+  const handleNewClaudeSession = useCallback(async () => {
+    if (status !== 'connected') return;
+    const next = await prepareClaude();
+    if (!next) return;
+    useTabStore.getState().setSessionView(next.tabId, 'check');
+    sendStdin(`${next.command}\r`);
+  }, [status, sendStdin, prepareClaude]);
 
   const handleRestartClaudeSession = useCallback(async () => {
-    if (status !== 'connected' || !activeTabId) return;
-    const sessionName = connectedSessionRef.current;
-    if (!sessionName) return;
-    if (!await ensureAgentInstalled('claude')) return;
-    try {
-      pendingLegacyRestartRef.current = { tabId: activeTabId, sessionName, command: await buildClaudeCommand(null) };
-    } catch {
-      toast.error(tt('resumeFailed'));
-      return;
-    }
-    useTabStore.getState().setSessionView(activeTabId, 'check');
+    if (status !== 'connected') return;
+    const next = await prepareClaude();
+    if (!next) return;
+    pendingClaudeRestartsRef.current.set(next.tabId, next);
+    useTabStore.getState().setSessionView(next.tabId, 'check');
     sendStdin('/exit\r');
-  }, [status, sendStdin, activeTabId, buildClaudeCommand, ensureAgentInstalled, tt]);
+  }, [status, sendStdin, prepareClaude]);
 
   const prepareCodexLaunch = useCallback((resumeSessionId: string | null) => {
     if (!layoutWsId || !activeTabId) throw new Error('Codex launch target is unavailable');
@@ -687,12 +700,9 @@ const MobileSurfaceView = ({
   }, [activeTabId, ensureAgentInstalled, handleNewClaudeSession, handleNewCodexSession, handleNewGrokSession, onUpdateTabPanelType, paneId]);
 
   useEffect(() => {
-    const restart = pendingLegacyRestartRef.current;
-    if (!restart || agentProcess === true) return;
-    if (status !== 'connected') return;
-    if (!isShellProcess(lastTitleRef.current)) return;
-    if (!isRestartFor(restart, activeTabIdRef.current, connectedSessionRef.current)) return;
-    pendingLegacyRestartRef.current = null;
+    if (agentProcess === true || status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
+    const restart = takePendingRestart(pendingClaudeRestartsRef.current, activeTabIdRef.current, connectedSessionRef.current);
+    if (!restart) return;
     const { tabId, sessionName, command } = restart;
     void markAgentLaunch(tabId).then((recorded) => {
       if (recorded && activeTabIdRef.current === tabId && connectedSessionRef.current === sessionName) sendStdin(`${command}\r`);
@@ -738,11 +748,7 @@ const MobileSurfaceView = ({
     connected: status === 'connected',
     inFlight: agentSwitchesRef.current,
     onInFlightChange: setSwitchingTabIds,
-    pane: () => {
-      const tabId = activeTabIdRef.current;
-      const tab = tabsRef.current.find((item) => item.id === tabId);
-      return { tabId, sessionName: connectedSessionRef.current, panelType: tab?.panelType ?? 'terminal' };
-    },
+    pane: readPane,
     isPromptOpen: () => agentModePromptRef.current?.tabId === prompt.tabId,
     closePrompt: () => setAgentModePrompt(null),
     changePanel: (next) => onUpdateTabPanelType(paneId, prompt.tabId, next),
@@ -759,23 +765,14 @@ const MobileSurfaceView = ({
         toast.error(tt('codexLaunchFailed'));
       }
     },
-    buildClaudeCommand: async (resumeSessionId) => {
-      try {
-        return await buildClaudeCommand(resumeSessionId);
-      } catch {
-        toast.error(tt('resumeFailed'));
-        return null;
-      }
-    },
+    buildClaudeCommand: buildClaudeCommandOrToast,
     setPendingRestart: (pending) => {
-      pendingLegacyRestartRef.current = pending;
+      pendingClaudeRestartsRef.current.set(pending.tabId, pending);
       useTabStore.getState().setSessionView(pending.tabId, 'check');
     },
-    dropPendingRestart: (pending) => {
-      if (pendingLegacyRestartRef.current === pending) pendingLegacyRestartRef.current = null;
-    },
+    dropPendingRestart: (pending) => dropPendingRestart(pendingClaudeRestartsRef.current, pending),
     sendInterrupt: () => sendStdin('\x03'),
-  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, sendStdin, status, tt, tl]);
+  }), [buildClaudeCommandOrToast, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, readPane, sendStdin, status, tt, tl]);
 
   useEffect(() => {
     switchToAgentModeRef.current = switchToAgentMode;
