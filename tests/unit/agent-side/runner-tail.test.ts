@@ -13,7 +13,7 @@ import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import { assertTailRequest, isPinNumber, tailRequestError } from '@/lib/agent-side/tail-grammar';
-import { tailRequestOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
+import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
 import {
   AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentFiles, type IAgentReadRule, type IAgentSide, type IAgentTail, type IAgentTailRequest,
 } from '@/lib/agent-side/types';
@@ -48,6 +48,7 @@ const BAD_REQUESTS: Array<[string, string, IAgentTailRequest, 'TypeError' | 'Ran
   ['a relative root', FILE, { ...REQUEST, rule: { root: 'projects' } }, 'EINVAL'],
   ['an unknown rule key', FILE, { ...REQUEST, rule: { ...RULE, follow: true } as unknown as IAgentReadRule }, 'EINVAL'],
   ['an empty rel', FILE, { ...REQUEST, rule: { ...RULE, rel: [] } }, 'EINVAL'],
+  ['a rel with an empty part', FILE, { ...REQUEST, rule: { ...RULE, rel: ['p', ''] } }, 'EINVAL'],
   ['a rel part with NUL', FILE, { ...REQUEST, rule: { ...RULE, rel: ['a\0b'] } }, 'EINVAL'],
   ['a relative home', FILE, { ...REQUEST, rule: { ...RULE, home: 'agent' } }, 'EINVAL'],
   ['a denied list with a relative path', FILE, { ...REQUEST, rule: { ...RULE, denied: ['x'] } }, 'EINVAL'],
@@ -91,6 +92,28 @@ describe('the tail grammar: one for the local side, the server and the runner', 
     for (const [file, request] of requests) {
       const wire = tailRequestOf(file, request);
       expect(checkServerMessage({ t: 'req', id: 1, ...wire })).toEqual({ t: 'req', id: 1, ...wire });
+    }
+  });
+
+  it('the request carries every field of the rule and the pin, and nothing else', () => {
+    const rule: IAgentReadRule = { root: RULE.root, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: ['/srv/x'] };
+    const extra = { ...rule, follow: true } as unknown as IAgentReadRule;
+    expect(tailRequestOf(FILE, { offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2' } })).toEqual({
+      op: 'tail', path: FILE, offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2' },
+    });
+    expect(() => tailRequestOf(FILE, { ...REQUEST, rule: extra })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+  });
+
+  it('an answer is checked against its request alone, whatever frames carried it', () => {
+    const request = wire({ maxBytes: 2 });
+    const facts3 = { offset: 0, end: 3, size: 10, mtimeMs: 1, dev: '1', ino: '2' };
+    // more bytes than maxBytes, though the file holds them
+    expect(() => tailResultOf(request, { hasValue: true, value: facts3, bytes: Buffer.from('abc') }))
+      .toThrow(new ProtocolError('a tail answer of 3 bytes, past its bound'));
+    // a time no JSON frame can carry, from a caller that is no frame
+    for (const mtimeMs of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => tailResultOf(request, { hasValue: true, value: { ...facts3, end: 0, mtimeMs }, bytes: Buffer.alloc(0) }))
+        .toThrow(new ProtocolError('bad tail mtimeMs'));
     }
   });
 

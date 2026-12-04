@@ -55,7 +55,8 @@ const ANSWER_KEYS = ['offset', 'end', 'size', 'mtimeMs', 'dev', 'ino'];
  * - the time is finite; dev and ino are decimal 64-bit numbers, and equal `expect` when the request pinned the file.
  */
 export const tailResultOf = (request: TTailRequest, answer: { hasValue: boolean; value: unknown; bytes: Buffer }): IAgentTail => {
-  if (!answer.hasValue || !isPlainObject(answer.value)) throw new ProtocolError('a tail answer with no facts');
+  // An ok answer with no value key carries `value: undefined` here: not an object.
+  if (!isPlainObject(answer.value)) throw new ProtocolError('a tail answer with no facts');
   const value = answer.value;
   if (Object.keys(value).length !== ANSWER_KEYS.length || !ANSWER_KEYS.every((key) => Object.hasOwn(value, key))) {
     throw new ProtocolError('bad tail answer keys');
