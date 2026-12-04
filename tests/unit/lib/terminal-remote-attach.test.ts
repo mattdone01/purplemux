@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import type { IncomingMessage } from 'http';
 import type { WebSocket } from 'ws';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, REMOTE_HOST_UNREACHABLE_REASON, RUNNER_UNAVAILABLE_REASON } from '@/lib/terminal-protocol';
 
 // ADR-0022 review r1 B1: a remote attach whose ssh exits is NOT the session's end. 1000 makes the
 // client close the tab, which reaps the live remote work; only tmux on the host saying the session
@@ -44,6 +45,9 @@ const connect = async (session: string) => {
 };
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
+/** The stdout frames sent on the socket: any send whose first byte is MSG_STDOUT (later_runner_down_ui, #183 r1 (2)). */
+const stdoutFrames = (ws: { send: { mock: { calls: unknown[][] } } }) =>
+  ws.send.mock.calls.filter(([data]) => data instanceof Uint8Array && data[0] === MSG_STDOUT);
 
 describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
   beforeEach(() => {
@@ -114,9 +118,22 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     const ws = await connect(REMOTE);
     expect(ws.close).toHaveBeenCalledWith(4001, 'Remote host unreachable');
     expect(fx.spawn).not.toHaveBeenCalled();
+    // the client's run of lost attaches: no stdout frame before the 4001 (#183 r1 (2))
+    await settle();
+    expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, REMOTE_HOST_UNREACHABLE_REASON);
+    expect(stdoutFrames(ws)).toEqual([]);
     fx.presence.mockResolvedValue('absent');
     const gone = await connect(REMOTE);
     expect(gone.close).toHaveBeenCalledWith(1011, 'Session not found');
+  });
+
+  it.each([['remote', REMOTE], ['local', LOCAL]])('a %s attach that holds, on a pane that writes nothing, sends no stdout frame of its own', async (_kind, session) => {
+    const ws = await connect(session);
+    await settle();
+    expect(fx.spawn).toHaveBeenCalledTimes(1);
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(stdoutFrames(ws)).toEqual([]);
   });
 
   it('a local pty exit asks tmux too (ADR-0028 §12): absent → 1000, present → 4001', async () => {
@@ -141,6 +158,10 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     const ws = await connect(LOCAL);
     expect(ws.close).toHaveBeenCalledWith(4001, 'Runner unavailable');
     expect(fx.spawn).not.toHaveBeenCalled();
+    await settle();
+    expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON);
+    expect(stdoutFrames(ws)).toEqual([]);
 
     fx.presence.mockResolvedValue('present');
     const attached = await connect(LOCAL);

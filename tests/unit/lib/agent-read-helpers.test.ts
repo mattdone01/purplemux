@@ -1,3 +1,4 @@
+import fsSync from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -158,9 +159,15 @@ describe('agentFileSource', () => {
 
 describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
   it('every rule it makes passes the grammar a runner checks, with and without an agent user, `home`, `link` and `within`', () => {
+    // An invented agent user whose home is a temporary folder: the test reads no real passwd entry or home.
+    const realReadFileSync = fsSync.readFileSync;
+    vi.spyOn(fsSync, 'readFileSync').mockImplementation(((file: fsSync.PathOrFileDescriptor, ...rest: unknown[]) =>
+      (file === '/etc/passwd'
+        ? `pmuxagent:x:4242:4242::${path.join(dir, 'agent')}:/bin/sh\n`
+        : (realReadFileSync as (...a: unknown[]) => unknown)(file, ...rest))) as typeof fsSync.readFileSync);
     try {
-      // a single-user install, then a service-user one (the agent user is this test's own, so its home resolves)
-      for (const user of ['', os.userInfo().username]) {
+      // a single-user install, then a service-user one
+      for (const user of ['', 'pmuxagent']) {
         vi.stubEnv('PMUX_AGENT_USER', user);
         process.env.HOME = path.join(dir, 'home');
         expect(agentFileReadRule('/etc/hosts').allowed?.length, user).toBe(user ? 0 : 1);
@@ -175,6 +182,7 @@ describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
       }
     } finally {
       vi.unstubAllEnvs();
+      vi.restoreAllMocks();
     }
   });
 

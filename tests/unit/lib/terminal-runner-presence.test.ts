@@ -6,6 +6,7 @@ import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentPty, IAgentPtyRequest, IAgentSide } from '@/lib/agent-side/types';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
+import { MSG_STDOUT, REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON } from '@/lib/terminal-protocol';
 
 // S5d review r1 F1: through the runner, a fault of the connection (ETIMEDOUT, EAGAIN) is no proof that a session is
 // gone. The attach that ends then closes 4001 (the client retries), never 1000 (the client closes the tab, and the tab
@@ -50,6 +51,9 @@ const connect = async () => {
 };
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+/** The stdout frames sent on the socket: any send whose first byte is MSG_STDOUT. */
+const stdoutFrames = (ws: { send: { mock: { calls: unknown[][] } } }) =>
+  ws.send.mock.calls.filter(([data]) => data instanceof Uint8Array && data[0] === MSG_STDOUT);
 const failure = (code: string | number, stderr = '') => Object.assign(new Error('failed'), { code, stderr, killed: false, signal: null });
 
 afterEach(() => setAgentSide(LOCAL_AGENT_SIDE));
@@ -77,6 +81,30 @@ describe('an attach through the runner ends (S5d r1 F1)', () => {
     end(0);
     await settle();
     expect(ws.close).toHaveBeenCalledWith(1000, 'Session exited');
+  });
+});
+
+// later_runner_down_ui (#183 r1 (2)): the client counts a run of lost attaches from open to 4001 with no frame between,
+// and the first frame ends the run. So an attach that no runner answers closes 4001 with the runner reason and sends no
+// stdout frame before it, and an attach that holds sends none of its own before the pane writes.
+describe('no runner answers at the attach (later_runner_down_ui)', () => {
+  it.each([['ETIMEDOUT'], ['ERUNNERLOST']])('has-session fails %s: 4001 with the runner reason, no stdout frame, no attach', async (code) => {
+    const ptys: IAgentPtyRequest[] = [];
+    setAgentSide(runnerSide({ hasSession: async () => { throw failure(code); } }, 'runner', ptys).side);
+    const ws = await connect();
+    await settle();
+    expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledWith(REMOTE_ATTACH_LOST_CODE, RUNNER_UNAVAILABLE_REASON);
+    expect(stdoutFrames(ws)).toEqual([]);
+    expect(ptys).toEqual([]);
+  });
+
+  it('an attach that holds, on a pane that writes nothing, sends no stdout frame of its own', async () => {
+    setAgentSide(runnerSide({ hasSession: async () => {} }).side);
+    const ws = await connect();
+    await settle();
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(stdoutFrames(ws)).toEqual([]);
   });
 });
 
