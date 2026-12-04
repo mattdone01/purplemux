@@ -1023,12 +1023,14 @@ export class StatusManager {
     const panes = await getAllPanesInfo();
     const paneInfo = panes.get(entry.tmuxSession);
     const remoteHost = await sessionHostOf(entry.tmuxSession);
+    const localPaneUnread = !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession });
     const agentRunning = await agentRunningIn(paneInfo, provider, remoteHost
       ? {
           answered: !!panes.answeredRemoteHosts?.has(remoteHost),
           proof: (want) => this.remoteProofs.prove({ tabId, host: remoteHost, sessionName: entry.tmuxSession, want, key: remoteProofKey(entry.tmuxSession, paneInfo!, entry.lastResumeOrStartedAt) }),
         }
-      : null, !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession }));
+      : null, localPaneUnread);
+    if (!remoteHost && !localPaneUnread && this.tabs.get(tabId) === entry) this.noteProcessesRead(tabId, entry, agentRunning !== null, Date.now());
     // A host not read (remote, or this one's unknown list): the tab stays unknown until a hook or a read pane says
     // (review r3 B1, S5d r1 gate). A local one is marked for the poll, which has no host to key the re-read on.
     if (agentRunning === null) {

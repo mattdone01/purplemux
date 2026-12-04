@@ -183,6 +183,8 @@ to an exit code through one table:
                                                  event-out-of-scope,                        or attempt changes
                                                  event-stale, event-check-unavailable
      5  not ready (typed events, ADR-0043)       event-no-recipient                         yes, bounded
+     5  not ready (Mission Control events)       target-unknown (the named agent could      yes, bounded: the
+                                                 not be read; nothing written)              same events
      3  refused by state (note point, G7)        note-point-too-soon (one pointer per note  after 10 min
                                                  and per target tab in 10 min)
      3  refused (token scoping)                  no-token, service-token-exists             inside a tab, or with
@@ -2881,7 +2883,7 @@ POST /api/cli/mission-control/events?workspaceId=WS
   (an act with its proof, or a question with a party record that needs the owner), else it is refused
   owner-gate-refused. The note says so. mission ask and mission events print each note on stderr.
 
-  503 target-unknown: the named agent's processes or host could not be read, so it is not known to be live.
+  503 target-unknown (exit 5): the named agent's processes or host could not be read, so it is not known to be live.
   Nothing was written; send the same events again. An agent known not to be live is still 409 conflict.
 
   Start a run:
