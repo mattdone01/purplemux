@@ -28,6 +28,8 @@ const UID = process.getuid?.() ?? 0;
 const WAIT_MS = 300;
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 's5f-boot-'));
+// The socket's folder must be a 0755 folder of the server (S8a-4, runner-socket.ts): mkdtemp makes it 0700.
+fs.chmodSync(scratch, 0o755);
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 type TLogLine = [string, Record<string, unknown>];
@@ -148,7 +150,8 @@ describe('awaitServiceUserAgentSide', () => {
     const started = Date.now();
     await awaitServiceUserAgentSide(log, r.options());
     expect(Date.now() - started).toBeLessThan(WAIT_MS);
-    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EADDRINUSE' });
+    // S8a-4: a file that is not a socket refuses before the listen (EEXIST), and it stays.
+    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EEXIST' });
     expect(r.exits).toEqual([3]);
     expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
   });

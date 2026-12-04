@@ -27,6 +27,8 @@ const SINGLE = {};
 const SERVICE = { PMUX_AGENT_USER: 'pmux-agents' };
 const UID = process.getuid?.() ?? 0;
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 's5f-health-'));
+// The socket's folder must be a 0755 folder of the server (S8a-4, runner-socket.ts): mkdtemp makes it 0700.
+fs.chmodSync(scratch, 0o755);
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const cleanups: Array<() => unknown> = [];
