@@ -1,4 +1,5 @@
-import { MAX_FILE_BYTES, ProtocolError, type IFileWire, type TFileCall } from '@/lib/agent-side/protocol';
+import { assertFileRequest, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
+import { ProtocolError, type IFileWire } from '@/lib/agent-side/protocol';
 import {
   AGENT_READ_MAX_BYTES,
   type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentStat, type IAgentWriteOptions, type TAgentFileKind,
@@ -12,13 +13,17 @@ import {
 /** The fields of a file request, without its frame keys (t, id). */
 export type TFileRequest = Omit<IFileWire, 't' | 'id'>;
 
-/** A request and the bytes it carries (write, createConfined). */
+/** A request and the bytes it carries (write, createConfined): text is sent as its UTF-8 bytes. */
 export interface IFileCallWire {
   request: TFileRequest;
-  data?: Buffer;
+  data?: string | Buffer;
 }
 
-const bytesOf = (data: string | Buffer): Buffer => (Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf-8'));
+/** The request after the shared grammar (file-grammar.ts): a call that breaks it throws EINVAL here, on both sides. */
+const checked = (call: IFileCallWire): IFileCallWire => {
+  assertFileRequest(call.request as unknown as Record<string, unknown>);
+  return call;
+};
 
 /** Copies the fields of `from` that are set: the wire carries no undefined key. */
 const defined = <T extends object>(from: T): Partial<T> =>
@@ -27,35 +32,32 @@ const defined = <T extends object>(from: T): Partial<T> =>
 /** The server's half: each IAgentFiles call as a request and its bytes. */
 export const fileCalls = {
   read: (file: string, options: { maxBytes?: number } = {}): IFileCallWire =>
-    ({ request: { op: 'file', call: 'read', path: file, maxBytes: options.maxBytes ?? AGENT_READ_MAX_BYTES } }),
-  write: (file: string, data: string | Buffer, options: IAgentWriteOptions = {}): IFileCallWire => {
-    const bytes = bytesOf(data);
-    return {
-      request: { op: 'file', call: 'write', path: file, size: bytes.length, ...defined({ mode: options.mode, atomic: options.atomic, exclusive: options.exclusive }) },
-      data: bytes,
-    };
-  },
+    checked({ request: { op: 'file', call: 'read', path: file, maxBytes: options.maxBytes ?? AGENT_READ_MAX_BYTES } }),
+  write: (file: string, data: string | Buffer, options: IAgentWriteOptions = {}): IFileCallWire => checked({
+    request: {
+      op: 'file', call: 'write', path: file, size: Buffer.byteLength(data),
+      ...defined({ mode: options.mode, atomic: options.atomic, exclusive: options.exclusive }),
+    },
+    data,
+  }),
   stat: (file: string, options: { follow?: boolean } = {}): IFileCallWire =>
-    ({ request: { op: 'file', call: 'stat', path: file, follow: options.follow ?? true } }),
-  list: (dir: string): IFileCallWire => ({ request: { op: 'file', call: 'list', path: dir } }),
-  rm: (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): IFileCallWire => ({
+    checked({ request: { op: 'file', call: 'stat', path: file, follow: options.follow ?? true } }),
+  list: (dir: string): IFileCallWire => checked({ request: { op: 'file', call: 'list', path: dir } }),
+  rm: (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): IFileCallWire => checked({
     request: { op: 'file', call: 'rm', path: target, recursive: options.recursive ?? false, force: options.force ?? false, dir: options.dir ?? false },
   }),
   mkdir: (dir: string, options: { recursive?: boolean; mode?: number } = {}): IFileCallWire =>
-    ({ request: { op: 'file', call: 'mkdir', path: dir, recursive: options.recursive ?? false, ...defined({ mode: options.mode }) } }),
-  symlink: (target: string, link: string): IFileCallWire => ({ request: { op: 'file', call: 'symlink', path: link, target } }),
-  rename: (from: string, to: string): IFileCallWire => ({ request: { op: 'file', call: 'rename', path: from, to } }),
-  chmod: (target: string, mode: number): IFileCallWire => ({ request: { op: 'file', call: 'chmod', path: target, mode } }),
-  createConfined: (file: string, data: string | Buffer, rule: IAgentConfinedRule): IFileCallWire => {
-    const bytes = bytesOf(data);
-    return {
-      request: {
-        op: 'file', call: 'createConfined', path: file, size: bytes.length, roots: [...rule.roots],
-        ...defined({ denied: rule.denied ? [...rule.denied] : undefined, exempt: rule.exempt, mode: rule.mode }),
-      },
-      data: bytes,
-    };
-  },
+    checked({ request: { op: 'file', call: 'mkdir', path: dir, recursive: options.recursive ?? false, ...defined({ mode: options.mode }) } }),
+  symlink: (target: string, link: string): IFileCallWire => checked({ request: { op: 'file', call: 'symlink', path: link, target } }),
+  rename: (from: string, to: string): IFileCallWire => checked({ request: { op: 'file', call: 'rename', path: from, to } }),
+  chmod: (target: string, mode: number): IFileCallWire => checked({ request: { op: 'file', call: 'chmod', path: target, mode } }),
+  createConfined: (file: string, data: string | Buffer, rule: IAgentConfinedRule): IFileCallWire => checked({
+    request: {
+      op: 'file', call: 'createConfined', path: file, size: Buffer.byteLength(data), roots: [...rule.roots],
+      ...defined({ denied: rule.denied ? [...rule.denied] : undefined, exempt: rule.exempt, mode: rule.mode }),
+    },
+    data,
+  }),
 } satisfies Record<TFileCall, (...args: never[]) => IFileCallWire>;
 
 /** The runner's half: runs `request` on `files`. A read answers its text; stat and list answer their value. */
@@ -108,35 +110,50 @@ const checkStat = (value: unknown, follow: boolean): IAgentStat => {
   if (follow && kind === 'symlink') throw new ProtocolError('a followed stat answered a link');
   if (!Number.isSafeInteger(size) || (size as number) < 0) throw new ProtocolError('bad stat size');
   if (!Number.isSafeInteger(mode) || (mode as number) < 0 || (mode as number) > 0o7777) throw new ProtocolError('bad stat mode');
-  if (typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs) || mtimeMs < 0) throw new ProtocolError('bad stat mtimeMs');
+  // Any finite time: a file may carry a time before 1970 (review r1 (1)).
+  if (typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)) throw new ProtocolError('bad stat mtimeMs');
   return { kind: kind as TAgentFileKind, size: size as number, mode: mode as number, mtimeMs };
 };
 
-const checkList = (value: unknown): IAgentDirEntry[] => {
-  if (!Array.isArray(value)) throw new ProtocolError('bad list answer');
-  const names = new Set<string>();
-  return value.map((entry) => {
-    if (!isPlainObject(entry) || !hasExactKeys(entry, ['name', 'kind'])) throw new ProtocolError('bad list entry');
-    // A name that leaves the folder (`..`, a path, an absolute path) is a lie, never a file to open (probe 26).
-    if (!isEntryName(entry.name)) throw new ProtocolError(`bad list name ${JSON.stringify(String(entry.name)).slice(0, 80)}`);
-    if (names.has(entry.name)) throw new ProtocolError('a list name twice');
-    names.add(entry.name);
-    if (typeof entry.kind !== 'string' || !KINDS.has(entry.kind)) throw new ProtocolError('bad list kind');
-    return { name: entry.name, kind: entry.kind as TAgentFileKind };
-  });
+/**
+ * One entry of a list answer. A name that leaves the folder (`..`, a path, an absolute path) is a lie, never a file to
+ * open (probe 26). Two names may be the same text: names that are not UTF-8 decode alike, on both sides (review r1 (1)).
+ */
+export const checkListEntry = (entry: unknown): IAgentDirEntry => {
+  if (!isPlainObject(entry) || !hasExactKeys(entry, ['name', 'kind'])) throw new ProtocolError('bad list entry');
+  if (!isEntryName(entry.name)) throw new ProtocolError(`bad list name ${JSON.stringify(String(entry.name)).slice(0, 80)}`);
+  if (typeof entry.kind !== 'string' || !KINDS.has(entry.kind)) throw new ProtocolError('bad list kind');
+  return { name: entry.name, kind: entry.kind as TAgentFileKind };
 };
+
+/** A list answer as it arrives: the declared count, then the entries, each checked. */
+export interface IListAnswer {
+  count: number;
+  entries: IAgentDirEntry[];
+}
 
 /**
  * The result of a file call from the runner's answer: a read's bytes as text, a stat or a list checked, or nothing.
  * Throws a ProtocolError for an answer the call cannot have.
  */
-export const fileResultOf = (request: TFileRequest, answer: { hasValue: boolean; value: unknown; bytes: Buffer }): unknown => {
+export const fileResultOf = (
+  request: TFileRequest,
+  answer: { hasValue: boolean; value: unknown; bytes: Buffer; list?: IListAnswer },
+): unknown => {
   if (request.call !== 'read' && answer.bytes.length > 0) throw new ProtocolError(`output for a ${request.call} call`);
-  if (request.call === 'stat' || request.call === 'list') {
-    if (!answer.hasValue) throw new ProtocolError(`a ${request.call} answer with no value`);
-    return request.call === 'stat' ? checkStat(answer.value, request.follow !== false) : checkList(answer.value);
+  if (request.call !== 'list' && answer.list) throw new ProtocolError(`a list answer for a ${request.call} call`);
+  if (request.call === 'stat') {
+    if (!answer.hasValue) throw new ProtocolError('a stat answer with no value');
+    return checkStat(answer.value, request.follow !== false);
   }
   if (answer.hasValue) throw new ProtocolError(`a value for a ${request.call} call`);
+  if (request.call === 'list') {
+    if (!answer.list) throw new ProtocolError('a list answer with no count');
+    if (answer.list.entries.length !== answer.list.count) {
+      throw new ProtocolError(`a list answer of ${answer.list.entries.length} entries, short of its count ${answer.list.count}`);
+    }
+    return answer.list.entries;
+  }
   return request.call === 'read' ? answer.bytes.toString('utf-8') : undefined;
 };
 

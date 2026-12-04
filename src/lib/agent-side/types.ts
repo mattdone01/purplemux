@@ -147,6 +147,14 @@ export const AGENT_READ_MAX_BYTES = 8 * 1024 * 1024;
 export const AGENT_FILE_TOO_LARGE = 'agent-file-too-large';
 
 /**
+ * The most entries one list answers (S5c-2 review r1 (2)): 13 passes of the hook spool's 10,000-file bound. It bounds
+ * what the server holds for one answer to about 80 MB of names at 255 characters each, on both sides.
+ */
+export const AGENT_LIST_MAX_ENTRIES = 131_072;
+/** A folder with more entries than a list answers (`code` of the refusal). */
+export const AGENT_LIST_TOO_LARGE = 'agent-list-too-large';
+
+/**
  * Where `createConfined` may make its file (the S10 rules, as plain data a runner can apply): the OPENED file's real path
  * must be strictly inside the real path of one of `roots`, and in none of `denied` (each by its name and its real path)
  * unless it is strictly inside `exempt`, a folder that a denied folder holds.

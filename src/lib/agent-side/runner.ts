@@ -12,6 +12,7 @@ import {
   MAX_CHUNK_BYTES,
   MAX_ERROR_MESSAGE,
   MAX_IN_FLIGHT,
+  MAX_LIST_CHUNK,
   PROTOCOL_VERSION,
   ProtocolError,
   fileChunkBytes,
@@ -23,7 +24,7 @@ import {
 } from '@/lib/agent-side/protocol';
 import { runFileCall } from '@/lib/agent-side/file-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
-import type { IAgentExecError, IAgentSide } from '@/lib/agent-side/types';
+import { AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
 // socket and runs what the server asks, as that user, on its own local agent side. It sends back bytes and exit
@@ -158,6 +159,17 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         const value = await runFileCall(side.files, request, data);
         if (request.call === 'read') {
           sendOutput(request.id, 1, Buffer.from(value as string, 'utf-8'));
+          send({ t: 'res', id: request.id, ok: true });
+        } else if (request.call === 'list') {
+          // The count first, then the entries in chunks under the frame bound (review r1 (2)). The side bounds the count.
+          const entries = value as IAgentDirEntry[];
+          if (entries.length > AGENT_LIST_MAX_ENTRIES) {
+            throw Object.assign(new Error(`${request.path} holds more than ${AGENT_LIST_MAX_ENTRIES} entries`), { code: AGENT_LIST_TOO_LARGE });
+          }
+          send({ t: 'ls', id: request.id, count: entries.length });
+          for (let at = 0; at < entries.length; at += MAX_LIST_CHUNK) {
+            send({ t: 'ent', id: request.id, entries: entries.slice(at, at + MAX_LIST_CHUNK) });
+          }
           send({ t: 'res', id: request.id, ok: true });
         } else {
           send(value === undefined ? { t: 'res', id: request.id, ok: true } : { t: 'res', id: request.id, ok: true, value });

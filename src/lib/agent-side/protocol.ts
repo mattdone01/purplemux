@@ -1,7 +1,8 @@
 import os from 'os';
 import path from 'path';
+import { fileRequestError, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
-import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD } from '@/lib/agent-side/types';
+import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -45,14 +46,15 @@ export const HELLO_WITHIN_MS = 5_000;
 export const MAX_EXEC_BUFFER = 64 * 1024 * 1024;
 /** The longest timeout an exec may ask for (one hour). */
 export const MAX_EXEC_TIMEOUT_MS = 60 * 60 * 1000;
-/** The most bytes a file call reads or writes (S5c-2): an upload is at most 50 MiB. Its bytes go in 64 KiB chunks. */
-export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+// The file-call bounds and grammar are shared with the local side (S5c-2 review r1 (3)).
+export { FILE_CALLS, isAgentPath, MAX_FILE_BYTES, MAX_LINK_TARGET, MAX_RULE_PATHS, type TFileCall } from '@/lib/agent-side/file-grammar';
 /** A file call is answered within this. */
 export const FILE_ANSWER_MS = 30_000;
-/** The most roots or denied folders in one confined-create rule. */
-export const MAX_RULE_PATHS = 64;
-/** The longest symlink target. */
-export const MAX_LINK_TARGET = 4096;
+/**
+ * The most entries in one `ent` frame of a list answer. A name is at most 255 characters, 1,530 bytes of JSON at worst
+ * (each a \uXXXX escape), so 512 entries stay under the 1 MiB frame.
+ */
+export const MAX_LIST_CHUNK = 512;
 /** After an exec's own timeout, the server waits this long for the answer; then the runner is broken. */
 export const ANSWER_GRACE_MS = 10_000;
 /** A signal is answered within this. */
@@ -192,14 +194,6 @@ const isPositiveInt = (value: unknown, max: number): value is number => Number.i
 const isCwd = (value: unknown): value is string =>
   isString(value) && (value === AGENT_HOME_CWD || (path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')));
 
-/** An agent path (S5b1's `assertAgentPath`): absolute, normalized, NUL-free, with no `..` part. */
-export const isAgentPath = (value: unknown): value is string =>
-  isString(value) && value !== '' && !value.includes('\0') && path.isAbsolute(value) && path.normalize(value) === value
-  && !value.split('/').includes('..');
-
-/** A permission mode: `mode & 0o7777`. */
-const isMode = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 0o7777;
-
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** The bytes of a base64 field; throws for text that is not canonical base64. */
@@ -234,10 +228,6 @@ export interface ISignalWire extends IAgentSignalRequest {
   op: 'signal';
   group: boolean;
 }
-
-/** The agent file calls (IAgentFiles) the runner serves (S5c-2). */
-export const FILE_CALLS = ['read', 'write', 'stat', 'list', 'rm', 'mkdir', 'symlink', 'rename', 'chmod', 'createConfined'] as const;
-export type TFileCall = (typeof FILE_CALLS)[number];
 
 /**
  * A file call. `path` is the file it acts on (for `symlink`, the link; for `rename`, the source). `write` and
@@ -393,44 +383,10 @@ const checkStreamFrame = (message: Record<string, unknown>): TStreamWire => {
   return message as unknown as TStreamWire;
 };
 
-const FILE_KEYS: Record<TFileCall, { required: string[]; optional: string[] }> = {
-  read: { required: ['maxBytes'], optional: [] },
-  write: { required: ['size'], optional: ['mode', 'atomic', 'exclusive'] },
-  stat: { required: ['follow'], optional: [] },
-  list: { required: [], optional: [] },
-  rm: { required: ['recursive', 'force', 'dir'], optional: [] },
-  mkdir: { required: ['recursive'], optional: ['mode'] },
-  symlink: { required: ['target'], optional: [] },
-  rename: { required: ['to'], optional: [] },
-  chmod: { required: ['mode'], optional: [] },
-  createConfined: { required: ['size', 'roots'], optional: ['denied', 'exempt', 'mode'] },
-};
-
-const BOOL_FIELDS = ['atomic', 'exclusive', 'follow', 'recursive', 'force', 'dir'] as const;
-
-const isPathList = (value: unknown, min: number): value is string[] =>
-  Array.isArray(value) && value.length >= min && value.length <= MAX_RULE_PATHS && value.every(isAgentPath);
-
 const checkFile = (message: Record<string, unknown>): IFileWire => {
-  if (!isString(message.call) || !Object.hasOwn(FILE_KEYS, message.call)) throw new ProtocolError('bad call');
-  const keys = FILE_KEYS[message.call as TFileCall];
-  exactKeys(message, ['t', 'id', 'op', 'call', 'path', ...keys.required], keys.optional);
-  if (!isAgentPath(message.path)) throw new ProtocolError('bad path');
-  if (message.maxBytes !== undefined && !isPositiveInt(message.maxBytes, MAX_FILE_BYTES)) throw new ProtocolError('bad maxBytes');
-  if (message.size !== undefined && !(Number.isSafeInteger(message.size) && (message.size as number) >= 0 && (message.size as number) <= MAX_FILE_BYTES)) {
-    throw new ProtocolError('bad size');
-  }
-  if (message.mode !== undefined && !isMode(message.mode)) throw new ProtocolError('bad mode');
-  for (const field of BOOL_FIELDS) if (message[field] !== undefined && !isBool(message[field])) throw new ProtocolError(`bad ${field}`);
-  if (message.atomic === true && message.exclusive === true) throw new ProtocolError('atomic and exclusive');
-  if (message.target !== undefined && !(isString(message.target) && message.target !== '' && !message.target.includes('\0')
-    && message.target.length <= MAX_LINK_TARGET)) {
-    throw new ProtocolError('bad target');
-  }
-  if (message.to !== undefined && !isAgentPath(message.to)) throw new ProtocolError('bad to');
-  if (message.roots !== undefined && !isPathList(message.roots, 1)) throw new ProtocolError('bad roots');
-  if (message.denied !== undefined && !isPathList(message.denied, 0)) throw new ProtocolError('bad denied');
-  if (message.exempt !== undefined && !isAgentPath(message.exempt)) throw new ProtocolError('bad exempt');
+  const { t: _t, id: _id, ...fields } = message;
+  const reason = fileRequestError(fields);
+  if (reason) throw new ProtocolError(reason);
   return message as unknown as IFileWire;
 };
 
@@ -491,6 +447,8 @@ export type TRunnerMessage =
   | { t: 'hb' }
   | { t: 'out'; id: number; fd: 1 | 2; bytes: Buffer }
   | { t: 'res'; id: number; ok: true; value?: unknown }
+  | { t: 'ls'; id: number; count: number }
+  | { t: 'ent'; id: number; entries: unknown[] }
   | { t: 'res'; id: number; ok: false; err: IWireError }
   | { t: 'opened'; s: number; pid: number }
   | { t: 'data'; s: number; fd: 1 | 2; bytes: Buffer }
@@ -500,8 +458,11 @@ export type TRunnerMessage =
 /** An errno name or a Node error code: what a caller compares `code` with. */
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-/** The two codes of the file calls that are not errno names: a read past its bound, and a confined create refused. */
-export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([AGENT_FILE_TOO_LARGE, PATH_CONFINEMENT_CODE]);
+/**
+ * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, and a confined
+ * create refused.
+ */
+export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE]);
 
 /** A `code` the protocol carries. */
 export const isWireErrorCode = (code: unknown): code is number | string =>
@@ -548,6 +509,21 @@ export const checkRunnerMessage = (message: Record<string, unknown>): TRunnerMes
         return { t: 'res', id: message.id, ok: false, err: checkWireError(message.err) };
       }
       throw new ProtocolError('bad ok');
+    case 'ls':
+      // A list answer declares its count first; its entries follow in `ent` frames (review r1 (2)).
+      exactKeys(message, ['t', 'id', 'count']);
+      if (!isId(message.id)) throw new ProtocolError('bad id');
+      if (!(Number.isSafeInteger(message.count) && (message.count as number) >= 0 && (message.count as number) <= AGENT_LIST_MAX_ENTRIES)) {
+        throw new ProtocolError('bad list count');
+      }
+      return { t: 'ls', id: message.id, count: message.count as number };
+    case 'ent':
+      exactKeys(message, ['t', 'id', 'entries']);
+      if (!isId(message.id)) throw new ProtocolError('bad id');
+      if (!Array.isArray(message.entries) || message.entries.length === 0 || message.entries.length > MAX_LIST_CHUNK) {
+        throw new ProtocolError('bad list chunk');
+      }
+      return { t: 'ent', id: message.id, entries: message.entries };
     case 'opened':
       exactKeys(message, ['t', 's', 'pid']);
       if (!isId(message.s)) throw new ProtocolError('bad stream id');

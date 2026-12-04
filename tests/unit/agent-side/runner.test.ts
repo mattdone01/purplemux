@@ -313,7 +313,7 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     expect(calls.map(([name]) => name).sort()).toEqual(Object.keys(files).sort());
     for (const [, call] of calls) await expect(call()).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
-    // A watch through the runner comes with S5c-2: until then its ready rejects, and no handler runs (#141).
+    // A watch through the runner comes in a later part: until then its ready rejects, and no handler runs (#141).
     const onChange = vi.fn();
     const watch = server.side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost: onChange });
     await expect(watch.ready).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });

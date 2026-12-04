@@ -1,13 +1,15 @@
 import fs from 'fs';
+import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { MAX_CHUNK_BYTES } from '@/lib/agent-side/protocol';
 import { startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
-import { AGENT_FILE_TOO_LARGE, type IAgentFiles } from '@/lib/agent-side/types';
+import { AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, type IAgentFiles, type IAgentSide } from '@/lib/agent-side/types';
+import { MAX_FILE_BYTES } from '@/lib/agent-side/file-grammar';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 
 // The agent file calls through a real runner (S5c-2; design §2.3, §R3-5): a server and a runner in this process, over
@@ -41,13 +43,13 @@ const waitFor = async (check: () => boolean, ms = 5_000): Promise<void> => {
 };
 
 /** The runner side's files, with a runner connected on the local side. */
-const runnerFiles = async (): Promise<{ files: IAgentFiles; server: IRunnerServer }> => {
+const runnerFiles = async (side: IAgentSide = LOCAL_AGENT_SIDE): Promise<{ files: IAgentFiles; server: IRunnerServer }> => {
   n += 1;
   const socketPath = `\0pmux-s5c2-test-${process.pid}-${n}`;
   const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: stubCred, log: noLog, timings: RUNNER_TIMINGS });
   await server.listening;
   cleanups.push(() => server.close());
-  const handle = startRunner({ socketPath, log: noLog, side: LOCAL_AGENT_SIDE, retryMs: 20 });
+  const handle = startRunner({ socketPath, log: noLog, side, retryMs: 20 });
   cleanups.push(() => handle.stop());
   await waitFor(() => server.side.live !== null);
   return { files: server.side.files, server };
@@ -189,21 +191,97 @@ describe.skipIf(process.platform !== 'linux')('agent files through the runner', 
     expect(fs.readFileSync(path.join(root, 'ok'), 'utf-8')).toBe('yes');
   });
 
-  it('a path the grammar refuses never reaches the runner: EINVAL to the caller, and the runner stays', async () => {
+  /** The error a call ends with: its class, code and message. */
+  const refusalOf = (call: Promise<unknown>): Promise<unknown> => call.then(
+    () => 'ok',
+    (error: NodeJS.ErrnoException) => ({ typeError: error instanceof TypeError, code: error.code, message: error.message }),
+  );
+
+  it('one grammar on both sides: each refusal is the same Error with code EINVAL, and none reaches the runner (r1 (3))', async () => {
     const { files, server } = await runnerFiles();
     const live = server.side.live;
-    for (const call of [
-      () => files.read('relative/path'),
-      () => files.write(`${dir}/../escape`, 'x'),
-      () => files.list(`${dir}//double`),
-      () => files.stat(`${dir}/nul\0`),
-      () => files.rename(path.join(dir, 'a'), `${dir}/../b`),
-      () => files.createConfined(path.join(dir, 'f'), 'x', { roots: ['relative'] }),
-    ]) {
-      expect(await codeOf(call())).toBe('EINVAL');
+    const big = Buffer.alloc(MAX_FILE_BYTES + 1);
+    const refused: Array<[string, (f: IAgentFiles) => Promise<unknown>]> = [
+      ['a relative path', (f) => f.read('relative/path')],
+      ['a path with ..', (f) => f.write(`${dir}/../escape`, 'x')],
+      ['a path that is not normal', (f) => f.list(`${dir}//double`)],
+      ['a path with NUL', (f) => f.stat(`${dir}/nul\0`)],
+      ['a rename target with ..', (f) => f.rename(path.join(dir, 'a'), `${dir}/../b`)],
+      ['an empty link target', (f) => f.symlink('', path.join(dir, 'l'))],
+      ['atomic and exclusive', (f) => f.write(path.join(dir, 'f'), 'x', { atomic: true, exclusive: true })],
+      ['a write past 64 MiB', (f) => f.write(path.join(dir, 'f'), big)],
+      ['a confined create past 64 MiB', (f) => f.createConfined(path.join(dir, 'f'), big, { roots: [dir] })],
+      ['a read bound of 0', (f) => f.read(path.join(dir, 'f'), { maxBytes: 0 })],
+      ['a read bound past 64 MiB', (f) => f.read(path.join(dir, 'f'), { maxBytes: MAX_FILE_BYTES + 1 })],
+      ['a mode past 0o7777', (f) => f.chmod(path.join(dir, 'f'), 0o10000)],
+      ['a mkdir mode past 0o7777', (f) => f.mkdir(path.join(dir, 'd'), { mode: 0o10000 })],
+      ['a relative confinement root', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: ['relative'] })],
+      ['no confinement root', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: [] })],
+      ['a relative denied folder', (f) => f.createConfined(path.join(dir, 'f'), 'x', { roots: [dir], denied: ['x'] })],
+    ];
+    for (const [name, call] of refused) {
+      const [viaRunner, local] = [await refusalOf(call(files)), await refusalOf(call(LOCAL))];
+      expect(viaRunner, name).toMatchObject({ typeError: false, code: 'EINVAL' });
+      expect(viaRunner, name).toEqual(local);
     }
     expect(server.side.live).toBe(live);
-    expect(fs.readdirSync(path.dirname(dir)).includes('escape')).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual([]);
+    expect(fs.existsSync(path.join(path.dirname(dir), 'escape'))).toBe(false);
+  });
+
+  it('true answers keep the runner: a time before 1970, and two names that decode alike (r1 (1))', async () => {
+    const { files, server } = await runnerFiles();
+    const live = server.side.live;
+    const old = path.join(dir, 'old');
+    fs.writeFileSync(old, 'x');
+    fs.utimesSync(old, new Date('1960-01-01T00:00:00Z'), new Date('1960-01-01T00:00:00Z'));
+    expect((await files.stat(old)).mtimeMs).toBeLessThan(0);
+    expect(await files.stat(old)).toEqual(await LOCAL.stat(old));
+    // Two names that are not UTF-8: both decode to "a\uFFFD", on both sides.
+    const bytesDir = Buffer.from(dir);
+    for (const tail of [0xff, 0xfe]) fs.writeFileSync(Buffer.concat([bytesDir, Buffer.from([0x2f, 0x61, tail])]), 'x');
+    const names = (entries: Array<{ name: string }>) => entries.map((entry) => entry.name).sort();
+    expect(names(await files.list(dir))).toEqual(['a\uFFFD', 'a\uFFFD', 'old']);
+    expect(names(await files.list(dir))).toEqual(names(await LOCAL.list(dir)));
+    expect(server.side.live).toBe(live);
+  });
+
+  it('a list larger than one frame: 4,200 names of 246 characters, as on the local side (r1 (2))', async () => {
+    const { files } = await runnerFiles();
+    for (let i = 0; i < 4_200; i += 1) fs.writeFileSync(path.join(dir, `${String(i).padStart(4, '0')}${'n'.repeat(242)}`), '');
+    const sorted = (entries: Array<{ name: string }>) => [...entries].sort((x, y) => x.name.localeCompare(y.name));
+    const viaRunner = await files.list(dir);
+    expect(viaRunner).toHaveLength(4_200);
+    expect(JSON.stringify(viaRunner).length).toBeGreaterThan(1024 * 1024);
+    expect(sorted(viaRunner)).toEqual(sorted(await LOCAL.list(dir)));
+  }, 30_000);
+
+  it('a folder past the list cap refuses agent-list-too-large through the runner, and the runner stays', async () => {
+    const many = Array.from({ length: AGENT_LIST_MAX_ENTRIES + 1 }, (_, i) => ({ name: `f${i}`, kind: 'file' as const }));
+    const side: IAgentSide = { ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, list: async () => many } };
+    const { files, server } = await runnerFiles(side);
+    const live = server.side.live;
+    expect(await codeOf(files.list(dir))).toBe(AGENT_LIST_TOO_LARGE);
+    expect(server.side.live).toBe(live);
+    // The local side refuses the same folder with the same code.
+    const readdir = vi.spyOn(fsp, 'readdir').mockResolvedValueOnce(many as never);
+    try {
+      expect(await codeOf(LOCAL.list(dir))).toBe(AGENT_LIST_TOO_LARGE);
+    } finally {
+      readdir.mockRestore();
+    }
+    // At the cap exactly, the list arrives whole.
+    side.files.list = async () => many.slice(0, AGENT_LIST_MAX_ENTRIES);
+    expect(await files.list(dir)).toHaveLength(AGENT_LIST_MAX_ENTRIES);
+  }, 60_000);
+
+  it('a read at its bound of bytes that are not UTF-8 arrives whole: the * 3 bound at its lower edge (r1 (4))', async () => {
+    const { files } = await runnerFiles();
+    const file = path.join(dir, 'ff');
+    fs.writeFileSync(file, Buffer.alloc(1_000, 0xff));
+    const text = await files.read(file, { maxBytes: 1_000 });
+    expect(text).toBe('\uFFFD'.repeat(1_000));
+    expect(text).toBe(await LOCAL.read(file, { maxBytes: 1_000 }));
   });
 
   it('many calls at once all finish, each with its own answer', async () => {
