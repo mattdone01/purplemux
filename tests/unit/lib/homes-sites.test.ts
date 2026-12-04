@@ -55,6 +55,7 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/mission-close-files.ts': SERVER,
   'src/lib/mission-attachment-files.ts': SERVER,
   'src/lib/session-stats.ts': SERVER,
+  'src/lib/rate-limits-cache.ts': SERVER,
   'src/lib/stats/stats-cache.ts': SERVER,
   'src/lib/standup-store.ts': SERVER,
   'src/lib/liveness-store.ts': SERVER,
@@ -68,7 +69,6 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/local-tab-env.ts': AGENT,
   'src/lib/hook-settings.ts': AGENT,
   'src/lib/statusline-script.ts': AGENT,
-  'src/lib/server-port.ts': AGENT,
   'src/lib/hook-spool.ts': AGENT,
   'src/lib/uploads-store.ts': AGENT,
   'src/lib/grok-home.ts': AGENT,
@@ -114,6 +114,9 @@ const HOMEDIR_ALLOWED: Record<string, number> = {
   'src/lib/homes.ts': 1,
   // The text of codex-launcher.js, which runs as the agent: its home is the agent home.
   'src/lib/providers/codex/index.ts': 1,
+  // The runner's own home (S5b2-2d): the runner process runs as the agent, so its home is the agent home, the only
+  // linkHome it reads with.
+  'src/lib/agent-side/runner.ts': 1,
 };
 
 const walk = (dir: string): string[] =>

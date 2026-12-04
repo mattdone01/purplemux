@@ -31,7 +31,7 @@ const isPathList = (value: unknown): boolean => Array.isArray(value) && value.le
 /** Why a read rule breaks the grammar, or null. */
 export const readRuleError = (rule: unknown): string | null => {
   if (!isPlainObject(rule)) return 'bad rule';
-  const keyError = keysError(rule, ['root'], ['rel', 'home', 'denied', 'allowed']);
+  const keyError = keysError(rule, ['root'], ['rel', 'home', 'denied', 'allowed', 'linkHome']);
   if (keyError) return `rule: ${keyError}`;
   if (!isAgentPath(rule.root)) return 'bad rule root';
   const { rel } = rule;
@@ -41,6 +41,7 @@ export const readRuleError = (rule: unknown): string | null => {
   if (rule.home !== undefined && !isAgentPath(rule.home)) return 'bad rule home';
   if (rule.denied !== undefined && !isPathList(rule.denied)) return 'bad rule denied';
   if (rule.allowed !== undefined && !isPathList(rule.allowed)) return 'bad rule allowed';
+  if (rule.linkHome !== undefined && !isAgentPath(rule.linkHome)) return 'bad rule linkHome';
   return null;
 };
 

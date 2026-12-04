@@ -13,7 +13,7 @@ const ALLOWED: Record<string, string> = {
   'cli/tabs/index.ts': 'cwd: checkCwd (any directory, by design); handoff: handoffRefusal (handoff-path.ts)',
   'cli/workspaces.ts': 'directories: absolute by design, the owner picks any directory (PR Decision 6)',
   'layout/file-content.ts': 'oldPath/newPath: sanitizeRepoPath, then readFileConfined or a parent realpathInside for a link',
-  'status/statusline.ts': 'project_dir: workspaceProjectDir (realpathInside a workspace directory)',
+  'status/statusline.ts': 'project_dir: readProjectStatusLineCommand (each settings file read with a workspace directory as its rule root)',
 };
 
 const REQUEST_INPUT = /\breq\.(query|body|headers)\b/;

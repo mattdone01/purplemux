@@ -173,16 +173,27 @@ const agentReadLimits = (): Pick<IAgentReadRule, 'denied' | 'allowed'> => {
  * folder swapped for a link, is refused), never in the server's state and, with an agent user, never in the server's
  * home; in a single-user install the workspaces folder (the agents' claude-home and grok-home) stays readable, as
  * `transcriptReadRule` allows it. `home`: the file's folder must also lie in the agent home.
+ *
+ * S5b2-2d: `within` admits any file strictly inside that folder (a workspace directory, for a project's settings) in
+ * place of exactly `file`. `link` lets the file be a link whose final target, through any chain of links, is inside the
+ * agent home (a dotfile manager's link) and in no denied folder (`IAgentReadRule.linkHome`).
  */
-export const agentFileReadRule = (file: string, options: { home?: boolean } = {}): IAgentReadRule => {
+export const agentFileReadRule = (file: string, options: IAgentFileReadOptions = {}): IAgentReadRule => {
   const resolved = path.resolve(file);
   return {
-    root: path.dirname(resolved),
-    rel: [path.basename(resolved)],
+    ...(options.within !== undefined ? { root: path.resolve(options.within) } : { root: path.dirname(resolved), rel: [path.basename(resolved)] }),
     ...(options.home ? { home: agentHome() } : {}),
     ...agentReadLimits(),
+    ...(options.link ? { linkHome: agentHome() } : {}),
   };
 };
+
+/** The options of `agentFileReadRule` and `agentFileSource`. */
+export interface IAgentFileReadOptions {
+  home?: boolean;
+  within?: string;
+  link?: boolean;
+}
 
 /**
  * The rule for a file anywhere under `root` that an agent wrote (S5b2-2d: a party record): the opened file's real path
@@ -194,7 +205,7 @@ export const agentTreeReadRule = (root: string): IAgentReadRule => ({ root: path
  * The source that reads one agent-home file that is not a transcript (S5b2-2c), through the agent side's tail under
  * `agentFileReadRule`: bounded reads, each judged on the opened descriptor and checked against the source's pin.
  */
-export const agentFileSource = (file: string, options: { home?: boolean } = {}): ITranscriptSource =>
+export const agentFileSource = (file: string, options: IAgentFileReadOptions = {}): ITranscriptSource =>
   transcriptSourceWith(path.resolve(file), agentFileReadRule(file, options), () => agentSide().files);
 
 /** Whether an agent-side call failed because the path is not there (ENOENT, ENOTDIR). */

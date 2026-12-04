@@ -205,6 +205,12 @@ export interface IAgentFilePin {
  * `home`, the real path of `root` must be inside (or be) the real path of `home`, so a root swapped for a link
  * elsewhere reads nothing. A real path inside (or equal to) the real path of a `denied` folder is refused, unless it is
  * inside (or equal to) the real path of an `allowed` folder.
+ *
+ * With `linkHome` (S5b2-2d: a settings or credentials file that a dotfile manager links), the file may be a link: the
+ * link must sit where the rule places a file. Its final target, through any chain of links, must be a file that the
+ * rule admits, or a file strictly inside the real path of `linkHome` and in no denied folder; the opened file is judged,
+ * so no link in the chain widens that. Any other target is refused. Without `linkHome`, a link in the file's last part
+ * is never followed. Over the runner, `linkHome` must be the runner's own home (runner.ts).
  */
 export interface IAgentReadRule {
   root: string;
@@ -212,6 +218,7 @@ export interface IAgentReadRule {
   home?: string;
   denied?: readonly string[];
   allowed?: readonly string[];
+  linkHome?: string;
 }
 
 export interface IAgentTailRequest {
