@@ -548,6 +548,24 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
   });
 
+  it('#222 r1 (1): a SHA-256 repo: the raw hash is the repo\'s own (64 hex), and a match runs no git', async () => {
+    const repo = path.join(root, 'repo256');
+    fs.mkdirSync(repo);
+    gitIn(repo, 'init', '-q', '--object-format=sha256');
+    gitIn(repo, 'config', 'user.email', 'test@example.invalid');
+    gitIn(repo, 'config', 'user.name', 'test');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'old\n');
+    gitIn(repo, 'add', 'a.txt');
+    gitIn(repo, 'commit', '-q', '-m', 'one');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'new\n');
+    session.cwd = repo;
+    const ids = idsOf();
+    expect(ids.newBlob).toHaveLength(64);
+    const execs = withExec(() => null);
+    expect((await call(both(ids))).body).toMatchObject({ oldContent: 'old\n', newContent: 'new\n', unavailable: NONE });
+    expect(execs.some((request) => verb(request) === 'hash-object')).toBe(false);
+  });
+
   it('#222 r1 (1): a committed CRLF blob under text=auto (git keeps CRLF, so its id is the raw bytes): shown, never a false change', async () => {
     fs.writeFileSync(path.join(session.cwd, 'w.txt'), 'a\r\nb\r\n');
     git('add', 'w.txt');
