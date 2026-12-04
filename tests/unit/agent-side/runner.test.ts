@@ -139,6 +139,25 @@ describe.skipIf(process.platform !== 'linux')('exec through the runner', () => {
     expect(logs.some(([e]) => e === 'runner-dropped')).toBe(false);
   });
 
+  it('an overflow reads as execFile\'s: equal code, message and stdout, and no killed or signal (review r2 hunk check)', async () => {
+    const { server } = await ready();
+    const request: IAgentExecRequest = { file: 'head', args: ['-c', '2000', '/dev/zero'], timeoutMs: T, maxBuffer: 1000 };
+    const failure = (call: Promise<unknown>) => call.then(
+      () => { throw new Error('the overflow resolved'); },
+      (error: unknown) => error as Record<string, unknown>,
+    );
+    const local = await failure(LOCAL_AGENT_SIDE.exec(request));
+    const remote = await failure(server.side.exec(request));
+    const facts = (error: Record<string, unknown>) => ({ code: error.code, message: error.message, stdout: error.stdout });
+    expect(facts(remote)).toEqual(facts(local));
+    expect(local.code).toBe('ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+    expect((local.stdout as string).length).toBe(1000);
+    for (const error of [local, remote]) {
+      expect(error.killed).toBeFalsy();
+      expect(error.signal).toBeFalsy();
+    }
+  });
+
   it('text counts its bytes against maxBuffer, as execFile does; a cut character at the end reads U+FFFD (review r2 N2)', async () => {
     const { server } = await ready();
     // 4 characters of 3 bytes: 12 bytes, so maxBuffer 11 overflows, and the cut keeps 11 - 0 characters of the chunk.
