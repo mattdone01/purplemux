@@ -91,6 +91,9 @@ const setup = async (panelType: TPanelType = 'claude-code', agentState?: ITab['a
   const { StatusManager } = await import('@/lib/status-manager');
   const updateAgentState = vi.fn(async () => {});
   const manager = new StatusManager(dispatcher, vi.fn(async () => true), updateAgentState);
+  // These tests count the readiness probe's own pane reads. The held-input scan's read of an idle tab after each poll
+  // is pinned in status-manager-held-input.test.ts, so it is off here.
+  vi.spyOn(manager as unknown as { heldInputPass: () => Promise<void> }, 'heldInputPass').mockResolvedValue();
   // As `tab create` registers a fresh agent tab.
   manager.registerTab('tab-a', {
     cliState: 'inactive', workspaceId: 'ws-1', tabName: 'a', tmuxSession: 'tmux-tab-a', panelType, lastEvent: null, eventSeq: 0,

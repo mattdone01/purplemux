@@ -87,6 +87,17 @@ import { clearAddress } from '@/lib/messaging-directory';
 import type { TurnEndsTable } from '@/lib/turn-ends-store';
 import type { ITurnEndTab } from '@/lib/turn-end-service';
 import { classifyWake, lastTurnMarker, type IWakeDetail } from '@/lib/wake-class';
+import {
+  HELD_INPUT_SCAN_MS,
+  HELD_INPUT_SCAN_STATES,
+  HeldInputWatch,
+  defaultHeldInputPush,
+  scanReadingOf,
+  stateReadingOf,
+  type IHeldSeat,
+  type IHeldTarget,
+  type THeldReading,
+} from '@/lib/held-input-watch';
 import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtFrom, restartRefusalOutcome, type IContextLifecycleDeps, type TRestartOutcome } from '@/lib/context-lifecycle';
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
@@ -550,6 +561,11 @@ export class StatusManager {
    * Cleared when the tab leaves busy or closes. A remote capture asked for and not yet taken sets nothing.
    */
   private readonly idleReconcileReadAt = new Map<string, number>();
+  /** Prompt stalls: each held tab's episode, its lead line and its Scrum Master line (held-input-watch.ts). */
+  private readonly heldInput: HeldInputWatch;
+  /** Prompt stalls (B1): when the scan last read each tab's pane; at most once per HELD_INPUT_SCAN_MS. */
+  private readonly heldInputScanAt = new Map<string, number>();
+  private heldInputPassRunning = false;
   /**
    * Tab → the first idle screen the busy reconcile read, awaiting a second identical read one poll later
    * (PMUX-STUCK-BUSY r2): a working TUI redraws between reads, an idle prompt does not.
@@ -706,6 +722,22 @@ export class StatusManager {
         });
       },
     });
+    this.heldInput = new HeldInputWatch({
+      now: () => Date.now(),
+      leadOf: (seat) => this.heldInputLead(seat),
+      scrumMaster: (seat) => this.heldInputScrumMaster(seat),
+      route: async (to, text, seat) => (await this.routeTabEvent({
+        workspaceId: to.workspaceId, tabId: to.tabId, kind: 'held-input', text, class: classifyWake('held-input'),
+        sourceTabId: seat.tabId, sourceTabName: seat.tabName,
+      })).delivered,
+      push: defaultHeldInputPush,
+      stranded: async (seat) => {
+        const [{ readInboxState, awaitsDelivery }] = await Promise.all([import('@/lib/inbox-store')]);
+        const now = Date.now();
+        return (await readInboxState()).items
+          .filter((item) => item.targetWorkspaceId === seat.workspaceId && item.targetTabId === seat.tabId && awaitsDelivery(item, now)).length;
+      },
+    }, { bootAt: Date.now() });
     this.contextLifecycle = new ContextLifecycle(this.contextLifecycleDeps());
     this.turns = new TurnTracker({
       record: (turn) => this.writeTurn(() => tabTurnTable().record(turn)),
@@ -1478,6 +1510,8 @@ export class StatusManager {
       await this.runPollBody(() => {
         if (!this.isCurrentPoll(generation)) throw new PollSuperseded();
       });
+      // Prompt stalls: never awaited, so a slow pane read never holds the next poll.
+      void this.heldInputPass(Date.now());
     } catch (err) {
       if (!(err instanceof PollSuperseded)) throw err;
       log.info({ generation }, 'superseded poll stopped before its next write');
@@ -1994,6 +2028,82 @@ export class StatusManager {
   /** A closed tab's held events will never be typed (ADR-0035; review F12). */
   retireTabEvents(workspaceId: string, tabId: string): void {
     this.tabEvents.retire(workspaceId, tabId);
+  }
+
+  /** Prompt stalls: one screen reading of a tab from an inbox delivery attempt (G2), to the held-input watch. */
+  observeHeldComposer(seat: IHeldSeat, reading: THeldReading): void {
+    this.heldInput.observeComposer(seat.tabName ? seat : { ...seat, tabName: this.tabs.get(seat.tabId)?.tabName || null }, reading);
+  }
+
+  /** Prompt stalls (B2): lines the inbox's boot pass held, typed before the stop and maybe not sent, by tab. */
+  noteUncertainDeliveries(items: readonly { id: string; targetTabId: string }[]): void {
+    const byTab = new Map<string, string[]>();
+    for (const item of items) byTab.set(item.targetTabId, [...(byTab.get(item.targetTabId) ?? []), item.id]);
+    for (const [tabId, ids] of byTab) this.heldInput.noteUncertain(tabId, ids);
+  }
+
+  /** The seat's lead for a held-input line: the turn-end escalation target (ADR-0018), with its name. */
+  private async heldInputLead(seat: IHeldSeat): Promise<IHeldTarget | null> {
+    const entry = this.tabs.get(seat.tabId);
+    const ws = entry ? await getWorkspaceByIdCached(seat.workspaceId) : null;
+    const target = entry && ws ? this.escalationTarget(seat.tabId, entry, ws) : null;
+    return target ? { workspaceId: seat.workspaceId, tabId: target, tabName: this.tabs.get(target)?.tabName || null } : null;
+  }
+
+  /**
+   * The selected Scrum Master for a held-input line past the lead (lead ruling 3): the human-saved selection, when it
+   * covers the seat's workspace and its tab is a live agent tab other than the seat. Null: the owner's push.
+   */
+  private async heldInputScrumMaster(seat: IHeldSeat): Promise<IHeldTarget | null> {
+    const snapshot = (await import('@/lib/scrum-master-access')).currentScrumMasterSelection();
+    if (!snapshot) return null;
+    const { managerWorkspaceId, managerTabId, workspaceIds } = snapshot.selection;
+    if (managerWorkspaceId !== seat.workspaceId && !workspaceIds.includes(seat.workspaceId)) return null;
+    const entry = this.tabs.get(managerTabId);
+    if (managerTabId === seat.tabId || !entry || entry.workspaceId !== managerWorkspaceId || !isAgentPanelType(entry.panelType)
+      || entry.cliState === 'inactive') return null;
+    return { workspaceId: managerWorkspaceId, tabId: managerTabId, tabName: entry.tabName || null };
+  }
+
+  /**
+   * Prompt stalls: each poll gives every agent tab's state to the held-input watch, reads the pane of a tab that is not
+   * busy at most once per HELD_INPUT_SCAN_MS (B1; typed text is never read into a line), then lets the watch send what
+   * is due. Never awaited by the poll; one pass at a time. A remote pane comes from the batched capture, so a remote tab
+   * is read one poll after it is asked for.
+   */
+  private async heldInputPass(now: number): Promise<void> {
+    if (this.heldInputPassRunning) return;
+    this.heldInputPassRunning = true;
+    try {
+      const live = new Set<string>();
+      const due: [string, ITabStatusEntry][] = [];
+      for (const [tabId, entry] of this.tabs) {
+        if (!isAgentPanelType(entry.panelType)) continue;
+        live.add(tabId);
+        this.heldInput.observeState({ workspaceId: entry.workspaceId, tabId, tabName: entry.tabName || null }, stateReadingOf(entry));
+        const last = this.heldInputScanAt.get(tabId);
+        if (HELD_INPUT_SCAN_STATES.has(entry.cliState) && (last === undefined || now - last >= HELD_INPUT_SCAN_MS)) due.push([tabId, entry]);
+      }
+      for (const tabId of [...this.heldInputScanAt.keys()]) if (!live.has(tabId)) this.heldInputScanAt.delete(tabId);
+      this.heldInput.forgetAllBut(live);
+      let reads = 0;
+      for (const [tabId, entry] of due) {
+        const content = entry.host ? this.takeRemoteCapture(entry.host, entry.tmuxSession) : await capturePaneContent(entry.tmuxSession, { escapes: true });
+        if (content === undefined) continue;
+        this.heldInputScanAt.set(tabId, now);
+        reads += 1;
+        // A tab that started working while its pane was read says nothing: a busy tab is not held.
+        if (!HELD_INPUT_SCAN_STATES.has(entry.cliState)) continue;
+        const reading = scanReadingOf(entry.panelType, content);
+        if (reading) this.heldInput.observeComposer({ workspaceId: entry.workspaceId, tabId, tabName: entry.tabName || null }, reading);
+      }
+      if (reads > 0) log.debug({ reads, due: due.length }, 'held-input scan: pane reads this pass');
+      await this.heldInput.tick();
+    } catch (err) {
+      log.warn(`held-input pass failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      this.heldInputPassRunning = false;
+    }
   }
 
   /** Route one event to a tab by its class (ADR-0035): urgent typed now, digest held, log recorded. */
