@@ -94,10 +94,11 @@ export const MAX_PROCESS_TAILS = 2 * MAX_TAILS;
 /** The code of the runner's refusal of a tail past MAX_PROCESS_TAILS: that tail only, never the connection. */
 export const AGENT_TAIL_BUDGET_FULL = 'agent-tail-budget-full';
 /**
- * The protocol version in the hello. 2: the tail op (S5c-4), with the birth time in its pin. 3: the read rule's
- * `linkHome` (S5b2-2d): a runner of 2 would read a rule with it as one without, so the server refuses it at the hello.
+ * The protocol version in the hello. 2: the tail op (S5c-4), with the birth time in its pin. 3: the file call `realpath`
+ * (S5b2-2d part 5). 4: the read rule's `linkHome` (S5b2-2d): a runner of 3 would read a rule with it as one without, so
+ * the server refuses it at the hello.
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 /** The longest error message a runner may send; the runner cuts a longer one. */
 export const MAX_ERROR_MESSAGE = 8 * 1024;
 

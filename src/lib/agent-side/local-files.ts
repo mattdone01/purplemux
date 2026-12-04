@@ -321,6 +321,10 @@ export const LOCAL_AGENT_FILES: IAgentFiles = {
     fileCalls.chmod(target, mode);
     return fs.chmod(assertAgentPath(target), mode);
   },
+  realpath: async (file) => {
+    fileCalls.realpath(file);
+    return fs.realpath(assertAgentPath(file));
+  },
   createConfined,
   tail,
 };

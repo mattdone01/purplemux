@@ -789,21 +789,21 @@ describe.skipIf(process.platform !== 'linux')('a link read over the runner (S5b2
     expect(await outcome(files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', away) }))).toEqual({ code: 'EINVAL' });
   });
 
-  it('a runner of protocol 2 (the tail with no linkHome) is refused at its hello, before any request', async () => {
+  it('a runner of protocol 3 (the tail with no linkHome) is refused at its hello, before any request', async () => {
     serverSeq += 1;
-    const socketPath = `\0pmux-s5b2-v2-${process.pid}-${serverSeq}`;
+    const socketPath = `\0pmux-s5b2-v3-${process.pid}-${serverSeq}`;
     const logs: TLogLine[] = [];
     const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 93_000, uid: UID, gid: 0 }), log: (event, fields) => logs.push([event, fields]), timings: RUNNER_TIMINGS });
     await server.listening;
     cleanups.push(() => server.close());
     const frames: Buffer[] = [];
     await new Promise<void>((resolve) => {
-      const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: 2 })));
+      const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: 3 })));
       client.on('data', (chunk: Buffer) => frames.push(chunk));
       client.on('error', () => {});
       client.on('close', () => resolve());
     });
-    expect(logs.find(([event]) => event === 'runner-dropped')?.[1]).toMatchObject({ reason: 'protocol version 2' });
+    expect(logs.find(([event]) => event === 'runner-dropped')?.[1]).toMatchObject({ reason: 'protocol version 3' });
     expect(server.side.live).toBeNull();
     // the server sent the refused runner no request
     expect(Buffer.concat(frames).length).toBe(0);

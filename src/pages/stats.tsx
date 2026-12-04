@@ -58,12 +58,14 @@ const StatsPage = () => {
     allOverviewError,
     projectsError,
     sessionsError,
+    facetsError,
     uptime,
     uptimeLoading,
     aggregated,
     aggregatedLoading,
     aggregatedError,
     refetch,
+    retryFacets,
     initializing,
     fileCount,
   } = useStats();
@@ -176,6 +178,8 @@ const StatsPage = () => {
                 facets={facets}
                 history={history}
                 facetsLoading={facetsLoading}
+                facetsError={facetsError}
+                onRetryFacets={retryFacets}
                 historyLoading={historyLoading}
                 totalToolCalls={overview?.totalToolCalls ?? 0}
               />
