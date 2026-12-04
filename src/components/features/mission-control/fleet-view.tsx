@@ -12,7 +12,7 @@ import {
 import { formatTokenCount } from '@/lib/claude-tokens';
 import { cn } from '@/lib/utils';
 import type {
-  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IGhRepoRow, IMoney, IRunnerPoolView, TFleetSection,
+  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IGhPaused, IGhRepoRow, IMoney, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 
 // Mission Control's fleet & cost view (MC-2): what runs, on how many machines, and what it costs. Read only.
@@ -45,7 +45,22 @@ const NotRead = ({ section, onRetry }: { section: Exclude<TFleetSection<object>,
   );
 };
 
-const readAtOf = (section: TFleetSection<object>): number | null => (section.state === 'pending' ? null : section.readAt);
+/** The GitHub section before any repo has figures, while the budget stops every read (FC1): why, never an empty measurement. */
+/** When the next GitHub call can run. A failed save names no time: the next call runs when a save works. */
+const nextCallText = (pause: { reason: string; until: number }): string => (pause.reason === 'unsaved'
+  ? 'The next call runs when a save of the count works.'
+  : `The next call is at ${aedtTime(pause.until)} or later.`);
+
+const GhPausedNote = ({ section }: { section: IGhPaused }) => (
+  <div className="flex flex-wrap items-start gap-2 text-sm text-ui-amber" data-gh-paused={section.reason}>
+    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+    <span className="min-w-0 flex-1 break-words">
+      No fresh GitHub figures yet: {ghSkipLabel(section.reason)}. {nextCallText(section)}
+    </span>
+  </div>
+);
+
+const readAtOf = (section: TFleetSection<object> | IGhPaused): number | null => (section.state === 'pending' ? null : section.readAt);
 
 export const HeadlineStrip = ({ headline }: { headline: IFleetHeadline }) => {
   const red = headline.alerts.length > 0;
@@ -161,7 +176,7 @@ export const GithubSection = ({ github }: { github: IGhHostedView }) => {
       </p>
       {c.paused !== null && (
         <p className="text-xs text-ui-amber" data-hosted-paused>
-          GitHub reads stopped early: {ghSkipLabel(c.paused.reason)}. The next call is at {aedtTime(c.paused.until)} or later.
+          GitHub reads stopped early: {ghSkipLabel(c.paused.reason)}. {nextCallText(c.paused)}
         </p>
       )}
       {c.listedThrough !== null && (
@@ -291,7 +306,9 @@ export const FleetViewContent = ({ view, loading, error, now, onRetry }: IFleetV
         {view.pool.state === 'read' ? <PoolSection pool={view.pool} idleSince={view.idleSince} now={now} /> : <NotRead section={view.pool} onRetry={onRetry} />}
       </Frame>
       <Frame id="github" title="GitHub-hosted runners" readAt={readAtOf(view.github)} now={now}>
-        {view.github.state === 'read' ? <GithubSection github={view.github} /> : <NotRead section={view.github} onRetry={onRetry} />}
+        {view.github.state === 'read'
+          ? <GithubSection github={view.github} />
+          : view.github.state === 'paused' ? <GhPausedNote section={view.github} /> : <NotRead section={view.github} onRetry={onRetry} />}
       </Frame>
       <Frame id="agents" title="Agent tabs by machine" readAt={readAtOf(view.agents)} now={now}>
         {view.agents.state === 'read' ? <AgentsSection hosts={view.agents.hosts} /> : <NotRead section={view.agents} onRetry={onRetry} />}

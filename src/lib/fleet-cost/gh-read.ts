@@ -90,7 +90,10 @@ interface IListedRepo {
 export interface IGhReaderDeps {
   gh: (args: string[]) => Promise<TGhResult>;
   now: () => number;
-  /** Saves the call budget: before each call (so the call counts after a restart) and after each answer. */
+  /**
+   * Saves the call budget: before each call (so the call counts after a restart) and after each answer. It throws
+   * when the save failed: a call whose count is not saved first is not made.
+   */
   saveBudget?: (body: string) => Promise<void>;
 }
 
@@ -179,6 +182,8 @@ export const skipReason = (skip: IGhSkip): string => {
     case 'back-off': return `rate limited: no GitHub call until ${iso(skip.until)}`;
     case 'floor': return `the shared GitHub REST budget is under the reader's floor of ${RATE_FLOOR} calls left, until ${iso(skip.until)}`;
     case 'cap': return `the reader's own cap of ${CALL_CAP} GitHub calls an hour is reached, until ${iso(skip.until)}`;
+    case 'unsaved': return 'the reader could not save its count of GitHub calls, so it makes none until a save works';
+    case 'no-count': return `no saved count of the reader's GitHub calls (a first start, or a lost or damaged file): the hour counts as spent, until ${iso(skip.until)}`;
     default: return `paused until ${iso(skip.until)}`;
   }
 };
@@ -223,6 +228,8 @@ export interface IGhReaderView {
 export class GhActionsReader {
   private readonly repos = new Map<string, IGhRepoState>();
   private budget = new GhCallBudget();
+  /** The last budget save failed: the state in memory is newer than the file. */
+  private unsaved = false;
   /** Why this cycle stopped; null while it may call. */
   private cut: IGhSkip | null = null;
   /** Why the last cycle stopped; null when it did not. */
@@ -246,20 +253,35 @@ export class GhActionsReader {
     this.repos.set(repoKey(repo), { ...state, read: null });
   }
 
+  /** Whether the budget saved; a reader with no save hook keeps it in memory only. A failed save is tried again first. */
+  private async saveBudget(): Promise<boolean> {
+    try {
+      await this.deps.saveBudget?.(this.budget.serialize());
+      this.unsaved = false;
+    } catch {
+      this.unsaved = true;
+    }
+    return !this.unsaved;
+  }
+
   /**
    * One GitHub call, inside the budget: a call the floor, the cap or a back-off refuses is not made (GhSkip). The call
-   * counts, and the count is saved, before it runs. A rate-limited answer starts the back-off and stops the cycle.
+   * counts, and the count is saved, before it runs: when that save fails, the call is not made (it fails closed). A
+   * rate-limited answer starts the back-off and stops the cycle. A failed save after the answer keeps the answer: the
+   * call is already counted. What that save lost (a back-off, a new rate) is saved before the budget is next asked, so a
+   * restart inside a back-off keeps it even when no call runs in between.
    */
   private async call(path: string, params: Record<string, string> = {}): Promise<string> {
     const args = ['api', '-X', 'GET', path, ...Object.entries(params).flatMap(([key, value]) => ['-f', `${key}=${value}`])];
+    if (this.unsaved) await this.saveBudget();
     const skip = this.budget.blocked(this.deps.now());
     if (skip) throw new GhSkip(skip);
     this.budget.spend(this.deps.now());
-    await this.deps.saveBudget?.(this.budget.serialize());
+    if (!(await this.saveBudget())) throw new GhSkip({ reason: 'unsaved', until: this.deps.now() });
     const result = await this.deps.gh(args);
     if (result.rate) this.budget.observe(result.rate);
     const held = !result.ok && result.code === 'rate-limited' ? this.budget.backOff(this.deps.now(), result.retryAt) : null;
-    await this.deps.saveBudget?.(this.budget.serialize());
+    await this.saveBudget();
     if (held) throw new GhSkip(held);
     if (!result.ok) throw describeFailure(result);
     return result.stdout;

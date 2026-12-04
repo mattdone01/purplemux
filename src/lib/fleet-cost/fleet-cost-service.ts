@@ -5,13 +5,13 @@ import { originName } from '@/lib/remote-host';
 import { parseFleetCostConfig, HOURS_PER_MONTH, STANDARD_FREE_ON_PUBLIC, type IFleetCostConfig } from '@/lib/fleet-cost/config';
 import { readBilled, readPoolBoxes, runAws, type TAwsRunner } from '@/lib/fleet-cost/aws-read';
 import { GhActionsReader, parseGhCache } from '@/lib/fleet-cost/gh-read';
-import { parseGhBudget } from '@/lib/fleet-cost/gh-budget';
+import { parseGhBudget, spentBudget } from '@/lib/fleet-cost/gh-budget';
 import { agentHostRows, type IAgentTabFact } from '@/lib/fleet-cost/agent-hosts';
 import {
   buildHeadline, hostedTotal, isJobActive, isSelfHosted, labelRows, nextIdleSince, poolTotals,
 } from '@/lib/fleet-cost/estimate';
 import type {
-  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhHostedView, IRunnerBox, IRunnerPoolView, TFleetSection,
+  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhHostedView, IGhPaused, IRunnerBox, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 import type { TPoolHostRead } from '@/types/pool';
 import type { TGhResult } from '@/lib/gh-api';
@@ -82,13 +82,15 @@ export class FleetCostService {
     this.gh = new GhActionsReader({ gh: deps.gh, now: deps.now, saveBudget: (body) => this.saveBudget(body) });
   }
 
+  /** Saves the budget; one warning while saves fail, and the error goes on to the reader, which then makes no call. */
   private async saveBudget(body: string): Promise<void> {
     try {
       await this.deps.saveGhBudget(body);
       this.budgetSaveFailing = false;
     } catch (err) {
-      if (!this.budgetSaveFailing) log.warn(`gh call budget not saved: ${errorText(err)}`);
+      if (!this.budgetSaveFailing) log.warn(`gh call budget not saved, so no GitHub call runs: ${errorText(err)}`);
       this.budgetSaveFailing = true;
+      throw err;
     }
   }
 
@@ -97,11 +99,18 @@ export class FleetCostService {
     this.restored = true;
     const body = await this.deps.loadGhCache().catch(() => null);
     if (body) for (const [repo, state] of parseGhCache(body)) this.gh.restore(repo, state);
+    // The budget fails closed: a file that is missing, does not read or is not a saved budget counts the hour as spent.
+    const now = this.deps.now();
     const budget = await this.deps.loadGhBudget().catch(() => null);
-    if (budget === null) return;
-    const state = parseGhBudget(budget, this.deps.now());
-    if (state) this.gh.restoreBudget(state);
-    else log.warn('gh call budget file is not a saved budget: the count starts empty');
+    const state = budget === null ? null : parseGhBudget(budget, now);
+    if (state) {
+      this.gh.restoreBudget(state);
+      return;
+    }
+    this.gh.restoreBudget(spentBudget(now));
+    log.warn(`gh call budget file ${budget === null ? 'is missing or does not read' : 'is not a saved budget'}: the hour counts as spent`);
+    // Saved now, so a restart inside the hour keeps the same hold and does not start a new one.
+    await this.saveBudget(this.gh.budgetBody()).catch(() => {});
   }
 
   /** Pool jobs queued or running in the pool repos; null with why when any pool repo did not read (review r1, 3). */
@@ -175,13 +184,18 @@ export class FleetCostService {
     };
   }
 
-  private githubSection(now: number): TFleetSection<IGhHostedView> {
+  private githubSection(now: number): TFleetSection<IGhHostedView> | IGhPaused {
     if (this.configFailure) return { state: 'failed', reason: this.configFailure, readAt: now };
     if (!this.config || this.ghReadAt === null) return { state: 'pending' };
     const config = this.config;
     const repos = reposOf(config);
     const read = this.gh.view(repos);
     const unread = read.repos.filter((repo) => repo.state !== 'read');
+    // No repo has figures and the budget stopped every read (a first start, say): the section says why, as a reason
+    // word, and when the next call can run (FC1).
+    if (read.repos.length > 0 && read.paused !== null && read.repos.every((repo) => repo.state !== 'read' && repo.skip !== null)) {
+      return { state: 'paused', reason: read.paused.reason, until: read.paused.until, readAt: this.ghReadAt };
+    }
     // No repo read: the section is a refusal or a failure, never a measurement of nothing (review r1, 3).
     if (read.repos.length === 0 || unread.length === read.repos.length) {
       const reason = read.repos.length ? read.repos.map((repo) => `${repo.repo}: ${repo.reason}`).join('; ') : 'no repository is watched';

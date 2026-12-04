@@ -84,9 +84,19 @@ export interface IGhLabelRow {
 
 /**
  * Why the GitHub reader made no call (FC1): `floor`, the shared REST budget is under the reader's floor; `cap`, the
- * reader's own hourly cap is reached; `back-off`, GitHub answered rate-limited. The face maps it to words.
+ * reader's own hourly cap is reached; `back-off`, GitHub answered rate-limited; `unsaved`, the count of calls could not
+ * be saved before a call; `no-count`, there was no saved count to trust (a first start, or a lost or damaged file),
+ * so the hour counts as spent. The face maps it to words.
  */
-export type TGhSkip = 'floor' | 'cap' | 'back-off';
+export type TGhSkip = 'floor' | 'cap' | 'back-off' | 'unsaved' | 'no-count';
+
+/** The GitHub section when no repo has figures yet and the reader made no call: why, and when the next call can run. */
+export interface IGhPaused {
+  state: 'paused';
+  reason: TGhSkip;
+  until: number;
+  readAt: number;
+}
 
 export interface IGhRepoRow {
   repo: string;
@@ -181,7 +191,7 @@ export interface IFleetCostView {
   generatedAt: number;
   headline: IFleetHeadline;
   pool: TFleetSection<IRunnerPoolView>;
-  github: TFleetSection<IGhHostedView>;
+  github: TFleetSection<IGhHostedView> | IGhPaused;
   agents: TFleetSection<{ hosts: IAgentHostRow[] }>;
   ai: TFleetSection<IAiSpendView>;
   /** When the pool has had boxes up and no pool job active; null when not idle or not measured. */

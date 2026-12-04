@@ -335,6 +335,55 @@ describe('GhActionsReader', () => {
     expect(second.view(R).repos[0]).toMatchObject({ state: 'read', skip: 'back-off', readAt: NOW });
   });
 
+  it('FC1 fail-closed: a call whose count cannot be saved first is not made, and every repo says why', async () => {
+    const { gh, calls } = fakeGh({ 'o/r': [done(1, NOW - HOUR)], 'o/s': [] });
+    const reader = new GhActionsReader({ gh, now: () => NOW, saveBudget: async () => { throw new Error('disk full'); } });
+    await reader.refresh(['o/r', 'o/s']);
+    expect(calls).toEqual([]);
+    const view = reader.view(['o/r', 'o/s']);
+    expect(view.paused).toEqual({ reason: 'unsaved', until: NOW });
+    expect(view.repos.map((repo) => [repo.state, repo.skip])).toEqual([['failed', 'unsaved'], ['failed', 'unsaved']]);
+    expect(view.repos[0].reason).toBe('the reader could not save its count of GitHub calls, so it makes none until a save works');
+  });
+
+  it('FC1 fail-closed: a failed save after the answer keeps the answer', async () => {
+    let made = 0;
+    const inner = fakeGh({ 'o/r': [done(1, NOW - HOUR)] });
+    const gh = async (args: string[]): Promise<TGhResult> => { made += 1; return inner.gh(args); };
+    // The save before a call holds one call more than were made; the save after the answer fails.
+    const saveBudget = async (body: string): Promise<void> => { if (JSON.parse(body).calls.length === made) throw new Error('disk full'); };
+    const reader = new GhActionsReader({ gh, now: () => NOW, saveBudget });
+    await reader.refresh(R);
+    expect(made).toBe(4);
+    expect(reader.view(R)).toMatchObject({ paused: null, repos: [{ state: 'read', skip: null }], jobs: [expect.anything()] });
+  });
+
+  it('FC1 fail-closed: a back-off that its save lost is saved again before the next cycle asks the budget, with no call', async () => {
+    let now = NOW;
+    let made = 0;
+    let lose = true;
+    const saved: string[] = [];
+    const gh = async (): Promise<TGhResult> => { made += 1; return { ok: false, code: 'rate-limited', message: 'limit' }; };
+    const saveBudget = async (body: string): Promise<void> => {
+      if (lose && JSON.parse(body).holdUntil !== null) throw new Error('disk full');
+      saved.push(body);
+    };
+    const reader = new GhActionsReader({ gh, now: () => now, saveBudget });
+    await reader.refresh(R);
+    expect(made).toBe(1);
+    expect(saved.map((body) => JSON.parse(body).holdUntil)).toEqual([null]);
+    lose = false;
+    now = NOW + 2 * MIN;
+    await reader.refresh(R);
+    expect(made).toBe(1);
+    expect(JSON.parse(saved[saved.length - 1])).toMatchObject({ calls: [NOW], holdUntil: NOW + BACK_OFF_MS, holdReason: 'back-off' });
+    const restarted = new GhActionsReader({ gh, now: () => now });
+    restarted.restoreBudget(parseGhBudget(saved[saved.length - 1], now)!);
+    await restarted.refresh(R);
+    expect(made).toBe(1);
+    expect(restarted.view(R).paused).toEqual({ reason: 'back-off', until: NOW + BACK_OFF_MS });
+  });
+
   it('FC1: a repo the cut cycle did not list keeps its runs as a lower bound; its pool jobs are as they were then', async () => {
     const a = [done(1, NOW - HOUR)];
     const b = [done(2, NOW - 2 * HOUR, 'ubuntu-latest-8-core', 5)];

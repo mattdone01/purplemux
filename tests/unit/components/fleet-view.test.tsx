@@ -132,6 +132,27 @@ describe('fleet view: states', () => {
     expect(html).toContain('Not readable: ec2:DescribeInstances denied for agent-read-dev');
   });
 
+  it('FC1 first deploy: a paused GitHub section says why there are no fresh figures and when the next call runs; no Retry, no zeros', () => {
+    const html = render({ view: view({ github: { state: 'paused', reason: 'no-count', until: NOW + HOUR, readAt: NOW } }) });
+    const plain = /data-fleet-section="github".*?<\/section>/.exec(html.replace(/<!-- -->/g, ''))![0];
+    expect(html).toContain('data-gh-paused="no-count"');
+    expect(plain).toContain('No fresh GitHub figures yet: the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent. The next call is at Wed 2 Dec 11:00 AEDT or later.');
+    expect(plain).not.toContain('Read failed');
+    expect(plain).not.toContain('Retry');
+    expect(plain).not.toContain('Hosted runners:');
+    expect(plain).not.toContain('$0');
+  });
+
+  it('FC1: a paused section names each reason word in words, and a failed save names no time', () => {
+    const paused = (reason: string) => render({ view: view({ github: { state: 'paused', reason: reason as 'cap', until: NOW + HOUR, readAt: NOW } }) })
+      .replace(/<!-- -->/g, '').replace(/&quot;/g, '"');
+    expect(paused('unsaved')).toContain('No fresh GitHub figures yet: the reader could not save its count of GitHub calls. The next call runs when a save of the count works.');
+    expect(paused('back-off')).toContain('GitHub answered "rate limited", so the reader backs off. The next call is at Wed 2 Dec 11:00 AEDT or later.');
+    expect(paused('constructor')).toContain('No fresh GitHub figures yet: a reason not in the label map.');
+    const cut = render({ view: view({ github: { ...view().github, coverage: { ...(view().github as { coverage: object }).coverage, paused: { reason: 'unsaved', until: NOW } } } as IFleetCostView['github'] }) }).replace(/<!-- -->/g, '');
+    expect(cut).toContain('GitHub reads stopped early: the reader could not save its count of GitHub calls. The next call runs when a save of the count works.');
+  });
+
   it('shows a failed GitHub read with its reason and a Retry', () => {
     const html = render({ view: view({ github: { state: 'failed', reason: 'gh did not answer in time', readAt: NOW } }) });
     expect(html).toContain('data-not-read="failed"');
@@ -304,6 +325,8 @@ describe('fleet labels', () => {
     expect(alertLabel('nope')).toBe('Alert');
     expect(moneyText({ usd: null, why: 'no price' })).toBe('not available: no price');
     expect(ghSkipLabel('cap')).toBe('the reader used its own hourly cap of GitHub calls');
+    expect(ghSkipLabel('no-count')).toBe('the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent');
+    expect(ghSkipLabel('unsaved')).toBe('the reader could not save its count of GitHub calls');
     expect(ghSkipLabel('constructor')).toBe('a reason not in the label map');
   });
 

@@ -62,11 +62,14 @@ const deps = (overrides: Partial<IFleetCostDeps> = {}): IFleetCostDeps & { clock
     aiSpend: async () => ({ todayUsd: 12.5, weekUsd: 80, todayTokens: 1_000, weekTokens: 9_000, index: 'ready', error: null }),
     loadGhCache: async () => null,
     saveGhCache: async () => {},
-    loadGhBudget: async () => null,
+    loadGhBudget: async () => EMPTY_BUDGET,
     saveGhBudget: async () => {},
     ...overrides,
   };
 };
+
+/** A saved budget with no call in it: what the file holds after a quiet hour. */
+const EMPTY_BUDGET = JSON.stringify({ calls: [], rate: null, holdUntil: null });
 
 const RATE_LIMITED: TGhResult = { ok: false, code: 'rate-limited', message: 'limit', retryAt: NOW + 5 * MIN };
 const TIMEOUT: TGhResult = { ok: false, code: 'timeout', message: 'killed' };
@@ -159,11 +162,22 @@ describe('FleetCostService', () => {
     expect(github.state).toBe('refused');
   });
 
-  it('r1 F3 (P4): every repo rate-limited is a failed section with the reason, never ~$0.00', async () => {
-    const service = new FleetCostService(deps({ gh: async () => RATE_LIMITED }));
+  it('r1 F3 (P4), FC1: a rate-limited first read serves a paused section with the reason word, never ~$0.00', async () => {
+    const gh = vi.fn(async () => RATE_LIMITED);
+    const service = new FleetCostService(deps({ gh }));
     await service.refresh();
-    const github = (await service.view()).github;
-    expect(github).toMatchObject({ state: 'failed', reason: expect.stringContaining('rate limited: no GitHub call until') });
+    // The first answer starts the back-off, so the second repo is not asked.
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect((await service.view()).github).toEqual({ state: 'paused', reason: 'back-off', until: NOW + 60 * MIN, readAt: NOW });
+  });
+
+  it('FC1: a refused repo and a repo the budget skipped, none with figures: a failed section that names each reason', async () => {
+    const service = new FleetCostService(deps({ gh: ghBy({ 'o/r': NOT_FOUND, 'o/s': RATE_LIMITED }) }));
+    await service.refresh();
+    expect((await service.view()).github).toMatchObject({
+      state: 'failed',
+      reason: `o/r: not readable by the agent account (HTTP 404); o/s: rate limited: no GitHub call until ${isoS(NOW + 60 * MIN)}`,
+    });
   });
 
   it('r1 F3: one refused and the rest failed is a failed section, never ~$0.00', async () => {
@@ -279,16 +293,13 @@ describe('FleetCostService', () => {
     expect(github.repos.map((repo) => repo.skip)).toEqual([null, null]);
   });
 
-  it('FC1: a held budget restored at start makes no call, and with no earlier listing the section fails with the reason', async () => {
+  it('FC1: a held budget restored at start makes no call, and with no earlier listing the section is paused with the reason', async () => {
     const gh = vi.fn(quietGh);
     const held = JSON.stringify({ calls: [], rate: null, holdUntil: NOW + 30 * MIN });
     const service = new FleetCostService(deps({ gh, loadGhBudget: async () => held }));
     await service.refresh();
     expect(gh).not.toHaveBeenCalled();
-    expect((await service.view()).github).toMatchObject({
-      state: 'failed',
-      reason: `o/r: rate limited: no GitHub call until ${isoS(NOW + 30 * MIN)}; o/s: rate limited: no GitHub call until ${isoS(NOW + 30 * MIN)}`,
-    });
+    expect((await service.view()).github).toEqual({ state: 'paused', reason: 'back-off', until: NOW + 30 * MIN, readAt: NOW });
   });
 
   it('FC1: after a restart under a held budget, the restored repos are a lower bound listed through the saved time, and the pool jobs are not known', async () => {
@@ -311,35 +322,54 @@ describe('FleetCostService', () => {
     expect(github.poolJobsWhy).toBe(`o/r not read: rate limited: no GitHub call until ${isoS(NOW + 60 * MIN)}`);
   });
 
-  it('FC1: a budget save that fails does not stop the reads, and warns once until a save works', async () => {
+  it('FC1: a budget that cannot be saved before a call stops the reads with the reason; one warning until a save works', async () => {
     let fail = true;
     const gh = vi.fn(quietGh);
     const d = deps({ gh, saveGhBudget: async () => { if (fail) throw new Error('disk full'); } });
     const service = new FleetCostService(d);
     await service.refresh();
-    expect(gh).toHaveBeenCalledTimes(6);
-    expect((await service.view()).github.state).toBe('read');
-    expect(warn.mock.calls.filter(([text]) => String(text).startsWith('gh call budget not saved'))).toEqual([['gh call budget not saved: disk full']]);
+    expect(gh).not.toHaveBeenCalled();
+    expect((await service.view()).github).toEqual({ state: 'paused', reason: 'unsaved', until: NOW, readAt: NOW });
+    const warned = () => warn.mock.calls.filter(([text]) => String(text).startsWith('gh call budget not saved'));
+    expect(warned()).toEqual([['gh call budget not saved, so no GitHub call runs: disk full']]);
+    d.clock.now += 2 * MIN;
+    await service.refresh();
+    expect(warned()).toHaveLength(1);
     fail = false;
     d.clock.now += 2 * MIN;
     await service.refresh();
+    expect(gh).toHaveBeenCalledTimes(6);
+    expect((await service.view()).github.state).toBe('read');
     fail = true;
     d.clock.now += 2 * MIN;
     await service.refresh();
-    expect(warn.mock.calls.filter(([text]) => String(text).startsWith('gh call budget not saved'))).toHaveLength(2);
+    expect(warned()).toHaveLength(2);
   });
 
-  it('FC1: a budget file that is not a saved budget starts an empty count and warns; one that does not read starts empty', async () => {
-    const cases: [() => Promise<string | null>, boolean][] = [
-      [async () => 'not json', true],
-      [async () => { throw new Error('EACCES'); }, false],
+  it('FC1: a budget file that is missing, does not read or is damaged counts the hour as spent, saved at once; the section says why', async () => {
+    const cases: [() => Promise<string | null>, string][] = [
+      [async () => null, 'gh call budget file is missing or does not read: the hour counts as spent'],
+      [async () => { throw new Error('EACCES'); }, 'gh call budget file is missing or does not read: the hour counts as spent'],
+      [async () => 'not json', 'gh call budget file is not a saved budget: the hour counts as spent'],
     ];
-    for (const [loadGhBudget, warns] of cases) {
+    for (const [loadGhBudget, why] of cases) {
       warn.mockClear();
       const gh = vi.fn(quietGh);
-      await new FleetCostService(deps({ gh, loadGhBudget })).refresh();
+      const saved: string[] = [];
+      const d = deps({ gh, loadGhBudget, saveGhBudget: async (body) => { saved.push(body); } });
+      const service = new FleetCostService(d);
+      await service.refresh();
+      expect(gh).not.toHaveBeenCalled();
+      expect(warn.mock.calls.map(([text]) => text)).toContain(why);
+      expect((await service.view()).github).toEqual({ state: 'paused', reason: 'no-count', until: NOW + 60 * MIN, readAt: NOW });
+      // Saved before any call, so a restart inside the hour keeps the same hold.
+      expect(JSON.parse(saved[0])).toEqual({ calls: [], rate: null, holdUntil: NOW + 60 * MIN, holdReason: 'no-count' });
+      const again = new FleetCostService(deps({ gh, loadGhBudget: async () => saved[0] }));
+      await again.refresh();
+      expect((await again.view()).github).toMatchObject({ state: 'paused', reason: 'no-count', until: NOW + 60 * MIN });
+      d.clock.now = NOW + 60 * MIN;
+      await service.refresh();
       expect(gh).toHaveBeenCalledTimes(6);
-      expect(warn.mock.calls.some(([text]) => text === 'gh call budget file is not a saved budget: the count starts empty')).toBe(warns);
     }
   });
 });
