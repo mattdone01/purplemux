@@ -208,6 +208,31 @@ describe('the grok session watch', () => {
     watcher.stop();
   });
 
+  it('a late lookup of an unread transcript never follows the session a hook reported meanwhile', async () => {
+    const next = '01a00000-0000-7000-8000-00000000000b';
+    const { watcher, infos } = await watch();
+    const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
+    const hook = (sessionId: string, jsonlPath: string | null) =>
+      grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId, jsonlPath, pid: null, startedAt: null, cwd: null });
+    const list = await failOn('list', (dir) => dir === sessionsRoot(unscopedHome()), 'EIO');
+    hook(SESSION, null);
+    await vi.waitFor(() => expect(infos).toHaveLength(2));
+    list.mockRestore();
+    const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
+    const real = files.list.bind(files);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const slow = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(slow).toHaveBeenCalled());
+    hook(next, '/srv/next/updates.jsonl');
+    await vi.waitFor(() => expect(infos).toHaveLength(3));
+    release();
+    await settle();
+    expect(infos.map((info) => info.sessionId)).toEqual([SESSION, SESSION, next]);
+    watcher.stop();
+  });
+
   it("a hook's session whose transcript could not be read is unread, and the next poll reports it", async () => {
     const { watcher, infos } = await watch();
     const list = await failOn('list', (dir) => dir === sessionsRoot(unscopedHome()), 'EIO');
