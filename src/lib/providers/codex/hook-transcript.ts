@@ -23,15 +23,20 @@ export const TRANSCRIPT_PLACE_TIMEOUT_MS = 500;
 export const codexTranscriptPlace = async (file: string): Promise<TTranscriptPlace> => {
   if (file.includes('\0')) return 'outside';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
   const late = new Promise<TTranscriptPlace>((resolve) => { timer = setTimeout(() => resolve('unread'), TRANSCRIPT_PLACE_TIMEOUT_MS); });
-  return Promise.race([resolvePlace(file), late]).finally(() => clearTimeout(timer));
+  return Promise.race([resolvePlace(file, () => ended), late]).finally(() => {
+    ended = true;
+    clearTimeout(timer);
+  });
 };
 
-const resolvePlace = async (file: string): Promise<TTranscriptPlace> => {
+const resolvePlace = async (file: string, ended: () => boolean): Promise<TTranscriptPlace> => {
   const { files } = agentSide();
   try {
     const root = await files.realpath(CODEX_SESSIONS_DIR);
-    noteRootReal(CODEX_SESSIONS_DIR, root);  // path-validation's words check reads it (S5b2-2d part 7c-2)
+    // path-validation's words check reads it (S5b2-2d part 7c-2); an answer after the race ended is not stored (#210 r1 (6))
+    if (!ended()) noteRootReal(CODEX_SESSIONS_DIR, root);
     const tail: string[] = [];
     let current = path.resolve(file);
     for (;;) {

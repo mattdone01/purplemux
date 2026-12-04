@@ -8,7 +8,7 @@ const { setAgentSide } = await import('@/lib/agent-side');
 const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
 const reals = await import('@/lib/transcript-root-reals');
-const { knownRootRealPath, noteRootReal, refreshRootReal, refreshRootRealSoon, resetRootReals, rootReal, ROOT_REAL_TIMEOUT_MS, ROOT_REFRESH_INTERVAL_MS } = reals;
+const { fillRootReals, knownRootRealPath, noteRootReal, refreshRootReal, refreshRootRealSoon, resetRootReals, rootReal, ROOT_REAL_TIMEOUT_MS, ROOT_REFRESH_INTERVAL_MS } = reals;
 
 const ROOT = '/home/agent/.codex/sessions';
 const REAL = '/data/codex/sessions';
@@ -102,9 +102,9 @@ describe('the real paths of the transcript roots', () => {
     const realpath = realpathBy(() => new Promise<string>((resolve) => { answer = resolve; }));
     const first = refreshRootReal(ROOT);
     const second = refreshRootReal(ROOT);
-    expect(second).toBe(first);
     await Promise.resolve();
     answer(REAL);
+    expect(await first).toEqual({ state: 'real', path: REAL });
     expect(await second).toEqual({ state: 'real', path: REAL });
     expect(realpath).toHaveBeenCalledTimes(1);
   });
@@ -123,6 +123,34 @@ describe('the real paths of the transcript roots', () => {
     await vi.advanceTimersByTimeAsync(1);
     await refreshRootRealSoon(ROOT);
     expect(realpath).toHaveBeenCalledTimes(3);
+  });
+
+  it('a boot fill whose answer came late asks once more in the background, and does not wait for it (#210 r1 (4))', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const realpath = realpathBy(() => {
+      calls += 1;
+      return calls === 1 ? new Promise<string>(() => {}) : new Promise<string>((resolve) => setTimeout(() => resolve(REAL), 300));
+    });
+    const fill = fillRootReals([ROOT]);
+    await vi.advanceTimersByTimeAsync(ROOT_REAL_TIMEOUT_MS);
+    await fill;
+    expect(realpath).toHaveBeenCalledTimes(2);
+    expect(knownRootRealPath(ROOT)).toBeNull();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(knownRootRealPath(ROOT)).toBe(REAL);
+    expect(realpath).toHaveBeenCalledTimes(2);
+  });
+
+  it('a boot fill that is answered in time, or that fails, asks no more', async () => {
+    const realpath = realpathBy(async (file) => {
+      if (file === ROOT) return REAL;
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    });
+    await fillRootReals([ROOT, '/home/agent/.grok/sessions']);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(realpath).toHaveBeenCalledTimes(2);
+    expect(knownRootRealPath(ROOT)).toBe(REAL);
   });
 
   it('two copies of the module share one holder, as the standalone bundle and the server do (T7)', async () => {

@@ -427,7 +427,8 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   'src/lib/liveness-manager.ts': [['S5b2-2d', 'an agent job\'s stderr and exit-code files', 'openJobFile(file)']],
   'src/lib/lock.ts': [['server', '/proc/<pid> of the lock\'s holder, a server', 'LOCAL_PROC as a value']],
   'src/lib/path-validation.ts': [
-    ['server', 'a remote transcript\'s copy, the server\'s own', 'LOCAL_AGENT_FILES as a value'],
+    ['server', 'a remote transcript\'s copy, the server\'s own: its source, and its judge in isAllowedJsonlPathReal (#210 r1 (1))',
+      'LOCAL_AGENT_FILES as a value ×2'],
     ['server', 'the remote transcript copies folder, the server\'s own (underRemoteCopies)', 'realOrSelf(remote)'],
   ],
   'src/lib/seat-host-io.ts': [['S5b2-2d', 'a seat\'s handoff file and its folder', 'openChecked(file)', 'realOfDeepest(folder)']],

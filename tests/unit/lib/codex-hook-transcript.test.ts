@@ -88,6 +88,21 @@ afterEach(() => {
 });
 
 describe('codexTranscriptPlace', () => {
+  it('does not store a root\'s real path that came after its time limit (#210 r1 (6))', async () => {
+    resetRootReals();
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      files: Object.assign(Object.create(LOCAL_AGENT_FILES), {
+        realpath: (asked: string) => (asked === ROOT
+          ? new Promise((resolve) => setTimeout(() => resolve(LOCAL_AGENT_FILES.realpath(asked)), TRANSCRIPT_PLACE_TIMEOUT_MS + 100))
+          : LOCAL_AGENT_FILES.realpath(asked)),
+      }),
+    });
+    expect(await codexTranscriptPlace(write(path.join(dir, 'late.jsonl')))).toBe('unread');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(knownRootRealPath(ROOT)).toBeNull();
+  });
+
   it('notes the root\'s real path it resolves, for the synchronous checks (S5b2-2d 7c-2)', async () => {
     setAgentSide(LOCAL_AGENT_SIDE);
     resetRootReals();

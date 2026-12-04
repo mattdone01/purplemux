@@ -2,7 +2,7 @@ import fsSync from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // #147 review r1 (4): a Codex hook names its transcript by the real path through a linked ~/.codex, and the status
 // manager takes it so (S10 review r1 F7). The transcript checks take a fixed root's real path too, so the tab's status
@@ -23,6 +23,13 @@ const { fillTranscriptRootReals, isAllowedJsonlPath, isAllowedJsonlPathReal, isC
   await import('@/lib/path-validation');
 const { readBackgroundLedger } = await import('@/lib/providers/claude/background-ledger');
 const { resetRootReals } = await import('@/lib/transcript-root-reals');
+const { setAgentSide } = await import('@/lib/agent-side');
+const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
+
+/** The local side, whose realpath goes through `realpath` (to count calls, or to refuse a path). */
+const sideWithRealpath = (realpath: (file: string) => Promise<string>) =>
+  setAgentSide({ ...LOCAL_AGENT_SIDE, files: Object.assign(Object.create(LOCAL_AGENT_FILES), { realpath }) });
 const { getProviderByPanelType } = await import('@/lib/providers');
 
 const record = (payload: unknown) => `${JSON.stringify({ timestamp: '2026-12-04T07:37:02.000Z', type: 'event_msg', payload })}\n`;
@@ -51,6 +58,7 @@ beforeEach(async () => {
   await fillTranscriptRootReals();
 });
 
+afterEach(() => setAgentSide(LOCAL_AGENT_SIDE));
 afterAll(() => fsSync.rmSync(base, { recursive: true, force: true }));
 
 describe('a transcript named by its real path through a linked root (#147 review r1 (4))', () => {
@@ -133,6 +141,40 @@ describe('a transcript named by its real path through a linked root (#147 review
     await expect(readBackgroundLedger(session)).resolves.toBeDefined();
     resetRootReals();
     await expect(readBackgroundLedger(session)).rejects.toMatchObject({ name: 'PathConfinementError', reason: 'outside-root' });
+  });
+
+  it('a remote tab\'s copy is judged with the server\'s own real paths: the agents\' user cannot enter the server\'s state (#210 r1 (1))', async () => {
+    const state = path.join(fx.home, '.purplemux');
+    const copy = path.join(state, 'remote-transcripts', 'tab-a', 'sess.jsonl');
+    await fs.mkdir(path.dirname(copy), { recursive: true });
+    await fs.writeFile(copy, '{"a":1}\n');
+    const notYet = path.join(state, 'remote-transcripts', 'tab-b', 'sess.jsonl');
+    sideWithRealpath((p) => (p === state || p.startsWith(state + path.sep)
+      ? Promise.reject(Object.assign(new Error(`EACCES: ${p}`), { code: 'EACCES' }))
+      : LOCAL_AGENT_FILES.realpath(p)));
+    expect((await transcriptSource(copy).range(0)).data.toString()).toBe('{"a":1}\n');
+    expect(await isAllowedJsonlPathReal(copy)).toBe(true);
+    expect(await isAllowedJsonlPathReal(notYet)).toBe(true);
+    // a link out of the copies folder is still refused, by the server's own real paths
+    await fs.symlink(path.dirname(realPath), path.join(state, 'remote-transcripts', 'out'));
+    expect(await isAllowedJsonlPathReal(path.join(state, 'remote-transcripts', 'out', 'rollout-a.jsonl'))).toBe(false);
+  });
+
+  it('a file not written yet is resolved through its folders up to the rule\'s root, never above it (#210 r1 (7))', async () => {
+    await fs.rm(path.join(fx.home, '.codex'));
+    const asked: string[] = [];
+    sideWithRealpath((p) => {
+      asked.push(p);
+      return LOCAL_AGENT_FILES.realpath(p);
+    });
+    const deep = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', 'rollout-b.jsonl');
+    expect(await isAllowedJsonlPathReal(deep)).toBe(false);
+    const root = path.join(fx.home, '.codex', 'sessions');
+    expect(asked.filter((p) => p.startsWith(fx.home + path.sep) && !p.startsWith(path.join(fx.home, '.purplemux')))
+      .filter((p) => p !== root && !p.startsWith(root + path.sep))).toEqual([]);
+    expect(asked).not.toContain(fx.home);
+    expect(asked).not.toContain(path.parse(fx.home).root);
+    expect(asked).toContain(root);
   });
 
   it('a transcript check that finds no rule asks the agent side again, once, and then serves the real path', async () => {

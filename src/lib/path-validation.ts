@@ -1,10 +1,10 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_FILES, ruleJudgeWith, type IRuleReals } from '@/lib/agent-side/local-files';
-import type { IAgentDirEntry, IAgentFilePin, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
+import type { IAgentDirEntry, IAgentFilePin, IAgentFiles, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
 import { isSafeSegment } from '@/lib/confine';
 import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
-import { knownRootRealPath, refreshRootReal, refreshRootRealSoon } from '@/lib/transcript-root-reals';
+import { fillRootReals, knownRootRealPath, refreshRootReal, refreshRootRealSoon } from '@/lib/transcript-root-reals';
 import {
   failureCode, isAbsentRead, refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource,
 } from '@/lib/transcript-source';
@@ -58,11 +58,10 @@ const agentTranscriptRoots = (): string[] => {
 
 /**
  * Resolves each agent transcript root's real path through the agent side, each at most ROOT_REAL_TIMEOUT_MS (S5b2-2d
- * part 7c-2): the server's boot awaits it once the agent side is in place. It never rejects.
+ * part 7c-2): the server's boot awaits it once the agent side is in place. A root whose answer came late is asked once
+ * more in the background (fillRootReals). It never rejects.
  */
-export const fillTranscriptRootReals = async (): Promise<void> => {
-  await Promise.all(agentTranscriptRoots().map((root) => refreshRootReal(root)));
-};
+export const fillTranscriptRootReals = (): Promise<void> => fillRootReals(agentTranscriptRoots());
 
 /** Asks again for the codex sessions root's real path (a codex hook whose path is not under it by the words known). */
 export const refreshCodexRootReal = (): Promise<unknown> => refreshRootReal(transcriptDirs().codexSessions);
@@ -184,37 +183,46 @@ export const claudeSubagentSource = (file: string): ITranscriptSource => {
   return transcriptSource(resolved);
 };
 
-/** The real paths of a rule's folders as the agents' user resolves them: the judge of the side's own tail sees the same. */
-const AGENT_RULE_REALS: IRuleReals = {
-  strict: (p) => agentSide().files.realpath(path.resolve(p)).catch(() => null),
-  orSelf: (p) => agentSide().files.realpath(path.resolve(p)).catch(() => path.resolve(p)),
-};
+/**
+ * Whose fs resolves the paths of a rule, as transcriptSource reads under it: a remote tab's copy is the server's own file
+ * (the agents' user cannot enter the server's state in service-user mode, #210 r1 (1)); every other root is the agents'.
+ */
+const filesOfRule = (rule: IAgentReadRule): IAgentFiles => (rule.root === transcriptDirs().remote ? LOCAL_AGENT_FILES : agentSide().files);
+
+/** The real paths of a rule's folders through `files`: the judge of that side's own tail sees the same. */
+const ruleRealsThrough = (files: IAgentFiles): IRuleReals => ({
+  strict: (p) => files.realpath(path.resolve(p)).catch(() => null),
+  orSelf: (p) => files.realpath(path.resolve(p)).catch(() => path.resolve(p)),
+});
 
 /**
- * The real path of `file` as the agents' user resolves it, or of its deepest existing part with the rest appended: a
- * file not written yet is judged through its folder (as confine.ts realOfDeepest, on the agent side). An error other
- * than ENOENT rejects.
+ * The real path of `file` through `files`, or of its deepest existing part with the rest appended: a file not written
+ * yet is judged through its folder (as confine.ts realOfDeepest). The walk stops at the rule's root, by its words or its
+ * real path known (#210 r1 (7)): a missing root answers the path itself, which no rule of that root passes. An error
+ * other than ENOENT rejects.
  */
-export const agentRealOfDeepest = async (file: string): Promise<string> => {
+const realOfDeepestThrough = async (files: IAgentFiles, file: string, rule: IAgentReadRule): Promise<string> => {
   const target = path.resolve(file);
+  const roots = [rule.root, knownRootRealPath(rule.root)].filter((root): root is string => root !== null);
   const tail: string[] = [];
   let current = target;
   for (;;) {
     try {
-      return path.join(await agentSide().files.realpath(current), ...tail);
+      return path.join(await files.realpath(current), ...tail);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      if (path.dirname(current) === current) return target;
+      const parent = path.dirname(current);
+      if (!roots.some((root) => parent === root || parent.startsWith(root + path.sep))) return target;
       tail.unshift(path.basename(current));
-      current = path.dirname(current);
+      current = parent;
     }
   }
 };
 
 /**
  * S10: a transcript path a request names passes only when it has a rule (`transcriptReadRule`) and its real path (the
- * deepest existing part's, for a file not yet written) passes that rule, judged with the real paths the agent side
- * resolves (S5b2-2d part 7c-2). A path that has no rule by the roots' real paths known asks for them again, at most once
+ * deepest existing part's, for a file not yet written) passes that rule, judged with the real paths of the side that
+ * reads it: the agent side, or the server for a remote tab's copy (S5b2-2d part 7c-2). A path that has no rule by the roots' real paths known asks for them again, at most once
  * in ROOT_REFRESH_INTERVAL_MS, and is checked once more. A check the agent side cannot make refuses.
  */
 export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean> => {
@@ -225,7 +233,8 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
   }
   if (rule === null) return false;
   try {
-    return (await ruleJudgeWith(rule, AGENT_RULE_REALS))(await agentRealOfDeepest(filePath as string));
+    const files = filesOfRule(rule);
+    return (await ruleJudgeWith(rule, ruleRealsThrough(files)))(await realOfDeepestThrough(files, filePath as string, rule));
   } catch {
     return false;
   }
