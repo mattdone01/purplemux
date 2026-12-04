@@ -2,18 +2,18 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { fsBindings, FS_MODULES } from './fs-write-scan';
+import { fsWatches, processKills } from './member-scan';
 
 // S5b2: every fs watch and every real signal to another process goes through the agent side (agentSide().watch and
-// agentSide().signal), which a runner answers in service-user mode. A new fs.watch or process.kill fails here.
+// agentSide().signal), which a runner answers in service-user mode. A new fs watch or process kill fails here. The
+// scanner is the one the agent-files guard uses (`member-scan.ts`, review r1 (1)): it tracks imports, require and
+// import(), aliases, destructures, element and computed access, `promises`, and `globalThis.process`.
 
 const ROOT = path.resolve(__dirname, '../../..');
 const SRC = path.join(ROOT, 'src');
 
 /** The agent side's own implementation of watch and signal, and of its process calls. */
 const AGENT_SIDE_IMPL = new Set(['src/lib/agent-side/local-watch.ts', 'src/lib/agent-side/local.ts']);
-
-const WATCH_CALLS = new Set(['watch', 'watchFile', 'unwatchFile']);
 
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -25,43 +25,8 @@ const sourcesUnder = (dir: string): string[] =>
 const parse = (name: string, code: string) =>
   ts.createSourceFile(name, code, ts.ScriptTarget.Latest, true, name.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 
-/** Whether `node` is the number 0 (a liveness probe sends no signal). */
-const isZero = (node: ts.Expression | undefined): boolean => !!node && ts.isNumericLiteral(node) && node.text === '0';
-
-/** `process.pid` itself: the server signals its own process (a re-raised signal), not an agent's. */
-const isOwnPid = (node: ts.Expression | undefined): boolean =>
-  !!node && ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
-  && node.expression.text === 'process' && node.name.text === 'pid';
-
 /** Each fs watch and each real signal to another process in `sf`, as `<file>:<line> <what>`. */
-export const watchAndSignalSites = (sf: ts.SourceFile): string[] => {
-  const found: string[] = [];
-  const at = (node: ts.Node, what: string) =>
-    found.push(`${sf.fileName}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} ${what}`);
-  const { namespaces } = fsBindings(sf);
-  const watchNames = new Set<string>();
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && FS_MODULES.has(node.moduleSpecifier.text)) {
-      const named = node.importClause?.namedBindings;
-      if (named && ts.isNamedImports(named)) {
-        for (const el of named.elements) if (WATCH_CALLS.has((el.propertyName ?? el.name).text)) watchNames.add(el.name.text);
-      }
-    }
-    if (ts.isPropertyAccessExpression(node) && WATCH_CALLS.has(node.name.text)
-      && ts.isIdentifier(node.expression) && namespaces.has(node.expression.text)) at(node, `fs.${node.name.text}`);
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && watchNames.has(node.expression.text)) {
-      at(node, node.expression.text);
-    }
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'process'
-      && node.expression.name.text === 'kill' && !isZero(node.arguments[1]) && !isOwnPid(node.arguments[0])) {
-      at(node, 'process.kill with a signal');
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
-};
+const watchAndSignalSites = (sf: ts.SourceFile): string[] => [...fsWatches(sf), ...processKills(sf)];
 
 describe('every fs watch and process signal goes through the agent side (S5b2)', () => {
   it('no module outside the agent side watches with fs or signals another process', () => {
@@ -70,7 +35,7 @@ describe('every fs watch and process signal goes through the agent side (S5b2)',
       .filter((file) => !AGENT_SIDE_IMPL.has(path.relative(ROOT, file)))
       .flatMap((file) => watchAndSignalSites(parse(path.relative(ROOT, file), fs.readFileSync(file, 'utf-8'))));
     expect(found).toEqual([]);
-  });
+  }, 120_000);
 
   it('the agent side itself is still where they are', () => {
     for (const file of AGENT_SIDE_IMPL) {
@@ -86,6 +51,26 @@ describe('every fs watch and process signal goes through the agent side (S5b2)',
     ['a group kill', "process.kill(-pid, 'SIGTERM');"],
     ['a kill with the default signal', 'process.kill(pid);'],
     ['a kill with a computed signal', 'process.kill(pid, sig);'],
+    // review r1 (1): the eight forms the first guard missed
+    ['a destructured watch', "import fs from 'fs'; const { watch } = fs; watch(a, f);"],
+    ['watch on a require call', "require('fs').watch(a, f);"],
+    ['an element access watch', "import fs from 'fs'; fs['watch'](a, f);"],
+    ['fs.promises.watch', "import fs from 'fs'; fs.promises.watch(a);"],
+    ['a destructured kill', "const { kill } = process; kill(pid, 'SIGTERM');"],
+    ['an element access kill', "process['kill'](pid, 'SIGKILL');"],
+    ['globalThis.process.kill', "globalThis.process.kill(pid, 'SIGTERM');"],
+    ['an alias of kill', "const k = process.kill; k(pid, 'SIGTERM');"],
+    // and their neighbours
+    ['a computed fs member', "import fs from 'fs'; fs[name](a, f);"],
+    ['a watch from fs/promises', "import { watch } from 'node:fs/promises'; watch(a);"],
+    ['fs passed on', "import fs from 'fs'; use(fs);"],
+    ['an imported process', "import proc from 'node:process'; proc.kill(pid, 'SIGTERM');"],
+    ['a named kill import', "import { kill } from 'process'; kill(pid, 'SIGKILL');"],
+    ['an alias of process', "const p = globalThis['process']; p.kill(pid, 'SIGTERM');"],
+    ['process passed on', 'use(process);'],
+    ['kill passed as a value', 'pids.forEach(process.kill);'],
+    ['a kill through call', "process.kill.call(process, pid, 'SIGTERM');"],
+    ['the global next to a shadow in another scope', "const f = (process: P) => process.kill(); process.kill(pid, 'SIGTERM');"],
   ])('sees %s', (_why, code) => {
     expect(watchAndSignalSites(parse('x.ts', code)).length).toBeGreaterThan(0);
   });
@@ -93,6 +78,14 @@ describe('every fs watch and process signal goes through the agent side (S5b2)',
   it.each([
     ['a liveness probe', 'process.kill(pid, 0);'],
     ['a signal to the own process', "process.kill(process.pid, 'SIGTERM');"],
+    ['a destructured liveness probe', 'const { kill } = process; kill(pid, 0);'],
+    ['a signal to the own pid, destructured', "const { pid } = process; process.kill(pid, 'SIGTERM');"],
+    ['a kill that is not process', "child.kill('SIGTERM');"],
+    ['process members that are not kill', "process.on('exit', f); const { env } = process; process.exitCode = 1;"],
+    ['a read of fs', "import fs from 'fs'; fs.readFileSync(a); const { statSync } = fs;"],
+    ['a parameter named process', 'const f = (process: P) => process.kill(); use(f);'],
+    ['a local named process', "function g() { const process = spawn('x'); process.kill('SIGTERM'); }"],
+    ['a destructured prop named process', 'const C = ({ process }: Props) => use({ process });'],
     ['a watch that is not fs', "const w = { watch: (x: string) => x }; w.watch('a');"],
   ])('does not count %s', (_why, code) => {
     expect(watchAndSignalSites(parse('x.ts', code))).toEqual([]);

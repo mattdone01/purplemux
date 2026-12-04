@@ -1,0 +1,409 @@
+import ts from 'typescript';
+
+// The one member scanner of the site guards (S5b1 review r1 F2, S5b2 review r1 (1)): every way a module can reach a
+// member of a tracked value. A tracked value is a module (fs, process, the agent side) or a root its spec names (the
+// `process` global, `globalThis.process`, an `agentSide()` call). A value is the module itself (import default or
+// `* as`, `require`, `import()`), a root, an inner member of a value (`fs.promises`, `x.default`), or a name bound to
+// one of those (an alias, a destructured binding, a `const { promises: p } = ...`). A use of member `m` is a member
+// access on a value (`fs.m`, `fs['m']`, `fs.promises.m.call(...)`), a name bound to `m`, a computed member (`fs[name]`,
+// the safe side), or the value itself where it leaves the places the scanner tracks (an argument, an object, a return).
+// The agent-files guard judges fs writes with it, the agent-watch guard fs watches and process kills, and the one-side
+// rule `agentSide().files`.
+
+export const FS_MODULES = new Set(['fs', 'fs/promises', 'node:fs', 'node:fs/promises']);
+
+export const WRITE_CALLS = new Set([
+  'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'write', 'writeSync', 'writev', 'writevSync',
+  'mkdir', 'mkdirSync', 'mkdtemp', 'mkdtempSync', 'symlink', 'symlinkSync', 'link', 'linkSync',
+  'rename', 'renameSync', 'rm', 'rmSync', 'unlink', 'unlinkSync', 'rmdir', 'rmdirSync',
+  'chmod', 'chmodSync', 'lchmod', 'lchmodSync', 'fchmod', 'fchmodSync', 'chown', 'chownSync', 'lchown', 'lchownSync',
+  'fchown', 'fchownSync', 'utimes', 'utimesSync', 'lutimes', 'lutimesSync', 'futimes', 'futimesSync',
+  'truncate', 'truncateSync', 'ftruncate', 'ftruncateSync', 'copyFile', 'copyFileSync', 'cp', 'cpSync',
+  'createWriteStream',
+]);
+
+/** Calls that write only with a write flag: judged on the flag argument (none: a read). */
+export const OPEN_CALLS = new Set(['open', 'openSync']);
+
+/** The fs calls that watch a path (S5b2): only the agent side watches. */
+export const WATCH_CALLS = new Set(['watch', 'watchFile', 'unwatchFile']);
+
+const WRITE_FLAG = /O_(WRONLY|RDWR|CREAT|APPEND|TRUNC)/;
+
+const WRAPPERS = (node: ts.Node): boolean =>
+  ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isAsExpression(node)
+  || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node);
+
+const strip = (node: ts.Expression): ts.Expression => {
+  let current = node;
+  while (WRAPPERS(current)) current = (current as ts.ParenthesizedExpression).expression;
+  return current;
+};
+
+const literalText = (node: ts.Node): string | null =>
+  ts.isStringLiteralLike(node) ? node.text : null;
+
+/** Whether a module specifier loads the tracked module (the whole-tree scan adds a local module that re-exports it). */
+export type TIsFs = (specifier: string) => boolean;
+
+/** What makes a value one of the tracked kind. */
+export interface IValueSpec {
+  /** The name in a finding: `a computed fs member`. */
+  label: string;
+  /** A specifier that loads the module (import, require, import()). */
+  isModule: TIsFs;
+  /** Members of a value that are the value again (`fs.promises`, `x.default`). */
+  inner: ReadonlySet<string>;
+  /** Other roots: a global (`process`, `globalThis.process`), or a call (`agentSide()`). */
+  isRoot?: (node: ts.Expression, b: IBindings) => boolean;
+}
+
+export interface IBindings {
+  spec: IValueSpec;
+  /** Names that hold a value. */
+  namespaces: Set<string>;
+  /** Names that hold a member of a value: local name to member name. */
+  named: Map<string, string>;
+  /** The specifiers of the module that the file loads. */
+  modules: string[];
+}
+
+/** A `require(<module>)` or `import(<module>)` call. */
+const isLoad = (node: ts.Expression, isModule: TIsFs): boolean =>
+  ts.isCallExpression(node) && node.arguments.length >= 1 && literalText(node.arguments[0]) !== null
+  && isModule(literalText(node.arguments[0]) as string)
+  && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'));
+
+const memberName = (node: ts.Expression): string | null => {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  if (ts.isElementAccessExpression(node)) return literalText(node.argumentExpression);
+  return null;
+};
+
+const isMemberAccess = (node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression =>
+  ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+
+/** Whether `node` is a tracked value. */
+export const isValue = (node: ts.Expression, b: IBindings): boolean => {
+  const value = strip(node);
+  if (ts.isIdentifier(value) && b.namespaces.has(value.text)) return true;
+  if (isLoad(value, b.spec.isModule)) return true;
+  if (b.spec.isRoot?.(value, b)) return true;
+  if (isMemberAccess(value) && b.spec.inner.has(memberName(value) ?? '')) return isValue(value.expression, b);
+  return false;
+};
+
+/** Whether `node` names a member of a value: `<value>.m`, or a name bound to `m`. */
+const memberOf = (node: ts.Expression, b: IBindings): string | null => {
+  const value = strip(node);
+  if (isMemberAccess(value) && isValue(value.expression, b)) return memberName(value);
+  if (ts.isIdentifier(value)) return b.named.get(value.text) ?? null;
+  return null;
+};
+
+const bindName = (b: IBindings, member: string, local: string): boolean => {
+  if (b.spec.inner.has(member)) {
+    if (b.namespaces.has(local)) return false;
+    b.namespaces.add(local);
+    return true;
+  }
+  if (b.named.get(local) === member) return false;
+  b.named.set(local, member);
+  return true;
+};
+
+/** The bindings of the values that `spec` tracks in `sf`, to a fixed point (an alias of an alias). */
+export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
+  const b: IBindings = { spec, namespaces: new Set(), named: new Map(), modules: [] };
+  const declare = (name: ts.BindingName, init: ts.Expression): boolean => {
+    let changed = false;
+    if (isValue(init, b)) {
+      if (ts.isIdentifier(name)) {
+        if (!b.namespaces.has(name.text)) { b.namespaces.add(name.text); changed = true; }
+      } else if (ts.isObjectBindingPattern(name)) {
+        for (const el of name.elements) {
+          const member = el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
+            ? el.propertyName.text : (ts.isIdentifier(el.name) ? el.name.text : '');
+          if (ts.isIdentifier(el.name) && member) changed = bindName(b, member, el.name.text) || changed;
+        }
+      }
+      return changed;
+    }
+    const member = memberOf(init, b);
+    if (member !== null && ts.isIdentifier(name)) changed = bindName(b, member, name.text) || changed;
+    return changed;
+  };
+  let changed = true;
+  for (let round = 0; changed && round < 8; round += 1) {
+    changed = false;
+    const visit = (node: ts.Node) => {
+      if (round === 0 && ts.isImportDeclaration(node) && literalText(node.moduleSpecifier) !== null
+        && spec.isModule(literalText(node.moduleSpecifier) as string)) {
+        b.modules.push(literalText(node.moduleSpecifier) as string);
+        const clause = node.importClause;
+        if (clause?.name) b.namespaces.add(clause.name.text);
+        const named = clause?.namedBindings;
+        if (named && ts.isNamespaceImport(named)) b.namespaces.add(named.name.text);
+        if (named && ts.isNamedImports(named)) {
+          for (const el of named.elements) bindName(b, (el.propertyName ?? el.name).text, el.name.text);
+        }
+        changed = true;
+      }
+      if (round === 0 && ts.isCallExpression(node) && isLoad(node, spec.isModule)) b.modules.push(literalText(node.arguments[0]) as string);
+      if (ts.isVariableDeclaration(node) && node.initializer) changed = declare(node.name, node.initializer) || changed;
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
+        changed = declare(node.left, node.right) || changed;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return b;
+};
+
+const isDeclarationName = (node: ts.Identifier): boolean => {
+  const parent = node.parent;
+  return (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isNamespaceImport(parent)
+    || (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
+    || (ts.isVariableDeclaration(parent) && parent.name === node)
+    || (ts.isParameter(parent) && parent.name === node)
+    || ((ts.isFunctionDeclaration(parent) || ts.isClassDeclaration(parent) || ts.isMethodDeclaration(parent)
+      || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent) || ts.isMethodSignature(parent)) && parent.name === node)
+    || (ts.isBinaryExpression(parent) && parent.left === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+    || (ts.isPropertyAccessExpression(parent) && parent.name === node)
+    || (ts.isPropertyAssignment(parent) && parent.name === node)
+    || (ts.isQualifiedName(parent) && parent.right === node)
+    || (ts.isJsxAttribute(parent) && parent.name === node));
+};
+
+/** Whether `node` sits in a type (`typeof fsOpen` in `ReturnType<...>`): a type is no call. */
+const inTypePosition = (node: ts.Node): boolean => {
+  for (let current = node.parent; current; current = current.parent) {
+    if (ts.isTypeQueryNode(current) || ts.isTypeReferenceNode(current) || ts.isTypeNode(current)) return true;
+    if (ts.isStatement(current) || ts.isExpressionStatement(current)) return false;
+  }
+  return false;
+};
+
+/**
+ * Whether the value `node` leaves the places the scanner tracks (review r2 (1)): a value may only be read through a
+ * member (`fs.x`), bound to a name (`const p = fs`, `p = fs`, a destructure), or exported (`reexportsFs` judges that).
+ * Passed as an argument, put in an object or array, returned, or assigned to a property, its members are lost.
+ */
+const escapes = (node: ts.Expression): boolean => {
+  let child: ts.Node = node;
+  let up = node.parent;
+  while (up && WRAPPERS(up)) { child = up; up = up.parent; }
+  if (!up) return false;
+  if (isMemberAccess(up) && up.expression === child) return false;
+  if (ts.isVariableDeclaration(up) && up.initializer === child) return false;
+  if (ts.isBinaryExpression(up) && up.operatorToken.kind === ts.SyntaxKind.EqualsToken && up.right === child
+    && ts.isIdentifier(up.left)) return false;
+  if (ts.isExportSpecifier(up) || ts.isExportAssignment(up) || ts.isTypeOfExpression(up)) return false;
+  return true;
+};
+
+/** The call whose callee is `use` (through wrappers), or null. */
+export const calleeCall = (use: ts.Node): ts.CallExpression | null => {
+  let child: ts.Node = use;
+  let up = use.parent;
+  while (up && WRAPPERS(up)) { child = up; up = up.parent; }
+  return up && ts.isCallExpression(up) && up.expression === child ? up : null;
+};
+
+/** A use of member `member` at `use`: a suffix for its finding (`''` for none), or null when the use is allowed. */
+export type TJudge = (use: ts.Node, member: string) => string | null;
+
+/**
+ * Each use in `sf` of a member in `members` of a tracked value, as `<file>:<line> <what>`: a member access, a name
+ * bound to the member, a computed member, and a value that leaves a member access. `judge` may allow a use.
+ */
+export const memberUses = (
+  sf: ts.SourceFile, b: IBindings, members: ReadonlySet<string>, judge: TJudge = () => '',
+): string[] => {
+  const found: string[] = [];
+  const at = (node: ts.Node, what: string) =>
+    found.push(`${sf.fileName}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} ${what}`);
+  const label = b.spec.label;
+  const visit = (node: ts.Node) => {
+    const reference = !(ts.isIdentifier(node) && (isDeclarationName(node) || inTypePosition(node)));
+    if (isMemberAccess(node) && isValue(node.expression, b)) {
+      const member = memberName(node);
+      if (member === null) at(node, `a computed ${label} member`);
+      else if (members.has(member)) {
+        const suffix = judge(node, member);
+        if (suffix !== null) at(node, `${member}${suffix}`);
+      }
+    }
+    if (ts.isExpression(node) && reference && isValue(node, b) && escapes(node)) {
+      at(node, `a ${label} value that leaves a member access`);
+    }
+    if (ts.isIdentifier(node) && reference) {
+      const member = b.named.get(node.text);
+      if (member !== undefined && members.has(member)) {
+        const suffix = judge(node, member);
+        if (suffix !== null) at(node, `${node.text === member ? member : `${node.text} (${member})`}${suffix}`);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+};
+
+// ---- fs ----
+
+/** Whether a module specifier is fs itself. */
+const isFsModule: TIsFs = (specifier) => FS_MODULES.has(specifier);
+
+const fsSpec = (isFs: TIsFs): IValueSpec => ({ label: 'fs', isModule: isFs, inner: new Set(['promises', 'default']) });
+
+export interface IFsBindings extends IBindings {
+  isFs: TIsFs;
+}
+
+/** The fs bindings of `sf`. */
+export const fsBindings = (sf: ts.SourceFile, isFs: TIsFs = isFsModule): IFsBindings =>
+  ({ ...bindings(sf, fsSpec(isFs)), isFs });
+
+/** Whether the `open` at `callee` can write: its call's flag argument (none: a read; unknown: a write). */
+const openWrites = (callee: ts.Node): boolean => {
+  const call = calleeCall(callee);
+  if (!call) return true;
+  const flag = call.arguments[1];
+  if (!flag) return false;
+  const text = literalText(flag);
+  if (text !== null) return /[wa+]/.test(text);
+  const source = flag.getText();
+  if (WRITE_FLAG.test(source)) return true;
+  return !/O_RDONLY/.test(source);
+};
+
+const WRITES_AND_OPENS = new Set([...WRITE_CALLS, ...OPEN_CALLS]);
+
+/** Each fs write in `sf`, as `<file>:<line> <what>`: a write call, or an `open` whose flag can write. */
+export const fsWrites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
+  memberUses(sf, b, WRITES_AND_OPENS, (use, member) => {
+    if (!OPEN_CALLS.has(member)) return '';
+    return openWrites(use) ? ' with a write flag' : null;
+  });
+
+/** Each fs watch in `sf` (S5b2), as `<file>:<line> <what>`. */
+export const fsWatches = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, WATCH_CALLS);
+
+/**
+ * Whether `sf` hands fs on to other modules (review r1 M1, the local re-export form): `export ... from 'fs'`, `export
+ * default fs`, `export { fs }`, or an exported binding that holds an fs value or an fs member.
+ */
+export const reexportsFs = (sf: ts.SourceFile, b: IFsBindings): boolean => {
+  const bound = (name: string) => b.namespaces.has(name) || b.named.has(name);
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (ts.isExportDeclaration(node)) {
+      const spec = node.moduleSpecifier && literalText(node.moduleSpecifier);
+      if (spec && b.isFs(spec)) found = true;
+      if (!node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
+        if (node.exportClause.elements.some((el) => bound((el.propertyName ?? el.name).text))) found = true;
+      }
+    }
+    if (ts.isExportAssignment(node) && (isValue(node.expression, b) || (ts.isIdentifier(strip(node.expression)) && bound((strip(node.expression) as ts.Identifier).text)))) found = true;
+    if (ts.isVariableStatement(node) && node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      for (const decl of node.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && bound(decl.name.text)) found = true;
+        if (ts.isObjectBindingPattern(decl.name) && decl.name.elements.some((el) => ts.isIdentifier(el.name) && bound(el.name.text))) found = true;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+};
+
+// ---- process ----
+
+const PROCESS_MODULES = new Set(['process', 'node:process']);
+const GLOBAL_HOLDERS = new Set(['globalThis', 'global']);
+
+const bindingNames = (name: ts.BindingName): string[] => {
+  if (ts.isIdentifier(name)) return [name.text];
+  return name.elements.flatMap((el) => (ts.isOmittedExpression(el) ? [] : bindingNames(el.name)));
+};
+
+const statementDeclares = (statement: ts.Statement, name: string): boolean => {
+  if (ts.isVariableStatement(statement)) {
+    return statement.declarationList.declarations.some((decl) => bindingNames(decl.name).includes(name));
+  }
+  if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement))
+    && statement.name?.text === name) return true;
+  if (ts.isImportDeclaration(statement)) {
+    const clause = statement.importClause;
+    const named = clause?.namedBindings;
+    return clause?.name?.text === name || (!!named && ts.isNamespaceImport(named) && named.name.text === name)
+      || (!!named && ts.isNamedImports(named) && named.elements.some((el) => el.name.text === name));
+  }
+  return false;
+};
+
+/** Whether `scope` declares `name` itself: a parameter, a `for` or `catch` binding, or a statement of its block. */
+const scopeDeclares = (scope: ts.Node, name: string): boolean => {
+  if (ts.isFunctionLike(scope)) return scope.parameters.some((param) => bindingNames(param.name).includes(name));
+  if ((ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope))
+    && scope.initializer && ts.isVariableDeclarationList(scope.initializer)) {
+    return scope.initializer.declarations.some((decl) => bindingNames(decl.name).includes(name));
+  }
+  if (ts.isCatchClause(scope) && scope.variableDeclaration) return bindingNames(scope.variableDeclaration.name).includes(name);
+  if (ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isModuleBlock(scope) || ts.isCaseClause(scope) || ts.isDefaultClause(scope)) {
+    return scope.statements.some((statement) => statementDeclares(statement, name));
+  }
+  return false;
+};
+
+/** Whether the identifier `node` names a global: no enclosing scope declares a local of its name (a prop, a param). */
+const isGlobal = (node: ts.Identifier): boolean => {
+  for (let scope = node.parent; scope; scope = scope.parent) if (scopeDeclares(scope, node.text)) return false;
+  return true;
+};
+
+/** `process` as a global, or `globalThis.process` / `global['process']`. */
+const isProcessRoot = (node: ts.Expression): boolean => {
+  if (ts.isIdentifier(node)) {
+    return node.text === 'process' && !isDeclarationName(node) && !inTypePosition(node) && isGlobal(node);
+  }
+  if (!isMemberAccess(node) || memberName(node) !== 'process') return false;
+  const holder = strip(node.expression);
+  return ts.isIdentifier(holder) && GLOBAL_HOLDERS.has(holder.text);
+};
+
+const PROCESS_SPEC: IValueSpec = {
+  label: 'process', isModule: (specifier) => PROCESS_MODULES.has(specifier), inner: new Set(['default']), isRoot: isProcessRoot,
+};
+
+/** The process bindings of `sf`. */
+export const processBindings = (sf: ts.SourceFile): IBindings => bindings(sf, PROCESS_SPEC);
+
+const isZero = (node: ts.Expression | undefined): boolean => !!node && ts.isNumericLiteral(strip(node)) && (strip(node) as ts.NumericLiteral).text === '0';
+
+/**
+ * Each `kill` of a process value that sends a real signal to another process in `sf` (S5b2). Allowed: a liveness probe
+ * (`kill(pid, 0)`) and a signal to the server's own process (`kill(process.pid, ...)`, a re-raised signal).
+ */
+export const processKills = (sf: ts.SourceFile, b: IBindings = processBindings(sf)): string[] =>
+  memberUses(sf, b, new Set(['kill']), (use) => {
+    const call = calleeCall(use);
+    if (call && (isZero(call.arguments[1]) || (call.arguments[0] && memberOf(call.arguments[0], b) === 'pid'))) return null;
+    return ' with a signal';
+  });
+
+// ---- the agent side ----
+
+/** `agentSide()`: a call of the agent-side module's `agentSide`, bound or through the module. */
+const isAgentSideCall = (node: ts.Expression, b: IBindings): boolean =>
+  ts.isCallExpression(node) && memberOf(node.expression, b) === 'agentSide';
+
+const AGENT_SIDE_SPEC: IValueSpec = {
+  label: 'agent side', isModule: (specifier) => /(^|\/)agent-side$/.test(specifier), inner: new Set(), isRoot: isAgentSideCall,
+};
+
+/** Each use of the agent side's `files` in `sf`, as `<file>:<line> <what>`: the one-side rule of the server stores. */
+export const agentSideFiles = (sf: ts.SourceFile): string[] =>
+  memberUses(sf, bindings(sf, AGENT_SIDE_SPEC), new Set(['files']));

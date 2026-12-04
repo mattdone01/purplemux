@@ -7,6 +7,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
 import { localWatchWith } from '@/lib/agent-side/local-watch';
+import { AGENT_SIGNALS, assertAgentSignal, isAgentSignal } from '@/lib/agent-side/signal';
 import type { TWatchFn } from '@/lib/agent-side/local-watch';
 
 // S5b2: the agent side's watch (S5 Q2 ruling (a): content-free events) and signal calls. The local side is fs.watch and
@@ -67,6 +68,33 @@ describe('LocalAgentSide.watch: the request', () => {
 });
 
 describe('LocalAgentSide.watch: events', () => {
+  it('no handler runs before watch() returns, even when the watcher fires and fails at once (review r1 (7))', async () => {
+    const calls: string[] = [];
+    const eager: TWatchFn = (p, listener) => {
+      listener('change', null);
+      const emitter = new EventEmitter() as unknown as FSWatcher;
+      (emitter as unknown as { close: () => void }).close = () => {};
+      queueMicrotask(() => emitter.emit('error', new Error('gone')));
+      return emitter;
+    };
+    const handle = localWatchWith(eager)({ path: dir, kind: 'dir' }, {
+      onChange: () => calls.push('change'),
+      onLost: () => calls.push('lost'),
+    });
+    expect(calls).toEqual([]);
+    await handle.ready;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(calls).toEqual(['change', 'lost']);
+  });
+
+  it('a close() right after watch() arms nothing', async () => {
+    const { watchFn, made } = fakeWatch();
+    const handle = localWatchWith(watchFn)({ path: dir, kind: 'dir' }, { onChange: () => {} });
+    handle.close();
+    await handle.ready;
+    expect(made).toEqual([]);
+  });
+
   it('a file watch calls onChange with no argument when the file changes', async () => {
     const file = path.join(dir, 'a.jsonl');
     await fs.writeFile(file, '');
@@ -146,32 +174,43 @@ describe('LocalAgentSide.watch: events', () => {
 });
 
 describe('LocalAgentSide.signal', () => {
+  // A refusal test never sends a real signal from the test host, even when the refusal regresses (review r1 (2)).
+  const mockKill = () => vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it.each([
     ['pid 0 (the own group)', 0],
     ['pid 1', 1],
     ['a negative pid', -5],
     ['a fraction', 1.5],
     ['NaN', Number.NaN],
-  ])('refuses %s before any kill', async (_why, pid) => {
-    const kill = vi.spyOn(process, 'kill');
-    await expect(side.signal({ pid, signal: 'SIGTERM' })).rejects.toThrow(TypeError);
+  ])('refuses %s with EINVAL before any kill', async (_why, pid) => {
+    const kill = mockKill();
+    await expect(side.signal({ pid, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'EINVAL' });
     expect(kill).not.toHaveBeenCalled();
-    kill.mockRestore();
   });
 
-  it('refuses a signal outside the list', async () => {
-    const kill = vi.spyOn(process, 'kill');
-    await expect(side.signal({ pid: 4242, signal: 'SIGHUP' as unknown as 'SIGTERM' })).rejects.toThrow(TypeError);
+  it.each(['SIGHUP', 'SIGINT', 'SIGSTOP', 'SIGUSR1', 9, '', 'sigterm'])('refuses the signal %s with EINVAL', async (signal) => {
+    const kill = mockKill();
+    await expect(side.signal({ pid: 4242, signal: signal as unknown as 'SIGTERM' })).rejects.toMatchObject({ code: 'EINVAL' });
     expect(kill).not.toHaveBeenCalled();
-    kill.mockRestore();
   });
 
-  it('sends to the pid, or to the group it leads', async () => {
-    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
-    await side.signal({ pid: 4242, signal: 'SIGCONT' });
+  it('a refusal is an Error, not a TypeError (the #140/#141 ruling)', async () => {
+    mockKill();
+    const refusal = await side.signal({ pid: 0, signal: 'SIGTERM' }).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Error);
+    expect(refusal).not.toBeInstanceOf(TypeError);
+  });
+
+  it('sends to the pid, or to the group it leads, for each signal of the set', async () => {
+    const kill = mockKill();
+    for (const signal of AGENT_SIGNALS) await side.signal({ pid: 4242, signal });
     await side.signal({ pid: 4242, signal: 'SIGKILL', group: true });
-    expect(kill.mock.calls).toEqual([[4242, 'SIGCONT'], [-4242, 'SIGKILL']]);
-    kill.mockRestore();
+    expect(kill.mock.calls).toEqual([[4242, 'SIGTERM'], [4242, 'SIGKILL'], [4242, 'SIGCONT'], [-4242, 'SIGKILL']]);
   });
 
   it('rejects with the errno error (ESRCH) for a process that is gone', async () => {
@@ -185,5 +224,22 @@ describe('LocalAgentSide.signal', () => {
     const exited = new Promise<NodeJS.Signals | null>((resolve) => child.on('exit', (_code, sig) => resolve(sig)));
     await side.signal({ pid: child.pid as number, signal: 'SIGTERM', group: true });
     expect(await exited).toBe('SIGTERM');
+  });
+});
+
+describe('agent-side signal rule (signal.ts)', () => {
+  it('the set is closed: SIGTERM, SIGKILL and SIGCONT', () => {
+    expect([...AGENT_SIGNALS]).toEqual(['SIGTERM', 'SIGKILL', 'SIGCONT']);
+    expect(AGENT_SIGNALS.every(isAgentSignal)).toBe(true);
+    for (const value of ['SIGHUP', 'SIGSTOP', 'constructor', 'toString', 15, null, undefined, {}]) expect(isAgentSignal(value), String(value)).toBe(false);
+  });
+
+  it('assertAgentSignal passes a real pid with a signal of the set, and refuses the rest with EINVAL', () => {
+    expect(() => assertAgentSignal({ pid: 2, signal: 'SIGCONT' })).not.toThrow();
+    expect(() => assertAgentSignal({ pid: 4242, signal: 'SIGKILL', group: true })).not.toThrow();
+    for (const pid of [1, 0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      expect(() => assertAgentSignal({ pid, signal: 'SIGTERM' }), String(pid)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+    }
+    expect(() => assertAgentSignal({ pid: 4242, signal: 'SIGHUP' as unknown as 'SIGTERM' })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
   });
 });

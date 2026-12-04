@@ -173,6 +173,10 @@ export interface IAgentWatchRequest {
   name?: string;
 }
 
+/**
+ * The handlers of a watch. No handler runs before watch() returns, so the caller can keep the handle first; every side
+ * (the local side, a runner's) keeps this rule.
+ */
 export interface IAgentWatchHandlers {
   /** Something changed at the path. No argument: the event's content is never used. */
   onChange: () => void;
@@ -187,12 +191,13 @@ export interface IAgentWatch {
   close(): void;
 }
 
-/** The signals the server sends to agent processes: the tab reaper's and the pane group kill's. */
+/** The signals the server sends to agent processes: the tab reaper's and the pane group kill's (the set: signal.ts). */
 export type TAgentSignal = 'SIGTERM' | 'SIGKILL' | 'SIGCONT';
 
 /**
  * A signal to an agent process (S5b2): `group` sends it to the process group `pid` leads. As the purplemux user these
- * kills get EPERM, so in service-user mode the runner sends them. Rejects with the errno error (ESRCH, EPERM).
+ * kills get EPERM, so in service-user mode the runner sends them. Rejects with EINVAL for a request that
+ * `assertAgentSignal` refuses, before any kill, else with the errno error (ESRCH, EPERM).
  */
 export interface IAgentSignalRequest {
   pid: number;

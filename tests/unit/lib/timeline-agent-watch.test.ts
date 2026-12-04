@@ -37,18 +37,26 @@ const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
 const { getProviderByPanelType } = await import('@/lib/providers');
 const { handleTimelineConnection } = await import('@/lib/timeline-server');
 
-interface IArmed { request: IAgentWatchRequest; handlers: IAgentWatchHandlers; closed: boolean; arm: () => void }
+interface IArmed {
+  request: IAgentWatchRequest;
+  handlers: IAgentWatchHandlers;
+  closed: boolean;
+  arm: () => void;
+  refuse: (error: Error) => void;
+}
 
 let armed: IArmed[] = [];
-/** A side whose watch is armed by hand (`arm`) or at once; every other call is the local side's. */
+/** A side whose watch is armed (`arm`) or refused (`refuse`) by hand, or armed at once; every other call is the local side's. */
 const useFakeSide = (manual = false) => {
   armed = [];
   setAgentSide({
     ...LOCAL_AGENT_SIDE,
     watch: (request, handlers) => {
       let arm = () => {};
-      const ready = manual ? new Promise<void>((resolve) => { arm = resolve; }) : Promise.resolve();
-      const entry: IArmed = { request, handlers, closed: false, arm };
+      let refuse: (error: Error) => void = () => {};
+      const ready = manual ? new Promise<void>((resolve, reject) => { arm = resolve; refuse = reject; }) : Promise.resolve();
+      ready.catch(() => {});
+      const entry: IArmed = { request, handlers, closed: false, arm, refuse };
       armed.push(entry);
       return { ready, close: () => { entry.closed = true; } };
     },
@@ -119,6 +127,29 @@ describe('the transcript watch on the agent side', () => {
     ws.close();
   });
 
+  it('a re-armed watch reads the file once it is armed: a write in the gap is served with no event (review r1 (6))', async () => {
+    useFakeSide(true);
+    const { ws, file } = await subscribe();
+    fileWatches(file)[0].arm();
+    fileWatches(file)[0].handlers.onLost?.();
+    await fs.appendFile(file, line('u2', 'in the gap'));
+    await vi.waitFor(() => expect(fileWatches(file)).toHaveLength(2), { timeout: 3000 });
+    expect(ws.sent.some((m) => m.type === 'timeline:append')).toBe(false);
+    fileWatches(file)[1].arm();
+    await vi.waitFor(() => expect(ws.sent.some((m) => m.type === 'timeline:append')).toBe(true), { timeout: 3000 });
+    ws.close();
+  });
+
+  it('the first arm reads nothing by itself: only a re-arm fires once', async () => {
+    useFakeSide(true);
+    const { ws, file } = await subscribe();
+    await fs.appendFile(file, line('u2', 'before the arm'));
+    fileWatches(file)[0].arm();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(ws.sent.some((m) => m.type === 'timeline:append')).toBe(false);
+    ws.close();
+  });
+
   it('a transcript no longer watched is not re-armed after a lost event', async () => {
     useFakeSide();
     const { ws, file } = await subscribe();
@@ -182,6 +213,38 @@ describe('the wait for a transcript not written yet', () => {
     const transcript = await waitFor((a) => a.request.path === file && a.request.kind === 'file');
     transcript.arm();
     expect(parent.closed).toBe(true);
+    ws.close();
+  });
+
+  it('a refused folder watch still checks the file once (review r1 (5))', async () => {
+    useFakeSide(true);
+    n += 1;
+    const cwd = `/srv/refused-${n}`;
+    const sessionId = sid();
+    // The tab's own Claude home (workspace ws-a): the folder exists, so the wait watches it at once.
+    const project = path.join(fx.home, '.purplemux', 'workspaces', 'ws-a', 'claude-home', 'projects', `-srv-refused-${n}`);
+    await fs.mkdir(project, { recursive: true });
+    runningWithoutFile(cwd, sessionId);
+    const ws = await connect(`pt-ws-a-pane-b-tab-r${n}`);
+    const dirWatch = await waitFor((a) => a.request.name === `${sessionId}.jsonl`);
+    const file = path.join(project, `${sessionId}.jsonl`);
+    await fs.writeFile(file, line('u1', 'first'));
+    dirWatch.refuse(Object.assign(new Error('EACCES: refused'), { code: 'EACCES' }));
+    await waitFor((a) => a.request.path === file && a.request.kind === 'file');
+    ws.close();
+  });
+
+  it('a refused parent watch still checks for the folder once', async () => {
+    useFakeSide(true);
+    n += 1;
+    const cwd = `/srv/refused-parent-${n}`;
+    const sessionId = sid();
+    runningWithoutFile(cwd, sessionId);
+    const ws = await connect(`pt-ws-a-pane-b-tab-q${n}`);
+    const parent = await waitFor((a) => a.request.name === `-srv-refused-parent-${n}`);
+    await fs.mkdir(path.join(parent.request.path, `-srv-refused-parent-${n}`), { recursive: true });
+    parent.refuse(Object.assign(new Error('EACCES: refused'), { code: 'EACCES' }));
+    await waitFor((a) => a.request.name === `${sessionId}.jsonl`);
     ws.close();
   });
 });

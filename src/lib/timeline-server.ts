@@ -433,8 +433,9 @@ const processFileChange = async (fw: IFileWatcher) => {
 };
 
 // S5b2: the transcript watch goes through the agent side (a runner holds it in service-user mode). An event is
-// content-free; processFileChange reads the new bytes. A retry starts only while this watcher is still registered.
-const startFileWatch = (fw: IFileWatcher) => {
+// content-free; processFileChange reads the new bytes. A retry starts only while this watcher is still registered, and
+// a re-armed watch reads the file once it is armed: a write in the gap sends no event (S5 Q2, fire once after a re-arm).
+const startFileWatch = (fw: IFileWatcher, rearm = false) => {
   const handle = agentSide().watch({ path: fw.jsonlPath, kind: 'file' }, {
     onChange: () => {
       if (fw.debounceTimer) clearTimeout(fw.debounceTimer);
@@ -446,7 +447,7 @@ const startFileWatch = (fw: IFileWatcher) => {
       if (fw.retryCount < MAX_WATCHER_RETRIES) {
         fw.retryCount++;
         setTimeout(() => {
-          if (fileWatchers.get(fw.jsonlPath) === fw && fw.watcher === null) startFileWatch(fw);
+          if (fileWatchers.get(fw.jsonlPath) === fw && fw.watcher === null) startFileWatch(fw, true);
         }, 1000);
       } else {
         broadcastToWatcher(fw.jsonlPath, {
@@ -458,7 +459,9 @@ const startFileWatch = (fw: IFileWatcher) => {
     },
   });
   fw.watcher = handle;
-  handle.ready.catch((err: NodeJS.ErrnoException) => {
+  handle.ready.then(() => {
+    if (rearm && fw.watcher === handle && fileWatchers.get(fw.jsonlPath) === fw) void processFileChange(fw);
+  }, (err: NodeJS.ErrnoException) => {
     if (fw.watcher === handle) fw.watcher = null;
     // A missing file is the old quiet case; any other refusal (a path the side will not watch) is worth a line.
     if (err?.code !== 'ENOENT') log.warn({ jsonlPath: fw.jsonlPath, code: err?.code, err: err?.message }, 'transcript watch refused');
@@ -727,7 +730,8 @@ const watchForJsonlFile = (
   };
 
   // S5b2: both watches go through the agent side, each on one entry name, with content-free events. Each event, a
-  // lost watch and the end of arming re-check the file, so a file made while a watch arms is not missed.
+  // lost watch and the end of arming (armed or refused) re-check the file, so a file made while a watch arms is not
+  // missed.
   const checkJsonl = () => {
     if (!stopped && existsSync(expectedJsonlPath)) void onJsonlFound();
   };
@@ -739,7 +743,7 @@ const watchForJsonlFile = (
       onLost: checkJsonl,
     });
     dirWatcher = handle;
-    handle.ready.then(checkJsonl, () => {});
+    handle.ready.then(checkJsonl, checkJsonl);
   };
 
   if (existsSync(expectedJsonlPath)) {
@@ -769,7 +773,7 @@ const watchForJsonlFile = (
         onLost: onProjectDir,
       });
       parentWatcher = handle;
-      handle.ready.then(onProjectDir, () => {});
+      handle.ready.then(onProjectDir, onProjectDir);
     };
     // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
     void agentSide().files.mkdir(projectsDir, { recursive: true }).then(watchProjectsDir).catch(() => {});
