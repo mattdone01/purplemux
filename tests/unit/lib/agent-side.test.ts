@@ -1,53 +1,55 @@
 import { promisify } from 'util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import { agentSide, LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { execFile } from '@/lib/child-process';
+import { DEFAULT_MAX_BUFFER, execFile } from '@/lib/child-process';
+
+const MB = 1024 * 1024;
 
 // S5a: every command the server runs as the agents' user goes through one AgentSide. Today it is the local one (the
 // same calls the server made before); service-user mode adds a runner behind the same interface (S5c).
 
 describe('LocalAgentSide.exec', () => {
   it('returns stdout and stderr', async () => {
-    const { stdout, stderr } = await LOCAL_AGENT_SIDE.exec({ file: 'sh', args: ['-c', 'printf out; printf err >&2'] });
+    const { stdout, stderr } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'sh', args: ['-c', 'printf out; printf err >&2'] });
     expect(stdout).toBe('out');
     expect(stderr).toBe('err');
   });
 
   it('writes the input to stdin and closes it', async () => {
-    const { stdout } = await LOCAL_AGENT_SIDE.exec({ file: 'cat', args: [], input: 'from stdin' });
+    const { stdout } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'cat', args: [], input: 'from stdin' });
     expect(stdout).toBe('from stdin');
   });
 
   it('closes stdin when no input is given, so a reader of stdin ends', async () => {
-    const { stdout } = await LOCAL_AGENT_SIDE.exec({ file: 'cat', args: [], timeoutMs: 5_000 });
+    const { stdout } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'cat', args: [], timeoutMs: 5_000 });
     expect(stdout).toBe('');
   });
 
   it('returns bytes when asked for a buffer', async () => {
-    const { stdout } = await LOCAL_AGENT_SIDE.exec({ file: 'printf', args: ['\\303\\251'], encoding: 'buffer' });
+    const { stdout } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'printf', args: ['\\303\\251'], encoding: 'buffer' });
     expect(Buffer.isBuffer(stdout)).toBe(true);
     expect((stdout as Buffer).toString('utf-8')).toBe('é');
   });
 
   it('rejects a non-zero exit with the code, stdout and stderr, as execFile does', async () => {
-    const run = LOCAL_AGENT_SIDE.exec({ file: 'sh', args: ['-c', 'printf partial; printf why >&2; exit 3'] });
+    const run = LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'sh', args: ['-c', 'printf partial; printf why >&2; exit 3'] });
     await expect(run).rejects.toMatchObject({ code: 3, stdout: 'partial', stderr: 'why' });
   });
 
   it('kills a child past its timeout and says so', async () => {
-    const run = LOCAL_AGENT_SIDE.exec({ file: 'sleep', args: ['5'], timeoutMs: 100 });
+    const run = LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'sleep', args: ['5'], timeoutMs: 100 });
     await expect(run).rejects.toMatchObject({ killed: true, signal: 'SIGTERM' });
   });
 
   it('gives the child an environment without a credential (S2)', async () => {
     const env = { PATH: process.env.PATH, PMUX_TOKEN: 'secret-value', KEEP: 'kept' };
-    const { stdout } = await LOCAL_AGENT_SIDE.exec({ file: 'sh', args: ['-c', 'printf "%s|%s" "$PMUX_TOKEN" "$KEEP"'], env });
+    const { stdout } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'sh', args: ['-c', 'printf "%s|%s" "$PMUX_TOKEN" "$KEEP"'], env });
     expect(stdout).toBe('|kept');
   });
 
   it('runs in the given cwd', async () => {
-    const { stdout } = await LOCAL_AGENT_SIDE.exec({ file: 'pwd', args: [], cwd: '/' });
+    const { stdout } = await LOCAL_AGENT_SIDE.exec({ maxBuffer: MB, file: 'pwd', args: [], cwd: '/' });
     expect(stdout.toString().trim()).toBe('/');
   });
 });
@@ -84,6 +86,15 @@ describe('LocalAgentSide.process', () => {
 });
 
 describe('LocalAgentSide.pty', () => {
+  it('opens the terminal at the given size and TERM (S5a r1 F5)', async () => {
+    const term = LOCAL_AGENT_SIDE.pty({ file: 'sh', args: ['-c', 'stty size; printf "TERM=%s\\n" "$TERM"'], cols: 101, rows: 37, cwd: '/', name: 'vt220' });
+    let out = '';
+    term.onData((data) => { out += data; });
+    await new Promise((resolve) => term.onExit(resolve));
+    expect(out).toContain('37 101');
+    expect(out).toContain('TERM=vt220');
+  });
+
   it('runs a command on a terminal and reports its output and exit', async () => {
     const term = LOCAL_AGENT_SIDE.pty({ file: 'sh', args: ['-c', 'test -t 1 && echo on-a-tty'], cols: 80, rows: 24, cwd: '/' });
     let out = '';
@@ -105,6 +116,17 @@ describe('LocalAgentSide.pty', () => {
 
 describe('agentSide() and the child-process facade', () => {
   afterEach(() => setAgentSide(null));
+
+  it("the facade returns void: a caller cannot reach a child's stdin or kill it (S5a r1 F4)", () => {
+    expectTypeOf<ReturnType<typeof execFile>>().toBeVoid();
+  });
+
+  it('a facade call that names no maxBuffer keeps the 1 MiB bound (S5a r1 F1)', async () => {
+    expect(DEFAULT_MAX_BUFFER).toBe(1_048_576);
+    await expect(promisify(execFile)('head', ['-c', '1100000', '/dev/zero'])).rejects.toMatchObject({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+    const { stdout } = await promisify(execFile)('head', ['-c', '1000000', '/dev/zero']);
+    expect(stdout.length).toBe(1_000_000);
+  });
 
   it('is the local side by default', () => {
     expect(agentSide()).toBe(LOCAL_AGENT_SIDE);

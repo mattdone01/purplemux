@@ -78,6 +78,7 @@ describe('execRequestOf reads every execFile call form', () => {
     const { request } = execRequestOf(['sh', ['-c', 'true'], { cwd: '/', env, timeout: 5, maxBuffer: 9, encoding: 'buffer' }]);
     expect(request).toEqual({ file: 'sh', args: ['-c', 'true'], cwd: '/', env, timeoutMs: 5, maxBuffer: 9, encoding: 'buffer' });
     expect(execRequestOf(['sh', [], { encoding: null }]).request.encoding).toBe('buffer');
+    expect(execRequestOf(['sh', []]).request.maxBuffer).toBe(1_048_576);
     expect(execRequestOf(['sh', [], { encoding: 'utf8' }]).request.encoding).toBe('utf-8');
   });
 });
