@@ -7,6 +7,7 @@ import type {
   TTimelineConnectionStatus,
   TTimelineServerMessage,
 } from '@/types/timeline';
+import type { ITimelineErrorPayload } from '@/lib/timeline-read-failure';
 
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000];
 const MAX_RETRIES = 5;
@@ -35,7 +36,7 @@ interface IUseTimelineWebSocketOptions {
   onAppend: (entries: ITimelineEntry[]) => void;
   onSessionChanged: (newSessionId: string, reason: string) => void;
   onStatsUpdate?: (stats: ISessionStats) => void;
-  onError?: (error: { code: string; message: string }) => void;
+  onError?: (error: ITimelineErrorPayload) => void;
   onResumeStarted?: (payload: IResumeStartedPayload) => void;
   onResumeBlocked?: (payload: IResumeBlockedPayload) => void;
   onResumeError?: (payload: IResumeErrorPayload) => void;
@@ -136,7 +137,7 @@ const useTimelineWebSocket = ({
               callbacksRef.current.onStatsUpdate?.(msg.sessionStats);
               break;
             case 'timeline:error':
-              callbacksRef.current.onError?.({ code: msg.code, message: msg.message });
+              callbacksRef.current.onError?.({ code: msg.code, message: msg.message, readCode: msg.readCode });
               break;
             case 'timeline:resume-started':
               callbacksRef.current.onResumeStarted?.({

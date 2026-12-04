@@ -12,6 +12,7 @@
   "notRunningHint2": "terminal to see the timeline.",
   "loadMore": "Load earlier messages",
   "loadOlderFailed": "Earlier messages could not be read.",
+  "timelineReadFailed": "The timeline could not be read.",
   "readFailureRunner": "The agent runner is not connected.",
   "readFailureTimeout": "The read took too long.",
   "readFailureAccess": "The transcript cannot be read with the current access.",

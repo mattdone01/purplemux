@@ -1,5 +1,6 @@
 import type { TInboxKind } from '@/types/inbox';
 import { SERVICE_NAME_RE } from '@/lib/service-name';
+import { DEPLOY_NO_RESTART_VERDICTS, type TDeployNoRestartVerdict } from '@/types/deploy';
 
 // One fixed template per notice kind (ADR-0012). `deliverPrompt` submits the
 // line as a user turn, so the line carries NO caller-supplied text: only
@@ -138,7 +139,13 @@ export interface IWatchFields {
   until?: (typeof WATCH_UNTILS)[number];
   expiresAt?: number;
 }
-export interface IDeployFields { deployId: string; restartAt: number; inMinutes: number }
+/**
+ * Story 13: the restart notice. `withdrawn` (later_deploy_withdraw_notice): the closing line to a tab that got the
+ * notice, when the deploy ended with no restart; its verdict is a server enum, never the deploy's own text.
+ */
+export type IDeployFields =
+  | { event?: 'restart'; deployId: string; restartAt: number; inMinutes: number }
+  | { event: 'withdrawn'; deployId: string; restartAt: number; verdict: TDeployNoRestartVerdict };
 /**
  * Mission Control (story 12). `answer` (the default): an answer is waiting; the ack command is pulled with
  * `mission answers`. `bootstrap`: a reconcile request; its steps are pulled with `mission bootstrap`.
@@ -308,8 +315,15 @@ const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
   },
   deploy: (f) => {
     const id = field('deployId', f.deployId, 'deployId');
-    // Story 13: when, how soon, and what to do. The reason is pulled with `deploy status`.
     const at = time('restartAt', f.restartAt);
+    if (f.event === 'withdrawn') {
+      if (!(DEPLOY_NO_RESTART_VERDICTS as readonly unknown[]).includes(f.verdict)) {
+        throw new InboxFieldError('inbox field verdict is not a deploy verdict');
+      }
+      return { recordId: id, line: `[purplemux deploy ${id}] deploy withdrawn, no restart (verdict: ${f.verdict}) — the restart announced for ~${at} will not happen; purplemux keeps running; details: purplemux deploy status ${id}` };
+    }
+    if (f.event !== undefined && f.event !== 'restart') throw new InboxFieldError('inbox field event is not a deploy event');
+    // Story 13: when, how soon, and what to do. The reason is pulled with `deploy status`.
     const minutes = count('inMinutes', f.inMinutes);
     return { recordId: id, line: `[purplemux deploy ${id}] purplemux restarts at ~${at} (in ${minutes} min) — details: purplemux deploy status ${id}; reach a checkpoint; tabs survive, in-flight hook events do not` };
   },
