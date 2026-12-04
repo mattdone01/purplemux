@@ -2,7 +2,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_HOME_CWD } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
@@ -313,6 +313,12 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     expect(calls.map(([name]) => name).sort()).toEqual(Object.keys(files).sort());
     for (const [, call] of calls) await expect(call()).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
+    // A watch through the runner comes with S5c-2: until then its ready rejects, and no handler runs (#141).
+    const onChange = vi.fn();
+    const watch = server.side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost: onChange });
+    await expect(watch.ready).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    watch.close();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('refuses a second connection while one runner lives, and logs it', async () => {

@@ -1,6 +1,6 @@
 import os from 'os';
 import path from 'path';
-import { isAgentSignal } from '@/lib/agent-side/env';
+import { isAgentSignal } from '@/lib/agent-side/signal';
 import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';

@@ -1,6 +1,8 @@
 import fs from 'fs/promises';
 import { readFileSync } from 'fs';
 import os from 'os';
+import { agentSide } from '@/lib/agent-side';
+import type { TAgentSignal } from '@/lib/agent-side/types';
 
 // A tab's processes die with the tab (ADR-0016, story 16). `killSession` signals
 // only the pane shell's process group; jobs started with `&` have their own
@@ -67,7 +69,9 @@ export interface ITabReaperDeps {
    * a tab's, even when the server runs inside that tab's shell under nohup.
    */
   serverDescendants: () => Promise<number[]>;
-  kill: (pid: number, signal: NodeJS.Signals) => void;
+  /** Sends a signal; it rejects (or throws) when the process is gone. S5b2: the agent side sends it (a runner in
+   *  service-user mode, where the server's own kill gets EPERM). */
+  kill: (pid: number, signal: TAgentSignal) => Promise<void> | void;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   selfPid: number;
@@ -168,7 +172,7 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
     const tmux = await tmuxServerPid().catch(() => null);
     return [...(await ancestorsOf(process.pid)), ...(tmux ? [tmux] : [])];
   },
-  kill: (pid, signal) => process.kill(pid, signal),
+  kill: (pid, signal) => agentSide().signal({ pid, signal }),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),
   selfPid: process.pid,
@@ -195,9 +199,9 @@ const markedPids = async (deps: ITabReaperDeps, tabId: string): Promise<number[]
   return found;
 };
 
-const signal = (deps: ITabReaperDeps, pid: number, sig: NodeJS.Signals): void => {
+const signal = async (deps: ITabReaperDeps, pid: number, sig: TAgentSignal): Promise<void> => {
   try {
-    deps.kill(pid, sig);
+    await deps.kill(pid, sig);
   } catch {
     // already gone
   }
@@ -221,8 +225,8 @@ const isSameAlive = async (deps: ITabReaperDeps, pid: number, target: ITarget): 
   deps.isAlive(pid) && (await deps.startTime(pid)) === target.start;
 
 /** Signal only if the pid still names the scanned process (never a reused pid). */
-const signalTarget = async (deps: ITabReaperDeps, pid: number, target: ITarget, sig: NodeJS.Signals): Promise<void> => {
-  if ((await deps.startTime(pid)) === target.start) signal(deps, pid, sig);
+const signalTarget = async (deps: ITabReaperDeps, pid: number, target: ITarget, sig: TAgentSignal): Promise<void> => {
+  if ((await deps.startTime(pid)) === target.start) await signal(deps, pid, sig);
 };
 
 const describeTargets = async (deps: ITabReaperDeps, pids: Iterable<number>, into: Map<number, ITarget>): Promise<number[]> => {

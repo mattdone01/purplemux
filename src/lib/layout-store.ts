@@ -32,7 +32,7 @@ import { defaultTabNameForPanelType, resolveTabNameForPanelTypeChange } from '@/
 import type { IReapResult } from '@/lib/tab-reaper';
 import { segment } from '@/lib/confine';
 import { agentHome, serverHome } from '@/lib/homes';
-import { agentSide } from '@/lib/agent-side';
+import { removeAgentWorkspaceFiles } from '@/lib/agent-workspace-files';
 
 const log = createLogger('layout');
 
@@ -178,16 +178,13 @@ export const writeLayoutFile = async (data: ILayoutData, filePath: string): Prom
 };
 
 /**
- * The workspace's files in the agent home that a delete removes with it: its prompt and its seats folder (S5e r1 F5).
- * In a single-user install they are inside the layout folder, already gone. They belong to the agents' user, so the
- * agent side removes them (S5c-2): in service-user mode, the runner.
+ * The workspace's files in the agent home that a delete removes with it (S5e r1 F5): agent-workspace-files.ts removes
+ * them through the agent side. In a single-user install they are inside the layout folder, already gone.
  */
-const removeAgentWorkspaceFiles = async (wsId: string): Promise<void> => {
+const removeWorkspaceAgentFiles = async (wsId: string): Promise<void> => {
   const dir = agentWorkspaceDir(wsId);
   if (dir === resolveLayoutDir(wsId)) return;
-  const { files } = agentSide();
-  await files.rm(path.join(dir, 'claude-prompt.md'), { force: true });
-  await files.rm(path.join(dir, 'seats'), { recursive: true, force: true });
+  await removeAgentWorkspaceFiles(dir);
 };
 
 /**
@@ -202,7 +199,7 @@ export const removeLayoutFile = async (wsId: string): Promise<void> =>
     observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
     broadcastSync({ type: 'layout', workspaceId: wsId });
     // After the bookkeeping: a refused removal in the agent home (EACCES under the flag) leaves files, never the store.
-    await removeAgentWorkspaceFiles(wsId).catch((err: unknown) =>
+    await removeWorkspaceAgentFiles(wsId).catch((err: unknown) =>
       log.warn({ wsId, code: (err as NodeJS.ErrnoException).code }, 'workspace files in the agent home were not removed'));
   });
 

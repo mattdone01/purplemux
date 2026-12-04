@@ -28,6 +28,11 @@ export interface IAgentLaunchCommandOptions {
 export interface IAgentSessionWatchOptions {
   skipInitial?: boolean;
   tmuxSession?: string;
+  /**
+   * The caller's own detect, taken before the watch starts. A watcher that re-detects once its watches arm (a session
+   * written before arming sends no event) reports that detect only when it differs from this one.
+   */
+  baseline?: ISessionInfo;
 }
 
 export interface IAgentSessionDetectionOptions {

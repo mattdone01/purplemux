@@ -116,18 +116,6 @@ export interface IAgentPty {
   destroy(): void;
 }
 
-/**
- * A signal to a process of the agents' user (S5b2's callers: the pane process-group kill, the tab reaper). As the
- * server's own user such a kill gets EPERM, so the agent side sends it.
- */
-export interface IAgentSignalRequest {
-  /** A process id above 1: never 0, -1 or init. */
-  pid: number;
-  signal: NodeJS.Signals;
-  /** The whole process group whose leader is `pid`. */
-  group?: boolean;
-}
-
 export type TAgentFileKind = 'file' | 'dir' | 'symlink' | 'other';
 
 export interface IAgentStat {
@@ -199,13 +187,58 @@ export interface IAgentFiles {
   createConfined(file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void>;
 }
 
+/**
+ * A watch on one agent-side path (S5 Q2 ruling (a)). The server builds the path; a `dir` watch with `name` fires only
+ * for that entry. An event carries no content: the handler re-reads through the agent side.
+ */
+export interface IAgentWatchRequest {
+  path: string;
+  kind: 'file' | 'dir';
+  name?: string;
+}
+
+/**
+ * The handlers of a watch. No handler runs before watch() returns, so the caller can keep the handle first; every side
+ * (the local side, a runner's) keeps this rule.
+ */
+export interface IAgentWatchHandlers {
+  /** Something changed at the path. No argument: the event's content is never used. */
+  onChange: () => void;
+  /** An armed watch ended (an error, the path gone, a runner restart the server cannot re-arm). */
+  onLost?: () => void;
+}
+
+export interface IAgentWatch {
+  /** Settles when the watch is armed; rejects with the errno error (`code` ENOENT, EACCES, ...) when it cannot be. */
+  readonly ready: Promise<void>;
+  /** Ends the watch; no handler runs after it. */
+  close(): void;
+}
+
+/** The signals the server sends to agent processes: the tab reaper's and the pane group kill's (the set: signal.ts). */
+export type TAgentSignal = 'SIGTERM' | 'SIGKILL' | 'SIGCONT';
+
+/**
+ * A signal to an agent process (S5b2): `group` sends it to the process group `pid` leads. As the purplemux user these
+ * kills get EPERM, so in service-user mode the runner sends them. Rejects with EINVAL for a request that
+ * `assertAgentSignal` refuses, before any kill, else with the errno error (ESRCH, EPERM).
+ */
+export interface IAgentSignalRequest {
+  /** A process id above 1: never 0, -1 or init. */
+  pid: number;
+  signal: TAgentSignal;
+  /** The whole process group whose leader is `pid`. */
+  group?: boolean;
+}
+
 export interface IAgentSide {
   /** 'none': nothing is installed, and every call refuses (agent-side/refusing.ts). */
   readonly kind: 'local' | 'runner' | 'none';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
-  /** Rejects with the errno error (ESRCH, EPERM) as `process.kill` throws it; EINVAL for a pid it refuses. */
+  /** Rejects with the errno error (ESRCH, EPERM) as `process.kill` throws it; EINVAL for a request it refuses. */
   signal(request: IAgentSignalRequest): Promise<void>;
   readonly files: IAgentFiles;
+  watch(request: IAgentWatchRequest, handlers: IAgentWatchHandlers): IAgentWatch;
 }

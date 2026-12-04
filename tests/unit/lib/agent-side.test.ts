@@ -5,7 +5,7 @@ import { AGENT_HOME_CWD, agentSide, setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { buildShellEnv } from '@/lib/shell-env';
-import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
+import type { IAgentExecRequest, IAgentSide, TAgentSignal } from '@/lib/agent-side/types';
 import { DEFAULT_MAX_BUFFER, execFile, type IExecFileOptions } from '@/lib/child-process';
 
 const MB = 1024 * 1024;
@@ -112,9 +112,9 @@ describe('LocalAgentSide.signal', () => {
     for (const pid of [0, 1, -1, -5, 1.5, Number.NaN]) {
       await expect(LOCAL_AGENT_SIDE.signal({ pid, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'EINVAL' });
     }
-    await expect(LOCAL_AGENT_SIDE.signal({ pid: process.pid, signal: 'SIGNOPE' as NodeJS.Signals })).rejects.toMatchObject({ code: 'EINVAL' });
+    await expect(LOCAL_AGENT_SIDE.signal({ pid: process.pid, signal: 'SIGNOPE' as unknown as TAgentSignal })).rejects.toMatchObject({ code: 'EINVAL' });
     // The closed set (#140/#141 ruling): a signal the kernel knows but the agent side does not send is EINVAL, and nothing is sent.
-    await expect(LOCAL_AGENT_SIDE.signal({ pid: process.pid, signal: 'SIGUSR2' })).rejects.toMatchObject({ code: 'EINVAL' });
+    await expect(LOCAL_AGENT_SIDE.signal({ pid: process.pid, signal: 'SIGUSR2' as unknown as TAgentSignal })).rejects.toMatchObject({ code: 'EINVAL' });
     await expect(LOCAL_AGENT_SIDE.signal({ pid: child.pid!, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'ESRCH' });
   });
 });

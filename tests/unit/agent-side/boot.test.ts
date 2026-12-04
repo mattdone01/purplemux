@@ -1,12 +1,12 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, setAgentSide } from '@/lib/agent-side';
 import { bootAgentSide, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
 import { LOCAL_ENTRY, loadLocalAgentSide, localEntryOf } from '@/lib/agent-side/load-local';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
+import { isAgentSideDown, REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import type { IRunnerServer } from '@/lib/agent-side/runner-server';
 import type { IAgentSide } from '@/lib/agent-side/types';
 
@@ -71,6 +71,29 @@ describe('startServiceUserAgentSide', () => {
     setAgentSide(null);
     expect(startServiceUserAgentSide(() => {}, SERVICE, () => null)).toBeNull();
     await expect(agentSide().exec({ file: 'true', args: [], timeoutMs: 1_000, maxBuffer: 10 })).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+  });
+});
+
+describe('the refusing side', () => {
+  it('every call refuses ENOAGENTSIDE, a watch included: its ready rejects and no handler runs (#141 merge)', async () => {
+    const side = REFUSING_AGENT_SIDE;
+    await expect(side.exec({ file: 'true', args: [], timeoutMs: 1_000, maxBuffer: 10 })).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    await expect(side.signal({ pid: 4242, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    expect(() => side.process({ file: 'true', args: [] })).toThrow(expect.objectContaining({ code: 'ENOAGENTSIDE' }));
+    expect(() => side.pty({ file: 'sh', args: [], cols: 80, rows: 24 })).toThrow(expect.objectContaining({ code: 'ENOAGENTSIDE' }));
+    for (const call of Object.values(side.files) as Array<(...args: never[]) => Promise<unknown>>) {
+      await expect(call()).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    }
+    const onChange = vi.fn();
+    const onLost = vi.fn();
+    const watch = side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost });
+    const refused = await watch.ready.then(() => null, (error: unknown) => error);
+    expect(refused).toMatchObject({ code: 'ENOAGENTSIDE' });
+    expect(isAgentSideDown(refused)).toBe(true);
+    watch.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onLost).not.toHaveBeenCalled();
   });
 });
 
