@@ -12,6 +12,9 @@ import { isPathConfinementError, PathConfinementError } from '@/lib/confine';
 /** The bytes the rewrite check compares: the bytes just before the offset an incremental reader stopped at. */
 export const REWRITE_CHECK_BYTES = 256;
 
+/** The failure of a read whose error carries no code. */
+export const READ_FAILURE_UNKNOWN = 'EUNKNOWN';
+
 /** What `next` read: the new bytes from the offset, or that the file was rewritten (re-read it from the start). */
 export type TTranscriptNext =
   | { rewritten: false; data: Buffer; end: number; size: number }
@@ -28,7 +31,14 @@ export interface ITranscriptSource {
    * set, so its caller can refuse.
    */
   readonly refused: boolean;
-  /** Forgets the pin, the refusal and the rewrite mark: the next tail reads whatever file the path names now. */
+  /**
+   * The code of the last tail when it failed for another reason than a refusal or a file not written yet (ENOENT before
+   * a pin): an unknown read, never an empty transcript (later_timeline_empty_on_error). Null after a tail that read, a
+   * refusal or an absence. A reader that answers a failed read as empty still leaves this set, so its caller can serve
+   * an error with Retry. An error with no code is READ_FAILURE_UNKNOWN.
+   */
+  readonly failure: string | null;
+  /** Forgets the pin, the refusal, the failure and the rewrite mark: the next tail reads whatever file the path names now. */
   repin(): void;
   /** Takes `pin` when the source has none yet; whether the source's pin is now `pin`. */
   adopt(pin: IAgentFilePin): boolean;
@@ -70,6 +80,7 @@ class TranscriptSource implements ITranscriptSource {
   /** The bytes before the furthest offset this source read to: the rewrite check's reference. It only moves forward. */
   private mark: IMark | null = null;
   private wasRefused = false;
+  private lastFailure: string | null = null;
 
   constructor(
     readonly path: string,
@@ -88,9 +99,14 @@ class TranscriptSource implements ITranscriptSource {
     return this.wasRefused;
   }
 
+  get failure(): string | null {
+    return this.lastFailure;
+  }
+
   repin(): void {
     this.currentPin = null;
     this.wasRefused = false;
+    this.lastFailure = null;
     this.mark = null;
   }
 
@@ -112,11 +128,14 @@ class TranscriptSource implements ITranscriptSource {
     } catch (error) {
       // A pinned file the path no longer opens (ENOENT) is gone from it, as a file put in its place is.
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && code === 'ENOENT')) {
-        this.wasRefused = true;
-      }
+      const refusal = code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && code === 'ENOENT');
+      if (refusal) this.wasRefused = true;
+      // A file not written yet (no pin, ENOENT) is an empty transcript; any other failure is an unknown read.
+      const absent = this.currentPin === null && code === 'ENOENT';
+      this.lastFailure = refusal || absent ? null : typeof code === 'string' && code !== '' ? code : READ_FAILURE_UNKNOWN;
       throw error;
     }
+    this.lastFailure = null;
     this.currentPin ??= result.pin;
     return result;
   }

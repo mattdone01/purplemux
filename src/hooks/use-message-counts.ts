@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { IFetchAnswer } from '@/lib/timeline-read-failure';
 
 export interface IMessageCounts {
   userCount: number;
@@ -6,6 +7,27 @@ export interface IMessageCounts {
   toolCount: number;
   toolBreakdown: Record<string, number>;
 }
+
+const isMessageCounts = (body: unknown): body is IMessageCounts => {
+  if (typeof body !== 'object' || body === null) return false;
+  const { userCount, assistantCount, toolCount, toolBreakdown } = body as Partial<Record<keyof IMessageCounts, unknown>>;
+  return [userCount, assistantCount, toolCount].every((count) => typeof count === 'number')
+    && typeof toolBreakdown === 'object' && toolBreakdown !== null;
+};
+
+/**
+ * The counts in an answer, or null: a failure (the read-failed 503 included), or a body that is not counts. A null
+ * keeps the counts the client had: a read that failed is never zero messages (later_timeline_empty_on_error).
+ */
+export const readMessageCountsAnswer = async (res: IFetchAnswer): Promise<IMessageCounts | null> => {
+  if (!res.ok) return null;
+  try {
+    const body = await res.json();
+    return isMessageCounts(body) ? body : null;
+  } catch {
+    return null;
+  }
+};
 
 const useMessageCounts = (
   jsonlPath: string | null,
@@ -22,8 +44,8 @@ const useMessageCounts = (
     fetch(`/api/timeline/message-counts?jsonlPath=${encodeURIComponent(jsonlPath)}`, {
       signal: controller.signal,
     })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: IMessageCounts | null) => {
+      .then((res) => readMessageCountsAnswer(res))
+      .then((data) => {
         if (!cancelled && data) setCounts(data);
       })
       .catch(() => {});
