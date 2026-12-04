@@ -91,6 +91,11 @@ describe('the words', () => {
     for (const key of KEYS) expect(messages[key]?.trim().length ?? 0).toBeGreaterThan(0);
   });
 
+  // #226 r1 (5): the refusal and the withheld line name both folders the rule denies.
+  it.each(['diffRefusedDeniedRepo', 'diffWithheld'])('%s names the state folder and the server\'s home (en)', (key) => {
+    expect(read('en')[key]).toMatch(/state folder.*server's home/);
+  });
+
   it('every key the view can give is a message', () => {
     const en = read('en');
     for (const reason of ['outside', 'denied-repo', 'other']) expect(Object.hasOwn(en, diffRefusalKey(reason))).toBe(true);
@@ -99,7 +104,7 @@ describe('the words', () => {
   it('a non-English locale has its own words, never the token', () => {
     const de = read('de');
     const view = diffAnswerView(true, { refused: 'denied-repo' });
-    expect(view.kind === 'refused' && de[view.key]).toBe('Dieses Repository liegt im eigenen Statusordner von purplemux, daher liest diese Ansicht es nicht.');
+    expect(view.kind === 'refused' && de[view.key]).toBe('Dieses Repository liegt in einem Ordner, den diese Ansicht nicht liest: dem eigenen Statusordner von purplemux oder dem Home-Ordner des Servers, wenn Agenten als eigener Benutzer laufen.');
     expect(de.diffWithheld).not.toBe(read('en').diffWithheld);
   });
 });

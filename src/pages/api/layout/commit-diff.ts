@@ -3,7 +3,7 @@ import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
-import { readDiffScope, withRun } from '@/lib/diff-scope-read';
+import { PLAIN_DIFF, readDiffScope, withRun } from '@/lib/diff-scope-read';
 
 const execFile = promisify(execFileCb);
 const log = createLogger('commit-diff');
@@ -83,8 +83,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
     // `--full-index`: the index line names each side's whole blob id, which the file view reads by (later_diff_blob_ids).
     const diffArgs = parents.length === 0
-      ? ['-C', cwd, 'show', '--format=', '--full-index', fullHash]
-      : ['-C', cwd, 'diff', '--full-index', `${fullHash}^..${fullHash}`];
+      ? ['-C', cwd, 'show', '--format=', ...PLAIN_DIFF, '--full-index', fullHash]
+      : ['-C', cwd, 'diff', ...PLAIN_DIFF, '--full-index', `${fullHash}^..${fullHash}`];
 
     const outputs = await Promise.all(scope.runs.map((run) => execFile('git', withRun(diffArgs, run), {
       timeout: CMD_TIMEOUT,
@@ -92,7 +92,15 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     })));
     const diff = outputs.map(({ stdout }) => stdout).join('');
 
-    return res.status(200).json({ commit: meta, diff, withheld: scope.withheld });
+    // #226 r1 (6): the line says files were left out only when this commit touched a left-out path: one name listing of
+    // the left-out paths for the same commit.
+    const namesArgs = parents.length === 0
+      ? ['-C', cwd, 'show', '--format=', '--name-only', ...PLAIN_DIFF, fullHash]
+      : ['-C', cwd, 'diff', '--name-only', ...PLAIN_DIFF, `${fullHash}^..${fullHash}`];
+    const withheld = scope.hidden.length > 0
+      && (await execFile('git', withRun(namesArgs, scope.hidden), { timeout: CMD_TIMEOUT, maxBuffer: MAX_BUFFER })).stdout.trim() !== '';
+
+    return res.status(200).json({ commit: meta, diff, withheld });
   } catch (err) {
     log.error(`commit-diff failed: ${err instanceof Error ? err.message : err}`);
     return res.status(500).json({ error: 'Failed to get commit diff' });

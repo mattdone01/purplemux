@@ -32,6 +32,10 @@ export interface IDiffScope {
   /** The denied folders under the top that the runs leave out, and the allowed folders in them that a run reads again. */
   excluded: string[];
   reread: string[];
+  /** The left-out paths as one run: each excluded folder, less the re-read ones (the history's withheld listing). */
+  hidden: string[];
+  /** core.ignorecase (#226 r1 (4)): the pathspecs carry `icase`, and scopeHides compares paths without case. */
+  icase: boolean;
 }
 
 export type TDiffScope = { refused: TDiffRefusal } | IDiffScope;
@@ -46,21 +50,25 @@ const pathspec = (top: string, folder: string, magic: string): string => `:(${ma
 const deniedBy = (folders: IScopeFolders, file: string): boolean =>
   folders.denied.some((root) => isInsideOrSame(root, file)) && !folders.allowed.some((root) => isInsideOrSame(root, file));
 
-export const diffScope = (top: string, realCwd: string, folders: IScopeFolders): TDiffScope => {
+export const diffScope = (top: string, realCwd: string, folders: IScopeFolders, icase = false): TDiffScope => {
   if (!isInsideOrSame(top, realCwd)) return { refused: 'outside' };
   if (deniedBy(folders, top)) return { refused: 'denied-repo' };
   const excluded = unique(folders.denied.filter((root) => strictlyInside(top, root)));
-  if (excluded.length === 0) return { runs: [[]], withheld: false, excluded: [], reread: [] };
+  if (excluded.length === 0) return { runs: [[]], withheld: false, excluded: [], reread: [], hidden: [], icase };
   const reread = unique(folders.allowed.filter((root) => strictlyInside(top, root) && excluded.some((denied) => isInsideOrSame(denied, root))));
-  const exclude = (roots: readonly string[]) => roots.map((root) => pathspec(top, root, 'top,literal,exclude'));
+  const magic = (words: string) => (icase ? `${words},icase` : words);
+  const exclude = (roots: readonly string[]) => roots.map((root) => pathspec(top, root, magic('top,literal,exclude')));
   const runs = [[':(top)', ...exclude(excluded)]];
   if (reread.length > 0) {
     const inside = excluded.filter((denied) => reread.some((allowed) => strictlyInside(allowed, denied)));
-    runs.push([...reread.map((root) => pathspec(top, root, 'top,literal')), ...exclude(inside)]);
+    runs.push([...reread.map((root) => pathspec(top, root, magic('top,literal'))), ...exclude(inside)]);
   }
-  return { runs, withheld: true, excluded, reread };
+  const hidden = [...excluded.map((root) => pathspec(top, root, magic('top,literal'))), ...exclude(reread)];
+  return { runs, withheld: true, excluded, reread, hidden, icase };
 };
 
 /** Whether the scope left `file` (an absolute path in the repo) out: the file view's ref side refuses such a path. */
-export const scopeHides = (scope: IDiffScope, file: string): boolean =>
-  deniedBy({ denied: scope.excluded, allowed: scope.reread }, path.resolve(file));
+export const scopeHides = (scope: IDiffScope, file: string): boolean => {
+  const fold = (entry: string) => (scope.icase ? entry.toLowerCase() : entry);
+  return deniedBy({ denied: scope.excluded.map(fold), allowed: scope.reread.map(fold) }, fold(path.resolve(file)));
+};

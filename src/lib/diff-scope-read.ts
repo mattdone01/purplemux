@@ -51,8 +51,26 @@ export const readDiffScope = async (cwd: string): Promise<IRepoScope> => {
     throw new Error('git named no repo top');
   }
   const realCwd = await agentSide().files.realpath(cwd);
-  return { top, scope: diffScope(top, realCwd, await scopeFolders()) };
+  return { top, scope: diffScope(top, realCwd, await scopeFolders(), await ignoresCase(top)) };
 };
+
+/** core.ignorecase of the repo (#226 r1 (4)): unset is false (git exits 1); any other failure rejects. */
+const ignoresCase = async (top: string): Promise<boolean> => {
+  try {
+    const { stdout } = await execFile('git', ['-C', top, 'config', '--type=bool', '--get', 'core.ignorecase'], { timeout: CMD_TIMEOUT });
+    return stdout === 'true\n';
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
+  }
+};
+
+/**
+ * The options on every diff the panel runs (#226 r1 (3)): repo config adds no content. A submodule shows its commit ids
+ * only (`diff.submodule=diff` would diff its worktree, which can be any folder), and no external diff or textconv driver
+ * runs (either can print any file).
+ */
+export const PLAIN_DIFF = ['--submodule=short', '--no-ext-diff', '--no-textconv'] as const;
 
 /** git's arguments for one run of a scope: the run's pathspecs after `--`, or the arguments alone (the whole repo). */
 export const withRun = (args: readonly string[], run: readonly string[]): string[] => (run.length === 0 ? [...args] : [...args, '--', ...run]);

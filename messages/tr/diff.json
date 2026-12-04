@@ -60,8 +60,8 @@
   "fileRetry": "Yeniden dene",
   "fileRefreshDiff": "Diff'i yenile",
   "diffRefusedOutside": "Git, oturum klasörünü içermeyen bir çalışma ağacı gösteriyor, bu nedenle bu görünüm onu okumaz.",
-  "diffRefusedDeniedRepo": "Bu depo purplemux'un kendi durum klasöründe, bu nedenle bu görünüm onu okumaz.",
+  "diffRefusedDeniedRepo": "Bu depo, bu görünümün okumadığı bir klasörde: purplemux'un kendi durum klasörü veya ajanlar kendi kullanıcılarıyla çalıştığında sunucunun ana klasörü.",
   "diffRefusedUnknown": "Bu görünüm bu depoyu okumaz.",
-  "diffWithheld": "purplemux'un kendi durum klasöründeki dosyalar gösterilmez.",
+  "diffWithheld": "Bu görünümün okumadığı klasörlerdeki dosyalar gösterilmez: purplemux'un kendi durum klasörü ve ajanlar kendi kullanıcılarıyla çalıştığında sunucunun ana klasörü.",
   "diffReadFailed": "Diff okunamadı."
 }

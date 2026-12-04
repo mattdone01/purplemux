@@ -60,8 +60,8 @@
   "fileRetry": "再試行",
   "fileRefreshDiff": "diff を更新",
   "diffRefusedOutside": "Git が示す作業ツリーにセッションのフォルダが含まれていないため、このビューでは読み込みません。",
-  "diffRefusedDeniedRepo": "このリポジトリは purplemux 自身の状態フォルダ内にあるため、このビューでは読み込みません。",
+  "diffRefusedDeniedRepo": "このリポジトリは、このビューが読み込まないフォルダ内にあります（purplemux 自身の状態フォルダ、またはエージェントが専用ユーザーで動作する場合のサーバーのホームフォルダ）。",
   "diffRefusedUnknown": "このビューではこのリポジトリを読み込みません。",
-  "diffWithheld": "purplemux 自身の状態フォルダ内のファイルは表示されません。",
+  "diffWithheld": "このビューが読み込まないフォルダ内のファイルは表示されません（purplemux 自身の状態フォルダ、およびエージェントが専用ユーザーで動作する場合のサーバーのホームフォルダ）。",
   "diffReadFailed": "差分を読み込めませんでした。"
 }

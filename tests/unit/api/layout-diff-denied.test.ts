@@ -132,6 +132,18 @@ describe('a home-level repo, single-user', () => {
     }
   });
 
+  it('core.ignorecase: the state folder is left out whatever the case of its name, in the diff and on a ref side', async () => {
+    git(home, 'config', 'core.ignorecase', 'true');
+    write(path.join(home, '.PURPLEMUX', 'probe-case.json'), `{"v":"${MARK}-case"}\n`);
+    made.push(path.join(home, '.PURPLEMUX'));
+    expect((await call<IDiffAnswer>(diffHandler, {})).body.diff).not.toContain(MARK);
+    git(home, 'add', '.PURPLEMUX/probe-case.json');
+    git(home, 'commit', '-q', '-m', 'case');
+    const side = await call<{ unavailable: { old: { reason: string } | null } }>(fileHandler, { oldPath: '.PURPLEMUX/probe-case.json', oldRef: 'HEAD' });
+    expect(side.body.unavailable.old?.reason).toBe('refused-outside');
+    expect(JSON.stringify(side.body)).not.toContain(MARK);
+  });
+
   it('a file in the workspaces folder is read, as the file view reads it in a single-user install', async () => {
     write(path.join(state, 'workspaces', 'w-probe', 'note.md'), 'ws note\n');
     const { body } = await call<IDiffAnswer>(diffHandler, {});
@@ -149,6 +161,29 @@ describe('a home-level repo, single-user', () => {
     expect(body.diff).not.toContain(MARK);
     expect(namesOf(body.diff)).toEqual(['code/a.txt']);
     expect(body.withheld).toBe(true);
+  });
+
+  // #226 r1 (6): the line matches the commit: withheld only when the commit touched a left-out path.
+  it('the history says withheld only for a commit that touched a left-out path', async () => {
+    fs.writeFileSync(path.join(home, 'code', 'a.txt'), 'two\n');
+    git(home, 'commit', '-q', '-a', '-m', 'beside only');
+    const beside = await call<IDiffAnswer>(commitHandler, { hash: git(home, 'rev-parse', 'HEAD').trim() });
+    expect(namesOf(beside.body.diff)).toEqual(['code/a.txt']);
+    expect(beside.body.withheld).toBe(false);
+    git(home, 'add', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'state only');
+    const stateOnly = await call<IDiffAnswer>(commitHandler, { hash: git(home, 'rev-parse', 'HEAD').trim() });
+    expect(stateOnly.body.diff).toBe('');
+    expect(stateOnly.body.withheld).toBe(true);
+  });
+
+  it('the history: a commit that touched only the re-read workspaces folder is not withheld', async () => {
+    write(path.join(state, 'workspaces', 'w-probe', 'note.md'), 'ws note\n');
+    git(home, 'add', '.purplemux/workspaces/w-probe/note.md');
+    git(home, 'commit', '-q', '-m', 'ws');
+    const answer = await call<IDiffAnswer>(commitHandler, { hash: git(home, 'rev-parse', 'HEAD').trim() });
+    expect(namesOf(answer.body.diff)).toEqual(['.purplemux/workspaces/w-probe/note.md']);
+    expect(answer.body.withheld).toBe(false);
   });
 
   it('the history diff of a root commit (git show) leaves it out too', async () => {
@@ -252,12 +287,13 @@ describe('an id paired with an allowed path is read only when it is that path\'s
   it('a ./ path is refused (400) on HEAD and a fixed ref, with and without an id', async () => {
     const id = git(home, 'rev-parse', 'HEAD:.purplemux/probe-state.json').trim();
     const head = git(home, 'rev-parse', 'HEAD').trim();
-    for (const query of [
+    const queries: Record<string, string>[] = [
       { oldPath: './.purplemux/probe-state.json', oldRef: 'HEAD', oldBlob: id },
       { oldPath: './.purplemux/probe-state.json', oldRef: 'HEAD' },
       { oldPath: './code/a.txt', oldRef: head, oldBlob: id },
       { oldPath: './code/a.txt', oldRef: head },
-    ]) {
+    ];
+    for (const query of queries) {
       const answer = await call<TFile['body']>(fileHandler, query);
       expect(answer.status).toBe(400);
       expect(JSON.stringify(answer.body)).not.toContain(MARK);
@@ -318,6 +354,50 @@ describe('a repo the rule cannot read is refused', () => {
     process.env.PMUX_AGENT_USER = 'probe-agent';
     const { body } = await call<IDiffAnswer>(diffHandler, {});
     expect(body).toMatchObject({ refused: 'denied-repo', diff: '' });
+  });
+});
+
+// #226 r1 (3): repo config cannot add content to a diff the panel runs: a submodule's own diff, an external diff and a
+// textconv driver are off (`--submodule=short --no-ext-diff --no-textconv`) on the local diff, its hash and the history.
+describe('repo config adds no content to a diff', () => {
+  it('a submodule whose worktree is the state folder, with diff.submodule=diff: no state content in the local diff', async () => {
+    const top = scratch('diff-denied-sub-');
+    initRepo(top);
+    const sub = path.join(top, 'sub');
+    fs.mkdirSync(sub);
+    initRepo(sub);
+    fs.writeFileSync(path.join(sub, 'probe-state.json'), 'committed\n');
+    git(sub, 'add', 'probe-state.json');
+    git(sub, 'commit', '-q', '-m', 'sub');
+    git(top, 'add', 'sub');
+    git(top, 'commit', '-q', '-m', 'top');
+    git(sub, 'config', 'core.worktree', state);
+    git(top, 'config', 'diff.submodule', 'diff');
+    session.cwd = top;
+    const { status, body } = await call<IDiffAnswer>(diffHandler, {});
+    expect(status).toBe(200);
+    expect(body.diff).not.toContain(MARK);
+  });
+
+  it('a textconv driver and an external diff that print a state file: neither runs, on the local diff and the history', async () => {
+    const top = scratch('diff-denied-conv-');
+    initRepo(top);
+    fs.writeFileSync(path.join(top, '.gitattributes'), '*.txt diff=probe\n');
+    fs.writeFileSync(path.join(top, 'a.txt'), 'one\n');
+    git(top, 'add', '.gitattributes', 'a.txt');
+    git(top, 'commit', '-q', '-m', 'one');
+    const printState = `cat '${path.join(state, 'probe-state.json')}'; true`;
+    git(top, 'config', 'diff.probe.textconv', printState);
+    fs.writeFileSync(path.join(top, 'a.txt'), 'two\n');
+    session.cwd = top;
+    expect((await call<IDiffAnswer>(diffHandler, {})).body.diff).not.toContain(MARK);
+    git(top, 'commit', '-q', '-a', '-m', 'two');
+    const hash = git(top, 'rev-parse', 'HEAD').trim();
+    expect((await call<IDiffAnswer>(commitHandler, { hash })).body.diff).not.toContain(MARK);
+    git(top, 'config', 'diff.external', printState);
+    fs.writeFileSync(path.join(top, 'a.txt'), 'three\n');
+    expect((await call<IDiffAnswer>(diffHandler, {})).body.diff).not.toContain(MARK);
+    expect((await call<IDiffAnswer>(commitHandler, { hash })).body.diff).not.toContain(MARK);
   });
 });
 

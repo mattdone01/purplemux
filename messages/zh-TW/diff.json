@@ -60,8 +60,8 @@
   "fileRetry": "重試",
   "fileRefreshDiff": "重新整理 diff",
   "diffRefusedOutside": "Git 指定的工作樹不包含工作階段資料夾，因此此檢視不讀取它。",
-  "diffRefusedDeniedRepo": "此儲存庫位於 purplemux 自己的狀態資料夾中，因此此檢視不讀取它。",
+  "diffRefusedDeniedRepo": "此儲存庫位於此檢視不讀取的資料夾中：purplemux 自己的狀態資料夾，或代理以自己的使用者執行時伺服器的主資料夾。",
   "diffRefusedUnknown": "此檢視不讀取此儲存庫。",
-  "diffWithheld": "不顯示 purplemux 自己的狀態資料夾中的檔案。",
+  "diffWithheld": "不顯示此檢視不讀取的資料夾中的檔案：purplemux 自己的狀態資料夾，以及代理以自己的使用者執行時伺服器的主資料夾。",
   "diffReadFailed": "無法讀取 diff。"
 }

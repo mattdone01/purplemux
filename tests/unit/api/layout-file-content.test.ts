@@ -76,6 +76,8 @@ const withExec = (answer: (request: IAgentExecRequest) => IAgentExecResult | Err
   return execs;
 };
 const isRevParse = (request: IAgentExecRequest) => request.args.includes('rev-parse');
+/** The scope of a ref side (later_diff_denied_folders): the repo's top and its core.ignorecase (#226 r1 (4)). */
+const isScopeRead = (request: IAgentExecRequest) => isRevParse(request) || request.args.includes('core.ignorecase');
 const asRoot = process.getuid?.() === 0;
 let root: string;
 let before: ReturnType<typeof agentSide>;
@@ -209,8 +211,8 @@ describe('GET /api/layout/file-content', () => {
       oldContent: '', newContent: '', truncated: true, binary: false,
       unavailable: { old: { reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 2048 }, new: null },
     });
-    // later_diff_denied_folders: the ref side reads the repo's top once for its scope, then cat-file -s alone.
-    expect(execs.map((request) => request.args.slice(2, 4))).toEqual([['rev-parse', '--show-toplevel'], ['cat-file', '-s']]);
+    // later_diff_denied_folders: the ref side reads the repo's top and core.ignorecase once for its scope, then cat-file -s alone.
+    expect(execs.map((request) => request.args.slice(2, 4))).toEqual([['rev-parse', '--show-toplevel'], ['config', '--type=bool'], ['cat-file', '-s']]);
   });
 
   it('a HEAD blob at the limit is shown: cat-file -s, then git show', async () => {
@@ -221,7 +223,7 @@ describe('GET /api/layout/file-content', () => {
     const { body } = await call({ oldPath: 'edge.txt', newPath: 'edge.txt' });
     expect(body).toMatchObject({ truncated: false, unavailable: NONE });
     expect(body.oldContent).toHaveLength(FILE_CONTENT_MAX_BYTES);
-    expect(execs.filter((request) => !isRevParse(request)).map((request) => request.args[2])).toEqual(['cat-file', 'show']);
+    expect(execs.filter((request) => !isScopeRead(request)).map((request) => request.args[2])).toEqual(['cat-file', 'show']);
   });
 
   it('a cat-file answer that is not a size is git\'s failure, never a guess', async () => {
@@ -560,7 +562,7 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     git('commit', '-q', '-a', '-m', 'two');
     const execs = withExec(() => null);
     expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body).toMatchObject({ oldContent: 'new\n', newContent: 'new\n' });
-    expect(execs.filter((request) => !isRevParse(request)).map((request) => request.args.slice(2, 4)))
+    expect(execs.filter((request) => !isScopeRead(request)).map((request) => request.args.slice(2, 4)))
       .toEqual([['cat-file', '-s'], ['show', 'HEAD:a.txt']]);
   });
 
@@ -730,7 +732,7 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     const ids = idsOf();
     const execs = withExec(() => null);
     await call({ oldPath: 'a.txt', oldBlob: ids.oldBlob });
-    const reads = execs.filter((request) => !isRevParse(request));
+    const reads = execs.filter((request) => !isScopeRead(request));
     expect(reads.map((request) => request.args.slice(2))).toEqual([
       ['cat-file', '--batch-check=%(objecttype) %(objectsize)'],
       ['cat-file', 'blob', ids.oldBlob],

@@ -12,7 +12,7 @@ const AGENT: IScopeFolders = { denied: [STATE, '/h/u'], allowed: [] };
 
 describe('diffScope', () => {
   it('a repo with no denied folder under its top: one run with no pathspec, nothing withheld', () => {
-    expect(diffScope('/w/repo', '/w/repo/sub', SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [] });
+    expect(diffScope('/w/repo', '/w/repo/sub', SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [], icase: false });
   });
 
   it('the cwd outside the top (core.worktree elsewhere): refused, outside', () => {
@@ -27,6 +27,7 @@ describe('diffScope', () => {
       withheld: true,
       excluded: [STATE],
       reread: [WORKSPACES],
+      hidden: [':(top,literal).purplemux', ':(top,literal,exclude).purplemux/workspaces'], icase: false,
     });
   });
 
@@ -36,7 +37,7 @@ describe('diffScope', () => {
   });
 
   it('a repo inside the workspaces folder (single-user): read as the file view reads it', () => {
-    expect(diffScope(`${WORKSPACES}/w1`, `${WORKSPACES}/w1`, SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [] });
+    expect(diffScope(`${WORKSPACES}/w1`, `${WORKSPACES}/w1`, SINGLE)).toEqual({ runs: [[]], withheld: false, excluded: [], reread: [], hidden: [], icase: false });
   });
 
   it('with an agent user the server home is denied: a home repo is refused', () => {
@@ -47,6 +48,7 @@ describe('diffScope', () => {
       withheld: true,
       excluded: [STATE, '/h/u'],
       reread: [],
+      hidden: [':(top,literal)u/.purplemux', ':(top,literal)u'], icase: false,
     });
   });
 
@@ -57,6 +59,7 @@ describe('diffScope', () => {
       withheld: true,
       excluded: ['/data/u/.purplemux'],
       reread: [],
+      hidden: [':(top,literal).purplemux'], icase: false,
     });
   });
 
@@ -69,6 +72,18 @@ describe('diffScope', () => {
     const folders: IScopeFolders = { denied: ['/r/a', '/r/a/b/c'], allowed: ['/r/a/b'] };
     expect(diffScope('/r', '/r', folders)).toMatchObject({
       runs: [[':(top)', ':(top,literal,exclude)a', ':(top,literal,exclude)a/b/c'], [':(top,literal)a/b', ':(top,literal,exclude)a/b/c']],
+    });
+  });
+  it('hidden: the left-out folders as positive pathspecs, less the re-read ones (the history\'s withheld listing)', () => {
+    expect(diffScope('/h/u', '/h/u', SINGLE)).toMatchObject({ hidden: [':(top,literal).purplemux', ':(top,literal,exclude).purplemux/workspaces'] });
+    expect(diffScope('/h/u', '/h/u', SINGLE, true)).toMatchObject({ hidden: [':(top,literal,icase).purplemux', ':(top,literal,exclude,icase).purplemux/workspaces'] });
+    expect(diffScope('/w/r', '/w/r', SINGLE)).toMatchObject({ hidden: [] });
+  });
+
+  it('core.ignorecase: the pathspecs carry icase', () => {
+    expect(diffScope('/h/u', '/h/u', SINGLE, true)).toMatchObject({
+      runs: [[':(top)', ':(top,literal,exclude,icase).purplemux'], [':(top,literal,icase).purplemux/workspaces']],
+      icase: true,
     });
   });
 });
@@ -85,6 +100,14 @@ describe('scopeHides: a path of the repo the diff left out', () => {
     ['/h/u/code/a.ts', false],
   ])('%s: %s', (file, hidden) => {
     expect(scopeHides(scope, file)).toBe(hidden);
+  });
+
+  it('core.ignorecase: a path is compared without case', () => {
+    const folded = diffScope('/h/u', '/h/u', SINGLE, true);
+    if ('refused' in folded) throw new Error('read');
+    expect(scopeHides(folded, '/h/u/.PurpleMux/cli-token')).toBe(true);
+    expect(scopeHides(folded, '/h/u/.PURPLEMUX/Workspaces/w1/x')).toBe(false);
+    expect(scopeHides(scope, '/h/u/.PurpleMux/cli-token')).toBe(false);
   });
 
   it('a scope that leaves nothing out hides nothing', () => {

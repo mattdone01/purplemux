@@ -60,8 +60,8 @@
   "fileRetry": "重试",
   "fileRefreshDiff": "刷新 diff",
   "diffRefusedOutside": "Git 指定的工作树不包含会话文件夹，因此此视图不读取它。",
-  "diffRefusedDeniedRepo": "此仓库位于 purplemux 自己的状态文件夹中，因此此视图不读取它。",
+  "diffRefusedDeniedRepo": "此仓库位于此视图不读取的文件夹中：purplemux 自己的状态文件夹，或代理以自己的用户运行时服务器的主文件夹。",
   "diffRefusedUnknown": "此视图不读取此仓库。",
-  "diffWithheld": "不显示 purplemux 自己的状态文件夹中的文件。",
+  "diffWithheld": "不显示此视图不读取的文件夹中的文件：purplemux 自己的状态文件夹，以及代理以自己的用户运行时服务器的主文件夹。",
   "diffReadFailed": "无法读取 diff。"
 }
