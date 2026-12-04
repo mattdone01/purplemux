@@ -3369,7 +3369,7 @@ export class StatusManager {
   /**
    * The inbox held a resume notice: its episode escalates once. A resume
    * queued before a server restart has no episode in memory; it escalates too,
-   * once per notice.
+   * once per notice. A tab held by an outage escalates nothing here: its own canary frees the outage slot.
    */
   handleHeldResume(item: IInboxItem): void {
     if (item.kind !== 'resume') return;
@@ -3377,13 +3377,16 @@ export class StatusManager {
     if (!entry || entry.workspaceId !== item.targetWorkspaceId) return;
     const held = `resume notice ${item.id} held: ${item.heldReason ?? 'undelivered'}`;
     const episode = entry.turnError;
+    // A tab held by an outage: the outage alert speaks for it, whichever of its resumes the inbox held. Its canary
+    // frees the slot, and the next canary follows; a resume the hold withdrew (queued before the outage, held late) is
+    // no orphan of a restart and escalates nothing (later_flake_canary_resume).
+    if (episode && episode.class !== 'usage-limit' && episode.heldBy) {
+      const ownCanary = episode.resumeItemId === item.id && this.outages.isCanary(episode.heldBy, item.targetTabId);
+      if (ownCanary) this.outages.canaryFailed(episode.heldBy, item.targetTabId);
+      log.info({ tabId: item.targetTabId, resume: item.id, outage: episode.heldBy, canary: ownCanary }, 'resume of a tab held by an outage was held: the outage alert speaks for it');
+      return;
+    }
     if (episode && episode.class !== 'usage-limit' && episode.resumeItemId === item.id) {
-      // An outage's canary that could not be typed: the outage alert speaks for the tab; the next canary follows.
-      if (episode.heldBy) {
-        if (this.outages.isCanary(episode.heldBy, item.targetTabId)) this.outages.canaryFailed(episode.heldBy, item.targetTabId);
-        log.info({ tabId: item.targetTabId, resume: item.id, outage: episode.heldBy }, 'resume of a tab held by an outage was held: the outage alert speaks for it');
-        return;
-      }
       if (episode.escalated) return;
       episode.escalated = true;
       this.escalateTurnError(item.targetTabId, entry, episode.class, `${episode.text || episode.code} (${held})`);

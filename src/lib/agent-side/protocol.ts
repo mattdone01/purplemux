@@ -2,11 +2,13 @@ import os from 'os';
 import path from 'path';
 import { fileRequestError, isAgentPath, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
+import { tailRequestError } from '@/lib/agent-side/tail-grammar';
 import {
-  AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR, AGENT_UNKNOWN_CODE,
+  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR,
+  AGENT_UNKNOWN_CODE,
 } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
-import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
+import type { IAgentFilePin, IAgentReadRule, IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
 // The runner protocol (service-user mode, S5c; design §R2-D1 "Runner protocol limits (F10)"). The server and the
 // runner exchange frames over one unix socket: a 4-byte big-endian length, then that many bytes of one JSON object.
@@ -77,8 +79,22 @@ export const SIGNAL_ANSWER_MS = 5_000;
 export const MAX_WATCHES = 512;
 /** The runner sends at most one `chg` for a watch in each tick of this length: one pending bit per watch (Q2 3). */
 export const WATCH_TICK_MS = 10;
-/** The protocol version in the hello. */
-export const PROTOCOL_VERSION = 1;
+/**
+ * The most tails one connection holds at the runner at one time (S5c-4): sent and not yet answered, a tail the server
+ * gave up on at its deadline included. With AGENT_TAIL_MAX_BYTES each, a connection carries at most 4 MiB of tail bytes
+ * at once. The server holds a further tail in its queue; a runner that is sent one more drops the connection.
+ */
+export const MAX_TAILS = 8;
+/**
+ * The most tails one runner process reads at one time, across its connections (#172 F4, as #164 bounds writes). A read
+ * that hangs keeps its buffer after its connection ends; two connections' worth fit, so a new connection runs a full set
+ * while the hung reads of the one before it end. The runner refuses a tail past it (AGENT_TAIL_BUDGET_FULL).
+ */
+export const MAX_PROCESS_TAILS = 2 * MAX_TAILS;
+/** The code of the runner's refusal of a tail past MAX_PROCESS_TAILS: that tail only, never the connection. */
+export const AGENT_TAIL_BUDGET_FULL = 'agent-tail-budget-full';
+/** The protocol version in the hello. 2: the tail op (S5c-4), with the birth time in its pin. */
+export const PROTOCOL_VERSION = 2;
 /** The longest error message a runner may send; the runner cuts a longer one. */
 export const MAX_ERROR_MESSAGE = 8 * 1024;
 
@@ -341,8 +357,24 @@ export interface IUnwatchWire {
   w: number;
 }
 
+/**
+ * One bounded read of an agent file (S5c-4; IAgentFiles.tail). The answer is the bytes as `out` frames on fd 1, at most
+ * `maxBytes` in all, then `res` ok with the read's facts (tail-wire.ts), or an error (ENOENT, `path-outside-root`,
+ * `agent-file-replaced`, ...).
+ */
+export interface ITailWire {
+  t: 'req';
+  id: number;
+  op: 'tail';
+  path: string;
+  offset: number | 'end';
+  maxBytes: number;
+  rule: IAgentReadRule;
+  expect?: IAgentFilePin;
+}
+
 export type TServerMessage =
-  | { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | IWatchWire | IUnwatchWire | TOpenWire | TStreamWire;
+  | { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | IWatchWire | IUnwatchWire | ITailWire | TOpenWire | TStreamWire;
 
 const checkEnvBase = (value: unknown): TAgentEnvBase => {
   if (value === 'own' || value === 'shell') return value;
@@ -469,6 +501,12 @@ export const checkServerMessage = (message: Record<string, unknown>): TServerMes
     if (message.encoding !== 'utf-8' && message.encoding !== 'buffer') throw new ProtocolError('bad encoding');
     return message as unknown as IExecWire;
   }
+  if (message.op === 'tail') {
+    const { t: _t, id: _id, ...fields } = message;
+    const reason = tailRequestError(fields);
+    if (reason) throw new ProtocolError(reason);
+    return message as unknown as ITailWire;
+  }
   if (message.op === 'watch') {
     exactKeys(message, ['t', 'id', 'op', 'w', 'path', 'kind'], ['name']);
     if (!isId(message.w)) throw new ProtocolError('bad watch id');
@@ -527,10 +565,12 @@ const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
  * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined create
- * refused, a read or write of a file that is not regular, and a write past the runner's total of write bytes in flight.
+ * or a tail refused by its rule, a read or write of a file that is not regular, a write past the runner's total of write
+ * bytes in flight, a tail of another file than the one pinned (S5c-4), and a tail past the runner's total of tails.
  */
 export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
-  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR, AGENT_UPLOAD_BUDGET_FULL,
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR, AGENT_UPLOAD_BUDGET_FULL, AGENT_FILE_REPLACED,
+  AGENT_TAIL_BUDGET_FULL,
 ]);
 
 /**

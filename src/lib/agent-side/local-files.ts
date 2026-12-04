@@ -1,15 +1,16 @@
 import { randomBytes } from 'crypto';
-import { constants as fsConstants, type Dirent, type Stats } from 'fs';
+import { constants as fsConstants, type BigIntStats, type Dirent, type Stats } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { createChecked, isPathConfinementError, isSafeSegment, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
+import { createChecked, isSafeSegment, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
 import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
+import { assertTailRequest, samePin } from '@/lib/agent-side/tail-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_REPLACED, AGENT_NOT_REGULAR, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
-  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
+  AGENT_FILE_REPLACED, AGENT_NOT_REGULAR, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
+  type IAgentConfinedRule, type IAgentDirEntry, type IAgentFilePin, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
   type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
@@ -157,15 +158,15 @@ const deniedJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => 
 /**
  * The file a tail opens, and its judge (S5b2-2d). With `linkHome`, a final link is followed when the link itself sits
  * where the rule places a file: its real target is then judged by `accept`, or by being strictly inside `linkHome` and
- * in no denied folder. A link placed elsewhere is refused as before (`symlink-escape`); a target out of both is
- * `link-escape`. A link with no target gives ENOENT, as an absent file does.
+ * in no denied folder. A link placed elsewhere, or a target out of both, is refused as before (`symlink-escape`). A
+ * link with no target gives ENOENT, as an absent file does.
  */
 const tailTarget = async (
   file: string,
   rule: IAgentReadRule,
   accept: (realPath: string) => boolean,
-): Promise<{ target: string; judge: (realPath: string) => boolean; linked: boolean }> => {
-  const plain = { target: file, judge: accept, linked: false };
+): Promise<{ target: string; judge: (realPath: string) => boolean }> => {
+  const plain = { target: file, judge: accept };
   if (rule.linkHome === undefined) return plain;
   const link = await fs.lstat(file);
   if (!link.isSymbolicLink()) return plain;
@@ -177,37 +178,43 @@ const tailTarget = async (
   return {
     target,
     judge: (realPath) => accept(realPath) || (isStrictlyInside(linkHome, realPath) && !isDenied(realPath)),
-    linked: true,
   };
 };
+
+/**
+ * The pin of an opened file: the one place a pin is made. A bigint stat keeps dev and ino as signed 64-bit numbers, so
+ * one at 2^63 or more reads negative; BigInt.asUintN gives it back as the unsigned number the kernel holds (#172 F2).
+ * The birth time is statx btime (F6). It is '0' where the stat gives no birth time: 0, or a birth equal to the ctime,
+ * which is what Node fills in when statx is refused (a seccomp profile, ENOSYS, or libuv's fallback once switched on
+ * for the process, #172 r2 R2-1). A file never changed since its birth also pins '0'; it loses only the extra check.
+ */
+export const filePinOf = (st: Pick<BigIntStats, 'dev' | 'ino' | 'birthtimeNs' | 'ctimeNs'>): IAgentFilePin => ({
+  dev: BigInt.asUintN(64, st.dev).toString(),
+  ino: BigInt.asUintN(64, st.ino).toString(),
+  birth: st.birthtimeNs === st.ctimeNs ? '0' : BigInt.asUintN(64, st.birthtimeNs).toString(),
+});
+
+/**
+ * A file too large for a tail's numbers (#172 F1): its size passes Number.MAX_SAFE_INTEGER (a sparse file can), so no
+ * offset or size of it is exact. That call is refused before any byte is read (`code` EOVERFLOW, the errno name).
+ */
+const overflow = (file: string): NodeJS.ErrnoException =>
+  Object.assign(new Error(`EOVERFLOW: ${file} is larger than ${Number.MAX_SAFE_INTEGER} bytes`), { code: 'EOVERFLOW' });
 
 /** The file a tail opened is not the one the caller pinned (`code` AGENT_FILE_REPLACED). */
 const replaced = (file: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`${file} is no longer the file read before`), { code: AGENT_FILE_REPLACED });
 
-const checkTailRequest = ({ offset, maxBytes }: IAgentTailRequest): void => {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > AGENT_TAIL_MAX_BYTES) {
-    throw new RangeError(`tail maxBytes must be an integer from 0 to ${AGENT_TAIL_MAX_BYTES}: ${String(maxBytes)}`);
-  }
-  if (offset !== 'end' && (!Number.isSafeInteger(offset) || offset < 0)) {
-    throw new RangeError(`tail offset must be 'end' or an integer from 0: ${String(offset)}`);
-  }
-};
-
 const tail = async (file: string, request: IAgentTailRequest): Promise<IAgentTail> => {
-  assertAgentPath(file);
-  checkTailRequest(request);
-  const { target, judge, linked } = await tailTarget(file, request.rule, await readRuleJudge(request.rule));
-  const { handle } = await openChecked(target, (realPath) => judge(realPath), request.rule.root).catch((error: unknown) => {
-    if (linked && isPathConfinementError(error) && error.reason === 'symlink-escape') {
-      throw new PathConfinementError('link-escape', request.rule.root);
-    }
-    throw error;
-  });
+  // The one tail grammar (tail-grammar.ts): the runner side applies it before it sends (S5c-4).
+  assertTailRequest(file, request);
+  const { target, judge } = await tailTarget(file, request.rule, await readRuleJudge(request.rule));
+  const { handle } = await openChecked(target, (realPath) => judge(realPath), request.rule.root);
   try {
     const st = await handle.stat({ bigint: true });
-    const pin = { dev: st.dev.toString(), ino: st.ino.toString() };
-    if (request.expect && (request.expect.dev !== pin.dev || request.expect.ino !== pin.ino)) throw replaced(file);
+    const pin = filePinOf(st);
+    if (request.expect && !samePin(request.expect, pin)) throw replaced(file);
+    if (st.size > BigInt(Number.MAX_SAFE_INTEGER)) throw overflow(file);
     const size = Number(st.size);
     const start = request.offset === 'end' ? Math.max(0, size - request.maxBytes) : request.offset;
     const want = Math.max(0, Math.min(request.maxBytes, size - start));

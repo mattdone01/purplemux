@@ -3,9 +3,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 
 export type TConfineRefusal =
-  | 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape' | 'not-a-file'
-  /** A final link the read rule may follow (`linkHome`) points out of the folders it may point into (S5b2-2d). */
-  | 'link-escape';
+  | 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape' | 'not-a-file';
 
 /** The `code` of a PathConfinementError; the runner protocol carries it (S5c-2). */
 export const PATH_CONFINEMENT_CODE = 'path-outside-root';

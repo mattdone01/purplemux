@@ -187,12 +187,16 @@ export const AGENT_FILE_REPLACED = 'agent-file-replaced';
 export const AGENT_NOT_REGULAR = 'agent-not-a-regular-file';
 
 /**
- * The identity of one file: its dev and ino, as decimal strings (a bigint stat), so an inode number past 2^53 stays
- * exact on the wire.
+ * The identity of one file: its dev, its ino and its birth time in nanoseconds (statx btime), as decimal unsigned 64-bit
+ * strings (a bigint stat), so a number past 2^53 stays exact on the wire. The birth time tells apart a file put in the
+ * place of a removed one under the same inode, which a file system such as ext4 gives again at once (#172 F6). It is
+ * never the ctime, which an append changes. It is '0' where a stat gives no birth time: none at all, or one equal to the
+ * ctime, which Node gives when statx is refused. A pin with birth '0' on either side is compared on dev and ino only.
  */
 export interface IAgentFilePin {
   dev: string;
   ino: string;
+  birth: string;
 }
 
 /**
@@ -204,8 +208,8 @@ export interface IAgentFilePin {
  *
  * With `linkHome` (S5b2-2d: a settings or credentials file that a dotfile manager links), the file may be one final
  * link: the link must sit where the rule places a file, and its real target must be a file that the rule admits, or a
- * file strictly inside the real path of `linkHome` and in no denied folder. Any other target is refused
- * (`link-escape`). Without `linkHome`, a final link is never followed.
+ * file strictly inside the real path of `linkHome` and in no denied folder. Any other target is refused. Without
+ * `linkHome`, a final link is never followed.
  */
 export interface IAgentReadRule {
   root: string;

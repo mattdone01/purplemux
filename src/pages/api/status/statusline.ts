@@ -12,7 +12,7 @@ import { isPathConfinementError, PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
 import { agentHome, isInsideOrSame } from '@/lib/homes';
-import { agentFileSource, type IAgentFileReadOptions } from '@/lib/path-validation';
+import { agentFileSource, agentStat, type IAgentFileReadOptions } from '@/lib/path-validation';
 import { failureCode, isAbsentRead, transcriptText } from '@/lib/transcript-source';
 import { isAgentSideDown } from '@/lib/agent-side';
 
@@ -56,27 +56,36 @@ export class StatusLineSettingsUnreadableError extends Error {
   }
 }
 
-/** One settings file's read: its text, absent, placed outside the rule's folder, or unreadable with its cause. */
+/**
+ * One settings file's read: its text, absent, refused by its rule (`refused`: placed outside the rule's folder, or a
+ * link out of the agent home), or unreadable with its code.
+ */
 type TSettingsRead =
   | { kind: 'read'; value: string }
   | { kind: 'absent' }
-  | { kind: 'outside' }
-  | { kind: 'unreadable'; code: string; linkedOut: boolean };
+  | { kind: 'refused' }
+  | { kind: 'unreadable'; code: string };
 
 /**
- * One settings file, read through the agent side (S5b2-2d). A file that is not there, or a folder in its place, is
- * absent. A file the rule places outside its folder is `outside`. A final link may point anywhere inside the agent home
- * (a dotfile manager's link); a link out of it, or into the server's state, is unreadable, as is every other failure.
+ * One settings file, read through the agent side (S5b2-2d). A file that is not there, or anything but a file in its
+ * place, is absent. A final link may point anywhere inside the agent home (a dotfile manager's link); a link out of it,
+ * or into the server's state, is refused, as is a file outside the rule's folder. The decision reads only the error's
+ * code and a stat, never the refusal's reason, which the runner protocol does not carry.
  */
 const readSettings = async (file: string, options: IAgentFileReadOptions): Promise<TSettingsRead> => {
   const source = agentFileSource(file, { ...options, link: true });
   try {
     return { kind: 'read', value: await transcriptText(source) };
   } catch (error) {
-    if (isPathConfinementError(error) && error.reason === 'not-a-file') return { kind: 'absent' };
     if (!isAgentSideDown(error) && isAbsentRead(source, error)) return { kind: 'absent' };
-    if (isPathConfinementError(error) && error.reason === 'symlink-escape') return { kind: 'outside' };
-    return { kind: 'unreadable', code: failureCode(error), linkedOut: isPathConfinementError(error) };
+    if (!isPathConfinementError(error)) return { kind: 'unreadable', code: failureCode(error) };
+  }
+  // A refusal: a folder (or anything but a file) in the file's place is absent, as the read skipped it before.
+  try {
+    const stat = await agentStat(file);
+    return stat === null || stat.kind !== 'file' ? { kind: 'absent' } : { kind: 'refused' };
+  } catch (error) {
+    return { kind: 'unreadable', code: failureCode(error) };
   }
 };
 
@@ -134,9 +143,12 @@ export const readProjectStatusLineCommand = async (
     let placed = false;
     for (const directory of ordered) {
       const read = await readSettings(file, { within: directory });
-      if (read.kind === 'outside') continue;
+      // Refused by a directory that does not hold the project by name: another may hold its real path (a link to it).
+      if (read.kind === 'refused' && !isInsideOrSame(path.resolve(directory), resolved)) continue;
       placed = true;
-      if (read.kind === 'unreadable') settingsUnreadable(file, read.code, read.linkedOut);
+      // Refused where the project sits by name: a link out of the directory or of the agent home, never read.
+      if (read.kind === 'refused') settingsUnreadable(file, PATH_CONFINEMENT_CODE, true);
+      if (read.kind === 'unreadable') settingsUnreadable(file, read.code, false);
       settingsRead(file);
       const cmd = read.kind === 'read' ? commandIn(read.value) : null;
       if (cmd) return cmd;
@@ -162,9 +174,9 @@ export const readUserStatusLineCommand = async (input: IClaudeStatusInput): Prom
   if (fromProject) return fromProject;
   const userSettings = path.join(agentHome(), '.claude', 'settings.json');
   const read = await readSettings(userSettings, { home: true });
-  // The user's file sits exactly where its rule places it: a refusal of its place is the home linking out (unknown).
-  if (read.kind === 'outside') return settingsUnreadable(userSettings, PATH_CONFINEMENT_CODE, true);
-  if (read.kind === 'unreadable') return settingsUnreadable(userSettings, read.code, read.linkedOut);
+  // The user's file sits exactly where its rule places it: a refusal is a link out of the agent home.
+  if (read.kind === 'refused') return settingsUnreadable(userSettings, PATH_CONFINEMENT_CODE, true);
+  if (read.kind === 'unreadable') return settingsUnreadable(userSettings, read.code, false);
   settingsRead(userSettings);
   return read.kind === 'read' ? commandIn(read.value) : null;
 };

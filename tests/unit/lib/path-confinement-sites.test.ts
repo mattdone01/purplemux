@@ -211,7 +211,8 @@ describe('statusline: project_dir is read only inside a registered workspace dir
     expect(await readProjectStatusLineCommand(repo, directories)).toBe('repo-cmd');
     expect(await readProjectStatusLineCommand(path.join(repo, 'worktree'), directories)).toBe('worktree-cmd');
     expect(await readProjectStatusLineCommand(elsewhere, directories)).toBeNull();
-    expect(await readProjectStatusLineCommand(path.join(repo, 'link'), directories)).toBeNull();
+    // A project that sits in the directory by name but links out of it is never read: the search stops there.
+    await expect(readProjectStatusLineCommand(path.join(repo, 'link'), directories)).rejects.toMatchObject({ code: 'path-outside-root' });
     expect(await readProjectStatusLineCommand(path.join(repo, '..', 'elsewhere'), directories)).toBeNull();
     expect(await readProjectStatusLineCommand('repo', directories)).toBeNull();
     expect(await readProjectStatusLineCommand(undefined, directories)).toBeNull();

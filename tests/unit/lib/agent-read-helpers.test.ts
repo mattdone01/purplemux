@@ -1,8 +1,11 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { checkServerMessage } from '@/lib/agent-side/protocol';
+import { readRuleError } from '@/lib/agent-side/tail-grammar';
+import { tailRequestOf } from '@/lib/agent-side/tail-wire';
 import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
 import { agentDirEntries, agentFileReadRule, agentFileSource, agentStat, claudeSubagentSource } from '@/lib/path-validation';
 import {
@@ -150,6 +153,39 @@ describe('agentFileSource', () => {
     expect(agentFileReadRule(inside, { home: true })).toMatchObject({
       root: path.dirname(inside), rel: ['history.jsonl'], home: process.env.HOME,
     });
+  });
+});
+
+describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
+  it('every rule it makes passes the grammar a runner checks, with and without an agent user, `home`, `link` and `within`', () => {
+    try {
+      // a single-user install, then a service-user one (the agent user is this test's own, so its home resolves)
+      for (const user of ['', os.userInfo().username]) {
+        vi.stubEnv('PMUX_AGENT_USER', user);
+        process.env.HOME = path.join(dir, 'home');
+        expect(agentFileReadRule('/etc/hosts').allowed?.length, user).toBe(user ? 0 : 1);
+        for (const file of [path.join(dir, 'home', '.claude', 'history.jsonl'), '/etc/hosts', path.join(dir, 'a b', '.x'), 'rel/x.json']) {
+          for (const options of [{}, { home: true }, { home: true, link: true }, { link: true, within: dir }]) {
+            const rule = agentFileReadRule(file, options);
+            expect(readRuleError(rule), `${file} ${JSON.stringify(options)} user=${user}`).toBeNull();
+            const wire = tailRequestOf(path.resolve(file), { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
+            expect(checkServerMessage({ t: 'req', id: 1, ...wire })).toEqual({ t: 'req', id: 1, ...wire });
+          }
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('a linkHome that is no agent path is refused (S5b2-2d)', () => {
+    expect(readRuleError({ root: '/tmp/r', linkHome: 'home' })).toBe('bad rule linkHome');
+    expect(readRuleError({ root: '/tmp/r', linkHome: '/tmp/h' })).toBeNull();
+  });
+
+  it("the root itself is no file: its rule's empty last part is refused (EINVAL), never read", () => {
+    expect(readRuleError(agentFileReadRule('/'))).toBe('bad rule rel');
+    expect(() => tailRequestOf('/', { offset: 0, maxBytes: 1, rule: agentFileReadRule('/') })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
   });
 });
 
