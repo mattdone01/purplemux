@@ -731,6 +731,18 @@ export interface IMissionSnapshot {
   receivedNotDoneTotal?: number;
   /** mc-receipts §8: answers not closed whose workspace a strict read does not list (state orphaned); amber, in no other total. */
   orphanedTotal?: number;
+  /**
+   * mc-receipts R8: the orphaned answers per deleted workspace, every one in the store (not only the rows the slim
+   * snapshot serves), sorted by workspace id in code-unit order. Its length is the deleted-workspace count of the fold
+   * line; absent from an older server.
+   */
+  orphanedByWorkspace?: IMissionOrphanedWorkspaceCount[];
+}
+
+/** mc-receipts R8: one deleted workspace's orphaned answers. */
+export interface IMissionOrphanedWorkspaceCount {
+  workspaceId: string;
+  count: number;
 }
 
 export interface IMissionEventsResponse {

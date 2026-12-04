@@ -12,6 +12,8 @@ import {
   STAMP_ABSENT,
   boardAnswersLine,
   deleteClosesText,
+  deletedWorkspacesFoldOf,
+  hasYourAnswers,
   isRuleAnswer,
   nextReceiptTurnAt,
   receiptPinLine,
@@ -21,7 +23,7 @@ import {
   yourAnswers,
   yourAnswersSections,
 } from '@/components/features/mission-control/receipt-faces-model';
-import type { IDeleteCloses, IYourAnswer } from '@/components/features/mission-control/receipt-faces-model';
+import type { IDeleteCloses, IDeletedWorkspacesFold, IYourAnswer } from '@/components/features/mission-control/receipt-faces-model';
 import { faceNow, isRedReceiptState, receiptLabel } from '@/lib/mission-receipts';
 import type { IReceiptLabel, IReceiptLabelContext, TReceiptTone } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
@@ -158,8 +160,9 @@ const SubHeading = ({ title, count, id }: { title: string; count: string; id: st
 export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
   const entries = yourAnswers(snapshot);
   const now = useReceiptNow(entries.flatMap((entry) => (entry.receipt ? [entry.receipt] : [])), snapshot.generatedAt);
-  if (entries.length === 0) return null;
+  if (!hasYourAnswers(snapshot, entries)) return null;
   const sections = yourAnswersSections(entries, now);
+  const fold = deletedWorkspacesFoldOf(snapshot, sections.deleted);
   const name = (workspaceId: string) => snapshot.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.name ?? workspaceId;
   const row = (entry: IYourAnswer) => <YourAnswerRow key={entry.item.id} entry={entry} workspaceName={name(entry.item.workspaceId)} now={now} />;
   // A server with receipts serves the section's own total; an older one only the acknowledged total (pinned inside it).
@@ -176,7 +179,7 @@ export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot })
           <ul className="grid min-w-0 gap-2 xl:grid-cols-2">{sections.notReceived.map(row)}</ul>
         </div>
       )}
-      {sections.receivedNotDone.length > 0 && (
+      {(sections.receivedNotDone.length > 0 || (receivedTotal ?? 0) > 0) && (
         <div className="space-y-2">
           <SubHeading id="received-not-done" title="Received, not done" count={cutCountText(sections.receivedNotDone.length, receivedTotal)} />
           <ul className="grid min-w-0 gap-2 xl:grid-cols-2">{sections.receivedNotDone.map(row)}</ul>
@@ -187,7 +190,7 @@ export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot })
           )}
         </div>
       )}
-      {sections.pinned.length > 0 && (
+      {(sections.pinned.length > 0 || (snapshot.pinnedTotal ?? 0) > 0) && (
         <details className="space-y-2" data-your-answers-pinned>
           <summary className="cursor-pointer list-none">
             <SubHeading id="pinned" title="Pinned" count={cutCountText(sections.pinned.length, snapshot.pinnedTotal)} />
@@ -195,9 +198,37 @@ export const YourAnswersSection = ({ snapshot }: { snapshot: IMissionSnapshot })
           <ul className="mt-2 grid min-w-0 gap-2 xl:grid-cols-2">{sections.pinned.map(row)}</ul>
         </details>
       )}
+      {fold.line !== null && <DeletedWorkspacesFold fold={fold} row={row} />}
     </div>
   );
 };
+
+/**
+ * R8: the answers of deleted workspaces as ONE collapsed line, never red and in no other count. The line counts the
+ * served totals (review r1, F1), not the rows the slim snapshot served. Opened: one row per workspace, "<ws id>: <count>
+ * answers" (deleted, so no name), the rows served for it, and, when fewer than the count were served, the cut and the
+ * History route. A first day that opens with hundreds of amber rows reads as hundreds of problems.
+ */
+const DeletedWorkspacesFold = ({ fold, row }: {
+  fold: IDeletedWorkspacesFold;
+  row: (entry: IYourAnswer) => ReactNode;
+}) => (
+  <details className="space-y-2" data-your-answers-deleted>
+    <summary className="cursor-pointer list-none text-xs text-muted-foreground" data-deleted-line>{fold.line}</summary>
+    {fold.groups.map((group) => (
+      <div key={group.workspaceId} className="mt-2 space-y-2" data-deleted-workspace={group.workspaceId}>
+        <h4 className="text-xs font-medium text-muted-foreground">{group.heading}</h4>
+        {group.entries.length > 0 && <ul className="grid min-w-0 gap-2 xl:grid-cols-2">{group.entries.map(row)}</ul>}
+        {group.cut !== null && (
+          <p className="text-xs text-muted-foreground" data-deleted-cut={group.workspaceId}>
+            {group.cut} ·{' '}
+            <Link href={historyPageUrl()} shallow className="text-ui-blue hover:underline">See all {group.count} in History</Link>
+          </p>
+        )}
+      </div>
+    ))}
+  </details>
+);
 
 /** Owner board, Needs you: one line, each counted item linked to its card. */
 export const BoardAnswersLine = ({ receipts }: { receipts: IBoardReceipts | null | undefined }) => {

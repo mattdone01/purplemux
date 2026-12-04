@@ -22,6 +22,11 @@ The owner, 1 Dec 2026: the questions and answers are the section the owner uses 
 - `items` holds every item in state `open` or `candidate`, every `answered` item whose delivery is not yet
   `acknowledged` (it is still in motion, and `awaitingAcknowledgement` counts it), and the 20 most recent other closed
   items (`answered`, `resolved`, `cancelled`), newest `updatedAt` first.
+  Amended by mc-receipts R8 (review r1, F4, 4 Dec): every `answered` item that is not done is returned, whatever its
+  delivery state, pinned included, unless its receipt is `orphaned` (its workspace is deleted). Only `resolved`,
+  `cancelled` and orphaned `answered` items compete for the 20. On the live store of 4 Dec the old rule returned 0 of
+  the 16 received, not done answers in live workspaces. The orphaned answers are counted per workspace in
+  `orphanedByWorkspace`, which the fold line reads.
 - `answers` and `deliveries` hold only the rows of the returned items.
 - New additive fields:
   - `historyTotal: number`: the count of closed items in the store (all of them, not only the 20 returned).

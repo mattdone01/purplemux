@@ -918,22 +918,36 @@ const bootstrapEntryFromRow = (row: IBootstrapEntryRow): IMissionBootstrapEntry 
 });
 
 /**
- * The slim snapshot's items (ADR-0051 §1): every open and candidate item, every answered item whose delivery is not
- * acknowledged, and the newest `closedLimit` other closed items. `items` is newest `updatedAt` first.
+ * The slim snapshot's items (ADR-0051 §1, mc-receipts R8 F4): every open and candidate item, every answered item that
+ * is not done and whose receipt is not `orphaned` (its workspace is listed, or the listing is unknown), whatever its
+ * delivery state, pinned included, and the newest `closedLimit` of the rest. The rest are the done items (resolved,
+ * cancelled) and the orphaned answered items, whose fold draws its counts from `orphanedByWorkspace`. An acknowledged
+ * answer that is not done is never cut: the owner's "Received, not done" lists it. `items` is newest `updatedAt` first.
  */
 const slimItems = (
   items: IMissionAttentionItem[],
-  deliveryByAnswer: Map<string, IMissionDelivery>,
+  receipts: Map<string, IMissionAnswerReceipt>,
   closedLimit: number,
 ): IMissionAttentionItem[] => {
   let closed = 0;
   return items.filter((item) => {
     if (item.state === 'open' || item.state === 'candidate') return true;
-    const delivery = item.state === 'answered' && item.answerId ? deliveryByAnswer.get(item.answerId) : undefined;
-    if (delivery && delivery.state !== 'acknowledged') return true;
+    if (item.state === 'answered' && receipts.get(item.answerId ?? '')?.state !== 'orphaned') return true;
     closed += 1;
     return closed <= closedLimit;
   });
+};
+
+/** Orphaned answers per workspace (mc-receipts R8 F1), sorted by workspace id in code-unit order, as the phone sorts. */
+const orphanedByWorkspaceOf = (
+  answered: ReadonlyArray<{ workspaceId: string; receipt: IMissionAnswerReceipt }>,
+): Array<{ workspaceId: string; count: number }> => {
+  const counts = new Map<string, number>();
+  for (const { workspaceId, receipt } of answered) {
+    if (receipt.state === 'orphaned') counts.set(workspaceId, (counts.get(workspaceId) ?? 0) + 1);
+  }
+  return [...counts].map(([workspaceId, count]) => ({ workspaceId, count }))
+    .sort((left, right) => (left.workspaceId < right.workspaceId ? -1 : left.workspaceId > right.workspaceId ? 1 : 0));
 };
 
 const isSqliteFailure = (error: unknown): boolean =>
@@ -1584,13 +1598,16 @@ export class MissionControlStore {
           evidence,
         });
       }
-      const slim = options.closedLimit === undefined ? null : slimItems(items, deliveryByAnswer, options.closedLimit);
+      const slim = options.closedLimit === undefined ? null : slimItems(items, receipts, options.closedLimit);
       const answeredItems = slim ? items.filter((item) => item.state === 'answered') : [];
       const acknowledgedUnresolved = answeredItems
         .filter((item) => item.answerId && deliveryByAnswer.get(item.answerId)?.state === 'acknowledged').length;
-      const currentReceipts = items.filter((item) => item.state === 'answered' && item.answerId)
-        .map((item) => receipts.get(item.answerId as string))
-        .filter((receipt): receipt is IMissionAnswerReceipt => receipt !== undefined);
+      const currentAnswered = items.filter((item) => item.state === 'answered' && item.answerId)
+        .flatMap((item) => {
+          const receipt = receipts.get(item.answerId as string);
+          return receipt ? [{ workspaceId: item.workspaceId, receipt }] : [];
+        });
+      const currentReceipts = currentAnswered.map((entry) => entry.receipt);
       const countOf = (...states: string[]): number => currentReceipts.filter((receipt) => states.includes(receipt.state)).length;
       const servedItems = slim ?? items;
       const servedIds = new Set(servedItems.map((item) => item.id));
@@ -1624,6 +1641,7 @@ export class MissionControlStore {
         // An orphaned answer (design §8) is amber and in no other total.
         receivedNotDoneTotal: currentReceipts.filter((receipt) => receipt.receivedAt !== null && receipt.state !== 'pinned' && receipt.state !== 'orphaned').length,
         orphanedTotal: countOf('orphaned'),
+        orphanedByWorkspace: orphanedByWorkspaceOf(currentAnswered),
         ...(slim ? {
           historyTotal: this.thread.closedItemCount(),
           unreadReplyItems: this.thread.unreadReplyItemCount(),
