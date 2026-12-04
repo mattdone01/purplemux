@@ -46,6 +46,13 @@ describe('the temp guard in this worker', () => {
     expect(takeTmpGuardViolations()).toEqual([]);
   });
 
+  it('refuses a write in the host\'s /tmp outside the run folder, whatever TMPDIR the run started with', () => {
+    const literal = `/tmp/pmux-tmp-guard-probe-${process.pid}-literal`;
+    expect(() => fs.writeFileSync(literal, 'x')).toThrow(/in the real temp directory outside this run's folder/);
+    expect(takeTmpGuardViolations()).toEqual([{ call: 'writeFileSync', path: literal }]);
+    expect(existsOutside(literal)).toBe(false);
+  });
+
   it('refuses a folder or a file made in the real temp directory outside the run folder, and records each', async () => {
     expect(() => fs.mkdtempSync(probe('d-'))).toThrow(expect.objectContaining({ code: 'EACCES', syscall: 'mkdtempSync' }));
     expect(() => fs.mkdirSync(probe('m'))).toThrow(/in the real temp directory outside this run's folder/);
@@ -67,13 +74,21 @@ describe('the temp guard in this worker', () => {
 });
 
 describe('tmpGuardTest', () => {
-  const refused = tmpGuardTest('/srv/tmp', '/srv/tmp/pmt-abc123');
+  const refused = tmpGuardTest(['/srv/tmp', '/srv/tmp2'], '/srv/tmp/pmt-abc123');
 
   it('refuses a write in the temp directory outside the run folder, also in a sibling whose name starts the same', () => {
     expect(refused('/srv/tmp/pmux-x', true)).toBe(true);
     expect(refused('/srv/tmp/pmux-x/deep/file', true)).toBe(true);
     expect(refused('/srv/tmp/pmt-abc1234', true)).toBe(true);
     expect(refused('/srv/tmp/pmt-abc123/../pmux-x', true)).toBe(true);
+    expect(refused('/srv/tmp2/pmux-x', true)).toBe(true);
+  });
+
+  it('watches each temp directory it is given: a seat\'s TMPDIR and the host\'s /tmp (#228 CI)', () => {
+    const seat = tmpGuardTest(['/tmp/seat.abc', '/tmp'], '/tmp/seat.abc/pmt-abc123');
+    expect(seat('/tmp/pmux-reap-1', true)).toBe(true);
+    expect(seat('/tmp/seat.abc/pmux-x', true)).toBe(true);
+    expect(seat('/tmp/seat.abc/pmt-abc123/pmux-x', true)).toBe(false);
   });
 
   it('allows a read, the run folder, the temp directory itself and a path outside it', () => {
@@ -86,7 +101,7 @@ describe('tmpGuardTest', () => {
   });
 
   it('resolves a relative path against the working directory, as fs does', () => {
-    const here = tmpGuardTest(process.cwd(), path.join(process.cwd(), 'run'));
+    const here = tmpGuardTest([process.cwd()], path.join(process.cwd(), 'run'));
     expect(here('x', true)).toBe(true);
     expect(here('run/x', true)).toBe(false);
   });

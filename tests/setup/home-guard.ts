@@ -86,11 +86,12 @@ export const homeGuardTest = (realHomes: readonly string[], allowedRoots: readon
 };
 
 /**
- * The temp test (later_test_tmp_leak): a write on a path in the real temp directory `realTmp`, outside this run's folder
- * `runTmp`. The temp directory itself is not refused (a `mkdir -p` of it makes nothing); a read is never refused.
+ * The temp test (later_test_tmp_leak): a write on a path in one of the real temp directories `realTmps`, outside this
+ * run's folder `runTmp`. A temp directory itself is not refused (a `mkdir -p` of it makes nothing); a read is never
+ * refused.
  */
-export const tmpGuardTest = (realTmp: string, runTmp: string): THomeGuardTest => {
-  const tmps = spellings(realTmp);
+export const tmpGuardTest = (realTmps: readonly string[], runTmp: string): THomeGuardTest => {
+  const tmps = realTmps.flatMap(spellings);
   const runs = spellings(runTmp);
   return (p: string, write: boolean): boolean => {
     if (!write) return false;
@@ -183,10 +184,10 @@ export const recordTmpGuardViolation = (violation: IHomeGuardViolation): void =>
 export const takeTmpGuardViolations = (): IHomeGuardViolation[] => (t.__pmuxTmpGuardViolations ?? []).splice(0);
 
 /** The failure for `found` temp-guard refusals by `who`, or null when there were none. */
-export const tmpGuardFailure = (found: readonly IHomeGuardViolation[], realTmp: string, who: string): string | null => {
+export const tmpGuardFailure = (found: readonly IHomeGuardViolation[], realTmps: string, who: string): string | null => {
   if (found.length === 0) return null;
   const shown = [...new Set(found.map((v) => `fs.${v.call} ${v.path}`))].slice(0, 5).join('; ');
-  return `${who} wrote ${found.length} time(s) in the real temp directory ${realTmp}, outside this run's folder. The guard `
+  return `${who} wrote ${found.length} time(s) in the real temp directory ${realTmps}, outside this run's folder. The guard `
     + `refused each call. Use os.tmpdir(): it is this run's folder, which the run removes at its end. First: ${shown}`;
 };
 

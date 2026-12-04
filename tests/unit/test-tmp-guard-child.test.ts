@@ -42,7 +42,7 @@ describe('a child vitest and its temp directory', () => {
     expect(run.status, out).not.toBe(0);
     expect(out).toMatch(/Tests\s+1 failed \| 1 passed/);
     expect(out).toMatch(/real-tmp\.fixture\.ts/);
-    expect(out).toContain(`this test wrote 1 time(s) in the real temp directory ${tmp}, outside this run's folder`);
+    expect(out).toContain(`this test wrote 1 time(s) in the real temp directory ${tmp} or /tmp, outside this run's folder`);
     expect(out).toContain(`fs.mkdtempSync ${path.join(tmp, 'pmux-real-probe-')}`);
     // The run folder held the home root, the tmux folder and all that the passing test left: nothing is left.
     expect(fs.readdirSync(tmp)).toEqual([]);
