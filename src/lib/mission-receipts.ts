@@ -164,6 +164,12 @@ const plural = (count: number, word: string): string => `${count} ${word}${count
 export const deletedWorkspacesLine = (answers: number, workspaces: number): string =>
   `${plural(answers, 'answer')} in ${plural(workspaces, 'deleted workspace')}: waiting for a close`;
 
+/**
+ * The folded line when the served total is known but the per-workspace totals are not (R8 review r2, L1: a server
+ * that serves `orphanedTotal` without a readable `orphanedByWorkspace`): the total, and no workspace count.
+ */
+export const deletedAnswersLine = (answers: number): string => `${plural(answers, 'answer')} in deleted workspaces: waiting for a close`;
+
 /** Code-unit order, as the server sorts `orphanedByWorkspace` and the phone's `compareTo` sorts (R8 review r1, F3). */
 export const compareCodeUnits = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 
@@ -200,13 +206,20 @@ export const deletedWorkspacesFold = (
   const counts = new Map<string, number>(shown);
   const served = Array.isArray(totals.orphanedByWorkspace) ? totals.orphanedByWorkspace : null;
   for (const { workspaceId, count } of served ?? []) counts.set(workspaceId, Math.max(count, shown.get(workspaceId) ?? 0));
+  const summed = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  const total = typeof totals.orphanedTotal === 'number' ? totals.orphanedTotal : 0;
+  // R8 review r2, L1: a served total above the rows with no readable per-workspace totals. The rows are not the
+  // counts, so neither the line nor a heading states a count smaller than the truth: the line takes the total, and a
+  // heading says how many rows it shows.
+  const unknownCounts = served === null && total > summed;
   const groups = [...counts].filter(([, count]) => count > 0).sort(([left], [right]) => compareCodeUnits(left, right))
     .map(([workspaceId, count]) => {
       const rows = shown.get(workspaceId) ?? 0;
-      return { workspaceId, count, shown: rows, heading: `${workspaceId}: ${plural(count, 'answer')}`, cut: rows < count ? `${rows} of ${count} shown` : null };
+      const heading = unknownCounts ? `${workspaceId}: ${plural(rows, 'answer')} shown` : `${workspaceId}: ${plural(count, 'answer')}`;
+      return { workspaceId, count, shown: rows, heading, cut: rows < count ? `${rows} of ${count} shown` : null };
     });
-  const summed = groups.reduce((sum, group) => sum + group.count, 0);
-  const answers = served ? Math.max(totals.orphanedTotal ?? 0, summed) : summed;
+  if (unknownCounts) return { line: deletedAnswersLine(total), groups };
+  const answers = served ? Math.max(total, summed) : summed;
   return { line: answers > 0 && groups.length > 0 ? deletedWorkspacesLine(answers, groups.length) : null, groups };
 };
 

@@ -502,6 +502,40 @@
       "served": [],
       "line": null,
       "groups": []
+    },
+    {
+      "name": "orphanedTotal served, field absent: the line states the total and no workspace count, never a smaller count",
+      "orphanedTotal": 205,
+      "served": [
+        "ws-zOfVyu",
+        "ws-a",
+        "ws-zOfVyu"
+      ],
+      "line": "205 answers in deleted workspaces: waiting for a close",
+      "groups": [
+        {
+          "workspaceId": "ws-a",
+          "count": 1,
+          "shown": 1,
+          "heading": "ws-a: 1 answer shown",
+          "cut": null
+        },
+        {
+          "workspaceId": "ws-zOfVyu",
+          "count": 2,
+          "shown": 2,
+          "heading": "ws-zOfVyu: 2 answers shown",
+          "cut": null
+        }
+      ]
+    },
+    {
+      "name": "orphanedTotal served, field absent, no folded row: the line still states the total",
+      "orphanedTotal": 3,
+      "orphanedByWorkspace": null,
+      "served": [],
+      "line": "3 answers in deleted workspaces: waiting for a close",
+      "groups": []
     }
   ]
 }

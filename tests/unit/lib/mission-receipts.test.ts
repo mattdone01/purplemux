@@ -183,6 +183,6 @@ describe('mission receipts: answers of deleted workspaces fold into one line (R8
     expect(folds.fold).toHaveLength(9);
     expect(folds.fold.filter((vector) => vector.folded)).toHaveLength(4);
     expect(folds.line).toHaveLength(3);
-    expect(folds.totals).toHaveLength(7);
+    expect(folds.totals).toHaveLength(9);
   });
 });

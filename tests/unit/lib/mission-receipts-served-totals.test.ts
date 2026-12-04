@@ -9,6 +9,7 @@ vi.mock('@/lib/logger', () => {
 });
 
 import { MissionControlStore, type IMissionCallerTab } from '@/lib/mission-control-store';
+import type { ICaller } from '@/lib/caller';
 import type { IMissionReceiverView } from '@/lib/mission-receipts';
 import type { IMissionBinding, IMissionQuestion, TMissionProducerEvent } from '@/types/mission-control';
 
@@ -172,6 +173,31 @@ describe('C1: a missing workspaces.json is an unknown read, never "every workspa
     expect(ownerSnapshot(receivers).orphanedTotal).toBe(0);
     const { readListedWorkspaceIds } = await import('@/lib/mission-receivers');
     await expect(readListedWorkspaceIds()).rejects.toThrow(/Workspace registry unavailable/);
+  });
+
+  // R8 review r2, L2: each close path reads the listing strictly, so an absent file refuses, never "every workspace
+  // is gone". The real deps of each path, on a temp HOME.
+  it('file absent: the close file\'s real deps reject the listing read', async () => {
+    vi.resetModules();
+    const { defaultCloseFileDeps } = await import('@/lib/mission-close-files');
+    await expect(defaultCloseFileDeps(() => store).listedWorkspaces()).rejects.toThrow(/Workspace registry unavailable/);
+  });
+
+  it('file absent: close-deleted\'s real deps answer 503 for the list and the close, and close nothing', async () => {
+    answer('ws-a', 'item-a');
+    vi.resetModules();
+    const { closeDeletedDeps } = await import('@/pages/api/cli/mission-control/close-deleted');
+    const { answerCloseDeleted, answerCloseDeletedList } = await import('@/lib/mission-close-deleted-http');
+    const admin = {
+      scope: { type: 'admin' }, workspaceId: null, tabId: null, tabName: null, verified: true, identity: 'launch', admin: true,
+    } as unknown as ICaller;
+    const list = await answerCloseDeletedList(closeDeletedDeps(), admin, { workspaceId: 'ws-a' });
+    const close = await answerCloseDeleted(closeDeletedDeps(), admin, { workspaceId: 'ws-a', record: 'An invented record.' });
+    for (const refused of [list, close]) {
+      expect(refused.status).toBe(503);
+      expect(refused.body).toMatchObject({ code: 'storage-unavailable' });
+    }
+    expect(fs.existsSync(path.join(directory, '.purplemux', 'workspaces.json'))).toBe(false);
   });
 
   it('file present without the workspace: its answer is orphaned; with it: not', async () => {

@@ -11,7 +11,8 @@ import { readListedWorkspaceIds } from '@/lib/mission-receivers';
 
 const log = createLogger('mission-close-deleted');
 
-const deps = (): ICloseDeletedDeps => ({
+/** The route's real deps, exported for the C1 test (R8 review r2, L2): a missing workspaces.json answers 503. */
+export const closeDeletedDeps = (): ICloseDeletedDeps => ({
   now: () => Date.now(),
   store: getMissionControlStore,
   ownerChat: async () => resolveRole(await defaultRoleHolderDeps(), 'owner-chat'),
@@ -38,8 +39,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const caller = await resolveCaller(req, res);
     if (!caller) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
     const answer = req.method === 'GET'
-      ? await answerCloseDeletedList(deps(), caller, { workspaceId: req.query.workspaceId })
-      : await answerCloseDeleted(deps(), caller, (req.body ?? {}) as Record<string, unknown>);
+      ? await answerCloseDeletedList(closeDeletedDeps(), caller, { workspaceId: req.query.workspaceId })
+      : await answerCloseDeleted(closeDeletedDeps(), caller, (req.body ?? {}) as Record<string, unknown>);
     if (req.method === 'POST' && answer.status === 200) log.info({ caller: caller.admin ? 'admin' : caller.tabId, ...answer.body }, 'mission close-deleted');
     return res.status(answer.status).json(answer.body);
   } catch (error) {
