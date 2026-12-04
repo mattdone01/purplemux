@@ -1,6 +1,6 @@
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import fsp from 'fs/promises';
+import os from 'os';
 import path from 'path';
 import http from 'http';
 import { createLogger } from '@/lib/logger';
@@ -36,22 +36,17 @@ const linuxBootSeconds = (): number | null => {
 };
 
 /**
- * When `pid` started: on Linux `/proc/<pid>/stat` field 22 (clock ticks since boot), elsewhere `ps -o lstart=`.
- * null when it cannot be read (the process is gone, or the host has neither).
+ * When `pid` started, from `/proc/<pid>/stat` field 22 (clock ticks since boot). null when it cannot be read: the
+ * process is gone, or the host has no /proc (macOS). The server build may load no child_process (the spawn-site
+ * gate), so there is no `ps` fallback; a host with no /proc runs single-user only, with no runner boot wait.
  */
 export const processStartOf = (pid: number): IProcessStart | null => {
   try {
-    if (process.platform === 'linux') {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
-      const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
-      if (!Number.isFinite(ticks)) return null;
-      const boot = linuxBootSeconds();
-      return { token: `linux:${ticks}`, atMs: boot === null ? null : (boot + ticks / CLOCK_TICKS) * 1000 };
-    }
-    const lstart = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', timeout: 2000 }).trim();
-    if (!lstart) return null;
-    const at = Date.parse(lstart);
-    return { token: `ps:${lstart}`, atMs: Number.isFinite(at) ? at : null };
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
+    const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+    if (!Number.isFinite(ticks)) return null;
+    const boot = linuxBootSeconds();
+    return { token: `linux:${ticks}`, atMs: boot === null ? null : (boot + ticks / CLOCK_TICKS) * 1000 };
   } catch {
     return null;
   }
@@ -86,12 +81,21 @@ const isPidAlive = (pid: number): boolean => {
   }
 };
 
+/** When this host booted, in ms since the epoch: no process alive now started before it. */
+export const hostBootMs = (): number => Date.now() - os.uptime() * 1000;
+
 /**
  * Who holds a lock whose pid is alive: the same process (`live`), or a later process that reused the pid (`reused`).
- * The start token decides; a lock with no token (an older release) is judged by its time: a process that started after
- * the lock was written cannot have written it. What cannot be told is `live`: a live server's lock is never taken.
+ * A lock written before this host booted is `reused` on every OS. Then the start token decides; a lock with no token
+ * (an older release) is judged by its time: a process that started after the lock was written cannot have written it.
+ * What cannot be told (no start read: a host with no /proc) is `live`: a live holder's lock is never taken.
  */
-export const lockHolder = (lock: Pick<ILockData, 'pid' | 'startedAt' | 'procStart'>, start: IProcessStart | null): 'live' | 'reused' => {
+export const lockHolder = (
+  lock: Pick<ILockData, 'pid' | 'startedAt' | 'procStart'>,
+  start: IProcessStart | null,
+  bootMs: number,
+): 'live' | 'reused' => {
+  if (Number.isFinite(lock.startedAt) && lock.startedAt < bootMs - START_SLACK_MS) return 'reused';
   if (!start) return 'live';
   if (lock.procStart) return start.token === lock.procStart ? 'live' : 'reused';
   if (start.atMs !== null && Number.isFinite(lock.startedAt) && start.atMs > lock.startedAt + START_SLACK_MS) return 'reused';
@@ -176,7 +180,7 @@ export const acquireLock = async (port: number): Promise<void> => {
 
   // A live holder keeps its lock whether or not it answers: a server in its boot wait for the runner (up to 30 s) does
   // not answer yet, and taking its lock would start a second server beside it (later_lock_takeover).
-  if (lockHolder(existing, processStartOf(existing.pid)) === 'reused') {
+  if (lockHolder(existing, processStartOf(existing.pid), hostBootMs()) === 'reused') {
     log.warn(`Stale lock found (pid=${existing.pid} is now another process), reclaiming`);
     await removeStaleLock();
     await writeLockData(data);

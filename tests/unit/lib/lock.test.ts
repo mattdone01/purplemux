@@ -136,6 +136,15 @@ describe.skipIf(!linux)('acquireLock and a lock another process holds (later_loc
     expect(await readLock()).toEqual(held);
   });
 
+  it('a live holder whose lock predates this boot (a pid reused after a restart) is stale: the lock is taken', async () => {
+    const { acquireLock, hostBootMs } = await import('@/lib/lock');
+    const pid = await liveHolder();
+    await writeLock({ pid, port: await silentPort(), startedAt: hostBootMs() - 3_600_000 });
+
+    await acquireLock(8022);
+    expect(await readLock()).toMatchObject({ pid: process.pid, port: 8022 });
+  });
+
   it('a live pid another user owns (EPERM) is alive, never dead: its lock stays', async () => {
     const { acquireLock, processStartOf } = await import('@/lib/lock');
     const start = processStartOf(1);
@@ -152,11 +161,29 @@ describe('lockHolder', () => {
   it('the start token decides; no start read is live; a lock with no token is judged by its time', async () => {
     const { lockHolder } = await import('@/lib/lock');
     const lock = { pid: 4242, startedAt: 1_000_000 };
-    expect(lockHolder({ ...lock, procStart: 'linux:7' }, { token: 'linux:7', atMs: 0 })).toBe('live');
-    expect(lockHolder({ ...lock, procStart: 'linux:7' }, { token: 'linux:8', atMs: 0 })).toBe('reused');
-    expect(lockHolder({ ...lock, procStart: 'linux:7' }, null)).toBe('live');
-    expect(lockHolder(lock, { token: 'linux:9', atMs: 1_000_000 + 1_000 })).toBe('live');
-    expect(lockHolder(lock, { token: 'linux:9', atMs: 1_000_000 + 60_000 })).toBe('reused');
-    expect(lockHolder(lock, { token: 'linux:9', atMs: null })).toBe('live');
+    const boot = 500_000;
+    expect(lockHolder({ ...lock, procStart: 'linux:7' }, { token: 'linux:7', atMs: 0 }, boot)).toBe('live');
+    expect(lockHolder({ ...lock, procStart: 'linux:7' }, { token: 'linux:8', atMs: 0 }, boot)).toBe('reused');
+    expect(lockHolder({ ...lock, procStart: 'linux:7' }, null, boot)).toBe('live');
+    expect(lockHolder(lock, null, boot)).toBe('live');
+    expect(lockHolder(lock, { token: 'linux:9', atMs: 1_000_000 + 1_000 }, boot)).toBe('live');
+    expect(lockHolder(lock, { token: 'linux:9', atMs: 1_000_000 + 60_000 }, boot)).toBe('reused');
+    expect(lockHolder(lock, { token: 'linux:9', atMs: null }, boot)).toBe('live');
+  });
+
+  it('a lock written before this host booted is reused on every OS, even with no start read or a matching token', async () => {
+    const { lockHolder } = await import('@/lib/lock');
+    const boot = 5_000_000;
+    expect(lockHolder({ pid: 4242, startedAt: boot - 60_000 }, null, boot)).toBe('reused');
+    expect(lockHolder({ pid: 4242, startedAt: boot - 60_000, procStart: 'linux:7' }, { token: 'linux:7', atMs: null }, boot)).toBe('reused');
+    expect(lockHolder({ pid: 4242, startedAt: boot - 1_000 }, null, boot)).toBe('live');
+    expect(lockHolder({ pid: 4242, startedAt: boot + 1_000 }, null, boot)).toBe('live');
+  });
+
+  it('hostBootMs is now less the uptime', async () => {
+    const { hostBootMs } = await import('@/lib/lock');
+    const expected = Date.now() - os.uptime() * 1000;
+    expect(Math.abs(hostBootMs() - expected)).toBeLessThan(1_000);
+    expect(hostBootMs()).toBeLessThan(Date.now());
   });
 });
