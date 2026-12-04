@@ -40,8 +40,8 @@ interface IFake {
   cmdline?: Buffer | Error;
   environ?: Buffer | Error;
   cwd?: string | Error;
-  /** tid to its children file content. */
-  tasks?: Record<string, string | Error>;
+  /** tid to its children file content; a function runs at the read (a thread that exits while it is read). */
+  tasks?: Record<string, string | Error | (() => string | Error)>;
   stat?: Error;
 }
 
@@ -77,7 +77,10 @@ const fakeIo = (procs: Record<number, IFake>, extra: Partial<ILocalProcIo> = {})
       }
       if (rest === 'comm') return Buffer.from(`${value(p.comm)}\n`);
       const task = /^task\/(\d+)\/children$/.exec(rest);
-      if (task) return Buffer.from(value(p.tasks?.[task[1]]));
+      if (task) {
+        const file = p.tasks?.[task[1]];
+        return Buffer.from(value(typeof file === 'function' ? file() : file));
+      }
       throw errno('ENOENT');
     },
     readHead: async (file, max) => {
@@ -253,6 +256,62 @@ describe('proc: the record', () => {
     expect((await fakeIo({ 42: { tasks: { 42: many } } }).proc({ pid: 42, fields: ['children'] })).children).toBeNull();
     const most = Array.from({ length: AGENT_PROC_MAX_CHILDREN }, (_, i) => i + 100).join(' ');
     expect((await fakeIo({ 42: { tasks: { 42: most } } }).proc({ pid: 42, fields: ['children'] })).children).toHaveLength(AGENT_PROC_MAX_CHILDREN);
+  });
+
+  // later_children_partial_read: a list is full only when, in one pass, every thread under task/ gave its children file.
+  describe('children: a thread whose children file was not read', () => {
+    const tasksRead = (reads: string[]) => reads.filter((file) => file === '/proc/42/task').length;
+
+    it.each([
+      ['EACCES on one of two threads', errno('EACCES')],
+      ['EIO on one of two threads', errno('EIO')],
+      ['ENOENT on one of two threads, still listed', errno('ENOENT')],
+    ])('%s: unknown (null), never the other thread\'s list', async (_name, failure) => {
+      const fake = fakeIo({ 42: { tasks: { 42: '50', 43: failure } } });
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+    });
+
+    it('a thread that exits while it is read: its child moved to a thread read before, so the pass starts again', async () => {
+      const proc: IFake = { tasks: {} };
+      proc.tasks = {
+        42: '50',
+        43: () => {
+          // The kernel moves an exiting thread's children to a live thread of the same process.
+          delete proc.tasks![43];
+          proc.tasks![42] = '50 51';
+          return errno('ENOENT');
+        },
+      };
+      const fake = fakeIo({ 42: proc });
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toEqual([50, 51]);
+      // The first listing, the second look after the failed read, and the second pass's listing.
+      expect(tasksRead(fake.reads)).toBe(3);
+    });
+
+    it('a thread exits in every pass: unknown (null) after 3 passes', async () => {
+      const proc: IFake = { tasks: {} };
+      const exiting = (tid: number) => () => {
+        delete proc.tasks![tid];
+        proc.tasks![tid + 1] = exiting(tid + 1);
+        return errno('ENOENT');
+      };
+      proc.tasks = { 42: '50', 43: exiting(43) };
+      const fake = fakeIo({ 42: proc });
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      expect(fake.reads.filter((file) => /^\/proc\/42\/task\/\d+\/children$/.test(file) && !file.endsWith('/42/children'))).toHaveLength(3);
+    });
+
+    it('the process ends between the failed read and the second look: unknown (null)', async () => {
+      const procs: Record<number, IFake> = {};
+      procs[42] = { tasks: { 42: '50', 43: () => { delete procs[42]; return errno('ENOENT'); } } };
+      expect((await fakeIo(procs).proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+    });
+
+    it('every thread read: the union in one pass, one listing', async () => {
+      const fake = fakeIo({ 42: { tasks: { 42: '50 52', 43: '', 44: '51' } } });
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toEqual([50, 51, 52]);
+      expect(tasksRead(fake.reads)).toBe(1);
+    });
   });
 
   it('a pid with no process reads as gone, every field null', async () => {

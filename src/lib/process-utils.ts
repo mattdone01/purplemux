@@ -33,7 +33,8 @@ export const processState = (pid: number): Promise<'running' | 'gone' | 'unknown
  * `/proc/<pid>/task/<tid>/children`, unioned, because a child belongs to the thread that forked
  * it (a Codex or node parent forks from worker threads). The agent side reads them (S5b2-2b).
  * Ascending, like `pgrep -P`. `[]` for a process that is gone; `null` when the kernel exposes no
- * children lists (CONFIG_PROC_CHILDREN off) or the side cannot read them, so the caller falls back
+ * children lists (CONFIG_PROC_CHILDREN off), the side cannot read them, or one thread's list was not
+ * read (later_children_partial_read: never a list with a thread left out), so the caller falls back
  * to `pgrep`.
  *
  * Measured 2026-09-29 (load ~140): a walk of a 437-node tree took 68 ms this way and 80.6 s with
