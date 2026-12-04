@@ -1,10 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { clientSafeConfig, getConfig, updateConfig, hashPassword, generateSecret } from '@/lib/config-store';
 import type { IConfigData } from '@/lib/config-store';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 import type { TNetworkAccess } from '@/lib/network-access';
 import { isBoundToLocalhostOnly, updateAccessFromConfig } from '@/lib/access-filter';
 import { isValidEditorPreset } from '@/lib/editor-url';
 import { isValidToastPosition } from '@/lib/toast-position';
+import { sessionKeyChanged } from '@/lib/auth';
 
 const ALLOWED_FIELDS: (keyof Omit<IConfigData, 'updatedAt' | 'authSecret'>)[] = [
   'appTheme', 'terminalTheme', 'customCSS', 'dangerouslySkipPermissions', 'claudeShowTerminal', 'gitAskProvider', 'noteSummaryProvider', 'editorUrl', 'editorPreset', 'authPassword', 'notificationsEnabled', 'alertsOrchestratorOnly', 'toastOnCompleteEnabled', 'toastDuration', 'toastPositionDesktop', 'toastPositionMobile', 'locale', 'fontSize', 'lineHeight', 'lineHeightCustom', 'terminalKeyBar', 'systemResourcesEnabled', 'networkAccess',
@@ -91,8 +93,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
       await updateConfig(updates as Partial<Omit<IConfigData, 'updatedAt'>>);
 
-      process.env.AUTH_PASSWORD = hashed;
-      process.env.NEXTAUTH_SECRET = secret;
+      setAuthCredentials({ passwordHash: hashed, secret });
+      // The new secret already refuses every old token; this ends their rows and open sockets, and records the change.
+      sessionKeyChanged('password-change', secret);
     } else {
       delete updates.authPassword;
       await updateConfig(updates as Partial<Omit<IConfigData, 'updatedAt'>>);

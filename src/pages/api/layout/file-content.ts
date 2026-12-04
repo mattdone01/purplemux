@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { lstat, readlink } from 'fs/promises';
 import { dirname, relative, resolve, sep } from 'path';

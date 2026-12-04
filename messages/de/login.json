@@ -12,5 +12,10 @@
   "resetPassword": "Passwort zurücksetzen",
   "resetPasswordHelp": "Lösche die unten angegebene Datei und {action}, um ein neues Passwort im Einrichtungsbildschirm festzulegen.",
   "restartServer": "starte den Server neu",
-  "restartApp": "beende und starte die App neu"
+  "restartApp": "beende und starte die App neu",
+  "refusedLocalSource": "Die Passwort-Anmeldung von diesem Rechner ist ausgeschaltet. Melden Sie sich von einem anderen Gerät im Netzwerk an, oder setzen Sie \"loginRefuseLocal\": false in ~/.purplemux/config.json.",
+  "refusedSource": "Die Passwort-Anmeldung wird von dieser Adresse nicht angenommen.",
+  "addressUnknown": "Der Server konnte Ihre Adresse nicht bestätigen, daher wird die Passwort-Anmeldung abgelehnt. Öffnen Sie purplemux über die übliche Adresse.",
+  "rateLimited": "Zu viele Anmeldeversuche. Versuchen Sie es später erneut.",
+  "loginFailed": "Anmeldung fehlgeschlagen. Versuchen Sie es erneut."
 }

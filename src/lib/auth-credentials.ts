@@ -6,6 +6,7 @@ import {
   isHashedPassword,
   MIN_PASSWORD_LENGTH,
 } from '@/lib/config-store';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('auth-credentials');
@@ -27,15 +28,21 @@ const consumeInitPasswordEnv = (): string | null => {
   return value;
 };
 
+/**
+ * Read the login credentials at server start into the in-memory holder (`auth-secret-holder.ts`), and return them.
+ * INIT_PASSWORD is read once and removed from the environment in every case; first-run mode is the holder's `init`.
+ */
 export const initAuthCredentials = async (): Promise<IAuthCredentials | null> => {
   const config = await readConfig();
 
   if (isHashedPassword(config?.authPassword) && config?.authSecret) {
     delete process.env.INIT_PASSWORD;
+    setAuthCredentials({ passwordHash: config.authPassword!, secret: config.authSecret });
     return { password: config.authPassword!, secret: config.authSecret, init: false };
   }
 
   const initPassword = consumeInitPasswordEnv();
+  delete process.env.INIT_PASSWORD;
   if (!initPassword) return null;
 
   const hashed = await hashPassword(initPassword);
@@ -45,5 +52,6 @@ export const initAuthCredentials = async (): Promise<IAuthCredentials | null> =>
     await updateConfig({ authSecret: secret });
   }
 
+  setAuthCredentials({ passwordHash: hashed, secret, init: true });
   return { password: hashed, secret, init: true };
 };

@@ -12,5 +12,10 @@
   "resetPassword": "パスワードをリセット",
   "resetPasswordHelp": "以下のファイルを削除し、{action}すると、オンボーディング画面で新しいパスワードを設定できます。",
   "restartServer": "サーバーを再起動",
-  "restartApp": "アプリを終了して再起動"
+  "restartApp": "アプリを終了して再起動",
+  "refusedLocalSource": "このマシンからのパスワードでのサインインはオフです。ネットワーク上の別のデバイスからサインインするか、~/.purplemux/config.json に \"loginRefuseLocal\": false を設定してください。",
+  "refusedSource": "このアドレスからのパスワードでのサインインは受け付けません。",
+  "addressUnknown": "サーバーがアドレスを確認できないため、パスワードでのサインインを拒否しました。いつものアドレスで purplemux を開いてください。",
+  "rateLimited": "サインインの試行が多すぎます。しばらくしてから再試行してください。",
+  "loginFailed": "サインインできませんでした。再試行してください。"
 }

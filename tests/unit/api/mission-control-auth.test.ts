@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { signSessionToken } from '@/lib/auth';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const store = vi.hoisted(() => ({
   submitAnswer: vi.fn(),
@@ -48,7 +49,7 @@ const fakeResponse = () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
+  setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'mission-control-test-secret-at-least-32-bytes' });
   runtime.getMissionSnapshot.mockResolvedValue({ schemaVersion: 1, cursor: 0, answers: [] });
   store.submitAnswer.mockReturnValue({ replayed: false, answer: { id: 'answer-a' } });
   store.applyEvents.mockReturnValue({ events: [], cursor: 0, replayed: false });
@@ -102,7 +103,8 @@ describe('Mission Control human authentication', () => {
     await handler(request, allowed.res);
     expect(allowed.state.statusCode).toBe(201);
     expect(allowed.state.headers['Cache-Control']).toBe('no-store');
-    expect(store.submitAnswer).toHaveBeenCalledWith('item-a', expect.objectContaining({ submissionId: 'submission-a' }), 'user');
+    expect(store.submitAnswer).toHaveBeenCalledWith('item-a', expect.objectContaining({ submissionId: 'submission-a' }), 'user',
+      expect.objectContaining({ sessionId: expect.stringMatching(/^[0-9a-f]{32}$/) }));
   });
 
   it('rejects cross-site Fetch Metadata even when Origin is forged to match', async () => {

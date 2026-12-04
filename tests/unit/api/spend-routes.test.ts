@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ISpendPhasesView, ISpendView } from '@/types/spend';
 import type { ILedgerEventInput, TLedgerItemType, TLedgerKind } from '@/types/ledger';
 import type { IMissionBurndownResponse } from '@/types/burndown';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const auth = vi.hoisted(() => ({ allow: true, human: true, asked: [] as string[] }));
@@ -129,7 +130,7 @@ describe('spend routes', () => {
     auth.human = true;
     auth.asked = [];
     portfolio.selection = null;
-    process.env.NEXTAUTH_SECRET = 'spend-route-test-secret-at-least-32-bytes-long';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'spend-route-test-secret-at-least-32-bytes-long' });
   });
   afterEach(async () => {
     resetGlobals();

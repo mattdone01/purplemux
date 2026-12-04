@@ -1,4 +1,4 @@
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { access } from 'fs/promises';
 import os from 'os';
 import path from 'path';

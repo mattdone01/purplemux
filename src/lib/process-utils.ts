@@ -1,5 +1,5 @@
 import fs from 'fs/promises';
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import { isLinux } from '@/lib/platform';
 

@@ -196,6 +196,8 @@ Set a password on first access. It is hashed with scrypt and stored in `~/.purpl
 
 To reset, delete `~/.purplemux/config.json` and restart — the onboarding screen will appear again.
 
+While the server listens on the network (the default), a password sign-in from the machine that runs it is refused: sign in from another device, or set `"loginRefuseLocal": false` in `~/.purplemux/config.json`.
+
 ### HTTPS
 
 The default is HTTP. Always use HTTPS when exposing the app externally:

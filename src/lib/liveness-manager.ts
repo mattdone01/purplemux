@@ -1,7 +1,7 @@
 // Watches the WORK, not the pane. A tab that is idle-holding while its
 // background job is dead looks identical to an idle healthy one — these
 // registrations are how the watchdog tells them apart.
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import { readFileSync } from 'fs';
 import { createLogger } from '@/lib/logger';
 import { openJobFile } from '@/lib/job-file-policy';

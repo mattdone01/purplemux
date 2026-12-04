@@ -8,6 +8,7 @@ const calls = vi.hoisted(() => ({ settled: [] as string[], proposals: [] as stri
 const stored = vi.hoisted(() => ({ replayed: false, itemId: 'role-grant-0123456789abcdef01234567' }));
 vi.mock('@/lib/mission-control-http', () => ({
   requireMissionHuman: async () => 'user',
+  requireMissionHumanSession: async () => ({ actor: 'user', sessionId: null, client: { remoteAddr: null, userAgent: null, device: 'unknown' } }),
   requireMissionSameOrigin: () => undefined,
   setMissionHeaders: () => undefined,
   sendMissionError: (res: NextApiResponse, err: unknown) => res.status(500).json({ error: String(err) }),

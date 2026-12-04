@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';

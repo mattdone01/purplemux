@@ -1,5 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { SESSION_COOKIE, extractCookie, verifySessionToken } from '@/lib/auth';
+import type { ISessionClient } from '@/lib/auth-session-store';
+import { sessionClientOfRequest } from '@/lib/session-client';
 import { isMissionControlError, MissionControlError } from '@/lib/mission-control-errors';
 import { createLogger } from '@/lib/logger';
 
@@ -9,14 +11,30 @@ export const setMissionHeaders = (res: NextApiResponse): void => {
   res.setHeader('Cache-Control', 'no-store');
 };
 
-export const requireMissionHuman = async (req: NextApiRequest): Promise<string> => {
+/** The signed-in human behind a request: the subject, the session's jti and the client it came from. */
+export interface IMissionHumanSession {
+  actor: string;
+  /** The session's non-secret id (never the jti); null only where a test stands in for the session check. */
+  sessionId: string | null;
+  client: ISessionClient;
+}
+
+export const requireMissionHumanSession = async (req: NextApiRequest): Promise<IMissionHumanSession> => {
+  const client = sessionClientOfRequest(req);
   const token = extractCookie(req.headers.cookie ?? '', SESSION_COOKIE);
-  const payload = token ? await verifySessionToken(token) : null;
+  const payload = token ? await verifySessionToken(token, client) : null;
   if (!payload || typeof payload.sub !== 'string' || !payload.sub) {
     throw new MissionControlError(401, 'unauthorized', 'Authentication required');
   }
-  return payload.sub;
+  return {
+    actor: payload.sub,
+    sessionId: typeof payload.sid === 'string' ? payload.sid : null,
+    client: { remoteAddr: client.remoteAddr, userAgent: client.userAgent, device: client.device },
+  };
 };
+
+export const requireMissionHuman = async (req: NextApiRequest): Promise<string> =>
+  (await requireMissionHumanSession(req)).actor;
 
 export interface IHumanControlAuthority {
   kind: 'human-control';

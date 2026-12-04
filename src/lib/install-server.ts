@@ -4,7 +4,9 @@ import * as pty from 'node-pty';
 import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
+import { sessionClientOfSocket } from '@/lib/session-client';
 import { buildShellEnv } from '@/lib/shell-env';
+import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
 import { createLogger } from '@/lib/logger';
@@ -76,7 +78,7 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
       ws.close(1008, 'Command only available during onboarding');
       return;
     }
-    if (!(await verifyRequestSession(request.headers.cookie))) {
+    if (!(await verifyRequestSession(request.headers.cookie, sessionClientOfSocket(request.socket.remoteAddress, request.headers['user-agent'])))) {
       ws.close(1008, 'Unauthorized');
       return;
     }
@@ -97,10 +99,10 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
       cols,
       rows,
       cwd: PRISTINE_ENV.HOME || '/',
-      env: {
+      env: childEnv({
         ...buildShellEnv(),
         SHELL: shell,
-      },
+      }),
     });
   } catch (err) {
     log.error(`pty spawn failed: ${err instanceof Error ? err.message : err}`);

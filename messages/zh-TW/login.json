@@ -12,5 +12,10 @@
   "resetPassword": "重設密碼",
   "resetPasswordHelp": "刪除下方檔案並{action}，即可在初始設定畫面設定新密碼。",
   "restartServer": "重新啟動伺服器",
-  "restartApp": "關閉並重新啟動應用程式"
+  "restartApp": "關閉並重新啟動應用程式",
+  "refusedLocalSource": "已關閉從本機使用密碼登入。請從網路中的其他裝置登入，或在 ~/.purplemux/config.json 中設定 \"loginRefuseLocal\": false。",
+  "refusedSource": "不接受來自此位址的密碼登入。",
+  "addressUnknown": "伺服器無法確認你的位址，因此拒絕密碼登入。請透過常用位址開啟 purplemux。",
+  "rateLimited": "登入嘗試次數過多。請稍後再試。",
+  "loginFailed": "登入失敗。請重試。"
 }

@@ -45,6 +45,17 @@ export interface IConfigData {
    * with a 10 s timeout for the Mission Control coordination panel (story 20). Unset = not configured.
    */
   hostSignalCommand?: string;
+  /**
+   * Addresses and CIDR ranges of other hosts a password sign-in is refused from. Set in config.json
+   * only; the config route never writes it. Unset or empty = no other host is refused.
+   */
+  loginRefusedSources?: string[];
+  /**
+   * `false` turns off the refusal of a password sign-in from this host itself (loopback, its own addresses, its bridge
+   * subnets), for a single-user machine that serves the network and signs in from its own browser. Set in config.json
+   * only. Unset = on. The refusal is always off while the server listens on loopback alone.
+   */
+  loginRefuseLocal?: boolean;
   networkAccess?: TNetworkAccess;
   updatedAt: string;
 }
@@ -82,8 +93,15 @@ const emptyConfig = (): IConfigData => ({
  * the host-signal command (story 20: it may carry a path or an argument not meant
  * for the page). The one helper for every place that serves config to a client.
  */
-export const clientSafeConfig = (config: IConfigData): { safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand'>; hasAuthPassword: boolean } => {
-  const { authPassword, authSecret: _authSecret, hostSignalCommand: _hostSignalCommand, ...safe } = config;
+export const clientSafeConfig = (config: IConfigData): {
+  safe: Omit<IConfigData, 'authPassword' | 'authSecret' | 'hostSignalCommand' | 'loginRefusedSources' | 'loginRefuseLocal'>;
+  hasAuthPassword: boolean;
+} => {
+  const {
+    authPassword, authSecret: _authSecret, hostSignalCommand: _hostSignalCommand, loginRefusedSources: _loginRefusedSources,
+    loginRefuseLocal: _loginRefuseLocal,
+    ...safe
+  } = config;
   return { safe, hasAuthPassword: !!authPassword };
 };
 

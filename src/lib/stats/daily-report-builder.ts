@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import { createReadStream } from 'fs';
 import readline from 'readline';
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import { getShellPath } from '@/lib/preflight';
 import { getConfig, type TNoteSummaryProvider } from '@/lib/config-store';
 import { collectJsonlFiles } from './stats-cache';
