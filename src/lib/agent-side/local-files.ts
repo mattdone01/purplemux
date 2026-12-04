@@ -4,13 +4,17 @@ import fs from 'fs/promises';
 import path from 'path';
 import { createChecked, realOfDeepest } from '@/lib/confine';
 import { deniedReason } from '@/lib/job-file-policy';
+import { listTooLarge } from '@/lib/agent-side/file-grammar';
+import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES,
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
   type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentStat, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
 // The local agent side's files (S5b1): the fs calls the agent-home writers made before, behind IAgentFiles. Every path
-// is absolute and NUL-free; the callers keep their S10 checks (`segment`, `confine`) on how they build a path.
+// is absolute and NUL-free; the callers keep their S10 checks (`segment`, `confine`) on how they build a path. Each
+// call first passes the grammar the runner side uses (file-grammar.ts through `fileCalls`, S5c-2 review r1 (3)), so
+// a call refused in one mode is refused in the other, with code EINVAL.
 
 /**
  * Throws unless `file` is an absolute, normalized path with no NUL byte and no `..` part (S5b1 review r1 F4): the path
@@ -38,6 +42,7 @@ const tooLarge = (file: string, maxBytes: number): NodeJS.ErrnoException =>
 
 /** The file as UTF-8, read up to one byte past `maxBytes`, so a file that grows while it is read is still refused. */
 const read = async (file: string, options: { maxBytes?: number } = {}): Promise<string> => {
+  fileCalls.read(file, options);
   const maxBytes = options.maxBytes ?? AGENT_READ_MAX_BYTES;
   const handle = await fs.open(assertAgentPath(file), 'r');
   try {
@@ -74,6 +79,7 @@ export const confinedRefusal = async (realPath: string, rule: IAgentConfinedRule
 };
 
 const createConfined = async (file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void> => {
+  fileCalls.createConfined(file, data, rule);
   assertAgentPath(file);
   const accept = async (realPath: string) => (await confinedRefusal(realPath, rule)) === null;
   const handle = await createChecked(file, accept, rule.roots[0] ?? '', rule.mode ?? 0o600);
@@ -114,6 +120,7 @@ const writeAtomic = async (file: string, data: string | Buffer, mode: number | u
 };
 
 const write = async (file: string, data: string | Buffer, options: IAgentWriteOptions = {}): Promise<void> => {
+  fileCalls.write(file, data, options);
   assertAgentPath(file);
   if (options.atomic && options.exclusive) throw new TypeError('an atomic write cannot be exclusive');
   if (options.atomic) return writeAtomic(file, data, options.mode);
@@ -121,15 +128,21 @@ const write = async (file: string, data: string | Buffer, options: IAgentWriteOp
 };
 
 const stat = async (file: string, options: { follow?: boolean } = {}): Promise<IAgentStat> => {
+  fileCalls.stat(file, options);
   const st = options.follow === false ? await fs.lstat(assertAgentPath(file)) : await fs.stat(assertAgentPath(file));
   return { kind: kindOf(st), size: st.size, mode: st.mode & 0o7777, mtimeMs: st.mtimeMs };
 };
 
-const list = async (dir: string): Promise<IAgentDirEntry[]> =>
-  (await fs.readdir(assertAgentPath(dir), { withFileTypes: true }))
-    .map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+const list = async (dir: string): Promise<IAgentDirEntry[]> => {
+  fileCalls.list(dir);
+  const entries = await fs.readdir(assertAgentPath(dir), { withFileTypes: true });
+  // More entries than a list answers (S5c-2 review r1 (2)); the runner side refuses the same.
+  if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, entries.length);
+  return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
+};
 
 const rm = async (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): Promise<void> => {
+  fileCalls.rm(target, options);
   assertAgentPath(target);
   if (!options.dir) return fs.rm(target, { recursive: options.recursive ?? false, force: options.force ?? false });
   try {
@@ -146,10 +159,20 @@ export const LOCAL_AGENT_FILES: IAgentFiles = {
   list,
   rm,
   mkdir: async (dir, options = {}) => {
+    fileCalls.mkdir(dir, options);
     await fs.mkdir(assertAgentPath(dir), { recursive: options.recursive ?? false, mode: options.mode });
   },
-  symlink: async (target, link) => fs.symlink(target, assertAgentPath(link)),
-  rename: async (from, to) => fs.rename(assertAgentPath(from), assertAgentPath(to)),
-  chmod: async (target, mode) => fs.chmod(assertAgentPath(target), mode),
+  symlink: async (target, link) => {
+    fileCalls.symlink(target, link);
+    return fs.symlink(target, assertAgentPath(link));
+  },
+  rename: async (from, to) => {
+    fileCalls.rename(from, to);
+    return fs.rename(assertAgentPath(from), assertAgentPath(to));
+  },
+  chmod: async (target, mode) => {
+    fileCalls.chmod(target, mode);
+    return fs.chmod(assertAgentPath(target), mode);
+  },
   createConfined,
 };
