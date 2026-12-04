@@ -11,6 +11,7 @@ import type {
 import useTimelineWebSocket from '@/hooks/use-timeline-websocket';
 import { prependEntries, upsertEntry } from '@/lib/timeline-merge';
 import { canLoadOlder } from '@/lib/timeline-paging';
+import { readLoadOlderAnswer, type TLoadOlderAnswer, type TReadFailureReason } from '@/lib/timeline-read-failure';
 
 interface IResumeCallbacks {
   onResumeStarted?: (payload: { sessionId: string; jsonlPath: string | null }) => void;
@@ -54,7 +55,7 @@ interface IUseTimelineReturn {
   wsStatus: TTimelineConnectionStatus;
   isLoading: boolean;
   error: string | null;
-  loadMore: () => Promise<void>;
+  loadMore: () => Promise<TReadFailureReason | null>;
   hasMore: boolean;
   retrySession: () => void;
   sendResume: (sessionId: string, tmuxSession: string) => void;
@@ -289,20 +290,31 @@ const useTimeline = ({
     setSessionStats(stats);
   }, []);
 
-  const loadMore = useCallback(async () => {
-    if (isLoadingMoreRef.current || !hasMore) return;
+  /**
+   * The page before the oldest entry held. A failed read (a 5xx, the read-failed 503, a network error, a body that does
+   * not parse) returns its reason and changes nothing, so hasMore and the cursor stay and Retry reads the same page
+   * (later_timeline_empty_on_error); a page returns null.
+   */
+  const loadMore = useCallback(async (): Promise<TReadFailureReason | null> => {
+    if (isLoadingMoreRef.current || !hasMore) return null;
     const jsonlSource = jsonlPathRef.current;
     if (!canLoadOlder(jsonlSource, startByteOffsetRef.current)) {
       setHasMore(false);
-      return;
+      return null;
     }
     isLoadingMoreRef.current = true;
     try {
-      const res = await fetch(
-        `/api/timeline/entries?jsonlPath=${encodeURIComponent(jsonlSource)}&beforeByte=${startByteOffsetRef.current}&limit=256`,
-      );
-      if (!res.ok) return;
-      const data = await res.json();
+      let answer: TLoadOlderAnswer;
+      try {
+        answer = await readLoadOlderAnswer(await fetch(
+          `/api/timeline/entries?jsonlPath=${encodeURIComponent(jsonlSource)}&beforeByte=${startByteOffsetRef.current}&limit=256`,
+        ));
+      } catch {
+        answer = { kind: 'failed', reason: 'unknown' };
+      }
+      if (answer.kind === 'failed') return answer.reason;
+      if (answer.kind === 'ignored') return null;
+      const data = answer.body as { entries: ITimelineEntry[]; startByteOffset: number; hasMore: boolean; replaceEntries?: boolean };
       const loadedEntries = data.entries as ITimelineEntry[];
       setEntries((prev) => {
         if (!data.replaceEntries) return prependEntries(loadedEntries, prev);
@@ -330,6 +342,7 @@ const useTimeline = ({
       });
       startByteOffsetRef.current = data.startByteOffset;
       setHasMore(data.hasMore);
+      return null;
     } finally {
       isLoadingMoreRef.current = false;
     }

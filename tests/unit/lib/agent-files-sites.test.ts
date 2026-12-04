@@ -157,6 +157,8 @@ const TRANSCRIPT_READERS = [
   'src/lib/timeline-history.ts',
   'src/lib/timeline-search.ts',
   'src/pages/api/timeline/history.ts',
+  // S5b2-2d
+  'src/lib/stats/facets-parser.ts',
 ];
 
 /**
@@ -173,7 +175,7 @@ type TReads = [sites: number, what: string];
 const SERVER_TAIL_READS: Record<string, TReads> = {
   'src/lib/agent-side/runner-socket.ts': [1, '/run/purplemux, opened to check its mode (and to set it on a folder this start made)'],
   'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
-  'src/lib/lock.ts': [2, 'pmux.lock and its takeover guard pmux.lock.takeover (each an exclusive create)'],
+  'src/lib/lock.ts': [1, 'pmux.lock or its takeover guard, made by an exclusive open where the filesystem offers no link()'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
   'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
   'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],
@@ -252,7 +254,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/ledger-token.ts': [1, 'ledger-tokens.json'],
   'src/lib/liveness-store.ts': [2, 'workspaces/<ws>/liveness.json'],
   'src/lib/load-messages.ts': [1, 'the app\'s own message files'],
-  'src/lib/lock.ts': [3, 'pmux.lock, and the kernel boot_id (#168)'],
+  'src/lib/lock.ts': [6, 'pmux.lock, the kernel boot_id (#168), and the takeover guard and a moved file whose content is checked before removal (#173)'],
   'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
   'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
@@ -266,6 +268,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/remote-transcript.ts': [1, 'a remote transcript\'s sidecar, the server\'s copy'],
   'src/lib/service-token.ts': [1, 'the service tokens file'],
   'src/lib/session-history.ts': [1, 'session-history.json'],
+  'src/lib/session-stats.ts': [1, 'session-stats/ (its per-session stats)'],
   'src/lib/sidebar-items-store.ts': [1, 'its JSON under .purplemux'],
   'src/lib/spec-queue.ts': [1, 'workspaces/<ws>/spec-queue.md'],
   'src/lib/spend/session-tabs-store.ts': [1, 'its JSON under .purplemux'],
@@ -316,8 +319,6 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
   'src/lib/claude-usage-poller.ts': [1, '~/.claude/.credentials.json', AGENT_HOME_PART],
   'src/lib/providers/claude/session-detection.ts': [6, '~/.claude/sessions/*.json (the pid files)', AGENT_HOME_PART],
   'src/lib/session-resolver.ts': [4, 'the stat and listing of transcript folders under the agent home', AGENT_HOME_PART],
-  'src/lib/stats/facets-parser.ts': [3, '~/.claude/usage-data/facets/', AGENT_HOME_PART],
-  'src/lib/stats/stats-cache-parser.ts': [1, '~/.claude/stats-cache.json', AGENT_HOME_PART],
   'src/pages/api/status/statusline.ts': [1, '~/.claude/settings.json and a project\'s .claude settings', AGENT_HOME_PART],
   // Found by the whole-read accounting beside the seven the review named:
   'src/lib/rate-limits-cache.ts': [1, '~/.purplemux/rate-limits.json (statusline-script.ts: agentHome)', AGENT_HOME_PART],
@@ -329,8 +330,6 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
   'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
   // The transcript folders of listClaudeProjectsDirs, listed and stat'ed with fs (and, in session-stats, its own
   // session-stats/ files, counted here with them):
-  'src/lib/session-stats.ts': [6, 'the transcript folders (its orphan cleanup), and session-stats/ (the server\'s)', AGENT_HOME_PART],
-  'src/pages/api/stats/cache-status.ts': [4, 'the transcript folders (a file count), and stats/cache.json (the server\'s)', AGENT_HOME_PART],
   // r2 (1), found by the derived names:
   'src/lib/status-manager.ts': [3, 'a tab\'s persisted and cwd-derived transcript paths, by access (and a remote tab\'s copy, the server\'s)', AGENT_HOME_PART],
   'src/pages/api/timeline/sessions-v2.ts': [1, 'a claude transcript\'s stat (its last activity)', AGENT_HOME_PART],
@@ -361,6 +360,9 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
   'src/lib/tab-role.ts': [1, 'it checks the server\'s own node folder (process.execPath) for npx'],
   'src/lib/workspace-home.ts': [1, 'it reads workspaces.json (readServerJson); the agent home only through agentSide()'],
   'src/lib/workspace-store.ts': [8, 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory'],
+  // S5b2-2d: the transcripts through the stats cache's listing (collectJsonlFiles), on the agent side.
+  'src/lib/session-stats.ts': [3, 'it reads session-stats/ (the server\'s); the transcripts through the agent side'],
+  'src/pages/api/stats/cache-status.ts': [1, 'it checks stats/cache.json (the server\'s); the transcripts through the agent side'],
 };
 
 /**

@@ -3,10 +3,11 @@ import {
   AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentFilePin, type IAgentFiles, type IAgentReadRule, type IAgentTail,
 } from '@/lib/agent-side/types';
 import { isAgentSideDown } from '@/lib/agent-side/refusing';
+import { samePin } from '@/lib/agent-side/tail-grammar';
 import { isPathConfinementError, PathConfinementError } from '@/lib/confine';
 
 // One transcript, read through the agent side's `tail` (S5b2-2a; the consult ruling on the ticket). Every read is one
-// or more bounded tails, each judged on its own opened descriptor and checked against the source's pin (dev and ino)
+// or more bounded tails, each judged on its own opened descriptor and checked against the source's pin (dev, ino, birth)
 // before a byte is read. The pin is the caller's (a client's watch: the file checked at subscribe), or else the first
 // tail's. No reader of a transcript opens the file itself.
 
@@ -25,11 +26,19 @@ export interface ITranscriptSource {
   readonly pin: IAgentFilePin | null;
   /**
    * Whether a tail was refused: the path now names another file than the pin (AGENT_FILE_REPLACED) or, once pinned, no
-   * file (ENOENT), or the opened file broke the rule. A reader that answers a failed read as empty still leaves this
-   * set, so its caller can refuse.
+   * file (ENOENT or ENOTDIR), or the opened file broke the rule. A reader that answers a failed read as empty still
+   * leaves this set, so its caller can refuse.
    */
   readonly refused: boolean;
-  /** Forgets the pin, the refusal and the rewrite mark: the next tail reads whatever file the path names now. */
+  /**
+   * The code of the last tail when it failed for another reason than a refusal or an absent file: an unknown read,
+   * never an empty transcript (later_timeline_empty_on_error). An absent file is ENOENT or ENOTDIR before a pin
+   * (isAbsentRead); after a pin, either one is a refusal. Null after a tail that read, a refusal or an absence. A reader
+   * that answers a failed read as empty still leaves this set, so its caller can serve an error with Retry. The code is
+   * failureCode's: the error's own, or `unreadable`.
+   */
+  readonly failure: string | null;
+  /** Forgets the pin, the refusal, the failure and the rewrite mark: the next tail reads whatever file the path names now. */
   repin(): void;
   /** Takes `pin` when the source has none yet; whether the source's pin is now `pin`. */
   adopt(pin: IAgentFilePin): boolean;
@@ -75,7 +84,7 @@ export type TTranscriptRead<T> =
   | { kind: 'unreadable'; code: string };
 
 /** The code a failed read names: the error's own code, or `unreadable` when it names none. */
-const failureCode = (error: unknown): string => {
+export const failureCode = (error: unknown): string => {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && code !== '' ? code : 'unreadable';
 };
@@ -124,9 +133,6 @@ export const settleTranscriptReads = <T>(reads: readonly TTranscriptRead<T>[]): 
 export const transcriptText = async (source: ITranscriptSource, from = 0): Promise<string> =>
   (await source.range(from)).data.toString('utf-8');
 
-/** Whether two pins name one file. */
-export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean => a.dev === b.dev && a.ino === b.ino;
-
 interface IMark {
   at: number;
   bytes: Buffer;
@@ -137,6 +143,7 @@ class TranscriptSource implements ITranscriptSource {
   /** The bytes before the furthest offset this source read to: the rewrite check's reference. It only moves forward. */
   private mark: IMark | null = null;
   private wasRefused = false;
+  private lastFailure: string | null = null;
 
   constructor(
     readonly path: string,
@@ -155,14 +162,19 @@ class TranscriptSource implements ITranscriptSource {
     return this.wasRefused;
   }
 
+  get failure(): string | null {
+    return this.lastFailure;
+  }
+
   repin(): void {
     this.currentPin = null;
     this.wasRefused = false;
+    this.lastFailure = null;
     this.mark = null;
   }
 
   adopt(pin: IAgentFilePin): boolean {
-    this.currentPin ??= { dev: pin.dev, ino: pin.ino };
+    this.currentPin ??= { dev: pin.dev, ino: pin.ino, birth: pin.birth };
     return samePin(this.currentPin, pin);
   }
 
@@ -177,13 +189,17 @@ class TranscriptSource implements ITranscriptSource {
         offset, maxBytes, rule: this.rule, ...(this.currentPin ? { expect: this.currentPin } : {}),
       });
     } catch (error) {
-      // A pinned file the path no longer opens (ENOENT) is gone from it, as a file put in its place is.
+      // A pinned file the path no longer opens (ENOENT, or ENOTDIR: a folder on the path is now a file) is gone from it,
+      // as a file put in its place is.
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && code === 'ENOENT')) {
-        this.wasRefused = true;
-      }
+      const gone = code === 'ENOENT' || code === 'ENOTDIR';
+      const refusal = code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && gone);
+      if (refusal) this.wasRefused = true;
+      // An absent file (isAbsentRead) is an empty transcript; any other failure is an unknown read.
+      this.lastFailure = refusal || isAbsentRead(this, error) ? null : failureCode(error);
       throw error;
     }
+    this.lastFailure = null;
     this.currentPin ??= result.pin;
     return result;
   }

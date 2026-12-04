@@ -5,6 +5,8 @@ import {
   readHistoryPage,
 } from '@/lib/timeline-history';
 import { resolveSessionKey, type TSessionResolveError } from '@/lib/session-resolver';
+import { READ_FAILED } from '@/lib/timeline-read-failure';
+import { failureCode } from '@/lib/transcript-source';
 
 export interface IHistoryQuery {
   sessionKey: string;
@@ -66,9 +68,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       afterSeq: parsed.query.afterSeq,
       limit: parsed.query.limit,
     });
-  } catch {
-    // The agent side could not read the transcript: unreadable, never an empty page or a missing session.
-    return res.status(503).json({ error: 'transcript-unreadable' });
+  } catch (err) {
+    // The agent side could not read the transcript: unreadable, never an empty page or a missing session. The body is
+    // the timeline routes' one read failure (later_timeline_empty_on_error), with the failed read's code.
+    return res.status(503).json({ error: READ_FAILED, code: failureCode(err) });
   }
   if (!page) return res.status(404).json({ error: 'session-not-found' });
 
