@@ -2,9 +2,12 @@ import { alertOpenedAttention } from '@/lib/attention-alerts';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { resolveMissionTargetIdentity } from '@/lib/mission-control-runtime';
 import {
-  getMissionControlStore, type IMissionEventAuthority, type IMissionItemOpener, type IMissionNeedsDecisionLineInput, type TMissionSoProposalInput,
+  getMissionControlStore, type IMissionEventAuthority, type IMissionItemOpener, type IMissionNeedsDecisionLineInput, type TMissionRoleGrantInput,
+  type TMissionSoProposalInput,
 } from '@/lib/mission-control-store';
-import { NEEDS_DECISION_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX, parseMissionEventBatch } from '@/lib/mission-control-validation';
+import {
+  NEEDS_DECISION_EVENT_PREFIX, ROLE_GRANT_EVENT_PREFIX, ROLE_GRANT_ITEM_PREFIX, SO_PROPOSAL_ITEM_PREFIX, parseMissionEventBatch,
+} from '@/lib/mission-control-validation';
 import { readQuestionMinVersion } from '@/lib/mission-question-config';
 import { createLogger } from '@/lib/logger';
 import {
@@ -61,6 +64,8 @@ export const applyMissionEventBatch = async (
     serverPrefix?: string;
     soProposals?: ReadonlyMap<string, TMissionSoProposalInput>;
     ndLines?: ReadonlyMap<string, IMissionNeedsDecisionLineInput>;
+    /** mc-receipts R7: a role-grant record rides only the role-grant server producer's own events. */
+    roleGrants?: ReadonlyMap<string, TMissionRoleGrantInput>;
     /**
      * The owner gate (rule 5) for a tab's own events: the sender is the request's tab. Absent for a server producer's
      * events (a standing-order proposal, a curator-filed order): the server opens those under their own rules, and the
@@ -122,7 +127,8 @@ export const applyMissionEventBatch = async (
   const soProposals = options.serverPrefix && options.soProposals ? options.soProposals : undefined;
   // A NEEDS-DECISION line record rides only the server opener's own events (story PM-2).
   const ndLines = options.serverPrefix === NEEDS_DECISION_EVENT_PREFIX && options.ndLines ? options.ndLines : undefined;
-  const { receiptOwed, ...applied } = store.applyEvents(events, authorities, { questionMinVersion, soProposals, ndLines });
+  const roleGrants = options.serverPrefix === ROLE_GRANT_EVENT_PREFIX && options.roleGrants ? options.roleGrants : undefined;
+  const { receiptOwed, ...applied } = store.applyEvents(events, authorities, { questionMinVersion, soProposals, ndLines, roleGrants });
   // Warn mode (mc-receipts §2): an answer first acknowledged with no receipt text is logged and told once.
   const receiptWarning = receiptMode === 'warn' ? receiptWarnings(receiptOwed ?? []) : [];
   for (const warning of receiptWarning) {
@@ -145,6 +151,12 @@ export const applyMissionEventBatch = async (
     ? [event.payload.itemId] : []));
   if (withdrawn.length) {
     void import('@/lib/so-proposal-service').then((m) => withdrawn.forEach((itemId) => m.settleProposalSoon(itemId))).catch(() => undefined);
+  }
+  // mc-receipts R7: a role grant cancelled with no answer is withdrawn now, not at the next 60 s pass.
+  const grantsWithdrawn = fresh.flatMap((event) => (event.type === 'attention.cancelled' && event.payload.itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)
+    ? [event.payload.itemId] : []));
+  if (grantsWithdrawn.length) {
+    void import('@/lib/role-grant-service').then((m) => grantsWithdrawn.forEach((itemId) => m.settleRoleGrantSoon(itemId))).catch(() => undefined);
   }
   // G2 fault a: an item this batch opened as a candidate is told to its opener at once: the owner cannot see it yet.
   const opened = fresh.flatMap((event) => (event.type === 'attention.opened' ? [event.payload.itemId] : []));

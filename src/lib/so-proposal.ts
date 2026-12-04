@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { normalisedOrderText } from '@/lib/curator-routing';
+import { fenceFor } from '@/lib/markdown-fence';
 import { SO_PROPOSAL_ITEM_PREFIX } from '@/lib/mission-control-validation';
 import { STANDING_ORDERS_MAX_BYTES } from '@/lib/standing-orders';
 
@@ -80,9 +81,6 @@ export interface IProposalReach {
   bytes: number;
   bytesWorkspace: string | null;
 }
-
-/** A fence longer than any backtick run in the text: the order quotes verbatim whatever it holds. */
-const fenceFor = (text: string): string => '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
 const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
 

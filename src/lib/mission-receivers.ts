@@ -48,6 +48,17 @@ export const buildReceiverView = async (sources: IReceiverSources): Promise<IMis
   };
 };
 
+/**
+ * The workspace ids a strict read of the store lists, for the receipt and close rules (mc-receipts §8, R8 review C1).
+ * A missing, unreadable or malformed workspaces.json THROWS, and each caller reads that as unknown (`listed` null):
+ * absence after a read that found no file is not a delete. `readWorkspaceIdsStrict` reads a missing file as an empty
+ * list, in which every workspace is gone, so no receipt or close rule uses it.
+ */
+export const readListedWorkspaceIds = async (): Promise<string[]> => {
+  const { readWorkspacesStrict } = await import('@/lib/workspace-store');
+  return (await readWorkspacesStrict()).workspaces.map((workspace) => workspace.id);
+};
+
 export const readReceiverView = async (): Promise<IMissionReceiverView> => {
   // One import at a time: a test's module mock replaces each one.
   const { readWorkspacesStrict } = await import('@/lib/workspace-store');

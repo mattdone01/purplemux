@@ -1027,7 +1027,10 @@ export const getMissionSnapshot = (workspaceId?: string): Promise<IMissionSnapsh
 /** The most closed items the owner's snapshot carries (ADR-0051 §1); older ones are read through history. */
 export const OWNER_SNAPSHOT_CLOSED_LIMIT = 20;
 
-/** The owner's slim snapshot (ADR-0051 §1): every open item and the 20 newest closed ones. The CLI read stays whole. */
+/**
+ * The owner's slim snapshot (ADR-0051 §1, amended by mc-receipts R8 F4): every open item, every answered item not done
+ * whose answer is not orphaned, and the 20 newest of the rest. The CLI read stays whole.
+ */
 export const getMissionOwnerSnapshot = (): Promise<IMissionSnapshot> =>
   getMissionControlRuntime().snapshot(undefined, { closedLimit: OWNER_SNAPSHOT_CLOSED_LIMIT });
 

@@ -117,7 +117,7 @@ export const applyCloseFiles = async (deps: ICloseFileDeps): Promise<ICloseFileR
 export const defaultCloseFileDeps = (store: () => Pick<MissionControlStore, 'applyCloseRow'>): ICloseFileDeps => ({
   dir: missionClosesDir,
   store,
-  listedWorkspaces: async () => (await import('@/lib/workspace-store')).readWorkspaceIdsStrict(),
+  listedWorkspaces: async () => (await import('@/lib/mission-receivers')).readListedWorkspaceIds(),
   now: () => Date.now(),
   readDir: (dir) => fs.readdir(dir),
   readFile: (file) => fs.readFile(file, 'utf-8'),

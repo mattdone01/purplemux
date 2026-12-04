@@ -174,6 +174,11 @@ to an exit code through one table:
      3  refused (tab address --role, R2)         role-unheld (nobody holds the role)        after a holder is set;
                                                                                             or note send --to-role
      2  usage error (role show, R2)              role-invalid                               fix the command
+     2  usage error (role grant, R7)             role-grant-invalid (key not grantable,     fix the command
+                                                 value not ws-.../tab-...)
+     3  refused (role grant, R7)                 role-grant-refused (already holds it,      after the grant is
+                                                 nothing to unset, a grant is open, no      answered or cancelled
+                                                 bound run; nothing opened)
      3  refused (mission close-deleted, R2b)     workspace-listed (the store lists the      no: it is not a deleted
                                                  workspace; nothing closed)                 workspace
      3  refused (send, steer, address: G2)       allow-list-refused (the target tab's list  no: send a listed line,
@@ -1163,6 +1168,42 @@ GET /api/cli/roles/address?role=ROLE[&workspaceId=WS]   (CLI: tab address --role
   every answer adds "role", "source" and "holder". Nobody holds the role: 409 role-unheld (exit 3) with
   "reason" and a hint to use note send --to-role. 400 role-invalid (exit 2).
 
+POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --unset) [--json])
+  mc-receipts R7. Body { "key": "mission.opener.owner-chat", "value": "ws-.../tab-..." | null (unset) }. The
+  grantable set is a fixed allow-list in code: that one key; the value is checked as config set checks it, with
+  no space around it. The caller must be a launch-verified tab, never the admin token (403 forbidden). While a
+  tab holds owner-chat and is live (or its liveness is not known), only that tab opens a grant (403 forbidden);
+  while nobody holds it, or its holder is not live, any launch-verified tab opens one (the bootstrap: only the
+  owner's Yes writes the key, and the item quotes the exact key and value). 201 { "itemId" (role-grant-...),
+  "workspaceId", "runId", "key", "value", "current" (the role show line) }. The item is a format-2 confirm of
+  class scope (Yes / No, nothing recommended) on the run bound to the caller's orchestrator. 400
+  role-grant-invalid (exit 2); 409 role-grant-refused (exit 3): the key already holds the value, nothing to
+  unset, a grant for the key is still open, the fleet config cannot be read, or no open run is bound to the
+  orchestrator. No tab or token opens or revises a role-grant- item, or uses a system:role-grant: event id.
+  The server owns the item's closure: a tab's attention.resolved, answer.acknowledged, answer.pinned or
+  answer.unpinned on a role-grant- item is refused at any state (403 forbidden), and so is a followsUp that
+  names one (400); a tab's attention.cancelled withdraws the grant before the answer and is refused after it
+  (409 conflict); a close file or a deleted workspace's close skips the item while its grant is open. The record
+  keeps the key's value at open. An open grant with no answer expires at 24 h:
+  the item is cancelled "expired; nothing was written", and the key may be asked for again.
+  On the owner's answer the server settles the grant once (the answer route, a cancel, and the 60 s pass):
+  - an answer whose actor is not the owner's own web or phone session (an agent, the admin token, a curator,
+    the auto-answer rule), a question or record edited after the item opened, a key or value that fails
+    the check, or an item that is no longer answered: the item resolves "refused: <reason>; nothing was
+    written" (a closed item keeps its own resolution);
+  - No, or text alone: the item resolves and nothing is written; a cancel with no answer withdraws it;
+  - Yes: the opener rule above runs again against the role as it is now, then the server writes the key as
+    itself, inside the fleet config lock, only if the key still holds its value at open (compare-and-set) and the
+    item is still answered by this answer with its grant open (re-read in the lock; else "item closed before the
+    settle", nothing written).
+    A changed key or a failed opener rule resolves "refused: the role changed since this item opened (now
+    <holder>); nothing was written". The write: config history and config get: setBy { "admin": false,
+    "role": "owner-answer", "answerId" }, shown owner-answer:<answerId>; one fleet-config-set or -unset audit
+    row. The item resolves with the change, the setter owner-answer:<answerId>, the version and the role show
+    line read back. A replay writes nothing twice: a settle that finds this answer's own write done (after a
+    restart) resolves "granted (this answer's write, completed after a restart)". The resolve acknowledges
+    the item's own answer and writes no other item.
+
 ## Typed worker events (ADR-0043)
 
 A verified worker tab announces a routine result without its orchestrator retyping it. The server
@@ -1566,7 +1607,8 @@ GET /api/cli/fleet-config?key=KEY
   Response: { "key", "value", "version", "setAt", "setBy" }; 404 { "code": "config-not-found" } (CLI exit 7) when unset.
 GET /api/cli/fleet-config?history=1[&key=KEY]
   The last 200 changes, oldest first: { "history": [{ "key", "oldValue", "newValue", "version", "at", "by", "reason"? }] }.
-  An unset shows as newValue null. "by" carries "role": "portfolio-scrum-master" for that writer.
+  An unset shows as newValue null. "by" carries "role": "portfolio-scrum-master" for that writer, or
+  "role": "owner-answer" and "answerId" for a write the server made on the owner's role-grant answer (R7).
 PUT /api/cli/fleet-config/KEY   { "value": "6", "expectedVersion"?: 4, "reason"?: "1..500 characters" }
   Writers (ADR-0019, ADR-0045): the admin token writes every key; the workspace's enabled orchestrator tab
   writes the keys that are not admin-only; the Portfolio Scrum Master's verified tab (the manager tab of
@@ -2499,8 +2541,10 @@ GET /api/cli/mission-control?workspaceId=WS
   (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
-  done"; orphaned answers excluded), orphanedTotal. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts
-  pinned answers too.
+  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], every orphaned
+  answer in the store by workspace, workspace ids in code-unit order: the fold line "<orphanedTotal> answers in <its
+  length> deleted workspaces" reads these, not the served rows). acknowledgedUnresolvedTotal keeps its ADR-0051
+  meaning and counts pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
@@ -2533,7 +2577,7 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   "system:ws-deleted:<itemId>", the queued delivery held and a closed mark (closedAs "record"). Answer:
   { "workspaceId", "deleteRecord", "recordWritten", "close": { "closedItemIds", "openQuestions", "answersNoReceipt",
   "answers", "runs", "deliveries", "oldestAnswerId", "skipped": [{ "itemId", "reason" }] } }. A second call closes
-  nothing more.
+  nothing more. A role-grant- item whose grant record is open is skipped (its own settle or 24 h expiry closes it).
 
 ### The receipt watchdog (mc-receipts §3, §4, §8; R2b)
 
@@ -2579,7 +2623,8 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   item (cancelled, revision + 1, one server event "system:close-file:<id>:<itemId>", the delivery marked
   "closed-with-record:<id>", a closed mark "record", no change row) only when the item is answered, in that workspace,
   with that current answer, and only when a strict read of the workspace store does not list that workspace; a row of a
-  listed workspace is skipped, and an unreadable store skips every row. A skipped row is logged with what it measured.
+  listed workspace is skipped, and an unreadable store skips every row. A role-grant- item whose grant record is open is
+  skipped too (its own settle closes it). A skipped row is logged with what it measured.
   A file that does not parse is refused whole. Applying a file again changes nothing.
   DELETE /api/workspace/<id> (the web's human route) takes an optional JSON body { "closeMissionWork": true | false }
   (IWorkspaceDeleteRequest); any other value is refused 400 invalid-body and nothing is deleted. Only the delete
@@ -2627,8 +2672,9 @@ GET /api/cli/mission-control/attachments/<id>?workspaceId=WS   (purplemux missio
   X-Content-Type-Options: nosniff, Content-Disposition inline for png/jpg/webp and attachment otherwise.
 
 Owner (human session) routes, for the web page and the phone; mutations need the same origin:
-  GET  /api/mission-control                     every open item, answered items still in delivery, and the
-                                                20 newest closed items; adds "historyTotal", "unreadReplyItems",
+  GET  /api/mission-control                     every open item, every answered item not done whose answer is
+                                                not orphaned (any delivery state, pinned included), and the 20
+                                                newest of the rest (resolved, cancelled, orphaned answered); adds "historyTotal", "unreadReplyItems",
                                                 "answeredTotal", "acknowledgedUnresolvedTotal" (whole-store counts
                                                 of the lists the cut shortens: show "N of M"; the second counts
                                                 pinned answers too), and each item's

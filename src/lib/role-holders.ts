@@ -79,7 +79,7 @@ const quiet = async <T>(read: () => Promise<T>, fallback: T, what: string): Prom
 };
 
 /** The holder's names and liveness. A name or a liveness read that fails reads null: it never unseats the holder. */
-const describe = async (deps: IRoleHolderDeps, workspaceId: string, tabId: string): Promise<IRoleHolder> => {
+export const describeHolder = async (deps: IRoleHolderDeps, workspaceId: string, tabId: string): Promise<IRoleHolder> => {
   const [workspaceName, tabName, state] = await Promise.all([
     quiet(() => deps.workspaceName(workspaceId), null, `workspace name ${workspaceId}`),
     quiet(() => deps.tabName(workspaceId, tabId), null, `tab name ${workspaceId}/${tabId}`),
@@ -122,8 +122,22 @@ export const roleHolderTab = async (
 export const resolveRole = async (deps: IRoleHolderDeps, role: TRole, workspaceId?: string | null): Promise<TRoleResolution> => {
   const tab = await roleHolderTab(deps, role, workspaceId);
   if ('status' in tab) return tab;
-  return { role, status: 'held', holder: await describe(deps, tab.workspaceId, tab.tabId), source: ROLE_SOURCES[role] };
+  return { role, status: 'held', holder: await describeHolder(deps, tab.workspaceId, tab.tabId), source: ROLE_SOURCES[role] };
 };
+
+/** Liveness as a person reads it. */
+export const liveWords = (live: boolean | null): string => (live === true ? 'live' : live === false ? 'not live' : 'liveness unknown');
+
+/** The holder as `ws-…/tab-… (Workspace / Tab)`, names only when known. */
+export const holderAddressWords = (h: IRoleHolder): string => {
+  const names = [h.workspaceName, h.tabName].filter(Boolean).join(' / ');
+  return `${h.workspaceId}/${h.tabId}${names ? ` (${names})` : ''}`;
+};
+
+/** One `purplemux role show` line, exactly as the CLI prints it (a test pins the two equal). */
+export const roleShowLine = (r: TRoleResolution): string => (r.status === 'held'
+  ? `${r.role}: ${holderAddressWords(r.holder)}, ${liveWords(r.holder.live)} — source ${r.source}`
+  : `${r.role}: nobody (${r.reason}: ${r.detail}) — source ${r.source}`);
 
 // ─── the name trap (design §2): `--to-workspace WS` whose name holds a role word ───────────────────────────
 

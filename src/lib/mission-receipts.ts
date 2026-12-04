@@ -141,6 +141,16 @@ const AEDT_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney'
 export const receiptTime = (at: number, now: number): string =>
   (AEDT_DAY.format(at) === AEDT_DAY.format(now) ? aedtClock(at) : aedtTime(at));
 
+/**
+ * mc-receipts R8: an answer of a deleted workspace waits for a close, and no agent will act on it. It leaves the other
+ * sections and folds into one collapsed line: its state is `orphaned` (served, or the receiver reads the workspace gone),
+ * or `closed` with `closedAs` workspace-deleted while the list still holds it. An unknown token never folds.
+ */
+export const isDeletedWorkspaceAnswer = (receipt: Pick<IMissionAnswerReceipt, 'state'> & TReceiptStamps, now: number): boolean => {
+  const state = receiptStateAt(receipt, now);
+  return state === 'orphaned' || (state === 'closed' && receipt.closedAs === 'workspace-deleted');
+};
+
 /** Who read or acknowledged: a tab, the admin token, or (an ack before this epic) a tab not recorded. */
 export const tabText = (tab: IMissionReceiptTab | null): string => {
   if (tab === null) return 'a tab not recorded';
@@ -149,6 +159,69 @@ export const tabText = (tab: IMissionReceiptTab | null): string => {
 };
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+/** The folded line (R8): the counts come from the data, never fixed text. */
+export const deletedWorkspacesLine = (answers: number, workspaces: number): string =>
+  `${plural(answers, 'answer')} in ${plural(workspaces, 'deleted workspace')}: waiting for a close`;
+
+/**
+ * The folded line when the served total is known but the per-workspace totals are not (R8 review r2, L1: a server
+ * that serves `orphanedTotal` without a readable `orphanedByWorkspace`): the total, and no workspace count.
+ */
+export const deletedAnswersLine = (answers: number): string => `${plural(answers, 'answer')} in deleted workspaces: waiting for a close`;
+
+/** Code-unit order, as the server sorts `orphanedByWorkspace` and the phone's `compareTo` sorts (R8 review r1, F3). */
+export const compareCodeUnits = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
+
+/** One deleted workspace in the opened fold: its id (deleted, so no name), its count, and how many rows were served. */
+export interface IDeletedFoldGroup {
+  workspaceId: string;
+  count: number;
+  shown: number;
+  /** "<ws id>: <count> answers". */
+  heading: string;
+  /** "<shown> of <count> shown" when the snapshot served fewer rows than the count; else null. */
+  cut: string | null;
+}
+
+export interface IDeletedFold {
+  /** The folded line, or null when there is nothing to fold. */
+  line: string | null;
+  groups: IDeletedFoldGroup[];
+}
+
+/**
+ * The deleted-workspace fold (R8 review r1, F1): n and m come from the served totals (`orphanedTotal`,
+ * `orphanedByWorkspace`), never from the rows the slim snapshot happened to serve. A served row in a workspace the
+ * totals do not name still counts, and a workspace never counts fewer than the rows served for it, so the line never
+ * says less than the face shows. A server before R8 serves no `orphanedByWorkspace`: the served rows decide, as before.
+ * `servedWorkspaceIds` holds one workspace id per folded row the snapshot served.
+ */
+export const deletedWorkspacesFold = (
+  totals: { orphanedTotal?: number | null; orphanedByWorkspace?: ReadonlyArray<{ workspaceId: string; count: number }> | null },
+  servedWorkspaceIds: readonly string[],
+): IDeletedFold => {
+  const shown = new Map<string, number>();
+  for (const workspaceId of servedWorkspaceIds) shown.set(workspaceId, (shown.get(workspaceId) ?? 0) + 1);
+  const counts = new Map<string, number>(shown);
+  const served = Array.isArray(totals.orphanedByWorkspace) ? totals.orphanedByWorkspace : null;
+  for (const { workspaceId, count } of served ?? []) counts.set(workspaceId, Math.max(count, shown.get(workspaceId) ?? 0));
+  const summed = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  const total = typeof totals.orphanedTotal === 'number' ? totals.orphanedTotal : 0;
+  // R8 review r2, L1: a served total above the rows with no readable per-workspace totals. The rows are not the
+  // counts, so neither the line nor a heading states a count smaller than the truth: the line takes the total, and a
+  // heading says how many rows it shows.
+  const unknownCounts = served === null && total > summed;
+  const groups = [...counts].filter(([, count]) => count > 0).sort(([left], [right]) => compareCodeUnits(left, right))
+    .map(([workspaceId, count]) => {
+      const rows = shown.get(workspaceId) ?? 0;
+      const heading = unknownCounts ? `${workspaceId}: ${plural(rows, 'answer')} shown` : `${workspaceId}: ${plural(count, 'answer')}`;
+      return { workspaceId, count, shown: rows, heading, cut: rows < count ? `${rows} of ${count} shown` : null };
+    });
+  if (unknownCounts) return { line: deletedAnswersLine(total), groups };
+  const answers = served ? Math.max(total, summed) : summed;
+  return { line: answers > 0 && groups.length > 0 ? deletedWorkspacesLine(answers, groups.length) : null, groups };
+};
 
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
