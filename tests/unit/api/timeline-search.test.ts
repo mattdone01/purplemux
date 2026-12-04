@@ -39,6 +39,7 @@ interface ISearchBody {
   hits: ISearchHitBody[];
   total: number;
   truncated: boolean;
+  unreadable: number;
 }
 
 interface IFakeResponse {
@@ -287,6 +288,65 @@ describe('GET /api/timeline/search', () => {
     // the hit is attributed to Beta by cwd.
     expect(byKey.get(`grok:${WORKSPACE_B}`)?.sessionKey).toBe(`grok:global:${GROK_SESSION}`);
     expect(byKey.get('claude:global')?.sessionKey).toBe(`claude:global:${CLAUDE_GLOBAL_SESSION}`);
+  });
+
+  it('counts a transcript the agent side refuses as unreadable, never as a session with no hits (S5b2-2c)', async () => {
+    await writeWorkspaceClaudeSession(home, claudeConversation());
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-search-outside-'));
+    try {
+      const target = path.join(outside, 'real.jsonl');
+      await fs.writeFile(target, globalConversation().join('\n') + '\n');
+      const dir = path.join(home, '.claude', 'projects', '-home-me-notes');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.symlink(target, path.join(dir, `${CLAUDE_GLOBAL_SESSION}.jsonl`));
+
+      const body = await search({ q: 'chartreuse' });
+
+      expect(body.unreadable).toBe(1);
+      expect(body.hits.every((hit) => hit.workspaceId === WORKSPACE_A)).toBe(true);
+      expect(body.total).toBe(4);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('counts a codex session whose head the side refuses as unreadable in a workspace search, never as global (S5b2-2c r1 (3))', async () => {
+    const file = await writeCodexSession(home, codexConversation());
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const real = files.tail.bind(files);
+    // Only the head read (the first 8 KiB, timeline-search's readCodexSessionHead) is refused: the stat and the scan read.
+    const head = vi.spyOn(files, 'tail').mockImplementation(async (target, request) => {
+      if (target === file && request.offset === 0 && request.maxBytes === 8192) {
+        throw Object.assign(new Error('refused'), { code: 'EACCES' });
+      }
+      return real(target, request);
+    });
+    try {
+      const alpha = await search({ q: 'chartreuse', workspaceId: WORKSPACE_A, provider: 'codex' });
+      expect(head).toHaveBeenCalledWith(file, expect.objectContaining({ offset: 0, maxBytes: 8192 }));
+      expect(alpha.unreadable).toBe(1);
+      expect(alpha.hits).toEqual([]);
+      const global = await search({ q: 'chartreuse', workspaceId: 'global', provider: 'codex' });
+      expect(global.unreadable).toBe(1);
+      expect(global.hits).toEqual([]);
+    } finally {
+      head.mockRestore();
+    }
+    expect((await search({ q: 'chartreuse', workspaceId: WORKSPACE_A, provider: 'codex' })).unreadable).toBe(0);
+  });
+
+  it('reports no unreadable transcript when every one reads', async () => {
+    await writeWorkspaceClaudeSession(home, claudeConversation());
+    await writeCodexSession(home, codexConversation());
+    expect((await search({ q: 'chartreuse' })).unreadable).toBe(0);
+  });
+
+  it('fails the search when the agent side is down, rather than answer no hits (S5b2-2c)', async () => {
+    await writeCodexSession(home, codexConversation());
+    const { setAgentSide } = await import('@/lib/agent-side');
+    setAgentSide(null);
+    await expect(call({ q: 'chartreuse', provider: 'codex' })).rejects.toThrow();
   });
 
   it('scans only the requested workspace', async () => {

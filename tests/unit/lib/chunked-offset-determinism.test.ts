@@ -76,7 +76,10 @@ describe('chunked readers across a multi-byte character boundary', () => {
   let dir: string;
 
   beforeAll(async () => {
-    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-chunk-offsets-'));
+    // Under the claude transcript root: timeline-history reads through the agent side (S5b2-2c).
+    const root = path.join(os.homedir(), '.claude', 'projects');
+    await fs.mkdir(root, { recursive: true });
+    dir = await fs.mkdtemp(path.join(root, 'pmux-chunk-offsets-'));
   });
 
   afterAll(async () => {
