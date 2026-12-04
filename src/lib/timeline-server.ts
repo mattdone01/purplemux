@@ -2,9 +2,9 @@ import { recordOrchestrationLaunch } from '@/lib/orchestration-activity';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { IncomingMessage } from 'http';
 import { WebSocket } from 'ws';
-import { watch, type FSWatcher } from 'fs';
 import { existsSync } from 'fs';
 import { agentSide } from '@/lib/agent-side';
+import type { IAgentWatch } from '@/lib/agent-side/types';
 import { type ISessionWatcher } from '@/lib/providers/types';
 import { readTailEntries, parseIncremental, parseJsonlContent } from './session-parser';
 import { CodexParser, codexSessionIdFromJsonlPath, createCodexParser, parseCodexContent, readTailCodexEntries } from './session-parser-codex';
@@ -92,7 +92,7 @@ interface ITimelineConnection {
 }
 
 interface IFileWatcher {
-  watcher: FSWatcher | null;
+  watcher: IAgentWatch | null;
   jsonlPath: string;
   offset: number;
   pendingBuffer: Buffer;
@@ -432,19 +432,22 @@ const processFileChange = async (fw: IFileWatcher) => {
   }
 };
 
+// S5b2: the transcript watch goes through the agent side (a runner holds it in service-user mode). An event is
+// content-free; processFileChange reads the new bytes. A retry starts only while this watcher is still registered.
 const startFileWatch = (fw: IFileWatcher) => {
-  try {
-    fw.watcher = watch(fw.jsonlPath, () => {
+  const handle = agentSide().watch({ path: fw.jsonlPath, kind: 'file' }, {
+    onChange: () => {
       if (fw.debounceTimer) clearTimeout(fw.debounceTimer);
       fw.debounceTimer = setTimeout(() => processFileChange(fw), DEBOUNCE_MS);
-    });
-
-    fw.watcher.on('error', () => {
+    },
+    onLost: () => {
+      if (fw.watcher !== handle) return;
+      fw.watcher = null;
       if (fw.retryCount < MAX_WATCHER_RETRIES) {
         fw.retryCount++;
-        if (fw.watcher) fw.watcher.close();
-        fw.watcher = null;
-        setTimeout(() => startFileWatch(fw), 1000);
+        setTimeout(() => {
+          if (fileWatchers.get(fw.jsonlPath) === fw && fw.watcher === null) startFileWatch(fw);
+        }, 1000);
       } else {
         broadcastToWatcher(fw.jsonlPath, {
           type: 'timeline:error',
@@ -452,10 +455,14 @@ const startFileWatch = (fw: IFileWatcher) => {
           message: 'File watch failed (retries exceeded)',
         });
       }
-    });
-  } catch {
-    // File might not exist yet
-  }
+    },
+  });
+  fw.watcher = handle;
+  handle.ready.catch((err: NodeJS.ErrnoException) => {
+    if (fw.watcher === handle) fw.watcher = null;
+    // A missing file is the old quiet case; any other refusal (a path the side will not watch) is worth a line.
+    if (err?.code !== 'ENOENT') log.warn({ jsonlPath: fw.jsonlPath, code: err?.code, err: err?.message }, 'transcript watch refused');
+  });
 };
 
 const removeFileWatcher = (jsonlPath: string) => {
@@ -691,8 +698,8 @@ const watchForJsonlFile = (
   const jsonlFilename = `${sessionId}.jsonl`;
   const expectedJsonlPath = path.join(projectDir, jsonlFilename);
 
-  let dirWatcher: FSWatcher | null = null;
-  let parentWatcher: FSWatcher | null = null;
+  let dirWatcher: IAgentWatch | null = null;
+  let parentWatcher: IAgentWatch | null = null;
   let stopped = false;
 
   const stop = () => {
@@ -719,18 +726,20 @@ const watchForJsonlFile = (
     }
   };
 
+  // S5b2: both watches go through the agent side, each on one entry name, with content-free events. Each event, a
+  // lost watch and the end of arming re-check the file, so a file made while a watch arms is not missed.
+  const checkJsonl = () => {
+    if (!stopped && existsSync(expectedJsonlPath)) void onJsonlFound();
+  };
+
   const watchProjectDir = () => {
     if (stopped) return;
-    try {
-      dirWatcher = watch(projectDir, (_event, filename) => {
-        if (stopped) return;
-        if (filename === jsonlFilename && existsSync(expectedJsonlPath)) {
-          onJsonlFound();
-        }
-      });
-      dirWatcher.on('error', () => {});
-    } catch {
-    }
+    const handle = agentSide().watch({ path: projectDir, kind: 'dir', name: jsonlFilename }, {
+      onChange: checkJsonl,
+      onLost: checkJsonl,
+    });
+    dirWatcher = handle;
+    handle.ready.then(checkJsonl, () => {});
   };
 
   if (existsSync(expectedJsonlPath)) {
@@ -740,30 +749,27 @@ const watchForJsonlFile = (
 
   if (existsSync(projectDir)) {
     watchProjectDir();
-    // Re-check after watch setup: file may have been created between existsSync and watch()
-    if (!stopped && existsSync(expectedJsonlPath)) {
-      onJsonlFound();
-    }
   } else {
     const projectsDir = path.dirname(projectDir);
     const projectDirName = path.basename(projectDir);
+    const onProjectDir = () => {
+      if (stopped || parentWatcher === null || !existsSync(projectDir)) return;
+      parentWatcher.close();
+      parentWatcher = null;
+      if (existsSync(expectedJsonlPath)) {
+        onJsonlFound();
+      } else {
+        watchProjectDir();
+      }
+    };
     const watchProjectsDir = () => {
       if (stopped) return;
-      parentWatcher = watch(projectsDir, (_event, filename) => {
-        if (stopped) return;
-        if (filename === projectDirName && existsSync(projectDir)) {
-          if (parentWatcher) { parentWatcher.close(); parentWatcher = null; }
-          if (existsSync(expectedJsonlPath)) {
-            onJsonlFound();
-          } else {
-            watchProjectDir();
-            if (!stopped && existsSync(expectedJsonlPath)) {
-              onJsonlFound();
-            }
-          }
-        }
+      const handle = agentSide().watch({ path: projectsDir, kind: 'dir', name: projectDirName }, {
+        onChange: onProjectDir,
+        onLost: onProjectDir,
       });
-      parentWatcher.on('error', () => {});
+      parentWatcher = handle;
+      handle.ready.then(onProjectDir, () => {});
     };
     // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
     void agentSide().files.mkdir(projectsDir, { recursive: true }).then(watchProjectsDir).catch(() => {});

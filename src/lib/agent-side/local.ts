@@ -1,6 +1,7 @@
 import * as cp from 'child_process';
 import * as pty from 'node-pty';
 import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
+import { localSignal, localWatch } from '@/lib/agent-side/local-watch';
 import { childEnv } from '@/lib/child-env';
 import type {
   IAgentExecError,
@@ -121,4 +122,6 @@ export const LOCAL_AGENT_SIDE: IAgentSide = {
   process: processOf,
   pty: ptyOf,
   files: LOCAL_AGENT_FILES,
+  watch: localWatch,
+  signal: localSignal,
 };

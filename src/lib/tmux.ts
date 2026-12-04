@@ -520,12 +520,9 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
   if (!alive) return reap;
   if (panePid) {
-    try {
-      log.debug(`SIGTERM → process group ${panePid}: ${name}`);
-      process.kill(-panePid, 'SIGTERM');
-    } catch {
-      // process group already gone
-    }
+    // S5b2: the agent side sends the pane's group signal (a runner in service-user mode); a gone group rejects.
+    log.debug(`SIGTERM → process group ${panePid}: ${name}`);
+    await agentSide().signal({ pid: panePid, signal: 'SIGTERM', group: true }).catch(() => {});
   }
 
   try {
@@ -549,12 +546,8 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   // Still alive — escalate to SIGKILL
   log.warn(`session survived SIGTERM, escalating to SIGKILL: ${name}`);
   if (panePid) {
-    try {
-      log.debug(`SIGKILL → process group ${panePid}: ${name}`);
-      process.kill(-panePid, 'SIGKILL');
-    } catch {
-      // already gone
-    }
+    log.debug(`SIGKILL → process group ${panePid}: ${name}`);
+    await agentSide().signal({ pid: panePid, signal: 'SIGKILL', group: true }).catch(() => {});
   }
   try {
     await execFile(

@@ -1,10 +1,10 @@
 import fs from 'fs/promises';
 import { agentSide } from '@/lib/agent-side';
-import { watch, type FSWatcher } from 'fs';
 import path from 'path';
 import os from 'os';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
+import type { IAgentWatch } from '@/lib/agent-side/types';
 import type { ISessionInfo } from '@/types/timeline';
 import type { ISessionWatcher } from '@/lib/providers/types';
 import { getShellPath } from '@/lib/preflight';
@@ -228,7 +228,7 @@ export const watchSessionsDir = (
   onChange: (info: ISessionInfo) => void,
   options?: { skipInitial?: boolean },
 ): ISessionWatcher => {
-  const watchers = new Map<string, FSWatcher>();
+  const watchers = new Map<string, IAgentWatch>();
   let pidPollTimer: ReturnType<typeof setInterval> | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -275,20 +275,26 @@ export const watchSessionsDir = (
     }
 
     if (stopped) return;
-    let added = false;
+    // S5b2: each watch goes through the agent side. The map holds a handle from the call on, so a sync that overlaps
+    // this one does not arm the same dir twice. A refused or lost watch leaves the map; the next sync retries.
+    const arming: Promise<boolean>[] = [];
     for (const dir of dirs) {
       if (watchers.has(dir)) continue;
-      try {
-        const watcher = watch(dir, handleSessionDirChange);
-        watcher.on('error', () => {});
-        watchers.set(dir, watcher);
-        added = true;
-      } catch {
-        // dir does not exist yet; the next sync retries
-      }
+      const handle: IAgentWatch = agentSide().watch({ path: dir, kind: 'dir' }, {
+        onChange: handleSessionDirChange,
+        onLost: () => {
+          if (watchers.get(dir) === handle) watchers.delete(dir);
+        },
+      });
+      watchers.set(dir, handle);
+      arming.push(handle.ready.then(() => true, () => {
+        if (watchers.get(dir) === handle) watchers.delete(dir);
+        return false;
+      }));
     }
+    const added = (await Promise.all(arming)).some(Boolean);
 
-    if (added && !initial) handleSessionDirChange();
+    if (added && !initial && !stopped) handleSessionDirChange();
   };
 
   void syncWatchers(true);

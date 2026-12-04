@@ -163,10 +163,49 @@ export interface IAgentFiles {
   createConfined(file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void>;
 }
 
+/**
+ * A watch on one agent-side path (S5 Q2 ruling (a)). The server builds the path; a `dir` watch with `name` fires only
+ * for that entry. An event carries no content: the handler re-reads through the agent side.
+ */
+export interface IAgentWatchRequest {
+  path: string;
+  kind: 'file' | 'dir';
+  name?: string;
+}
+
+export interface IAgentWatchHandlers {
+  /** Something changed at the path. No argument: the event's content is never used. */
+  onChange: () => void;
+  /** An armed watch ended (an error, the path gone, a runner restart the server cannot re-arm). */
+  onLost?: () => void;
+}
+
+export interface IAgentWatch {
+  /** Settles when the watch is armed; rejects with the errno error (`code` ENOENT, EACCES, ...) when it cannot be. */
+  readonly ready: Promise<void>;
+  /** Ends the watch; no handler runs after it. */
+  close(): void;
+}
+
+/** The signals the server sends to agent processes: the tab reaper's and the pane group kill's. */
+export type TAgentSignal = 'SIGTERM' | 'SIGKILL' | 'SIGCONT';
+
+/**
+ * A signal to an agent process (S5b2): `group` sends it to the process group `pid` leads. As the purplemux user these
+ * kills get EPERM, so in service-user mode the runner sends them. Rejects with the errno error (ESRCH, EPERM).
+ */
+export interface IAgentSignalRequest {
+  pid: number;
+  signal: TAgentSignal;
+  group?: boolean;
+}
+
 export interface IAgentSide {
   readonly kind: 'local' | 'runner';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
   readonly files: IAgentFiles;
+  watch(request: IAgentWatchRequest, handlers: IAgentWatchHandlers): IAgentWatch;
+  signal(request: IAgentSignalRequest): Promise<void>;
 }

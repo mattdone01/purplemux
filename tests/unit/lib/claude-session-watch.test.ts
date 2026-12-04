@@ -1,0 +1,101 @@
+import fs from 'fs/promises';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import type { IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
+
+// S5b2: the Claude sessions-dir watches go through the agent side. A refused or lost watch leaves the map, and the
+// next sync (60 s) re-arms it; stop closes every handle.
+
+const { home, workspaceHome } = vi.hoisted(() => {
+  const base = `${process.env.TMPDIR ?? '/tmp'}/claude-session-watch-${process.pid}`;
+  return { home: `${base}/home`, workspaceHome: `${base}/ws-home` };
+});
+
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return { ...actual, default: { ...actual, homedir: () => home }, homedir: () => home };
+});
+vi.mock('@/lib/workspace-home', () => ({ listWorkspaceClaudeHomes: async () => [workspaceHome] }));
+vi.mock('@/lib/process-utils', () => ({
+  getChildPids: async () => [],
+  getProcessArgs: async () => null,
+  getProcessCwd: async () => null,
+  isProcessRunning: async () => false,
+}));
+
+const { watchSessionsDir } = await import('@/lib/providers/claude/session-detection');
+
+interface IArmed { request: IAgentWatchRequest; handlers: IAgentWatchHandlers; closed: boolean }
+
+const fakeSide = (refuse: (request: IAgentWatchRequest) => boolean = () => false) => {
+  const armed: IArmed[] = [];
+  setAgentSide({
+    ...LOCAL_AGENT_SIDE,
+    watch: (request, handlers) => {
+      const entry: IArmed = { request, handlers, closed: false };
+      armed.push(entry);
+      const ready = refuse(request) ? Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' })) : Promise.resolve();
+      return { ready, close: () => { entry.closed = true; } };
+    },
+  });
+  return armed;
+};
+
+const sessionsOf = (h: string) => path.join(h, h === home ? '.claude' : '', 'sessions');
+
+beforeEach(async () => {
+  await fs.mkdir(sessionsOf(home), { recursive: true });
+  await fs.mkdir(sessionsOf(workspaceHome), { recursive: true });
+  vi.useFakeTimers();
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  setAgentSide(null);
+  await fs.rm(path.dirname(home), { recursive: true, force: true });
+});
+
+describe('Claude watchSessionsDir on the agent side', () => {
+  it('arms one content-free dir watch per sessions dir, and a change re-detects', async () => {
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    expect(armed.map((a) => a.request)).toEqual([
+      { path: sessionsOf(home), kind: 'dir' },
+      { path: sessionsOf(workspaceHome), kind: 'dir' },
+    ]);
+    armed[1].handlers.onChange();
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ status: 'not-running' })));
+    watcher.stop();
+    expect(armed.every((a) => a.closed)).toBe(true);
+  });
+
+  it('a refused watch is re-armed at the next sync, which then re-detects', async () => {
+    let refuseWorkspace = true;
+    const armed = fakeSide((r) => refuseWorkspace && r.path === sessionsOf(workspaceHome));
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    refuseWorkspace = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(armed).toHaveLength(3));
+    expect(armed.map((a) => a.request.path)).toEqual([sessionsOf(home), sessionsOf(workspaceHome), sessionsOf(workspaceHome)]);
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled());
+    watcher.stop();
+  });
+
+  it('a lost watch is re-armed at the next sync; an armed one is not re-armed', async () => {
+    const armed = fakeSide();
+    const watcher = watchSessionsDir(4242, () => {}, { skipInitial: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    armed[0].handlers.onLost?.();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(armed).toHaveLength(3));
+    expect(armed.map((a) => a.request.path)).toEqual([sessionsOf(home), sessionsOf(workspaceHome), sessionsOf(home)]);
+    watcher.stop();
+  });
+});

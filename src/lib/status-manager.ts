@@ -19,6 +19,8 @@ import { deriveAgentCliState } from '@/lib/agent-state-transition';
 import { cwdToProjectPath } from '@/lib/session-list';
 import { formatTabTitle } from '@/lib/tab-title';
 import { createRateLimitsWatcher } from '@/lib/rate-limits-watcher';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentWatch } from '@/lib/agent-side/types';
 import { createClaudeUsagePoller } from '@/lib/claude-usage-poller';
 import { createLogger } from '@/lib/logger';
 import { capturePaneAtWidth } from '@/lib/capture-at-width';
@@ -106,7 +108,6 @@ import { reconcileCodexLaunchTimeout } from '@/lib/providers/codex/launch-lifecy
 import { getOrchestratorPresenceMonitor } from '@/lib/orchestrator-presence';
 import type { IOrchestratorPresenceFacts } from '@/types/coordination';
 import fs from 'fs/promises';
-import { watch, type FSWatcher } from 'fs';
 import { syncRemoteTranscript } from '@/lib/remote-transcript';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { OUTAGE_WINDOW_MS, ProviderOutageTracker, failureKeyId, type IFailureKey } from '@/lib/provider-outage';
@@ -468,7 +469,7 @@ export class StatusManager {
   private rateLimitsWatcher: ReturnType<typeof createRateLimitsWatcher> | null = null;
   private claudeUsagePoller: ReturnType<typeof createClaudeUsagePoller> | null = null;
   private lastRateLimits: IRateLimitsCache | null = null;
-  private jsonlWatchers = new Map<string, { watcher: FSWatcher; jsonlPath: string; debounceTimer: ReturnType<typeof setTimeout> | null }>();
+  private jsonlWatchers = new Map<string, { watcher: IAgentWatch; jsonlPath: string; debounceTimer: ReturnType<typeof setTimeout> | null }>();
   private compactStaleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private standups = new Map<string, IWorkspaceStandup>();
 
@@ -4929,28 +4930,32 @@ export class StatusManager {
     if (existing) this.stopJsonlWatch(tabId);
 
     log.debug('startJsonlWatch tabId=%s path=%s', tabId, jsonlPath);
-    try {
-      const watcher = watch(jsonlPath, () => {
+    // S5b2: the watch goes through the agent side, with content-free events. The entry holds the handle from the call
+    // on; a refused watch (the file may not exist yet) or a lost one leaves the map, so the next sync starts it again.
+    const isThis = () => this.jsonlWatchers.get(tabId)?.watcher === watcher;
+    const watcher: IAgentWatch = agentSide().watch({ path: jsonlPath, kind: 'file' }, {
+      onChange: () => {
         const w = this.jsonlWatchers.get(tabId);
-        if (!w || w.jsonlPath !== jsonlPath) return;
+        if (!w || w.watcher !== watcher) return;
         if (w.debounceTimer) clearTimeout(w.debounceTimer);
         w.debounceTimer = setTimeout(() => {
           this.onJsonlFileChange(tabId, jsonlPath).catch(() => {});
         }, JSONL_WATCH_DEBOUNCE_MS);
-      });
-      watcher.on('error', () => {
-        if (this.jsonlWatchers.get(tabId)?.jsonlPath === jsonlPath) {
-          this.stopJsonlWatch(tabId);
-        }
-      });
-      this.jsonlWatchers.set(tabId, { watcher, jsonlPath, debounceTimer: null });
+      },
+      onLost: () => {
+        if (isThis()) this.stopJsonlWatch(tabId);
+      },
+    });
+    this.jsonlWatchers.set(tabId, { watcher, jsonlPath, debounceTimer: null });
+    watcher.ready.then(() => {
+      if (!isThis()) return;
       const entry = this.tabs.get(tabId);
       if (entry?.agentProviderId === CODEX_PROVIDER_ID || entry?.panelType === 'codex-cli') {
         this.cacheCodexRateLimits(jsonlPath).catch(() => {});
       }
-    } catch {
-      // file may not exist yet
-    }
+    }, () => {
+      if (isThis()) this.stopJsonlWatch(tabId);
+    });
   }
 
   private stopJsonlWatch(tabId: string): void {

@@ -1,6 +1,7 @@
-import fs from 'fs';
 import fsPromises from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentWatch } from '@/lib/agent-side/types';
 import { createLogger } from '@/lib/logger';
 import { RATE_LIMITS_FILE } from '@/lib/statusline-script';
 import type { IRateLimitsCache } from '@/types/status';
@@ -12,8 +13,9 @@ const DEBOUNCE_MS = 500;
 export type TRateLimitsCallback = (data: IRateLimitsCache) => void;
 
 export const createRateLimitsWatcher = (onChange: TRateLimitsCallback) => {
-  let watcher: fs.FSWatcher | null = null;
+  let watcher: IAgentWatch | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let lastTs = 0;
   const watchDir = path.dirname(RATE_LIMITS_FILE);
   const watchFilename = path.basename(RATE_LIMITS_FILE);
@@ -31,28 +33,38 @@ export const createRateLimitsWatcher = (onChange: TRateLimitsCallback) => {
     }
   };
 
+  const retry = (why: string) => {
+    log.debug(`${watchDir} ${why}, retrying...`);
+    stop();
+    retryTimer = setTimeout(start, 5_000);
+  };
+
+  // S5b2: the watch goes through the agent side (a runner holds it in service-user mode). An event is content-free;
+  // the handler re-reads the file.
   const start = () => {
+    retryTimer = null;
     readAndNotify();
 
-    try {
-      watcher = fs.watch(watchDir, (_eventType, filename) => {
-        if (filename !== watchFilename) return;
+    const handle = agentSide().watch({ path: watchDir, kind: 'dir', name: watchFilename }, {
+      onChange: () => {
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(readAndNotify, DEBOUNCE_MS);
-      });
-
-      watcher.on('error', () => {
-        log.debug(`${watchDir} watch error, retrying...`);
-        stop();
-        setTimeout(start, 5_000);
-      });
-    } catch {
-      log.debug(`${watchDir} not available yet, retrying...`);
-      setTimeout(start, 5_000);
-    }
+      },
+      onLost: () => {
+        if (watcher === handle) retry('watch error');
+      },
+    });
+    watcher = handle;
+    handle.ready.catch(() => {
+      if (watcher === handle) retry('not available yet');
+    });
   };
 
   const stop = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;

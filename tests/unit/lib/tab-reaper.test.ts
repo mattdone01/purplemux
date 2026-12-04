@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultReaperDeps, environHasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, type ITabReaperDeps } from '@/lib/tab-reaper';
 import { getDescendantPids, getTmuxServerPid, killSession } from '@/lib/tmux';
 import { auditFile } from '@/lib/coordination-audit';
+import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import type { IAgentSignalRequest } from '@/lib/agent-side/types';
 
 const realDeps = () => defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid });
 // In these tests the "pane" is a child of the test process, which plays the
@@ -11,6 +13,17 @@ const realDeps = () => defaultReaperDeps({ descendants: getDescendantPids, tmuxS
 const paneDeps = (): ITabReaperDeps => ({ ...realDeps(), serverDescendants: async () => [] });
 
 const env = (...entries: string[]) => Buffer.from(entries.join('\0') + '\0');
+
+describe('the default reaper deps (S5b2)', () => {
+  afterEach(() => setAgentSide(null));
+
+  it('send each signal through the agent side, to the pid alone', async () => {
+    const sent: IAgentSignalRequest[] = [];
+    setAgentSide({ ...LOCAL_AGENT_SIDE, signal: async (request) => { sent.push(request); } });
+    await realDeps().kill(4242, 'SIGCONT');
+    expect(sent).toEqual([{ pid: 4242, signal: 'SIGCONT' }]);
+  });
+});
 
 describe('environHasTabId', () => {
   it('matches the exact entry only', () => {
@@ -82,6 +95,20 @@ describe('reapTabProcesses (fake /proc)', () => {
     expect(result.survivors).toEqual([]);
     expect(signals).toContain('SIGKILL:21');
     expect(signals.some((s) => /:(1|10|30|40)$/.test(s))).toBe(false);
+  });
+
+  it('S5b2: an agent-side kill that rejects (a gone or refused process) is caught, and the reap goes on', async () => {
+    const { deps, signals } = fake({
+      procs: { 20: { environ: ['PMUX_TAB_ID=tab-t'] }, 21: { environ: ['PMUX_TAB_ID=tab-t'] } },
+    });
+    const kill = deps.kill;
+    deps.kill = async (pid, sig) => {
+      if (pid === 20) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      await kill(pid, sig);
+    };
+    const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+    expect(signals).toContain('SIGTERM:21');
+    expect(result.killed.map((p) => p.pid)).toContain(21);
   });
 
   it('keepProcesses signals only the pane group and skips the marker scan', async () => {

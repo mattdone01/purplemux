@@ -197,6 +197,49 @@ describe('status manager automated prompt call paths', () => {
     }
   });
 
+  it('S5b2: the transcript watch is an agent-side file watch; a lost or refused watch leaves the map', async () => {
+    const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+    const sessions = path.join(os.homedir(), '.codex', 'sessions');
+    await fs.mkdir(sessions, { recursive: true });
+    const dir = await fs.mkdtemp(path.join(sessions, 'purplemux-status-agent-watch-'));
+    const [firstPath, secondPath] = [path.join(dir, 'first.jsonl'), path.join(dir, 'second.jsonl')];
+    await Promise.all([fs.writeFile(firstPath, ''), fs.writeFile(secondPath, '')]);
+    const armed: { request: unknown; onLost?: () => void; closed: boolean }[] = [];
+    let refuse = false;
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      watch: (request, handlers) => {
+        const entryOf = { request, onLost: handlers.onLost, closed: false };
+        armed.push(entryOf);
+        const ready = refuse ? Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' })) : Promise.resolve();
+        return { ready, close: () => { entryOf.closed = true; } };
+      },
+    });
+    await import('@/lib/providers');
+    const { StatusManager } = await import('@/lib/status-manager');
+    const manager = new StatusManager(undefined, codexRateLimits.cacheFromJsonl, layoutStore.updateTabAgentState, ...memoryLedgerTables());
+    manager.registerTab('worker', { ...entry('worker'), cliState: 'busy' });
+    const watchers = (manager as unknown as { jsonlWatchers: Map<string, { jsonlPath: string }> }).jsonlWatchers;
+    try {
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { sessionId: 'session-a', jsonlPath: firstPath });
+      expect(armed[0].request).toEqual({ path: firstPath, kind: 'file' });
+      await vi.waitFor(() => expect(codexRateLimits.cacheFromJsonl).toHaveBeenCalledWith(firstPath));
+      armed[0].onLost?.();
+      expect(armed[0].closed).toBe(true);
+      expect(watchers.has('worker')).toBe(false);
+
+      refuse = true;
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: secondPath });
+      expect(armed[1].request).toEqual({ path: secondPath, kind: 'file' });
+      await vi.waitFor(() => expect(watchers.has('worker')).toBe(false));
+      expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(secondPath);
+    } finally {
+      manager.shutdown();
+      setAgentSide(null);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('serializes overlapping liveness outcomes and retains both nudge records', async () => {
     const releaseFirst = deferred<void>();
     const paste = vi.fn(async (_session: string, message: string) => {
