@@ -14,6 +14,7 @@ import {
   MAX_STREAMS,
   ProtocolError,
   SIGNAL_ANSWER_MS,
+  runnerCodeOf,
   type IWireError,
   type TRunnerMessage,
 } from '@/lib/agent-side/protocol';
@@ -603,6 +604,7 @@ export class RunnerConnection {
 const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: string | Buffer }): IAgentExecError =>
   Object.assign(new Error(wire.message), {
     ...(wire.code === undefined ? {} : { code: wire.code }),
+    ...runnerCodeOf(wire),
     signal: wire.signal ?? null,
     killed: wire.killed ?? false,
     ...output,
@@ -610,7 +612,7 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
 
 /** A file call's error as fs throws it: the message and the `code` a caller compares (ENOENT, EEXIST, ...). */
 const fileErrorOf = (wire: IWireError): Error =>
-  Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code });
+  Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code }, runnerCodeOf(wire));
 
 /** A tail through the runner has no wire call yet: it rejects, and the caller reads the transcript as unreadable. */
 const tailNotYet = (): Promise<never> =>
