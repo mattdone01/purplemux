@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { setAgentSide } from '@/lib/agent-side';
+import { agentSide, setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentFiles } from '@/lib/agent-side/types';
 import { serverStateDir } from '@/lib/homes';
@@ -229,6 +229,16 @@ describe('absent, unreadable, refused (S5d: unreadable is never absent)', () => 
     execFileSync('mkfifo', [fifo]);
     const err = await pulseFs.tail(fifo, 10).catch((e: unknown) => e);
     expect(err).toMatchObject({ name: 'PulseReadError', code: 'refused: not-a-file', message: `${fifo} cannot be read (refused: not-a-file)` });
+  });
+
+  it('a refusal that a runner sent names its reason too (it carries only its code and message)', async () => {
+    const file = path.join(root, 'gate.log');
+    fs.writeFileSync(file, 'x');
+    const sent = Object.assign(new Error('path refused: not-a-file'), { code: 'path-outside-root' });
+    const before = agentSide();
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, tail: async () => { throw sent; } } });
+    const err = await pulseFs.tail(file, 10).catch((e: unknown) => e).finally(() => setAgentSide(before));
+    expect(err).toMatchObject({ name: 'PulseReadError', code: 'refused: not-a-file', message: `${file} cannot be read (refused: not-a-file)` });
   });
 
   it('a link in the last part is followed, as before; a link into the server\'s state is refused', async () => {

@@ -2,7 +2,7 @@ import { readFileSync } from 'fs';
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES, type IAgentStat } from '@/lib/agent-side/types';
-import { isPathConfinementError } from '@/lib/confine';
+import { confinementReason, isPathConfinementError } from '@/lib/confine';
 import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
 import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 
@@ -80,7 +80,8 @@ export class PulseReadError extends Error {
 
   constructor(readonly target: string, cause: unknown) {
     // A refusal names its reason (a link out of the rule, a FIFO in place of a file), not the one code all refusals share.
-    const code = isPathConfinementError(cause) ? `refused: ${cause.reason}` : failureCode(cause);
+    // Over the runner a refusal carries its reason only in its message (confinementReason).
+    const code = isPathConfinementError(cause) ? `refused: ${confinementReason(cause) ?? 'outside its rule'}` : failureCode(cause);
     super(`${target} cannot be read (${code})`, { cause });
     this.name = 'PulseReadError';
     this.code = code;
