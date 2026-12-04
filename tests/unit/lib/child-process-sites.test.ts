@@ -59,6 +59,7 @@ const scanSources = (visit: (sf: ts.SourceFile) => IFound[]): IFound[] =>
     file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)));
 
 const CREDENTIAL_NAMES = new Set<string>(CREDENTIAL_ENV_NAMES);
+const ASSIGN_OPS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 const isProcessEnv = (node: ts.Node, sf: ts.SourceFile, aliases: ReadonlySet<string>): boolean =>
   node.getText(sf) === 'process.env' || (ts.isIdentifier(node) && aliases.has(node.text));
 
@@ -76,7 +77,7 @@ const envWrites = (sf: ts.SourceFile): IFound[] => {
   };
   findAliases(sf);
   const walk = (node: ts.Node) => {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    if (ts.isBinaryExpression(node) && ASSIGN_OPS.has(node.operatorToken.kind)) {
       const left = node.left;
       if (left.getText(sf) === 'process.env') found.push(at(node, sf));
       else if (ts.isPropertyAccessExpression(left) && isProcessEnv(left.expression, sf, aliases)) {
@@ -124,7 +125,8 @@ describe('every child process goes through the helper (src/lib/child-process.ts)
       const spawns = new Set<string>();
       let loads = false;
       const collect = (node: ts.Node) => {
-        if (specifierOf(node) === 'node-pty') {
+        const spec = specifierOf(node);
+        if (spec === 'node-pty' || spec?.startsWith('node-pty/')) {
           loads = true;
           const clause = ts.isImportDeclaration(node) ? node.importClause : undefined;
           if (clause?.name) namespaces.add(clause.name.text);
@@ -178,6 +180,7 @@ describe('every child process goes through the helper (src/lib/child-process.ts)
     expect(found('Object.defineProperties(process.env, {});')).toHaveLength(1);
     expect(found("Reflect.set(process.env, 'A', s);")).toHaveLength(1);
     expect(found('process.env = { ...process.env, A: s };')).toHaveLength(1);
+    expect(found('process.env.NEXTAUTH_SECRET ??= s; process.env.PMUX_TOKEN ||= s; process.env.AUTH_PASSWORD &&= s;')).toHaveLength(3);
     expect(found('const env = process.env; env.A = s;')).toHaveLength(1);
     expect(found("process.env.PORT = '1'; delete process.env.PMUX_TOKEN; const a = process.env[name];")).toEqual([]);
   });

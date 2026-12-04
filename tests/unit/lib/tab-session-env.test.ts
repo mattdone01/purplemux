@@ -97,13 +97,14 @@ describe('a tab created after this change carries its identity', () => {
   it.each([
     ['is not there: the file it wrote is removed', false, []],
     ['started anyway (a lost answer): the file stays for the pane\'s loader', true, ['one']],
-  ])('a failed tmux create whose session %s (S2 r1 F5)', async (_name, sessionThere, files) => {
+    ['already existed (duplicate session): no pane of this call reads the file, so it is removed', true, [], 'duplicate session: pt-x'],
+  ])('a failed tmux create whose session %s (S2 r1 F5)', async (_name, sessionThere, files, stderr = '') => {
     const { createSession } = await import('@/lib/tmux');
     const cp = await import('child_process');
     const spy = vi.spyOn(cp, 'execFile').mockImplementation(((...args: unknown[]) => {
       const argv = args[1] as string[];
       const cb = args.at(-1) as (err: Error | null, out?: unknown) => void;
-      if (argv.includes('new-session')) cb(new Error('invented tmux failure'));
+      if (argv.includes('new-session')) cb(Object.assign(new Error('invented tmux failure'), { stderr }));
       else if (argv.includes('has-session')) cb(sessionThere ? null : new Error('invented: no session'), { stdout: '', stderr: '' });
       else cb(null, { stdout: '', stderr: '' });
     }) as unknown as typeof cp.execFile);

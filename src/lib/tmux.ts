@@ -379,8 +379,10 @@ export const createSession = async (
     );
   } catch (err) {
     // The call can fail after the pane started (a timeout, a lost answer): then the pane's loader reads and removes
-    // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5).
-    if (envFile && !(await localSessionExists(name))) await fs.rm(envFile, { force: true }).catch(() => {});
+    // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5). A name that already existed
+    // (tmux: "duplicate session") started no pane of this call, so its file goes too (S2 r2).
+    const duplicate = /duplicate session/.test(String((err as { stderr?: unknown }).stderr ?? (err as Error).message ?? ''));
+    if (envFile && (duplicate || !(await localSessionExists(name)))) await fs.rm(envFile, { force: true }).catch(() => {});
     throw err;
   }
   await applyConfig();
