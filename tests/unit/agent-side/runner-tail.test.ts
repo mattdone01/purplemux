@@ -12,6 +12,9 @@ import {
   MAX_PROCESS_TAILS, MAX_TAILS, ProtocolError, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
+// The unit's pool, so the tail and write budgets are the table's, not scaled to this test process's pool.
+import { RUNNER_POOL_ENV, RUNNER_THREAD_BUDGETS } from '@/lib/agent-side/runner-budgets';
+import { FsLanes } from '@/lib/agent-side/runner-fs-lanes';
 import { MAX_VERSION_REFUSED_PIDS, startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import { assertTailRequest, isPinNumber, tailRequestError } from '@/lib/agent-side/tail-grammar';
@@ -431,9 +434,11 @@ describe.skipIf(process.platform !== 'linux')('the runner reads a tail on its ow
     };
     const tailBudget = { held: 0 };
     const logs: TLogLine[] = [];
+    // The process's lanes, shared by its sessions; the mount bound is lifted to the tails row: this test is of the row.
+    const lanes = new FsLanes({ budgets: RUNNER_THREAD_BUDGETS, laneMax: MAX_PROCESS_TAILS, stuckMs: 600_000 });
     const session = async () => {
       const pair = await socketPair();
-      const done = runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side, tailBudget });
+      const done = runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side, tailBudget, lanes });
       return { pair, done };
     };
     const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
@@ -525,7 +530,7 @@ const runnerFiles = async (home?: string): Promise<IAgentFiles> => {
   const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 70_000 + serverSeq, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
   await server.listening;
   cleanups.push(() => server.close());
-  const handle = startRunner({ socketPath, log: () => {}, side: LOCAL_AGENT_SIDE, retryMs: 20, ...(home === undefined ? {} : { home }) });
+  const handle = startRunner({ socketPath, log: () => {}, side: LOCAL_AGENT_SIDE, retryMs: 20, env: RUNNER_POOL_ENV, ...(home === undefined ? {} : { home }) });
   cleanups.push(() => handle.stop());
   const until = Date.now() + 5_000;
   while (server.side.live === null) {
@@ -613,7 +618,9 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     await server.listening;
     cleanups.push(() => server.close());
     const runnerLogs: TLogLine[] = [];
-    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20 });
+    // The mount bound is lifted to the tails row: this test is of the row across sessions.
+    const lanes = new FsLanes({ budgets: RUNNER_THREAD_BUDGETS, laneMax: MAX_PROCESS_TAILS, stuckMs: 600_000 });
+    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20, env: RUNNER_POOL_ENV, lanes });
     cleanups.push(() => handle.stop());
     const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
     const file = path.join(root, 'h.jsonl');

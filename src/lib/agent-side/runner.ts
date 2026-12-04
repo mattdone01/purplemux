@@ -17,7 +17,6 @@ import {
   MAX_IN_FLIGHT,
   MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
-  MAX_PROCESS_TAILS,
   MAX_TAILS,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -34,6 +33,8 @@ import { runFileCall } from '@/lib/agent-side/file-wire';
 import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
+import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/runner-budgets';
+import { FsLanes, lanedSide } from '@/lib/agent-side/runner-fs-lanes';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 import { realOrSelf } from '@/lib/homes';
 
@@ -64,6 +65,13 @@ export interface IRunnerSessionOptions {
    * F4, as #164 r1 L1). startRunner gives every session the same one; a session with none counts alone.
    */
   tailBudget?: IRunnerTailBudget;
+  /**
+   * The mount lanes of this process (runner-fs-lanes.ts): a file call or a tail on a mount that hangs holds a pool
+   * thread after its session ends, so startRunner gives every session the same one. A session with none has its own.
+   */
+  lanes?: FsLanes;
+  /** The most tails in flight in this process: the tails row of runner-budgets.ts, scaled to the pool it started with. */
+  tailLimit?: number;
   /**
    * This runner's own home (default `os.homedir()`: the runner runs as the agents' user): the only `linkHome` a tail
    * rule may name (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read
@@ -122,7 +130,11 @@ const bytesOf = (value: string | Buffer | undefined): Buffer =>
  */
 export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOptions): Promise<void> =>
   new Promise((resolve) => {
-    const side = options.side ?? LOCAL_AGENT_SIDE;
+    // Every call that runs on the threadpool goes through the mount lanes; exec, processes, terminals and signals do not.
+    const lanes = options.lanes ?? new FsLanes({ budgets: RUNNER_THREAD_BUDGETS, log: options.log });
+    const tailLimit = options.tailLimit ?? RUNNER_THREAD_BUDGETS.tails;
+    const rawSide = options.side ?? LOCAL_AGENT_SIDE;
+    const side = lanedSide(rawSide, lanes);
     const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
     const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
     const reader = new FrameReader();
@@ -178,7 +190,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         encoding: request.encoding,
       };
       // This process's own side runs the bounded exec (a group kill); a side given by a test is answered for.
-      const run = options.side ? side.exec(exec) : execBounded(exec, killGraceMs);
+      const run = options.side ? rawSide.exec(exec) : execBounded(exec, killGraceMs);
       try {
         const { stdout, stderr } = await answerBy(run, request.timeoutMs + killGraceMs + ANSWER_SLACK_MS);
         sendOutput(request.id, 1, bytesOf(stdout));
@@ -261,7 +273,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 
     /** The tails this session reads now (S5c-4): the server sends at most MAX_TAILS; one more breaks the protocol. */
     const tails = new Set<number>();
-    /** The tails this process reads now, in every session: past MAX_PROCESS_TAILS, a tail is refused, never the connection. */
+    /** The tails this process reads now, in every session: past `tailLimit`, a tail is refused, never the connection. */
     const tailBudget = options.tailBudget ?? { held: 0 };
     /** The real path of this runner's home: the one `linkHome` it reads with. */
     const ownHome = realOrSelf(options.home ?? os.homedir());
@@ -274,9 +286,9 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         send({ t: 'res', id: request.id, ok: false, err: { message: 'the rule\'s linkHome is not this runner\'s home', code: 'EINVAL' } });
         return;
       }
-      if (tailBudget.held >= MAX_PROCESS_TAILS) {
-        options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: MAX_PROCESS_TAILS });
-        const message = `the runner reads ${MAX_PROCESS_TAILS} tails now`;
+      if (tailBudget.held >= tailLimit) {
+        options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: tailLimit });
+        const message = `the runner reads ${tailLimit} tails now`;
         send({ t: 'res', id: request.id, ok: false, err: { message, code: AGENT_TAIL_BUDGET_FULL } });
         return;
       }
@@ -354,12 +366,20 @@ export interface IRunnerOptions extends IRunnerSessionOptions {
   socketPath: string;
   /** The wait before the next dial after a connection ends or a dial fails. */
   retryMs?: number;
+  /** The environment the process started with: its UV_THREADPOOL_SIZE sizes the thread budgets. Default process.env. */
+  env?: TRunnerStartEnv;
 }
 
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const uploadBudget: IRunnerUploadBudget = { held: 0 };
   const tailBudget: IRunnerTailBudget = { held: 0 };
+  // The pool is the one the process started with (under tsx it is up before this runs): a small one scales every row
+  // down, so a class refuses sooner and the pool is never all held.
+  const threads = runnerThreads(options.env ?? process.env);
+  if (threads.small) options.log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
+  const lanes = options.lanes ?? new FsLanes({ budgets: threads.budgets, log: options.log });
+  const tailLimit = options.tailLimit ?? threads.budgets.tails;
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;
@@ -371,7 +391,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget }).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {

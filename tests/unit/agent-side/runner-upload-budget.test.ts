@@ -7,6 +7,8 @@ import {
   AGENT_UPLOAD_BUDGET_FULL, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_FILE_BYTES, MAX_IN_FLIGHT, MAX_UPLOAD_BYTES_IN_FLIGHT, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
+// The unit's pool, so the tail and write budgets are the table's, not scaled to this test process's pool.
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import type { IAgentSide } from '@/lib/agent-side/types';
@@ -389,7 +391,7 @@ describe.skipIf(process.platform !== 'linux')('through a real runner', () => {
     await server.listening;
     cleanups.push(() => server.close());
     const runnerLogs: string[] = [];
-    const handle = startRunner({ socketPath, log: (event) => runnerLogs.push(event), side, retryMs: 20 });
+    const handle = startRunner({ socketPath, log: (event) => runnerLogs.push(event), side, retryMs: 20, env: RUNNER_POOL_ENV });
     cleanups.push(() => handle.stop());
     await waitFor(() => server.side.live !== null);
     const live = server.side.live;
@@ -420,7 +422,7 @@ describe.skipIf(process.platform !== 'linux')('the runner counts write bytes for
     await server.listening;
     cleanups.push(() => server.close());
     const runnerLogs: Array<[string, Record<string, unknown>]> = [];
-    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20 });
+    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20, env: RUNNER_POOL_ENV });
     cleanups.push(() => handle.stop());
     await waitFor(() => server.side.live !== null);
     const first = server.side.live!;

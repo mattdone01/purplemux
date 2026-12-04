@@ -1,0 +1,93 @@
+import { MAX_PROCESS_TAILS } from '@/lib/agent-side/protocol';
+
+// The runner's thread budgets: the one table of how many threadpool threads each class of call may hold at one time
+// (later_runner_hung_fs and later_runner_proc, lead ruling D2). Node's async fs runs on libuv's threadpool, and a call on
+// a mount that hangs holds its thread in the kernel until the mount answers, whatever the server gave up on. So each
+// class has its own row, and the pool is larger than their sum: a class that is full refuses its own calls and never
+// takes another class's threads.
+//
+// The pool's size comes from the environment the runner starts with. Under tsx (how the unit runs runner.ts) the pool
+// is up before runner.ts's first import, so a value set in code is never read: the unit sets UV_THREADPOOL_SIZE, and so
+// does every other start of a runner (tests/unit/agent-side/runner-starts.test.ts lists them).
+
+/** The pool the unit gives the runner (`Environment=UV_THREADPOOL_SIZE=128`; runner-unit.test.ts pins the line). */
+export const RUNNER_THREADPOOL_SIZE = 128;
+
+/** The environment key that gives a runner its pool: the unit's line, and every other start of a runner passes it. */
+export const RUNNER_POOL_ENV: Readonly<Record<'UV_THREADPOOL_SIZE', string>> = Object.freeze({ UV_THREADPOOL_SIZE: String(RUNNER_THREADPOOL_SIZE) });
+
+/** Threads no class may take: what the runner's own pool work (dns, crypto, zlib) keeps. */
+export const RUNNER_POOL_HEADROOM = 2;
+
+/** The rows: the most calls of each class in flight in the runner process, in all its sessions. */
+export const RUNNER_THREAD_BUDGETS = {
+  /** File calls (IAgentFiles but tail), in all mounts: runner-fs-lanes.ts. */
+  files: 32,
+  /** Tails: the tail budget (MAX_PROCESS_TAILS). */
+  tails: MAX_PROCESS_TAILS,
+} as const;
+
+export type TRunnerThreadClass = keyof typeof RUNNER_THREAD_BUDGETS;
+export type TRunnerThreadBudgets = Record<TRunnerThreadClass, number>;
+
+/**
+ * The most calls of one class in flight on one mount (runner-fs-lanes.ts). It is a bound inside a row, not a row: a
+ * mount that hangs holds at most this many threads of each class that goes through the lanes.
+ */
+export const RUNNER_MOUNT_LANE_MAX = 4;
+
+/** The pool size the rows need: their sum and the headroom. */
+export const runnerPoolNeed = (budgets: TRunnerThreadBudgets = RUNNER_THREAD_BUDGETS): number =>
+  Object.values(budgets).reduce((sum, row) => sum + row, 0) + RUNNER_POOL_HEADROOM;
+
+/** libuv's own bounds on UV_THREADPOOL_SIZE. */
+const POOL_DEFAULT = 4;
+const POOL_MAX = 1024;
+
+/** The environment a runner starts with: only UV_THREADPOOL_SIZE is read. */
+export type TRunnerStartEnv = Readonly<Record<string, string | undefined>>;
+
+/**
+ * The size of the pool this process started with, as libuv reads UV_THREADPOOL_SIZE (measured by rcpt-R0 on mdserver1,
+ * 4 Dec, with equal pbkdf2 jobs): unset, 4; else n = atoi(value) (leading space, a sign, digits; no digits is 0); 0 gives
+ * 1; libuv keeps n in an unsigned int, so a negative wraps, and anything over 1024 is 1024.
+ */
+export const startedPoolSize = (env: TRunnerStartEnv): number => {
+  const raw = env.UV_THREADPOOL_SIZE;
+  if (raw === undefined) return POOL_DEFAULT;
+  const digits = /^\s*([+-]?\d+)/.exec(raw);
+  const n = digits ? Number.parseInt(digits[1], 10) : 0;
+  if (n === 0) return 1;
+  return n < 0 || n > POOL_MAX ? POOL_MAX : n;
+};
+
+/**
+ * The rows for a pool of `size`: the table when it holds their sum and the headroom; else each row scaled down in
+ * proportion to what is left past the headroom, rounded down, and at least 1, so a small pool refuses sooner and is
+ * never emptied by one class.
+ */
+export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => {
+  const need = runnerPoolNeed();
+  if (size >= need) return { ...RUNNER_THREAD_BUDGETS };
+  const room = Math.max(0, size - RUNNER_POOL_HEADROOM);
+  const sum = need - RUNNER_POOL_HEADROOM;
+  const scaled = {} as TRunnerThreadBudgets;
+  for (const [name, row] of Object.entries(RUNNER_THREAD_BUDGETS) as Array<[TRunnerThreadClass, number]>) {
+    scaled[name] = Math.max(1, Math.floor((row * room) / sum));
+  }
+  return scaled;
+};
+
+/** What a runner process starts with: its pool, its rows, and whether the pool is under what the rows need. */
+export interface IRunnerThreads {
+  size: number;
+  need: number;
+  budgets: TRunnerThreadBudgets;
+  small: boolean;
+}
+
+export const runnerThreads = (env: TRunnerStartEnv): IRunnerThreads => {
+  const size = startedPoolSize(env);
+  const need = runnerPoolNeed();
+  return { size, need, budgets: runnerThreadBudgets(size), small: size < need };
+};
