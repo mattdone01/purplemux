@@ -76,13 +76,22 @@ export interface IAgentSideBootWait {
    */
   writeSync?: (line: string) => void;
   exit?: (code: number) => void;
+  /** Where a stop comes from during the wait (SIGTERM, SIGINT): the process. */
+  signals?: Pick<NodeJS.EventEmitter, 'on' | 'removeListener'>;
 }
 
-type TFirstLive = { ready: true } | { ready: false; reason: string };
+type TFirstLive = { ready: true } | { ready: false; reason: string } | { stopped: string };
 
-/** The first of: a runner's hello, the listen failing, or `waitMs` with neither. */
-const firstLive = (server: IRunnerServer, waitMs: number): Promise<TFirstLive> => {
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'] as const;
+
+/** The first of: a runner's hello, the listen failing, a stop signal, or `waitMs` with none of them. */
+const firstLive = (server: IRunnerServer, waitMs: number, signals: Pick<NodeJS.EventEmitter, 'on' | 'removeListener'>): Promise<TFirstLive> => {
   let timer: NodeJS.Timeout | undefined;
+  let onStop: (signal: string) => void = () => {};
+  const stopped = new Promise<TFirstLive>((resolve) => {
+    onStop = (signal) => resolve({ stopped: signal });
+  });
+  for (const signal of STOP_SIGNALS) signals.on(signal, onStop);
   const timeout = new Promise<TFirstLive>((resolve) => {
     timer = setTimeout(() => resolve({ ready: false, reason: `no runner hello within ${waitMs} ms` }), waitMs);
   });
@@ -91,14 +100,19 @@ const firstLive = (server: IRunnerServer, waitMs: number): Promise<TFirstLive> =
     (error: NodeJS.ErrnoException) => ({ ready: false as const, reason: `listen ${error.code ?? error.message}` }),
   );
   const live = server.side.whenLive().then((): TFirstLive => ({ ready: true }));
-  return Promise.race([live, failedListen, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([live, failedListen, stopped, timeout]).finally(() => {
+    clearTimeout(timer);
+    for (const signal of STOP_SIGNALS) signals.removeListener(signal, onStop);
+  });
 };
 
 /**
  * Service-user mode: the boot goes on only once a runner is live (S5f consult ruling, option A), so no boot step reads
  * a refused call as "no sessions" or keeps a fallback for the process's life. No usable gate refuses at once, a failed
  * listen refuses with its code, and no hello within `waitMs` refuses then. A refusal logs `agent-side-boot-refused`,
- * closes the socket and exits EXIT_AGENT_SIDE_REFUSED before any agent-side call. Single-user mode: nothing, no timer.
+ * closes the socket and exits EXIT_AGENT_SIDE_REFUSED before any agent-side call. A SIGTERM or SIGINT during the wait
+ * closes the socket, which unlinks its file, and exits 0, as a stop after the boot does (S5f r1 item 3a). Single-user
+ * mode: nothing, no timer, no signal handler.
  */
 export const awaitServiceUserAgentSide = async (log: TRunnerLog, options: IAgentSideBootWait = {}): Promise<void> => {
   if (!agentUser(options.env ?? process.env)) return;
@@ -106,9 +120,16 @@ export const awaitServiceUserAgentSide = async (log: TRunnerLog, options: IAgent
   const started = now();
   const server = running;
   const outcome: TFirstLive = server
-    ? await firstLive(server, options.waitMs ?? RUNNER_BOOT_WAIT_MS)
+    ? await firstLive(server, options.waitMs ?? RUNNER_BOOT_WAIT_MS, options.signals ?? process)
     : { ready: false, reason: gateRefusal ?? 'no runner server is listening' };
   const waitedMs = now() - started;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  if ('stopped' in outcome) {
+    log('agent-side-boot-stopped', { waitedMs, signal: outcome.stopped });
+    await stopServiceUserAgentSide();
+    exit(0);
+    return;
+  }
   if (outcome.ready) {
     log('agent-side-boot-ready', { waitedMs, pid: server?.side.live?.pid ?? null });
     return;
@@ -117,5 +138,5 @@ export const awaitServiceUserAgentSide = async (log: TRunnerLog, options: IAgent
   log('agent-side-boot-refused', fields);
   (options.writeSync ?? ((line: string) => process.stderr.write(line)))(`${JSON.stringify({ event: 'agent-side-boot-refused', ...fields })}\n`);
   await stopServiceUserAgentSide();
-  (options.exit ?? ((code: number) => process.exit(code)))(EXIT_AGENT_SIDE_REFUSED);
+  exit(EXIT_AGENT_SIDE_REFUSED);
 };

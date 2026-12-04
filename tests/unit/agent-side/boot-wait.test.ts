@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
@@ -96,8 +97,11 @@ describe('awaitServiceUserAgentSide', () => {
   it('single-user mode: returns at once, with no timer, no log line and no exit', async () => {
     const timers = vi.spyOn(globalThis, 'setTimeout');
     const r = refusal();
-    await awaitServiceUserAgentSide(log, { ...r.options(), env: SINGLE });
+    const signals = new EventEmitter();
+    const on = vi.spyOn(signals, 'on');
+    await awaitServiceUserAgentSide(log, { ...r.options(), env: SINGLE, signals });
     expect(timers).not.toHaveBeenCalled();
+    expect(on).not.toHaveBeenCalled();
     expect(logs).toEqual([]);
     expect(r.exits).toEqual([]);
     expect(r.writes).toEqual([]);
@@ -149,14 +153,36 @@ describe('awaitServiceUserAgentSide', () => {
     expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
   });
 
-  it('a runner that sends its hello before the wait ends: the boot goes on, with no exit', async () => {
+  it.each(['SIGTERM', 'SIGINT'])('a %s during the wait closes the socket, unlinks its file and exits 0 (r1 item 3a)', async (signal) => {
+    const file = socketPath();
+    const server = startOn(file)!;
+    await server.listening;
+    const signals = new EventEmitter();
+    const r = refusal();
+    const waiting = awaitServiceUserAgentSide(log, { ...r.options(file), signals });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(signals.listenerCount(signal)).toBe(1);
+    const started = Date.now();
+    signals.emit(signal, signal);
+    await waiting;
+    expect(Date.now() - started).toBeLessThan(WAIT_MS);
+    expect(lineOf('agent-side-boot-stopped')).toMatchObject({ signal });
+    expect(lineOf('agent-side-boot-refused')).toBeUndefined();
+    expect(r.exits).toEqual([0]);
+    expect(r.atExit()).toEqual({ side: REFUSING_AGENT_SIDE, socketGone: true });
+    expect(signals.listenerCount('SIGTERM') + signals.listenerCount('SIGINT')).toBe(0);
+  });
+
+  it('a runner that sends its hello before the wait ends: the boot goes on, with no exit and no signal handler left', async () => {
     const file = socketPath();
     const server = startOn(file)!;
     await server.listening;
     const r = refusal();
-    const waiting = awaitServiceUserAgentSide(log, r.options(file));
+    const signals = new EventEmitter();
+    const waiting = awaitServiceUserAgentSide(log, { ...r.options(file), signals });
     await runner(file);
     await waiting;
+    expect(signals.listenerCount('SIGTERM') + signals.listenerCount('SIGINT')).toBe(0);
     expect(lineOf('agent-side-boot-ready')).toMatchObject({ pid: process.pid });
     expect(lineOf('agent-side-boot-ready')?.waitedMs).toEqual(expect.any(Number));
     expect(lineOf('agent-side-boot-refused')).toBeUndefined();

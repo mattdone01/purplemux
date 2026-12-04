@@ -70,8 +70,11 @@ echo "curl $url" >> "$FAKE_STATE/order.log"
 key=$(printf '%s' "\${url#http://127.0.0.1:*/}" | tr -c 'A-Za-z0-9' '_')
 n=$(cat "$FAKE_STATE/restarts" 2>/dev/null || echo 0)
 file="$FAKE_STATE/http.$n/$key"
+# A '.once' answer is served one time, before the phase's own answer (a sequence inside one phase).
+if [[ -f "$file.once" ]]; then mv "$file.once" "$file.used"; file="$file.used"; fi
 [[ -f "$file" ]] || file="$FAKE_STATE/http/$key"
-if [[ ! -f "$file" ]]; then
+# No answer, or an answer of code 0: a refused connect, and curl writes nothing to -o.
+if [[ ! -f "$file" || "$(head -n 1 "$file")" == 0 ]]; then
   [[ -n "$fmt" ]] && printf '000'
   exit 7
 fi
@@ -167,6 +170,8 @@ interface IHarness {
   sha: () => string;
   commit: (message: string) => string;
   setHttp: (route: string, code: number, body: unknown, phase?: number) => void;
+  /** An answer served once in `phase`, before the phase's own answer. */
+  setHttpOnce: (route: string, code: number, body: unknown, phase: number) => void;
   setTabs: (tabs: unknown[], phase?: number) => void;
   setSessions: (names: string[], phase?: number) => void;
   run: (args: string[], extraEnv?: TEnv) => { status: number | null; out: string };
@@ -278,6 +283,11 @@ const makeHarness = (options: { homeViaSymlink?: boolean } = {}): IHarness => {
     sha: () => git(repo, 'rev-parse', 'HEAD'),
     commit,
     setHttp,
+    setHttpOnce: (route, code, body, phase) => {
+      const dir = path.join(state, `http.${phase}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${routeKey(route)}.once`), `${code}\n${typeof body === 'string' ? body : JSON.stringify(body)}`);
+    },
     setTabs: (tabs, phase) => setHttp('api/cli/tabs', 200, { tabs }, phase),
     setSessions: (names, phase) => {
       fs.writeFileSync(path.join(state, phase === undefined ? 'sessions' : `sessions.${phase}`), names.map((n) => `${n}\n`).join(''));
@@ -507,6 +517,17 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     expect(status, out).toBe(4);
     expect(field(out, 'VERDICT')).toBe('rolled-back');
     expect(field(out, 'HEALTH')).toBe('fail (GET /api/health: HTTP 503 app=purplemux code=ERUNNERDOWN)');
+    expect(field(out, 'ROLLBACK_HEALTH')).toBe('pass');
+  });
+
+  it('a 503 then a refused connect: the reason names no code of the earlier answer (S5f r1 item 1)', () => {
+    h.setHttpOnce('api/health', 503, { app: 'purplemux', version: '0.0.0', agentSide: 'down', code: 'ERUNNERDOWN' }, 1);
+    h.setHttp('api/health', 0, '', 1);
+    const { status, out } = h.run([h.sha()]);
+
+    expect(status, out).toBe(4);
+    expect(h.log('curl').match(/api\/health/g)?.length ?? 0).toBeGreaterThan(2);
+    expect(field(out, 'HEALTH')).toBe('fail (GET /api/health: HTTP 000 app=<none>)');
     expect(field(out, 'ROLLBACK_HEALTH')).toBe('pass');
   });
 

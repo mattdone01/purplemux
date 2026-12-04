@@ -785,6 +785,8 @@ health_gate() {
       [[ "$cwd" == "$expected" ]] || reason="MainPID $pid runs in ${cwd:-<unreadable>}, expected $expected"
     fi
     if [[ -z "$reason" ]]; then
+      # curl -o leaves the file as it was on a refused connect: clear it, or the reason names an earlier answer's code.
+      rm -f "$WORK/health.json"
       code="$(http_get api/health "$WORK/health.json")"
       app="$(helper field "$WORK/health.json" app 2>/dev/null)"
       # A service-user server with no live runner answers 503 with the agent side's code (S5f): name it.
