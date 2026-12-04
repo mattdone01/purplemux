@@ -4987,8 +4987,10 @@ Commands:
   service-token issue NAME --routes a,b [--replace] [--out FILE]
                                            Issue a service token for a timer or tool outside a tab (token scoping):
                                            admin token or web session only. Routes (one or more): tabs, tab-status,
-                                           workspaces, watches, leases, standing-orders, roles, note-send (to a role
-                                           only, as svc:NAME). Prints the token once, or writes it to a new 0600 FILE.
+                                           workspaces, watches, leases, standing-orders, roles, pool, scopes, board,
+                                           ledger-items, mission-snapshot (no sign-in fields), note-send (to a role
+                                           only, as svc:NAME), standup-read, standup-report. Prints the token once, or
+                                           writes it to a new 0600 FILE.
                                            Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
   service-token list [--json]              Every service token: name, routes, issuer, revoked (never the token)
   service-token revoke NAME                Revoke it now. Exit 7 service-token-not-found

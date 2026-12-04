@@ -89,6 +89,26 @@ describe('service tokens', () => {
       .toBe('service token timer-a may not call GET /api/cli/workspaces; its routes: tabs, leases, note-send');
   });
 
+  // S6a: the consumer routes. Each admits its one method and path; a near path, another method or a write beside it
+  // (ledger item writes, a Mission Control answer) stays refused; the standup read and its report are two routes.
+  it.each([
+    ['pool', 'GET', '/api/cli/pool', ['POST /api/cli/pool', 'GET /api/cli/pool/tickets']],
+    ['scopes', 'GET', '/api/cli/worker-events/scope', ['PUT /api/cli/worker-events/scope', 'POST /api/cli/worker-events']],
+    ['board', 'GET', '/api/cli/workspaces/ws-a/board?mine=0', ['GET /api/cli/workspaces/ws-a/board-goal', 'POST /api/cli/workspaces/ws-a/board']],
+    ['ledger-items', 'GET', '/api/cli/workspaces/ws-a/ledger/items?open=1', ['POST /api/cli/workspaces/ws-a/ledger/items', 'GET /api/cli/workspaces/ws-a/ledger/tokens']],
+    ['mission-snapshot', 'GET', '/api/cli/mission-control?workspaceId=ws-a', ['GET /api/cli/mission-control/answers', 'POST /api/cli/mission-control/events']],
+    ['standup-read', 'GET', '/api/cli/workspaces/ws-a/standup', ['POST /api/cli/workspaces/ws-a/standup', 'GET /api/cli/workspaces/ws-a/standups']],
+    ['standup-report', 'POST', '/api/cli/workspaces/ws-a/standup', ['GET /api/cli/workspaces/ws-a/standup', 'POST /api/cli/workspaces/ws-a/standup/x']],
+  ] as const)('route %s admits %s %s and nothing beside it', async (id, method, url, refused) => {
+    const st = await load();
+    const { record } = st.issueServiceToken({ name: 'timer-a', routes: [id], createdBy: 'admin' });
+    expect(st.serviceRouteDecision(record, method, url)).toMatchObject({ allowed: true, routeId: id });
+    for (const call of refused) {
+      const [m, u] = call.split(' ');
+      expect({ call, allowed: st.serviceRouteDecision(record, m, u).allowed }).toEqual({ call, allowed: false });
+    }
+  });
+
   it('logs every call with the name, and a refusal with the routes', async () => {
     const st = await load();
     const { record } = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });

@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // resolveCliScope (token scoping): a service token resolves only on a route it was issued for, and a token the CLI
 // read from a file is admitted, logged or refused by auth.token-file.mode.
 
-const gate = vi.hoisted(() => ({ mode: 'warn' as 'off' | 'warn' | 'block', uses: [] as string[] }));
+const gate = vi.hoisted(() => ({ mode: 'warn' as 'off' | 'warn' | 'block', uses: [] as string[], adminUses: [] as string[] }));
 vi.mock('@/lib/cli-token', () => ({ verifyTokenValue: (v: string) => v === 'admin-token' }));
 vi.mock('@/lib/tab-token', () => ({ resolveTabToken: () => null, notePresented: vi.fn(), tokenOrigin: () => 'launch' }));
 vi.mock('@/lib/token-scope-config', async (importOriginal) => ({
@@ -16,6 +16,7 @@ vi.mock('@/lib/token-scope-config', async (importOriginal) => ({
     gate.uses.push(`${kind} ${measured}`);
     return gate.mode;
   },
+  noteAdminTokenUse: (measured: string) => { gate.adminUses.push(measured); },
 }));
 
 const req = (token: string, method: string, url: string, headers: Record<string, string> = {}) =>
@@ -38,6 +39,7 @@ describe('resolveCliScope: service tokens and the token-file gate', () => {
   beforeEach(() => {
     gate.mode = 'warn';
     gate.uses = [];
+    gate.adminUses = [];
     fs.rmSync(path.join(os.homedir(), '.purplemux'), { recursive: true, force: true });
   });
 
@@ -60,10 +62,23 @@ describe('resolveCliScope: service tokens and the token-file gate', () => {
     expect(scope.resolveCliScope(req(`pmsv_x1_${'0'.repeat(64)}`, 'GET', '/api/cli/tabs'))).toBeNull();
   });
 
-  it('admits the admin token without the file mark and logs nothing', async () => {
+  it('admits the admin token without the file mark: no file-token line, one admin-use count', async () => {
     const { scope } = await load();
     expect(scope.resolveCliScope(req('admin-token', 'GET', '/api/cli/tabs'))).toEqual({ type: 'admin' });
     expect(gate.uses).toEqual([]);
+    expect(gate.adminUses).toEqual(['GET /api/cli/tabs']);
+  });
+
+  it('counts the admin token once per request, however often a route resolves its caller, and no other token', async () => {
+    const { scope, svc } = await load();
+    const one = req('admin-token', 'POST', '/api/cli/leases/acquire?x=1');
+    scope.resolveCliScope(one);
+    scope.resolveCliScope(one);
+    scope.resolveCliScope(req('admin-token', 'POST', '/api/cli/leases/acquire'));
+    const { token } = svc.issueServiceToken({ name: 'board-collect', routes: ['tabs'], createdBy: 'admin' });
+    scope.resolveCliScope(req(token, 'GET', '/api/cli/tabs'));
+    scope.resolveCliScope(req('nobody', 'GET', '/api/cli/tabs'));
+    expect(gate.adminUses).toEqual(['POST /api/cli/leases/acquire', 'POST /api/cli/leases/acquire']);
   });
 
   it.each(['warn', 'off'] as const)('admits a file-read admin token in %s mode and counts the use', async (mode) => {

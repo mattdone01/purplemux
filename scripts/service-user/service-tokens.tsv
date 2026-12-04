@@ -1,0 +1,12 @@
+# One row per service token (token scoping). The installer, or the owner on the web, issues each row once:
+#   purplemux service-token issue NAME --routes ROUTES --out FILE
+# FILE is under the consumer's own home; ~ is that user's. A test keeps every route id in step with the catalogue
+# (src/lib/service-token.ts SERVICE_ROUTES). A row lists only the routes its consumer calls.
+# name	routes	file	consumer
+board-collect	workspaces,tabs,pool,leases,scopes,board,ledger-items,mission-snapshot	~/.config/purplemux/svc-board-collect.token	the board collector (services/board, every 30 s)
+owner-page	workspaces,tabs,mission-snapshot	~/.config/purplemux/svc-owner-page.token	owner_page.py
+status-push	board,mission-snapshot,standup-read,standup-report	~/.config/purplemux/svc-status-push.token	status_push.py (status-push@)
+fleet-use	tabs	~/.config/purplemux/svc-fleet-use.token	fleet_use.py
+sso-keeper	watches	~/.config/purplemux/svc-sso-keeper.token	aws_sso_keeper.py (both hosts)
+host-alerts	note-send	~/.config/purplemux/svc-host-alerts.token	disk-alert, agent-cert-wait-alert, lt-rates-drift, unit-audit
+runner-alarms	note-send	~/.config/purplemux/svc-runner-alarms.token	the gh-runner alarms and the m9 watches

@@ -6,11 +6,12 @@ import { createLogger } from '@/lib/logger';
 import { SERVICE_NAME_RE } from '@/lib/service-name';
 
 /**
- * Service tokens: one named, read-only credential per timer or tool that runs outside a tab.
+ * Service tokens: one named, read-mostly credential per timer or tool that runs outside a tab.
  *
  * A token is `pmsv_<name>_<64 hex>`. The server keeps only its SHA-256 and the routes it may call, in
  * `service-tokens.json` (0600). A token never acts as a human, never mutates a tab, a workspace or the fleet config,
- * and never holds a lease. Its one write is a note, sent as `svc:<name>`. Each call is logged with the name; a call
+ * and never holds a lease. Its writes are a note, sent as `svc:<name>`, and a standup report (schema-checked by its
+ * route). Each call is logged with the name; a call
  * off the token's route list is refused and the refusal names the route and the list.
  */
 
@@ -28,8 +29,10 @@ export interface IServiceRoute {
 }
 
 /**
- * Every route a service token can be given. GET reads of fleet-wide lists, plus the note send. Pane captures
- * (`tab result`), grants, the fleet config, ledgers and every mutation stay off this list.
+ * Every route a service token can be given: GET reads of fleet-wide lists and boards, the note send, and the standup
+ * report (schema-checked by its route). Pane captures (`tab result`), grants, the fleet config, ledger writes, Mission
+ * Control answers and every other mutation stay off this list. A Mission Control snapshot read with a service token
+ * carries no sign-in field and no token (`mission-snapshot-redact.ts`).
  */
 export const SERVICE_ROUTES = {
   tabs: { method: 'GET', path: /^\/api\/cli\/tabs$/, summary: 'tab list (every workspace)' },
@@ -40,6 +43,13 @@ export const SERVICE_ROUTES = {
   'standing-orders': { method: 'GET', path: /^\/api\/cli\/standing-orders$/, summary: 'standing order list' },
   roles: { method: 'GET', path: /^\/api\/cli\/roles$/, summary: 'role list' },
   'note-send': { method: 'POST', path: /^\/api\/cli\/notes$/, summary: 'note send, as svc:<name>' },
+  pool: { method: 'GET', path: /^\/api\/cli\/pool$/, summary: 'pool view (every workspace)' },
+  scopes: { method: 'GET', path: /^\/api\/cli\/worker-events\/scope$/, summary: 'worker event scopes (every workspace)' },
+  board: { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/board$/, summary: 'board show' },
+  'ledger-items': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/ledger\/items$/, summary: 'ledger item list' },
+  'mission-snapshot': { method: 'GET', path: /^\/api\/cli\/mission-control$/, summary: 'mission snapshot, without sign-in fields' },
+  'standup-read': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/standup$/, summary: 'standup read (one workspace\'s latest and history)' },
+  'standup-report': { method: 'POST', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/standup$/, summary: 'standup report (one workspace\'s tick)' },
 } as const satisfies Record<string, IServiceRoute>;
 
 export type TServiceRouteId = keyof typeof SERVICE_ROUTES;

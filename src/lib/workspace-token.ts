@@ -8,7 +8,7 @@ import { getAuthSessionStore } from '@/lib/auth-session-store';
 import { sessionClientOfRequest } from '@/lib/session-client';
 import { notePresented, resolveTabToken, tokenOrigin } from '@/lib/tab-token';
 import { logServiceCall, looksLikeServiceToken, resolveServiceToken, serviceRefusalText, serviceRouteDecision } from '@/lib/service-token';
-import { TOKEN_SOURCE_HEADER, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
+import { TOKEN_SOURCE_HEADER, noteAdminTokenUse, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
 
 const TOKENS_FILE = path.join(os.homedir(), '.purplemux', 'workspace-tokens.json');
 
@@ -89,6 +89,16 @@ const measuredOf = (req: NextApiRequest): string => `${(req.method ?? 'GET').toU
  */
 const fileSourced = (req: NextApiRequest): boolean => req.headers[TOKEN_SOURCE_HEADER] === 'file';
 
+const ADMIN_USE_NOTED = Symbol('pmux.adminUseNoted');
+
+/** One count per request: a route may resolve its caller more than once. */
+const noteAdminUseOnce = (req: NextApiRequest): void => {
+  const marked = req as NextApiRequest & { [ADMIN_USE_NOTED]?: true };
+  if (marked[ADMIN_USE_NOTED]) return;
+  marked[ADMIN_USE_NOTED] = true;
+  noteAdminTokenUse(measuredOf(req));
+};
+
 const admitTokenFile = (req: NextApiRequest, response: TScopeResponse | undefined, kind: 'admin' | 'workspace'): boolean => {
   if (!fileSourced(req)) return true;
   const measured = measuredOf(req);
@@ -122,7 +132,10 @@ export const resolveCliScope = (req: NextApiRequest, opts: { response?: NextApiR
     return { type: 'service', name: service.name };
   }
 
-  if (verifyTokenValue(value)) return admitTokenFile(req, response, 'admin') ? { type: 'admin' } : null;
+  if (verifyTokenValue(value)) {
+    noteAdminUseOnce(req);
+    return admitTokenFile(req, response, 'admin') ? { type: 'admin' } : null;
+  }
 
   const tokens = readTokens();
   for (const [wsId, token] of Object.entries(tokens)) {

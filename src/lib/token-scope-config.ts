@@ -115,28 +115,51 @@ const USE_WINDOW_MS = 60_000;
 export const USE_COUNTERS_MAX = 512;
 
 /**
- * Count one token-file use; log the first use of a (kind, route) and then one line per minute with the count, so a
- * 30 s timer or a busy hook stays readable in the log. Returns the mode it applied.
+ * One counted use of `key`: `first` on its first use, else `report` once a minute with the uses since the last line,
+ * so a 30 s timer or a busy hook stays readable in the log.
  */
-export const noteTokenFileUse = (kind: 'admin' | 'workspace', measured: string, now: number = Date.now()): TTokenFileMode => {
-  const mode = tokenFileModeNow(now);
-  if (mode === 'off') return mode;
+const countUse = (key: string, now: number): { first: true } | { first: false; report: { count: number; seconds: number } | null } => {
   const uses = g.__ptTokenFileUses ??= new Map();
-  const key = `${kind} ${measured}`;
   const seen = uses.get(key);
   if (!seen) {
     if (uses.size >= USE_COUNTERS_MAX) uses.delete(uses.keys().next().value!);
     uses.set(key, { count: 0, since: now });
-    log.warn(`token file ${mode === 'block' ? 'refused' : 'used'}: ${kind} token for ${measured} (${TOKEN_FILE_MODE_KEY} ${mode}; `
-      + 'expected: PMUX_TAB_TOKEN in a tab, or a service token outside one)');
-    return mode;
+    return { first: true };
   }
   seen.count += 1;
-  if (now - seen.since >= USE_WINDOW_MS) {
-    log.warn(`token file ${mode === 'block' ? 'refused' : 'used'}: ${kind} token for ${measured}, ${seen.count} more in ${Math.round((now - seen.since) / 1000)} s (${TOKEN_FILE_MODE_KEY} ${mode})`);
-    uses.set(key, { count: 0, since: now });
+  if (now - seen.since < USE_WINDOW_MS) return { first: false, report: null };
+  uses.set(key, { count: 0, since: now });
+  return { first: false, report: { count: seen.count, seconds: Math.round((now - seen.since) / 1000) } };
+};
+
+/**
+ * Count one token-file use; log the first use of a (kind, route) and then one line per minute with the count.
+ * Returns the mode it applied.
+ */
+export const noteTokenFileUse = (kind: 'admin' | 'workspace', measured: string, now: number = Date.now()): TTokenFileMode => {
+  const mode = tokenFileModeNow(now);
+  if (mode === 'off') return mode;
+  const use = countUse(`${kind} ${measured}`, now);
+  const verb = mode === 'block' ? 'refused' : 'used';
+  if (use.first) {
+    log.warn(`token file ${verb}: ${kind} token for ${measured} (${TOKEN_FILE_MODE_KEY} ${mode}; `
+      + 'expected: PMUX_TAB_TOKEN in a tab, or a service token outside one)');
+  } else if (use.report) {
+    log.warn(`token file ${verb}: ${kind} token for ${measured}, ${use.report.count} more in ${use.report.seconds} s (${TOKEN_FILE_MODE_KEY} ${mode})`);
   }
   return mode;
+};
+
+/**
+ * Count one use of the admin token on a CLI route, however the caller found it (a tool that reads the token file
+ * itself sends no marker). It refuses nothing: the lines list the callers that still hold the admin token, and
+ * `auth.token-file.mode` off silences them with the rest.
+ */
+export const noteAdminTokenUse = (measured: string, now: number = Date.now()): void => {
+  if (tokenFileModeNow(now) === 'off') return;
+  const use = countUse(`admin-use ${measured}`, now);
+  if (use.first) log.info(`admin token used: ${measured} (expected a tab or a service token)`);
+  else if (use.report) log.info(`admin token used: ${measured}, ${use.report.count} more in ${use.report.seconds} s`);
 };
 
 export const tokenFileRefusalText = (kind: 'admin' | 'workspace', measured: string): string =>

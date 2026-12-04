@@ -19,8 +19,8 @@ replay a refused event. Block does not stop a caller that sends the admin token 
 
 Service tokens (\`pmsv_<name>_<64 hex>\`) are for a timer or a tool that runs outside a tab. The server keeps
 only each token's SHA-256 and its route list (\`~/.purplemux/service-tokens.json\`, 0600). A service token
-reads the fleet-wide lists its routes name and sends notes to a role only; it never mutates a tab, a
-workspace, a lease or the fleet config, and never acts as a human. Each call is logged with the name; a call
+reads the fleet-wide lists its routes name, sends notes to a role only, and posts a standup report; it
+never mutates a tab, a workspace, a lease or the fleet config, and never acts as a human. Each call is logged with the name; a call
 off its list is refused (the route's 401 or 403) with \`X-Pmux-Refusal\` naming the call and the list. See "Service tokens" below.
 
 The status routes (POST /api/status/hook, POST /api/status/statusline) take the tab's own
@@ -1707,8 +1707,12 @@ workspace or service token is 403 forbidden.
 GET /api/cli/service-tokens   (CLI: service-token list [--json])
   { "tokens": [{ "name", "routes", "createdAt", "createdBy", "revokedAt" }], "routes": [{ "id", "method",
   "summary" }] }. No hash is ever returned. Route ids: tabs (GET /api/cli/tabs), tab-status, workspaces,
-  watches, leases (list and check), standing-orders, roles (GET), note-send (POST /api/cli/notes, to a role
-  only, sent as svc:<name>).
+  watches, leases (list and check), standing-orders, roles (GET), pool (GET /api/cli/pool, every workspace),
+  scopes (GET /api/cli/worker-events/scope, every workspace), board (GET .../workspaces/<ws>/board),
+  ledger-items (GET .../workspaces/<ws>/ledger/items), mission-snapshot (GET /api/cli/mission-control, without
+  sign-in fields, tokens or attachment host paths), note-send (POST /api/cli/notes, to a role only, sent as
+  svc:<name>), standup-read (GET .../workspaces/<ws>/standup), standup-report (POST
+  .../workspaces/<ws>/standup, the one other write: schema-checked and logged with the name).
 POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true }
   (CLI: service-token issue NAME --routes a,b [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
