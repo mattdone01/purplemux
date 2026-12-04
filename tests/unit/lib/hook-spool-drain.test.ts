@@ -1637,11 +1637,12 @@ describe('a lost turn end never leaves a tab busy (PMUX-STUCK-BUSY)', () => {
   });
 });
 
-// later_codex_nested_exec, PROOF FIRST (lead ruling: reproduce before any change). A `codex exec` that the agent runs in
-// its shell inherits PURPLEMUX_CODEX_GENERATION and TMUX, so IF its hooks reach the hook script they post with the tab's
-// session and generation. Its rollout's session_meta, measured 4 Dec 2026 on mdserver1 (codex-cli 0.160.1, three exec
-// rollouts): source "exec", thread_source "user", originator "codex_exec": the subagent rule reads it as a root.
-describe('REPRO later_codex_nested_exec: the hooks of a codex exec that the agent runs', () => {
+// later_codex_nested_exec. A `codex exec` that the agent runs in its shell inherits PURPLEMUX_CODEX_GENERATION and TMUX,
+// so IF its hooks reach the hook script they post with the tab's session and generation. Its rollout's session_meta,
+// measured 4 Dec 2026 on mdserver1 (codex-cli 0.160.1, three exec rollouts): source "exec", thread_source "user",
+// originator "codex_exec". Reproduced first (the tab re-keyed to the nested run and its Stop ended the root's turn); the
+// lead's ruling (a): under a tab bound to another session its hooks are dropped like a subagent's, live and replayed.
+describe('the hooks of a codex exec that the agent runs (later_codex_nested_exec)', () => {
   const OLD = '0190a1b2-c3d4-7e5f-8a6b-0000000000a1';
   const NESTED = '0190a1b2-c3d4-7e5f-8a6b-0000000000a2';
   const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
@@ -1671,27 +1672,38 @@ describe('REPRO later_codex_nested_exec: the hooks of a codex exec that the agen
     };
   };
 
-  it('live: its SessionStart re-keys the tab to the nested session, and its Stop ends the root\'s turn', async () => {
+  it('live: its SessionStart does not re-key the tab, and its Stop does not end the root\'s turn', async () => {
     const { entry, live } = await nestedRun();
     const at = Date.now() - 3_000;
     await live(hook('UserPromptSubmit', OLD, { prompt: 'run the build' }), at - 1_000);
     expect(entry.cliState).toBe('busy');
+    const before = structuredClone(entry);
     await live(hook('SessionStart', NESTED, { source: 'startup' }), at);
-    expect(entry).toMatchObject({ agentSessionId: NESTED, jsonlPath: rollout(NESTED) });
+    await live(hook('PostToolUse', NESTED, { tool_name: 'shell' }), at + 200);
     await live(hook('Stop', NESTED), at + 500);
-    expect(entry.lastEvent).toMatchObject({ name: 'stop' });
-    await waitFor(() => expect(entry.cliState).not.toBe('busy'));
+    expect(entry).toEqual(before);
+    expect(entry).toMatchObject({ agentSessionId: OLD, jsonlPath: rollout(OLD), cliState: 'busy' });
   });
 
-  it('replayed: the drain does the same', async () => {
+  it('replayed: the drain drops them too, and removes their files', async () => {
     const { manager, entry, live, spool } = await nestedRun();
     const at = Date.now() - 5_000;
     await live(hook('UserPromptSubmit', OLD, { prompt: 'run the build' }), at - 1_000);
     await spool(hook('SessionStart', NESTED, { source: 'startup' }), at);
     await spool(hook('Stop', NESTED), at + 500);
     await manager.drainHookSpool();
-    expect(entry).toMatchObject({ agentSessionId: NESTED, jsonlPath: rollout(NESTED) });
-    expect(entry.lastEvent).toMatchObject({ name: 'stop', at: at + 500 });
+    expect(entry).toMatchObject({ agentSessionId: OLD, jsonlPath: rollout(OLD), cliState: 'busy' });
+    expect(entry.lastEvent).not.toMatchObject({ name: 'stop' });
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
+  it('the root\'s own Stop after them still ends the turn', async () => {
+    const { entry, live } = await nestedRun();
+    const at = Date.now() - 3_000;
+    await live(hook('UserPromptSubmit', OLD, { prompt: 'run the build' }), at - 1_000);
+    await live(hook('Stop', NESTED), at);
+    await live(hook('Stop', OLD), at + 500);
+    expect(entry.lastEvent).toMatchObject({ name: 'stop' });
     await waitFor(() => expect(entry.cliState).not.toBe('busy'));
   });
 
