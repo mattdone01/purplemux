@@ -88,6 +88,17 @@ const localError = (code: string, message: string): IAgentExecError => {
 };
 const isLocal = (error: unknown, code: string): boolean =>
   typeof error === 'object' && error !== null && localErrors.has(error) && (error as IAgentExecError).code === code;
+/** The local errors of a call that never went out: a full queue, a deadline in the queue, a closed connection. */
+const unsentErrors = new WeakSet<object>();
+const unsentError = (code: string, message: string): IAgentExecError => {
+  const error = localError(code, message);
+  unsentErrors.add(error);
+  return error;
+};
+const isUnsent = (error: unknown): boolean => typeof error === 'object' && error !== null && unsentErrors.has(error);
+
+/** An unwatch that never went out (a full queue, a deadline in the queue) is sent again this much later. */
+export const UNWATCH_RETRY_MS = 1_000;
 
 /**
  * How an arm of a watch ends (S5c-3). `armed` is called synchronously when the ok answer is read, before any later frame
@@ -312,32 +323,55 @@ export class RunnerConnection {
     const shape = { kind: 'watch' as const, w, limit: 0, encoding: 'buffer' as const, onArmed: () => arm.armed() };
     this.submit(frame, shape, this.timings.fileAnswerMs).then(() => {}, (error: IAgentExecError) => {
       const arming = this.watchStates.get(w) === 'arming';
-      if (isLocal(error, 'ETIMEDOUT')) {
-        // The runner may still arm it: it is ended there, and its events are ignored until that answer.
+      if (isLocal(error, 'ETIMEDOUT') && !isUnsent(error)) {
+        // Sent, and no answer in time: the runner may still arm it. It is ended there, and its events are ignored until
+        // that answer.
         if (arming) this.unwatch(w);
         arm.failed('timeout');
         return;
       }
+      // Answered, or never sent (#153 r2 R2-2): the runner holds nothing for `w`.
       if (arming) this.watchStates.delete(w);
-      if (isLocal(error, 'ERUNNERLOST')) arm.failed('lost');
+      if (isLocal(error, 'ETIMEDOUT')) arm.failed('timeout');
+      else if (isLocal(error, 'ERUNNERLOST')) arm.failed('lost');
       else if (isLocal(error, 'EAGAIN')) arm.failed('busy');
       else arm.refused(error);
     });
   }
 
   /**
-   * Ends watch `w`: from now on its events are ignored, until the runner answers that it holds it no more. An unwatch
-   * with no answer in time keeps the id closing until a late answer or the end of the connection (#153 r1 F1).
+   * Ends watch `w`: from now on its events are ignored, until the runner answers that it holds it no more. Only a
+   * runner answer (in time, or late at the tombstone) or the end of the connection deletes the closing id (#153 r1 F1,
+   * r2 R2-1). An unwatch that never went out is sent again (R2-2), so the closing ids are the watches the runner holds.
    */
   unwatch(w: number): void {
     if (this.closed || !this.watchStates.has(w)) return;
     this.watchStates.set(w, 'closing');
-    const settle = (error?: unknown) => {
-      if (error !== undefined && isLocal(error, 'ETIMEDOUT')) return;
+    this.sendUnwatch(w);
+  }
+
+  /** The watch ids this connection tracks: arming, armed and closing. */
+  get watchCount(): number {
+    return this.watchStates.size;
+  }
+
+  private sendUnwatch(w: number): void {
+    const answered = () => {
       if (this.watchStates.get(w) === 'closing') this.watchStates.delete(w);
     };
-    this.submit({ t: 'req', op: 'unwatch', w }, { kind: 'unwatch', w, limit: 0, encoding: 'buffer' }, this.timings.fileAnswerMs)
-      .then(() => settle(), settle);
+    const frame = { t: 'req', op: 'unwatch', w };
+    this.submit(frame, { kind: 'unwatch', w, limit: 0, encoding: 'buffer' }, this.timings.fileAnswerMs).then(answered, (error: unknown) => {
+      if (!localErrors.has(error as object)) {
+        answered();
+        return;
+      }
+      // Sent with no answer in time: the late answer deletes it. Never sent: send it again.
+      if (!isUnsent(error) || this.closed) return;
+      const retry = setTimeout(() => {
+        if (!this.closed && this.watchStates.get(w) === 'closing') this.sendUnwatch(w);
+      }, UNWATCH_RETRY_MS);
+      retry.unref?.();
+    });
   }
 
   /** Ends the connection; every open and waiting call rejects (ERUNNERLOST). */
@@ -365,7 +399,7 @@ export class RunnerConnection {
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (this.closed) {
-        reject(localError('ERUNNERLOST', 'the runner connection is closed'));
+        reject(unsentError('ERUNNERLOST', 'the runner connection is closed'));
         return;
       }
       // The runner checks every request with the same rule; a request it would refuse is refused here, to the caller,
@@ -377,21 +411,21 @@ export class RunnerConnection {
         return;
       }
       if (!(this.ready && this.hasSlot) && this.queue.length >= MAX_QUEUED) {
-        reject(localError('EAGAIN', `the runner has ${MAX_QUEUED} calls waiting`));
+        reject(unsentError('EAGAIN', `the runner has ${MAX_QUEUED} calls waiting`));
         return;
       }
       const pending: IPending = { ...shape, resolve, reject, out: [[], []], sizes: [0, 0] };
       const queued: IQueued = { frame, pending, data };
       let id: number | null = null;
       pending.timer = setTimeout(() => {
-        const timedOut = localError('ETIMEDOUT', `no answer from the runner in ${deadlineMs} ms`);
+        const message = `no answer from the runner in ${deadlineMs} ms`;
         if (id === null) {
-          // Still in the queue: it leaves the queue, and the connection stays.
+          // Still in the queue: it leaves the queue, never sent, and the connection stays.
           this.queue.splice(this.queue.indexOf(queued), 1);
-          reject(timedOut);
+          reject(unsentError('ETIMEDOUT', message));
           return;
         }
-        this.abandon(id, timedOut);
+        this.abandon(id, localError('ETIMEDOUT', message));
       }, deadlineMs);
       queued.start = (startedId: number) => {
         id = startedId;

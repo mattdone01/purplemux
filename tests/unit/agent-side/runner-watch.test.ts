@@ -8,7 +8,14 @@ import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { encodeFrame, FrameReader, MAX_WATCHES, ProtocolError, type IWatchWire } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
-import { RunnerAgentSide, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
+import {
+  RunnerAgentSide,
+  RunnerConnection,
+  RUNNER_TIMINGS,
+  UNWATCH_RETRY_MS,
+  type IRunnerSocket,
+  type IRunnerTimings,
+} from '@/lib/agent-side/runner-side';
 import { RunnerWatchHost, WATCH_LOST_ARMING_CODE } from '@/lib/agent-side/runner-watch-host';
 import { WATCH_BUSY_RETRY_MS } from '@/lib/agent-side/runner-watch';
 import type { IAgentSide, IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
@@ -408,6 +415,70 @@ describe('the server side of a runner watch (a fake runner)', () => {
     await watch.ready;
     watch.close();
   }, 10_000);
+
+  /** `count` execs that hold the runner's slots and then its queue; returns a function that answers every one sent. */
+  const clog = (socket: FakeSocket, connection: RunnerConnection, count: number) => {
+    for (let i = 0; i < count; i += 1) {
+      connection.exec({ file: 'x', args: [], timeoutMs: 60_000, maxBuffer: 16, encoding: 'buffer' }).catch(() => {});
+    }
+    const answered = new Set<unknown>();
+    return () => {
+      for (let more = true; more;) {
+        more = false;
+        for (const frame of socket.requests('exec')) {
+          if (answered.has(frame.id)) continue;
+          answered.add(frame.id);
+          more = true;
+          socket.feed({ t: 'res', id: frame.id, ok: true });
+        }
+      }
+    };
+  };
+
+  it('r2 R2-1: an unwatch the full queue refused keeps the id closing, is sent again, and only its answer ends it', async () => {
+    const { side, socket, connection, logs } = fakeRunner();
+    const watch = side.watch(FILE, { onChange: vi.fn() });
+    await turn();
+    const [request] = socket.requests('watch');
+    socket.feed({ t: 'res', id: request.id, ok: true });
+    await watch.ready;
+    const drain = clog(socket, connection, 64 + 4096);
+    watch.close();
+    await turn();
+    expect(socket.requests('unwatch')).toEqual([]);
+    // The runner still holds the watch: its honest events are ignored, never a lie.
+    socket.feed({ t: 'chg', w: request.w });
+    socket.feed({ t: 'lost', w: request.w });
+    expect(dropReason(logs)).toBeUndefined();
+    drain();
+    await new Promise((resolve) => setTimeout(resolve, UNWATCH_RETRY_MS + 100));
+    const [unwatch] = socket.requests('unwatch');
+    expect(unwatch).toMatchObject({ w: request.w });
+    socket.feed({ t: 'chg', w: request.w });
+    expect(dropReason(logs)).toBeUndefined();
+    socket.feed({ t: 'res', id: unwatch.id, ok: true });
+    await turn();
+    expect(connection.watchCount).toBe(0);
+    socket.feed({ t: 'chg', w: request.w });
+    expect(dropReason(logs)).toBe(`watch ${request.w} is not armed`);
+  }, 10_000);
+
+  it('r2 R2-2: an arm whose deadline passes in the queue sends no unwatch and keeps no id; the ids stay bounded', async () => {
+    const { side, socket, connection } = fakeRunner(undefined, { fileAnswerMs: 20 });
+    const drain = clog(socket, connection, 64);
+    const watch = side.watch(FILE, { onChange: vi.fn() });
+    // Several deadlines pass while the arm waits in the queue; each arm again is a new id, and the old one is gone.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(connection.watchCount).toBe(1);
+    drain();
+    await turn();
+    expect(socket.requests('unwatch')).toEqual([]);
+    const sent = socket.requests('watch');
+    expect(sent).toHaveLength(1);
+    socket.feed({ t: 'res', id: sent[0].id, ok: true });
+    await watch.ready;
+    watch.close();
+  });
 
   it('output or a value for a watch call is a lie', async () => {
     const { side, socket, logs } = fakeRunner();
