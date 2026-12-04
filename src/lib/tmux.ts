@@ -690,12 +690,10 @@ export const REMOTE_PRESENCE_UNKNOWN_MS = 10_000;
 export const REMOTE_PRESENCE_WAIT_GRACE_MS = 1_000;
 
 interface IRemotePresenceState {
-  /** The number of the newest probe of the host started; each probe takes the next. */
-  started: number;
-  /** The newest probe (by its start) that tmux answered, present or absent; 0: none. */
+  /** How many probes of the host tmux answered (present or absent), whatever their order. */
   answered: number;
-  /** The probe whose `unknown` opened the window, and when (Date.now) it opened; null: no window. */
-  unknown: { probe: number; at: number } | null;
+  /** When (Date.now) the newest `unknown` opened the window; null: no window. */
+  unknown: number | null;
   /** The probe of the host now running; it settles after this state holds its answer. */
   running: Promise<TSessionPresence> | null;
 }
@@ -710,23 +708,23 @@ const remotePresenceStates = gPresence.__ptRemotePresence;
  */
 const hostUnknownNow = (state: IRemotePresenceState): boolean => {
   if (state.unknown === null) return false;
-  const elapsed = Date.now() - state.unknown.at;
+  const elapsed = Date.now() - state.unknown;
   return elapsed >= 0 && elapsed < REMOTE_PRESENCE_UNKNOWN_MS;
 };
 
 /**
- * Records probe `probe`'s answer for its host. Answers can settle out of order (a probe of a gone host settles at its
- * timeout, after a later probe got tmux's answer), so each one counts only against the probes that started before it
- * (#187 r1 (1)): an `unknown` opens the window only when no probe started after it was answered by tmux, and tmux's
- * answer ends the window only when its probe started after the probe that opened it.
+ * Records a probe's answer for its host. `answeredAtStart` is the host's answer count when the probe started. Probes
+ * overlap and settle in any order, so an `unknown` opens the window only if tmux answered no probe of the host while
+ * this one ran: one dropped connection in a burst never holds a host that answered (#187 r1 (1), r2 (1)). Any answer
+ * of tmux that arrives ends the window.
  */
-const recordPresence = (state: IRemotePresenceState, probe: number, presence: TSessionPresence): void => {
+const recordPresence = (state: IRemotePresenceState, answeredAtStart: number, presence: TSessionPresence): void => {
   if (presence === 'unknown') {
-    if (probe > state.answered && (state.unknown === null || probe >= state.unknown.probe)) state.unknown = { probe, at: Date.now() };
+    if (state.answered === answeredAtStart) state.unknown = Date.now();
     return;
   }
-  state.answered = Math.max(state.answered, probe);
-  if (state.unknown !== null && probe > state.unknown.probe) state.unknown = null;
+  state.answered += 1;
+  state.unknown = null;
 };
 
 /** The running probe's answer, or `unknown` once the bound passes (#187 r1 (5)). The timer never holds the process. */
@@ -747,20 +745,26 @@ const waitBounded = (running: Promise<TSessionPresence>, boundMs: number): Promi
 const remoteSessionPresence = async (host: string, name: string, reuseHostUnknown: boolean): Promise<TSessionPresence> => {
   let state = remotePresenceStates.get(host);
   if (!state) {
-    state = { started: 0, answered: 0, unknown: null, running: null };
+    state = { answered: 0, unknown: null, running: null };
     remotePresenceStates.set(host, state);
   }
   if (reuseHostUnknown) {
     if (hostUnknownNow(state)) return 'unknown';
     // One round of waiting at most, bounded by the probe's own budget: its answer is in the state when it settles.
-    if (state.running) {
+    const waitedOn = state.running;
+    if (waitedOn) {
       const bound = remoteBudget(CMD_TIMEOUT, await remoteTimeoutMs(host)).timeoutMs + REMOTE_PRESENCE_WAIT_GRACE_MS;
-      if ((await waitBounded(state.running, bound)) === 'timeout' || hostUnknownNow(state)) return 'unknown';
+      if ((await waitBounded(waitedOn, bound)) === 'timeout') {
+        // A probe that never ends must not hold the host: the next read starts its own (#187 r2 (2)). Its late answer
+        // is still recorded.
+        if (state.running === waitedOn) state.running = null;
+        return 'unknown';
+      }
+      if (hostUnknownNow(state)) return 'unknown';
     }
   }
   const held = state;
-  held.started += 1;
-  const probe = held.started;
+  const answeredAtStart = held.answered;
   const running = (async (): Promise<TSessionPresence> => {
     let presence: TSessionPresence;
     try {
@@ -769,7 +773,7 @@ const remoteSessionPresence = async (host: string, name: string, reuseHostUnknow
     } catch (err) {
       presence = isTmuxAbsence(err) ? 'absent' : 'unknown';
     }
-    recordPresence(held, probe, presence);
+    recordPresence(held, answeredAtStart, presence);
     return presence;
   })();
   held.running = running;
