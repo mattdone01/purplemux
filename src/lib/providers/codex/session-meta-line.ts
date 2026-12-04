@@ -9,20 +9,6 @@ const isRolloutUnder = (root: string, jsonlPath: string): boolean => {
   return resolved.startsWith(path.resolve(root) + path.sep) && resolved.endsWith('.jsonl');
 };
 
-/**
- * A Codex rollout's first line is its `session_meta` record. It carries the base instructions,
- * so it is large (20-30 KB measured on 2026-09-29) and read whole, with no byte cap: a cap would
- * silently stop recognising a session whose instructions grew.
- */
-export const readTranscriptFirstLine = async (jsonlPath: string, root?: string): Promise<string | null> => {
-  try {
-    const read = await readRolloutFirstLine(jsonlPath, root);
-    return read.kind === 'read' ? read.line : null;
-  } catch {
-    return null;
-  }
-};
-
 /** One read of a rollout's first line: the line (null for an empty file), an absent file, or a path the rule refuses. */
 export type TRolloutFirstLine = { kind: 'read'; line: string | null } | { kind: 'absent' } | { kind: 'refused' };
 
@@ -35,7 +21,11 @@ export class RolloutUnreadableError extends Error {
 }
 
 /**
- * A rollout's first line, strictly (S5b2-2d): an absent file is `absent`; a path no rule admits (not a rollout under
+ * A Codex rollout's first line is its `session_meta` record. It carries the base instructions,
+ * so it is large (20-30 KB measured on 2026-09-29) and read whole, with no byte cap: a cap would
+ * silently stop recognising a session whose instructions grew.
+ *
+ * Strict (S5b2-2d): an absent file is `absent`; a path no rule admits (not a rollout under
  * `root`, or a link out of it: S10) is `refused`, which a scan skips; any other failure (a read error, an agent side
  * that is down) rejects with RolloutUnreadableError, so a caller never reads it as no session.
  */

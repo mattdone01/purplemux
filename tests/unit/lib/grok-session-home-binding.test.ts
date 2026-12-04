@@ -6,11 +6,11 @@ import type { ISessionInfo } from '@/types/timeline';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const processUtils = vi.hoisted(() => ({
-  getChildPids: vi.fn(),
+  readChildPids: vi.fn(),
   getProcessArgs: vi.fn(),
   getProcessCwd: vi.fn(),
   getProcessStartTimeMs: vi.fn(),
-  isProcessRunning: vi.fn(),
+  processState: vi.fn(),
 }));
 
 vi.mock('os', async (importOriginal) => {
@@ -82,7 +82,7 @@ describe('grok session bind is by process identity, never newest-for-cwd', () =>
     vi.resetModules();
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-grok-home-'));
 
-    processUtils.getChildPids.mockImplementation(async (pid: number) =>
+    processUtils.readChildPids.mockImplementation(async (pid: number) =>
       (pid === PANE_PID ? [GROK_PID] : []));
     processUtils.getProcessArgs.mockImplementation(async () => `grok --cwd ${CWD}`);
     processUtils.getProcessCwd.mockImplementation(async () => CWD);

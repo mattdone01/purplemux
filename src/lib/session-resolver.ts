@@ -1,7 +1,7 @@
 import path from 'path';
 import { agentDirEntries, agentStat, isAllowedJsonlPathReal } from '@/lib/path-validation';
 import { failureCode } from '@/lib/transcript-source';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { parseSessionKey } from '@/lib/session-key';
 import { workspaceHomeDir } from '@/lib/workspace-home';
@@ -105,7 +105,7 @@ export const resolveSessionKey = async (sessionKey: string): Promise<TSessionRes
   let jsonlPath: string | null;
   try {
     if (provider === 'codex') {
-      jsonlPath = (await findCodexSessionById(sessionId))?.jsonlPath ?? null;
+      jsonlPath = (await findCodexSessionByIdOrFail(sessionId))?.jsonlPath ?? null;
     } else if (provider === 'grok') {
       jsonlPath = (await findGrokSessionByIdOrFail(sessionId))?.jsonlPath ?? null;
     } else {
