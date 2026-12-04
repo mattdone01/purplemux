@@ -30,15 +30,22 @@ The pieces for a remote resume exist already:
 
    | The tab | Act |
    |---|---|
-   | session present, claude present | nothing is typed: `live` |
-   | session present, claude absent, a shell in the foreground | the kit is checked, then the resume is typed |
+   | session present, claude present | nothing is typed: `live` (one read: no install check, no kit check) |
+   | session present, claude absent, a shell in the foreground | claude's install is checked and the kit prepared; then claude and the pane's command are read again, and the resume is typed at once |
    | session present, another process in the foreground | nothing is typed: `skipped`, the process named |
-   | session absent | claude's presence on the host is checked, the session revived, the shell awaited (at most 10 s), then the resume typed |
-   | no answer over ssh | nothing is created or typed: `retrying` |
+   | session absent | claude's install on the host is checked, the session revived, the shell awaited (at most 10 s), then the resume typed |
+   | no answer over ssh, in any read (the pane's command included) | nothing is created or typed: `retrying` |
 
-   A tab with no session id, a role, or a session id that another tab also holds is skipped before any ssh call. A
-   tab that another path launched since the pass began (a restart, an orchestrator's respawn) is skipped, so a second
-   line never lands in a new agent. A revival whose host lost the tab's directory keeps the session in HOME and types
+   The ssh work comes before the pane reads that decide the typing, and the line follows them at once, as on the
+   local path. In a revived pane, tmux names the foreground `env`, then `sh`, then the login shell. The line is typed
+   at the first shell: it relies on typed input being held in the terminal until the login shell reads it, as a local
+   pane's launch already does.
+
+   Inside the lock, from the tab as the layout holds it then: a tab with no session id, a role, or a session id that
+   another tab also holds (the layouts read again) is skipped before any ssh call. A tab that another path launched
+   since this server started (a restart, an orchestrator's respawn) is skipped, so a second line never lands in a new
+   agent. A launch stamp or a restart from before the start counts for nothing: a `priorUnknown` stamp is never
+   cleared, and it must not keep a seat away for good. A revival whose host lost the tab's directory keeps the session in HOME and types
    nothing: a session resumes in the directory it ran in. `resumed` is claimed only when claude shows in the pane
    within 15 s of the line; otherwise `failed`.
 4. **One host at a time per host.** The tabs of a host run one after another; hosts run in parallel. The first

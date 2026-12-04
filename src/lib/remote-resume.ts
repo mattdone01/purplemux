@@ -40,8 +40,10 @@ export type TClaudeInstalled = 'yes' | 'no' | 'unknown';
 
 export interface IRemoteResumeDeps {
   now: () => number;
+  /** When this server process started: a launch stamp from before it belongs to a launch that is over. */
+  serverStartedAt: number;
   sleep: (ms: number) => Promise<void>;
-  /** Every tab of every workspace, read from the layouts now. */
+  /** Every tab of every workspace, read from the layouts now: the pass's targets, and the shared-id check per tab. */
   listTabs: () => Promise<IRemoteResumeTab[]>;
   /** The tab as the layout holds it now; null once it is gone. */
   findTab: (workspaceId: string, tabId: string) => Promise<IRemoteResumeTab | null>;
@@ -83,62 +85,66 @@ const message = (err: unknown): string => (err instanceof Error ? err.message : 
 
 /**
  * One remote tab. Returns `host-silent` when ssh gave no answer, so the caller stops the host's pass and retries it;
- * every other end is recorded and returns `done`.
+ * every other end is recorded and returns `done`. Every fact it acts on is read inside the tab's dispatch lock.
  */
-export const resumeRemoteTab = async (
-  entry: IRemoteResumeTab,
-  passStart: number,
-  sharedIds: ReadonlyMap<string, string[]>,
-  deps: IRemoteResumeDeps,
-): Promise<TTabResult> => {
+export const resumeRemoteTab = async (entry: IRemoteResumeTab, deps: IRemoteResumeDeps): Promise<TTabResult> => {
   const host = entry.tab.host as string;
-  const { tab } = entry;
+  const tabId = entry.tab.id;
   const note = (outcome: TRemoteResumeOutcome, reason: string | null): TTabResult => {
-    deps.record(tab.id, { outcome, reason, host, at: deps.now() });
-    const line = `remote resume of ${tab.id} on ${host}: ${outcome}${reason ? ` (${reason})` : ''}`;
+    deps.record(tabId, { outcome, reason, host, at: deps.now() });
+    const line = `remote resume of ${tabId} on ${host}: ${outcome}${reason ? ` (${reason})` : ''}`;
     if (outcome === 'live' || outcome === 'resumed') log.info(line); else log.warn(line);
     return 'done';
   };
-  const sessionId = deps.readSessionId(tab);
-  if (!sessionId) return note('skipped', 'no session id recorded; a resume would start a new conversation');
-  if (tab.role) return note('skipped', `a ${tab.role} tab does not run on a remote host`);
-  const others = (sharedIds.get(sessionId) ?? []).filter((id) => id !== tab.id);
-  if (others.length > 0) return note('skipped', `its session id is also held by ${others.join(', ')}; two resumes would write one transcript`);
+  const ended = (observed: Exclude<TObserved, 'absent'>): TTabResult => {
+    if (observed === 'live') return note('live', null);
+    if (observed === 'host-silent') return 'host-silent';
+    return note('skipped', observed.reason);
+  };
 
-  return deps.withDispatchLock(entry.workspaceId, tab, async (): Promise<TTabResult> => {
+  return deps.withDispatchLock(entry.workspaceId, entry.tab, async (): Promise<TTabResult> => {
     const deadline = deps.now() + TAB_DEADLINE_MS;
-    const fresh = await deps.findTab(entry.workspaceId, tab.id);
+    const fresh = await deps.findTab(entry.workspaceId, tabId);
     if (!fresh || fresh.tab.host !== host) return 'done';
-    // Another path launched this tab since the pass began (a restart, an orchestrator's respawn): its line may be in
-    // the pane before claude shows, so a shell read now would type a second line into the new claude.
-    if (fresh.tab.orchestrationActivity?.launch || (fresh.tab.lastRestartAt ?? 0) >= passStart) {
+    const { tab } = fresh;
+    const sessionId = deps.readSessionId(tab);
+    if (!sessionId) return note('skipped', 'no session id recorded; a resume would start a new conversation');
+    if (tab.role) return note('skipped', `the ${tab.role} role does not run on a remote host`);
+    const { sharedIds } = remoteTargets(await deps.listTabs(), deps.readSessionId);
+    const others = (sharedIds.get(sessionId) ?? []).filter((id) => id !== tabId);
+    if (others.length > 0) return note('skipped', `its session id is also held by ${others.join(', ')}; two resumes would write one transcript`);
+    // Another path launched this tab since this server started (a restart, an orchestrator's respawn): its line may be
+    // in the pane before claude shows, so a shell read now would type a second line into the new claude. A stamp from
+    // before the start belongs to a launch that is over (a priorUnknown stamp is never cleared).
+    const launchAt = tab.orchestrationActivity?.launch?.at;
+    if ((launchAt !== undefined && launchAt > deps.serverStartedAt) || (tab.lastRestartAt ?? 0) > deps.serverStartedAt) {
       return note('skipped', 'launched by another path; nothing typed');
     }
-    const name = fresh.tab.sessionName;
+    const name = tab.sessionName;
     // Before the first tmux call: a session this host has not mapped would be read as local (session-host.ts).
     deps.registerHost(name, host);
     try {
       const presence = await deps.presence(name);
       if (presence === 'unknown') return 'host-silent';
       if (presence === 'present') {
-        const observed = await deps.observeClaude(name);
-        if (observed.state === 'present') return note('live', null);
-        if (observed.state === 'unknown') {
-          if (observed.sshFailed) return 'host-silent';
-          return note('skipped', `the pane's processes could not be read (${observed.reason}); nothing typed`);
-        }
-        const command = await deps.paneCommand(name);
-        if (!command || !SAFE_SHELLS.has(command)) return note('skipped', `${command ?? 'an unknown process'} runs in the pane; nothing typed`);
+        // A live agent costs one read: no install probe, no kit check.
+        const first = await observeClaude(name, deps);
+        if (first !== 'absent') return ended(first);
         const installed = await deps.claudeInstalled(host);
         if (installed === 'unknown') return 'host-silent';
         if (installed === 'no') return note('skipped', `claude is not installed on ${host}`);
         await deps.prepareKit(name, host, entry.workspaceId);
+        // The pane reads that decide the typing come after the ssh work, and the line follows at once (the local rule).
+        const observed = await observeClaude(name, deps);
+        if (observed !== 'absent') return ended(observed);
+        const command = await deps.paneCommand(name);
+        if (!command || !SAFE_SHELLS.has(command)) return note('skipped', `${command ?? 'an unknown process'} runs in the pane; nothing typed`);
       } else {
         const installed = await deps.claudeInstalled(host);
         if (installed === 'unknown') return 'host-silent';
         // Nothing is created: a claude-code tab with no claude would show a bare shell.
         if (installed === 'no') return note('skipped', `claude is not installed on ${host}; the session was not revived`);
-        const revived = await deps.revive(entry.workspaceId, fresh.paneId, tab.id);
+        const revived = await deps.revive(entry.workspaceId, fresh.paneId, tabId);
         if (!revived.found) return 'done';
         // The session belongs to the directory it ran in: a resume in HOME would be another project.
         if (revived.cwdLost) return note('skipped', `its directory is gone on ${host}; the pane started in HOME and nothing was typed`);
@@ -152,6 +158,17 @@ export const resumeRemoteTab = async (
       return note('failed', message(err));
     }
   });
+};
+
+type TObserved = 'absent' | 'live' | 'host-silent' | { reason: string };
+
+/** The strict observation of claude in a live session: only `absent` lets the resume go on. */
+const observeClaude = async (name: string, deps: IRemoteResumeDeps): Promise<TObserved> => {
+  const observed = await deps.observeClaude(name);
+  if (observed.state === 'present') return 'live';
+  if (observed.state === 'absent') return 'absent';
+  if (observed.sshFailed) return 'host-silent';
+  return { reason: `the pane's processes could not be read (${observed.reason}); nothing typed` };
 };
 
 const waitForShell = async (name: string, deadline: number, deps: IRemoteResumeDeps): Promise<boolean> => {
@@ -174,15 +191,9 @@ const waitForClaude = async (name: string, deps: IRemoteResumeDeps): Promise<boo
 };
 
 /** One host's pass: its tabs one at a time; at the first silence the rest wait for the retry. */
-const resumeHost = async (
-  host: string,
-  entries: readonly IRemoteResumeTab[],
-  passStart: number,
-  sharedIds: ReadonlyMap<string, string[]>,
-  deps: IRemoteResumeDeps,
-): Promise<'done' | 'host-silent'> => {
+const resumeHost = async (host: string, entries: readonly IRemoteResumeTab[], deps: IRemoteResumeDeps): Promise<'done' | 'host-silent'> => {
   for (const [index, entry] of entries.entries()) {
-    if ((await resumeRemoteTab(entry, passStart, sharedIds, deps)) === 'host-silent') {
+    if ((await resumeRemoteTab(entry, deps)) === 'host-silent') {
       for (const waiting of entries.slice(index)) {
         deps.record(waiting.tab.id, { outcome: 'retrying', reason: `${host} did not answer over ssh; tried again later`, host, at: deps.now() });
       }
@@ -212,9 +223,7 @@ export const retryDelay = (attempt: number): number => RETRY_DELAYS_MS[Math.min(
  * that did not answer gets one timer (never two), and after 24 h of silence its tabs read `skipped`.
  */
 export const runRemoteResumePass = async (deps: IRemoteResumeDeps, onlyHost?: string): Promise<void> => {
-  const passStart = deps.now();
-  const tabs = await deps.listTabs();
-  const { targets, sharedIds } = remoteTargets(tabs, deps.readSessionId);
+  const { targets } = remoteTargets(await deps.listTabs(), deps.readSessionId);
   const byHost = new Map<string, IRemoteResumeTab[]>();
   for (const entry of targets) {
     const host = entry.tab.host as string;
@@ -226,7 +235,7 @@ export const runRemoteResumePass = async (deps: IRemoteResumeDeps, onlyHost?: st
     if (retry.running.has(host)) return;
     retry.running.add(host);
     try {
-      const outcome = await resumeHost(host, entries, passStart, sharedIds, deps);
+      const outcome = await resumeHost(host, entries, deps);
       if (outcome === 'done') forgetHost(host);
       else scheduleRetry(host, entries, deps);
     } catch (err) {

@@ -12,6 +12,8 @@ import type { ITab } from '@/types/terminal';
 
 const SID = '01a008c1-bb96-71d1-9769-b63ff478fd9f';
 const T0 = 1_796_338_800_000;
+/** This server started a minute before the pass. */
+const STARTED = T0 - 60_000;
 
 const remoteTab = (id: string, host = 'host-b', over: Partial<ITab> = {}): IRemoteResumeTab => ({
   workspaceId: 'ws-a',
@@ -41,6 +43,7 @@ const harness = () => {
   const next = <T>(queue: T[] | undefined, fallback: T): T => (queue && queue.length > 1 ? queue.shift() as T : queue?.[0] ?? fallback);
   const deps: IRemoteResumeDeps = {
     now: () => w.clock,
+    serverStartedAt: STARTED,
     sleep: async (ms) => { w.clock += ms; },
     listTabs: async () => w.tabs,
     findTab: async (_ws, tabId) => w.tabs.find((entry) => entry.tab.id === tabId) ?? null,
@@ -49,7 +52,7 @@ const harness = () => {
     readSessionId: (tab) => tab.agentState?.sessionId ?? null,
     presence: async (name) => { w.calls.push(`presence:${name}`); return w.presence.get(name) ?? 'absent'; },
     observeClaude: async (name) => { w.calls.push(`observe:${name}`); return next(w.claude.get(name), { state: 'absent', reason: 'no claude' }); },
-    paneCommand: async (name) => next(w.pane.get(name), 'bash'),
+    paneCommand: async (name) => { const command = next(w.pane.get(name), 'bash'); w.calls.push(`pane:${command}`); return command; },
     claudeInstalled: async (host) => { w.calls.push(`installed:${host}`); return w.installed.get(host) ?? 'yes'; },
     prepareKit: async (name) => { w.calls.push(`kit:${name}`); },
     revive: async (_ws, _pane, tabId) => { w.calls.push(`revive:${tabId}`); return { found: true, cwdLost: w.cwdLost.has(tabId) }; },
@@ -65,6 +68,8 @@ const harness = () => {
 };
 
 const typed = (w: IWorld) => w.calls.filter((call) => call.startsWith('launch:'));
+/** The calls past the dispatch lock: none means the tab was decided before any tmux or ssh call. */
+const unlocked = (w: IWorld) => w.calls.filter((call) => !call.startsWith('lock:') && !call.startsWith('unlock:'));
 
 describe('the remote resume (ADR-0052)', () => {
   beforeEach(() => resetRemoteResumeRetries());
@@ -88,13 +93,16 @@ describe('the remote resume (ADR-0052)', () => {
     w.tabs = [entry];
     const name = entry.tab.sessionName;
     w.presence.set(name, 'absent');
-    // The revived pane's foreground passes env and sh before the login shell; claude shows on the second read.
-    w.pane.set(name, ['env', 'sh -l', 'zsh']);
+    // tmux names the revived pane's foreground as it starts over ssh: env, then sh, then the login shell. The line is
+    // typed at the first shell (sh): it relies on typed input being held until the login shell reads it, as a local
+    // pane's launch does (ADR-0052 §3).
+    w.pane.set(name, ['env', 'sh', 'zsh']);
     w.claude.set(name, [{ state: 'absent', reason: 'starting' }, { state: 'present', identity: 'p' }]);
     await runRemoteResumePass(deps);
     const order = w.calls.filter((call) => !call.startsWith('observe:'));
     expect(order).toEqual([
-      'lock:tab-dead', `register:${name}@host-b`, `presence:${name}`, 'installed:host-b', 'revive:tab-dead', `launch:tab-dead:${SID}`, 'unlock:tab-dead',
+      'lock:tab-dead', `register:${name}@host-b`, `presence:${name}`, 'installed:host-b', 'revive:tab-dead', 'pane:env', 'pane:sh', `launch:tab-dead:${SID}`,
+      'unlock:tab-dead',
     ]);
     expect(w.records.get('tab-dead')).toMatchObject({ outcome: 'resumed', reason: null });
   });
@@ -153,7 +161,7 @@ describe('the remote resume (ADR-0052)', () => {
     const { w, deps } = harness();
     w.tabs = [remoteTab('tab-new', 'host-b', { agentState: undefined })];
     await runRemoteResumePass(deps);
-    expect(w.calls).toEqual([]);
+    expect(unlocked(w)).toEqual([]);
     expect(w.records.get('tab-new')).toMatchObject({ outcome: 'skipped', reason: 'no session id recorded; a resume would start a new conversation' });
   });
 
@@ -178,16 +186,50 @@ describe('the remote resume (ADR-0052)', () => {
     expect(w.records.get('tab-shell-bare')).toMatchObject({ outcome: 'skipped', reason: 'claude is not installed on host-bare' });
   });
 
-  it('a live session whose pane holds a shell and no claude: the kit is checked, then the resume is typed', async () => {
+  it('a live session whose pane holds a shell and no claude: the install check and the kit run first, then the pane reads, then the line at once', async () => {
     const { w, deps } = harness();
     const entry = remoteTab('tab-shell');
     w.tabs = [entry];
     const name = entry.tab.sessionName;
     w.presence.set(name, 'present');
-    w.claude.set(name, [{ state: 'absent', reason: 'no claude' }, { state: 'present', identity: 'p' }]);
+    w.claude.set(name, [{ state: 'absent', reason: 'no claude' }, { state: 'absent', reason: 'no claude' }, { state: 'present', identity: 'p' }]);
     await runRemoteResumePass(deps);
-    expect(w.calls.filter((call) => call.startsWith('kit:') || call.startsWith('launch:') || call.startsWith('revive:'))).toEqual([`kit:${name}`, `launch:tab-shell:${SID}`]);
+    const order = w.calls.filter((call) => /^(installed|kit|observe|pane|launch|revive):/.test(call));
+    expect(order.slice(0, 6)).toEqual([`observe:${name}`, 'installed:host-b', `kit:${name}`, `observe:${name}`, 'pane:bash', `launch:tab-shell:${SID}`]);
     expect(w.records.get('tab-shell')?.outcome).toBe('resumed');
+  });
+
+  it('a live agent costs one read: no install probe and no kit check', async () => {
+    const { w, deps } = harness();
+    const entry = remoteTab('tab-up');
+    w.tabs = [entry];
+    w.presence.set(entry.tab.sessionName, 'present');
+    w.claude.set(entry.tab.sessionName, [{ state: 'present', identity: 'p' }]);
+    await runRemoteResumePass(deps);
+    expect(w.calls.filter((call) => /^(installed|kit|pane):/.test(call))).toEqual([]);
+  });
+
+  it('claude that started during the kit check: nothing is typed, the tab reads live', async () => {
+    const { w, deps } = harness();
+    const entry = remoteTab('tab-raced');
+    w.tabs = [entry];
+    w.presence.set(entry.tab.sessionName, 'present');
+    w.claude.set(entry.tab.sessionName, [{ state: 'absent', reason: 'no claude' }, { state: 'present', identity: 'p' }]);
+    await runRemoteResumePass(deps);
+    expect(typed(w)).toEqual([]);
+    expect(w.records.get('tab-raced')?.outcome).toBe('live');
+  });
+
+  it('an ssh failure in the pane read waits for the retry; it is never read as another process (ADR-0052 §3)', async () => {
+    const { w, deps } = harness();
+    const entry = remoteTab('tab-panefail');
+    w.tabs = [entry];
+    w.presence.set(entry.tab.sessionName, 'present');
+    deps.paneCommand = async () => { throw new Error('silent: host-b did not answer'); };
+    vi.useFakeTimers();
+    await runRemoteResumePass(deps);
+    expect(typed(w)).toEqual([]);
+    expect(w.records.get('tab-panefail')).toMatchObject({ outcome: 'retrying', reason: 'host-b did not answer over ssh; tried again later' });
   });
 
   it('a live session where another process runs: nothing is typed, and the process is named', async () => {
@@ -216,12 +258,12 @@ describe('the remote resume (ADR-0052)', () => {
     expect(typed(w)).toEqual([]);
   });
 
-  it('a tab another path launched since the pass began: nothing is read or typed', async () => {
+  it('a tab another path launched since this server started: nothing is read or typed', async () => {
     const { w, deps } = harness();
-    const restarted = remoteTab('tab-restarted', 'host-b', { lastRestartAt: T0 });
+    const restarted = remoteTab('tab-restarted', 'host-b', { lastRestartAt: STARTED + 1 });
     const launching = remoteTab('tab-launching', 'host-b', {
       agentState: { providerId: 'claude', sessionId: '31a008c1-bb96-71d1-9769-b63ff478fd9f', jsonlPath: null, summary: null },
-      orchestrationActivity: { launch: { at: T0 - 1 } } as ITab['orchestrationActivity'],
+      orchestrationActivity: { launch: { at: STARTED + 1 } } as ITab['orchestrationActivity'],
     });
     w.tabs = [restarted, launching];
     await runRemoteResumePass(deps);
@@ -229,12 +271,52 @@ describe('the remote resume (ADR-0052)', () => {
     for (const id of ['tab-restarted', 'tab-launching']) expect(w.records.get(id)).toMatchObject({ outcome: 'skipped', reason: 'launched by another path; nothing typed' });
   });
 
+  it('a launch stamp or a restart from before this server started counts for nothing: the tab resumes (r1 finding 2)', async () => {
+    const { w, deps } = harness();
+    // A priorUnknown stamp is never cleared: one from 26 Nov must not keep the seat away for good.
+    const stamped = remoteTab('tab-stamped', 'host-b', {
+      orchestrationActivity: { launch: { at: STARTED - 8 * 86_400_000, priorUnknown: true } } as ITab['orchestrationActivity'],
+    });
+    const restartedBefore = remoteTab('tab-old-restart', 'host-c', {
+      agentState: { providerId: 'claude', sessionId: '41a008c1-bb96-71d1-9769-b63ff478fd9f', jsonlPath: null, summary: null },
+      lastRestartAt: STARTED,
+    });
+    w.tabs = [stamped, restartedBefore];
+    for (const { tab } of w.tabs) w.claude.set(tab.sessionName, [{ state: 'absent', reason: 'starting' }, { state: 'present', identity: 'p' }]);
+    await runRemoteResumePass(deps);
+    expect(typed(w).sort()).toEqual([`launch:tab-old-restart:41a008c1-bb96-71d1-9769-b63ff478fd9f`, `launch:tab-stamped:${SID}`]);
+    for (const id of ['tab-stamped', 'tab-old-restart']) expect(w.records.get(id)?.outcome).toBe('resumed');
+  });
+
+  it('the session id, the role and the shared-id check come from the tab as the lock reads it (r1 finding 6)', async () => {
+    const { w, deps } = harness();
+    const OTHER = '51a008c1-bb96-71d1-9769-b63ff478fd9f';
+    const snapshot = remoteTab('tab-moving', 'host-b', { agentState: { providerId: 'claude', sessionId: OTHER, jsonlPath: null, summary: null } });
+    const holder = remoteTab('tab-holder', 'host-c', { agentState: { providerId: 'claude', sessionId: '61a008c1-bb96-71d1-9769-b63ff478fd9f', jsonlPath: null, summary: null } });
+    w.tabs = [snapshot, holder];
+    // Inside the lock the layout shows the tab with the holder's session id: the shared check reads the layouts again.
+    const moved = remoteTab('tab-moving', 'host-b', { agentState: holder.tab.agentState });
+    deps.findTab = async (_ws, tabId) => (tabId === 'tab-moving' ? moved : holder);
+    deps.listTabs = async () => (w.calls.includes('lock:tab-moving') ? [moved, holder] : [snapshot, holder]);
+    await resumeRemoteTab(snapshot, deps);
+    expect(w.records.get('tab-moving')?.reason).toBe('its session id is also held by tab-holder; two resumes would write one transcript');
+    expect(typed(w)).toEqual([]);
+    // A role set since the pass began, and a session id cleared since, are read inside the lock too.
+    deps.findTab = async () => remoteTab('tab-moving', 'host-b', { agentState: { providerId: 'claude', sessionId: OTHER, jsonlPath: null, summary: null }, role: 'evaluator' as ITab['role'] });
+    await resumeRemoteTab(snapshot, deps);
+    expect(w.records.get('tab-moving')?.reason).toBe('the evaluator role does not run on a remote host');
+    deps.findTab = async () => remoteTab('tab-moving', 'host-b', { agentState: undefined });
+    await resumeRemoteTab(snapshot, deps);
+    expect(w.records.get('tab-moving')?.reason).toBe('no session id recorded; a resume would start a new conversation');
+    expect(unlocked(w)).toEqual([]);
+  });
+
   it('the same session id in two tabs: neither is resumed, and each names the other', async () => {
     const { w, deps } = harness();
     const local: IRemoteResumeTab = { workspaceId: 'ws-a', paneId: 'pane-p', tab: { ...remoteTab('tab-local').tab, host: undefined } };
     w.tabs = [remoteTab('tab-one'), remoteTab('tab-two', 'host-c'), local];
     await runRemoteResumePass(deps);
-    expect(w.calls).toEqual([]);
+    expect(unlocked(w)).toEqual([]);
     expect(w.records.get('tab-one')?.reason).toBe('its session id is also held by tab-two, tab-local; two resumes would write one transcript');
     expect(w.records.get('tab-two')?.reason).toBe('its session id is also held by tab-one, tab-local; two resumes would write one transcript');
     expect(w.records.has('tab-local')).toBe(false);
@@ -298,7 +380,7 @@ describe('the remote resume (ADR-0052)', () => {
     const { w, deps } = harness();
     w.tabs = [remoteTab('tab-role', 'host-b', { role: 'evaluator' as ITab['role'] })];
     await runRemoteResumePass(deps);
-    expect(w.calls).toEqual([]);
+    expect(unlocked(w)).toEqual([]);
     expect(w.records.get('tab-role')?.outcome).toBe('skipped');
   });
 
@@ -307,7 +389,7 @@ describe('the remote resume (ADR-0052)', () => {
     const entry = remoteTab('tab-moved');
     deps.findTab = async () => null;
     w.tabs = [entry];
-    expect(await resumeRemoteTab(entry, T0, new Map(), deps)).toBe('done');
+    expect(await resumeRemoteTab(entry, deps)).toBe('done');
     expect(w.calls).toEqual(['lock:tab-moved', 'unlock:tab-moved']);
   });
 

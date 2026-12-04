@@ -911,6 +911,22 @@ export const getPaneCurrentCommand = async (
   }
 };
 
+/**
+ * A remote pane's foreground command for a decision to type (ADR-0052): an ssh that failed or timed out throws
+ * `RemoteHostError`, so the host is retried; never a null that reads as "not a shell". Any other failure (the session
+ * went) is null.
+ */
+export const remotePaneCommand = async (sessionName: string): Promise<string | null> => {
+  const host = await sessionHostOf(sessionName);
+  try {
+    const { stdout } = await runTmux(sessionName, ['list-panes', '-t', sessionName, '-F', '#{pane_current_command}']);
+    return stdout.trim() || null;
+  } catch (err) {
+    if (host && isSshFailure(err)) throw new RemoteHostError(host, `remote host ${host} did not answer (${describeRemoteFailure(err)})`);
+    return null;
+  }
+};
+
 export interface IPaneInfo {
   command: string;
   path: string;

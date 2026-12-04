@@ -150,6 +150,17 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(await observeRemoteProviderProcess(REMOTE, 'claude')).toMatchObject({ state: 'unknown', sshFailed: true });
   });
 
+  it('a remote pane command for a resume: an ssh failure or timeout throws RemoteHostError, never a null (ADR-0052)', async () => {
+    const { remotePaneCommand } = await import('@/lib/tmux');
+    replies.fn = () => ({ stdout: 'zsh\n' });
+    expect(await remotePaneCommand(REMOTE)).toBe('zsh');
+    expect(remoteCommand(calls.list[0])).toBe(`'tmux' '-L' 'pmux-host-a' 'list-panes' '-t' '${REMOTE}' '-F' '#{pane_current_command}'`);
+    replies.fn = () => ({ code: 1, stderr: `can't find session: ${REMOTE}` });
+    expect(await remotePaneCommand(REMOTE)).toBeNull();
+    replies.fn = () => ({ code: 255, stderr: 'ssh: connect to host host-b port 22: No route to host' });
+    await expect(remotePaneCommand(REMOTE)).rejects.toMatchObject({ name: 'RemoteHostError', host: 'host-b' });
+  });
+
   // ADR-0049 §6 (review r1, Sonnet 1): only an ssh that itself failed is typed so; a host that answered with a doubt is not.
   it('an on-host unknown carries no ssh-failed flag', async () => {
     const { observeRemoteProviderProcess } = await import('@/lib/tmux');
