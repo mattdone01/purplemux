@@ -25,6 +25,8 @@ export const bootAgentSide = (env: TEnv = process.env, load: () => IAgentSide = 
 
 
 let running: IRunnerServer | null = null;
+/** Why the last start put no runner server in place (its `runner-gate-unavailable` reason). */
+let gateRefusal: string | null = null;
 
 /**
  * Service-user mode: listens on the runner socket and puts the runner side in place, once, for the server's life. The
@@ -39,7 +41,12 @@ export const startServiceUserAgentSide = (
   start: (log: TRunnerLog, env: TEnv) => IRunnerServer | null = startServiceUserRunnerServer,
 ): IRunnerServer | null => {
   if (!agentUser(env) || running) return running;
-  running = start(log, env);
+  const seen: TRunnerLog = (event, fields) => {
+    if (event === 'runner-gate-unavailable') gateRefusal = String(fields.reason);
+    log(event, fields);
+  };
+  gateRefusal = null;
+  running = start(seen, env);
   if (running) setAgentSide(running.side);
   return running;
 };
@@ -51,4 +58,99 @@ export const stopServiceUserAgentSide = async (): Promise<void> => {
   running = null;
   setAgentSide(null);
   await server.close();
+};
+
+/** How long the boot waits for the first runner's hello in service-user mode (S5f consult ruling, item 5). */
+export const RUNNER_BOOT_WAIT_MS = 30_000;
+
+/** The exit code of a boot that no runner reached: systemd's Restart=always is the retry. */
+export const EXIT_AGENT_SIDE_REFUSED = 3;
+
+export interface IAgentSideBootWait {
+  env?: TEnv;
+  waitMs?: number;
+  now?: () => number;
+  /**
+   * A write that is done when it returns: the journal must get the refusal before the process exits, and pino writes
+   * through a worker thread. process.stderr is synchronous on Linux for a file, a pipe, a socket and a TTY.
+   */
+  writeSync?: (line: string) => void;
+  exit?: (code: number) => void;
+  /** Where a stop comes from during the wait (SIGTERM, SIGINT): the process. */
+  signals?: ISignalSource;
+}
+
+type TStopListener = (signal: string) => void;
+
+/** The part of the process the wait uses for a stop. */
+export interface ISignalSource {
+  on(signal: string, listener: TStopListener): unknown;
+  removeListener(signal: string, listener: TStopListener): unknown;
+}
+
+/** The process's own signals, by member access only (the agent-side signal site guard). */
+const PROCESS_SIGNALS: ISignalSource = {
+  on: (signal, listener) => process.on(signal as NodeJS.Signals, listener),
+  removeListener: (signal, listener) => process.removeListener(signal as NodeJS.Signals, listener),
+};
+
+type TFirstLive = { ready: true } | { ready: false; reason: string } | { stopped: string };
+
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'] as const;
+
+/** The first of: a runner's hello, the listen failing, a stop signal, or `waitMs` with none of them. */
+const firstLive = (server: IRunnerServer, waitMs: number, signals: ISignalSource): Promise<TFirstLive> => {
+  let timer: NodeJS.Timeout | undefined;
+  let onStop: TStopListener = () => {};
+  const stopped = new Promise<TFirstLive>((resolve) => {
+    onStop = (signal) => resolve({ stopped: signal });
+  });
+  for (const signal of STOP_SIGNALS) signals.on(signal, onStop);
+  const timeout = new Promise<TFirstLive>((resolve) => {
+    timer = setTimeout(() => resolve({ ready: false, reason: `no runner hello within ${waitMs} ms` }), waitMs);
+  });
+  const failedListen = server.listening.then(
+    () => new Promise<TFirstLive>(() => {}),
+    (error: NodeJS.ErrnoException) => ({ ready: false as const, reason: `listen ${error.code ?? error.message}` }),
+  );
+  const live = server.side.whenLive().then((): TFirstLive => ({ ready: true }));
+  return Promise.race([live, failedListen, stopped, timeout]).finally(() => {
+    clearTimeout(timer);
+    for (const signal of STOP_SIGNALS) signals.removeListener(signal, onStop);
+  });
+};
+
+/**
+ * Service-user mode: the boot goes on only once a runner is live (S5f consult ruling, option A), so no boot step reads
+ * a refused call as "no sessions" or keeps a fallback for the process's life. No usable gate refuses at once, a failed
+ * listen refuses with its code, and no hello within `waitMs` refuses then. A refusal logs `agent-side-boot-refused`,
+ * closes the socket and exits EXIT_AGENT_SIDE_REFUSED before any agent-side call. A SIGTERM or SIGINT during the wait
+ * closes the socket, which unlinks its file, and exits 0, as a stop after the boot does (S5f r1 item 3a). Single-user
+ * mode: nothing, no timer, no signal handler.
+ */
+export const awaitServiceUserAgentSide = async (log: TRunnerLog, options: IAgentSideBootWait = {}): Promise<void> => {
+  if (!agentUser(options.env ?? process.env)) return;
+  const now = options.now ?? Date.now;
+  const started = now();
+  const server = running;
+  const outcome: TFirstLive = server
+    ? await firstLive(server, options.waitMs ?? RUNNER_BOOT_WAIT_MS, options.signals ?? PROCESS_SIGNALS)
+    : { ready: false, reason: gateRefusal ?? 'no runner server is listening' };
+  const waitedMs = now() - started;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  if ('stopped' in outcome) {
+    log('agent-side-boot-stopped', { waitedMs, signal: outcome.stopped });
+    await stopServiceUserAgentSide();
+    exit(0);
+    return;
+  }
+  if (outcome.ready) {
+    log('agent-side-boot-ready', { waitedMs, pid: server?.side.live?.pid ?? null });
+    return;
+  }
+  const fields = { waitedMs, reason: outcome.reason };
+  log('agent-side-boot-refused', fields);
+  (options.writeSync ?? ((line: string) => process.stderr.write(line)))(`${JSON.stringify({ event: 'agent-side-boot-refused', ...fields })}\n`);
+  await stopServiceUserAgentSide();
+  exit(EXIT_AGENT_SIDE_REFUSED);
 };
