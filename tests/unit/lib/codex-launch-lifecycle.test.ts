@@ -554,10 +554,9 @@ describe('Codex managed launch lifecycle', () => {
 
     it('an agent whose own children alone fail to list is unread, never an ambiguous tree', async () => {
       const generation = await submitted();
-      // The pane's walk lists 30 first, then the proof lists it again for the agent's own tree.
-      let reads = 0;
+      // One walk of the pane lists the agent's children too (#208 r1 (2)): that list alone fails.
       mocks.children.mockImplementation(async (pid: number) => {
-        if (pid === 30) return (reads += 1) % 2 === 0 ? null : [];
+        if (pid === 30) return null;
         return pid === 10 ? [20] : pid === 20 ? [30] : [];
       });
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
@@ -739,6 +738,21 @@ describe('Codex managed launch lifecycle', () => {
         expect(runtime()).toMatchObject({ phase: 'held', heldReason: reason });
       });
 
+      // #208 r1 (1): node (or nodejs) running the launcher script is a launcher; another program given its path is not.
+      it.each([[['python3', LAUNCHER]], [['/usr/bin/cat', LAUNCHER]], [['/usr/bin/less', LAUNCHER, '--tab-id', 'tab-t']]])(
+        'that only names the launcher\'s path (%j) is no competing launcher', async (argv) => {
+          const { live } = await activated();
+          withNeighbour(async () => argv);
+          expect(await live()).toEqual({ ok: true, value: 'applied' });
+          expect(runtime().phase).toBe('active');
+        });
+
+      it.each(['node', '/usr/bin/nodejs'])('that is %s running the launcher holds', async (node) => {
+        const { live } = await activated();
+        withNeighbour(async () => [node, LAUNCHER]);
+        expect(await live()).toEqual({ ok: false, reason: 'competing-launcher-process' });
+      });
+
       it('the proven launcher is read once for each proof: a second read that fails is no competing launcher', async () => {
         const { live } = await activated();
         const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
@@ -781,6 +795,35 @@ describe('Codex managed launch lifecycle', () => {
         expect(runtime().phase).toBe('active');
         expect(mocks.panePid).toHaveBeenCalledOnce();
         expect(work).not.toHaveBeenCalled();
+      });
+
+      // #208 r1 (2): the agent's lineage comes from the pane walk's parents, so nothing below the pane is listed twice.
+      it('lists each process\'s children once for each proof: the agent\'s lineage needs no second walk', async () => {
+        const { live } = await activated();
+        agentRuns(300);
+        const children = mocks.children.getMockImplementation() as (pid: number) => Promise<number[]>;
+        const listed = new Map<number, number>();
+        mocks.children.mockImplementation(async (pid: number) => {
+          listed.set(pid, (listed.get(pid) ?? 0) + 1);
+          return children(pid);
+        });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+        // The launcher (20) is listed twice: once in the walk, once for its direct children (agent-not-launcher-child).
+        expect([...listed].filter(([pid, n]) => n > (pid === 20 ? 2 : 1))).toEqual([]);
+        expect(listed.get(30)).toBe(1);
+      });
+
+      it('codex deep below the agent is its own; codex below another child of the pane is a competitor', async () => {
+        const { live } = await activated();
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 33 || pid === 42 ? ['codex'] : argv(pid)));
+        // 30 (agent) -> 31 -> 32 -> 33 (codex); 40 -> 41 -> 42 (codex)
+        const tree: Record<number, number[]> = { 10: [20, 40], 20: [30], 30: [31], 31: [32], 32: [33], 40: [41], 41: [42] };
+        mocks.children.mockImplementation(async (pid: number) => tree[pid] ?? []);
+        expect(await live()).toEqual({ ok: false, reason: 'competing-agent-process' });
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 33 ? ['codex'] : argv(pid)));
+        Object.assign(runtime(), { phase: 'active', heldReason: undefined });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
       });
 
       it('is walked in batches, not one process at a time', async () => {
@@ -843,6 +886,30 @@ describe('Codex managed launch lifecycle', () => {
         await lockFree();
         expect(mocks.panePid).not.toHaveBeenCalled();
         expect(work).not.toHaveBeenCalled();
+      });
+
+      // #208 r1 (3)
+      it('a hook whose read of the tab ends past the deadline runs no proof', async () => {
+        const { live, work } = await activated();
+        const found = deferred<unknown>();
+        const real = mocks.findTab.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+        mocks.findTab.mockImplementationOnce(() => found.promise);
+        mocks.panePid.mockClear();
+        expect(await live(40)).toEqual(UNREAD);
+        found.resolve(await real('ws-test', 'tab-t'));
+        await lockFree();
+        expect(mocks.panePid).not.toHaveBeenCalled();
+        expect(work).not.toHaveBeenCalled();
+      });
+
+      it('an unread proof is not asked again when one more would end past the deadline', async () => {
+        const { live } = await activated();
+        // Each attempt takes 60 ms: at 60 ms, 60 + 40 + 60 passes 150, so one attempt only (the old rule allowed a second).
+        mocks.panePid.mockClear();
+        mocks.panePid.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 60)));
+        expect(await live(150)).toEqual(UNREAD);
+        await lockFree();
+        expect(mocks.panePid).toHaveBeenCalledOnce();
       });
 
       it('unread proofs are not asked again past the deadline', async () => {

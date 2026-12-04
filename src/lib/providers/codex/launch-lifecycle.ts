@@ -49,9 +49,11 @@ const TREE_READ_REASONS: ReadonlySet<string> = new Set([
 export const CODEX_PROCESS_UNREAD = 'process-identity-unavailable';
 /**
  * The most processes below a pane that the proof walks (later_codex_unread_proof). A larger tree cannot be decided, so the
- * proof is unread: it holds nothing. The children come from /proc, read 32 at a time: measured 4 Dec 2026 on mdserver1
- * (load 34), a walk of 410 nodes took 100 ms and the argv of 420 processes 50 ms. So 1 024 nodes cost about 0.4 s, under a
- * third of a live hook's 1.5 s deadline (CODEX_HOOK_DEADLINE_MS). It was 128, which a codex that runs a build passed.
+ * proof is unread: it holds nothing. The children come from /proc, read 32 at a time, in one walk of the pane (the
+ * agent's lineage comes from its parents, #208 r1 (2)). Measured 4 Dec 2026 on mdserver1 at load 9, 1 000 processes: the
+ * walk and their argv reads took 200-285 ms (300-410 ms with the second walk this replaced). The #208 review measured
+ * 537-648 ms with two walks at load 21, so about 0.4 s there: a burst of three live hooks, one at a time in the tab's
+ * lock, ends near the 1.5 s deadline (CODEX_HOOK_DEADLINE_MS). It was 128, which a codex that runs a build passed.
  */
 export const CODEX_MAX_PROCESS_TREE_NODES = 1_024;
 /** How many children lists or argv reads the proof has open at once. */
@@ -363,29 +365,58 @@ const inBatches = async <T, R>(items: readonly T[], read: (item: T) => Promise<R
   return results;
 };
 
+interface IProcessTree {
+  /** Every process below the root, in the order the walk found them. */
+  pids: number[];
+  /** Each one's parent in this one walk. */
+  parentOf: Map<number, number>;
+}
+
 /**
- * Every process below `rootPid`, one level at a time: `too-large` past CODEX_MAX_PROCESS_TREE_NODES, `unknown` when the
- * children of one could not be listed.
+ * Every process below `rootPid`, one level at a time, with its parent: `too-large` past CODEX_MAX_PROCESS_TREE_NODES,
+ * `unknown` when the children of one could not be listed.
  */
-const collectDescendants = async (rootPid: number): Promise<number[] | 'unknown' | 'too-large'> => {
-  const result: number[] = [];
+const collectDescendants = async (rootPid: number): Promise<IProcessTree | 'unknown' | 'too-large'> => {
+  const pids: number[] = [];
+  const parentOf = new Map<number, number>();
   const seen = new Set([rootPid]);
   let level = [rootPid];
   while (level.length > 0) {
     const next: number[] = [];
-    for (const children of await inBatches(level, readChildPids)) {
+    for (const [index, children] of (await inBatches(level, readChildPids)).entries()) {
       if (children === null) return 'unknown';
       for (const child of children) {
         if (seen.has(child)) continue;
         seen.add(child);
-        result.push(child);
-        if (result.length > CODEX_MAX_PROCESS_TREE_NODES) return 'too-large';
+        pids.push(child);
+        parentOf.set(child, level[index]);
+        if (pids.length > CODEX_MAX_PROCESS_TREE_NODES) return 'too-large';
         next.push(child);
       }
     }
     level = next;
   }
-  return result;
+  return { pids, parentOf };
+};
+
+/**
+ * The agent and every process below it, from the pane walk's own parents (#208 r1 (2)): no second walk, so a process
+ * that moves between two walks cannot make them disagree.
+ */
+const lineageOf = (tree: IProcessTree, agentPid: number): Set<number> => {
+  const lineage = new Set<number>([agentPid]);
+  const outside = new Set<number>();
+  for (const pid of tree.pids) {
+    const path: number[] = [];
+    let current: number | undefined = pid;
+    while (current !== undefined && !lineage.has(current) && !outside.has(current)) {
+      path.push(current);
+      current = tree.parentOf.get(current);
+    }
+    const into = current !== undefined && lineage.has(current) ? lineage : outside;
+    for (const step of path) into.add(step);
+  }
+  return lineage;
 };
 
 const UNREAD_PROOF = { ok: false, reason: CODEX_PROCESS_UNREAD } as const;
@@ -444,9 +475,10 @@ const verifyProcessProofOnce = async (
   const panePid = await getSessionPanePid(tab.sessionName);
   // tmux gives no pid for a pane that is gone and for one it could not read: cannot tell.
   if (panePid === null) return UNREAD_PROOF;
-  const descendants = await collectDescendants(panePid);
-  if (descendants === 'unknown') return UNREAD_PROOF;
-  if (descendants === 'too-large') return OVER_LIMIT_PROOF;
+  const tree = await collectDescendants(panePid);
+  if (tree === 'unknown') return UNREAD_PROOF;
+  if (tree === 'too-large') return OVER_LIMIT_PROOF;
+  const descendants = tree.pids;
   if (!descendants.includes(launcherPid) || !descendants.includes(childPid)) {
     return { ok: false, reason: 'process-lineage-mismatch' };
   }
@@ -474,16 +506,15 @@ const verifyProcessProofOnce = async (
     if (priorState === 'unknown') return UNREAD_PROOF;
   }
 
-  const agentDescendants = await collectDescendants(childPid);
-  if (agentDescendants === 'unknown') return UNREAD_PROOF;
-  if (agentDescendants === 'too-large') return OVER_LIMIT_PROOF;
-  const agentLineage = new Set([childPid, ...agentDescendants]);
+  const agentLineage = lineageOf(tree, childPid);
   // Each other process of the pane, read once (#200 r1 (5)): the launcher and the agent are read above. A process that
   // names a launcher, or codex outside the agent's own tree, is wrong, also when another could not be read. One that
   // could not be read may be either, so the proof cannot tell. An empty argv is a process that ended: no competitor.
   const others = descendants.filter((pid) => pid !== launcherPid && pid !== childPid);
   const argvs = await inBatches(others, getProcessArgv);
-  const isLauncher = (argv: string[]) => argv.length >= 2 && path.resolve(argv[1]) === path.resolve(CODEX_LAUNCHER_SCRIPT);
+  // node (or nodejs) running the launcher script: the same test as isExpectedLauncher's first two (#208 r1 (1)).
+  const isLauncher = (argv: string[]) => argv.length >= 2 && ['node', 'nodejs'].includes(path.basename(argv[0]))
+    && path.resolve(argv[1]) === path.resolve(CODEX_LAUNCHER_SCRIPT);
   let unread = false;
   let competingAgent = false;
   for (const [index, argv] of argvs.entries()) {
@@ -511,7 +542,9 @@ const verifyProcessProof = async (
   let treeReread = false;
   let unreadAttempts = 0;
   for (;;) {
+    const began = performance.now();
     const result = await verifyProcessProofOnce(tab, pending, launcherPid, childPid);
+    const took = performance.now() - began;
     if (result.ok) return result;
     if (TREE_READ_REASONS.has(result.reason) && !treeReread) {
       treeReread = true;
@@ -519,7 +552,8 @@ const verifyProcessProof = async (
     }
     if (result.reason !== CODEX_PROCESS_UNREAD || result.cause) return result;
     unreadAttempts += 1;
-    const late = deadline !== undefined && performance.now() + PROCESS_PROOF_RETRY_MS >= deadline;
+    // One more attempt takes about as long as the last one (#208 r1 (3)): none that would end past the deadline.
+    const late = deadline !== undefined && performance.now() + PROCESS_PROOF_RETRY_MS + took >= deadline;
     if (unreadAttempts >= PROCESS_PROOF_ATTEMPTS || late) return result;
     await new Promise<void>((resolve) => setTimeout(resolve, PROCESS_PROOF_RETRY_MS));
   }
@@ -836,6 +870,8 @@ export const withValidatedCodexHookGeneration = async <T>(
   const gated = withCodexTargetLock(parsed.wsId, parsed.tabId, async () => {
     if (abandoned) return UNREAD_PROOF;
     const found = await findTab(parsed.wsId, parsed.tabId);
+    // The read of the tab can be slow: a request that gave up meanwhile runs no proof (#208 r1 (3)).
+    if (abandoned) return UNREAD_PROOF;
     const active = found?.tab.codexLaunchRuntime?.active;
     if (!found || !isCurrentCodexRuntime(active) || active.generation !== generation
       || found.tab.codexLaunchRuntime?.pending || active.sessionName !== sessionName) {

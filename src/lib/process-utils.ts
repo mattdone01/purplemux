@@ -91,10 +91,10 @@ export const getProcessArgs = async (
   }
 };
 
-/** Exact argv tokens where the host exposes them; process proof must not parse ps text. */
 /**
- * A process's argv. `[]` for a process that is gone or has none (a zombie); null when it could not be read
- * (later_codex_unread_proof: the codex proof tells the two apart).
+ * A process's exact argv tokens where the host exposes them: a process proof must not parse ps text. `[]` for a process
+ * that is gone or has none (a zombie); null when it could not be read (later_codex_unread_proof: the codex proof tells
+ * the two apart).
  */
 export const getProcessArgv = async (pid: number): Promise<string[] | null> => {
   if (!isLinux) return null;
