@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InboxDispatcher, registerInboxPreflight, type IInboxDispatcherDeps } from '@/lib/inbox-dispatcher';
-import { enqueueInState, INBOX_MAX_REFUSALS } from '@/lib/inbox-store';
+import { CLAIM_STALE_MS, enqueueInState, INBOX_MAX_REFUSALS, lineMayShow, withdrawInState } from '@/lib/inbox-store';
 import type { IInboxItem, IInboxState } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab, TPanelType } from '@/types/terminal';
@@ -781,5 +781,141 @@ describe('mc-receipts §3: the reminder is typed into a busy Claude tab (busy-ad
     const env = withReminder({ cliState: 'busy' }, {}, 'mission:unreceived:3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b');
     await run(env);
     expect(env.deliver).not.toHaveBeenCalled();
+  });
+});
+
+describe('a notice claimed for its typing (later_notice_claim)', () => {
+  const MISSION = { answerId: '3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b', workspaceId: 'ws-1', readyAt: T0 };
+  const addMission = (world: IWorld, dedupeKey = 'm1') => {
+    world.state = enqueueInState(world.state, {
+      kind: 'mission', targetWorkspaceId: 'ws-1', targetTabId: 'tab-w', dedupeKey, fields: MISSION,
+    }, world.clock, () => `i-${dedupeKey}`).state;
+  };
+
+  it('claims the notice after its preflight, just before the paste: the preflight sees no claim, the paste sees one', async () => {
+    const { world, dispatcher, deliver, item } = setup();
+    addMission(world);
+    let claimAtPreflight: unknown = 'not read';
+    deliver.mockImplementationOnce(async () => {
+      expect(item('i-m1')).toMatchObject({ state: 'queued', noticeClaimedAt: T0 });
+    });
+    const unregister = registerInboxPreflight('mission', async () => {
+      claimAtPreflight = item('i-m1').noticeClaimedAt;
+      return { ok: true };
+    });
+    try {
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(claimAtPreflight).toBeUndefined();
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(item('i-m1')).toMatchObject({ state: 'delivered', noticeClaimedAt: T0 });
+  });
+
+  it('a withdraw that lands while the line is typed changes nothing: the notice is recorded delivered (the #181 r1 F1 order)', async () => {
+    const { world, dispatcher, deliver, enqueue, item, recorded } = setup();
+    enqueue();
+    let answered: boolean | null = null;
+    deliver.mockImplementationOnce(async () => {
+      const next = withdrawInState(world.state, 'i-k1', 'episode-closed', world.clock);
+      answered = next !== world.state;
+      world.state = next;
+    });
+    await dispatcher.tick();
+    expect(answered).toBe(false);
+    expect(item()).toMatchObject({ state: 'delivered', deliveredAt: T0, droppedReason: null });
+    expect(recorded).toEqual(['i-k1']);
+  });
+
+  it('a withdraw that lands before the claim (during the preflight) types nothing, and the preflight is settled', async () => {
+    const { world, dispatcher, deliver, item } = setup();
+    addMission(world);
+    let settled = false;
+    const unregister = registerInboxPreflight('mission', async () => {
+      world.state = withdrawInState(world.state, 'i-m1', 'mission-record-not-waiting', world.clock);
+      return { ok: true, settle: () => { settled = true; } };
+    });
+    try {
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    expect(settled).toBe(true);
+    expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: 'mission-record-not-waiting' });
+    expect(item('i-m1')).not.toHaveProperty('noticeClaimedAt');
+  });
+
+  it('a preflight refusal or rejection claims nothing: a retry stays typable, a rejection is dropped as before', async () => {
+    const { world, dispatcher, deliver, item } = setup();
+    addMission(world, 'm1');
+    let verdict: { ok: false; retry?: boolean; reason: string } = { ok: false, retry: true, reason: 'bound-agent-unknown:timeout' };
+    const unregister = registerInboxPreflight('mission', async () => verdict);
+    try {
+      await dispatcher.tick();
+      expect(item('i-m1')).toMatchObject({ state: 'queued', attempts: 1, lastRefusal: 'preflight:bound-agent-unknown:timeout' });
+      expect(item('i-m1')).not.toHaveProperty('noticeClaimedAt');
+      verdict = { ok: false, reason: 'binding-tab-changed' };
+      world.clock += 60_000;
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    expect(item('i-m1')).toMatchObject({ state: 'dropped', droppedReason: 'preflight:binding-tab-changed' });
+    expect(item('i-m1')).not.toHaveProperty('noticeClaimedAt');
+  });
+
+  it('a paste that fails or strands is held with its claim; a later withdraw drops it, and its line is still named as shown', async () => {
+    for (const fault of ['deliverFails', 'stranded'] as const) {
+      const { world, dispatcher, enqueue, item } = setup({ [fault]: true });
+      enqueue();
+      await dispatcher.tick();
+      const reason = fault === 'stranded' ? 'stranded-in-composer' : 'transport-uncertain:tmux paste failed';
+      expect(item(), fault).toMatchObject({ state: 'held', heldReason: reason, noticeClaimedAt: T0 });
+      world.state = withdrawInState(world.state, 'i-k1', 'episode-closed', world.clock + 1);
+      expect(item(), fault).toMatchObject({ state: 'dropped', droppedReason: 'episode-closed', noticeClaimedAt: T0 });
+      expect(lineMayShow(item()), fault).toBe(true);
+    }
+  });
+
+  it('a refusal recorded after the claim holds the notice transport-uncertain: it is never typed twice', async () => {
+    const { world, dispatcher, deliver, enqueue, item } = setup({}, {
+      withDispatchLock: async (_ws, _tab, work) => {
+        await work(async () => ({ ok: true }) as never);
+        throw new Error('lock lost');
+      },
+    });
+    enqueue();
+    await dispatcher.tick();
+    expect(item()).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:dispatch-error:lock lost', noticeClaimedAt: T0 });
+    world.clock += 60 * 60_000;
+    await dispatcher.tick();
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
+  it('a claim left by a stop is never typed: the boot pass holds it, and without the boot pass the sweep does', async () => {
+    for (const boot of [true, false]) {
+      const { world, dispatcher, deliver, enqueue, item } = setup();
+      enqueue();
+      world.state = { items: world.state.items.map((i) => ({ ...i, noticeClaimedAt: T0 })) };
+      world.clock += 1_000;
+      await dispatcher.tick();
+      expect(deliver).not.toHaveBeenCalled();
+      // Not attempted: no refusal is spent, and the claim stays.
+      expect(item()).toMatchObject({ state: 'queued', attempts: 0, lastRefusal: null, noticeClaimedAt: T0 });
+      if (boot) {
+        expect((await dispatcher.holdClaimed()).map((i) => i.id)).toEqual(['i-k1']);
+        expect(item()).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:server-stopped' });
+      } else {
+        world.clock = T0 + CLAIM_STALE_MS;
+        await dispatcher.tick();
+        expect(item()).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:outcome-unrecorded' });
+      }
+      world.clock += 60 * 60_000;
+      await dispatcher.tick();
+      expect(deliver).not.toHaveBeenCalled();
+    }
   });
 });

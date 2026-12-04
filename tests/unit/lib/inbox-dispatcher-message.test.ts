@@ -233,7 +233,7 @@ describe('inbox dispatcher: the kind message (ADR-0050)', () => {
     const { dispatcher, enqueue, item, world, typed } = setup();
     enqueue('i-m1');
     world.state = claimMessageInState(world.state, 'i-m1', T0).state;
-    await dispatcher.holdClaimedMessages();
+    await dispatcher.holdClaimed();
     expect(item('i-m1')).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:server-stopped' });
     await dispatcher.tick();
     expect(typed).toEqual([]);

@@ -515,3 +515,138 @@ describe('inbox store — file', () => {
     expect(states).toEqual({ a: ['dropped', 'episode-closed'], b: ['delivered', null] });
   });
 });
+
+describe('inbox store — a notice claimed for its typing (later_notice_claim)', () => {
+  beforeEach(() => { seq = 0; });
+
+  const deployReq = (overrides: Record<string, unknown> = {}) =>
+    req({ kind: 'deploy', dedupeKey: 'deploy-d-1', fields: { deployId: 'd-abcd1234', restartAt: T0 + 5 * MIN, inMinutes: 5 }, ...overrides });
+
+  /** One queued notice, claimed at T0 + 1 as the dispatcher claims it just before the paste. */
+  const claimedQueued = async (request = req()) => {
+    const { enqueueInState, claimNoticeInState } = await load();
+    const queued = enqueueInState({ items: [] }, request, T0, ids);
+    const result = claimNoticeInState(queued.state, queued.item.id, 'queued', T0 + 1);
+    expect(result.claimed).toBe(true);
+    return { state: result.state, id: queued.item.id };
+  };
+
+  it('claims a waiting notice once, in the state the tick picked it in; never a message, a changed item or a claimed one', async () => {
+    const { enqueueInState, claimNoticeInState, holdInState } = await load();
+    const { state, id } = await claimedQueued();
+    expect(state.items[0]).toMatchObject({ state: 'queued', noticeClaimedAt: T0 + 1 });
+    // A second claim, a claim for another picked state and a claim of no item change nothing.
+    for (const [picked, target] of [['queued', id], ['held', id], ['queued', 'i-nosuchitem']] as const) {
+      const again = claimNoticeInState(state, target, picked, T0 + 2);
+      expect(again).toEqual({ state, claimed: false });
+    }
+    // Picked queued, held since: the tick's view is old, and nothing is claimed.
+    const other = enqueueInState({ items: [] }, req({ dedupeKey: 'k2' }), T0, ids);
+    const held = holdInState(other.state, other.item.id, 'x', T0 + 1);
+    expect(claimNoticeInState(held, other.item.id, 'queued', T0 + 2)).toEqual({ state: held, claimed: false });
+  });
+
+  it('never claims a message: a message keeps its own claim (ADR-0050)', async () => {
+    const { claimNoticeInState } = await load();
+    const message = { ...(await claimedQueued()).state.items[0], kind: 'message' as const, noticeClaimedAt: undefined };
+    const state: IInboxState = { items: [message] };
+    expect(claimNoticeInState(state, message.id, 'queued', T0 + 2)).toEqual({ state, claimed: false });
+  });
+
+  it('a withdraw leaves a notice whose typing is in flight (queued, or a recoverable hold) to its outcome', async () => {
+    const { withdrawInState, claimNoticeInState, refuseInState, enqueueInState, isClaimedNotice } = await load();
+    const { state, id } = await claimedQueued();
+    expect(withdrawInState(state, id, 'deploy-withdrawn', T0 + 2)).toBe(state);
+    // A refusal-budget hold the tick picked and claimed is in flight too.
+    let budget = enqueueInState({ items: [] }, deployReq(), T0, ids);
+    let held = budget.state;
+    for (let i = 1; i <= 30; i++) held = refuseInState(held, budget.item.id, 'composer-not-empty', T0 + i);
+    expect(held.items[0]).toMatchObject({ state: 'held', heldReason: 'composer-not-empty (30 refusals)' });
+    const claimedHold = claimNoticeInState(held, budget.item.id, 'held', T0 + 40);
+    expect(claimedHold.claimed).toBe(true);
+    expect(isClaimedNotice(claimedHold.state.items[0])).toBe(true);
+    expect(withdrawInState(claimedHold.state, budget.item.id, 'deploy-withdrawn', T0 + 41)).toBe(claimedHold.state);
+    budget = enqueueInState({ items: [] }, deployReq({ dedupeKey: 'unclaimed' }), T0, ids);
+    expect(withdrawInState(budget.state, budget.item.id, 'deploy-withdrawn', T0 + 1).items[0]).toMatchObject({ state: 'dropped' });
+  });
+
+  it('a claimed notice held after its typing is dropped by a withdraw and keeps its claim: its line may show', async () => {
+    const { withdrawInState, holdInState, lineMayShow } = await load();
+    for (const reason of ['transport-uncertain:tmux paste failed', 'stranded-in-composer']) {
+      const { state, id } = await claimedQueued();
+      const held = holdInState(state, id, reason, T0 + 2);
+      const dropped = withdrawInState(held, id, 'deploy-withdrawn', T0 + 3);
+      expect(dropped.items[0], reason).toMatchObject({ state: 'dropped', droppedReason: 'deploy-withdrawn', noticeClaimedAt: T0 + 1 });
+      expect(lineMayShow(dropped.items[0]), reason).toBe(true);
+    }
+  });
+
+  it('a refusal recorded on a claimed notice holds it transport-uncertain with its claim: never queued to be typed again', async () => {
+    const { refuseInState, dueItems } = await load();
+    const { state, id } = await claimedQueued();
+    const refused = refuseInState(state, id, 'dispatch-error:lock lost', T0 + 2);
+    expect(refused.items[0]).toMatchObject({
+      state: 'held', heldReason: 'transport-uncertain:dispatch-error:lock lost', noticeClaimedAt: T0 + 1, attempts: 1,
+    });
+    expect(dueItems(refused, T0 + HOUR, () => true)).toEqual([]);
+  });
+
+  it('names the lines that may show: delivered, or claimed in any state; never an unclaimed waiting or dropped one', async () => {
+    const { lineMayShow, enqueueInState, holdInState, deliverInState, withdrawInState } = await load();
+    const { state: claimed, id } = await claimedQueued();
+    expect(lineMayShow(claimed.items[0])).toBe(true);
+    expect(lineMayShow(deliverInState(claimed, id, T0 + 2).items[0])).toBe(true);
+    const plain = enqueueInState({ items: [] }, req({ dedupeKey: 'plain' }), T0, ids);
+    expect(lineMayShow(plain.item)).toBe(false);
+    expect(lineMayShow(holdInState(plain.state, plain.item.id, 'stranded-in-composer', T0 + 1).items[0])).toBe(false);
+    expect(lineMayShow(withdrawInState(plain.state, plain.item.id, 'x', T0 + 1).items[0])).toBe(false);
+    expect(lineMayShow(deliverInState(plain.state, plain.item.id, T0 + 1).items[0])).toBe(true);
+    // A message's line is named by its own state: a notice claim field on a message counts for nothing.
+    expect(lineMayShow({ ...plain.item, kind: 'message', noticeClaimedAt: T0 })).toBe(false);
+  });
+
+  it('the boot pass holds every claimed notice still waiting, and nothing else', async () => {
+    const { holdClaimedNoticesInState, enqueueInState, refuseInState, claimNoticeInState, holdInState } = await load();
+    const first = await claimedQueued();
+    const queuedId = first.id;
+    let state = first.state;
+    const plain = enqueueInState(state, req({ dedupeKey: 'plain' }), T0, ids); state = plain.state;
+    const budget = enqueueInState(state, deployReq(), T0, ids); state = budget.state;
+    for (let i = 1; i <= 30; i++) state = refuseInState(state, budget.item.id, 'composer-not-empty', T0 + i);
+    state = claimNoticeInState(state, budget.item.id, 'held', T0 + 40).state;
+    const stranded = enqueueInState(state, req({ dedupeKey: 'stranded' }), T0, ids); state = stranded.state;
+    state = claimNoticeInState(state, stranded.item.id, 'queued', T0 + 1).state;
+    state = holdInState(state, stranded.item.id, 'stranded-in-composer', T0 + 2);
+    const before = state;
+    const { state: booted, held } = holdClaimedNoticesInState(state, T0 + 50);
+    expect(held.map((i) => i.id).sort()).toEqual([queuedId, budget.item.id].sort());
+    for (const item of held) expect(item).toMatchObject({ state: 'held', heldReason: 'transport-uncertain:server-stopped' });
+    // A queued one moves now; a hold keeps the time it was first held.
+    expect(held.find((i) => i.id === queuedId)?.transitionAt).toBe(T0 + 50);
+    expect(held.find((i) => i.id === budget.item.id)?.transitionAt).toBe(T0 + 30);
+    expect(booted.items.find((i) => i.id === plain.item.id)).toBe(before.items.find((i) => i.id === plain.item.id));
+    expect(booted.items.find((i) => i.id === stranded.item.id)).toBe(before.items.find((i) => i.id === stranded.item.id));
+    // Nothing claimed: the same state object, so the boot writes nothing.
+    const none = enqueueInState({ items: [] }, req({ dedupeKey: 'none' }), T0, ids).state;
+    expect(holdClaimedNoticesInState(none, T0 + 50)).toEqual({ state: none, held: [] });
+    expect(holdClaimedNoticesInState(none, T0 + 50).state).toBe(none);
+  });
+
+  it('the sweep holds a claim whose outcome was never recorded, after CLAIM_STALE_MS', async () => {
+    const { sweepInState, CLAIM_STALE_MS } = await load();
+    const { state } = await claimedQueued();
+    expect(sweepInState(state, T0 + CLAIM_STALE_MS)).toBe(state);
+    expect(sweepInState(state, T0 + 1 + CLAIM_STALE_MS).items[0])
+      .toMatchObject({ state: 'held', heldReason: 'transport-uncertain:outcome-unrecorded', noticeClaimedAt: T0 + 1 });
+  });
+
+  it('a human retry queues a claimed hold again with no claim, so it is claimed again for its new typing', async () => {
+    const { holdInState, retryInState, claimNoticeInState } = await load();
+    const { state, id } = await claimedQueued();
+    const held = holdInState(state, id, 'stranded-in-composer', T0 + 2);
+    const retried = retryInState(held, id, T0 + 3);
+    expect(retried.item).toMatchObject({ state: 'queued' });
+    expect(retried.item).not.toHaveProperty('noticeClaimedAt');
+    expect(claimNoticeInState(retried.state, id, 'queued', T0 + 4).claimed).toBe(true);
+  });
+});

@@ -65,6 +65,13 @@ export interface IInboxItem {
   transitionAt: number;
   /** Present on the kind `message` only. */
   message?: IInboxMessage;
+  /**
+   * A notice (every kind but `message`, which keeps `message.claimedAt`) claimed for its typing (later_notice_claim): set
+   * under the store lock, inside the dispatch lock, after the preflight and just before the line is typed. From then on
+   * the line may be on the screen: the item is never typed again unless a human retries it (the retry removes the
+   * claim), and a refusal or the boot pass holds it `transport-uncertain`. Absent: never claimed.
+   */
+  noticeClaimedAt?: number;
 }
 
 /** What a reader is served (ADR-0050): the item with its delivery state; a message's body only as its size. */
