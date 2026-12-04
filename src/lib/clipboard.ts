@@ -34,3 +34,45 @@ export const copyToClipboard = async (text: string): Promise<boolean> => {
     return false;
   }
 };
+
+/**
+ * Copies text that arrives later, inside the user's gesture.
+ *
+ * Call it synchronously from the event handler (no `await` before it). Where the async clipboard
+ * takes a `ClipboardItem` with a promise, the write starts inside the gesture and completes when
+ * the text arrives. Elsewhere it waits for the text and writes it then. An empty text copies
+ * nothing and leaves the clipboard unchanged.
+ *
+ * @returns whether the text was copied
+ */
+export const copyPendingText = async (pending: Promise<string>): Promise<boolean> => {
+  const text = pending.catch(() => '');
+  const canWriteItem =
+    typeof window !== 'undefined' &&
+    window.isSecureContext &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.clipboard?.write === 'function' &&
+    typeof ClipboardItem !== 'undefined';
+
+  if (canWriteItem) {
+    let empty = false;
+    const blob = text.then((value) => {
+      if (!value) {
+        empty = true;
+        throw new Error('nothing to copy');
+      }
+      return new Blob([value], { type: 'text/plain' });
+    });
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+      return true;
+    } catch {
+      if (empty) return false;
+      // The browser refused a promised item; the plain write below needs only a focused page.
+    }
+  }
+
+  const value = await text;
+  return value ? copyToClipboard(value) : false;
+};
+

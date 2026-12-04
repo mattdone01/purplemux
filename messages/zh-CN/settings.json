@@ -53,7 +53,9 @@
       "auto": "自动",
       "always": "始终",
       "never": "从不"
-    }
+    },
+    "programClipboard": "程序的剪贴板请求",
+    "programClipboardDescription": "窗格中的程序可以请求复制文本（OSC 52）。关闭：拒绝。开启：显示全文，由你点击按钮复制。仅对此浏览器生效。"
   },
   "editor": {
     "preset": "编辑器",

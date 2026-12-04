@@ -53,7 +53,9 @@
       "auto": "Automático",
       "always": "Sempre",
       "never": "Nunca"
-    }
+    },
+    "programClipboard": "Pedidos de área de transferência de programas",
+    "programClipboardDescription": "Um programa em um painel pode pedir para copiar texto (OSC 52). Desativado: recusado. Ativado: você vê o texto inteiro e copia com um botão. Somente neste navegador."
   },
   "editor": {
     "preset": "Editor",

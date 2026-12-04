@@ -547,6 +547,36 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(script).not.toMatch(/new-session|kill-session|send-keys|source-file/);
   });
 
+  it('S11 r1: the first attach after start writes this tmux.conf into the kit and re-reads it into a running server, once per host', async () => {
+    const { refreshRemoteConfig } = await import('@/lib/tmux');
+    const fsp = await import('fs/promises');
+    const conf = await fsp.readFile(new URL('../../../src/config/tmux.conf', import.meta.url), 'utf-8');
+    await refreshRemoteConfig('host-c');
+    await refreshRemoteConfig('host-c');
+    const ssh = calls.list.filter((call) => call.cmd === 'ssh');
+    expect(ssh).toHaveLength(1);
+    expect(ssh[0].args.slice(-2)).toEqual(['host-c', 'sh -s']);
+    const script = ssh[0].input ?? '';
+    const puts = script.split('\n').filter((line) => line.startsWith('put '));
+    expect(puts).toHaveLength(1);
+    const m = puts[0].match(/^put 'tmux\.conf' '([A-Za-z0-9+/=]*)' 600$/);
+    expect(m && Buffer.from(m[1], 'base64').toString('utf-8')).toBe(conf);
+    expect(script.trimEnd().split('\n').at(-1)).toBe(
+      "if 'tmux' '-L' 'pmux-host-a' 'has-session' 2>/dev/null; then 'tmux' '-L' 'pmux-host-a' 'source-file' \"$d/tmux.conf\"; fi",
+    );
+    expect(script).not.toMatch(/new-session|kill-session|send-keys|kill-server/);
+  });
+
+  it('S11 r1: a host that does not answer is logged, the attach goes on, and the next attach tries again', async () => {
+    const { refreshRemoteConfig } = await import('@/lib/tmux');
+    replies.fn = () => ({ code: 255, stderr: 'ssh: connect to host host-d port 22: Connection timed out' });
+    await expect(refreshRemoteConfig('host-d')).resolves.toBeUndefined();
+    expect(logs.warn.some((line) => line.includes('host-d') && line.includes('tmux.conf not re-read'))).toBe(true);
+    replies.fn = () => ({ stdout: '' });
+    await refreshRemoteConfig('host-d');
+    expect(calls.list.filter((call) => call.cmd === 'ssh')).toHaveLength(2);
+  });
+
   it('D32: a host that does not answer is named in the refusal', async () => {
     const { pushRemotePrompt } = await import('@/lib/tmux');
     replies.fn = () => ({ code: 255, stderr: 'ssh: connect to host host-b port 22: Connection timed out' });

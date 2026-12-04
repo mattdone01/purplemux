@@ -53,7 +53,9 @@
       "auto": "Auto",
       "always": "Always",
       "never": "Never"
-    }
+    },
+    "programClipboard": "Clipboard requests from programs",
+    "programClipboardDescription": "A program in a pane can ask to copy text (OSC 52). Off: refused. On: you see the whole text and copy it with a button. This browser only."
   },
   "editor": {
     "preset": "Editor",

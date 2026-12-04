@@ -50,6 +50,7 @@ vi.mock('@/lib/tmux', () => ({
   defaultSessionName: () => 'pt-x-y-z',
   exitCopyMode: vi.fn(async () => {}),
   observeTabSessionsStrict: vi.fn(async () => ({ state: 'absent' })),
+  refreshRemoteConfig: vi.fn(async () => {}),
   workspaceSessionName: (wsId: string, paneId: string, tabId: string) => `pt-${wsId}-${paneId}-${tabId}`,
 }));
 vi.mock('@/lib/sync-server', () => ({ broadcastSync: vi.fn() }));

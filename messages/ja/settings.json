@@ -53,7 +53,9 @@
       "auto": "自動",
       "always": "常に表示",
       "never": "表示しない"
-    }
+    },
+    "programClipboard": "プログラムからのクリップボード要求",
+    "programClipboardDescription": "ペインのプログラムはテキストのコピーを求めることがあります (OSC 52)。オフ: 拒否します。オン: 全文を表示し、ボタンでコピーします。このブラウザーのみ。"
   },
   "editor": {
     "preset": "エディタ",
