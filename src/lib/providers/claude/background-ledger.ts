@@ -1,5 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
+import {
+  agentDirEntries, agentStat, claudeSubagentSource, REMOTE_TRANSCRIPTS_DIR, transcriptReadRule, transcriptSource,
+} from '@/lib/path-validation';
+import { isAbsentRead, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
  * Background work the Claude harness starts for the agent and reports back on
@@ -248,78 +251,87 @@ export const openBackgroundTasks = (ledger: IBackgroundLedger, now: number, sinc
     && (since == null || task.startedAt === null || task.startedAt >= since));
 
 interface ILedgerFileState {
-  ino: number;
+  /** The file's source: its pin names the file the ledger read, and its mark finds a rewrite (S5b2-2c). */
+  source: ITranscriptSource;
+  /** The end of the bytes read; `carry` holds the partial last line read so far. */
   offset: number;
+  carry: Buffer;
   ledger: IBackgroundLedger;
 }
 
 // One per transcript: the main file and each subagent file of every live tab.
 // Measured 2026-09-26: 151 subagent files over all sessions, at most 29 in one.
 const MAX_LEDGER_FILES = 4096;
-const READ_CHUNK = 1 << 20;
 
 const g = globalThis as unknown as { __ptClaudeBackgroundLedgers?: Map<string, ILedgerFileState> };
 if (!g.__ptClaudeBackgroundLedgers) g.__ptClaudeBackgroundLedgers = new Map();
 const ledgers = g.__ptClaudeBackgroundLedgers;
 
+const freshState = (source: ITranscriptSource): ILedgerFileState =>
+  ({ source, offset: 0, carry: Buffer.alloc(0), ledger: createBackgroundLedger() });
+
 /**
  * The ledger of one transcript file, brought up to date with the bytes
- * appended since the last read. A replaced or truncated file is read again
- * from the start. Only complete lines are consumed; a partial last line waits
- * for the next read.
+ * appended since the last read, through the agent side (S5b2-2c). A file
+ * rewritten in place (shorter, or other bytes before the offset) or replaced
+ * by another file (the source refuses it) is read again from the start. Only
+ * complete lines are consumed; a partial last line waits for the next read.
  */
 const readFileLedger = async (
   jsonlPath: string,
-  source: TLedgerSource,
-  known?: { ino: number; size: number },
+  kind: TLedgerSource,
+  open: () => ITranscriptSource,
 ): Promise<IBackgroundLedger> => {
-  const stat = known ?? await fs.stat(jsonlPath);
-  let state = ledgers.get(jsonlPath);
-  if (!state || state.ino !== stat.ino || stat.size < state.offset) {
-    state = { ino: stat.ino, offset: 0, ledger: createBackgroundLedger() };
-  }
-  ledgers.delete(jsonlPath);
-  ledgers.set(jsonlPath, state);
-  while (ledgers.size > MAX_LEDGER_FILES) ledgers.delete(ledgers.keys().next().value!);
+  let state = ledgers.get(jsonlPath) ?? freshState(open());
+  const keep = (next: ILedgerFileState) => {
+    ledgers.delete(jsonlPath);
+    ledgers.set(jsonlPath, next);
+    while (ledgers.size > MAX_LEDGER_FILES) ledgers.delete(ledgers.keys().next().value!);
+  };
+  keep(state);
 
-  if (stat.size === state.offset) return state.ledger;
-  const handle = await fs.open(jsonlPath, 'r');
+  let read;
   try {
-    let carry = '';
-    let position = state.offset;
-    while (position < stat.size) {
-      const size = Math.min(READ_CHUNK, stat.size - position);
-      const buffer = Buffer.alloc(size);
-      const { bytesRead } = await handle.read(buffer, 0, size, position);
-      if (bytesRead === 0) break;
-      position += bytesRead;
-      const text = carry + buffer.subarray(0, bytesRead).toString('utf-8');
-      const lastNewline = text.lastIndexOf('\n');
-      if (lastNewline === -1) {
-        carry = text;
-        continue;
-      }
-      for (const line of text.slice(0, lastNewline).split('\n')) {
-        if (line.trim()) applyBackgroundLine(state.ledger, line, source);
-      }
-      carry = text.slice(lastNewline + 1);
-    }
-    state.offset = position - Buffer.byteLength(carry, 'utf-8');
-  } finally {
-    await handle.close();
+    read = await state.source.next(state.offset);
+  } catch (error) {
+    // Another file at the path: start over on the file it names now. Any other failure is the caller's.
+    if (!state.source.refused) throw error;
+    state = freshState(open());
+    keep(state);
+    read = await state.source.next(0);
   }
+  if (read.rewritten) {
+    state = freshState(open());
+    keep(state);
+    read = await state.source.next(0);
+  }
+  if (read.rewritten) return state.ledger;
+
+  const data = state.carry.length ? Buffer.concat([state.carry, read.data]) : read.data;
+  const lastNewline = data.lastIndexOf(0x0a);
+  if (lastNewline !== -1) {
+    for (const line of data.subarray(0, lastNewline).toString('utf-8').split('\n')) {
+      if (line.trim()) applyBackgroundLine(state.ledger, line, kind);
+    }
+  }
+  state.carry = Buffer.from(data.subarray(lastNewline + 1));
+  state.offset = read.end;
   return state.ledger;
 };
 
 const subagentsDirOf = (jsonlPath: string): string => path.join(jsonlPath.replace(/\.jsonl$/, ''), 'subagents');
 
+
+/**
+ * The subagent files of a session, listed through the agent side: none when the folder is absent. A remote tab's copy
+ * is one file the server keeps, with no subagent folder. Any other failure rejects.
+ */
 const subagentFiles = async (jsonlPath: string): Promise<string[]> => {
+  const rule = transcriptReadRule(jsonlPath);
+  if (rule === null || rule.root === REMOTE_TRANSCRIPTS_DIR) return [];
   const dir = subagentsDirOf(jsonlPath);
-  try {
-    return (await fs.readdir(dir)).filter((name) => name.endsWith('.jsonl')).sort().map((name) => path.join(dir, name));
-  } catch {
-    return [];
-  }
+  return (await agentDirEntries(dir)).map((entry) => entry.name)
+    .filter((name) => name.endsWith('.jsonl')).sort().map((name) => path.join(dir, name));
 };
 
 const maxInto = (map: Map<string, number>, id: string, at: number): void => {
@@ -367,19 +379,24 @@ export const mergeLedgers = (ledgers: IBackgroundLedger[]): IBackgroundLedger =>
  * each read incrementally. A subagent file last written before `since` (the
  * agent process's start) is not read: every start and wake in it predates
  * `since` and is filtered anyway, and its ends can only close those. A
- * subagent file that cannot be read is skipped; the main file's read failure
- * is thrown to the caller.
+ * subagent file removed between the listing and the read is skipped; any other
+ * failure, of the main file, the listing or a subagent file, is thrown to the
+ * caller, so an unreadable file never reads as no open work.
  */
 export const readBackgroundLedger = async (jsonlPath: string, since?: number | null): Promise<IBackgroundLedger> => {
-  const main = await readFileLedger(jsonlPath, 'main');
+  const main = await readFileLedger(jsonlPath, 'main', () => transcriptSource(jsonlPath));
   const subs: IBackgroundLedger[] = [];
   for (const file of await subagentFiles(jsonlPath)) {
+    const stat = await agentStat(file);
+    if (stat === null || (since != null && stat.mtimeMs < since)) continue;
+    let opened: ITranscriptSource | null = null;
+    const open = () => (opened = claudeSubagentSource(file));
     try {
-      const stat = await fs.stat(file);
-      if (since != null && stat.mtimeMs < since) continue;
-      subs.push(await readFileLedger(file, 'subagent', stat));
-    } catch {
-      // Removed between the listing and the read.
+      subs.push(await readFileLedger(file, 'subagent', open));
+    } catch (error) {
+      const source = opened ?? ledgers.get(file)?.source;
+      if (!source || !isAbsentRead(source, error)) throw error;
+      ledgers.delete(file);
     }
   }
   return mergeLedgers([main, ...subs]);
@@ -387,7 +404,7 @@ export const readBackgroundLedger = async (jsonlPath: string, since?: number | n
 
 const mtimeOf = async (file: string): Promise<number | null> => {
   try {
-    return (await fs.stat(file)).mtimeMs;
+    return (await agentStat(file))?.mtimeMs ?? null;
   } catch {
     return null;
   }
@@ -419,7 +436,8 @@ export const latestBackgroundActivityAt = async (
     if (task.outputFile) continue;
     for (const dir of taskDirs) candidates.push(await mtimeOf(path.join(dir, `${task.id}.output`)));
   }
-  for (const file of await subagentFiles(jsonlPath)) candidates.push(await mtimeOf(file));
+  // An unreadable listing adds no candidate: the newest known time stands.
+  for (const file of await subagentFiles(jsonlPath).catch(() => [])) candidates.push(await mtimeOf(file));
   const known = candidates.filter((t): t is number => t !== null);
   return known.length ? Math.max(...known) : null;
 };

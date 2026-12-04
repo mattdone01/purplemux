@@ -178,6 +178,8 @@ const summarize = async (
     sessionId: candidate.sessionId,
   });
   const lastSeq = await readLastSeq(candidate.jsonlPath, candidate.provider);
+  // A transcript the agent side cannot read gives no summary, as a session whose meta cannot be read gives none.
+  if (lastSeq === null) return null;
 
   if (candidate.codex) {
     return {

@@ -182,8 +182,14 @@ const readTimelineSessionStats = async (
   sessionId: string,
   isCodex: boolean,
 ): Promise<ISessionStats | null> => {
-  if (isCodex) return readCodexTimelineSessionStats(jsonlPath);
-  return sessionId ? readSessionStats(sessionId) : null;
+  try {
+    if (isCodex) return await readCodexTimelineSessionStats(jsonlPath);
+    return sessionId ? await readSessionStats(sessionId) : null;
+  } catch (err) {
+    // A transcript the stats cannot read (S5b2-2c: the codex reader rejects) is "no stats": the init still goes out.
+    log.warn({ err }, 'timeline session stats unreadable');
+    return null;
+  }
 };
 
 export const broadcastSessionStats = (stats: ISessionStats) => {

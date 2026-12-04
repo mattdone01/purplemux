@@ -1,8 +1,7 @@
-import type { FileHandle } from 'fs/promises';
-import readline from 'readline';
-import { openVerified } from '@/lib/confine';
 import path from 'path';
-import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
+import { agentSide } from '@/lib/agent-side';
+import { CODEX_SESSIONS_DIR, transcriptSource } from '@/lib/path-validation';
+import { transcriptLines, transcriptSourceWith } from '@/lib/transcript-source';
 
 const isRolloutUnder = (root: string, jsonlPath: string): boolean => {
   const resolved = path.resolve(jsonlPath);
@@ -14,29 +13,19 @@ const isRolloutUnder = (root: string, jsonlPath: string): boolean => {
  * so it is large (20-30 KB measured on 2026-09-29) and read whole, with no byte cap: a cap would
  * silently stop recognising a session whose instructions grew.
  */
-export const readTranscriptFirstLine = async (jsonlPath: string, root: string = CODEX_SESSIONS_DIR): Promise<string | null> => {
+export const readTranscriptFirstLine = async (jsonlPath: string, root?: string): Promise<string | null> => {
   // S10: a hook names this path; read it only when it is a rollout under `root` (~/.codex/sessions unless the caller
-  // scans its own sessions root), judged on the OPENED descriptor (review r1 F3), so a folder swapped for a link after a
-  // check is not followed.
-  if (!isRolloutUnder(root, jsonlPath)) return null;
-  let handle: FileHandle;
+  // scans its own sessions root). The agent side reads it in bounded tails (S5b2-2c), each judged on the OPENED
+  // descriptor, so a folder swapped for a link after a check is not followed.
+  if (!isRolloutUnder(root ?? CODEX_SESSIONS_DIR, jsonlPath)) return null;
+  const source = root === undefined
+    ? transcriptSource(jsonlPath)
+    : transcriptSourceWith(path.resolve(jsonlPath), { root }, () => agentSide().files);
   try {
-    ({ handle } = await openVerified([root], jsonlPath));
-  } catch {
-    return null;
-  }
-  const stream = handle.createReadStream({ encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of rl) {
-      return line;
-    }
+    for await (const line of transcriptLines(source)) return line;
     return null;
   } catch {
     return null;
-  } finally {
-    rl.close();
-    stream.destroy();
   }
 };
 

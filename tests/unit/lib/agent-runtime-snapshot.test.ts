@@ -9,7 +9,10 @@ import { summarizeGrokEntries } from '@/lib/providers/grok/runtime-snapshot';
 import { sourceOf } from './transcript-source-helper';
 
 const writeJsonl = async (lines: unknown[]): Promise<string> => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-runtime-snapshot-'));
+  // Under the Claude transcript root: the background ledger reads the file through the agent side (S5b2-2c).
+  const root = path.join(os.homedir(), '.claude', 'projects');
+  await fs.mkdir(root, { recursive: true });
+  const dir = await fs.mkdtemp(path.join(root, 'purplemux-runtime-snapshot-'));
   const filePath = path.join(dir, 'session.jsonl');
   await fs.writeFile(filePath, lines.map((line) => JSON.stringify(line)).join('\n') + '\n', 'utf-8');
   return filePath;
@@ -137,6 +140,16 @@ describe('Claude snapshot — background work and turn tail', () => {
     expect(snapshot.openBackgroundTaskKinds).toEqual({ shell: 1, agent: 0, monitor: 0 });
     expect(snapshot.backgroundActivityAt).toBeNull();
     expect((await readClaudeRuntimeSnapshot(sourceOf(jsonlPath), { withActivity: true, withBackground: true })).backgroundActivityAt).toEqual(expect.any(Number));
+  });
+
+  it('keeps no count when the ledger cannot be read, never zero open work (S5b2-2c)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-runtime-snapshot-out-'));
+    const jsonlPath = path.join(dir, 'session.jsonl');
+    await fs.writeFile(jsonlPath, `${JSON.stringify(started('bout1'))}\n${JSON.stringify(endTurn('waiting'))}\n`);
+    // The test source reads the file; the ledger reads it through the agent side, which refuses a path off the roots.
+    const snapshot = await readClaudeRuntimeSnapshot(sourceOf(jsonlPath), { force: true, withBackground: true });
+    expect(snapshot.openBackgroundTasks).toBeUndefined();
+    expect(snapshot.openBackgroundTaskKinds).toBeUndefined();
   });
 
   it('ignores tasks started before the agent process (orphaned by a restart)', async () => {
