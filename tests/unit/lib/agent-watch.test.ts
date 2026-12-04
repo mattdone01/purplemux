@@ -5,7 +5,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { localWatchWith } from '@/lib/agent-side/local-watch';
 import { AGENT_SIGNALS, assertAgentSignal, isAgentSignal } from '@/lib/agent-side/signal';
 import type { TWatchFn } from '@/lib/agent-side/local-watch';

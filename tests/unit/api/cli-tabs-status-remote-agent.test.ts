@@ -83,3 +83,32 @@ describe('tab status: agentProcess of a remote agent tab (vel-D61)', () => {
     expect(fx.observe).not.toHaveBeenCalled();
   });
 });
+
+describe('tab status: remoteResume of a remote tab (ADR-0052)', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    fx.hasSessionOrUnreachable.mockResolvedValue(true);
+    fx.findTab.mockResolvedValue({ workspaceId: 'ws-a', paneId: 'pane-p', tab: REMOTE_AGENT });
+    (await import('@/lib/remote-resume-record')).clearRemoteResumeRecord('tab-r');
+  });
+
+  it('serves the record in all three answers: alive, gone, and the 503 of a host that did not answer', async () => {
+    const { setRemoteResumeRecord } = await import('@/lib/remote-resume-record');
+    const record = { outcome: 'retrying' as const, reason: 'host-a did not answer over ssh; tried again later', host: 'host-a', at: 1_796_338_800_000 };
+    setRemoteResumeRecord('tab-r', record);
+    expect((await status('tab-r')).body).toMatchObject({ alive: true, remoteResume: record });
+    fx.hasSessionOrUnreachable.mockResolvedValueOnce(false);
+    expect((await status('tab-r')).body).toMatchObject({ alive: false, remoteResume: record });
+    const { RemoteHostError } = await import('@/lib/remote-host');
+    fx.hasSessionOrUnreachable.mockRejectedValueOnce(new RemoteHostError('host-a', 'remote host host-a did not answer over ssh'));
+    const silent = await status('tab-r');
+    expect(silent.statusCode).toBe(503);
+    expect(silent.body).toMatchObject({ code: 'remote-host-unreachable', host: 'host-a', remoteResume: record });
+  });
+
+  it('a remote tab with no resume record reads null; a local tab carries no field', async () => {
+    expect((await status('tab-r')).body).toMatchObject({ remoteResume: null });
+    fx.findTab.mockResolvedValueOnce({ workspaceId: 'ws-a', paneId: 'pane-p', tab: LOCAL_AGENT });
+    expect((await status('tab-l')).body).not.toHaveProperty('remoteResume');
+  });
+});

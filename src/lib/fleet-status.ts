@@ -224,6 +224,7 @@ export const deriveFleetRow = (facts: IFleetTabFacts, now: number, thresholds: I
     inbox,
     flags: flagsOf(facts, result, lastLine, waits, inbox, lastActivityAt, now, thresholds),
     restartedAt: facts.restartedAt ?? null,
+    ...(facts.remoteResume !== undefined ? { remoteResume: facts.remoteResume } : {}),
   };
 };
 

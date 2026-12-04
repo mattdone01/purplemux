@@ -1,6 +1,8 @@
 // The label pass's input for a queue (consult 16-promote-gate, ruling 1): each queued id with its text, as one JSON
 // array on stdout for the Opus 5.5 labeller. It writes no file (review r2 F3): there is nothing to delete afterwards.
 //   tsx scripts/curator/queue-text.ts <task>
+// The agent side, as the server boots it (S5d): the local side in single-user mode.
+import '@/lib/agent-side/install';
 import { curatorQueueTexts } from '@/lib/curator-service';
 import { isCuratorTask, isLabelTask } from '@/lib/curator-tasks';
 

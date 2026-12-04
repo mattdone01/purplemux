@@ -4713,8 +4713,8 @@ Commands:
   tab restart -w WS TAB_ID                 Restart the tab's agent as a fresh process under the SAME tab id (ADR-0028):
              [--clear] [--interrupt]       reap its processes, recreate its session, relaunch with its own model,
              [--json]                      effort, cwd, scope, reports-to and host. Leases, watches, probes, notes and
-                                           its token stay. Resumes the agent's last session where the provider can
-                                           (a remote tab restarts fresh); --clear starts a new session. A tab
+                                           its token stay. Resumes the agent's last session where the provider can,
+                                           on a remote host too (ADR-0052); --clear starts a new session. A tab
                                            mid-turn exits 3 (tab-busy) unless --interrupt abandons the turn.
                                            Prints "ok TAB_ID restarted (resumed|fresh)". web-browser, diff and
                                            agent-sessions tabs exit 2 (restart-unsupported); a process or session

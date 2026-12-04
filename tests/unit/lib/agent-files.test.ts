@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 
 // S5b1: the agent side's file calls (design §2.3: read, write (atomic, with mode), stat, list, rm, mkdir, symlink;
 // plus rename and chmod, which the agent-home writers use). The local side is fs; a runner answers the same calls.

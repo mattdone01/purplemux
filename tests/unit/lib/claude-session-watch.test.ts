@@ -1,7 +1,8 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/types';
 
 // S5b2: the Claude sessions-dir watches go through the agent side. A refused or lost watch leaves the map, and the

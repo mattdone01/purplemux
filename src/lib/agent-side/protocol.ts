@@ -13,12 +13,20 @@ import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-
 export const MAX_FRAME_BYTES = 1024 * 1024;
 /** The deepest nesting of objects and arrays in one frame. */
 export const MAX_FRAME_DEPTH = 32;
-/** The most bytes of output in one `out` frame (and, from S5d, in one pty data frame). */
+/** The most bytes of output in one `out` frame, and in one stream `data` or `sin` frame. */
 export const MAX_CHUNK_BYTES = 64 * 1024;
 /** The most requests one side may have open at the other. */
 export const MAX_IN_FLIGHT = 64;
 /** The most pty and process streams at one time (S5d). */
 export const MAX_STREAMS = 256;
+/**
+ * Flow control per stream (§R2-D1 F10): the server gives credit in steps of this many bytes, and the runner sends no
+ * more stream bytes than it was given. With no credit left the runner stops its reads, and the pty (tmux) holds the
+ * output. A stream opens with one step.
+ */
+export const STREAM_CREDIT_STEP = 256 * 1024;
+/** The largest terminal, in columns or rows. */
+export const MAX_TERMINAL_SIZE = 10_000;
 /** Each side sends a heartbeat this often. */
 export const HEARTBEAT_MS = 5_000;
 /** A side that sent nothing for this long is dead, and its connection is dropped. */
@@ -210,7 +218,41 @@ export interface ISignalWire extends IAgentSignalRequest {
   group: boolean;
 }
 
-export type TServerMessage = { t: 'hb' } | IExecWire | ISignalWire;
+interface IOpenWireBase {
+  t: 'open';
+  /** The stream id: the server's, unique among the open streams. */
+  s: number;
+  file: string;
+  args: string[];
+  cwd?: string;
+  envBase?: TAgentEnvBase;
+  env?: TAgentEnv;
+}
+
+export interface IPtyOpenWire extends IOpenWireBase {
+  kind: 'pty';
+  cols: number;
+  rows: number;
+  name?: string;
+}
+
+export interface IProcOpenWire extends IOpenWireBase {
+  kind: 'proc';
+  detached: boolean;
+  stdin: 'pipe' | 'ignore';
+}
+
+export type TOpenWire = IPtyOpenWire | IProcOpenWire;
+
+/** What the server sends to an open stream: input, a resize, credit, a signal, the end of stdin, a release, a close. */
+export type TStreamWire =
+  | { t: 'sin'; s: number; b64: string }
+  | { t: 'resize'; s: number; cols: number; rows: number }
+  | { t: 'credit'; s: number; n: number }
+  | { t: 'kill'; s: number; signal: NodeJS.Signals | null }
+  | { t: 'end' | 'release' | 'close'; s: number };
+
+export type TServerMessage = { t: 'hb' } | IExecWire | ISignalWire | TOpenWire | TStreamWire;
 
 const checkEnvBase = (value: unknown): TAgentEnvBase => {
   if (value === 'own' || value === 'shell') return value;
@@ -230,21 +272,88 @@ const checkEnv = (value: unknown): TAgentEnv => {
   return value as TAgentEnv;
 };
 
+const checkCommand = (message: Record<string, unknown>): void => {
+  if (!isString(message.file) || !message.file || message.file.includes('\0')) throw new ProtocolError('bad file');
+  if (!Array.isArray(message.args) || !message.args.every((arg) => isString(arg) && !arg.includes('\0'))) throw new ProtocolError('bad args');
+  if (message.cwd !== undefined && !isCwd(message.cwd)) throw new ProtocolError('bad cwd');
+  if (message.envBase !== undefined) checkEnvBase(message.envBase);
+  if (message.env !== undefined) checkEnv(message.env);
+};
+
+const checkSize = (message: Record<string, unknown>): void => {
+  if (!isPositiveInt(message.cols, MAX_TERMINAL_SIZE) || !isPositiveInt(message.rows, MAX_TERMINAL_SIZE)) throw new ProtocolError('bad size');
+};
+
+/** A TERM name. */
+const TERM_NAME = /^[A-Za-z0-9._+-]{1,64}$/;
+
+/** A stream frame's bytes: canonical base64 of 1 to 64 KiB. */
+const streamBytes = (value: unknown): Buffer => {
+  const bytes = bytesOfBase64(value);
+  if (bytes.length === 0 || bytes.length > MAX_CHUNK_BYTES) throw new ProtocolError(`chunk of ${bytes.length} bytes`);
+  return bytes;
+};
+
+const checkOpen = (message: Record<string, unknown>): TOpenWire => {
+  if (message.kind === 'pty') {
+    exactKeys(message, ['t', 's', 'kind', 'file', 'args', 'cols', 'rows'], ['cwd', 'envBase', 'env', 'name']);
+    checkCommand(message);
+    checkSize(message);
+    if (message.name !== undefined && !(isString(message.name) && TERM_NAME.test(message.name))) throw new ProtocolError('bad name');
+    return message as unknown as IPtyOpenWire;
+  }
+  if (message.kind === 'proc') {
+    exactKeys(message, ['t', 's', 'kind', 'file', 'args', 'detached', 'stdin'], ['cwd', 'envBase', 'env']);
+    checkCommand(message);
+    if (!isBool(message.detached)) throw new ProtocolError('bad detached');
+    if (message.stdin !== 'pipe' && message.stdin !== 'ignore') throw new ProtocolError('bad stdin');
+    return message as unknown as IProcOpenWire;
+  }
+  throw new ProtocolError('bad kind');
+};
+
+const STREAM_FRAMES = new Set(['sin', 'resize', 'credit', 'kill', 'end', 'release', 'close']);
+
+const checkStreamFrame = (message: Record<string, unknown>): TStreamWire => {
+  switch (message.t) {
+    case 'sin':
+      exactKeys(message, ['t', 's', 'b64']);
+      streamBytes(message.b64);
+      break;
+    case 'resize':
+      exactKeys(message, ['t', 's', 'cols', 'rows']);
+      checkSize(message);
+      break;
+    case 'credit':
+      exactKeys(message, ['t', 's', 'n']);
+      if (message.n !== STREAM_CREDIT_STEP) throw new ProtocolError('bad credit');
+      break;
+    case 'kill':
+      exactKeys(message, ['t', 's', 'signal']);
+      // The closed set, as for the signal op; null is the pty's own default (node-pty: SIGHUP).
+      if (message.signal !== null && !isAgentSignal(message.signal)) throw new ProtocolError('bad signal');
+      break;
+    default:
+      exactKeys(message, ['t', 's']);
+  }
+  return message as unknown as TStreamWire;
+};
+
 /** A frame the server sent, checked by the runner. */
 export const checkServerMessage = (message: Record<string, unknown>): TServerMessage => {
   if (message.t === 'hb') {
     exactKeys(message, ['t']);
     return { t: 'hb' };
   }
+  if (message.t === 'open' || (isString(message.t) && STREAM_FRAMES.has(message.t))) {
+    if (!isId(message.s)) throw new ProtocolError('bad stream id');
+    return message.t === 'open' ? checkOpen(message) : checkStreamFrame(message);
+  }
   if (message.t !== 'req') throw new ProtocolError('unknown frame type');
   if (!isId(message.id)) throw new ProtocolError('bad id');
   if (message.op === 'exec') {
     exactKeys(message, ['t', 'id', 'op', 'file', 'args', 'timeoutMs', 'maxBuffer', 'encoding'], ['cwd', 'envBase', 'env', 'input', 'inputB64']);
-    if (!isString(message.file) || !message.file || message.file.includes('\0')) throw new ProtocolError('bad file');
-    if (!Array.isArray(message.args) || !message.args.every((arg) => isString(arg) && !arg.includes('\0'))) throw new ProtocolError('bad args');
-    if (message.cwd !== undefined && !isCwd(message.cwd)) throw new ProtocolError('bad cwd');
-    if (message.envBase !== undefined) checkEnvBase(message.envBase);
-    if (message.env !== undefined) checkEnv(message.env);
+    checkCommand(message);
     if (message.input !== undefined && !isString(message.input)) throw new ProtocolError('bad input');
     if (message.inputB64 !== undefined) bytesOfBase64(message.inputB64);
     if (message.input !== undefined && message.inputB64 !== undefined) throw new ProtocolError('two inputs');
@@ -277,7 +386,11 @@ export type TRunnerMessage =
   | { t: 'hb' }
   | { t: 'out'; id: number; fd: 1 | 2; bytes: Buffer }
   | { t: 'res'; id: number; ok: true }
-  | { t: 'res'; id: number; ok: false; err: IWireError };
+  | { t: 'res'; id: number; ok: false; err: IWireError }
+  | { t: 'opened'; s: number; pid: number }
+  | { t: 'data'; s: number; fd: 1 | 2; bytes: Buffer }
+  | { t: 'exit'; s: number; code: number | null; signal: number | NodeJS.Signals | null }
+  | { t: 'perr'; s: number; err: IWireError };
 
 /** An errno name or a Node error code: what a caller compares `code` with. */
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -309,9 +422,7 @@ export const checkRunnerMessage = (message: Record<string, unknown>): TRunnerMes
       exactKeys(message, ['t', 'id', 'fd', 'b64']);
       if (!isId(message.id)) throw new ProtocolError('bad id');
       if (message.fd !== 1 && message.fd !== 2) throw new ProtocolError('bad fd');
-      const bytes = bytesOfBase64(message.b64);
-      if (bytes.length === 0 || bytes.length > MAX_CHUNK_BYTES) throw new ProtocolError(`chunk of ${bytes.length} bytes`);
-      return { t: 'out', id: message.id, fd: message.fd, bytes };
+      return { t: 'out', id: message.id, fd: message.fd, bytes: streamBytes(message.b64) };
     }
     case 'res':
       if (!isId(message.id)) throw new ProtocolError('bad id');
@@ -324,6 +435,31 @@ export const checkRunnerMessage = (message: Record<string, unknown>): TRunnerMes
         return { t: 'res', id: message.id, ok: false, err: checkWireError(message.err) };
       }
       throw new ProtocolError('bad ok');
+    case 'opened':
+      exactKeys(message, ['t', 's', 'pid']);
+      if (!isId(message.s)) throw new ProtocolError('bad stream id');
+      if (!isId(message.pid)) throw new ProtocolError('bad pid');
+      return { t: 'opened', s: message.s, pid: message.pid };
+    case 'data': {
+      exactKeys(message, ['t', 's', 'fd', 'b64']);
+      if (!isId(message.s)) throw new ProtocolError('bad stream id');
+      if (message.fd !== 1 && message.fd !== 2) throw new ProtocolError('bad fd');
+      return { t: 'data', s: message.s, fd: message.fd, bytes: streamBytes(message.b64) };
+    }
+    case 'exit': {
+      exactKeys(message, ['t', 's', 'code', 'signal']);
+      if (!isId(message.s)) throw new ProtocolError('bad stream id');
+      const { code, signal } = message;
+      if (code !== null && !Number.isSafeInteger(code)) throw new ProtocolError('bad exit code');
+      if (signal !== null && !(Number.isSafeInteger(signal) && (signal as number) >= 0) && !isSignalName(signal)) {
+        throw new ProtocolError('bad exit signal');
+      }
+      return { t: 'exit', s: message.s, code: code as number | null, signal: signal as number | NodeJS.Signals | null };
+    }
+    case 'perr':
+      exactKeys(message, ['t', 's', 'err']);
+      if (!isId(message.s)) throw new ProtocolError('bad stream id');
+      return { t: 'perr', s: message.s, err: checkWireError(message.err) };
     default:
       throw new ProtocolError('unknown frame type');
   }

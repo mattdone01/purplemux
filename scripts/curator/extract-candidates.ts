@@ -1,6 +1,8 @@
 // The labelling pass's input (story 16 AC 4): candidate ids with their text, written to a private scratch
 // directory for the one-time Opus 5.5 labelling pass, then deleted. The labelled sets keep ids and labels only.
 //   tsx scripts/curator/extract-candidates.ts <scratch-dir>
+// The agent side, as the server boots it (S5d): the local side in single-user mode.
+import '@/lib/agent-side/install';
 import { createHash } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';

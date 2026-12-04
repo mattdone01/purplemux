@@ -5,12 +5,13 @@ import { originName } from '@/lib/remote-host';
 import { parseFleetCostConfig, HOURS_PER_MONTH, STANDARD_FREE_ON_PUBLIC, type IFleetCostConfig } from '@/lib/fleet-cost/config';
 import { readBilled, readPoolBoxes, runAws, type TAwsRunner } from '@/lib/fleet-cost/aws-read';
 import { GhActionsReader, parseGhCache } from '@/lib/fleet-cost/gh-read';
+import { CYCLE_MS, parseGhBudget, spentBudget } from '@/lib/fleet-cost/gh-budget';
 import { agentHostRows, type IAgentTabFact } from '@/lib/fleet-cost/agent-hosts';
 import {
   buildHeadline, hostedTotal, isJobActive, isSelfHosted, labelRows, nextIdleSince, poolTotals,
 } from '@/lib/fleet-cost/estimate';
 import type {
-  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhHostedView, IRunnerBox, IRunnerPoolView, TFleetSection,
+  IAiSpendView, IFleetCostView, IFleetFailure, IFleetRefusal, IGhRepoRow, IRunnerBox, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 import type { TPoolHostRead } from '@/types/pool';
 import type { TGhResult } from '@/lib/gh-api';
@@ -21,7 +22,8 @@ import { serverHome } from '@/lib/homes';
 
 const log = createLogger('fleet-cost');
 
-export const FLEET_COST_INTERVAL_MS = 2 * 60_000;
+/** The cycle the GitHub budget is sized for (gh-budget.ts POOL_RESERVE): one place sets it. */
+export const FLEET_COST_INTERVAL_MS = CYCLE_MS;
 /** Cost Explorer bills each call: whether billed cost is readable is asked at most once a day. */
 export const BILLED_READ_INTERVAL_MS = 24 * 3_600_000;
 /** A Cost Explorer read that failed (not refused) is asked again after an hour, not a day. */
@@ -52,6 +54,9 @@ export interface IFleetCostDeps {
   aiSpend: (now: number) => Promise<IAiSpendView>;
   loadGhCache: () => Promise<string | null>;
   saveGhCache: (body: string) => Promise<void>;
+  /** The GitHub reader's call budget (FC1): its own file, saved before each call and after each answer. */
+  loadGhBudget: () => Promise<string | null>;
+  saveGhBudget: (body: string) => Promise<void>;
 }
 
 type TReadFailure = IFleetRefusal | IFleetFailure;
@@ -66,13 +71,34 @@ export class FleetCostService {
   private billed: IRunnerPoolView['billed'] | null = null;
   private billedAt: number | null = null;
   private ghReadAt: number | null = null;
+  /**
+   * When the last GitHub pass started. A refresh inside CYCLE_MS of it (a Retry) runs no GitHub pass and serves the
+   * last figures, so the pool reserve, sized for one pass a cycle, holds (FC1 review r2, LOW 1). The poller starts each
+   * cycle CYCLE_MS after the last one ended, so it never meets this guard.
+   */
+  private ghStartedAt: number | null = null;
+  /** The content key (`contentKey`) of the cache last saved. */
   private savedCache: string | null = null;
   private idleSince: number | null = null;
   private inflight: Promise<void> | null = null;
   private restored = false;
+  /** A budget save failed and no later one worked: one warning, not one for each call. */
+  private budgetSaveFailing = false;
 
   constructor(private readonly deps: IFleetCostDeps) {
-    this.gh = new GhActionsReader({ gh: deps.gh, now: deps.now });
+    this.gh = new GhActionsReader({ gh: deps.gh, now: deps.now, saveBudget: (body) => this.saveBudget(body) });
+  }
+
+  /** Saves the budget; one warning while saves fail, and the error goes on to the reader, which then makes no call. */
+  private async saveBudget(body: string): Promise<void> {
+    try {
+      await this.deps.saveGhBudget(body);
+      this.budgetSaveFailing = false;
+    } catch (err) {
+      if (!this.budgetSaveFailing) log.warn(`gh call budget not saved, so no GitHub call runs: ${errorText(err)}`);
+      this.budgetSaveFailing = true;
+      throw err;
+    }
   }
 
   private async restore(): Promise<void> {
@@ -80,15 +106,32 @@ export class FleetCostService {
     this.restored = true;
     const body = await this.deps.loadGhCache().catch(() => null);
     if (body) for (const [repo, state] of parseGhCache(body)) this.gh.restore(repo, state);
+    // The budget fails closed: a file that is missing, does not read or is not a saved budget counts the hour as spent.
+    const now = this.deps.now();
+    const budget = await this.deps.loadGhBudget().catch(() => null);
+    const state = budget === null ? null : parseGhBudget(budget, now);
+    if (state) {
+      this.gh.restoreBudget(state);
+      return;
+    }
+    this.gh.restoreBudget(spentBudget(now));
+    log.warn(`gh call budget file ${budget === null ? 'is missing or does not read' : 'is not a saved budget'}: the hour counts as spent`);
+    // Saved now, so a restart inside the hour keeps the same hold and does not start a new one.
+    await this.saveBudget(this.gh.budgetBody()).catch(() => {});
   }
 
-  /** Pool jobs queued or running in the pool repos; null with why when any pool repo did not read (review r1, 3). */
-  private poolJobs(config: IFleetCostConfig): { active: number | null; why: string | null } {
-    if (!config.poolRepos.length) return { active: null, why: 'no pool repo is set (cost.gh.pool-repos)' };
+  /**
+   * Pool jobs queued or running in the pool repos; null when no pool repo is set (with why), or when any pool repo did
+   * not read this cycle or holds an active run whose jobs are not read (with its row, which the face words: review r1,
+   * 3; FC1 review r1, 5).
+   */
+  private poolJobs(config: IFleetCostConfig): { active: number | null; why: string | null; notRead: IGhRepoRow[] } {
+    if (!config.poolRepos.length) return { active: null, why: 'no pool repo is set (cost.gh.pool-repos)', notRead: [] };
     const { repos, jobs } = this.gh.view(config.poolRepos);
-    const unread = repos.filter((repo) => repo.state !== 'read');
-    if (unread.length) return { active: null, why: unread.map((repo) => `${repo.repo} not read: ${repo.reason}`).join('; ') };
-    return { active: jobs.filter((job) => isSelfHosted(job, config.poolLabels) && isJobActive(job)).length, why: null };
+    // A repo the last cycle did not list shows its queued and running jobs as they were then: not known now (FC1).
+    const notRead = repos.filter((repo) => repo.state !== 'read' || repo.skip !== null || repo.activeRunsUnread > 0);
+    if (notRead.length) return { active: null, why: null, notRead };
+    return { active: jobs.filter((job) => isSelfHosted(job, config.poolLabels) && isJobActive(job)).length, why: null, notRead: [] };
   }
 
   /** One read of everything the poller owns; concurrent callers share it. */
@@ -114,14 +157,18 @@ export class FleetCostService {
           this.billed = await readBilled(config, this.deps.aws, now);
           this.billedAt = now;
         }
-        await this.gh.refresh(reposOf(config));
-        this.ghReadAt = this.deps.now();
+        const ghNow = this.deps.now();
+        if (this.ghStartedAt === null || ghNow - this.ghStartedAt >= CYCLE_MS) {
+          this.ghStartedAt = ghNow;
+          await this.gh.refresh(reposOf(config), config.poolRepos);
+          this.ghReadAt = this.deps.now();
+        }
         const boxesUp = this.boxes && 'boxes' in this.boxes ? this.boxes.boxes.filter((box) => ['pending', 'running'].includes(box.state)).length : null;
         this.idleSince = nextIdleSince(this.idleSince, boxesUp, this.poolJobs(config).active, this.deps.now());
-        const cache = this.gh.serialize();
-        if (cache !== this.savedCache) {
-          await this.deps.saveGhCache(cache).then(
-            () => { this.savedCache = cache; },
+        const key = this.gh.contentKey();
+        if (key !== this.savedCache) {
+          await this.deps.saveGhCache(this.gh.serialize()).then(
+            () => { this.savedCache = key; },
             (err) => log.warn(`gh cache not saved: ${errorText(err)}`),
           );
         }
@@ -152,17 +199,23 @@ export class FleetCostService {
     };
   }
 
-  private githubSection(now: number): TFleetSection<IGhHostedView> {
-    if (this.configFailure) return { state: 'failed', reason: this.configFailure, readAt: now };
+  private githubSection(now: number): IFleetCostView['github'] {
+    if (this.configFailure) return { state: 'failed', reason: this.configFailure, readAt: now, repos: [] };
     if (!this.config || this.ghReadAt === null) return { state: 'pending' };
     const config = this.config;
     const repos = reposOf(config);
     const read = this.gh.view(repos);
     const unread = read.repos.filter((repo) => repo.state !== 'read');
+    // No repo has figures and the budget stopped every read (a first start, say): the section says why, as a reason
+    // word, and when the next call can run (FC1).
+    if (read.repos.length > 0 && read.paused !== null && read.repos.every((repo) => repo.state !== 'read' && repo.skip !== null)) {
+      return { state: 'paused', reason: read.paused.reason, until: read.paused.until, readAt: this.ghReadAt };
+    }
     // No repo read: the section is a refusal or a failure, never a measurement of nothing (review r1, 3).
     if (read.repos.length === 0 || unread.length === read.repos.length) {
       const reason = read.repos.length ? read.repos.map((repo) => `${repo.repo}: ${repo.reason}`).join('; ') : 'no repository is watched';
-      return { state: read.repos.every((repo) => repo.state === 'refused') && read.repos.length ? 'refused' : 'failed', reason, readAt: this.ghReadAt };
+      if (read.repos.length && read.repos.every((repo) => repo.state === 'refused')) return { state: 'refused', reason, readAt: this.ghReadAt };
+      return { state: 'failed', reason, readAt: this.ghReadAt, repos: read.repos };
     }
     const labels = labelRows(read.jobs, config, now);
     const pool = this.poolJobs(config);
@@ -174,11 +227,14 @@ export class FleetCostService {
       labels,
       poolJobsActive: pool.active,
       poolJobsWhy: pool.why,
+      poolJobsNotRead: pool.notRead,
       coverage: {
         since24h: since(24 * 3_600_000),
         since7d: since(7 * 24 * 3_600_000),
         unreadRuns: read.unreadRuns,
         excluded: unread.map((repo) => ({ repo: repo.repo, state: repo.state === 'refused' ? 'refused' as const : 'failed' as const, reason: repo.reason ?? 'not read' })),
+        listedThrough: read.listedThrough,
+        paused: read.paused,
       },
       totals: { usd24h: hostedTotal(labels, 'usd24h'), usd7d: hostedTotal(labels, 'usd7d') },
       basis: { usdPerMinute: config.ghUsdPerMinute, poolLabels: config.poolLabels, freeOnPublic: [...STANDARD_FREE_ON_PUBLIC] },
@@ -225,6 +281,14 @@ export class FleetCostService {
 }
 
 const GH_CACHE_FILE = path.join(serverHome(), '.purplemux', 'fleet-cost-gh.json');
+const GH_BUDGET_FILE = path.join(serverHome(), '.purplemux', 'fleet-cost-gh-budget.json');
+
+/** Write a file whole or not at all: a temporary file, then a rename. */
+const writeWhole = async (file: string, body: string): Promise<void> => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, body, { mode: 0o600 });
+  await fs.rename(tmp, file);
+};
 
 const realAgentTabs = async (): Promise<IAgentTabFact[]> => {
   const [{ getWorkspaces }, { collectAllTabs, readLayoutFile, resolveLayoutFile }, { isAgentPanelType, providerIdForPanelType }, { getStatusManager }] = await Promise.all([
@@ -284,11 +348,9 @@ export const defaultFleetCostDeps = (): IFleetCostDeps => ({
   localName: originName,
   aiSpend: realAiSpend,
   loadGhCache: () => fs.readFile(GH_CACHE_FILE, 'utf-8').catch(() => null),
-  saveGhCache: async (body) => {
-    const tmp = `${GH_CACHE_FILE}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, body, { mode: 0o600 });
-    await fs.rename(tmp, GH_CACHE_FILE);
-  },
+  saveGhCache: (body) => writeWhole(GH_CACHE_FILE, body),
+  loadGhBudget: () => fs.readFile(GH_BUDGET_FILE, 'utf-8').catch(() => null),
+  saveGhBudget: (body) => writeWhole(GH_BUDGET_FILE, body),
 });
 
 const g = globalThis as unknown as { __ptFleetCost?: FleetCostService; __ptFleetCostPoller?: { timer: NodeJS.Timeout | null } };

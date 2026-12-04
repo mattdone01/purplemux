@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultReaperDeps, environHasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, type ITabReaperDeps } from '@/lib/tab-reaper';
 import { getDescendantPids, getTmuxServerPid, killSession } from '@/lib/tmux';
 import { auditFile } from '@/lib/coordination-audit';
-import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentSignalRequest } from '@/lib/agent-side/types';
 
 const realDeps = () => defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid });

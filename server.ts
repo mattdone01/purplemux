@@ -1,5 +1,7 @@
 if (!process.env.PURPLEMUX_CLI) process.env.PURPLEMUX_CLI = '1';
 import './src/lib/pristine-env';
+// Second: the agent side is in place before any module runs a command (S5d consult ruling (A)).
+import './src/lib/agent-side/install';
 import { createServer } from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { createConnection } from 'net';
@@ -51,7 +53,8 @@ import { initWorkspaceStore, getWorkspaces, writeAllWorkspacePrompts } from './s
 import { initTabTokens } from './src/lib/tab-token';
 import { initLeases } from './src/lib/lease-sweeper';
 import { startCredentialForkSync } from './src/lib/workspace-home';
-import { autoResumeOnStartup } from './src/lib/auto-resume';
+import { autoResumeOnStartup, localAutoResumeDone } from './src/lib/auto-resume';
+import { startRemoteResume } from './src/lib/remote-resume-runtime';
 import { initAuthCredentials } from './src/lib/auth-credentials';
 import { authSessionSecret } from './src/lib/auth-secret-holder';
 import { scrubProcessEnv } from './src/lib/child-env';
@@ -63,6 +66,7 @@ import { initShellPath } from './src/lib/preflight';
 import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
 import { createLogger } from './src/lib/logger';
+import { startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
 import pkg from './package.json';
 
 const log = createLogger('server');
@@ -296,6 +300,7 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
     await removePortFile();
     server.close();
     await shutdownWs();
+    await stopServiceUserAgentSide();
   };
 
   const exitGracefully = async () => {
@@ -372,6 +377,7 @@ const startProd = async (port: number, appDir: string, bindHost: string): Promis
     await removePortFile();
     server.close();
     await shutdownWs();
+    await stopServiceUserAgentSide();
   };
 
   const exitGracefully = async () => {
@@ -395,6 +401,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
 
   await acquireLock(port);
   registerLockCleanup();
+  // Service-user mode: the runner socket listens before the first command; single-user mode: nothing here.
+  startServiceUserAgentSide((event, fields) => log.info({ ...fields }, event));
 
   await Promise.all([initConfigStore(), initShellPath()]);
 
@@ -471,6 +479,9 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   // Hooks spooled while no server answered: replayed now that the server
   // listens and the port file exists, never awaited (ADR-0020).
   getStatusManager().startBootHookSpoolDrains();
+  // Remote agent tabs (ADR-0052): after the local resume, once the status manager holds the tabs and the first drain
+  // has applied a spooled session id (at most 10 s). Never awaited: a silent host must not hold up the boot.
+  startRemoteResume(localAutoResumeDone(), getStatusManager().bootHookSpoolDrained());
   if (hookResult.codexHookInstallFailed) {
     enqueueSystemToast({
       type: 'system-toast',

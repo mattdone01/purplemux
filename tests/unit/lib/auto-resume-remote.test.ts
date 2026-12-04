@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ITab } from '@/types/terminal';
 
-// ADR-0022 slice (b): auto-resume types this host's launch command, so it never touches a remote tab.
+// ADR-0052: the local phase of auto-resume never touches a remote tab; the remote phase (remote-resume.ts) resumes it.
 
 const fx = vi.hoisted(() => ({
   tabs: [] as ITab[],
@@ -33,10 +33,10 @@ vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ markAgentLau
 vi.mock('@/lib/process-utils', () => ({ getChildPids: vi.fn(), getProcessArgs: vi.fn() }));
 vi.mock('@/lib/providers/codex/managed-launch', () => ({ prepareCodexManagedLaunch: vi.fn(), submitCodexManagedLaunch: vi.fn(), waitForCodexManagedLaunch: vi.fn() }));
 
-describe('auto-resume and remote tabs (ADR-0022)', () => {
+describe('auto-resume and remote tabs (ADR-0052)', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('resumes a local claude tab and skips a remote one', async () => {
+  it('the local phase resumes a local claude tab and leaves a remote one to the remote phase', async () => {
     fx.tabs = [
       { id: 'tab-r', name: 'r', order: 0, sessionName: 'pt-ws-a-pane-p-tab-r', panelType: 'claude-code', host: 'host-b' },
       { id: 'tab-l', name: 'l', order: 1, sessionName: 'pt-ws-a-pane-p-tab-l', panelType: 'claude-code' },

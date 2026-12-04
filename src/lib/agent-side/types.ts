@@ -79,6 +79,9 @@ export interface IAgentProcess {
   signal(signal: NodeJS.Signals): void;
   /** Drops this side's ends of stdout and stderr: a grandchild that holds them cannot keep the call open. */
   release(): void;
+  /** Stops reading stdout and stderr until `resume`: the child blocks when its pipe fills (flow control, S5d). */
+  pause(): void;
+  resume(): void;
 }
 
 /** A command on a terminal: a web terminal's attach, the install shell. */
@@ -290,7 +293,8 @@ export interface IAgentSignalRequest {
 }
 
 export interface IAgentSide {
-  readonly kind: 'local' | 'runner';
+  /** 'none': nothing is installed, and every call refuses (agent-side/refusing.ts). */
+  readonly kind: 'local' | 'runner' | 'none';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;

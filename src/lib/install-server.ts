@@ -1,7 +1,7 @@
 import { WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { agentSide } from '@/lib/agent-side';
-import type { IAgentDisposable, IAgentPty } from '@/lib/agent-side/types';
+import type { IAgentDisposable, IAgentPty, IAgentPtyRequest } from '@/lib/agent-side/types';
 import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
@@ -58,6 +58,19 @@ const disposeAll = (disposables: IAgentDisposable[]) => {
   disposables.length = 0;
 };
 
+/**
+ * In service-user mode the shell is the agents' user's, chosen on the runner's side: its own $SHELL, else its passwd
+ * entry, else /bin/sh (S5d). This server's user and its shell do not apply there.
+ */
+export const RUNNER_LOGIN_SHELL = 's="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "$(id -u)" | cut -d: -f7)"; exec "${s:-/bin/sh}" -il';
+
+/** The install terminal's login shell: this server's user's in single-user mode, as before S5. */
+export const installShellOf = (kind: string): Pick<IAgentPtyRequest, 'file' | 'args' | 'env'> => {
+  if (kind === 'runner') return { file: '/bin/sh', args: ['-c', RUNNER_LOGIN_SHELL] };
+  const shell = os.userInfo().shell || PRISTINE_ENV.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
+  return { file: shell, args: ['-il'], env: { SHELL: shell } };
+};
+
 export const handleInstallConnection = async (ws: WebSocket, request: IncomingMessage) => {
   const url = new URL(request.url || '', 'http://localhost');
   const command = url.searchParams.get('command');
@@ -83,21 +96,13 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
     cleanup();
   }
 
-  const shell = os.userInfo().shell || PRISTINE_ENV.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
   const cols = parseInt(url.searchParams.get('cols') || '', 10) || 80;
   const rows = parseInt(url.searchParams.get('rows') || '', 10) || 24;
 
   let ptyProcess: IAgentPty;
   try {
-    ptyProcess = agentSide().pty({
-      file: shell,
-      args: ['-il'],
-      name: 'xterm-256color',
-      cols,
-      rows,
-      envBase: 'shell',
-      env: { SHELL: shell },
-    });
+    const side = agentSide();
+    ptyProcess = side.pty({ ...installShellOf(side.kind), name: 'xterm-256color', cols, rows, envBase: 'shell' });
   } catch (err) {
     log.error(`pty spawn failed: ${err instanceof Error ? err.message : err}`);
     ws.close(1011, 'PTY spawn failed');
