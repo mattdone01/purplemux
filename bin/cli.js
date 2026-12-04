@@ -4826,7 +4826,7 @@ Commands:
                                            revisions, its item's title and context); read scope on its workspace
   mission human-review-count --since MS [-w WS]
                                            Items with a human review created at or after MS; every workspace needs the
-                                           admin token or an unbound service token
+                                           admin token or a service token
   quick-prompt get NAME [--json]           One saved quick prompt's text (admin token or a service token); 404
                                            not-found, 503 while the file does not read, exit 1 when it is disabled
   mission events -w WS --json '{...}'      Submit an atomic batch of up to 25 producer events (or pipe JSON)
