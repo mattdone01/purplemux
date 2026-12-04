@@ -504,31 +504,19 @@ export interface IKillSessionOptions {
 }
 
 /**
- * tmux's own word that no server runs (tmux 3.6 client.c): "no server running on <path>" for a socket no server answers
- * (ECONNREFUSED), and "error connecting to <path> (No such file or directory)" for no socket at all. Any other connect
- * error, or the same words in another locale, is not this word.
- */
-const isNoTmuxServer = (stderr: string | undefined): boolean => {
-  const text = stderr?.trim() ?? '';
-  return text.startsWith('no server running on ')
-    || (text.startsWith('error connecting to ') && text.endsWith(' (No such file or directory)'));
-};
-
-/**
- * The tmux server's pid: never a tab's process, whatever environment it inherited. Null only on tmux's own word that no
- * server runs; any other failure, or an answer that is no pid, is `unknown` (#212 r1 (3)): then the reaper's protected
- * set is unknown, and the reaper signals nothing.
+ * The tmux server's pid: never a tab's process, whatever environment it inherited. Read by `askLocalTmux`, the one
+ * reader of tmux's own words (#212 r2 (1), (2)): null only on tmux's word that there is no server (`TMUX_ABSENCE`: no
+ * socket, or a socket no server answers); a server that ended during the call is asked again (#202's rule); any other
+ * failure, or an answer that is no pid, is `unknown` (#212 r1 (3)): then the reaper's protected set is unknown, and the
+ * reaper signals nothing. A socket file deleted under a live server also reads as no server, and that server leaves the
+ * set: no kill path reaches it, as it is no pane's descendant and carries no tab marker (the server scrubs its own).
  */
 export const getTmuxServerPid = async (): Promise<number | null | 'unknown'> => {
-  try {
-    const { stdout } = await execFile('tmux', ['-L', TMUX_SOCKET, 'display-message', '-p', '#{pid}'], { timeout: CMD_TIMEOUT });
-    const pid = parseInt(stdout.trim(), 10);
-    return Number.isInteger(pid) && pid > 1 ? pid : 'unknown';
-  } catch (error) {
-    const failure = error as { code?: unknown; stderr?: string; killed?: boolean; signal?: unknown };
-    if (failure.code === 1 && !failure.killed && !failure.signal && isNoTmuxServer(failure.stderr)) return null;
-    return 'unknown';
-  }
+  const read = await askLocalTmux(['display-message', '-p', '#{pid}']);
+  if (read === 'absent') return null;
+  if (read === 'unknown') return 'unknown';
+  const pid = parseInt(read.stdout.trim(), 10);
+  return Number.isInteger(pid) && pid > 1 ? pid : 'unknown';
 };
 
 /**

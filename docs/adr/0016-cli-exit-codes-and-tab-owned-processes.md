@@ -104,7 +104,8 @@ answers `ok: true` with `unread`, and the CLI exits 0 and prints a `reap:` line 
 or a launch in progress is kept (the pending-work check refuses the close, as for a survivor or an `unknown` target), and
 a restart is not confirmed: it answers 500 `restart-not-confirmed` with `reaped.unread`. The protected set is unknown also
 when a link of the server's ancestors, or the tmux server's pid, cannot be read (only tmux's own word is no server:
-"no server running on <path>", or "error connecting to <path> (No such file or directory)"). The orphan sweep obeys the same rule: a local scan reports the host `unread`, a local reap refuses every target
+"no server running on <path>", or "error connecting to <path> (No such file or directory)", read by the one local tmux
+reader; a server that ended during the call is asked again, as every local tmux read does). The orphan sweep obeys the same rule: a local scan reports the host `unread`, a local reap refuses every target
 `protected-set-unread`, and a session it closed with an unread reap is `unknown`, with `unread` in its audit line.
 
 ## Consequences
