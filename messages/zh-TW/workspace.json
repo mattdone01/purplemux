@@ -11,5 +11,12 @@
   "deleteFailed": "無法刪除",
   "renameFailed": "重新命名失敗",
   "reorderFailed": "排序失敗",
-  "validateFailed": "無法驗證"
+  "validateFailed": "無法驗證",
+  "tokenTitle": "工作區權杖",
+  "tokenDescription": "此工作區的分頁用於 purplemux CLI 的權杖。",
+  "tokenRotate": "輪替權杖",
+  "tokenRotateConfirmTitle": "要輪替工作區權杖嗎？",
+  "tokenRotateConfirm": "要輪替「{name}」的權杖嗎？擁有自己分頁權杖的分頁會繼續運作。只有舊工作區權杖的分頁在重新啟動前會被拒絕。",
+  "tokenRotated": "已輪替「{name}」的權杖。",
+  "tokenRotateFailed": "無法輪替權杖。"
 }

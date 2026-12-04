@@ -11,5 +11,12 @@
   "deleteFailed": "Failed to delete",
   "renameFailed": "Failed to rename",
   "reorderFailed": "Failed to reorder",
-  "validateFailed": "Failed to validate"
+  "validateFailed": "Failed to validate",
+  "tokenTitle": "Workspace token",
+  "tokenDescription": "The token this workspace's tabs use for the purplemux CLI.",
+  "tokenRotate": "Rotate token",
+  "tokenRotateConfirmTitle": "Rotate the workspace token?",
+  "tokenRotateConfirm": "Rotate the token of \"{name}\"? Tabs with their own tab token keep working. A tab that has only the old workspace token is refused until it is relaunched.",
+  "tokenRotated": "The token of \"{name}\" was rotated.",
+  "tokenRotateFailed": "Could not rotate the token."
 }

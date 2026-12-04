@@ -320,7 +320,7 @@ someone repairs the file or moves it aside.
 | `fleet-config.json` | `src/lib/fleet-config-store.ts` | `{ values: {key: {value, version, setAt, setBy}}, versions: {key: n}, history: change[] }` (ADR-0019) | history keeps the last 200 changes; malformed: every key read refused |
 | `deploy-announcements.json` | `src/lib/deploy-announce.ts` | `{ announcements: IDeployAnnouncement[] }` (ADR-0017) | kept 7 days |
 | `tab-tokens.json` | `src/lib/tab-token.ts` | `{ [tabId]: { token, workspaceId, sessionName, createdAt, origin?, injectedAt?, presentedAt? } }` | a token ends with its tab; malformed: moved to `tab-tokens.json.unreadable-<ms>` and the server starts empty |
-| `workspace-tokens.json` | `src/lib/workspace-token.ts` | `{ [workspaceId]: token }` | written synchronously (tmp + rename) with no lock; read once per process (`globalThis.__ptWorkspaceTokens`); malformed or unreadable: read as empty, and a workspace gets a new token |
+| `workspace-tokens.json` | `src/lib/workspace-token.ts` | `{ [workspaceId]: token }` | written synchronously (tmp + rename) with no lock; read once per process (`globalThis.__ptWorkspaceTokens`); malformed or unreadable: read as empty, and a workspace gets a new token. Settings, "Edit Workspace", "Rotate token" (`POST /api/workspace/{id}/token/rotate`, a signed-in web session only) removes one entry; the next tab launch mints a new token. A tab with its own tab token keeps working; a pane with only the old token is refused until it is relaunched. Each rotation is a `workspace-token-rotated` row in `auth.sqlite` |
 
 The types are in `src/types/{grant,lease,note,watch,inbox,fleet-config,deploy}.ts`. The fleet config keys in use are
 listed in the api-guide ("Keys in use").

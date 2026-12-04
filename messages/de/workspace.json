@@ -11,5 +11,12 @@
   "deleteFailed": "Löschen fehlgeschlagen",
   "renameFailed": "Umbenennung fehlgeschlagen",
   "reorderFailed": "Neuanordnung fehlgeschlagen",
-  "validateFailed": "Validierung fehlgeschlagen"
+  "validateFailed": "Validierung fehlgeschlagen",
+  "tokenTitle": "Workspace-Token",
+  "tokenDescription": "Das Token, das die Tabs dieses Workspace für die purplemux-CLI verwenden.",
+  "tokenRotate": "Token erneuern",
+  "tokenRotateConfirmTitle": "Workspace-Token erneuern?",
+  "tokenRotateConfirm": "Das Token von „{name}“ erneuern? Tabs mit eigenem Tab-Token arbeiten weiter. Ein Tab, der nur das alte Workspace-Token hat, wird abgewiesen, bis er neu gestartet wird.",
+  "tokenRotated": "Das Token von „{name}“ wurde erneuert.",
+  "tokenRotateFailed": "Das Token konnte nicht erneuert werden."
 }

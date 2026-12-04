@@ -24,12 +24,16 @@ const readTokens = (): Record<string, string> => {
   return parsed;
 };
 
+const write = (tokens: Record<string, string>): void => {
+  fs.mkdirSync(path.dirname(TOKENS_FILE), { recursive: true });
+  const tmp = `${TOKENS_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, TOKENS_FILE);
+};
+
 const persist = (tokens: Record<string, string>): void => {
   try {
-    fs.mkdirSync(path.dirname(TOKENS_FILE), { recursive: true });
-    const tmp = `${TOKENS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, TOKENS_FILE);
+    write(tokens);
   } catch {
     // in-memory copy still serves this process; a later write may succeed
   }
@@ -44,11 +48,28 @@ export const getWorkspaceToken = (wsId: string): string => {
   return tokens[wsId];
 };
 
-export const revokeWorkspaceToken = (wsId: string): void => {
+/** Ends a workspace's token; the next `getWorkspaceToken` mints a new one. Returns whether a token existed. */
+export const revokeWorkspaceToken = (wsId: string): boolean => {
   const tokens = readTokens();
-  if (!tokens[wsId]) return;
+  if (!tokens[wsId]) return false;
   delete tokens[wsId];
   persist(tokens);
+  return true;
+};
+
+/**
+ * Workspace token rotation: ends one workspace's token, and the file write must succeed, so the old token cannot come
+ * back at the next start. On a failed write the token stays as it was and the error is thrown. Returns whether a
+ * token existed.
+ */
+export const rotateWorkspaceToken = (wsId: string): boolean => {
+  const tokens = readTokens();
+  if (!tokens[wsId]) return false;
+  const next = { ...tokens };
+  delete next[wsId];
+  write(next);
+  delete tokens[wsId];
+  return true;
 };
 
 const matches = (a: string, b: string): boolean =>

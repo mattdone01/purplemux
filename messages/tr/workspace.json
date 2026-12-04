@@ -11,5 +11,12 @@
   "deleteFailed": "Silinemedi",
   "renameFailed": "Yeniden adlandırma başarısız",
   "reorderFailed": "Yeniden sıralama başarısız",
-  "validateFailed": "Doğrulama başarısız"
+  "validateFailed": "Doğrulama başarısız",
+  "tokenTitle": "Çalışma alanı belirteci",
+  "tokenDescription": "Bu çalışma alanının sekmelerinin purplemux CLI için kullandığı belirteç.",
+  "tokenRotate": "Belirteci yenile",
+  "tokenRotateConfirmTitle": "Çalışma alanı belirteci yenilensin mi?",
+  "tokenRotateConfirm": "\"{name}\" belirteci yenilensin mi? Kendi sekme belirteci olan sekmeler çalışmaya devam eder. Yalnızca eski çalışma alanı belirtecine sahip bir sekme, yeniden başlatılana kadar reddedilir.",
+  "tokenRotated": "\"{name}\" belirteci yenilendi.",
+  "tokenRotateFailed": "Belirteç yenilenemedi."
 }

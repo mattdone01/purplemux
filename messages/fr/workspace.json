@@ -11,5 +11,12 @@
   "deleteFailed": "Impossible de supprimer",
   "renameFailed": "Échec du renommage",
   "reorderFailed": "Échec de la réorganisation",
-  "validateFailed": "Impossible de valider"
+  "validateFailed": "Impossible de valider",
+  "tokenTitle": "Jeton de l’espace de travail",
+  "tokenDescription": "Le jeton que les onglets de cet espace de travail utilisent pour la CLI purplemux.",
+  "tokenRotate": "Renouveler le jeton",
+  "tokenRotateConfirmTitle": "Renouveler le jeton de l’espace de travail ?",
+  "tokenRotateConfirm": "Renouveler le jeton de « {name} » ? Les onglets qui ont leur propre jeton d’onglet continuent de fonctionner. Un onglet qui n’a que l’ancien jeton de l’espace de travail est refusé jusqu’à son redémarrage.",
+  "tokenRotated": "Le jeton de « {name} » a été renouvelé.",
+  "tokenRotateFailed": "Impossible de renouveler le jeton."
 }

@@ -150,7 +150,8 @@
     "keyCauseSetup": "configuração inicial",
     "keyCauseRotation": "chave trocada",
     "keyCauseStart": "nova chave detectada ao iniciar",
-    "keyCauseOther": "outra alteração"
+    "keyCauseOther": "outra alteração",
+    "eventWorkspaceTokenRotated": "Token do workspace trocado"
   },
   "notification": {
     "enable": "Ativar Notificacoes",

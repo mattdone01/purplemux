@@ -53,7 +53,8 @@ export type TAuthEventKind =
   | 'revoked-session'
   | 'token-rejected'
   | 'client-header-dropped'
-  | 'key-changed';
+  | 'key-changed'
+  | 'workspace-token-rotated';
 
 /** Refusals a client can repeat at will: one row per kind and address each minute, counting the repeats. */
 const THROTTLED_KINDS = new Set<TAuthEventKind>([
@@ -413,8 +414,9 @@ export class AuthSessionStore {
       log.error(`auth event write failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     const line = `auth ${kind} sid=${shortId(sessionId)}`;
-    if (kind === 'login-ok' || kind === 'logout' || kind === 'renew' || kind === 'revoke') log.info(line);
-    else log.warn(line);
+    if (kind === 'login-ok' || kind === 'logout' || kind === 'renew' || kind === 'revoke' || kind === 'workspace-token-rotated') {
+      log.info(line);
+    } else log.warn(line);
     return true;
   };
 
