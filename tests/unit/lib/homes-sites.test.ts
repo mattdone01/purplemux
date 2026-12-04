@@ -77,6 +77,7 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/providers/grok/paths.ts': AGENT,
   'src/lib/providers/codex/index.ts': AGENT,
   'src/lib/codex-session-list.ts': AGENT,
+  'src/lib/session-list.ts': AGENT,
   'src/lib/session-resolver.ts': AGENT,
   'src/lib/providers/claude/session-detection.ts': AGENT,
   'src/lib/providers/claude/preflight.ts': AGENT,
@@ -101,12 +102,18 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/workspace-store.ts': BOTH,
 };
 
-/** Where `os.homedir()` may still stand in code (comment lines aside), and how often. */
+/**
+ * Where a home may still be read directly in code (comment lines aside), and how often: `os.homedir()`,
+ * `process.env.HOME` and `os.userInfo().homedir` (S5e r1 F2). PRISTINE_ENV.HOME is the agent side's, and S5c's.
+ */
 const HOMEDIR_ALLOWED: Record<string, number> = {
   // The definition of serverHome.
   'src/lib/homes.ts': 1,
   // The text of codex-launcher.js, which runs as the agent: its home is the agent home.
   'src/lib/providers/codex/index.ts': 1,
+  // The HOME a validator command gets in its environment, not a path the server opens: S5c makes it the agent side's
+  // own (envBase only), with the other env sites.
+  'src/lib/worker-event-validators.ts': 1,
 };
 
 const walk = (dir: string): string[] =>
@@ -121,9 +128,13 @@ const sourceFiles = (): string[] =>
 
 const read = (rel: string): string => fs.readFileSync(path.join(ROOT, rel), 'utf-8');
 
+/** The names that give a home; `agentUser` and `isInsideOrSame` give none. */
+const HOME_NAMES = new Set(['agentHome', 'serverHome', 'serverStateDir']);
+
 const homesImport = (source: string): string[] => {
   const match = source.match(/import \{([^}]*)\} from '@\/lib\/homes';/);
-  return match ? match[1].split(',').map((name) => name.trim()).filter(Boolean).sort() : [];
+  const names = match ? match[1].split(',').map((name) => name.trim().split(/\s+as\s+/)[0]).filter(Boolean) : [];
+  return names.map((name) => (name === 'serverStateDir' ? 'serverHome' : name)).filter((name) => HOME_NAMES.has(name)).filter((name, i, all) => all.indexOf(name) === i).sort();
 };
 
 describe('every path in a home names its home (S5e)', () => {
@@ -131,7 +142,7 @@ describe('every path in a home names its home (S5e)', () => {
     const found: Record<string, number> = {};
     for (const rel of sourceFiles()) {
       const code = read(rel).split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n');
-      const count = (code.match(/\bhomedir\(\)/g) ?? []).length;
+      const count = (code.match(/\bhomedir\(\)|\bprocess\.env\.HOME\b|\bprocess\.env\[['"]HOME['"]\]|\buserInfo\(\)\.homedir\b/g) ?? []).length;
       if (count > 0) found[rel] = count;
     }
     expect(found).toEqual(HOMEDIR_ALLOWED);
@@ -157,7 +168,7 @@ describe('every path in a home names its home (S5e)', () => {
 
   it('no module outside the inventory imports a home, except the re-export in confine.ts', () => {
     const outside = sourceFiles().filter(
-      (rel) => !(rel in HOMES_BY_FILE) && rel !== 'src/lib/homes.ts' && /from '@\/lib\/homes'/.test(read(rel)),
+      (rel) => !(rel in HOMES_BY_FILE) && rel !== 'src/lib/homes.ts' && (homesImport(read(rel)).length > 0 || /export \{[^}]*\} from '@\/lib\/homes'/.test(read(rel))),
     );
     expect(outside).toEqual(['src/lib/confine.ts']);
   });

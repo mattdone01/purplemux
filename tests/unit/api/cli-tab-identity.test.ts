@@ -1,3 +1,4 @@
+import fsSync from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -95,8 +96,11 @@ describe('POST /api/cli/tab-identity', () => {
   });
 
   it('is off in service-user mode (409): no token is minted, and the tab gets one at its next launch', async () => {
-    // A user /etc/passwd names, so the agent home resolves (homes.ts fails closed on one it does not).
-    vi.stubEnv('PMUX_AGENT_USER', 'root');
+    // An agent user with its own home in a stubbed /etc/passwd (S5e r1 F7: the host's file is never read here).
+    const realRead = fsSync.readFileSync;
+    const read = vi.spyOn(fsSync, 'readFileSync').mockImplementation(((file: fsSync.PathOrFileDescriptor, ...rest: unknown[]) =>
+      file === '/etc/passwd' ? 'agent-s5e:x:4242:4242::/home/agent-s5e:/bin/sh\n' : (realRead as (...a: unknown[]) => unknown)(file, ...rest)) as typeof fsSync.readFileSync);
+    vi.stubEnv('PMUX_AGENT_USER', 'agent-s5e');
     try {
       const r = await post(await wsToken('ws-a'), { session: 'pt-ws-a-pane-1-tab-old' });
       expect(r.status).toBe(409);
@@ -105,6 +109,7 @@ describe('POST /api/cli/tab-identity', () => {
       expect(tabIdentityOf('ws-a', 'tab-old')).toBe('none');
     } finally {
       vi.unstubAllEnvs();
+      read.mockRestore();
     }
   });
 

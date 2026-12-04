@@ -11,7 +11,7 @@ import { collectJsonlFiles } from './stats-cache';
 import type { IDailyReportDay } from '@/types/stats';
 import { agentHome, serverHome } from '@/lib/homes';
 
-const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats', 'daily-reports');
+export const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats', 'daily-reports');
 const CODEX_SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
 
 // --- Cache read/write ---

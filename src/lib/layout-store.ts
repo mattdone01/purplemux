@@ -177,6 +177,17 @@ export const writeLayoutFile = async (data: ILayoutData, filePath: string): Prom
 };
 
 /**
+ * The workspace's files in the agent home that a delete removes with it: its prompt and its seats folder (S5e r1 F5).
+ * In a single-user install they are inside the layout folder, already gone.
+ */
+const removeAgentWorkspaceFiles = async (wsId: string): Promise<void> => {
+  const dir = agentWorkspaceDir(wsId);
+  if (dir === resolveLayoutDir(wsId)) return;
+  await fs.rm(path.join(dir, 'claude-prompt.md'), { force: true });
+  await fs.rm(path.join(dir, 'seats'), { recursive: true, force: true });
+};
+
+/**
  * Under the layout lock (G3): a `getLayout` that checked the store before a delete wrote it has finished, layout and
  * session made, before the directory goes; the delete's session sweep then closes that session.
  */
@@ -184,6 +195,7 @@ export const removeLayoutFile = async (wsId: string): Promise<void> =>
   withLock(async () => {
     const previous = hasKnownTabs(wsId) ? null : await readLayoutFile(resolveLayoutFile(wsId));
     await fs.rm(resolveLayoutDir(wsId), { recursive: true, force: true });
+    await removeAgentWorkspaceFiles(wsId);
     clearLayoutCache(wsId);
     observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
     broadcastSync({ type: 'layout', workspaceId: wsId });

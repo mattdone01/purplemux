@@ -1,4 +1,4 @@
-import { readFileSync } from 'fs';
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
@@ -15,6 +15,13 @@ import path from 'path';
 // would match project folders and copy them into .next/standalone; `<unknown>/.purplemux/stats` matches nothing.
 
 const AGENT_USER_ENV = 'PMUX_AGENT_USER';
+
+/** The one reader of PMUX_AGENT_USER: the trimmed value, or undefined when it is unset or blank (S5e r1 F6). */
+export const agentUser = (env: Readonly<Record<string, string | undefined>> = process.env): string | undefined => env[AGENT_USER_ENV]?.trim() || undefined;
+
+/** `inner` is `outer` or lies below it, by whole path parts (`/home/ab` is not inside `/home/a`). */
+export const isInsideOrSame = (outer: string, inner: string): boolean =>
+  inner === outer || inner.startsWith(outer.endsWith(path.sep) ? outer : outer + path.sep);
 
 /** PMUX_AGENT_USER names no usable home: the server refuses to choose one. */
 export class AgentHomeError extends Error {
@@ -39,14 +46,28 @@ export const homeInPasswd = (user: string, passwd: string): string | null => {
   return null;
 };
 
-/** The agent home for `user` when the server's home is `server`; throws an AgentHomeError rather than guess. */
-export const resolveAgentHome = (user: string, server: string, passwd: string): string => {
+/**
+ * The agent home for `user` when the server's home is `server`; throws an AgentHomeError rather than guess. The two
+ * homes are compared on real paths (`real`), and neither may be inside the other (S5e r1 F4).
+ */
+export const resolveAgentHome = (user: string, server: string, passwd: string, real: (p: string) => string = (p) => p): string => {
   const home = homeInPasswd(user, passwd);
   if (home === null) throw new AgentHomeError(`${AGENT_USER_ENV}=${user} names no user with a home on this host`);
-  if (home === path.resolve(/* turbopackIgnore: true */ server)) {
-    throw new AgentHomeError(`${AGENT_USER_ENV}=${user} has the server's own home ${home}: its secrets would be the agents'`);
+  const agentReal = real(home);
+  const serverReal = real(path.resolve(/* turbopackIgnore: true */ server));
+  if (isInsideOrSame(serverReal, agentReal) || isInsideOrSame(agentReal, serverReal)) {
+    throw new AgentHomeError(`${AGENT_USER_ENV}=${user}: the agent home must differ from the server home, and neither may hold the other`);
   }
   return home;
+};
+
+/** The real path of `p`, or `p` itself when it does not exist yet. */
+const realOrSelf = (p: string): string => {
+  try {
+    return fs.realpathSync(/* turbopackIgnore: true */ p);
+  } catch {
+    return p;
+  }
 };
 
 /** The server's own home. */
@@ -56,18 +77,18 @@ const cache: { key?: string; home?: string } = {};
 
 /** The agents' home: the server's home with PMUX_AGENT_USER unset; else that user's home, read once per user. */
 export const agentHome = (): string => {
-  const user = process.env[AGENT_USER_ENV]?.trim();
+  const user = agentUser();
   const server = serverHome();
   if (!user) return server;
   const key = `${user}\0${server}`;
   if (cache.key !== key || cache.home === undefined) {
     let passwd: string;
     try {
-      passwd = readFileSync('/etc/passwd', 'utf-8');
+      passwd = fs.readFileSync('/etc/passwd', 'utf-8');
     } catch (error) {
       throw new AgentHomeError(`${AGENT_USER_ENV}=${user}: /etc/passwd cannot be read (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
     }
-    cache.home = resolveAgentHome(user, server, passwd);
+    cache.home = resolveAgentHome(user, server, passwd, realOrSelf);
     cache.key = key;
   }
   return cache.home;

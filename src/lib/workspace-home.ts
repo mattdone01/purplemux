@@ -12,7 +12,7 @@ const CLAUDE_HOME = path.join(agentHome(), '.claude');
 const CLAUDE_STATE_FILE = path.join(agentHome(), '.claude.json');
 // Read directly rather than through workspace-store: that module imports tmux,
 // and tmux calls in here on every session create, which would close a cycle.
-const WORKSPACES_FILE = path.join(serverHome(), '.purplemux', 'workspaces.json');
+export const WORKSPACES_FILE = path.join(serverHome(), '.purplemux', 'workspaces.json');
 
 const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 

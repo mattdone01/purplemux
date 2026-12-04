@@ -67,8 +67,8 @@ const nextWorkspaceName = (workspaces: IWorkspace[]): string => {
   return `${WORKSPACE_PREFIX}${max + 1}`;
 };
 
-const BASE_DIR = path.join(serverHome(), '.purplemux');
-const WORKSPACES_FILE = path.join(BASE_DIR, 'workspaces.json');
+export const BASE_DIR = path.join(serverHome(), '.purplemux');
+export const WORKSPACES_FILE = path.join(BASE_DIR, 'workspaces.json');
 const LEGACY_LAYOUT_FILE = path.join(BASE_DIR, 'layout.json');
 const LEGACY_TABS_FILE = path.join(BASE_DIR, 'tabs.json');
 

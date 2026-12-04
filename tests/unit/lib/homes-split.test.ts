@@ -4,10 +4,12 @@ import { describe, expect, it, vi } from 'vitest';
 // Service-user mode with two homes (S5e, design §2.4): every exported path lands in the home its class names. The
 // server home is /srv-home and the agent home is /agent-home, so a path in the wrong one fails here.
 
-vi.mock('@/lib/homes', () => ({
+vi.mock('@/lib/homes', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/homes')>()),
   serverHome: () => '/srv-home',
   agentHome: () => '/agent-home',
   serverStateDir: () => '/srv-home/.purplemux',
+  agentUser: () => 'agent',
 }));
 
 const S = '/srv-home/.purplemux';
@@ -33,6 +35,13 @@ describe('the server home holds the secrets and the stores', () => {
     ['codex-prompt.md (the server reads it and passes its text as an argument)', async () => (await import('@/lib/providers/codex/prompt')).getCodexPromptPath('ws-a1'), `${S}/workspaces/ws-a1/codex-prompt.md`],
     ['the spec queue', async () => (await import('@/lib/spec-queue')).specQueuePath('ws-a1'), `${S}/workspaces/ws-a1/spec-queue.md`],
     ['the S10 state folder', async () => (await import('@/lib/confine')).serverStateDir(), S],
+    // Each path pinned on its own (S5e r1 F3): the import table cannot see a join that swaps the home.
+    ['workspaces.json (workspace-home)', async () => (await import('@/lib/workspace-home')).WORKSPACES_FILE, `${S}/workspaces.json`],
+    ['workspaces.json (workspace-store)', async () => (await import('@/lib/workspace-store')).WORKSPACES_FILE, `${S}/workspaces.json`],
+    ['the workspace store folder', async () => (await import('@/lib/workspace-store')).BASE_DIR, S],
+    ['the spend index stats', async () => (await import('@/lib/spend/spend-index')).STATS_DIR, `${S}/stats`],
+    ['the daily report cache', async () => (await import('@/lib/stats/daily-report-builder')).CACHE_DIR, `${S}/stats/daily-reports`],
+    ['the remote transcript copies', async () => (await import('@/lib/path-validation')).REMOTE_TRANSCRIPTS_DIR, `${S}/remote-transcripts`],
   ])('%s', async (_name, get, expected) => {
     expect(await get()).toBe(expected);
   });
@@ -57,19 +66,25 @@ describe('the agent home holds what the agents read and write', () => {
   });
 
   it('a workspace transcript is judged in the agent home, a remote copy in the server home', async () => {
-    const { isGrokJsonlPath, isCodexJsonlPath } = await import('@/lib/path-validation');
+    const { isAllowedJsonlPath, isGrokJsonlPath, isCodexJsonlPath } = await import('@/lib/path-validation');
     expect(isGrokJsonlPath(path.join(A, 'workspaces/ws-a1/grok-home/sessions/x/updates.jsonl'))).toBe(true);
     expect(isGrokJsonlPath(path.join(S, 'workspaces/ws-a1/grok-home/sessions/x/updates.jsonl'))).toBe(false);
     expect(isCodexJsonlPath('/agent-home/.codex/sessions/2026/12/04/r.jsonl')).toBe(true);
     expect(isCodexJsonlPath('/srv-home/.codex/sessions/2026/12/04/r.jsonl')).toBe(false);
+    expect(isAllowedJsonlPath(path.join(A, 'workspaces/ws-a1/claude-home/projects/p/s.jsonl'))).toBe(true);
+    expect(isAllowedJsonlPath(path.join(S, 'workspaces/ws-a1/claude-home/projects/p/s.jsonl'))).toBe(false);
+    expect(isAllowedJsonlPath(path.join(S, 'remote-transcripts/host/s.jsonl'))).toBe(true);
+    expect(isAllowedJsonlPath(path.join(A, 'remote-transcripts/host/s.jsonl'))).toBe(false);
   });
 });
 
 describe('the S10 deny list follows the server home', () => {
   it('refuses the server state, and the whole server home with an agent user', async () => {
     const { deniedJobRoots } = await import('@/lib/job-file-policy');
-    expect(deniedJobRoots(undefined)).toContain(S);
-    expect(deniedJobRoots(undefined)).not.toContain('/srv-home');
+    // '' is no agent user (a blank value is unset); undefined would read the mocked agentUser().
+    expect(deniedJobRoots('')).toContain(S);
+    expect(deniedJobRoots('')).not.toContain('/srv-home');
+    expect(deniedJobRoots()).toContain('/srv-home');
     expect(deniedJobRoots('mdone')).toContain('/srv-home');
     expect(deniedJobRoots('mdone')).not.toContain('/agent-home');
   });

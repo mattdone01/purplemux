@@ -1,7 +1,10 @@
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentHomeError, agentHome, homeInPasswd, resolveAgentHome, serverHome, serverStateDir } from '@/lib/homes';
+import { AgentHomeError, agentHome, agentUser, homeInPasswd, isInsideOrSame, resolveAgentHome, serverHome, serverStateDir } from '@/lib/homes';
+import { deniedJobRoots, agentUid } from '@/lib/job-file-policy';
+import { serviceUserMode } from '@/lib/service-user-mode';
 import { serverStateDir as confineServerStateDir } from '@/lib/confine';
 
 const PASSWD = [
@@ -45,9 +48,51 @@ describe('resolveAgentHome', () => {
     expect(() => resolveAgentHome('ghost', '/var/lib/purplemux', PASSWD)).toThrow(/PMUX_AGENT_USER=ghost/);
   });
 
-  it('fails closed when the agent home is the server\'s own home', () => {
-    expect(() => resolveAgentHome('purplemux', '/var/lib/purplemux', PASSWD)).toThrow(/the server's own home/);
+  it('fails closed when the agent home is the server\'s own home, in neutral words', () => {
+    expect(() => resolveAgentHome('purplemux', '/var/lib/purplemux', PASSWD)).toThrow(/the agent home must differ from the server home/);
     expect(() => resolveAgentHome('mdone', '/home/mdone', PASSWD)).toThrow(AgentHomeError);
+  });
+
+  it('fails closed when either home is inside the other (S5e r1 F4)', () => {
+    const nested = 'a:x:1000:1000::/var/lib/purplemux/agents:/bin/sh\nb:x:1001:1001::/home/b:/bin/sh\nc:x:1002:1002::/home/bc:/bin/sh\n';
+    expect(() => resolveAgentHome('a', '/var/lib/purplemux', nested)).toThrow(AgentHomeError);
+    expect(() => resolveAgentHome('b', '/home/b/srv', nested)).toThrow(AgentHomeError);
+    // By whole path parts: /home/bc is not inside /home/b.
+    expect(resolveAgentHome('c', '/home/b', nested)).toBe('/home/bc');
+  });
+
+  it('compares the real paths: a link that makes the homes one is refused', () => {
+    const real = (p: string) => (p === '/home/linked' ? '/var/lib/purplemux' : p);
+    const linked = 'l:x:1000:1000::/home/linked:/bin/sh\n';
+    expect(() => resolveAgentHome('l', '/var/lib/purplemux', linked, real)).toThrow(AgentHomeError);
+    expect(resolveAgentHome('l', '/var/lib/purplemux', linked)).toBe('/home/linked');
+  });
+});
+
+describe('isInsideOrSame', () => {
+  it('is true for the folder and below it, by whole parts', () => {
+    expect(isInsideOrSame('/a/b', '/a/b')).toBe(true);
+    expect(isInsideOrSame('/a/b', '/a/b/c')).toBe(true);
+    expect(isInsideOrSame('/a/b', '/a/bc')).toBe(false);
+    expect(isInsideOrSame('/a/b/', '/a/b/c')).toBe(true);
+    expect(isInsideOrSame('/', '/a')).toBe(true);
+  });
+});
+
+describe('one reader of PMUX_AGENT_USER (S5e r1 F6)', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('trims the value; a blank value is unset in every reader', async () => {
+    expect(agentUser({ PMUX_AGENT_USER: ' mdone ' })).toBe('mdone');
+    for (const blank of ['', '   ']) {
+      vi.stubEnv('PMUX_AGENT_USER', blank);
+      expect(agentUser()).toBeUndefined();
+      expect(serviceUserMode()).toBe(false);
+      expect(deniedJobRoots()).not.toContain(serverHome());
+      expect(await agentUid()).toBeUndefined();
+      expect(deniedJobRoots(blank)).not.toContain(serverHome());
+      expect(await agentUid(blank)).toBeUndefined();
+    }
   });
 });
 
@@ -74,22 +119,41 @@ describe('serverHome and agentHome', () => {
     expect(agentHome()).toBe('/tmp/b');
   });
 
+  /** The host's /etc/passwd is never read here (S5e r1 F7): every read gets this text. */
+  const stubPasswd = (text: string) => {
+    const real = fs.readFileSync;
+    return vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) =>
+      file === '/etc/passwd' ? text : (real as (...a: unknown[]) => unknown)(file, ...rest)) as typeof fs.readFileSync);
+  };
+
   it('split under PMUX_AGENT_USER: the agent home comes from /etc/passwd', () => {
+    const read = stubPasswd(PASSWD);
     vi.spyOn(os, 'homedir').mockReturnValue('/var/lib/purplemux-test');
-    vi.stubEnv('PMUX_AGENT_USER', 'root');
+    vi.stubEnv('PMUX_AGENT_USER', 'mdone');
     expect(serverHome()).toBe('/var/lib/purplemux-test');
-    expect(agentHome()).toBe('/root');
+    expect(agentHome()).toBe('/home/mdone');
     expect(serverStateDir()).toBe('/var/lib/purplemux-test/.purplemux');
-    vi.stubEnv('PMUX_AGENT_USER', ' 0 ');
-    expect(agentHome()).toBe('/root');
+    vi.stubEnv('PMUX_AGENT_USER', ' 1000 ');
+    expect(agentHome()).toBe('/home/mdone');
+    expect(read).toHaveBeenCalledWith('/etc/passwd', 'utf-8');
   });
 
   it('fail closed under PMUX_AGENT_USER when the user is unknown or shares the server home', () => {
-    vi.spyOn(os, 'homedir').mockReturnValue('/root');
-    vi.stubEnv('PMUX_AGENT_USER', 'root');
+    stubPasswd(PASSWD);
+    vi.spyOn(os, 'homedir').mockReturnValue('/var/lib/purplemux');
+    vi.stubEnv('PMUX_AGENT_USER', 'purplemux');
     expect(() => agentHome()).toThrow(AgentHomeError);
     vi.stubEnv('PMUX_AGENT_USER', 'no-such-user-s5e');
     expect(() => agentHome()).toThrow(/no-such-user-s5e/);
+  });
+
+  it('fails closed when /etc/passwd cannot be read', () => {
+    vi.spyOn(fs, 'readFileSync').mockImplementation(() => {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    });
+    vi.spyOn(os, 'homedir').mockReturnValue('/var/lib/purplemux-read');
+    vi.stubEnv('PMUX_AGENT_USER', 'mdone');
+    expect(() => agentHome()).toThrow(/EACCES/);
   });
 
   it('confine keeps serverStateDir as the same function', () => {

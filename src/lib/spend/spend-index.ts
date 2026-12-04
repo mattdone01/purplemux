@@ -17,7 +17,7 @@ const log = createLogger('spend-index');
 // A bump must carry gone entries forward (ADR-0030 §4 Retention): a refused version rebuilds the
 // index from the disk, which has lost the transcripts behind them.
 const INDEX_VERSION = 1;
-const STATS_DIR = path.join(serverHome(), '.purplemux', 'stats');
+export const STATS_DIR = path.join(serverHome(), '.purplemux', 'stats');
 const INDEX_FILE = path.join(STATS_DIR, 'spend-index.json');
 const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 
