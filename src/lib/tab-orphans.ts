@@ -1,6 +1,8 @@
 import fs from 'fs/promises';
+import { readAgentProc } from '@/lib/agent-side';
+import type { IAgentProcFindRequest, IAgentProcMatch } from '@/lib/agent-side/types';
 import { agentProviderOf } from '@/lib/process-utils';
-import { parentPid, terminateProcesses, type ITabReaperDeps } from '@/lib/tab-reaper';
+import { parentPid, terminateProcesses, type ITabReaperDeps, type TEnvValues } from '@/lib/tab-reaper';
 
 // The orphan sweep: what a close or a restart cannot reach because nothing attributes it to a tab, or because the
 // tab it names is gone. Four kinds, per host:
@@ -11,8 +13,8 @@ import { parentPid, terminateProcesses, type ITabReaperDeps } from '@/lib/tab-re
 //                    except the one agent of a pane a layout owns (and that agent's own sub-agents).
 // A marked process counts only when this server started it (its PMUX_URL, its tmux socket in TMUX, or its tmux
 // server above it): another purplemux on the same host and account has its own tabs, and they are never ours.
-// An unmarked process's environment is read for key presence only, and for whether PMUX_URL names this server:
-// no other value is kept. No argv leaves the scan; it is read only to recognise an agent.
+// The agent side reads only PMUX_TAB_ID, PMUX_URL and TMUX of an environment; of those, only the tab id is kept.
+// No argv leaves the scan; it is read only to recognise an agent.
 //
 // Which pane holds a process is read from tmux and the process table. When that read fails or is cut short, a
 // process no pane seems to hold may be a live seat's agent: the reap then refuses everything on the host.
@@ -94,23 +96,19 @@ export interface IEnvironMarks {
   socketMatch: boolean;
 }
 
+/** The environ names the sweep asks the agent side for. */
+export const ORPHAN_ENV_NAMES = ['PMUX_TAB_ID', 'PMUX_URL', 'TMUX'] as const;
+
 /**
- * The marks the sweep reads from one environment. PMUX_TAB_ID's value is kept, sanitised; PMUX_URL is compared and
- * dropped; TMUX is compared only for a marked process. Nothing else is read.
+ * The marks the sweep reads from one environment's PMUX_TAB_ID, PMUX_URL and TMUX values. PMUX_TAB_ID's last value is
+ * kept, sanitised; PMUX_URL is compared and dropped; TMUX (its last value) is compared only for a marked process.
  */
-export const readEnvironMarks = (environ: Buffer, urls: readonly string[], socketPath: string | null): IEnvironMarks => {
-  const wantedUrls = new Set(urls.map((url) => `PMUX_URL=${url}`));
-  let tabId: string | null = null;
-  let urlMatch = false;
-  let tmux: string | null = null;
-  for (const entry of environ.toString('utf-8').split('\0')) {
-    if (entry.startsWith('PMUX_TAB_ID=')) {
-      const value = entry.slice('PMUX_TAB_ID='.length);
-      tabId = TAB_ID.test(value) ? value : '?';
-    } else if (wantedUrls.has(entry)) urlMatch = true;
-    else if (entry.startsWith('TMUX=')) tmux = entry;
-  }
-  const socketMatch = tabId !== null && !!socketPath && !!tmux?.startsWith(`TMUX=${socketPath},`);
+export const envMarks = (env: TEnvValues, urls: readonly string[], socketPath: string | null): IEnvironMarks => {
+  const tabValue = env.PMUX_TAB_ID?.at(-1);
+  const tabId = tabValue === undefined ? null : TAB_ID.test(tabValue) ? tabValue : '?';
+  const urlMatch = (env.PMUX_URL ?? []).some((url) => urls.includes(url));
+  const tmux = env.TMUX?.at(-1);
+  const socketMatch = tabId !== null && !!socketPath && !!tmux?.startsWith(`${socketPath},`);
   return { tabId, urlMatch, socketMatch };
 };
 
@@ -299,12 +297,11 @@ export const usesTmuxSocket = (argv: readonly string[], name: string, path: stri
 };
 
 export interface ITmuxProcessDeps {
-  listPids: () => Promise<number[]>;
-  ownerUid: (pid: number) => Promise<number | null>;
+  /** The agent side's processes (its own euid: the user tmux runs as); rejects when it cannot read them. */
+  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcMatch[]>;
   comm: (pid: number) => Promise<string | null>;
   /** Read for `comm` tmux processes only. */
   argv: (pid: number) => Promise<string[] | null>;
-  uid: number;
 }
 
 /**
@@ -314,13 +311,12 @@ export interface ITmuxProcessDeps {
 export const liveTmuxProcesses = async (deps: ITmuxProcessDeps, name: string, path: string | null): Promise<number[] | null> => {
   let pids: number[];
   try {
-    pids = await deps.listPids();
+    pids = (await deps.procFind({})).map((match) => match.pid);
   } catch {
     return null;
   }
   const found: number[] = [];
   for (const pid of pids) {
-    if ((await deps.ownerUid(pid)) !== deps.uid) continue;
     const comm = await deps.comm(pid);
     if (comm !== 'tmux' && !comm?.startsWith('tmux:')) continue;
     const argv = await deps.argv(pid);
@@ -351,18 +347,9 @@ const CLOCK_TICKS = 100;
 export const defaultOrphanScanDeps = (base: ITabReaperDeps): IOrphanScanDeps => ({
   ...base,
   parentPid,
-  comm: async (pid) => (await readText(`/proc/${pid}/comm`))?.trim() ?? null,
-  argv: async (pid) => {
-    const raw = await readText(`/proc/${pid}/cmdline`);
-    return raw === null ? null : raw.split('\0').filter(Boolean);
-  },
-  cwd: async (pid) => {
-    try {
-      return await fs.readlink(`/proc/${pid}/cwd`);
-    } catch {
-      return null;
-    }
-  },
+  comm: async (pid) => (await readAgentProc({ pid, fields: ['comm'] })).comm?.trim() ?? null,
+  argv: async (pid) => (await readAgentProc({ pid, fields: ['argv'] })).argv ?? null,
+  cwd: async (pid) => (await readAgentProc({ pid, fields: ['cwd'] })).cwd ?? null,
   ageMs: async (pid) => {
     const [uptime, start] = await Promise.all([readText('/proc/uptime'), base.startTime(pid)]);
     const up = uptime ? Number(uptime.split(' ')[0]) : NaN;
@@ -414,12 +401,20 @@ const holdingReader = (deps: IOrphanScanDeps, serverPid: number | null, panes: r
 };
 
 /**
- * The local host's facts, read from /proc through `deps` (a fake /proc in tests). Null without /proc. The server,
- * its ancestors and descendants and the tmux server are never facts: nothing here may ever be signalled. A tmux read
- * that failed leaves the tree incomplete: every process is listed as found, and none of them can be reaped.
+ * The local host's facts, read through the agent side by `deps` (a fake /proc in tests). Null without /proc, or when
+ * the side cannot list its processes. The server, its ancestors and descendants and the tmux server are never facts:
+ * nothing here may ever be signalled. A tmux read that failed leaves the tree incomplete: every process is listed as
+ * found, and none of them can be reaped.
  */
 export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILocalOrphanScope): Promise<IOrphanHostFacts | null> => {
   if (!(await deps.procAvailable())) return null;
+  // The agent side's processes (its own euid). A scan it cannot make is no facts, never an empty host.
+  let pids: IAgentProcMatch[];
+  try {
+    pids = await deps.procFind({});
+  } catch {
+    return null;
+  }
   const serverPid = scope.tree.readable ? scope.tree.serverPid : null;
   const panes = scope.tree.readable ? scope.tree.panes : [];
   const excluded = new Set<number>([deps.selfPid, ...(await deps.protectedPids()), ...(await deps.serverDescendants())]);
@@ -433,11 +428,11 @@ export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILoc
     return agents.get(pid)!;
   };
 
-  const scanOne = async (pid: number): Promise<IOrphanProcessFact | null> => {
-    if (pid <= 1 || excluded.has(pid) || (await deps.ownerUid(pid)) !== deps.uid) return null;
-    const environ = await deps.readEnviron(pid);
-    if (!environ) return null;
-    const marks = readEnvironMarks(environ, scope.urls, scope.socketPath);
+  const scanOne = async ({ pid, startTime }: IAgentProcMatch): Promise<IOrphanProcessFact | null> => {
+    if (pid <= 1 || excluded.has(pid)) return null;
+    const env = await deps.readEnv(pid, ORPHAN_ENV_NAMES);
+    if (!env) return null;
+    const marks = envMarks(env, scope.urls, scope.socketPath);
     const held = await holding(pid);
     if (marks.tabId === null && !marks.urlMatch && !held.underServer) return null;
     const agent = await isAgent(pid);
@@ -447,7 +442,8 @@ export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILoc
       for (const above of held.above) if (await isAgent(above)) agentAbove = true;
     }
     const [start, ageMs, cwd, ppid, comm] = await Promise.all([deps.startTime(pid), deps.ageMs(pid), deps.cwd(pid), parentOf(pid), deps.comm(pid)]);
-    if (start === null || ageMs === null) return null;
+    // A pid reused since the scan is another process: it is not this scan's fact.
+    if (start === null || ageMs === null || start !== startTime) return null;
     return {
       pid, ppid: ppid ?? 0, comm: comm ?? '', ageMs, cwd, start, ...marks,
       underServer: held.underServer, heldBy: held.heldBy, heldKnown: held.known, agentAbove, agent,
@@ -455,7 +451,6 @@ export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILoc
   };
 
   const processes: IOrphanProcessFact[] = [];
-  const pids = await deps.listPids();
   for (let i = 0; i < pids.length; i += SCAN_BATCH) {
     for (const fact of await Promise.all(pids.slice(i, i + SCAN_BATCH).map(scanOne))) if (fact) processes.push(fact);
   }
@@ -531,11 +526,13 @@ export const reapLocalOrphans = async (
     else chosen.push({ pid: p.pid, comm: p.comm, start: p.start, target });
   }
   if (chosen.length === 0) return outcomes;
-  const { survivors } = await terminateProcesses(deps, chosen);
+  const { survivors, unknown } = await terminateProcesses(deps, chosen);
   const left = new Set(survivors);
+  const unread = new Set(unknown);
   for (const { pid, target } of chosen) {
     const p = target.entry.process;
-    outcomes.push({ pid, comm: printable(p.comm), tabId: p.tabId, kind: target.entry.kind, outcome: left.has(pid) ? 'survivor' : 'killed' });
+    const outcome = left.has(pid) ? 'survivor' : unread.has(pid) ? 'unknown' : 'killed';
+    outcomes.push({ pid, comm: printable(p.comm), tabId: p.tabId, kind: target.entry.kind, outcome });
   }
   return outcomes;
 };

@@ -20,7 +20,7 @@ const tmux = vi.hoisted(() => ({
   })),
   killSessionOnHost: vi.fn(async (_host: string | null, _name: string, _opts: { tabId?: string }) => ({
     reaper: 'remote' as const, envMarker: 'present' as const,
-    killed: [{ pid: 401, comm: 'bash', args: 'bash' }], survivors: [] as Array<{ pid: number; comm: string; args: string }>,
+    killed: [{ pid: 401, comm: 'bash', args: 'bash' }], survivors: [] as Array<{ pid: number; comm: string; args: string }>, unknown: [] as Array<{ pid: number; comm: string; args: string }>,
   })),
 }));
 const audit = vi.hoisted(() => ({ appendCoordinationAudit: vi.fn(async (_entry: Record<string, unknown>) => true) }));
@@ -281,10 +281,19 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
   });
 
   it('a process the session held that the reaper did not list is reported session-closed, not killed', async () => {
-    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [] });
+    tmux.killSessionOnHost.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [] });
     const { sweepOrphans } = await import('@/lib/tab-orphans-service');
     const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
     expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).toBe('session-closed');
+  });
+
+  it('a session whose reap could not read a target at the end is unknown, never closed (#155 review r1 (3))', async () => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({
+      reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [{ pid: 401, comm: 'bash', args: 'bash' }],
+    });
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toMatchObject({ session: DEAD, outcome: 'unknown', killed: [], survivors: [] });
   });
 
   it('on this server\'s host the close names no remote host', async () => {

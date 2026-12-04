@@ -316,6 +316,10 @@ const hintFor = (code, detail) => {
   if (code === 'submit-unconfirmed' && detail?.typed === false) {
     return 'nothing was typed: the server holds no status for the tab to prove a turn against; inspect the tab';
   }
+  // A session with no host is this host's: its agent side did not answer, not a remote host over ssh (#152 r1 (5)).
+  if (code === 'remote-host-unreachable' && detail?.host === 'unknown') {
+    return "this host's agent side did not answer — retry, bounded, once it answers";
+  }
   if (code && Object.hasOwn(CODE_HINT, code)) return CODE_HINT[code];
   return EXIT_HINT[exitFor(code)];
 };
@@ -3127,6 +3131,8 @@ const cmdTabClose = async (args) => {
   const lines = ['ok'];
   for (const p of Array.isArray(body.killed) ? body.killed : []) lines.push(`killed ${p.pid} ${p.comm} ${p.args}`);
   for (const p of Array.isArray(body.survivors) ? body.survivors : []) lines.push(`survivor ${p.pid} ${p.comm} ${p.args}`);
+  // Signalled, then unreadable: not known to be gone, and never counted killed.
+  for (const p of Array.isArray(body.unknown) ? body.unknown : []) lines.push(`unknown ${p.pid} ${p.comm} ${p.args}`);
   if (body.reaper === 'unavailable') lines.push('reaper: unavailable (no /proc): only the pane group was signalled');
   if (body.reaper === 'remote-skipped') lines.push('reaper: skipped (the host is out of remote.hosts and did not answer): nothing on it was reaped');
   if (body.envMarker === 'absent') lines.push('envMarker: absent (a tab created before per-tab identity): only its pane descendants were reaped');

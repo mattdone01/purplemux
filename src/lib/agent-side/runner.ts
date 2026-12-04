@@ -25,6 +25,7 @@ import {
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
+import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
@@ -41,6 +42,8 @@ export interface IRunnerSessionOptions {
   deadAfterMs?: number;
   /** Between the SIGTERM and the SIGKILL of an exec that passed its timeout. */
   killGraceMs?: number;
+  /** The watch event tick (WATCH_TICK_MS). */
+  watchTickMs?: number;
 }
 
 /** Rejects ETIMEDOUT if `run` has not settled in `ms`: the runner answers every exec (review r1 F1). */
@@ -91,6 +94,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     const reader = new FrameReader();
     const open = new Set<number>();
     const streams = new RunnerStreamHost(side, (message) => send(message), wireErrorOf);
+    const watches = new RunnerWatchHost(side, (message) => send(message), wireErrorOf, options.watchTickMs);
     let lastHeardAt = Date.now();
     let closed = false;
 
@@ -102,6 +106,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       closed = true;
       clearInterval(beat);
       streams.closeAll();
+      watches.closeAll();
       for (const upload of uploads.values()) upload.done();
       uploads.clear();
       clearInterval(dead);
@@ -228,7 +233,10 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
           open.add(message.id);
-          const run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
+          let run: Promise<void>;
+          if (message.op === 'watch') run = watches.watch(message);
+          else if (message.op === 'unwatch') run = Promise.resolve(watches.unwatch(message));
+          else run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
           void run.finally(() => open.delete(message.id));
         }
       } catch (error) {

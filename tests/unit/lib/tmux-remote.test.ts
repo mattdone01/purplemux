@@ -322,7 +322,7 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     expect(command).toBe(`'sh' '-s' '--' 'pmux-host-a' '${REMOTE}' 'tab-remote1' '0' 'host-a'`);
     expect(calls.list[0].input).toContain('PMUX_TAB_ID=$tab');
     expect(reap).toEqual({
-      reaper: 'remote', envMarker: 'present', sessionGone: true,
+      reaper: 'remote', envMarker: 'present', sessionGone: true, unknown: [],
       killed: [{ pid: 500, comm: 'sleep', args: 'sleep 300' }],
       survivors: [{ pid: 501, comm: 'stubborn', args: 'stubborn --x' }],
     });
@@ -348,7 +348,7 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     fleet.hosts = 'gpu2';
     replies.fn = () => ({ code: 255, stderr: 'ssh: Could not resolve hostname host-b' });
     const { killSession } = await import('@/lib/tmux');
-    expect(await killSession(REMOTE, { tabId: 'tab-remote1' })).toEqual({ reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [] });
+    expect(await killSession(REMOTE, { tabId: 'tab-remote1' })).toEqual({ reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [], unknown: [] });
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-reap-skipped', host: 'host-b' }));
   });
 

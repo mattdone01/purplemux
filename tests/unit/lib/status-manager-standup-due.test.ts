@@ -6,6 +6,7 @@ import { AutomatedPromptDispatcher, type IAutomatedPromptDispatcherDeps } from '
 import type { ITabStatusEntry, IWorkspaceStandup } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import { memoryLedgerTables } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 // F6 change 2 (deletes story hfl2-10's due line): no timer wakes a coordinator to write a standup. The coordinator
 // posts it from its status file at the end of a turn it takes anyway (standup_draft.py --post).
@@ -98,7 +99,7 @@ describe('no standup due line (F6 change 2)', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   it('an orchestrator with a busy worker and a stale standup gets nothing from the keeper, for 6 hours', async () => {

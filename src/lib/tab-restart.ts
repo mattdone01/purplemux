@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { findTab } from '@/lib/cli-utils';
 import { withAgentDispatchLock } from '@/lib/agent-dispatch-policy';
 import { getStatusManager } from '@/lib/status-manager';
-import { hasSession, hasSessionOrUnreachable, killSession, probeRemoteKit } from '@/lib/tmux';
+import { hasSessionOrUnreachable, killSession, probeRemoteKit, sessionPresence } from '@/lib/tmux';
 import { registerSessionHost } from '@/lib/session-host';
 import { emitTabRestart } from '@/lib/tab-lifecycle';
 import { markTabRestarted, mutateTabAtomically, restartTabSessionUnguarded } from '@/lib/layout-store';
@@ -103,7 +103,8 @@ const reapConfirmed = async (tab: ITab, reap: IReapResult, abandoned: boolean): 
   if (reap.survivors.length > 0) return false;
   if (abandoned && reap.reaper !== 'linux' && reap.reaper !== 'remote') return false;
   if (tab.host) return reap.reaper === 'remote' && reap.sessionGone === true;
-  return !(await hasSession(tab.sessionName));
+  // Only tmux's own word confirms the session is gone: an unknown presence confirms nothing (S5d r1 gate).
+  return (await sessionPresence(tab.sessionName)) === 'absent';
 };
 
 const resumePlan = (tab: ITab, clear: boolean, cwdLost: boolean): { resumeSessionId: string | null; resumeSkipped?: TRestartResumeSkipped } => {
@@ -145,10 +146,10 @@ const restartLocked = async (request: IRestartTabInput, run: IRestartRun): Promi
       body: { error: 'the tab is mid-turn; restart it with --interrupt to abandon the turn', code: 'tab-busy', tabId, cliState: abandoned.cliState },
     };
   }
+  if (tab.host) registerSessionHost(tab.sessionName, tab.host);
+  // A silent host or agent side throws RemoteHostError before anything is killed (ADR-0028 §4): the caller answers 503.
+  await hasSessionOrUnreachable(tab.sessionName);
   if (tab.host) {
-    registerSessionHost(tab.sessionName, tab.host);
-    // Throws RemoteHostError before anything is killed (ADR-0028 §4): the caller answers 503.
-    await hasSessionOrUnreachable(tab.sessionName);
     // The create after the kill probes the kit; a broken kit must leave the old session alive (story 12 review r1).
     // Throws RemoteKitBrokenError before anything is killed; the route answers it with its generic failure.
     await probeRemoteKit(tab.sessionName);

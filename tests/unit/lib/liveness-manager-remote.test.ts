@@ -51,7 +51,7 @@ const harness = (opts: { probe?: TProbe; resolveJobHost?: ILivenessManagerDeps['
   let now = 1_000_000;
   const deps = {
     runCommand: vi.fn(async () => ({ stdout: '0\n', stderr: '', exitCode: 0 })),
-    isPidAlive: vi.fn<(pid: number) => boolean>(() => false),
+    isPidAlive: vi.fn<(pid: number) => Promise<boolean>>(async () => false),
     readTail: vi.fn<(file: string, maxBytes: number) => Promise<string | null>>(async () => null),
     resolveCwd: async () => '/tmp',
     now: () => now,
@@ -120,7 +120,7 @@ describe('remote background jobs are judged on their own host (D63)', () => {
 
   it('a pid live on this server but registered by a remote tab never reads alive (the host routing)', async () => {
     const h = harness({ probe: async (_host, jobs) => jobs.map(() => exited('0\n')) });
-    h.deps.isPidAlive.mockReturnValue(true);
+    h.deps.isPidAlive.mockResolvedValue(true);
     await h.manager.registerJob(job({ host: REMOTE, exitCodeFile: '/r/x.exit' }));
     expect((await h.statusOf())[0]).toMatchObject({ alive: false, state: 'unknown' });
     await h.tick();
@@ -255,7 +255,7 @@ describe('an unreachable host leaves its jobs unknown, never exited (AC 3)', () 
 
   it('a server with no remote probe leaves a remote job unknown and never judges it here', async () => {
     const manager = new LivenessManager({
-      runCommand: vi.fn(), isPidAlive: vi.fn(() => true), readTail: vi.fn(), resolveCwd: async () => undefined, now: () => 0,
+      runCommand: vi.fn(), isPidAlive: vi.fn(async () => true), readTail: vi.fn(), resolveCwd: async () => undefined, now: () => 0,
     });
     await manager.registerJob(job({ host: REMOTE }));
     const events: TLivenessEvent[] = [];
@@ -299,7 +299,7 @@ describe('a local registration and a legacy record are told apart (review r1, fi
     store.saved = [job({ tabId: 'tab-remote', host: null })];
     const resolveJobHost = vi.fn(async () => REMOTE);
     const h = harness({ resolveJobHost });
-    h.deps.isPidAlive.mockReturnValue(true);
+    h.deps.isPidAlive.mockResolvedValue(true);
     await h.tick();
     store.saved = [];
     expect(resolveJobHost).not.toHaveBeenCalled();
@@ -312,7 +312,7 @@ describe('a local registration and a legacy record are told apart (review r1, fi
   it('a legacy record with no host key still fills in from the layout, local included', async () => {
     store.saved = [job({ tabId: 'tab-remote', pid: 1 }), job({ tabId: 'tab-local', pid: 2 })];
     const h = harness({ resolveJobHost: async (_ws, tabId) => (tabId === 'tab-remote' ? REMOTE : null) });
-    h.deps.isPidAlive.mockReturnValue(true);
+    h.deps.isPidAlive.mockResolvedValue(true);
     await h.tick();
     const [remote, local] = store.saved;
     store.saved = [];
@@ -369,7 +369,7 @@ describe('isJobAlive for a job taken by a restart', () => {
   it('asks a remote job\'s host: exited is dead, no answer keeps it', async () => {
     let reply: 'alive' | 'exited' | 'down' = 'exited';
     const h = harness({ probe: async (host, jobs) => (reply === 'down' ? fail(host, jobs) : jobs.map(() => (reply === 'alive' ? alive : exited(null)))) });
-    h.deps.isPidAlive.mockReturnValue(true);
+    h.deps.isPidAlive.mockResolvedValue(true);
     expect(await h.manager.isJobAlive(job({ host: REMOTE }))).toBe(false);
     reply = 'alive';
     expect(await h.manager.isJobAlive(job({ host: REMOTE }))).toBe(true);

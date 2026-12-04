@@ -273,3 +273,42 @@ describe('file frames (S5c-2)', () => {
     expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'path-outside-root' } })).not.toThrow();
   });
 });
+
+describe('watch frames (S5c-3)', () => {
+  const watch = (extra: Record<string, unknown> = {}) => ({ t: 'req', id: 4, op: 'watch', w: 9, path: '/home/agent/t.jsonl', kind: 'file', ...extra });
+
+  it('takes a watch, a named dir watch and an unwatch with their exact keys', () => {
+    expect(checkServerMessage(watch())).toEqual(watch());
+    expect(checkServerMessage(watch({ path: '/home/agent', kind: 'dir', name: 't.jsonl' }))).toMatchObject({ name: 't.jsonl' });
+    expect(checkServerMessage({ t: 'req', id: 5, op: 'unwatch', w: 9 })).toEqual({ t: 'req', id: 5, op: 'unwatch', w: 9 });
+  });
+
+  it.each([
+    ['no watch id', { w: undefined }, /missing key w|bad watch id/],
+    ['a watch id of 0', { w: 0 }, /bad watch id/],
+    ['a relative path', { path: 'home/agent' }, /bad path/],
+    ['a path with ..', { path: '/home/agent/../root' }, /bad path/],
+    ['a kind that is not file or dir', { kind: 'link' }, /bad kind/],
+    ['a name on a file watch', { name: 'x' }, /bad name/],
+    ['a name that is two segments', { kind: 'dir', name: 'a/b' }, /bad name/],
+    ['a name of ..', { kind: 'dir', name: '..' }, /bad name/],
+    ['an extra key', { mode: 1 }, /unknown key mode/],
+  ])('refuses a watch with %s', (_name, extra, reason) => {
+    const frame: Record<string, unknown> = watch(extra);
+    for (const key of Object.keys(frame)) if (frame[key] === undefined) delete frame[key];
+    expect(() => checkServerMessage(frame)).toThrow(reason);
+  });
+
+  it('refuses an unwatch with an extra key or no watch id', () => {
+    expect(() => checkServerMessage({ t: 'req', id: 5, op: 'unwatch', w: 9, path: '/x' })).toThrow(/unknown key path/);
+    expect(() => checkServerMessage({ t: 'req', id: 5, op: 'unwatch', w: -1 })).toThrow(/bad watch id/);
+  });
+
+  it('takes chg and lost with the watch id only', () => {
+    expect(checkRunnerMessage({ t: 'chg', w: 3 })).toEqual({ t: 'chg', w: 3 });
+    expect(checkRunnerMessage({ t: 'lost', w: 3 })).toEqual({ t: 'lost', w: 3 });
+    expect(() => checkRunnerMessage({ t: 'chg', w: 3, name: 'x' })).toThrow(/unknown key name/);
+    expect(() => checkRunnerMessage({ t: 'chg', w: '3' })).toThrow(/bad watch id/);
+    expect(() => checkRunnerMessage({ t: 'lost' })).toThrow(/missing key w/);
+  });
+});

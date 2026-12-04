@@ -48,7 +48,7 @@ export const socketFd = (socket: net.Socket): unknown => (socket as unknown as {
 
 /** Listens on `path` and serves one runner at a time through `side`. */
 export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer => {
-  const side = options.side ?? new RunnerAgentSide();
+  const side = options.side ?? new RunnerAgentSide(options.log);
   const { log } = options;
   let current: RunnerConnection | null = null;
   let lastPid: number | null = null;

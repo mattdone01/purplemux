@@ -3,7 +3,7 @@ import { withOrchestrationMappingRead, withOrchestrationMappingWrite } from '@/l
 import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { assertRemoteHostsAnswer, createSession, hasSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
+import { assertLocalSessionsKnown, assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
 import { broadcastSync } from '@/lib/sync-server';
 import { isAgentPanelType as isAgentPanel, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { recordSessionTab } from '@/lib/spend/session-tabs-store';
@@ -626,8 +626,9 @@ export const restartTabSessionUnguarded = async (wsId: string, paneId: string, t
     if (!tab) return { found: false };
 
     if (tab.host) registerSessionHost(tab.sessionName, tab.host);
-    // A remote host that does not answer is no proof the session is gone: never recreate over it (B2).
-    const exists = tab.host ? await hasSessionOrUnreachable(tab.sessionName) : await hasSession(tab.sessionName);
+    // A remote host or an agent side that does not answer is no proof the session is gone: never recreate over it (B2,
+    // S5d r1 gate). The throw (RemoteHostError) reaches the caller before any create.
+    const exists = await hasSessionOrUnreachable(tab.sessionName);
     if (exists) return { found: true, cwdLost: false };
 
     // A remote cwd is checked by the remote tmux, which starts a missing one in HOME (ADR-0022 §8).
@@ -1051,6 +1052,8 @@ export const closePaneInLayout = async (wsId: string, paneId: string): Promise<I
   const before = await readLayoutFile(resolveLayoutFile(wsId));
   const target = before ? findPane(before.root, paneId) : null;
   if (!before || !target || collectPanes(before.root).length <= 1) return null;
+  // One unknown local session refuses the close before any kill, remote or local (#152 r1 (4)).
+  await assertLocalSessionsKnown(target.tabs.filter((t) => !t.host && t.panelType !== 'web-browser').map((t) => t.sessionName));
   const remoteReaps = await closeRemoteTabsFirst(target.tabs);
   let result: ILayoutData | null;
   try {

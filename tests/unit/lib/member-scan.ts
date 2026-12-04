@@ -1,3 +1,4 @@
+import path from 'path';
 import ts from 'typescript';
 
 // The one member scanner of the site guards (S5b1 review r1 F2, S5b2 review r1 (1)): every way a module can reach a
@@ -7,8 +8,8 @@ import ts from 'typescript';
 // one of those (an alias, a destructured binding, a `const { promises: p } = ...`). A use of member `m` is a member
 // access on a value (`fs.m`, `fs['m']`, `fs.promises.m.call(...)`), a name bound to `m`, a computed member (`fs[name]`,
 // the safe side), or the value itself where it leaves the places the scanner tracks (an argument, an object, a return).
-// The agent-files guard judges fs writes with it, the agent-watch guard fs watches and process kills, and the one-side
-// rule `agentSide().files`.
+// The agent-files guard judges fs writes with it, the agent-watch guard fs watches and process kills, the one-side
+// rule `agentSide().files`, and the agent-proc guard (S5b2-2b) the /proc paths and the fs reads of them.
 
 export const FS_MODULES = new Set(['fs', 'fs/promises', 'node:fs', 'node:fs/promises']);
 
@@ -522,7 +523,7 @@ const isProcessByScope = (node: ts.Expression, depth = 0): boolean => {
  * Whether `node` is the server's own pid (r2 A1): `<process>.pid` itself (process resolved by scope), or a name the scope walk resolves to a
  * `const` that holds it (`const { pid } = process`, `const me = process.pid`). A name match elsewhere in the file is not.
  */
-const isOwnPid = (node: ts.Expression, depth = 0): boolean => {
+export const isOwnPid = (node: ts.Expression, depth = 0): boolean => {
   const value = strip(node);
   if (isMemberAccess(value)) return memberName(value) === 'pid' && isProcessByScope(value.expression);
   if (!ts.isIdentifier(value) || depth > 8) return false;
@@ -557,3 +558,133 @@ const AGENT_SIDE_SPEC: IValueSpec = {
 /** Each use of the agent side's `files` in `sf`, as `<file>:<line> <what>`: the one-side rule of the server stores. */
 export const agentSideFiles = (sf: ts.SourceFile): string[] =>
   memberUses(sf, bindings(sf, AGENT_SIDE_SPEC), new Set(['files']));
+
+// ---- /proc paths (S5b2-2b) ----
+
+/** The fs calls that read a path (S5b2-2b): each is judged on its first argument, a /proc path or not. */
+export const PROC_READ_CALLS = new Set([
+  'readFile', 'readFileSync', 'readlink', 'readlinkSync', 'stat', 'statSync', 'lstat', 'lstatSync', 'access', 'accessSync',
+  'exists', 'existsSync', 'readdir', 'readdirSync', 'opendir', 'opendirSync', 'realpath', 'realpathSync', 'open', 'openSync',
+  'createReadStream',
+]);
+
+/** The host-wide /proc files the server reads itself: no process's file. */
+export const PROC_HOST_FILES = new Set(['/proc/uptime', '/proc/mounts', '/proc/meminfo', '/proc/loadavg']);
+
+const PROC_HEAD = /^\/proc(\/|$)/;
+
+/** One part of a path expression: static text, or an expression whose value the scan does not know. */
+type TPathPart = { text: string } | { expr: ts.Expression };
+
+const isPlus = (node: ts.Node): node is ts.BinaryExpression =>
+  ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
+
+/** A `path.join(...)` or `path.resolve(...)` call. */
+const isPathJoin = (node: ts.Node): node is ts.CallExpression =>
+  ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+  && node.expression.expression.text === 'path' && ['join', 'resolve'].includes(node.expression.name.text);
+
+/** The parts of a literal, a template, a `+` chain or a path join, in order; null for any other expression. */
+const pathParts = (node: ts.Expression): TPathPart[] | null => {
+  const value = strip(node);
+  if (ts.isStringLiteralLike(value)) return [{ text: value.text }];
+  if (ts.isTemplateExpression(value)) {
+    return [{ text: value.head.text }, ...value.templateSpans.flatMap((span): TPathPart[] => [{ expr: span.expression }, { text: span.literal.text }])];
+  }
+  if (isPlus(value)) {
+    const part = (side: ts.Expression): TPathPart[] => pathParts(side) ?? [{ expr: side }];
+    return [...part(value.left), ...part(value.right)];
+  }
+  if (isPathJoin(value) && value.arguments.length > 0) {
+    const parts: TPathPart[] = [];
+    value.arguments.forEach((arg, index) => {
+      if (index > 0) parts.push({ text: '/' });
+      parts.push(...(pathParts(arg) ?? [{ expr: arg }]));
+    });
+    return parts;
+  }
+  return null;
+};
+
+/**
+ * Whether the parts name a /proc path the server may not read itself: their leading static text matches ^/proc(/|$).
+ * Allowed: the server's own process (`/proc/self` or a literal head `/proc/self/`, never `/proc/selfX` or a
+ * substitution after `/proc/self`; a substitution right after `/proc/` that `isOwnPid` resolves by scope), and the
+ * exact host files of PROC_HOST_FILES.
+ */
+const isProcPath = (parts: readonly TPathPart[]): boolean => {
+  let raw = '';
+  let at = 0;
+  for (; at < parts.length && 'text' in parts[at]; at += 1) raw += (parts[at] as { text: string }).text;
+  // The path as the kernel reads it (#155 review r1 (2)): `//proc` (a join from '/') is /proc, and a static `..` is
+  // resolved, so `/proc/self/../1` is /proc/1.
+  const prefix = raw === '' ? '' : path.posix.normalize(raw);
+  if (!PROC_HEAD.test(prefix)) return false;
+  if (prefix.startsWith('/proc/self/')) return !isOwnSelfPath(prefix.slice('/proc/self/'.length), at === parts.length);
+  if (at === parts.length) return prefix !== '/proc/self' && !PROC_HOST_FILES.has(prefix);
+  const next = parts[at + 1];
+  const ownPid = prefix === '/proc/' && isOwnPid((parts[at] as { expr: ts.Expression }).expr)
+    && (next === undefined || ('text' in next && (next.text === '' || next.text.startsWith('/'))));
+  return !ownPid;
+};
+
+/** The entries of /proc/self that lead out of the server's own process: links to other trees. */
+const SELF_WAYS_OUT = new Set(['root', 'cwd', '..']);
+
+/**
+ * Whether `rest`, the static text after `/proc/self/`, stays in the server's own process: its first entry is whole
+ * (a `/` follows it, or the path ends there) and is not a way out (`root`, `cwd`, `..`). A substitution where that
+ * entry stands could name either, so it is not the server's own.
+ */
+const isOwnSelfPath = (rest: string, ends: boolean): boolean => {
+  const slash = rest.indexOf('/');
+  const first = slash === -1 ? rest : rest.slice(0, slash);
+  const whole = slash !== -1 || ends;
+  return whole && first !== '' && !SELF_WAYS_OUT.has(first);
+};
+
+/** Whether `node` sits inside a larger path expression (a `+` chain, or a path join after its first argument). */
+const insidePath = (node: ts.Node): boolean => {
+  let up = node.parent;
+  while (up && ts.isParenthesizedExpression(up)) up = up.parent;
+  return !!up && (isPlus(up) || isPathJoin(up));
+};
+
+/**
+ * R1: each /proc path in `sf` that is not the server's own, as `<file>:<line> a /proc path`. A path is a string literal,
+ * a template, a `+` chain or a path join, judged as a whole by its leading static text. The syntax tree has no
+ * comments, and a shell script whose text does not start with /proc is no path.
+ */
+export const procPaths = (sf: ts.SourceFile): string[] => {
+  const found: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isExpression(node) && (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || isPlus(node) || isPathJoin(node))
+      && !insidePath(node)) {
+      const parts = pathParts(node);
+      if (parts && isProcPath(parts)) found.push(`${sf.fileName}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} a /proc path`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+};
+
+/** Whether `node` is a /proc path, through `const` names to depth 8 (`const f = '/proc/' + p; ...(f)`). */
+const holdsProcPath = (node: ts.Expression, depth = 0): boolean => {
+  const value = strip(node);
+  if (ts.isIdentifier(value)) {
+    if (depth >= 8) return false;
+    const binder = constBinder(value);
+    return !!binder && ts.isVariableDeclaration(binder) && !!binder.initializer && holdsProcPath(binder.initializer, depth + 1);
+  }
+  const parts = pathParts(value);
+  return !!parts && isProcPath(parts);
+};
+
+/** R2: each fs read in `sf` whose first argument is a /proc path, as `<file>:<line> <call> of a /proc path`. */
+export const fsProcReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
+  memberUses(sf, b, PROC_READ_CALLS, (use) => {
+    const call = calleeCall(use);
+    const first = call?.arguments[0];
+    return first && holdsProcPath(first) ? ' of a /proc path' : null;
+  });

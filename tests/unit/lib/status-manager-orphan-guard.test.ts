@@ -8,6 +8,7 @@ import type { IOrphanHostEntries } from '@/lib/tab-orphans-service';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import { memoryLedgerTables, memoryTabEvents } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 // The orphan liveness guard: a tab whose agent left its pane answers `unknown`, not `inactive`, only for an unmarked
 // agent that shares its cwd, started after its last launch, and that no other live pane holds. Otherwise `inactive`
@@ -142,7 +143,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await fs.rm(state.home, { recursive: true, force: true });
+  await removeTempHome(state.home);
 });
 
 describe('the orphan liveness guard', () => {

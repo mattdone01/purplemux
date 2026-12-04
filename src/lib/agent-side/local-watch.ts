@@ -12,6 +12,16 @@ export type TWatchFn = (path: string, listener: (event: string, filename: string
 
 const nodeWatch: TWatchFn = (path, listener) => fsWatch(path, (event, filename) => listener(event, filename));
 
+/** Throws (a TypeError) for a watch request no side arms; the runner side checks with it too, so both modes refuse alike. */
+export const assertWatchRequest = (request: IAgentWatchRequest): void => {
+  assertAgentPath(request.path);
+  if (request.kind !== 'file' && request.kind !== 'dir') throw new TypeError(`agent-side watch kind: ${String(request.kind)}`);
+  if (request.name !== undefined) {
+    if (request.kind !== 'dir') throw new TypeError('agent-side watch: a name needs kind dir');
+    assertEntryName(request.name);
+  }
+};
+
 /**
  * A watch built on `watchFn`, armed after watch() returns: armed when `ready` settles, or rejected in `ready` when the request is bad or fs.watch
  * refuses (ENOENT, EACCES). After `close()`, or after the first error (which calls `onLost` once), no handler runs.
@@ -24,12 +34,7 @@ export const localWatchWith = (watchFn: TWatchFn) => (request: IAgentWatchReques
     watcher?.close();
   };
   const ready = (async () => {
-    assertAgentPath(request.path);
-    if (request.kind !== 'file' && request.kind !== 'dir') throw new TypeError(`agent-side watch kind: ${String(request.kind)}`);
-    if (request.name !== undefined) {
-      if (request.kind !== 'dir') throw new TypeError('agent-side watch: a name needs kind dir');
-      assertEntryName(request.name);
-    }
+    assertWatchRequest(request);
     // Arm after watch() returns: no handler runs before the caller holds the handle (the IAgentWatchHandlers rule).
     await Promise.resolve();
     if (ended) return;
