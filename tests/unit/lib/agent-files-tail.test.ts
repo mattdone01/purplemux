@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { readRuleJudge } from '@/lib/agent-side/local-files';
 import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentReadRule } from '@/lib/agent-side/types';
 
