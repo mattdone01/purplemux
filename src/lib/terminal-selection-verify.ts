@@ -30,8 +30,9 @@ import {
  *     the end cell.
  *
  * What the user saw is also what was visible: a non-blank character on a concealed cell, or on a cell
- * drawn in its own background colour, refuses the copy, and so does a cell that holds a code point that
- * draws nothing, outside an emoji (src/lib/terminal-cell-visibility.ts). Near-equal colours are not judged.
+ * drawn with a contrast to its background under 1.2 (a dim cell as the renderer blends it), refuses the copy,
+ * and so does a cell that holds a code point that draws nothing, outside an emoji
+ * (src/lib/terminal-cell-visibility.ts).
  *
  * Row ends stay R6: xterm.js's wrap flag (IBufferLine.isWrapped) misses rows that tmux wraps in copy
  * mode after a scroll, in a split pane and before a wide character that does not fit, so it cannot

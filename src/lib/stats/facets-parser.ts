@@ -1,10 +1,10 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import type { IFacetEntry, TPeriod } from '@/types/stats';
 import { isWithinPeriod } from './period-filter';
+import { agentHome } from '@/lib/homes';
 
-const FACETS_DIR = path.join(os.homedir(), '.claude', 'usage-data', 'facets');
+const FACETS_DIR = path.join(agentHome(), '.claude', 'usage-data', 'facets');
 
 const parseSingleFacet = (raw: Record<string, unknown>, sessionId: string): IFacetEntry => ({
   sessionId,

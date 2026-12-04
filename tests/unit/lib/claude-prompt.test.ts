@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ dir: '' }));
-vi.mock('@/lib/layout-store', () => ({ resolveLayoutDir: () => state.dir }));
+vi.mock('@/lib/layout-store', () => ({ agentWorkspaceDir: () => state.dir }));
 
 import { getClaudePromptPath, writeClaudePromptFile } from '@/lib/claude-prompt';
 import type { IWorkspace } from '@/types/terminal';

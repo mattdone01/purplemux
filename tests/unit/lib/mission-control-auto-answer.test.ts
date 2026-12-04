@@ -405,7 +405,7 @@ describe('snapshot.autoAnswered', () => {
       {
         itemId: 'item-b', workspaceId: 'ws-a', runId: 'run-a', title: 'Rotate the log?', class: 'bookkeeping',
         appliedOptionId: 'rotate', appliedOptionLabel: 'Rotate now', at: firstAt + MINUTE,
-        note: autoAnswerNote(rule, firstAt + MINUTE, 'Rotate now'), itemState: 'answered',
+        note: autoAnswerNote(rule, firstAt + MINUTE, 'Rotate now'), itemState: 'answered', itemClosedAs: null,
       },
       expect.objectContaining({ itemId: 'item-a', appliedOptionLabel: 'Raise by 20', at: firstAt }),
     ]);

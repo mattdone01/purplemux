@@ -1,6 +1,5 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
-import os from 'os';
 import path from 'path';
 
 export type TConfineRefusal =
@@ -154,8 +153,8 @@ export const realpathInsideSync = (root: string, target: unknown): boolean => {
   }
 };
 
-/** The server's own state: tokens, keys, stores. A path a request gives for the server to read never lies in it. */
-export const serverStateDir = (): string => path.join(os.homedir(), '.purplemux');
+/** The server's own state (`homes.ts`): tokens, keys, stores. A path a request gives for the server to read never lies in it. */
+export { serverStateDir } from '@/lib/homes';
 
 /** A file opened for a request, and what the check saw on the opened descriptor. */
 export interface IVerifiedFile {

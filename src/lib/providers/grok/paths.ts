@@ -1,12 +1,12 @@
-import os from 'os';
 import path from 'path';
+import { agentHome } from '@/lib/homes';
 
 /**
  * Grok Build's own home. `GROK_HOME` overrides it (05-configuration.md
  * "Paths"), which is what gives purplemux a per-workspace store; this constant
  * is the unscoped one every ad-hoc tab uses.
  */
-export const GROK_HOME = path.join(os.homedir(), '.grok');
+export const GROK_HOME = path.join(agentHome(), '.grok');
 
 /** The install script drops the binary here and does not always touch PATH. */
 export const GROK_BIN_DIR = path.join(GROK_HOME, 'bin');
@@ -53,7 +53,7 @@ export const grokSessionIdFromJsonlPath = (jsonlPath: string | null | undefined)
  * points at. It lives here rather than in `hook-settings.ts` so the hook writer
  * and the pane-launch path can both reach it without a module cycle.
  */
-export const GROK_HOOK_SCRIPT_PATH = path.join(os.homedir(), '.purplemux', 'grok-hook.sh');
+export const GROK_HOOK_SCRIPT_PATH = path.join(agentHome(), '.purplemux', 'grok-hook.sh');
 
 /**
  * The `$GROK_HOME` a transcript belongs to, from

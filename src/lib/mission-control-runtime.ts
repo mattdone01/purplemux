@@ -857,7 +857,7 @@ export class MissionControlRuntime {
    * the row still waits on THIS item for THIS tab, the bound agent is the same live identity, and
    * last the row is claimed to `dispatching` and re-validated. `ok` means claimed for this paste.
    */
-  async preflight(item: IInboxItem): Promise<{ ok: true } | { ok: false; reason: string; retry?: boolean }> {
+  async preflight(item: IInboxItem): ReturnType<TInboxPreflight> {
     if (isCommentNotice(item)) {
       return this.deps.comments ? this.deps.comments.preflight(item) : { ok: false, reason: 'mission-record-not-waiting' };
     }

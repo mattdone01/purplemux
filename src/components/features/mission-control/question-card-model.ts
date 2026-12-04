@@ -1,4 +1,5 @@
 import { ANSWER_TYPES, effectiveAnswerType } from '@/lib/mission-question-format';
+import { closedAnswerLabel } from '@/components/features/mission-control/answers-model';
 import { answerCardUrl } from '@/components/features/mission-control/board-model';
 import { REMOVED_OPTION_LABEL, isMissionDraftEmpty } from '@/components/features/mission-control/mission-control-utils';
 import type { IMissionDraft } from '@/components/features/mission-control/mission-control-utils';
@@ -123,7 +124,9 @@ export const missionSubmitState = (draft: IMissionDraft): ISubmitState => {
   if (draft.status === 'submitting') return { disabled: true, reason: 'Saving your answer…', label: 'Saving…' };
   const label = draft.status === 'error' ? 'Retry answer' : 'Save answer';
   if (draft.status === 'conflict' && draft.currentItem) {
-    const state = draft.currentItem.state;
+    const { state, closedAs } = draft.currentItem;
+    const closedAnswer = closedAnswerLabel(state, closedAs);
+    if (closedAnswer) return { disabled: true, reason: `This item was answered, then closed (${closedAnswer}); it can no longer be answered here.`, label };
     return { disabled: true, reason: Object.hasOwn(CLOSED_REASONS, state) ? CLOSED_REASONS[state] : 'This item changed on the server; it can no longer be answered here.', label };
   }
   if (isMissionDraftEmpty(draft)) return { disabled: true, reason: EMPTY_REASONS[cardAnswerType(draft.item)], label };
@@ -189,6 +192,8 @@ export interface IFollowedByView {
   title: string;
   href: string;
   state: string;
+  /** How the newer item closed after the owner answered it (R8); null while it is open or has no answer. */
+  closedAs: string | null;
 }
 
 const titleOr = (title: string, itemId: string): string => (title.trim() ? title : `Item ${itemId}`);
@@ -207,5 +212,5 @@ export const followsUpView = (item: Pick<IMissionAttentionItem, 'followsUp'>): I
 
 export const followedByView = (item: Pick<IMissionAttentionItem, 'followedBy'>): IFollowedByView | null => {
   const link = item.followedBy ?? null;
-  return link ? { title: titleOr(link.title, link.itemId), href: answerCardUrl(link.itemId), state: link.state } : null;
+  return link ? { title: titleOr(link.title, link.itemId), href: answerCardUrl(link.itemId), state: link.state, closedAs: link.closedAs ?? null } : null;
 };

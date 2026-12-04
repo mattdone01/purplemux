@@ -1,7 +1,6 @@
 import fs from 'fs/promises';
 import { agentSide } from '@/lib/agent-side';
 import path from 'path';
-import os from 'os';
 import { nanoid } from 'nanoid';
 import { listSessions, killSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
@@ -39,6 +38,7 @@ import { revokeWorkspaceTabTokens } from '@/lib/tab-token';
 import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevision, type TOrchestrationPatch } from '@/lib/orchestration-contract';
 import { withOrchestrationMappingWrite, withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import type { IWorkspace, IWorkspaceGroup, IWorkspacesData, ILayoutData } from '@/types/terminal';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('workspace');
 
@@ -68,8 +68,8 @@ const nextWorkspaceName = (workspaces: IWorkspace[]): string => {
   return `${WORKSPACE_PREFIX}${max + 1}`;
 };
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
-const WORKSPACES_FILE = path.join(BASE_DIR, 'workspaces.json');
+export const BASE_DIR = path.join(serverHome(), '.purplemux');
+export const WORKSPACES_FILE = path.join(BASE_DIR, 'workspaces.json');
 const LEGACY_LAYOUT_FILE = path.join(BASE_DIR, 'layout.json');
 const LEGACY_TABS_FILE = path.join(BASE_DIR, 'tabs.json');
 
@@ -253,7 +253,7 @@ const migrateFromPhase4 = async (): Promise<IWorkspacesData | null> => {
     workspaces: [{
       id: wsId,
       name: 'default',
-      directories: [os.homedir()],
+      directories: [agentHome()],
     }],
     sidebarCollapsed: false,
     sidebarWidth: 240,
@@ -481,7 +481,7 @@ export const createWorkspace = async (
 
     const plan = planDirectoryCreate({
       directory,
-      home: os.homedir(),
+      home: agentHome(),
       stat: await statDirectory(directory),
       mkdir: options?.mkdir === true,
     });
@@ -827,6 +827,6 @@ export const setWorkspaceGroup = async (workspaceId: string, groupId: string | n
 export const validateDirectory = async (directory: string): Promise<IDirectoryValidation> =>
   buildDirectoryValidation({
     directory,
-    home: os.homedir(),
+    home: agentHome(),
     stat: await statDirectory(directory),
   });

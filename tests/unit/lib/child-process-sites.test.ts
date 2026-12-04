@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { CREDENTIAL_ENV_NAMES } from '@/lib/child-env';
 
 // S2 hardening, moved behind the agent side by S5a: every child process the server starts goes through one module,
@@ -29,10 +29,18 @@ const sourceFiles = (): string[] => {
 
 interface IFound { file: string; line: number; text: string }
 
+// The whole tree is parsed once, before the scans, and each scan has its own timeout: under CI load one parse of every
+// file took over vitest's 5 s default (run 47306936634).
+const SCAN_TIMEOUT_MS = 60_000;
+let sources: ts.SourceFile[] = [];
+beforeAll(() => {
+  sources = sourceFiles().map((file) =>
+    ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
+}, SCAN_TIMEOUT_MS);
+
 const scan = (visit: (node: ts.Node, sf: ts.SourceFile, found: IFound[]) => void): IFound[] => {
   const found: IFound[] = [];
-  for (const file of sourceFiles()) {
-    const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  for (const sf of sources) {
     const walk = (node: ts.Node) => { visit(node, sf, found); ts.forEachChild(node, walk); };
     walk(sf);
   }
@@ -73,9 +81,7 @@ const backDoorOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
   return null;
 };
 
-const scanSources = (visit: (sf: ts.SourceFile) => IFound[]): IFound[] =>
-  sourceFiles().flatMap((file) => visit(ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true,
-    file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)));
+const scanSources = (visit: (sf: ts.SourceFile) => IFound[]): IFound[] => sources.flatMap(visit);
 
 const CREDENTIAL_NAMES = new Set<string>(CREDENTIAL_ENV_NAMES);
 const ASSIGN_OPS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
@@ -123,7 +129,7 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       if (spec && CHILD_PROCESS.has(spec) && path.relative(ROOT, sf.fileName) !== WRAPPER) found.push(at(node, sf));
     });
     expect(direct).toEqual([]);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('no other module names child_process, node-pty or cluster in a string, or reaches a loader around the import (S5a r1 F4)', () => {
     const found = scan((node, sf, out) => {
@@ -132,7 +138,7 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       if (hit) out.push({ ...at(node, sf), text: hit });
     });
     expect(found).toEqual([]);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('the back-door detector sees each form', () => {
     const hits = (code: string) => {
@@ -160,7 +166,7 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       'src/lib/tmux.ts', 'src/lib/remote-host.ts', 'src/lib/process-utils.ts', 'src/lib/git-status.ts', 'src/lib/host-signals.ts',
       'src/pages/api/status/statusline.ts', 'src/lib/terminal-server.ts', 'src/lib/install-server.ts', 'src/lib/stats/daily-report-builder.ts',
     ]) expect(users).toContain(file);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('every child_process call in the local agent side passes env through childEnv(...)', () => {
     const calls = scan((node, sf, found) => {
@@ -172,7 +178,7 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       found.push({ ...at(node, sf), text: `${callee.name.text}: ${env ? env.initializer.getText(sf).split('(')[0] : 'no env'}` });
     }).map((f) => f.text);
     expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv']);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it("no module uses the return value of the facade's execFile (it returns no child: stdin goes in the request)", () => {
     const misuse = scan((node, sf, found) => {
@@ -191,15 +197,14 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       walk(sf);
     });
     expect(misuse).toEqual([]);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('every module that loads node-pty is found, and each of its spawn calls passes env through childEnv(...)', () => {
     // S2 r1 F3: the sites are found from the import of node-pty, under any local name, not from the text "pty.spawn".
     const modules: string[] = [];
     const calls: Array<[string, string]> = [];
-    for (const file of sourceFiles()) {
-      const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
-      const rel = path.relative(ROOT, file);
+    for (const sf of sources) {
+      const rel = path.relative(ROOT, sf.fileName);
       const namespaces = new Set<string>();
       const spawns = new Set<string>();
       let loads = false;
@@ -240,11 +245,11 @@ describe('every child process goes through the local agent side (src/lib/agent-s
     }
     expect(modules).toEqual([WRAPPER]);
     expect(calls).toEqual([[WRAPPER, 'childEnv']]);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('no server module writes a credential name into process.env, in any form the detector reads', () => {
     expect(scanSources(envWrites)).toEqual([]);
-  });
+  }, SCAN_TIMEOUT_MS);
 
   it('the detector sees each write form (S2 r1 F4)', () => {
     const found = (code: string) => envWrites(ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true));

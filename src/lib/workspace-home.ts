@@ -1,20 +1,20 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { createLogger } from '@/lib/logger';
 import { resolveTrustTargets, trustedProjectEntry } from '@/lib/workspace-trust';
 import { segment } from '@/lib/confine';
 import { agentSide } from '@/lib/agent-side';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('workspace-home');
 
-const CLAUDE_HOME = path.join(os.homedir(), '.claude');
-const CLAUDE_STATE_FILE = path.join(os.homedir(), '.claude.json');
+const CLAUDE_HOME = path.join(agentHome(), '.claude');
+const CLAUDE_STATE_FILE = path.join(agentHome(), '.claude.json');
 // Read directly rather than through workspace-store: that module imports tmux,
 // and tmux calls in here on every session create, which would close a cycle.
-const WORKSPACES_FILE = path.join(os.homedir(), '.purplemux', 'workspaces.json');
+export const WORKSPACES_FILE = path.join(serverHome(), '.purplemux', 'workspaces.json');
 
-const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
+const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 
 // Claude Code keys its session store by cwd (`<config>/projects/<encoded-cwd>/`),
 // so two workspaces launched from the same directory share conversation history
