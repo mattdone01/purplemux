@@ -39,7 +39,7 @@ describe('mission receipts: the shared vectors (design §1, §5)', () => {
 
   it('covers every state, the local turn to red and an unknown token', () => {
     // The phone copies this file byte for byte: a lost vector fails here, not on the phone alone.
-    expect(vectors).toHaveLength(42);
+    expect(vectors).toHaveLength(43);
     const states = new Set(vectors.map((vector) => vector.state));
     for (const state of RECEIPT_STATES) expect(states.has(state), state).toBe(true);
     expect(vectors.some((vector) => vector.receipt.state === 'waiting' && vector.state === 'late')).toBe(true);

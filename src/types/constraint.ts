@@ -299,6 +299,25 @@ export interface IBoard extends IFinderResult {
   curator: ICuratorBoard | null;
 }
 
+/** One owner answer on the board's receipts line (mc-receipts design §2, served by R2b). */
+export interface IBoardReceiptRow {
+  itemId: string;
+  answerId: string;
+  title: string;
+  answeredAt: number;
+  receivedAt: number | null;
+  /** The served receipt state. */
+  state: string;
+}
+
+/** The owner's answers on the board (mc-receipts design §2): not received over 2 min, and received not done over 24 h. */
+export interface IBoardReceipts {
+  notReceived: IBoardReceiptRow[];
+  overdue: IBoardReceiptRow[];
+  pinned: number;
+  counts: { notReceived: number; overdue: number; pinned: number };
+}
+
 export interface IFinderInputs {
   ledger: IFinderLedgerInput | null;
   flow: IFlowRecord | null;

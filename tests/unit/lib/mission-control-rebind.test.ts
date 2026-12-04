@@ -14,6 +14,7 @@ vi.mock('@/lib/logger', () => {
 
 import { MissionControlRuntime, type IMissionOrchestratorTarget, type IMissionRuntimeDeps } from '@/lib/mission-control-runtime';
 import { MissionControlStore } from '@/lib/mission-control-store';
+import { onMissionReceiverEvent, type TMissionReceiverEvent } from '@/lib/mission-receiver-events';
 
 type TIdentity = Omit<IMissionBinding, 'generation'>;
 
@@ -105,6 +106,23 @@ describe('Mission Control follows an orchestrator change', () => {
       type: 'run.rebound', runId: 'run-a', revision: before.revision + 1,
       payload: { cause, previousBinding: { ...incumbent, generation: 1 }, binding: { ...successor, generation: 2 } },
     });
+  });
+
+  it('reports each rebound run to the receipt watchdog with its new generation (mc-receipts §4)', async () => {
+    const w = world();
+    startRun(w.store);
+    w.identities.set(successor.tabId, successor);
+    const seen: TMissionReceiverEvent[] = [];
+    const off = onMissionReceiverEvent((event) => seen.push(event));
+    try {
+      const events = await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff');
+      expect(seen).toEqual([{ kind: 'rebind', workspaceId: 'ws-a', runId: 'run-a', generation: 2, at: events[0].committedAt }]);
+      // A repeated handoff to the same tab rebinds nothing and reports nothing.
+      await w.runtime.rebindToOrchestrator('ws-a', successor.tabId, 'handoff');
+      expect(seen).toHaveLength(1);
+    } finally {
+      off();
+    }
   });
 
   it('after a handoff the old generation is refused and the new orchestrator may escalate to the human', async () => {

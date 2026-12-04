@@ -797,6 +797,41 @@ describe('Mission Control durable delivery worker', () => {
     expect(harness.store.recoverDispatching).toHaveBeenCalledOnce();
   });
 
+  it('applies the close files before the interval and the first pass (mc-receipts §8.1)', async () => {
+    const harness = runtimeHarness();
+    const order: string[] = [];
+    harness.deps.closeFiles = vi.fn(async () => { order.push('close-files'); });
+    (harness.deps.setInterval as ReturnType<typeof vi.fn>).mockImplementation(() => { order.push('interval'); return 1; });
+    vi.mocked(harness.store.listDueDeliveries).mockImplementation(() => { order.push('first-pass'); return []; });
+    await harness.runtime.start();
+    expect(order.slice(0, 3)).toEqual(['close-files', 'interval', 'first-pass']);
+  });
+
+  it('starts when the close files fail, and a concurrent start joins the first: one interval', async () => {
+    const harness = runtimeHarness();
+    let release: (() => void) | undefined;
+    harness.deps.closeFiles = vi.fn(() => new Promise<void>((_resolve, reject) => { release = () => reject(new Error('EACCES')); }));
+    const first = harness.runtime.start();
+    const second = harness.runtime.start();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    release?.();
+    await Promise.all([first, second]);
+    expect(harness.deps.closeFiles).toHaveBeenCalledOnce();
+    expect(harness.deps.setInterval).toHaveBeenCalledOnce();
+  });
+
+  it('a stop while the close files apply installs no interval', async () => {
+    const harness = runtimeHarness();
+    let release: (() => void) | undefined;
+    harness.deps.closeFiles = vi.fn(() => new Promise<void>((resolve) => { release = resolve; }));
+    const starting = harness.runtime.start();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const stopping = harness.runtime.stop();
+    release?.();
+    await Promise.all([starting, stopping]);
+    expect(harness.deps.setInterval).not.toHaveBeenCalled();
+  });
+
   it('does not resurrect the interval when stop runs during the initial worker pass', async () => {
     const harness = runtimeHarness({ due: [delivery()] });
     let finishEnqueue: (() => void) | undefined;

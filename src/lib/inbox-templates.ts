@@ -144,7 +144,28 @@ export type IMissionFields =
   | { event?: 'answer'; answerId: string; workspaceId: string; readyAt: number }
   | { event: 'bootstrap'; bootstrapKey: string; workspaceId: string }
   /** ADR-0051 §4: the owner replied on an item's thread; the comment id is server-made, the item id is not typed. */
-  | { event: 'comment'; commentId: string; workspaceId: string; repliedAt: number };
+  | { event: 'comment'; commentId: string; workspaceId: string; repliedAt: number }
+  // mc-receipts (design §2 lines 2-5, §3, §8): the receipt watchdog's lines. Server-made fields only.
+  /** Line 2, to the receiver: `count` owner answers not read or acknowledged, the oldest named. */
+  | { event: 'reminder'; answerId: string; workspaceId: string; count: number; oldestAt: number }
+  /** Line 3, to the Scrum Master: one answer not received after `minutes` min, for a server-enum reason. */
+  | { event: 'unreceived'; answerId: string; workspaceId: string; answeredAt: number; minutes: number; reason: TMissionUnreceivedReason }
+  /** Line 4, to the receiver once per AEDT day: `count` answers received and not done over 24 h. */
+  | { event: 'nudge'; answerId: string; workspaceId: string; count: number; oldestReceivedAt: number }
+  /** Line 5, to the tab that read: it read the answer and sent no receipt. */
+  | { event: 'receipt-due'; answerId: string; readAt: number }
+  /** §8.2, to the owner-chat holder once per workspace: a workspace gone with open owner answers and no delete record. */
+  | { event: 'orphaned'; answerId: string; workspaceId: string; count: number; noReceipt: number }
+  /** §8.2, to the owner-chat holder at a delete that closed an open question or an answer with no receipt. */
+  | { event: 'workspace-deleted'; recordId: string; workspaceId: string; openQuestions: number; answersNoReceipt: number }
+  /** §3 first start, to the Scrum Master: the counts written `baseline`, which take their next steps on their clocks. */
+  | { event: 'baseline'; recordId: string; notReceived: number; overdue: number };
+
+/** Why an answer is not received (design §2 line 3): a server enum, never caller text. */
+export const MISSION_UNRECEIVED_REASONS = ['no-live-receiver', 'screen-held', 'receiver-busy', 'not-read'] as const;
+export type TMissionUnreceivedReason = (typeof MISSION_UNRECEIVED_REASONS)[number];
+
+const answers = (n: string): string => `${n} owner answer${n === '1' ? '' : 's'}`;
 export interface IResumeFields { resumeId: string }
 /**
  * The header of a queued `tab send` (ADR-0050): server-made fields only. The body is typed below it, unchanged, and only
@@ -183,6 +204,50 @@ const noteHead = (f: INoteFields): { id: string; from: string; owner: boolean } 
 };
 
 type TRenderer<K extends TInboxKind> = (fields: IInboxFields[K]) => { recordId: string; line: string };
+
+
+/** The receipt watchdog's lines (mc-receipts design §2 lines 2-5, §3, §8); null for any other mission event. */
+const missionReceiptLine = (f: IMissionFields): { recordId: string; line: string } | null => {
+  switch (f.event) {
+    case 'reminder': {
+      const id = field('answerId', f.answerId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      return { recordId: id, line: `[purplemux mission ${id}] reminder: ${answers(count('count', f.count))} not read or acknowledged, oldest answered at ${time('oldestAt', f.oldestAt)} — purplemux mission answers -w ${ws}; ack each now with --receipt` };
+    }
+    case 'unreceived': {
+      const id = field('answerId', f.answerId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      if (!(MISSION_UNRECEIVED_REASONS as readonly unknown[]).includes(f.reason)) throw new InboxFieldError('inbox field reason is not an unreceived reason');
+      return { recordId: id, line: `[purplemux mission ${id}] the owner's answer of ${time('answeredAt', f.answeredAt)} in ${ws} is not received after ${count('minutes', f.minutes)} min (${f.reason}) — purplemux mission receipts -w ${ws}` };
+    }
+    case 'nudge': {
+      const id = field('answerId', f.answerId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      return { recordId: id, line: `[purplemux mission ${id}] ${answers(count('count', f.count))} received and not done over 24 h, oldest received at ${time('oldestReceivedAt', f.oldestReceivedAt)} — purplemux mission answers -w ${ws} --unresolved; resolve each when done, or pin it` };
+    }
+    case 'receipt-due': {
+      const id = field('answerId', f.answerId, 'missionId');
+      return { recordId: id, line: `[purplemux mission ${id}] you read the owner's answer at ${time('readAt', f.readAt)} and sent no receipt — ack it with --receipt "<what you will do>"` };
+    }
+    case 'orphaned': {
+      const id = field('answerId', f.answerId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      return { recordId: id, line: `[purplemux mission ${id}] workspace ${ws} is gone and holds ${count('count', f.count)} open owner answer${f.count === 1 ? '' : 's'} (${count('noReceipt', f.noReceipt)} with no receipt) — purplemux mission close-deleted --workspace ${ws} --list` };
+    }
+    case 'workspace-deleted': {
+      const id = field('recordId', f.recordId, 'missionId');
+      const ws = field('workspaceId', f.workspaceId, 'workspaceId');
+      const open = count('openQuestions', f.openQuestions);
+      return { recordId: id, line: `[purplemux mission ${id}] workspace ${ws} deleted: ${open} open question${f.openQuestions === 1 ? '' : 's'} and ${answers(count('answersNoReceipt', f.answersNoReceipt))} with no receipt were closed — purplemux mission close-deleted --workspace ${ws} --list` };
+    }
+    case 'baseline': {
+      const id = field('recordId', f.recordId, 'missionId');
+      return { recordId: id, line: `[purplemux mission ${id}] receipt watchdog first start: ${answers(count('notReceived', f.notReceived))} not received and ${count('overdue', f.overdue)} received, not done over 24 h; their reminders and nudges run from now — purplemux mission receipts --fleet` };
+    }
+    default:
+      return null;
+  }
+};
 
 const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
   note: (f) => {
@@ -250,6 +315,8 @@ const TEMPLATES: { [K in TInboxKind]: TRenderer<K> } = {
       const ws = field('workspaceId', f.workspaceId, 'workspaceId');
       return { recordId: commentId, line: `[purplemux mission ${commentId}] the owner replied on a Mission Control item at ${time('repliedAt', f.repliedAt)} — read the item and its whole thread: purplemux mission thread ${commentId} -w ${ws}` };
     }
+    const receipts = missionReceiptLine(f);
+    if (receipts) return receipts;
     if (f.event !== undefined && f.event !== 'answer') throw new InboxFieldError('inbox field event is not a mission event');
     const id = field('answerId', f.answerId, 'missionId');
     return { recordId: id, line: `[purplemux mission ${id}] an answer is ready at ${time('readyAt', f.readyAt)} — purplemux mission answers -w ${field('workspaceId', f.workspaceId, 'workspaceId')}; ack it now with --receipt "<what you will do>", then act; resolve it when done` };

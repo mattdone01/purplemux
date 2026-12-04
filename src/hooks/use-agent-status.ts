@@ -54,13 +54,14 @@ export const showNotificationAlert = ({ alert }: INotificationAlertMessage): voi
     });
     return;
   }
-  // An agent replied on a Mission Control item (ADR-0051 §4): the toast opens that item's page.
-  if (alert.kind === 'mission-reply') {
+  // An agent replied on a Mission Control item (ADR-0051 §4), or an owner answer was not picked up (mc-receipts §2): the
+  // toast opens that item's page.
+  if (alert.kind === 'mission-reply' || alert.kind === 'mission-unreceived') {
     const target = alert.itemId ? itemPageUrl(alert.itemId) : MISSION_CONTROL_PATH;
     toast.info(alert.workspaceName ? `${alert.title} · ${alert.workspaceName}` : alert.title, {
       id: alert.id,
       description: alert.body,
-      action: { label: 'Open the reply', onClick: () => void Router.push(target) },
+      action: { label: alert.kind === 'mission-reply' ? 'Open the reply' : 'Open the item', onClick: () => void Router.push(target) },
     });
     return;
   }

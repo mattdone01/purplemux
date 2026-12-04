@@ -23,6 +23,7 @@ import { leaseAuthority } from '@/lib/lease-http';
 import { createLogger } from '@/lib/logger';
 import { ownerGateValueRefusal } from '@/lib/mission-owner-gate';
 import { receiptModeValueRefusal } from '@/lib/mission-receipts';
+import { watchdogValueRefusal } from '@/lib/mission-watchdog-config';
 import { DELIVERY_SWITCH_KEYS, DELIVERY_SWITCH_PREFIXES } from '@/lib/delivery-switches';
 import { allowKeyTabId, checkAllowConfigValue, isAllowConfigKey } from '@/lib/tab-allowlist';
 import { POOL_MODE_KEY, POOL_TAB_PLACE_MODES, TAB_PLACE_KEY, isPoolMode, isPoolNumberKey, isTabPlaceMode, poolNumberRefusal } from '@/lib/pool';
@@ -296,8 +297,9 @@ const checkDeliverySwitchValue = (key: string, value: string): void => {
 
 /** The owner gate's two keys (rule 5): `mission.opener.mode` off, warn or block; `mission.opener.owner-chat` ws-.../tab-.... */
 const checkOwnerGateValue = (key: string, value: string): void => {
-  // mc-receipts: `mission.receipt.mode` off, warn or block, beside the owner gate's mode.
-  const refusal = ownerGateValueRefusal(key, value) ?? receiptModeValueRefusal(key, value);
+  // mc-receipts: `mission.receipt.mode` off, warn or block, beside the owner gate's mode; the receipt watchdog's
+  // `mission.watchdog` and `mission.watchdog.phone-fallback` on or off.
+  const refusal = ownerGateValueRefusal(key, value) ?? receiptModeValueRefusal(key, value) ?? watchdogValueRefusal(key, value);
   if (refusal) throw new FleetConfigError('config-invalid', refusal);
 };
 

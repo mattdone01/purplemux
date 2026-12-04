@@ -54,6 +54,7 @@ import type {
 } from '@/types/mission-control';
 import { AUTO_ANSWERED_LIMIT } from '@/types/mission-control';
 import { MissionThreadStore, attachmentView } from '@/lib/mission-thread-store';
+import { aedtTime } from '@/components/features/mission-control/board-model';
 import {
   isMissionControlError,
   MissionControlError,
@@ -93,7 +94,9 @@ import {
   autoAnswerSubmissionId,
   type IAutoAnswerRule,
 } from '@/lib/mission-control-auto-answer';
-import { isPinLive, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState } from '@/lib/mission-receipts';
+import {
+  isPinLive, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState, receiverOf, type IMissionReceiverView,
+} from '@/lib/mission-receipts';
 import {
   FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
 } from '@/lib/mission-control-validation';
@@ -196,6 +199,95 @@ export interface IMissionReceiptCounts {
   overdue: number;
   pinned: number;
   done: number;
+}
+
+/** One answer the receipt watchdog looks at (design §3): the current answer of an `answered` item. */
+export interface IMissionWatchAnswer {
+  answerId: string;
+  itemId: string;
+  workspaceId: string;
+  runId: string;
+  /** An owner's answer (not a server writer's): only these get the alarm, the receipt-due line and the nudges. */
+  owner: boolean;
+  title: string;
+  receipt: IMissionAnswerReceipt;
+}
+
+/** One watchdog step row (design §3, `mission_receipt_steps`); the key is unique, so a step is acted at most once. */
+export interface IMissionReceiptStepInput {
+  key: string;
+  answerId: string | null;
+  workspaceId: string;
+  step: string;
+  targetTabId: string | null;
+  at: number;
+}
+
+/** A close file (design §8.1): the record of answers no live seat can receive, closed at the first start. */
+export interface IMissionCloseFile {
+  schema: 1;
+  id: string;
+  closedBy: { role: 'owner-chat'; workspaceId: string; tabId: string; name: string };
+  source: string;
+  closes: IMissionCloseRow[];
+}
+
+export interface IMissionCloseRow {
+  row: number;
+  itemId: string;
+  workspaceId: string;
+  answerId: string;
+  record: string;
+}
+
+/** What one close row did: `closed`, `already-closed` (an earlier start or another path), or `skipped` with what it measured. */
+export interface IMissionCloseRowOutcome {
+  row: number;
+  itemId: string;
+  outcome: 'closed' | 'already-closed' | 'skipped';
+  detail: string | null;
+}
+
+/** The close of a deleted workspace's items (design §8.2). */
+export interface IMissionDeletedCloseInput {
+  workspaceId: string;
+  /** The workspace's name from its delete record, for the record text. */
+  name: string;
+  /** `workspace-deleted` at the delete itself; `record` from `mission close-deleted --record`. */
+  closedAs: 'workspace-deleted' | 'record';
+  /** The record text: the delete's own words, or the `--record` text. */
+  record: string;
+  /** The closer: the owner-chat tab or the admin token (`record` only); null at the delete itself. */
+  closer: { tabId: string | null; identity: 'owner-chat' | 'admin' } | null;
+  /** Only these items; null or absent: every item of the workspace, and its open runs. */
+  itemIds?: readonly string[] | null;
+  at: number;
+}
+
+export interface IMissionDeletedClose {
+  workspaceId: string;
+  closedItemIds: string[];
+  /** Open (owner-visible) questions closed. */
+  openQuestions: number;
+  /** Answered items closed whose answer had no receipt. */
+  answersNoReceipt: number;
+  /** Answered items closed, received or not. */
+  answers: number;
+  runs: number;
+  deliveries: number;
+  /** The oldest answer id among the closed answers with no receipt, else among all closed answers; null when none. */
+  oldestAnswerId: string | null;
+  /** Named items not closed: not in the workspace, or already closed. */
+  skipped: Array<{ itemId: string; reason: string }>;
+}
+
+/** One item of a deleted workspace, as `mission close-deleted --list` prints it. */
+export interface IMissionDeletedItem {
+  itemId: string;
+  title: string;
+  state: IMissionAttentionItem['state'];
+  answerId: string | null;
+  receipt: IMissionAnswerReceipt | null;
 }
 
 /** The tab a request came from, as the route resolved it from the credential; null fields when none (admin, tab-less token). */
@@ -746,6 +838,7 @@ const receiptOf = (
   marks: readonly IMarkRow[],
   steps: readonly IStepRow[],
   now: number,
+  view: IMissionReceiverView | null = null,
 ): IMissionAnswerReceipt => {
   const acknowledgedAt = delivery?.state === 'acknowledged' ? delivery.acknowledged_at : null;
   // Only the mark the acknowledging ack wrote names who acknowledged: an ack from before the marks table has none, and
@@ -767,7 +860,7 @@ const receiptOf = (
     acknowledgedAt,
     pin: pinOf(marks),
     closedAs,
-    receiver: binding ? { tabId: binding.tabId, reason: 'binding' } : { tabId: null, reason: 'no-binding' },
+    receiver: receiverOf(answer.workspace_id, binding?.tabId ?? null, view),
   };
   return {
     state: receiptState(stamps, now),
@@ -779,11 +872,15 @@ const receiptOf = (
     receipts: marks.filter((mark) => mark.kind === 'ack' && mark.text !== null)
       .map((mark) => ({ text: mark.text as string, at: mark.at, tabId: mark.tab_id })),
     resolvedAt: closed?.at ?? (closedAs && item ? item.updated_at : null),
+    ...(closedAs === 'record' ? { closeRecord: closed?.text ?? null, closedBy: closerWords(closed?.identity ?? null) } : {}),
     steps: steps.map((step): IMissionReceiptStep => ({
       step: step.step, at: step.at, outcome: step.outcome, reason: step.reason, targetTabId: step.target_tab_id,
     })),
   };
 };
+
+/** Who closed an answer with a record, in words (design §5): the admin token, else the owner-chat holder. */
+const closerWords = (identity: string | null): string => (identity === 'admin' ? 'the admin token' : 'the Owner desk');
 
 const groupBy = <T, K>(rows: readonly T[], key: (row: T) => K): Map<K, T[]> => {
   const groups = new Map<K, T[]>();
@@ -840,6 +937,11 @@ const isSqliteFailure = (error: unknown): boolean =>
 export interface IMissionSnapshotOptions {
   /** Return only this many closed items (newest first) besides the open, candidate and in-motion ones. */
   closedLimit?: number;
+  /**
+   * mc-receipts §3, §8: who receives each answer now (the bound tab or the orchestrator, each when live) and which
+   * workspaces a strict read lists. Absent: each receipt names the bound tab, as a read that does not look at liveness.
+   */
+  receivers?: IMissionReceiverView | null;
 }
 
 export class MissionControlStore {
@@ -912,10 +1014,18 @@ export class MissionControlStore {
   };
 
   /** The close of an answered item (resolve, cancel, follow-up), in the closing transaction. */
-  private writeClosedMark = (answerId: string, item: Pick<IItemRow, 'id' | 'workspace_id'>, closedAs: TMissionClosedAs, at: number): void => {
+  private writeClosedMark = (
+    answerId: string,
+    item: Pick<IItemRow, 'id' | 'workspace_id'>,
+    closedAs: TMissionClosedAs,
+    at: number,
+    /** A close with a record (design §8): the record text and the closer, the owner-chat tab or the admin token. */
+    record?: { text: string; tabId: string | null; identity: string | null },
+  ): void => {
     this.database.prepare(`INSERT OR IGNORE INTO mission_answer_marks
-      (event_id,answer_id,item_id,workspace_id,kind,closed_as,at) VALUES (?,?,?,?,'closed',?,?)`)
-      .run(`closed:${answerId}`, answerId, item.id, item.workspace_id, closedAs, at);
+      (event_id,answer_id,item_id,workspace_id,kind,closed_as,text,tab_id,identity,at) VALUES (?,?,?,?,'closed',?,?,?,?,?)`)
+      .run(`closed:${answerId}`, answerId, item.id, item.workspace_id, closedAs, record?.text ?? null, record?.tabId ?? null,
+        record?.identity ?? null, at);
   };
 
   /**
@@ -944,6 +1054,7 @@ export class MissionControlStore {
     answerRows: readonly IAnswerRow[],
     now: number,
     scope: { itemId?: string; workspaceId?: string } = {},
+    view: IMissionReceiverView | null = null,
   ): Map<string, IMissionAnswerReceipt> => {
     const receipts = new Map<string, IMissionAnswerReceipt>();
     if (answerRows.length === 0) return receipts;
@@ -955,7 +1066,13 @@ export class MissionControlStore {
     const stepWhere = scope.itemId !== undefined
       ? 'WHERE answer_id IN (SELECT id FROM answers WHERE item_id = ?)'
       : where;
-    const steps = groupBy(rows<IStepRow>(`SELECT * FROM mission_receipt_steps ${stepWhere} ORDER BY at, key`), (step) => step.answer_id);
+    const stepRows = rows<IStepRow>(`SELECT * FROM mission_receipt_steps ${stepWhere} ORDER BY at, key`);
+    const steps = groupBy(stepRows, (step) => step.answer_id);
+    // A workspace's own steps (design §8: `w:<ws>:orphaned`, the owner-chat holder told) show on each of its answers.
+    const workspaceSteps = groupBy((scope.itemId !== undefined
+      ? this.database.prepare(`SELECT * FROM mission_receipt_steps WHERE answer_id IS NULL
+          AND workspace_id = (SELECT workspace_id FROM attention_items WHERE id = ?) ORDER BY at, key`).all(scope.itemId) as IStepRow[]
+      : stepRows.filter((step) => step.answer_id === null)), (step) => step.workspace_id);
     const deliveryWhere = scope.itemId !== undefined ? 'WHERE answer_id IN (SELECT id FROM answers WHERE item_id = ?)' : where;
     const deliveries = new Map(rows<IDeliveryRow>(`SELECT * FROM deliveries ${deliveryWhere}`).map((row) => [row.answer_id, row]));
     const items = new Map(rows<IItemRow>(`SELECT * FROM attention_items ${scope.itemId !== undefined ? 'WHERE id = ?' : where}`)
@@ -964,7 +1081,7 @@ export class MissionControlStore {
       .map((row) => [row.id, row]));
     for (const answer of answerRows) {
       receipts.set(answer.id, receiptOf(answer, deliveries.get(answer.id), items.get(answer.item_id), runs.get(answer.run_id),
-        marks.get(answer.id) ?? [], steps.get(answer.id) ?? [], now));
+        marks.get(answer.id) ?? [], [...(steps.get(answer.id) ?? []), ...(workspaceSteps.get(answer.workspace_id) ?? [])], now, view));
     }
     return receipts;
   };
@@ -1371,7 +1488,7 @@ export class MissionControlStore {
         suggestionsByItem.get(row.id) ?? [], proposalByItem.get(row.id) ?? null, linksByItem.get(row.id) ?? NO_LINKS));
       const answersByClass = this.answersByClass(generatedAt, workspaceId);
       const autoAnswered = this.autoAnswered(generatedAt, workspaceId);
-      const receipts = this.receiptsOf(answerRows, generatedAt, workspaceId ? { workspaceId } : {});
+      const receipts = this.receiptsOf(answerRows, generatedAt, workspaceId ? { workspaceId } : {}, options.receivers ?? null);
       const answers = answerRows.map((row) => ({ ...answerFromRow(row), receipt: receipts.get(row.id) }));
       const deliveries = (this.database.prepare(`SELECT * FROM deliveries${where} ORDER BY updated_at DESC`).all(...args) as IDeliveryRow[]).map(deliveryFromRow);
       const eventWhere = workspaceId ? 'WHERE workspace_id = ?' : '';
@@ -1496,7 +1613,9 @@ export class MissionControlStore {
         pinnedTotal: countOf('pinned'),
         // The faces' "Received, not done": received (read or acknowledged), with no live pin. acknowledgedUnresolvedTotal
         // keeps its ADR-0051 meaning (pinned included), which the installed phone reads (review R1 r1, finding 3).
-        receivedNotDoneTotal: currentReceipts.filter((receipt) => receipt.receivedAt !== null && receipt.state !== 'pinned').length,
+        // An orphaned answer (design §8) is amber and in no other total.
+        receivedNotDoneTotal: currentReceipts.filter((receipt) => receipt.receivedAt !== null && receipt.state !== 'pinned' && receipt.state !== 'orphaned').length,
+        orphanedTotal: countOf('orphaned'),
         ...(slim ? {
           historyTotal: this.thread.closedItemCount(),
           unreadReplyItems: this.thread.unreadReplyItemCount(),
@@ -1644,6 +1763,218 @@ export class MissionControlStore {
         })),
       };
     })();
+
+  // ─── the receipt watchdog (mc-receipts §3, R2b) ───────────────────────
+
+  /** Every current answer of an `answered` item, oldest first, with its receipt at `now` under the receiver view. */
+  watchAnswers = (now: number, view: IMissionReceiverView | null): IMissionWatchAnswer[] =>
+    this.database.transaction((): IMissionWatchAnswer[] => {
+      const rows = this.database.prepare(`SELECT a.* FROM answers a
+        JOIN attention_items i ON i.id = a.item_id AND i.answer_id = a.id AND i.state = 'answered'
+        ORDER BY a.created_at, a.rowid`).all() as IAnswerRow[];
+      const receipts = this.receiptsOf(rows, now, {}, view);
+      const titles = new Map((this.database.prepare(`SELECT id, question_json FROM attention_items WHERE state = 'answered'`)
+        .all() as Array<{ id: string; question_json: string }>).map((row) => [row.id, questionTitle(row.question_json)]));
+      return rows.map((row) => ({
+        answerId: row.id,
+        itemId: row.item_id,
+        workspaceId: row.workspace_id,
+        runId: row.run_id,
+        owner: !row.actor.startsWith('system:'),
+        title: titles.get(row.item_id) ?? '',
+        receipt: receipts.get(row.id) as IMissionAnswerReceipt,
+      }));
+    })();
+
+  /** How many watchdog steps exist: none means the first start (design §3 "First start"). */
+  receiptStepCount = (): number =>
+    (this.database.prepare('SELECT COUNT(*) AS n FROM mission_receipt_steps').get() as { n: number }).n;
+
+  /** Every step key: a key that exists is never acted again. */
+  receiptStepKeys = (): Set<string> =>
+    new Set((this.database.prepare('SELECT key FROM mission_receipt_steps').all() as Array<{ key: string }>).map((row) => row.key));
+
+  /**
+   * Claim a step: insert its key `pending` (or with `outcome`, for a baseline row). False when the key exists: another
+   * pass, or a process before a restart, took it.
+   */
+  beginReceiptStep = (input: IMissionReceiptStepInput, outcome = 'pending'): boolean =>
+    this.database.prepare(`INSERT OR IGNORE INTO mission_receipt_steps (key,answer_id,workspace_id,step,target_tab_id,at,outcome,reason)
+      VALUES (?,?,?,?,?,?,?,NULL)`)
+      .run(input.key, input.answerId, input.workspaceId, input.step, input.targetTabId, input.at, outcome).changes === 1;
+
+  /** The outcome of a claimed step: `queued:<inbox id>`, `delivered:<at>`, `skipped:<reason>` or `failed:<reason>`. */
+  finishReceiptStep = (key: string, outcome: string, reason: string | null = null): void => {
+    this.database.prepare(`UPDATE mission_receipt_steps SET outcome=?, reason=? WHERE key=? AND outcome='pending'`).run(outcome, reason, key);
+  };
+
+  /**
+   * Take a step again that waited (design §8: `skipped:owner-chat-unheld`): back to `pending` only from that outcome, so
+   * two passes never both take it. False when it is not waiting.
+   */
+  retakeReceiptStep = (key: string, waitingOutcome: string, at: number): boolean =>
+    this.database.prepare(`UPDATE mission_receipt_steps SET outcome='pending', at=? WHERE key=? AND outcome=?`).run(at, key, waitingOutcome).changes === 1;
+
+  /** The outcome of one step, or null when its key does not exist. */
+  receiptStepOutcome = (key: string): string | null =>
+    (this.database.prepare('SELECT outcome FROM mission_receipt_steps WHERE key = ?').get(key) as { outcome: string } | undefined)?.outcome ?? null;
+
+  /** At boot: a step left `pending` may have acted; it becomes `uncertain` and is never acted again. */
+  markPendingReceiptSteps = (): number =>
+    this.database.prepare(`UPDATE mission_receipt_steps SET outcome='uncertain', reason='pending-at-boot' WHERE outcome='pending'`).run().changes;
+
+  // ─── answers no live seat can receive (mc-receipts §8, R2b) ───────────
+
+  /**
+   * One row of a close file (design §8.1), in its own transaction: only when the item is `answered`, its current answer
+   * is the row's and its workspace matches. The item is cancelled (revision + 1) with the record; one server event;
+   * the delivery keeps its state, marked `closed-with-record:<fileId>`; one `closed` mark (`record`); no change row.
+   */
+  applyCloseRow = (file: Pick<IMissionCloseFile, 'id' | 'closedBy' | 'source'>, row: IMissionCloseRow, now: number): IMissionCloseRowOutcome => {
+    const outcome = (kind: IMissionCloseRowOutcome['outcome'], detail: string | null = null): IMissionCloseRowOutcome =>
+      ({ row: row.row, itemId: row.itemId, outcome: kind, detail });
+    return this.database.transaction((): IMissionCloseRowOutcome => {
+      const eventId = `system:close-file:${file.id}:${row.itemId}`;
+      if (this.database.prepare('SELECT 1 FROM events WHERE id = ?').get(eventId)) return outcome('already-closed', `event ${eventId} exists`);
+      const itemRow = this.itemRow(row.itemId);
+      if (!itemRow) return outcome('skipped', `item ${row.itemId} not found; expected an answered item in ${row.workspaceId}`);
+      if (itemRow.workspace_id !== row.workspaceId) {
+        return outcome('skipped', `item is in ${itemRow.workspace_id}; the row names ${row.workspaceId}`);
+      }
+      if (itemRow.state === 'resolved' || itemRow.state === 'cancelled') return outcome('already-closed', `item is ${itemRow.state}`);
+      if (itemRow.state !== 'answered') return outcome('skipped', `item is ${itemRow.state}; expected answered`);
+      if (itemRow.answer_id !== row.answerId) {
+        return outcome('skipped', `current answer is ${itemRow.answer_id ?? 'none'}; the row names ${row.answerId}`);
+      }
+      const item = this.item(itemRow);
+      const revision = item.revision + 1;
+      const resolution = `Closed with a record by the Owner desk (${aedtTime(now)}): ${row.record}`;
+      this.database.prepare(`UPDATE attention_items SET revision=?, state='cancelled', resolution=?, updated_at=? WHERE id=?`)
+        .run(revision, resolution, now, item.id);
+      this.insertServerEvent({
+        id: eventId,
+        workspaceId: item.workspaceId,
+        runId: item.runId,
+        entityId: item.id,
+        revision,
+        type: 'attention.cancelled',
+        payload: this.eventPayloadWithRouting({
+          itemId: item.id, reason: resolution, actor: 'system:close-file', onBehalfOf: file.closedBy, source: file.source,
+        }, 'cancelled', item.candidateReason, item.humanReview),
+      }, now);
+      this.database.prepare(`UPDATE deliveries SET state = CASE WHEN state IN ('queued','dispatching') THEN 'held' ELSE state END,
+        next_attempt_at=NULL, last_error=?, updated_at=? WHERE answer_id=? AND state <> 'acknowledged'`)
+        .run(`closed-with-record:${file.id}`, now, row.answerId);
+      this.writeClosedMark(row.answerId, itemRow, 'record', now, { text: row.record, tabId: file.closedBy.tabId, identity: 'owner-chat' });
+      return outcome('closed');
+    })();
+  };
+
+  /**
+   * Close a deleted workspace's items (design §8.2) in one transaction: open, candidate and answered items are
+   * cancelled with the record (event `system:ws-deleted:<itemId>`), their queued deliveries held; with no item list,
+   * its open runs are cancelled too. An item already closed is left as it is, so a second close writes nothing.
+   */
+  closeDeletedWorkspace = (input: IMissionDeletedCloseInput): IMissionDeletedClose => this.database.transaction((): IMissionDeletedClose => {
+    const { workspaceId, at } = input;
+    const named = input.itemIds && input.itemIds.length ? new Set(input.itemIds) : null;
+    const rows = (this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
+      ORDER BY created_at, id`).all(workspaceId) as IItemRow[]).filter((row) => !named || named.has(row.id));
+    const skipped = named ? [...named].filter((id) => !rows.some((row) => row.id === id)).map((itemId) => {
+      const row = this.itemRow(itemId);
+      return { itemId, reason: !row ? 'not found' : row.workspace_id !== workspaceId ? `in ${row.workspace_id}` : `already ${row.state}` };
+    }) : [];
+    const answerRows = rows.flatMap((row) => {
+      const answer = row.state === 'answered' && row.answer_id
+        ? this.database.prepare('SELECT * FROM answers WHERE id = ?').get(row.answer_id) as IAnswerRow | undefined
+        : undefined;
+      return answer ? [answer] : [];
+    });
+    const receipts = this.receiptsOf(answerRows, at, { workspaceId });
+    const unreceived = answerRows.filter((answer) => receipts.get(answer.id)?.receivedAt === null)
+      .sort((a, b) => a.created_at - b.created_at);
+    const actor = input.closedAs === 'record' ? 'system:close-deleted' : 'system:ws-deleted';
+    const resolution = input.closedAs === 'record'
+      ? `Closed with a record by ${closerWords(input.closer?.identity ?? null)} (${aedtTime(at)}): ${input.record}`
+      : input.record;
+    let deliveries = 0;
+    for (const row of rows) {
+      const item = this.item(row);
+      const revision = item.revision + 1;
+      this.database.prepare(`UPDATE attention_items SET revision=?, state='cancelled', resolution=?, updated_at=? WHERE id=?`)
+        .run(revision, resolution, at, item.id);
+      this.insertServerEvent({
+        id: `system:ws-deleted:${item.id}`,
+        workspaceId,
+        runId: item.runId,
+        entityId: item.id,
+        revision,
+        type: 'attention.cancelled',
+        payload: this.eventPayloadWithRouting({ itemId: item.id, reason: resolution, actor, workspaceName: input.name },
+          'cancelled', item.candidateReason, item.humanReview),
+      }, at);
+      if (row.state === 'answered' && row.answer_id) {
+        deliveries += this.database.prepare(`UPDATE deliveries SET state='held', next_attempt_at=NULL, last_error='workspace-deleted', updated_at=?
+          WHERE answer_id=? AND state IN ('queued','dispatching')`).run(at, row.answer_id).changes;
+        this.writeClosedMark(row.answer_id, row, input.closedAs, at, input.closedAs === 'record'
+          ? { text: input.record, tabId: input.closer?.tabId ?? null, identity: input.closer?.identity ?? null }
+          : undefined);
+      }
+    }
+    let runs = 0;
+    if (!named) {
+      for (const run of this.database.prepare(`SELECT * FROM runs WHERE workspace_id = ? AND state NOT IN ('completed','cancelled')`)
+        .all(workspaceId) as IRunRow[]) {
+        const revision = run.revision + 1;
+        this.database.prepare(`UPDATE runs SET revision=?, state='cancelled', updated_at=? WHERE id=?`).run(revision, at, run.id);
+        this.insertServerEvent({
+          id: `system:ws-deleted:run:${run.id}`, workspaceId, runId: run.id, entityId: run.id, revision, type: 'run.finished',
+          payload: { state: 'cancelled', summary: resolution, closeoutPending: false, actor },
+        }, at);
+        runs += 1;
+      }
+    }
+    const oldest = unreceived[0] ?? [...answerRows].sort((a, b) => a.created_at - b.created_at)[0];
+    return {
+      workspaceId,
+      closedItemIds: rows.map((row) => row.id),
+      openQuestions: rows.filter((row) => row.state === 'open').length,
+      answersNoReceipt: unreceived.length,
+      answers: answerRows.length,
+      runs,
+      deliveries,
+      oldestAnswerId: oldest?.id ?? null,
+      skipped,
+    };
+  })();
+
+  /** The items a deleted workspace still holds open (`mission close-deleted --list`), oldest first; writes nothing. */
+  deletedWorkspaceItems = (workspaceId: string, now: number): IMissionDeletedItem[] => this.database.transaction((): IMissionDeletedItem[] => {
+    const rows = this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
+      ORDER BY created_at, id`).all(workspaceId) as IItemRow[];
+    const answers = rows.flatMap((row) => {
+      const answer = row.state === 'answered' && row.answer_id
+        ? this.database.prepare('SELECT * FROM answers WHERE id = ?').get(row.answer_id) as IAnswerRow | undefined
+        : undefined;
+      return answer ? [answer] : [];
+    });
+    // The workspace is gone: its receivers read as gone, so an open answer is `orphaned`.
+    const gone: IMissionReceiverView = { listed: new Set(), orchestratorOf: () => null, isLive: () => false };
+    const receipts = this.receiptsOf(answers, now, { workspaceId }, gone);
+    return rows.map((row) => ({
+      itemId: row.id,
+      title: questionTitle(row.question_json),
+      state: row.state,
+      answerId: row.state === 'answered' ? row.answer_id : null,
+      receipt: row.state === 'answered' && row.answer_id ? receipts.get(row.answer_id) ?? null : null,
+    }));
+  })();
+
+  /** The workspaces whose items or runs are still open: the ones a delete may have left behind (design §8.2). */
+  workspacesWithOpenWork = (): string[] =>
+    (this.database.prepare(`SELECT workspace_id FROM attention_items WHERE state IN ('open','candidate','answered')
+      UNION SELECT workspace_id FROM runs WHERE state NOT IN ('completed','cancelled') ORDER BY workspace_id`).all() as Array<{ workspace_id: string }>)
+      .map((row) => row.workspace_id);
 
   /** Record one comment on an existing item of any state (ADR-0051 §4). */
   addComment = (

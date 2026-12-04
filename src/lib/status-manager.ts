@@ -1,3 +1,4 @@
+import { reportMissionReceiverEvent } from '@/lib/mission-receiver-events';
 import { acknowledgeOrchestrationActivity } from '@/lib/orchestration-activity';
 import { WebSocket } from 'ws';
 import { getWorkspaces, getWorkspaceByIdCached, getWorkspacesCached } from '@/lib/workspace-store';
@@ -4329,6 +4330,8 @@ export class StatusManager {
       hookLog.debug({ tabId, event }, 'compact hook');
       this.setCompacting(tabId, entry, event === 'pre-compact' ? now : null);
       this.contextLifecycle.onCompact(tabId, event === 'pre-compact' ? 'pre' : 'post');
+      // mc-receipts §4: a summary may have dropped a typed answer line; the receipt watchdog types one reminder.
+      if (event === 'post-compact' && replayedAt === undefined) reportMissionReceiverEvent({ kind: 'compact', workspaceId: entry.workspaceId, tabId, at: now });
       return;
     }
 
@@ -4344,6 +4347,7 @@ export class StatusManager {
       entry.turnEnd = { kind: 'compacting', at: now, seq: entry.lastEvent?.seq };
       hookLog.debug({ tabId, source, cliState: entry.cliState }, 'compaction session-start: turn continues');
       this.setCompacting(tabId, entry, null);
+      if (replayedAt === undefined) reportMissionReceiverEvent({ kind: 'compact', workspaceId: entry.workspaceId, tabId, at: now });
       this.broadcastUpdate(tabId, entry);
       return;
     }
@@ -4387,6 +4391,8 @@ export class StatusManager {
       this.contextLifecycle.onSessionStart(tabId);
       // A relaunch after the agent died mid-turn: that turn ended here, with no count.
       this.turns.sessionStart(tabId, now);
+      // mc-receipts §4: a new session in the same tab did not see the lines typed into the old one.
+      if (replayedAt === undefined) reportMissionReceiverEvent({ kind: 'restart', workspaceId: entry.workspaceId, tabId, at: now });
     }
     if (eventName === 'prompt-submit') this.contextLifecycle.onPromptSubmit(tabId);
     if (eventName === 'prompt-submit' && opts.fromTool) this.turns.running(entry.workspaceId, tabId, this.turnProvider(entry));
