@@ -99,5 +99,13 @@
   "aggregatedProviderError": "Falha ao carregar",
   "aggregatedChartTitle": "Tokens diários por provedor",
   "aggregatedChartA11y": "Gráfico empilhado de uso diário de tokens, Claude e Codex",
-  "aggregatedEmpty": "Sem sessões neste período"
+  "aggregatedEmpty": "Sem sessões neste período",
+
+  "facetsReadFailed": "Não foi possível ler as facetas da sessão.",
+  "facetsReadFailureRunner": "O runner do agente não está conectado.",
+  "facetsReadFailureTimeout": "A leitura demorou demais.",
+  "facetsReadFailureAccess": "As facetas não podem ser lidas com o acesso atual.",
+  "facetsReadFailureUnknown": "A causa é desconhecida.",
+  "facetsEmpty": "Nenhuma faceta de sessão neste período.",
+  "facetsNothingToChart": "Este período tem facetas de sessão, mas nenhuma com uma categoria ou um resultado para o gráfico."
 }

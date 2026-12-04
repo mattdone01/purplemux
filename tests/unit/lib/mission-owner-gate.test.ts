@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
 
 const logged = vi.hoisted(() => ({ warn: [] as string[] }));
 vi.mock('@/lib/logger', () => {
@@ -267,12 +268,12 @@ describe('rule: the party record ends on the marker, under the records root', ()
 
   it('a path outside the root is refused before any read, and shows no file content', async () => {
     const outside = write('secret.md', 'TOKEN=abc\nStatus: needs the owner', directory);
-    const io = { lstat: vi.fn(), realpath: vi.fn(), readFile: vi.fn() };
+    const io = { stat: vi.fn(), tail: vi.fn() };
     const verdict = await readPartyRecord(outside, root, io);
     expect(verdict).toEqual({ ok: false, measured: `outside the records root ${root}` });
     expect(JSON.stringify(verdict)).not.toContain('TOKEN');
-    expect(io.lstat).not.toHaveBeenCalled();
-    expect(io.readFile).not.toHaveBeenCalled();
+    expect(io.stat).not.toHaveBeenCalled();
+    expect(io.tail).not.toHaveBeenCalled();
     // A sibling directory that shares the root's name as a prefix is outside too.
     fs.mkdirSync(`${root}-other`);
     expect(await readPartyRecord(write('p.md', 'Status: needs the owner', `${root}-other`), root)).toEqual({ ok: false, measured: `outside the records root ${root}` });
@@ -302,6 +303,97 @@ describe('rule: the party record ends on the marker, under the records root', ()
     expect(await readPartyRecord(path.join(root, 'gone.md'), root)).toEqual({ ok: false, measured: 'cannot be read (ENOENT)' });
     const big = write('big.md', `${'x'.repeat(1024 * 1024)}\nStatus: needs the owner`);
     expect((await readPartyRecord(big, root)).measured).toMatch(/^\d+ bytes, over 1048576$/);
+  });
+
+  describe('through the agent side (S5b2-2d)', () => {
+    const files = LOCAL_AGENT_FILES;
+
+    it('reads a record past one tail (512 KiB) whole: the marker at its end is seen', async () => {
+      const record = write('long.md', `${'line of a long record\n'.repeat(40_000)}Status: needs the owner\n`);
+      expect(fs.statSync(record).size).toBeGreaterThan(512 * 1024);
+      expect(await readPartyRecord(record, root, files)).toEqual({ ok: true, measured: 'last line "Status: needs the owner"' });
+    });
+
+    it('a stat the side cannot make is a read failure with its code, never a record', async () => {
+      const record = write('p.md', 'Status: needs the owner');
+      const io = { stat: vi.fn(async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); }), tail: vi.fn() };
+      expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'cannot be read (EACCES)' });
+      expect(io.tail).not.toHaveBeenCalled();
+    });
+
+    it('a record swapped for a link after the stat is refused by the tail\'s rule, with no content', async () => {
+      fs.mkdirSync(path.join(directory, 'elsewhere'));
+      const target = write('x.md', 'TOKEN=abc\nStatus: needs the owner', path.join(directory, 'elsewhere'));
+      fs.symlinkSync(target, path.join(root, 'swapped.md'));
+      // the stat saw a file; the open finds the link
+      const io = { stat: async () => ({ kind: 'file' as const, size: 10, mode: 0o644, mtimeMs: 0 }), tail: files.tail };
+      const verdict = await readPartyRecord(path.join(root, 'swapped.md'), root, io);
+      expect(verdict).toEqual({ ok: false, measured: `outside the records root ${root} once its links are resolved` });
+      expect(JSON.stringify(verdict)).not.toContain('TOKEN');
+    });
+
+    it('a record that grew past 1 MiB after the stat is refused once read', async () => {
+      const record = write('grown.md', `${'x'.repeat(1024 * 1024 + 10)}\nStatus: needs the owner`);
+      const tail = vi.fn(files.tail);
+      const io = { stat: async () => ({ kind: 'file' as const, size: 10, mode: 0o644, mtimeMs: 0 }), tail };
+      expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'over 1048576 bytes once read' });
+      // The first tail's size says it: no further tail is read.
+      expect(tail).toHaveBeenCalledTimes(1);
+    });
+
+    it('a record truncated and written in place between tails is changed while read, never judged on a part (#185 r1 (1))', async () => {
+      const record = write('cut.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
+      const tail = vi.fn(async (file: string, request: Parameters<typeof files.tail>[1]) => {
+        const answer = await files.tail(file, request);
+        // The same file (same inode, so the pin holds), now 23 bytes that end with the marker.
+        if (tail.mock.calls.length === 1) fs.writeFileSync(record, 'Status: needs the owner');
+        return answer;
+      });
+      expect(await readPartyRecord(record, root, { stat: files.stat, tail })).toEqual({ ok: false, measured: 'changed while read' });
+      expect(tail).toHaveBeenCalledTimes(2);
+    });
+
+    it('a later tail with another size or mtime, or empty before the first size, is changed while read', async () => {
+      const record = write('moved.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
+      const later = [
+        // An append inside the same mtime tick: only the size moves.
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, size: next.size + 1 }),
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, mtimeMs: next.mtimeMs + 1 }),
+        (next: Awaited<ReturnType<typeof files.tail>>) => ({ ...next, data: Buffer.alloc(0), end: next.offset }),
+      ];
+      for (const change of later) {
+        let calls = 0;
+        const io = {
+          stat: files.stat,
+          tail: async (file: string, request: Parameters<typeof files.tail>[1]) => {
+            calls += 1;
+            const answer = await files.tail(file, request);
+            return calls === 1 ? answer : change(answer);
+          },
+        };
+        expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'changed while read' });
+      }
+    });
+
+    it('every later tail expects the first tail\'s pin; another file there is a read failure, never a mix of two files', async () => {
+      const record = write('mixed.md', `${'a'.repeat(600 * 1024)}\nStatus: needs the owner`);
+      const requests: Array<Parameters<typeof files.tail>[1]> = [];
+      let first: Awaited<ReturnType<typeof files.tail>> | null = null;
+      const io = {
+        stat: files.stat,
+        tail: async (file: string, request: Parameters<typeof files.tail>[1]) => {
+          requests.push(request);
+          if (first) throw Object.assign(new Error('another file'), { code: 'agent-file-replaced' });
+          first = await files.tail(file, request);
+          return first;
+        },
+      };
+      expect(await readPartyRecord(record, root, io)).toEqual({ ok: false, measured: 'cannot be read (agent-file-replaced)' });
+      expect(requests).toHaveLength(2);
+      expect(requests[0].expect).toBeUndefined();
+      expect(requests[1]).toMatchObject({ offset: 512 * 1024, expect: first!.pin, rule: requests[0].rule });
+      expect(requests[0].rule).toMatchObject({ root });
+    });
   });
 
   it('the finding names the record, what was read and the marker it expected', () => {

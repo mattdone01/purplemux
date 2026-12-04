@@ -13,7 +13,7 @@ export const MAX_RULE_PATHS = 64;
 export const MAX_LINK_TARGET = 4096;
 
 /** The agent file calls (IAgentFiles). */
-export const FILE_CALLS = ['read', 'write', 'stat', 'list', 'rm', 'mkdir', 'symlink', 'rename', 'chmod', 'createConfined'] as const;
+export const FILE_CALLS = ['read', 'write', 'stat', 'list', 'realpath', 'rm', 'mkdir', 'symlink', 'rename', 'chmod', 'createConfined'] as const;
 export type TFileCall = (typeof FILE_CALLS)[number];
 
 const isString = (value: unknown): value is string => typeof value === 'string';
@@ -39,6 +39,7 @@ const FILE_KEYS: Record<TFileCall, { required: string[]; optional: string[] }> =
   write: { required: ['size'], optional: ['mode', 'atomic', 'exclusive'] },
   stat: { required: ['follow'], optional: [] },
   list: { required: [], optional: [] },
+  realpath: { required: [], optional: [] },
   rm: { required: ['recursive', 'force', 'dir'], optional: [] },
   mkdir: { required: ['recursive'], optional: ['mode'] },
   symlink: { required: ['target'], optional: [] },
