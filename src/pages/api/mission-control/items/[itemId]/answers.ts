@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getMissionControlStore } from '@/lib/mission-control-store';
 import {
-  requireMissionHuman,
+  requireMissionHumanSession,
   requireMissionSameOrigin,
   sendMissionError,
   setMissionHeaders,
@@ -22,11 +22,13 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   try {
-    const actor = await requireMissionHuman(req);
+    const human = await requireMissionHumanSession(req);
     requireMissionSameOrigin(req);
     const itemId = Array.isArray(req.query.itemId) ? req.query.itemId[0] : req.query.itemId;
     if (!itemId) return res.status(400).json({ error: 'itemId is required', code: 'invalid-request' });
-    const result = getMissionControlStore().submitAnswer(itemId, parseMissionAnswer(req.body), actor);
+    const result = getMissionControlStore().submitAnswer(itemId, parseMissionAnswer(req.body), human.actor, {
+      jti: human.jti, ...human.client,
+    });
     // A keep-or-strike answer on an order the curator filed is applied by the server (story 23), after the answer is stored.
     if (!result.replayed) {
       void import('@/lib/curator-routing-service').then((m) => m.curatorOnMissionAnswer(result.item, result.answer, Date.now()))

@@ -108,7 +108,18 @@
     "restartApp": "uygulamadan çıkıp yeniden başlatın",
     "savedRestart": "Kaydedildi. Değişiklikler {action} sonrasında uygulanacaktır.",
     "restartServerAction": "sunucu yeniden başlatma",
-    "restartAppAction": "uygulama yeniden başlatma"
+    "restartAppAction": "uygulama yeniden başlatma",
+    "devicesTitle": "Oturum açık cihazlar",
+    "devicesDescription": "Her web veya telefon oturumu. Oturumu kapatmak onu hemen sonlandırır.",
+    "devicesRefresh": "Yenile",
+    "devicesLoadFailed": "Cihazlar yüklenemedi.",
+    "devicesEmpty": "Oturum açık cihaz yok.",
+    "deviceCurrent": "bu cihaz",
+    "deviceAddress": "Adres: {address}",
+    "deviceTimes": "Oturum {signedIn} · son kullanım {lastSeen}",
+    "deviceSignOut": "Oturumu kapat",
+    "deviceSignedOut": "Cihazın oturumu kapatıldı.",
+    "deviceSignOutFailed": "Cihazın oturumu kapatılamadı."
   },
   "notification": {
     "enable": "Bildirimleri Etkinleştir",

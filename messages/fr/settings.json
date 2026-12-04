@@ -108,7 +108,18 @@
     "restartApp": "quittez et redémarrez l'application",
     "savedRestart": "Enregistré. Les modifications prendront effet après le {action}.",
     "restartServerAction": "redémarrage du serveur",
-    "restartAppAction": "redémarrage de l'application"
+    "restartAppAction": "redémarrage de l'application",
+    "devicesTitle": "Appareils connectés",
+    "devicesDescription": "Chaque connexion web ou mobile. La déconnecter y met fin immédiatement.",
+    "devicesRefresh": "Actualiser",
+    "devicesLoadFailed": "Impossible de charger les appareils.",
+    "devicesEmpty": "Aucun appareil n'est connecté.",
+    "deviceCurrent": "cet appareil",
+    "deviceAddress": "Adresse : {address}",
+    "deviceTimes": "Connecté {signedIn} · dernière activité {lastSeen}",
+    "deviceSignOut": "Déconnecter",
+    "deviceSignedOut": "Appareil déconnecté.",
+    "deviceSignOutFailed": "Impossible de déconnecter l'appareil."
   },
   "notification": {
     "enable": "Activer les notifications",

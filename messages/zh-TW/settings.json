@@ -108,7 +108,18 @@
     "restartApp": "關閉並重新啟動應用程式",
     "savedRestart": "已儲存。變更將在{action}後生效。",
     "restartServerAction": "重新啟動伺服器",
-    "restartAppAction": "重新啟動應用程式"
+    "restartAppAction": "重新啟動應用程式",
+    "devicesTitle": "已登入的裝置",
+    "devicesDescription": "每個網頁或手機登入。登出後立即結束。",
+    "devicesRefresh": "重新整理",
+    "devicesLoadFailed": "無法載入裝置。",
+    "devicesEmpty": "沒有已登入的裝置。",
+    "deviceCurrent": "此裝置",
+    "deviceAddress": "位址：{address}",
+    "deviceTimes": "登入於 {signedIn} · 最後使用 {lastSeen}",
+    "deviceSignOut": "登出",
+    "deviceSignedOut": "裝置已登出。",
+    "deviceSignOutFailed": "無法讓裝置登出。"
   },
   "notification": {
     "enable": "啟用通知",

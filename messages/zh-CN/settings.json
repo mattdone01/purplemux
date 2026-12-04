@@ -108,7 +108,18 @@
     "restartApp": "退出并重启应用",
     "savedRestart": "已保存。{action}后生效。",
     "restartServerAction": "重启服务器",
-    "restartAppAction": "重启应用"
+    "restartAppAction": "重启应用",
+    "devicesTitle": "已登录的设备",
+    "devicesDescription": "每个网页或手机登录。退出后立即结束。",
+    "devicesRefresh": "刷新",
+    "devicesLoadFailed": "无法加载设备。",
+    "devicesEmpty": "没有已登录的设备。",
+    "deviceCurrent": "此设备",
+    "deviceAddress": "地址：{address}",
+    "deviceTimes": "登录于 {signedIn} · 最后使用 {lastSeen}",
+    "deviceSignOut": "退出",
+    "deviceSignedOut": "设备已退出。",
+    "deviceSignOutFailed": "无法让设备退出。"
   },
   "notification": {
     "enable": "启用通知",

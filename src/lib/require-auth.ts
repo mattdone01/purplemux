@@ -1,6 +1,7 @@
 import type { GetServerSidePropsContext, GetServerSidePropsResult } from 'next';
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth';
 import { getCachedPreflightStatus } from '@/lib/preflight';
+import { sessionClientOfRequest } from '@/lib/session-client';
 
 interface IRequireAuthOptions {
   skipPreflight?: boolean;
@@ -12,7 +13,7 @@ export const requireAuth = async <T extends Record<string, unknown>>(
   options?: IRequireAuthOptions,
 ): Promise<GetServerSidePropsResult<T>> => {
   const token = context.req.cookies[SESSION_COOKIE];
-  if (!token || !(await verifySessionToken(token))) {
+  if (!token || !(await verifySessionToken(token, sessionClientOfRequest(context.req)))) {
     return { redirect: { destination: '/login', permanent: false } };
   }
 

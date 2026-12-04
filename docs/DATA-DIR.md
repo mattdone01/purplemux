@@ -57,6 +57,7 @@ File permissions are `0600` for anything containing a secret (config, tokens, la
 ├── deploy-announcements.json # deploy announcements and their recipients, 7 days (ADR-0017; 0600; coordination `deploys` reads the last 24 h)
 ├── tab-tokens.json          # per-tab CLI tokens (0600)
 ├── workspace-tokens.json    # per-workspace CLI tokens (0600)
+├── auth.sqlite              # web and phone sign-ins and the sign-in event log (0600; WAL)
 ├── mission-control.sqlite   # Mission Control and portfolio database: runs, items, answers, deliveries, events (0600; WAL)
 ├── ledger.sqlite            # work-item ledger: events, items, wait intervals, rollups, tab events and turns, experiments (ADR-0033; 0600; WAL)
 ├── curator/                 # the local curator (ADR-0038; 0700): state.json (kodit anchor, per-version shadow clocks, task states),
@@ -112,6 +113,7 @@ App-wide settings. `authPassword` is scrypt-hashed (`scrypt:{salt}:{hash}`); del
 | `dangerouslySkipPermissions` | Pass `--dangerously-skip-permissions` to Claude |
 | `editorUrl` / `editorPreset` | External editor (e.g. code-server, VS Code) |
 | `networkAccess` | `localhost` / `network` — server bind scope |
+| `loginRefusedSources` | Addresses and CIDR ranges (IPv4 or IPv6) a password sign-in is refused from. Set in the file only; `/api/config` never writes it or serves it. Unset = none refused. When set, a sign-in with no attested address is refused too |
 | `systemResourcesEnabled` | CPU/memory stats display toggle |
 | `updatedAt` | ISO timestamp |
 
@@ -340,10 +342,38 @@ rolled back onto the file still opens it and ignores them:
 - `mission_answer_suggestions` — an owner message the curator read as an answer (ADR-0042): `item_id` and `entry_id`
   (primary key), `workspace_id`, `span` (the curator's quote, null when withheld), `at`. Served on the item as
   `suggestedAnswers`; never an answer, and the item's revision does not move.
+- `mission_answer_auth` — who gave each answer: `answer_id` (primary key), `actor_kind` (`human` / `system`), `jti`
+  (the session, from `auth.sqlite`), `remote_addr`, `user_agent`, `device`, `at`. Written in the answer's transaction;
+  a rule's answer has `system` and no `jti`. An answer older than the table has no row.
 - the `portfolio_*` tables, added by `portfolio-store.ts`, which opens the same file (selection, impacts, events, watch
   uses, watch history unknown, actions, wakes, escalations, milestones).
 
 Not regeneratable: deleting the file loses every run, attention item, answer history and portfolio selection.
+
+### `auth.sqlite` — `src/lib/auth-session-store.ts`
+
+Every web and phone sign-in (better-sqlite3, WAL, 0600). Only the server opens it.
+
+- `auth_sessions` — one row per session token: `jti` (primary key, 128-bit hex), `root_jti` (the sign-in that started
+  the renewal chain), `parent_jti` / `child_jti`, `created_at`, `login_at`, `iat_s` / `exp_s` (the token's times),
+  `expires_at`, `last_seen_at` (written at most once a minute), `revoked_at`, `revoke_reason`
+  (`logout` / `owner` / `rotation` / `renewed` / `expired`), `user_agent`, `remote_addr`, `device` (a label from the
+  user agent: `phone app`, `web: Chrome on macOS`, …).
+- `auth_events` — `login-ok`, `login-failed`, `login-refused`, `logout`, `renew`, `revoke`, `bad-signature`,
+  `unknown-jti`, `revoked-session`, `token-rejected`, `client-header-dropped`, each with the address, the user agent and a
+  detail. A refusal a client can repeat is kept once a minute per kind, address and agent.
+
+A session token (`{sub, jti, iat, exp}`) passes only while its `jti` has a row that is neither revoked nor expired. Past
+half its life, the proxy issues a child token; the parent stays valid for 60 s, so requests in flight do not fail. A
+logout or a revoke from the Settings "Signed-in devices" list ends the whole chain at once. Each event also writes one
+log line with the kind and the first 8 characters of the `jti` only.
+
+The client address comes from the `x-pmux-client` header that the outer server sets on each request to the in-process
+Next server. The header carries an HMAC made with a key that lives only in process memory and changes at each start;
+the Next side ignores a header that does not verify and logs `client-header-dropped`.
+
+Rows of sessions that ended over 90 days ago and events over 365 days old are deleted every 6 hours. Deleting the file
+signs every device out.
 
 ### `ledger.sqlite` — `src/lib/ledger-store.ts`
 

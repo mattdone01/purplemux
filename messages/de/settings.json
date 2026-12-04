@@ -108,7 +108,18 @@
     "restartApp": "die App beenden und neu starten",
     "savedRestart": "Gespeichert. Änderungen werden nach {action} wirksam.",
     "restartServerAction": "Server-Neustart",
-    "restartAppAction": "App-Neustart"
+    "restartAppAction": "App-Neustart",
+    "devicesTitle": "Angemeldete Geräte",
+    "devicesDescription": "Jede Anmeldung im Web oder am Telefon. Abmelden beendet sie sofort.",
+    "devicesRefresh": "Aktualisieren",
+    "devicesLoadFailed": "Geräte konnten nicht geladen werden.",
+    "devicesEmpty": "Kein Gerät ist angemeldet.",
+    "deviceCurrent": "dieses Gerät",
+    "deviceAddress": "Adresse: {address}",
+    "deviceTimes": "Angemeldet {signedIn} · zuletzt aktiv {lastSeen}",
+    "deviceSignOut": "Abmelden",
+    "deviceSignedOut": "Gerät abgemeldet.",
+    "deviceSignOutFailed": "Gerät konnte nicht abgemeldet werden."
   },
   "notification": {
     "enable": "Benachrichtigungen aktivieren",

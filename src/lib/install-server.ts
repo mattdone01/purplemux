@@ -4,6 +4,7 @@ import * as pty from 'node-pty';
 import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
+import { sessionClientOfSocket } from '@/lib/session-client';
 import { buildShellEnv } from '@/lib/shell-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
@@ -76,7 +77,7 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
       ws.close(1008, 'Command only available during onboarding');
       return;
     }
-    if (!(await verifyRequestSession(request.headers.cookie))) {
+    if (!(await verifyRequestSession(request.headers.cookie, sessionClientOfSocket(request.socket.remoteAddress, request.headers['user-agent'])))) {
       ws.close(1008, 'Unauthorized');
       return;
     }

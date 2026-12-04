@@ -1,24 +1,94 @@
-import { SignJWT, jwtVerify } from 'jose';
+import { SignJWT, jwtVerify, errors as joseErrors } from 'jose';
+import type { JWTPayload } from 'jose';
+import {
+  SESSION_LIFETIME_S,
+  getAuthSessionStore,
+  type ISessionClient,
+  type ISessionGrant,
+  type IAuthSession,
+} from '@/lib/auth-session-store';
 
 export const SESSION_COOKIE = 'session-token';
-export const MAX_AGE = 7 * 86400;
+export const MAX_AGE = SESSION_LIFETIME_S;
+
+const UNKNOWN_CLIENT: ISessionClient = { remoteAddr: null, userAgent: null, device: 'unknown' };
 
 const getSecret = () => new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
 
-export const signSessionToken = async () =>
+const signGrant = async ({ jti, iatS, expS }: ISessionGrant): Promise<string> =>
   new SignJWT({ sub: 'user' })
     .setProtectedHeader({ alg: 'HS256' })
-    .setIssuedAt()
-    .setExpirationTime(`${MAX_AGE}s`)
+    .setJti(jti)
+    .setIssuedAt(iatS)
+    .setExpirationTime(expS)
     .sign(getSecret());
 
-export const verifySessionToken = async (token: string) => {
+/** Records a new session for this client and returns its token. */
+export const signSessionToken = async (client: ISessionClient = UNKNOWN_CLIENT): Promise<string> =>
+  signGrant(getAuthSessionStore().create(client));
+
+export type TSessionRefusal = 'bad-signature' | 'expired' | 'no-jti' | 'unknown-jti' | 'revoked';
+
+export type TSessionVerdict =
+  | { ok: true; payload: JWTPayload & { jti: string }; session: IAuthSession }
+  | { ok: false; refusal: TSessionRefusal };
+
+/**
+ * A session token passes only with a good signature, an `exp` in the future, and a jti that `auth.sqlite` holds with
+ * no revocation. A token signed before session records existed has no jti and fails.
+ */
+export const checkSessionToken = async (token: string, client: ISessionClient | null = null): Promise<TSessionVerdict> => {
+  let payload: JWTPayload;
   try {
-    const { payload } = await jwtVerify(token, getSecret());
-    return payload;
-  } catch {
-    return null;
+    ({ payload } = await jwtVerify(token, getSecret(), { algorithms: ['HS256'] }));
+  } catch (error) {
+    if (error instanceof joseErrors.JWTExpired) return { ok: false, refusal: 'expired' };
+    getAuthSessionStore().record('bad-signature', { client });
+    return { ok: false, refusal: 'bad-signature' };
   }
+  const store = getAuthSessionStore();
+  const jti = typeof payload.jti === 'string' && payload.jti ? payload.jti : null;
+  if (!jti) {
+    store.record('unknown-jti', { client, detail: 'no jti' });
+    return { ok: false, refusal: 'no-jti' };
+  }
+  const check = store.check(jti);
+  if (!check.ok) {
+    if (check.reason === 'expired') return { ok: false, refusal: 'expired' };
+    store.record(check.reason === 'unknown' ? 'unknown-jti' : 'revoked-session', { jti, client });
+    return { ok: false, refusal: check.reason === 'unknown' ? 'unknown-jti' : 'revoked' };
+  }
+  store.touch(jti);
+  return { ok: true, payload: { ...payload, jti }, session: check.session };
+};
+
+export const verifySessionToken = async (token: string, client: ISessionClient | null = null) => {
+  const verdict = await checkSessionToken(token, client);
+  return verdict.ok ? verdict.payload : null;
+};
+
+/** The token of the child session once a session is past half its life; null while it is younger, or when it ended. */
+export const renewSessionToken = async (
+  payload: JWTPayload & { jti: string },
+  client: ISessionClient,
+  now = Date.now(),
+): Promise<string | null> => {
+  const exp = typeof payload.exp === 'number' ? payload.exp : 0;
+  const remaining = exp - Math.floor(now / 1000);
+  if (remaining <= 0 || remaining >= MAX_AGE / 2) return null;
+  const grant = getAuthSessionStore().renew(payload.jti, client, now);
+  return grant ? signGrant(grant) : null;
+};
+
+/** Ends the session (and its renewal chain) that this token belongs to. False when the token names no live session. */
+export const revokeSessionToken = async (
+  token: string,
+  reason: 'logout' | 'owner',
+  client: ISessionClient | null,
+): Promise<boolean> => {
+  const verdict = await checkSessionToken(token, client);
+  if (!verdict.ok) return false;
+  return getAuthSessionStore().revokeChain(verdict.payload.jti, reason, client) > 0;
 };
 
 export const buildCookieHeader = (token: string, secure: boolean) => {
@@ -53,8 +123,11 @@ export const extractCookie = (header: string, name: string): string | undefined 
   return undefined;
 };
 
-export const verifyRequestSession = async (cookieHeader: string | undefined): Promise<boolean> => {
+export const verifyRequestSession = async (
+  cookieHeader: string | undefined,
+  client: ISessionClient | null = null,
+): Promise<boolean> => {
   const token = extractCookie(cookieHeader ?? '', SESSION_COOKIE);
   if (!token) return false;
-  return !!(await verifySessionToken(token));
+  return !!(await verifySessionToken(token, client));
 };

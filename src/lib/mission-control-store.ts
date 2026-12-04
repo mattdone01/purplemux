@@ -950,6 +950,20 @@ export interface IMissionSnapshotOptions {
   receivers?: IMissionReceiverView | null;
 }
 
+/** The session behind a human answer, as the answers route passes it. */
+export interface IMissionAnswerAuth {
+  jti: string | null;
+  remoteAddr: string | null;
+  userAgent: string | null;
+  device: string | null;
+}
+
+export interface IMissionAnswerAuthRecord extends IMissionAnswerAuth {
+  answerId: string;
+  actorKind: 'human' | 'system';
+  at: number;
+}
+
 export class MissionControlStore {
   private readonly database: Database.Database;
   /** The reply thread, attachments, read marks and history (ADR-0051). */
@@ -973,6 +987,7 @@ export class MissionControlStore {
     this.ensureNeedsDecisionLineTable();
     this.ensureOwnerItemTable();
     this.ensureReceiptTables();
+    this.ensureAnswerAuthTable();
     this.thread = new MissionThreadStore(this.database);
   }
 
@@ -1001,6 +1016,38 @@ export class MissionControlStore {
       `);
       if (fresh) this.backfillClosedMarks();
     })();
+  };
+
+  /**
+   * Who gave each answer: the session's jti and the client's address, user agent and device, written in
+   * the answer's transaction. An unversioned side table, so `user_version` stays 4 (M10). A rule's answer has no jti.
+   */
+  private ensureAnswerAuthTable = (): void => {
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS mission_answer_auth (
+        answer_id TEXT PRIMARY KEY, actor_kind TEXT NOT NULL, jti TEXT, remote_addr TEXT, user_agent TEXT,
+        device TEXT, at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS mission_answer_auth_jti_idx ON mission_answer_auth(jti);
+    `);
+  };
+
+  private recordAnswerAuth = (answerId: string, actorKind: 'human' | 'system', auth: IMissionAnswerAuth | null, now: number): void => {
+    this.database.prepare(`INSERT INTO mission_answer_auth (answer_id,actor_kind,jti,remote_addr,user_agent,device,at)
+      VALUES (?,?,?,?,?,?,?)`).run(answerId, actorKind, auth?.jti ?? null, auth?.remoteAddr?.slice(0, 512) ?? null,
+      auth?.userAgent?.slice(0, 512) ?? null, auth?.device?.slice(0, 512) ?? null, now);
+  };
+
+  /** The session record of one answer; null for an answer made before the record existed. */
+  answerAuth = (answerId: string): IMissionAnswerAuthRecord | null => {
+    const row = this.database.prepare('SELECT * FROM mission_answer_auth WHERE answer_id = ?').get(answerId) as
+      | { answer_id: string; actor_kind: 'human' | 'system'; jti: string | null; remote_addr: string | null;
+          user_agent: string | null; device: string | null; at: number }
+      | undefined;
+    return row ? {
+      answerId: row.answer_id, actorKind: row.actor_kind, jti: row.jti, remoteAddr: row.remote_addr,
+      userAgent: row.user_agent, device: row.device, at: row.at,
+    } : null;
   };
 
   /** One `closed` mark per closed item's current answer, at its closing event (else its `updated_at`). */
@@ -3100,6 +3147,7 @@ export class MissionControlStore {
     itemId: string,
     request: IMissionAnswerRequest,
     actor: string,
+    auth: IMissionAnswerAuth | null = null,
   ): IMissionAnswerResponse => this.answerTransaction(() => {
     // ADR-0031 §8: only the rule's tick answers as a system actor; a session subject never does.
     if (actor.startsWith('system:')) throw new MissionControlError(403, 'forbidden', 'a system actor cannot submit a human answer');
@@ -3119,7 +3167,9 @@ export class MissionControlStore {
     this.requireAnswerableRevision(item, request.expectedRevision);
     const refusal = answerRefusal(item, request);
     if (refusal) invalidMissionRequest(refusal);
-    const answerId = this.recordAnswer(item, request, requestHash, actor, Date.now(), {});
+    const now = Date.now();
+    const answerId = this.recordAnswer(item, request, requestHash, actor, now, {});
+    this.recordAnswerAuth(answerId, 'human', auth, now);
     this.thread.linkAttachments({ answerId }, item.id, item.workspaceId, 'owner', request.attachmentIds ?? []);
     return this.answerResponse(this.database.prepare('SELECT * FROM answers WHERE id=?').get(answerId) as IAnswerRow, false);
   });
@@ -3158,6 +3208,7 @@ export class MissionControlStore {
     this.database.prepare(`INSERT INTO mission_auto_answers
       (answer_id,item_id,workspace_id,rule,rule_version,applied_option_id,at,note) VALUES (?,?,?,?,?,?,?,?)`)
       .run(answerId, item.id, item.workspaceId, AUTO_ANSWER_KEY, rule.version, optionId, now, note);
+    this.recordAnswerAuth(answerId, 'system', null, now);
     return this.answerResponse(this.database.prepare('SELECT * FROM answers WHERE id=?').get(answerId) as IAnswerRow, false);
   });
 

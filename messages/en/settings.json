@@ -108,7 +108,18 @@
     "restartApp": "quit and restart the app",
     "savedRestart": "Saved. Changes will apply after {action}.",
     "restartServerAction": "server restart",
-    "restartAppAction": "app restart"
+    "restartAppAction": "app restart",
+    "devicesTitle": "Signed-in devices",
+    "devicesDescription": "Each web or phone sign-in. Sign one out to end it at once.",
+    "devicesRefresh": "Refresh",
+    "devicesLoadFailed": "Could not load the devices.",
+    "devicesEmpty": "No device is signed in.",
+    "deviceCurrent": "this device",
+    "deviceAddress": "Address: {address}",
+    "deviceTimes": "Signed in {signedIn} · last seen {lastSeen}",
+    "deviceSignOut": "Sign out",
+    "deviceSignedOut": "Device signed out.",
+    "deviceSignOutFailed": "Could not sign the device out."
   },
   "notification": {
     "enable": "Enable Notifications",

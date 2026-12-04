@@ -108,7 +108,18 @@
     "restartApp": "feche e reinicie o aplicativo",
     "savedRestart": "Salvo. As alteracoes serao aplicadas apos {action}.",
     "restartServerAction": "reiniciar o servidor",
-    "restartAppAction": "reiniciar o aplicativo"
+    "restartAppAction": "reiniciar o aplicativo",
+    "devicesTitle": "Dispositivos conectados",
+    "devicesDescription": "Cada login na web ou no celular. Desconecte para encerrá-lo na hora.",
+    "devicesRefresh": "Atualizar",
+    "devicesLoadFailed": "Não foi possível carregar os dispositivos.",
+    "devicesEmpty": "Nenhum dispositivo está conectado.",
+    "deviceCurrent": "este dispositivo",
+    "deviceAddress": "Endereço: {address}",
+    "deviceTimes": "Login {signedIn} · último uso {lastSeen}",
+    "deviceSignOut": "Sair",
+    "deviceSignedOut": "Dispositivo desconectado.",
+    "deviceSignOutFailed": "Não foi possível desconectar o dispositivo."
   },
   "notification": {
     "enable": "Ativar Notificacoes",
