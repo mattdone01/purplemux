@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { aedtTime } from '@/components/features/mission-control/board-model';
 import type { IEnqueueRequest } from '@/lib/inbox-store';
 import { createLogger } from '@/lib/logger';
-import type { IMissionDeletedClose, MissionControlStore } from '@/lib/mission-control-store';
+import type { IMissionDeletedClose, IMissionDeletedItem, MissionControlStore } from '@/lib/mission-control-store';
 import type { TRoleResolution } from '@/lib/role-holders';
 import type { IInboxItem } from '@/types/inbox';
 
@@ -25,20 +25,24 @@ export const deleteLineId = (workspaceId: string, at: number): string =>
 export const closeLostWork = (close: Pick<IMissionDeletedClose, 'openQuestions' | 'answersNoReceipt'>): boolean =>
   close.openQuestions + close.answersNoReceipt > 0;
 
+/** The outcome of a delete line that waits for an owner-chat holder; the watchdog takes it again (R2b r1 #1). */
+export const DELETE_LINE_WAITING = 'skipped:owner-chat-unheld';
+
 export interface IOwnerChatLineDeps {
-  store: () => Pick<MissionControlStore, 'beginReceiptStep' | 'finishReceiptStep'>;
+  store: () => Pick<MissionControlStore, 'beginReceiptStep' | 'finishReceiptStep' | 'receiptStepOutcome' | 'retakeReceiptStep'>;
   role: (role: 'owner-chat') => Promise<TRoleResolution>;
   enqueue: (request: IEnqueueRequest<'mission'>) => Promise<{ item: IInboxItem; created: boolean }>;
 }
 
 /**
  * The delete line to the owner-chat holder (design §8.2), once per workspace (step `w:<ws>:deleted`). An unheld role,
- * or a holder that is not live, leaves the step `skipped:owner-chat-unheld`: the close already happened, and the board
- * and `mission close-deleted --list` show what it closed.
+ * or a holder that is not live, leaves the step waiting (`skipped:owner-chat-unheld`); a later call with a live
+ * holder takes it again and types the line, as the orphaned step does (R2b r1 #1). `mission close-deleted --list`
+ * shows what the delete closed.
  */
 export const tellOwnerChatOfDelete = async (
   deps: IOwnerChatLineDeps,
-  close: IMissionDeletedClose,
+  close: Pick<IMissionDeletedClose, 'workspaceId' | 'openQuestions' | 'answersNoReceipt' | 'oldestAnswerId'>,
   at: number,
 ): Promise<string> => {
   if (!closeLostWork(close)) return 'skipped:nothing-lost';
@@ -46,12 +50,19 @@ export const tellOwnerChatOfDelete = async (
   const key = `w:${close.workspaceId}:deleted`;
   const holder = await deps.role('owner-chat');
   const target = holder.status === 'held' && holder.holder.live !== false ? holder.holder : null;
-  if (!store.beginReceiptStep({ key, answerId: null, workspaceId: close.workspaceId, step: 'deleted', targetTabId: target?.tabId ?? null, at })) {
+  const outcome = store.receiptStepOutcome(key);
+  if (outcome === null) {
+    if (!store.beginReceiptStep({ key, answerId: null, workspaceId: close.workspaceId, step: 'deleted', targetTabId: target?.tabId ?? null, at })) {
+      return 'skipped:already-told';
+    }
+  } else if (outcome !== DELETE_LINE_WAITING) {
     return 'skipped:already-told';
+  } else if (!target || !store.retakeReceiptStep(key, DELETE_LINE_WAITING, at)) {
+    return DELETE_LINE_WAITING;
   }
   if (!target) {
-    store.finishReceiptStep(key, 'skipped:owner-chat-unheld', holder.status === 'unheld' ? holder.reason : 'holder-not-live');
-    return 'skipped:owner-chat-unheld';
+    store.finishReceiptStep(key, DELETE_LINE_WAITING, holder.status === 'unheld' ? holder.reason : 'holder-not-live');
+    return DELETE_LINE_WAITING;
   }
   try {
     const { item } = await deps.enqueue({
@@ -77,8 +88,29 @@ export const tellOwnerChatOfDelete = async (
   }
 };
 
+/**
+ * What a delete closed, read again from the store for a delete line that waited (R2b r1 #1): the items the delete
+ * closed (closedAs `workspace-deleted`), as `mission close-deleted --list` shows them.
+ */
+export const closeOfDeletedItems = (
+  workspaceId: string,
+  items: readonly IMissionDeletedItem[],
+): Pick<IMissionDeletedClose, 'workspaceId' | 'openQuestions' | 'answersNoReceipt' | 'oldestAnswerId'> => {
+  const closed = items.filter((item) => item.closedByDelete?.closedAs === 'workspace-deleted');
+  const answers = closed.filter((item) => item.answerId !== null && item.receipt !== null);
+  const noReceipt = answers.filter((item) => item.receipt?.receivedAt === null)
+    .sort((a, b) => (a.receipt?.answeredAt ?? 0) - (b.receipt?.answeredAt ?? 0));
+  const oldest = noReceipt[0] ?? [...answers].sort((a, b) => (a.receipt?.answeredAt ?? 0) - (b.receipt?.answeredAt ?? 0))[0];
+  return {
+    workspaceId,
+    openQuestions: closed.filter((item) => item.answerId === null).length,
+    answersNoReceipt: noReceipt.length,
+    oldestAnswerId: oldest?.answerId ?? null,
+  };
+};
+
 export interface IDeleteCloseDeps extends IOwnerChatLineDeps {
-  store: () => Pick<MissionControlStore, 'beginReceiptStep' | 'finishReceiptStep' | 'closeDeletedWorkspace'>;
+  store: () => Pick<MissionControlStore, 'beginReceiptStep' | 'finishReceiptStep' | 'receiptStepOutcome' | 'retakeReceiptStep' | 'closeDeletedWorkspace'>;
   now: () => number;
 }
 

@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { t } from '@/lib/i18n';
 import { getVisuallyOrderedWorkspaces } from '@/lib/workspace-order';
 import type { IWorkspace, IWorkspaceGroup, TPanelType } from '@/types/terminal';
+import type { IWorkspaceDeleteRequest } from '@/types/mission-control';
 
 const reorderToVisual = (
   workspaces: IWorkspace[],
@@ -43,7 +44,8 @@ interface IWorkspaceState {
   fetchWorkspaces: () => Promise<void>;
   syncWorkspaces: () => Promise<void>;
   createWorkspace: (directory: string, name?: string, resumeSessionId?: string, panelType?: TPanelType) => Promise<IWorkspace | null>;
-  deleteWorkspace: (workspaceId: string) => Promise<boolean>;
+  /** `closeMissionWork: true` only from the delete dialog: it closes the workspace's Mission Control work. */
+  deleteWorkspace: (workspaceId: string, request?: IWorkspaceDeleteRequest) => Promise<boolean>;
   removeWorkspace: (workspaceId: string) => void;
   markPendingDelete: (workspaceId: string) => void;
   unmarkPendingDelete: (workspaceId: string) => void;
@@ -258,9 +260,11 @@ const useWorkspaceStore = create<IWorkspaceState>((set, get) => ({
     }
   },
 
-  deleteWorkspace: async (workspaceId) => {
+  deleteWorkspace: async (workspaceId, request) => {
     try {
-      const res = await fetch(`/api/workspace/${workspaceId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/workspace/${workspaceId}`, request
+        ? { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) }
+        : { method: 'DELETE' });
       if (!res.ok && res.status !== 404) throw new Error();
       bumpMutationFence();
       return true;

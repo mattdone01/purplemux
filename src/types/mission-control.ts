@@ -333,6 +333,15 @@ export interface IMissionDeleteCloses {
   answers: Array<IMissionDeleteClosesItem & { noReceipt: boolean }>;
 }
 
+/**
+ * The body of `DELETE /api/workspace/<id>` (mc-receipts R2b r1, finding 2). Only the delete dialog sends
+ * `closeMissionWork: true`, the owner's explicit confirmation that the delete closes the workspace's Mission Control
+ * items and runs. Any other delete (no body, or `false`) closes nothing: the items read orphaned.
+ */
+export interface IWorkspaceDeleteRequest {
+  closeMissionWork?: boolean;
+}
+
 export type TMissionHistoryState = 'closed' | 'all' | 'open' | 'answered' | 'resolved' | 'cancelled';
 
 export interface IMissionHistoryQuery {

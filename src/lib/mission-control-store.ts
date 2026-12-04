@@ -288,6 +288,12 @@ export interface IMissionDeletedItem {
   state: IMissionAttentionItem['state'];
   answerId: string | null;
   receipt: IMissionAnswerReceipt | null;
+  /**
+   * Null for an item still open. For an item a delete or close-deleted closed (its server event
+   * `system:ws-deleted:<itemId>`, R2b r1 finding 1): how (`workspace-deleted` by the delete, `record` by close-deleted)
+   * and when.
+   */
+  closedByDelete: { closedAs: 'workspace-deleted' | 'record'; at: number } | null;
 }
 
 /** The tab a request came from, as the route resolved it from the credential; null fields when none (admin, tab-less token). */
@@ -1068,11 +1074,13 @@ export class MissionControlStore {
       : where;
     const stepRows = rows<IStepRow>(`SELECT * FROM mission_receipt_steps ${stepWhere} ORDER BY at, key`);
     const steps = groupBy(stepRows, (step) => step.answer_id);
-    // A workspace's own steps (design §8: `w:<ws>:orphaned`, the owner-chat holder told) show on each of its answers.
+    // A workspace's own orphaned and deleted steps (design §8: `w:<ws>:orphaned`, `w:<ws>:deleted`, the owner-chat
+    // holder told) show on each of its answers; no other answer-less step does (a nudge, the baseline; R2b r1 #8).
     const workspaceSteps = groupBy((scope.itemId !== undefined
       ? this.database.prepare(`SELECT * FROM mission_receipt_steps WHERE answer_id IS NULL
+          AND step IN ('orphaned','deleted')
           AND workspace_id = (SELECT workspace_id FROM attention_items WHERE id = ?) ORDER BY at, key`).all(scope.itemId) as IStepRow[]
-      : stepRows.filter((step) => step.answer_id === null)), (step) => step.workspace_id);
+      : stepRows.filter((step) => step.answer_id === null && (step.step === 'orphaned' || step.step === 'deleted'))), (step) => step.workspace_id);
     const deliveryWhere = scope.itemId !== undefined ? 'WHERE answer_id IN (SELECT id FROM answers WHERE item_id = ?)' : where;
     const deliveries = new Map(rows<IDeliveryRow>(`SELECT * FROM deliveries ${deliveryWhere}`).map((row) => [row.answer_id, row]));
     const items = new Map(rows<IItemRow>(`SELECT * FROM attention_items ${scope.itemId !== undefined ? 'WHERE id = ?' : where}`)
@@ -1786,10 +1794,6 @@ export class MissionControlStore {
       }));
     })();
 
-  /** How many watchdog steps exist: none means the first start (design §3 "First start"). */
-  receiptStepCount = (): number =>
-    (this.database.prepare('SELECT COUNT(*) AS n FROM mission_receipt_steps').get() as { n: number }).n;
-
   /** Every step key: a key that exists is never acted again. */
   receiptStepKeys = (): Set<string> =>
     new Set((this.database.prepare('SELECT key FROM mission_receipt_steps').all() as Array<{ key: string }>).map((row) => row.key));
@@ -1815,6 +1819,11 @@ export class MissionControlStore {
   retakeReceiptStep = (key: string, waitingOutcome: string, at: number): boolean =>
     this.database.prepare(`UPDATE mission_receipt_steps SET outcome='pending', at=? WHERE key=? AND outcome=?`).run(at, key, waitingOutcome).changes === 1;
 
+  /** The workspaces whose step `w:<ws>:<step>` waits with `outcome` (R2b r1 #1: a delete line waits for owner-chat). */
+  waitingWorkspaceSteps = (step: string, outcome: string): string[] =>
+    (this.database.prepare(`SELECT workspace_id FROM mission_receipt_steps WHERE answer_id IS NULL AND step = ? AND outcome = ?
+      ORDER BY at, key`).all(step, outcome) as Array<{ workspace_id: string }>).map((row) => row.workspace_id);
+
   /** The outcome of one step, or null when its key does not exist. */
   receiptStepOutcome = (key: string): string | null =>
     (this.database.prepare('SELECT outcome FROM mission_receipt_steps WHERE key = ?').get(key) as { outcome: string } | undefined)?.outcome ?? null;
@@ -1829,10 +1838,23 @@ export class MissionControlStore {
    * One row of a close file (design §8.1), in its own transaction: only when the item is `answered`, its current answer
    * is the row's and its workspace matches. The item is cancelled (revision + 1) with the record; one server event;
    * the delivery keeps its state, marked `closed-with-record:<fileId>`; one `closed` mark (`record`); no change row.
+   * Authority (R2b r1 #3): a close file closes only the answers of a workspace a strict read of the store does not
+   * list; `listed` null (the store unreadable) refuses every row.
    */
-  applyCloseRow = (file: Pick<IMissionCloseFile, 'id' | 'closedBy' | 'source'>, row: IMissionCloseRow, now: number): IMissionCloseRowOutcome => {
+  applyCloseRow = (
+    file: Pick<IMissionCloseFile, 'id' | 'closedBy' | 'source'>,
+    row: IMissionCloseRow,
+    now: number,
+    listed: ReadonlySet<string> | null,
+  ): IMissionCloseRowOutcome => {
     const outcome = (kind: IMissionCloseRowOutcome['outcome'], detail: string | null = null): IMissionCloseRowOutcome =>
       ({ row: row.row, itemId: row.itemId, outcome: kind, detail });
+    if (listed === null) {
+      return outcome('skipped', 'the workspace store is unreadable; expected a strict read that does not list the row\'s workspace');
+    }
+    if (listed.has(row.workspaceId)) {
+      return outcome('skipped', `workspace ${row.workspaceId} is listed by a strict read; a close file closes only an unlisted workspace's answers`);
+    }
     return this.database.transaction((): IMissionCloseRowOutcome => {
       const eventId = `system:close-file:${file.id}:${row.itemId}`;
       if (this.database.prepare('SELECT 1 FROM events WHERE id = ?').get(eventId)) return outcome('already-closed', `event ${eventId} exists`);
@@ -1938,7 +1960,8 @@ export class MissionControlStore {
     return {
       workspaceId,
       closedItemIds: rows.map((row) => row.id),
-      openQuestions: rows.filter((row) => row.state === 'open').length,
+      // Open and candidate, as R3's delete dialog counts them (R2b r1, finding 8).
+      openQuestions: rows.filter((row) => row.state === 'open' || row.state === 'candidate').length,
       answersNoReceipt: unreceived.length,
       answers: answerRows.length,
       runs,
@@ -1948,12 +1971,20 @@ export class MissionControlStore {
     };
   })();
 
-  /** The items a deleted workspace still holds open (`mission close-deleted --list`), oldest first; writes nothing. */
+  /**
+   * The items of a deleted workspace (`mission close-deleted --list`); writes nothing. First the items still open, then
+   * the items a delete or close-deleted closed (R2b r1 finding 1), each marked with how and when; oldest first in each.
+   */
   deletedWorkspaceItems = (workspaceId: string, now: number): IMissionDeletedItem[] => this.database.transaction((): IMissionDeletedItem[] => {
-    const rows = this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
+    const open = this.database.prepare(`SELECT * FROM attention_items WHERE workspace_id = ? AND state IN ('open','candidate','answered')
       ORDER BY created_at, id`).all(workspaceId) as IItemRow[];
+    const closed = this.database.prepare(`SELECT i.*, e.payload_json AS close_payload, e.committed_at AS close_at FROM attention_items i
+      JOIN events e ON e.id = 'system:ws-deleted:' || i.id
+      WHERE i.workspace_id = ? AND i.state = 'cancelled' ORDER BY i.created_at, i.id`)
+      .all(workspaceId) as Array<IItemRow & { close_payload: string; close_at: number }>;
+    const rows: Array<IItemRow & { close_payload?: string; close_at?: number }> = [...open, ...closed];
     const answers = rows.flatMap((row) => {
-      const answer = row.state === 'answered' && row.answer_id
+      const answer = row.answer_id && (row.state === 'answered' || row.close_payload !== undefined)
         ? this.database.prepare('SELECT * FROM answers WHERE id = ?').get(row.answer_id) as IAnswerRow | undefined
         : undefined;
       return answer ? [answer] : [];
@@ -1961,13 +1992,19 @@ export class MissionControlStore {
     // The workspace is gone: its receivers read as gone, so an open answer is `orphaned`.
     const gone: IMissionReceiverView = { listed: new Set(), orchestratorOf: () => null, isLive: () => false };
     const receipts = this.receiptsOf(answers, now, { workspaceId }, gone);
-    return rows.map((row) => ({
-      itemId: row.id,
-      title: questionTitle(row.question_json),
-      state: row.state,
-      answerId: row.state === 'answered' ? row.answer_id : null,
-      receipt: row.state === 'answered' && row.answer_id ? receipts.get(row.answer_id) ?? null : null,
-    }));
+    return rows.map((row) => {
+      const answerId = answers.some((answer) => answer.id === row.answer_id) ? row.answer_id : null;
+      const actor = row.close_payload === undefined ? null : (JSON.parse(row.close_payload) as { actor?: unknown }).actor;
+      return {
+        itemId: row.id,
+        title: questionTitle(row.question_json),
+        state: row.state,
+        answerId,
+        receipt: answerId ? receipts.get(answerId) ?? null : null,
+        closedByDelete: row.close_at === undefined ? null
+          : { closedAs: actor === 'system:close-deleted' ? 'record' : 'workspace-deleted', at: row.close_at },
+      };
+    });
   })();
 
   /** The workspaces whose items or runs are still open: the ones a delete may have left behind (design §8.2). */

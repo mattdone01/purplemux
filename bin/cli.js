@@ -1182,7 +1182,8 @@ const missionReceipts = async (rest) => {
 };
 
 // `mission close-deleted --workspace WS (--list | --record TEXT [--item ID]...) [--json]` (mc-receipts §8.2): a deleted
-// workspace's open items. The owner-chat holder or the admin token only. --list writes nothing.
+// workspace's items: --list shows the open ones and those a delete or a record closed. The owner-chat holder or the
+// admin token only. --list writes nothing.
 const missionCloseDeleted = async (rest) => {
   const wsId = flagValue(rest, '--workspace');
   if (!wsId) die('mission close-deleted needs --workspace WS (the deleted workspace; -w is not read here)');
@@ -1195,14 +1196,23 @@ const missionCloseDeleted = async (rest) => {
     const { body } = await api('GET', `/api/cli/mission-control/close-deleted?workspaceId=${encodeURIComponent(wsId)}`);
     if (rest.includes('--json')) return out(body);
     const deleted = body.deleteRecord ? `deleted ${boardTime(body.deleteRecord.deletedAt)}` : 'no delete record (deleted before G3)';
-    const lines = [`workspace ${wsId} (${body.name || 'name not known'}): ${deleted}; ${body.items.length} item(s) not closed`];
-    for (const item of body.items) {
-      const receipt = item.receipt
-        ? `${item.receipt.state}, received ${item.receipt.receivedAt === null ? 'never' : boardTime(item.receipt.receivedAt)}`
-        : 'no answer';
+    // R2b r1 finding 1: the items a delete or close-deleted closed are listed too, each marked; an older server
+    // serves no closedByDelete, and its items are all open.
+    const open = body.items.filter((item) => !item.closedByDelete);
+    const closed = body.items.filter((item) => item.closedByDelete);
+    const lines = [`workspace ${wsId} (${body.name || 'name not known'}): ${deleted}; ${open.length} item(s) not closed, ${closed.length} closed by the delete or a record`];
+    const received = (item) => (item.receipt
+      ? `received ${item.receipt.receivedAt === null ? 'never' : boardTime(item.receipt.receivedAt)}`
+      : 'no answer');
+    for (const item of open) {
+      const receipt = item.receipt ? `${item.receipt.state}, ${received(item)}` : 'no answer';
       lines.push(`  ${item.itemId}  [${item.state}]  answer ${item.answerId || '—'} (${receipt})  ${item.title}`);
     }
-    if (body.items.length) lines.push(`close them: purplemux mission close-deleted --workspace ${wsId} --record "<why>" [--item ID]...`);
+    for (const item of closed) {
+      const how = item.closedByDelete.closedAs === 'record' ? 'closed with a record' : 'closed by the delete';
+      lines.push(`  ${item.itemId}  [${how} ${boardTime(item.closedByDelete.at)}]  answer ${item.answerId || '—'} (${received(item)})  ${item.title}`);
+    }
+    if (open.length) lines.push(`close them: purplemux mission close-deleted --workspace ${wsId} --record "<why>" [--item ID]...`);
     process.stdout.write(`${lines.join('\n')}\n`);
     return undefined;
   }
@@ -4736,8 +4746,9 @@ Commands:
                                            not received, overdue over 24 h, pinned, done. --fleet: the admin token or the
                                            selected Scrum Master
   mission close-deleted --workspace WS (--list | --record TEXT [--item ID]...) [--json]
-                                           A deleted workspace's items not closed (mc-receipts §8.2). --list prints each
-                                           with its state, answer and receipt, and writes nothing. --record closes every
+                                           A deleted workspace's items (mc-receipts §8.2). --list prints each item not
+                                           closed with its state, answer and receipt, then each item a delete or a record
+                                           closed, marked with how and when (AEDT); it writes nothing. --record closes every
                                            item (or only each --item), each with the record, writing the workspace's
                                            delete record when it has none. The owner-chat holder or the admin token only;
                                            a workspace the store lists is refused (workspace-listed, exit 3)

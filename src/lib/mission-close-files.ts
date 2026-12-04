@@ -49,6 +49,8 @@ export const parseCloseFile = (raw: unknown): IMissionCloseFile => {
 export interface ICloseFileDeps {
   dir: () => string;
   store: () => Pick<MissionControlStore, 'applyCloseRow'>;
+  /** A strict read of the workspace store's ids; it throws when the store cannot be read (R2b r1 #3). */
+  listedWorkspaces: () => Promise<readonly string[]>;
   now: () => number;
   readDir: (dir: string) => Promise<string[]>;
   readFile: (file: string) => Promise<string>;
@@ -61,7 +63,10 @@ export interface ICloseFileResult {
   rows: IMissionCloseRowOutcome[];
 }
 
-/** Apply every `*.json` in the directory, in name order; a missing directory is no files. Never throws. */
+/**
+ * Apply every `*.json` in the directory, in name order; a missing directory is no files. Never throws. The store is
+ * read strictly once: a row of a workspace it lists is refused, and an unreadable store refuses every row (R2b r1 #3).
+ */
 export const applyCloseFiles = async (deps: ICloseFileDeps): Promise<ICloseFileResult[]> => {
   let names: string[];
   try {
@@ -71,6 +76,14 @@ export const applyCloseFiles = async (deps: ICloseFileDeps): Promise<ICloseFileR
     return [];
   }
   const results: ICloseFileResult[] = [];
+  if (names.length === 0) return results;
+  let listed: ReadonlySet<string> | null;
+  try {
+    listed = new Set(await deps.listedWorkspaces());
+  } catch (err) {
+    listed = null;
+    log.error(`the workspace store is unreadable (${err instanceof Error ? err.message : String(err)}): every close row is refused this start`);
+  }
   for (const name of names) {
     const file = path.join(deps.dir(), name);
     let parsed: IMissionCloseFile;
@@ -85,7 +98,7 @@ export const applyCloseFiles = async (deps: ICloseFileDeps): Promise<ICloseFileR
     const rows: IMissionCloseRowOutcome[] = [];
     for (const row of parsed.closes) {
       try {
-        rows.push(deps.store().applyCloseRow(parsed, row, deps.now()));
+        rows.push(deps.store().applyCloseRow(parsed, row, deps.now(), listed));
       } catch (err) {
         rows.push({ row: row.row, itemId: row.itemId, outcome: 'skipped', detail: `store error: ${err instanceof Error ? err.message : String(err)}` });
       }
@@ -104,6 +117,7 @@ export const applyCloseFiles = async (deps: ICloseFileDeps): Promise<ICloseFileR
 export const defaultCloseFileDeps = (store: () => Pick<MissionControlStore, 'applyCloseRow'>): ICloseFileDeps => ({
   dir: missionClosesDir,
   store,
+  listedWorkspaces: async () => (await import('@/lib/workspace-store')).readWorkspaceIdsStrict(),
   now: () => Date.now(),
   readDir: (dir) => fs.readdir(dir),
   readFile: (file) => fs.readFile(file, 'utf-8'),

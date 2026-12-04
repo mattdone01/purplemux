@@ -57,17 +57,46 @@ describe('purplemux mission close-deleted', () => {
     const result = await runRouted(['mission', 'close-deleted', '--workspace', 'ws-gone', '--list'], () => ({
       body: {
         workspaceId: 'ws-gone', name: 'Invented Gone', deleteRecord: null,
-        items: [{ itemId: 'item-a', title: 'Invented question', state: 'answered', answerId: 'ans-a', receipt: { state: 'orphaned', receivedAt: T0 } }],
+        items: [{ itemId: 'item-a', title: 'Invented question', state: 'answered', answerId: 'ans-a', receipt: { state: 'orphaned', receivedAt: T0 }, closedByDelete: null }],
       },
     }));
     expect(result.code).toBe(0);
     expect(result.requests).toEqual([{ method: 'GET', url: '/api/cli/mission-control/close-deleted?workspaceId=ws-gone', body: null }]);
     expect(result.stdout).toBe([
-      'workspace ws-gone (Invented Gone): no delete record (deleted before G3); 1 item(s) not closed',
+      'workspace ws-gone (Invented Gone): no delete record (deleted before G3); 1 item(s) not closed, 0 closed by the delete or a record',
       '  item-a  [answered]  answer ans-a (orphaned, received 2026-12-04 09:00 AEDT)  Invented question',
       'close them: purplemux mission close-deleted --workspace ws-gone --record "<why>" [--item ID]...',
       '',
     ].join('\n'));
+  });
+
+  it('--list after a delete prints the items the delete closed, each marked, and no close command (R2b r1 #1)', async () => {
+    const result = await runRouted(['mission', 'close-deleted', '--workspace', 'ws-gone', '--list'], () => ({
+      body: {
+        workspaceId: 'ws-gone', name: 'Invented Gone', deleteRecord: { id: 'ws-gone', name: 'Invented Gone', deletedAt: T0, recordedBy: 'delete' },
+        items: [
+          { itemId: 'item-q', title: 'Invented open question', state: 'cancelled', answerId: null, receipt: null, closedByDelete: { closedAs: 'workspace-deleted', at: T0 } },
+          { itemId: 'item-a', title: 'Invented answer', state: 'cancelled', answerId: 'ans-a', receipt: { state: 'closed', receivedAt: null }, closedByDelete: { closedAs: 'workspace-deleted', at: T0 } },
+          { itemId: 'item-r', title: 'Invented recorded', state: 'cancelled', answerId: 'ans-r', receipt: { state: 'closed', receivedAt: T0 }, closedByDelete: { closedAs: 'record', at: T0 + 60_000 } },
+        ],
+      },
+    }));
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe([
+      'workspace ws-gone (Invented Gone): deleted 2026-12-04 09:00 AEDT; 0 item(s) not closed, 3 closed by the delete or a record',
+      '  item-q  [closed by the delete 2026-12-04 09:00 AEDT]  answer — (no answer)  Invented open question',
+      '  item-a  [closed by the delete 2026-12-04 09:00 AEDT]  answer ans-a (received never)  Invented answer',
+      '  item-r  [closed with a record 2026-12-04 09:01 AEDT]  answer ans-r (received 2026-12-04 09:00 AEDT)  Invented recorded',
+      '',
+    ].join('\n'));
+  });
+
+  it('--list against a server with no closedByDelete reads every item as open', async () => {
+    const result = await runRouted(['mission', 'close-deleted', '--workspace', 'ws-gone', '--list'], () => ({
+      body: { workspaceId: 'ws-gone', name: '', deleteRecord: null, items: [{ itemId: 'item-a', title: 'Invented', state: 'open', answerId: null, receipt: null }] },
+    }));
+    expect(result.stdout).toContain('1 item(s) not closed, 0 closed by the delete or a record');
+    expect(result.stdout).toContain('close them: purplemux mission close-deleted');
   });
 
   it('--record posts the record and the named items, and prints what closed', async () => {

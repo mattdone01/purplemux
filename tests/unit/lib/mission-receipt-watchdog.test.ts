@@ -12,9 +12,10 @@ vi.mock('@/lib/logger', () => {
 import type { TAlertDraft } from '@/lib/alert-policy';
 import type { IEnqueueRequest } from '@/lib/inbox-store';
 import { MissionControlStore, type IMissionCallerTab } from '@/lib/mission-control-store';
+import { closeAtDelete } from '@/lib/mission-deleted-workspaces';
 import {
-  ALARM_AFTER_MS, MissionReceiptWatchdog, RETYPE_AFTER_MS, isReceiptNotice, phoneFallbackText, planSteps,
-  type IReceiptWatchdogDeps,
+  ALARM_AFTER_MS, MissionReceiptWatchdog, REPEAT_EVERY_MS, RETYPE_AFTER_MS, isReceiptNotice, phoneFallbackText, planSteps,
+  repeatWindow, type IReceiptWatchdogDeps,
 } from '@/lib/mission-receipt-watchdog';
 import type { IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TRoleResolution } from '@/lib/role-holders';
@@ -75,6 +76,23 @@ const seedAnswer = (itemId: string, workspaceId = 'ws-a', title = `Invented ques
   const open: TMissionProducerEvent = { ...envelope(workspaceId, `ev-open-${itemId}`, 0), type: 'attention.opened', payload: { itemId, ...question(title), humanReview } };
   store.applyEvents([open], new Map([[open.eventId, reviewAuthority]]));
   return store.submitAnswer(itemId, { submissionId: `sub-${itemId}`, expectedRevision: 1, optionIds: ['yes'], text: 'pay 4,200.00 to the invented payee', actionCompleted: false }, 'user').answer.id;
+};
+
+/** An open owner question with no answer (revision 1); `candidate` sets its state straight in the file. */
+const seedOpen = (itemId: string, workspaceId: string, candidate = false): void => {
+  if (!started.has(workspaceId)) {
+    const start: TMissionProducerEvent = { ...envelope(workspaceId, `ev-start-${workspaceId}`, 0, 0), type: 'run.started', payload: { objective: 'Ship', tabId: binding.tabId } };
+    store.applyEvents([start], new Map([[start.eventId, identity]]));
+    started.add(workspaceId);
+  }
+  const open: TMissionProducerEvent = { ...envelope(workspaceId, `ev-open-${itemId}`, 0), type: 'attention.opened', payload: { itemId, ...question(`Invented open ${itemId}`), humanReview } };
+  store.applyEvents([open], new Map([[open.eventId, reviewAuthority]]));
+  if (!candidate) return;
+  store.close();
+  const raw = new Database(file);
+  raw.prepare(`UPDATE attention_items SET state = 'candidate' WHERE id = ?`).run(itemId);
+  raw.close();
+  store = new MissionControlStore(file);
 };
 
 const act = (workspaceId: string, ...events: TMissionProducerEvent[]) => store.applyEvents(events, new Map(events.map((event) =>
@@ -348,7 +366,11 @@ describe('§4: no lost answer', () => {
     expect(second.pushes).toEqual([]);
     // Its alarm comes at the next pass, 3 min after the reminder at the earliest (design §3).
     await passAt(second, T0 + 15 * MIN + 3 * MIN);
-    expect(second.pushes.map((push) => push.itemId)).toEqual(['item-b', 'item-b']);
+    // item-b's alarm takes the window's push, which counts every answer not picked up: item-a's too (R2b r1 #4).
+    expect(second.pushes.map((push) => [push.kind, push.body])).toEqual([
+      ['mission-unreceived', '2 of your answers have not been picked up; oldest "Invented question item-a"'],
+      ['attention-opened', 'your answer on Invented question item-a has not been picked up'],
+    ]);
     await passAt(second, T0 + 19 * MIN);
     expect(second.pushes).toHaveLength(2);
     expect(steps().filter((row) => row.key === `a:${a}:retype`)).toHaveLength(1);
@@ -380,6 +402,61 @@ describe('no storm (design §3)', () => {
   });
 });
 
+describe('no storm per receiver and per owner (R2b r1 #4)', () => {
+  it('6 answers with 6 alarm times: one repeat line per receiver and one owner push per 30-min window, naming the count', async () => {
+    const h = harness();
+    await boot(h);
+    for (let i = 0; i < 6; i += 1) {
+      vi.setSystemTime(T0 + i * 4 * MIN);
+      seedAnswer(`item-${i}`, 'ws-a', `Invented ${i}`);
+    }
+    const linesAt: number[] = [];
+    const pushesAt: number[] = [];
+    for (let at = T0 + MIN; at <= T0 + 150 * MIN; at += MIN) {
+      const [lines, pushes] = [h.lines.length, h.pushes.length];
+      await passAt(h, at);
+      for (const line of h.lines.slice(lines)) if (line.dedupeKey === 'mission:reminder:tab-orch') linesAt.push(at);
+      for (const push of h.pushes.slice(pushes)) if (push.kind === 'mission-unreceived') pushesAt.push(at);
+    }
+    const perWindow = (times: number[]) => times.reduce((map, at) => map.set(repeatWindow(at), (map.get(repeatWindow(at)) ?? 0) + 1), new Map<number, number>());
+    // Every 30-min window gets exactly one owner push; without the window it was one per distinct alarm time.
+    expect([...perWindow(pushesAt).values()]).toEqual([1, 1, 1, 1, 1]);
+    // After the first reminders (the last retype is at 22 min), the receiver gets one repeat line per window.
+    const repeatLines = linesAt.filter((at) => at >= T0 + 30 * MIN);
+    expect([...perWindow(repeatLines).values()]).toEqual([1, 1, 1, 1]);
+    // The push names the count and the oldest.
+    expect(h.pushes.filter((push) => push.kind === 'mission-unreceived').at(-1)?.body).toBe('6 of your answers have not been picked up; oldest "Invented 0"');
+    // Every answer's repeat row is written: typed with the window's line, or counted toward it.
+    const rows = steps();
+    expect(rows.filter((row) => row.key.startsWith('t:tab-orch:repeat:'))).toHaveLength(4);
+    expect(rows.filter((row) => /^a:.+:repeat:/.test(row.key) && row.outcome.startsWith('counted:t:tab-orch:repeat:')).length).toBeGreaterThan(0);
+    expect(rows.filter((row) => row.key.startsWith('o:push:')).map((row) => row.key)).toEqual(
+      [0, 1, 2, 3, 4].map((w) => `o:push:${repeatWindow(T0) + w}`),
+    );
+  });
+
+  it('a second receiver keeps its own repeat window row and gets its own repeat line', async () => {
+    const h = harness();
+    // ws-b's bound tab is gone; its answers go to its orchestrator, tab-b.
+    h.view.live = new Set(['ws-a/tab-orch', 'ws-b/tab-b']);
+    h.view.orchestrators.set('ws-b', 'tab-b');
+    await boot(h);
+    seedAnswer('item-a', 'ws-a');
+    seedAnswer('item-b', 'ws-b');
+    const repeatAt = T0 + ALARM_AFTER_MS + REPEAT_EVERY_MS;
+    for (const at of [T0 + RETYPE_AFTER_MS, T0 + ALARM_AFTER_MS, repeatAt]) await passAt(h, at);
+    expect(steps().filter((row) => row.key.startsWith('t:')).map((row) => row.key))
+      .toEqual([`t:tab-b:repeat:${repeatWindow(repeatAt)}`, `t:tab-orch:repeat:${repeatWindow(repeatAt)}`]);
+    expect(h.lines.filter((line) => line.dedupeKey.startsWith('mission:reminder:')).map((line) => line.targetTabId))
+      .toEqual(['tab-orch', 'tab-b', 'tab-orch', 'tab-b']);
+    // One owner push per window for both: the alarm window and the repeat window.
+    expect(h.pushes.filter((push) => push.kind === 'mission-unreceived').map((push) => push.body)).toEqual([
+      '2 of your answers have not been picked up; oldest "Invented question item-a"',
+      '2 of your answers have not been picked up; oldest "Invented question item-a"',
+    ]);
+  });
+});
+
 describe('first start, off, and the later lines', () => {
   it('first start writes every due step as baseline, acts on none, and tells the Scrum Master the counts once', async () => {
     const h = harness();
@@ -390,6 +467,43 @@ describe('first start, off, and the later lines', () => {
     expect(steps().map((row) => [row.step, row.outcome])).toEqual(expect.arrayContaining([['retype', 'baseline'], ['baseline', 'queued:inbox-1']]));
     await passAt(h, T0 + 11 * MIN);
     expect([h.lines.length, h.pushes.length]).toEqual([1, 0]);
+  });
+
+  it('first start writes the alarm of an answer past 5 min as baseline: no push at the first pass, the repeat 30 min later (R2b r1 #5)', async () => {
+    const h = harness();
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + 10 * MIN);
+    expect(steps().find((row) => row.key === `a:${answerId}:alarm`)?.outcome).toBe('baseline');
+    await passAt(h, T0 + 10 * MIN + 15_000);
+    await passAt(h, T0 + 39 * MIN);
+    expect(h.pushes).toEqual([]);
+    await passAt(h, T0 + 40 * MIN);
+    expect(h.pushes.map((push) => push.kind)).toEqual(['mission-unreceived', 'attention-opened']);
+  });
+
+  it('first start skips the alarm baseline of an answer under 5 min old: its alarm comes on its clock', async () => {
+    const h = harness();
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + 4 * MIN);
+    expect(steps().find((row) => row.key === `a:${answerId}:alarm`)).toBeUndefined();
+    await passAt(h, T0 + 7 * MIN);
+    expect(h.pushes.map((push) => push.kind)).toEqual(['mission-unreceived', 'attention-opened']);
+  });
+
+  it('first start keys on its own row: a delete line written while off does not skip the baseline (R2b r1 #6)', async () => {
+    const h = harness();
+    h.switches.enabled = false;
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0);
+    expect(store.beginReceiptStep({ key: 'w:ws-gone:deleted', answerId: null, workspaceId: 'ws-gone', step: 'deleted', targetTabId: null, at: T0 })).toBe(true);
+    store.finishReceiptStep('w:ws-gone:deleted', 'queued:inbox-earlier');
+    h.switches.enabled = true;
+    await passAt(h, T0 + 10 * MIN);
+    expect(h.pushes).toEqual([]);
+    expect(steps().find((row) => row.key === `a:${answerId}:retype`)?.outcome).toBe('baseline');
+    expect(h.lines).toEqual([expect.objectContaining({ fields: expect.objectContaining({ event: 'baseline', notReceived: 1 }) })]);
+    await passAt(h, T0 + 11 * MIN);
+    expect(h.lines).toHaveLength(1);
   });
 
   it('first start with nothing due types nothing and still records the baseline', async () => {
@@ -508,6 +622,103 @@ describe('§8: deleted workspaces', () => {
     await passAt(h, T0 + MIN);
     expect(store.attentionItem('gone-1')?.state).toBe('answered');
     expect(h.lines.map((line) => line.dedupeKey)).toEqual(['mission:orphaned:ws-gone']);
+  });
+});
+
+describe('§8.2: the delete line waits for an owner-chat holder (R2b r1 #1)', () => {
+  const deleteDeps = (h: IHarness) => ({ store: () => store, now: () => Date.now(), role: h.deps.role, enqueue: h.deps.enqueue });
+
+  it('a delete with owner-chat unheld waits; the watchdog types the line once the role is held, with what the delete closed', async () => {
+    const h = harness();
+    h.roles.set('owner-chat', unheld('owner-chat'));
+    await boot(h);
+    const answerId = seedAnswer('gone-1', 'ws-gone');
+    seedOpen('gone-q', 'ws-gone');
+    seedOpen('gone-c', 'ws-gone', true);
+    vi.setSystemTime(T0 + MIN);
+    const close = await closeAtDelete(deleteDeps(h), { workspaceId: 'ws-gone', name: 'Invented Gone', deletedAt: T0 + MIN, actor: 'the owner' });
+    // The candidate is closed and counted as an open question, as R3's dialog counts it (#7, #8).
+    expect(close).toMatchObject({ openQuestions: 2, answersNoReceipt: 1 });
+    expect([...(close?.closedItemIds ?? [])].sort()).toEqual(['gone-1', 'gone-c', 'gone-q']);
+    expect(store.attentionItem('gone-c')?.state).toBe('cancelled');
+    expect(steps().find((row) => row.key === 'w:ws-gone:deleted')?.outcome).toBe('skipped:owner-chat-unheld');
+    h.view.listed = new Set(['ws-a']);
+    await passAt(h, T0 + 2 * MIN);
+    expect(h.lines).toEqual([]);
+    h.roles.set('owner-chat', held('owner-chat', 'ws-oc', 'tab-oc'));
+    await passAt(h, T0 + 3 * MIN);
+    expect(h.lines).toEqual([expect.objectContaining({
+      targetWorkspaceId: 'ws-oc', targetTabId: 'tab-oc', dedupeKey: 'mission:ws-deleted:ws-gone',
+      fields: { event: 'workspace-deleted', recordId: answerId, workspaceId: 'ws-gone', openQuestions: 2, answersNoReceipt: 1 },
+    })]);
+    expect(steps().find((row) => row.key === 'w:ws-gone:deleted')?.outcome).toBe('queued:inbox-1');
+    await passAt(h, T0 + 4 * MIN);
+    expect(h.lines).toHaveLength(1);
+  });
+
+  it('a delete line that went out is never typed again, and one that closed nothing lost writes no step', async () => {
+    const h = harness();
+    await boot(h);
+    seedAnswer('gone-1', 'ws-gone');
+    await closeAtDelete(deleteDeps(h), { workspaceId: 'ws-gone', name: 'Invented Gone', deletedAt: T0, actor: 'the owner' });
+    expect(h.lines.map((line) => line.dedupeKey)).toEqual(['mission:ws-deleted:ws-gone']);
+    h.view.listed = new Set(['ws-a']);
+    await passAt(h, T0 + MIN);
+    expect(h.lines).toHaveLength(1);
+    const answerId = seedAnswer('done-1', 'ws-done');
+    act('ws-done', ack(answerId, 'ev-done-ack', 'ws-done'));
+    await closeAtDelete(deleteDeps(h), { workspaceId: 'ws-done', name: 'Invented Done', deletedAt: T0, actor: 'the owner' });
+    expect(steps().find((row) => row.key === 'w:ws-done:deleted')).toBeUndefined();
+  });
+});
+
+describe('the paste-time check reads the target tab (R2b r1 #7)', () => {
+  const notice = (dedupeKey: string, targetTabId: string, targetWorkspaceId = 'ws-a') => ({ dedupeKey, targetTabId, targetWorkspaceId } as IInboxItem);
+
+  it('a reminder passes for the receiver tab and is refused for another tab of the workspace, and once received', async () => {
+    const h = harness();
+    const answerId = seedAnswer('item-a');
+    expect(await h.watchdog.preflight(notice('mission:reminder:tab-orch', 'tab-orch'))).toEqual({ ok: true });
+    expect(await h.watchdog.preflight(notice('mission:reminder:tab-other', 'tab-other'))).toEqual({ ok: false, reason: 'mission-answers-received' });
+    act('ws-a', ack(answerId, 'ev-ack'));
+    expect(await h.watchdog.preflight(notice('mission:reminder:tab-orch', 'tab-orch'))).toEqual({ ok: false, reason: 'mission-answers-received' });
+  });
+
+  it('with the bound tab gone the reminder follows the orchestrator it went to', async () => {
+    const h = harness();
+    seedAnswer('item-a');
+    h.view.live = new Set(['ws-a/tab-new']);
+    h.view.orchestrators.set('ws-a', 'tab-new');
+    expect(await h.watchdog.preflight(notice('mission:reminder:tab-new', 'tab-new'))).toEqual({ ok: true });
+    expect(await h.watchdog.preflight(notice('mission:reminder:tab-orch', 'tab-orch'))).toEqual({ ok: false, reason: 'mission-answers-received' });
+  });
+
+  it('a receipt-due line passes for the tab that read, is refused for another, and once acknowledged', async () => {
+    const h = harness();
+    const answerId = seedAnswer('item-a');
+    store.pendingAnswers('ws-a', { reader: { tabId: 'tab-orch', identity: 'launch', tabName: 'Orchestrator', receiverRunIds: new Set(['run-ws-a']) }, now: T0 });
+    expect(await h.watchdog.preflight(notice('mission:receipt-due:tab-orch', 'tab-orch'))).toEqual({ ok: true });
+    expect(await h.watchdog.preflight(notice('mission:receipt-due:tab-other', 'tab-other'))).toEqual({ ok: false, reason: 'mission-receipt-sent' });
+    act('ws-a', ack(answerId, 'ev-ack'));
+    expect(await h.watchdog.preflight(notice('mission:receipt-due:tab-orch', 'tab-orch'))).toEqual({ ok: false, reason: 'mission-receipt-sent' });
+  });
+
+  it('a nudge passes for the receiver tab of an answer over 24 h, is refused for another tab and under 24 h', async () => {
+    const h = harness();
+    const answerId = seedAnswer('item-a');
+    act('ws-a', ack(answerId, 'ev-ack'));
+    vi.setSystemTime(T0 + DAY - 1);
+    expect(await h.watchdog.preflight(notice('mission:nudge:tab-orch', 'tab-orch'))).toEqual({ ok: false, reason: 'mission-answers-done' });
+    vi.setSystemTime(T0 + DAY);
+    expect(await h.watchdog.preflight(notice('mission:nudge:tab-orch', 'tab-orch'))).toEqual({ ok: true });
+    expect(await h.watchdog.preflight(notice('mission:nudge:tab-other', 'tab-other'))).toEqual({ ok: false, reason: 'mission-answers-done' });
+  });
+
+  it('the lines that report a fact pass', async () => {
+    const h = harness();
+    for (const key of ['mission:unreceived:a', 'mission:orphaned:ws-gone', 'mission:ws-deleted:ws-gone', 'mission:baseline:b']) {
+      expect(await h.watchdog.preflight(notice(key, 'tab-sm', 'ws-sm'))).toEqual({ ok: true });
+    }
   });
 });
 

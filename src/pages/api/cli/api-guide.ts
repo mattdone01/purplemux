@@ -2523,8 +2523,10 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   (mission.opener.owner-chat): anyone else 403 forbidden, naming the caller and the holder. A workspace a strict read of
   the store lists is refused 409 workspace-listed (exit 3); a store or a delete record file that cannot be read, 503
   storage-unavailable: an absence after a failed read is not a delete. GET writes nothing: { "workspaceId", "name",
-  "deleteRecord" | null, "items": [{ "itemId", "title", "state", "answerId" | null, "receipt" | null }] }, each open
-  answer "orphaned". POST: record is one line of 1..500 characters. With no G3 delete record it writes one
+  "deleteRecord" | null, "items": [{ "itemId", "title", "state", "answerId" | null, "receipt" | null,
+  "closedByDelete": { "closedAs": "workspace-deleted" | "record", "at" } | null }] }: first the open items (each open
+  answer "orphaned", closedByDelete null), then the items a delete or close-deleted closed (event
+  "system:ws-deleted:<itemId>"), each marked. POST: record is one line of 1..500 characters. With no G3 delete record it writes one
   ("recordedBy": "close-deleted", the name from the last bootstrap view, else "unknown"); then it cancels the open,
   candidate and answered items (only itemIds, when given; with none, the workspace's open runs too), each with the
   resolution "Closed with a record by <the Owner desk | the admin token> (<AEDT time>): <record>", one server event
@@ -2540,7 +2542,9 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   given its outcome after; a key that exists is never acted again, and a "pending" row found at boot becomes
   "uncertain". It types fixed mission lines (server-made fields only):
     2. reminder, to the receiver tab, 2 min after the answer when not received, at once on a compaction, a session
-       restart in the same tab or a rebind of the run, and every 30 min after the alarm. One line per receiver per pass.
+       restart in the same tab or a rebind of the run, and every 30 min after the alarm. One line per receiver per pass,
+       and one repeat line per receiver per 30-minute window (step "t:<tabId>:repeat:<floor(now/30 min)>"); another
+       answer's repeat in that window is "counted:<that step>".
        It is typed into a busy Claude tab (the message gate: never into a prompt, a compaction, a halted tab or a
        composer that holds text); a Codex or Grok tab waits for its notice gate.
     3. to the Scrum Master (the role, never a workspace name), once, at the 5-minute alarm; one per workspace per pass.
@@ -2549,11 +2553,15 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
     5. receipt due, to the tab that read an answer and sent no ack 5 min later.
     orphaned, to the owner-chat holder, once per deleted workspace with open owner answers and no G3 delete record; it
        waits ("skipped:owner-chat-unheld") while nobody holds the role. The watchdog never closes that backlog.
-    workspace-deleted, to the owner-chat holder, once, when a delete closed an open question or an answer with no
-       receipt. A workspace with a delete record written by the delete whose close failed is closed by the watchdog.
-    baseline, to the Scrum Master, at the first start (an empty step table): every step already due is written
-       "baseline" and not acted; the line gives the counts and is skipped when both are 0.
-  At the 5-minute alarm, and with each 30-minute repeat, one push per pass: kind "mission-unreceived" (FCM high
+    workspace-deleted, to the owner-chat holder, once, when a delete closed an open or candidate question or an
+       answer with no receipt; it waits ("skipped:owner-chat-unheld") while nobody holds the role, and the watchdog
+       types it once the role is held, with the counts of what the delete closed. A workspace with a delete record
+       written by the delete whose close failed is closed by the watchdog.
+    baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
+       step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
+       line gives the counts and is skipped when both are 0.
+  At the 5-minute alarm, and with each 30-minute repeat, one owner push per 30-minute window (step
+  "o:push:<floor(now/30 min)>"; an alarm in a window already pushed is "counted:<that step>"): kind "mission-unreceived" (FCM high
   priority, itemId set), title "Mission Control: answer not picked up", body 'Your answer on "<title>" (<HH:MM AEDT>)
   has not been picked up after <m> min.', or '<n> of your answers have not been picked up; oldest "<title>"'. With
   the phone fallback on, the same alarm also sends kind "attention-opened" (itemId set) with the body exactly
@@ -2566,10 +2574,15 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
   "tabId", "name" }, "source", "closes": [{ "row", "itemId", "workspaceId", "answerId", "record" }] }. A row closes its
   item (cancelled, revision + 1, one server event "system:close-file:<id>:<itemId>", the delivery marked
   "closed-with-record:<id>", a closed mark "record", no change row) only when the item is answered, in that workspace,
-  with that current answer; otherwise it is skipped and logged with what it measured. A file that does not parse is
-  refused whole. Applying a file again changes nothing.
-  A workspace delete closes that workspace's open, candidate and answered items and its open runs in the same request
-  ("Workspace <name> deleted <AEDT> by the owner"); a close that fails is logged and finished by the watchdog.
+  with that current answer, and only when a strict read of the workspace store does not list that workspace; a row of a
+  listed workspace is skipped, and an unreadable store skips every row. A skipped row is logged with what it measured.
+  A file that does not parse is refused whole. Applying a file again changes nothing.
+  DELETE /api/workspace/<id> (the web's human route) takes an optional JSON body { "closeMissionWork": true | false }
+  (IWorkspaceDeleteRequest); any other value is refused 400 invalid-body and nothing is deleted. Only the delete
+  dialog sends closeMissionWork: true, the owner's confirmation: that delete closes the workspace's open, candidate and
+  answered items and its open runs ("Workspace <name> deleted <AEDT> by the owner"); a close that fails is logged and
+  finished by the watchdog. Any other delete (no body: the web's auto-delete of an empty workspace) closes nothing:
+  its answers read "orphaned", the owner-chat holder gets the orphaned line, and close-deleted closes them.
 
 ## Mission Control answers thread and attachments (ADR-0051)
 

@@ -517,7 +517,12 @@ export const createWorkspace = async (
     return workspace;
   });
 
-export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
+export interface IDeleteWorkspaceOptions {
+  /** The dialog's explicit confirmation (R2b r1, finding 2): only then does the delete close Mission Control work. */
+  closeMissionWork?: boolean;
+}
+
+export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorkspaceOptions = {}): Promise<boolean> =>
   withOrchestrationMappingWrite(workspaceId, async () => {
     // Remote tabs first, outside the store lock (ADR-0022, review r1 B3): a host that does not
     // answer refuses the delete before any tab is reaped or any file changes.
@@ -593,10 +598,12 @@ export const deleteWorkspace = async (workspaceId: string): Promise<boolean> =>
     log.info(`Deleted: ${workspaceId} (${ws.name})`);
     return true;
     });
-    // mc-receipts §8.2: after the store write and outside its lock, the delete closes the workspace's Mission Control
-    // items and runs. It never throws: a close that fails is finished by the receipt watchdog from the record above.
+    // mc-receipts §8.2: after the store write and outside its lock, a delete the owner confirmed in the dialog closes
+    // the workspace's Mission Control items and runs. It never throws: a close that fails is finished by the receipt
+    // watchdog from the record above. Any other delete (the web's auto-delete of an empty workspace, a script) closes
+    // nothing (R2b r1, finding 2): its items read orphaned, and the owner-chat holder closes them with close-deleted.
     const done = recorded as { name: string; deletedAt: number } | null;
-    if (deleted && done) {
+    if (deleted && done && options.closeMissionWork === true) {
       const { closeAtDelete, defaultDeleteCloseDeps } = await import('@/lib/mission-deleted-workspaces');
       await defaultDeleteCloseDeps()
         .then((deps) => closeAtDelete(deps, { workspaceId, name: done.name, deletedAt: done.deletedAt, actor: 'the owner' }))

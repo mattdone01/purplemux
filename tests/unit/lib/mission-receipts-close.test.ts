@@ -28,6 +28,8 @@ const T0 = Date.UTC(2026, 11, 3, 22, 0, 0);
 const MIN = 60_000;
 const DAY = 86_400_000;
 const PINNED_ITEM = 'prod-standing-yes-7d-1204';
+/** A strict read that lists none of the rows' workspaces: the close file has authority (R2b r1 #3). */
+const NONE_LISTED: ReadonlySet<string> = new Set(['ws-oc']);
 
 const binding: IMissionBinding = { tabId: 'tab-orch', providerId: 'claude', sessionId: 'session-1', generation: 1, runtimeGeneration: 'launch-1' };
 const identity = { tabId: binding.tabId, providerId: binding.providerId, sessionId: binding.sessionId, runtimeGeneration: binding.runtimeGeneration };
@@ -122,7 +124,7 @@ const closeFile = (closes: IMissionCloseFile['closes'], id = 'invented-close-1')
 describe('the close file (design §8.1)', () => {
   it('closes an answered item with its record: cancelled, revision + 1, one server event, the delivery held, a closed mark, no change row', () => {
     const answerId = seedAnswer('item-a');
-    const out = store.applyCloseRow(closeFile([]), { row: 1, itemId: 'item-a', workspaceId: 'ws-a', answerId, record: 'Invented record: the tab closed' }, T0 + MIN);
+    const out = store.applyCloseRow(closeFile([]), { row: 1, itemId: 'item-a', workspaceId: 'ws-a', answerId, record: 'Invented record: the tab closed' }, T0 + MIN, NONE_LISTED);
     expect(out).toEqual({ row: 1, itemId: 'item-a', outcome: 'closed', detail: null });
     expect(store.attentionItem('item-a')).toMatchObject({
       state: 'cancelled', revision: 3, resolution: 'Closed with a record by the Owner desk (Fri 4 Dec 09:01 AEDT): Invented record: the tab closed',
@@ -144,26 +146,26 @@ describe('the close file (design §8.1)', () => {
     const b = seedAnswer('item-b');
     openItem('item-open');
     const row = { row: 1, itemId: 'item-a', workspaceId: 'ws-a', answerId: a, record: 'Invented record' };
-    expect(store.applyCloseRow(closeFile([]), row, T0).outcome).toBe('closed');
+    expect(store.applyCloseRow(closeFile([]), row, T0, NONE_LISTED).outcome).toBe('closed');
     const after = raw('SELECT revision, updated_at FROM attention_items WHERE id = ?', 'item-a');
     store.close();
     store = new MissionControlStore(file);
-    expect(store.applyCloseRow(closeFile([]), row, T0 + DAY)).toMatchObject({ outcome: 'already-closed', detail: 'event system:close-file:invented-close-1:item-a exists' });
+    expect(store.applyCloseRow(closeFile([]), row, T0 + DAY, NONE_LISTED)).toMatchObject({ outcome: 'already-closed', detail: 'event system:close-file:invented-close-1:item-a exists' });
     expect(raw('SELECT revision, updated_at FROM attention_items WHERE id = ?', 'item-a')).toEqual(after);
-    expect(store.applyCloseRow(closeFile([], 'invented-close-2'), row, T0 + DAY)).toMatchObject({ outcome: 'already-closed', detail: 'item is cancelled' });
-    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-b', answerId: 'ans-other' }, T0))
+    expect(store.applyCloseRow(closeFile([], 'invented-close-2'), row, T0 + DAY, NONE_LISTED)).toMatchObject({ outcome: 'already-closed', detail: 'item is cancelled' });
+    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-b', answerId: 'ans-other' }, T0, NONE_LISTED))
       .toMatchObject({ outcome: 'skipped', detail: `current answer is ${b}; the row names ans-other` });
-    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-b', workspaceId: 'ws-z', answerId: b }, T0))
+    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-b', workspaceId: 'ws-z', answerId: b }, T0, NONE_LISTED))
       .toMatchObject({ outcome: 'skipped', detail: 'item is in ws-a; the row names ws-z' });
-    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-open' }, T0)).toMatchObject({ outcome: 'skipped', detail: 'item is open; expected answered' });
-    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-none' }, T0)).toMatchObject({ outcome: 'skipped', detail: 'item item-none not found; expected an answered item in ws-a' });
+    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-open' }, T0, NONE_LISTED)).toMatchObject({ outcome: 'skipped', detail: 'item is open; expected answered' });
+    expect(store.applyCloseRow(closeFile([]), { ...row, itemId: 'item-none' }, T0, NONE_LISTED)).toMatchObject({ outcome: 'skipped', detail: 'item item-none not found; expected an answered item in ws-a' });
   });
 
   it('a row that names the pinned item with another answer skips; the pinned item is unchanged and user_version stays 4', () => {
     seedPinned();
     const before = pinnedFields();
     expect(before).toMatchObject({ row: { revision: 3, state: 'answered' }, changes: [{ revision: 2 }], version: 4 });
-    expect(store.applyCloseRow(closeFile([]), { row: 7, itemId: PINNED_ITEM, workspaceId: 'ws-a', answerId: 'ans-invented', record: 'r' }, T0).outcome).toBe('skipped');
+    expect(store.applyCloseRow(closeFile([]), { row: 7, itemId: PINNED_ITEM, workspaceId: 'ws-a', answerId: 'ans-invented', record: 'r' }, T0, NONE_LISTED).outcome).toBe('skipped');
     expect(pinnedFields()).toEqual(before);
   });
 
@@ -189,7 +191,7 @@ describe('the close file (design §8.1)', () => {
       'notes.txt': 'not a close file',
     };
     const deps: ICloseFileDeps = {
-      dir: () => '/invented/mission-closes', store: () => store, now: () => T0 + MIN,
+      dir: () => '/invented/mission-closes', store: () => store, now: () => T0 + MIN, listedWorkspaces: async () => [...NONE_LISTED],
       readDir: async () => Object.keys(files), readFile: async (name) => files[path.basename(name)],
     };
     const results = await applyCloseFiles(deps);
@@ -202,6 +204,59 @@ describe('the close file (design §8.1)', () => {
     const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     expect(await applyCloseFiles({ ...deps, readDir: async () => { throw missing; } })).toEqual([]);
     expect(pinnedFields()).toEqual(before);
+  });
+});
+
+describe('the close file\'s authority (R2b r1 #3)', () => {
+  it('a row of a workspace a strict read lists is skipped with what it measured, and writes nothing', () => {
+    const answerId = seedAnswer('item-a');
+    const before = raw('SELECT revision, state, updated_at FROM attention_items WHERE id = ?', 'item-a');
+    const out = store.applyCloseRow(closeFile([]), { row: 3, itemId: 'item-a', workspaceId: 'ws-a', answerId, record: 'Invented' }, T0, new Set(['ws-a']));
+    expect(out).toEqual({ row: 3, itemId: 'item-a', outcome: 'skipped', detail: 'workspace ws-a is listed by a strict read; a close file closes only an unlisted workspace\'s answers' });
+    expect(raw('SELECT revision, state, updated_at FROM attention_items WHERE id = ?', 'item-a')).toEqual(before);
+    expect(raw("SELECT id FROM events WHERE id LIKE 'system:close-file:%'")).toEqual([]);
+    expect(raw("SELECT * FROM mission_answer_marks WHERE kind = 'closed'")).toEqual([]);
+  });
+
+  it('a row for the pinned item in a listed workspace, with its own current answer, is skipped; the pinned item is unchanged', () => {
+    const pinnedAnswer = seedPinned();
+    const before = pinnedFields();
+    const out = store.applyCloseRow(closeFile([]), { row: 9, itemId: PINNED_ITEM, workspaceId: 'ws-a', answerId: pinnedAnswer, record: 'Invented' }, T0, new Set(['ws-a']));
+    expect(out).toMatchObject({ outcome: 'skipped', detail: expect.stringContaining('workspace ws-a is listed by a strict read') });
+    expect(pinnedFields()).toEqual(before);
+    expect(raw('SELECT * FROM mission_answer_marks WHERE answer_id = ? AND kind = ?', pinnedAnswer, 'closed')).toEqual([]);
+  });
+
+  it('an unreadable workspace store refuses every row of every file, and writes nothing', async () => {
+    seedPinned();
+    const before = pinnedFields();
+    const a = seedAnswer('item-a', 'ws-gone');
+    const files: Record<string, string> = {
+      'a.json': JSON.stringify(closeFile([{ row: 1, itemId: 'item-a', workspaceId: 'ws-gone', answerId: a, record: 'Invented a' }], 'invented-a')),
+    };
+    const deps: ICloseFileDeps = {
+      dir: () => '/invented/mission-closes', store: () => store, now: () => T0,
+      listedWorkspaces: async () => { throw new Error('EACCES'); },
+      readDir: async () => Object.keys(files), readFile: async (name) => files[path.basename(name)],
+    };
+    expect((await applyCloseFiles(deps)).flatMap((result) => result.rows)).toEqual([{
+      row: 1, itemId: 'item-a', outcome: 'skipped', detail: 'the workspace store is unreadable; expected a strict read that does not list the row\'s workspace',
+    }]);
+    expect(store.attentionItem('item-a')?.state).toBe('answered');
+    expect(pinnedFields()).toEqual(before);
+    // The same file applies once the store reads and does not list the workspace.
+    expect((await applyCloseFiles({ ...deps, listedWorkspaces: async () => ['ws-a'] })).flatMap((result) => result.rows.map((row) => row.outcome))).toEqual(['closed']);
+  });
+
+  it('a file whose workspace the store lists closes none of its rows', async () => {
+    const a = seedAnswer('item-a');
+    const files = { 'a.json': JSON.stringify(closeFile([{ row: 1, itemId: 'item-a', workspaceId: 'ws-a', answerId: a, record: 'Invented a' }], 'invented-a')) };
+    const results = await applyCloseFiles({
+      dir: () => '/invented/mission-closes', store: () => store, now: () => T0, listedWorkspaces: async () => ['ws-a', 'ws-oc'],
+      readDir: async () => Object.keys(files), readFile: async () => files['a.json'],
+    });
+    expect(results[0].rows.map((row) => row.outcome)).toEqual(['skipped']);
+    expect(store.attentionItem('item-a')?.state).toBe('answered');
   });
 });
 
@@ -329,6 +384,41 @@ describe('mission close-deleted (design §8.2)', () => {
       .toEqual([expect.objectContaining({ itemId: 'gone-ans', answerId, receipt: expect.objectContaining({ state: 'orphaned' }) })]);
     expect(raw('SELECT * FROM mission_answer_marks')).toEqual(before);
     expect(recorded).toEqual([]);
+  });
+
+  it('--list after a delete shows the items the delete closed, each marked, and after --record those it closed (R2b r1 #1)', async () => {
+    openItem('gone-open', 'ws-gone');
+    const answerId = seedAnswer('gone-ans', 'ws-gone');
+    store.closeDeletedWorkspace({ workspaceId: 'ws-gone', name: 'Invented Gone', closedAs: 'workspace-deleted', record: 'r', closer: null, at: T0 + MIN, itemIds: ['gone-open', 'gone-ans'] });
+    seedAnswer('gone-later', 'ws-gone');
+    const list = await answerCloseDeletedList(deps(), OWNER, { workspaceId: 'ws-gone' });
+    type TItem = { itemId: string; state: string; answerId: string | null; receipt: { state: string; receivedAt: number | null } | null; closedByDelete: { closedAs: string; at: number } | null };
+    const items = (list.body as { items: TItem[] }).items;
+    expect(items.map((item) => [item.itemId, item.state, item.closedByDelete])).toEqual([
+      ['gone-later', 'answered', null],
+      ['gone-ans', 'cancelled', { closedAs: 'workspace-deleted', at: T0 + MIN }],
+      ['gone-open', 'cancelled', { closedAs: 'workspace-deleted', at: T0 + MIN }],
+    ]);
+    expect(items.find((item) => item.itemId === 'gone-ans')).toMatchObject({ answerId, receipt: { state: 'closed', receivedAt: null } });
+    expect(items.find((item) => item.itemId === 'gone-open')).toMatchObject({ answerId: null, receipt: null });
+    vi.setSystemTime(T0 + 2 * MIN);
+    await answerCloseDeleted(deps(), OWNER, { workspaceId: 'ws-gone', record: 'Invented: the seat is gone' });
+    const after = (await answerCloseDeletedList(deps(), OWNER, { workspaceId: 'ws-gone' })).body as { items: TItem[] };
+    expect(after.items.find((item) => item.itemId === 'gone-later')?.closedByDelete).toEqual({ closedAs: 'record', at: T0 + 2 * MIN });
+    // A workspace with nothing of its own reads empty.
+    expect(((await answerCloseDeletedList(deps(), OWNER, { workspaceId: 'ws-none' })).body as { items: TItem[] }).items).toEqual([]);
+  });
+
+  it('close-deleted counts a candidate item as an open question and closes it (R2b r1 #7, #8)', async () => {
+    openItem('gone-cand', 'ws-gone');
+    store.close();
+    const db = new Database(file);
+    db.prepare(`UPDATE attention_items SET state = 'candidate' WHERE id = ?`).run('gone-cand');
+    db.close();
+    store = new MissionControlStore(file);
+    const done = await answerCloseDeleted(deps(), OWNER, { workspaceId: 'ws-gone', record: 'Invented' });
+    expect(done.body).toMatchObject({ close: { closedItemIds: ['gone-cand'], openQuestions: 1, answers: 0 } });
+    expect(store.attentionItem('gone-cand')?.state).toBe('cancelled');
   });
 
   it('--record writes the missing G3 record, closes with the record, and is idempotent; the pinned item is unchanged', async () => {

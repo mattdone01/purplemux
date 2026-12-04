@@ -6,7 +6,9 @@ import type { IEnqueueRequest } from '@/lib/inbox-store';
 import type { TMissionUnreceivedReason } from '@/lib/inbox-templates';
 import { createLogger } from '@/lib/logger';
 import type { IMissionWatchAnswer, MissionControlStore } from '@/lib/mission-control-store';
-import { closeLostWork, deleteRecordText, tellOwnerChatOfDelete } from '@/lib/mission-deleted-workspaces';
+import {
+  DELETE_LINE_WAITING, closeLostWork, closeOfDeletedItems, deleteRecordText, tellOwnerChatOfDelete, type IOwnerChatLineDeps,
+} from '@/lib/mission-deleted-workspaces';
 import { aedtDayRange } from '@/lib/mission-receipt-day';
 import type { IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TMissionReceiverEvent } from '@/lib/mission-receiver-events';
@@ -50,12 +52,24 @@ export const RECEIPT_NOTICE_KEYS = {
   baseline: 'mission:baseline:',
 } as const;
 
+/** The first start's own row: its absence, not an empty step table, marks the first start (R2b r1 #6). */
+export const BASELINE_KEY = 'f:baseline';
+
 export const isReceiptNotice = (item: Pick<IInboxItem, 'dedupeKey'>): boolean =>
   Object.values(RECEIPT_NOTICE_KEYS).some((prefix) => item.dedupeKey.startsWith(prefix));
 
 export type TWatchdogStore = Pick<MissionControlStore,
-  | 'watchAnswers' | 'receiptStepCount' | 'receiptStepKeys' | 'beginReceiptStep' | 'finishReceiptStep' | 'retakeReceiptStep'
-  | 'receiptStepOutcome' | 'markPendingReceiptSteps' | 'closeDeletedWorkspace' | 'workspacesWithOpenWork'>;
+  | 'watchAnswers' | 'receiptStepKeys' | 'beginReceiptStep' | 'finishReceiptStep' | 'retakeReceiptStep'
+  | 'receiptStepOutcome' | 'markPendingReceiptSteps' | 'closeDeletedWorkspace' | 'workspacesWithOpenWork' | 'waitingWorkspaceSteps'
+  | 'deletedWorkspaceItems'>;
+
+/** The 30-minute window of `now`: a receiver gets one repeat line, and the owner one push, per window (R2b r1 #4). */
+export const repeatWindow = (now: number): number => Math.floor(now / REPEAT_EVERY_MS);
+
+/** An owner answer not picked up past its alarm time: what the owner's push counts. */
+const unreceivedPastAlarm = (answer: IMissionWatchAnswer, now: number): boolean =>
+  answer.owner && answer.receipt.receivedAt === null && answer.receipt.state !== 'orphaned' && answer.receipt.closedAs === null
+  && now >= answer.receipt.answeredAt + ALARM_AFTER_MS;
 
 export interface IReceiptWatchdogDeps {
   now: () => number;
@@ -220,7 +234,9 @@ export class MissionReceiptWatchdog {
     if (!this.booted) {
       const uncertain = store.markPendingReceiptSteps();
       if (uncertain) log.warn({ uncertain }, 'receipt steps left pending by the last process are now uncertain; none is acted again');
-      firstStart = store.receiptStepCount() === 0;
+      // The first start is the absence of its own row, never an empty table: a delete line written while the watchdog
+      // was off must not skip the baseline (R2b r1 #6).
+      firstStart = store.receiptStepOutcome(BASELINE_KEY) === null;
       this.booted = true;
     }
     const now = this.deps.now();
@@ -232,6 +248,7 @@ export class MissionReceiptWatchdog {
     if (firstStart) await this.baseline(store, planned, answers, now);
     else await this.act(store, planned, answers, switches, now);
     await this.deletedWorkspaces(store, view, answers, now);
+    await this.retellDeletes(store, now);
   }
 
   private begin(store: TWatchdogStore, step: IPlannedStep, targetTabId: string | null, now: number, outcome?: string): boolean {
@@ -246,13 +263,19 @@ export class MissionReceiptWatchdog {
    */
   private async baseline(store: TWatchdogStore, planned: readonly IPlannedStep[], answers: readonly IMissionWatchAnswer[], now: number): Promise<void> {
     for (const step of planned) this.begin(store, step, step.answer.receipt.receiver.tabId, now, 'baseline');
+    // The alarm is due 5 min after the answer: one already past is baseline too, so the first pass after the first
+    // start does not push for it (R2b r1 #5). Its 30-minute repeats run from this row.
+    for (const answer of answers) {
+      if (!unreceivedPastAlarm(answer, now) || planned.some((step) => step.key === `a:${answer.answerId}:alarm`)) continue;
+      this.begin(store, { key: `a:${answer.answerId}:alarm`, step: 'alarm', kind: 'alarm', answer }, answer.receipt.receiver.tabId, now, 'baseline');
+    }
     const owners = answers.filter((answer) => answer.owner);
     const notReceived = owners.filter((answer) => answer.receipt.state === 'late' || answer.receipt.state === 'no-receiver').length;
     const overdue = owners.filter((answer) => answer.receipt.state === 'overdue' || answer.receipt.state === 'pin-ended').length;
     const recordId = `baseline-${createHash('sha256').update(`baseline:${now}`).digest('hex').slice(0, 32)}`;
     const sm = await this.deps.role('scrum-master');
     const target = sm.status === 'held' && sm.holder.live !== false ? sm.holder : null;
-    const key = 'f:baseline';
+    const key = BASELINE_KEY;
     store.beginReceiptStep({ key, answerId: null, workspaceId: target?.workspaceId ?? '-', step: 'baseline', targetTabId: target?.tabId ?? null, at: now });
     log.info({ steps: planned.length, notReceived, overdue }, 'receipt watchdog first start: due steps written as baseline');
     if (notReceived + overdue === 0) return store.finishReceiptStep(key, 'skipped:nothing-due');
@@ -281,15 +304,17 @@ export class MissionReceiptWatchdog {
     now: number,
   ): Promise<void> {
     const reminded = await this.reminders(store, planned.filter((step) => step.kind === 'reminder' || step.kind === 'repeat'), answers, now);
-    // A repeat's step row is its reminder line; it is pushed again only when this pass took that row.
-    await this.alarms(store, planned.filter((step) => step.kind === 'alarm'), planned.filter((step) => step.kind === 'repeat' && reminded.has(step.key)), switches, now);
+    // A repeat counts toward the owner's push only when this pass took its row.
+    await this.alarms(store, planned.filter((step) => step.kind === 'alarm'), planned.filter((step) => step.kind === 'repeat' && reminded.has(step.key)), answers, switches, now);
     await this.receiptsDue(store, planned.filter((step) => step.kind === 'receipt-due'), now);
     await this.nudges(store, planned.filter((step) => step.kind === 'unresolved'), answers, now);
   }
 
   /**
    * Line 2: every reminder due for one receiver in one pass shares one line (`mission:reminder:<tabId>`). With no live
-   * receiver the step is `skipped:no-live-receiver`. Answers the keys this pass took.
+   * receiver the step is `skipped:no-live-receiver`. A 30-minute repeat types a line only when it takes the receiver's
+   * window row `t:<tabId>:repeat:<window>`, so a receiver gets one repeat line per 30 min however many answers repeat
+   * (R2b r1 #4); a repeat in a window already typed is `counted:<that row>`. Answers the keys this pass took.
    */
   private async reminders(store: TWatchdogStore, steps: readonly IPlannedStep[], answers: readonly IMissionWatchAnswer[], now: number): Promise<Set<string>> {
     const took = new Set<string>();
@@ -312,6 +337,13 @@ export class MissionReceiptWatchdog {
       const taken = group.filter((step) => this.begin(store, step, tabId, now));
       for (const step of taken) took.add(step.key);
       if (taken.length === 0) continue;
+      const repeats = taken.filter((step) => step.step.startsWith('repeat:'));
+      const firsts = taken.filter((step) => !step.step.startsWith('repeat:'));
+      const windowKey = `t:${tabId}:repeat:${repeatWindow(now)}`;
+      const repeatLine = repeats.length > 0
+        && store.beginReceiptStep({ key: windowKey, answerId: null, workspaceId, step: 'repeat', targetTabId: tabId, at: now });
+      if (repeats.length > 0 && !repeatLine) for (const step of repeats) store.finishReceiptStep(step.key, `counted:${windowKey}`);
+      if (firsts.length === 0 && !repeatLine) continue;
       const waiting = answers.filter((answer) => answer.workspaceId === workspaceId && answer.receipt.receiver.tabId === tabId
         && answer.receipt.receivedAt === null && answer.receipt.state !== 'orphaned');
       const oldest = waiting[0] ?? taken[0].answer;
@@ -319,36 +351,47 @@ export class MissionReceiptWatchdog {
         kind: 'mission', targetWorkspaceId: workspaceId, targetTabId: tabId, dedupeKey: `${RECEIPT_NOTICE_KEYS.reminder}${tabId}`,
         fields: { event: 'reminder', answerId: oldest.answerId, workspaceId, count: Math.max(1, waiting.length), oldestAt: oldest.receipt.answeredAt },
       });
-      for (const step of taken) store.finishReceiptStep(step.key, outcome);
+      for (const step of [...firsts, ...(repeatLine ? repeats : [])]) store.finishReceiptStep(step.key, outcome);
+      if (repeatLine) store.finishReceiptStep(windowKey, outcome);
     }
     return took;
   }
 
   /**
-   * The 5-minute alarm and its 30-minute repeats: one push per pass for every answer due (design §3 "No storm"), plus
-   * the phone fallback when on (R2b additions); and, for a first alarm, line 3 to the Scrum Master, one per workspace.
+   * The 5-minute alarm and its 30-minute repeats: one owner push per 30-minute window (`o:push:<window>`, R2b r1 #4),
+   * naming the count of the owner's answers not picked up past their alarm (design §3 "No storm"), plus the phone
+   * fallback when on (R2b additions). An alarm in a window already pushed is `counted:<that row>`. Line 3 goes for
+   * every first alarm, to the Scrum Master, one per workspace.
    */
   private async alarms(
     store: TWatchdogStore,
     alarms: readonly IPlannedStep[],
     repeats: readonly IPlannedStep[],
+    answers: readonly IMissionWatchAnswer[],
     switches: IWatchdogSwitches,
     now: number,
   ): Promise<void> {
     const taken = alarms.filter((step) => this.begin(store, step, null, now));
-    const pushed = [...taken, ...repeats].map((step) => step.answer)
-      .filter((answer, index, all) => all.findIndex((other) => other.answerId === answer.answerId) === index)
-      .sort((a, b) => a.receipt.answeredAt - b.receipt.answeredAt);
-    let pushOutcome = `delivered:${now}`;
-    if (pushed.length) {
-      try {
-        await this.pushUnreceived(pushed, switches, now);
-      } catch (err) {
-        pushOutcome = `failed:${errorText(err)}`;
-        log.warn(`mission-unreceived push failed: ${errorText(err)}`);
+    const due = [...taken, ...repeats];
+    if (due.length) {
+      const pushKey = `o:push:${repeatWindow(now)}`;
+      let pushOutcome = `counted:${pushKey}`;
+      if (store.beginReceiptStep({ key: pushKey, answerId: null, workspaceId: '-', step: 'push', targetTabId: null, at: now })) {
+        const waiting = answers.filter((answer) => unreceivedPastAlarm(answer, now));
+        const pushed = (waiting.length ? waiting : due.map((step) => step.answer))
+          .filter((answer, index, all) => all.findIndex((other) => other.answerId === answer.answerId) === index)
+          .sort((a, b) => a.receipt.answeredAt - b.receipt.answeredAt);
+        pushOutcome = `delivered:${now}`;
+        try {
+          await this.pushUnreceived(pushed, switches, now);
+        } catch (err) {
+          pushOutcome = `failed:${errorText(err)}`;
+          log.warn(`mission-unreceived push failed: ${errorText(err)}`);
+        }
+        store.finishReceiptStep(pushKey, pushOutcome);
       }
+      for (const step of taken) store.finishReceiptStep(step.key, pushOutcome);
     }
-    for (const step of taken) store.finishReceiptStep(step.key, pushOutcome);
     await this.tellScrumMaster(taken, now);
   }
 
@@ -475,20 +518,42 @@ export class MissionReceiptWatchdog {
     }
   }
 
+  /**
+   * A delete line that waited for an owner-chat holder (`w:<ws>:deleted` `skipped:owner-chat-unheld`) is typed once
+   * the role is held, as the orphaned step is (R2b r1 #1). Its counts come from what the delete closed.
+   */
+  private async retellDeletes(store: TWatchdogStore, now: number): Promise<void> {
+    const waiting = store.waitingWorkspaceSteps('deleted', DELETE_LINE_WAITING);
+    if (waiting.length === 0) return;
+    const lineDeps = this.ownerChatLineDeps(store);
+    for (const workspaceId of waiting) {
+      try {
+        const close = closeOfDeletedItems(workspaceId, store.deletedWorkspaceItems(workspaceId, now));
+        if (closeLostWork(close)) await tellOwnerChatOfDelete(lineDeps, close, now);
+      } catch (err) {
+        log.warn({ workspaceId }, `the waiting delete line was not typed this pass: ${errorText(err)}`);
+      }
+    }
+  }
+
+  private ownerChatLineDeps(store: TWatchdogStore): IOwnerChatLineDeps {
+    return { store: () => store, role: (role) => this.deps.role(role), enqueue: this.deps.enqueue };
+  }
+
   private async finishClose(store: TWatchdogStore, record: IWorkspaceDeletion, now: number): Promise<void> {
     const close = store.closeDeletedWorkspace({
       workspaceId: record.id, name: record.name, closedAs: 'workspace-deleted',
       record: deleteRecordText(record.name, record.deletedAt, 'the owner'), closer: null, at: now,
     });
     log.info({ workspaceId: record.id, items: close.closedItemIds.length, runs: close.runs }, 'a deleted workspace\'s close finished from its delete record');
-    if (closeLostWork(close)) await tellOwnerChatOfDelete({ store: () => store, role: (role) => this.deps.role(role), enqueue: this.deps.enqueue }, close, now);
+    if (closeLostWork(close)) await tellOwnerChatOfDelete(this.ownerChatLineDeps(store), close, now);
   }
 
   private async tellOrphaned(store: TWatchdogStore, workspaceId: string, answers: readonly IMissionWatchAnswer[], now: number): Promise<void> {
     const orphaned = answers.filter((answer) => answer.owner && answer.workspaceId === workspaceId && answer.receipt.state === 'orphaned');
     if (orphaned.length === 0) return;
     const key = `w:${workspaceId}:orphaned`;
-    const waiting = 'skipped:owner-chat-unheld';
+    const waiting = DELETE_LINE_WAITING;
     const outcome = store.receiptStepOutcome(key);
     const holder = await this.deps.role('owner-chat');
     const target = holder.status === 'held' && holder.holder.live !== false ? holder.holder : null;
@@ -508,25 +573,32 @@ export class MissionReceiptWatchdog {
   }
 
   /**
-   * The paste-time check of a watchdog line (design §3 "Busy included"): a reminder still has an answer not received
-   * in the target's workspace; a receipt-due line still has an answer read and not acknowledged; a nudge still has an
-   * answer not done over 24 h. The other lines (to the Scrum Master and the owner-chat holder) report a fact and pass.
+   * The paste-time check of a watchdog line (design §3 "Busy included"), for the target TAB (R2b r1 #7): a reminder
+   * still has an answer not received whose receiver is that tab; a receipt-due line still has an answer that tab read
+   * and did not acknowledge; a nudge still has an answer not done over 24 h whose receiver is that tab. The other
+   * lines (to the Scrum Master and the owner-chat holder) report a fact and pass.
    */
   async preflight(item: IInboxItem): Promise<TPreflightVerdict> {
     const now = this.deps.now();
-    const inWorkspace = (): IMissionWatchAnswer[] =>
-      this.deps.store().watchAnswers(now, null).filter((answer) => answer.workspaceId === item.targetWorkspaceId);
-    if (item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.reminder)) {
-      return inWorkspace().some((answer) => answer.receipt.receivedAt === null) ? { ok: true } : { ok: false, reason: 'mission-answers-received' };
+    const isReminder = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.reminder);
+    const isReceiptDue = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.receiptDue);
+    const isNudge = item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.nudge);
+    if (!isReminder && !isReceiptDue && !isNudge) return { ok: true };
+    // The receiver of each answer now, as the pass that typed the line read it.
+    const view = await this.deps.receivers();
+    const forTab = this.deps.store().watchAnswers(now, view).filter((answer) => answer.workspaceId === item.targetWorkspaceId);
+    const receivedHere = (answer: IMissionWatchAnswer): boolean => answer.receipt.receiver.tabId === item.targetTabId;
+    if (isReminder) {
+      return forTab.some((answer) => receivedHere(answer) && answer.receipt.receivedAt === null && answer.receipt.state !== 'orphaned')
+        ? { ok: true } : { ok: false, reason: 'mission-answers-received' };
     }
-    if (item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.receiptDue)) {
-      return inWorkspace().some((answer) => answer.owner && answer.receipt.receivedVia === 'read' && answer.receipt.acknowledgedAt === null)
+    if (isReceiptDue) {
+      return forTab.some((answer) => answer.owner && answer.receipt.receivedBy?.tabId === item.targetTabId
+        && answer.receipt.receivedVia === 'read' && answer.receipt.acknowledgedAt === null)
         ? { ok: true } : { ok: false, reason: 'mission-receipt-sent' };
     }
-    if (item.dedupeKey.startsWith(RECEIPT_NOTICE_KEYS.nudge)) {
-      return inWorkspace().some((answer) => answer.owner && answer.receipt.receivedAt !== null && now - answer.receipt.receivedAt >= UNRESOLVED_EVERY_MS)
-        ? { ok: true } : { ok: false, reason: 'mission-answers-done' };
-    }
-    return { ok: true };
+    return forTab.some((answer) => answer.owner && receivedHere(answer) && answer.receipt.receivedAt !== null
+      && now - answer.receipt.receivedAt >= UNRESOLVED_EVERY_MS)
+      ? { ok: true } : { ok: false, reason: 'mission-answers-done' };
   }
 }
