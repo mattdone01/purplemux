@@ -248,6 +248,42 @@ describe('Mission Control runtime discovery', () => {
     });
   });
 
+  // S5d r1 gate: this host's pane list is unknown (the agent side did not answer): a local agent is "cannot tell".
+  describe('this host\'s pane list is unknown', () => {
+    const unknownScan = () => Object.assign(new Map(), { answeredRemoteHosts: new Set<string>(), localUnknown: true });
+
+    it('the paste-time view of a local tab is unknown, never not live; a known list without the pane is not live', async () => {
+      mocks.getAllPanesInfo.mockImplementation(async () => unknownScan());
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'unknown', reason: "this host's pane list is unknown (the agent side did not answer)" });
+      expect(await resolveMissionTargetIdentity('ws-one', 'orch')).toBeNull();
+      mocks.getAllPanesInfo.mockImplementation(async () => Object.assign(new Map(), { answeredRemoteHosts: new Set<string>() }));
+      expect(await observeMissionTarget('ws-one', 'orch')).toEqual({ state: 'not-live' });
+    });
+
+    it('discovery reads the workspace\'s activity and confidence as unknown, never dormant', async () => {
+      mocks.getAllPanesInfo.mockImplementation(async () => unknownScan());
+      const [workspace] = await discoverMissionControlWorkspaces();
+      expect(workspace.activity).toBe('unknown');
+      expect(workspace.evidence.confidence).toBe('unknown');
+    });
+
+    it('discovery reads each local agent\'s liveness as unknown (null), never offline, and binds no orchestrator (#157 r1)', async () => {
+      mocks.getAllPanesInfo.mockImplementation(async () => unknownScan());
+      const [workspace] = await discoverMissionControlWorkspaces();
+      expect(workspace.agents.map((agent) => agent.alive)).toEqual(workspace.agents.map(() => null));
+      expect(workspace.agents.length).toBeGreaterThan(0);
+      expect(workspace.identities).toEqual([]);
+      expect(workspace.reconciliation).toBeNull();
+    });
+
+    it('a known empty list is dormant, as before', async () => {
+      mocks.getAllPanesInfo.mockImplementation(async () => Object.assign(new Map(), { answeredRemoteHosts: new Set<string>() }));
+      const [workspace] = await discoverMissionControlWorkspaces();
+      expect(workspace.activity).toBe('dormant');
+      expect(workspace.evidence.confidence).toBe('confirmed');
+    });
+  });
+
   it('keeps a workspace active for a busy worker when its orchestrator is idle and disabled', async () => {
     const [workspace] = await discoverMissionControlWorkspaces();
 

@@ -8,6 +8,7 @@ import type { ITab, TPanelType } from '@/types/terminal';
 import type { TTurnMarkerName } from '@/lib/turn-end';
 import type { TabEventsTable } from '@/lib/tab-events-store';
 import { memoryLedgerTables } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const workspaceStore = vi.hoisted(() => ({
@@ -171,7 +172,7 @@ describe('stop classification (ADR-0018)', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   const transcripts: Array<[TPanelType, () => Promise<string>]> = [
@@ -1345,7 +1346,7 @@ describe('busy-stuck check for a waiting tab (ADR-0018, L19, L25)', () => {
   });
   afterEach(async () => {
     vi.useRealTimers();
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   const looksStalled = async (entry: ITabStatusEntry, now: number) => {

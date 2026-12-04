@@ -374,9 +374,9 @@ const WorkspaceCard = ({
               className="inline-flex max-w-full items-center gap-1.5 rounded bg-muted px-2 py-1 text-xs"
               title={`${agent.providerId} · ${agent.cliState ?? 'unknown'}`}
             >
-              <Bot className={cn('h-3 w-3 shrink-0', agent.alive ? 'text-ui-teal' : 'text-ui-gray')} />
+              <Bot className={cn('h-3 w-3 shrink-0', agent.alive === true ? 'text-ui-teal' : agent.alive === null ? 'text-ui-amber' : 'text-ui-gray')} />
               <span className="truncate">{agent.name}</span>
-              <span className="text-muted-foreground">{agent.cliState ?? (agent.alive ? 'connected' : 'offline')}</span>
+              <span className="text-muted-foreground">{agent.cliState ?? (agent.alive === true ? 'connected' : agent.alive === null ? 'unknown' : 'offline')}</span>
             </span>
           ))}
         </div>

@@ -300,9 +300,69 @@ export interface IAgentSignalRequest {
   group?: boolean;
 }
 
+/** The fields `proc` reads of one process (S5b2-2b). `env` is the environ, filtered to the names the request gives. */
+export type TAgentProcField = 'state' | 'ppid' | 'pgid' | 'startTime' | 'comm' | 'argv' | 'cwd' | 'children' | 'env';
+
+/** The only environ names `proc` returns: the tab marker, the server's URL and the tmux socket (the reaper and the sweep). */
+export const AGENT_PROC_ENV_NAMES = ['PMUX_TAB_ID', 'PMUX_URL', 'TMUX'] as const;
+
+export type TAgentProcEnvName = (typeof AGENT_PROC_ENV_NAMES)[number];
+
+/**
+ * A closed read of one process (S5b2-2b): its /proc fields as the agent side sees them. In service-user mode the
+ * runner reads them, so the reads see the agents' own processes. Rejects with EINVAL for a request that
+ * `assertAgentProc` refuses, before any read; ENOSYS off Linux.
+ */
+export interface IAgentProcRequest {
+  /** A process id above 1. */
+  pid: number;
+  /** The fields to read: none repeated, at least one. */
+  fields: readonly TAgentProcField[];
+  /** The environ names to keep; given exactly when `fields` holds 'env'. */
+  env?: readonly TAgentProcEnvName[];
+  /** The start time the caller read before: another start time reads as gone (a reused pid). */
+  expectStart?: string;
+}
+
+/**
+ * The fields asked for, each null when it cannot be read. `gone`: the pid names no process, or names another one (its
+ * start time changed during the read, or differs from `expectStart`); every field is then null.
+ */
+export interface IAgentProc {
+  pid: number;
+  gone: boolean;
+  state?: string | null;
+  ppid?: number | null;
+  pgid?: number | null;
+  startTime?: string | null;
+  comm?: string | null;
+  argv?: string[] | null;
+  cwd?: string | null;
+  children?: number[] | null;
+  /** Each asked name with its values in environ order (an empty list: the name is absent). */
+  env?: Partial<Record<TAgentProcEnvName, string[]>> | null;
+}
+
+/** A scan of the side's processes. Absent `env`: every process of the side's own euid. */
+export interface IAgentProcFindRequest {
+  /** Only processes whose environ holds exactly `<name>=<value>`; no value leaves the side. */
+  env?: { name: 'PMUX_TAB_ID'; value: string };
+}
+
+/** One process `procFind` found, with the start time that names it. */
+export interface IAgentProcMatch {
+  pid: number;
+  startTime: string;
+}
+
 export interface IAgentSide {
   /** 'none': nothing is installed, and every call refuses (agent-side/refusing.ts). */
   readonly kind: 'local' | 'runner' | 'none';
+  /**
+   * Whether a call can reach an agent now: always for the local side, never for the refusing side, and for the runner
+   * side only while a runner that sent its hello is connected. A field read, never a call (the health route, S5f).
+   */
+  isLive(): boolean;
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
@@ -310,4 +370,11 @@ export interface IAgentSide {
   signal(request: IAgentSignalRequest): Promise<void>;
   readonly files: IAgentFiles;
   watch(request: IAgentWatchRequest, handlers: IAgentWatchHandlers): IAgentWatch;
+  /** The fields of one process; rejects EINVAL for a request it refuses, ENOSYS off Linux. */
+  proc(request: IAgentProcRequest): Promise<IAgentProc>;
+  /**
+   * The processes owned by the side's own euid (never the side's own pid, never a pid below 2), in ascending pid order.
+   * Rejects E2BIG past AGENT_PROC_FIND_MAX matches.
+   */
+  procFind(request: IAgentProcFindRequest): Promise<IAgentProcMatch[]>;
 }

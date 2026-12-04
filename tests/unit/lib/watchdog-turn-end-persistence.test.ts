@@ -75,7 +75,7 @@ describe('watchdogTurnEnd persists through the real layout file (review r2 nit 4
       const raw = JSON.parse(await fs.readFile(store.resolveLayoutFile(wsId), 'utf-8')) as ILayoutData;
       expect(raw.root.type === 'pane' && raw.root.tabs[0].watchdogTurnEnd?.seq).toBe(7);
     });
-    writer.shutdown();
+    await writer.shutdown();
 
     // Read back with fresh modules, as after a restart.
     const persisted = await readTab();
@@ -124,7 +124,7 @@ describe('watchdogTurnEnd persists through the real layout file (review r2 nit 4
       const raw = JSON.parse(await fs.readFile(store.resolveLayoutFile(wsId), 'utf-8')) as ILayoutData;
       expect(raw.root.type === 'pane' && raw.root.tabs[0].watchdogTurnEnd?.kind).toBe('turn-marker');
     });
-    writer.shutdown();
+    await writer.shutdown();
 
     const persisted = await readTab();
     const { StatusManager: Rebuilt } = await import('@/lib/status-manager');

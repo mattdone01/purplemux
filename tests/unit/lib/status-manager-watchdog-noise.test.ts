@@ -7,6 +7,7 @@ import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import type { IBackgroundJob, TLivenessEvent } from '@/types/liveness';
 import { memoryLedgerTables, memoryTabEvents } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 // Watchdog noise (h-selfimprove item 3; L38, L49, L37):
 //  - L38: a tab closed through the API raises no INACTIVE; a tab whose agent dies unclosed still does.
@@ -132,7 +133,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
-  await fs.rm(state.home, { recursive: true, force: true });
+  await removeTempHome(state.home);
 });
 
 describe('no INACTIVE after tab close (behaviour 3, L38)', () => {
@@ -207,7 +208,7 @@ describe('no INACTIVE after tab close (behaviour 3, L38)', () => {
     emitTabClosing({ workspaceId: 'ws-1', tabId: 'tab-x', sessionName: 's-x', phase: 'closing' });
     emitTabClosing({ workspaceId: 'ws-1', tabId: 'tab-x', sessionName: 's-x', phase: 'aborted' });
     expect(closing.mock.calls).toEqual([['tab-x', 'closing'], ['tab-x', 'aborted']]);
-    getStatusManager().shutdown();
+    await getStatusManager().shutdown();
     delete (globalThis as { __ptStatusManager?: unknown }).__ptStatusManager;
     closing.mockRestore();
   });
@@ -351,7 +352,7 @@ describe('no INACTIVE and no job failure across a restart (ADR-0028)', () => {
     expect(restarted.mock.calls.map(([event]) => [event.restartId, event.phase])).toEqual([['r-x', 'restarting'], ['r-x', 'restarted']]);
     expect(closing).not.toHaveBeenCalled();
     expect(removed).not.toHaveBeenCalled();
-    getStatusManager().shutdown();
+    await getStatusManager().shutdown();
     delete (globalThis as { __ptStatusManager?: unknown }).__ptStatusManager;
     restarted.mockRestore();
     closing.mockRestore();
@@ -425,7 +426,7 @@ describe('the idle nudge survives a server restart (review r1 finding 2)', () =>
     first.manager.updateTabFromHook('tmux-w', 'stop');
     await vi.waitFor(() => expect(state.tabs[0].watchdogTurnEnd?.kind).toBe('ready-for-review'));
     await vi.waitFor(() => expect(state.tabs[0].cliState).toBe('ready-for-review'));
-    first.manager.shutdown();
+    await first.manager.shutdown();
     return { layout, stopAt: state.tabs[0].watchdogTurnEnd!.at };
   };
 
@@ -461,13 +462,13 @@ describe('the idle nudge survives a server restart (review r1 finding 2)', () =>
     await timers(second.manager, stopAt + 30 * MIN);
     expect(second.sent()).toEqual([expect.stringContaining('idle without an end line')]);
     await vi.waitFor(() => expect(state.tabs[0].watchdogTurnEnd?.idleNudgeSentSeq).toBe(state.tabs[0].watchdogTurnEnd?.seq));
-    second.manager.shutdown();
+    await second.manager.shutdown();
 
     // Restart 2: the sent marker came back from disk, so nothing is sent again.
     const third = await rebuild();
     await timers(third.manager, stopAt + 60 * MIN);
     expect(third.sent()).toEqual([]);
-    third.manager.shutdown();
+    await third.manager.shutdown();
   });
 
   it('reports the real time since the stop, not the window, when the first pass after a restart is late (review r2 nit 2)', async () => {
@@ -476,7 +477,7 @@ describe('the idle nudge survives a server restart (review r1 finding 2)', () =>
     await timers(later.manager, stopAt + 3 * 60 * MIN);
     expect(later.sent()).toHaveLength(1);
     expect(later.sent()[0]).toContain('it stopped 180 min ago');
-    later.manager.shutdown();
+    await later.manager.shutdown();
   });
 
   it('drops a persisted stop of ANOTHER agent session on restore: no nudge, and the record is cleared on disk (review r2 nit 2)', async () => {
@@ -491,7 +492,7 @@ describe('the idle nudge survives a server restart (review r1 finding 2)', () =>
     expect(next.sent()).toEqual([]);
     expect(layout.updateTabWatchdogTurnEnd).toHaveBeenLastCalledWith('tmux-w', null);
     expect(state.tabs[0].watchdogTurnEnd).toBeUndefined();
-    next.manager.shutdown();
+    await next.manager.shutdown();
   });
 });
 

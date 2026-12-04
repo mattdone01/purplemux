@@ -56,7 +56,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       throw err;
     }
     const { ok, reap } = closed;
-    return res.status(200).json({ ok, ...(reap ? { reaper: reap.reaper, envMarker: reap.envMarker, killed: reap.killed, survivors: reap.survivors } : {}) });
+    return res.status(200).json({ ok, ...(reap ? { reaper: reap.reaper, envMarker: reap.envMarker, killed: reap.killed, survivors: reap.survivors, unknown: reap.unknown } : {}) });
   }
 
   // The nudge route of a tab: its target (reportsTo) and the markers it forwards (reportOn,
