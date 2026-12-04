@@ -101,6 +101,7 @@ const AGENT_ONLY = [
   'src/lib/uploads-store.ts',
   'src/lib/workspace-prompt-refresh.ts',
   'src/lib/workspace-directory.ts',
+  'src/lib/agent-workspace-files.ts',
 ];
 
 /** Converted in S5b1, and keep a server-side read: they load fs, but none of their fs calls writes. */

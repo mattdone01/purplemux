@@ -4,8 +4,10 @@ import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { Check, Circle } from 'lucide-react';
 import Spinner from '@/components/ui/spinner';
+import ResetFailure from '@/components/reset/reset-failure';
+import { runTmuxReset, type TResetStepStatus } from '@/lib/tmux-reset-client';
 
-type TStepStatus = 'pending' | 'running' | 'done' | 'error';
+type TStepStatus = TResetStepStatus;
 
 interface IStep {
   label: string;
@@ -25,9 +27,6 @@ const StepIcon = ({ status }: { status: TStepStatus }) => {
   }
 };
 
-const SETTLE_DELAY = 800;
-const REDIRECT_DELAY = 600;
-
 const ResetPage = () => {
   const t = useTranslations('reset');
 
@@ -39,6 +38,7 @@ const ResetPage = () => {
 
   const [steps, setSteps] = useState<IStep[]>(initialSteps);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
 
   const updateStep = (index: number, status: TStepStatus) => {
     setSteps((prev) => prev.map((s, i) => (i === index ? { ...s, status } : s)));
@@ -47,35 +47,17 @@ const ResetPage = () => {
   useEffect(() => {
     let cancelled = false;
 
-    const run = async () => {
-      // 1단계: 기존 연결 정리 (페이지 이동으로 WS 자연 해제 대기)
-      updateStep(0, 'running');
-      await new Promise((r) => setTimeout(r, SETTLE_DELAY));
-      if (cancelled) return;
-      updateStep(0, 'done');
-
-      // 2단계: tmux 초기화 API 호출
-      updateStep(1, 'running');
-      try {
-        const res = await fetch('/api/tmux/reset', { method: 'POST' });
-        if (!res.ok) throw new Error(t('apiError'));
-      } catch {
-        if (cancelled) return;
-        updateStep(1, 'error');
+    void runTmuxReset({
+      postReset: () => fetch('/api/tmux/reset', { method: 'POST' }),
+      sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+      navigate: (url) => { window.location.href = url; },
+      isCancelled: () => cancelled,
+      updateStep,
+      fail: (reason) => {
         setErrorMsg(t('resetFailed'));
-        return;
-      }
-      if (cancelled) return;
-      updateStep(1, 'done');
-
-      // 3단계: 완료 → 리다이렉트
-      updateStep(2, 'done');
-      await new Promise((r) => setTimeout(r, REDIRECT_DELAY));
-      if (cancelled) return;
-      window.location.href = '/';
-    };
-
-    run();
+        setErrorDetail(reason);
+      },
+    });
     return () => { cancelled = true; };
   }, [t]);
 
@@ -97,9 +79,7 @@ const ResetPage = () => {
               </div>
             ))}
           </div>
-          {errorMsg && (
-            <p className="text-sm text-negative text-center">{errorMsg}</p>
-          )}
+          {errorMsg && <ResetFailure message={errorMsg} detail={errorDetail} />}
         </div>
       </div>
     </>
