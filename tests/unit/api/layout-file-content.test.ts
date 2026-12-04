@@ -498,6 +498,7 @@ describe('the reasons', () => {
 describe('the blob ids of the diff (later_diff_blob_ids)', () => {
   const ZERO = '0'.repeat(40);
   const verb = (request: IAgentExecRequest) => request.args[2];
+  const BATCH_ARG = '--batch-check=%(objecttype) %(objectsize)';
   const idsOf = (file = 'a.txt') => {
     const [parsed] = parseMultiFileDiff(git('diff', '--full-index', 'HEAD', '--', file).toString());
     if (!parsed?.oldBlob || !parsed.newBlob) throw new Error(`no ids for ${file}`);
@@ -505,13 +506,24 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
   };
   const both = (ids: { oldBlob: string; newBlob: string }) => ({ oldPath: 'a.txt', newPath: 'a.txt', ...ids });
 
-  it('a commit after the diff: the old side is the blob the diff named, never the new HEAD\'s', async () => {
+  // The lead's ruling on #226 (replaces #222 r1 (4)): a symbolic ref's id is read only when it is the blob at the path in
+  // the ref or in the index; a commit after the diff moves both, so the side is changed since the diff and nothing is read.
+  it('a commit after the diff: the old side is changed since the diff, and neither the id nor the new HEAD\'s blob is read', async () => {
     const ids = idsOf();
     git('commit', '-q', '-a', '-m', 'two');
+    const execs = withExec(() => null);
     expect(await call(both(ids))).toEqual({
       status: 200,
-      body: { oldContent: 'old\n', newContent: 'new\n', truncated: false, binary: false, unavailable: NONE },
+      body: { oldContent: '', newContent: '', truncated: false, binary: false, unavailable: { old: { reason: 'changed-since-diff' }, new: null } },
     });
+    expect(execs.some((request) => request.args.includes('blob') || request.args.includes('show') || request.args.includes(BATCH_ARG))).toBe(false);
+  });
+
+  it('HEAD moved and the index still names the id: the id is read', async () => {
+    const ids = idsOf();
+    git('commit', '-q', '-a', '-m', 'two');
+    git('update-index', '--cacheinfo', `100644,${ids.oldBlob},a.txt`);
+    expect((await call({ oldPath: 'a.txt', oldBlob: ids.oldBlob })).body).toMatchObject({ oldContent: 'old\n', unavailable: { old: null } });
   });
 
   it('(5) no ids (an older client, or a diff without --full-index): today\'s read, by the ref and the path', async () => {
@@ -708,18 +720,27 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
   });
 
-  it('(1) a well-formed id git does not have: not in the ref, so Refresh diff', async () => {
-    expect((await call({ oldPath: 'a.txt', oldBlob: 'd'.repeat(40) })).body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+  it('(1) a well-formed id that is not the blob at the path (one git does not have): changed since the diff', async () => {
+    expect((await call({ oldPath: 'a.txt', oldBlob: 'd'.repeat(40) })).body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
   });
 
-  it('(1) an id of something that is not a blob is refused (400), never read', async () => {
+  it('(1) an id of something that is not a blob, at another path: changed since the diff, never read', async () => {
     const commit = git('rev-parse', 'HEAD').toString().trim();
     const tree = git('rev-parse', 'HEAD^{tree}').toString().trim();
     for (const id of [commit, tree]) {
       const execs = withExec(() => null);
-      expect(await call({ oldPath: 'a.txt', oldBlob: id })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
-      expect(execs.some((request) => request.args.includes('blob') || request.args.includes('show'))).toBe(false);
+      expect((await call({ oldPath: 'a.txt', oldBlob: id })).body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
+      expect(execs.some((request) => request.args.includes('blob') || request.args.includes('show') || request.args.includes(BATCH_ARG))).toBe(false);
     }
+  });
+
+  it('(1) an id that is at its path and is not a blob (a submodule entry): refused (400), never read', async () => {
+    const commit = git('rev-parse', 'HEAD').toString().trim();
+    git('update-index', '--add', '--cacheinfo', `160000,${commit},sub`);
+    git('commit', '-q', '-m', 'sub');
+    const execs = withExec(() => null);
+    expect(await call({ oldPath: 'sub', oldBlob: commit })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
   });
 
   it.each([
@@ -745,13 +766,15 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
     expect(await call({ newPath: 'a.txt', newBlob: shape(ids.newBlob) })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
   });
 
-  it('#222 r1 (6): an annotated tag\'s id is not a blob: refused (400), never read', async () => {
+  it('#222 r1 (6): an annotated tag\'s id is not the blob at the path: changed since the diff (HEAD) or refused (400, a fixed ref), never read', async () => {
     git('tag', '-a', '-m', 'a tag', 'v1');
     const tag = git('rev-parse', 'v1').toString().trim();
     expect(git('cat-file', '-t', tag).toString().trim()).toBe('tag');
     const execs = withExec(() => null);
-    expect(await call({ oldPath: 'a.txt', oldBlob: tag })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
-    expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
+    expect((await call({ oldPath: 'a.txt', oldBlob: tag })).body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
+    const head = git('rev-parse', 'HEAD').toString().trim();
+    expect(await call({ oldPath: 'a.txt', oldRef: head, oldBlob: tag })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    expect(execs.some((request) => request.args.includes('blob') || request.args.includes(BATCH_ARG))).toBe(false);
   });
 
   describe('#222 r1 (4): a fixed ref (a full commit id, as the history view sends) must name the id at the path', () => {
@@ -776,14 +799,22 @@ describe('the blob ids of the diff (later_diff_blob_ids)', () => {
       expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
     });
 
-    it('a path the fixed ref does not hold: not in the ref', async () => {
+    it('a path the fixed ref does not hold: refused (400), never read', async () => {
       const f = fixed();
-      expect((await call({ oldPath: 'none.txt', oldRef: f.first, oldBlob: f.oldBlob })).body.unavailable.old).toEqual({ reason: 'not-in-ref' });
+      const execs = withExec(() => null);
+      expect(await call({ oldPath: 'none.txt', oldRef: f.first, oldBlob: f.oldBlob })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+      expect(execs.some((request) => request.args.includes('blob'))).toBe(false);
     });
 
-    it('a symbolic ref (HEAD) is not checked: the id is the diff\'s, whatever HEAD names now', async () => {
+    it('the index is not asked for a fixed ref: the id at the path in the index only is refused (400)', async () => {
       const f = fixed();
-      expect((await call({ oldPath: 'a.txt', oldRef: 'HEAD', oldBlob: f.oldBlob })).body).toMatchObject({ oldContent: 'old\n' });
+      git('update-index', '--cacheinfo', `100644,${f.oldBlob},a.txt`);
+      expect(await call({ oldPath: 'a.txt', oldRef: f.second, oldBlob: f.oldBlob })).toMatchObject({ status: 400, body: { code: 'bad-request' } });
+    });
+
+    it('a symbolic ref (HEAD) is checked at the path: the path\'s id in an older commit is changed since the diff', async () => {
+      const f = fixed();
+      expect((await call({ oldPath: 'a.txt', oldRef: 'HEAD', oldBlob: f.oldBlob })).body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
     });
   });
 

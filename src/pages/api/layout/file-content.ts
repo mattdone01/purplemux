@@ -181,19 +181,48 @@ const CHECKED_RE = /^([a-z]+) (\d{1,15})\n$/;
 const LINE_MAX = 4096;
 
 /**
- * A ref side by the blob id the diff named (later_diff_blob_ids): a commit after the diff does not change it. One batch
- * check gives the type and the size, so an id that is not a blob is refused and a blob over the limit is refused with
- * its size; neither is read. Then `git cat-file blob`, bounded as `git show` is. An id git does not have is `not-in-ref`.
+ * The blob that `spec` (`<ref>:<path>`, or `:<path>` for the index) names, or null when it names none there: git exits 1
+ * with no word under `--verify --quiet`. Any other failure rejects, for the caller's reason.
+ */
+const blobAt = async (cwd: string, spec: string): Promise<string | null> => {
+  try {
+    const { stdout } = await execFile('git', ['-C', cwd, 'rev-parse', '--verify', '--quiet', spec], { timeout: CMD_TIMEOUT, env: GIT_ENV });
+    return stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
+  } catch (error) {
+    if ((error as IAgentExecError).code === 1) return null;
+    throw error;
+  }
+};
+
+/**
+ * Whether the id is the blob at the same path in the named ref, or, for a symbolic ref (the local diff's HEAD), in the
+ * index too (the lead's ruling on #226, which replaces #222 r1 (4)): an id paired with another path (a blob the scope
+ * leaves out, or one that lives only in history) is never read.
+ */
+const idAtPath = async (cwd: string, ref: string, relPath: string, id: string): Promise<boolean> => {
+  const specs = FULL_ID_RE.test(ref) ? [`${ref}:${relPath}`] : [`${ref}:${relPath}`, `:${relPath}`];
+  for (const spec of specs) {
+    if ((await blobAt(cwd, spec)) === id) return true;
+  }
+  return false;
+};
+
+/**
+ * A ref side whose id is at none of its paths. A fixed ref (a full commit id, as the history view sends) names one blob
+ * at the path for good, so another id is a bad request (400). A symbolic ref (HEAD) moved since the diff, or the id is
+ * not this path's: `changed-since-diff` (Refresh diff). Neither reads anything: not the id, not `REF:path`.
+ */
+const idNotAtPath = (ref: string): TSide => (FULL_ID_RE.test(ref) ? NOT_A_BLOB : failed('changed-since-diff'));
+
+/**
+ * A ref side by the blob id the diff named (later_diff_blob_ids), read only when the id is at its path (idAtPath). One
+ * batch check gives the type and the size, so an id that is not a blob is refused and a blob over the limit is refused
+ * with its size; neither is read. Then `git cat-file blob`, bounded as `git show` is. An id git does not have is
+ * `not-in-ref`.
  */
 const readBlob = async (cwd: string, ref: string, relPath: string, id: string): Promise<TSide> => {
   try {
-    // A fixed ref (a full commit id, as the history view sends) names one blob at the path: the id must be that one
-    // (#222 r1 (4)); a path the ref does not hold is git's "does not exist in", so not-in-ref. A symbolic ref (HEAD) is
-    // not checked: it may have moved since the diff, which is why the id is read.
-    if (FULL_ID_RE.test(ref)) {
-      const { stdout: named } = await execFile('git', ['-C', cwd, 'rev-parse', `${ref}:${relPath}`], { timeout: CMD_TIMEOUT, env: GIT_ENV });
-      if (named !== `${id}\n`) return NOT_A_BLOB;
-    }
+    if (!(await idAtPath(cwd, ref, relPath, id))) return idNotAtPath(ref);
     const { stdout: checkOut } = await agentSide().exec({
       file: 'git', args: ['-C', cwd, 'cat-file', BATCH_CHECK], input: `${id}\n`, env: GIT_ENV, timeoutMs: CMD_TIMEOUT, maxBuffer: LINE_MAX,
     });

@@ -193,6 +193,50 @@ describe('a home-level repo, single-user', () => {
   });
 });
 
+describe('an id paired with an allowed path is read only when it is that path\'s blob (the lead\'s ruling on #226)', () => {
+  type TFile = { status: number; body: { oldContent: string; unavailable: { old: { reason: string } | null }; code?: string } };
+  const ask = (ref: string, id: string) =>
+    call<TFile['body']>(fileHandler, { oldPath: 'code/a.txt', oldRef: ref, oldBlob: id, newPath: 'code/a.txt', newRef: ref, newBlob: id });
+
+  beforeEach(() => {
+    initRepo(home);
+    git(home, 'add', 'code/a.txt', '.purplemux/probe-state.json');
+    git(home, 'commit', '-q', '-m', 'one');
+    session.cwd = path.join(home, 'code');
+  });
+
+  it('the id of a left-out blob: changed since the diff under HEAD, refused (400) under a fixed ref; never read', async () => {
+    const id = git(home, 'rev-parse', 'HEAD:.purplemux/probe-state.json').trim();
+    const underHead = await ask('HEAD', id);
+    expect(underHead.body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
+    expect(JSON.stringify(underHead.body)).not.toContain(MARK);
+    const underFixed = await ask(git(home, 'rev-parse', 'HEAD').trim(), id);
+    expect(underFixed.status).toBe(400);
+    expect(JSON.stringify(underFixed.body)).not.toContain(MARK);
+  });
+
+  it('the id of a blob that lives only in history: changed since the diff under HEAD, refused (400) under a fixed ref; never read', async () => {
+    write(path.join(home, 'code', 'old.txt'), `${MARK}-history\n`);
+    git(home, 'add', 'code/old.txt');
+    git(home, 'commit', '-q', '-m', 'old');
+    const id = git(home, 'rev-parse', 'HEAD:code/old.txt').trim();
+    git(home, 'rm', '-q', 'code/old.txt');
+    git(home, 'commit', '-q', '-m', 'gone');
+    const underHead = await ask('HEAD', id);
+    expect(underHead.body.unavailable.old).toEqual({ reason: 'changed-since-diff' });
+    expect(JSON.stringify(underHead.body)).not.toContain(MARK);
+    const underFixed = await ask(git(home, 'rev-parse', 'HEAD').trim(), id);
+    expect(underFixed.status).toBe(400);
+    expect(JSON.stringify(underFixed.body)).not.toContain(MARK);
+  });
+
+  it('the path\'s own id reads, under HEAD and under a fixed ref', async () => {
+    const id = git(home, 'rev-parse', 'HEAD:code/a.txt').trim();
+    expect((await ask('HEAD', id)).body.oldContent).toBe('one\n');
+    expect((await ask(git(home, 'rev-parse', 'HEAD').trim(), id)).body.oldContent).toBe('one\n');
+  });
+});
+
 describe('a repo the rule cannot read is refused', () => {
   it('a repo elsewhere whose core.worktree is the home (the cwd outside the top): refused, outside, on all three', async () => {
     const repo = scratch('diff-denied-wt-');
