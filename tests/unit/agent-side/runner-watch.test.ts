@@ -62,12 +62,14 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 const fakeRunner = (side: RunnerAgentSide = new RunnerAgentSide(), timings: Partial<IRunnerTimings> = {}) => {
   const socket = new FakeSocket();
   const logs: TLogLine[] = [];
-  const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), { ...RUNNER_TIMINGS, ...timings });
+  // The connection keeps this object, so a test may change a timing midway (R2-2).
+  const live: IRunnerTimings = { ...RUNNER_TIMINGS, ...timings };
+  const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), live);
   connection.onReady(() => side.attach(connection));
   connection.onClose(() => side.detach(connection));
   cleanups.push(() => connection.close('test end'));
   socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
-  return { side, socket, connection, logs };
+  return { side, socket, connection, logs, timings: live };
 };
 
 const dropReason = (logs: TLogLine[]): unknown => logs.find(([event]) => event === 'runner-dropped')?.[1].reason;
@@ -464,12 +466,18 @@ describe('the server side of a runner watch (a fake runner)', () => {
   }, 10_000);
 
   it('r2 R2-2: an arm whose deadline passes in the queue sends no unwatch and keeps no id; the ids stay bounded', async () => {
-    const { side, socket, connection } = fakeRunner(undefined, { fileAnswerMs: 20 });
+    const { side, socket, connection, timings } = fakeRunner(undefined, { fileAnswerMs: 20 });
     const drain = clog(socket, connection, 64);
     const watch = side.watch(FILE, { onChange: vi.fn() });
     // Several deadlines pass while the arm waits in the queue; each arm again is a new id, and the old one is gone.
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(connection.watchCount).toBe(1);
+    // The arm that the drain lets out must not meet its deadline after it is sent: under load more than 20 ms can pass
+    // before the check below, and a sent arm past its deadline is ended with an unwatch (later_flake_load_timing). So
+    // the next arm gets a long deadline, and the wait lets the queued arm's 20 ms pass first: that arm goes again.
+    timings.fileAnswerMs = 60_000;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(socket.requests('watch')).toEqual([]);
     drain();
     await turn();
     expect(socket.requests('unwatch')).toEqual([]);
