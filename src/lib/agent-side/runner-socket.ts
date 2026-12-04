@@ -10,13 +10,15 @@ import type { TRunnerLog } from '@/lib/agent-side/runner-side';
 // 1. Each folder above the socket's folder is a real folder of root or the server, with no group or other write
 //    unless it is sticky: no other uid can move the socket's folder away or put its own in its place.
 // 2. The socket's folder is made when absent. It is opened without following a link and must be a folder of the
-//    server's uid; its mode is set to 0755 through that descriptor (the runner, another uid, must reach the socket).
+//    server's uid at mode 0755 (the runner, another uid, must reach the socket). A folder that was there at another
+//    mode refuses: a silent fix would hide a unit's or a hand's change. Only a folder this call made has its mode set,
+//    through its descriptor, because the process umask can narrow a mkdir.
 // 3. A file at the socket path that is not a socket, or a socket of another uid, refuses and stays. The server's own
 //    socket is probed with a connect: refused means no process listens (a server that died left it), so it is
 //    removed; a connect that succeeds, or a full queue, means a live server, which refuses this one.
 //
-// After step 1, only root and the server's uid can change the folder's entries, so nothing can swap the file
-// between the check and the removal. Every refusal rejects with a RunnerSocketRefused and logs one
+// The folder is checked completely before the socket path is read: after steps 1 and 2, only root and the server's uid
+// can change the folder's entries, so nothing can swap the file between the check and the removal. Every refusal rejects with a RunnerSocketRefused and logs one
 // `runner-socket-refused` line. A server that closes removes its socket file (Node does, measured on Node 24).
 
 export const RUNNER_SOCKET_FOLDER_MODE = 0o755;
@@ -133,8 +135,8 @@ const checkFolder = async (folder: string, uid: number, log: TRunnerLog): Promis
     const problem = folderProblem(st, uid);
     if (problem) throw new RunnerSocketRefused('EPERM', `${folder} ${problem}`);
     if ((st.mode & 0o7777) !== RUNNER_SOCKET_FOLDER_MODE) {
+      if (!made) throw new RunnerSocketRefused('EPERM', `${folder} has mode ${octal(st.mode)}, not ${octal(RUNNER_SOCKET_FOLDER_MODE)}`);
       await handle.chmod(RUNNER_SOCKET_FOLDER_MODE);
-      log('runner-socket-folder-mode', { folder, from: octal(st.mode), to: octal(RUNNER_SOCKET_FOLDER_MODE) });
     }
   } finally {
     await handle.close();

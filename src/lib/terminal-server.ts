@@ -62,9 +62,11 @@ const textDecoder = new TextDecoder();
 
 // The server selects its tmux socket at process start. Keep that server-owned value for the PTY
 // attach client without broadening the shell allowlist or accepting a socket from the browser. The attach starts from
-// the agent side's login-shell environment (envBase 'shell'); this is the one change on top of it.
+// the agent side's login-shell environment (envBase 'shell'); this is the one change on top of it. Through the runner
+// (service-user mode) nothing is added: the runner's own execs find tmux by the runner's environment, which leaves
+// TMUX_TMPDIR unset (its unit, and its start guard), so the attach must not name the SERVER's folder (S8a-4 ruling).
 const terminalAttachEnv = (): Record<string, string> =>
-  PRISTINE_ENV.TMUX_TMPDIR ? { TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR } : {};
+  agentSide().kind !== 'runner' && PRISTINE_ENV.TMUX_TMPDIR ? { TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR } : {};
 
 interface IActiveConnection {
   ws: WebSocket;

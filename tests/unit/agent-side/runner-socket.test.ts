@@ -62,14 +62,38 @@ describe('the runner socket folder (S8a-4)', () => {
     expect(refusedLine()).toBeUndefined();
   });
 
-  it.each([0o700, 0o777, 0o2755])('a folder of the server at mode %s is set to 0755, with one log line', async (mode) => {
+  it.each([0o700, 0o750, 0o777, 0o2755])('a folder of the server that was there at mode %s refuses, and its mode stays', async (mode) => {
     const folder = fresh();
     fs.mkdirSync(folder);
     fs.chmodSync(folder, mode);
-    await serve(path.join(folder, 'agent.sock')).listening;
+    const octal = mode.toString(8).padStart(4, '0');
+    await expect(serve(path.join(folder, 'agent.sock')).listening).rejects.toMatchObject({
+      code: 'EPERM',
+      message: `${folder} has mode ${octal}, not 0755`,
+    });
+    expect(modeOf(folder)).toBe(mode);
+  });
+
+  it('a folder that another uid can write refuses before the socket path is read: the file in it stays', async () => {
+    const folder = fresh();
+    fs.mkdirSync(folder);
+    fs.chmodSync(folder, 0o777);
+    const file = path.join(folder, 'agent.sock');
+    // A file that is not a socket would refuse EEXIST: the folder's refusal comes first.
+    fs.writeFileSync(file, 'keep');
+    await expect(serve(file).listening).rejects.toMatchObject({ code: 'EPERM', message: `${folder} has mode 0777, not 0755` });
+    expect(fs.readFileSync(file, 'utf-8')).toBe('keep');
+  });
+
+  it('a folder that this start makes gets 0755 whatever the umask', async () => {
+    const folder = fresh();
+    const before = process.umask(0o077);
+    try {
+      await serve(path.join(folder, 'agent.sock')).listening;
+    } finally {
+      process.umask(before);
+    }
     expect(modeOf(folder)).toBe(0o755);
-    expect(logs.filter(([event]) => event === 'runner-socket-folder-mode'))
-      .toEqual([['runner-socket-folder-mode', { folder, from: mode.toString(8).padStart(4, '0'), to: '0755' }]]);
   });
 
   it('a folder already at 0755 is left as it is, with no log line', async () => {

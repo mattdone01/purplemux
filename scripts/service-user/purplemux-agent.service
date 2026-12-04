@@ -1,0 +1,23 @@
+# purplemux-agent.service: the runner (design S1 §2.3 and §R2-D1), a user unit of the agents' user. The S8 installer
+# copies this file, owned by root, to /etc/systemd/user/ and enables it for the agents' user only.
+#
+# The runner runs every tmux command, so it must see the folder where the live tmux server listens:
+# /tmp/tmux-<uid>/purple in the host's /tmp. So this unit sets no option that gives it another /tmp or another view of
+# /tmp (PrivateTmp, DynamicUser, RootDirectory, ProtectSystem=strict, TemporaryFileSystem, the path options), and it
+# removes the TMUX_TMPDIR that the user manager could give it. Else `tmux -L purple` answers "no server running" and
+# every tab closes. The runner refuses to start when TMUX_TMPDIR is set (exit 3). Preflight PF13 reads the loaded unit.
+#
+# tests/unit/scripts/runner-unit.test.ts pins every key and value of this file: add no key without the design.
+
+[Service]
+# A user unit starts in the user's home, where tsx finds no tsconfig and so no `@/` alias: the line names it.
+ExecStart=/opt/purplemux/node/bin/node /opt/purplemux/current/node_modules/.bin/tsx --tsconfig /opt/purplemux/current/tsconfig.json /opt/purplemux/current/runner.ts
+Restart=always
+# Exit 3 is the runner's refusal at start; a restart cannot change its cause.
+RestartPreventExitStatus=3
+# The tmux server that the runner starts stays in this unit's cgroup: a stop or a restart of the runner leaves it alive.
+KillMode=process
+UnsetEnvironment=TMUX_TMPDIR
+
+[Install]
+WantedBy=default.target
