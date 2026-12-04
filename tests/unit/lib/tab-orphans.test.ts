@@ -272,6 +272,27 @@ describe('reapLocalOrphans', () => {
     expect(signals.some((s) => s.endsWith(':102'))).toBe(false);
   });
 
+  it('a target the side cannot read after its SIGTERM is unknown, never killed (#155 review r1 (3))', async () => {
+    const { facts, deps, signals } = await collect();
+    const targets = targetsOf(classifyOrphans(null, facts, owned)).filter((t) => t.entry.kind === 'duplicate-agent');
+    const realStart = deps.startTime;
+    const realKill = deps.kill;
+    let unreadable = false;
+    deps.startTime = async (pid) => (pid === 110 && unreadable ? null : realStart(pid));
+    // the side reads it alive still, but its start time no more
+    deps.kill = (pid, sig) => {
+      if (pid === 110 && sig === 'SIGTERM') {
+        signals.push(`${sig}:${pid}`);
+        unreadable = true;
+        return;
+      }
+      return realKill(pid, sig);
+    };
+    const outcomes = await reapLocalOrphans(deps, targets, facts.tree, readable);
+    expect(outcomes).toEqual([{ pid: 110, comm: 'claude', tabId: 'tab-aaaa', kind: 'duplicate-agent', outcome: 'unknown' }]);
+    expect(signals.filter((s) => s.endsWith(':110'))).toEqual(['SIGTERM:110']);
+  });
+
   it('refuses a process a live pane holds, even when it reaches the reap', async () => {
     const { facts, deps, alive, signals } = await collect();
     const inTree = facts.processes.find((p) => p.pid === 102)!;

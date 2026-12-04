@@ -43,6 +43,11 @@ export interface IReapResult {
   envMarker: 'present' | 'absent' | 'unknown';
   killed: IReapedProcess[];
   survivors: IReapedProcess[];
+  /**
+   * Signalled targets the side still reads as alive but whose start time it cannot read (#155 review r1 (3)): neither
+   * killed nor a known survivor.
+   */
+  unknown: IReapedProcess[];
   /** A remote reap only: tmux on the host reported the session gone after the kill. */
   sessionGone?: boolean;
 }
@@ -184,9 +189,19 @@ interface ITarget {
   start: string;
 }
 
-/** Still the process the scan found: alive and the same start time. */
-const isSameAlive = async (deps: ITabReaperDeps, pid: number, target: ITarget): Promise<boolean> =>
-  (await deps.isAlive(pid)) && (await deps.startTime(pid)) === target.start;
+/**
+ * The scanned process now: `alive` (alive, with the scan's start time); `gone` (not alive, or the pid now names
+ * another process); or `unknown` (the side reads it alive but cannot read its start time). An unknown target is never
+ * signalled (signalTarget needs the start time) and never counted as killed.
+ */
+type TTargetState = 'alive' | 'gone' | 'unknown';
+
+const targetState = async (deps: ITabReaperDeps, pid: number, target: ITarget): Promise<TTargetState> => {
+  if (!(await deps.isAlive(pid))) return 'gone';
+  const start = await deps.startTime(pid);
+  if (start === null) return 'unknown';
+  return start === target.start ? 'alive' : 'gone';
+};
 
 /** Signal only if the pid still names the scanned process (never a reused pid). */
 const signalTarget = async (deps: ITabReaperDeps, pid: number, target: ITarget, sig: TAgentSignal): Promise<void> => {
@@ -208,21 +223,34 @@ const describeTargets = async (deps: ITabReaperDeps, candidates: Iterable<ICandi
   return added;
 };
 
-const aliveAmong = async (deps: ITabReaperDeps, targets: Map<number, ITarget>, pids: number[]): Promise<number[]> => {
-  const alive: number[] = [];
-  for (const pid of pids) if (await isSameAlive(deps, pid, targets.get(pid)!)) alive.push(pid);
-  return alive;
+interface ITargetStates {
+  alive: number[];
+  unknown: number[];
+}
+
+const statesAmong = async (deps: ITabReaperDeps, targets: Map<number, ITarget>, pids: number[]): Promise<ITargetStates> => {
+  const states: ITargetStates = { alive: [], unknown: [] };
+  for (const pid of pids) {
+    const state = await targetState(deps, pid, targets.get(pid)!);
+    if (state !== 'gone') states[state].push(pid);
+  }
+  return states;
 };
 
-/** Poll until none of `pids` is alive or `ms` passes; returns the ones still alive. */
-const waitGone = async (deps: ITabReaperDeps, targets: Map<number, ITarget>, pids: number[], ms: number): Promise<number[]> => {
+/**
+ * Poll until none of `pids` is alive or `ms` passes. Returns the ones still alive, and the ones whose state turned
+ * unknown on the way (they are not polled again: they cannot be signalled).
+ */
+const waitGone = async (deps: ITabReaperDeps, targets: Map<number, ITarget>, pids: number[], ms: number): Promise<ITargetStates> => {
   const deadline = deps.now() + ms;
-  let alive = await aliveAmong(deps, targets, pids);
-  while (alive.length > 0 && deps.now() < deadline) {
+  let states = await statesAmong(deps, targets, pids);
+  const unknown = [...states.unknown];
+  while (states.alive.length > 0 && deps.now() < deadline) {
     await deps.sleep(POLL_MS);
-    alive = await aliveAmong(deps, targets, alive);
+    states = await statesAmong(deps, targets, states.alive);
+    unknown.push(...states.unknown);
   }
-  return alive;
+  return { alive: states.alive, unknown };
 };
 
 export interface ITerminateTarget {
@@ -239,18 +267,24 @@ export interface ITerminateTarget {
 export const terminateProcesses = async (
   deps: ITabReaperDeps,
   procs: readonly ITerminateTarget[],
-): Promise<{ killed: number[]; survivors: number[] }> => {
+): Promise<{ killed: number[]; survivors: number[]; unknown: number[] }> => {
   const targets = new Map<number, ITarget>(procs.map((p) => [p.pid, { entry: { pid: p.pid, comm: p.comm, args: '' }, start: p.start }]));
   const pids = [...targets.keys()];
   for (const pid of pids) {
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGTERM');
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGCONT');
   }
-  for (const pid of await waitGone(deps, targets, pids, REAP_GRACE_MS)) {
+  for (const pid of (await waitGone(deps, targets, pids, REAP_GRACE_MS)).alive) {
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
-  const stillAlive = new Set(await waitGone(deps, targets, pids, SETTLE_MS));
-  return { killed: pids.filter((pid) => !stillAlive.has(pid)), survivors: pids.filter((pid) => stillAlive.has(pid)) };
+  const settled = await waitGone(deps, targets, pids, SETTLE_MS);
+  const stillAlive = new Set(settled.alive);
+  const unknown = new Set(settled.unknown);
+  return {
+    killed: pids.filter((pid) => !stillAlive.has(pid) && !unknown.has(pid)),
+    survivors: pids.filter((pid) => stillAlive.has(pid)),
+    unknown: pids.filter((pid) => unknown.has(pid)),
+  };
 };
 
 /**
@@ -265,7 +299,7 @@ export const reapTabProcesses = async (
   deps: ITabReaperDeps,
   opts: { tabId: string; panePid: number | null; keepProcesses?: boolean },
 ): Promise<IReapResult> => {
-  const result: IReapResult = { reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [] };
+  const result: IReapResult = { reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [], unknown: [] };
   if (!(await deps.procAvailable())) return result;
   result.reaper = 'linux';
 
@@ -296,7 +330,7 @@ export const reapTabProcesses = async (
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGTERM');
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGCONT'); // a stopped job only sees SIGTERM once continued
   }
-  for (const pid of await waitGone(deps, targets, first, REAP_GRACE_MS)) {
+  for (const pid of (await waitGone(deps, targets, first, REAP_GRACE_MS)).alive) {
     await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
 
@@ -306,9 +340,12 @@ export const reapTabProcesses = async (
     for (const pid of late) await signalTarget(deps, pid, targets.get(pid)!, 'SIGKILL');
   }
 
-  const stillAlive = new Set(await waitGone(deps, targets, [...targets.keys()], SETTLE_MS));
+  const settled = await waitGone(deps, targets, [...targets.keys()], SETTLE_MS);
+  const stillAlive = new Set(settled.alive);
+  const unknown = new Set(settled.unknown);
   for (const [pid, target] of targets) {
     if (stillAlive.has(pid)) result.survivors.push(target.entry);
+    else if (unknown.has(pid)) result.unknown.push(target.entry);
     else result.killed.push(target.entry);
   }
   return result;
@@ -328,7 +365,7 @@ export const reapTabForClose = async (
   opts: { tabId: string; session: string; sessionAlive: boolean; panePid: number | null; keepProcesses?: boolean },
 ): Promise<IReapResult> => {
   const reap = await reapTabProcesses(deps, { tabId: opts.tabId, panePid: opts.panePid, keepProcesses: opts.keepProcesses });
-  if (reap.killed.length > 0 || reap.survivors.length > 0) {
+  if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0) {
     await audit({
       event: 'tab-reap',
       tabId: opts.tabId,
@@ -337,6 +374,7 @@ export const reapTabForClose = async (
       keepProcesses: !!opts.keepProcesses,
       killed: reap.killed,
       survivors: reap.survivors,
+      unknown: reap.unknown,
     });
   }
   return reap;

@@ -61,6 +61,8 @@ const assertList = (items: unknown, what: string, allowed: (value: unknown) => b
  * repeated or unknown field, environ names exactly when the `env` field is asked for, each one of AGENT_PROC_ENV_NAMES.
  */
 export const assertAgentProc = (request: IAgentProcRequest): void => {
+  // A request from the wire may be anything: check it before it is unpacked, so a null is EINVAL, never a TypeError.
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) throw einval('agent-side proc needs a request');
   const { pid, fields, env, expectStart } = request;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 1) throw einval(`agent-side proc refuses pid ${shown(pid)}`);
   assertList(fields, 'fields', isProcField);
@@ -74,7 +76,7 @@ export const assertAgentProc = (request: IAgentProcRequest): void => {
 
 /** Throws EINVAL unless the find's marker, when given, is PMUX_TAB_ID with a value AGENT_PROC_FIND_VALUE takes. */
 export const assertAgentProcFind = (request: IAgentProcFindRequest): void => {
-  if (request === null || typeof request !== 'object') throw einval('agent-side procFind needs a request');
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) throw einval('agent-side procFind needs a request');
   const { env } = request;
   if (env === undefined) return;
   if (env === null || typeof env !== 'object' || env.name !== 'PMUX_TAB_ID') {

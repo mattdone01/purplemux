@@ -76,6 +76,14 @@ describe('the /proc rules of the scanner (HARDEST INPUT 1)', () => {
     ['/proc itself', "const root = '/proc';"],
     ['another /proc file of the host', "const f = '/proc/cpuinfo';"],
     ['a template in a template', 'const f = `${`/proc/${pid}`}`;'],
+    // #155 review r1 (2): the path as the kernel reads it
+    ['a path join from the root', "import path from 'path'; path.join('/', 'proc', String(p), 'cwd');"],
+    ['a path resolve from the root', "import path from 'path'; path.resolve('/', 'proc', String(p), 'environ');"],
+    ['the root of the own process', "const f = '/proc/self/root/proc/1/environ';"],
+    ['a step up out of the own process', 'const f = `/proc/self/../${p}/environ`;'],
+    ['the cwd of the own process', "const f = '/proc/self/cwd/x';"],
+    ['a substitution in place of the entry under /proc/self', 'const f = `/proc/self/${entry}/x`;'],
+    ['a doubled slash', "const f = '//proc/' + p + '/stat';"],
   ])('fails %s', (_why, code) => {
     expect(procSites(parse('x.ts', code)).length).toBeGreaterThan(0);
   });

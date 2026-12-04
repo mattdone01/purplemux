@@ -5,7 +5,9 @@ import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { filterEnviron, localProcOn, NODE_PROC_IO, parseProcStat, type ILocalProcIo } from '@/lib/agent-side/local-proc';
+import {
+  filterEnviron, HEAD_CHUNK_BYTES, localProcOn, NODE_PROC_IO, parseProcStat, readHeadFrom, type IHeadReader, type ILocalProcIo,
+} from '@/lib/agent-side/local-proc';
 import {
   AGENT_PROC_ARGV_BYTES,
   AGENT_PROC_ENV_VALUE_BYTES,
@@ -143,11 +145,22 @@ describe('the proc rule (assertAgentProc, assertAgentProcFind): EINVAL before an
     ['a value of 129 characters', { env: { name: 'PMUX_TAB_ID', value: 'a'.repeat(129) } }],
     ['a value that is no string', { env: { name: 'PMUX_TAB_ID', value: 42 } }],
     ['no request', null],
+    ['a list', []],
   ])('procFind refuses %s with no read', async (_name, request) => {
     const fake = fakeIo({ 42: {} });
     await expect(fake.procFind(request as unknown as IAgentProcFindRequest)).rejects.toMatchObject({ code: 'EINVAL' });
     expect(fake.reads).toEqual([]);
   });
+
+  // #155 review r1 (4): a request from the wire may be anything; it is checked before it is unpacked.
+  it.each([['null', null], ['undefined', undefined], ['a string', 'pid 42'], ['a number', 42], ['a list', [42, ['state']]]])(
+    'proc refuses %s as the request with EINVAL, never a TypeError, and no read', async (_name, request) => {
+      expect(() => assertAgentProc(request as unknown as IAgentProcRequest)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+      const fake = fakeIo({ 42: {} });
+      await expect(fake.proc(request as unknown as IAgentProcRequest)).rejects.toMatchObject({ code: 'EINVAL' });
+      expect(fake.reads).toEqual([]);
+    },
+  );
 
   it('a refusal names no planted value past 20 characters', () => {
     try {
@@ -342,6 +355,52 @@ describe('readHead (the bounded read)', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // #155 review r1 (1): the 4 MiB environ cap is a limit, never an allocation. Each read asks for at most one chunk,
+  // and a short file costs one chunk, not the cap.
+  const fakeReader = (content: Buffer, step = Infinity) => {
+    let at = 0;
+    const asked: number[] = [];
+    const reader: IHeadReader = {
+      read: async (buffer, offset, length) => {
+        asked.push(length);
+        const n = Math.min(length, step, content.length - at);
+        content.copy(buffer, offset, at, at + n);
+        at += n;
+        return { bytesRead: n };
+      },
+    };
+    return { reader, asked };
+  };
+  const MIB4 = 4 * 1024 * 1024;
+
+  it('a short environ under the 4 MiB cap asks for one chunk, then sees the end', async () => {
+    const { reader, asked } = fakeReader(Buffer.from('PMUX_TAB_ID=tab-a\0'));
+    expect(await readHeadFrom(reader, MIB4)).toEqual({ data: Buffer.from('PMUX_TAB_ID=tab-a\0'), more: false });
+    expect(asked).toEqual([HEAD_CHUNK_BYTES, HEAD_CHUNK_BYTES]);
+  });
+
+  it('a file over the cap is read in chunks up to max + 1 bytes, and no read asks past them', async () => {
+    const content = Buffer.alloc(MIB4 + 3 * HEAD_CHUNK_BYTES, 0x61);
+    const { reader, asked } = fakeReader(content);
+    const read = await readHeadFrom(reader, MIB4);
+    expect(read.more).toBe(true);
+    expect(read.data.length).toBe(MIB4);
+    expect(Math.max(...asked)).toBe(HEAD_CHUNK_BYTES);
+    expect(asked.reduce((a, b) => a + b, 0)).toBe(MIB4 + 1);
+    expect(asked.at(-1)).toBe(1);
+  });
+
+  it('a file of exactly max bytes is whole, and short reads join in order', async () => {
+    const content = Buffer.from(Array.from({ length: 200 }, (_, i) => i));
+    const { reader, asked } = fakeReader(content, 7);
+    expect(await readHeadFrom(reader, 200)).toEqual({ data: content, more: false });
+    expect(asked.every((n) => n <= 201)).toBe(true);
+    const { reader: one } = fakeReader(content, 7);
+    expect(await readHeadFrom(one, 199)).toEqual({ data: content.subarray(0, 199), more: true });
+    const { reader: none } = fakeReader(content);
+    expect(await readHeadFrom(none, 0)).toEqual({ data: Buffer.alloc(0), more: true });
   });
 });
 

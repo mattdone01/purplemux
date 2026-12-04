@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultReaperDeps, hasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, type ITabReaperDeps } from '@/lib/tab-reaper';
+import { defaultReaperDeps, hasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, terminateProcesses, type ITabReaperDeps } from '@/lib/tab-reaper';
 import { getDescendantPids, getTmuxServerPid, killSession } from '@/lib/tmux';
 import { auditFile } from '@/lib/coordination-audit';
 import { setAgentSide } from '@/lib/agent-side';
@@ -122,6 +122,34 @@ describe('reapTabProcesses (fake /proc)', () => {
     return { deps, signals, alive, starts };
   };
 
+  // #155 review r1 (3): a target the side reads as alive but whose start time it cannot read is never signalled, and
+  // it is reported as unknown: never killed, never a known survivor.
+  it('a marked target whose start time turns unreadable is unknown, never signalled and never counted killed', async () => {
+    const { deps, signals } = fake({ procs: { 21: { environ: ['PMUX_TAB_ID=tab-t'], ignoresTerm: true }, 22: { environ: ['PMUX_TAB_ID=tab-t'] } } });
+    const real = deps.startTime;
+    deps.startTime = async (pid) => (pid === 21 ? null : real(pid));
+    const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: null });
+    expect(signals.filter((s) => s.endsWith(':21'))).toEqual([]);
+    expect(result.unknown.map((p) => p.pid)).toEqual([21]);
+    expect(result.killed.map((p) => p.pid)).toEqual([22]);
+    expect(result.survivors).toEqual([]);
+    const audit = vi.fn(async () => {});
+    deps.startTime = async (pid) => (pid === 21 ? null : real(pid));
+    await reapTabForClose(deps, audit, { tabId: 'tab-t', session: 's-t', sessionAlive: false, panePid: null });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ unknown: [expect.objectContaining({ pid: 21 })] }));
+  });
+
+  it('terminateProcesses reports a target it cannot read as unknown, not killed', async () => {
+    const { deps, signals } = fake({ procs: { 30: { ignoresTerm: true }, 31: {} } });
+    const real = deps.startTime;
+    let reads = 0;
+    // the first read (the SIGTERM check) sees the start time; every later one cannot read it
+    deps.startTime = async (pid) => (pid === 30 && (reads += 1) > 1 ? null : real(pid));
+    const done = await terminateProcesses(deps, [{ pid: 30, comm: 'a', start: 'start-30' }, { pid: 31, comm: 'b', start: 'start-31' }]);
+    expect(done).toEqual({ killed: [31], survivors: [], unknown: [30] });
+    expect(signals).not.toContain('SIGKILL:30');
+  });
+
   it('SIGTERMs descendants and marked processes, SIGKILLs a survivor after the grace, and reports both', async () => {
     const { deps, signals } = fake({
       procs: {
@@ -175,7 +203,7 @@ describe('reapTabProcesses (fake /proc)', () => {
 
   it('reports reaper unavailable without /proc and touches nothing', async () => {
     const { deps, signals } = fake({ procs: { 11: {} }, descendants: [11], proc: false });
-    expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 })).toEqual({ reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [] });
+    expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 })).toEqual({ reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [], unknown: [] });
     expect(signals).toEqual([]);
   });
 
@@ -355,7 +383,7 @@ describe('reapTabForClose (the close step every path runs)', () => {
     expect(audit).toHaveBeenCalledTimes(1);
     expect(audit).toHaveBeenCalledWith({
       event: 'tab-reap', tabId: 'tab-t', session: 's-t', sessionAlive: false, keepProcesses: false,
-      killed: [{ pid: 20, comm: 'sleep', args: 'sleep 120' }], survivors: [],
+      killed: [{ pid: 20, comm: 'sleep', args: 'sleep 120' }], survivors: [], unknown: [],
     });
   });
 

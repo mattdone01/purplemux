@@ -1,3 +1,4 @@
+import path from 'path';
 import ts from 'typescript';
 
 // The one member scanner of the site guards (S5b1 review r1 F2, S5b2 review r1 (1)): every way a module can reach a
@@ -612,16 +613,34 @@ const pathParts = (node: ts.Expression): TPathPart[] | null => {
  * exact host files of PROC_HOST_FILES.
  */
 const isProcPath = (parts: readonly TPathPart[]): boolean => {
-  let prefix = '';
+  let raw = '';
   let at = 0;
-  for (; at < parts.length && 'text' in parts[at]; at += 1) prefix += (parts[at] as { text: string }).text;
+  for (; at < parts.length && 'text' in parts[at]; at += 1) raw += (parts[at] as { text: string }).text;
+  // The path as the kernel reads it (#155 review r1 (2)): `//proc` (a join from '/') is /proc, and a static `..` is
+  // resolved, so `/proc/self/../1` is /proc/1.
+  const prefix = raw === '' ? '' : path.posix.normalize(raw);
   if (!PROC_HEAD.test(prefix)) return false;
-  if (prefix.startsWith('/proc/self/')) return false;
+  if (prefix.startsWith('/proc/self/')) return !isOwnSelfPath(prefix.slice('/proc/self/'.length), at === parts.length);
   if (at === parts.length) return prefix !== '/proc/self' && !PROC_HOST_FILES.has(prefix);
   const next = parts[at + 1];
   const ownPid = prefix === '/proc/' && isOwnPid((parts[at] as { expr: ts.Expression }).expr)
     && (next === undefined || ('text' in next && (next.text === '' || next.text.startsWith('/'))));
   return !ownPid;
+};
+
+/** The entries of /proc/self that lead out of the server's own process: links to other trees. */
+const SELF_WAYS_OUT = new Set(['root', 'cwd', '..']);
+
+/**
+ * Whether `rest`, the static text after `/proc/self/`, stays in the server's own process: its first entry is whole
+ * (a `/` follows it, or the path ends there) and is not a way out (`root`, `cwd`, `..`). A substitution where that
+ * entry stands could name either, so it is not the server's own.
+ */
+const isOwnSelfPath = (rest: string, ends: boolean): boolean => {
+  const slash = rest.indexOf('/');
+  const first = slash === -1 ? rest : rest.slice(0, slash);
+  const whole = slash !== -1 || ends;
+  return whole && first !== '' && !SELF_WAYS_OUT.has(first);
 };
 
 /** Whether `node` sits inside a larger path expression (a `+` chain, or a path join after its first argument). */

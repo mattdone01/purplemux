@@ -526,11 +526,13 @@ export const reapLocalOrphans = async (
     else chosen.push({ pid: p.pid, comm: p.comm, start: p.start, target });
   }
   if (chosen.length === 0) return outcomes;
-  const { survivors } = await terminateProcesses(deps, chosen);
+  const { survivors, unknown } = await terminateProcesses(deps, chosen);
   const left = new Set(survivors);
+  const unread = new Set(unknown);
   for (const { pid, target } of chosen) {
     const p = target.entry.process;
-    outcomes.push({ pid, comm: printable(p.comm), tabId: p.tabId, kind: target.entry.kind, outcome: left.has(pid) ? 'survivor' : 'killed' });
+    const outcome = left.has(pid) ? 'survivor' : unread.has(pid) ? 'unknown' : 'killed';
+    outcomes.push({ pid, comm: printable(p.comm), tabId: p.tabId, kind: target.entry.kind, outcome });
   }
   return outcomes;
 };

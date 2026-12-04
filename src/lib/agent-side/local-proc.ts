@@ -39,17 +39,37 @@ export interface ILocalProcIo {
   ownerUid: (file: string) => Promise<number>;
 }
 
+/** The reads `readHeadFrom` makes on an open file: a FileHandle, or a fake in tests. */
+export interface IHeadReader {
+  read: (buffer: Buffer, offset: number, length: number, position: null) => Promise<{ bytesRead: number }>;
+}
+
+/** One read asks for at most this many bytes: a 4 MiB environ cap never allocates 4 MiB up front. */
+export const HEAD_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * At most `max` bytes from the reader's position, and whether it holds more: chunks of HEAD_CHUNK_BYTES until max + 1
+ * bytes or the end, so the memory a read takes follows the file's size, not the cap.
+ */
+export const readHeadFrom = async (reader: IHeadReader, max: number): Promise<{ data: Buffer; more: boolean }> => {
+  const chunks: Buffer[] = [];
+  let filled = 0;
+  while (filled <= max) {
+    const want = Math.min(HEAD_CHUNK_BYTES, max + 1 - filled);
+    const chunk = Buffer.alloc(want);
+    const { bytesRead } = await reader.read(chunk, 0, want, null);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    filled += bytesRead;
+  }
+  const data = Buffer.concat(chunks, filled);
+  return { data: data.subarray(0, Math.min(filled, max)), more: filled > max };
+};
+
 const readHead = async (file: string, max: number): Promise<{ data: Buffer; more: boolean }> => {
   const handle = await fs.open(file, 'r');
   try {
-    const buffer = Buffer.alloc(max + 1);
-    let filled = 0;
-    while (filled < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, null);
-      if (bytesRead === 0) break;
-      filled += bytesRead;
-    }
-    return { data: buffer.subarray(0, Math.min(filled, max)), more: filled > max };
+    return await readHeadFrom(handle, max);
   } finally {
     await handle.close();
   }
