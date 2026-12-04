@@ -32,6 +32,17 @@ export const isReadFailedBody = (body: unknown): body is IReadFailedBody =>
   typeof body === 'object' && body !== null && Object.hasOwn(body, 'error') && Object.hasOwn(body, 'code')
   && (body as { error: unknown }).error === READ_FAILED && typeof (body as { code: unknown }).code === 'string';
 
+/** A live timeline error (`timeline:error`) as the client receives it; `readCode` comes with code 'read-failed'. */
+export interface ITimelineErrorPayload {
+  code: string;
+  message: string;
+  readCode?: string;
+}
+
+/** The reason of a live read failure (code 'read-failed'), or null for any other timeline error. */
+export const timelineReadFailure = (error: ITimelineErrorPayload): TReadFailureReason | null =>
+  error.code === READ_FAILED ? readFailureReason(error.readCode) : null;
+
 /** The timeline.json key of each reason: the words under the failure sentence. */
 export const READ_FAILURE_LABEL_KEYS: Readonly<Record<TReadFailureReason, string>> = {
   runner: 'readFailureRunner',

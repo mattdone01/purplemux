@@ -48,6 +48,7 @@ import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
 import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
 import path from 'path';
 import { isAllowedJsonlPathReal, transcriptSource } from './path-validation';
+import { READ_FAILED } from './timeline-read-failure';
 import type { ITranscriptSource } from './transcript-source';
 import type { IAgentFilePin } from '@/lib/agent-side/types';
 import { createLogger } from '@/lib/logger';
@@ -121,29 +122,48 @@ interface IFileWatcher {
   source: ITranscriptSource;
   /** Whether a client named the file (S10): a read that finds another file then ends the watch, never follows it. */
   clientPinned: boolean;
+  /**
+   * A re-read after a rewrite failed (later_timeline_empty_on_error): the offset and the rewrite mark name nothing, so
+   * the next change runs the re-read first, never an incremental read from the old offset.
+   */
+  reinitPending: boolean;
 }
+
+const FORBIDDEN_PATH: TTimelineServerMessage = { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' };
+
+/**
+ * A transcript read that failed for another reason than a refusal or a file not written yet (the source's `failure`):
+ * an unknown read, never an empty timeline. The client keeps the entries it holds and offers Retry.
+ */
+const readFailedMessage = (readCode: string): TTimelineServerMessage => ({
+  type: 'timeline:error', code: READ_FAILED, readCode, message: 'The transcript could not be read',
+});
 
 /** The client's watch ends: its path no longer names the file checked at subscribe. */
 const refusePinned = (fw: IFileWatcher) => {
   log.warn({ jsonlPath: fw.jsonlPath }, 'a watched transcript no longer names the file checked at subscribe: watch stopped');
-  for (const ws of fw.connections) sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+  for (const ws of fw.connections) sendJson(ws, FORBIDDEN_PATH);
   fw.connections.clear();
   fw.pendingChange = false;
   removeFileWatcher(fw.jsonlPath);
 };
 
-type TTranscriptCheck = { ok: true; pin: IAgentFilePin | null } | { ok: false };
+type TTranscriptCheck = { ok: true; pin: IAgentFilePin | null } | { ok: false; refusal: TTimelineServerMessage };
 
 /**
  * S10: the check of a transcript a client named, made on the OPENED descriptor (a tail of no bytes, S5b2-2a); its dev
  * and ino become the watcher's pin. A file not written yet passes on its path (`isAllowedJsonlPathReal`) with no pin.
+ * A read that failed for another reason than a refusal is read-failed, never forbidden-path (later_timeline_empty_on_error).
  */
 const checkClientTranscript = async (jsonlPath: unknown): Promise<TTranscriptCheck> => {
+  let source: ITranscriptSource | null = null;
   try {
-    return { ok: true, pin: (await transcriptSource(jsonlPath).tail(0, 0)).pin };
+    source = transcriptSource(jsonlPath);
+    return { ok: true, pin: (await source.tail(0, 0)).pin };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT' && (await isAllowedJsonlPathReal(jsonlPath))) return { ok: true, pin: null };
-    return { ok: false };
+    const failure = source?.failure ?? null;
+    return { ok: false, refusal: failure ? readFailedMessage(failure) : FORBIDDEN_PATH };
   }
 };
 
@@ -310,6 +330,16 @@ const reinitWatcher = async (fw: IFileWatcher, repinned = false): Promise<void> 
     refusePinned(fw);
     return;
   }
+  const failure = fw.source.failure;
+  fw.reinitPending = failure !== null;
+  if (failure) {
+    // An unknown read: no client gets an empty init. Each keeps its entries and gets read-failed, and the next change
+    // runs this re-read first. A watch that moved is armed on the path now, so a write to the new file is seen.
+    log.warn({ jsonlPath: fw.jsonlPath, code: failure }, 'a rewritten transcript could not be read again');
+    broadcastToWatcher(fw.jsonlPath, readFailedMessage(failure));
+    if (moved) rearmFileWatch(fw);
+    return;
+  }
   log.info({ jsonlPath: fw.jsonlPath }, 'a watched transcript was rewritten: its clients are sent it again');
   fw.offset = result.fileSize;
   fw.initOffsets.clear();
@@ -328,6 +358,10 @@ const processFileChange = async (fw: IFileWatcher) => {
   }
   fw.processing = true;
   try {
+    if (fw.reinitPending) {
+      await reinitWatcher(fw);
+      return;
+    }
     const prevOffset = fw.offset;
     const parser = fw.streamParser;
     const read = parser ? await parser.parseIncremental() : await parseIncremental(fw.source, fw.offset, fw.pendingBuffer);
@@ -599,13 +633,14 @@ const subscribeToFile = async (
       isGrok,
       source,
       clientPinned: Boolean(pin),
+      reinitPending: false,
     };
     fileWatchers.set(jsonlPath, fw);
   }
 
-  const refuse = () => {
+  const refuse = (message: TTimelineServerMessage = FORBIDDEN_PATH) => {
     if (isNewWatcher) removeFileWatcher(jsonlPath);
-    sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+    sendJson(ws, message);
     return undefined;
   };
   if (pin) {
@@ -626,6 +661,8 @@ const subscribeToFile = async (
     result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES, reader);
   }
   if (reader.refused) return refuse();
+  // An unknown read (later_timeline_empty_on_error): read-failed, never an empty init; the client is not added.
+  if (reader.failure) return refuse(readFailedMessage(reader.failure));
   fw.connections.add(ws);
 
   if (result.errorCount > 0) {
@@ -967,7 +1004,7 @@ const handleRemoteTimelineConnection = async (ws: WebSocket, sessionName: string
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
         const checked = await checkClientTranscript(msg.jsonlPath);
         if (!checked.ok) {
-          sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+          sendJson(ws, checked.refusal);
           return;
         }
         if (conn.currentJsonlPath) unsubscribeFromFile(ws, conn.currentJsonlPath);
@@ -1093,7 +1130,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
         const checked = await checkClientTranscript(msg.jsonlPath);
         if (!checked.ok) {
-          sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+          sendJson(ws, checked.refusal);
           return;
         }
         if (conn.currentJsonlPath) {

@@ -12,6 +12,7 @@
   "notRunningHint2": "terminal actuel pour voir la chronologie.",
   "loadMore": "Charger les messages précédents",
   "loadOlderFailed": "Les messages précédents n'ont pas pu être lus.",
+  "timelineReadFailed": "La chronologie n'a pas pu être lue.",
   "readFailureRunner": "Le runner de l'agent n'est pas connecté.",
   "readFailureTimeout": "La lecture a pris trop de temps.",
   "readFailureAccess": "La transcription ne peut pas être lue avec l'accès actuel.",

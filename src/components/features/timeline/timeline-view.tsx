@@ -38,6 +38,7 @@ import PatchApplyItem from '@/components/features/timeline/patch-apply-item';
 import ContextCompactedItem from '@/components/features/timeline/context-compacted-item';
 import ErrorNoticeItem from '@/components/features/timeline/error-notice-item';
 import LoadOlderFailure from '@/components/features/timeline/load-older-failure';
+import { TimelineReadFailedBanner, TimelineReadFailedState } from '@/components/features/timeline/timeline-read-failure';
 import { READ_FAILURE_LABEL_KEYS, type TReadFailureReason } from '@/lib/timeline-read-failure';
 import { reloadForReconnectRecovery, shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
 
@@ -54,6 +55,8 @@ interface ITimelineViewProps {
   wsStatus: TTimelineConnectionStatus;
   isLoading: boolean;
   error: string | null;
+  /** The live read of the transcript failed (later_timeline_empty_on_error): its reason, shown with Retry. */
+  readFailure: TReadFailureReason | null;
   onRetry: () => void;
   onLoadMore: () => Promise<TReadFailureReason | null>;
   hasMore: boolean;
@@ -558,6 +561,7 @@ const TimelineView = ({
   wsStatus,
   isLoading,
   error,
+  readFailure,
   onRetry,
   onLoadMore,
   hasMore,
@@ -876,6 +880,18 @@ const TimelineView = ({
     );
   }
 
+  // A failed read with no entries held: the reason and Retry, never a skeleton that waits for an init that will not come.
+  if (readFailure && !hasDisplayItems) {
+    return (
+      <TimelineReadFailedState
+        message={t('timelineReadFailed')}
+        reason={t(READ_FAILURE_LABEL_KEYS[readFailure])}
+        retryLabel={tc('retry')}
+        onRetry={onRetry}
+      />
+    );
+  }
+
   if (isLoading) {
     return <SkeletonLoader />;
   }
@@ -976,6 +992,14 @@ const TimelineView = ({
       </div>
       {isReconnecting && <ReconnectBanner />}
       {isDisconnected && <DisconnectedBanner onRetry={onRetry} />}
+      {readFailure && !isReconnecting && !isDisconnected && (
+        <TimelineReadFailedBanner
+          message={t('timelineReadFailed')}
+          reason={t(READ_FAILURE_LABEL_KEYS[readFailure])}
+          retryLabel={tc('retry')}
+          onRetry={onRetry}
+        />
+      )}
       <ScrollToBottomButton
         visible={hasOverflowBelow}
         onClick={() => {
