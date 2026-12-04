@@ -287,6 +287,64 @@ describe('the retry and the other passes that resume a tab (#152 r2)', () => {
     expect(launch.launchAgentInTab).toHaveBeenCalledTimes(1);
   });
 
+  it('a retry pass releases its claim on success: a later reset pass reads the tab', async () => {
+    tmux.sessionPresence.mockResolvedValue('present');
+    const { executeAutoResume, resumeUnknownAgain } = await import('@/lib/auto-resume');
+
+    expect(await resumeUnknownAgain([target('tab-u')])).toEqual([]);
+    await executeAutoResume([target('tab-u')]);
+    expect(tmux.sessionPresence).toHaveBeenCalledTimes(2);
+    expect(launch.launchAgentInTab).toHaveBeenCalledTimes(2);
+  });
+
+  it('a retry pass releases its claim on a throw: the tab stays pending, and a later reset pass reads it', async () => {
+    dispatch.withAgentDispatchThen.mockRejectedValueOnce(new Error('mapping store unreadable'));
+    tmux.sessionPresence.mockResolvedValue('present');
+    const { executeAutoResume, resumeUnknownAgain } = await import('@/lib/auto-resume');
+
+    expect((await resumeUnknownAgain([target('tab-u')])).map((t) => t.tabId)).toEqual(['tab-u']);
+    await executeAutoResume([target('tab-u')]);
+    expect(tmux.sessionPresence).toHaveBeenCalledTimes(1);
+    expect(launch.launchAgentInTab).toHaveBeenCalledTimes(1);
+  });
+
+  it('a retry pass releases its claim before the Codex confirm: a reset in that wait reads the tab (r3)', async () => {
+    tmux.sessionPresence.mockResolvedValue('present');
+    launch.launchAgentInTab.mockResolvedValueOnce({ kind: 'codex', resumed: true, outcome: { ok: true, generation: 'gen-9', phase: 'submitted' } });
+    const confirm = held<{ ok: true; generation: string; phase: 'active' }>();
+    launch.confirmCodexLaunch.mockImplementationOnce(() => confirm.promise);
+    const { executeAutoResume, resumeUnknownAgain } = await import('@/lib/auto-resume');
+
+    const retry = resumeUnknownAgain([target('tab-u')]);
+    await vi.waitFor(() => expect(launch.confirmCodexLaunch).toHaveBeenCalledTimes(1));
+    await executeAutoResume([target('tab-u')]);
+    expect(tmux.sessionPresence).toHaveBeenCalledTimes(2);
+    confirm.release({ ok: true, generation: 'gen-9', phase: 'active' });
+    expect(await retry).toEqual([]);
+  });
+
+  it('a retry pass that released its claim never drops the claim a reset pass took after it', async () => {
+    tmux.sessionPresence.mockResolvedValue('present');
+    launch.launchAgentInTab.mockResolvedValueOnce({ kind: 'codex', resumed: true, outcome: { ok: true, generation: 'gen-9', phase: 'submitted' } });
+    const confirm = held<{ ok: true; generation: string; phase: 'active' }>();
+    launch.confirmCodexLaunch.mockImplementationOnce(() => confirm.promise);
+    const resetPresence = held<'present'>();
+    const { executeAutoResume, resumeUnknownAgain } = await import('@/lib/auto-resume');
+
+    const retry = resumeUnknownAgain([target('tab-u')]);
+    await vi.waitFor(() => expect(launch.confirmCodexLaunch).toHaveBeenCalledTimes(1));
+    tmux.sessionPresence.mockImplementationOnce(() => resetPresence.promise);
+    const reset = executeAutoResume([target('tab-u')]);
+    await vi.waitFor(() => expect(tmux.sessionPresence).toHaveBeenCalledTimes(2));
+    confirm.release({ ok: true, generation: 'gen-9', phase: 'active' });
+    await retry;
+    // The reset pass still holds the tab: a second retry pass leaves it.
+    expect((await resumeUnknownAgain([target('tab-u')])).map((t) => t.tabId)).toEqual(['tab-u']);
+    expect(tmux.sessionPresence).toHaveBeenCalledTimes(2);
+    resetPresence.release('present');
+    await reset;
+  });
+
   it('a reset pass settles a tab the chain still holds pending: the chain drops it and asks nothing', async () => {
     vi.useFakeTimers();
     tmux.sessionPresence.mockResolvedValueOnce('unknown').mockResolvedValue('present');

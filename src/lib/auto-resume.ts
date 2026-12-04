@@ -307,9 +307,10 @@ type TRetryOutcome = 'done' | 'unknown' | 'restarting';
 
 /**
  * One target of a retry pass, inside the tab's dispatch lock, which a tab restart holds from its kill to its launch.
- * A Codex launch is confirmed after the lock, as the restart confirms its own (the hook takes the lock).
+ * A Codex launch is confirmed after the lock, as the restart confirms its own (the hook takes the lock). The claim is
+ * released when the locked work returns, before that confirm: a reset in the confirm's wait does not skip the tab (r3).
  */
-const resumeOneLocked = ({ target, tab }: IAutoResumeEntry): Promise<TRetryOutcome> =>
+const resumeOneLocked = ({ target, tab }: IAutoResumeEntry, releaseClaim: () => void): Promise<TRetryOutcome> =>
   withAgentDispatchThen(target.workspaceId, tab, async (): Promise<{ outcome: TRetryOutcome; confirm?: string }> => {
     // An open restart kills and revives this session, then launches its agent: no create and no resume line here.
     if (isSessionRestarting(target.tmuxSession)) return { outcome: 'restarting' };
@@ -322,6 +323,7 @@ const resumeOneLocked = ({ target, tab }: IAutoResumeEntry): Promise<TRetryOutco
     const sent = await sendResumeKeys(target, true);
     return { outcome: 'done', ...(sent.confirm ? { confirm: sent.confirm } : {}) };
   }, async ({ outcome, confirm }) => {
+    releaseClaim();
     if (confirm) {
       const confirmed = await confirmCodexLaunch(target.workspaceId, target.tabId, confirm);
       if (!confirmed.ok) log.warn(`${CODEX_RESUME_FAILURE[confirmed.step]}: ${target.tmuxSession} — ${confirmed.reason}`);
@@ -344,15 +346,22 @@ export const resumeUnknownAgain = async (left: IAutoResumeTarget[]): Promise<IAu
       continue;
     }
     held.add(target.tabId);
+    // Once only: after the release another pass may hold this tab, and its claim is not this pass's to drop.
+    let claimed = true;
+    const releaseClaim = () => {
+      if (!claimed) return;
+      claimed = false;
+      held.delete(target.tabId);
+    };
     try {
-      const outcome = await resumeOneLocked(entry);
+      const outcome = await resumeOneLocked(entry, releaseClaim);
       if (outcome === 'unknown') still.push(target);
       if (outcome === 'restarting') log.info(`auto-resume retry left ${target.tmuxSession} to its open restart`);
     } catch (err) {
       log.error(`auto-resume retry of ${target.tmuxSession} failed: ${err instanceof Error ? err.message : err}`);
       still.push(target);
     } finally {
-      held.delete(target.tabId);
+      releaseClaim();
     }
   }
   return still;
