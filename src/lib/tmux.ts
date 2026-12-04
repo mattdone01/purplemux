@@ -515,7 +515,13 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   const host = await sessionHostOf(name);
   if (host) return killRemoteSession(host, name, opts);
   // An unknown presence throws (RemoteHostError): the close is refused and the tab kept, never read as gone.
-  const alive = await hasSessionOrUnreachable(name);
+  let alive: boolean;
+  try {
+    alive = await hasSessionOrUnreachable(name);
+  } catch (err) {
+    if (err instanceof RemoteHostError) throw new RemoteHostError(err.host, `${err.message}; nothing was closed`, true);
+    throw err;
+  }
   if (!alive && !opts.tabId) return null;
 
   log.debug(`killSession start: ${name} (session ${alive ? 'alive' : 'gone'})`);
@@ -821,6 +827,19 @@ export const assertRemoteHostsAnswer = async (sessionNames: readonly string[]): 
       await runSsh(host, 'true', { timeoutMs: CMD_TIMEOUT });
     } catch (err) {
       throw new RemoteHostError(host, `remote host ${host} did not answer over ssh (${describeRemoteFailure(err)}); nothing was closed`);
+    }
+  }
+};
+
+/**
+ * Every local session in `sessionNames` has a known presence (#152 r1 (4)): one unknown refuses the whole close before
+ * any kill, as `assertRemoteHostsAnswer` does for a remote host. Remote sessions are that function's.
+ */
+export const assertLocalSessionsKnown = async (sessionNames: readonly string[]): Promise<void> => {
+  for (const name of sessionNames) {
+    if (await sessionHostOf(name)) continue;
+    if ((await sessionPresence(name)) === 'unknown') {
+      throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host; nothing was closed`, true);
     }
   }
 };

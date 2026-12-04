@@ -3,7 +3,7 @@ import { withOrchestrationMappingRead, withOrchestrationMappingWrite } from '@/l
 import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
+import { assertLocalSessionsKnown, assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
 import { broadcastSync } from '@/lib/sync-server';
 import { isAgentPanelType as isAgentPanel, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { recordSessionTab } from '@/lib/spend/session-tabs-store';
@@ -1052,6 +1052,8 @@ export const closePaneInLayout = async (wsId: string, paneId: string): Promise<I
   const before = await readLayoutFile(resolveLayoutFile(wsId));
   const target = before ? findPane(before.root, paneId) : null;
   if (!before || !target || collectPanes(before.root).length <= 1) return null;
+  // One unknown local session refuses the close before any kill, remote or local (#152 r1 (4)).
+  await assertLocalSessionsKnown(target.tabs.filter((t) => !t.host && t.panelType !== 'web-browser').map((t) => t.sessionName));
   const remoteReaps = await closeRemoteTabsFirst(target.tabs);
   let result: ILayoutData | null;
   try {

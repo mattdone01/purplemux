@@ -12,6 +12,7 @@ const REAP = { reaper: 'linux', envMarker: 'present', killed: [{ pid: 4242, comm
 const tmux = vi.hoisted(() => ({
   killSession: vi.fn(),
   assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}),
+  assertLocalSessionsKnown: vi.fn(async (_names: readonly string[]) => {}),
   listSessions: vi.fn(async (): Promise<string[]> => []),
   createSession: vi.fn(async () => {}),
   hasSessionOrUnreachable: vi.fn(async (_name: string) => true),
@@ -31,6 +32,7 @@ vi.mock('@/lib/tmux', () => ({
   hasSessionOrUnreachable: tmux.hasSessionOrUnreachable,
   killSession: tmux.killSession,
   assertRemoteHostsAnswer: tmux.assertRemoteHostsAnswer,
+  assertLocalSessionsKnown: tmux.assertLocalSessionsKnown,
   listSessions: tmux.listSessions,
   resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
   sendKeys: vi.fn(async () => {}),
@@ -366,6 +368,49 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
       expect((await workspaces.getWorkspaces()).workspaces.map((w) => w.id)).toContain(ws.id);
     });
 
+    it('an unknown local session refuses the delete before any kill, remote or local (#152 r1 (4))', async () => {
+      const { workspaces, ws } = await create();
+      const { RemoteHostError } = await import('@/lib/remote-host');
+      const { onTabClosing } = await import('@/lib/tab-lifecycle');
+      const events: string[] = [];
+      const off = onTabClosing((e) => events.push(`${e.phase}:${e.tabId}`));
+      tmux.assertLocalSessionsKnown.mockRejectedValueOnce(new RemoteHostError('unknown', 'the agent side did not answer', true));
+      try {
+        await expect(workspaces.deleteWorkspace(ws.id)).rejects.toMatchObject({ name: 'RemoteHostError', nothingClosed: true });
+      } finally {
+        off();
+      }
+      expect(tmux.assertLocalSessionsKnown).toHaveBeenCalledWith(expect.arrayContaining(['s-a1', 's-a2', 's-b1']));
+      expect(tmux.assertLocalSessionsKnown.mock.calls[0][0]).not.toContain('s-r');
+      expect(tmux.killSession).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+      expect((await workspaces.getWorkspaces()).workspaces.map((w) => w.id)).toContain(ws.id);
+    });
+
+    it('a local kill refused at entry aborts that tab\'s closing; a tab refused after its kill stays closing', async () => {
+      const { RemoteHostError } = await import('@/lib/remote-host');
+      const { onTabClosing } = await import('@/lib/tab-lifecycle');
+      for (const nothingClosed of [true, false]) {
+        const { workspaces, ws } = await create();
+        const events: string[] = [];
+        const off = onTabClosing((e) => events.push(`${e.phase}:${e.sessionName}`));
+        tmux.killSession.mockImplementation(async (name: string) => {
+          if (name === 's-a2') throw new RemoteHostError('unknown', 'the agent side did not answer', nothingClosed);
+          return REAP;
+        });
+        try {
+          await expect(workspaces.deleteWorkspace(ws.id)).rejects.toMatchObject({ name: 'RemoteHostError' });
+        } finally {
+          off();
+        }
+        expect(events.includes('aborted:s-a2')).toBe(nothingClosed);
+        expect(events).toContain('closing:s-a2');
+        expect(events).not.toContain('aborted:s-a1');
+        tmux.killSession.mockReset();
+        tmux.killSession.mockResolvedValue(REAP);
+      }
+    });
+
     it('closes the remote tab first, then the local ones, then deletes', async () => {
       const { workspaces, ws } = await create();
       expect(await workspaces.deleteWorkspace(ws.id)).toBe(true);
@@ -457,6 +502,16 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
       const { RemoteHostError } = await import('@/lib/remote-host');
       await expect(store.closeTab(WS, 'pane-a', 'tab-a2')).rejects.toBeInstanceOf(RemoteHostError);
       expect(await tabIds()).toContain('tab-a2');
+    });
+
+    it('closePaneInLayout checks its local sessions once, before any kill (#152 r1 (4))', async () => {
+      const store = await import('@/lib/layout-store');
+      const { RemoteHostError } = await import('@/lib/remote-host');
+      tmux.assertLocalSessionsKnown.mockRejectedValueOnce(new RemoteHostError('unknown', 'the agent side did not answer', true));
+      await expect(store.closePaneInLayout(WS, 'pane-a')).rejects.toBeInstanceOf(RemoteHostError);
+      expect(tmux.assertLocalSessionsKnown).toHaveBeenCalledWith(['s-a1', 's-a2']);
+      expect(tmux.killSession).not.toHaveBeenCalled();
+      expect(await tabIds()).toEqual(expect.arrayContaining(['tab-a1', 'tab-a2', 'tab-web']));
     });
 
     it('the revive of a local tab throws before any create', async () => {

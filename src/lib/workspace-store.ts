@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { listSessions, killSession } from '@/lib/tmux';
+import { assertLocalSessionsKnown, listSessions, killSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
 import { emitTabClosing } from '@/lib/tab-lifecycle';
 import { RemoteHostError } from '@/lib/remote-host';
@@ -519,6 +519,8 @@ export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorks
     // answer refuses the delete before any tab is reaped or any file changes.
     const before = await readLayoutFile(resolveLayoutFile(workspaceId));
     const remoteTabs = before ? collectAllTabs(before.root).filter((t) => t.host) : [];
+    // One unknown local session refuses the delete before any kill, remote or local (#152 r1 (4)).
+    await assertLocalSessionsKnown(before ? collectAllTabs(before.root).filter((t) => !t.host).map((t) => t.sessionName) : []);
     for (const tab of remoteTabs) emitTabClosing({ workspaceId, tabId: tab.id, sessionName: tab.sessionName, phase: 'closing' });
     const remoteClosed = new Set<string>();
     try {
@@ -553,8 +555,12 @@ export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorks
         try {
           await killSession(tab.sessionName, { tabId: tab.id });
         } catch (err) {
-          // A remote tab added since the first pass: its host's refusal stops the delete here too.
-          if (err instanceof RemoteHostError) throw err;
+          // A remote tab added since the first pass, or a local session unknown since the check: the refusal stops
+          // the delete here too. A tab refused before its kill gets its checks back; a reaped one stays closing.
+          if (err instanceof RemoteHostError) {
+            if (err.nothingClosed) emitTabClosing({ workspaceId, tabId: tab.id, sessionName: tab.sessionName, phase: 'aborted' });
+            throw err;
+          }
         }
       }
     }

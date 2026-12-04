@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setAgentSide } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
 import { RemoteHostError } from '@/lib/remote-host';
-import { hasSession, hasSessionOrUnreachable, killSession } from '@/lib/tmux';
+import { assertLocalSessionsKnown, hasSession, hasSessionOrUnreachable, killSession } from '@/lib/tmux';
 
 // The S5d r1 gate, part 2: through the runner, a has-session that fails without tmux's own word is unknown. hasSession
 // stays a boolean (false: not usable now); a close never treats an unknown session as gone (consult ruling 2K).
@@ -53,15 +53,31 @@ describe('hasSession and hasSessionOrUnreachable of a local session through the 
 describe('killSession of a local session whose presence is unknown', () => {
   it.each([[{}], [{ tabId: 'tab-s5d-gate' }]])('unknown at entry throws, with no kill-session and no reap (%o)', async (opts) => {
     const side = sideWith(['timeout']);
-    await expect(killSession(LOCAL, opts)).rejects.toBeInstanceOf(RemoteHostError);
+    await expect(killSession(LOCAL, opts)).rejects.toMatchObject({ name: 'RemoteHostError', nothingClosed: true });
     expect(side.kills()).toBe(0);
     expect(side.calls).toHaveLength(1);
   });
 
   it('unknown after the kill throws, never "done"', async () => {
     const side = sideWith(['present', 'timeout']);
-    await expect(killSession(LOCAL)).rejects.toBeInstanceOf(RemoteHostError);
+    await expect(killSession(LOCAL)).rejects.toMatchObject({ name: 'RemoteHostError', nothingClosed: false });
     expect(side.kills()).toBe(1);
+  });
+
+  it('unknown in the SIGKILL loop throws, never "done" (the third presence read)', async () => {
+    vi.useFakeTimers();
+    try {
+      // Entry, five SIGTERM-loop reads that find the session, then the SIGKILL loop's first read times out.
+      const side = sideWith(['present', 'present', 'present', 'present', 'present', 'present', 'timeout']);
+      const closing = killSession(LOCAL);
+      const outcome = closing.then(() => 'done', (err: unknown) => err);
+      await vi.runAllTimersAsync();
+      expect(await outcome).toBeInstanceOf(RemoteHostError);
+      expect(side.kills()).toBe(2);
+      expect(side.calls.filter((args) => args.includes('has-session'))).toHaveLength(7);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a session gone after the kill is done, as before', async () => {
@@ -74,5 +90,27 @@ describe('killSession of a local session whose presence is unknown', () => {
     const side = sideWith(['absent']);
     await expect(killSession(LOCAL)).resolves.toBeNull();
     expect(side.kills()).toBe(0);
+  });
+});
+
+describe('assertLocalSessionsKnown (#152 r1 (4))', () => {
+  it('passes when every local session answers, present or absent', async () => {
+    const side = sideWith(['present', 'absent']);
+    await expect(assertLocalSessionsKnown([LOCAL, `${LOCAL}-2`])).resolves.toBeUndefined();
+    expect(side.kills()).toBe(0);
+  });
+
+  it('one unknown refuses with nothingClosed, before any kill', async () => {
+    const side = sideWith(['present', 'timeout']);
+    const err = await assertLocalSessionsKnown([LOCAL, `${LOCAL}-2`]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RemoteHostError);
+    expect(err).toMatchObject({ host: 'unknown', nothingClosed: true, message: `the agent side did not answer; ${LOCAL}-2 may still run on this host; nothing was closed` });
+    expect(side.kills()).toBe(0);
+  });
+
+  it('no sessions: nothing to ask', async () => {
+    const side = sideWith(['timeout']);
+    await expect(assertLocalSessionsKnown([])).resolves.toBeUndefined();
+    expect(side.calls).toEqual([]);
   });
 });

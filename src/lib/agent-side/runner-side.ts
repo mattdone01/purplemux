@@ -440,10 +440,31 @@ export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
   readonly files: IAgentFiles = RUNNER_FILES_NOT_YET;
   private connection: RunnerConnection | null = null;
+  private readonly attachListeners = new Set<() => void>();
 
-  /** The connection that serves the calls from now on. */
+  constructor(private readonly log: TRunnerLog = () => {}) {}
+
+  /** The connection that serves the calls from now on. Each listener hears it (once per hello, a reconnect too). */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
+    for (const listener of [...this.attachListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        // A listener that throws stops neither the attach nor the others.
+        this.log('runner-attach-listener-failed', { message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+
+  /**
+   * Calls `listener` each time a runner attaches after its hello (a reconnect calls it again). A runner already
+   * attached when the caller subscribes is not announced: the caller reads `live` first. Returns the unsubscribe.
+   */
+  onAttach(listener: () => void): () => void {
+    const own = () => listener();
+    this.attachListeners.add(own);
+    return () => { this.attachListeners.delete(own); };
   }
 
   /** Drops `connection` if it is the live one. */

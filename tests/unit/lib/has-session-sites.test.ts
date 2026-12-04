@@ -12,28 +12,28 @@ import { bindings, memberUses, type IValueSpec } from './member-scan';
 const ROOT = path.resolve(__dirname, '../../..');
 const SRC = path.join(ROOT, 'src');
 
-/** Each reader, and what it does on false: a refusal, a skip, a 404 or `exists: false`. Nothing here creates or reaps. */
-const PLAIN_READERS: Record<string, string> = {
-  'src/lib/agent-steer.ts': 'not-ok',
-  'src/lib/automated-prompt-dispatcher.ts': 'session-not-found (a retry)',
-  'src/lib/inbox-dispatcher.ts': 'refused session-not-running (a retry)',
-  'src/lib/providers/codex/model-observation.ts': 'runtime-unavailable',
-  'src/lib/reports-to.ts': 'a validation refusal',
-  'src/lib/scrum-master-access.ts': '403',
-  'src/pages/api/check-agent.ts': 'running: false',
-  'src/pages/api/git/sync.ts': '404',
-  'src/pages/api/layout/commit-diff.ts': '404',
-  'src/pages/api/layout/cwd.ts': '404',
-  'src/pages/api/layout/diff.ts': '404',
-  'src/pages/api/layout/file-content.ts': '404',
-  'src/pages/api/layout/git-log.ts': '404',
-  'src/pages/api/timeline/sessions.ts': '404',
-  'src/pages/api/tmux/ask-question-state.ts': '404',
-  'src/pages/api/tmux/capture.ts': '404',
-  'src/pages/api/tmux/info.ts': 'exists: false',
-  'src/pages/api/tmux/permission-options.ts': '404',
-  'src/pages/api/tmux/plan-options.ts': '404',
-  'src/pages/api/tmux/send-input.ts': '404',
+/** Each reader: its plain uses (a new one in a listed file fails too), and what it does on false. Nothing here creates or reaps. */
+const PLAIN_READERS: Record<string, { uses: number; onFalse: string }> = {
+  'src/lib/agent-steer.ts': { uses: 2, onFalse: 'not-ok' },
+  'src/lib/automated-prompt-dispatcher.ts': { uses: 1, onFalse: 'session-not-found (a retry)' },
+  'src/lib/inbox-dispatcher.ts': { uses: 1, onFalse: 'refused session-not-running (a retry)' },
+  'src/lib/providers/codex/model-observation.ts': { uses: 1, onFalse: 'runtime-unavailable' },
+  'src/lib/reports-to.ts': { uses: 1, onFalse: 'a validation refusal' },
+  'src/lib/scrum-master-access.ts': { uses: 1, onFalse: '403' },
+  'src/pages/api/check-agent.ts': { uses: 1, onFalse: 'running: false' },
+  'src/pages/api/git/sync.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/layout/commit-diff.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/layout/cwd.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/layout/diff.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/layout/file-content.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/layout/git-log.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/timeline/sessions.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/tmux/ask-question-state.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/tmux/capture.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/tmux/info.ts': { uses: 1, onFalse: 'exists: false' },
+  'src/pages/api/tmux/permission-options.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/tmux/plan-options.ts': { uses: 1, onFalse: '404' },
+  'src/pages/api/tmux/send-input.ts': { uses: 1, onFalse: '404' },
 };
 
 const TMUX: IValueSpec = { label: 'tmux', isModule: (specifier) => specifier === '@/lib/tmux', inner: new Set(['default']) };
@@ -84,10 +84,11 @@ const plainUses = (file: string): string[] => {
 };
 
 describe('plain hasSession readers (S5d r1 gate, part 2)', () => {
-  it('only the listed readers use plain hasSession; every other site reads a form that can say unknown', () => {
+  it('only the listed readers use plain hasSession, each as often as listed; every other site reads a form that can say unknown', () => {
     const files = sourcesUnder(SRC).filter((file) => path.relative(ROOT, file) !== 'src/lib/tmux.ts');
-    const readers = new Set(files.flatMap(plainUses).map((use) => use.split(':')[0]));
-    expect([...readers].sort()).toEqual(Object.keys(PLAIN_READERS).sort());
+    const counts: Record<string, number> = {};
+    for (const use of files.flatMap(plainUses)) counts[use.split(':')[0]] = (counts[use.split(':')[0]] ?? 0) + 1;
+    expect(counts).toEqual(Object.fromEntries(Object.entries(PLAIN_READERS).map(([file, { uses }]) => [file, uses])));
   }, 120_000);
 
   it('the scanner sees an import, an alias, a dynamic import and a member access', () => {

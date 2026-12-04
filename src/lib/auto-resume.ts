@@ -6,6 +6,7 @@ import { getProviderByPanelType, getProviderByProcessName } from '@/lib/provider
 import type { IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
 import { getChildPids, getProcessArgs } from '@/lib/process-utils';
 import { createLogger } from '@/lib/logger';
+import { agentSide } from '@/lib/agent-side';
 import { launchAgentInTab } from '@/lib/agent-launch';
 import { agentLaunchConfigFromOptions, agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import type { IAgentLaunchOptions } from '@/types/terminal';
@@ -20,7 +21,7 @@ const CODEX_RESUME_FAILURE = {
   activate: 'Managed Codex resume not confirmed',
 } as const;
 
-interface IAutoResumeTarget {
+export interface IAutoResumeTarget {
   workspaceId: string;
   tabId: string;
   tmuxSession: string;
@@ -130,19 +131,22 @@ const sendResumeKeys = async (target: IAutoResumeTarget): Promise<boolean> => {
   }
 };
 
-export const executeAutoResume = async (targets: IAutoResumeTarget[]): Promise<void> =>
+/** Resumes `targets`; returns those whose session presence was unknown (no create, no keys) for a later pass. */
+export const executeAutoResume = async (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> =>
   withOrchestrationMappingsRead(targets.map((target) => target.workspaceId), () => executeAutoResumeLocked(targets));
 
-const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<void> => {
+const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> => {
   // Phase 1: Sequential session creation — first createSession cold-starts tmux server, so avoid race
   let hasNewSession = false;
   const ready: IAutoResumeTarget[] = [];
+  const unknown: IAutoResumeTarget[] = [];
   for (const target of targets) {
     const presence = await sessionPresence(target.tmuxSession);
     // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
     // resume keys into a pane this pass cannot see (S5d r1 gate).
     if (presence === 'unknown') {
       log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
+      unknown.push(target);
       continue;
     }
     if (presence === 'absent') {
@@ -160,6 +164,81 @@ const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<vo
 
   // Phase 3: Send resume commands in parallel
   await Promise.allSettled(ready.map((target) => sendResumeKeys(target)));
+  return unknown;
+};
+
+/** A live runner that answered unknown (a timeout, a full connection) is asked again this much later. */
+export const UNKNOWN_RETRY_MS = 10_000;
+/** The passes over the targets whose presence was unknown, after the first. */
+export const UNKNOWN_RETRY_PASSES = 3;
+
+/** The part of the runner side a retry reads: its live connection, and its attach after each hello. */
+interface IAttachableSide {
+  live: unknown;
+  onAttach: (listener: () => void) => () => void;
+}
+
+export interface IUnknownRetryDeps {
+  /** The runner side, when the agent side is one; null otherwise. */
+  runner: () => IAttachableSide | null;
+  sleep: (ms: number) => Promise<void>;
+  /** One pass over `targets`, read again from the layouts; returns those still unknown. */
+  resume: (targets: IAutoResumeTarget[]) => Promise<IAutoResumeTarget[]>;
+}
+
+/** The next chance: with no runner, its next hello (one listener, no poll); with a live one, `UNKNOWN_RETRY_MS`. */
+const nextChance = (deps: IUnknownRetryDeps): Promise<void> => {
+  const runner = deps.runner();
+  if (!runner || runner.live) return deps.sleep(UNKNOWN_RETRY_MS);
+  return new Promise<void>((resolve) => {
+    const off = runner.onAttach(() => {
+      off();
+      resolve();
+    });
+  });
+};
+
+/**
+ * The boot resume skipped a target whose session presence was unknown (#152 r1 (3)): it is resumed on the runner's
+ * next hello, or, with a runner already live, a little later; at most `UNKNOWN_RETRY_PASSES` passes. Returns the
+ * targets still unknown after the last pass.
+ */
+export const retryUnknownTargets = async (unknown: IAutoResumeTarget[], deps: IUnknownRetryDeps): Promise<IAutoResumeTarget[]> => {
+  let left = unknown;
+  for (let pass = 0; pass < UNKNOWN_RETRY_PASSES && left.length > 0; pass += 1) {
+    await nextChance(deps);
+    left = await deps.resume(left);
+  }
+  if (left.length > 0) {
+    log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} still unknown`);
+  }
+  return left;
+};
+
+/** One retry pass. The layouts are read again: a tab closed since the boot pass is never resumed, nor its session made. */
+export const resumeUnknownAgain = async (left: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> => {
+  const ids = new Set(left.map((target) => target.tabId));
+  return executeAutoResume((await findAutoResumeTargets()).filter((target) => ids.has(target.tabId)));
+};
+
+const isAttachable = (side: unknown): side is IAttachableSide =>
+  !!side && typeof (side as { onAttach?: unknown }).onAttach === 'function' && 'live' in (side as object);
+
+const defaultRetryDeps = (): IUnknownRetryDeps => ({
+  runner: () => {
+    const side = agentSide();
+    return side?.kind === 'runner' && isAttachable(side) ? side : null;
+  },
+  sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); }),
+  resume: resumeUnknownAgain,
+});
+
+/** Starts the retry of the unknown targets, never awaited: the boot and the reset go on. */
+const retryLater = (unknown: IAutoResumeTarget[]): void => {
+  if (unknown.length === 0) return;
+  void retryUnknownTargets(unknown, defaultRetryDeps()).catch((err) => {
+    log.error(`auto-resume retry failed: ${err instanceof Error ? err.message : err}`);
+  });
 };
 
 const g = globalThis as unknown as { __ptLocalAutoResume?: Promise<void> };
@@ -171,9 +250,10 @@ export const autoResumeOnStartup = async (mappingGuardsHeld = false): Promise<vo
   const targets = await findAutoResumeTargets();
   if (targets.length === 0) return;
 
-  if (mappingGuardsHeld) { await executeAutoResumeLocked(targets); return; }
+  if (mappingGuardsHeld) { retryLater(await executeAutoResumeLocked(targets)); return; }
   log.debug(`${targets.length} surface(s) auto-resume started`);
-  g.__ptLocalAutoResume = executeAutoResume(targets).then(() => {
+  g.__ptLocalAutoResume = executeAutoResume(targets).then((unknown) => {
+    retryLater(unknown);
     log.debug('Auto-resume complete');
   }).catch((err) => {
     log.error(`Auto-resume error: ${err instanceof Error ? err.message : err}`);

@@ -367,6 +367,22 @@ describe('pointerRefusal — the inbox checks with busy admitted', () => {
     expect(await pointerRefusal(deps({ session: false }).d, 'ws-1', TAB, ok)).toEqual({ code: 'session-not-running', reason: 'session-not-running' });
   });
 
+  it('a session whose presence is unknown is not ready now, never a dead session; any other error passes (#152 r1 (6))', async () => {
+    const { RemoteHostError } = await import('@/lib/remote-host');
+    const unknown = deps();
+    unknown.d.hasSession = async () => { throw new RemoteHostError('unknown', 'the agent side did not answer; pt-ws-1-p-tab-a may still run on this host'); };
+    expect(await pointerRefusal(unknown.d, 'ws-1', TAB, ok)).toEqual({ code: 'note-point-not-ready', reason: 'session-presence-unknown' });
+    const broken = deps();
+    broken.d.hasSession = async () => { throw new Error('layout unreadable'); };
+    await expect(pointerRefusal(broken.d, 'ws-1', TAB, ok)).rejects.toThrow('layout unreadable');
+  });
+
+  it('the server port reads the session with the unknown-aware form', async () => {
+    const source = (await import('fs')).readFileSync((await import('path')).join(process.cwd(), 'src/lib/note-pointer.ts'), 'utf-8');
+    expect(source).toMatch(/hasSession: hasSessionOrUnreachable,/);
+    expect(source).not.toMatch(/hasSession: inbox\.hasSession/);
+  });
+
   it('the port types inside the dispatch lock and reads the submission', async () => {
     const { d, delivered } = deps();
     const lock = vi.fn(d.withDispatchLock);
