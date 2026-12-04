@@ -8,6 +8,12 @@ import { SignJWT } from 'jose';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const setup = vi.hoisted(() => ({ needed: false }));
+vi.mock('@/lib/config-store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/config-store')>()),
+  needsSetup: async () => setup.needed,
+}));
+
 import { signSessionToken, SESSION_COOKIE } from '@/lib/auth';
 import { getAuthSessionStore, resetAuthSessionStoreForTests, SESSION_LIFETIME_S } from '@/lib/auth-session-store';
 import {
@@ -19,6 +25,7 @@ import {
 } from '@/lib/auth-socket-registry';
 import { CLIENT_HEADER, readClientHeader } from '@/lib/client-header';
 import {
+  installUpgradeAuth,
   proxyRequest,
   proxyUpgrade,
   trackSessionRawSocket,
@@ -251,6 +258,65 @@ describe('open sockets end with their sign-in', () => {
   });
 });
 
+describe('the install socket', () => {
+  afterEach(() => {
+    setup.needed = false;
+  });
+
+  it('serves onboarding with no session before setup, untracked', async () => {
+    setup.needed = true;
+    expect(await installUpgradeAuth(upgradeRequest())).toEqual({ allow: true, rootJti: null });
+  });
+
+  it('needs a live session once setup is complete, and names its sign-in', async () => {
+    expect(await installUpgradeAuth(upgradeRequest())).toEqual({ allow: false });
+    const token = await signSessionToken(CLIENT);
+    const [session] = getAuthSessionStore().listActive();
+    expect(await installUpgradeAuth(upgradeRequest(token))).toEqual({ allow: true, rootJti: session.rootJti });
+    getAuthSessionStore().revokeChain(session.jti, 'owner', null);
+    expect(await installUpgradeAuth(upgradeRequest(token))).toEqual({ allow: false });
+  });
+
+  it('a revoke closes an open install socket', async () => {
+    const wss = new WebSocketServer({ noServer: true });
+    const server = http.createServer();
+    server.on('upgrade', async (request, socket, head) => {
+      const install = await installUpgradeAuth(request);
+      if (!install.allow) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        if (install.rootJti) trackSessionWebSocket(install.rootJti, ws);
+      });
+    });
+    closers.push(() => {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+    });
+    const port = await listen(server);
+    const token = await signSessionToken(CLIENT);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/install`, { headers: { cookie: `${SESSION_COOKIE}=${token}` } });
+    const closed = new Promise<number>((resolve) => ws.on('close', (code) => resolve(code)));
+    await new Promise<void>((resolve, reject) => {
+      ws.on('open', () => resolve());
+      ws.on('error', reject);
+    });
+    closers.push(() => ws.terminate());
+    const [session] = getAuthSessionStore().listActive();
+    getAuthSessionStore().revokeChain(session.jti, 'owner', null);
+    expect(await closed).toBe(SESSION_ENDED_CLOSE_CODE);
+
+    const refused = new WebSocket(`ws://127.0.0.1:${port}/api/install`);
+    const status = await new Promise<number>((resolve) => {
+      refused.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+      refused.on('error', () => resolve(-1));
+    });
+    expect(status).toBe(401);
+  });
+});
+
 describe('every forward path stamps the client header first', () => {
   const FORGED = { [CLIENT_HEADER]: '203.0.113.9|forged' };
 
@@ -330,7 +396,29 @@ describe('every forward path stamps the client header first', () => {
     // Every authenticated hand-off passes the session root, so its sockets end with the sign-in.
     const authed = source.match(/handleWsUpgrade\([^)]*\)/g)!;
     expect(authed.filter((call) => call.includes('auth.session.rootJti'))).toHaveLength(2);
-    expect(authed.filter((call) => call.endsWith('port, null)'))).toHaveLength(2);
+    expect(authed.filter((call) => call.includes('install.rootJti'))).toHaveLength(2);
+    expect(authed.filter((call) => call.endsWith('null)'))).toHaveLength(0);
+    // The install path asks installUpgradeAuth first and refuses when it says no, in dev and in production.
+    for (const branch of source.split('if (ONBOARDING_WS_PATHS.has(url.pathname)) {').slice(1)) {
+      const body = branch.slice(0, branch.indexOf('return;\n    }\n'));
+      expect(body.indexOf('installUpgradeAuth(request)')).toBeGreaterThan(-1);
+      expect(body.indexOf('if (!install.allow)')).toBeGreaterThan(body.indexOf('installUpgradeAuth(request)'));
+    }
+    expect(source.split('if (ONBOARDING_WS_PATHS.has(url.pathname)) {')).toHaveLength(3);
     expect(source.match(/trackSessionRawSocket\(auth\.session\.rootJti, socket\)/g)).toHaveLength(2);
+  });
+
+  it('every WebSocket branch of handleWsUpgrade ties the socket to its sign-in before it emits the connection', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../../server.ts'), 'utf8');
+    const start = source.indexOf('const handleWsUpgrade = (');
+    const dispatch = source.slice(start, source.indexOf('\n};\n', start));
+    const branches = dispatch.split(/\.handleUpgrade\(request, socket, head, \(ws\) => \{/).slice(1);
+    expect(branches).toHaveLength(5);
+    for (const branch of branches) {
+      const body = branch.slice(0, branch.indexOf('});'));
+      expect(body.indexOf('track(ws);'), body).toBeGreaterThan(-1);
+      expect(body.indexOf('track(ws);'), body).toBeLessThan(body.indexOf('.emit('));
+    }
+    expect(dispatch).toContain('if (rootJti) trackSessionWebSocket(rootJti, ws);');
   });
 });

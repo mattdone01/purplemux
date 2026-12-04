@@ -56,9 +56,13 @@ export type TAuthEventKind =
   | 'key-changed'
   | 'workspace-token-rotated';
 
-/** Refusals a client can repeat at will: one row per kind and address each minute, counting the repeats. */
+/**
+ * Refusals a client can repeat at will: one row per kind, address and reason each minute; `count` keeps the number of
+ * repeats.
+ */
 const THROTTLED_KINDS = new Set<TAuthEventKind>([
-  'bad-signature', 'unknown-jti', 'revoked-session', 'token-rejected', 'client-header-dropped',
+  'bad-signature', 'unknown-jti', 'revoked-session', 'token-rejected', 'client-header-dropped', 'login-refused',
+  'login-failed',
 ]);
 
 export interface ISessionClient {
@@ -166,6 +170,9 @@ const grantFromRow = (row: ISessionRow): ISessionGrant => ({ jti: row.jti, iatS:
 
 const isActive = (row: ISessionRow, now: number): boolean =>
   row.expires_at > now && (row.revoked_at === null || row.revoked_at > now);
+
+const throttleKey = (kind: TAuthEventKind, remoteAddr: string | null, detail: string | null | undefined): string =>
+  `${kind}|${remoteAddr ?? ''}|${detail ?? ''}`;
 
 /** The first 8 characters of an id: enough to match journal lines to rows. */
 export const shortId = (id: string | null | undefined): string => (id ? id.slice(0, 8) : '-');
@@ -393,7 +400,7 @@ export class AuthSessionStore {
     try {
       sessionId = jti ? this.row(jti)?.session_id ?? null : null;
       if (THROTTLED_KINDS.has(kind)) {
-        const key = `${kind}|${remoteAddr ?? ''}`;
+        const key = throttleKey(kind, remoteAddr, event.detail);
         const last = this.throttled.get(key);
         if (last !== undefined && now - last.at < EVENT_THROTTLE_MS) {
           this.database.prepare('UPDATE auth_events SET count = count + 1, last_at = ? WHERE id = ?').run(now, last.id);
@@ -404,7 +411,7 @@ export class AuthSessionStore {
         (at,last_at,count,kind,jti,session_id,remote_addr,user_agent,detail) VALUES (?,?,1,?,?,?,?,?,?)`)
         .run(now, now, kind, jti, sessionId, remoteAddr, userAgent, clip(event.detail));
       if (THROTTLED_KINDS.has(kind)) {
-        this.throttled.set(`${kind}|${remoteAddr ?? ''}`, { at: now, id: Number(result.lastInsertRowid) });
+        this.throttled.set(throttleKey(kind, remoteAddr, event.detail), { at: now, id: Number(result.lastInsertRowid) });
         if (this.throttled.size > 1000) {
           for (const [k, entry] of this.throttled) if (now - entry.at >= EVENT_THROTTLE_MS) this.throttled.delete(k);
         }

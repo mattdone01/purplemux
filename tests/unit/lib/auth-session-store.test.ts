@@ -141,8 +141,19 @@ describe('the event log', () => {
     expect(store.record('bad-signature', { client: LAPTOP }, T0 + 1000)).toBe(true);
     expect(store.record('bad-signature', { client: PHONE }, T0 + 61_000)).toBe(true);
     expect(store.recentEvents()[0]).toMatchObject({ remoteAddr: '100.64.0.7', count: 1, at: T0 + 61_000 });
-    expect(store.record('login-failed', { client: PHONE }, T0)).toBe(true);
-    expect(store.record('login-failed', { client: PHONE }, T0 + 1)).toBe(true);
+    expect(store.record('login-failed', { client: PHONE, detail: 'bad-password' }, T0)).toBe(true);
+    expect(store.record('login-failed', { client: PHONE, detail: 'bad-password' }, T0 + 1)).toBe(false);
+    expect(store.record('login-failed', { client: PHONE, detail: 'rate-limited' }, T0 + 2)).toBe(true);
+    expect(store.record('login-refused', { client: PHONE, detail: 'local-source' }, T0)).toBe(true);
+    expect(store.record('login-refused', { client: PHONE, detail: 'local-source' }, T0 + 3)).toBe(false);
+    const rows = store.recentEvents().filter((e) => e.kind.startsWith('login-'));
+    expect(rows.map((e) => [e.kind, e.detail, e.count])).toEqual([
+      ['login-refused', 'local-source', 2],
+      ['login-failed', 'rate-limited', 1],
+      ['login-failed', 'bad-password', 2],
+    ]);
+    expect(store.record('login-ok', { client: PHONE }, T0 + 4)).toBe(true);
+    expect(store.record('login-ok', { client: PHONE }, T0 + 5)).toBe(true);
   });
 
   it('puts only the kind and the first 8 characters of the session id in the journal line', () => {
@@ -170,7 +181,7 @@ describe('the event log', () => {
   });
 
   it('clips long client text', () => {
-    store.record('login-failed', { client: { remoteAddr: 'a', userAgent: 'x'.repeat(5000), device: 'other' } }, T0);
+    store.record('login-ok', { client: { remoteAddr: 'a', userAgent: 'x'.repeat(5000), device: 'other' } }, T0);
     expect(store.recentEvents()[0].userAgent).toHaveLength(512);
   });
 

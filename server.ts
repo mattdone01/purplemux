@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws';
 import { getAuthSessionStore, startAuthSessions, stopAuthSessions } from './src/lib/auth-session-store';
 import { stampClientHeader } from './src/lib/client-header';
 import {
+  installUpgradeAuth,
   proxyRequest,
   proxyUpgrade,
   trackSessionRawSocket,
@@ -129,7 +130,8 @@ const handleWsUpgrade = (
   }
 };
 
-const NO_AUTH_WS_PATHS = new Set(['/api/install']);
+/** Before setup these serve onboarding with no session; after it, they need one (installUpgradeAuth). */
+const ONBOARDING_WS_PATHS = new Set(['/api/install']);
 
 const shutdownWs = async () => {
   // Stop new portfolio notes before the inbox stops accepting deliveries.
@@ -261,8 +263,14 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
       return;
     }
 
-    if (NO_AUTH_WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port, null);
+    if (ONBOARDING_WS_PATHS.has(url.pathname)) {
+      const install = await installUpgradeAuth(request);
+      if (!install.allow) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      handleWsUpgrade(wsServers, request, socket, head, port, install.rootJti);
       return;
     }
 
@@ -331,8 +339,14 @@ const startProd = async (port: number, appDir: string, bindHost: string): Promis
     }
     const url = new URL(request.url ?? '', `http://localhost:${port}`);
 
-    if (NO_AUTH_WS_PATHS.has(url.pathname)) {
-      handleWsUpgrade(wsServers, request, socket, head, port, null);
+    if (ONBOARDING_WS_PATHS.has(url.pathname)) {
+      const install = await installUpgradeAuth(request);
+      if (!install.allow) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      handleWsUpgrade(wsServers, request, socket, head, port, install.rootJti);
       return;
     }
 
