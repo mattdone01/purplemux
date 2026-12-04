@@ -1,7 +1,8 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
 import {
   isImportsDecline,
   isWithinDirectory,
@@ -9,6 +10,7 @@ import {
   nearestWorkspaceDirectory,
   resolveTrustTargets,
   trustedProjectEntry,
+  type TTrustFiles,
 } from '@/lib/workspace-trust';
 
 // D14 (story 05, ruling R-05 and the story 05 consult ruling): the pure rules of the pre-trust.
@@ -194,5 +196,90 @@ describe('resolveTrustTargets (real directories)', () => {
     const targets = await resolveTrustTargets(path.join(link, 'sub'), [link]);
     expect(targets?.workspaceDirectory).toBe(link);
     expect(targets?.keys).toEqual([path.join(link, 'sub'), path.join(real, 'sub')]);
+  });
+});
+
+describe('resolveTrustTargets through the agent side (S5b2-2d part 5)', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-trust-side-')));
+  });
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const refusal = (code: string) => Object.assign(new Error(code), { code });
+
+  /** The local agent files, with the calls for `failing` paths refused by `code`. */
+  const filesFailing = (call: 'realpath' | 'stat' | 'read', failing: string, code: string): TTrustFiles => ({
+    realpath: LOCAL_AGENT_FILES.realpath,
+    stat: LOCAL_AGENT_FILES.stat,
+    read: LOCAL_AGENT_FILES.read,
+    [call]: async (p: string, ...rest: unknown[]) => {
+      if (p === failing) throw refusal(code);
+      return (LOCAL_AGENT_FILES[call] as (...args: unknown[]) => Promise<unknown>)(p, ...rest);
+    },
+  });
+
+  /** A main repository at `<root>/code/repo` with a worktree at `<repo>/.worktrees/wt` and a subfolder `src` in it. */
+  const worktreeLayout = async () => {
+    const workspace = path.join(root, 'code');
+    const repo = path.join(workspace, 'repo');
+    const worktree = path.join(repo, '.worktrees', 'wt');
+    const gitDir = path.join(repo, '.git', 'worktrees', 'wt');
+    await fs.mkdir(gitDir, { recursive: true });
+    await fs.writeFile(path.join(gitDir, 'commondir'), '../..\n');
+    await fs.mkdir(path.join(worktree, 'src'), { recursive: true });
+    await fs.writeFile(path.join(worktree, '.git'), `gitdir: ${gitDir}\n`);
+    return { workspace, repo, worktree, gitDir };
+  };
+
+  it('a stat of <dir>/.git the side refuses stops the walk: no git root is taken from above it', async () => {
+    const { workspace, worktree } = await worktreeLayout();
+    const cwd = path.join(worktree, 'src');
+    // the walk would find the worktree's .git one folder up; a refused stat at src/.git must not be read as absent
+    const files = filesFailing('stat', path.join(cwd, '.git'), 'EACCES');
+    expect((await resolveTrustTargets(cwd, [workspace], files))?.keys).toEqual([cwd]);
+    // ENOENT and ENOTDIR are absent: the walk goes on
+    expect((await resolveTrustTargets(cwd, [workspace], LOCAL_AGENT_FILES))?.keys).toEqual([cwd, worktree, path.join(root, 'code', 'repo')]);
+  });
+
+  it.each([
+    ['the .git file cannot be read', 'read', (l: { worktree: string }) => path.join(l.worktree, '.git'), 'EACCES'],
+    ['the .git file is too large', 'read', (l: { worktree: string }) => path.join(l.worktree, '.git'), 'agent-file-too-large'],
+    ['commondir cannot be read', 'read', (l: { gitDir: string }) => path.join(l.gitDir, 'commondir'), 'EACCES'],
+    ['the common folder\'s real path cannot be read', 'realpath', (l: { repo: string }) => path.join(l.repo, '.git'), 'EACCES'],
+  ] as const)('%s: no main repository key, the rest stays', async (_name, call, failing, code) => {
+    const layout = await worktreeLayout();
+    const files = filesFailing(call, failing(layout as never), code);
+    expect((await resolveTrustTargets(layout.worktree, [layout.workspace], files))?.keys).toEqual([layout.worktree]);
+    expect(await mainRepositoryRoot(layout.worktree, files)).toBeNull();
+  });
+
+  it('reads each pointer file with a small bound', async () => {
+    const { worktree, gitDir, repo } = await worktreeLayout();
+    const read = vi.fn(LOCAL_AGENT_FILES.read);
+    const files: TTrustFiles = { realpath: LOCAL_AGENT_FILES.realpath, stat: LOCAL_AGENT_FILES.stat, read };
+    expect(await mainRepositoryRoot(worktree, files)).toBe(repo);
+    expect(read.mock.calls).toEqual([
+      [path.join(worktree, '.git'), { maxBytes: 8192 }],
+      [path.join(gitDir, 'commondir'), { maxBytes: 8192 }],
+    ]);
+  });
+
+  it('a cwd or a workspace directory the side cannot resolve gives no trust', async () => {
+    const { workspace, worktree } = await worktreeLayout();
+    expect(await resolveTrustTargets(worktree, [workspace], filesFailing('realpath', worktree, 'EACCES'))).toBeNull();
+    expect(await resolveTrustTargets(worktree, [workspace], filesFailing('realpath', workspace, 'EACCES'))).toBeNull();
+  });
+
+  it('a path the agent grammar refuses is never resolved lexically: a relative cwd or directory gives no trust', async () => {
+    const { workspace, worktree } = await worktreeLayout();
+    const realpath = vi.fn(LOCAL_AGENT_FILES.realpath);
+    const files: TTrustFiles = { realpath, stat: LOCAL_AGENT_FILES.stat, read: LOCAL_AGENT_FILES.read };
+    expect(await resolveTrustTargets(path.relative(process.cwd(), worktree), [workspace], files)).toBeNull();
+    expect(await resolveTrustTargets(worktree, [path.relative(process.cwd(), workspace)], files)).toBeNull();
+    expect(realpath.mock.calls.map(([p]) => path.isAbsolute(p))).not.toContain(false);
   });
 });

@@ -324,7 +324,6 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
   'src/lib/rate-limits-cache.ts': [1, '~/.purplemux/rate-limits.json (statusline-script.ts: agentHome)', AGENT_HOME_PART],
   'src/lib/rate-limits-watcher.ts': [1, '~/.purplemux/rate-limits.json, on each change', AGENT_HOME_PART],
   'src/lib/server-port.ts': [1, '~/.purplemux/port under the agent home', AGENT_HOME_PART],
-  'src/lib/workspace-trust.ts': [6, 'a workspace checkout\'s .git file and commondir', AGENT_HOME_PART],
   // Found by the agent-home namers check (facts and folders, no bytes):
   'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
   'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],

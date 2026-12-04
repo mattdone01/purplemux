@@ -1,5 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
+import { isAgentPath } from '@/lib/agent-side/file-grammar';
+import type { IAgentFiles } from '@/lib/agent-side/types';
+import { isAbsentPath } from '@/lib/path-validation';
 
 /**
  * Pre-trust for a tab's cwd (D14, ruling R-05): the owner's act of naming a workspace directory is the
@@ -13,6 +16,10 @@ import path from 'path';
  * worktree is its own git root, so the workspace directory above it never reaches it. The seed writes
  * the cwd, its git root and the main repository root, each only while its REAL path is inside a
  * workspace directory's real path.
+ *
+ * S5b2-2d part 5 (consult ruling A): every fact here is read by the agent side, as the agents' user resolves it (the
+ * key is the path Claude Code's process sees). A fact it cannot read gives no key: the tab shows the dialog, never a
+ * trust the seed could not check.
  */
 
 /** The keys Claude Code writes when a person accepts both dialogs (measured on 2.1.318). */
@@ -84,15 +91,40 @@ export interface ITrustTargets {
   keys: string[];
 }
 
-const realOrResolved = async (p: string): Promise<string> => fs.realpath(p).catch(() => path.resolve(p));
+/** The agent-side reads the seed makes: the facts of the agents' checkout. */
+export type TTrustFiles = Pick<IAgentFiles, 'realpath' | 'stat' | 'read'>;
 
-const exists = async (p: string): Promise<boolean> => fs.lstat(p).then(() => true, () => false);
+const agentFiles = (): TTrustFiles => agentSide().files;
 
-/** The nearest directory at or above `dir` that holds `.git` (a directory, or a worktree's file), up to `limit`. */
-const gitRootWithin = async (dir: string, limit: string): Promise<string | null> => {
+/** The most bytes of a worktree's `.git` file or of a `commondir` the seed reads: each holds one path. */
+const POINTER_MAX_BYTES = 8 * 1024;
+
+/**
+ * The real path the agents' user resolves, or null when it cannot be read. A path the agent grammar refuses (relative,
+ * or with a `..` part, such as `<ws>/link/..`) is never resolved lexically: a link before the `..` would be skipped.
+ */
+const realOf = async (files: TTrustFiles, p: string): Promise<string | null> =>
+  (isAgentPath(p) ? files.realpath(p).catch(() => null) : null);
+
+/** Whether `p` is there (not followed): an absent path is false; a stat the side cannot make is unknown (null). */
+const presence = async (files: TTrustFiles, p: string): Promise<boolean | null> =>
+  files.stat(p, { follow: false }).then(() => true, (error: unknown) => (isAbsentPath(error) ? false : null));
+
+/** A small pointer file's text, or null when it cannot be read or is larger than POINTER_MAX_BYTES. */
+const readPointer = async (files: TTrustFiles, p: string): Promise<string | null> =>
+  files.read(p, { maxBytes: POINTER_MAX_BYTES }).catch(() => null);
+
+/**
+ * The nearest directory at or above `dir` that holds `.git` (a directory, or a worktree's file), up to `limit`. A `.git`
+ * whose stat the side cannot make stops the walk with no root: unreadable is never absent (S5d), so the walk never
+ * climbs past a git root it could not see.
+ */
+const gitRootWithin = async (files: TTrustFiles, dir: string, limit: string): Promise<string | null> => {
   let current = dir;
   for (;;) {
-    if (await exists(path.join(current, '.git'))) return current;
+    const found = await presence(files, path.join(current, '.git'));
+    if (found === null) return null;
+    if (found) return current;
     if (current === limit) return null;
     const parent = path.dirname(current);
     if (parent === current || !isWithinDirectory(parent, limit)) return null;
@@ -103,24 +135,24 @@ const gitRootWithin = async (dir: string, limit: string): Promise<string | null>
 /**
  * The main repository root of a git root: itself when `.git` is a directory; for a worktree (`.git` is a
  * file `gitdir: <dir>`), the parent of the common git directory that `<dir>/commondir` names. Null when it
- * cannot be read or the common directory is not a `.git` (a bare repository has no checkout to key).
+ * cannot be read or the common directory is not a `.git` (a bare repository has no checkout to key). Each read goes
+ * through the agent side; a `.git` file or `commondir` that cannot be read, is too large, or a common directory whose
+ * real path cannot be read, gives no main root.
  */
-export const mainRepositoryRoot = async (gitRoot: string): Promise<string | null> => {
+export const mainRepositoryRoot = async (gitRoot: string, files: TTrustFiles = agentFiles()): Promise<string | null> => {
   const dotGit = path.join(gitRoot, '.git');
-  const stat = await fs.lstat(dotGit).catch(() => null);
+  const stat = await files.stat(dotGit, { follow: false }).catch(() => null);
   if (!stat) return null;
-  if (stat.isDirectory()) return gitRoot;
-  const pointer = (await fs.readFile(dotGit, 'utf-8').catch(() => '')).match(/^gitdir:\s*(.+?)\s*$/m)?.[1];
+  if (stat.kind === 'dir') return gitRoot;
+  const pointer = (await readPointer(files, dotGit))?.match(/^gitdir:\s*(.+?)\s*$/m)?.[1];
   if (!pointer) return null;
   const gitDir = path.resolve(gitRoot, pointer);
-  const common = (await fs.readFile(path.join(gitDir, 'commondir'), 'utf-8').catch(() => '')).trim();
+  const common = (await readPointer(files, path.join(gitDir, 'commondir')))?.trim();
   if (!common) return null;
-  const commonDir = await realOrResolved(path.resolve(gitDir, common));
+  const commonDir = await realOf(files, path.resolve(gitDir, common));
+  if (commonDir === null) return null;
   return path.basename(commonDir) === '.git' ? path.dirname(commonDir) : null;
 };
-
-/** The real path, or null when it cannot be read: a key the seed cannot place is never written. */
-const realOf = async (p: string): Promise<string | null> => fs.realpath(p).catch(() => null);
 
 /**
  * Where the seed writes for a local tab's cwd, or null when the cwd's REAL path is outside every workspace
@@ -130,10 +162,12 @@ const realOf = async (p: string): Promise<string | null> => fs.realpath(p).catch
  * given, its real path, its git root, its main repository root) is written only when ITS real path is
  * inside a workspace directory's real path; a key whose real path cannot be read is skipped.
  */
-export const resolveTrustTargets = async (cwd: string, directories: readonly string[]): Promise<ITrustTargets | null> => {
-  const realCwd = await realOf(cwd);
+export const resolveTrustTargets = async (
+  cwd: string, directories: readonly string[], files: TTrustFiles = agentFiles(),
+): Promise<ITrustTargets | null> => {
+  const realCwd = await realOf(files, cwd);
   if (!realCwd) return null;
-  const realDirs = (await Promise.all(directories.map(async (dir) => ({ dir, real: await realOf(dir) }))))
+  const realDirs = (await Promise.all(directories.map(async (dir) => ({ dir, real: await realOf(files, dir) }))))
     .filter((candidate): candidate is { dir: string; real: string } => candidate.real !== null);
   let match: { dir: string; real: string } | null = null;
   for (const candidate of realDirs) {
@@ -141,16 +175,16 @@ export const resolveTrustTargets = async (cwd: string, directories: readonly str
   }
   if (!match) return null;
   const candidates = [path.resolve(cwd), realCwd];
-  const root = await gitRootWithin(realCwd, match.real);
+  const root = await gitRootWithin(files, realCwd, match.real);
   if (root) {
     candidates.push(root);
-    const main = await mainRepositoryRoot(root);
+    const main = await mainRepositoryRoot(root, files);
     if (main) candidates.push(main);
   }
   const keys: string[] = [];
   for (const key of candidates) {
     if (keys.includes(key)) continue;
-    const real = await realOf(key);
+    const real = await realOf(files, key);
     if (real && realDirs.some((candidate) => isWithinDirectory(real, candidate.real))) keys.push(key);
   }
   return { workspaceDirectory: match.dir, keys };
