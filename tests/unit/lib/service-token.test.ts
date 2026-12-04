@@ -152,10 +152,14 @@ describe('service tokens', () => {
       }
       return 'issued';
     };
-    expect(refusal({ routes: ['standup-report'] })).toBe('standup-report needs --workspaces ws-a,ws-b: the workspaces whose standup this token reports');
+    expect(refusal({ routes: ['standup-report'] })).toBe('standup-report needs --workspaces ws-a,ws-b: the workspaces it reaches');
     expect(refusal({ routes: ['standup-report'], workspaces: ' , ' })).toBe('standup-report needs at least one workspace in --workspaces');
     expect(refusal({ routes: ['standup-report'], workspaces: ['ws a'] })).toBe('workspace id "ws a" is not 1..64 of A-Z, a-z, 0-9, _ and -');
-    expect(refusal({ routes: ['board'], workspaces: ['ws-a'] })).toBe('--workspaces names the standups a token reports; it needs the standup-report route');
+    expect(refusal({ routes: ['board'], workspaces: ['ws-a'] })).toBe('--workspaces names the workspaces a bound route reaches; this token holds none of '
+      + 'standup-report, answer-record, spend-index, session-bindings, sign-in-events');
+    // S6c: each bound read needs the list too, and the message names the bound routes the token asked for.
+    expect(refusal({ routes: ['answer-record', 'tabs', 'spend-index'] })).toBe('answer-record, spend-index needs --workspaces ws-a,ws-b: the workspaces it reaches');
+    expect(st.issueServiceToken({ name: 'v2-devpush', routes: ['answer-record'], workspaces: ['ws-a'], createdBy: 'admin' }).record.workspaces).toEqual(['ws-a']);
     // A record from before the list (or with it removed) reports no standup.
     expect(st.serviceMayReportStandup({}, 'ws-a')).toBe(false);
   });

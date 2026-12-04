@@ -646,3 +646,30 @@ export const spendIndexUsage = (): ISpendUsage[] => {
 
 /** Transcript files parsed since boot (NFR-7: a second request parses none). */
 export const spendIndexParseCount = (): number => state.parsedFiles;
+
+/** One transcript's buckets of one workspace, as `spendIndexFilesOf` serves them. */
+export interface IWorkspaceSpendFile {
+  sidechain: boolean;
+  buckets: { day: string; sessionId: string; model: string; input: number; output: number; cacheRead: number; cacheCreation: number }[];
+}
+
+/**
+ * The Claude transcripts of one workspace with their buckets (of `day` only, when given), keyed by transcript path, as
+ * the index holds them in memory (token scoping, S6c: the read a flow board makes in place of the index file). Null
+ * while the index is not loaded, failed, or holds no completed pass (`indexedThrough` null: no saved index, a damaged
+ * one moved aside, or a first pass still running): an unknown reading is absent, never empty.
+ */
+export const spendIndexFilesOf = (workspaceId: string, day: string | null): Record<string, IWorkspaceSpendFile> | null => {
+  const index = state.index;
+  if (!index || state.fatal || index.indexedThrough === null) return null;
+  const files: Record<string, IWorkspaceSpendFile> = {};
+  for (const [file, entry] of Object.entries(index.files)) {
+    if (entry.kind !== 'claude' || entry.workspaceId !== workspaceId) continue;
+    const buckets = entry.buckets.filter((b) => day === null || b.day === day).map((b) => ({
+      day: b.day, sessionId: b.sessionId, model: b.model, input: b.input, output: b.output, cacheRead: b.cacheRead,
+      cacheCreation: b.cacheCreation,
+    }));
+    if (buckets.length) files[file] = { sidechain: entry.sidechain, buckets };
+  }
+  return files;
+};

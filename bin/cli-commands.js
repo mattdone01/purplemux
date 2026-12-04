@@ -21,6 +21,7 @@ const CLI_COMMANDS = new Set([
   'effects',
   'mission',
   'mc',
+  'quick-prompt',
   'portfolio',
   'owner',
   'lease',

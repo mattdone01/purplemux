@@ -773,8 +773,11 @@ const cmdFlow = async (args) => {
 };
 
 const SPEND_USAGE = 'usage: spend show -w WS [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--by tab|day|model|role|seat|phase|item] [--json]'
-  + ' | spend phases -w WS [--day YYYY-MM-DD] [--json]';
-const SPEND_VALUE_FLAGS = { show: ['-w', '--workspace', '--since', '--until', '--by'], phases: ['-w', '--workspace', '--day'] };
+  + ' | spend phases -w WS [--day YYYY-MM-DD] [--json] | spend index -w WS [--day YYYY-MM-DD] | spend bindings -w WS';
+const SPEND_VALUE_FLAGS = {
+  show: ['-w', '--workspace', '--since', '--until', '--by'], phases: ['-w', '--workspace', '--day'],
+  index: ['-w', '--workspace', '--day'], bindings: ['-w', '--workspace'],
+};
 const SPEND_BOOL_FLAGS = ['--json'];
 
 // A cost the server could not price is null: it prints as "—", never as $0.
@@ -855,11 +858,20 @@ const printSpendPhases = (view) => {
 const cmdSpend = async (args) => {
   const sub = args[0];
   const rest = args.slice(1);
-  if (sub !== 'show' && sub !== 'phases') die(SPEND_USAGE);
+  if (!Object.hasOwn(SPEND_VALUE_FLAGS, sub ?? '')) die(SPEND_USAGE);
   const positional = stripBooleanFlags(stripFlags(rest, SPEND_VALUE_FLAGS[sub]), SPEND_BOOL_FLAGS);
   if (positional.length) die(`unexpected argument: ${positional[0]} — ${SPEND_USAGE}`);
   const wsId = flagValue(rest, '--workspace') || flagValue(rest, '-w');
   if (!wsId) die('--workspace is required');
+  if (sub === 'index' || sub === 'bindings') {
+    // The raw reads a flow board makes (token scoping, S6c): this workspace's spend index buckets, or its
+    // session-to-tab bindings, as JSON. A 503 (index not loaded, bindings file unreadable) exits non-zero: absent.
+    const day = sub === 'index' ? flagValue(rest, '--day') : null;
+    const where = `/api/cli/workspaces/${encodeURIComponent(wsId)}/${sub === 'index' ? 'spend-index' : 'session-bindings'}`;
+    requireEnv();
+    const { body } = await api('GET', `${where}${day ? `?${new URLSearchParams({ day })}` : ''}`);
+    return out(body);
+  }
   const qs = new URLSearchParams({ workspaceId: wsId });
   for (const name of SPEND_VALUE_FLAGS[sub].filter((flag) => flag.startsWith('--') && flag !== '--workspace').map((flag) => flag.slice(2))) {
     const value = flagValue(rest, `--${name}`);
@@ -1023,12 +1035,58 @@ const missionWorkspace = (args) => {
   return wsId;
 };
 
+/**
+ * `quick-prompt get NAME [--json]`: one saved quick prompt (token scoping, S6c): its text, or with --json
+ * `{ name, prompt, enabled }`. The admin token or a service token with the `quick-prompt` route. A disabled prompt
+ * exits 1 with the served record on stdout under --json.
+ */
+const cmdQuickPrompt = async (argv) => {
+  const [sub, ...rest] = argv;
+  const json = rest.includes('--json');
+  const positional = rest.filter((arg) => arg !== '--json');
+  if (sub !== 'get' || positional.length !== 1 || positional[0].startsWith('-')) die('usage: quick-prompt get NAME [--json]');
+  requireEnv();
+  const { body } = await api('GET', `/api/cli/quick-prompts?name=${encodeURIComponent(positional[0])}`);
+  if (json) out(body);
+  else if (body.enabled && typeof body.prompt === 'string') process.stdout.write(`${body.prompt}\n`);
+  if (!body.enabled) fail('quick-prompt-disabled', `the quick prompt ${JSON.stringify(positional[0])} is disabled`);
+};
+
+/**
+ * `mission answer-record ANSWER_ID`: one answer's record (token scoping, S6c), as a release check reads it: actor,
+ * source, options, applied revision, its item's id, answer id, title and context, auto-answers and change revisions.
+ */
+const missionAnswerRecord = async (rest) => {
+  const positional = rest.filter((arg) => !arg.startsWith('-'));
+  if (positional.length !== 1 || positional.length !== rest.length) die('usage: mission answer-record ANSWER_ID');
+  const { body } = await api('GET', `/api/cli/mission-control/answers/${encodeURIComponent(positional[0])}/record`);
+  return out(body);
+};
+
+/**
+ * `mission human-review-count --since MS [-w WS]`: how many items carry a human review and were created at or after MS
+ * (epoch milliseconds), in WS or, with the admin token or a service token, in every workspace (S6c).
+ */
+const missionHumanReviewCount = async (rest) => {
+  const usage = 'usage: mission human-review-count --since EPOCH_MS [-w WS]';
+  const positional = stripFlags(rest, ['--since', '-w', '--workspace']);
+  if (positional.length) die(`unexpected argument: ${positional[0]} — ${usage}`);
+  const since = flagValue(rest, '--since');
+  if (!since || !/^\d{1,16}$/.test(since)) die(`--since needs epoch milliseconds — ${usage}`);
+  const wsId = flagValue(rest, '--workspace') || flagValue(rest, '-w');
+  const qs = new URLSearchParams({ since, ...(wsId ? { workspaceId: wsId } : {}) });
+  const { body } = await api('GET', `/api/cli/mission-control/human-review-count?${qs}`);
+  return out(body);
+};
+
 const cmdMission = async (args) => {
   requireEnv();
   const sub = args[0];
   const rest = args.slice(1);
   if (sub === 'receipts') return missionReceipts(rest);
   if (sub === 'close-deleted') return missionCloseDeleted(rest);
+  if (sub === 'answer-record') return missionAnswerRecord(rest);
+  if (sub === 'human-review-count') return missionHumanReviewCount(rest);
   const wsId = missionWorkspace(rest);
   const endpoint = `/api/cli/mission-control?workspaceId=${encodeURIComponent(wsId)}`;
   if (sub === 'snapshot') {
@@ -4698,6 +4756,9 @@ Commands:
                                            UTC days by tab; at most 92 days (7 by phase or item), none before
                                            today - 91 (exit 2). Role uses the current orchestrator. An unreadable
                                            spend index exits 1. Read scope on WS (ADR-0030)
+  spend index -w WS [--day YYYY-MM-DD]      This workspace's spend index buckets by transcript (JSON; S6c). 503
+                                           (index not loaded) exits non-zero: absent, never empty
+  spend bindings -w WS                     This workspace's session-to-tab bindings (JSON; S6c)
   spend phases -w WS [--day YYYY-MM-DD] [--json]
                                            One UTC day (default today) by phase: wall time (distinct 5-min slots),
                                            tokens by kind, est. cost, and cache_read_tokens_per_landed_item (landed
@@ -4762,6 +4823,13 @@ Commands:
                                            followed; otherwise it is not measured. Turns are recorded from the first one after this release;
                                            an earlier window is clamped. Per-probe effect is not measured. Default: 7 days
   mission snapshot -w WS                   Read the workspace Mission Control snapshot
+  mission answer-record ANSWER_ID          One answer's record as a release check reads it (actor, source, options,
+                                           revisions, its item's title and context); read scope on its workspace
+  mission human-review-count --since MS [-w WS]
+                                           Items with a human review created at or after MS; every workspace needs the
+                                           admin token or a service token
+  quick-prompt get NAME [--json]           One saved quick prompt's text (admin token or a service token); 404
+                                           not-found, 503 while the file does not read, exit 1 when it is disabled
   mission events -w WS --json '{...}'      Submit an atomic batch of up to 25 producer events (or pipe JSON)
                                            attention.opened/updated accept class (money|irreversible|scope|bookkeeping) and defaultOptionId
   mission bootstrap -w WS                  Read the reconcile steps for this workspace's pending Mission Control bootstrap, and
@@ -4997,9 +5065,11 @@ Commands:
                                            admin token or web session only. Routes (one or more): tabs, tab-status,
                                            workspaces, watches, leases, standing-orders, roles, pool, scopes, board,
                                            mission-snapshot (no sign-in fields), note-send (to a role only, as
-                                           svc:NAME), standup-read, standup-report. standup-report needs --workspaces:
-                                           the token reports only those workspaces' standups, recorded as reported by
-                                           svc:NAME. Prints the token once, or writes it to a new 0600 FILE.
+                                           svc:NAME), standup-read, human-review-count, quick-prompt; and, only for
+                                           the workspaces in --workspaces (required with them): standup-report
+                                           (recorded as reported by svc:NAME), answer-record, spend-index,
+                                           session-bindings, sign-in-events (the sign-in keeper's own item events).
+                                           Prints the token once, or writes it to a new 0600 FILE.
                                            Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
   service-token list [--json]              Every service token: name, routes, issuer, revoked (never the token)
   service-token revoke NAME                Revoke it now. Exit 7 service-token-not-found
@@ -5147,8 +5217,8 @@ const cmdServiceToken = async (args) => {
     const { body } = await api('GET', '/api/cli/service-tokens');
     if (rest.includes('--json')) return out(body);
     for (const t of body.tokens) {
-      const standups = t.workspaces ? `\tstandups ${t.workspaces.join(',')}` : '';
-      process.stdout.write(`${t.name}\t${t.revokedAt ? `revoked ${t.revokedAt}` : 'live'}\t${t.routes.join(',')}${standups}\tissued ${t.createdAt} by ${t.createdBy}\n`);
+      const bound = t.workspaces ? `\tworkspaces ${t.workspaces.join(',')}` : '';
+      process.stdout.write(`${t.name}\t${t.revokedAt ? `revoked ${t.revokedAt}` : 'live'}\t${t.routes.join(',')}${bound}\tissued ${t.createdAt} by ${t.createdBy}\n`);
     }
     if (!body.tokens.length) process.stdout.write('no service tokens\n');
     process.stdout.write(`routes: ${body.routes.map((r) => `${r.id} (${r.method} ${r.summary})`).join('; ')}\n`);
@@ -5178,8 +5248,8 @@ const cmdServiceToken = async (args) => {
   }
   fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true, mode: 0o700 });
   fs.writeFileSync(outFile, `${body.token}\n`, { mode: 0o600, flag: 'wx' });
-  const standups = body.record.workspaces ? `; standups: ${body.record.workspaces.join(', ')}` : '';
-  process.stdout.write(`service token ${body.record.name} written to ${outFile} (routes: ${body.record.routes.join(', ')}${standups})\n`);
+  const bound = body.record.workspaces ? `; workspaces: ${body.record.workspaces.join(', ')}` : '';
+  process.stdout.write(`service token ${body.record.name} written to ${outFile} (routes: ${body.record.routes.join(', ')}${bound})\n`);
   return undefined;
 };
 
@@ -5256,6 +5326,8 @@ const main = async () => {
     case 'mission':
     case 'mc':
       return cmdMission(args.slice(1));
+    case 'quick-prompt':
+      return cmdQuickPrompt(args.slice(1));
     case 'portfolio':
       return cmdPortfolio(args.slice(1));
     case 'owner':

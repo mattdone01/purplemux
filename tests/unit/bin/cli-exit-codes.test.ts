@@ -577,6 +577,55 @@ describe('tab close', () => {
   });
 });
 
+describe('the S6c reads', () => {
+  it('asks each route by its path, and prints the served JSON', async () => {
+    reply = json(200, { answerId: 'ans 1' });
+    expect(JSON.parse((await cli(['mission', 'answer-record', 'ans 1'])).stdout)).toEqual({ answerId: 'ans 1' });
+    expect(requests.at(-1)?.url).toBe('/api/cli/mission-control/answers/ans%201/record');
+
+    reply = json(200, { count: 2, since: 5, workspaceId: 'ws-a' });
+    expect((await cli(['mission', 'human-review-count', '--since', '5', '-w', 'ws-a'])).code).toBe(0);
+    expect(requests.at(-1)?.url).toBe('/api/cli/mission-control/human-review-count?since=5&workspaceId=ws-a');
+    expect((await cli(['mission', 'human-review-count', '--since', 'yesterday'])).code).toBe(2);
+
+    reply = json(200, { workspaceId: 'ws-a', files: {} });
+    expect((await cli(['spend', 'index', '-w', 'ws-a', '--day', '2026-12-04'])).code).toBe(0);
+    expect(requests.at(-1)?.url).toBe('/api/cli/workspaces/ws-a/spend-index?day=2026-12-04');
+    expect((await cli(['spend', 'bindings', '-w', 'ws-a'])).code).toBe(0);
+    expect(requests.at(-1)?.url).toBe('/api/cli/workspaces/ws-a/session-bindings');
+
+    reply = json(503, { error: 'the spend index is not loaded', code: 'spend-index-unavailable' });
+    const absent = await cli(['spend', 'index', '-w', 'ws-a']);
+    expect(absent.code).not.toBe(0);
+    expect(absent.stdout).toBe('');
+  });
+
+  it('sends --workspaces on a service token issue that holds a bound read', async () => {
+    reply = json(200, { token: 'pmsv_v2-devpush_' + '0'.repeat(64), record: { name: 'v2-devpush', routes: ['answer-record'], workspaces: ['ws-a'] } });
+    expect((await cli(['service-token', 'issue', 'v2-devpush', '--routes', 'answer-record', '--workspaces', 'ws-a'])).code).toBe(0);
+    expect(requests.at(-1)?.body).toMatchObject({ name: 'v2-devpush', routes: ['answer-record'], workspaces: ['ws-a'] });
+  });
+});
+
+describe('quick-prompt get', () => {
+  it('prints the saved text, refuses a disabled prompt with exit 1, and asks for the name by query', async () => {
+    reply = json(200, { name: 'My Status', prompt: 'Report the status.', enabled: true });
+    const shown = await cli(['quick-prompt', 'get', 'My Status']);
+    expect(shown).toMatchObject({ code: 0, stdout: 'Report the status.\n' });
+    expect(requests[0].url).toBe('/api/cli/quick-prompts?name=My%20Status');
+
+    reply = json(200, { name: 'Old', prompt: 'x', enabled: false });
+    const off = await cli(['quick-prompt', 'get', 'Old', '--json']);
+    expect(off.code).toBe(1);
+    expect(JSON.parse(off.stdout)).toEqual({ name: 'Old', prompt: 'x', enabled: false });
+    expect(off.stderr).toContain('is disabled');
+
+    reply = json(404, { error: 'no quick prompt named "Nope"', code: 'not-found' });
+    expect((await cli(['quick-prompt', 'get', 'Nope'])).code).toBe(7);
+    expect((await cli(['quick-prompt', 'get'])).code).toBe(2);
+  });
+});
+
 describe('api-guide', () => {
   it('prints the guide and exits 0', async () => {
     reply = (_req, res) => {

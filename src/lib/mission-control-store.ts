@@ -1026,6 +1026,19 @@ export interface IMissionSnapshotOptions {
 /** Why a bulk closer leaves an open role grant alone (R7 r2 L1). */
 export const ROLE_GRANT_OPEN_SKIP = 'role grant with an open record: only its own settle or 24 h expiry closes it';
 
+/** `MissionControlStore.answerRecord`: what a release check reads of one answer, and nothing more. */
+export interface IMissionAnswerRecord {
+  answerId: string;
+  workspaceId: string;
+  actor: string;
+  request: { source: string | null; optionIds: string[] | null; appliedRevision: number | null };
+  itemId: string;
+  itemAnswerId: string | null;
+  question: { title: string | null; context: string | null };
+  autoAnswers: number;
+  changeRevisions: number[];
+}
+
 /** The session behind a human answer, as the answers route passes it. */
 export interface IMissionAnswerAuth {
   /** The session's non-secret id from auth.sqlite; the jti itself never leaves that file. */
@@ -1571,6 +1584,80 @@ export class MissionControlStore {
 
   private answerRow = (answerId: string | null): IAnswerRow | undefined =>
     answerId === null ? undefined : this.database.prepare('SELECT * FROM answers WHERE id = ?').get(answerId) as IAnswerRow | undefined;
+
+  /**
+   * One answer's record as a release check reads it (token scoping, S6c; the PQ2 read): the actor, the request's
+   * source, options and applied revision, its item's id, answer id, title and context, the auto-answer count of the
+   * answer and every change revision of the item. The request's free text and every other field stay out. Null when no
+   * answer has this id. The workspace is the item's, which the route checks against the caller.
+   */
+  answerRecord = (answerId: string): IMissionAnswerRecord | null => {
+    try {
+      return this.answerRecordRead(answerId);
+    } catch (error) {
+      if (isMissionControlError(error)) throw error;
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
+  };
+
+  private answerRecordRead = (answerId: string): IMissionAnswerRecord | null => {
+    const answer = this.answerRow(answerId);
+    if (!answer) return null;
+    const item = this.itemRow(answer.item_id);
+    if (!item) return null;
+    let request: Record<string, unknown>;
+    let question: Record<string, unknown>;
+    try {
+      request = parseJson<Record<string, unknown>>(answer.request_json) ?? {};
+      question = parseJson<Record<string, unknown>>(item.question_json) ?? {};
+    } catch {
+      throw new MissionControlError(503, 'storage-unavailable', `answer ${answerId} or its item is not JSON in the store`);
+    }
+    const autoAnswers = (this.database.prepare('SELECT count(*) AS n FROM mission_auto_answers WHERE answer_id = ?')
+      .get(answerId) as { n: number }).n;
+    const changeRevisions = (this.database.prepare('SELECT revision FROM mission_item_changes WHERE item_id = ? ORDER BY revision')
+      .all(item.id) as { revision: number }[]).map((row) => row.revision);
+    return {
+      answerId: answer.id,
+      workspaceId: item.workspace_id,
+      actor: answer.actor,
+      request: {
+        source: typeof request.source === 'string' ? request.source : null,
+        optionIds: Array.isArray(request.optionIds) ? request.optionIds.filter((id): id is string => typeof id === 'string') : null,
+        appliedRevision: typeof request.appliedRevision === 'number' ? request.appliedRevision : null,
+      },
+      itemId: item.id,
+      itemAnswerId: item.answer_id,
+      question: {
+        title: typeof question.title === 'string' ? question.title : null,
+        context: typeof question.context === 'string' ? question.context : null,
+      },
+      autoAnswers,
+      changeRevisions,
+    };
+  };
+
+  /**
+   * How many items carry a human review and were created at or after `sinceMs`: in one workspace, or in every
+   * workspace when `workspaceId` is null (S6c; the count a metrics page reads in place of the store file).
+   */
+  humanReviewCount = (sinceMs: number, workspaceId: string | null): number => {
+    try {
+      return this.humanReviewCountRead(sinceMs, workspaceId);
+    } catch (error) {
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
+  };
+
+  private humanReviewCountRead = (sinceMs: number, workspaceId: string | null): number => {
+    const where = "human_review_json IS NOT NULL AND human_review_json != 'null' AND created_at >= ?";
+    const row = workspaceId === null
+      ? this.database.prepare(`SELECT count(*) AS n FROM attention_items WHERE ${where}`).get(sinceMs)
+      : this.database.prepare(`SELECT count(*) AS n FROM attention_items WHERE ${where} AND workspace_id = ?`).get(sinceMs, workspaceId);
+    return (row as { n: number }).n;
+  };
 
   /** One step back and one step forward along the item's follow-up chain (ADR-0037 amendment D2, rule 5). */
   private linksOf = (itemId: string): IMissionItemLinks => {

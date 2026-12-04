@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
-import { SERVICE_NAME_RE, SERVICE_ROUTE_IDS } from '@/lib/service-token';
+import { SERVICE_NAME_RE, SERVICE_ROUTE_IDS, WORKSPACE_BOUND_ROUTES, type TServiceRouteId } from '@/lib/service-token';
 
 // The example service-token manifest (token scoping): its row has the five columns a deployment's own manifest uses,
 // a valid name, catalogue routes, and the token file the consumer reads.
@@ -26,11 +26,11 @@ describe('scripts/service-user/service-tokens.example.tsv', () => {
     expect(file).toBe(`~/.config/purplemux/svc-${name}.token`);
   });
 
-  it('lists only catalogue routes, each once, and names workspaces only with standup-report', () => {
+  it('lists only catalogue routes, each once, and names workspaces only with a bound route', () => {
     const [[, routes, workspaces]] = rows();
     const ids = routes.split(',');
     expect(ids.filter((id) => !(SERVICE_ROUTE_IDS as readonly string[]).includes(id))).toEqual([]);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(workspaces === '-').toBe(!ids.includes('standup-report'));
+    expect(workspaces === '-').toBe(!ids.some((id) => WORKSPACE_BOUND_ROUTES.has(id as TServiceRouteId)));
   });
 });

@@ -214,7 +214,7 @@ describe('service-token commands', () => {
     expect(stdout).toContain(out);
   });
 
-  it('issue sends --workspaces as a list, and prints the standups beside the routes', async () => {
+  it('issue sends --workspaces as a list, and prints the workspaces beside the routes', async () => {
     reply = (_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ token: SERVICE, record: { name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a', 'ws-b'] } }));
@@ -223,7 +223,7 @@ describe('service-token commands', () => {
     const { code, stdout } = await cli(['service-token', 'issue', 'status-push', '--routes', 'standup-report', '--workspaces', 'ws-a,ws-b', '--out', out], { PMUX_TOKEN: 'admin' });
     expect(code).toBe(0);
     expect(requests[0].body).toEqual({ name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a', 'ws-b'], replace: false });
-    expect(stdout).toContain('(routes: standup-report; standups: ws-a, ws-b)');
+    expect(stdout).toContain('(routes: standup-report; workspaces: ws-a, ws-b)');
   });
 
   it('issue refuses an --out file that exists, before any request', async () => {

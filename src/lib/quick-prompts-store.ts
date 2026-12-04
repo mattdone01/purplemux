@@ -72,5 +72,31 @@ const writeQuickPrompts = async (data: IQuickPromptsFile): Promise<void> => {
   await fs.writeFile(FILE_PATH, JSON.stringify(data, null, 2), { mode: 0o600 });
 };
 
-export { readQuickPrompts, writeQuickPrompts, BUILTIN_PROMPTS };
-export type { IQuickPrompt, IQuickPromptsFile, IQuickPromptsData };
+/** One saved prompt as `readSavedQuickPrompt` finds it: absent, unreadable (with why), or its raw entry. */
+type TSavedQuickPromptRead =
+  | { kind: 'absent' }
+  | { kind: 'unreadable'; reason: string }
+  | { kind: 'found'; entry: Record<string, unknown> };
+
+/**
+ * One saved (custom) prompt by name, read strictly (token scoping, S6c: the status push's read). Unlike
+ * `readQuickPrompts` it never reads a damaged file as empty and never rewrites the file: no file or no such name is
+ * absent; a file that does not read or parse, or that holds no list of saved prompts (a legacy flat array included,
+ * which only the web view migrates), is unreadable.
+ */
+const readSavedQuickPrompt = async (name: string): Promise<TSavedQuickPromptRead> => {
+  let saved: unknown;
+  try {
+    saved = JSON.parse(await fs.readFile(FILE_PATH, 'utf-8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent' };
+    return { kind: 'unreadable', reason: `the quick prompts do not read (${(err as Error).name})` };
+  }
+  const custom = saved && typeof saved === 'object' && !Array.isArray(saved) ? (saved as { custom?: unknown }).custom : undefined;
+  if (!Array.isArray(custom)) return { kind: 'unreadable', reason: 'the quick prompts file holds no list of saved prompts' };
+  const entry = custom.find((c): c is Record<string, unknown> => !!c && typeof c === 'object' && (c as { name?: unknown }).name === name);
+  return entry ? { kind: 'found', entry } : { kind: 'absent' };
+};
+
+export { readQuickPrompts, readSavedQuickPrompt, writeQuickPrompts, BUILTIN_PROMPTS };
+export type { IQuickPrompt, IQuickPromptsFile, IQuickPromptsData, TSavedQuickPromptRead };

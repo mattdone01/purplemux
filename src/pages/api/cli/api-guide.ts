@@ -1715,18 +1715,49 @@ GET /api/cli/service-tokens   (CLI: service-token list [--json])
   note-send (POST /api/cli/notes, to a role only, sent as svc:<name>), standup-read (GET
   .../workspaces/<ws>/standup), standup-report (POST .../workspaces/<ws>/standup, the one other write: only to a
   workspace named at issue, else 403; schema-checked; the standup and its Mission Control evidence carry
-  "reportedBy": "svc:<name>"). No route reads a ledger (ADR-0033 §7). Each call is logged with the name: the
+  "reportedBy": "svc:<name>"), human-review-count (GET /api/cli/mission-control/human-review-count), quick-prompt
+  (GET /api/cli/quick-prompts?name=NAME), answer-record (GET .../mission-control/answers/<id>/record), spend-index
+  (GET .../workspaces/<ws>/spend-index), session-bindings (GET .../workspaces/<ws>/session-bindings) and
+  sign-in-events (POST /api/cli/mission-control/events, a write: only the sign-in keeper's own attention events,
+  each id evt-aws-sso-keeper-…, type attention.opened, .updated or .cancelled, item aws-login-, aws-sso-end-,
+  aws-sso-unknown-, aws-network-, aws-check- or aws-config-…; any other batch is 403 with the measured reason; each
+  batch is logged with the name). The bound routes (standup-report, answer-record, spend-index, session-bindings,
+  sign-in-events) reach only the workspaces named at issue; no grant or peer widens them. No route reads a ledger
+  (ADR-0033 §7). Each call is logged with the name: the
   first call of a route, then one line a minute with the count.
 POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "workspaces"?:
   ["ws-a", ...], "replace"?: true }
   (CLI: service-token issue NAME --routes a,b [--workspaces ws-a,ws-b] [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
-  -, starting with a letter. "workspaces" is required with standup-report and refused without it; each must
+  -, starting with a letter. "workspaces" is required with a bound route and refused without one; each must
   exist. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
   name without replace (replace revokes the old token in the same write). --out writes the token to a new
   0600 file and refuses an existing one.
 DELETE /api/cli/service-tokens?name=NAME   (CLI: service-token revoke NAME)
   { "record" } with revokedAt set. 404 service-token-not-found (exit 7).
+
+Reads for the timers that opened the server's files (token scoping, S6c):
+GET /api/cli/mission-control/answers/<answerId>/record   (CLI: mission answer-record ANSWER_ID)
+  { "answerId", "workspaceId", "actor", "request": { "source", "optionIds", "appliedRevision" }, "itemId",
+  "itemAnswerId", "question": { "title", "context" }, "autoAnswers", "changeRevisions": [n] }. Read scope on
+  the item's workspace (a service token: a workspace named at issue); never the request's free text, a sign-in
+  field or a token. 404 not-found for an unknown answer; 403 for another workspace's answer; 503
+  storage-unavailable.
+GET /api/cli/mission-control/human-review-count?since=<epoch ms>[&workspaceId=WS]
+  (CLI: mission human-review-count --since MS [-w WS])  { "count", "since", "workspaceId" }: items with a
+  human review created at or after since. Without workspaceId: the admin token or a service token.
+GET /api/cli/workspaces/<ws>/spend-index[?day=YYYY-MM-DD]   (CLI: spend index -w WS [--day D])
+  { "workspaceId", "day", "state", "indexedThrough", "files": { "<transcript path>": { "sidechain", "buckets":
+  [{ "day", "sessionId", "model", "input", "output", "cacheRead", "cacheCreation" }] } } }. 503
+  spend-index-unavailable (with "state") while the index is not loaded, failed or holds no completed pass:
+  absent, never empty.
+GET /api/cli/workspaces/<ws>/session-bindings   (CLI: spend bindings -w WS)
+  { "workspaceId", "bindings": { "<provider>:<sessionId>": { "workspaceId", "tabId", "tabName"?, "firstSeenAt",
+  "lastSeenAt" } } }. 503 session-bindings-unavailable when the file does not read.
+GET /api/cli/quick-prompts?name=NAME   (CLI: quick-prompt get NAME [--json])
+  { "name", "prompt", "enabled" }: one saved quick prompt. The admin token or a service token; a tab is 403.
+  404 not-found for a name no saved prompt has; 503 quick-prompts-unavailable when the file does not read or
+  the entry holds no text.
 
 A timer passes its token with \`--token-file FILE\` (anywhere on the line). The flag is the CLI's own,
 except for ledger commands, whose --token-file is the ledger producer token. The file must be owner only
