@@ -839,6 +839,21 @@ describe.skipIf(process.platform !== 'linux')('a link read over the runner (S5b2
     expect(await outcome(files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', away) }))).toEqual({ code: 'EINVAL' });
   });
 
+  it('reads the real paths of its home and of linkHome through its side, never on its own thread (later_spawn_cwd_hung)', async () => {
+    const realpath = vi.spyOn(LOCAL_AGENT_SIDE.files, 'realpath');
+    const realpathSync = vi.spyOn(fs, 'realpathSync');
+    await fsp.symlink(home, path.join(away, 'home-link'));
+    const files = await runnerFiles(path.join(away, 'home-link'));
+    await fsp.writeFile(path.join(home, 'dotfiles', 's.json'), '{"in":1}');
+    await fsp.symlink(path.join(home, 'dotfiles', 's.json'), at('in.json'));
+    const read = await files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', path.join(away, 'home-link')) });
+    expect(read.data.toString()).toBe('{"in":1}');
+    expect(realpath.mock.calls.map(([target]) => target)).toEqual(expect.arrayContaining([path.join(away, 'home-link')]));
+    expect(realpathSync.mock.calls.filter(([target]) => String(target).startsWith(away))).toEqual([]);
+    realpath.mockRestore();
+    realpathSync.mockRestore();
+  });
+
   it('a runner of protocol 3 (the tail with no linkHome) is refused at its hello, before any request', async () => {
     serverSeq += 1;
     const socketPath = `\0pmux-s5b2-v3-${process.pid}-${serverSeq}`;
