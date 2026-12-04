@@ -1,8 +1,9 @@
+import { procOrUnreadable } from '@/lib/agent-side/proc';
 import { REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
-import type { IAgentSide } from '@/lib/agent-side/types';
+import type { IAgentProc, IAgentProcRequest, IAgentSide } from '@/lib/agent-side/types';
 
 export type * from '@/lib/agent-side/types';
-export { AGENT_HOME_CWD } from '@/lib/agent-side/types';
+export { AGENT_HOME_CWD, AGENT_PROC_ENV_NAMES } from '@/lib/agent-side/types';
 export { AGENT_SIDE_DOWN_CODES, isAgentSideDown, REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
 
 // The one agent side this server uses (S5d consult ruling (A)). The server's own code never imports the local side, so
@@ -17,3 +18,9 @@ export const agentSide = (): IAgentSide => holder.__pmuxAgentSide ?? REFUSING_AG
 export const setAgentSide = (side: IAgentSide | null): void => {
   holder.__pmuxAgentSide = side;
 };
+
+/**
+ * `agentSide().proc(request)`, where any rejection (no side, a runner that does not serve it yet, a runner down or
+ * lost, a timeout) reads as unreadable: every asked field null, never gone (S5b2-2b ruling).
+ */
+export const readAgentProc = (request: IAgentProcRequest): Promise<IAgentProc> => procOrUnreadable((r) => agentSide().proc(r), request);

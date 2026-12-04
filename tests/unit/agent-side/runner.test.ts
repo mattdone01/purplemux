@@ -315,6 +315,9 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     // A tail has no wire call yet: it rejects as unsupported, with a runner or without one.
     await expect(files.tail('/tmp/s5c2', { offset: 0, maxBytes: 1, rule: { root: '/tmp' } }))
       .rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    // S5b2-2b: process reads through the runner come in a later part: until then they reject, and none reads a local /proc.
+    await expect(server.side.proc({ pid: 4242, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    await expect(server.side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
     // A watch with no runner waits for one (S5c-3): its ready stays pending, and no handler runs; a close settles it.
     const onChange = vi.fn();

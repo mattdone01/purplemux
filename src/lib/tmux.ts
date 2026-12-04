@@ -1,4 +1,5 @@
-import { AGENT_HOME_CWD, agentSide, isAgentSideDown } from '@/lib/agent-side';
+import { AGENT_HOME_CWD, agentSide, isAgentSideDown, readAgentProc } from '@/lib/agent-side';
+import { runnerGateUid } from '@/lib/agent-side/runner-server';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -483,7 +484,7 @@ const killRemoteSession = async (host: string, name: string, opts: IKillSessionO
     if (registered && !registered.includes(host)) {
       log.warn({ host, session: name, failure: describeRemoteFailure(err) }, 'unregistered remote host did not answer; tab closed without a reap');
       if (opts.tabId) await appendCoordinationAudit({ event: 'tab-reap-skipped', tabId: opts.tabId, session: name, host, reason: 'host-unregistered-and-unreachable' });
-      return { reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [] };
+      return { reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [], unknown: [] };
     }
     throw new RemoteHostError(host, `could not close ${name} on ${host} (${describeRemoteFailure(err)}). The session may still run there; retry when the host answers, or remove ${host} from remote.hosts to drop the tab without a reap`);
   }
@@ -541,8 +542,11 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
       appendCoordinationAudit,
       { tabId: opts.tabId, session: name, sessionAlive: alive, panePid, keepProcesses: opts.keepProcesses },
     );
-    if (reap.killed.length > 0 || reap.survivors.length > 0) {
-      log.info({ tabId: opts.tabId, killed: reap.killed.map((p) => p.pid), survivors: reap.survivors.map((p) => p.pid) }, 'tab processes reaped');
+    if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0) {
+      log.info({
+        tabId: opts.tabId, killed: reap.killed.map((p) => p.pid), survivors: reap.survivors.map((p) => p.pid),
+        unknown: reap.unknown.map((p) => p.pid),
+      }, 'tab processes reaped');
     }
   }
   if (!alive) return reap;
@@ -727,10 +731,20 @@ const readTmux = async (exec: TTmuxExec, args: string[]): Promise<TTmuxRead> => 
   }
 };
 
-/** The socket a tmux started with `-L purple` uses when no server answers to say where it is. */
-const defaultLocalSocketPath = (): string => path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`, TMUX_SOCKET);
+/**
+ * The uid tmux runs as: the agents' uid in service-user mode (PMUX_AGENT_UID, the uid the runner gate holds the runner
+ * to), else the server's own.
+ */
+export const tmuxUidOf = (agentUid: string | undefined, ownUid: number): number => {
+  const gate = runnerGateUid(agentUid, ownUid);
+  return 'uid' in gate ? gate.uid : ownUid;
+};
 
-/** This user's tmux processes that name the local socket, read from /proc; null when it cannot be read. */
+/** The socket a tmux started with `-L purple` uses when no server answers to say where it is. */
+const defaultLocalSocketPath = (): string =>
+  path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${tmuxUidOf(process.env.PMUX_AGENT_UID, os.userInfo().uid)}`, TMUX_SOCKET);
+
+/** The agent user's tmux processes that name the local socket, read through the agent side; null when it cannot read them. */
 const liveLocalTmux = async (): Promise<number[] | null> => {
   if (!isLinux) return null;
   const deps = defaultOrphanScanDeps(defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: async () => null }));
@@ -866,13 +880,8 @@ export const scanSessions = async (): Promise<void> => {
 };
 
 const readShellCwd = async (pid: number): Promise<string | null> => {
-  if (isLinux) {
-    try {
-      return await fs.readlink(`/proc/${pid}/cwd`);
-    } catch {
-      return null;
-    }
-  }
+  // A cwd the agent side cannot read is null: the caller falls back to tmux's pane_current_path.
+  if (isLinux) return (await readAgentProc({ pid, fields: ['cwd'] })).cwd ?? null;
   try {
     const { stdout } = await execFile('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { timeout: CMD_TIMEOUT });
     const line = stdout.split('\n').find((l) => l.startsWith('n/'));

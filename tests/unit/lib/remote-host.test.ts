@@ -58,11 +58,11 @@ describe('remote host registry and ssh invocation (ADR-0022)', () => {
   it('parses the reap report, keeping tabs inside args', async () => {
     const { parseRemoteReap } = await import('@/lib/remote-host');
     expect(parseRemoteReap('marker\tabsent\nkilled\t12\tsleep\tsleep\t300\nsurvivor\t13\tx\t\nsession\tpresent\n')).toEqual({
-      reaper: 'remote', envMarker: 'absent', sessionGone: false,
+      reaper: 'remote', envMarker: 'absent', sessionGone: false, unknown: [],
       killed: [{ pid: 12, comm: 'sleep', args: 'sleep\t300' }],
       survivors: [{ pid: 13, comm: 'x', args: '' }],
     });
-    expect(parseRemoteReap('garbage\nkilled\tnope\tx\t\n')).toEqual({ reaper: 'remote', envMarker: 'unknown', sessionGone: false, killed: [], survivors: [] });
+    expect(parseRemoteReap('garbage\nkilled\tnope\tx\t\n')).toEqual({ reaper: 'remote', envMarker: 'unknown', sessionGone: false, killed: [], survivors: [], unknown: [] });
   });
 
   it('classifies ssh failures apart from a remote command that exited non-zero', async () => {
