@@ -335,6 +335,10 @@ const createRemoteSession = async (
   log.debug(`remote tmux session created: ${name} on ${host} (cols: ${cols}, rows: ${rows})`);
 };
 
+/** True when the local tmux server has this session; false when it has not or does not answer. */
+const localSessionExists = async (name: string): Promise<boolean> =>
+  execFile('tmux', ['-L', TMUX_SOCKET, 'has-session', '-t', `=${name}`], { timeout: CMD_TIMEOUT }).then(() => true, () => false);
+
 export const createSession = async (
   name: string,
   cols: number,
@@ -374,7 +378,9 @@ export const createSession = async (
       },
     );
   } catch (err) {
-    if (envFile) await fs.rm(envFile, { force: true }).catch(() => {});
+    // The call can fail after the pane started (a timeout, a lost answer): then the pane's loader reads and removes
+    // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5).
+    if (envFile && !(await localSessionExists(name))) await fs.rm(envFile, { force: true }).catch(() => {});
     throw err;
   }
   await applyConfig();

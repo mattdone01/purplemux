@@ -15,12 +15,15 @@ const heldValues = (): Set<string> => {
   return new Set([authSessionSecret(), authPasswordHash(), cli].filter((v): v is string => typeof v === 'string' && v.length > 0));
 };
 
-/** A copy of `env` (default: this process's) without a credential name or a held credential value. */
+/**
+ * A copy of `env` (default: this process's) without a credential name, and without a variable whose value holds a
+ * held credential value anywhere in it (S2 r1 F2: a value can carry another environment as text).
+ */
 export const childEnv = (env: Readonly<Record<string, string | undefined>> = process.env): NodeJS.ProcessEnv => {
   const values = heldValues();
   const out: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (NAMES.has(key) || (value !== undefined && values.has(value))) continue;
+    if (NAMES.has(key) || (value !== undefined && [...values].some((held) => value.includes(held)))) continue;
     out[key] = value;
   }
   return out as NodeJS.ProcessEnv;

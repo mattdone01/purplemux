@@ -24,6 +24,6 @@ export const PRISTINE_ENV: NodeJS.ProcessEnv = Object.freeze(
   withoutTabIdentity(cached ? (JSON.parse(cached) as NodeJS.ProcessEnv) : { ...process.env }),
 );
 
-if (!cached) {
-  process.env.__PMUX_PRISTINE_ENV = JSON.stringify(PRISTINE_ENV);
-}
+// Always written from the cleaned snapshot (S2 r1 F2): an inherited copy may still carry a credential name, so it is
+// never passed on as it came. The same input gives the same text, so a second load changes nothing.
+process.env.__PMUX_PRISTINE_ENV = JSON.stringify(PRISTINE_ENV);

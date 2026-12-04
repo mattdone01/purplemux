@@ -28,6 +28,12 @@ describe('childEnv', () => {
     expect(childEnv({ A: 'invented-session-key-0123456789abcdef', B: 'scrypt:invented-hash', C: 'invented-admin-token', D: 'kept' })).toEqual({ D: 'kept' });
   });
 
+  it('drops a variable whose value holds a held credential inside it (an inherited environment copy as text)', () => {
+    setAuthCredentials({ passwordHash: 'scrypt:invented-hash-2', secret: 'invented-session-key-fedcba9876543210' });
+    const blob = JSON.stringify({ HOME: '/home/invented', NEXTAUTH_SECRET: 'invented-session-key-fedcba9876543210' });
+    expect(childEnv({ __PMUX_PRISTINE_ENV: blob, X: 'prefix-scrypt:invented-hash-2-suffix', KEEP: 'invented' })).toEqual({ KEEP: 'invented' });
+  });
+
   it('reads this process\'s environment by default', () => {
     process.env.NEXTAUTH_SECRET = 'invented';
     process.env.S2_INVENTED_KEEP = 'yes';

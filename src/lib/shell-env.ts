@@ -50,6 +50,9 @@ export const buildShellEnv = (): NodeJS.ProcessEnv => collectShellEnv() as NodeJ
 
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** What a local pane prints when its one-time env file is missing: it has no tab token, so restart the tab. */
+export const LOCAL_ENV_FILE_MISSING_LINE = 'purplemux: this pane started without its tab identity file, so it has no tab token; restart the tab';
+
 export const defaultShell = (): string =>
   PRISTINE_ENV.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
 
@@ -69,7 +72,8 @@ export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, e
   if (!envFile) return `env -i ${tmuxVars} ${envArgs} ${shQuote(defaultShell())} -l`;
   // S2 hardening: the pane's credentials come from a one-time file (local-tab-env.ts), read once and then removed, as a
   // remote pane's do. The command names only the file, so no credential is in argv or `pane_start_command`.
-  const loader = 'set -a; [ -f "$1" ] && . "$1"; set +a; rm -f "$1"; exec "$2" -l';
+  // A pane whose file is missing says so in one line (S2 r1 F5), then starts its shell without the tab's tokens.
+  const loader = `if [ -f "$1" ]; then set -a; . "$1"; set +a; rm -f "$1"; else echo ${shQuote(LOCAL_ENV_FILE_MISSING_LINE)} >&2; fi; exec "$2" -l`;
   return `env -i ${tmuxVars} ${envArgs} sh -c ${shQuote(loader)} pmux-tab ${shQuote(envFile)} ${shQuote(defaultShell())}`;
 };
 
