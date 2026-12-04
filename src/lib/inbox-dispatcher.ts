@@ -1,5 +1,5 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
-import { checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
+import { AGENT_UNREAD, checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
 import { HELD_SCREEN_REASONS, promptTextOf, type ComposerHoldTracker, type IComposerHoldAlarm, type TComposerHoldReading } from '@/lib/composer-hold-alarm';
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
 import {
@@ -141,7 +141,7 @@ export class InboxDispatcher {
 
   private isReadyState(tabId: string): boolean {
     const status = this.deps.status(tabId);
-    if (!status) return false;
+    if (!status || status.shellOverUnreadAgent) return false;
     return status.cliState === 'idle' || status.cliState === 'ready-for-review'
       || (status.cliState === 'busy' && this.deps.waitingAtPrompt(tabId));
   }
@@ -581,12 +581,13 @@ const busyAdmittedReadiness = async (
 
 /** The states a message is typed in: a notice's, and a plain `busy` (ADR-0050). */
 const isMessageReadyState = (status: IClientTabStatusEntry | undefined): boolean =>
-  !!status && (status.cliState === 'idle' || status.cliState === 'ready-for-review' || status.cliState === 'busy');
+  !!status && !status.shellOverUnreadAgent && (status.cliState === 'idle' || status.cliState === 'ready-for-review' || status.cliState === 'busy');
 
 /** Why a message may not be typed now, from the tab's status alone; null when only the screen remains to read. */
 const messageStateRefusal = (status: IClientTabStatusEntry | undefined): string | null => {
   if (!status) return 'status-unavailable';
   if (status.permissionRequest) return NATIVE_PROMPT;
+  if (status.shellOverUnreadAgent) return `${STATE_REFUSAL}${AGENT_UNREAD}`;
   if (status.startupPrompt) return `${STATE_REFUSAL}startup-prompt`;
   if (typeof status.compactingSince === 'number') return `${STATE_REFUSAL}compacting`;
   if (!isMessageReadyState(status)) return `${STATE_REFUSAL}${status.cliState}`;

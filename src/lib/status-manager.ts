@@ -1667,6 +1667,7 @@ export class StatusManager {
               },
             } : null, !host && paneUnread);
             current();
+            if (!host && !paneUnread) this.noteProcessesRead(tab.id, existing, agentRunningCache !== null, now);
           }
           return agentRunningCache;
         };
@@ -1706,10 +1707,11 @@ export class StatusManager {
           this.resolveUnknown(tab.id).catch((err) => log.warn('resolveUnknown failed: %s', err));
         }
 
-        // A remote tab whose pane is unread may be mid-turn: no timeout, idle or inactive transition acts on it.
-        if (existing.cliState === 'busy' && existing.lastEvent
-            && now - existing.lastEvent.at > BUSY_STUCK_MS && (await agentRunningNow()) !== null) {
-          if (!(await checkAgentRunning())) {
+        // A tab whose pane is unread may be mid-turn: no timeout, idle or inactive transition acts on it. With the pane
+        // read and only its processes unread, the check goes on from the transcript and the pane (#200 r1 (2)).
+        if (existing.cliState === 'busy' && existing.lastEvent && now - existing.lastEvent.at > BUSY_STUCK_MS
+            && ((await agentRunningNow()) !== null || (!tab.host && !paneUnread))) {
+          if ((await agentRunningNow()) === false) {
             log.info({ tabId: tab.id }, 'busy stuck — agent process gone, forcing idle');
             this.applyCliState(tab.id, existing, 'idle', { silent: true });
             this.persistToLayout(existing);
@@ -2524,6 +2526,7 @@ export class StatusManager {
         compactingSince: entry.compactingSince,
         permissionRequest: entry.permissionRequest,
         startupPrompt: entry.startupPrompt ?? null,
+        ...(this.shellOverUnreadAgent(entry) ? { shellOverUnreadAgent: true as const } : {}),
         lastEvent: entry.lastEvent,
         eventSeq: entry.eventSeq,
         turnEnd: entry.turnEnd ?? null,
@@ -2932,6 +2935,23 @@ export class StatusManager {
     }, 800);
   }
 
+  /** One warning when a local tab's processes become unreadable, and one when they read again (#200 r1 (2)). */
+  private noteProcessesRead(tabId: string, entry: ITabStatusEntry, read: boolean, now: number): void {
+    const since = entry.processesUnreadSince;
+    if (!read && since === undefined) {
+      entry.processesUnreadSince = now;
+      log.warn({ tabId, cliState: entry.cliState }, 'the processes of this tab could not be read: its state is kept, and whether its agent runs is unknown');
+    } else if (read && since !== undefined) {
+      delete entry.processesUnreadSince;
+      log.warn({ tabId, cliState: entry.cliState, unreadMs: now - since }, 'the processes of this tab read again');
+    }
+  }
+
+  /** Whether the agent runs is unknown, and tmux reports a shell in the foreground: nothing is typed (#200 r1 (3)). */
+  private shellOverUnreadAgent(entry: ITabStatusEntry): boolean {
+    return entry.processesUnreadSince !== undefined && SAFE_SHELLS.has(entry.currentProcess ?? '');
+  }
+
   private async deliverAutomatedPrompt(
     workspaceId: string,
     targetTabId: string,
@@ -2942,6 +2962,11 @@ export class StatusManager {
     // A usage-limit halt is never typed into, by any automated path (story 26).
     if (this.isHaltedByUsageLimit(targetTabId)) {
       log.info({ targetTabId, context }, 'automated prompt withheld: target halted by a usage limit');
+      return false;
+    }
+    const target = this.tabs.get(targetTabId);
+    if (target && this.shellOverUnreadAgent(target)) {
+      log.info({ targetTabId, context }, 'automated prompt withheld: a shell is in the foreground and the agent\'s processes are unread');
       return false;
     }
     const result = await this.automatedPrompts.dispatch({ workspaceId, targetTabId, message, whenReady });

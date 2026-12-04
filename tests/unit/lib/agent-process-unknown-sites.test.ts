@@ -8,41 +8,55 @@ import { describe, expect, it } from 'vitest';
 
 const ROOT = path.resolve(__dirname, '../../..');
 
-/** The readers with a third answer, as they are called. */
-const READERS = ['agentRunState', 'findAgentProcess', 'paneProcesses', 'processState', 'readChildPids', 'readProcChildren'];
+/** The readers with a third answer, and the functions that hand it on: a provider's run state, Mission Control's target. */
+const READERS = [
+  'agentRunState', 'claudeRunState', 'codexRunState', 'findAgentProcess', 'grokRunState', 'observeMissionTarget', 'paneProcesses',
+  'processState', 'readChildPids', 'readProcChildren', 'resolveMissionTargetIdentity',
+];
 
-/** Each file that calls a reader, the number of calls of each, and what it does on unknown. */
-const CALLERS: Record<string, { calls: Record<string, number>; onUnknown: string }> = {
-  'src/lib/process-utils.ts': { calls: { readProcChildren: 1 }, onUnknown: 'readChildPids asks pgrep, then answers null' },
+/**
+ * Each file that names a reader, how often each name stands in it outside a comment line (the import and the declaration
+ * too, so a reader that is renamed or passed on as a value is counted), and what the file does on unknown.
+ */
+const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string }> = {
+  'src/lib/process-utils.ts': { names: { processState: 1, readChildPids: 1, readProcChildren: 2 }, onUnknown: 'readChildPids asks pgrep, then answers null' },
   'src/lib/agent-run-state.ts': {
-    calls: { findAgentProcess: 1, processState: 1, readChildPids: 2 },
+    names: { agentRunState: 1, findAgentProcess: 2, paneProcesses: 1, processState: 2, readChildPids: 3 },
     onUnknown: 'complete is false, and the run state is unknown unless a process matched',
   },
-  'src/lib/providers/types.ts': { calls: { agentRunState: 1 }, onUnknown: 'the declaration: no boolean form beside it' },
+  'src/lib/providers/types.ts': { names: { agentRunState: 1 }, onUnknown: 'the declaration: no boolean form beside it' },
+  'src/lib/providers/claude/index.ts': { names: { agentRunState: 1, claudeRunState: 2 }, onUnknown: 'handed on as it is' },
+  'src/lib/providers/codex/index.ts': { names: { agentRunState: 1, codexRunState: 2 }, onUnknown: 'handed on as it is' },
+  'src/lib/providers/grok/index.ts': { names: { agentRunState: 1, grokRunState: 2 }, onUnknown: 'handed on as it is' },
   'src/lib/providers/claude/session-detection.ts': {
-    calls: { agentRunState: 1, paneProcesses: 1, processState: 3, readChildPids: 1 },
+    names: { agentRunState: 2, claudeRunState: 1, paneProcesses: 2, processState: 4, readChildPids: 2 },
     onUnknown: 'the run state or the session is unknown; a watch keeps its process',
   },
   'src/lib/providers/codex/session-detection.ts': {
-    calls: { agentRunState: 1, findAgentProcess: 1, paneProcesses: 2, processState: 1 },
+    names: { agentRunState: 2, codexRunState: 1, findAgentProcess: 2, paneProcesses: 3, processState: 2 },
     onUnknown: 'the run state or the session is unknown; a watch keeps its process',
   },
   'src/lib/providers/grok/session-detection.ts': {
-    calls: { agentRunState: 1, findAgentProcess: 1, paneProcesses: 2, processState: 1 },
+    names: { agentRunState: 2, findAgentProcess: 2, grokRunState: 1, paneProcesses: 3, processState: 2 },
     onUnknown: 'the run state or the session is unknown; a watch keeps its process',
   },
   'src/lib/providers/codex/launch-lifecycle.ts': {
-    calls: { processState: 1, readChildPids: 2 },
+    names: { processState: 2, readChildPids: 3 },
     onUnknown: 'process-identity-unavailable: asked again, then held, and a held generation can be proven later',
   },
-  'src/lib/providers/codex/model-observation.ts': { calls: { agentRunState: 1 }, onUnknown: 'runtime-unavailable, whose status is unknown' },
-  'src/lib/status-manager.ts': { calls: { agentRunState: 1 }, onUnknown: 'null: the poll keeps the state, the session and the transcript' },
-  'src/lib/mission-control-runtime.ts': { calls: { agentRunState: 2 }, onUnknown: 'alive is null and the target is unknown, never stopped' },
-  'src/lib/auto-resume.ts': { calls: { readChildPids: 1 }, onUnknown: 'types nothing, creates nothing, logs why' },
-  'src/lib/timeline-server.ts': { calls: { agentRunState: 1 }, onUnknown: 'read-failed, never an empty init' },
-  'src/pages/api/check-agent.ts': { calls: { agentRunState: 1, readChildPids: 1 }, onUnknown: '503' },
+  'src/lib/providers/codex/model-observation.ts': { names: { agentRunState: 1 }, onUnknown: 'runtime-unavailable, whose status is unknown' },
+  'src/lib/status-manager.ts': { names: { agentRunState: 1 }, onUnknown: 'null: the poll keeps the state, the session and the transcript, warns once, and nothing is typed over a shell' },
+  'src/lib/mission-control-runtime.ts': {
+    names: { agentRunState: 2, observeMissionTarget: 4, resolveMissionTargetIdentity: 2 },
+    onUnknown: 'alive is null and the target is unknown, never stopped; the rebind, the one user of the identity alone, waits',
+  },
+  'src/lib/mission-control-events.ts': { names: { observeMissionTarget: 2 }, onUnknown: '503 target-unknown: nothing is written, and the batch can be sent again' },
+  'src/pages/api/cli/mission-control/answers.ts': { names: { observeMissionTarget: 2 }, onUnknown: 'the bound tab counts as live: another tab\'s read stamps nothing' },
+  'src/lib/auto-resume.ts': { names: { readChildPids: 2 }, onUnknown: 'types nothing, creates nothing, logs why' },
+  'src/lib/timeline-server.ts': { names: { agentRunState: 1 }, onUnknown: 'read-failed, never an empty init' },
+  'src/pages/api/check-agent.ts': { names: { agentRunState: 1, readChildPids: 2 }, onUnknown: '503' },
   // later_reap_protected_set: the walk in tmux.ts still reads a failed listing as no children.
-  'src/lib/tmux.ts': { calls: { readProcChildren: 1 }, onUnknown: 'asks pgrep; a failed pgrep is still no children (open)' },
+  'src/lib/tmux.ts': { names: { readProcChildren: 2 }, onUnknown: 'asks pgrep; a failed pgrep is still no children (open)' },
 };
 
 /** The modules that run `pgrep` themselves. A caller elsewhere uses `readChildPids`. */
@@ -73,13 +87,13 @@ const countBy = (count: (code: string) => number): Record<string, number> =>
   Object.fromEntries(sources().map(([rel, code]) => [rel, count(code)] as const).filter(([, n]) => n > 0));
 
 describe('no caller takes a failed listing of processes as an answer (S5b2-2d 4c)', () => {
-  it('each caller of a reader is in the table, with its number of calls', () => {
+  it('each file that names a reader is in the table, with how often it names each', () => {
     const found: Record<string, Record<string, number>> = {};
     for (const [rel, code] of sources()) {
-      const calls = READERS.map((name) => [name, (code.match(new RegExp(`\\b${name}\\(`, 'g')) ?? []).length] as const).filter(([, n]) => n > 0);
-      if (calls.length > 0) found[rel] = Object.fromEntries(calls);
+      const names = READERS.map((name) => [name, (code.match(new RegExp(`\\b${name}\\b`, 'g')) ?? []).length] as const).filter(([, n]) => n > 0);
+      if (names.length > 0) found[rel] = Object.fromEntries(names);
     }
-    expect(found).toEqual(Object.fromEntries(Object.entries(CALLERS).map(([rel, { calls }]) => [rel, calls])));
+    expect(found).toEqual(Object.fromEntries(Object.entries(CALLERS).map(([rel, { names }]) => [rel, names])));
   });
 
   it('the readers that answered a failed listing with an empty list or "not running" are gone', () => {

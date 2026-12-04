@@ -719,7 +719,8 @@ POST /api/cli/tabs/<tabId>/send?workspaceId=WS
               "notSubmitted"?: "typed-not-submitted" | "submit-unconfirmed" }
   Before it types into idle, ready-for-review or busy-waiting-at-prompt, an agent tab must also show an empty
   composer on screen; a timeout then carries "screen": "composer-not-empty" | "composer-unreadable" |
-  "interactive-prompt-active". After the typing, an agent tab must prove the submission: a turn-starting
+  "interactive-prompt-active" | "agent-unread" (a shell is in the foreground and the server could not read
+  whether the agent still runs: nothing is typed). After the typing, an agent tab must prove the submission: a turn-starting
   prompt-submit hook (or busy from a state that was not busy) within 5 s (10 s for a remote tab,
   scaled by the host's remote.timeout-ms / 5000 when it is set, at most 60 s). The hook is read again
   after every capture, so one that lands during a slow remote capture still counts. A remote tab's
@@ -2879,6 +2880,9 @@ POST /api/cli/mission-control/events?workspaceId=WS
   owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) and carry an owner item
   (an act with its proof, or a question with a party record that needs the owner), else it is refused
   owner-gate-refused. The note says so. mission ask and mission events print each note on stderr.
+
+  503 target-unknown: the named agent's processes or host could not be read, so it is not known to be live.
+  Nothing was written; send the same events again. An agent known not to be live is still 409 conflict.
 
   Start a run:
   {"events":[{"eventId":"evt-start-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",

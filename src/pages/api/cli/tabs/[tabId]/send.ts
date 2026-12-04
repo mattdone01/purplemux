@@ -215,6 +215,7 @@ const send = async (req: NextApiRequest, res: NextApiResponse) => {
           waitingAtPrompt: getStatusManager().isWaitingAtPrompt(id),
           startupPrompt: live?.startupPrompt?.kind ?? null,
           ...(found.tab.host ? { host: found.tab.host } : {}),
+          ...(live?.shellOverUnreadAgent ? { shellOverUnreadAgent: true as const } : {}),
         };
       },
       hasSession: hasSessionOrUnreachable,
