@@ -109,5 +109,12 @@
   "periodToday": "Today",
   "period7d": "7 Days",
   "period30d": "30 Days",
-  "periodAll": "All"
+  "periodAll": "All",
+
+  "facetsReadFailed": "Session facets could not be read.",
+  "facetsReadFailureRunner": "The agent runner is not connected.",
+  "facetsReadFailureTimeout": "The read took too long.",
+  "facetsReadFailureAccess": "The facets cannot be read with the current access.",
+  "facetsReadFailureUnknown": "The cause is not known.",
+  "facetsEmpty": "No session facets in this period."
 }

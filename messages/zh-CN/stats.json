@@ -99,5 +99,12 @@
   "aggregatedProviderError": "加载失败",
   "aggregatedChartTitle": "按供应商统计的每日 Token",
   "aggregatedChartA11y": "Claude 和 Codex 每日 Token 使用量堆叠图",
-  "aggregatedEmpty": "此期间没有会话"
+  "aggregatedEmpty": "此期间没有会话",
+
+  "facetsReadFailed": "无法读取会话分面。",
+  "facetsReadFailureRunner": "代理运行器未连接。",
+  "facetsReadFailureTimeout": "读取耗时过长。",
+  "facetsReadFailureAccess": "当前权限无法读取分面。",
+  "facetsReadFailureUnknown": "原因未知。",
+  "facetsEmpty": "此时间段内没有会话分面。"
 }

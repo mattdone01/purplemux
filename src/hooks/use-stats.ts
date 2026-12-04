@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useReducer } from 'react';
 import { useRouter } from 'next/router';
+import { loadFacets } from '@/lib/stats/facets-read';
+import type { TReadFailureReason } from '@/lib/timeline-read-failure';
 import type { TPeriod, IOverviewResponse, IProjectsResponse, ISessionsResponse, IFacetsResponse, IHistoryResponse, IUptimeResponse, IAggregatedStatsResponse } from '@/types/stats';
 
 interface IStatsState {
@@ -23,7 +25,8 @@ interface IStatsState {
   allOverviewError: string | null;
   projectsError: string | null;
   sessionsError: string | null;
-  facetsError: string | null;
+  /** A failed facets read: its reason from the read-failure label map (later_facets_error_render), never the code. */
+  facetsError: TReadFailureReason | null;
   historyError: string | null;
   uptimeError: string | null;
   aggregatedError: string | null;
@@ -39,8 +42,9 @@ type TStatsAction =
   | { type: 'PROJECTS_ERR'; error: string }
   | { type: 'SESSIONS_OK'; data: ISessionsResponse }
   | { type: 'SESSIONS_ERR'; error: string }
+  | { type: 'FACETS_START' }
   | { type: 'FACETS_OK'; data: IFacetsResponse }
-  | { type: 'FACETS_ERR'; error: string }
+  | { type: 'FACETS_ERR'; reason: TReadFailureReason }
   | { type: 'HISTORY_OK'; data: IHistoryResponse }
   | { type: 'HISTORY_ERR'; error: string }
   | { type: 'UPTIME_OK'; data: IUptimeResponse }
@@ -48,7 +52,7 @@ type TStatsAction =
   | { type: 'AGGREGATED_OK'; data: IAggregatedStatsResponse }
   | { type: 'AGGREGATED_ERR'; error: string };
 
-const initialState: IStatsState = {
+export const initialStatsState: IStatsState = {
   overview: null,
   allOverview: null,
   projects: null,
@@ -75,7 +79,7 @@ const initialState: IStatsState = {
   aggregatedError: null,
 };
 
-const reducer = (state: IStatsState, action: TStatsAction): IStatsState => {
+export const statsReducer = (state: IStatsState, action: TStatsAction): IStatsState => {
   switch (action.type) {
     case 'FETCH_START':
       return {
@@ -113,10 +117,12 @@ const reducer = (state: IStatsState, action: TStatsAction): IStatsState => {
       return { ...state, sessions: action.data, sessionsLoading: false };
     case 'SESSIONS_ERR':
       return { ...state, sessionsError: action.error, sessionsLoading: false };
+    case 'FACETS_START':
+      return { ...state, facetsLoading: true, facetsError: null };
     case 'FACETS_OK':
       return { ...state, facets: action.data, facetsLoading: false };
     case 'FACETS_ERR':
-      return { ...state, facetsError: action.error, facetsLoading: false };
+      return { ...state, facetsError: action.reason, facetsLoading: false };
     case 'HISTORY_OK':
       return { ...state, history: action.data, historyLoading: false };
     case 'HISTORY_ERR':
@@ -136,6 +142,8 @@ interface IUseStatsReturn extends IStatsState {
   period: TPeriod;
   setPeriod: (p: TPeriod) => void;
   refetch: () => void;
+  /** Reads the facets again, and nothing else (the Retry of a failed facets read). */
+  retryFacets: () => void;
   initializing: boolean;
   fileCount: number;
 }
@@ -157,8 +165,9 @@ const parsePeriodParam = (value: unknown): TPeriod => {
 const useStats = (): IUseStatsReturn => {
   const router = useRouter();
   const [period, setPeriodState] = useState<TPeriod>(() => parsePeriodParam(router.query.period));
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [state, dispatch] = useReducer(statsReducer, initialStatsState);
   const [fetchKey, setFetchKey] = useState(0);
+  const [facetsRetryKey, setFacetsRetryKey] = useState(0);
   const [initializing, setInitializing] = useState(false);
   const [fileCount, setFileCount] = useState(0);
 
@@ -208,10 +217,6 @@ const useStats = (): IUseStatsReturn => {
       .then((data) => dispatch({ type: 'SESSIONS_OK', data }))
       .catch((e) => { if (!signal.aborted) dispatch({ type: 'SESSIONS_ERR', error: e.message }); });
 
-    fetchJson<IFacetsResponse>(`/api/stats/facets${q}`, signal)
-      .then((data) => dispatch({ type: 'FACETS_OK', data }))
-      .catch((e) => { if (!signal.aborted) dispatch({ type: 'FACETS_ERR', error: e.message }); });
-
     fetchJson<IHistoryResponse>(`/api/stats/history${q}&limit=10`, signal)
       .then((data) => dispatch({ type: 'HISTORY_OK', data }))
       .catch((e) => { if (!signal.aborted) dispatch({ type: 'HISTORY_ERR', error: e.message }); });
@@ -227,8 +232,23 @@ const useStats = (): IUseStatsReturn => {
     return () => controller.abort();
   }, [period, fetchKey]);
 
+  // The facets load on their own, so that their Retry reads them again and leaves every other section as it is.
+  useEffect(() => {
+    const controller = new AbortController();
+    dispatch({ type: 'FACETS_START' });
+    loadFacets(fetch, `/api/stats/facets?period=${period}`, controller.signal).then((answer) => {
+      if (!answer) return;
+      dispatch(answer.kind === 'facets' ? { type: 'FACETS_OK', data: answer.body } : { type: 'FACETS_ERR', reason: answer.reason });
+    });
+    return () => controller.abort();
+  }, [period, fetchKey, facetsRetryKey]);
+
   const refetch = useCallback(() => {
     setFetchKey((k) => k + 1);
+  }, []);
+
+  const retryFacets = useCallback(() => {
+    setFacetsRetryKey((k) => k + 1);
   }, []);
 
   return {
@@ -236,6 +256,7 @@ const useStats = (): IUseStatsReturn => {
     setPeriod,
     ...state,
     refetch,
+    retryFacets,
     initializing,
     fileCount,
   };

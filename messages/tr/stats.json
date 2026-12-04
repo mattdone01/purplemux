@@ -99,5 +99,12 @@
   "aggregatedProviderError": "Yüklenemedi",
   "aggregatedChartTitle": "Sağlayıcıya göre günlük token",
   "aggregatedChartA11y": "Claude ve Codex yığınlanmış günlük token kullanım grafiği",
-  "aggregatedEmpty": "Bu dönemde oturum yok"
+  "aggregatedEmpty": "Bu dönemde oturum yok",
+
+  "facetsReadFailed": "Oturum özellikleri okunamadı.",
+  "facetsReadFailureRunner": "Ajan çalıştırıcısı bağlı değil.",
+  "facetsReadFailureTimeout": "Okuma çok uzun sürdü.",
+  "facetsReadFailureAccess": "Özellikler mevcut erişimle okunamıyor.",
+  "facetsReadFailureUnknown": "Nedeni bilinmiyor.",
+  "facetsEmpty": "Bu dönemde oturum özelliği yok."
 }

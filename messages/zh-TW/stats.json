@@ -99,5 +99,12 @@
   "aggregatedProviderError": "載入失敗",
   "aggregatedChartTitle": "依供應商每日 Token",
   "aggregatedChartA11y": "Claude 與 Codex 每日 Token 使用量堆疊圖",
-  "aggregatedEmpty": "此期間沒有工作階段"
+  "aggregatedEmpty": "此期間沒有工作階段",
+
+  "facetsReadFailed": "無法讀取工作階段分面。",
+  "facetsReadFailureRunner": "代理執行器未連線。",
+  "facetsReadFailureTimeout": "讀取耗時過長。",
+  "facetsReadFailureAccess": "目前的存取權限無法讀取分面。",
+  "facetsReadFailureUnknown": "原因不明。",
+  "facetsEmpty": "此期間沒有工作階段分面。"
 }

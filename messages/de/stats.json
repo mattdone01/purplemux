@@ -99,5 +99,12 @@
   "aggregatedProviderError": "Laden fehlgeschlagen",
   "aggregatedChartTitle": "Tägliche Token nach Anbieter",
   "aggregatedChartA11y": "Tägliches Token-Nutzungsdiagramm, Claude und Codex gestapelt",
-  "aggregatedEmpty": "Keine Sitzungen in diesem Zeitraum"
+  "aggregatedEmpty": "Keine Sitzungen in diesem Zeitraum",
+
+  "facetsReadFailed": "Die Sitzungs-Facetten konnten nicht gelesen werden.",
+  "facetsReadFailureRunner": "Der Agent-Runner ist nicht verbunden.",
+  "facetsReadFailureTimeout": "Das Lesen hat zu lange gedauert.",
+  "facetsReadFailureAccess": "Die Facetten können mit dem aktuellen Zugriff nicht gelesen werden.",
+  "facetsReadFailureUnknown": "Die Ursache ist nicht bekannt.",
+  "facetsEmpty": "Keine Sitzungs-Facetten in diesem Zeitraum."
 }

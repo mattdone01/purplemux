@@ -99,5 +99,12 @@
   "aggregatedProviderError": "Échec du chargement",
   "aggregatedChartTitle": "Tokens quotidiens par fournisseur",
   "aggregatedChartA11y": "Graphique empilé d'utilisation quotidienne de tokens, Claude et Codex",
-  "aggregatedEmpty": "Aucune session sur cette période"
+  "aggregatedEmpty": "Aucune session sur cette période",
+
+  "facetsReadFailed": "Les facettes de session n'ont pas pu être lues.",
+  "facetsReadFailureRunner": "Le runner de l'agent n'est pas connecté.",
+  "facetsReadFailureTimeout": "La lecture a pris trop de temps.",
+  "facetsReadFailureAccess": "Les facettes ne peuvent pas être lues avec l'accès actuel.",
+  "facetsReadFailureUnknown": "La cause est inconnue.",
+  "facetsEmpty": "Aucune facette de session sur cette période."
 }

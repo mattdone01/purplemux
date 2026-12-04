@@ -16,12 +16,19 @@ import type { ChartConfig } from '@/components/ui/chart';
 import type { ISessionsResponse, IFacetsResponse, IHistoryResponse } from '@/types/stats';
 import { formatNumberWithComma, formatDuration, formatAxisTick } from '@/components/features/stats/stats-utils';
 import SectionSkeleton from '@/components/features/stats/section-skeleton';
+import FacetsFailure from '@/components/features/stats/facets-failure';
+import { FACETS_EMPTY_KEY, FACETS_FAILURE_LABEL_KEYS, FACETS_READ_FAILED_KEY, facetsFace } from '@/lib/stats/facets-read';
+import type { TReadFailureReason } from '@/lib/timeline-read-failure';
 
 interface ISessionSectionProps {
   sessions: ISessionsResponse;
   facets: IFacetsResponse | null;
   history: IHistoryResponse | null;
   facetsLoading: boolean;
+  /** A failed facets read, by its reason (later_facets_error_render). */
+  facetsError: TReadFailureReason | null;
+  /** Reads the facets again. */
+  onRetryFacets: () => void;
   historyLoading: boolean;
   totalToolCalls: number;
 }
@@ -43,8 +50,10 @@ const OUTCOME_COLORS: Record<string, string> = {
   failure: 'var(--ui-red)',
 };
 
-const SessionSection = ({ sessions, facets, history, facetsLoading, historyLoading, totalToolCalls }: ISessionSectionProps) => {
+const SessionSection = ({ sessions, facets, history, facetsLoading, facetsError, onRetryFacets, historyLoading, totalToolCalls }: ISessionSectionProps) => {
   const t = useTranslations('stats');
+  const tCommon = useTranslations('common');
+  const face = facetsFace(facetsLoading, facetsError, facets);
 
   const cards = [
     {
@@ -143,83 +152,93 @@ const SessionSection = ({ sessions, facets, history, facetsLoading, historyLoadi
         ))}
       </div>
 
-      {facetsLoading ? (
-        <SectionSkeleton hasChart />
-      ) : (
-        facets && (
-          <div className="grid gap-3 lg:grid-cols-2">
-            {categoryDonutData.length > 0 && (
-              <Card size="sm">
-                <CardHeader>
-                  <CardTitle className="text-sm font-medium text-muted-foreground">{t('categoryDistribution')}</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <ChartContainer config={categoryConfig} className="aspect-auto h-48 w-full">
-                    <PieChart>
-                      <ChartTooltip
-                        content={<ChartTooltipContent hideLabel />}
-                        formatter={(value) => formatNumberWithComma(Number(value))}
-                      />
-                      <Pie
-                        data={categoryDonutData}
-                        dataKey="value"
-                        nameKey="name"
-                        innerRadius={50}
-                        outerRadius={72}
-                        strokeWidth={2}
-                        stroke="var(--background)"
-                      />
-                      <text
-                        x="50%"
-                        y="48%"
-                        textAnchor="middle"
-                        dominantBaseline="middle"
-                        className="fill-foreground text-lg font-semibold"
-                      >
-                        {formatNumberWithComma(facets.totalFacets)}
-                      </text>
-                      <text
-                        x="50%"
-                        y="60%"
-                        textAnchor="middle"
-                        dominantBaseline="middle"
-                        className="fill-muted-foreground text-xs"
-                      >
-                        {t('totalSessionsPie')}
-                      </text>
-                    </PieChart>
-                  </ChartContainer>
-                </CardContent>
-              </Card>
-            )}
-
-            {outcomeData.length > 0 && (
-              <Card size="sm">
-                <CardHeader>
-                  <CardTitle className="text-sm font-medium text-muted-foreground">{t('goalAchievement')}</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <ChartContainer config={outcomeConfig} className="aspect-auto h-48 w-full">
-                    <BarChart
-                      data={outcomeData}
-                      layout="vertical"
-                      margin={{ top: 0, right: 4, bottom: 0, left: 0 }}
+      {face.kind === 'loading' && <SectionSkeleton hasChart />}
+      {face.kind === 'failure' && (
+        <FacetsFailure
+          message={t(FACETS_READ_FAILED_KEY)}
+          reason={t(FACETS_FAILURE_LABEL_KEYS[face.reason])}
+          retryLabel={tCommon('retry')}
+          onRetry={onRetryFacets}
+        />
+      )}
+      {face.kind === 'empty' && (
+        <p className="rounded-xl bg-card py-6 text-center text-sm text-muted-foreground ring-1 ring-foreground/10" data-testid="facets-empty">
+          {t(FACETS_EMPTY_KEY)}
+        </p>
+      )}
+      {face.kind === 'data' && (
+        <div className="grid gap-3 lg:grid-cols-2">
+          {categoryDonutData.length > 0 && (
+            <Card size="sm">
+              <CardHeader>
+                <CardTitle className="text-sm font-medium text-muted-foreground">{t('categoryDistribution')}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <ChartContainer config={categoryConfig} className="aspect-auto h-48 w-full">
+                  <PieChart>
+                    <ChartTooltip
+                      content={<ChartTooltipContent hideLabel />}
+                      formatter={(value) => formatNumberWithComma(Number(value))}
+                    />
+                    <Pie
+                      data={categoryDonutData}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={50}
+                      outerRadius={72}
+                      strokeWidth={2}
+                      stroke="var(--background)"
+                    />
+                    <text
+                      x="50%"
+                      y="48%"
+                      textAnchor="middle"
+                      dominantBaseline="middle"
+                      className="fill-foreground text-lg font-semibold"
                     >
-                      <CartesianGrid horizontal={false} strokeDasharray="3 3" />
-                      <XAxis type="number" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} />
-                      <YAxis type="category" dataKey="name" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} width={60} />
-                      <ChartTooltip
-                        content={<ChartTooltipContent />}
-                        formatter={(value) => formatNumberWithComma(Number(value))}
-                      />
-                      <Bar dataKey="value" radius={[0, 4, 4, 0]} />
-                    </BarChart>
-                  </ChartContainer>
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        )
+                      {formatNumberWithComma(face.facets.totalFacets)}
+                    </text>
+                    <text
+                      x="50%"
+                      y="60%"
+                      textAnchor="middle"
+                      dominantBaseline="middle"
+                      className="fill-muted-foreground text-xs"
+                    >
+                      {t('totalSessionsPie')}
+                    </text>
+                  </PieChart>
+                </ChartContainer>
+              </CardContent>
+            </Card>
+          )}
+
+          {outcomeData.length > 0 && (
+            <Card size="sm">
+              <CardHeader>
+                <CardTitle className="text-sm font-medium text-muted-foreground">{t('goalAchievement')}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <ChartContainer config={outcomeConfig} className="aspect-auto h-48 w-full">
+                  <BarChart
+                    data={outcomeData}
+                    layout="vertical"
+                    margin={{ top: 0, right: 4, bottom: 0, left: 0 }}
+                  >
+                    <CartesianGrid horizontal={false} strokeDasharray="3 3" />
+                    <XAxis type="number" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} />
+                    <YAxis type="category" dataKey="name" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} width={60} />
+                    <ChartTooltip
+                      content={<ChartTooltipContent />}
+                      formatter={(value) => formatNumberWithComma(Number(value))}
+                    />
+                    <Bar dataKey="value" radius={[0, 4, 4, 0]} />
+                  </BarChart>
+                </ChartContainer>
+              </CardContent>
+            </Card>
+          )}
+        </div>
       )}
 
       {historyLoading ? (

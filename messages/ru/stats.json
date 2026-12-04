@@ -99,5 +99,12 @@
   "aggregatedProviderError": "Ошибка загрузки",
   "aggregatedChartTitle": "Ежедневные токены по провайдерам",
   "aggregatedChartA11y": "Стек ежедневного использования токенов, Claude и Codex",
-  "aggregatedEmpty": "Нет сессий за этот период"
+  "aggregatedEmpty": "Нет сессий за этот период",
+
+  "facetsReadFailed": "Не удалось прочитать фасеты сессий.",
+  "facetsReadFailureRunner": "Раннер агента не подключён.",
+  "facetsReadFailureTimeout": "Чтение заняло слишком много времени.",
+  "facetsReadFailureAccess": "Фасеты нельзя прочитать с текущим доступом.",
+  "facetsReadFailureUnknown": "Причина неизвестна.",
+  "facetsEmpty": "За этот период нет фасетов сессий."
 }

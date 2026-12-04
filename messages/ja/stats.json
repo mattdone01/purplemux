@@ -99,5 +99,12 @@
   "aggregatedProviderError": "読み込み失敗",
   "aggregatedChartTitle": "プロバイダ別 日次トークン",
   "aggregatedChartA11y": "ClaudeとCodexの日次トークン使用量積み上げチャート",
-  "aggregatedEmpty": "この期間にセッションがありません"
+  "aggregatedEmpty": "この期間にセッションがありません",
+
+  "facetsReadFailed": "セッションのファセットを読み取れませんでした。",
+  "facetsReadFailureRunner": "エージェントランナーが接続されていません。",
+  "facetsReadFailureTimeout": "読み込みに時間がかかりすぎました。",
+  "facetsReadFailureAccess": "現在のアクセス権ではファセットを読み取れません。",
+  "facetsReadFailureUnknown": "原因は不明です。",
+  "facetsEmpty": "この期間のセッションファセットはありません。"
 }
