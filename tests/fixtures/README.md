@@ -81,3 +81,11 @@ reviews of PR #60 named. Every case is neutral synthetic text modelled on the sh
 <button>" instruction, a "run this" command, a status question, a quoted log line that says "click"). The repository is
 public: no real Mission Control text goes in, not even with names stripped.
 `tests/unit/lib/mission-question-format.test.ts` reads it, and also requires that no `mc-question-v2` item is flagged.
+
+## `mc-closed-as/`
+
+`labels.json` is the shared label vector of the R8 follow-up: for each served item state and `closedAs`, the
+closed-answer label that every face gives, or null when the face keeps its own state words. The web
+(`tests/unit/components/mission-answers-thread.test.tsx`), the CLI (`tests/unit/lib/cli-mission-thread.test.ts`, in
+lower case) and the phone (purplemux-mobile, copied by its `tool/sync-mc-fixtures.sh`) read the same file. It is
+hand-written: never regenerate it from the code under test.

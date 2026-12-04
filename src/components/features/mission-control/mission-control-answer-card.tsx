@@ -179,7 +179,7 @@ export const FollowedByNote = ({ item }: { item: Pick<IMissionAttentionItem, 'fo
   const view = followedByView(item);
   if (!view) return null;
   const own = itemStateLabel(item.state, item.closedAs);
-  const next = itemStateLabel(view.state);
+  const next = itemStateLabel(view.state, view.closedAs);
   return (
     <p className="break-words text-sm" data-followed-by>
       <span className="font-medium" title={own.served ? `Served state: ${own.served}` : undefined}>{own.label}</span>
@@ -608,7 +608,7 @@ export const MissionControlAutoAnswerCard = ({
   entry: IMissionAutoAnsweredItem;
   workspaceName: string;
 }) => {
-  const state = itemStateLabel(entry.itemState);
+  const state = itemStateLabel(entry.itemState, entry.itemClosedAs);
   return (
     <Card className="min-w-0 border-foreground/10 shadow-none" data-auto-answered-item={entry.itemId}>
       <CardContent className="space-y-3 p-4 sm:p-5">

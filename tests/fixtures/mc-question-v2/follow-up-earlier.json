@@ -87,7 +87,8 @@
   "followedBy": {
     "itemId": "q-follow-new",
     "title": "Gate re-run policy: trial scope",
-    "state": "open"
+    "state": "open",
+    "closedAs": null
   },
   "proposal": null
 }

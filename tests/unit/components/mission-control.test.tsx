@@ -527,6 +527,33 @@ describe('Mission Control dashboard', () => {
     expect(html).toContain('data-disabled=""');
   });
 
+  it.each([
+    ['record', 'Answered · closed with a record'],
+    ['workspace-deleted', 'Answered · workspace deleted'],
+  ] as const)('labels a saved draft whose item a close (%s) ended after an answer by how it closed (R8)', (closedAs, label) => {
+    const open = item({ id: 'closed-draft' });
+    const original = { ...createMissionDraft(open, '11111111-1111-4111-8111-111111111111'), optionIds: ['staged'], text: 'Keep this closed draft' };
+    const closed = item({ id: open.id, revision: 3, state: 'cancelled', answerId: 'other-answer', closedAs });
+    const retained = reconcileMissionDraftWithItem(original, closed)!;
+    const html = renderToStaticMarkup(
+      <MissionControlDashboard
+        snapshot={{ ...snapshot(), items: [closed], answers: [], deliveries: [] }}
+        drafts={{ [closed.id]: retained }}
+        refreshing={false}
+        bootstrapPending={false}
+        bootstrapError={null}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onBootstrap={() => {}}
+      />,
+    );
+    expect(html).toContain('Saved drafts');
+    expect(html).toContain(`>${label}</span>`);
+    expect(html).not.toContain('>Cancelled<');
+    // The raw wire token never shows as a chip or a word of its own.
+    expect(html).not.toMatch(/>\s*(workspace-deleted|record|cancelled)\s*</);
+  });
+
   it('uses a single-column, overflow-safe base layout suitable for 320px screens', () => {
     const data = snapshot();
     const open = data.items[0];

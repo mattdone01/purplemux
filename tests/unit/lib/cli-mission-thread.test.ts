@@ -129,6 +129,17 @@ describe('purplemux mission thread', () => {
     expect(await head('toString')).toBe('Mission Control item nd-0123456789abcdef [cancelled] in Payments');
   });
 
+  it('gives every case of the shared label vector its words, in lower case (R8, tests/fixtures/mc-closed-as)', async () => {
+    const { vectors } = JSON.parse(fs.readFileSync(path.resolve('tests/fixtures/mc-closed-as/labels.json'), 'utf8')) as {
+      vectors: Array<{ name: string; state: string; closedAs: string | null; closedLabel: string | null }>;
+    };
+    for (const vector of vectors) {
+      const { port } = await stub(() => ({ status: 200, body: { ...detail, item: { ...detail.item, state: vector.state, closedAs: vector.closedAs } } }));
+      const line = (await mission(port, ['thread', 'item-a'])).stdout.split('\n')[0];
+      expect(line, vector.name).toBe(`Mission Control item nd-0123456789abcdef [${vector.closedLabel?.toLowerCase() ?? vector.state}] in Payments`);
+    }
+  });
+
   it('exits 2 with no id', async () => {
     const { port } = await stub(() => ({ status: 200, body: {} }));
     await expect(mission(port, ['thread'])).rejects.toMatchObject({ code: 2 });

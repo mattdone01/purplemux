@@ -402,6 +402,8 @@ export interface IMissionFollowedBy {
   itemId: string;
   title: string;
   state: TMissionItemState;
+  /** How the newer item closed after the owner answered it (R8): the same rule as `IMissionAttentionItem.closedAs`. */
+  closedAs: TMissionClosedAs | null;
 }
 
 /**
@@ -695,6 +697,8 @@ export interface IMissionAutoAnsweredItem {
   at: number;
   note: string;
   itemState: TMissionItemState;
+  /** How the item closed after its answer (R8): the same rule as `IMissionAttentionItem.closedAs`. */
+  itemClosedAs: TMissionClosedAs | null;
 }
 
 export interface IMissionSnapshot {

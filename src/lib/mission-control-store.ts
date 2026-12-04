@@ -765,10 +765,11 @@ const followsUpView = (target: IItemRow, answer: IAnswerRow | undefined): IMissi
   };
 };
 
-const followedByView = (follower: IItemRow): IMissionFollowedBy => ({
+const followedByView = (follower: IItemRow, closedMark: TMissionClosedAs | null): IMissionFollowedBy => ({
   itemId: follower.id,
   title: questionTitle(follower.question_json),
   state: follower.state,
+  closedAs: itemClosedAs(follower.state, follower.answer_id, closedMark),
 });
 
 const itemFromRow = (
@@ -1670,7 +1671,7 @@ export class MissionControlStore {
     const follower = forward ? this.itemRow(forward.item_id) : undefined;
     return {
       followsUp: target ? followsUpView(target, this.answerRow(target.answer_id)) : null,
-      followedBy: follower ? followedByView(follower) : null,
+      followedBy: follower ? followedByView(follower, this.closedMarkOf(follower.answer_id)) : null,
     };
   };
 
@@ -1729,9 +1730,9 @@ export class MissionControlStore {
         .map((row) => [row.item_id, soProposalView(row)]));
       const itemRows = this.database.prepare(`SELECT * FROM attention_items${where} ORDER BY updated_at DESC`).all(...args) as IItemRow[];
       const answerRows = this.database.prepare(`SELECT * FROM answers${where} ORDER BY created_at DESC`).all(...args) as IAnswerRow[];
-      const linksByItem = this.snapshotLinks(itemRows, answerRows, workspaceId);
       const closedMarks = new Map(this.database.prepare(`SELECT answer_id, closed_as FROM mission_answer_marks WHERE kind = 'closed'${workspaceId ? ' AND workspace_id = ?' : ''}`)
         .all(...args).map((row) => { const mark = row as { answer_id: string; closed_as: TMissionClosedAs | null }; return [mark.answer_id, mark.closed_as]; }));
+      const linksByItem = this.snapshotLinks(itemRows, answerRows, closedMarks, workspaceId);
       const items = itemRows.map((row) => itemFromRow(row, autoAnswerByItem.get(row.id) ?? null, changesByItem.get(row.id) ?? null,
         suggestionsByItem.get(row.id) ?? [], proposalByItem.get(row.id) ?? null, linksByItem.get(row.id) ?? NO_LINKS,
         row.answer_id === null ? null : closedMarks.get(row.answer_id) ?? null));
@@ -2290,7 +2291,9 @@ export class MissionControlStore {
    * Every item's links in one read (ADR-0037 amendment D2, rule 5). A link joins two items of one workspace, so the
    * snapshot's own rows hold both ends; a row outside them (a link that an older writer left) reads as no link.
    */
-  private snapshotLinks = (itemRows: IItemRow[], answerRows: IAnswerRow[], workspaceId?: string): Map<string, IMissionItemLinks> => {
+  private snapshotLinks = (
+    itemRows: IItemRow[], answerRows: IAnswerRow[], closedMarks: ReadonlyMap<string, TMissionClosedAs | null>, workspaceId?: string,
+  ): Map<string, IMissionItemLinks> => {
     const links = this.database.prepare(`SELECT * FROM mission_item_links${workspaceId ? ' WHERE workspace_id = ?' : ''} ORDER BY item_id`)
       .all(...(workspaceId ? [workspaceId] : [])) as ILinkRow[];
     const byItem = new Map<string, IMissionItemLinks>();
@@ -2307,7 +2310,7 @@ export class MissionControlStore {
       const target = rowById.get(link.follows_up_item_id);
       if (!follower || !target) continue;
       entry(follower.id).followsUp = followsUpView(target, target.answer_id === null ? undefined : answerById.get(target.answer_id));
-      entry(target.id).followedBy = followedByView(follower);
+      entry(target.id).followedBy = followedByView(follower, follower.answer_id === null ? null : closedMarks.get(follower.answer_id) ?? null);
     }
     return byItem;
   };
@@ -2344,12 +2347,15 @@ export class MissionControlStore {
 
   /** ADR-0031 §7: the rule's answers of the last 7 days, newest first, at most 100. */
   private autoAnswered = (now: number, workspaceId?: string): IMissionAutoAnsweredItem[] => {
-    const rows = this.database.prepare(`SELECT record.*, item.run_id, item.state AS item_state, item.question_json
+    const rows = this.database.prepare(`SELECT record.*, item.run_id, item.state AS item_state, item.answer_id AS item_answer_id,
+        item.question_json, mark.closed_as AS closed_mark
       FROM mission_auto_answers record JOIN attention_items item ON item.id = record.item_id
+      LEFT JOIN mission_answer_marks mark ON mark.answer_id = item.answer_id AND mark.kind = 'closed'
       WHERE record.at >= ?${workspaceId ? ' AND record.workspace_id = ?' : ''}
       ORDER BY record.at DESC, record.answer_id LIMIT ?`)
       .all(now - AUTO_ANSWERED_WINDOW_MS, ...(workspaceId ? [workspaceId] : []), AUTO_ANSWERED_LIMIT) as Array<IAutoAnswerRow & {
-        run_id: string; item_state: IMissionAttentionItem['state']; question_json: string;
+        run_id: string; item_state: IMissionAttentionItem['state']; item_answer_id: string | null; question_json: string;
+        closed_mark: TMissionClosedAs | null;
       }>;
     return rows.map((row) => {
       const question = JSON.parse(row.question_json) as IMissionQuestion & IMissionAttentionClassInput;
@@ -2365,6 +2371,7 @@ export class MissionControlStore {
         at: row.at,
         note: row.note,
         itemState: row.item_state,
+        itemClosedAs: itemClosedAs(row.item_state, row.item_answer_id, row.closed_mark),
       };
     });
   };

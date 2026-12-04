@@ -2655,6 +2655,7 @@ GET /api/cli/mission-control?workspaceId=WS
   server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by
   close-deleted or a workspace delete, not by its agent: the faces label it "Answered · closed with a record" or
   "Answered · workspace deleted". Its state stays "cancelled", in the snapshot, the events and the history filter.
+  The same rule serves "closedAs" on each "followedBy" link and "itemClosedAs" on each "autoAnswered" row.
   A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
   only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
   "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
@@ -2892,7 +2893,7 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Each snapshot item carries "autoAnswer": { "rule", "ruleVersion", "appliedOptionId", "at",
   "note" }, or null when no rule answered it. The snapshot carries "autoAnswered": [{ "itemId",
   "workspaceId", "runId", "title", "class", "appliedOptionId", "appliedOptionLabel", "at",
-  "note", "itemState" }] for the last 7 days, newest first, at most 100 rows. An absent field
+  "note", "itemState", "itemClosedAs" (R8, as "closedAs" on the item) }] for the last 7 days, newest first, at most 100 rows. An absent field
   means the server does not report it (not available), never 0 and never "no auto-answers"; an
   absent "autoAnswer" on an item reads as null.
 
@@ -3129,7 +3130,7 @@ Question format v2 (ADR-0037):
   (the last item of the chain: follow that one up); another workspace 403 forbidden; an unknown id
   404; followsUp equal to the item's own id, or on attention.updated, 400 invalid-request. Every
   served item carries "followsUp": { "itemId", "title", "answer": { "optionIds", "optionLabels",
-  "text", "at" } } | null and "followedBy": { "itemId", "title", "state" } | null.
+  "text", "at" } } | null and "followedBy": { "itemId", "title", "state", "closedAs" (R8, as on the item) } | null.
 
 POST /api/cli/mission-control/questions/check?workspaceId=WS   { "question": { ... } }
   Any valid token. The events route's question check without the write: 200 { "ok", "formatVersion",

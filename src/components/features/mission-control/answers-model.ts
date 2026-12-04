@@ -43,7 +43,8 @@ export const HISTORY_FILTERS: ReadonlyArray<{ value: TMissionHistoryState; label
   { value: 'closed', label: 'All closed' },
   { value: 'answered', label: 'Answered' },
   { value: 'resolved', label: 'Resolved' },
-  { value: 'cancelled', label: 'Cancelled' },
+  // The cancelled filter also lists answered items that a close ended (R8): they read "Answered · ...".
+  { value: 'cancelled', label: 'Cancelled or closed' },
   { value: 'open', label: 'Open' },
   { value: 'all', label: 'Everything' },
 ];

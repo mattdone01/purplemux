@@ -1,11 +1,15 @@
+import fs from 'fs';
+import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ReactElement } from 'react';
 import { RouterContext } from 'next/dist/shared/lib/router-context.shared-runtime';
 import type { NextRouter } from 'next/router';
 import {
+  HISTORY_FILTERS,
   answerWords,
   clientAttachmentRefusal,
+  closedAnswerLabel,
   commentDeliveryText,
   historyRequestUrl,
   itemStateLabel,
@@ -98,10 +102,22 @@ const response = (status: number, body: unknown): Response =>
 beforeEach(() => resetThreadDrafts());
 afterEach(() => vi.restoreAllMocks());
 
+const closedAsVectors = (JSON.parse(fs.readFileSync(path.resolve('tests/fixtures/mc-closed-as/labels.json'), 'utf8')) as {
+  vectors: Array<{ name: string; state: string; closedAs: string | null; closedLabel: string | null }>;
+}).vectors;
+
 describe('answers model', () => {
   it('labels every state and delivery through a map with a neutral fallback', () => {
     expect(itemStateLabel('cancelled')).toBe('Cancelled');
     expect(itemStateLabel('toString')).toBe('State not in the label map');
+  });
+
+  it('gives every case of the shared label vector its closed-answer label (R8, tests/fixtures/mc-closed-as)', () => {
+    expect(closedAsVectors.length).toBeGreaterThanOrEqual(10);
+    for (const vector of closedAsVectors) {
+      expect(closedAnswerLabel(vector.state, vector.closedAs), vector.name).toBe(vector.closedLabel);
+      if (vector.closedLabel) expect(itemStateLabel(vector.state, vector.closedAs), vector.name).toBe(vector.closedLabel);
+    }
   });
 
   it('labels an answered item that a close cancelled by how it closed, never as cancelled (R8)', () => {
@@ -445,8 +461,14 @@ describe('History', () => {
     total: 3, nextCursor: null, olderLoading: false, olderError: null });
     expect(html).toContain('>Answered · closed with a record<');
     expect(html).toContain('>Answered · workspace deleted<');
-    // The state chips only: the filter list also offers a "Cancelled" option.
+    // The state chips only: the filter list also offers a "Cancelled or closed" option.
     expect(html.match(/py-0\.5">[^<]*</g)?.filter((chip) => chip.includes('Cancelled'))).toHaveLength(1);
+  });
+
+  it('names the cancelled filter so that it covers the answered rows a close ended (R8 nit)', () => {
+    expect(HISTORY_FILTERS.find((filter) => filter.value === 'cancelled')?.label).toBe('Cancelled or closed');
+    const html = historyView({ kind: 'data', rows: [], total: 0, nextCursor: null, olderLoading: false, olderError: null });
+    expect(html).toContain('Cancelled or closed');
   });
 
   it('merges older pages after the first, and reads a refused first page as refused', () => {

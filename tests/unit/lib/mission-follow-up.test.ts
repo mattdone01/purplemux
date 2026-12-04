@@ -223,7 +223,7 @@ describe('the served item (rule 5)', () => {
       answer: { optionIds: ['keep'], optionLabels: ['Keep re-gating'], text: 'Keep it for now.', at: expect.any(Number) },
     });
     expect(byId.get('item-b')?.followedBy).toBeNull();
-    expect(byId.get('item-a')?.followedBy).toEqual({ itemId: 'item-b', title: 'Question item-b', state: 'open' });
+    expect(byId.get('item-a')?.followedBy).toEqual({ itemId: 'item-b', title: 'Question item-b', state: 'open', closedAs: null });
     expect(byId.get('item-a')?.followsUp).toBeNull();
     expect(byId.get('item-c')).toMatchObject({ followsUp: null, followedBy: null });
     // The per-workspace snapshot serves the same links.
@@ -500,7 +500,7 @@ describe('rollback (ADR-0037 amendment D2, test 5)', () => {
     older.close();
     // Forward again: this release reopens the file the older one wrote and still serves the link.
     const reopened = new MissionControlStore(file);
-    expect(reopened.snapshot().items.find((entry) => entry.id === 'item-a')?.followedBy).toEqual({ itemId: 'item-b', title: 'Question item-b', state: 'cancelled' });
+    expect(reopened.snapshot().items.find((entry) => entry.id === 'item-a')?.followedBy).toEqual({ itemId: 'item-b', title: 'Question item-b', state: 'cancelled', closedAs: null });
     reopened.close();
   });
 
