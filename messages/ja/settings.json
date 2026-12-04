@@ -152,7 +152,8 @@
     "keyCauseSetup": "初回設定",
     "keyCauseRotation": "キーのローテーション",
     "keyCauseStart": "起動時に新しいキーを検出",
-    "keyCauseOther": "その他の変更"
+    "keyCauseOther": "その他の変更",
+    "eventWorkspaceTokenRotated": "ワークスペーストークンを再発行"
   },
   "notification": {
     "enable": "通知を有効化",

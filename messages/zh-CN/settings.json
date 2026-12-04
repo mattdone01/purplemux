@@ -152,7 +152,8 @@
     "keyCauseSetup": "首次设置",
     "keyCauseRotation": "密钥已轮换",
     "keyCauseStart": "启动时发现新密钥",
-    "keyCauseOther": "其他更改"
+    "keyCauseOther": "其他更改",
+    "eventWorkspaceTokenRotated": "工作区令牌已轮换"
   },
   "notification": {
     "enable": "启用通知",

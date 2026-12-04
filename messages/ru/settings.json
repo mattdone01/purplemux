@@ -152,7 +152,8 @@
     "keyCauseSetup": "первая настройка",
     "keyCauseRotation": "ключ заменён",
     "keyCauseStart": "при запуске найден новый ключ",
-    "keyCauseOther": "другое изменение"
+    "keyCauseOther": "другое изменение",
+    "eventWorkspaceTokenRotated": "Токен рабочей области сменён"
   },
   "notification": {
     "enable": "Включить уведомления",

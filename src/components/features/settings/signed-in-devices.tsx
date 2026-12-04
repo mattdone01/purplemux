@@ -35,6 +35,7 @@ const EVENT_KIND_KEYS: Record<string, string> = {
   'token-rejected': 'eventTokenRejected',
   'client-header-dropped': 'eventHeaderDropped',
   'key-changed': 'eventKeyChanged',
+  'workspace-token-rotated': 'eventWorkspaceTokenRotated',
 };
 
 /** The label key of each cause of a key change; an unknown cause shows the neutral "other change". */

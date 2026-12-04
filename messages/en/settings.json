@@ -152,7 +152,8 @@
     "keyCauseSetup": "first setup",
     "keyCauseRotation": "key rotated",
     "keyCauseStart": "new key found at start",
-    "keyCauseOther": "other change"
+    "keyCauseOther": "other change",
+    "eventWorkspaceTokenRotated": "Workspace token rotated"
   },
   "notification": {
     "enable": "Enable Notifications",

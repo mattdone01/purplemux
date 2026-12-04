@@ -152,7 +152,8 @@
     "keyCauseSetup": "configuración inicial",
     "keyCauseRotation": "clave rotada",
     "keyCauseStart": "clave nueva detectada al iniciar",
-    "keyCauseOther": "otro cambio"
+    "keyCauseOther": "otro cambio",
+    "eventWorkspaceTokenRotated": "Token del espacio de trabajo rotado"
   },
   "notification": {
     "enable": "Activar notificaciones",

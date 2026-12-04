@@ -152,7 +152,8 @@
     "keyCauseSetup": "首次設定",
     "keyCauseRotation": "金鑰已輪替",
     "keyCauseStart": "啟動時發現新金鑰",
-    "keyCauseOther": "其他變更"
+    "keyCauseOther": "其他變更",
+    "eventWorkspaceTokenRotated": "工作區權杖已輪替"
   },
   "notification": {
     "enable": "啟用通知",

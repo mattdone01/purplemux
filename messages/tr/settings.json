@@ -152,7 +152,8 @@
     "keyCauseSetup": "ilk kurulum",
     "keyCauseRotation": "anahtar yenilendi",
     "keyCauseStart": "başlangıçta yeni anahtar bulundu",
-    "keyCauseOther": "diğer değişiklik"
+    "keyCauseOther": "diğer değişiklik",
+    "eventWorkspaceTokenRotated": "Çalışma alanı belirteci yenilendi"
   },
   "notification": {
     "enable": "Bildirimleri Etkinleştir",

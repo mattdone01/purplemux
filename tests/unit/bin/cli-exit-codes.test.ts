@@ -596,6 +596,27 @@ describe('api-guide', () => {
 
     expect((await cli(['api-guide'])).code).toBe(3);
   });
+
+  it('tells a tab to relaunch when the server accepts none of its tokens, and only then', async () => {
+    reply = json(403, { error: 'Forbidden', code: 'forbidden' });
+    const refused = await cli(['api-guide']);
+    expect(refused.code).toBe(3);
+    expect(refused.stderr).toContain('relaunch the tab');
+    expect((await cli(['api-guide'], { PMUX_TOKEN: '', PMUX_TAB_TOKEN: 'tab-token' })).stderr).toContain('relaunch the tab');
+
+    reply = json(403, { error: 'Agent mutations are confined to the caller workspace.', code: 'forbidden' });
+    expect((await cli(['api-guide'])).stderr).not.toContain('relaunch');
+
+    // A refusal that names what it measured: the token was read, so a relaunch is not the answer.
+    reply = (_req, res) => {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'X-Pmux-Refusal': 'service fleet-use: GET /api/cli/api-guide is not one of its routes' });
+      res.end(JSON.stringify({ error: 'Forbidden', code: 'forbidden' }));
+    };
+    const measured = await cli(['api-guide']);
+    expect(measured.code).toBe(3);
+    expect(measured.stderr).toContain('refusal: service fleet-use');
+    expect(measured.stderr).not.toContain('relaunch');
+  });
 });
 
 describe('help', () => {

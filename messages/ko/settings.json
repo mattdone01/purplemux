@@ -152,7 +152,8 @@
     "keyCauseSetup": "최초 설정",
     "keyCauseRotation": "키 교체",
     "keyCauseStart": "시작 시 새 키 발견",
-    "keyCauseOther": "기타 변경"
+    "keyCauseOther": "기타 변경",
+    "eventWorkspaceTokenRotated": "워크스페이스 토큰 교체"
   },
   "notification": {
     "enable": "알림 활성화",

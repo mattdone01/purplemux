@@ -152,7 +152,8 @@
     "keyCauseSetup": "première configuration",
     "keyCauseRotation": "clé renouvelée",
     "keyCauseStart": "nouvelle clé détectée au démarrage",
-    "keyCauseOther": "autre changement"
+    "keyCauseOther": "autre changement",
+    "eventWorkspaceTokenRotated": "Jeton de l’espace de travail renouvelé"
   },
   "notification": {
     "enable": "Activer les notifications",

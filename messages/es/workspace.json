@@ -11,5 +11,12 @@
   "deleteFailed": "No se pudo eliminar",
   "renameFailed": "Error al renombrar",
   "reorderFailed": "Error al reordenar",
-  "validateFailed": "No se pudo validar"
+  "validateFailed": "No se pudo validar",
+  "tokenTitle": "Token del espacio de trabajo",
+  "tokenDescription": "El token que usan las pestañas de este espacio de trabajo para la CLI de purplemux.",
+  "tokenRotate": "Rotar token",
+  "tokenRotateConfirmTitle": "¿Rotar el token del espacio de trabajo?",
+  "tokenRotateConfirm": "¿Rotar el token de «{name}»? Las pestañas con su propio token de inicio siguen funcionando. Una pestaña que solo tiene el token anterior del espacio de trabajo, o un token de pestaña de su hook de inicio de Claude, se rechaza hasta que se reinicie.",
+  "tokenRotated": "Se rotó el token de «{name}».",
+  "tokenRotateFailed": "No se pudo rotar el token."
 }
