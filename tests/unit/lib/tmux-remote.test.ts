@@ -655,8 +655,13 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
     // The host printed the fallback note: the server logs it, naming the revival and the cwd.
     logs.warn = [];
     replies.fn = (cmd) => (cmd === 'ssh' ? { stdout: '', stderr: 'pmux: cwd /srv/elsewhere/repo is not a directory on this host; the pane starts in HOME\n' } : { stdout: '' });
-    await createSession(REMOTE, 120, 40, '/srv/elsewhere/repo', { workspaceId: 'ws-r', tabId: 'tab-remote1' }, { trustCwd: '/srv/elsewhere/repo', revival: true });
+    // The caller learns it too (ADR-0052): a resume in HOME would be another project.
+    expect(await createSession(REMOTE, 120, 40, '/srv/elsewhere/repo', { workspaceId: 'ws-r', tabId: 'tab-remote1' }, { trustCwd: '/srv/elsewhere/repo', revival: true }))
+      .toEqual({ cwdFallback: true });
     expect(logs.warn).toEqual([expect.stringMatching(/^remote revival of pt-\S+ on \S+: cwd \/srv\/elsewhere\/repo is not a directory on this host; the pane starts in HOME$/)]);
+    replies.fn = (cmd) => (cmd === 'ssh' ? { stdout: '', stderr: '' } : { stdout: '' });
+    expect(await createSession(REMOTE, 120, 40, '/srv/elsewhere/repo', { workspaceId: 'ws-r', tabId: 'tab-remote1' }, { trustCwd: '/srv/elsewhere/repo', revival: true }))
+      .toEqual({ cwdFallback: false });
   });
 
   it('a cwd that is not the named one (the pane moved, or none was named) is not named', async () => {

@@ -51,7 +51,8 @@ import { initWorkspaceStore, getWorkspaces, writeAllWorkspacePrompts } from './s
 import { initTabTokens } from './src/lib/tab-token';
 import { initLeases } from './src/lib/lease-sweeper';
 import { startCredentialForkSync } from './src/lib/workspace-home';
-import { autoResumeOnStartup } from './src/lib/auto-resume';
+import { autoResumeOnStartup, localAutoResumeDone } from './src/lib/auto-resume';
+import { startRemoteResume } from './src/lib/remote-resume-runtime';
 import { initAuthCredentials } from './src/lib/auth-credentials';
 import { authSessionSecret } from './src/lib/auth-secret-holder';
 import { scrubProcessEnv } from './src/lib/child-env';
@@ -471,6 +472,9 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   // Hooks spooled while no server answered: replayed now that the server
   // listens and the port file exists, never awaited (ADR-0020).
   getStatusManager().startBootHookSpoolDrains();
+  // Remote agent tabs (ADR-0052): after the local resume, once the status manager holds the tabs and the first drain
+  // has applied a spooled session id (at most 10 s). Never awaited: a silent host must not hold up the boot.
+  startRemoteResume(localAutoResumeDone(), getStatusManager().bootHookSpoolDrained());
   if (hookResult.codexHookInstallFailed) {
     enqueueSystemToast({
       type: 'system-toast',

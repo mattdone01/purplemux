@@ -12,6 +12,7 @@ import { RemoteHostError } from '@/lib/remote-host';
 import { startupPromptBody } from '@/lib/startup-prompt';
 import { observeOrchestrationProcess } from '@/lib/orchestration-runtime';
 import { allowStatusOf, defaultAllowGateDeps, readAllowGate } from '@/lib/tab-allowlist';
+import { remoteResumeRecordOf } from '@/lib/remote-resume-record';
 
 const remoteAgentProcess = async (tab: Parameters<typeof observeOrchestrationProcess>[0]): Promise<{ state: 'present' | 'absent' | 'unknown'; reason?: string }> => {
   const observed = await observeOrchestrationProcess(tab);
@@ -38,12 +39,15 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   // The live StatusManager entry, as `tab send` reads it; the layout copy lags (L8).
   const live = getStatusManager().getAllForClient()[tabId];
   const agentSessionId = live?.agentSessionId ?? provider?.readSessionId(found.tab) ?? null;
+  // A remote tab's last resume after a restart of this server (ADR-0052), in every answer: the 503 too, which is the
+  // answer a "did not answer" resume explains. Null when none ran since the last launch, restart or close.
+  const remoteResume = found.tab.host ? { remoteResume: remoteResumeRecordOf(tabId) } : {};
   let alive: boolean;
   try {
     alive = await hasSessionOrUnreachable(found.tab.sessionName);
   } catch (err) {
     // A host that did not answer is not a dead tab (ADR-0022, review r1 nit 1).
-    if (err instanceof RemoteHostError) return res.status(503).json(remoteHostUnreachableBody(err));
+    if (err instanceof RemoteHostError) return res.status(503).json({ ...remoteHostUnreachableBody(err), ...remoteResume });
     throw err;
   }
   const modelStatus = found.tab.panelType === 'codex-cli'
@@ -63,6 +67,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       tabId,
       workspaceId,
       ...host,
+      ...remoteResume,
       alive: false,
       agentProviderId: provider?.id ?? null,
       agentSessionId,
@@ -84,6 +89,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     tabId,
     workspaceId,
     ...host,
+    ...remoteResume,
     alive: true,
     command,
     ...(agentProcess ? { agentProcess } : {}),

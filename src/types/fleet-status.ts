@@ -66,6 +66,8 @@ export interface IFleetRow {
   flags: IFleetFlag[];
   /** When `tab restart` last relaunched the tab (ADR-0028); null when it never did. */
   restartedAt?: number | null;
+  /** A remote tab's last resume after a server restart (ADR-0052); null when none ran, absent for a local tab. */
+  remoteResume?: import('@/lib/remote-resume-record').IRemoteResumeRecord | null;
 }
 
 export interface IFleetUnattributed {
@@ -139,4 +141,6 @@ export interface IFleetTabFacts {
   inbox: Array<{ createdAt: number; reviewed: boolean }> | null;
   /** The layout's `lastRestartAt` (ADR-0028); null when the tab was never restarted. */
   restartedAt?: number | null;
+  /** A remote tab's in-memory resume record (ADR-0052); absent for a local tab. */
+  remoteResume?: import('@/lib/remote-resume-record').IRemoteResumeRecord | null;
 }

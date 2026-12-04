@@ -141,6 +141,30 @@ describe('launchAgentInTab', () => {
     expect(activity.recordOrchestrationLaunch).not.toHaveBeenCalled();
   });
 
+  it('resumes a remote tab through its host\'s kit line with the pins and the named cwd, never this host\'s command (ADR-0052)', async () => {
+    const { launchAgentInTab } = await import('@/lib/agent-launch');
+    const { setRemoteResumeRecord, remoteResumeRecordOf } = await import('@/lib/remote-resume-record');
+    setRemoteResumeRecord('tab-a', { outcome: 'retrying', reason: 'invented', host: 'host-b', at: 1 });
+    const remote = { ...target, host: 'host-b', trustCwd: '/srv/named' };
+    expect(await launchAgentInTab(remote, { provider: claudeProvider, resumeSessionId: 's-1' })).toEqual({ kind: 'command', resumed: true });
+    expect(claudeProvider.buildResumeCommand).not.toHaveBeenCalled();
+    expect(claude.buildRemoteClaudeLaunch).toHaveBeenCalledWith('ws-a', { ...PINS, resumeSessionId: 's-1', trustCwd: '/srv/named' });
+    expect(tmux.sendKeysSeparated).toHaveBeenCalledWith('pt-ws-a-pane-1-tab-a', 'remote-claude-launch');
+    // A launch makes the last resume record stale.
+    expect(remoteResumeRecordOf('tab-a')).toBeNull();
+  });
+
+  it('refuses a remote resume of a role tab or a non-claude tab, typing nothing', async () => {
+    const { launchAgentInTab } = await import('@/lib/agent-launch');
+    await expect(launchAgentInTab({ ...target, host: 'host-b', role: 'evaluator' as never }, { provider: claudeProvider, resumeSessionId: 's-1' }))
+      .rejects.toThrow('a evaluator tab cannot run on remote host host-b (ADR-0040)');
+    const grokProvider = { id: 'grok', buildResumeCommand: vi.fn() } as unknown as IAgentProvider;
+    await expect(launchAgentInTab({ ...target, panelType: 'grok-cli', host: 'host-b' }, { provider: grokProvider, resumeSessionId: 's-1' }))
+      .rejects.toThrow('only a claude-code tab resumes on remote host host-b (ADR-0052)');
+    expect(tmux.sendKeysSeparated).not.toHaveBeenCalled();
+    expect(claude.buildRemoteClaudeLaunch).not.toHaveBeenCalled();
+  });
+
   it('refuses a tab with no launch command, typing nothing', async () => {
     const { launchAgentInTab } = await import('@/lib/agent-launch');
     await expect(launchAgentInTab({ ...target, panelType: 'terminal' }, { provider: claudeProvider })).rejects.toThrow('no launch command for a terminal tab');
