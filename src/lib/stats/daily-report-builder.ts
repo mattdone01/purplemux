@@ -3,7 +3,8 @@ import path from 'path';
 import os from 'os';
 import { createReadStream } from 'fs';
 import readline from 'readline';
-import { execFile } from '@/lib/child-process';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import { getShellPath } from '@/lib/preflight';
 import { getConfig, type TNoteSummaryProvider } from '@/lib/config-store';
 import { collectJsonlFiles } from './stats-cache';
@@ -273,22 +274,19 @@ const buildPromptData = (sessions: ISessionData[]): string => {
 
 const callClaudeCli = async (input: string, systemPrompt: string): Promise<string> => {
   const resolvedPath = await getShellPath();
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'claude',
-      ['-p'],
-      { timeout: 120_000, maxBuffer: 1024 * 1024, env: { ...process.env, PATH: resolvedPath } },
-      (error, stdout) => {
-        if (error) {
-          reject(new Error(`claude -p failed: ${error.message}`));
-          return;
-        }
-        resolve(stdout.trim());
-      },
-    );
-    child.stdin?.write(`${systemPrompt}\n\n${input}`);
-    child.stdin?.end();
-  });
+  try {
+    const { stdout } = await agentSide().exec({
+      file: 'claude',
+      args: ['-p'],
+      input: `${systemPrompt}\n\n${input}`,
+      timeoutMs: 120_000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, PATH: resolvedPath },
+    });
+    return String(stdout).trim();
+  } catch (error) {
+    throw new Error(`claude -p failed: ${(error as Error).message}`);
+  }
 };
 
 const callCodexCli = async (input: string, systemPrompt: string): Promise<string> => {
@@ -298,10 +296,10 @@ const callCodexCli = async (input: string, systemPrompt: string): Promise<string
     os.tmpdir(),
     `purplemux-daily-report-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`,
   );
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'codex',
-      [
+  try {
+    const { stdout } = await agentSide().exec({
+      file: 'codex',
+      args: [
         'exec',
         '--skip-git-repo-check',
         '--ephemeral',
@@ -313,20 +311,18 @@ const callCodexCli = async (input: string, systemPrompt: string): Promise<string
         outputPath,
         prompt,
       ],
-      { timeout: 120_000, maxBuffer: 1024 * 1024, env: { ...process.env, PATH: resolvedPath } },
-      async (error, stdout, stderr) => {
-        if (error) {
-          await fs.unlink(outputPath).catch(() => {});
-          reject(new Error(`codex exec failed: ${error.message}${stderr ? `: ${stderr.trim()}` : ''}`));
-          return;
-        }
-        const output = await fs.readFile(outputPath, 'utf-8').catch(() => stdout);
-        await fs.unlink(outputPath).catch(() => {});
-        resolve(output.trim());
-      },
-    );
-    child.stdin?.end();
-  });
+      timeoutMs: 120_000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, PATH: resolvedPath },
+    });
+    const output = await fs.readFile(outputPath, 'utf-8').catch(() => String(stdout));
+    return output.trim();
+  } catch (error) {
+    const stderr = String((error as IAgentExecError).stderr ?? '').trim();
+    throw new Error(`codex exec failed: ${(error as Error).message}${stderr ? `: ${stderr}` : ''}`);
+  } finally {
+    await fs.unlink(outputPath).catch(() => {});
+  }
 };
 
 const callSummaryCli = (

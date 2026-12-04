@@ -1,4 +1,5 @@
-import { execFile } from '@/lib/child-process';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import os from 'os';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
 import { readServerPort } from '@/lib/server-port';
@@ -264,22 +265,19 @@ export const runSsh = async (
   opts: { timeoutMs: number; input?: string },
 ): Promise<{ stdout: string; stderr: string }> => {
   const budget = remoteBudget(opts.timeoutMs, await remoteTimeoutMs(host));
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'ssh',
-      sshArgv(host, command, { connectTimeoutS: budget.connectTimeoutS }),
-      { timeout: budget.timeoutMs, maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(Object.assign(err, { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }));
-          return;
-        }
-        resolve({ stdout: String(stdout), stderr: String(stderr) });
-      },
-    );
-    child?.stdin?.on('error', () => {});
-    child?.stdin?.end(opts.input ?? '');
-  });
+  try {
+    const { stdout, stderr } = await agentSide().exec({
+      file: 'ssh',
+      args: sshArgv(host, command, { connectTimeoutS: budget.connectTimeoutS }),
+      input: opts.input ?? '',
+      timeoutMs: budget.timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { stdout: String(stdout), stderr: String(stderr) };
+  } catch (err) {
+    const failed = err as IAgentExecError;
+    throw Object.assign(failed, { stdout: String(failed.stdout ?? ''), stderr: String(failed.stderr ?? '') });
+  }
 };
 
 /** `runSsh` with stdout as bytes: a transcript chunk can end inside a multi-byte character. */
@@ -289,22 +287,20 @@ export const runSshBuffer = async (
   opts: { timeoutMs: number; maxBytes: number },
 ): Promise<Buffer> => {
   const budget = remoteBudget(opts.timeoutMs, await remoteTimeoutMs(host));
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'ssh',
-      sshArgv(host, command, { connectTimeoutS: budget.connectTimeoutS }),
-      { timeout: budget.timeoutMs, maxBuffer: opts.maxBytes + 64 * 1024, encoding: 'buffer' },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(Object.assign(err, { stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf-8') : String(stderr ?? '') }));
-          return;
-        }
-        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout)));
-      },
-    );
-    child?.stdin?.on('error', () => {});
-    child?.stdin?.end();
-  });
+  try {
+    const { stdout } = await agentSide().exec({
+      file: 'ssh',
+      args: sshArgv(host, command, { connectTimeoutS: budget.connectTimeoutS }),
+      timeoutMs: budget.timeoutMs,
+      maxBuffer: opts.maxBytes + 64 * 1024,
+      encoding: 'buffer',
+    });
+    return Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
+  } catch (err) {
+    const failed = err as IAgentExecError;
+    const stderr = failed.stderr;
+    throw Object.assign(failed, { stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf-8') : String(stderr ?? '') });
+  }
 };
 
 export class RemoteHostError extends Error {
