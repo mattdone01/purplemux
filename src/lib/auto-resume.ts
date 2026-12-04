@@ -68,7 +68,9 @@ const findAutoResumeEntries = async (): Promise<IAutoResumeEntry[]> => {
       if (tab.host) continue;
       const preflight = await getProviderPreflight(provider);
       if (!preflight.installed) {
-        const reason = provider.id === 'claude' && preflight.binaryPath ? 'PATH not configured' : 'not installed';
+        const reason = preflight.unread?.check === 'binaryPath'
+          ? `read failed: ${preflight.unread.code}`
+          : provider.id === 'claude' && preflight.binaryPath ? 'PATH not configured' : 'not installed';
         log.info(`Skip resume for ${provider.id} tab ${tab.id}: ${reason}`);
         continue;
       }

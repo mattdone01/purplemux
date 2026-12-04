@@ -547,7 +547,10 @@ POST /api/cli/tabs
   409 pool-full, 400 pool-invalid, 503 pool-timeout (a re-ask), 503 pool-unreadable. The answer adds "placement": { "host", "local", "reason", "fallback",
   "envelope" }; "fallback" is true when the pool's first answer was not used.
   "cwd" is the tab's start directory, an absolute path that must exist on the tab's host,
-  else 400 { "code": "cwd-missing" } (exit 2). On a remote host the create also pre-trusts that
+  else 400 { "code": "cwd-missing" } (exit 2). A local "cwd" or an agent's install or login that
+  this host's agent side cannot read is 503 { "error": "read-failed", "code", "cwd" |
+  "providerDisplayName" }: "code" is the read's own code (EACCES), and nothing was created. Exit 1;
+  exit 6 when the agent side did not answer (ENOAGENTSIDE, ERUNNERDOWN, ERUNNERLOST). On a remote host the create also pre-trusts that
   cwd for Claude Code there (vel-PMX-FU): the folder-trust key on the cwd itself, never on a
   parent, and no trust for "/", a top-level directory or the home. A cwd you do not name (the
   workspace default) is trusted only inside a workspace directory, as before.
