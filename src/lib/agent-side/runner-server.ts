@@ -1,6 +1,7 @@
 import net from 'net';
 import { loadPeercred, type TPeerCredFn } from '@/lib/agent-side/peercred';
 import { RunnerAgentSide, RunnerConnection, RUNNER_TIMINGS, type IRunnerTimings, type TRunnerLog } from '@/lib/agent-side/runner-side';
+import { placeRunnerSocket, RunnerSocketRefused, type IRunnerSocketPlaceOptions } from '@/lib/agent-side/runner-socket';
 
 // The runner socket and its gate (service-user mode, S5c; design §R2-D1, §R3c-3, the S5 Q1 ruling). The server
 // listens with pauseOnConnect, and in the 'connection' callback, before any read, asks the kernel who the peer is
@@ -27,12 +28,17 @@ export interface IRunnerServerOptions {
   log: TRunnerLog;
   side?: RunnerAgentSide;
   timings?: IRunnerTimings;
+  /** The checks of the socket's place (tests): the server's uid and the probe bound. */
+  place?: IRunnerSocketPlaceOptions;
 }
 
 export interface IRunnerServer {
   readonly side: RunnerAgentSide;
   readonly server: net.Server;
-  /** Resolves once the socket listens. */
+  /**
+   * Resolves once the socket listens. Rejects when its place refuses (a RunnerSocketRefused: the folder, a file that is
+   * not a stale socket of this server, a live server; runner-socket.ts), when the listen fails, or on a close first.
+   */
   readonly listening: Promise<void>;
   close(): Promise<void>;
 }
@@ -88,22 +94,29 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
   };
 
   const server = net.createServer({ pauseOnConnect: true }, onConnection);
-  const listening = new Promise<void>((resolve, reject) => {
+  const listened = new Promise<void>((resolve, reject) => {
     server.once('listening', () => resolve());
     server.once('error', reject);
   });
   // An error after the listen (EMFILE on accept, say) is logged, never thrown: the server keeps its service.
   server.on('error', (error: NodeJS.ErrnoException) => log('runner-server-error', { code: error.code ?? 'error', message: error.message }));
-  // 0666, as §R2-D1 says: the agents' user must connect, and the uid gate is the only gate. The 0755 folder and a stale
-  // socket file are S8's (RuntimeDirectory). An abstract socket (tests) has no mode.
+  // 0666, as §R2-D1 says: the agents' user must connect, and the uid gate is the only gate. A socket on disk listens
+  // only after its place passes (runner-socket.ts: the 0755 folder, a stale socket removed, a live one refused). An
+  // abstract socket (tests) has no mode and no place.
   const onDisk = !options.path.startsWith('\0');
-  server.listen({ path: options.path, readableAll: onDisk, writableAll: onDisk });
+  let closing = false;
+  const listening = (onDisk ? placeRunnerSocket(options.path, log, options.place) : Promise.resolve()).then(() => {
+    if (closing) throw new RunnerSocketRefused('ECANCELED', `${options.path}: the server closed before it listened`);
+    server.listen({ path: options.path, readableAll: onDisk, writableAll: onDisk });
+    return listened;
+  });
   return {
     side,
     server,
     listening,
     close: () =>
       new Promise((resolve) => {
+        closing = true;
         current?.close('server closing');
         server.close(() => resolve());
       }),
