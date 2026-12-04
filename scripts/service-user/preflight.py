@@ -1525,19 +1525,46 @@ class Container(NamedTuple):
     mounts: Tuple[Mount, ...]
 
 
+def dropin_names(unit: str) -> List[str]:
+    """The unit names whose drop-in folders (<name>.d) apply to [unit], most specific first, as systemd expands them
+    (src/shared/dropin.c, unit_file_find_dirs, v259): the name; its template, if it is an instance; then the name
+    cut after each dash, longest first (foo-bar-baz.socket: foo-bar-.socket, then foo-.socket), each expanded again.
+    The type's own folder (socket.d) is not one of them: it applies after all of them."""
+    names = [unit]
+    stem, _, kind = unit.rpartition('.')
+    prefix, at, instance = stem.partition('@')
+    if at and instance:
+        names += dropin_names(f'{prefix}@.{kind}')
+    chopped = False
+    while True:
+        dash = prefix.rfind('-')
+        if dash <= 0:  # no dash, or only a leading one
+            return names
+        if dash + 1 < len(prefix) or chopped:
+            prefix = prefix[:dash + 1]
+            break
+        prefix, chopped = prefix[:dash], True  # a trailing dash: cut it off once and look again
+    return names + dropin_names(f'{prefix}@{instance}.{kind}' if at and instance else f'{prefix}.{kind}')
+
+
 def unit_sources(ctx: Ctx, unit: str) -> Tuple[Optional[str], List[str]]:
-    """The unit file systemd loads for [unit], and its drop-ins (its own and its type's) in the order systemd
-    applies them: by file name, and a name in two folders counts once, from the folder with higher precedence."""
-    fragment: Optional[str] = None
+    """The unit file systemd loads for [unit] (for an instance with no file of its own, its template's), and its
+    drop-ins in the order systemd applies them: by file name, and a name in two folders counts once, from the folder
+    systemd lists first (src/shared/dropin.c and conf-files.c, v259). It lists, for each folder of the search path,
+    highest precedence first, the drop-in folder of each of dropin_names(unit); then the type's folder (socket.d) in
+    each folder of the search path, last."""
+    stem, _, kind = unit.rpartition('.')
+    prefix, at, instance = stem.partition('@')
+    files = [posixpath.join(base, name) for name in [unit] + ([f'{prefix}@.{kind}'] if at and instance else [])
+             for base in UNIT_DIRS]
+    fragment = next((path for path in files if ctx.trust.stat(path) is not None), None)
+    folders = [posixpath.join(base, f'{name}.d') for base in UNIT_DIRS for name in dropin_names(unit)]
+    folders += [posixpath.join(base, f'{kind}.d') for base in UNIT_DIRS]
     dropins: Dict[str, str] = {}
-    for base in UNIT_DIRS:
-        path = posixpath.join(base, unit)
-        if fragment is None and ctx.trust.stat(path) is not None:
-            fragment = path
-        for folder in (posixpath.join(base, unit.rsplit('.', 1)[-1] + '.d'), path + '.d'):
-            for conf in ctx.host.listdir(folder) or []:
-                if conf.endswith('.conf'):
-                    dropins.setdefault(conf, posixpath.join(folder, conf))
+    for folder in folders:
+        for conf in ctx.host.listdir(folder) or []:
+            if conf.endswith('.conf'):
+                dropins.setdefault(conf, posixpath.join(folder, conf))
     return fragment, [dropins[name] for name in sorted(dropins)]
 
 
@@ -2753,9 +2780,9 @@ def _skipped_exec(user: ServiceUser, key: str, prefix: str) -> bool:
 
 def unit_paths(ctx: Ctx) -> UnitPaths:
     """Each unit file and drop-in, and every absolute path on each of its lines (finding 8). The user comes from the
-    unit file systemd loads and the drop-ins on it; only Exec lines are skipped by it. A shadowed unit file is
-    checked too, under the same user rule. A drop-in folder with no unit file of its name (a type or prefix folder
-    such as `service.d`) counts as root."""
+    unit file systemd loads and every drop-in that applies to it (unit_sources: its own, a dash prefix's and its
+    type's); only Exec lines are skipped by it. A shadowed unit file is checked too, under the same user rule. A
+    drop-in folder with no unit file of its name (a type or prefix folder such as `service.d`) counts as root."""
     found = unit_files(ctx)
     out: List[Tuple[str, str]] = []
     skipped = 0
@@ -2763,8 +2790,7 @@ def unit_paths(ctx: Ctx) -> UnitPaths:
         fragments = found.fragments.get(unit, [])
         dropins = found.dropins.get(unit, [])
         by_file = {file: _unit_lines(ctx, file) for file in fragments + dropins}
-        loaded = [line for file in fragments[:1] + dropins for line in by_file[file]]
-        user = service_user(ctx, loaded) if fragments else ServiceUser('root', False)
+        user = service_user(ctx, _loaded_lines(ctx, unit)) if fragments else ServiceUser('root', False)
         for file, lines in by_file.items():
             out.append((file, f'unit file of {unit}'))
             for key, value in lines:
@@ -4313,10 +4339,8 @@ def user_unit_dirs(home: str, uid: int) -> Tuple[str, ...]:
 
 def dropin_folders(unit: str) -> List[str]:
     """The drop-in folder names that apply to [unit]: its type's (service.d), one for each dash prefix of its name
-    (purplemux-.service.d) and its own (purplemux-agent.service.d)."""
-    name, _, kind = unit.rpartition('.')
-    parts = name.split('-')
-    return [f'{kind}.d'] + [f'{"-".join(parts[:i])}-.{kind}.d' for i in range(1, len(parts))] + [f'{unit}.d']
+    (purplemux-.service.d) and its own (purplemux-agent.service.d), most generic first."""
+    return [f'{unit.rpartition(".")[2]}.d'] + [f'{name}.d' for name in reversed(dropin_names(unit))]
 
 
 class UserUnit(NamedTuple):

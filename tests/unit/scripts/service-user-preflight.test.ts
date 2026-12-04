@@ -790,6 +790,17 @@ describe('PF5: paths that root acts on', () => {
       '  PF5 /home/mdone/job (ExecStart in /etc/systemd/system/job.service): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
 
+    // A drop-in of the unit's dash prefix, or of its type, can reset the user too: root then runs the unit's Exec line.
+    for (const folder of ['job-.service.d', 'service.d']) {
+      const reset = baseHost();
+      reset.file('/lib/systemd/system/job-run.service', '[Service]\nUser=mdone\nExecStart=/home/mdone/job\n');
+      expect(pf5(reset).details('PF5'), folder).toEqual([]);
+      reset.file(`/etc/systemd/system/${folder}/user.conf`, '[Service]\nUser=\n');
+      expect(pf5(reset).details('PF5'), folder).toEqual([
+        '  PF5 /home/mdone/job (ExecStart in /lib/systemd/system/job-run.service): /home/mdone (0750 1000:1000) is owned by the agent',
+      ]);
+    }
+
     // A type drop-in (service.d) applies to every service, root's included: its User= does not skip its Exec lines.
     const typed = baseHost();
     typed.file('/etc/systemd/system/service.d/all.conf', '[Service]\nUser=mdone\nExecStartPre=/home/mdone/pre\n');
@@ -1443,6 +1454,64 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     // An empty Sockets= in a drop-in clears the names before it.
     h.file('/etc/systemd/system/docker.service.d/no-extra.conf', '[Service]\nSockets=\n');
     expect(pf1(h).details('PF1')).toEqual([`  PF1 other.socket ListenStream: the daemon serves its API at 2381: ${why}`]);
+  });
+
+  it('applies the drop-ins of each dash prefix of a dashed socket unit, as systemd does (later_S8a4_notes)', () => {
+    const why = 'only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root';
+    const h = active(stateM());
+    h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n');
+    h.file('/etc/systemd/system/my-dock-api.socket', '[Socket]\nListenStream=/run/my.sock\n');
+    expect(pf1(h).details('PF1')).toEqual([]);
+
+    // The shortest prefix (my-.socket.d) hands its sockets to docker.service; the longer one (my-dock-.socket.d) opens a port.
+    h.file('/etc/systemd/system/my-.socket.d/hand.conf', '[Socket]\nService=docker.service\n', { mode: '0646' });
+    h.file('/etc/systemd/system/my-dock-.socket.d/port.conf', '[Socket]\nListenStream=0.0.0.0:2381\n');
+    const r = pf1(h);
+    expect(r.details('PF1')).toEqual([
+      `  PF1 my-dock-api.socket ListenStream: the daemon serves its API at 0.0.0.0:2381: ${why}`,
+      '  PF1 /etc/systemd/system/my-.socket.d/hand.conf (0646 0:0) gives other write: PF1 reads it, so it must be root\'s alone',
+    ]);
+    expect(r.line('PF1')).toContain('and docker.socket, my-dock-api.socket;');
+  });
+
+  it('takes a drop-in name that is in two folders from the one systemd lists first: names before the type, a search-path folder before a longer name', () => {
+    const line = '  PF1 my-dock.socket ListenStream: the daemon serves its API at 2381: only fd:// and unix://<path> pass, because any '
+      + 'local user who reaches another endpoint is root';
+    const hand = '[Socket]\nService=docker.service\nListenStream=2381\n';
+    const base = () => {
+      const h = active(stateM());
+      h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n');
+      h.file('/etc/systemd/system/my-dock.socket', '[Socket]\nListenStream=/run/my.sock\n');
+      return h;
+    };
+    const cases: Array<[string, string, boolean]> = [
+      // [the folder that hands the socket to docker, the folder of an empty file of the same name, does the first win]
+      ['/etc/systemd/system/my-dock.socket.d', '/etc/systemd/system/my-.socket.d', true],
+      ['/etc/systemd/system/my-.socket.d', '/etc/systemd/system/my-dock.socket.d', false],
+      ['/etc/systemd/system/my-.socket.d', '/usr/lib/systemd/system/my-dock.socket.d', true],
+      ['/usr/lib/systemd/system/my-.socket.d', '/etc/systemd/system/socket.d', true],
+      ['/etc/systemd/system/socket.d', '/usr/lib/systemd/system/my-.socket.d', false],
+      ['/etc/systemd/system/socket.d', '/usr/lib/systemd/system/socket.d', true],
+    ];
+    for (const [handing, empty, wins] of cases) {
+      const h = base();
+      h.file(`${handing}/x.conf`, hand);
+      h.file(`${empty}/x.conf`, '[Socket]\n');
+      // A type drop-in applies to docker.socket too, so only the dashed unit's own lines are read here.
+      expect(pf1(h).details('PF1').filter((d) => d.includes('my-dock.socket')), `${handing} over ${empty}`).toEqual(wins ? [line] : []);
+    }
+  });
+
+  it('reads an instance socket from its template: the template\'s unit file, its drop-ins and its prefix\'s', () => {
+    const why = 'only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root';
+    const h = active(stateM());
+    h.file('/lib/systemd/system/docker.service', '[Service]\nSockets=my-api@one.socket\nExecStart=/usr/bin/dockerd -H fd://\n');
+    h.file('/etc/systemd/system/my-api@.socket', '[Socket]\nListenStream=2390\n');
+    h.file('/etc/systemd/system/my-api@.socket.d/a.conf', '[Socket]\nListenStream=2391\n');
+    h.file('/etc/systemd/system/my-@one.socket.d/b.conf', '[Socket]\nListenStream=2392\n');
+    h.file('/etc/systemd/system/my-@two.socket.d/c.conf', '[Socket]\nListenStream=2393\n');
+    expect(pf1(h).details('PF1')).toEqual(['2390', '2391', '2392'].map((port) =>
+      `  PF1 my-api@one.socket ListenStream: the daemon serves its API at ${port}: ${why}`));
   });
 
   it('reads the config file that a running dockerd names on its command line', () => {
