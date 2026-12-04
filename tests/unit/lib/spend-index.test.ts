@@ -186,6 +186,23 @@ describe('spend index', () => {
     expect(entry.pin.birth).not.toBe('0');
   });
 
+  it('a file put in place with the same inode, size and mtime is not unchanged: its birth time differs (#172 r2)', async () => {
+    const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
+    await write(file, [assistant({ id: 'm1', input: 10 })]);
+    const index = await load();
+    await withBigintStat((st) => ({ dev: BigInt(7), ino: BigInt(9), ctimeNs: st.birthtimeNs + BigInt(1_000) }), async () => {
+      await index.runSpendIndexPass();
+      const { mtime } = await fs.stat(file);
+      await fs.unlink(file);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // the same length, the same mtime: only the pin's birth time tells the files apart
+      await write(file, [assistant({ id: 'm9', input: 90 })]);
+      await fs.utimes(file, mtime, mtime);
+      expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
+    });
+    expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 80);
+  });
+
   it('an entry written before the pin keeps the ino check once, and its next read stores the pin', async () => {
     const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
     await write(file, [assistant({ id: 'm1' })]);
