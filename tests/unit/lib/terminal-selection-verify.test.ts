@@ -51,6 +51,7 @@ const VISIBLE_STYLE = {
   isInvisible: () => 0,
   isInverse: () => 0,
   isBold: () => 0,
+  isDim: () => 0,
   getFgColorMode: () => 0,
   getFgColor: () => -1,
   getBgColorMode: () => 0,

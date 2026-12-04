@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   COLOR_MODE,
+  contrastRatio,
+  HIDDEN_CONTRAST,
   holdsInvisibleCodePoint,
   isHiddenCell,
   resolveCellColors,
@@ -27,6 +29,7 @@ interface IStyle {
   invisible?: boolean;
   inverse?: boolean;
   bold?: boolean;
+  dim?: boolean;
 }
 
 const P16 = (index: number): [number, number] => [COLOR_MODE.P16, index];
@@ -41,6 +44,7 @@ const cell = (style: IStyle = {}): ICellStyleLike => {
     isInvisible: () => (style.invisible ? 1 : 0),
     isInverse: () => (style.inverse ? 1 : 0),
     isBold: () => (style.bold ? 1 : 0),
+    isDim: () => (style.dim ? 1 : 0),
     getFgColorMode: () => fgMode,
     getFgColor: () => fg,
     getBgColorMode: () => bgMode,
@@ -127,6 +131,48 @@ describe('isHiddenCell', () => {
     expect(
       isHiddenCell(cell({ bold: true, fg: P16(1), bg: P16(1) }), { ...RENDER, drawBoldTextInBrightColors: false }),
     ).toBe(true);
+  });
+});
+
+describe('isHiddenCell: contrast under HIDDEN_CONTRAST', () => {
+  it('is 1.2, the WCAG ratio xterm.js computes (Color.ts contrastRatio)', () => {
+    expect(HIDDEN_CONTRAST).toBe(1.2);
+    expect(contrastRatio('#000000', '#ffffff')).toBeCloseTo(21, 5);
+    expect(contrastRatio('#101010', '#101010')).toBe(1);
+  });
+
+  it('refuses 1.19 and copies 1.21 (truecolor on the default background)', () => {
+    expect(contrastRatio('#222222', '#101010')).toBeCloseTo(1.196, 3);
+    expect(isHiddenCell(cell({ fg: RGB(0x222222) }), RENDER)).toBe(true);
+    expect(contrastRatio('#232323', '#101010')).toBeCloseTo(1.211, 3);
+    expect(isHiddenCell(cell({ fg: RGB(0x232323) }), RENDER)).toBe(false);
+  });
+
+  it('refuses one unit of difference', () => {
+    expect(isHiddenCell(cell({ fg: RGB(0x000000), bg: RGB(0x000001) }), RENDER)).toBe(true);
+  });
+
+  it('judges a palette pair', () => {
+    // Palette black #000000 on #101010 is 1.10; palette red #aa0000 on it is readable.
+    expect(isHiddenCell(cell({ fg: P16(0) }), RENDER)).toBe(true);
+    expect(isHiddenCell(cell({ fg: P16(1) }), RENDER)).toBe(false);
+    expect(isHiddenCell(cell({ fg: P256(233), bg: P256(232) }), RENDER)).toBe(true);
+  });
+
+  it('draws a dim palette or default foreground at half opacity over the cell background', () => {
+    const grey = { ...RENDER, theme: { ...THEME, white: '#333333', foreground: '#333333' } };
+    // #333333 on #101010 is 1.51; dim draws #222222, which is 1.196.
+    expect(isHiddenCell(cell({ fg: P16(7) }), grey)).toBe(false);
+    expect(isHiddenCell(cell({ fg: P16(7), dim: true }), grey)).toBe(true);
+    expect(isHiddenCell(cell({ dim: true }), grey)).toBe(true);
+    expect(resolveCellColors(cell({ fg: P16(7), dim: true }), grey)).toEqual({ fg: '#222222', bg: '#101010' });
+    // Inverse default: the foreground is the theme background, at half opacity over the theme foreground.
+    expect(resolveCellColors(cell({ inverse: true, dim: true }), RENDER)).toEqual({ fg: '#787878', bg: '#e0e0e0' });
+  });
+
+  it('draws a dim truecolor foreground at full colour: its inline colour wins over the dim class', () => {
+    expect(isHiddenCell(cell({ fg: RGB(0x333333), dim: true }), RENDER)).toBe(false);
+    expect(resolveCellColors(cell({ fg: RGB(0x333333), dim: true }), RENDER).fg).toBe('#333333');
   });
 });
 
