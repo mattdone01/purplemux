@@ -274,16 +274,16 @@ describe('a session named at connect', () => {
     ws.close();
   });
 
-  it('a grok store that cannot be listed is read-failed, never an empty init', async () => {
-    const provider = getProviderByPanelType('grok-cli');
-    if (!provider) throw new Error('no grok provider');
+  it.each(['grok-cli', 'codex-cli'])('a %s session store that cannot be listed is read-failed, never an empty init', async (panelType) => {
+    const provider = getProviderByPanelType(panelType);
+    if (!provider) throw new Error(`no ${panelType} provider`);
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
     const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
     files.list = async () => { throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' }); };
     setAgentSide({ ...LOCAL_AGENT_SIDE, files });
     const ws = new FakeSocket();
-    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=grok-cli${hint()}` } as never);
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}${hint()}` } as never);
     expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
     expect(inits(ws)).toEqual([]);
     ws.close();

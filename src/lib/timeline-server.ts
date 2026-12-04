@@ -9,7 +9,7 @@ import { type ISessionWatcher } from '@/lib/providers/types';
 import { readTailEntries, parseIncremental, parseJsonlContent } from './session-parser';
 import { CodexParser, codexSessionIdFromJsonlPath, createCodexParser, parseCodexContent, readTailCodexEntries } from './session-parser-codex';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
+import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { grokHomeFromJsonlPath } from '@/lib/providers/grok/paths';
@@ -47,7 +47,7 @@ import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
 import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
 import path from 'path';
-import { agentStat, isAllowedJsonlPathReal, transcriptSource } from './path-validation';
+import { agentPresence, isAllowedJsonlPathReal, transcriptSource } from './path-validation';
 import { READ_FAILED } from './timeline-read-failure';
 import { failureCode, isAbsentRead, type ITranscriptSource } from './transcript-source';
 import type { IAgentFilePin } from '@/lib/agent-side/types';
@@ -190,11 +190,9 @@ const probeTranscript = async (jsonlPath: string): Promise<TProbe> => {
 
 /** Whether a project folder is there (S5b2-2d). */
 const probeFolder = async (dir: string): Promise<TProbe> => {
-  try {
-    return { kind: (await agentStat(dir)) === null ? 'absent' : 'present' };
-  } catch (err) {
-    return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
-  }
+  const presence = await agentPresence(dir);
+  if (typeof presence === 'object') return { kind: 'failed', message: readFailedMessage(presence.code) };
+  return { kind: presence ? 'present' : 'absent' };
 };
 
 interface IJsonlWatcher {
@@ -977,15 +975,11 @@ const resolveJsonlPath = async (
   provider: IAgentProvider,
 ): Promise<TResolvedTranscript> => {
   const found = (jsonlPath: string | null | undefined): TResolvedTranscript => (jsonlPath ? { kind: 'present', jsonlPath } : { kind: 'absent' });
-  if (provider.id === CODEX_PROVIDER_ID) {
-    return found((await findCodexSessionById(sessionId))?.jsonlPath);
-  }
-  if (provider.id === GROK_PROVIDER_ID) {
-    try {
-      return found((await findGrokSessionByIdOrFail(sessionId))?.jsonlPath);
-    } catch (err) {
-      return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
-    }
+  try {
+    if (provider.id === CODEX_PROVIDER_ID) return found((await findCodexSessionByIdOrFail(sessionId))?.jsonlPath);
+    if (provider.id === GROK_PROVIDER_ID) return found((await findGrokSessionByIdOrFail(sessionId))?.jsonlPath);
+  } catch (err) {
+    return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
   }
 
   const cwd = await getSessionCwd(tmuxSession);
