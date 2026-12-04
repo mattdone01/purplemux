@@ -116,6 +116,22 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
     expect(manager.hookSessionFor(SESSION, 'claude')).toBeNull();
   });
 
+  it('a hook that lands while the resolve reads the processes keeps its record: the read began before it (#221 r2 (2))', async () => {
+    const B = '0f9e2c4a-bbbb-4222-8333-0000000000bb';
+    const C = '0f9e2c4a-cccc-4222-8333-0000000000cc';
+    const { manager, entry, internal } = await setup('claude-code', 'busy');
+    manager.applyAgentHookMeta('claude', SESSION, { sessionId: B });
+    (manager as unknown as { applyCliState: (id: string, e: ITabStatusEntry, s: ITabStatusEntry['cliState']) => void }).applyCliState('tab-l', entry, 'unknown');
+    const { getProviderByPanelType } = await import('@/lib/providers');
+    vi.spyOn(getProviderByPanelType('claude-code')!, 'agentRunState').mockImplementationOnce(async () => {
+      manager.applyAgentHookMeta('claude', SESSION, { sessionId: C });
+      return 'not-running';
+    });
+    await internal.resolveUnknown('tab-l');
+    expect(entry.cliState).not.toBe('unknown');
+    expect(manager.hookSessionFor(SESSION, 'claude')).toEqual({ sessionId: C, jsonlPath: null });
+  });
+
   it('a busy tab keeps busy, its pane title and its process; the 10 min force never fires', async () => {
     state.unknown = true;
     const { manager, entry } = await setup('claude-code', 'busy');

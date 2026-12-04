@@ -447,6 +447,94 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     watcher.stop();
   });
 
+  describe('a caller whose own lookup failed asks the watch to look again (lookAgain, #197 r2 ruling 2)', () => {
+    const MISSING = '33333333-3333-4333-8333-333333333333';
+    /** A codex resumed with OLD, whose connect found it running after a hook named `id` with no path. */
+    const seededWith = async (id: string) => {
+      vi.setSystemTime(NOW);
+      await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+      await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+      proc.children = [200];
+      proc.args.set(200, `codex resume ${OLD}`);
+      const { watchSessionsDir } = await detection();
+      const seen: { status: string; sessionId: string | null; jsonlPath: string | null; unread?: string }[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info); }, {
+        skipInitial: true, tmuxSession: 'pt-x',
+        baseline: { status: 'running', sessionId: OLD, jsonlPath: rollout(OLD), pid: 200, startedAt: null, cwd: CWD },
+        hookSession: { sessionId: id, jsonlPath: null },
+      });
+      return { watcher, seen };
+    };
+    const polls = async (count: number) => { for (let i = 0; i < count; i += 1) { vi.advanceTimersToNextTimer(); await settle(); } };
+
+    it("a seeded watch looks the hook's session up and reports it with its rollout", async () => {
+      const { watcher, seen } = await seededWith(NEW);
+      watcher.lookAgain!(NEW, 'ERUNNERDOWN');
+      await polls(3);
+      expect(seen).toEqual([expect.objectContaining({ status: 'running', sessionId: NEW, jsonlPath: rollout(NEW), pid: 200 })]);
+      expect(seen[0].unread).toBeUndefined();
+      watcher.stop();
+    });
+
+    it('a session with no rollout yet is reported with none, and not unread', async () => {
+      const { watcher, seen } = await seededWith(MISSING);
+      watcher.lookAgain!(MISSING, 'ERUNNERDOWN');
+      await polls(3);
+      expect(seen).toEqual([expect.objectContaining({ status: 'running', sessionId: MISSING, jsonlPath: null })]);
+      expect(seen[0].unread).toBeUndefined();
+      watcher.stop();
+    });
+
+    it('a lookup that still fails reports nothing, and the next poll looks again', async () => {
+      const { watcher, seen } = await seededWith(NEW);
+      watcher.lookAgain!(NEW, 'ERUNNERDOWN');
+      const list = await failOn('list', () => true, 'EIO');
+      await polls(3);
+      expect(seen).toEqual([]);
+      list.mockRestore();
+      await polls(1);
+      expect(seen).toEqual([expect.objectContaining({ sessionId: NEW, jsonlPath: rollout(NEW) })]);
+      watcher.stop();
+    });
+
+    it('another session than the one the watch shows is not looked up', async () => {
+      const { watcher, seen } = await seededWith(NEW);
+      watcher.lookAgain!(OLD, 'ERUNNERDOWN');
+      // The first poll finds the process (its detection lists the store); the later ones look nothing up.
+      await polls(1);
+      const list = vi.spyOn(await sideFiles(), 'list');
+      await polls(3);
+      expect(seen).toEqual([]);
+      expect(list).not.toHaveBeenCalled();
+      watcher.stop();
+    });
+
+    it('a hook that names another session meanwhile wins: the asked lookup is dropped', async () => {
+      const { watcher, seen } = await seededWith(NEW);
+      watcher.lookAgain!(NEW, 'ERUNNERDOWN');
+      await hook(OLD);
+      await polls(3);
+      expect(seen.map((info) => info.sessionId)).toEqual([OLD]);
+      watcher.stop();
+    });
+
+    it('an ask during a running lookup of the same session keeps that lookup: its answer is reported', async () => {
+      const { list, seen, watcher } = await watchUnread();
+      list.mockRestore();
+      const files = await sideFiles();
+      const real = files.list.bind(files);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const slow = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+      await poll(() => expect(slow).toHaveBeenCalled());
+      watcher.lookAgain!(OLD, 'ERUNNERDOWN');
+      release();
+      await settle();
+      expect(seen.map((info) => info.jsonlPath)).toEqual([null, rollout(OLD)]);
+      watcher.stop();
+    });
+  });
+
   describe('a codex resumed with one session, that a hook later names another (/new)', () => {
     const resumed = async () => {
       vi.setSystemTime(NOW);

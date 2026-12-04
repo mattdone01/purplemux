@@ -524,6 +524,80 @@ describe('the grok session watch', () => {
       return { watcher, seen };
     };
 
+    describe('a caller whose own lookup failed asks the watch to look again (lookAgain, #197 r2 ruling 2)', () => {
+      /** A connect that found the grok of SESSION running after a hook named `id`, with no path. */
+      const seededWith = async (id: string) => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        runGrok(`grok --resume ${SESSION}`);
+        await seedSession(unscopedHome());
+        const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+        const infos: ISessionInfo[] = [];
+        const watcher = watchSessions(PANE, (info) => { infos.push(info); }, {
+          skipInitial: true, tmuxSession: 'pt-x',
+          baseline: { status: 'running', sessionId: SESSION, jsonlPath: null, pid: GROK, startedAt: null, cwd: null },
+          hookSession: { sessionId: id, jsonlPath: null },
+        });
+        return { watcher, infos };
+      };
+      const polls = async (count: number) => { for (let i = 0; i < count; i += 1) { vi.advanceTimersToNextTimer(); await settle(); } };
+
+      it("a seeded watch looks the hook's session up and reports it with its transcript", async () => {
+        const { watcher, infos } = await seededWith(SESSION);
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        await polls(3);
+        expect(infos).toEqual([expect.objectContaining({ status: 'running', sessionId: SESSION, jsonlPath: transcript(unscopedHome()), pid: GROK })]);
+        expect(infos[0].unread).toBeUndefined();
+        watcher.stop();
+      });
+
+      it('a session with no transcript yet is reported with none, and not unread', async () => {
+        const { watcher, infos } = await seededWith(NEXT);
+        watcher.lookAgain!(NEXT, 'ERUNNERDOWN');
+        await polls(3);
+        expect(infos).toEqual([expect.objectContaining({ status: 'running', sessionId: NEXT, jsonlPath: null, pid: GROK })]);
+        expect(infos[0].unread).toBeUndefined();
+        watcher.stop();
+      });
+
+      it('an ask during a running lookup of the same session keeps that lookup: its answer is reported', async () => {
+        const { watcher, infos } = await seededWith(SESSION);
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        // The first poll finds the process; the store reads of the next one wait for the release.
+        await polls(1);
+        const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const holds = (['list', 'stat', 'read'] as const).map((op) => {
+          const real = (files[op] as (...args: unknown[]) => Promise<unknown>).bind(files);
+          return vi.spyOn(files, op).mockImplementation((async (...args: unknown[]) => { await held; return real(...args); }) as never);
+        });
+        vi.advanceTimersToNextTimer();
+        await vi.waitFor(() => expect(holds.some((spy) => spy.mock.calls.length > 0)).toBe(true));
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        release();
+        await settle();
+        expect(infos).toEqual([expect.objectContaining({ sessionId: SESSION, jsonlPath: transcript(unscopedHome()) })]);
+        watcher.stop();
+      });
+
+      it('another session than the one the watch shows is not looked up', async () => {
+        const { watcher, infos } = await seededWith(NEXT);
+        watcher.lookAgain!(SESSION, 'ERUNNERDOWN');
+        await polls(4);
+        expect(infos).toEqual([]);
+        watcher.stop();
+      });
+
+      it('a hook that names another session meanwhile wins: the asked lookup is dropped', async () => {
+        const { watcher, infos } = await seededWith(NEXT);
+        watcher.lookAgain!(NEXT, 'ERUNNERDOWN');
+        await emitHook(SESSION, transcript(unscopedHome()));
+        await polls(3);
+        expect(infos.map((info) => info.sessionId)).toEqual([SESSION]);
+        watcher.stop();
+      });
+    });
+
     it("a watch seeded with the hook's session at connect keeps it: no poll reports the arguments' session (later_connect_hook_session)", async () => {
       const { watcher, seen } = await seeded();
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }

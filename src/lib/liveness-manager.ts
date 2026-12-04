@@ -1,10 +1,13 @@
 // Watches the WORK, not the pane. A tab that is idle-holding while its
 // background job is dead looks identical to an idle healthy one — these
 // registrations are how the watchdog tells them apart.
-import { readAgentProc } from '@/lib/agent-side';
+import path from 'path';
+import { agentSide, readAgentProc } from '@/lib/agent-side';
+import { isSideEagain } from '@/lib/agent-side/server-made';
 import { execFile } from '@/lib/child-process';
 import { createLogger } from '@/lib/logger';
-import { openJobFile } from '@/lib/job-file-policy';
+import { agentUid, jobFileReadRule } from '@/lib/job-file-policy';
+import { couldNotRun } from '@/lib/worker-event-validators';
 import {
   readAllLiveness,
   upsertProbe,
@@ -47,6 +50,7 @@ export interface IProbeRunResult {
 export interface ILivenessManagerDeps {
   runCommand: (command: string, cwd: string | undefined, timeoutMs: number) => Promise<IProbeRunResult>;
   isPidAlive: (pid: number) => Promise<boolean>;
+  /** Null for a file that is missing or refused; rejects when the read could not run (the job is then skipped this tick). */
   readTail: (file: string, maxBytes: number) => Promise<string | null>;
   resolveCwd: (workspaceId: string) => Promise<string | undefined>;
   now: () => number;
@@ -106,6 +110,11 @@ interface IJobRuntime {
   /** When the probe behind `remote` started: its file bytes were read no earlier. */
   remoteReadAt: number;
   unreachableAlerted: boolean;
+  /**
+   * A local job's ticks in a row whose file reads could not run (#217 r1 (2)): the job waits, and past
+   * REMOTE_JOB_UNREACHABLE_BOUND it is reported once, as a remote job whose host does not answer.
+   */
+  unreadTicks: number;
 }
 
 interface IHostRuntime {
@@ -115,7 +124,10 @@ interface IHostRuntime {
   probing: boolean;
 }
 
-const freshJobRuntime = (): IJobRuntime => ({ deadSince: null, remote: 'pending', remoteReadAt: 0, unreachableAlerted: false });
+const freshJobRuntime = (): IJobRuntime => ({ deadSince: null, remote: 'pending', remoteReadAt: 0, unreachableAlerted: false, unreadTicks: 0 });
+
+/** The `host` of a local job's `bg-host-unreachable`: its reads go through this host's agent side. */
+export const LOCAL_AGENT_SIDE_HOST = "this host's agent side";
 
 const freshRuntime = (): IProbeRuntime => ({
   lastRunAt: null,
@@ -413,28 +425,47 @@ export class LivenessManager {
       if (state === 'unknown') continue;
       if (state === 'alive') {
         runtime.deadSince = null;
+        runtime.unreadTicks = 0;
         continue;
       }
 
       // A remote job's files were read on its host, in the probe that found it exited.
       const remote = job.host ? runtime.remote as Extract<TRemoteJobReading, { state: 'exited' }> : null;
+      // A local read that could not run (S5b2-2d part 7c-4): the files are unknown, never absent. The job waits for the
+      // next tick, and its exit-file grace stays as it stands, as for a remote host that did not answer.
+      const readTail = async (file: string, maxBytes: number): Promise<{ raw: string | null } | null> => {
+        try {
+          return { raw: await this.deps.readTail(file, maxBytes) };
+        } catch (error) {
+          this.unreadTick(job, runtime, file, error, emit);
+          return null;
+        }
+      };
       let exitCode: number | null = null;
       if (job.exitCodeFile) {
-        const raw = remote ? remote.exitCodeRaw : await this.deps.readTail(job.exitCodeFile, BACKGROUND_EXIT_CODE_MAX_BYTES + 1);
+        const read = remote ? { raw: remote.exitCodeRaw } : await readTail(job.exitCodeFile, BACKGROUND_EXIT_CODE_MAX_BYTES + 1);
+        if (!read) continue;
+        const { raw } = read;
         exitCode = raw !== null && Buffer.byteLength(raw) <= BACKGROUND_EXIT_CODE_MAX_BYTES
           ? parseBackgroundExitCode(raw)
           : null;
         if (exitCode === null) {
           const now = this.deps.now();
           runtime.deadSince ??= now;
-          if (now - runtime.deadSince < BACKGROUND_EXIT_FILE_GRACE_MS) continue;
+          if (now - runtime.deadSince < BACKGROUND_EXIT_FILE_GRACE_MS) {
+            // Every read this tick needed ran: a run of ticks that could not read ends.
+            runtime.unreadTicks = 0;
+            continue;
+          }
           // A remote job's bytes are a probe's: only a probe begun after the grace started may end it.
           if (remote && runtime.remoteReadAt <= runtime.deadSince) continue;
         }
       }
       let stderrTail: string | null = null;
       if (job.stderrFile) {
-        const raw = remote ? remote.stderrRaw : await this.deps.readTail(job.stderrFile, STDERR_TAIL_BYTES);
+        const read = remote ? { raw: remote.stderrRaw } : await readTail(job.stderrFile, STDERR_TAIL_BYTES);
+        if (!read) continue;
+        const { raw } = read;
         if (raw && raw.trim()) stderrTail = tailLines(raw, STDERR_TAIL_LINES);
       }
 
@@ -452,6 +483,29 @@ export class LivenessManager {
         emit({ kind: 'bg-exited-unknown', job, stderrTail });
       }
     }
+  }
+
+  /**
+   * One more tick in a row whose local file read could not run (#217 r1 (2)). The first tick of a run logs one warning;
+   * at REMOTE_JOB_UNREACHABLE_BOUND ticks the job is reported once (`bg-host-unreachable`): its state is unknown, as for
+   * a remote job whose host does not answer, and it is not known to have exited. A tick whose reads ran, or a live job,
+   * ends the run.
+   */
+  private unreadTick(
+    job: IBackgroundJob, runtime: IJobRuntime, file: string, error: unknown, emit: (event: TLivenessEvent) => void,
+  ): void {
+    runtime.unreadTicks += 1;
+    if (runtime.unreadTicks === 1) {
+      log.warn({ tabId: job.tabId, pid: job.pid, file, error }, 'background job file could not be read; the job waits until a read runs');
+    }
+    if (runtime.unreadTicks < REMOTE_JOB_UNREACHABLE_BOUND || runtime.unreachableAlerted) return;
+    runtime.unreachableAlerted = true;
+    const code = (error as { code?: unknown } | null)?.code;
+    const message = error instanceof Error ? error.message : String(error);
+    emit({
+      kind: 'bg-host-unreachable', job, host: LOCAL_AGENT_SIDE_HOST, failures: runtime.unreadTicks,
+      error: typeof code === 'string' && code !== '' ? `${code}: ${message}` : message,
+    });
   }
 
   private async checkProbes(emit: (event: TLivenessEvent) => void): Promise<void> {
@@ -565,25 +619,24 @@ export const isPidAliveReal = async (pid: number, procState: (pid: number) => Pr
   return state !== 'Z' && state !== 'X';
 };
 
-/** The tail of a job's stderr or exit-code file (exported for the S10 tests), judged on the opened descriptor. */
+/**
+ * The tail of a job's stderr or exit-code file (exported for the tests), read by the agent side as the agents' user
+ * (S5b2-2d part 7c-4). A caller named this file (S10), so the side judges the OPENED descriptor against the denied
+ * folders, each by its name and by the server's real path (`jobFileReadRule`), and never follows a link in the last part:
+ * a link or a swapped folder after the registration is refused, and no byte of it is read. Null when the file is
+ * missing, refused or not a regular file, and when PMUX_AGENT_USER names no user (before the side is asked). A read that
+ * could not run (the side is down, busy or late) rejects: the file was not judged, so the caller must not take it as absent.
+ */
 export const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
+  if ((await agentUid()) === null) return null;
   try {
-    // S10: a caller named this file. `openJobFile` refuses the denied folders and, with an agent user, a file the agent
-    // does not own; it judges the OPENED descriptor, so a link or a swapped folder after the registration is refused.
-    const opened = await openJobFile(file);
-    if (!opened) return null;
-    const { handle, stat } = opened;
-    try {
-      const start = Math.max(0, stat.size - maxBytes);
-      const length = stat.size - start;
-      if (length === 0) return '';
-      const buf = Buffer.alloc(length);
-      await handle.read(buf, 0, length, start);
-      return buf.toString('utf-8');
-    } finally {
-      await handle.close();
-    }
-  } catch {
+    const target = path.resolve(/* turbopackIgnore: true */ file);
+    const { data } = await agentSide().files.tail(target, { offset: 'end', maxBytes, rule: await jobFileReadRule() });
+    return data.toString('utf-8');
+  } catch (err) {
+    // An EAGAIN that the side answers for this one file (an O_NONBLOCK open of a leased file) is the file's answer, as
+    // before 7c-4: null. Only an EAGAIN that this server makes (a full runner queue) is a read that could not run (#217 r1 (2)).
+    if (couldNotRun(err) && !isSideEagain(err)) throw err;
     return null;
   }
 };

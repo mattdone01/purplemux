@@ -19,6 +19,8 @@ const state = vi.hoisted(() => ({
   running: false,
   /** The run-state check cannot be read (an unread poll), while it is set. */
   unknown: false,
+  /** Runs inside the run-state check, before it answers: what lands while the poll reads the processes. */
+  onRead: null as (() => void) | null,
   home: '',
 }));
 const liveness = vi.hoisted(() => ({
@@ -66,7 +68,10 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  claudeRunState: vi.fn(async () => (state.unknown ? 'unknown' : state.running ? 'running' : 'not-running')),
+  claudeRunState: vi.fn(async () => {
+    state.onRead?.();
+    return state.unknown ? 'unknown' : state.running ? 'running' : 'not-running';
+  }),
   detectActiveSession: vi.fn(async () => ({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
   watchSessionsDir: vi.fn(() => ({ stop: () => {} })),
 }));
@@ -127,6 +132,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   state.running = false;
   state.unknown = false;
+  state.onRead = null;
   state.home = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-watchdog-noise-'));
   liveness.statusForTab.mockResolvedValue({ probes: [], backgroundJobs: [] });
   liveness.reconcileJobs.mockResolvedValue({ reported: 0, pendingDead: 0 });
@@ -508,6 +514,51 @@ describe('a dead registered job speaks before a stall (behaviours 6 and 7)', () 
     await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([expect.stringContaining('possibly stalled')]));
   });
 
+  it('a busy tab WAITING 40 min on a background count that could not be read is STALLED, and the nudge says the count is unknown (#215 r1 (2))', async () => {
+    state.running = true;
+    const stop = busyLongAgo();
+    const { manager, entry, sent } = await setup({
+      ...stop,
+      turnEnd: { kind: 'waiting', at: stop.lastEvent.at, seq: 1, openBackgroundTasks: null, liveRegisteredJobs: 0, armedWatches: 0 },
+    });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent().map((s) => s.message)).toEqual([
+      expect.stringContaining('possibly stalled. It ended its turn with no end line, and its count of open background tasks could not be read.'),
+    ]));
+    // The same poll falls the stop back (15 min passed); the stuck nudge said it, so no idle nudge follows.
+    expect(entry).toMatchObject({ cliState: 'ready-for-review', turnEnd: { kind: 'ready-for-review', openBackgroundTasks: null, backgroundUnread: true, idleNudgeSentSeq: 1 } });
+    await timers(manager, Date.now() + 60 * MIN);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent()).toHaveLength(1);
+  });
+
+  it.each([
+    ['a prompt that no tool sent re-arms the stuck nudge: a hung turn after it gets its own (#215 r2 (2))', false, 2],
+    ['a prompt that a tool sent does not: the same busy stretch goes on', true, 1],
+  ])('%s', async (_name, fromTool, nudges) => {
+    state.running = true;
+    const { manager, entry, sent } = await setup({ cliState: 'busy', lastEvent: { name: 'prompt-submit', at: Date.now() - 40 * MIN, seq: 1 }, eventSeq: 1 });
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    manager.updateTabFromHook('tmux-w', 'prompt-submit', undefined, undefined, undefined, { fromTool });
+    // That turn hangs too: 40 quiet minutes later, outside the 60 s window that drops a repeated nudge.
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(t0 + 40 * MIN);
+    expect(entry.cliState).toBe('busy');
+    await manager.poll();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent().filter((s) => s.message.includes('possibly stalled'))).toHaveLength(nudges);
+  });
+
+  it('control: a stuck nudge of a tab that waits on nothing unknown carries no count sentence', async () => {
+    state.running = true;
+    const { manager, sent } = await setup(busyLongAgo());
+    await manager.poll();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0].message).not.toContain('could not be read');
+  });
+
   it('reports the dead job first and sends no stall in that pass; the report then gives the tab the no-open window', async () => {
     state.running = true;
     const { manager, sent } = await setup(busyLongAgo());
@@ -601,6 +652,26 @@ describe('the session that a hook named (later_connect_hook_session)', () => {
     await manager.poll();
     expect(entry.cliState).not.toBe('busy');
     expect(manager.hookSessionFor('tmux-w', 'claude')).toBeNull();
+  });
+
+  it('a hook that lands while the poll reads the processes keeps its record: the read began before it', async () => {
+    state.running = false;
+    const { manager, entry } = await setup({ cliState: 'busy', lastEvent: { name: 'prompt-submit', at: Date.now() - 40 * MIN, seq: 1 } });
+    manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: B });
+    // The hook lands during each read of the run state; the last one is the read that finds the agent gone.
+    state.onRead = () => { manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: C }); };
+    await manager.poll();
+    expect(entry.cliState).not.toBe('busy');
+    expect(manager.hookSessionFor('tmux-w', 'claude')).toEqual({ sessionId: C, jsonlPath: null });
+  });
+
+  it('a move to inactive that is not the poll\'s settled read (a startup screen gone) keeps it (#221 r1 (4))', async () => {
+    const { manager, entry } = await setup({ cliState: 'startup-prompt' });
+    manager.applyAgentHookMeta('claude', 'tmux-w', { sessionId: B });
+    (manager as unknown as { applyCliState: (id: string, e: unknown, s: string, o: object) => void })
+      .applyCliState('w', entry, 'inactive', { silent: true, nudge: null });
+    expect(entry.cliState).toBe('inactive');
+    expect(manager.hookSessionFor('tmux-w', 'claude')).toEqual({ sessionId: B, jsonlPath: null });
   });
 
   it('a new launch and a close clear it', async () => {

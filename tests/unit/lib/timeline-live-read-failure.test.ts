@@ -519,13 +519,18 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     await report(info);
     await vi.waitFor(() => expect(openWatches(file)).toHaveLength(1));
 
-    // A settled answer that the session has no transcript still ends the subscription, as before.
+    // A report of the same session with no path keeps the subscription: the provider names the session of the file that
+    // the client follows, which is not named after its session alone (#221 r2 (1)).
     await report({ ...info, jsonlPath: null });
+    expect(openWatches(file)).toHaveLength(1);
+    // A settled answer for another session with no transcript ends it.
+    const other = '0f9e2c4a-1111-2222-3333-444455559999';
+    await report({ ...info, sessionId: other, jsonlPath: null });
     expect(openWatches(file)).toHaveLength(0);
 
     // A client that follows no transcript is told that this one could not be read, never that the session waits.
     ws.sent = [];
-    await report({ ...info, jsonlPath: null, unread: 'EIO' });
+    await report({ ...info, sessionId: other, jsonlPath: null, unread: 'EIO' });
     expect(ws.sent).toEqual([readFailed('EIO')]);
     ws.close();
   });

@@ -602,6 +602,111 @@ describe('a codex or grok connect starts from the session that a hook named (lat
   };
   const changed = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed').map((m) => m.newSessionId);
 
+  describe('a hook that lands during the connect\'s awaits (#221 r1 (3))', () => {
+    const A = '0f9e2c4a-aaaa-4222-8333-0000000000aa';
+    /** A codex resumed with A: the connect's store lookup of A is where the hook naming `hook` lands. */
+    const connectWhileHook = async (hook: () => void) => {
+      await codexRollout(A, 'the arguments session');
+      const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+      let landed = false;
+      files.list = async (...args) => {
+        if (!landed) { landed = true; hook(); }
+        return LOCAL_AGENT_FILES.list(...args);
+      };
+      setAgentSide({ ...agentSide(), files });
+      return connectWith('codex-cli', 'running', A);
+    };
+
+    it('the connect shows the hook\'s session once its watch starts', async () => {
+      const rollout = await codexRollout(B, 'named during the connect');
+      const { ws, provider } = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await vi.waitFor(() => expect(served(ws, 'named during the connect')).toHaveLength(1));
+      expect(changed(ws).at(-1)).toBe(B);
+      expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({ hookSession: { sessionId: B, jsonlPath: rollout } }));
+      ws.close();
+    });
+
+    it('a hook session with no path yet: the client is told the session, and the watch looks it up at its next poll', async () => {
+      const lookAgain = vi.fn();
+      const provider = getProviderByPanelType('codex-cli')!;
+      const { ws } = await connectWhileHook(() => {
+        sm.hookSessions.codex = { sessionId: B, jsonlPath: null };
+        vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {}, lookAgain });
+      });
+      expect(changed(ws).at(-1)).toBe(B);
+      expect(lookAgain).toHaveBeenCalledWith(B, 'unresolved');
+      ws.close();
+    });
+
+    it('a hook that names the same session with a transcript, while the connect\'s own lookup fails, serves it', async () => {
+      const rollout = await codexRollout(A, 'its transcript, from the hook');
+      const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+      files.list = async () => {
+        sm.hookSessions.codex = { sessionId: A, jsonlPath: rollout };
+        throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' });
+      };
+      setAgentSide({ ...agentSide(), files });
+      const { ws } = await connectWith('codex-cli', 'running', A);
+      await vi.waitFor(() => expect(served(ws, 'its transcript, from the hook')).toHaveLength(1));
+      ws.close();
+    });
+
+    const pending = () => (globalThis as unknown as { __pmuxTimelinePendingJsonlWatchers: Map<string, unknown> }).__pmuxTimelinePendingJsonlWatchers;
+
+    it('a connect that joins a shared watch does not re-read: that watch heard the hook live (#221 r2 (1))', async () => {
+      const first = await connectWhileHook(() => {});
+      await vi.waitFor(() => expect(served(first.ws, 'the arguments session')).toHaveLength(1));
+      first.ws.sent = [];
+      const rollout = await codexRollout(B, 'named during the second connect');
+      const second = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await settle();
+      expect(first.ws.sent).toEqual([]);
+      expect(changed(second.ws)).toEqual([A]);
+      expect(served(second.ws, 'named during the second connect')).toEqual([]);
+      first.ws.close();
+      second.ws.close();
+    });
+
+    it('a report of the session a client follows, with no path, keeps its transcript: the provider names the rollout\'s session', async () => {
+      let report: ((info: import('@/types/timeline').ISessionInfo) => void) | null = null;
+      const provider = getProviderByPanelType('codex-cli')!;
+      const { ws } = await connectWhileHook(() => {
+        vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => { report = onChange; return { stop: () => {} }; });
+      });
+      await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));
+      ws.sent = [];
+      report!({ status: 'running', sessionId: A, jsonlPath: null, pid: 7, startedAt: null, cwd: null });
+      await settle();
+      expect(ws.sent.filter((m) => m.type === 'timeline:session-changed')).toEqual([]);
+      // Still followed: the client stays on the watch of A's rollout.
+      const rollout = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${A}.jsonl`);
+      const fileWatchers = (globalThis as unknown as { __pmuxTimelineFileWatchers: Map<string, { connections: Set<unknown> }> }).__pmuxTimelineFileWatchers;
+      expect(fileWatchers.get(rollout)?.connections.has(ws)).toBe(true);
+      ws.close();
+    });
+
+    it('a re-read that moved the client starts no wait for the old session\'s file (#221 r2 (3))', async () => {
+      const rollout = await codexRollout(B, 'moved by the re-read');
+      const { ws } = await connectWhileHook(() => { sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout }; });
+      await vi.waitFor(() => expect(served(ws, 'moved by the re-read')).toHaveLength(1));
+      expect(pending().has(session)).toBe(false);
+      ws.close();
+    });
+
+    it('with no re-read, the connect still waits for the file of the session it shows (the control)', async () => {
+      const { ws } = await connectWhileHook(() => {});
+      expect(pending().has(session)).toBe(true);
+      ws.close();
+    });
+
+    it('no hook during the connect: the change path does not run', async () => {
+      const { ws } = await connectWhileHook(() => {});
+      await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));
+      expect(changed(ws)).toEqual([A]);
+      ws.close();
+    });
+  });
+
   it('gap 2: a codex with no session in its arguments, whose SessionStart came before the connect, shows that session', async () => {
     const rollout = await codexRollout(B, 'named by the hook');
     sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
@@ -685,21 +790,37 @@ describe('a codex or grok connect starts from the session that a hook named (lat
     unknown.ws.close();
   });
 
-  it('the recheck of a codex that starts during the connect also reads the hook session', async () => {
-    const rollout = await codexRollout(B, 'started with a hook');
-    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+  /** A codex that starts during the connect: the first detect sees none, the recheck names `recheckId`. */
+  const connectStarting = async (recheckId: string | null) => {
     const provider = getProviderByPanelType('codex-cli')!;
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
     vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
     vi.spyOn(provider, 'detectActiveSession')
       .mockResolvedValueOnce({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })
-      .mockResolvedValue({ status: 'running', sessionId: sessionId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+      .mockResolvedValue({ status: 'running', sessionId: recheckId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
     const ws = new FakeSocket();
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=codex-cli` } as never);
+    return { ws, provider };
+  };
+
+  it('the recheck of a codex that starts during the connect and names no session reads the hook session (gap 2)', async () => {
+    const rollout = await codexRollout(B, 'started with a hook');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const { ws, provider } = await connectStarting(null);
     await vi.waitFor(() => expect(served(ws, 'started with a hook')).toHaveLength(1));
     expect(changed(ws)).toEqual(['', B]);
     // The connect saw no running codex: its watch is not seeded, and the codex's own hooks reach it live.
     expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    ws.close();
+  });
+
+  it('the recheck of a codex that starts and names its own session keeps it: the record may be the last agent\'s (#221 r1 (6))', async () => {
+    const rollout = await codexRollout(B, 'the last agent');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const { ws } = await connectStarting(sessionId);
+    await vi.waitFor(() => expect(changed(ws)).toEqual(['', sessionId]));
+    await settle();
+    expect(served(ws, 'the last agent')).toEqual([]);
     ws.close();
   });
 
@@ -715,16 +836,16 @@ describe('a codex or grok connect starts from the session that a hook named (lat
   });
 });
 
-describe('a read-failed at connect does not outlive the fault (later_timeline_read_failed_clear)', () => {
+describe('a connect whose transcript lookup failed asks the session watch to look again (#197 r2 ruling 2)', () => {
   /** The session watch of the pane: its report callback and its requests to look again. */
   const watch = { onChange: null as ((info: import('@/types/timeline').ISessionInfo) => void) | null, lookAgain: vi.fn() };
-  /** A codex or grok client whose connect finds the session running with no path; listings fail while `fault.down`. */
+  /** Listings fail with ERUNNERDOWN while `fault.down`. */
   const fault = { down: true };
-  const connectIn = async (panelType: 'codex-cli' | 'grok-cli') => {
+  const connectIn = async (panelType: 'codex-cli' | 'grok-cli', options: { lookAgain?: boolean } = {}) => {
     const provider = getProviderByPanelType(panelType)!;
     vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => {
       watch.onChange = onChange;
-      return { stop: () => {}, lookAgain: watch.lookAgain };
+      return options.lookAgain === false ? { stop: () => {} } : { stop: () => {}, lookAgain: watch.lookAgain };
     });
     vi.spyOn(provider, 'agentRunState').mockResolvedValue('not-running');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
@@ -740,25 +861,69 @@ describe('a read-failed at connect does not outlive the fault (later_timeline_re
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
     return ws;
   };
-  const running = (jsonlPath: string | null) =>
-    ({ status: 'running' as const, sessionId, jsonlPath, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
   beforeEach(() => { fault.down = true; watch.onChange = null; watch.lookAgain = vi.fn(); });
 
-  it.each(['codex-cli', 'grok-cli'] as const)('%s: the connect whose lookup failed asks the watch to look again', async (panelType) => {
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the connect sends read-failed and asks the watch to look again', async (panelType) => {
     const ws = await connectIn(panelType);
     expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledTimes(1);
     expect(watch.lookAgain).toHaveBeenCalledWith(sessionId, 'ERUNNERDOWN');
     ws.close();
   });
 
-  it.each(['codex-cli', 'grok-cli'] as const)('%s: the lookup then reads and finds no transcript: the empty init replaces the read-failed', async (panelType) => {
+  it('a second client that connects in the fault, while the watch exists, asks it again', async () => {
+    const first = await connectIn('codex-cli');
+    const second = await connectIn('codex-cli');
+    expect(errors(second)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledTimes(2);
+    first.close();
+    second.close();
+  });
+
+  it('a connect whose lookup reads asks nothing', async () => {
+    fault.down = false;
+    const ws = await connectIn('codex-cli');
+    expect(errors(ws)).toEqual([]);
+    expect(watch.lookAgain).not.toHaveBeenCalled();
+    ws.close();
+  });
+
+  it('a watch that does not offer it (claude\'s) is not asked, and the connect still sends read-failed', async () => {
+    const ws = await connectIn('codex-cli', { lookAgain: false });
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).not.toHaveBeenCalled();
+    ws.close();
+  });
+
+  it('the fault ends and the watch reports the transcript: the client gets it in place of the read-failed', async () => {
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
+    const rollout = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${sessionId}.jsonl`);
+    await fs.mkdir(path.dirname(rollout), { recursive: true });
+    await fs.writeFile(rollout, [
+      JSON.stringify({ timestamp: '2026-12-04T06:00:00.000Z', type: 'session_meta', payload: { id: sessionId, cwd: `/srv/checks-${n}`, timestamp: '2026-12-04T06:00:00.000Z' } }),
+      JSON.stringify({ timestamp: '2026-12-04T06:00:01.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'after the fault' } }),
+    ].join('\n') + '\n');
+    ws.sent = [];
+    watch.onChange!({ status: 'running', sessionId, jsonlPath: rollout, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+    await vi.waitFor(() => expect(inits(ws)).toEqual([expect.objectContaining({ sessionId })]));
+    expect(JSON.stringify(inits(ws)[0])).toContain('after the fault');
+    ws.close();
+  });
+
+  /** The watch's report of the session, running with `jsonlPath`. */
+  const running = (jsonlPath: string | null) =>
+    ({ status: 'running' as const, sessionId, jsonlPath, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+  /** What a client is told of a session change. */
+  const changes = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed');
+
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the lookup then reads and finds no transcript: the empty init replaces the read-failed, once', async (panelType) => {
     const ws = await connectIn(panelType);
     fault.down = false;
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
     expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
-    // Once cleared, a later report of the same kind sends nothing again.
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
@@ -766,11 +931,9 @@ describe('a read-failed at connect does not outlive the fault (later_timeline_re
     ws.close();
   });
 
-  it('a second client that connects in the fault, while the watch exists, asks it to look again and is cleared with the first', async () => {
+  it('a second client that connected in the fault is cleared with the first', async () => {
     const first = await connectIn('codex-cli');
     const second = await connectIn('codex-cli');
-    expect(errors(second)).toEqual([readFailed('ERUNNERDOWN')]);
-    expect(watch.lookAgain).toHaveBeenCalledTimes(2);
     fault.down = false;
     first.sent = [];
     second.sent = [];
@@ -782,29 +945,35 @@ describe('a read-failed at connect does not outlive the fault (later_timeline_re
     second.close();
   });
 
-  it('a client that shows no read-failed gets only the wait, as before', async () => {
+  it('a client that shows no read-failed gets the wait and no init, as before', async () => {
     fault.down = false;
     const ws = await connectIn('codex-cli');
-    expect(errors(ws)).toEqual([]);
-    expect(watch.lookAgain).not.toHaveBeenCalled();
     ws.sent = [];
     watch.onChange!(running(null));
     await settle();
     expect(inits(ws)).toEqual([]);
-    expect(ws.sent).toEqual([expect.objectContaining({ type: 'timeline:session-changed', reason: 'session-waiting' })]);
+    expect(changes(ws)).toEqual([expect.objectContaining({ reason: 'session-waiting' })]);
     ws.close();
   });
 
-  it('a report that is still unread keeps the read-failed, and the absent of another session clears nothing', async () => {
+  it('a lookup that still fails sends nothing new: the client keeps its read-failed', async () => {
     const ws = await connectIn('codex-cli');
     ws.sent = [];
     watch.onChange!({ ...running(null), unread: 'ERUNNERDOWN' });
     await settle();
     expect(inits(ws)).toEqual([]);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a readable report of another session with no transcript moves the client to it, with an empty init', async () => {
+    const other = '0f9e2c4a-dddd-4222-8333-0000000000dd';
+    const ws = await connectIn('codex-cli');
+    fault.down = false;
     ws.sent = [];
-    watch.onChange!({ ...running(null), sessionId: '0f9e2c4a-dddd-4222-8333-0000000000dd' });
+    watch.onChange!({ ...running(null), sessionId: other });
     await settle();
-    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: '0f9e2c4a-dddd-4222-8333-0000000000dd' })]);
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: other, entries: [] })]);
     ws.close();
   });
 });

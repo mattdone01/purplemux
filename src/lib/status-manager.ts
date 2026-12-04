@@ -26,7 +26,6 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { handoffRoots } from '@/lib/handoff-path';
 import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
@@ -92,7 +91,7 @@ import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtF
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
 import type { ISeatTab } from '@/types/context-lifecycle';
-import { createSeatHostIo, resolveSeatPlace } from '@/lib/seat-host-io';
+import { createSeatHostIo, resolveSeatPlace, seatHandoffRoots } from '@/lib/seat-host-io';
 
 import type { IPendingDigest, ITabEvent } from '@/types/tab-events';
 import type { IAgentSignal, IToolActivity } from '@/types/signals';
@@ -238,6 +237,29 @@ const POLL_INTERVAL_LARGE = 60_000;
 const TAB_COUNT_MEDIUM = 11;
 const TAB_COUNT_LARGE = 21;
 const BUSY_STUCK_MS = 10 * 60 * 1000;
+
+/**
+ * The provider's open background tasks for the turn-end classifier: null when it counts them and could not read them
+ * now (unknown, never 0). A provider that cannot observe them, and a stop with no snapshot, keep 0 as before.
+ */
+const backgroundCountOf = (snapshot: IAgentRuntimeSnapshot | null): number | null =>
+  snapshot?.openBackgroundTasks === null ? null : snapshot?.openBackgroundTasks ?? 0;
+/** A WAITING stop on a count that could not be read is read again at most this often, by the poll (#215 r1). */
+const UNKNOWN_COUNT_REREAD_MS = 60 * 1000;
+/**
+ * After this long the stop falls back to ready-for-review, as an unreadable transcript does (story 37): a count that is
+ * unknown and really 0 has nothing else to wake the tab, and an orchestrator tab that stays busy gets no heartbeat.
+ */
+const UNKNOWN_COUNT_FALLBACK_MS = 15 * 60 * 1000;
+const UNKNOWN_COUNT_STUCK_DETAIL = 'It ended its turn with no end line, and its count of open background tasks could not be read.';
+
+/** The tab is busy on a WAITING stop whose only reason is a background count that could not be read. */
+const waitsOnUnknownCount = (entry: ITabStatusEntry): boolean => {
+  const record = entry.turnEnd;
+  return entry.cliState === 'busy' && record?.kind === 'waiting' && record.openBackgroundTasks === null
+    && !record.liveRegisteredJobs && !record.armedWatches
+    && entry.lastEvent?.name === 'stop' && entry.lastEvent.seq === record.seq;
+};
 /** The busy reconcile reads a tab's pane at most this often (PMUX-STUCK-BUSY). */
 const IDLE_RECONCILE_GAP_MS = 5 * 60 * 1000;
 /** A pane as the reconcile compares two reads of it: escapes and trailing blanks dropped, so only a redraw differs. */
@@ -546,9 +568,16 @@ export class StatusManager {
    * The session that the last hook named for the agent that runs in the tab (later_connect_hook_session). A connect and
    * a new watch start from it, since the process arguments name only the session that the agent started with. In memory
    * only: the stored `agentSessionId` is never cleared at an exit, so after a server restart a connect reads the detect.
-   * Cleared only when the poll sees the agent gone (a settled answer), at a launch, and at a close.
+   * Cleared only on a settled answer that the agent is gone (a poll that read the pane's processes and found none, or an
+   * unknown tab resolved to none), at a launch, and at a close.
    */
-  private hookSessions = new Map<string, { providerId: string; sessionId: string; jsonlPath: string | null }>();
+  private hookSessions = new Map<string, { providerId: string; sessionId: string; jsonlPath: string | null; seq: number }>();
+  /** Counts the sessions recorded: a read of the processes clears only a record whose session was named before it began. */
+  private hookSessionSeq = 0;
+  /** `<tabId>\0<handle>` of each refused background-ledger read already logged (#215 r1 (3)). */
+  private unknownCountLogged = new Set<string>();
+  /** When the poll last read the ledger again for a tab WAITING on an unknown count. */
+  private unknownCountReadAt = new Map<string, number>();
   /** When the poll first saw each tab `inactive` (the pane-probe clock). */
   private inactiveSeenAt = new Map<string, number>();
   /**
@@ -727,9 +756,12 @@ export class StatusManager {
     });
   }
 
-  /** The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`). */
+  /**
+   * The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`); a local seat's
+   * agent side that does not answer is `SeatHostUnreachable` (`seatHandoffRoots`, S5b2-2d part 7c-4).
+   */
   private async handoffRootsOf(seat: ISeatTab, cwd: string | null, remote: boolean): Promise<string[]> {
-    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
+    return seatHandoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
   }
 
   private contextLifecycleDeps(): IContextLifecycleDeps {
@@ -831,7 +863,8 @@ export class StatusManager {
     if (!entry || !handle || !provider) return false;
     try {
       const snapshot = await provider.readRuntimeSnapshot(handle, { tasksSince: await this.agentProcessStartedAt(tabId, entry), withBackground: true });
-      if (snapshot.transcriptRead === false || snapshot.openBackgroundTasks === undefined || snapshot.openBackgroundTasks > 0) return false;
+      const open = snapshot.openBackgroundTasks;
+      if (snapshot.transcriptRead === false || open === undefined || open === null || open > 0) return false;
     } catch (err) {
       hookLog.debug({ tabId, err: String(err) }, 'background task read failed: no rotation');
       return false;
@@ -1030,6 +1063,7 @@ export class StatusManager {
     const paneInfo = panes.get(entry.tmuxSession);
     const remoteHost = await sessionHostOf(entry.tmuxSession);
     const localPaneUnread = !remoteHost && paneUnreadIn(panes, { sessionName: entry.tmuxSession });
+    const readFrom = this.hookSessionSeq;
     const agentRunning = await agentRunningIn(paneInfo, provider, remoteHost
       ? {
           answered: !!panes.answeredRemoteHosts?.has(remoteHost),
@@ -1051,7 +1085,7 @@ export class StatusManager {
 
     if (!agentRunning) {
       if (this.tabs.get(tabId) !== entry || entry.cliState !== 'unknown') return;
-      this.hookSessions.delete(tabId);
+      this.forgetHookSessionSeenGone(tabId, readFrom);
       this.applyCliState(tabId, entry, wasInactive ? 'inactive' : 'idle', wasInactive ? { silent: true, nudge: null } : { silent: true });
       // The same exit: the fleet's clock keeps the time the agent was first seen gone.
       if (wasInactive && inactiveSince !== null) this.inactiveSince.set(tabId, inactiveSince);
@@ -1076,7 +1110,7 @@ export class StatusManager {
         ? classifyTurnEnd({
             tail: snapshot.lastAssistantTail,
             transcript: true,
-            openBackgroundTasks: snapshot.openBackgroundTasks ?? 0,
+            openBackgroundTasks: this.backgroundCount(tabId, unknownStateHandle, snapshot),
             liveRegisteredJobs,
             armedWatches,
           })
@@ -1664,6 +1698,7 @@ export class StatusManager {
         const agentRunningNow = async (): Promise<boolean | null> => {
           if (agentRunningCache === undefined) {
             const host = tab.host;
+            const readFrom = this.hookSessionSeq;
             agentRunningCache = await agentRunningIn(paneInfo, provider, host ? {
               answered: hostAnswered,
               proof: (want) => {
@@ -1677,6 +1712,8 @@ export class StatusManager {
             } : null, !host && paneUnread);
             current();
             if (!host && !paneUnread) this.noteProcessesRead(tab.id, existing, agentRunningCache !== null, now);
+            // A settled answer that no agent runs, whatever the tab's state does next (#221 r1 (4), (5)).
+            if (agentRunningCache === false) this.forgetHookSessionSeenGone(tab.id, readFrom);
           }
           return agentRunningCache;
         };
@@ -1722,7 +1759,6 @@ export class StatusManager {
             && ((await agentRunningNow()) !== null || (!tab.host && !paneUnread))) {
           if ((await agentRunningNow()) === false) {
             log.info({ tabId: tab.id }, 'busy stuck — agent process gone, forcing idle');
-            this.hookSessions.delete(tab.id);
             this.applyCliState(tab.id, existing, 'idle', { silent: true });
             this.persistToLayout(existing);
             this.broadcastUpdate(tab.id, existing);
@@ -1742,7 +1778,7 @@ export class StatusManager {
               && (reconcile.stalled ?? await this.looksStalled(tab.id, existing, now))) {
             current();
             this.stuckNudgedTabs.set(tab.id, now);
-            this.nudgeOrchestrator(tab.id, existing, 'stuck').catch((err) => {
+            this.nudgeOrchestrator(tab.id, existing, 'stuck', waitsOnUnknownCount(existing) ? UNKNOWN_COUNT_STUCK_DETAIL : undefined).catch((err) => {
               log.warn(`stuck nudge failed: ${err instanceof Error ? err.message : err}`);
             });
           }
@@ -1869,6 +1905,7 @@ export class StatusManager {
         this.outages.forget(tabId);
         this.transcriptFallbackLogged.delete(tabId);
         this.hookSessions.delete(tabId);
+        this.forgetUnknownCount(tabId);
         this.inactiveSeenAt.delete(tabId);
         this.inactiveSince.delete(tabId);
         this.unreadInactive.delete(tabId);
@@ -2060,7 +2097,9 @@ export class StatusManager {
 
   /**
    * A remote job whose host failed the bounded probes (D63): its state is unknown, so it is never
-   * reported as an exit. The notice goes to the reportsTo tab or the orchestrator even for
+   * reported as an exit. A local job whose pid is gone, and whose files this host's agent side could
+   * not read in REMOTE_JOB_UNREACHABLE_BOUND ticks (#217 r1 (2)): its result is unknown (r2 (3)).
+   * Either job stays watched. The notice goes to the reportsTo tab or the orchestrator even for
    * `--notify self`, since the registering tab runs on the host that does not answer, and it pages.
    */
   private async reportUnreachableJobHost(
@@ -2070,7 +2109,9 @@ export class StatusManager {
   ): Promise<void> {
     const { job, host, failures, error } = event;
     const label = job.label ? `"${job.label}" ` : '';
-    const detail = `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown`;
+    const detail = job.host
+      ? `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown. It is NOT known to have exited and stays watched: its real exit is reported when the host answers`
+      : `${label}pid ${job.pid} on this host is gone, and its result is unknown: ${host} could not read its files ${failures} times in a row (last: ${error}). It stays watched: its result is reported when a read runs`;
     await this.nudgeLiveness(job.workspaceId, job.tabId, tabName, 'bg-host-unreachable', detail, undefined, `pid:${job.pid}:unreachable`);
     const ws = await getWorkspaceByIdCached(job.workspaceId);
     await this.dispatchAlert({
@@ -2576,8 +2617,6 @@ export class StatusManager {
     entry.startupPrompt = newState === 'startup-prompt' ? opts.startupPrompt ?? null : null;
     // The agent process is gone: its halt went with it, and a resume would be typed into its shell.
     if (newState === 'inactive' && entry.turnError) this.closeTurnErrorEpisode(tabId, entry, 'agent-exited');
-    // Inactive is a settled answer that the agent is gone (an unread poll leaves the tab unknown): its hook session too.
-    if (newState === 'inactive') this.hookSessions.delete(tabId);
     entry.readyForReviewAt = newState === 'ready-for-review' ? Date.now() : null;
     entry.busySince = newState === 'busy' ? Date.now() : null;
     if (newState === 'inactive') this.inactiveSince.set(tabId, Date.now());
@@ -3612,6 +3651,7 @@ export class StatusManager {
     this.stopPayloadIsTail = (fleet ? valueOf(fleet, STOP_PAYLOAD_CONFIG_KEY)?.value : null) !== 'off';
     for (const [tabId, entry] of [...this.tabs]) {
       if (this.isRetired(tabId)) continue;
+      if (waitsOnUnknownCount(entry)) await this.recheckUnknownCount(tabId, entry, now);
       if (idleNudgeDue(entry.turnEnd, entry.lastEvent, entry.cliState, idleMs, now)) {
         await this.fireIdleNudge(tabId, entry, now);
       } else if (longWaitDue(entry.turnEnd, entry.lastEvent, entry.cliState, waitMs, now)) {
@@ -3636,7 +3676,8 @@ export class StatusManager {
     }
     // The real time since the stop, which after a restart can exceed the window (review r2 nit 2).
     const minutes = Math.round(((now - record.at) / 60_000) * 100) / 100;
-    const detail = `${minutes} min ago${record.transcript === false ? ' (its transcript could not be read, so any end line is unknown)' : ''}`;
+    const detail = `${minutes} min ago${record.transcript === false ? ' (its transcript could not be read, so any end line is unknown)' : ''}${
+      record.backgroundUnread ? ' (its count of open background tasks could not be read, so it may still wait on work)' : ''}`;
     await this.nudgeOrchestrator(tabId, entry, 'idle-no-end-line', detail, `idle:${seq}`);
   }
 
@@ -4046,6 +4087,103 @@ export class StatusManager {
     }
   }
 
+  /** The classifier's background count (`backgroundCountOf`). A refused ledger read is logged once per tab and transcript. */
+  private backgroundCount(tabId: string, handle: string | null, snapshot: IAgentRuntimeSnapshot | null): number | null {
+    const count = backgroundCountOf(snapshot);
+    const key = `${tabId}\0${handle ?? ''}`;
+    if (count === null && !this.unknownCountLogged.has(key)) {
+      this.unknownCountLogged.add(key);
+      // The transcript's path stays in the key only: the line names the tab and the error code (#215 r2 (3)).
+      log.info({ tabId, reason: snapshot?.backgroundUnreadReason ?? null }, 'background task ledger could not be read: the count is unknown');
+    }
+    return count;
+  }
+
+  private forgetUnknownCount(tabId: string): void {
+    this.unknownCountReadAt.delete(tabId);
+    for (const key of this.unknownCountLogged) if (key.startsWith(`${tabId}\0`)) this.unknownCountLogged.delete(key);
+  }
+
+  /** A stop with no end line may still ask the owner something: the curator flags it, in shadow (ADR-0038 §2). */
+  private flagUnmarkedTurnEnd(tabId: string, entry: ITabStatusEntry, tail: string | null | undefined, snapshot: IAgentRuntimeSnapshot | null): void {
+    const sourceId = entry.agentSessionId && snapshot?.lastAssistantUuid ? `${entry.workspaceId}/${entry.agentSessionId}/${snapshot.lastAssistantUuid}` : null;
+    void import('@/lib/curator-service').then((curator) => curator.curatorOnUnmarkedTurnEnd(entry.workspaceId, tabId, tail, sourceId))
+      .catch((err: unknown) => log.warn({ tabId }, `curator turn-end hook not loaded: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /**
+   * A WAITING stop on a background count that could not be read (`waitsOnUnknownCount`) has nothing that wakes the tab
+   * when the count is really 0 (#215 r1 (1)). The poll reads the ledger again, at most once per UNKNOWN_COUNT_REREAD_MS:
+   * - a count that reads, or registered work, classifies the stop again with the classifier of the stop: open work keeps
+   *   it WAITING with the new count; none makes it ready-for-review, as the stop would have been;
+   * - a count still unknown UNKNOWN_COUNT_FALLBACK_MS after the stop falls back to ready-for-review with the count null
+   *   (story 37). Its idle nudge says that the count is unknown, unless the stuck nudge of the busy stretch said it
+   *   already, and an orchestrator tab gets its heartbeat back.
+   * The stop's own time stays, so the idle window counts from the stop. A newer event owns the tab: nothing changes.
+   */
+  private async recheckUnknownCount(tabId: string, entry: ITabStatusEntry, now: number): Promise<void> {
+    const record = entry.turnEnd!;
+    const due = now - record.at >= UNKNOWN_COUNT_FALLBACK_MS;
+    const readAt = this.unknownCountReadAt.get(tabId);
+    if (!due && readAt !== undefined && now - readAt < UNKNOWN_COUNT_REREAD_MS) return;
+    this.unknownCountReadAt.set(tabId, now);
+    const provider = getProviderByPanelType(entry.panelType);
+    const handle = this.runtimeHandle(entry);
+    let snapshot: IAgentRuntimeSnapshot | null = null;
+    if (provider && handle) {
+      try {
+        await syncRemoteTranscript(entry.tmuxSession).catch(() => false);
+        snapshot = await provider.readRuntimeSnapshot(handle, {
+          force: true, tasksSince: await this.agentProcessStartedAt(tabId, entry), withBackground: true,
+        });
+      } catch (err) {
+        hookLog.debug({ tabId, err: String(err) }, 'background count re-read failed: the count stays unknown');
+      }
+    }
+    const liveRegisteredJobs = await this.liveRegisteredJobs(tabId);
+    const armedWatches = await this.armedWatches(entry.workspaceId, tabId);
+    // No await past this point: a newer event, even a newer stop, owns the tab.
+    if (this.tabs.get(tabId) !== entry || entry.turnEnd !== record || !waitsOnUnknownCount(entry) || this.isRetired(tabId)) return;
+    const read = snapshot !== null && snapshot.transcriptRead !== false;
+    const classified = classifyTurnEnd({
+      // The stop carried no end line, or it would not be WAITING; a later end line comes with its own stop.
+      tail: undefined,
+      transcript: read,
+      openBackgroundTasks: read ? this.backgroundCount(tabId, handle, snapshot) : null,
+      liveRegisteredJobs,
+      armedWatches,
+    });
+    if (classified.kind === 'waiting' && (classified.openBackgroundTasks !== null || liveRegisteredJobs > 0 || armedWatches > 0)) {
+      entry.turnEnd = {
+        ...record,
+        openBackgroundTasks: classified.openBackgroundTasks, liveRegisteredJobs, armedWatches,
+      };
+      this.unknownCountReadAt.delete(tabId);
+      hookLog.debug({ tabId, ...entry.turnEnd }, 'background count read again: still waiting');
+      this.broadcastUpdate(tabId, entry);
+      return;
+    }
+    if (classified.kind === 'waiting' && !due) return;
+    const fellBack = classified.kind === 'waiting';
+    // A stuck nudge of this busy stretch already said that the count is unknown: the stop gets no second nudge.
+    const stuckSaidIt = fellBack && this.stuckNudgedTabs.has(tabId);
+    entry.turnEnd = {
+      kind: 'ready-for-review', at: record.at, seq: record.seq, transcript: true,
+      openBackgroundTasks: fellBack ? null : 0, liveRegisteredJobs, armedWatches,
+      ...(fellBack ? { backgroundUnread: true } : {}),
+      ...(stuckSaidIt ? { idleNudgeSentSeq: record.seq } : {}),
+    };
+    this.unknownCountReadAt.delete(tabId);
+    log.info({ tabId, waitedMs: now - record.at }, fellBack
+      ? 'background count still unknown after the fallback window: ready-for-review'
+      : 'background count read again: nothing open, ready-for-review');
+    this.flagUnmarkedTurnEnd(tabId, entry, snapshot?.lastAssistantTail, snapshot);
+    this.applyCliState(tabId, entry, 'ready-for-review', { nudge: null });
+    this.persistToLayout(entry);
+    this.persistTurnEnd(entry);
+    this.broadcastUpdate(tabId, entry);
+  }
+
   /**
    * Classify a `stop` before announcing it (ADR-0018). A marker line
    * (`DONE:` …) becomes a `turn-marker` nudge carrying it. No marker and open
@@ -4053,8 +4191,11 @@ export class StatusManager {
    * or a live registered `tab bg` job — is WAITING: the tab stays busy and no
    * nudge goes out, because the harness wakes the worker when the work returns
    * (measured 2026-09-26: 95 of 108 READY nudges in one hour were such waits).
-   * Otherwise today's ready-for-review. Any read failure falls back to the
-   * plain transition so a broken transcript never hides a real finish.
+   * Otherwise today's ready-for-review. A transcript that cannot be read falls
+   * back to the plain transition, so a broken transcript never hides a real
+   * finish (story 37). A readable transcript whose background ledger cannot be
+   * read is WAITING on an unknown count: the poll reads the ledger again and
+   * falls back after UNKNOWN_COUNT_FALLBACK_MS (`recheckUnknownCount`).
    */
   private async applyStopTurnEnd(tabId: string, entry: ITabStatusEntry, tmuxSession: string, replayedAt?: number): Promise<void> {
     const stopSeq = entry.lastEvent?.seq;
@@ -4128,7 +4269,7 @@ export class StatusManager {
       tail,
       // An empty snapshot from an unreadable transcript is not a read (story 37).
       transcript: snapshot !== null && snapshot.transcriptRead !== false,
-      openBackgroundTasks: snapshot?.openBackgroundTasks ?? 0,
+      openBackgroundTasks: this.backgroundCount(tabId, this.runtimeHandle(entry), snapshot),
       liveRegisteredJobs,
       armedWatches,
     });
@@ -4171,7 +4312,9 @@ export class StatusManager {
         kind: 'waiting', at, seq: stopSeq,
         openBackgroundTasks: turnEnd.openBackgroundTasks, liveRegisteredJobs: turnEnd.liveRegisteredJobs, armedWatches: turnEnd.armedWatches,
       };
-      hookLog.debug({ tabId, ...entry.turnEnd }, 'stop with open background work: waiting, no nudge');
+      hookLog.debug({ tabId, ...entry.turnEnd }, turnEnd.openBackgroundTasks === null
+        ? 'stop whose background work could not be counted: waiting, no nudge'
+        : 'stop with open background work: waiting, no nudge');
       if (entry.cliState !== 'busy') this.applyCliState(tabId, entry, 'busy', { silent: true });
       this.persistToLayout(entry);
       this.persistTurnEnd(entry);
@@ -4202,10 +4345,7 @@ export class StatusManager {
         // null: the background ledger was not read, which differs from "read, nothing open".
         openBackgroundTasks: snapshot?.openBackgroundTasks ?? null, liveRegisteredJobs, armedWatches,
       };
-      // A stop with no end line may still ask the owner something: the curator flags it, in shadow (ADR-0038 §2).
-      const sourceId = entry.agentSessionId && snapshot?.lastAssistantUuid ? `${entry.workspaceId}/${entry.agentSessionId}/${snapshot.lastAssistantUuid}` : null;
-      void import('@/lib/curator-service').then((curator) => curator.curatorOnUnmarkedTurnEnd(entry.workspaceId, tabId, tail, sourceId))
-        .catch((err: unknown) => log.warn({ tabId }, `curator turn-end hook not loaded: ${err instanceof Error ? err.message : String(err)}`));
+      this.flagUnmarkedTurnEnd(tabId, entry, tail, snapshot);
       if (!turnEnd.transcript && !this.transcriptFallbackLogged.has(tabId)) {
         this.transcriptFallbackLogged.add(tabId);
         log.info({ tabId, panelType: entry.panelType }, 'no transcript for turn-end classification; ready-for-review fallback');
@@ -4500,7 +4640,11 @@ export class StatusManager {
     const seq = (entry.eventSeq ?? 0) + 1;
     entry.eventSeq = seq;
     entry.lastEvent = { name: eventName, at: now, seq, ...(eventName === 'prompt-submit' && opts.fromTool ? { fromTool: true as const } : {}) };
-    if (eventName === 'prompt-submit' && !opts.fromTool) entry.lastPromptSubmit = { seq, at: now };
+    if (eventName === 'prompt-submit' && !opts.fromTool) {
+      entry.lastPromptSubmit = { seq, at: now };
+      // A new prompt starts a new busy stretch: a hung turn after it gets its own stuck nudge (#215 r2 (2)).
+      this.stuckNudgedTabs.delete(tabId);
+    }
     // A live prompt-submit that no tool sent opens a new turn of the session for `purplemux done` rows (ruling (2)).
     if (eventName === 'prompt-submit' && !opts.fromTool && !opts.replayed && entry.agentSessionId) {
       try {
@@ -4610,11 +4754,12 @@ export class StatusManager {
     return true;
   }
 
-  /** A replayed patch older than the tab's latest event changes nothing and says `stale` (ADR-0020). */
   /** Keep the session that an applied hook named (`hookSessions`); a hook that clears the session clears it. */
   private recordHookSession(tabId: string, providerId: string, entry: ITabStatusEntry, meta: IAgentHookMetaPatch): void {
     if (meta.sessionId !== undefined) {
-      if (entry.agentSessionId) this.hookSessions.set(tabId, { providerId, sessionId: entry.agentSessionId, jsonlPath: entry.jsonlPath ?? null });
+      if (entry.agentSessionId) {
+        this.hookSessions.set(tabId, { providerId, sessionId: entry.agentSessionId, jsonlPath: entry.jsonlPath ?? null, seq: ++this.hookSessionSeq });
+      }
       else this.hookSessions.delete(tabId);
       return;
     }
@@ -4624,6 +4769,12 @@ export class StatusManager {
     }
   }
 
+  /** A read of the tab's processes that began at `readFrom` found no agent: a record made before it goes. */
+  private forgetHookSessionSeenGone(tabId: string, readFrom: number): void {
+    const kept = this.hookSessions.get(tabId);
+    if (kept && kept.seq <= readFrom) this.hookSessions.delete(tabId);
+  }
+
   /** The session that a hook named for the agent of this provider that runs in the tab, or null (`hookSessions`). */
   hookSessionFor(tmuxSession: string, providerId: string): { sessionId: string; jsonlPath: string | null } | null {
     const tabId = this.findTabIdBySession(tmuxSession);
@@ -4631,6 +4782,7 @@ export class StatusManager {
     return kept && kept.providerId === providerId ? { sessionId: kept.sessionId, jsonlPath: kept.jsonlPath } : null;
   }
 
+  /** A replayed patch older than the tab's latest event changes nothing and says `stale` (ADR-0020). */
   applyAgentHookMeta(
     providerId: string,
     tmuxSession: string,
@@ -4764,6 +4916,7 @@ export class StatusManager {
     }
     this.stuckNudgedTabs.delete(tabId);
     this.hookSessions.delete(tabId);
+    this.forgetUnknownCount(tabId);
     this.idleReconcileReadAt.delete(tabId);
     this.idleReconcileScreen.delete(tabId);
     this.workSignAt.delete(tabId);
