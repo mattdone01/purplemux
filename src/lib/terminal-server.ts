@@ -454,8 +454,9 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     remoteHost = await sessionHostOf(sessionId);
     const presence = await sessionPresence(sessionId);
     if (presence === 'unknown') {
-      log.warn({ sessionName, host: remoteHost }, 'remote host did not answer; the client will retry');
-      ws.close(REMOTE_ATTACH_LOST_CODE, 'Remote host unreachable');
+      // A remote host that did not answer, or (service-user mode) no runner to ask: the session may still run.
+      log.warn({ sessionName, host: remoteHost }, remoteHost ? 'remote host did not answer; the client will retry' : 'no runner answered; the client will retry');
+      ws.close(REMOTE_ATTACH_LOST_CODE, remoteHost ? 'Remote host unreachable' : 'Runner unavailable');
       return;
     }
     if (presence === 'absent') {

@@ -135,4 +135,20 @@ describe('remote attach (ADR-0022 §10, review r1 B1)', () => {
     expect(alive.close).toHaveBeenCalledWith(4001, 'Attach lost');
     expect(alive.close).not.toHaveBeenCalledWith(1000, expect.anything());
   });
+
+  it('S5d: a local session with no runner to ask is unknown: 4001 at connect and at a pty exit, never 1011 or 1000', async () => {
+    fx.presence.mockResolvedValue('unknown');
+    const ws = await connect(LOCAL);
+    expect(ws.close).toHaveBeenCalledWith(4001, 'Runner unavailable');
+    expect(fx.spawn).not.toHaveBeenCalled();
+
+    fx.presence.mockResolvedValue('present');
+    const attached = await connect(LOCAL);
+    fx.presence.mockResolvedValue('unknown');
+    fx.exit!({ exitCode: -1 });
+    await settle();
+    expect(attached.close).toHaveBeenCalledWith(4001, 'Attach lost');
+    expect(attached.close).not.toHaveBeenCalledWith(1000, expect.anything());
+    expect(fx.kill).not.toHaveBeenCalled();
+  });
 });

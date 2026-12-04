@@ -32,7 +32,8 @@ vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUs
 
 fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-race-'));
 
-const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+const { setAgentSide } = await import('@/lib/agent-side');
+const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { getProviderByPanelType } = await import('@/lib/providers');
 const { handleTimelineConnection } = await import('@/lib/timeline-server');
 
@@ -46,7 +47,7 @@ class FakeSocket extends EventEmitter {
 }
 
 afterEach(() => {
-  setAgentSide(null);
+  setAgentSide(LOCAL_AGENT_SIDE);
   vi.restoreAllMocks();
 });
 afterAll(() => fsSync.rmSync(fx.home, { recursive: true, force: true }));

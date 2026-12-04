@@ -2,6 +2,8 @@
 // every owner message its transcript twin `alt`, while the history entries still exist. Writes ids, times, offsets and
 // hashes only.
 //   tsx scripts/curator/backfill-twins.ts
+// The agent side, as the server boots it (S5d): the local side in single-user mode.
+import '@/lib/agent-side/install';
 import { findTwin, readMissionAsks, transcriptTurnEnds, transcriptUserEntries, workspaceTranscripts } from '@/lib/curator-sources';
 import { readLabelledSet, writeLabelledSet, type ILabelledItem } from '@/lib/curator-store';
 import { readMessageHistory } from '@/lib/message-history-store';

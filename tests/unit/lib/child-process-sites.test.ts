@@ -66,6 +66,8 @@ const specifierOf = (node: ts.Node): string | null => {
 
 /** The one module that loads a native addon by hand: native/peercred (S5c, design §R3c-3). */
 const PEERCRED_LOADER = 'src/lib/agent-side/peercred.ts';
+/** The one module that loads the local agent side at run time, by createRequire (S5d consult ruling (A)). */
+const LOCAL_LOADER = 'src/lib/agent-side/load-local.ts';
 
 const BACK_DOOR_STRINGS = new Set(['child_process', 'node:child_process', 'node-pty', 'cluster', 'node:cluster']);
 
@@ -76,13 +78,29 @@ const BACK_DOOR_STRINGS = new Set(['child_process', 'node:child_process', 'node-
  */
 const backDoorOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
   if (ts.isStringLiteralLike(node) && BACK_DOOR_STRINGS.has(node.text)) return `string '${node.text}'`;
-  if (ts.isIdentifier(node) && node.text === 'createRequire') return 'createRequire';
+  if (ts.isIdentifier(node) && node.text === 'createRequire' && path.relative(ROOT, sf.fileName) !== LOCAL_LOADER) return 'createRequire';
   if (ts.isPropertyAccessExpression(node)) {
     if (node.name.text === 'mainModule') return 'mainModule';
     // A native module can start a process of its own: only the peer-credential addon is loaded so (S5c).
     if (node.name.text === 'dlopen' && path.relative(ROOT, sf.fileName) !== PEERCRED_LOADER) return 'process.dlopen';
     if (node.name.text === 'require' && node.expression.getText(sf) === 'module') return 'module.require';
   }
+  return null;
+};
+
+/**
+ * A load of a module whose name is computed (S5d consult ruling (A)): `require(x)`, `import(x)` or
+ * `createRequire(...)(x)`. No bundler follows one, so a spawn module loaded that way escapes the build scan.
+ */
+const computedLoadOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
+  if (!ts.isCallExpression(node) || node.arguments.length === 0 || ts.isStringLiteralLike(node.arguments[0])) return null;
+  // A template with a fixed relative folder (`../../messages/${locale}/x.json`) is a context the bundler follows.
+  const first = node.arguments[0];
+  if (ts.isTemplateExpression(first) && /^\.\.?\/[^$]*\//.test(first.head.text)) return null;
+  const callee = node.expression;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword) return 'import';
+  if (ts.isIdentifier(callee) && callee.text === 'require') return 'require';
+  if (ts.isCallExpression(callee) && callee.expression.getText(sf) === 'createRequire') return 'createRequire';
   return null;
 };
 
@@ -144,6 +162,34 @@ describe('every child process goes through the local agent side (src/lib/agent-s
     });
     expect(found).toEqual([]);
   }, SCAN_TIMEOUT_MS);
+
+  it('S5d: only agent-side/boot.ts puts an agent side in place', () => {
+    const sites = scan((node, sf, found) => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'setAgentSide') found.push(at(node, sf));
+    }).map((f) => f.file);
+    expect([...new Set(sites)]).toEqual(['src/lib/agent-side/boot.ts']);
+  }, SCAN_TIMEOUT_MS);
+
+  it('S5d: a require or import() of a computed name only in load-local.ts (the local side) and server.ts (the Next server)', () => {
+    const sites = scan((node, sf, found) => {
+      const hit = computedLoadOf(node, sf);
+      if (hit) found.push({ ...at(node, sf), text: hit });
+    }).map((f) => `${f.file} ${f.text}`);
+    expect(sites).toEqual(['server.ts require', `${LOCAL_LOADER} createRequire`]);
+  }, SCAN_TIMEOUT_MS);
+
+  it('the computed-load detector sees each form', () => {
+    const hits = (code: string) => {
+      const sf = ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (node: ts.Node) => { const hit = computedLoadOf(node, sf); if (hit) out.push(hit); ts.forEachChild(node, walk); };
+      walk(sf);
+      return out;
+    };
+    expect(hits("require(x); import(y); createRequire(__filename)(z); require('fs'); import('fs'); createRequire(f)('fs');"))
+      .toEqual(['require', 'import', 'createRequire']);
+    expect(hits('import(`../../messages/${l}/a.json`); import(`${dir}/x`); import(`./${name}`);')).toEqual(['import', 'import']);
+  });
 
   it('the back-door detector sees each form', () => {
     const hits = (code: string) => {

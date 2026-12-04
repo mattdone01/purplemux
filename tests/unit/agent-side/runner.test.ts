@@ -3,7 +3,8 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AGENT_HOME_CWD, LOCAL_AGENT_SIDE } from '@/lib/agent-side';
+import { AGENT_HOME_CWD } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
 import { encodeFrame, KILL_GRACE_MS, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
@@ -258,8 +259,8 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
       await expect((call as () => Promise<unknown>)()).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     }
     expect(Object.keys(server.side.files)).toHaveLength(10);
-    expect(() => server.side.process()).toThrow(/S5d/);
-    expect(() => server.side.pty()).toThrow(/S5d/);
+    // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
+    // A watch through the runner comes with S5c-2: until then its ready rejects, and no handler runs (#141).
     const onChange = vi.fn();
     const watch = server.side.watch({ path: '/tmp', kind: 'dir' }, { onChange, onLost: onChange });
     await expect(watch.ready).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });

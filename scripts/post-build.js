@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { describeWholeProjectTrace } = require('./standalone-trace-check.cjs');
+const { describeSpawnSites } = require('./no-spawn-scan.cjs');
 
 const electronMode = process.argv.includes('--electron');
 
@@ -18,6 +19,14 @@ if (!fs.existsSync(standalone)) {
 const wholeProjectTrace = describeWholeProjectTrace(standalone);
 if (wholeProjectTrace) {
   console.error(wholeProjectTrace);
+  process.exit(1);
+}
+
+// The server's builds hold no child_process or node-pty site; only dist/agent-local.js does (S5d). The package script
+// runs tsup before this file, so dist/ is this build's.
+const spawnSites = describeSpawnSites(root);
+if (spawnSites) {
+  console.error(spawnSites);
   process.exit(1);
 }
 

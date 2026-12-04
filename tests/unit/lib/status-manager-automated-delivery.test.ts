@@ -198,7 +198,8 @@ describe('status manager automated prompt call paths', () => {
   });
 
   it('S5b2: the transcript watch is an agent-side file watch; a lost or refused watch leaves the map', async () => {
-    const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
     const sessions = path.join(os.homedir(), '.codex', 'sessions');
     await fs.mkdir(sessions, { recursive: true });
     const dir = await fs.mkdtemp(path.join(sessions, 'purplemux-status-agent-watch-'));
@@ -241,7 +242,8 @@ describe('status manager automated prompt call paths', () => {
   });
 
   it('S5b2 r2 B: the transcript watch reads once when armed, so a write before arming is seen', async () => {
-    const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
     const sessions = path.join(os.homedir(), '.codex', 'sessions');
     await fs.mkdir(sessions, { recursive: true });
     const dir = await fs.mkdtemp(path.join(sessions, 'purplemux-status-arm-read-'));

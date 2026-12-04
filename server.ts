@@ -1,5 +1,7 @@
 if (!process.env.PURPLEMUX_CLI) process.env.PURPLEMUX_CLI = '1';
 import './src/lib/pristine-env';
+// Second: the agent side is in place before any module runs a command (S5d consult ruling (A)).
+import './src/lib/agent-side/install';
 import { createServer } from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { createConnection } from 'net';
@@ -63,6 +65,7 @@ import { initShellPath } from './src/lib/preflight';
 import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
 import { createLogger } from './src/lib/logger';
+import { startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
 import pkg from './package.json';
 
 const log = createLogger('server');
@@ -296,6 +299,7 @@ const startDev = async (port: number, appDir: string, bindHost: string): Promise
     await removePortFile();
     server.close();
     await shutdownWs();
+    await stopServiceUserAgentSide();
   };
 
   const exitGracefully = async () => {
@@ -372,6 +376,7 @@ const startProd = async (port: number, appDir: string, bindHost: string): Promis
     await removePortFile();
     server.close();
     await shutdownWs();
+    await stopServiceUserAgentSide();
   };
 
   const exitGracefully = async () => {
@@ -395,6 +400,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
 
   await acquireLock(port);
   registerLockCleanup();
+  // Service-user mode: the runner socket listens before the first command; single-user mode: nothing here.
+  startServiceUserAgentSide((event, fields) => log.info({ ...fields }, event));
 
   await Promise.all([initConfigStore(), initShellPath()]);
 

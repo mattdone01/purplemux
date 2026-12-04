@@ -1,3 +1,5 @@
+// The agent side, as the server boots it (S5d): the local side in single-user mode.
+import '@/lib/agent-side/install';
 import os from 'os';
 import path from 'path';
 import { installHookScripts } from '@/lib/hook-scripts-install';

@@ -40,7 +40,8 @@ vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUs
 
 fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-watch-'));
 
-const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+const { setAgentSide } = await import('@/lib/agent-side');
+const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { getProviderByPanelType } = await import('@/lib/providers');
 const { handleTimelineConnection } = await import('@/lib/timeline-server');
 

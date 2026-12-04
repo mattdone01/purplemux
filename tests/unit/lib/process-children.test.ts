@@ -127,9 +127,16 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
     vi.resetModules();
     return execFile;
   };
+  // The fresh module graph has its own local side, which loads the mocked child_process; put it in place (S5d: the
+  // server boots the side, and a test's setup puts the one from before the reset).
+  const useFreshLocalSide = async () => {
+    const { setAgentSide } = await import('@/lib/agent-side');
+    setAgentSide((await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE);
+  };
 
   it('readProcChildren answers null and getChildPids uses pgrep', async () => {
     const execFile = mockNoChildrenFiles('41\n42\n');
+    await useFreshLocalSide();
     const { getChildPids, readProcChildren } = await import('@/lib/process-utils');
 
     expect(await readProcChildren(process.pid)).toBeNull();
@@ -140,6 +147,7 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
 
   it('getDescendantPids (tmux) uses pgrep for the frontier', async () => {
     const execFile = mockNoChildrenFiles('');
+    await useFreshLocalSide();
     const { getDescendantPids } = await import('@/lib/tmux');
 
     await getDescendantPids(process.pid);

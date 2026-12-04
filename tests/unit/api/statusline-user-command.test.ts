@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest } from '@/lib/agent-side/types';
 
 // S5a: the user's statusLine command runs through the agent side. Its stdout is the answer also when it exits
@@ -12,7 +13,7 @@ vi.mock('@/lib/logger', () => {
 });
 
 describe('runUserCommand', () => {
-  afterEach(() => setAgentSide(null));
+  afterEach(() => setAgentSide(LOCAL_AGENT_SIDE));
 
   it('passes the input on stdin and answers stdout', async () => {
     const { runUserCommand } = await import('@/pages/api/status/statusline');

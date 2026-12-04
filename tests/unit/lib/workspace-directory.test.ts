@@ -2,7 +2,8 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { createWorkspaceDirectory, statWorkspaceDirectory } from '@/lib/workspace-directory';
 
 // S5b2: a workspace's project directory is read and made through the agent side, with its path resolved first.
