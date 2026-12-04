@@ -20,11 +20,16 @@
 # the release, `previous` at the old one → restart → health gate → rollback on
 # failure. The script never types into a tab.
 #
+# Credential (token scoping): when deploy.deployer names the calling tab (PMUX_WORKSPACE_ID/PMUX_TAB_ID), every call
+# uses that tab's own PMUX_TAB_TOKEN, and the deploy lease is the tab's. Otherwise the script reads the admin token
+# file, the old path, which the server counts per route; the summary says which (AUTH=deployer | admin-file). A token
+# reaches curl on stdin, never on its command line.
+#
 # Exit codes:
 #   0  deployed, rolled back on demand, or dry run finished
 #   1  unexpected error (lease probe or acquire failed, announce failed, backup failed)
 #   2  refused before the live service was touched (usage, ref, disk, build,
-#      acceptance failed or missing, own tab unknown, drop-in drift)
+#      acceptance failed or missing, own tab unknown, no credential, drop-in drift)
 #   3  refused by state: quiet timeout, deploy lease held, another deploy running
 #   4  restart or health gate failed and the previous release was restored
 #      (VERDICT=rolled-back), or the rollback failed too (rollback-failed /
@@ -126,6 +131,7 @@ S_BACKUP="-"
 S_ACCEPTANCE="-"
 S_ANNOUNCED="-"
 S_HOOKS="-"
+S_AUTH="-"
 
 purplemux_cli() {
   if [[ -n "${DEPLOY_PURPLEMUX:-}" ]]; then
@@ -135,9 +141,9 @@ purplemux_cli() {
   fi
 }
 
-# The deploy lease belongs to the admin token (holder `admin`), so any
-# orchestrator-authorised shell can deploy; a tab token would bind it to a tab.
-admin_cli() { token_cli "$ADMIN_TOKEN" "$@"; }
+# The credential the preflight chose: the deployer tab's own token (the lease is then the tab's), or the admin token
+# file (holder `admin`), the old path until the owner grants deploy.deployer.
+auth_cli() { token_cli "$AUTH_TOKEN" "$@"; }
 
 token_cli() {
   local token="$1"
@@ -156,10 +162,10 @@ close_announcement() {
   [[ -n "${ANNOUNCE_ID:-}" ]] || return 0
   local withdrawn=""
   # Withdraw first, then count: a notice delivered between the two is counted exactly once.
-  if admin_cli deploy withdraw "$ANNOUNCE_ID" >"$WORK/withdraw.json" 2>/dev/null; then
+  if auth_cli deploy withdraw "$ANNOUNCE_ID" >"$WORK/withdraw.json" 2>/dev/null; then
     withdrawn="$(helper field "$WORK/withdraw.json" withdrawn)"
   fi
-  if admin_cli deploy status "$ANNOUNCE_ID" --json >"$WORK/announce-status.json" 2>/dev/null; then
+  if auth_cli deploy status "$ANNOUNCE_ID" --json >"$WORK/announce-status.json" 2>/dev/null; then
     read -r delivered _ < <(helper announce-progress "$WORK/announce-status.json")
     [[ "${total:-0}" == 0 ]] && total="$(helper count "$WORK/announce-status.json" recipients)"
     S_ANNOUNCED="${delivered}/${total}"
@@ -178,7 +184,7 @@ finish() {
   # A refusal or an interrupt ends the announcement too (the backstop of close_announcement).
   close_announcement
   if ((LEASE_HELD)); then
-    if admin_cli lease release deploy:purplemux >"$WORK/lease-release.out" 2>&1; then
+    if auth_cli lease release deploy:purplemux >"$WORK/lease-release.out" 2>&1; then
       S_LEASE="acquired, released"
     else
       S_LEASE="acquired, release failed (expires by TTL): $(tr '\n' ' ' <"$WORK/lease-release.out")"
@@ -200,6 +206,7 @@ finish() {
   echo "ACCEPTANCE=$S_ACCEPTANCE"
   echo "ANNOUNCED=$S_ANNOUNCED"
   echo "HOOKS=$S_HOOKS"
+  echo "AUTH=$S_AUTH"
   ((INTERRUPTED)) && echo "INTERRUPTED=deferred until the swap window closed"
   echo "VERDICT=$verdict"
   rm -rf "$WORK"
@@ -220,10 +227,11 @@ port() {
   if [[ -n "${DEPLOY_PORT:-}" ]]; then echo "$DEPLOY_PORT"; else head -n 1 "$PMUX_HOME/port" 2>/dev/null; fi
 }
 
-# http_get PATH OUTFILE [TOKEN] -> prints the HTTP status (000 = unreachable)
+# http_get PATH OUTFILE [TOKEN] -> prints the HTTP status (000 = unreachable). The header goes in on stdin, so no
+# token is on curl's command line (/proc/<pid>/cmdline is readable by every process of the user).
 http_get() {
   local code
-  code=$("$CURL" -sS -m 10 -o "$2" -w '%{http_code}' -H "X-Pmux-Token: ${3:-$ADMIN_TOKEN}" \
+  code=$(printf 'X-Pmux-Token: %s\n' "${3:-$AUTH_TOKEN}" | "$CURL" -sS -m 10 -o "$2" -w '%{http_code}' -H @- \
     "http://127.0.0.1:$(port)/$1" 2>/dev/null) || true
   echo "${code:-000}"
 }
@@ -245,9 +253,21 @@ write_file_atomic() {
 
 # ---- preflight: every refusal here leaves the live service untouched ----
 
-ADMIN_TOKEN="$(head -n 1 "$PMUX_HOME/cli-token" 2>/dev/null || true)"
-[[ -n "$ADMIN_TOKEN" ]] || refuse 2 ADMIN-TOKEN-MISSING "no $PMUX_HOME/cli-token" "the live server's admin token file"
 [[ -n "$(port)" ]] || refuse 2 PORT-UNKNOWN "no $PMUX_HOME/port and no DEPLOY_PORT" "the live server's port"
+
+# The credential: the deployer tab's own token when deploy.deployer names this tab, else the admin token file.
+AUTH_TOKEN=""
+if [[ -n "${PMUX_TAB_TOKEN:-}" && -n "${PMUX_WORKSPACE_ID:-}" && -n "$OWN_TAB" ]] \
+  && [[ "$(http_get 'api/cli/roles?role=deployer' "$WORK/role.json" "$PMUX_TAB_TOKEN")" == 200 ]] \
+  && helper deployer-is "$WORK/role.json" "$PMUX_WORKSPACE_ID" "$OWN_TAB"; then
+  AUTH_TOKEN="$PMUX_TAB_TOKEN"
+  S_AUTH="deployer ($PMUX_WORKSPACE_ID/$OWN_TAB)"
+else
+  AUTH_TOKEN="$(head -n 1 "$PMUX_HOME/cli-token" 2>/dev/null || true)"
+  [[ -n "$AUTH_TOKEN" ]] || refuse 2 AUTH-MISSING "this tab is not the deploy.deployer tab, and no $PMUX_HOME/cli-token" \
+    "the deployer tab's own PMUX_TAB_TOKEN (role show deployer), or the live server's admin token file"
+  S_AUTH="admin-file"
+fi
 
 if [[ -z "$OWN_TAB" && ${#IGNORE_TABS[@]} -eq 0 && $OUTSIDE_TAB -eq 0 ]]; then
   refuse 2 OWN-TAB-UNKNOWN "PMUX_TAB_ID unset and no --ignore-tab" \
@@ -491,7 +511,7 @@ case "$lease_code" in
   200)
     if ((DRY_RUN)); then
       S_LEASE="available (not acquired: dry run)"
-    elif admin_cli lease acquire deploy:purplemux --ttl "${TTL_MIN}m" >"$WORK/lease.out" 2>&1; then
+    elif auth_cli lease acquire deploy:purplemux --ttl "${TTL_MIN}m" >"$WORK/lease.out" 2>&1; then
       LEASE_HELD=1
       S_LEASE="acquired"
     else
@@ -527,7 +547,7 @@ if [[ -n "$ANNOUNCE_MIN" ]]; then
     except=()
     [[ -n "$OWN_TAB" ]] && except=(--except-tab "$OWN_TAB")
     for ignored in "${IGNORE_TABS[@]}"; do except+=(--except-tab "${ignored#*/}"); done
-    if admin_cli deploy announce --in "$ANNOUNCE_MIN" --reason "deploy ${SHORT:-$REF}" "${except[@]}" --json \
+    if auth_cli deploy announce --in "$ANNOUNCE_MIN" --reason "deploy ${SHORT:-$REF}" "${except[@]}" --json \
       >"$WORK/announce.json" 2>"$WORK/announce.err"; then
       ANNOUNCE_ID="$(helper field "$WORK/announce.json" id)"
       echo "ANNOUNCE_ID=$ANNOUNCE_ID"
@@ -536,7 +556,7 @@ if [[ -n "$ANNOUNCE_MIN" ]]; then
       total="$(helper count "$WORK/announce.json" recipients)"
       delivered=0 settled=0
       while :; do
-        if admin_cli deploy status "$ANNOUNCE_ID" --json >"$WORK/announce-status.json" 2>/dev/null; then
+        if auth_cli deploy status "$ANNOUNCE_ID" --json >"$WORK/announce-status.json" 2>/dev/null; then
           read -r delivered settled < <(helper announce-progress "$WORK/announce-status.json")
           ((settled >= total)) && break
         fi
@@ -781,7 +801,11 @@ health_gate() {
       S_SESSIONS="unreadable/$before"
       [[ -n "$reason" ]] || reason="$SESSIONS_ERROR"
     fi
-    if [[ -z "$reason" ]]; then
+    if [[ -z "$reason" && "$S_AUTH" == deployer* ]]; then
+      # The deployer's own token still resolves after the restart: its tab list answers.
+      token_cli "$AUTH_TOKEN" tab list -w "$PMUX_WORKSPACE_ID" >/dev/null 2>"$WORK/tablist.err" \
+        || reason="deployer tab-token tab list failed: $(tr '\n' ' ' <"$WORK/tablist.err")"
+    elif [[ -z "$reason" ]]; then
       ws_token="$(helper ws-token "$WORK/tabs.json" "$PMUX_HOME/workspace-tokens.json")"
       if [[ -n "$ws_token" ]]; then
         ws="${ws_token%%$'\t'*}"
