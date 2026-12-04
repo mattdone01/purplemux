@@ -9,6 +9,8 @@ import {
   readCodexModelObservation,
 } from '@/lib/providers/codex/model-observation';
 import { agentSide } from '@/lib/agent-side';
+import { codexProvider } from '@/lib/providers/codex';
+import * as tmux from '@/lib/tmux';
 import type { ITab } from '@/types/terminal';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
@@ -153,6 +155,21 @@ describe('Codex model observation', () => {
       reason: 'runtime-unavailable',
     });
   });
+
+  it.each([['unknown', 'runtime-unavailable'], ['not-running', 'runtime-unavailable'], ['running', 'session-unavailable']] as const)(
+    'a codex whose run state is %s reads %s: only one known to run is observed (S5b2-2d 4c)',
+    async (state, reason) => {
+      const spies = [
+        vi.spyOn(tmux, 'hasSession').mockResolvedValue(true),
+        vi.spyOn(tmux, 'getSessionPanePid').mockResolvedValue(4242),
+        vi.spyOn(codexProvider, 'agentRunState').mockResolvedValue(state),
+      ];
+      const tab = tabFor('/unused');
+      tab.agentState!.jsonlPath = null;
+      expect(await getCodexModelStatus(tab)).toMatchObject({ status: 'unknown', reason });
+      for (const spy of spies) spy.mockRestore();
+    },
+  );
 
   it('suppresses historical observations while a replacement generation is pending', async () => {
     const jsonlPath = await writeSession(

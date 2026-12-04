@@ -23,6 +23,7 @@ interface IStep {
   alive?: boolean;
   waitingAtPrompt?: boolean;
   startupPrompt?: ITabSendTarget['startupPrompt'];
+  shellOverUnreadAgent?: true;
   /** What the screen half of the gate reads at this poll; absent means the caller passes no screen reader. */
   screen?: TComposerScreen | 'throws';
 }
@@ -52,6 +53,7 @@ const runReadiness = async (
         return {
           sessionName: SESSION, cliState: current.cliState, panelType: current.panelType, waitingAtPrompt: current.waitingAtPrompt,
           ...(current.startupPrompt !== undefined ? { startupPrompt: current.startupPrompt } : {}),
+          ...(current.shellOverUnreadAgent ? { shellOverUnreadAgent: true as const } : {}),
         };
       },
       hasSession: async () => current !== null && current.alive !== false,
@@ -363,6 +365,14 @@ describe('awaitSendReadiness reads the screen on the composer-ready gate (vel-RE
 
     expect(review.result).toMatchObject({ ok: false, screen: 'composer-not-empty' });
     expect(waiting.result).toMatchObject({ ok: false, screen: 'composer-not-empty' });
+  });
+
+  it.each<TCliState>(['idle', 'needs-input'])('waits out a %s tab that is a shell over an agent it could not read, and says so at the deadline (#200 r1 (3))', async (cliState) => {
+    const unread = { ...agent(cliState), shellOverUnreadAgent: true as const, screen: drawn };
+    expect((await runReadiness([unread, { ...agent(cliState), screen: drawn }], 5_000)).result).toMatchObject({ ok: true });
+    const timedOut = await runReadiness([unread], 1_000);
+    expect(timedOut.result).toMatchObject({ ok: false, reason: 'readiness-timeout', screen: 'agent-unread' });
+    expect(timedOut.screenReads).toEqual([]);
   });
 
   it('leaves needs-input status-only: its option list is what the send answers (ADR-0007)', async () => {

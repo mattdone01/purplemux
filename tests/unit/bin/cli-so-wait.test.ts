@@ -48,7 +48,7 @@ vi.mock('@/lib/scrum-master-access', async (importOriginal) => {
     ? { managerWorkspaceId: 'ws-a', managerTabId: sm.tabId, workspaceIds: ['ws-b'] } : null) };
 });
 const ORCH = { tabId: 'tab-a', providerId: 'claude', sessionId: 'sess-a', runtimeGeneration: 'launch-1' };
-vi.mock('@/lib/mission-control-runtime', () => ({ resolveMissionTargetIdentity: vi.fn(async (_ws: string, tabId: string) => (tabId === ORCH.tabId ? ORCH : null)) }));
+vi.mock('@/lib/mission-control-runtime', () => ({ observeMissionTarget: vi.fn(async (_ws: string, tabId: string) => (tabId === ORCH.tabId ? { state: 'live', identity: ORCH } : { state: 'not-live' })) }));
 vi.mock('@/lib/mission-question-config', () => ({ readQuestionMinVersion: vi.fn(async () => 2) }));
 vi.mock('@/lib/attention-alerts', () => ({ alertOpenedAttention: vi.fn(async () => []) }));
 vi.mock('@/lib/curator-service', () => ({ curatorOnMissionEvents: vi.fn() }));

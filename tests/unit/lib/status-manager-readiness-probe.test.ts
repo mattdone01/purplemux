@@ -51,7 +51,6 @@ vi.mock('@/lib/lease-sweeper', () => ({ getLeaseSweeper: () => ({ sweep: vi.fn(a
 vi.mock('@/lib/tmux', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tmux')>()),
   getAllPanesInfo: vi.fn(async () => new Map([['tmux-tab-a', { pid: 4242, command: 'claude', path: '/tmp' }]])),
-  getChildPids: vi.fn(async () => [4243]),
   getPaneTitle: vi.fn(async () => ''),
   getSessionPanePid: vi.fn(async () => null),
   getSessionCwd: vi.fn(async () => null),
@@ -64,7 +63,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  isClaudeRunning: vi.fn(async () => state.running),
+  claudeRunState: vi.fn(async () => (state.running ? 'running' : 'not-running')),
   detectActiveSession: vi.fn(async () => (state.jsonlPath
     ? { status: 'running', sessionId: path.basename(state.jsonlPath, '.jsonl'), jsonlPath: state.jsonlPath, pid: 4243, startedAt: null, cwd: '/tmp' }
     : { status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
@@ -220,7 +219,7 @@ describe('readiness pane-probe fallback (story 17)', () => {
     state.pane = '\n  > \n';
     const { entry, pollAt } = await setup('grok-cli');
     const providers = await import('@/lib/providers');
-    vi.spyOn(providers.getProviderByPanelType('grok-cli')!, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(providers.getProviderByPanelType('grok-cli')!, 'agentRunState').mockResolvedValue('running');
     await pollAt(0);
     await pollAt(9_000);
     expect(entry.cliState).toBe('inactive');

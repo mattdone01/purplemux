@@ -28,7 +28,10 @@ vi.mock('@/lib/mission-control-store', async (importOriginal) => {
   return { ...actual, getMissionControlStore: () => live.store };
 });
 vi.mock('@/lib/mission-control-runtime', () => ({
-  resolveMissionTargetIdentity: vi.fn(async (_ws: string, tabId: string) => (tabId === live.identity?.tabId ? live.identity : null)),
+  observeMissionTarget: vi.fn(async (_ws: string, tabId: string) => {
+    const identity = tabId === live.identity?.tabId ? live.identity : null;
+    return identity ? { state: 'live', identity } : { state: 'not-live' };
+  }),
 }));
 vi.mock('@/lib/workspace-store', () => ({
   getWorkspaceById: vi.fn(async (id: string) => ({ id, orchestration: { enabled: true, orchestratorTabId: id === 'ws-sm' ? 'tab-sm' : `tab-${id}` } })),

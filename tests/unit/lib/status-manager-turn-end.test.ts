@@ -1261,7 +1261,7 @@ describe('stop classification (ADR-0018)', () => {
     const tmux = await import('@/lib/tmux');
     vi.mocked(tmux.getAllPanesInfo).mockResolvedValue(new Map([['tmux-worker', { pid: 999_999_999 }]]) as never);
     const { getProviderByPanelType } = await import('@/lib/providers/registry');
-    const running = vi.spyOn(getProviderByPanelType('claude-code')!, 'isAgentRunning').mockResolvedValue(true);
+    const running = vi.spyOn(getProviderByPanelType('claude-code')!, 'agentRunState').mockResolvedValue('running');
     try {
       await (manager as unknown as { resolveUnknown: (id: string) => Promise<void> }).resolveUnknown('worker');
     } finally {
@@ -1291,7 +1291,7 @@ describe('stop classification (ADR-0018)', () => {
     vi.mocked(tmux.getSessionPanePid).mockResolvedValue(4242);
     const { getProviderByPanelType } = await import('@/lib/providers/registry');
     const claude = getProviderByPanelType('claude-code')!;
-    const running = vi.spyOn(claude, 'isAgentRunning').mockResolvedValue(true);
+    const running = vi.spyOn(claude, 'agentRunState').mockResolvedValue('running');
     // The shell (02:00:01Z) started before this Claude process: an orphan.
     const detect = vi.spyOn(claude, 'detectActiveSession').mockResolvedValue({
       status: 'running', sessionId: 's', jsonlPath: file, pid: 4243, startedAt: Date.parse('2026-09-26T03:00:00.000Z'), cwd: '/',

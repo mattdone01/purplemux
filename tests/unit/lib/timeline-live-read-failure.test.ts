@@ -55,7 +55,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 // The pane (4242) runs no agent: a test that needs a running session names it through detectActiveSession.
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/process-utils')>(),
-  getChildPids: vi.fn(async () => []),
+  readChildPids: vi.fn(async () => []),
   getProcessArgs: vi.fn(async () => null),
   getProcessCwd: vi.fn(async () => null),
 }));
@@ -463,6 +463,10 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     if (!provider) throw new Error('no codex provider');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'running', sessionId: sid(), jsonlPath: null, pid: 1, startedAt: null, cwd: null, unread: 'EIO' });
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    // The connect looks again (#198), and that lookup is the one it shows: the store still cannot be listed.
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async () => { throw readError('EIO'); };
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files });
     n += 1;
     const ws = new FakeSocket();
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=pt-ws-a-pane-b-tab-u${n}&panelType=codex-cli` } as never);
@@ -520,11 +524,22 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     ws.close();
   });
 
+  it('a pane whose run state is unknown is read-failed, never an empty init (S5b2-2d 4c)', async () => {
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('unknown');
+    const ws = await connect(false);
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
   it('a starting agent whose recheck is unknown is read-failed, never an empty init (#188 r1 (4))', async () => {
     const provider = getProviderByPanelType('claude-code');
     if (!provider) throw new Error('no claude provider');
     const none = { sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
-    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValueOnce({ status: 'not-running', ...none }).mockResolvedValue({ status: 'unknown', ...none });
     const ws = await connect(false);
     await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });

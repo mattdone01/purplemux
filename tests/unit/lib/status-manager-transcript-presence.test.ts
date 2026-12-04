@@ -40,7 +40,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/process-utils')>()),
-  getChildPids: vi.fn(async () => []),
+  readChildPids: vi.fn(async () => []),
 }));
 vi.mock('@/lib/layout-store', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/layout-store')>()),
@@ -98,7 +98,7 @@ const provider = (persisted: string | null) => {
   const fake = {
     id: 'claude',
     matchesProcess: () => true,
-    isAgentRunning: async () => true,
+    agentRunState: async () => 'running',
     readJsonlPath: () => persisted,
     readSessionId: () => null,
     readRuntimeSnapshot: snapshot,
@@ -157,6 +157,35 @@ describe('readTabMetadata: the persisted transcript', () => {
     expect(await m.readTabMetadata(pane, fake, tab)).not.toHaveProperty('unreadable');
   });
 
+  it('a run state that is unknown is unreadable, and no transcript is read for it; an agent that is gone gives nothing', async () => {
+    await writeFile(projectTranscript(), '{}\n');
+    const { fake, snapshot } = provider(projectTranscript());
+    const runState = vi.fn(async () => 'unknown');
+    Object.assign(fake, { agentRunState: runState });
+    const m = await manager();
+    expect(await m.readTabMetadata(pane, fake, tab)).toMatchObject({ jsonlPath: null, unreadable: true });
+    runState.mockResolvedValue('not-running');
+    expect(await m.readTabMetadata(pane, fake, tab)).not.toHaveProperty('unreadable');
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
+  it('a running session whose transcript is unread is unreadable, never a session without one', async () => {
+    const { fake, detect } = provider(null);
+    detect.mockResolvedValue({ status: 'running', sessionId: SESSION, jsonlPath: null, pid: 1, startedAt: null, cwd: null, unread: 'EIO' } as never);
+    expect(await (await manager()).readTabMetadata(pane, fake, tab)).toMatchObject({ unreadable: true });
+  });
+
+  it.each(['codex', 'grok'])('a %s store the side cannot list is unreadable: no detect picks another session', async (id) => {
+    const { fake, detect } = provider(null);
+    Object.assign(fake, { id, readSessionId: () => SESSION });
+    const list = vi.spyOn(await sideFiles(), 'list').mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+    const m = await manager();
+    expect(await m.readTabMetadata(pane, fake, tab)).toMatchObject({ unreadable: true });
+    expect(detect).not.toHaveBeenCalled();
+    list.mockRestore();
+    expect(await m.readTabMetadata(pane, fake, tab)).not.toHaveProperty('unreadable');
+  });
+
   it('a remote tab\'s copy is read when it is there, and gives nothing when it is absent', async () => {
     const copy = path.join(mockHome.value, '.purplemux', 'remote-transcripts', 'h', `${SESSION}.jsonl`);
     const { fake, snapshot } = provider(copy);
@@ -181,7 +210,7 @@ describe('a scan and a poll keep the entry of a transcript the side cannot read 
     // The agent runs: a pane with none clears the entry for another reason.
     const { getProviderByPanelType } = await import('@/lib/providers');
     const claude = getProviderByPanelType('claude-code')!;
-    vi.spyOn(claude, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(claude, 'agentRunState').mockResolvedValue('running');
     vi.spyOn(claude, 'readSessionId').mockReturnValue(bound ?? null);
     const { getWorkspaces } = await import('@/lib/workspace-store');
     vi.mocked(getWorkspaces).mockResolvedValue({ workspaces: [{ id: 'ws-1', name: 'w', directories: [] }] } as never);

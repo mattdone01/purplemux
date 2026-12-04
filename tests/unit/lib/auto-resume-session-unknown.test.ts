@@ -45,7 +45,10 @@ vi.mock('@/lib/providers', () => ({
     : null),
   getProviderByProcessName: () => null,
 }));
-vi.mock('@/lib/process-utils', () => ({ getChildPids: vi.fn(), getProcessArgs: vi.fn() }));
+const processes = vi.hoisted(() => ({ readChildPids: vi.fn(), getProcessArgs: vi.fn() }));
+const logs = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock('@/lib/process-utils', () => processes);
+vi.mock('@/lib/logger', () => ({ createLogger: () => ({ trace: () => {}, debug: () => {}, info: () => {}, warn: logs.warn, error: () => {}, fatal: () => {} }) }));
 vi.mock('@/lib/orchestration-activity', () => ({ recordOrchestrationLaunch: vi.fn(async () => {}) }));
 
 const provider = { id: 'claude', displayName: 'Claude' } as unknown as IAgentProvider;
@@ -79,6 +82,21 @@ describe('executeAutoResume and an unknown session presence (S5d r1 gate)', () =
 
     expect(tmux.createSession).not.toHaveBeenCalled();
     expect(launch.launchAgentInTab).not.toHaveBeenCalled();
+  });
+
+  it('a node pane whose processes cannot be listed gets no session and no keys, and the log says why (S5b2-2d 4c)', async () => {
+    tmux.sessionPresence.mockResolvedValue('present');
+    tmux.getPaneCurrentCommand.mockResolvedValueOnce('node');
+    tmux.getSessionPanePid.mockResolvedValueOnce(4242);
+    processes.readChildPids.mockResolvedValueOnce(null);
+    const { executeAutoResume } = await import('@/lib/auto-resume');
+
+    await executeAutoResume([target('tab-a')]);
+
+    expect(processes.readChildPids).toHaveBeenCalledWith(4242);
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(launch.launchAgentInTab).not.toHaveBeenCalled();
+    expect(logs.warn).toHaveBeenCalledWith('auto-resume skipped: the processes of pt-ws-gate-pane-a-tab-a could not be listed');
   });
 });
 

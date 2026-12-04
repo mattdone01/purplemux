@@ -11,7 +11,7 @@ const alerts = vi.hoisted(() => ({ alertOpenedAttention: vi.fn() }));
 
 vi.mock('@/lib/attention-alerts', () => alerts);
 vi.mock('@/lib/mission-control-store', () => ({ getMissionControlStore: () => store }));
-vi.mock('@/lib/mission-control-runtime', () => ({ resolveMissionTargetIdentity: vi.fn(async () => null) }));
+vi.mock('@/lib/mission-control-runtime', () => ({ observeMissionTarget: vi.fn(async () => ({ state: 'not-live' })) }));
 vi.mock('@/lib/workspace-token', () => ({ resolveCliScope: scope.resolveCliScope }));
 vi.mock('@/lib/cli-utils', () => ({ isOwnWorkspace: (s: { type: string; workspaceId?: string }, ws: string) => s.type === 'workspace' && s.workspaceId === ws }));
 vi.mock('@/lib/workspace-store', () => ({ getWorkspaceById: vi.fn(async () => ({ id: 'ws-a', orchestration: null })) }));

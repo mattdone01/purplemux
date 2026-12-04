@@ -12,7 +12,7 @@ const tmux = vi.hoisted(() => ({ hasSession: vi.fn(async () => true), getSession
 vi.mock('@/lib/tmux', async (importOriginal) => ({ ...(await importOriginal<object>()), ...tmux }));
 
 import { execFileSync } from 'child_process';
-import { isPathConfinementError, openVerified, realpathInside, realpathInsideSync, segment, serverStateDir } from '@/lib/confine';
+import { isPathConfinementError, openVerified, realpathInside, segment, serverStateDir } from '@/lib/confine';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { workspaceGrokHomeDir } from '@/lib/grok-home';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
@@ -622,19 +622,6 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     const roots = await handoffRoots('ws-h', '/srv/wt', ['/srv']);
     expect(await handoffRefusal('/srv/wt/.v2/seats/kit/handoff.md', roots, true)).toBeNull();
     expect(await handoffRefusal('/other/handoff.md', roots, true)).toMatch(/handoff must be inside/);
-  });
-});
-
-describe('realpathInsideSync (the codex hook metadata check, S10 review r1 F7)', () => {
-  it('matches realpathInside on a file, a missing file, a link out and NUL', async () => {
-    const root = path.join(scratch, 'root');
-    const file = write(path.join(root, 'a.jsonl'), 'x');
-    fs.symlinkSync(write(path.join(scratch, 'out', 'b.jsonl'), SECRET), path.join(root, 'link.jsonl'));
-    for (const target of [file, path.join(root, 'new', 'c.jsonl'), path.join(root, 'link.jsonl'), path.join(scratch, 'out', 'b.jsonl')]) {
-      expect(realpathInsideSync(root, target), target).toBe(await realpathInside(root, target));
-    }
-    expect(realpathInsideSync(root, path.join(root, 'a\0.jsonl'))).toBe(false);
-    expect(realpathInsideSync(root, 42)).toBe(false);
   });
 });
 

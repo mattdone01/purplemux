@@ -13,11 +13,11 @@ import type { TCliState } from '@/types/timeline';
 
 const EMPTY = 'done\n────────\n❯ \n────────\n';
 
-const check = (cliState: TCliState | null, extra: { waitingAtPrompt?: boolean; permission?: boolean; pane?: string | null } = {}) => {
+const check = (cliState: TCliState | null, extra: { waitingAtPrompt?: boolean; permission?: boolean; pane?: string | null; unreadShell?: true } = {}) => {
   const capture = vi.fn(async () => (extra.pane === undefined ? EMPTY : extra.pane));
   const result = checkComposerReady({
     panelType: 'claude-code',
-    status: cliState === null ? undefined : { cliState, permissionRequest: extra.permission ? ({ id: 'p' } as never) : null },
+    status: cliState === null ? undefined : { cliState, permissionRequest: extra.permission ? ({ id: 'p' } as never) : null, shellOverUnreadAgent: extra.unreadShell },
     capture,
     waitingAtPrompt: extra.waitingAtPrompt,
   });
@@ -36,6 +36,14 @@ describe('checkComposerReady (ADR-0008, ADR-0012)', () => {
 
   it.each(['needs-input', 'inactive', 'unknown'] as TCliState[])('refuses %s even with the waiting flag', async (state) => {
     expect(await check(state, { waitingAtPrompt: true }).result).toEqual({ ok: false, reason: `composer-not-ready:${state}` });
+  });
+
+  it('refuses a kept idle over a shell whose agent could not be read, although the old composer is still on the screen (#200 r1 (3))', async () => {
+    const left = 'done\n────────\n❯ \n────────\n  ? for shortcuts\nKilled\nuser@host:~/repo$ ';
+    expect(await check('idle', { pane: left }).result).toEqual({ ok: true });
+    const { result, capture } = check('idle', { pane: left, unreadShell: true });
+    expect(await result).toEqual({ ok: false, reason: 'composer-not-ready:agent-unread' });
+    expect(capture).not.toHaveBeenCalled();
   });
 
   it('checks status before reading the pane', async () => {

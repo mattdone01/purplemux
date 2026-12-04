@@ -227,16 +227,16 @@ tmux sends the title in the format `"#{pane_current_command}|#{pane_current_path
 | `getSessionCwd(session)` | `lib/tmux.ts` | Get current working directory |
 | `getSessionPanePid(session)` | `lib/tmux.ts` | Get the pane's shell PID |
 | `checkTerminalProcess(session)` | `lib/tmux.ts` | Safe shell check (used before resume) |
-| `isClaudeRunning(panePid)` | `lib/session-detection.ts` | Check whether a Claude process is running under the pane |
-| `detectActiveSession(panePid)` | `lib/session-detection.ts` | Detect Claude sessions (`active`/`none`/`not-installed`) |
-| `watchSessionsDir(panePid, cb)` | `lib/session-detection.ts` | Watch for session start/stop |
-| `isProcessRunning(pid)` | `lib/session-detection.ts` | Check whether a PID is alive |
+| `provider.agentRunState(panePid)` | `lib/providers/types.ts` | Whether the provider's agent runs under the pane: `running`, `not-running` or `unknown` (the processes could not be read; never take it as not running) |
+| `detectActiveSession(panePid)` | `lib/providers/<provider>/session-detection.ts` | Detect the pane's agent session (`running`, `not-running`, `unknown`, `not-installed`, …) |
+| `provider.watchSessions(panePid, cb)` | `lib/providers/types.ts` | Watch for session start/stop |
+| `processState(pid)` | `lib/process-utils.ts` | Whether a PID is `running`, `gone` or `unknown` |
 
 ```
 ✅ Use existing functions:
 - Process check → getPaneCurrentCommand() or onTitleChange + parseCurrentCommand()
 - Path lookup → getSessionCwd()
-- Claude detection → isClaudeRunning() / detectActiveSession() (server)
+- Agent detection → provider.agentRunState() / provider.detectActiveSession() (server)
 - Safe shell check → checkTerminalProcess()
 
 ❌ Do not implement directly:

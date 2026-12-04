@@ -147,31 +147,6 @@ export const realpathInside = async (root: string, target: string): Promise<bool
   return isInside(realRoot, realTarget);
 };
 
-/**
- * `realpathInside` for a synchronous caller (a hook's metadata applied in one turn of the status manager). The deepest
- * existing part is resolved; an unreadable root or a part that cannot be read is never inside.
- */
-export const realpathInsideSync = (root: string, target: unknown): boolean => {
-  if (typeof target !== 'string' || target.includes('\0') || !path.isAbsolute(target)) return false;
-  try {
-    const realRoot = fs.realpathSync(path.resolve(/* turbopackIgnore: true */ root));
-    const tail: string[] = [];
-    let current = path.resolve(/* turbopackIgnore: true */ target);
-    for (;;) {
-      try {
-        const real = fs.realpathSync(current);
-        return isInside(realRoot, tail.length ? path.join(/* turbopackIgnore: true */ real, ...tail.reverse()) : real);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(current) === current) return false;
-        tail.push(path.basename(current));
-        current = path.dirname(current);
-      }
-    }
-  } catch {
-    return false;
-  }
-};
-
 /** The server's own state (`homes.ts`): tokens, keys, stores. A path a request gives for the server to read never lies in it. */
 export { serverStateDir } from '@/lib/homes';
 

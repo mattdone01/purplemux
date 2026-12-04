@@ -1,5 +1,5 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
-import type { TComposerScreen, TComposerScreenRefusal } from '@/lib/composer-readiness';
+import { AGENT_UNREAD, type TComposerScreen, type TComposerScreenRefusal } from '@/lib/composer-readiness';
 import type { ITab, TPanelType } from '@/types/terminal';
 import type { TCliState, TStartupPrompt } from '@/types/timeline';
 
@@ -115,6 +115,8 @@ export interface ITabSendTarget {
   startupPrompt?: TStartupPrompt | null;
   /** The ssh alias of a remote tab's host (ADR-0022); absent for a local tab. */
   host?: string;
+  /** A shell is in the foreground and whether the agent runs is unknown: the gate waits, and types nothing (#200 r1 (3)). */
+  shellOverUnreadAgent?: true;
 }
 
 /**
@@ -172,7 +174,7 @@ export type TSendReadiness =
   | { ok: false; reason: 'tab-not-found' }
   | { ok: false; reason: 'queue'; target: ITabSendTarget }
   | { ok: false; reason: 'session-not-running'; cliState: TCliState | null }
-  | { ok: false; reason: 'readiness-timeout'; cliState: TCliState | null; waitedMs: number; screen?: TComposerScreenRefusal }
+  | { ok: false; reason: 'readiness-timeout'; cliState: TCliState | null; waitedMs: number; screen?: TComposerScreenRefusal | typeof AGENT_UNREAD }
   | { ok: false; reason: 'startup-prompt'; cliState: TCliState | null; startupPrompt: TStartupPrompt | null };
 
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -223,7 +225,7 @@ export const awaitSendReadiness = async (
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? realSleep;
   const startedAt = now();
-  let screen: TComposerScreenRefusal | undefined;
+  let screen: TComposerScreenRefusal | typeof AGENT_UNREAD | undefined;
   let deadlineMs = request.timeoutMs;
   let remoteDeadlineSet = false;
 
@@ -252,7 +254,9 @@ export const awaitSendReadiness = async (
       return { ok: false, reason: 'startup-prompt', cliState: target.cliState, startupPrompt: target.startupPrompt ?? null };
     }
     if (request.queueWhen && await request.queueWhen(target)) return { ok: false, reason: 'queue', target };
-    if (isComposerReadyCliState(target.cliState) || target.waitingAtPrompt === true) {
+    if (target.shellOverUnreadAgent) {
+      screen = AGENT_UNREAD;
+    } else if (isComposerReadyCliState(target.cliState) || target.waitingAtPrompt === true) {
       if (!deps.readScreen || !screensComposer(target)) return { ok: true, target, screenEmpty: false };
       if (target.host && !remoteDeadlineSet) {
         remoteDeadlineSet = true;
