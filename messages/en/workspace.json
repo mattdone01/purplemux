@@ -16,7 +16,7 @@
   "tokenDescription": "The token this workspace's tabs use for the purplemux CLI.",
   "tokenRotate": "Rotate token",
   "tokenRotateConfirmTitle": "Rotate the workspace token?",
-  "tokenRotateConfirm": "Rotate the token of \"{name}\"? Tabs with their own tab token keep working. A tab that has only the old workspace token is refused until it is relaunched.",
+  "tokenRotateConfirm": "Rotate the token of \"{name}\"? Tabs with their own launch token keep working. A tab that has only the old workspace token, or a tab token from its Claude start hook, is refused until it is relaunched.",
   "tokenRotated": "The token of \"{name}\" was rotated.",
   "tokenRotateFailed": "Could not rotate the token."
 }

@@ -16,7 +16,7 @@
   "tokenDescription": "此工作區的分頁用於 purplemux CLI 的權杖。",
   "tokenRotate": "輪替權杖",
   "tokenRotateConfirmTitle": "要輪替工作區權杖嗎？",
-  "tokenRotateConfirm": "要輪替「{name}」的權杖嗎？擁有自己分頁權杖的分頁會繼續運作。只有舊工作區權杖的分頁在重新啟動前會被拒絕。",
+  "tokenRotateConfirm": "要輪替「{name}」的權杖嗎？擁有自己啟動權杖的分頁會繼續運作。只有舊工作區權杖的分頁，或透過 Claude 啟動掛鉤取得分頁權杖的分頁，在重新啟動前會被拒絕。",
   "tokenRotated": "已輪替「{name}」的權杖。",
   "tokenRotateFailed": "無法輪替權杖。"
 }

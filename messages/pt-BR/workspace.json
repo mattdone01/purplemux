@@ -16,7 +16,7 @@
   "tokenDescription": "O token que as abas deste workspace usam para a CLI do purplemux.",
   "tokenRotate": "Trocar token",
   "tokenRotateConfirmTitle": "Trocar o token do workspace?",
-  "tokenRotateConfirm": "Trocar o token de \"{name}\"? Abas com seu próprio token de aba continuam funcionando. Uma aba que tem apenas o token antigo do workspace é recusada até ser reiniciada.",
+  "tokenRotateConfirm": "Trocar o token de \"{name}\"? Abas com seu próprio token de inicialização continuam funcionando. Uma aba que tem apenas o token antigo do workspace, ou um token de aba do hook de início do Claude, é recusada até ser reiniciada.",
   "tokenRotated": "O token de \"{name}\" foi trocado.",
   "tokenRotateFailed": "Não foi possível trocar o token."
 }

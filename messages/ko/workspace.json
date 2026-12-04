@@ -16,7 +16,7 @@
   "tokenDescription": "이 워크스페이스의 탭이 purplemux CLI에 사용하는 토큰입니다.",
   "tokenRotate": "토큰 교체",
   "tokenRotateConfirmTitle": "워크스페이스 토큰을 교체할까요?",
-  "tokenRotateConfirm": "\"{name}\"의 토큰을 교체할까요? 자체 탭 토큰이 있는 탭은 계속 동작합니다. 이전 워크스페이스 토큰만 가진 탭은 다시 시작할 때까지 거부됩니다.",
+  "tokenRotateConfirm": "\"{name}\"의 토큰을 교체할까요? 자체 실행 토큰이 있는 탭은 계속 동작합니다. 이전 워크스페이스 토큰만 가진 탭이나 Claude 시작 훅에서 탭 토큰을 받은 탭은 다시 시작할 때까지 거부됩니다.",
   "tokenRotated": "\"{name}\"의 토큰을 교체했습니다.",
   "tokenRotateFailed": "토큰을 교체하지 못했습니다."
 }

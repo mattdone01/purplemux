@@ -24,11 +24,26 @@ const readTokens = (): Record<string, string> => {
   return parsed;
 };
 
+/** Durable write: the temporary file and then its directory reach the disk, so a crash cannot bring back a token. */
 const write = (tokens: Record<string, string>): void => {
-  fs.mkdirSync(path.dirname(TOKENS_FILE), { recursive: true });
+  const dir = path.dirname(TOKENS_FILE);
+  fs.mkdirSync(dir, { recursive: true });
   const tmp = `${TOKENS_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeSync(fd, JSON.stringify(tokens, null, 2));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, TOKENS_FILE);
+  const dirFd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(dirFd);
+  } finally {
+    fs.closeSync(dirFd);
+  }
 };
 
 const persist = (tokens: Record<string, string>): void => {

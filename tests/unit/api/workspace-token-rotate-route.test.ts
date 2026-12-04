@@ -4,7 +4,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Workspace token rotation: an owner web session ends one workspace's token; every token kind is refused; a tab that
-// holds its own tab token keeps working; a pane with only the old workspace token is refused afterwards.
+// holds its own launch token keeps working; the workspace's hook-time tab tokens end; a pane with only the old
+// workspace token is refused afterwards.
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 vi.mock('os', async (importOriginal) => {
@@ -26,7 +27,7 @@ import { signSessionToken } from '@/lib/auth';
 import { setAuthCredentials } from '@/lib/auth-secret-holder';
 import { getAuthSessionStore, resetAuthSessionStoreForTests } from '@/lib/auth-session-store';
 import { CLIENT_HEADER, signClientHeader } from '@/lib/client-header';
-import { ensureTabToken } from '@/lib/tab-token';
+import { ensureTabToken, getTabTokenRecord, mintHookTabToken } from '@/lib/tab-token';
 import { getWorkspaceToken, resolveCliScope } from '@/lib/workspace-token';
 
 const HOST = 'mux.test:8022';
@@ -117,6 +118,27 @@ describe('POST /api/workspace/{id}/token/rotate', () => {
     expect(fresh).not.toBe(old);
     expect(scopeOf(fresh)).toEqual({ type: 'workspace', workspaceId: 'ws-a' });
     expect(getWorkspaceToken('ws-b')).toBe(other);
+    // The file stays owner-only after the rewrite.
+    expect(fs.statSync(TOKENS_FILE()).mode & 0o777).toBe(0o600);
+  });
+
+  it('ends the workspace hook-time tab tokens, and keeps launch tokens and other workspaces', async () => {
+    getWorkspaceToken('ws-a');
+    const launch = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-l3' }, 'pt-ws-a-pane-1-tab-l3');
+    const hook = await mintHookTabToken({ workspaceId: 'ws-a', tabId: 'tab-h3' }, 'pt-ws-a-pane-1-tab-h3');
+    const otherHook = await mintHookTabToken({ workspaceId: 'ws-b', tabId: 'tab-h4' }, 'pt-ws-b-pane-1-tab-h4');
+    if (!hook.ok || !otherHook.ok) throw new Error('hook tokens were not minted');
+    expect(scopeOf(hook.token)).toMatchObject({ workspaceId: 'ws-a', tabId: 'tab-h3', tabIdentity: 'hook' });
+
+    const result = await call('ws-a', await owner());
+    expect(result).toMatchObject({ status: 200, body: { ok: true, revoked: true, hookTabTokensRevoked: 1 } });
+
+    expect(scopeOf(hook.token)).toBeNull();
+    expect(getTabTokenRecord('tab-h3')).toBeNull();
+    expect(scopeOf(launch)).toMatchObject({ workspaceId: 'ws-a', tabId: 'tab-l3', tabIdentity: 'launch' });
+    expect(scopeOf(otherHook.token)).toMatchObject({ workspaceId: 'ws-b', tabId: 'tab-h4', tabIdentity: 'hook' });
+    expect(getAuthSessionStore().recentEvents().find((e) => e.kind === 'workspace-token-rotated')!.detail)
+      .toBe('workspace=ws-a had-token=yes hook-tab-tokens=1');
   });
 
   it('records who rotated which workspace and when, with no token in the row or the log', async () => {
@@ -127,7 +149,7 @@ describe('POST /api/workspace/{id}/token/rotate', () => {
     const row = store.recentEvents().find((e) => e.kind === 'workspace-token-rotated')!;
     const [session] = store.listActive();
     expect(row).toMatchObject({
-      sessionId: session.sessionId, remoteAddr: LAPTOP.remoteAddr, userAgent: LAPTOP_UA, detail: 'workspace=ws-a had-token=yes',
+      sessionId: session.sessionId, remoteAddr: LAPTOP.remoteAddr, userAgent: LAPTOP_UA, detail: 'workspace=ws-a had-token=yes hook-tab-tokens=0',
     });
     expect(row.at).toBeGreaterThanOrEqual(before);
     expect(JSON.stringify(row)).not.toContain(old);
@@ -137,11 +159,13 @@ describe('POST /api/workspace/{id}/token/rotate', () => {
     expect((await call('ws-zz', await owner())).status).toBe(404);
     expect((await call('ws-b', await owner())).body).toMatchObject({ ok: true, revoked: true });
     expect((await call('ws-b', await owner())).body).toMatchObject({ ok: true, revoked: false });
-    expect(getAuthSessionStore().recentEvents()[0].detail).toBe('workspace=ws-b had-token=no');
+    expect(getAuthSessionStore().recentEvents()[0].detail).toBe('workspace=ws-b had-token=no hook-tab-tokens=0');
   });
 
-  it('keeps the token when the file cannot be written, and says so', async () => {
+  it('keeps the token and the hook-time tab tokens when a file cannot be written, and says so', async () => {
     const old = getWorkspaceToken('ws-a');
+    const hook = await mintHookTabToken({ workspaceId: 'ws-a', tabId: 'tab-h5' }, 'pt-ws-a-pane-1-tab-h5');
+    if (!hook.ok) throw new Error('hook token was not minted');
     const dir = path.dirname(TOKENS_FILE());
     fs.chmodSync(dir, 0o500);
     try {
@@ -151,6 +175,55 @@ describe('POST /api/workspace/{id}/token/rotate', () => {
       fs.chmodSync(dir, 0o700);
     }
     expect(scopeOf(old)).toEqual({ type: 'workspace', workspaceId: 'ws-a' });
+    expect(scopeOf(hook.token)).toMatchObject({ workspaceId: 'ws-a', tabId: 'tab-h5', tabIdentity: 'hook' });
     expect(getAuthSessionStore().recentEvents().some((e) => e.kind === 'workspace-token-rotated')).toBe(false);
+  });
+
+  it('keeps the token when only the workspace token file cannot be written', async () => {
+    const old = getWorkspaceToken('ws-a');
+    const tmp = `${TOKENS_FILE()}.tmp`;
+    fs.mkdirSync(tmp);
+    try {
+      expect(await call('ws-a', await owner())).toMatchObject({ status: 500, body: { code: 'storage-unavailable' } });
+    } finally {
+      fs.rmdirSync(tmp);
+    }
+    expect(scopeOf(old)).toEqual({ type: 'workspace', workspaceId: 'ws-a' });
+    expect(JSON.parse(fs.readFileSync(TOKENS_FILE(), 'utf8'))['ws-a']).toBe(old);
+  });
+
+  it('writes the token file durably: the data, then the rename, then the directory reach the disk', async () => {
+    getWorkspaceToken('ws-a');
+    const dir = path.dirname(TOKENS_FILE());
+    const steps: string[] = [];
+    const fds = new Map<number, string>();
+    const original = { open: fs.openSync, write: fs.writeSync, fsync: fs.fsyncSync, rename: fs.renameSync };
+    const spies = [
+      vi.spyOn(fs, 'openSync').mockImplementation(((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+        const fd = original.open(file, flags, mode);
+        if (String(file) === dir) fds.set(fd, 'dir');
+        else if (String(file) === `${TOKENS_FILE()}.tmp`) fds.set(fd, 'file');
+        if (fds.has(fd)) steps.push(`open-${fds.get(fd)}`);
+        return fd;
+      }) as typeof fs.openSync),
+      vi.spyOn(fs, 'writeSync').mockImplementation(((fd: number, ...rest: unknown[]) => {
+        if (fds.has(fd)) steps.push(`write-${fds.get(fd)}`);
+        return (original.write as (...a: unknown[]) => number)(fd, ...rest);
+      }) as typeof fs.writeSync),
+      vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+        if (fds.has(fd)) steps.push(`fsync-${fds.get(fd)}`);
+        original.fsync(fd);
+      }),
+      vi.spyOn(fs, 'renameSync').mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === TOKENS_FILE()) steps.push('rename');
+        original.rename(from, to);
+      }),
+    ];
+    try {
+      expect((await call('ws-a', await owner())).status).toBe(200);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(steps).toEqual(['open-file', 'write-file', 'fsync-file', 'rename', 'open-dir', 'fsync-dir']);
   });
 });
