@@ -1,4 +1,4 @@
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
 import os from 'os';
@@ -6,6 +6,7 @@ import path from 'path';
 import { nanoid } from 'nanoid';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { buildRemoteShellLaunchCommand, buildShellLaunchCommand } from '@/lib/shell-env';
+import { splitPaneEnv, writeLocalTabEnvFile } from '@/lib/local-tab-env';
 import { ensureWorkspaceGrokHome } from '@/lib/grok-home';
 import { writeGrokHookFile } from '@/lib/providers/grok/hook-config';
 import { GROK_HOOK_SCRIPT_PATH } from '@/lib/providers/grok/paths';
@@ -334,6 +335,10 @@ const createRemoteSession = async (
   log.debug(`remote tmux session created: ${name} on ${host} (cols: ${cols}, rows: ${rows})`);
 };
 
+/** True when the local tmux server has this session; false when it has not or does not answer. */
+const localSessionExists = async (name: string): Promise<boolean> =>
+  execFile('tmux', ['-L', TMUX_SOCKET, 'has-session', '-t', `=${name}`], { timeout: CMD_TIMEOUT }).then(() => true, () => false);
+
 export const createSession = async (
   name: string,
   cols: number,
@@ -350,24 +355,36 @@ export const createSession = async (
   if (host) return createRemoteSession(host, name, cols, rows, cwd, identity, opts?.trustCwd, !!opts?.revival);
   // tmux 서버 global env cache를 우회하기 위해 `env -i $SHELL -l`을 명령으로 직접 넘긴다.
   // execFile의 env 옵션은 tmux 서버가 이미 떠있는 경우 무시되므로 의존하지 않는다.
-  const shellCmd = buildShellLaunchCommand(await workspaceEnv(name, identity, cwd));
-  await execFile(
-    'tmux',
-    [
-      '-u',
-      '-L', TMUX_SOCKET,
-      '-f', TMUX_CONFIG_PATH,
-      'new-session', '-d',
-      '-s', name,
-      '-x', String(cols),
-      '-y', String(rows),
-      shellCmd,
-    ],
-    {
-      timeout: CMD_TIMEOUT,
-      cwd: cwd || PRISTINE_ENV.HOME || '/',
-    },
-  );
+  // The pane's credentials go through a one-time file, never the command line (S2 hardening).
+  const { argv, secret } = splitPaneEnv(await workspaceEnv(name, identity, cwd));
+  const envFile = Object.keys(secret).length > 0 ? await writeLocalTabEnvFile(name, secret) : undefined;
+  const shellCmd = buildShellLaunchCommand(argv, envFile);
+  try {
+    await execFile(
+      'tmux',
+      [
+        '-u',
+        '-L', TMUX_SOCKET,
+        '-f', TMUX_CONFIG_PATH,
+        'new-session', '-d',
+        '-s', name,
+        '-x', String(cols),
+        '-y', String(rows),
+        shellCmd,
+      ],
+      {
+        timeout: CMD_TIMEOUT,
+        cwd: cwd || PRISTINE_ENV.HOME || '/',
+      },
+    );
+  } catch (err) {
+    // The call can fail after the pane started (a timeout, a lost answer): then the pane's loader reads and removes
+    // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5). A name that already existed
+    // (tmux: "duplicate session") started no pane of this call, so its file goes too (S2 r2).
+    const duplicate = /duplicate session/.test(String((err as { stderr?: unknown }).stderr ?? (err as Error).message ?? ''));
+    if (envFile && (duplicate || !(await localSessionExists(name)))) await fs.rm(envFile, { force: true }).catch(() => {});
+    throw err;
+  }
   await applyConfig();
   log.debug(`tmux session created: ${name} (cols: ${cols}, rows: ${rows})`);
 };

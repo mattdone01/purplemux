@@ -11,6 +11,7 @@ import { MissionControlError } from '@/lib/mission-control-errors';
 import { MissionControlStore } from '@/lib/mission-control-store';
 import { parseMissionEvents } from '@/lib/mission-control-validation';
 import type { TMissionProducerEvent } from '@/types/mission-control';
+import { setAuthCredentials, authSessionSecret } from '@/lib/auth-secret-holder';
 
 // ADR-0031 §8: the system actor is server-only. A session subject that claims it is
 // refused on the human answer route, and no producer event can carry it or take the
@@ -48,7 +49,7 @@ const seed = (store: MissionControlStore): void => {
 const post = async (sub: string, body: Record<string, unknown>) => {
   const { default: handler } = await import('@/pages/api/mission-control/items/[itemId]/answers');
   const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h')
-    .sign(new TextEncoder().encode(process.env.NEXTAUTH_SECRET));
+    .sign(new TextEncoder().encode(authSessionSecret() ?? ''));
   const cookie = `session-token=${token}`;
   const state = { status: 0, body: undefined as unknown };
   const res = {
@@ -69,7 +70,7 @@ const post = async (sub: string, body: Record<string, unknown>) => {
 const answer = (submissionId: string) => ({ submissionId, expectedRevision: 1, optionIds: ['raise'], text: '', actionCompleted: false });
 
 beforeEach(() => {
-  process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
+  setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'mission-control-test-secret-at-least-32-bytes' });
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'purplemux-auto-answer-route-'));
   holder.store = new MissionControlStore(path.join(directory, 'mission.sqlite'));
   seed(holder.store);

@@ -9,6 +9,7 @@ import {
   sessionPresence,
 } from './tmux';
 import { buildShellEnv } from '@/lib/shell-env';
+import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { withRecordedTerminalInput } from '@/lib/terminal-input';
 import { encodeStdout, encodeInputError, TAB_RESTARTING_CODE, TAB_RESTARTING_REASON } from '@/lib/terminal-protocol';
@@ -95,7 +96,7 @@ const attachToSession = (sessionName: string, cols: number, rows: number, host: 
     cols,
     rows,
     cwd: PRISTINE_ENV.HOME || '/',
-    env: terminalAttachEnv(),
+    env: childEnv(terminalAttachEnv()),
   });
 };
 

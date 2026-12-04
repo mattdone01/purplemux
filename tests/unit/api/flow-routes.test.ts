@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // Both flow routes against the real store, the real workspace token checks and a signed session.
 
@@ -70,7 +71,7 @@ describe('flow routes', () => {
     delete (globalThis as Record<string, unknown>).__ptFlowLocks;
     delete (globalThis as Record<string, unknown>).__ptFlowThresholdsLogged;
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-flow-routes-'));
-    process.env.NEXTAUTH_SECRET = 'flow-route-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'flow-route-test-secret-at-least-32-bytes' });
     await writeFixture(mockHome.value, [
       { id: 'ws-a', name: 'alpha', tabs: [{ id: 'tab-a1', name: 'orchestrator a' }], orchestratorTabId: 'tab-a1' },
       { id: 'ws-b', name: 'beta', tabs: [{ id: 'tab-b1', name: 'orchestrator b' }], orchestratorTabId: 'tab-b1' },

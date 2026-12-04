@@ -8,6 +8,7 @@ import {
 } from '@/lib/role-grant';
 import { roleShowLine } from '@/lib/role-holders';
 import { SESSION_SUBJECT } from '@/lib/session-subject';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // mc-receipts R7, the pure part: the allow-list, the value check, the item id, the question and the owner's sentences.
 
@@ -66,7 +67,7 @@ describe('the item', () => {
 
 describe('the actor', () => {
   it('only the login session subject is the owner\'s own session, and a signed session carries it', async () => {
-    process.env.NEXTAUTH_SECRET = 'invented-test-secret-0123456789abcdef';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'invented-test-secret-0123456789abcdef' });
     expect((await verifySessionToken(await signSessionToken()))?.sub).toBe(SESSION_SUBJECT);
     expect(isHumanSessionActor(SESSION_SUBJECT)).toBe(true);
     for (const actor of ['system:auto-answer', 'admin', 'agent:ws-a/tab-a', 'human:owner', 'User', '']) expect(isHumanSessionActor(actor)).toBe(false);

@@ -2,16 +2,15 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { needsSetup, updateConfig, generateSecret, hashPassword } from '@/lib/config-store';
 import { updateAccessFromConfig } from '@/lib/access-filter';
 import { verifyRequestSession } from '@/lib/auth';
+import { isAuthInitMode, setAuthCredentials } from '@/lib/auth-secret-holder';
 
 let setupLock: Promise<void> = Promise.resolve();
-
-const isInitMode = () => !!process.env.INIT_PASSWORD;
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method === 'GET') {
     const setup = await needsSetup();
     const requiresAuth =
-      setup && isInitMode() && !(await verifyRequestSession(req.headers.cookie));
+      setup && isAuthInitMode() && !(await verifyRequestSession(req.headers.cookie));
     const hostEnvLocked = typeof process.env.HOST === 'string' && process.env.HOST.trim().length > 0;
     return res.status(200).json({ needsSetup: setup, requiresAuth, hostEnvLocked });
   }
@@ -39,7 +38,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
         return res.status(400).json({ error: 'Setup already completed.' });
       }
 
-      if (isInitMode() && !(await verifyRequestSession(req.headers.cookie))) {
+      if (isAuthInitMode() && !(await verifyRequestSession(req.headers.cookie))) {
         return res.status(401).json({ error: 'Authentication required.' });
       }
 
@@ -60,9 +59,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
         updateAccessFromConfig(resolvedNetworkAccess);
       }
 
-      process.env.AUTH_PASSWORD = hashedPassword;
-      process.env.NEXTAUTH_SECRET = authSecret;
-      delete process.env.INIT_PASSWORD;
+      setAuthCredentials({ passwordHash: hashedPassword, secret: authSecret });
 
       return res.status(200).json({ ok: true });
     } finally {

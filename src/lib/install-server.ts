@@ -5,6 +5,7 @@ import os from 'os';
 import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
 import { buildShellEnv } from '@/lib/shell-env';
+import { childEnv } from '@/lib/child-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
 import { createLogger } from '@/lib/logger';
@@ -97,10 +98,10 @@ export const handleInstallConnection = async (ws: WebSocket, request: IncomingMe
       cols,
       rows,
       cwd: PRISTINE_ENV.HOME || '/',
-      env: {
+      env: childEnv({
         ...buildShellEnv(),
         SHELL: shell,
-      },
+      }),
     });
   } catch (err) {
     log.error(`pty spawn failed: ${err instanceof Error ? err.message : err}`);

@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IMissionPulseListResponse, IPulse } from '@/types/pulse';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // The pulse routes (ADR-0034 §9) against the real ledger and Mission Control stores, token checks and a signed session.
 
@@ -54,7 +55,7 @@ describe('pulse routes', () => {
     vi.resetModules();
     resetRouteGlobals();
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-pulse-routes-'));
-    process.env.NEXTAUTH_SECRET = 'pulse-route-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'pulse-route-test-secret-at-least-32-bytes' });
     (await import('@/lib/ledger-store')).resetLedgerStoreForTests();
     (await import('@/lib/constraint-tick')).resetConstraintFinderForTests();
     (await import('@/lib/pulse-service')).resetPulseForTests();

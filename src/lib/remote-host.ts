@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import os from 'os';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
 import { readServerPort } from '@/lib/server-port';

@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { verifyPassword } from '@/lib/config-store';
 import { signSessionToken, buildCookieHeader, isSecureRequest } from '@/lib/auth';
+import { authPasswordHash } from '@/lib/auth-secret-holder';
 
 const MAX_FAILURES = 16;
 const WINDOW_MS = 15 * 60 * 1000;
@@ -35,7 +36,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
 
   const { password } = req.body ?? {};
-  const storedHash = process.env.AUTH_PASSWORD;
+  const storedHash = authPasswordHash();
 
   if (!password || !storedHash || !(await verifyPassword(password, storedHash))) {
     recordFailure();

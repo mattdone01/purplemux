@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IBoard, IMissionBoardListResponse } from '@/types/constraint';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // The board routes (ADR-0034) against the real ledger store, the real token checks and a signed session.
 
@@ -60,7 +61,7 @@ describe('board routes', () => {
     vi.resetModules();
     resetRouteGlobals();
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-board-routes-'));
-    process.env.NEXTAUTH_SECRET = 'board-route-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'board-route-test-secret-at-least-32-bytes' });
     (await import('@/lib/ledger-store')).resetLedgerStoreForTests();
     (await import('@/lib/constraint-tick')).resetConstraintFinderForTests();
     delete (globalThis as Record<string, unknown>).__ptMissionControlStore;

@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { clientSafeConfig, getConfig, updateConfig, hashPassword, generateSecret } from '@/lib/config-store';
 import type { IConfigData } from '@/lib/config-store';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 import type { TNetworkAccess } from '@/lib/network-access';
 import { isBoundToLocalhostOnly, updateAccessFromConfig } from '@/lib/access-filter';
 import { isValidEditorPreset } from '@/lib/editor-url';
@@ -91,8 +92,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
       await updateConfig(updates as Partial<Omit<IConfigData, 'updatedAt'>>);
 
-      process.env.AUTH_PASSWORD = hashed;
-      process.env.NEXTAUTH_SECRET = secret;
+      setAuthCredentials({ passwordHash: hashed, secret });
     } else {
       delete updates.authPassword;
       await updateConfig(updates as Partial<Omit<IConfigData, 'updatedAt'>>);
