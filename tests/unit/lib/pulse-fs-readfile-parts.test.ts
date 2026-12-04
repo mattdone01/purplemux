@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import type { IAgentTail } from '@/lib/agent-side/types';
 import { PULSE_TEXT_MAX_BYTES, configurePulseFsForTests, pulseFs, resetPulseFsForTests } from '@/lib/pulse-fs';
 
 // Review probes on pulseFs.readFile: the parts of a whole read after the first.
@@ -16,6 +17,13 @@ const sideWith = (after: (n: number, opts: { offset: unknown; maxBytes: number }
     after(n, opts);
     return result;
   } } as typeof files });
+};
+
+/** The local side, with each tail's result changed by `change` (n counts the tails). */
+const tailsChanged = (change: (n: number, result: IAgentTail) => IAgentTail): void => {
+  const files = LOCAL_AGENT_SIDE.files;
+  let n = 0;
+  setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...files, tail: async (file, request) => change(n += 1, await files.tail(file, request)) } });
 };
 
 afterEach(() => { resetPulseFsForTests(); setAgentSide(null); });
@@ -60,4 +68,22 @@ describe('review: readFile parts', () => {
     });
     expect(await pulseFs.readFile(file).catch((e: Error) => e)).toMatchObject({ name: 'PulseReadError', code: 'changed-while-read' });
   });
+
+  it('a later part that states another size, with the same mtime, is not read as one version', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-rf-'));
+    const file = path.join(dir, 'landings.log');
+    fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 0x61));
+    configurePulseFsForTests({ mounts: [] });
+    tailsChanged((n, result) => (n === 2 ? { ...result, size: result.size + 1 } : result));
+    expect(await pulseFs.readFile(file).catch((e: Error) => e)).toMatchObject({ name: 'PulseReadError', code: 'changed-while-read' });
+  });
+
+  it('a later part with no bytes fails at once: the read never loops on it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-rf-'));
+    const file = path.join(dir, 'landings.log');
+    fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 0x61));
+    configurePulseFsForTests({ mounts: [] });
+    tailsChanged((n, result) => (n === 2 ? { ...result, data: Buffer.alloc(0), end: result.offset } : result));
+    expect(await pulseFs.readFile(file).catch((e: Error) => e)).toMatchObject({ name: 'PulseReadError', code: 'changed-while-read' });
+  }, 5_000);
 });

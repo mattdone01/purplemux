@@ -247,6 +247,22 @@ describe('a call the agent side still holds (#204 r1 (1), (5), (6))', () => {
     expect(warnings).toEqual(['the mount table could not be read (EACCES): no sshfs mount breaker until it is']);
   });
 
+  it('the mount table failure is logged once per run of failures: again only after a read that worked', () => {
+    warnings.length = 0;
+    let now = 0;
+    let text: string | null = null;
+    configurePulseFsForTests({ now: () => now, readMounts: () => { if (text === null) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return text; } });
+    const step = () => { mountOf(local); now += PULSE_FS_MOUNTS_TTL_MS; };
+    step();
+    step();
+    expect(warnings).toHaveLength(1);
+    text = '';
+    step();
+    text = null;
+    step();
+    expect(warnings).toHaveLength(2);
+  });
+
   it('a read after a link runs in the lane of the real file: a local link into the mount uses the mount\'s slots', async () => {
     configurePulseFsForTests({ mounts: [mount], callTimeoutMs: CALL_TIMEOUT_MS });
     const real = path.join(mount, 'real.log');

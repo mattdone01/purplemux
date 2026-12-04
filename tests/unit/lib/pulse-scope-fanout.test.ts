@@ -24,4 +24,24 @@ describe('review: scope inputs under the board fan-out', () => {
     console.log('epicInfo calls', epicInfoCalls, 'hasV2 calls', hasV2Calls);
     expect(epicInfoCalls).toBe(1);
   });
+
+  it('a scope read that failed is kept by no one: the next ask reads again (#204 r1 (3))', async () => {
+    (globalThis as unknown as { __ptPulseScopeInputs?: { value: unknown } }).__ptPulseScopeInputs = { value: null };
+    let reads = 0;
+    const deps: IPulseDeps = {
+      workspaces: async () => { reads += 1; if (reads === 1) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return [{ id: 'ws0', name: 'ws0', directories: [] }]; },
+      epicLeases: async () => [],
+      epicInfo: async () => { throw new Error('unused'); },
+      hasV2: async () => false,
+      ledger: async () => { throw new Error('x'); },
+      openItems: async () => [],
+      answerTimes: async () => [],
+      agentTabs: async () => [],
+      finder: async () => { throw new Error('x'); },
+    };
+    const now = Date.now();
+    await computePulse('ws0', now, deps, { shareScope: true });
+    await computePulse('ws0', now, deps, { shareScope: true });
+    expect(reads).toBe(2);
+  });
 });
