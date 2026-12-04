@@ -482,6 +482,22 @@ describe('per-kind paste-time preflight (story 12, consult ruling A′)', () => 
     expect(stateAtSettle).toBe('delivered');
   });
 
+  it('types the line the preflight rendered again at paste time in place of the queued one (R2c)', async () => {
+    const { dispatcher, deliver, add, item } = withMission();
+    const now = '[purplemux mission invented-id] the count read at paste time';
+    const unregister = registerInboxPreflight('mission', async () => ({ ok: true, line: now }));
+    try {
+      add('m1');
+      expect(item('i-m1').line).not.toBe(now);
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][1]).toBe(now);
+    expect(item('i-m1').state).toBe('delivered');
+  });
+
   it('drops only the refused item, with the owner\'s reason, and delivers the next one', async () => {
     const { dispatcher, deliver, add, item } = withMission();
     const unregister = registerInboxPreflight('mission', async (candidate) =>
