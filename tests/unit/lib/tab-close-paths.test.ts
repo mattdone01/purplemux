@@ -19,6 +19,15 @@ const tmux = vi.hoisted(() => ({
   observeSessionStrict: vi.fn(async (_name: string) => ({ state: 'absent' as const })),
 }));
 
+/**
+ * The host's boot, fixed two days ago: the tab times below are an hour old, and a CI runner that booted minutes ago
+ * would read them as before this boot (#223 r3 (1)).
+ */
+const HOST_BOOT_MS = vi.hoisted(() => Date.now() - 2 * 24 * 3_600_000);
+vi.mock('@/lib/lock', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/lock')>()),
+  hostBootMs: () => HOST_BOOT_MS,
+}));
 vi.mock('@/lib/logger', () => {
   const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };
