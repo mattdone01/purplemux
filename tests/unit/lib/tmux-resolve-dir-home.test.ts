@@ -52,6 +52,8 @@ describe('resolveExistingDir: the fallback home', () => {
       throw new Error('PMUX_AGENT_USER=agent names no user with a home on this host');
     };
     await expect(resolveExistingDir()).rejects.toThrow('names no user');
+    // The home is read only when it is needed: an existing cwd still resolves.
+    expect(await resolveExistingDir('/work/gone')).toBe('/work');
   });
 
   it('in single-user mode the fallback is the server\'s HOME, as before', async () => {
