@@ -12,8 +12,8 @@ The fleet key \`auth.token-file.mode\` (off | warn | block; unset = warn) gates 
 marked \`x-pmux-token-source: file\`, and the host token on the status routes, is let through and logged
 (warn, counted per route, one line a minute), refused (the route's 401 or 403) with header \`X-Pmux-Refusal\` naming the route
 (block), or let through unlogged (off). A refused token gets the same header with the measured reason;
-the CLI prints it as "refusal: ...". Before block: a tab launched before token scoping holds no
-\`PMUX_TAB_TOKEN\`, so its hooks are refused with 403 until it relaunches, and the hook spool does not
+the CLI prints it as "refusal: ...". Before block: the hooks of a tab without \`PMUX_TAB_TOKEN\` are
+refused with 403 until it relaunches, and the hook spool does not
 replay a refused event. Block does not stop a caller that sends the admin token without the file mark
 (a script that reads the host token file itself); moving it to a service token does.
 
@@ -1633,7 +1633,7 @@ Keys in use:
   auth.token-file.mode
                off, warn or block; unset (or unreadable) is warn. The gate on a token read from a file
                (token scoping): see the top of this guide. Read at most every 10 s. Admin-only.
-               At block, a tab launched before token scoping gets 403 on its hooks until it relaunches
+               At block, a tab without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches
                (not replayed from the spool), and an unmarked admin-token request still passes.
   deploy.deployer
                <workspaceId>/<tabId>, the deployer role: with its own launch-bound tab token that tab takes

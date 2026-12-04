@@ -36,7 +36,7 @@ let FLAG_TOKEN = null;
  * Behind them, until every caller outside a tab holds a service token, the old path reads a token file on disk: the
  * `-w` workspace's token, else the host token. A request that presents one says so (`X-Pmux-Token-Source: file`),
  * and the server's `auth.token-file.mode` logs it (warn), refuses it (block) or lets it pass (off). At block, a tab
- * launched before token scoping gets 403 on its hooks until it relaunches; a request with no file mark still passes.
+ * without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches; a request with no file mark still passes.
  * Without any of these the command exits 3 `no-token`.
  */
 const workspaceTokenFor = (workspaceId) => {
@@ -5119,7 +5119,7 @@ Environment:
   Token order: PMUX_TAB_TOKEN > --token-file FILE (a service token; anywhere on the line, except a ledger command's own flag) > PMUX_TOKEN. Behind them,
   until every caller outside a tab holds a service token, a token file on disk (the -w workspace's, else the host's);
   the request says so, and the server's auth.token-file.mode logs it (warn, the default), refuses it (block) or
-  passes it (off). At block, a tab launched before token scoping gets 403 on its hooks until it relaunches, and a
+  passes it (off). At block, a tab without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches, and a
   request with no file mark still passes. With no token at all: exit 3 no-token, nothing sent.
 `);
 };

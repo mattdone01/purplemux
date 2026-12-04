@@ -9,10 +9,10 @@ import { createLogger } from '@/lib/logger';
  * host token file presents that token to a status route. `warn` lets each such use through and logs it, counted per
  * route; `block` refuses it; `off` lets it through unlogged. Unset, invalid or unreadable reads as warn.
  *
- * Before block: a tab launched before token scoping holds no PMUX_TAB_TOKEN, so at block its hooks are refused with
- * 403 until it relaunches, and the spool does not replay a refused event (`hook-spool.ts`). Block does not stop a
- * caller that sends the admin token without the file mark (a script that reads the host token file itself): moving
- * each such caller to a service token, and service-user mode taking the file out of an agent's reach, stop those.
+ * Before block: at block, the hooks of a tab without PMUX_TAB_TOKEN are refused with 403 until it relaunches, and the
+ * spool does not replay a refused event (`hook-spool.ts`). Block does not stop a caller that sends the admin token
+ * without the file mark (a script that reads the host token file itself): moving each such caller to a service token,
+ * and service-user mode, which keeps the file on the server side, stop those.
  *
  * `deploy.deployer` (`<workspaceId>/<tabId>`): the tab that deploys this server. Its launch-bound tab token holds the
  * `deploy:purplemux` lease, announces and withdraws a deploy, and lists every workspace's tabs. Unset: nobody.
