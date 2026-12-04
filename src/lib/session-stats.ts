@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { existsSync } from 'fs';
 import { createLogger } from '@/lib/logger';
-import { listClaudeProjectsDirs } from '@/lib/workspace-home';
+import { collectJsonlFiles } from '@/lib/stats/stats-cache';
 import type { ISessionStats } from '@/types/timeline';
 import { segment } from '@/lib/confine';
 import { serverHome } from '@/lib/homes';
@@ -75,26 +75,16 @@ const listStatsSessionIds = async (): Promise<string[]> => {
   }
 };
 
+/**
+ * Every transcript's session id, listed by the agent side as the stats cache lists them (S5b2-2d). A listing or a stat
+ * the side cannot make rejects, and the cleanup then removes nothing: a failed listing never reads as "no transcripts",
+ * which would remove every session's stats.
+ */
 const listJsonlSessionIds = async (): Promise<Set<string>> => {
   const ids = new Set<string>();
-  try {
-    for (const projectsRoot of await listClaudeProjectsDirs()) {
-      const projectDirs = await fs.readdir(projectsRoot).catch(() => [] as string[]);
-      for (const dir of projectDirs) {
-        const projectPath = path.join(projectsRoot, dir);
-        const stat = await fs.stat(projectPath).catch(() => null);
-        if (!stat?.isDirectory()) continue;
-
-        const files = await fs.readdir(projectPath).catch(() => []);
-        for (const file of files) {
-          if (!file.endsWith('.jsonl')) continue;
-          const id = file.slice(0, -6);
-          if (isValidSessionId(id)) ids.add(id);
-        }
-      }
-    }
-  } catch {
-    // projects dir missing
+  for (const file of await collectJsonlFiles()) {
+    const id = extractSessionIdFromJsonlPath(file);
+    if (id) ids.add(id);
   }
   return ids;
 };

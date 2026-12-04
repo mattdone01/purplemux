@@ -1,6 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
-import { listGrokHomes, workspaceIdForGrokHome } from '@/lib/grok-home';
+import { listGrokHomes, listGrokHomesOrFail, workspaceIdForGrokHome } from '@/lib/grok-home';
+import { createLogger } from '@/lib/logger';
+import { agentDirEntries, agentFileSource, agentStat } from '@/lib/path-validation';
+import { isAbsentRead, transcriptText } from '@/lib/transcript-source';
 import {
   GROK_ACTIVE_SESSIONS_FILENAME,
   GROK_CWD_MARKER_FILENAME,
@@ -43,9 +45,26 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const asString = (value: unknown): string | null =>
   typeof value === 'string' && value ? value : null;
 
-const readJson = async (file: string): Promise<unknown> => {
+/**
+ * A file's text, read through the agent side (S5b2-2c); null when the file is absent. Any other failure rejects: an
+ * unreadable file is never read as an absent one.
+ */
+const readText = async (file: string): Promise<string | null> => {
+  const source = agentFileSource(file);
   try {
-    return JSON.parse(await fs.readFile(file, 'utf-8'));
+    return await transcriptText(source);
+  } catch (error) {
+    if (isAbsentRead(source, error)) return null;
+    throw error;
+  }
+};
+
+/** A JSON file's value; null when it is absent or malformed. An unreadable file rejects. */
+const readJson = async (file: string): Promise<unknown> => {
+  const text = await readText(file);
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
   } catch {
     return null;
   }
@@ -53,7 +72,8 @@ const readJson = async (file: string): Promise<unknown> => {
 
 /**
  * `summary.json` is the session's index entry (`17-sessions.md`, "Session
- * Metadata"): `info.id`, `info.cwd`, timestamps, counts and the model.
+ * Metadata"): `info.id`, `info.cwd`, timestamps, counts and the model. Null when
+ * it is absent or malformed; an unreadable summary rejects.
  */
 export const readGrokSummary = async (sessionDir: string): Promise<IGrokSessionSummary | null> => {
   const parsed = await readJson(path.join(sessionDir, GROK_SUMMARY_FILENAME));
@@ -107,7 +127,13 @@ export const readGrokSignals = async (sessionDir: string): Promise<IGrokSignals 
  * encoding cannot silently unbind a tab from its transcript.
  */
 export const readGrokGroupCwd = async (groupDir: string): Promise<string | null> => {
-  const marker = await fs.readFile(path.join(groupDir, GROK_CWD_MARKER_FILENAME), 'utf-8').catch(() => null);
+  let marker: string | null;
+  try {
+    marker = await readText(path.join(groupDir, GROK_CWD_MARKER_FILENAME));
+  } catch {
+    // An unreadable marker leaves the cwd unknown: the group name may be a slug, never a cwd to trust.
+    return null;
+  }
   if (marker?.trim()) return marker.trim();
   try {
     return decodeURIComponent(path.basename(groupDir));
@@ -116,14 +142,9 @@ export const readGrokGroupCwd = async (groupDir: string): Promise<string | null>
   }
 };
 
-const listDirs = async (dir: string): Promise<string[]> => {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-};
+/** The folders in `dir`, listed by the agent side: none when `dir` is absent; any other failure rejects. */
+const listDirs = async (dir: string): Promise<string[]> =>
+  (await agentDirEntries(dir)).filter((entry) => entry.kind === 'dir').map((entry) => entry.name);
 
 const toRef = async (
   home: string,
@@ -133,15 +154,14 @@ const toRef = async (
 ): Promise<IGrokSessionRef | null> => {
   const sessionDir = path.join(groupDir, sessionId);
   const jsonlPath = path.join(sessionDir, GROK_UPDATES_FILENAME);
-  let lastActivityMs: number;
-  try {
-    lastActivityMs = (await fs.stat(jsonlPath)).mtimeMs;
-  } catch {
-    return null;
-  }
+  // A session with no transcript yet is not listed; a stat the agent side cannot make rejects.
+  const stat = await agentStat(jsonlPath);
+  if (stat === null) return null;
+  const lastActivityMs = stat.mtimeMs;
   // The group name is the cheap answer; `summary.json` is the authoritative one
-  // and is only read when the group could not name its own directory.
-  const cwd = groupCwd ?? (await readGrokSummary(sessionDir))?.cwd ?? null;
+  // and is only read when the group could not name its own directory. An
+  // unreadable summary leaves the cwd unknown.
+  const cwd = groupCwd ?? (await readGrokSummary(sessionDir).catch(() => null))?.cwd ?? null;
   return {
     sessionId,
     home,
@@ -171,15 +191,30 @@ export const listGrokSessionsInHome = async (home: string): Promise<IGrokSession
 
 /** Every session across the unscoped home and every workspace home, newest first. */
 export const listAllGrokSessions = async (): Promise<IGrokSessionRef[]> => {
-  const homes = await listGrokHomes();
+  const homes = await listGrokHomesOrFail();
   const perHome = await Promise.all(homes.map(listGrokSessionsInHome));
   return perHome.flat().sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+};
+
+const log = createLogger('grok-session-store');
+
+/**
+ * The sessions of one home for a lookup by id, cwd or pid (S5b2-2c): a home the agent side cannot list is logged and
+ * gives no match, as a failed listing did before. Only the full listing (`listAllGrokSessions`) rejects.
+ */
+const sessionsForLookup = async (home: string): Promise<IGrokSessionRef[]> => {
+  try {
+    return await listGrokSessionsInHome(home);
+  } catch (err) {
+    log.warn({ err, home }, 'grok sessions unreadable: no match in this home');
+    return [];
+  }
 };
 
 export const findGrokSessionById = async (sessionId: string): Promise<IGrokSessionRef | null> => {
   if (!isValidGrokSessionId(sessionId)) return null;
   for (const home of await listGrokHomes()) {
-    const found = (await listGrokSessionsInHome(home)).find((ref) => ref.sessionId === sessionId);
+    const found = (await sessionsForLookup(home)).find((ref) => ref.sessionId === sessionId);
     if (found) return found;
   }
   return null;
@@ -193,7 +228,7 @@ export const findLatestGrokSessionForCwd = async (
   const homes = home ? [home] : await listGrokHomes();
   const resolved = path.resolve(cwd);
   for (const candidate of homes) {
-    const match = (await listGrokSessionsInHome(candidate))
+    const match = (await sessionsForLookup(candidate))
       .find((ref) => ref.cwd !== null && path.resolve(ref.cwd) === resolved);
     if (match) return match;
   }
@@ -237,9 +272,13 @@ export const findGrokSessionByPid = async (
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const homes = home ? [home] : await listGrokHomes();
   for (const candidate of homes) {
-    const entry = (await readActiveSessions(candidate)).find((row) => row.pid === pid);
+    const active = await readActiveSessions(candidate).catch((err: unknown) => {
+      log.warn({ err, home: candidate }, 'grok active sessions unreadable: no match in this home');
+      return [];
+    });
+    const entry = active.find((row) => row.pid === pid);
     if (!entry) continue;
-    const ref = (await listGrokSessionsInHome(candidate)).find((row) => row.sessionId === entry.sessionId) ?? null;
+    const ref = (await sessionsForLookup(candidate)).find((row) => row.sessionId === entry.sessionId) ?? null;
     return { sessionId: entry.sessionId, ref };
   }
   return null;

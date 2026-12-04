@@ -1,4 +1,4 @@
-import { withOrchestrationMappingsRead } from '@/lib/orchestration-mapping-lock';
+import { withOrchestrationMappingRead, withOrchestrationMappingsRead } from '@/lib/orchestration-mapping-lock';
 import { readLayoutFile, resolveLayoutFile, collectAllTabs } from '@/lib/layout-store';
 import { sessionPresence, createSession, getPaneCurrentCommand, getSessionPanePid } from '@/lib/tmux';
 import { getWorkspaces } from '@/lib/workspace-store';
@@ -9,7 +9,9 @@ import { createLogger } from '@/lib/logger';
 import { agentSide } from '@/lib/agent-side';
 import { confirmCodexLaunch, launchAgentInTab } from '@/lib/agent-launch';
 import { withAgentDispatchThen } from '@/lib/agent-dispatch-policy';
-import { isSessionRestarting } from '@/lib/tab-lifecycle';
+import { isSessionRestarting, sessionRestartsBegun } from '@/lib/tab-lifecycle';
+import { withCodexTargetLock } from '@/lib/providers/codex/launch-lifecycle';
+import { withSendProofGate } from '@/lib/send-proof-gate';
 import { withSessionCreateGate } from '@/lib/session-create-gate';
 import { agentLaunchConfigFromOptions, agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 import type { IAgentLaunchOptions, ITab } from '@/types/terminal';
@@ -176,58 +178,110 @@ const presenceThenCreate = (target: IAutoResumeTarget) => withSessionCreateGate(
   if (isSessionRestarting(target.tmuxSession)) return 'restarting' as const;
   const presence = await sessionPresence(target.tmuxSession);
   if (presence === 'absent') {
+    // A restart that began during the read killed the session: its revive makes it, in the tab's cwd (#175 r2).
+    if (isSessionRestarting(target.tmuxSession)) return 'restarting' as const;
     log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
     await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
   }
   return presence;
 });
 
-/** Resumes `targets`; returns those whose session presence was unknown (no create, no keys) for a later pass. */
-export const executeAutoResume = async (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> =>
-  withOrchestrationMappingsRead(targets.map((target) => target.workspaceId), () => executeAutoResumeLocked(targets));
+/**
+ * The resume line of a boot or reset pass (later_resume_keys_lock), under the locks a tab restart holds from its kill to
+ * its launch, taken in the restart's order: the tab's send gate, the workspace's mapping read, then the tab's target lock
+ * (`withAgentDispatchLock`). A restart that began since the pass read the target (it may have ended in the shell wait)
+ * owns the launch: no line here. If that restart fails after its begin, it launches nothing and its caller gets the
+ * failure (a 500); the tab then waits, with no agent, for a restart that succeeds, and never gets two launches. A restart
+ * that begins while this holds the lock waits for it, then kills the session with this line: one launch. A Codex launch
+ * is confirmed after the lock, inside the gate, as the retry pass does.
+ *
+ * Only the count is checked: a restart open now began after the pass read the count, or phase 1 skipped its target.
+ */
+const sendResumeIfNoRestart = (target: IAutoResumeTarget, begunAtRead: number, resetHeld: boolean): Promise<void> => {
+  const lockedSend = () => withCodexTargetLock(target.workspaceId, target.tabId, async () => {
+    if (sessionRestartsBegun(target.tmuxSession) !== begunAtRead) {
+      log.info(`auto-resume: no resume line for ${target.tmuxSession}: a restart began since this pass read it, and it launches the agent`);
+      return null;
+    }
+    return sendResumeKeys(target, true);
+  });
+  const confirm = async (sent: IResumeSent | null) => {
+    if (!sent?.confirm) return;
+    const confirmed = await confirmCodexLaunch(target.workspaceId, target.tabId, sent.confirm);
+    if (!confirmed.ok) log.warn(`${CODEX_RESUME_FAILURE[confirmed.step]}: ${target.tmuxSession} — ${confirmed.reason}`);
+  };
+  // Under a server reset (the reset's write lease), a mapping writer may hold its workspace's write while it waits for
+  // that lease: a mapping read, or a send gate whose holder takes one, could wait on the reset itself. The target lock
+  // alone is safe there: its holders take their mapping reads before it and wait on no lease while they hold it.
+  if (resetHeld) return lockedSend().then(confirm);
+  return withSendProofGate(target.workspaceId, target.tabId, async () => {
+    await confirm(await withOrchestrationMappingRead(target.workspaceId, lockedSend));
+  });
+};
 
-const executeAutoResumeLocked = async (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> => {
+interface IPassRead {
+  ready: IAutoResumeTarget[];
+  unknown: IAutoResumeTarget[];
+  hasNewSession: boolean;
+  /** Per tab, the restarts of its session begun when this pass read it: phase 3 sends only if none began since. */
+  begunAtRead: Map<string, number>;
+}
+
+/**
+ * Resumes `targets`; returns those whose session presence was unknown (no create, no keys) for a later pass. Phase 1
+ * holds the mapping reads of every target's workspace; the wait and the sends take their own locks after them, so a send
+ * never waits for a send gate while it holds a mapping read (the order every other holder uses).
+ */
+export const executeAutoResume = (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> => runPass(targets, false);
+
+/** As executeAutoResume, under a server reset that holds the mapping guards already (tmux reset). */
+export const executeAutoResumeUnderReset = (targets: IAutoResumeTarget[]): Promise<IAutoResumeTarget[]> => runPass(targets, true);
+
+const runPass = async (targets: IAutoResumeTarget[], resetHeld: boolean): Promise<IAutoResumeTarget[]> => {
   const held = claims();
   // A tab a retry pass holds now is that pass's: this pass neither creates its session nor types into it.
   const mine = targets.filter((target) => !held.has(target.tabId));
   for (const target of mine) held.add(target.tabId);
   try {
-    // Phase 1: Sequential session creation — first createSession cold-starts tmux server, so avoid race
-    let hasNewSession = false;
-    const ready: IAutoResumeTarget[] = [];
-    const unknown: IAutoResumeTarget[] = [];
-    for (const target of mine) {
-      const presence = await presenceThenCreate(target);
-      if (presence === 'restarting') {
-        log.info(`auto-resume skipped: ${target.tmuxSession} is restarting; the restart launches its agent`);
-        unknownChain().pending.delete(target.tabId);
-        continue;
-      }
-      // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
-      // resume keys into a pane this pass cannot see (S5d r1 gate).
-      if (presence === 'unknown') {
-        log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
-        unknown.push(target);
-        continue;
-      }
-      if (presence === 'absent') hasNewSession = true;
-      ready.push(target);
-    }
-    // A target this pass settles leaves the retry chain: only one still unknown waits there.
-    for (const target of ready) unknownChain().pending.delete(target.tabId);
-
+    const read = resetHeld
+      ? await readAndCreate(mine)
+      : await withOrchestrationMappingsRead(targets.map((target) => target.workspaceId), () => readAndCreate(mine));
     // Phase 2: Wait for shell initialization if new sessions were created (once)
-    if (hasNewSession) {
+    if (read.hasNewSession) {
       await sleep(SHELL_READY_DELAY_MS);
     }
-
-    // Phase 3: Send resume commands in parallel. A restart that opened in the shell wait launches the agent itself.
-    const toSend = ready.filter((target) => !isSessionRestarting(target.tmuxSession));
-    await Promise.allSettled(toSend.map((target) => sendResumeKeys(target)));
-    return unknown;
+    // Phase 3: Send resume commands in parallel, each under the restart's locks (later_resume_keys_lock).
+    await Promise.allSettled(read.ready.map((target) => sendResumeIfNoRestart(target, read.begunAtRead.get(target.tabId) ?? 0, resetHeld)));
+    return read.unknown;
   } finally {
     for (const target of mine) held.delete(target.tabId);
   }
+};
+
+/** Phase 1: each target's presence, and its create when absent, one by one: the first create cold-starts tmux. */
+const readAndCreate = async (mine: IAutoResumeTarget[]): Promise<IPassRead> => {
+  const read: IPassRead = { ready: [], unknown: [], hasNewSession: false, begunAtRead: new Map() };
+  for (const target of mine) {
+    read.begunAtRead.set(target.tabId, sessionRestartsBegun(target.tmuxSession));
+    const presence = await presenceThenCreate(target);
+    if (presence === 'restarting') {
+      log.info(`auto-resume skipped: ${target.tmuxSession} is restarting; the restart launches its agent`);
+      unknownChain().pending.delete(target.tabId);
+      continue;
+    }
+    // An unknown presence (the agent side did not answer) is no proof the session is gone: no second session, and no
+    // resume keys into a pane this pass cannot see (S5d r1 gate).
+    if (presence === 'unknown') {
+      log.warn(`auto-resume skipped: the presence of ${target.tmuxSession} is unknown (the agent side did not answer)`);
+      read.unknown.push(target);
+      continue;
+    }
+    if (presence === 'absent') read.hasNewSession = true;
+    read.ready.push(target);
+  }
+  // A target this pass settles leaves the retry chain: only one still unknown waits there.
+  for (const target of read.ready) unknownChain().pending.delete(target.tabId);
+  return read;
 };
 
 /** A live runner that answered unknown (a timeout, a full connection) is asked again this much later. */
@@ -408,7 +462,7 @@ export const autoResumeOnStartup = async (mappingGuardsHeld = false): Promise<vo
   const targets = await findAutoResumeTargets();
   if (targets.length === 0) return;
 
-  if (mappingGuardsHeld) { retryLater(await executeAutoResumeLocked(targets)); return; }
+  if (mappingGuardsHeld) { retryLater(await executeAutoResumeUnderReset(targets)); return; }
   log.debug(`${targets.length} surface(s) auto-resume started`);
   g.__ptLocalAutoResume = executeAutoResume(targets).then((unknown) => {
     retryLater(unknown);

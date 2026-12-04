@@ -75,6 +75,8 @@ interface ITabLifecycleState {
   restartListeners?: Set<TTabRestartListener>;
   /** The restarts whose end event has not come yet, by restart id. */
   openRestarts?: Map<string, IOpenRestart>;
+  /** Per session, the restarts begun since the server started; never lowered. */
+  restartsBegun?: Map<string, number>;
   /** Per workspace, the tabs of the last layout written. Removals are computed from this, not from the layout's own reconciler slot. */
   known: Map<string, Map<string, string>>;
 }
@@ -89,6 +91,8 @@ if (!state.restartListeners) state.restartListeners = new Set();
 const restartListeners = state.restartListeners;
 if (!state.openRestarts) state.openRestarts = new Map();
 const openRestarts = state.openRestarts;
+if (!state.restartsBegun) state.restartsBegun = new Map();
+const restartsBegun = state.restartsBegun;
 
 export const onTabClosed = (listener: TTabClosedListener): (() => void) => {
   state.listeners.add(listener);
@@ -134,6 +138,7 @@ export const onTabRestart = (listener: TTabRestartListener): (() => void) => {
 export const emitTabRestart = (event: ITabRestartEvent): void => {
   if (event.phase === 'restarting') {
     openRestarts.set(event.restartId, { tabId: event.tabId, sessionName: event.sessionName, startedAt: Date.now() });
+    restartsBegun.set(event.sessionName, (restartsBegun.get(event.sessionName) ?? 0) + 1);
   } else {
     openRestarts.delete(event.restartId);
   }
@@ -160,6 +165,12 @@ const isOpen = (match: (restart: IOpenRestart) => boolean): boolean => {
 export const isSessionRestarting = (sessionName: string): boolean => isOpen((restart) => restart.sessionName === sessionName);
 
 export const isTabRestarting = (tabId: string): boolean => isOpen((restart) => restart.tabId === tabId);
+
+/**
+ * How many restarts of this session began since the server started. A reader that keeps the count sees a restart that
+ * began and ended since, which `isSessionRestarting` no longer shows (later_resume_keys_lock).
+ */
+export const sessionRestartsBegun = (sessionName: string): number => restartsBegun.get(sessionName) ?? 0;
 
 const toMap = (tabs: readonly ITabRef[]): Map<string, string> =>
   new Map(tabs.map((t) => [t.id, t.sessionName]));

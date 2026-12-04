@@ -1,4 +1,5 @@
 import { PRISTINE_ENV } from '@/lib/pristine-env';
+import { serviceUserMode } from '@/lib/service-user-mode';
 
 const INHERITED_KEYS = new Set([
   'HOME',
@@ -34,7 +35,13 @@ const FORCED_OVERRIDES: Record<string, string> = {
 // 하고 재배치를 건너뛰어 실제 터미널과 순서가 어긋난다(shim이 standalone보다 앞섬).
 // 따라서 펜 셸에는 최소 floor만 주고 셸이 직접 쌓게 한다. macOS는 path_helper가, Linux는
 // /etc/profile이 이 위에 base를 보정한다.
-const LOGIN_SHELL_BASE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+export const LOGIN_SHELL_BASE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+
+/**
+ * A sh prefix that sets `s` to the running user's login shell: its $SHELL, else its passwd entry. Run on the agent
+ * side in service-user mode, so it names the agents' shell, never the server's (install-server.ts, preflight.ts).
+ */
+export const LOGIN_SHELL_PICK = 's="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "$(id -u)" | cut -d: -f7)"; ';
 
 const collectShellEnv = (): Record<string, string> => {
   const env: Record<string, string> = {};
@@ -53,6 +60,48 @@ const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 /** What a local pane prints when its one-time env file is missing: it has no tab token, so restart the tab. */
 export const LOCAL_ENV_FILE_MISSING_LINE = 'purplemux: this pane started without its tab identity file, so it has no tab token; restart the tab';
 
+// S2 hardening: the pane's credentials come from a one-time file (local-tab-env.ts), read once and then removed, as a
+// remote pane's do. The command names only the file, so no credential is in argv or `pane_start_command`.
+// A pane whose file is missing says so in one line (S2 r1 F5), then starts its shell without the tab's tokens.
+const LOCAL_LOADER = `if [ -f "$1" ]; then set -a; . "$1"; set +a; rm -f "$1"; else echo ${shQuote(LOCAL_ENV_FILE_MISSING_LINE)} >&2; fi; exec "$2" -l`;
+
+/** The account keys a pane takes from the side that runs its tmux, expanded there: a remote pane's, and a service-user pane's. */
+const REMOTE_INHERITED_KEYS = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'XDG_RUNTIME_DIR'];
+
+/** The tmux side's login shell, expanded by the sh that tmux runs a pane command with. */
+const TMUX_SIDE_SHELL = '"${SHELL:-/bin/sh}"';
+
+/**
+ * A word that sh, bash, zsh, fish and csh read alike: single quotes, with each `'` written `'"'"'` and each backslash
+ * written outside the quotes as `'\\'` (fish reads `\'` and `\\` inside single quotes as escapes; an unquoted `\\` is
+ * one backslash in every one of them). A newline has no such form: it is refused (#170 r2).
+ */
+const plainQuote = (s: string): string => {
+  if (s.includes('\n')) throw new Error('a pane command value holds a newline, which no quoting reads alike in every shell');
+  return `'${s.replace(/['\\]/g, (c) => (c === "'" ? `'"'"'` : `'\\\\'`))}'`;
+};
+
+/**
+ * A local pane's command in service-user mode (later_S8a4_notes item 2, consult-S8a4-2-pane-env.md ruling (a)
+ * amended). The agents' tmux runs it as the agents' user, so no value of the server's own env reaches it: the account
+ * keys and the shell expand on the tmux side, as a remote pane's do (ADR-0022). PATH is the floor, TERM and COLORTERM
+ * are forced, and the env file is a literal path (the runner writes it in the agent home, read from passwd).
+ *
+ * tmux runs the command through its default shell, the agents' login shell, which may be fish or csh (#170 r1 finding
+ * 1). So the command is one `/bin/sh -c '<command>'` word: its first words parse alike in every shell, and /bin/sh
+ * reads the `${SHELL:-/bin/sh}` form. Both quoting layers use `plainQuote`: no backslash anywhere.
+ */
+const buildAgentUserLaunchCommand = (extraEnv: Record<string, string>, envFile?: string): string => {
+  const inherited = REMOTE_INHERITED_KEYS.map((k) => `${k}="$${k}"`).join(' ');
+  const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...extraEnv };
+  const envArgs = Object.entries(fixed).map(([k, v]) => `${k}=${plainQuote(v)}`).join(' ');
+  const head = `env -i TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" ${inherited} ${envArgs}`;
+  const command = envFile
+    ? `${head} sh -c ${plainQuote(LOCAL_LOADER)} pmux-tab ${plainQuote(envFile)} ${TMUX_SIDE_SHELL}`
+    : `${head} ${TMUX_SIDE_SHELL} -l`;
+  return `/bin/sh -c ${plainQuote(command)}`;
+};
+
 export const defaultShell = (): string =>
   PRISTINE_ENV.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
 
@@ -62,6 +111,7 @@ export const defaultShell = (): string =>
 // 함수를 거쳐야 한다 — split-window 등을 env -i 없이 직접 호출하면 서버 env(resolved PATH)를
 // 상속해 순서 문제가 재발한다.
 export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, envFile?: string): string => {
+  if (serviceUserMode()) return buildAgentUserLaunchCommand(extraEnv, envFile);
   const env = { ...collectShellEnv(), PATH: LOGIN_SHELL_BASE_PATH, ...extraEnv };
   const envArgs = Object.entries(env)
     .map(([k, v]) => `${k}=${shQuote(v)}`)
@@ -70,14 +120,8 @@ export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, e
   // 않도록 sh가 "$TMUX"를 expand하게 따옴표를 그대로 둔다 (Node가 아닌 sh에서 치환).
   const tmuxVars = 'TMUX="$TMUX" TMUX_PANE="$TMUX_PANE"';
   if (!envFile) return `env -i ${tmuxVars} ${envArgs} ${shQuote(defaultShell())} -l`;
-  // S2 hardening: the pane's credentials come from a one-time file (local-tab-env.ts), read once and then removed, as a
-  // remote pane's do. The command names only the file, so no credential is in argv or `pane_start_command`.
-  // A pane whose file is missing says so in one line (S2 r1 F5), then starts its shell without the tab's tokens.
-  const loader = `if [ -f "$1" ]; then set -a; . "$1"; set +a; rm -f "$1"; else echo ${shQuote(LOCAL_ENV_FILE_MISSING_LINE)} >&2; fi; exec "$2" -l`;
-  return `env -i ${tmuxVars} ${envArgs} sh -c ${shQuote(loader)} pmux-tab ${shQuote(envFile)} ${shQuote(defaultShell())}`;
+  return `env -i ${tmuxVars} ${envArgs} sh -c ${shQuote(LOCAL_LOADER)} pmux-tab ${shQuote(envFile)} ${shQuote(defaultShell())}`;
 };
-
-const REMOTE_INHERITED_KEYS = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'XDG_RUNTIME_DIR'];
 
 /**
  * One command in the shell a remote pane gets (harness-flow-loop-2 story 12): the same `env -i` floor and the remote

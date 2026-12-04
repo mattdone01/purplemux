@@ -1,4 +1,8 @@
-import fs from 'fs/promises';
+import { isAgentSideDown } from '@/lib/agent-side/refusing';
+import { transcriptSource } from '@/lib/path-validation';
+import {
+  readTranscript, settleTranscriptReads, transcriptText, TranscriptsUnreadableError, type TTranscriptRead,
+} from '@/lib/transcript-source';
 import { GROK_COST_TICKS_PER_USD, parseGrokContent, parseGrokUpdateLine } from '@/lib/session-parser-grok';
 import { listAllGrokSessions, readGrokSummary } from '@/lib/providers/grok/session-store';
 import { isWithinPeriod } from '@/lib/stats/period-filter';
@@ -90,39 +94,69 @@ export const readGrokTurnTotals = (content: string): ITurnTotals => {
   return totals;
 };
 
+const codeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code !== '' ? code : 'unreadable';
+};
+
+type TGrokSessionRead = { session: IGrokSessionUsage; timestamps: number[] } | null;
+
+/** One session's usage: its summary and its whole transcript, each read through the agent side. */
+const readSessionUsage = async (
+  ref: Awaited<ReturnType<typeof listAllGrokSessions>>[number], period: TPeriod,
+): Promise<TTranscriptRead<TGrokSessionRead>> => {
+  let summary: Awaited<ReturnType<typeof readGrokSummary>>;
+  try {
+    summary = await readGrokSummary(ref.sessionDir);
+  } catch (error) {
+    if (isAgentSideDown(error)) throw new TranscriptsUnreadableError(codeOf(error), 1, 1);
+    return { kind: 'unreadable', code: codeOf(error) };
+  }
+  const startedAt = summary?.createdAt ?? new Date(ref.lastActivityMs).toISOString();
+  if (!isWithinPeriod(startedAt, period)) return { kind: 'read', value: null };
+
+  const read = await readTranscript(transcriptSource(ref.jsonlPath), transcriptText);
+  if (read.kind !== 'read') return read;
+  const totals = readGrokTurnTotals(read.value);
+  return {
+    kind: 'read',
+    value: {
+      session: {
+        sessionId: ref.sessionId,
+        startedAt: new Date(startedAt).toISOString(),
+        model: totals.model ?? summary?.model ?? null,
+        inputTokens: totals.inputTokens,
+        outputTokens: totals.outputTokens,
+        cacheReadTokens: totals.cacheReadTokens,
+        cacheCreationTokens: totals.cacheCreationTokens,
+        cost: totals.costTicks / GROK_COST_TICKS_PER_USD,
+        messageCount: totals.userMessageTimestamps.length,
+      },
+      timestamps: totals.userMessageTimestamps,
+    },
+  };
+};
+
 /**
  * Usage across every grok home — the unscoped `~/.grok` and each workspace's
  * own. Each session lives in exactly one home, so walking all of them cannot
- * double-count.
+ * double-count. A session whose transcript is gone after the listing drops out;
+ * any unreadable summary or transcript rejects with a TranscriptsUnreadableError
+ * (S5b2-2c consult ruling), never a partial sum.
  */
 export const readGrokUsage = async (period: TPeriod): Promise<IGrokUsageSummary> => {
   const refs = await listAllGrokSessions();
   if (refs.length === 0) return EMPTY;
 
+  const reads: TTranscriptRead<TGrokSessionRead>[] = [];
+  for (const ref of refs) reads.push(await readSessionUsage(ref, period));
+
   const sessions: IGrokSessionUsage[] = [];
   const messageTimestamps: number[] = [];
-
-  for (const ref of refs) {
-    const summary = await readGrokSummary(ref.sessionDir);
-    const startedAt = summary?.createdAt ?? new Date(ref.lastActivityMs).toISOString();
-    if (!isWithinPeriod(startedAt, period)) continue;
-
-    const content = await fs.readFile(ref.jsonlPath, 'utf-8').catch(() => '');
-    const totals = readGrokTurnTotals(content);
-
-    sessions.push({
-      sessionId: ref.sessionId,
-      startedAt: new Date(startedAt).toISOString(),
-      model: totals.model ?? summary?.model ?? null,
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadTokens: totals.cacheReadTokens,
-      cacheCreationTokens: totals.cacheCreationTokens,
-      cost: totals.costTicks / GROK_COST_TICKS_PER_USD,
-      messageCount: totals.userMessageTimestamps.length,
-    });
-    messageTimestamps.push(...totals.userMessageTimestamps);
+  for (const read of settleTranscriptReads(reads)) {
+    if (!read) continue;
+    sessions.push(read.session);
+    messageTimestamps.push(...read.timestamps);
   }
-
   return { sessions, messageTimestamps };
 };

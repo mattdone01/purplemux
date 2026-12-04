@@ -1,10 +1,11 @@
-import fs from 'fs/promises';
 import { entrySearchText, isSearchableEntry, type IToolRecordText } from '@/lib/entry-text';
 import type { ISearchDoc } from '@/lib/search-cache';
 import { parseJsonlContent } from '@/lib/session-parser';
 import { codexSessionIdFromJsonlPath, parseCodexContent } from '@/lib/session-parser-codex';
 import { parseGrokContent, parseGrokUpdateLine } from '@/lib/session-parser-grok';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
+import { transcriptSource } from '@/lib/path-validation';
+import { transcriptText } from '@/lib/transcript-source';
 import type { ITimelineEntry } from '@/types/timeline';
 
 export type TSearchProvider = 'claude' | 'codex' | 'grok';
@@ -167,8 +168,12 @@ export const extractJsonlDocsFromContent = (
   return toDocs(entries, extractToolText(content, provider));
 };
 
+/**
+ * The docs of one transcript, read whole in bounded tails through the agent side (S5b2-2c). A transcript the side
+ * cannot read rejects: never an empty list of docs.
+ */
 export const extractJsonlDocs = async (
   jsonlPath: string,
   provider: TSearchProvider,
 ): Promise<ISearchDoc[]> =>
-  extractJsonlDocsFromContent(await fs.readFile(jsonlPath, 'utf-8'), jsonlPath, provider);
+  extractJsonlDocsFromContent(await transcriptText(transcriptSource(jsonlPath)), jsonlPath, provider);

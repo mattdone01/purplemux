@@ -12,9 +12,17 @@ import {
   openBackgroundTasks,
   readBackgroundLedger,
 } from '@/lib/providers/claude/background-ledger';
+import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 
 const FIXTURES = path.join(__dirname, '../../fixtures/claude-background');
 const at = (iso: string) => Date.parse(iso);
+
+/** A folder under the Claude transcript root, where the agent side reads a transcript (S5b2-2c). */
+const projectsTmp = async (): Promise<string> => {
+  const root = path.join(os.homedir(), '.claude', 'projects');
+  await fs.mkdir(root, { recursive: true });
+  return fs.mkdtemp(path.join(root, 'pmux-ledger-'));
+};
 
 const fixtureLines = async (name: string): Promise<string[]> =>
   (await fs.readFile(path.join(FIXTURES, name), 'utf-8')).split('\n').filter((l) => l.trim());
@@ -128,7 +136,7 @@ describe('background ledger — Claude Code 2.1.283 shapes', () => {
 describe('readBackgroundLedger — whole transcript, incremental', () => {
   const dirs: string[] = [];
   const tmp = async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     dirs.push(dir);
     return dir;
   };
@@ -217,7 +225,7 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
 
   /** The fixture session as the server saw it at `iso`: every file cut to the lines written by then. */
   const replayAt = async (iso: string): Promise<string[]> => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     try {
       const upTo = (text: string) => text.split('\n').filter((l) => l.trim() && Date.parse(JSON.parse(l).timestamp) <= at(iso)).map((l) => `${l}\n`).join('');
       const srcSub = path.join(path.dirname(FIXTURE), 'sess-1', 'subagents');
@@ -302,7 +310,7 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
   });
 
   it('skips a subagent file last written before the agent process started', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     try {
       const file = path.join(dir, 's.jsonl');
       const sub = path.join(dir, 's', 'subagents');
@@ -326,7 +334,7 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
 
   it('a subagent shell closes on its completion in the main transcript', async () => {
     // b6qc6fwtg ended at 15:50:30 in both files; the main-file end alone closes it.
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     try {
       const file = path.join(dir, 's.jsonl');
       const sub = path.join(dir, 's', 'subagents');
@@ -386,7 +394,7 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
   });
 
   it('an agent resumed after its end (same id) is open again; an end in another file before the resume does not close it', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     try {
       const file = path.join(dir, 's.jsonl');
       const sub = path.join(dir, 's', 'subagents');
@@ -408,7 +416,7 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
   });
 
   it('a subagent file added after the first read is picked up; files are read incrementally', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-'));
+    const dir = await projectsTmp();
     try {
       const file = path.join(dir, 's.jsonl');
       await fs.writeFile(file, '');
@@ -427,5 +435,64 @@ describe('readBackgroundLedger — shells a subagent started (story 37)', () => 
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// S5b2-2c: every byte comes through the agent side's tail. A file the side cannot read is unreadable: the ledger rejects,
+// so the snapshot keeps no count rather than reading zero open work.
+describe('readBackgroundLedger — reads through the agent side (S5b2-2c)', () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    __testing.ledgers.clear();
+    await Promise.all(dirs.splice(0).map((d) => fs.rm(d, { recursive: true, force: true })));
+  });
+  const shell = (id: string) => JSON.stringify({
+    type: 'user', isSidechain: true, timestamp: '2026-09-26T01:00:00.000Z',
+    message: { content: [{ type: 'tool_result', content: 'x' }] }, toolUseResult: { backgroundTaskId: id },
+  });
+
+  it('rejects a transcript outside the transcript roots, never an empty ledger', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-out-'));
+    dirs.push(dir);
+    const file = path.join(dir, 's.jsonl');
+    await fs.writeFile(file, toolResult({ backgroundTaskId: 'b1' }) + '\n');
+    await expect(readBackgroundLedger(file)).rejects.toMatchObject({ code: PATH_CONFINEMENT_CODE });
+  });
+
+  it('rejects when a subagent file is a link out of the root, never zero open work', async () => {
+    const dir = await projectsTmp();
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-ledger-out-'));
+    dirs.push(dir, outside);
+    const file = path.join(dir, 's.jsonl');
+    await fs.writeFile(file, '');
+    const sub = path.join(dir, 's', 'subagents');
+    await fs.mkdir(sub, { recursive: true });
+    await fs.writeFile(path.join(outside, 'agent-x.jsonl'), shell('bout') + '\n');
+    await fs.symlink(path.join(outside, 'agent-x.jsonl'), path.join(sub, 'agent-x.jsonl'));
+    await expect(readBackgroundLedger(file)).rejects.toMatchObject({ code: PATH_CONFINEMENT_CODE });
+  });
+
+  it('starts over on the new file when another file is renamed over the transcript', async () => {
+    const dir = await projectsTmp();
+    dirs.push(dir);
+    const file = path.join(dir, 's.jsonl');
+    await fs.writeFile(file, toolResult({ backgroundTaskId: 'b1' }) + '\n');
+    expect([...(await readBackgroundLedger(file)).open.keys()]).toEqual(['b1']);
+    const next = path.join(dir, 'next.tmp');
+    await fs.writeFile(next, `${toolResult({ backgroundTaskId: 'b1' })}\n${toolResult({ backgroundTaskId: 'b2' })}\n`.replace(/b1/g, 'b9'));
+    await fs.rename(next, file);
+    expect([...(await readBackgroundLedger(file)).open.keys()].sort()).toEqual(['b2', 'b9']);
+  });
+
+  it('reads the subagent files of a workspace transcript under its exact-name rule', async () => {
+    const project = path.join(os.homedir(), '.purplemux', 'workspaces', 'ws-ledger', 'claude-home', 'projects', '-p');
+    dirs.push(path.join(os.homedir(), '.purplemux', 'workspaces', 'ws-ledger'));
+    const sub = path.join(project, 's', 'subagents');
+    await fs.mkdir(sub, { recursive: true });
+    const file = path.join(project, 's.jsonl');
+    await fs.writeFile(file, '');
+    await fs.writeFile(path.join(sub, 'agent-a1.jsonl'), shell('bws') + '\n');
+    const ledger = await readBackgroundLedger(file);
+    expect(openBackgroundTasks(ledger, at('2026-09-26T01:05:00.000Z')).map((t) => t.id)).toEqual(['bws']);
   });
 });

@@ -1,10 +1,11 @@
-import fs from 'fs/promises';
 import { createHash } from 'crypto';
 import { sliceFromNextLine } from '@/lib/buffer-lines';
 import { parseJsonlContent } from '@/lib/session-parser';
 import { codexSessionIdFromJsonlPath, parseCodexContent } from '@/lib/session-parser-codex';
 import { parseGrokContent } from '@/lib/session-parser-grok';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
+import { transcriptSource } from '@/lib/path-validation';
+import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
 import type { TSessionProvider } from '@/lib/session-resolver';
 import type { ITimelineEntry } from '@/types/timeline';
 
@@ -46,7 +47,8 @@ interface ISnapshot {
 }
 
 interface IRevisionState {
-  inode: number;
+  /** The file's inode, as the source's pin gives it (a decimal string). */
+  inode: string;
   size: number;
   headHash: string;
   generation: number;
@@ -96,17 +98,10 @@ const evict = (store: Map<string, ISnapshot>) => {
   }
 };
 
-const readHead = async (filePath: string): Promise<string> => {
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(HEAD_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, HEAD_BYTES, 0);
-    const head = buffer.subarray(0, bytesRead).toString('utf-8');
-    const newline = head.indexOf('\n');
-    return newline >= 0 ? head.slice(0, newline) : head;
-  } finally {
-    await handle.close();
-  }
+const readHead = async (source: ITranscriptSource): Promise<string> => {
+  const head = (await source.range(0, HEAD_BYTES)).data.toString('utf-8');
+  const newline = head.indexOf('\n');
+  return newline >= 0 ? head.slice(0, newline) : head;
 };
 
 /**
@@ -119,17 +114,20 @@ const readHead = async (filePath: string): Promise<string> => {
  * generation counter covers a truncate that happens to keep it.
  */
 const computeRevision = async (
-  filePath: string,
+  source: ITranscriptSource,
 ): Promise<{ revision: string; fingerprint: string; size: number }> => {
-  const stat = await fs.stat(filePath);
-  const headHash = createHash('sha1').update(await readHead(filePath)).digest('hex').slice(0, 16);
+  const filePath = source.path;
+  // A tail of no bytes is the stat: it pins the file every later read of this request sees (S5b2-2c).
+  const stat = await source.tail(0, 0);
+  const ino = stat.pin.ino;
+  const headHash = createHash('sha1').update(await readHead(source)).digest('hex').slice(0, 16);
   const previous = touch(revisions, filePath);
 
-  const generation = previous && stat.size < previous.size && previous.inode === Number(stat.ino)
+  const generation = previous && stat.size < previous.size && previous.inode === ino
     ? previous.generation + 1
     : previous?.generation ?? 0;
 
-  revisions.set(filePath, { inode: Number(stat.ino), size: stat.size, headHash, generation });
+  revisions.set(filePath, { inode: ino, size: stat.size, headHash, generation });
   while (revisions.size > MAX_TRACKED_REVISIONS) {
     const oldest = revisions.keys().next().value;
     if (oldest === undefined) break;
@@ -137,8 +135,8 @@ const computeRevision = async (
   }
 
   return {
-    revision: `${stat.ino}:${headHash}:${generation}`,
-    fingerprint: `${stat.ino}:${stat.size}:${stat.mtimeMs}`,
+    revision: `${ino}:${headHash}:${generation}`,
+    fingerprint: `${ino}:${stat.size}:${stat.mtimeMs}`,
     size: stat.size,
   };
 };
@@ -161,16 +159,17 @@ const parseEntries = (
  * the client walks.
  */
 const readSnapshot = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   provider: TSessionProvider,
   revision: string,
   fingerprint: string,
 ): Promise<ISnapshot> => {
+  const jsonlPath = source.path;
   const store = snapshotStore(provider);
   const cached = touch(store, jsonlPath);
   if (cached && cached.fingerprint === fingerprint) return cached;
 
-  const content = await fs.readFile(jsonlPath, 'utf-8');
+  const content = await transcriptText(source);
   const snapshot: ISnapshot = {
     fingerprint,
     revision,
@@ -188,20 +187,12 @@ const seqOf = (entry: ITimelineEntry): number => entry.seq ?? -1;
  * parsed is whole lines and `validFrom` is their absolute offset.
  */
 const readWindow = async (
-  filePath: string,
+  source: ITranscriptSource,
   from: number,
   to: number,
   fileSize: number,
 ): Promise<{ content: string; validFrom: number }> => {
-  const handle = await fs.open(filePath, 'r');
-  let bytes: Buffer;
-  try {
-    const buffer = Buffer.alloc(to - from);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
-    bytes = buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
+  const { data: bytes } = await source.range(from, to);
 
   let content = bytes.toString('utf-8');
   let validFrom = from;
@@ -225,7 +216,7 @@ const readWindow = async (
  * simply arrives unmerged, which is the entry the client already holds.
  */
 const readWindowedEntries = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   provider: TSessionProvider,
   afterSeq: number,
   fileSize: number,
@@ -235,9 +226,9 @@ const readWindowedEntries = async (
 
   while (true) {
     const to = Math.min(fileSize, from + windowSize);
-    const { content, validFrom } = await readWindow(jsonlPath, from, to, fileSize);
+    const { content, validFrom } = await readWindow(source, from, to, fileSize);
     const entries = content
-      ? parseEntries(content, validFrom, provider, jsonlPath).filter((entry) => seqOf(entry) > afterSeq)
+      ? parseEntries(content, validFrom, provider, source.path).filter((entry) => seqOf(entry) > afterSeq)
       : [];
 
     if (entries.length > 0 || to >= fileSize) return { entries, reachedEnd: to >= fileSize };
@@ -271,19 +262,25 @@ const takePage = (
   return { entries: candidates.slice(0, end), truncated: end < candidates.length };
 };
 
+/**
+ * One page of a session's history, or null when the transcript is absent. Every read is a tail through the agent side
+ * (S5b2-2c); a read the side cannot make rejects, so the caller answers an error, never an empty page.
+ */
 export const readHistoryPage = async ({
   jsonlPath,
   provider,
   afterSeq,
   limit,
 }: IHistoryPageRequest): Promise<IHistoryPage | null> => {
+  const source = transcriptSource(jsonlPath);
   let revision: string;
   let fingerprint: string;
   let size: number;
   try {
-    ({ revision, fingerprint, size } = await computeRevision(jsonlPath));
-  } catch {
-    return null;
+    ({ revision, fingerprint, size } = await computeRevision(source));
+  } catch (error) {
+    if (isAbsentRead(source, error)) return null;
+    throw error;
   }
 
   let candidates: ITimelineEntry[];
@@ -293,11 +290,11 @@ export const readHistoryPage = async ({
   // window cannot be numbered without the lines before it: it always takes the
   // whole-file path. The snapshot cache still bounds what stays resident.
   if (size <= MAX_FULL_PARSE_BYTES || provider === 'grok') {
-    const { entries: all } = await readSnapshot(jsonlPath, provider, revision, fingerprint);
+    const { entries: all } = await readSnapshot(source, provider, revision, fingerprint);
     const start = all.findIndex((entry) => seqOf(entry) > afterSeq);
     candidates = start === -1 ? [] : all.slice(start);
   } else {
-    ({ entries: candidates, reachedEnd } = await readWindowedEntries(jsonlPath, provider, afterSeq, size));
+    ({ entries: candidates, reachedEnd } = await readWindowedEntries(source, provider, afterSeq, size));
   }
 
   if (candidates.length === 0) {
@@ -321,33 +318,27 @@ export const readHistoryPage = async ({
  * Only the tail of the file is parsed, so a Codex entry whose correlated call
  * sits outside the window can be missed; the last record's own byte offset is
  * the floor, which keeps the value at or above every `seq` a synced client can
- * hold. An empty session is -1 — the same value `afterSeq` defaults to.
+ * hold. An empty or absent session is -1 — the same value `afterSeq` defaults to. A transcript the agent side cannot
+ * read is null (S5b2-2c): unknown, never an empty session.
  */
 export const readLastSeq = async (
   jsonlPath: string,
   provider: TSessionProvider,
-): Promise<number> => {
+): Promise<number | null> => {
+  const source = transcriptSource(jsonlPath);
   try {
-    const stat = await fs.stat(jsonlPath);
-    if (stat.size === 0) return -1;
+    const size = await source.size();
+    if (size === 0) return -1;
 
     // grok's seq is an ordinal, so a tail window would number entries from the
     // wrong base; the whole file is parsed instead.
     if (provider === 'grok') {
-      const entries = parseEntries(await fs.readFile(jsonlPath, 'utf-8'), 0, provider, jsonlPath);
+      const entries = parseEntries(await transcriptText(source), 0, provider, jsonlPath);
       return entries.reduce((max, entry) => Math.max(max, seqOf(entry)), -1);
     }
 
-    const from = Math.max(0, stat.size - TAIL_SCAN_BYTES);
-    const handle = await fs.open(jsonlPath, 'r');
-    let bytes: Buffer;
-    try {
-      const buffer = Buffer.alloc(stat.size - from);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
-      bytes = buffer.subarray(0, bytesRead);
-    } finally {
-      await handle.close();
-    }
+    const from = Math.max(0, size - TAIL_SCAN_BYTES);
+    const { data: bytes } = await source.range(from, size);
 
     let content = bytes.toString('utf-8');
     let validFrom = from;
@@ -367,7 +358,7 @@ export const readLastSeq = async (
     const entries = parseEntries(content, validFrom, provider, jsonlPath);
     const parsedMax = entries.reduce((max, entry) => Math.max(max, seqOf(entry)), -1);
     return Math.max(parsedMax, lastLineOffset);
-  } catch {
-    return -1;
+  } catch (error) {
+    return isAbsentRead(source, error) ? -1 : null;
   }
 };

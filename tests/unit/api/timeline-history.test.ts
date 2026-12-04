@@ -140,6 +140,16 @@ describe('GET /api/timeline/history', () => {
     await fs.rm(home, { recursive: true, force: true });
   });
 
+  it('answers 503 for a transcript the agent side cannot read: never an empty page (S5b2-2c)', async () => {
+    await writeClaudeSession(home, claudeConversation(3));
+    const { setAgentSide } = await import('@/lib/agent-side');
+    setAgentSide(null);
+    const response = await call({ sessionKey: claudeKey, afterSeq: '-1', limit: '10' });
+    expect(response.statusCode).toBe(503);
+    // later_timeline_empty_on_error: the timeline routes' one read-failure body, with the failed read's code.
+    expect(response.body).toEqual({ error: 'read-failed', code: 'ENOAGENTSIDE' });
+  });
+
   it('pages a workspace Claude session forward with no gap and no overlap', async () => {
     const file = await writeClaudeSession(home, claudeConversation(260));
     const { parseSessionFile } = await import('@/lib/session-parser');
