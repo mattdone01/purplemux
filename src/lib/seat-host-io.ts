@@ -1,5 +1,4 @@
 import { execFile } from '@/lib/child-process';
-import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
 import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
@@ -7,8 +6,9 @@ import { describeRemoteFailure, isSshFailure, runSsh, runSshBuffer, shQuote } fr
 import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoint';
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
 import { randomBytes } from 'crypto';
-import { createChecked, openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
-import { handoffRefusal, isHandoffDescriptorAllowed, isLocalHandoffAllowed } from '@/lib/handoff-path';
+import { agentSide } from '@/lib/agent-side';
+import { openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
+import { handoffCreateRule, handoffRefusal, isHandoffDescriptorAllowed, isLocalHandoffAllowed } from '@/lib/handoff-path';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -118,26 +118,24 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   /**
    * Written whole or not at all: a temporary file beside it, then a rename. On this host the file must pass
    * `isLocalHandoffAllowed` on real paths before the folder is made (S10 review r1 F1). The temporary file has a random
-   * name and is made with `createChecked` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass the same rule
-   * before a byte is written (r2 B). The rename replaces a link in the last part, never follows it.
+   * name and is made by the agent side's `createConfined` (`O_EXCL | O_NOFOLLOW`), and its OPENED descriptor must pass
+   * the same rule (`handoffCreateRule`) before a byte is written (r2 B). The rename replaces a link in the last part, never follows it.
    */
   const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
       const folder = path.dirname(file);
       const realTarget = path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file));
       if (!path.isAbsolute(file) || !(await isLocalHandoffAllowed(realTarget, roots))) throw new PathConfinementError('outside-root', roots[0] ?? '');
-      await fs.mkdir(folder, { recursive: true });
+      const files = agentSide().files;
+      await files.mkdir(folder, { recursive: true });
       const temporary = path.join(/* turbopackIgnore: true */ folder, `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
-      const handle = await createChecked(temporary, (realPath) => isLocalHandoffAllowed(realPath, roots), roots[0] ?? '');
+      await files.createConfined(temporary, content, await handoffCreateRule(roots));
       try {
-        await handle.writeFile(content);
+        await files.rename(temporary, file);
       } catch (err) {
-        await handle.close();
-        await fs.unlink(temporary).catch(() => undefined);
+        await files.rm(temporary, { force: true }).catch(() => undefined);
         throw err;
       }
-      await handle.close();
-      await fs.rename(temporary, file);
       return;
     }
     if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');

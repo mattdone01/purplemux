@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 
 // D32: a standing-order change rewrites the prompt file of every workspace it reaches, and the copy each remote host
 // keeps in its kit (ADR-0022). Before this, the kit copy changed only at a remote create, so a remote launch after a
@@ -44,7 +44,7 @@ export const defaultPromptRefreshDeps = (): IPromptRefreshDeps => {
     },
     readLocal: async (workspaceId) => {
       const { getClaudePromptPath } = await import('@/lib/claude-prompt');
-      return fs.readFile(getClaudePromptPath(workspaceId), 'utf-8');
+      return agentSide().files.read(getClaudePromptPath(workspaceId));
     },
     remoteHosts: async (workspaceId) => {
       const { readLayoutFile, resolveLayoutFile, collectAllTabs } = await import('@/lib/layout-store');
