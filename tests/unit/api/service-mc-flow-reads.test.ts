@@ -205,6 +205,102 @@ describe('the S6c reads', () => {
     });
   });
 
+  describe('POST /api/cli/mission-control/events: the sign-in keeper\'s one write', () => {
+    const route = async () => (await import('@/pages/api/cli/mission-control/events')).default;
+    const post = async (token: string, workspaceId: string, events: unknown[]): Promise<IAnswer> => {
+      const answer: IAnswer = { status: 0, body: {}, headers: {} };
+      const res = {
+        headersSent: false,
+        status(code: number) { answer.status = code; return res; },
+        json(payload: Record<string, unknown>) { answer.body = payload; return res; },
+        setHeader(name: string, value: unknown) { answer.headers[name] = value; return res; },
+        end() { return res; },
+      } as unknown as NextApiResponse;
+      await (await route())({ method: 'POST', url: `/api/cli/mission-control/events?workspaceId=${workspaceId}`, query: { workspaceId },
+        headers: { 'x-pmux-token': token }, body: { events } } as unknown as NextApiRequest, res);
+      return answer;
+    };
+    const opened = (over: Record<string, unknown> = {}, payload: Record<string, unknown> = {}) => ({
+      schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-item-a', producerAt: 9, eventId: 'evt-aws-sso-keeper-opened-aws-login-h-s-9',
+      expectedRevision: 0, bindingGeneration: 1, type: 'attention.opened',
+      payload: { itemId: 'aws-login-h-s', kind: 'question', title: 'Sign in to the AWS session s?', context: 'An auth wait asks for it.',
+        storyIds: [], options: [{ id: 'done', label: 'Signed in' }, { id: 'skip', label: 'Not now' }], recommendation: null,
+        blockingScope: 'story', canContinue: true, class: 'bookkeeping', defaultOptionId: 'done', ...payload },
+      ...over,
+    });
+    const itemIds = (workspaceId: string): string[] => {
+      const db = new Database(dbFile, { readonly: true });
+      try {
+        return (db.prepare('SELECT id FROM attention_items WHERE workspace_id = ?').all(workspaceId) as Array<{ id: string }>).map((r) => r.id);
+      } finally {
+        db.close();
+      }
+    };
+    const keeper = () => issue({ name: 'sso-keeper', routes: ['watches', 'mission-snapshot', 'sign-in-events'], createdBy: 'admin', workspaceId: 'ws-a' }).token;
+
+    it('applies the keeper\'s own sign-in item event in its bound workspace', async () => {
+      const got = await post(keeper(), 'ws-a', [opened()]);
+      expect(got.status).toBe(200);
+      expect(itemIds('ws-a')).toContain('aws-login-h-s');
+    });
+
+    it('refuses any other shape, naming what it measured, and writes nothing', async () => {
+      const token = keeper();
+      const cases: Array<[unknown[], string]> = [
+        [[opened({ type: 'run.started' })], 'type "run.started" is not one of'],
+        [[opened({ eventId: 'evt-other-1' })], 'eventId does not start evt-aws-sso-keeper-'],
+        [[opened({}, { itemId: 'release-go' })], 'itemId "release-go" is not a sign-in item'],
+        [[opened({ workspaceId: 'ws-b' })], 'workspaceId is not ws-a'],
+        [[], 'events must be a non-empty array'],
+      ];
+      for (const [events, reason] of cases) {
+        const got = await post(token, 'ws-a', events);
+        expect(got.status).toBe(403);
+        expect(String(got.body.error)).toContain(reason);
+      }
+      expect((await post(token, 'ws-b', [opened({ workspaceId: 'ws-b' })])).status).toBe(403);
+      expect(itemIds('ws-a')).not.toContain('aws-login-h-s');
+    });
+
+    it('is a bound route: an unbound issue is refused, and a token without the route is refused at the catalogue', async () => {
+      expect(() => issue({ name: 'sso-loose', routes: ['sign-in-events'], createdBy: 'admin' })).toThrow(/bind the token/);
+      const reader = issue({ name: 'snap-only', routes: ['mission-snapshot'], createdBy: 'admin', workspaceId: 'ws-a' }).token;
+      expect((await post(reader, 'ws-a', [opened()])).status).toBe(401);
+    });
+  });
+
+  describe('GET /api/cli/quick-prompts', () => {
+    const route = async () => (await import('@/pages/api/cli/quick-prompts')).default;
+    const file = () => path.join(mockHome.value, '.purplemux', 'quick-prompts.json');
+    const get = async (token: string, name: string) => call(await route(), '/api/cli/quick-prompts', token, { name });
+
+    it('serves one saved prompt to a service token and the admin token, and refuses a tab', async () => {
+      await fs.writeFile(file(), JSON.stringify({ custom: [
+        { id: 'c1', name: 'Status', prompt: 'Report the status.', enabled: true },
+        { id: 'c2', name: 'Old', prompt: 'x', enabled: false },
+      ], disabledBuiltinIds: [], order: [] }));
+      const { token } = issue({ name: 'status-push', routes: ['quick-prompt'], createdBy: 'admin' });
+      expect(await get(token, 'Status')).toMatchObject({ status: 200, body: { name: 'Status', prompt: 'Report the status.', enabled: true } });
+      expect((await get(token, 'Old')).body).toMatchObject({ enabled: false });
+      expect(await get(token, 'Nope')).toMatchObject({ status: 404, body: { code: 'not-found' } });
+      const admin = (await import('@/lib/cli-token')).getCliToken();
+      expect((await get(admin, 'Status')).status).toBe(200);
+      const { ensureTabToken } = await import('@/lib/tab-token');
+      const tabToken = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-a' }, 'pt-ws-a-pane-1-tab-a');
+      expect((await get(tabToken, 'Status')).status).toBe(403);
+    });
+
+    it('answers 404 with no file and 503 for a file that does not read: never an empty answer', async () => {
+      const { token } = issue({ name: 'status-push', routes: ['quick-prompt'], createdBy: 'admin' });
+      expect(await get(token, 'Status')).toMatchObject({ status: 404, body: { code: 'not-found' } });
+      await fs.writeFile(file(), '{not json');
+      expect(await get(token, 'Status')).toMatchObject({ status: 503, body: { code: 'quick-prompts-unavailable' } });
+      await fs.writeFile(file(), JSON.stringify([{ id: 'c1', name: 'Status', prompt: 'x', enabled: true }]));
+      expect(await get(token, 'Status')).toMatchObject({ status: 503, body: { code: 'quick-prompts-unavailable' } });
+      expect((await get(token, '')).status).toBe(400);
+    });
+  });
+
   describe('the flow board reads', () => {
     const indexFile = () => path.join(mockHome.value, '.purplemux', 'stats', 'spend-index.json');
     const bucket = (day: string, sessionId: string) => ({ day, model: 'm', sessionId, input: 1, output: 2, cacheRead: 3, cacheCreation: 4, cacheCreation5m: 0, cacheCreation1h: 0 });

@@ -1712,11 +1712,16 @@ GET /api/cli/service-tokens   (CLI: service-token list [--json])
   ledger-items (GET .../workspaces/<ws>/ledger/items), mission-snapshot (GET /api/cli/mission-control, without
   sign-in fields, tokens or attachment host paths), note-send (POST /api/cli/notes, to a role only, sent as
   svc:<name>), standup-read (GET .../workspaces/<ws>/standup), standup-report (POST
-  .../workspaces/<ws>/standup, the one other write: schema-checked and logged with the name),
-  human-review-count (GET /api/cli/mission-control/human-review-count). Bound to one workspace only
-  (workspaceId, required for them): answer-record (GET .../mission-control/answers/<id>/record), spend-index
-  (GET .../workspaces/<ws>/spend-index), session-bindings (GET .../workspaces/<ws>/session-bindings). A bound
-  token reads only its workspace on every route that names one; no grant or peer widens it.
+  .../workspaces/<ws>/standup, a write: schema-checked and logged with the name),
+  human-review-count (GET /api/cli/mission-control/human-review-count), quick-prompt (GET
+  /api/cli/quick-prompts?name=NAME). Bound to one workspace only (workspaceId, required for them):
+  answer-record (GET .../mission-control/answers/<id>/record), spend-index (GET .../workspaces/<ws>/spend-index),
+  session-bindings (GET .../workspaces/<ws>/session-bindings), sign-in-events (POST
+  /api/cli/mission-control/events, the other write: only the sign-in keeper's own attention events, each id
+  evt-aws-sso-keeper-…, type attention.opened, .updated or .cancelled, item aws-login-, aws-sso-end-,
+  aws-sso-unknown-, aws-network-, aws-check- or aws-config-…; any other batch is 403 with the measured reason;
+  each batch is logged with the name). A bound token reaches only its workspace on every route that names one;
+  no grant or peer widens it.
 POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true,
   "workspaceId"?: "ws-…" }  (CLI: service-token issue NAME --routes a,b [--workspace WS] [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
@@ -1741,6 +1746,9 @@ GET /api/cli/workspaces/<ws>/spend-index[?day=YYYY-MM-DD]   (CLI: spend index -w
 GET /api/cli/workspaces/<ws>/session-bindings   (CLI: spend bindings -w WS)
   { "workspaceId", "bindings": { "<provider>:<sessionId>": { "workspaceId", "tabId", "tabName"?, "firstSeenAt",
   "lastSeenAt" } } }. 503 session-bindings-unavailable when the file does not read.
+GET /api/cli/quick-prompts?name=NAME   (CLI: quick-prompt get NAME [--json])
+  { "name", "prompt", "enabled" }: one saved quick prompt. The admin token or a service token; a tab is 403.
+  404 not-found for a name no saved prompt has; 503 quick-prompts-unavailable when the file does not read.
 DELETE /api/cli/service-tokens?name=NAME   (CLI: service-token revoke NAME)
   { "record" } with revokedAt set. 404 service-token-not-found (exit 7).
 

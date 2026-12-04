@@ -6,6 +6,10 @@ import { MissionControlError } from '@/lib/mission-control-errors';
 import { sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 import { applyMissionEventBatch } from '@/lib/mission-control-events';
 import type { IMissionItemOpener } from '@/lib/mission-control-store';
+import { createLogger } from '@/lib/logger';
+import { checkSignInBatch } from '@/lib/service-sign-in-events';
+
+const log = createLogger('mission-events');
 
 export const config = {
   api: { bodyParser: { sizeLimit: '64kb' } },
@@ -23,11 +27,27 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const caller = await resolveCaller(req, res);
     if (!caller) throw new MissionControlError(401, 'unauthorized', 'CLI token required');
     const { scope } = caller;
+    const body = req.body as { events?: unknown } | null;
+    // The sign-in keeper's one narrow write (S6c): only its own sign-in item events, only in its bound workspace.
+    // `resolveCliScope` already held the token to its routes, so a service caller here holds `sign-in-events`.
+    if (scope.type === 'service') {
+      if (scope.workspaceId !== workspaceId) {
+        throw new MissionControlError(403, 'forbidden', `service ${scope.name} writes only the events of ${scope.workspaceId ?? 'no workspace'}`);
+      }
+      const verdict = checkSignInBatch(body?.events, workspaceId);
+      if (!verdict.ok) {
+        log.warn(`service ${scope.name}: refused events in ${workspaceId}: ${verdict.reason}`);
+        throw new MissionControlError(403, 'forbidden', `service ${scope.name}: ${verdict.reason}`);
+      }
+      log.info(`service ${scope.name}: events in ${workspaceId}: ${verdict.summary.join(', ')}`);
+      const sender = { workspaceId, tabId: null, identity: null };
+      return res.status(200).json(await applyMissionEventBatch(workspaceId, body?.events, null,
+        { ownerGate: { sender }, caller: { tabId: null, identity: null, tabName: null } }));
+    }
     // Own workspace only: a portfolio grant never lets a tab write another workspace's MC events (ADR-0014).
     if (!isOwnWorkspace(scope, workspaceId)) {
       throw new MissionControlError(403, 'forbidden', `Mission Control writes require this workspace token. ${FOREIGN_MUTATION_HINT}`);
     }
-    const body = req.body as { events?: unknown } | null;
     // Who opened an item: the caller tab from the request credential, never from the payload (ADR-0023). Only a
     // `launch` identity proves the tab; `hook` and `session` are the caller's word (ADR-0010). Advisory only: the
     // owner-action stamp (vel-MC-ACT) accepts a `launch` opener alone.

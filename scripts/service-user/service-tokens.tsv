@@ -6,9 +6,9 @@
 # name	routes	file	consumer	bind
 board-collect	workspaces,tabs,pool,leases,scopes,board,ledger-items,mission-snapshot	~/.config/purplemux/svc-board-collect.token	the board collector (services/board, every 30 s)	fleet
 owner-page	workspaces,tabs,mission-snapshot	~/.config/purplemux/svc-owner-page.token	owner_page.py	fleet
-status-push	board,mission-snapshot,standup-read,standup-report	~/.config/purplemux/svc-status-push.token	status_push.py (status-push@)	fleet
+status-push	board,mission-snapshot,standup-read,standup-report,quick-prompt	~/.config/purplemux/svc-status-push.token	status_push.py (status-push@)	fleet
 fleet-use	tabs	~/.config/purplemux/svc-fleet-use.token	fleet_use.py	fleet
-sso-keeper	watches	~/.config/purplemux/svc-sso-keeper.token	aws_sso_keeper.py (both hosts)	fleet
+sso-keeper	watches,mission-snapshot,sign-in-events	~/.config/purplemux/svc-sso-keeper.token	aws_sso_keeper.py (both hosts; its auth waits, its Mission Control snapshot and its own sign-in item events)	workspace
 host-alerts	note-send	~/.config/purplemux/svc-host-alerts.token	disk-alert, agent-cert-wait-alert, lt-rates-drift, unit-audit	fleet
 runner-alarms	note-send	~/.config/purplemux/svc-runner-alarms.token	the gh-runner alarms and the m9 watches	fleet
 v2-devpush	answer-record,leases	~/.config/purplemux/svc-v2-devpush.token	devpush.py (PQ2's answer record, the lease checks)	workspace

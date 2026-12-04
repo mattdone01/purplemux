@@ -1028,6 +1028,22 @@ const missionWorkspace = (args) => {
 };
 
 /**
+ * `quick-prompt get NAME [--json]`: one saved quick prompt (token scoping, S6c): its text, or with --json
+ * `{ name, prompt, enabled }`. The admin token or a service token with the `quick-prompt` route. A disabled prompt
+ * exits 1 with the served record on stdout under --json.
+ */
+const cmdQuickPrompt = async (argv) => {
+  const [sub, ...rest] = argv;
+  const json = rest.includes('--json');
+  const positional = rest.filter((arg) => arg !== '--json');
+  if (sub !== 'get' || positional.length !== 1 || positional[0].startsWith('-')) die('usage: quick-prompt get NAME [--json]');
+  const { body } = await api('GET', `/api/cli/quick-prompts?name=${encodeURIComponent(positional[0])}`);
+  if (json) out(body);
+  else if (body.enabled && typeof body.prompt === 'string') process.stdout.write(`${body.prompt}\n`);
+  if (!body.enabled) fail('quick-prompt-disabled', `the quick prompt ${JSON.stringify(positional[0])} is disabled`);
+};
+
+/**
  * `mission answer-record ANSWER_ID`: one answer's record (token scoping, S6c), as a release check reads it: actor,
  * source, options, applied revision, its item's id, answer id, title and context, auto-answers and change revisions.
  */
@@ -4803,6 +4819,8 @@ Commands:
   mission human-review-count --since MS [-w WS]
                                            Items with a human review created at or after MS; every workspace needs the
                                            admin token or an unbound service token
+  quick-prompt get NAME [--json]           One saved quick prompt's text (admin token or a service token); 404
+                                           not-found, 503 while the file does not read, exit 1 when it is disabled
   mission events -w WS --json '{...}'      Submit an atomic batch of up to 25 producer events (or pipe JSON)
                                            attention.opened/updated accept class (money|irreversible|scope|bookkeeping) and defaultOptionId
   mission bootstrap -w WS                  Read the reconcile steps for this workspace's pending Mission Control bootstrap, and
@@ -5038,10 +5056,11 @@ Commands:
                                            admin token or web session only. Routes (one or more): tabs, tab-status,
                                            workspaces, watches, leases, standing-orders, roles, pool, scopes, board,
                                            ledger-items, mission-snapshot (no sign-in fields), note-send (to a role
-                                           only, as svc:NAME), standup-read, standup-report, human-review-count; and,
-                                           bound to one workspace by --workspace WS (required for them),
-                                           answer-record, spend-index, session-bindings. A bound token reads only WS
-                                           on every route that names a workspace. Prints the token once, or writes it
+                                           only, as svc:NAME), standup-read, standup-report, human-review-count,
+                                           quick-prompt; and, bound to one workspace by --workspace WS (required for
+                                           them), answer-record, spend-index, session-bindings, sign-in-events (the
+                                           sign-in keeper's own item events). A bound token reaches only WS on every
+                                           route that names a workspace. Prints the token once, or writes it
                                            to a new 0600 FILE.
                                            Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
   service-token list [--json]              Every service token: name, routes, issuer, revoked (never the token)
@@ -5293,6 +5312,8 @@ const main = async () => {
     case 'mission':
     case 'mc':
       return cmdMission(args.slice(1));
+    case 'quick-prompt':
+      return cmdQuickPrompt(args.slice(1));
     case 'portfolio':
       return cmdPortfolio(args.slice(1));
     case 'owner':

@@ -29,9 +29,11 @@ export interface IServiceRoute {
 }
 
 /**
- * Every route a service token can be given: GET reads of fleet-wide lists and boards, the note send, and the standup
- * report (schema-checked by its route). Pane captures (`tab result`), grants, the fleet config, ledger writes, Mission
- * Control answers and every other mutation stay off this list. A Mission Control snapshot read with a service token
+ * Every route a service token can be given: GET reads of fleet-wide lists and boards, the note send, and two narrow
+ * writes, each schema-checked by its route: the standup report, and the sign-in keeper's own events (`sign-in-events`:
+ * attention events of its own sign-in items, in the one workspace its token is bound to; S6c). Pane captures
+ * (`tab result`), grants, the fleet config, ledger writes, Mission Control answers and every other mutation stay off
+ * this list. A Mission Control snapshot read with a service token
  * carries no sign-in field and no token (`mission-snapshot-redact.ts`).
  */
 export const SERVICE_ROUTES = {
@@ -57,6 +59,11 @@ export const SERVICE_ROUTES = {
   'human-review-count': { method: 'GET', path: /^\/api\/cli\/mission-control\/human-review-count$/, summary: 'count of items with a human review' },
   'spend-index': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/spend-index$/, summary: 'spend index buckets (its own workspace)' },
   'session-bindings': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/session-bindings$/, summary: 'session-to-tab bindings (its own workspace)' },
+  'sign-in-events': {
+    method: 'POST', path: /^\/api\/cli\/mission-control\/events$/,
+    summary: 'the sign-in keeper\'s own Mission Control events (its own workspace; schema-checked by the route)',
+  },
+  'quick-prompt': { method: 'GET', path: /^\/api\/cli\/quick-prompts$/, summary: 'one saved quick prompt, by name' },
 } as const satisfies Record<string, IServiceRoute>;
 
 export type TServiceRouteId = keyof typeof SERVICE_ROUTES;
@@ -69,7 +76,7 @@ export const isServiceRouteId = (value: string): value is TServiceRouteId => Obj
  * and the binding is that workspace (token scoping, S6c). A bound token reaches every workspace-named route only for
  * its own workspace (`accessDecision`); a fleet list it was also given stays a fleet list.
  */
-export const WORKSPACE_BOUND_ROUTES: ReadonlySet<TServiceRouteId> = new Set(['answer-record', 'spend-index', 'session-bindings']);
+export const WORKSPACE_BOUND_ROUTES: ReadonlySet<TServiceRouteId> = new Set(['answer-record', 'spend-index', 'session-bindings', 'sign-in-events']);
 
 export const SERVICE_WORKSPACE_RE = /^ws-[A-Za-z0-9_-]{1,64}$/;
 
