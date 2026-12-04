@@ -144,6 +144,89 @@
       "tone": "red"
     },
     {
+      "name": "late: the inbox held the reminder after 30 refusals (R2d); it was never typed",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "held:refusals-30",
+            "reason": "inbox inbox-1: agent-busy (30 refusals)",
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · a reminder was not sent (the tab refused it 30 times)",
+      "tone": "red"
+    },
+    {
+      "name": "late: a reminder ran, then a later one was held with a cause this face does not know (R2d)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "queued:inbox-1",
+            "reason": null,
+            "targetTabId": "tab-orch"
+          },
+          {
+            "step": "repeat:1",
+            "at": 1796338680000,
+            "outcome": "held:toString",
+            "reason": "inbox inbox-2: invented",
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · reminder typed 09:52 AEDT · a reminder was not sent (the inbox held it)",
+      "tone": "red"
+    },
+    {
       "name": "no-receiver: 10 min, no receiver",
       "now": 1796338800000,
       "receipt": {
@@ -1505,6 +1588,44 @@
       },
       "state": "orphaned",
       "label": "Workspace deleted; the Owner desk was told 09:00 AEDT",
+      "tone": "amber"
+    },
+    {
+      "name": "orphaned: the inbox held the Owner desk line at 24 h (R2d); it was never typed",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "orphaned",
+        "answeredAt": 1796079600000,
+        "deliveredAt": 1796079600000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "w:ws-pay:orphaned",
+            "at": 1796335200000,
+            "outcome": "held:undelivered-24h",
+            "reason": "inbox i-1: never ready (undelivered after 24 h)",
+            "targetTabId": "tab-owner"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "orphaned",
+      "label": "Workspace deleted; the line to the Owner desk was not sent (the tab was not ready within 24 h)",
       "tone": "amber"
     },
     {

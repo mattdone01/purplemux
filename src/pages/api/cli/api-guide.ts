@@ -2649,7 +2649,12 @@ GET /api/cli/mission-control?workspaceId=WS
   closedBy are set for closedAs "record" only: the record text, and "the Owner desk" or "the admin token". "orphaned"
   (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
   total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
-  "targetTabId", "reason" }.
+  "targetTabId", "reason" }. A step that queued a line reads "queued:<inbox id>". If the inbox holds that line (R2d),
+  the next watchdog pass settles the step to "held:<cause>": "refusals-<n>" after the 30th refusal,
+  "undelivered-24h" at 24 h, or "transport-uncertain", "stranded-in-composer", "target-not-agent" or "other". Its
+  reason is "inbox <id>: <hold reason>". A held step did not type its line: the faces say "was not sent" with the
+  cause in words, and never claim the line went. A held step is not acted again; if a person retries the line, the
+  step reads "queued:<inbox id>" again.
   Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
   receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older
   server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by
@@ -2731,7 +2736,7 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
        orphaned owner answers, the workspace-deleted line what the delete closed. At 0 the line is not typed (inbox outcome
        "preflight:mission-count-zero") and its step reads "dropped:count-zero"; otherwise the line names the counts of
        that moment. A workspace listing that cannot be read leaves the line queued for the next attempt; after 30
-       refusals or 24 h the inbox holds the line and does not try it again.
+       refusals or 24 h the inbox holds the line and does not try it again, and its step reads "held:<cause>" (R2d).
     baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
        step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
        line gives the counts and is skipped when both are 0.

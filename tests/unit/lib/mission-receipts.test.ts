@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
+  heldStepOutcome,
+  heldStepWords,
   RECEIPT_PLACEHOLDER,
   RECEIPT_STATES,
   deletedWorkspacesFold,
@@ -42,7 +44,7 @@ describe('mission receipts: the shared vectors (design §1, §5)', () => {
 
   it('covers every state, the local turn to red and an unknown token', () => {
     // The phone copies this file byte for byte: a lost vector fails here, not on the phone alone.
-    expect(vectors).toHaveLength(43);
+    expect(vectors).toHaveLength(46);
     const states = new Set(vectors.map((vector) => vector.state));
     for (const state of RECEIPT_STATES) expect(states.has(state), state).toBe(true);
     expect(vectors.some((vector) => vector.receipt.state === 'waiting' && vector.state === 'late')).toBe(true);
@@ -184,5 +186,31 @@ describe('mission receipts: answers of deleted workspaces fold into one line (R8
     expect(folds.fold.filter((vector) => vector.folded)).toHaveLength(4);
     expect(folds.line).toHaveLength(3);
     expect(folds.totals).toHaveLength(9);
+  });
+});
+
+describe('a held line\'s step (R2d)', () => {
+  it('names the cause of each inbox hold: the refusal count, the 24 h age, or the paste', () => {
+    expect(heldStepOutcome('agent-busy (30 refusals)')).toBe('held:refusals-30');
+    expect(heldStepOutcome('never ready (undelivered after 24 h)')).toBe('held:undelivered-24h');
+    expect(heldStepOutcome('agent-busy (undelivered after 24 h)')).toBe('held:undelivered-24h');
+    expect(heldStepOutcome('transport-uncertain:invented error')).toBe('held:transport-uncertain');
+    expect(heldStepOutcome('stranded-in-composer')).toBe('held:stranded-in-composer');
+    expect(heldStepOutcome('target-not-agent')).toBe('held:target-not-agent');
+    expect(heldStepOutcome('invented reason')).toBe('held:other');
+    expect(heldStepOutcome(null)).toBe('held:other');
+  });
+
+  it('says each cause in words, never the token; an unknown cause and any other outcome read neutrally', () => {
+    expect(heldStepWords('held:refusals-30')).toBe('the tab refused it 30 times');
+    expect(heldStepWords('held:undelivered-24h')).toBe('the tab was not ready within 24 h');
+    for (const cause of ['transport-uncertain', 'stranded-in-composer', 'target-not-agent', 'other', 'toString', 'invented']) {
+      const words = heldStepWords(`held:${cause}`) as string;
+      expect(words, cause).toMatch(/^[a-z]/);
+      expect(words, cause).not.toContain(cause);
+    }
+    expect(heldStepWords('held:toString')).toBe('the inbox held it');
+    expect(heldStepWords('queued:inbox-1')).toBeNull();
+    expect(heldStepWords('dropped:count-zero')).toBeNull();
   });
 });

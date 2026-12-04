@@ -234,6 +234,48 @@ export const deletedWorkspacesFold = (
 
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
+
+/**
+ * R2d: the outcome of a step whose line the inbox held (after 30 refusals, after 24 h, or a paste that cannot be typed
+ * again): `held:<cause>`, in the vocabulary of `dropped:count-zero`. The line was never typed, so the step did not run.
+ */
+export const HELD_STEP_PREFIX = 'held:';
+
+const HELD_PASTE_CAUSES: ReadonlySet<string> = new Set(['transport-uncertain', 'stranded-in-composer', 'target-not-agent']);
+
+/** The step outcome for an inbox hold reason: the refusal count, the 24 h age, or the paste cause; `held:other` else. */
+export const heldStepOutcome = (heldReason: string | null): string => {
+  const reason = heldReason ?? '';
+  const refusals = / \((\d+) refusals\)$/.exec(reason);
+  if (refusals) return `${HELD_STEP_PREFIX}refusals-${refusals[1]}`;
+  if (reason.endsWith(' (undelivered after 24 h)')) return `${HELD_STEP_PREFIX}undelivered-24h`;
+  const token = reason.split(':', 1)[0];
+  return `${HELD_STEP_PREFIX}${HELD_PASTE_CAUSES.has(token) ? token : 'other'}`;
+};
+
+const HELD_STEP_WORDS: Readonly<Record<string, string>> = {
+  'undelivered-24h': 'the tab was not ready within 24 h',
+  'transport-uncertain': 'the paste outcome is not known',
+  'stranded-in-composer': 'it may sit unsent in the tab',
+  'target-not-agent': 'the tab is not an agent',
+  other: 'the inbox held it',
+};
+
+/** The words of a held step's cause; null for an outcome that is not `held:`. An unknown cause reads as a neutral sentence. */
+export const heldStepWords = (outcome: string): string | null => {
+  if (!outcome.startsWith(HELD_STEP_PREFIX)) return null;
+  const cause = outcome.slice(HELD_STEP_PREFIX.length);
+  const refusals = /^refusals-(\d+)$/.exec(cause);
+  if (refusals) return `the tab refused it ${refusals[1]} times`;
+  return Object.hasOwn(HELD_STEP_WORDS, cause) ? HELD_STEP_WORDS[cause] : HELD_STEP_WORDS.other;
+};
+
+/** The latest step that `match` names and that the inbox held after the last one that ran; null when none. */
+const heldAfterLastRun = (receipt: IMissionAnswerReceipt, match: (step: string) => boolean, ranAt: number | null): string | null => {
+  const held = receipt.steps.filter((step) => step.outcome.startsWith(HELD_STEP_PREFIX) && match(step.step) && (ranAt === null || step.at > ranAt))
+    .reduce<IMissionAnswerReceipt['steps'][number] | null>((latest, step) => (latest === null || step.at > latest.at ? step : latest), null);
+  return held ? heldStepWords(held.outcome) : null;
+};
 const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
 /** The once-per-workspace line to the owner-chat holder (design §8.2): `w:<ws>:orphaned`, when attached to the answer. */
 const isOrphanedStep = (step: string): boolean => step === 'orphaned' || step.endsWith(':orphaned');
@@ -245,9 +287,11 @@ const lastRanAt = (receipt: IMissionAnswerReceipt, match: (step: string) => bool
 const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
   const reminder = lastRanAt(receipt, isReminderStep);
   const alarm = lastRanAt(receipt, (step) => step === 'alarm');
+  const reminderHeld = heldAfterLastRun(receipt, isReminderStep, reminder);
   return [
     `Not received after ${Math.max(0, Math.floor((now - receipt.answeredAt) / MINUTE_MS))} min`,
     ...(reminder === null ? [] : [`reminder typed ${receiptTime(reminder, now)}`]),
+    ...(reminderHeld === null ? [] : [`a reminder was not sent (${reminderHeld})`]),
     ...(alarm === null ? [] : [`you were alerted ${receiptTime(alarm, now)}`]),
   ].join(' · ');
 };
@@ -255,7 +299,9 @@ const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
 /** Orphaned (design §8.2): the Owner desk's line is claimed only when its step is attached and ran (R4 review r1, finding 2). */
 const orphanedLabel = (receipt: IMissionAnswerReceipt, now: number): string => {
   const told = lastRanAt(receipt, isOrphanedStep);
-  return told === null ? 'Workspace deleted' : `Workspace deleted; the Owner desk was told ${receiptTime(told, now)}`;
+  if (told !== null) return `Workspace deleted; the Owner desk was told ${receiptTime(told, now)}`;
+  const held = heldAfterLastRun(receipt, isOrphanedStep, null);
+  return held === null ? 'Workspace deleted' : `Workspace deleted; the line to the Owner desk was not sent (${held})`;
 };
 
 /** What the owner's face says beside the answer: one text and one tone. */
