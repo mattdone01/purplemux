@@ -121,6 +121,20 @@ describe('a transcript named by its real path through a linked root (#147 review
     expect((await transcriptSource(lexicalPath).range(0)).data.toString()).toBe(CONTENT);
   });
 
+  it('a ledger read whose rule is gone after its main file was read refuses its subagents, never "no subagents" (T3)', async () => {
+    // ~/.claude is a link too; the session's main file reads through the source cached by the first read
+    const realClaude = path.join(base, `claude-real-${n}`);
+    const session = path.join(realClaude, 'projects', 'p', 'session.jsonl');
+    await fs.mkdir(path.join(realClaude, 'projects', 'p', 'session', 'subagents'), { recursive: true });
+    await fs.writeFile(session, '');
+    await fs.writeFile(path.join(realClaude, 'projects', 'p', 'session', 'subagents', 'agent-a.jsonl'), '');
+    await fs.symlink(realClaude, path.join(fx.home, '.claude'));
+    await fillTranscriptRootReals();
+    await expect(readBackgroundLedger(session)).resolves.toBeDefined();
+    resetRootReals();
+    await expect(readBackgroundLedger(session)).rejects.toMatchObject({ name: 'PathConfinementError', reason: 'outside-root' });
+  });
+
   it('a transcript check that finds no rule asks the agent side again, once, and then serves the real path', async () => {
     resetRootReals();
     expect(await isAllowedJsonlPathReal(realPath)).toBe(true);
