@@ -1,4 +1,4 @@
-import type { IMoney, TFleetAlert } from '@/types/fleet-cost';
+import type { IMoney, TFleetAlert, TGhSkip } from '@/types/fleet-cost';
 
 // The fleet & cost view's words (MC-2). Pure: every served token reaches the face through a map here, and a token
 // not in a map reads as a neutral word.
@@ -34,6 +34,18 @@ export const modelLabel = (model: string | null): string => model ?? 'model not 
 
 const ALERTS: Readonly<Record<TFleetAlert, string>> = { 'over-cap': 'Over the cap', 'idle-spend': 'Idle spend' };
 export const alertLabel = (alert: string): string => own(ALERTS, alert) ?? 'Alert';
+
+const GH_SKIPS: Readonly<Record<TGhSkip, string>> = {
+  floor: "the shared GitHub budget is low (under the reader's floor)",
+  cap: 'the reader used its own hourly cap of GitHub calls',
+  share: 'the repos other than the pool repo used their share of the hourly cap of GitHub calls (the rest is kept for the pool repo)',
+  'no-rate': 'the reader could not read the shared GitHub budget',
+  'back-off': 'GitHub answered "rate limited", so the reader backs off',
+  unsaved: 'the reader could not save its count of GitHub calls',
+  'no-count': 'the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent',
+};
+/** Why the GitHub reader made no call, in words (FC1). */
+export const ghSkipLabel = (skip: string): string => own(GH_SKIPS, skip) ?? 'a reason not in the label map';
 
 export const usd = (n: number): string => {
   if (n >= 100) return `$${Math.round(n).toLocaleString('en-AU')}`;
