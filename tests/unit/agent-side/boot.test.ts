@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, setAgentSide } from '@/lib/agent-side';
 import { bootAgentSide, reportServerThreadpool, serverProcessLanes, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
 import { FsLanes } from '@/lib/agent-side/runner-fs-lanes';
-import { SERVER_POOL_ENV, SERVER_THREAD_BUDGETS, serverThreads } from '@/lib/agent-side/thread-budgets';
+import { runnerThreads, SERVER_POOL_ENV, SERVER_THREAD_BUDGETS, serverThreads } from '@/lib/agent-side/thread-budgets';
 import { MountTable } from '@/lib/mount-table';
 import { LOCAL_ENTRY, loadLocalAgentSide, localEntryOf } from '@/lib/agent-side/load-local';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
@@ -191,6 +191,28 @@ describe('serverProcessLanes', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     expect(lanes).toBeInstanceOf(FsLanes);
+  });
+
+  it('at pool 32 the booted lanes hold the server rows (files 15, tails 7), not the runner\'s (19, 10), counted in flight', async () => {
+    const env = { UV_THREADPOOL_SIZE: '32' };
+    const rows = serverThreads(env).budgets;
+    expect({ files: rows.files, tails: rows.tails }).toEqual({ files: 15, tails: 7 });
+    expect(runnerThreads(env).budgets).toEqual({ files: 19, tails: 10 });
+    // 9 mounts of 4 slots hold 36 calls: only the class row bounds the count.
+    const table = new MountTable({ ttlMs: 60_000, read: () => Array.from({ length: 9 }, (_, n) => `d /m${n} ext4 rw 0 0`).join('\n') });
+    const lanes = serverProcessLanes(env, () => {}, table);
+    for (const cls of ['files', 'tails'] as const) {
+      const holds: Array<() => void> = [];
+      const calls = Array.from({ length: 20 }, (_, n) => lanes.run(cls, `/m${n % 9}/f`, () => new Promise<void>((resolve) => holds.push(resolve))));
+      await Promise.resolve();
+      expect({ cls, inFlight: holds.length }).toEqual({ cls, inFlight: rows[cls] });
+      let settled = false;
+      void Promise.allSettled(calls).then(() => { settled = true; });
+      while (!settled) {
+        holds.splice(0).forEach((release) => release());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
   });
 
   it('a server started with no key (libuv\'s pool of 4): the lanes get 1 file call and 1 tail, and log nothing at boot', async () => {

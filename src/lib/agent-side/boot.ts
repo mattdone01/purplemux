@@ -6,6 +6,7 @@ import type { TRunnerLog } from '@/lib/agent-side/runner-side';
 import type { IAgentSide } from '@/lib/agent-side/types';
 import { serverThreads } from '@/lib/agent-side/thread-budgets';
 import { agentUser } from '@/lib/homes';
+import type { MountTable } from '@/lib/mount-table';
 import { createLogger } from '@/lib/logger';
 
 // Puts the agent side in place (S5d consult ruling (A)). agent-side/install.ts runs bootAgentSide at import, and
@@ -27,9 +28,10 @@ const serverLanesLog: TLanesLog = (event, fields) => {
  * class, as in the runner, and the `server` row stays for the server's own pool work. A pool under the need scales the
  * rows down. This logs nothing about the pool: every process that loads the agent side boots it (a CLI script under tsx
  * too, on the default pool), and the pool is a fact of the server only, which reportServerThreadpool logs at its start.
+ * `table` is the lanes' mount table (default: the kernel's; a test names its mounts).
  */
-export const serverProcessLanes = (env: TEnv, log: TLanesLog = serverLanesLog): FsLanes =>
-  new FsLanes({ budgets: serverThreads(env).budgets, log, process: 'server' });
+export const serverProcessLanes = (env: TEnv, log: TLanesLog = serverLanesLog, table?: MountTable): FsLanes =>
+  new FsLanes({ budgets: serverThreads(env).budgets, log, process: 'server', table });
 
 /**
  * At the server's start (server.ts): in single-user mode, a pool under the server's need logs `server-threadpool-small`

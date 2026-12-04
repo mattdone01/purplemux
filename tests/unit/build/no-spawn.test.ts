@@ -275,8 +275,8 @@ describe('(ii) the build scanner', () => {
 const TSX = path.join(ROOT, 'node_modules', '.bin', 'tsx');
 
 /**
- * Runs `code` under tsx from the project root, as `pnpm start` runs server.ts (with its pool key, so the server's lanes log
- * no small pool after the probe's line); returns its one JSON line.
+ * Runs `code` under tsx from the project root, as `pnpm start` runs server.ts, with the pool key that `pnpm start` passes;
+ * returns its one JSON line.
  */
 const underTsx = (code: string, env: Record<string, string | undefined>): Record<string, unknown> => {
   const childEnv: Record<string, string | undefined> = { ...process.env, ...SERVER_POOL_ENV, ...env };

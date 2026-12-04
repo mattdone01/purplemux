@@ -13,8 +13,9 @@ import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
 // started as the unit starts it, in its own process with the unit's pool; the server runs in this process.
 //
 // Every path is on scratch under the temp folder, HOME included; the socket is this test's own, never the live
-// server's. Cleanup runs in afterAll, which runs after a failure too: SIGKILL of sshfs (the FUSE connection aborts and
-// every blocked call ends), then a lazy unmount, then the scratch folder.
+// server's. Cleanup runs in afterAll, which runs after a failure too: SIGKILL of the runner's whole process group (tsx
+// starts node as a child of its own), then of sshfs (its end aborts the FUSE connection, so every blocked call ends and
+// that kill lands), then of sftp-server, then a lazy unmount, then the scratch folder.
 
 const ROOT = path.resolve(__dirname, '../../..');
 const SFTP_SERVER = '/usr/lib/openssh/sftp-server';
@@ -71,6 +72,8 @@ describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kern
   let local = '';
   let socketPath = '';
   const children: ChildProcess[] = [];
+  /** The runner's process group (detached: it leads its own). */
+  let runnerGroup: number | undefined;
   let sftp: ChildProcess;
   let server: IRunnerServer;
   let runnerErr = '';
@@ -108,9 +111,9 @@ describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kern
     const runner = spawn(
       process.execPath,
       [path.join(ROOT, 'node_modules/.bin/tsx'), '--tsconfig', path.join(ROOT, 'tsconfig.json'), path.join(ROOT, 'runner.ts')],
-      { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: home, PMUX_RUNNER_SOCKET: socketPath, ...RUNNER_POOL_ENV }, stdio: ['ignore', 'ignore', 'pipe'] },
+      { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: home, PMUX_RUNNER_SOCKET: socketPath, ...RUNNER_POOL_ENV }, stdio: ['ignore', 'ignore', 'pipe'], detached: true },
     );
-    children.push(runner);
+    runnerGroup = runner.pid;
     runner.stderr!.on('data', (chunk: Buffer) => {
       runnerErr += chunk.toString();
     });
@@ -118,7 +121,15 @@ describe.skipIf(missing !== null)(`a runner beside a mount that hangs (real kern
   }, 60_000);
 
   afterAll(async () => {
-    // sshfs first: its end aborts the FUSE connection, so no call stays blocked; then the others, then the mount.
+    // The runner's group first: the tsx wrapper and the node it starts (a kill of a call stuck on the mount stays pending);
+    // then sshfs, whose end aborts the FUSE connection so that kill lands; then sftp-server.
+    if (runnerGroup !== undefined) {
+      try {
+        process.kill(-runnerGroup, 'SIGKILL');
+      } catch {
+        // The group is gone.
+      }
+    }
     for (const child of children.reverse()) {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) child.kill('SIGKILL');
     }

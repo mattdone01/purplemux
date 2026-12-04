@@ -13,8 +13,9 @@ import { SERVER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 // a local sftp-server over a pipe, and SIGSTOP on the sftp-server hangs every call under the mount.
 //
 // Every path is on scratch under the temp folder, HOME included. The scratch is made in beforeAll, so a host that skips
-// makes nothing. Cleanup runs in afterAll, after a failure too: SIGKILL of sshfs (the FUSE connection aborts and every
-// blocked call ends), then a lazy unmount, then the scratch folder. The heartbeat is a pass condition: a gap over 1 s in
+// makes nothing. Cleanup runs in afterAll, after a failure too: SIGKILL of each server-shaped child's whole process
+// group (tsx starts node as a child of its own), then of sshfs (its end aborts the FUSE connection, so every blocked call
+// ends and those kills land), then of sftp-server, then a lazy unmount, then the scratch folder. The heartbeat is a pass condition: a gap over 1 s in
 // either child's beats fails the test.
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -103,6 +104,8 @@ describe.skipIf(missing !== null)(`a single-user server beside a mount that hang
   let local = '';
   let own = '';
   const children: ChildProcess[] = [];
+  /** The server-shaped children's process groups (detached: each leads its own). */
+  const groups: number[] = [];
   let sftp: ChildProcess;
   const servers: ServerChild[] = [];
 
@@ -129,16 +132,24 @@ describe.skipIf(missing !== null)(`a single-user server beside a mount that hang
       const child = spawn(
         process.execPath,
         [path.join(ROOT, 'node_modules/.bin/tsx'), '--tsconfig', path.join(ROOT, 'tsconfig.json'), CHILD],
-        { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: home, ...pool }, stdio: ['pipe', 'pipe', 'ignore'] },
+        { cwd: scratch, env: { NODE_ENV: 'test', PATH: '/usr/bin:/bin', HOME: home, ...pool }, stdio: ['pipe', 'pipe', 'ignore'], detached: true },
       );
-      children.push(child);
+      if (child.pid !== undefined) groups.push(child.pid);
       servers.push(new ServerChild(name, child));
     }
     await waitFor(() => servers.every((server) => server.ready), 30_000, 'children ready');
   }, 60_000);
 
   afterAll(async () => {
-    // sshfs first: its end aborts the FUSE connection, so no call stays blocked; then the others, then the mount.
+    // The server-shaped groups first: the tsx wrapper and the node it starts (a kill of a call stuck on the mount stays
+    // pending); then sshfs, whose end aborts the FUSE connection so those kills land; then sftp-server.
+    for (const group of groups) {
+      try {
+        process.kill(-group, 'SIGKILL');
+      } catch {
+        // The group is gone.
+      }
+    }
     for (const child of children.reverse()) {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) child.kill('SIGKILL');
     }
