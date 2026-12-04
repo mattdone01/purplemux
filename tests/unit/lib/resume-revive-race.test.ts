@@ -19,6 +19,8 @@ const mockHome = vi.hoisted(() => ({ value: '' }));
 const fake = vi.hoisted(() => ({
   live: new Set<string>(),
   creates: [] as string[],
+  /** The cwd of each create: the restart's revive passes the tab's cwd, the boot pass none. */
+  createCwds: [] as Array<string | undefined>,
   reads: 0,
   /** The agent launches (resume lines) the code under test made. Counted here, not on an imported mock (N1). */
   launches: 0,
@@ -48,10 +50,11 @@ vi.mock('@/lib/tmux', () => {
     sessionPresence: vi.fn(async (name: string) => { await barrier(name); return fake.live.has(name) ? 'present' : 'absent'; }),
     hasSessionOrUnreachable: vi.fn(async (name: string) => { await barrier(name); return fake.live.has(name); }),
     hasSession: vi.fn(async (name: string) => fake.live.has(name)),
-    createSession: vi.fn(async (name: string) => {
+    createSession: vi.fn(async (name: string, _cols: number, _rows: number, cwd?: string) => {
       await new Promise<void>((resolve) => { setImmediate(resolve); });
       fake.onCreate?.();
       fake.creates.push(name);
+      fake.createCwds.push(cwd);
       fake.live.add(name);
     }),
     resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
@@ -99,6 +102,7 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
     vi.clearAllMocks();
     fake.live.clear();
     fake.creates.length = 0;
+    fake.createCwds.length = 0;
     fake.reads = 0;
     fake.launches = 0;
     fake.onCreate = null;
@@ -129,7 +133,9 @@ describe('the boot resume, the revive route and the boot reconcile make a sessio
       store.restartTabSessionUnguarded(WS, 'pane-a', 'tab-a'),
     ]);
 
+    // The restart's revive made it, in the tab's cwd; the boot pass would make it with none (#163 r1 L1).
     expect(fake.creates).toEqual([SESSION]);
+    expect(fake.createCwds).toEqual(['/tmp']);
     expect(revived.found).toBe(true);
     expect(unknown).toEqual([]);
     expect(fake.launches).toBe(0);
