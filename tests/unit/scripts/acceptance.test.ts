@@ -1078,8 +1078,11 @@ esac
 describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
   let root: string;
   let parent: string;
+  let tparent: string;
   let candidate: string;
   let home: string;
+  /** A file system type reader that answers ext4: the test's own temp folder may be a tmpfs (mdserver1's /tmp). */
+  let onDisk: string;
   const children: number[] = [];
 
   const built = (dir: string) => {
@@ -1094,6 +1097,8 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
     HOME: home,
     ACCEPT_NODE: process.execPath,
     ACCEPT_SCRATCH_PARENT: parent,
+    ACCEPT_TMUX_PARENT: tparent,
+    ACCEPT_FSTYPE_OF: onDisk,
     ...extra,
   });
 
@@ -1103,9 +1108,12 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-inst-'));
     parent = path.join(root, 's');
+    tparent = path.join(root, 't');
     candidate = path.join(root, 'candidate');
     home = path.join(root, 'home');
-    for (const d of [parent, candidate, path.join(home, '.purplemux')]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [parent, tparent, candidate, path.join(home, '.purplemux')]) fs.mkdirSync(d, { recursive: true });
+    onDisk = path.join(root, 'fstype-ext4');
+    fs.writeFileSync(onDisk, '#!/bin/sh\necho ext4\n', { mode: 0o755 });
   });
 
   afterEach(() => {
@@ -1129,14 +1137,50 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
     expect(fs.readdirSync(parent)).toEqual([]);
   });
 
-  it('refuses a socket path over the unix limit and removes its scratch directory', () => {
+  it('refuses a socket path over the unix limit and removes its scratch and socket folders', () => {
     built(candidate);
-    const deep = path.join(parent, 'x'.repeat(90));
+    const deep = path.join(tparent, 'x'.repeat(90));
     fs.mkdirSync(deep);
-    const r = instance(['up', '--candidate', candidate, '--state', path.join(root, 'state.json')], { ACCEPT_SCRATCH_PARENT: deep });
+    const r = instance(['up', '--candidate', candidate, '--state', path.join(root, 'state.json')], { ACCEPT_TMUX_PARENT: deep });
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('REFUSED SOCKET-PATH-LONG');
     expect(fs.readdirSync(deep)).toEqual([]);
+    expect(fs.readdirSync(parent)).toEqual([]);
+  });
+
+  it('refuses a scratch parent on a tmpfs before it creates anything, and names its type', () => {
+    built(candidate);
+    const onTmpfs = path.join(root, 'fstype-tmpfs');
+    fs.writeFileSync(onTmpfs, '#!/bin/sh\necho tmpfs\n', { mode: 0o755 });
+    const r = instance(['up', '--candidate', candidate, '--state', path.join(root, 'state.json')], { ACCEPT_FSTYPE_OF: onTmpfs });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('REFUSED SCRATCH-ON-TMPFS');
+    expect(r.stderr).toContain(`measured: ${parent} is on tmpfs`);
+    expect(fs.readdirSync(parent)).toEqual([]);
+    expect(fs.readdirSync(tparent)).toEqual([]);
+  });
+
+  it.skipIf(!fs.existsSync('/dev/shm') || spawnSync('stat', ['-f', '-c', '%T', '/dev/shm'], { encoding: 'utf-8' }).stdout.trim() !== 'tmpfs')(
+    'refuses /dev/shm, a real tmpfs, by its own stat',
+    () => {
+      built(candidate);
+      const r = instance(['up', '--candidate', candidate, '--state', path.join(root, 'state.json')], { ACCEPT_SCRATCH_PARENT: '/dev/shm', ACCEPT_FSTYPE_OF: '' });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('REFUSED SCRATCH-ON-TMPFS');
+      expect(fs.readdirSync(tparent)).toEqual([]);
+    },
+  );
+
+  it('with no scratch parent given, uses XDG_CACHE_HOME/pmx-isolated and prints it', () => {
+    built(candidate);
+    fs.writeFileSync(path.join(home, '.purplemux', 'port'), '8022\n');
+    const cache = path.join(root, 'cache');
+    const r = instance(['up', '--candidate', candidate, '--state', path.join(root, 'state.json'), '--port', '8022'],
+      { ACCEPT_SCRATCH_PARENT: '', XDG_CACHE_HOME: cache });
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain(`ROOT ${fs.realpathSync(path.join(cache, 'pmx-isolated'))} (fs ext4)`);
+    expect(fs.readdirSync(path.join(cache, 'pmx-isolated'))).toEqual([]);
+    expect(fs.readdirSync(tparent)).toEqual([]);
   });
 
   it('refuses the live port and a port that answers', () => {
@@ -1245,8 +1289,9 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
     expect(fs.readdirSync(parent)).toEqual([]);
   });
 
-  it('down stops only processes started with the scratch HOME, and removes the scratch directory', async () => {
+  it('down stops only processes started with the scratch HOME, and removes the scratch and socket folders', async () => {
     const scratch = fs.mkdtempSync(path.join(parent, 'pmxa.'));
+    const tmuxTmpdir = fs.mkdtempSync(path.join(tparent, 'pmxt.'));
     const scratchHome = path.join(scratch, 'home');
     fs.mkdirSync(scratchHome);
     const ours = spawn('sleep', ['60'], { env: asEnv({ PATH: '/usr/bin:/bin', HOME: scratchHome }), stdio: 'ignore' });
@@ -1256,7 +1301,7 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
     const state = path.join(root, 'state.json');
     fs.writeFileSync(
       state,
-      JSON.stringify({ scratch, home: scratchHome, tmuxTmpdir: path.join(scratch, 'tmux'), pid: live.pid, lockPid: ours.pid }),
+      JSON.stringify({ scratch, home: scratchHome, tmuxTmpdir, pid: live.pid, lockPid: ours.pid }),
     );
     const r = instance(['down', '--state', state]);
     expect(r.status, r.stderr).toBe(0);
@@ -1264,16 +1309,31 @@ describe('isolated-instance.sh safety', { timeout: 60_000 }, () => {
     expect(fs.existsSync(`/proc/${live.pid}`)).toBe(true);
     expect(await oursExited).toBe('SIGTERM');
     expect(fs.existsSync(scratch)).toBe(false);
+    expect(fs.existsSync(tmuxTmpdir)).toBe(false);
   });
 
   it('down refuses a state file whose paths are not a scratch directory, including a .. escape', () => {
     const state = path.join(root, 'state.json');
+    const tmuxTmpdir = fs.mkdtempSync(path.join(tparent, 'pmxt.'));
     for (const scratch of [home, path.join(parent, 'pmxa.abcdef', '..', '..', 'home')]) {
-      fs.writeFileSync(state, JSON.stringify({ scratch, home: path.join(scratch, 'home'), tmuxTmpdir: path.join(scratch, 'tmux') }));
+      fs.writeFileSync(state, JSON.stringify({ scratch, home: path.join(scratch, 'home'), tmuxTmpdir }));
       const r = instance(['down', '--state', state]);
       expect(r.status, scratch).toBe(2);
       expect(r.stderr).toContain('REFUSED STATE');
     }
+    expect(fs.existsSync(home)).toBe(true);
+  });
+
+  it('down refuses a socket folder that is not a pmxt.* folder of the socket parent, and removes nothing', () => {
+    const state = path.join(root, 'state.json');
+    const scratch = fs.mkdtempSync(path.join(parent, 'pmxa.'));
+    for (const tmuxTmpdir of [home, path.join(scratch, 'tmux'), path.join(tparent, 'pmxt.abcdef', '..', '..', 'home')]) {
+      fs.writeFileSync(state, JSON.stringify({ scratch, home: path.join(scratch, 'home'), tmuxTmpdir }));
+      const r = instance(['down', '--state', state]);
+      expect(r.status, tmuxTmpdir).toBe(2);
+      expect(r.stderr).toContain('REFUSED STATE');
+    }
+    expect(fs.existsSync(scratch)).toBe(true);
     expect(fs.existsSync(home)).toBe(true);
   });
 

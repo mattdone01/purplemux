@@ -6,7 +6,7 @@
 #
 # `up` starts DIR's server (`tsx server.ts`, NODE_ENV=production — the way the service runs it) with:
 #   * HOME=<scratch>/home, so ~/.purplemux (tokens, leases, workspaces, the lock) is throwaway;
-#   * TMUX_TMPDIR=<scratch>/tmux, so `tmux -L purple` is a socket of its own;
+#   * TMUX_TMPDIR=<a short pmxt.* folder of its own>, so `tmux -L purple` is a socket of its own;
 #   * HOST=localhost and a free port >= 18000;
 #   * `env -i` plus a short whitelist: a shell inside a live tab carries PMUX_TOKEN, TMUX and the
 #     live __PMUX_PRISTINE_ENV, and the candidate would hand those to its own tabs, whose CLI calls
@@ -21,8 +21,14 @@
 # group first), kills the scratch tmux server only through the scratch socket, and removes the scratch
 # directory (unless --keep). It never signals a process started with any other HOME.
 #
+# Where: the scratch (HOME and everything the candidate writes) is under ACCEPT_SCRATCH_PARENT, by default
+# ${XDG_CACHE_HOME:-~/.cache}/pmx-isolated, a disk; `up` refuses a parent on a tmpfs (SCRATCH-ON-TMPFS), whose inodes the
+# whole host shares, and prints the parent it uses. Only the tmux socket folder is under ACCEPT_TMUX_PARENT (/tmp): a short
+# pmxt.XXXXXX path keeps the socket under the unix limit, and it holds nothing but the socket.
+#
 # Injectable for tests: ACCEPT_NODE, ACCEPT_CURL, ACCEPT_TMUX, ACCEPT_TSX (the server launcher,
-# default <candidate>/node_modules/.bin/tsx), ACCEPT_PROC_ROOT (/proc), ACCEPT_SCRATCH_PARENT (/tmp),
+# default <candidate>/node_modules/.bin/tsx), ACCEPT_PROC_ROOT (/proc), ACCEPT_SCRATCH_PARENT, ACCEPT_TMUX_PARENT (/tmp),
+# ACCEPT_FSTYPE_OF (a program that prints a path's file system type; default `stat -f -c %T`),
 # ACCEPT_LIVE_TMUX_TMPDIR (${TMUX_TMPDIR:-/tmp}), ACCEPT_START_TIMEOUT_S (90).
 
 set -uo pipefail
@@ -31,7 +37,8 @@ NODE="${ACCEPT_NODE:-$(command -v node || true)}"
 CURL="${ACCEPT_CURL:-curl}"
 TMUX_BIN="${ACCEPT_TMUX:-tmux}"
 PROC_ROOT="${ACCEPT_PROC_ROOT:-/proc}"
-SCRATCH_PARENT="${ACCEPT_SCRATCH_PARENT:-/tmp}"
+SCRATCH_PARENT="${ACCEPT_SCRATCH_PARENT:-${XDG_CACHE_HOME:-$HOME/.cache}/pmx-isolated}"
+TMUX_PARENT="${ACCEPT_TMUX_PARENT:-/tmp}"
 LIVE_TMUX_TMPDIR="${ACCEPT_LIVE_TMUX_TMPDIR:-${TMUX_TMPDIR:-/tmp}}"
 START_TIMEOUT_S="${ACCEPT_START_TIMEOUT_S:-90}"
 SOCKET_MAX=100
@@ -62,6 +69,8 @@ proc_home() { proc_env "$1" HOME; }
 port_answers() { "$CURL" -s -m 2 -o /dev/null "http://127.0.0.1:$1/" 2>/dev/null; }
 
 realdir() { (cd "$1" 2>/dev/null && pwd -P); }
+
+fstype_of() { if [[ -n "${ACCEPT_FSTYPE_OF:-}" ]]; then "$ACCEPT_FSTYPE_OF" "$1"; else stat -f -c %T "$1" 2>/dev/null || echo unknown; fi; }
 
 # Every pid whose environ carries exactly HOME=$1: one grep over every environ (NUL-separated),
 # never a fork per process — the live host runs thousands.
@@ -115,9 +124,16 @@ up() {
   done
   local tsx="${ACCEPT_TSX:-$candidate/node_modules/.bin/tsx}"
 
-  local scratch
+  mkdir -p "$SCRATCH_PARENT" 2>/dev/null || { say_refusal SCRATCH "cannot create $SCRATCH_PARENT" "a scratch parent"; exit 2; }
+  local parent_type
+  parent_type="$(fstype_of "$SCRATCH_PARENT")"
+  [[ ! "$parent_type" =~ ^(tmpfs|ramfs)$ ]] \
+    || { say_refusal SCRATCH-ON-TMPFS "$SCRATCH_PARENT is on $parent_type" "a scratch parent on a disk (ACCEPT_SCRATCH_PARENT)"; exit 2; }
+  echo "ROOT $(realdir "$SCRATCH_PARENT") (fs $parent_type)"
+  local scratch tmuxdir=""
   scratch="$(mktemp -d "$SCRATCH_PARENT/pmxa.XXXXXX")" || { say_refusal SCRATCH "mktemp failed under $SCRATCH_PARENT" "a scratch directory"; exit 2; }
-  local home="$scratch/home" tmuxdir="$scratch/tmux"
+  tmuxdir="$(mktemp -d "$TMUX_PARENT/pmxt.XXXXXX")" || { rm -rf "$scratch"; say_refusal SCRATCH "mktemp failed under $TMUX_PARENT" "a tmux socket folder"; exit 2; }
+  local home="$scratch/home"
   local sock="$tmuxdir/tmux-$(id -u)/purple"
   local started_pid="" ok=0
 
@@ -130,7 +146,7 @@ up() {
       [[ -f "$scratch/server.log" ]] && { echo "---- candidate server.log (tail) ----" >&2; tail -n 20 "$scratch/server.log" >&2; }
       teardown "$home" "$tmuxdir"
     fi
-    rm -rf "$scratch"
+    rm -rf "$scratch" "$tmuxdir"
     : >"$state" 2>/dev/null || true
     exit "$((rc == 0 ? 2 : rc))"
   }
@@ -245,18 +261,22 @@ down() {
     esac
   done
   [[ -s "$state" ]] || { echo "NOTHING-TO-DO no state in ${state:-<none>}"; return 0; }
-  local scratch home tmuxdir parent
+  local scratch home tmuxdir parent tparent
   scratch="$(json_field "$state" scratch)"
   home="$(json_field "$state" home)"
   tmuxdir="$(json_field "$state" tmuxTmpdir)"
   parent="$(realdir "$SCRATCH_PARENT" || echo "$SCRATCH_PARENT")"
+  tparent="$(realdir "$TMUX_PARENT" || echo "$TMUX_PARENT")"
   # Resolved, not string-matched: `pmxa.X/../x` must not pass.
   if [[ ! "${scratch##*/}" =~ ^pmxa\.[A-Za-z0-9]{6}$ || "$(realdir "$(dirname "$scratch")" || echo "?")" != "$parent" \
-    || "$home" != "$scratch/home" || "$tmuxdir" != "$scratch/tmux" ]]; then
-    say_refusal STATE "scratch=$scratch home=$home tmux=$tmuxdir" "a directory $parent/pmxa.XXXXXX with home/ and tmux/"
+    || "$home" != "$scratch/home" || ! "${tmuxdir##*/}" =~ ^pmxt\.[A-Za-z0-9]{6}$ \
+    || "$(realdir "$(dirname "$tmuxdir")" || echo "?")" != "$tparent" ]]; then
+    say_refusal STATE "scratch=$scratch home=$home tmux=$tmuxdir" "a directory $parent/pmxa.XXXXXX with home/, and a tmux folder $tparent/pmxt.XXXXXX"
     exit 2
   fi
   teardown "$home" "$tmuxdir"
+  # The socket folder held only the scratch tmux server's socket, which is gone now.
+  rm -rf "$tmuxdir"
   if ((keep)); then
     echo "KEPT $scratch"
   else
