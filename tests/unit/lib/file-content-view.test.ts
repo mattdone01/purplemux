@@ -224,4 +224,11 @@ describe('fileCardKey: the identity of one file card', () => {
   it('the list key is part of it', () => {
     expect(fileCardKey('b.txt#1', FILE)).not.toBe(fileCardKey('a.txt#0', FILE));
   });
+
+  // #222 r2 (3): an explicit Refresh makes new cards, even when the new diff reads the same.
+  it('the refresh token is part of it; no token is token 0', () => {
+    expect(fileCardKey('a.txt#0', FILE, 1)).not.toBe(fileCardKey('a.txt#0', FILE, 0));
+    expect(fileCardKey('a.txt#0', FILE, 1)).toBe(fileCardKey('a.txt#0', FILE, 1));
+    expect(fileCardKey('a.txt#0', FILE)).toBe(fileCardKey('a.txt#0', FILE, 0));
+  });
 });

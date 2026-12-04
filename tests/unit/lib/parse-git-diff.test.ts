@@ -70,6 +70,25 @@ describe('parseMultiFileDiff: the blob ids of the index line', () => {
     expect([file.oldBlob, file.newBlob]).toEqual([null, null]);
   });
 
+  // #222 r2 (1): the submodule rule is the submodule's own; the next file keeps its ids.
+  it('a submodule entry followed by a regular file: the file keeps its ids', () => {
+    const diff = [
+      'diff --git a/m b/m', `index ${SHA1_OLD}..${SHA1_NEW} 160000`, '--- a/m', '+++ b/m', '@@ -1 +1 @@', '-Subproject commit 1', '+Subproject commit 2',
+      'diff --git a/a.txt b/a.txt', `index ${SHA1_OLD}..${SHA1_NEW} 100644`, '--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-old', '+new', '',
+    ].join('\n');
+    const files = parseMultiFileDiff(diff);
+    expect(files.map((file) => [file.newName, file.oldBlob, file.newBlob])).toEqual([['m', null, null], ['a.txt', SHA1_OLD, SHA1_NEW]]);
+  });
+
+  it('a submodule added by mode lines, then a regular file with no mode: the file keeps its ids', () => {
+    const diff = [
+      'diff --git a/m b/m', 'new file mode 160000', `index ${'0'.repeat(40)}..${SHA1_NEW}`, '--- /dev/null', '+++ b/m', '@@ -0,0 +1 @@', '+Subproject commit 2',
+      'diff --git a/a.txt b/a.txt', `index ${SHA1_OLD}..${SHA1_NEW}`, '--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-old', '+new', '',
+    ].join('\n');
+    const files = parseMultiFileDiff(diff);
+    expect(files.map((file) => [file.oldBlob, file.newBlob])).toEqual([[null, null], [SHA1_OLD, SHA1_NEW]]);
+  });
+
   it('no index line: no ids', () => {
     expect(one(null)).toEqual({ oldBlob: null, newBlob: null });
   });

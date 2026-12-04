@@ -30,6 +30,11 @@ interface IDiffFileListProps {
    * asks once; a diff that reads the same keeps the card and its answer (#222 r1 (3)). Absent: no such button.
    */
   onRefreshDiff?: () => void;
+  /**
+   * The panel's count of explicit refreshes (#222 r2 (3)), part of each card's key: it moves with the new diff, so a Refresh
+   * makes new cards that read their files again. Absent: 0.
+   */
+  refreshToken?: number;
 }
 
 const DIFF_FONT_SIZE: Record<string, number> = {
@@ -38,7 +43,7 @@ const DIFF_FONT_SIZE: Record<string, number> = {
   'x-large': 15,
 };
 
-const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = 'WORKTREE', onRefreshDiff }: IDiffFileListProps) => {
+const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = 'WORKTREE', onRefreshDiff, refreshToken = 0 }: IDiffFileListProps) => {
   const { resolvedTheme } = useTheme();
   const theme: 'light' | 'dark' = resolvedTheme === 'light' ? 'light' : 'dark';
   const isMobile = useIsMobile();
@@ -96,7 +101,7 @@ const DiffFileList = ({ diff, viewMode, sessionName, oldRef = 'HEAD', newRef = '
       {files.map((f) => {
         return (
           <FileDiffCard
-            key={fileCardKey(f.key, f.source)}
+            key={fileCardKey(f.key, f.source, refreshToken)}
             file={f.source}
             displayName={f.displayName}
             isCollapsed={collapsed.has(f.key)}

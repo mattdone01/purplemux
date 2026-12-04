@@ -185,10 +185,15 @@ export const fileContentQuery = (
  * The identity of one file card (#222 r1 (3)): the list's key, the hunk and line counts, and the blob ids the diff named. A
  * new diff that changes any of them is a new card, which reads its whole files once; a diff that reads the same keeps the
  * card and its answer. An edit or a commit that keeps the counts changes an id, so the card never keeps an answer about
- * blobs the diff no longer names.
+ * blobs the diff no longer names. `refreshToken` (#222 r2 (3)) is the panel's count of explicit refreshes: a Refresh makes
+ * new cards that read their files again, even when the new diff reads the same.
  */
-export const fileCardKey = (listKey: string, file: Pick<IGitDiffFile, 'hunks' | 'additions' | 'deletions' | 'oldBlob' | 'newBlob'>): string =>
-  `${listKey}@${file.hunks.length}:${file.additions}:${file.deletions}@${file.oldBlob ?? '-'}..${file.newBlob ?? '-'}`;
+export const fileCardKey = (
+  listKey: string,
+  file: Pick<IGitDiffFile, 'hunks' | 'additions' | 'deletions' | 'oldBlob' | 'newBlob'>,
+  refreshToken = 0,
+): string =>
+  `${listKey}@${file.hunks.length}:${file.additions}:${file.deletions}@${file.oldBlob ?? '-'}..${file.newBlob ?? '-'}#${refreshToken}`;
 
 /** The `code` of a refused or failed request's body, or null (a body that does not parse, or one with no code). */
 export const errorCodeOf = (body: unknown): string | null =>
