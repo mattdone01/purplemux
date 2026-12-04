@@ -384,7 +384,8 @@ export const initTabTokens = async (): Promise<void> => {
   try {
     const { listSessions } = await import('@/lib/tmux');
     const [live, sessions] = await Promise.all([readLiveTabs(), listSessions()]);
-    // An unknown list would revoke the token of every live tab: nothing is swept on it.
+    // An unknown list reads every running session as gone: the token of a running tab that no readable layout names
+    // would be removed and its tab closed. Nothing is swept on it.
     if (sessions === null) {
       log.warn('boot tab-token sweep skipped: the session list is unknown (the agent side did not answer)');
       return;
