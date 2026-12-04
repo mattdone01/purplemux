@@ -62,6 +62,14 @@ describe('GET /api/stats/facets', () => {
     expect(await call('7d')).toEqual({ status: 503, body: { error: 'read-failed', code: 'unreadable' } });
   });
 
+  it('caches a success for its period: the next request is served without a read', async () => {
+    parse.next = async () => [facet('s-1')];
+    expect((await call('7d')).status).toBe(200);
+    parse.next = async () => { throw new TranscriptsUnreadableError('EIO', 1, 1); };
+    expect(await call('7d')).toMatchObject({ status: 200, body: { totalFacets: 1 } });
+    expect(parse.calls).toBe(1);
+  });
+
   it('caches no failure: the next request reads again and serves the facets', async () => {
     parse.next = async () => { throw new TranscriptsUnreadableError('EIO', 1, 1); };
     expect((await call('today')).status).toBe(503);
