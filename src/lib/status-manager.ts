@@ -3369,7 +3369,7 @@ export class StatusManager {
   /**
    * The inbox held a resume notice: its episode escalates once. A resume
    * queued before a server restart has no episode in memory; it escalates too,
-   * once per notice.
+   * once per notice. A tab held by an outage escalates nothing here: its own canary frees the outage slot.
    */
   handleHeldResume(item: IInboxItem): void {
     if (item.kind !== 'resume') return;
