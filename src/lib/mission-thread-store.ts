@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import { MissionControlError } from '@/lib/mission-control-errors';
+import { itemClosedAs } from '@/lib/mission-receipts';
 import type {
   IMissionAttachment,
   IMissionComment,
@@ -12,6 +13,7 @@ import type {
   IMissionThreadSummary,
   TMissionCommentAuthor,
   TMissionCommentDeliveryState,
+  TMissionClosedAs,
   TMissionCommentRoute,
   TMissionItemState,
 } from '@/types/mission-control';
@@ -450,13 +452,14 @@ export class MissionThreadStore {
         pageWhere.push('(i.updated_at < ? OR (i.updated_at = ? AND i.id < ?))');
         pageArgs.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
       }
-      const rows = this.database.prepare(`SELECT i.id, i.workspace_id, i.state, i.question_json, i.created_at, i.updated_at,
-          a.created_at AS answered_at, a.request_json AS answer_json
+      const rows = this.database.prepare(`SELECT i.id, i.workspace_id, i.state, i.answer_id, i.question_json, i.created_at, i.updated_at,
+          a.created_at AS answered_at, a.request_json AS answer_json, m.closed_as AS closed_mark
         FROM attention_items i LEFT JOIN answers a ON a.id = i.answer_id
+          LEFT JOIN mission_answer_marks m ON m.answer_id = i.answer_id AND m.kind = 'closed'
         WHERE ${pageWhere.join(' AND ')} ORDER BY i.updated_at DESC, i.id DESC LIMIT ?`)
         .all(...pageArgs, query.limit + 1) as Array<{
-        id: string; workspace_id: string; state: TMissionItemState; question_json: string; created_at: number; updated_at: number;
-        answered_at: number | null; answer_json: string | null;
+        id: string; workspace_id: string; state: TMissionItemState; answer_id: string | null; question_json: string; created_at: number;
+        updated_at: number; answered_at: number | null; answer_json: string | null; closed_mark: TMissionClosedAs | null;
       }>;
       const page = rows.slice(0, query.limit);
       const summaries = this.summaries(page.map((row) => row.id));
@@ -470,6 +473,7 @@ export class MissionThreadStore {
           workspaceName: workspaceName(row.workspace_id),
           askedAt: row.created_at,
           answeredAt: row.answered_at,
+          closedAs: itemClosedAs(row.state, row.answer_id, row.closed_mark),
           updatedAt: row.updated_at,
           answerSummary: row.answer_json === null ? null : answerSummary(row.question_json, row.answer_json),
           replyCount: summary.comments,

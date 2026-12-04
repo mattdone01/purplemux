@@ -320,7 +320,7 @@ export const MissionItemView = ({
       )}
       <header className="space-y-1">
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span className="rounded bg-muted px-1.5 py-0.5" data-item-state={item.state}>{itemStateLabel(item.state)}</span>
+          <span className="rounded bg-muted px-1.5 py-0.5" data-item-state={item.state}>{itemStateLabel(item.state, item.closedAs)}</span>
           <span>{workspaceName ?? `workspace ${item.workspaceId} (no longer in the layout)`}</span>
           <span>Asked {aedtTime(item.createdAt)}</span>
           {unreadRepliesOf(item) > 0 && <span className="rounded bg-ui-blue/15 px-1.5 py-0.5 text-ui-blue">{unreadRepliesOf(item)} new</span>}

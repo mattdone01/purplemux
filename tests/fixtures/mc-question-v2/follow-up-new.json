@@ -17,6 +17,7 @@
   },
   "answerId": null,
   "resolution": null,
+  "closedAs": null,
   "humanReview": {
     "humanNeed": "decision",
     "humanReason": "Only the owner can choose this.",
