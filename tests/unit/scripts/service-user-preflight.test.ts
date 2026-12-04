@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,13 +12,15 @@ const SCRIPT = path.resolve(__dirname, '../../../scripts/service-user/preflight.
 const AGENT = 1000;
 
 interface Entry {
-  kind?: 'dir' | 'file' | 'link' | 'socket';
+  kind?: 'dir' | 'file' | 'link' | 'socket' | 'char';
   uid?: number;
   gid?: number;
   mode?: string;
   acl?: [string, number, number][];
   target?: string;
   content?: string;
+  dev?: number;
+  error?: string;
 }
 interface Reply {
   rc?: number;
@@ -92,6 +95,78 @@ function baseHost(): FakeHost {
 
 const UNIX_HEADER = 'Num       RefCount Protocol Flags    Type St Inode Path\n';
 
+const KEY_BLOB = Buffer.from('a test key blob').toString('base64');
+const KEY_SHA = crypto.createHash('sha256').update(Buffer.from(KEY_BLOB, 'base64')).digest('base64').replace(/=+$/, '');
+const HELPER_RULE = '    (root) NOPASSWD: /usr/local/sbin/purplemux-deploy\n';
+
+/** A host where every check holds: the base, plus what PF3, PF4 and PF6 to PF11 read. */
+function fullHost(): FakeHost {
+  const h = baseHost();
+  for (const bin of ['tailscale', 'snap', 'id', 'node', 'git']) h.file(`/usr/bin/${bin}`, '', { mode: '0755' });
+  h.file('/usr/bin/passwd', '', { mode: '4755' });
+  h.file('/usr/bin/sudo', '', { mode: '4755' });
+  h.file('/usr/bin/su', '', { mode: '4755' });
+  // A second live process holds gid 4 (adm), which reads logs only.
+  h.file('/proc/2002/status', 'Name:\tless\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t4\n');
+  h.dir('/dev').file('/dev/null', '', { mode: '0666' });
+  h.dir('/run/user/1000', { uid: AGENT, gid: AGENT, mode: '0700' });
+  h.file('/var/log/syslog', '', { mode: '0640', gid: 4 });
+  h.cmd('tailscale debug prefs', JSON.stringify({ ControlURL: 'https://control', OperatorUser: '', RunSSH: false }, null, 2));
+  h.cmd('systemctl is-enabled lxd-installer.socket', 'not-found\n', 1);
+  h.cmd('systemctl is-active snapd.service', 'active\n');
+  h.cmd('snap list lxd', 'error: no matching snaps installed\n', 1);
+  h.cmd('passwd -S mdone', 'mdone L 12/04/2026 0 99999 7 -1\n');
+  h.cmd('passwd -S root', 'root P 12/04/2026 0 99999 7 -1\n');
+  h.cmd(
+    'sudo -l -U mdone',
+    'Matching Defaults entries for mdone on host:\n    env_reset\n\nUser mdone may run the following commands on host:\n' + HELPER_RULE,
+  );
+  h.cmd('getent passwd root', 'root:x:0:0:root:/root:/bin/bash\n');
+  h.cmd('getent passwd previewer', 'previewer:x:990:990::/var/lib/purplemux-review/home:/usr/sbin/nologin\n');
+  h.cmd('id -G previewer', '990\n');
+  h.cmd('sudo -l -U previewer', 'User previewer is not allowed to run sudo on host.\n');
+  h.file('/usr/share/polkit-1/actions/org.example.policy', POLICY('org.example.manage', 'auth_admin', 'auth_admin', 'auth_admin_keep'));
+  h.file(
+    '/usr/share/polkit-1/rules.d/50-default.rules',
+    '// root only\npolkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.YES; }\n});\n' +
+      'polkit.addAdminRule(function(action, subject) { return ["unix-group:sudo"]; });\n',
+  );
+  h.file('/var/lib/dpkg/info/passwd.list', '/.\n/usr/bin/passwd\n/bin/su\n');
+  h.file('/var/lib/dpkg/info/sudo.list', '/usr/bin/sudo\n');
+  h.file('/var/lib/dpkg/diversions', '');
+  h.dir('/root', { mode: '0700' });
+  h.file('/root/.ssh/authorized_keys', `ssh-ed25519 ${KEY_BLOB} owner@device\n`, { mode: '0600' });
+  h.file('/etc/sudoers.d/README', '# a comment\n#includedir /etc/sudoers.d\n', { mode: '0440' });
+  h.file('/etc/sudoers.d/20-deploy', 'mdone ALL=(root) NOPASSWD: /usr/local/sbin/purplemux-deploy\n', { mode: '0440' });
+  h.file('/boot/grub/grub.cfg', GRUB_CFG, { mode: '0600' });
+  h.file('/etc/purplemux/previewer.paths', '# the review job\n/usr/bin/node\n/usr/bin/git\n');
+  h.file('/etc/environment', 'PATH="/usr/local/bin:/usr/bin:/bin"\n');
+  return h;
+}
+
+function POLICY(id: string, any: string, inactive: string, active: string): string {
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" ' +
+    '"http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">\n<policyconfig>\n' +
+    `  <action id="${id}"><description>x</description><defaults><allow_any>${any}</allow_any>` +
+    `<allow_inactive>${inactive}</allow_inactive><allow_active>${active}</allow_active></defaults></action>\n</policyconfig>\n`
+  );
+}
+
+const GRUB_CFG = [
+  'set superusers="admin"',
+  'password_pbkdf2 admin grub.pbkdf2.sha512.10000.HASHVALUE',
+  "menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-simple' {",
+  '}',
+  "submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced' {",
+  "\tmenuentry 'Ubuntu, with Linux 7.0.0' --class ubuntu --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'x' {",
+  '\t}',
+  '}',
+  "menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {",
+  '}',
+  '',
+].join('\n');
+
 function unixLine(o: { flags?: string; type?: string; st?: string; inode: number; path?: string }): string {
   const { flags = '00010000', type = '0001', st = '01', inode, path: p = '' } = o;
   return `0000000000000000: 00000002 00000000 ${flags} ${type} ${st} ${inode}${p ? ` ${p}` : ''}\n`;
@@ -111,6 +186,7 @@ interface Run {
   out: string;
   line: (check: string) => string;
   details: (check: string) => string[];
+  notes: (check: string) => string[];
   result: string;
 }
 
@@ -128,7 +204,8 @@ function run(h: FakeHost, ...args: string[]): Run {
     code: done.status,
     out,
     line: (check) => lines.find((l) => l.startsWith(`${check} `)) ?? '',
-    details: (check) => lines.filter((l) => l.startsWith(`  ${check} `)),
+    details: (check) => lines.filter((l) => l.startsWith(`  ${check} `) && !l.startsWith(`  ${check} (info) `)),
+    notes: (check) => lines.filter((l) => l.startsWith(`  ${check} (info) `)),
     result: lines.find((l) => l.startsWith('RESULT ')) ?? '',
   };
 }
@@ -145,18 +222,31 @@ describe('frame', () => {
     expect(r.code).toBe(0);
   });
 
-  it('refuses the default gate while a check of it is not built', () => {
-    const r = run(baseHost());
-    expect(r.line('PF3')).toBe('PF3 REFUSE not built: expected this check runs; measured not built in this version');
+  it('passes the default gate on a host where every check holds; PF9 reports and does not refuse', () => {
+    const r = run(fullHost());
+    for (const check of ['PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF10']) {
+      expect(r.line(check), r.out).toMatch(new RegExp(`^${check} PASS `));
+    }
+    expect(r.line('PF9')).toMatch(/^PF9 REPORT /);
     expect(r.line('PF11')).toBe('');
-    expect(r.result).toBe('RESULT REFUSE gate=PF1-PF10 refused=PF3,PF4,PF6,PF7,PF8,PF9,PF10 reported=- mode=fixture');
-    expect(r.code).toBe(1);
+    expect(r.result).toBe('RESULT PASS gate=PF1-PF10 refused=- reported=PF9 mode=fixture');
+    expect(r.code).toBe(0);
   });
 
   it('runs only PF11 for the pf11 gate', () => {
-    const r = run(baseHost(), '--gate', 'pf11');
-    expect(r.line('PF11')).toMatch(/^PF11 REFUSE not built/);
-    expect(r.result).toBe('RESULT REFUSE gate=PF11 refused=PF11 reported=- mode=fixture');
+    const r = run(fullHost(), '--gate', 'pf11');
+    expect(r.line('PF11')).toMatch(/^PF11 PASS previewer: /);
+    expect(r.line('PF1')).toBe('');
+    expect(r.result).toBe('RESULT PASS gate=PF11 refused=- reported=- mode=fixture');
+  });
+
+  it('refuses each check of the default gate that cannot measure', () => {
+    const r = run(baseHost());
+    expect(r.line('PF3')).toBe('PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured Tailscale is not installed');
+    expect(r.line('PF7')).toBe(
+      'PF7 REFUSE could not measure: expected every read answers; measured passwd is not at /usr/bin/passwd, /bin/passwd',
+    );
+    expect(r.result).toBe('RESULT REFUSE gate=PF1-PF10 refused=PF4,PF7,PF9,PF10 reported=- mode=fixture');
   });
 
   it('stops with exit 2 when its interpreter is not root\'s alone', () => {
@@ -790,5 +880,300 @@ print(json.dumps(out))
     expect(out.cap).toBe('<base>/big is larger than 16 bytes');
     expect(out.acl).toEqual([6, [[1000, 6]], 4, [], 4, 4]);
     expect(out.bad_acl).toBe('an ACL that is not version 2');
+  });
+});
+
+describe('PF3: Tailscale', () => {
+  it('passes with no operator and SSH off, and prints no other preference', () => {
+    const h = fullHost();
+    h.cmd(
+      'tailscale debug prefs',
+      'Warning: client version "1.2" != tailscaled server version "1.3"\n' +
+        JSON.stringify({ OperatorUser: '', RunSSH: false, Persist: { PrivateNodeKey: 'privkey:not-printed' } }),
+    );
+    const r = run(h, '--only', 'PF3');
+    expect(r.line('PF3')).toBe('PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured operator (none); SSH off');
+    expect(r.out).not.toContain('not-printed');
+  });
+
+  it('refuses an operator user and Tailscale SSH', () => {
+    const h = fullHost();
+    h.cmd('tailscale debug prefs', JSON.stringify({ OperatorUser: 'mdone', RunSSH: true }));
+    const r = run(h, '--only', 'PF3');
+    expect(r.details('PF3')).toEqual([
+      '  PF3 the operator user is mdone: it can change Tailscale settings',
+      '  PF3 Tailscale SSH is on: its server runs as root',
+    ]);
+    expect(r.code).toBe(1);
+  });
+
+  it('refuses when the daemon socket is there but the command is not, or the daemon does not answer', () => {
+    const noCli = baseHost();
+    noCli.socket('/run/tailscale/tailscaled.sock', { mode: '0666' });
+    expect(run(noCli, '--only', 'PF3').line('PF3')).toContain('measured /run/tailscale/tailscaled.sock is there, but the tailscale command is not');
+
+    const down = fullHost();
+    down.cmd('tailscale debug prefs', 'failed to connect to local tailscaled\n', 1);
+    expect(run(down, '--only', 'PF3').line('PF3')).toContain('could not measure: expected every read answers; measured tailscale debug prefs: exit 1');
+  });
+});
+
+describe('PF4: LXD', () => {
+  it('refuses the installer unit, the snap and each socket', () => {
+    const h = fullHost();
+    h.cmd('systemctl is-enabled lxd-installer.socket', 'enabled\n');
+    h.cmd('snap list lxd', 'Name  Version  Rev    Tracking     Publisher   Notes\nlxd   5.21.3   33110  5.21/stable  canonical  -\n');
+    h.socket('/var/snap/lxd/common/lxd/unix.socket', { mode: '0660' });
+    h.socket('/var/snap/lxd/common/lxd-user/unix.socket', { mode: '0666' });
+    const r = run(h, '--only', 'PF4');
+    expect(r.details('PF4')).toEqual([
+      '  PF4 lxd-installer.socket is enabled',
+      '  PF4 the lxd snap is installed',
+      '  PF4 /var/snap/lxd/common/lxd/unix.socket is there',
+      '  PF4 /var/snap/lxd/common/lxd-user/unix.socket is there',
+    ]);
+  });
+
+  it('reads a stopped snapd from its files and never asks it', () => {
+    const h = fullHost();
+    h.cmd('systemctl is-active snapd.service', 'inactive\n', 3);
+    delete h.commands['snap list lxd'];
+    h.file('/var/lib/snapd/snaps/lxd_33110.snap', '');
+    const r = run(h, '--only', 'PF4');
+    expect(r.line('PF4')).toContain('measured lxd-installer.socket not-found; lxd snap installed (snapd inactive; files read)');
+    expect(r.details('PF4')).toEqual(['  PF4 the lxd snap is installed']);
+
+    delete h.paths['/var/lib/snapd/snaps/lxd_33110.snap'];
+    expect(run(h, '--only', 'PF4').line('PF4')).toMatch(/^PF4 PASS lxd: .*lxd snap absent \(snapd inactive; files read\)$/);
+  });
+
+  it('reads the older systemctl answer for a missing unit as absent', () => {
+    const h = fullHost();
+    h.cmd('systemctl is-enabled lxd-installer.socket', 'Failed to get unit file state for lxd-installer.socket: No such file or directory\n', 1);
+    expect(run(h, '--only', 'PF4').details('PF4')).toEqual([]);
+  });
+});
+
+describe('PF6: what each live gid opens', () => {
+  it('passes a gid that reads logs only, and lists each gid with what it opens', () => {
+    const r = run(fullHost(), '--only', 'PF6');
+    expect(r.line('PF6')).toMatch(/^PF6 PASS live gids: .*; measured 4 live gid\(s\); \d+ object\(s\) the agent reaches; 0 beyond a log read$/);
+    expect(r.notes('PF6')).toContain('  PF6 (info) gid 4 (adm): 1 log read(s); 0 other');
+    expect(r.notes('PF6')).toContain('  PF6 (info) gid 1600 (?): 0 log read(s); 0 other');
+    expect(r.details('PF6')).toEqual([]);
+  });
+
+  it('refuses a gid that opens a device, a socket, a writable log, or a file only through a directory it opens', () => {
+    const h = fullHost();
+    h.file('/dev/kvm', '', { kind: 'char', mode: '0660', gid: 1600 });
+    h.dir('/run/app', { mode: '0750', gid: 1600 });
+    h.file('/run/app/state', '', { mode: '0644' });
+    h.file('/var/log/app.log', '', { mode: '0660', gid: 4 });
+    h.file('/etc/shared.conf', '', { mode: '0666' });
+    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 31, path: '/srv/sock/app.sock' }));
+    h.socket('/srv/sock/app.sock', { mode: '0660', gid: 1500 });
+    const r = run(h, '--only', 'PF6');
+    expect(r.notes('PF6')).toEqual([
+      '  PF6 (info) gid 4 (adm): 1 log read(s); 1 other',
+      '  PF6 (info) gid 1000 (mdone): 0 log read(s); 0 other',
+      '  PF6 (info) gid 1500 (ops): 0 log read(s); 1 other',
+      '  PF6 (info) gid 1600 (?): 0 log read(s); 3 other',
+    ]);
+    expect(r.details('PF6')).toEqual([
+      '  PF6 gid 4 (adm): /var/log/app.log (file, 0660 0:4): read+write',
+      '  PF6 gid 1500 (ops): /srv/sock/app.sock (socket, 0660 0:1500): read+write',
+      '  PF6 gid 1600 (?): /dev/kvm (char, 0660 0:1600): read+write',
+      '  PF6 gid 1600 (?): /run/app (dir, 0750 0:1600): read',
+      '  PF6 gid 1600 (?): /run/app/state (file, 0644 0:0): read',
+    ]);
+    expect(r.out).not.toContain('/etc/shared.conf');
+  });
+});
+
+describe('PF7: password and sudo', () => {
+  it('passes a locked password with only the helper rule', () => {
+    const r = run(fullHost(), '--only', 'PF7');
+    expect(r.line('PF7')).toMatch(/^PF7 PASS password and sudo: .*; measured password L; 1 sudo rule\(s\)$/);
+  });
+
+  it('refuses a usable password, another sudo rule and a timestamp record', () => {
+    const h = fullHost();
+    h.cmd('passwd -S mdone', 'mdone P 12/04/2026 0 99999 7 -1\n');
+    h.cmd('sudo -l -U mdone', 'User mdone may run the following commands on host:\n    (ALL : ALL) ALL\n' + HELPER_RULE);
+    h.link('/var/run', '/run');
+    h.file('/run/sudo-rs/ts/1000', '', { mode: '0600' });
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 passwd -S mdone: P, not locked',
+      '  PF7 a sudo rule: (ALL : ALL) ALL',
+      '  PF7 /var/run/sudo-rs/ts/1000: a sudo timestamp record',
+    ]);
+  });
+
+  it('passes no sudo rule at all, and refuses a sudo answer it cannot read', () => {
+    const none = fullHost();
+    none.cmd('sudo -l -U mdone', 'User mdone is not allowed to run sudo on host.\n');
+    expect(run(none, '--only', 'PF7').line('PF7')).toContain('measured password L; 0 sudo rule(s)');
+
+    const odd = fullHost();
+    odd.cmd('sudo -l -U mdone', 'sudo: unable to resolve host\n', 1);
+    expect(run(odd, '--only', 'PF7').line('PF7')).toContain('could not measure: expected every read answers; measured sudo -l -U mdone: exit 1');
+  });
+});
+
+describe('PF8: polkit', () => {
+  it('passes a rule for another user, an admin rule and an action that asks for a password', () => {
+    const r = run(fullHost(), '--only', 'PF8');
+    expect(r.line('PF8')).toMatch(/^PF8 PASS polkit: .*; measured 2 rule\(s\); 1 action\(s\); 0 unreviewed yes default\(s\)$/);
+  });
+
+  it('ends a rule at its own parenthesis: a parenthesis in a string does not join the next rule to it', () => {
+    const h = fullHost();
+    h.file(
+      '/etc/polkit-1/rules.d/40-no.rules',
+      'polkit.addRule(function(action, subject) {\n  if (subject.user == "mdone" && action.id.indexOf("(") == 0) { return polkit.Result.NO; }\n});\n' +
+        'polkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.YES; }\n});\n',
+    );
+    const r = run(h, '--only', 'PF8');
+    expect(r.details('PF8')).toEqual([]);
+    expect(r.line('PF8')).toContain('measured 4 rule(s)');
+  });
+
+  it('refuses a yes for the agent\'s group, a yes for everyone, a local-authority yes, an unreviewed action and a file the agent can change', () => {
+    const h = fullHost();
+    h.file(
+      '/etc/polkit-1/rules.d/60-ops.rules',
+      'polkit.addRule(function(action, subject) {\n  if (subject.isInGroup("ops") && action.id.indexOf(")") == 0) {\n    return polkit.Result.YES;\n  }\n});\n',
+    );
+    h.file('/usr/share/polkit-1/rules.d/70-all.rules', 'polkit.addRule(function(action, subject) { if (subject.local) return polkit.Result.YES; });\n');
+    h.file('/usr/share/polkit-1/rules.d/80-off.rules', '/* polkit.addRule(function(a, s) { return polkit.Result.YES; }); */\n');
+    h.file('/var/lib/polkit-1/localauthority/50-local.d/x.pkla', '[mine]\nIdentity=unix-user:mdone\nAction=*\nResultAny=yes\n');
+    h.file('/usr/share/polkit-1/actions/org.example.open.policy', POLICY('org.example.open', 'no', 'no', 'yes'));
+    h.file('/usr/share/polkit-1/actions/org.example.policy', POLICY('org.example.manage', 'auth_admin', 'auth_admin', 'auth_admin_keep'), { gid: 1500, mode: '0664' });
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      '  PF8 /etc/polkit-1/rules.d/60-ops.rules: a rule returns YES and applies to the agent',
+      '  PF8 /usr/share/polkit-1/rules.d/70-all.rules: a rule returns YES and applies to the agent',
+      '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [mine]: ResultAny=yes for unix-user:mdone',
+      '  PF8 org.example.open (org.example.open.policy): allow_active=yes, not reviewed',
+      '  PF8 /usr/share/polkit-1/actions/org.example.policy: the agent can change it: /usr/share/polkit-1/actions/org.example.policy (0664 0:1500) gives the agent write',
+    ]);
+  });
+});
+
+describe('PF9: the owner\'s list', () => {
+  it('reports files and keys and never refuses', () => {
+    const h = fullHost();
+    h.file('/usr/local/bin/tool', '', { mode: '2755' });
+    h.dir('/mnt/disk', { dev: 7 });
+    h.file('/mnt/disk/other', '', { mode: '4755', dev: 7 });
+    h.dir('/home/admin', { uid: 1001, mode: '0750' });
+    h.file('/home/admin/.ssh/authorized_keys', `from="10.0.0.1" ssh-ed25519 ${KEY_BLOB} c\n# old\n`, { uid: 1001, mode: '0600' });
+    h.cmd('getent passwd admin', 'admin:x:1001:1001::/home/admin:/bin/bash\n');
+    h.file('/etc/systemd/system/custom.service', '[Service]\nExecStart=/usr/local/bin/tool --serve\n');
+    h.link('/etc/systemd/system/masked.service', '/dev/null');
+    h.file('/dev/null', '', { kind: 'socket', mode: '0666' });
+    h.file('/srv/locked', '', { error: 'Permission denied' });
+    const r = run(h, '--only', 'PF9', '--admin-user', 'admin');
+    expect(r.details('PF9')).toEqual([
+      '  PF9 setuid or setgid, not from a package: /usr/local/bin/tool (2755 0:0)',
+      '  PF9 not read: lstat /srv/locked: Permission denied',
+      `  PF9 /root/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA}`,
+      `  PF9 /home/admin/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA} with options`,
+      '  PF9 /etc/sudoers.d/20-deploy: mdone ALL=(root) NOPASSWD: /usr/local/sbin/purplemux-deploy',
+      '  PF9 /etc/sudoers.d/README: #includedir /etc/sudoers.d',
+      '  PF9 unit custom.service, not from a package: /etc/systemd/system/custom.service: ExecStart=/usr/local/bin/tool --serve',
+    ]);
+    expect(r.line('PF9')).toMatch(/^PF9 REPORT report: .*measured 1 setuid or setgid file\(s\) not from a package; 1 path\(s\) not read;/);
+    expect(r.result).toBe('RESULT PASS gate=only:PF9 refused=- reported=PF9 mode=fixture');
+    expect(r.code).toBe(0);
+  });
+
+  it('refuses when it cannot read the package lists', () => {
+    const h = fullHost();
+    for (const p of Object.keys(h.paths)) if (p.startsWith('/var/lib/dpkg')) delete h.paths[p];
+    expect(run(h, '--only', 'PF9').line('PF9')).toBe(
+      'PF9 REFUSE could not measure: expected every read answers; measured /var/lib/dpkg/info is not there',
+    );
+  });
+});
+
+describe('PF10: boot and root passwords', () => {
+  it('passes a GRUB password, no recovery entry and a root password, and prints no hash', () => {
+    const r = run(fullHost(), '--only', 'PF10');
+    expect(r.line('PF10')).toBe(
+      'PF10 PASS boot and root: expected grub.cfg sets superusers and a password_pbkdf2 and has no recovery entry; ' +
+        'root\'s password is set (P); measured superusers set; password_pbkdf2 set; 3 entries; root P',
+    );
+    expect(r.out).not.toContain('HASHVALUE');
+  });
+
+  it('refuses a missing GRUB password, a recovery entry and a locked root, and notes an entry that will stop a reboot', () => {
+    const h = fullHost();
+    h.file(
+      '/boot/grub/grub.cfg',
+      "menuentry 'Ubuntu' --class ubuntu --class gnu-linux {\n}\n" +
+        "menuentry 'Ubuntu, with Linux 7.0.0 (recovery mode)' --class ubuntu --class gnu-linux {\n}\n",
+      { mode: '0600' },
+    );
+    h.cmd('passwd -S root', 'root L 12/04/2026 0 99999 7 -1\n');
+    const r = run(h, '--only', 'PF10');
+    expect(r.details('PF10')).toEqual([
+      '  PF10 no `set superusers` line',
+      '  PF10 no password_pbkdf2 line',
+      '  PF10 a recovery entry: Ubuntu, with Linux 7.0.0 (recovery mode)',
+      '  PF10 passwd -S root: L, not a usable password (P)',
+    ]);
+    expect(r.notes('PF10')).toEqual([
+      '  PF10 (info) Ubuntu: no --unrestricted, so an unattended reboot stops at the GRUB password',
+      '  PF10 (info) Ubuntu, with Linux 7.0.0 (recovery mode): no --unrestricted, so an unattended reboot stops at the GRUB password',
+    ]);
+  });
+
+  it('refuses when grub.cfg is not there', () => {
+    const h = fullHost();
+    delete h.paths['/boot/grub/grub.cfg'];
+    expect(run(h, '--only', 'PF10').line('PF10')).toContain('could not measure: expected every read answers; measured /boot/grub/grub.cfg is not there');
+  });
+});
+
+describe('PF11: the previewer user', () => {
+  it('refuses an extra group, a sudo rule, a polkit rule, and paths the agent can change', () => {
+    const h = fullHost();
+    h.cmd('id -G previewer', '990 1500\n');
+    h.cmd('sudo -l -U previewer', 'User previewer may run the following commands on host:\n    (root) /usr/bin/true\n');
+    h.file('/etc/polkit-1/rules.d/10-prev.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-user:previewer"]; });\n');
+    h.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n/opt/model/bin/tool\n');
+    h.dir('/opt/model/bin', { mode: '0775', gid: 1600 });
+    h.file('/opt/model/bin/tool', '', { mode: '0755' });
+    h.file('/etc/environment', 'PATH="/home/mdone/bin:/usr/bin"\n');
+    const r = run(h, '--gate', 'pf11');
+    expect(r.details('PF11')).toEqual([
+      '  PF11 previewer is in group 1500 (ops)',
+      '  PF11 a sudo rule: (root) /usr/bin/true',
+      '  PF11 /etc/polkit-1/rules.d/10-prev.rules: a polkit admin rule applies',
+      '  PF11 /opt/model/bin/tool: /opt/model/bin (0775 0:1600) gives the agent write, so the agent can replace tool',
+      '  PF11 /home/mdone/bin: /home/mdone (0750 1000:1000) is owned by the agent',
+    ]);
+    expect(r.result).toBe('RESULT REFUSE gate=PF11 refused=PF11 reported=- mode=fixture');
+  });
+
+  it('refuses a path list that is missing or not root\'s alone', () => {
+    const missing = fullHost();
+    delete missing.paths['/etc/purplemux/previewer.paths'];
+    expect(run(missing, '--gate', 'pf11').details('PF11')).toEqual([
+      '  PF11 /etc/purplemux/previewer.paths is not there: the paths previewer runs cannot be checked',
+    ]);
+
+    const agents = fullHost();
+    agents.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n', { uid: AGENT });
+    expect(run(agents, '--gate', 'pf11').details('PF11')[0]).toBe(
+      '  PF11 /etc/purplemux/previewer.paths is not root\'s alone (0644 1000:0; /etc/purplemux/previewer.paths (0644 1000:0) ' +
+        'is owned by the agent): the paths previewer runs cannot be checked',
+    );
+  });
+
+  it('refuses when the previewer user does not exist', () => {
+    const h = fullHost();
+    h.cmd('getent passwd previewer', '', 2);
+    expect(run(h, '--gate', 'pf11').line('PF11')).toContain('could not measure: expected every read answers; measured getent passwd previewer: no such user');
   });
 });
