@@ -277,7 +277,7 @@ describe('timeline sessions-v2: the workspace id is one segment', () => {
   });
 });
 
-describe('GET /api/layout/file-content (the worktree side): the file stays under the session cwd', () => {
+describe('GET /api/layout/file-content (the worktree side): the file stays under the repo top', () => {
   const call = async (query: Record<string, string>) => {
     const state = { status: 0, body: undefined as unknown };
     const res = {
@@ -293,6 +293,8 @@ describe('GET /api/layout/file-content (the worktree side): the file stays under
   it('reads a file in the cwd; a committed link shows its text (what git stores), and a folder link out shows nothing', async () => {
     const cwd = path.join(scratch, 'repo');
     write(path.join(cwd, 'src', 'a.ts'), 'export const a = 1;\n');
+    // The worktree side reads under the repo top the agent side names (#209 r1 (5)): a cwd in no repo is not read.
+    execFileSync('git', ['init', '-q', cwd], { stdio: 'pipe' });
     const secret = write(path.join(scratch, 'outside', 'id_rsa'), SECRET);
     fs.symlinkSync(secret, path.join(cwd, 'key'));
     fs.symlinkSync(path.dirname(secret), path.join(cwd, 'out'));

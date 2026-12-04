@@ -363,7 +363,8 @@ export const codexProvider: IAgentProvider = {
   },
   isValidSessionId: isValidCodexSessionId,
 
-  detectActiveSession: (panePid, childPids, options) => detectCodexSession(panePid, childPids, options),
+  // No options: codex has no cwd fallback (later_codex_cwd_lookup_exec), and the pane's tmux session names no other home.
+  detectActiveSession: (panePid, childPids) => detectCodexSession(panePid, childPids),
   agentRunState: (panePid, childPids) => codexRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchSessionsDir(panePid, onChange, options),
 

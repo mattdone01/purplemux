@@ -104,38 +104,15 @@ describe('the codex session lookups (providers/codex/session-detection)', () => 
     const files = await sideFiles();
     const list = vi.spyOn(files, 'list');
     const stat = vi.spyOn(files, 'stat');
-    const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
-    expect((await findLatestCodexSessionForCwdOrFail(CWD, options()))?.sessionId).toBe(NEW);
+    const { findCodexSessionByIdOrFail } = await detection();
     expect((await findCodexSessionByIdOrFail(OLD, options()))?.jsonlPath).toBe(rollout(OLD));
     expect(list.mock.calls.map(([dir]) => dir)).toContain(dayDir());
-    expect(stat.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([rollout(OLD), rollout(NEW)]));
+    expect(stat.mock.calls.map(([file]) => file)).toContain(rollout(OLD));
   });
 
   it('an absent sessions root, day folder or rollout is no session', async () => {
-    const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
-    expect(await findLatestCodexSessionForCwdOrFail(CWD, options())).toBeNull();
+    const { findCodexSessionByIdOrFail } = await detection();
     expect(await findCodexSessionByIdOrFail(OLD, options())).toBeNull();
-  });
-
-  it('a newer rollout the side cannot read is unknown: the older match of the cwd never stands in for it', async () => {
-    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
-    await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
-    await failOn('tail', (file) => file === rollout(NEW), 'EIO');
-    const { findLatestCodexSessionForCwdOrFail, findLatestCodexSessionForCwd } = await detection();
-    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EIO' });
-    // The lenient form keeps its contract for the callers that have not moved yet: no session, never the older one.
-    expect(await findLatestCodexSessionForCwd(CWD, options())).toBeNull();
-  });
-
-  it('a day folder the side cannot list, or a rollout it cannot stat, is unknown for the cwd lookup', async () => {
-    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
-    await writeRollout(NEW, '2026-05-01T23:00:00.000Z', '01');
-    const { findLatestCodexSessionForCwdOrFail } = await detection();
-    const list = await failOn('list', (dir) => dir === dayDir('01'));
-    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EACCES' });
-    list.mockRestore();
-    await failOn('stat', (file) => file === rollout(NEW, '01'), 'EIO');
-    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EIO' });
   });
 
   it('the id lookup finds its session past a folder it cannot list, and is unknown only when nothing found it', async () => {
@@ -162,8 +139,8 @@ describe('the codex session lookups (providers/codex/session-detection)', () => 
       await fs.writeFile(target, `${JSON.stringify({ type: 'session_meta', payload: { id: NEW, cwd: CWD } })}\n`);
       await fs.symlink(target, rollout(NEW));
       await fs.utimes(target, new Date('2026-05-02T03:00:00.000Z'), new Date('2026-05-02T03:00:00.000Z'));
-      const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
-      expect((await findLatestCodexSessionForCwdOrFail(CWD, options()))?.sessionId).toBe(OLD);
+      const { findCodexSessionByIdOrFail } = await detection();
+      expect((await findCodexSessionByIdOrFail(OLD, options()))?.sessionId).toBe(OLD);
       expect(await findCodexSessionByIdOrFail(NEW, options())).toBeNull();
     } finally {
       await fs.rm(outside, { recursive: true, force: true });
@@ -237,23 +214,6 @@ describe('the codex session detection (detectActiveSession)', () => {
     const { detectActiveSession } = await detection();
     const info = await detectActiveSession(100).finally(() => vi.useRealTimers());
     expect(info).toMatchObject({ status: 'running', sessionId: NEW, jsonlPath: null, unread: 'EIO' });
-  });
-
-  it('the cwd fallback attaches no session when a newer rollout cannot be read', async () => {
-    vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
-    try {
-      await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
-      await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
-      proc.children = [101];
-      proc.args.set(101, 'codex');
-      proc.cwd = CWD;
-      const { detectActiveSession } = await detection();
-      expect(await detectActiveSession(100, undefined, { allowCwdFallback: true })).toMatchObject({ status: 'running', sessionId: NEW });
-      await failOn('tail', (file) => file === rollout(NEW), 'EIO');
-      expect(await detectActiveSession(100, undefined, { allowCwdFallback: true })).toMatchObject({ status: 'running', sessionId: null, jsonlPath: null });
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 

@@ -158,6 +158,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       execFile('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: CMD_TIMEOUT }),
     ]);
 
+    // `--porcelain` names paths from the repo top, whatever the cwd, so the untracked diff runs there (#209 r1 (5)).
+    const repoRoot = repoRootOut.endsWith('\n') ? repoRootOut.slice(0, -1) : repoRootOut;
     const untrackedFiles = statusOut
       .split('\n')
       .filter((line) => line.startsWith('??'))
@@ -166,7 +168,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     let fullDiff = diff;
     for (const file of untrackedFiles) {
       try {
-        const { stdout: fileDiff } = await execFile('git', ['diff', '--no-index', '/dev/null', file], { cwd, timeout: CMD_TIMEOUT });
+        const { stdout: fileDiff } = await execFile('git', ['diff', '--no-index', '/dev/null', file], { cwd: repoRoot, timeout: CMD_TIMEOUT });
         fullDiff += fileDiff;
       } catch (err: unknown) {
         if (err && typeof err === 'object' && 'stdout' in err) {
@@ -186,7 +188,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       isDetached: meta.isDetached,
       stash: meta.stash,
       headCommit: meta.headCommit,
-      repoRoot: repoRootOut.trim(),
+      repoRoot,
       fetched,
     });
   } catch (err) {

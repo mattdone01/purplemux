@@ -18,6 +18,7 @@ const files: IAgentFiles = {
   stat: rejects,
   list: rejects,
   realpath: rejects,
+  readlink: rejects,
   rm: rejects,
   mkdir: rejects,
   symlink: rejects,

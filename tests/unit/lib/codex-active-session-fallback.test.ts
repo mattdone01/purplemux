@@ -62,27 +62,29 @@ describe('codex active session detection fallback', () => {
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-codex-home-'));
   });
 
-  it('does not attach the latest cwd session unless cwd fallback is explicit', async () => {
+  // later_codex_cwd_lookup_exec, ruled (b): codex has no cwd fallback. Two tabs can share a cwd (grok dropped its own in
+  // #18 for that), and the newest rollout there can be another tab's session, a native subagent's or a codex exec run.
+  // A codex with no session id in its arguments is running with no session until a hook names one.
+  it('never attaches the newest session of the cwd, whatever the caller passes', async () => {
     const cwd = '/tmp/project-a';
-    const sessionId = '55555555-5555-4555-8555-555555555555';
-    const jsonlPath = await writeCodexSession(mockHome.value, sessionId, cwd);
+    await writeCodexSession(mockHome.value, '55555555-5555-4555-8555-555555555555', cwd);
 
     processUtils.readChildPids.mockResolvedValue([1234]);
     processUtils.getProcessArgs.mockResolvedValue('codex');
     processUtils.getProcessCwd.mockResolvedValue(cwd);
     processUtils.getProcessStartTimeMs.mockResolvedValue(Date.now() - 10_000);
 
-    const { detectActiveSession } = await import('@/lib/providers/codex/session-detection');
-
-    const defaultInfo = await detectActiveSession(999);
-    expect(defaultInfo.status).toBe('running');
-    expect(defaultInfo.sessionId).toBeNull();
-    expect(defaultInfo.jsonlPath).toBeNull();
-    expect(defaultInfo.cwd).toBe(cwd);
-
-    const fallbackInfo = await detectActiveSession(999, undefined, { allowCwdFallback: true });
-    expect(fallbackInfo.status).toBe('running');
-    expect(fallbackInfo.sessionId).toBe(sessionId);
-    expect(fallbackInfo.jsonlPath).toBe(jsonlPath);
+    const detection = await import('@/lib/providers/codex/session-detection');
+    const { codexProvider } = await import('@/lib/providers/codex');
+    // The old option, as a caller written before the ruling would still pass it, through the provider every caller uses.
+    const legacy = { allowCwdFallback: true, tmuxSession: 'pt-ws-a-pane-1-tab-a' };
+    for (const info of [
+      await detection.detectActiveSession(999),
+      await codexProvider.detectActiveSession(999),
+      await codexProvider.detectActiveSession(999, undefined, legacy),
+    ]) {
+      expect(info).toMatchObject({ status: 'running', sessionId: null, jsonlPath: null, cwd, pid: 1234 });
+    }
+    expect(Object.keys(detection).filter((name) => /cwd/i.test(name))).toEqual([]);
   });
 });
