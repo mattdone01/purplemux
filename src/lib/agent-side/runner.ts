@@ -65,8 +65,9 @@ export interface IRunnerSessionOptions {
    */
   tailBudget?: IRunnerTailBudget;
   /**
-   * This runner's own home (default `os.homedir()`, the agents' user): the only `linkHome` a tail rule may name
-   * (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read past this home.
+   * This runner's own home (default `os.homedir()`: the runner runs as the agents' user): the only `linkHome` a tail
+   * rule may name (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read
+   * past this home.
    */
   home?: string;
 }

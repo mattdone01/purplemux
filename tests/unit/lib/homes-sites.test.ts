@@ -114,6 +114,9 @@ const HOMEDIR_ALLOWED: Record<string, number> = {
   'src/lib/homes.ts': 1,
   // The text of codex-launcher.js, which runs as the agent: its home is the agent home.
   'src/lib/providers/codex/index.ts': 1,
+  // The runner's own home (S5b2-2d): the runner process runs as the agent, so its home is the agent home, the only
+  // linkHome it reads with.
+  'src/lib/agent-side/runner.ts': 1,
 };
 
 const walk = (dir: string): string[] =>
