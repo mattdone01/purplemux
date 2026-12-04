@@ -172,5 +172,6 @@
   "programClipboardCancel": "取消",
   "programClipboardBlocked": "窗格中的程序请求复制文本，已阻止。如需每次询问，请在 设置 › 终端 › 程序的剪贴板请求 中开启。",
   "programClipboardTooLarge": "程序请求复制超过 {max, number} 个字符的文本，已阻止。",
-  "programClipboardFailed": "无法复制到剪贴板"
+  "programClipboardFailed": "无法复制到剪贴板",
+  "copySelectionMismatch": "未复制：复制的文本与屏幕上的选择不一致。"
 }

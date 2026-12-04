@@ -215,7 +215,9 @@ const useTerminal = ({
       terminal.unicode.activeVersion = "11";
 
       // Clipboard writes need a user gesture: a program's OSC 52 never writes the clipboard, and a
-      // drag copy starts inside its mouse-up. Every clipboard path is in terminal-clipboard-wiring.ts.
+      // drag copy starts inside its mouse-up. Copy verifies the selection: the server's text must be
+      // the text of the rows shown between the two pointer cells. Every clipboard path is in
+      // terminal-clipboard-wiring.ts.
       cleanupClipboard = attachTerminalClipboard(terminal, {
         container: containerNode,
         window,
@@ -228,6 +230,18 @@ const useTerminal = ({
         onSelectionArm: () => callbacksRef.current.onSelectionArm?.(),
         requestSelection: () => callbacksRef.current.requestSelection,
         onCopied: () => toast.success(callbacksRef.current.t('copyPaneSuccess'), { id: COPY_TOAST_ID, duration: 1500 }),
+        screenBox: () => containerNode.querySelector('.xterm-screen')?.getBoundingClientRect() ?? null,
+        onCopyRefused: (check) => {
+          // Positions and counts only: the log never holds the copied text.
+          console.warn('[terminal] copy refused: the copied text does not match the selection on screen', {
+            reason: check.reason,
+            at: check.at,
+            matchedChars: check.matchedChars,
+            replyChars: check.replyChars,
+            selection: check.selection,
+          });
+          toast.error(callbacksRef.current.t('copySelectionMismatch'), { id: COPY_TOAST_ID });
+        },
       });
 
       terminal.open(containerNode);

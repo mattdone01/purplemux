@@ -172,5 +172,6 @@
   "programClipboardCancel": "キャンセル",
   "programClipboardBlocked": "ペインのプログラムがテキストのコピーを求めましたが、ブロックしました。毎回確認するには、設定 › ターミナル › プログラムからのクリップボード要求 をオンにしてください。",
   "programClipboardTooLarge": "プログラムが {max, number} 文字を超えるテキストのコピーを求めたため、ブロックしました。",
-  "programClipboardFailed": "クリップボードにコピーできませんでした"
+  "programClipboardFailed": "クリップボードにコピーできませんでした",
+  "copySelectionMismatch": "コピーしませんでした: コピーされたテキストが画面上の選択範囲と一致しませんでした。"
 }

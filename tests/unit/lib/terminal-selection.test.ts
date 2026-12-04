@@ -182,6 +182,11 @@ describe('tmux.conf', () => {
     expect(lines.filter((line) => line.includes('set-clipboard'))).toEqual(['set -s set-clipboard off']);
   });
 
+  it('copy verifies the selection: no position mark in copy mode, and emacs keys', () => {
+    expect(lines).toContain("setw -g copy-mode-position-format ''");
+    expect(lines).toContain('setw -g mode-keys emacs');
+  });
+
   it('every mouse-drag copy names the selection buffer prefix', () => {
     const copies = lines.filter((line) => /send-keys -X copy-/.test(line));
     expect(copies.length).toBe(4);

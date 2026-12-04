@@ -172,5 +172,6 @@
   "programClipboardCancel": "取消",
   "programClipboardBlocked": "窗格中的程式要求複製文字，已封鎖。若要每次詢問，請在 設定 › 終端機 › 程式的剪貼簿要求 中開啟。",
   "programClipboardTooLarge": "程式要求複製超過 {max, number} 個字元的文字，已封鎖。",
-  "programClipboardFailed": "無法複製到剪貼簿"
+  "programClipboardFailed": "無法複製到剪貼簿",
+  "copySelectionMismatch": "未複製：複製的文字與螢幕上的選取範圍不一致。"
 }
