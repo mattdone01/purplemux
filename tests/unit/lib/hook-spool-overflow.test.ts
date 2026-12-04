@@ -147,10 +147,9 @@ describe.each([
   it('the hooks\' drop marker counts as dropped events, is logged once and removed, and is never an event', async () => {
     await setUp();
     fs.writeFileSync(path.join(spool, HOOK_SPOOL_DROPPED_FILENAME), 'xxxxx');
-    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
     const apply = vi.fn(async () => {});
     const result = await drainHookSpool(apply, { dir: spool });
-    expect(result).toMatchObject({ applied: 1, dropped: 5, bad: 0, prunedTmp: 0 });
+    expect(result).toMatchObject({ applied: 0, dropped: 5, bad: 0, prunedTmp: 0 });
     expect(fs.existsSync(path.join(spool, HOOK_SPOOL_DROPPED_FILENAME))).toBe(false);
     expect(fs.readdirSync(path.join(spool, HOOK_SPOOL_BAD_DIRNAME))).toEqual([]);
     const lines = logs.lines.filter((line) => /dropped 5 events at the spool bound/.test(line.msg));
@@ -158,6 +157,24 @@ describe.each([
     expect(lines[0].fields).toEqual({ dropped: 5 });
     // The next drain finds no marker and counts nothing.
     expect((await drainHookSpool(apply, { dir: spool })).dropped).toBe(0);
+  });
+
+  it('after the hooks\' drops, the local events left are a stale tail: none replays; a pulled remote event still does (#156 r1 (1))', async () => {
+    await setUp();
+    fs.writeFileSync(path.join(spool, HOOK_SPOOL_DROPPED_FILENAME), 'xx');
+    const now = Date.now();
+    for (const at of [now - 3_000, now - 2_000, now - 1_000]) fs.writeFileSync(path.join(spool, event(at)), spooled(at));
+    const remote = `${now - 500}-r4242-0000abcd.json`;
+    fs.writeFileSync(path.join(spool, remote), spooled(now - 500));
+    const apply = vi.fn(async () => {});
+    const result = await drainHookSpool(apply, { dir: spool, now });
+    expect(result).toMatchObject({ applied: 1, dropped: 2 + 3, bad: 0 });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(fs.readdirSync(spool).filter((name) => name.endsWith('.json'))).toEqual([]);
+    expect(logs.lines.filter((line) => /dropped the 3 local events left after the hooks' drops/.test(line.msg))).toHaveLength(1);
+    // With no marker, the next local event replays as before.
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    expect((await drainHookSpool(apply, { dir: spool })).applied).toBe(1);
   });
 
   it('a spool with no floors file resets the same way', async () => {

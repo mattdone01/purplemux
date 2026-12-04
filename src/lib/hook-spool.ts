@@ -374,8 +374,24 @@ export const drainHookSpool = async (
     result.dropped = await resetOverflowed(dir, count, [HOOK_FLOORS_FILENAME]);
     return result;
   }
-  const { entries, unnamed, temporaries } = listing;
-  result.dropped += await takeWriterDropped(dir);
+  const { unnamed, temporaries } = listing;
+  let { entries } = listing;
+  const writerDropped = await takeWriterDropped(dir);
+  result.dropped += writerDropped;
+  if (writerDropped > 0) {
+    // The hooks dropped the NEWEST events at their bound, so the local events left are a stale tail (#156 r1 (1)): a
+    // replay would apply an old state as the current one (a dropped stop leaves a tab busy). None is replayed, as after a
+    // long outage; the poll and resolveUnknown recover each tab. A pulled remote event has its own host's spool.
+    const stale = entries.filter((entry) => !entry.remote);
+    for (let at = 0; at < stale.length; at += 64) {
+      await Promise.all(stale.slice(at, at + 64).map((entry) => agentSide().files.rm(path.join(dir, entry.name), { force: true })));
+    }
+    if (stale.length > 0) {
+      log.warn({ dropped: stale.length, writerDropped }, `hook spool: dropped the ${stale.length} local events left after the hooks' drops, unreplayed (a stale tail)`);
+    }
+    result.dropped += stale.length;
+    entries = entries.filter((entry) => entry.remote);
+  }
   result.prunedTmp = await pruneOlderThan(dir, temporaries, now, HOOK_SPOOL_TMP_MAX_AGE_MS);
   const bad = await pruneBad(dir, now);
   result.prunedBad = bad.pruned;

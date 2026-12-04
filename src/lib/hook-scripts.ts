@@ -24,14 +24,16 @@ export const REMOTE_HOOK_URL_FILE = 'callback-url';
  * The most entries a hook leaves in its spool folder (S5c-2 later list, #146 r2). At this count or more, the hook writes
  * no event: it adds one byte to the drop marker and returns. A quarter of the drain's list bound
  * (AGENT_LIST_MAX_ENTRIES), so a full spool still lists with room for the pulled remote events, temporaries, bad/ and the
- * floors file; and over three times the events a drain replays (HOOK_SPOOL_MAX_FILES, 10,000), so the bound never cuts
- * what a drain would keep. Counting stops at the bound: one `find | head`, at most this many entries read (about 0.05 s
- * on ext4), never a whole-folder list.
+ * floors file. Past the bound the newest events are the ones lost, so what is left is a stale tail: a drain that finds
+ * the drop marker replays none of the local events (#156 r1 (1)), as after a long outage, and the poll recovers each
+ * tab's state. Counting stops at the bound: `find | head` prints at most this many names (find itself reads the folder
+ * in batches, so somewhat more entries; about 0.05 s at 32k on ext4), never a whole-folder list in the hook.
  */
 export const HOOK_SPOOL_WRITER_MAX = AGENT_LIST_MAX_ENTRIES / 4;
 /**
  * The drop marker in the spool folder: one byte for each event a hook did not write past HOOK_SPOOL_WRITER_MAX. The
- * drain counts its size as dropped events, logs it once, and removes it. A dot name, so no listing reads it as an event.
+ * drain counts its size as dropped events, logs it once, removes it, and then replays no local event of that pass. A dot
+ * name, so no listing reads it as an event. A remote hook's marker stays on its host: the pull reads events only.
  */
 export const HOOK_SPOOL_DROPPED_FILENAME = '.writer-dropped';
 /** The marker stops growing at this size: its count then reads "at least". */
@@ -124,11 +126,11 @@ spool_hook() {
   mkdir -p -m 700 "$SPOOL_DIR" 2>/dev/null || return 0
   # The spool bound: count at most ${HOOK_SPOOL_WRITER_MAX} entries, then stop reading. At the bound, the event is dropped
   # with one byte on the marker (up to its own bound); the hook never waits. With no find, nothing is counted.
-  SPOOL_COUNT=$(find "$SPOOL_DIR" -mindepth 1 -maxdepth 1 2>/dev/null | head -n ${HOOK_SPOOL_WRITER_MAX} | wc -l | tr -cd '0-9')
+  SPOOL_COUNT=$(find "$SPOOL_DIR/" -mindepth 1 -maxdepth 1 2>/dev/null | head -n ${HOOK_SPOOL_WRITER_MAX} | wc -l | tr -cd '0-9')
   if [ "\${SPOOL_COUNT:-0}" -ge ${HOOK_SPOOL_WRITER_MAX} ]; then
     SPOOL_MARK="$SPOOL_DIR/${HOOK_SPOOL_DROPPED_FILENAME}"
-    SPOOL_MARKED=$(wc -c < "$SPOOL_MARK" 2>/dev/null | tr -cd '0-9')
-    [ "\${SPOOL_MARKED:-0}" -lt ${HOOK_SPOOL_DROPPED_MAX_BYTES} ] && printf x >> "$SPOOL_MARK" 2>/dev/null
+    SPOOL_MARKED=$( { wc -c < "$SPOOL_MARK"; } 2>/dev/null | tr -cd '0-9')
+    [ "\${SPOOL_MARKED:-0}" -lt ${HOOK_SPOOL_DROPPED_MAX_BYTES} ] && { printf x >> "$SPOOL_MARK"; } 2>/dev/null
     return 0
   fi
   SPOOL_RAND=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')

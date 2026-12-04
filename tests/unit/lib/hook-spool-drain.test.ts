@@ -368,6 +368,20 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     }
   });
 
+  it('a drop marker and a spooled prompt-submit leave no tab busy: the stale tail is not replayed (#156 r1 (1))', async () => {
+    const { manager, applied } = await managerWithPaste();
+    await manager.init();
+    manager.registerTab('w', { cliState: 'idle', workspaceId: 'ws-1', tabName: 'w', tmuxSession: 'tmux-w', panelType: 'claude-code' });
+    state.tabs = [tab('w')];
+    const { HOOK_SPOOL_DROPPED_FILENAME } = await import('@/lib/hook-scripts');
+    await spoolEvent(Date.now() - 5_000, claudePrompt());
+    await fs.writeFile(path.join(spoolDir(), HOOK_SPOOL_DROPPED_FILENAME), 'x');
+    await manager.drainHookSpool();
+    expect(applied).toHaveLength(0);
+    expect(internalsOf(manager).tabs.get('w')!.cliState).not.toBe('busy');
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
   it('a poll never waits for a drain: with a drain that hangs the poll completes, and a later poll starts no second drain', async () => {
     const { manager } = await managerWithPaste();
     await manager.init();

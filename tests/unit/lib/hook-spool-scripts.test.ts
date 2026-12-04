@@ -98,7 +98,7 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
     expect(r.status, r.stderr).toBe(0);
     // Claude adds SessionStart and UserPromptSubmit hook stdout to the model's context; Codex reads it too.
     expect(r.stdout).toBe('');
-    return { before, after };
+    return { before, after, stderr: r.stderr };
   };
 
   const readOnly = () => {
@@ -321,7 +321,7 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
     it('counts with a read that stops at the bound, never a whole-folder list', () => {
       for (const content of [HOOK_SCRIPT_CONTENT, CODEX_HOOK_SCRIPT_CONTENT, GROK_HOOK_SCRIPT_CONTENT, REMOTE_HOOK_SCRIPT_CONTENT]) {
         const count = content.split('\n').filter((line) => line.includes('SPOOL_COUNT=$('));
-        expect(count).toEqual([`  SPOOL_COUNT=$(find "$SPOOL_DIR" -mindepth 1 -maxdepth 1 2>/dev/null | head -n ${HOOK_SPOOL_WRITER_MAX} | wc -l | tr -cd '0-9')`]);
+        expect(count).toEqual([`  SPOOL_COUNT=$(find "$SPOOL_DIR/" -mindepth 1 -maxdepth 1 2>/dev/null | head -n ${HOOK_SPOOL_WRITER_MAX} | wc -l | tr -cd '0-9')`]);
         expect(content).not.toMatch(/\bls\b[^\n]*SPOOL_DIR/);
       }
     });
@@ -333,12 +333,23 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
       run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', REFUSED);
       expect(events()).toBe(before + 1);
       expect(fs.existsSync(marker())).toBe(false);
-      // Now at the bound: no event is written, and each drop adds one byte; the hook still exits 0 with no output.
-      run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', REFUSED);
-      run(CODEX_HOOK_SCRIPT_CONTENT, [], '{"hook_event_name":"Stop"}', REFUSED, {}, 'bash');
+      // Now at the bound: no event is written, and each drop adds one byte; the hook still exits 0 with no output, and
+      // the first drop (no marker yet) writes nothing on stderr either (#156 r1 (2)).
+      expect(run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', REFUSED).stderr).toBe('');
+      expect(run(CODEX_HOOK_SCRIPT_CONTENT, [], '{"hook_event_name":"Stop"}', REFUSED, {}, 'bash').stderr).toBe('');
       expect(events()).toBe(before + 1);
       expect(fs.readFileSync(marker(), 'utf-8')).toBe('xx');
       expect(fs.readdirSync(spool).filter((name) => name.startsWith('.') && name !== HOOK_SPOOL_DROPPED_FILENAME)).toEqual([]);
+    }, 60_000);
+
+    it('a spool folder that is a link counts the folder it names (#156 r1 (4))', () => {
+      const real = path.join(dir, 'real-spool');
+      fs.mkdirSync(real, { recursive: true });
+      for (let i = 0; i < HOOK_SPOOL_WRITER_MAX; i += 1) fs.closeSync(fs.openSync(path.join(real, `${1_700_000_000_000 + i}-1-0.json`), 'w'));
+      fs.symlinkSync(real, spool);
+      expect(run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', REFUSED).stderr).toBe('');
+      expect(fs.readdirSync(real)).toHaveLength(HOOK_SPOOL_WRITER_MAX + 1);
+      expect(fs.readFileSync(path.join(real, HOOK_SPOOL_DROPPED_FILENAME), 'utf-8')).toBe('x');
     }, 60_000);
 
     it('the marker stops at its own bound', () => {
