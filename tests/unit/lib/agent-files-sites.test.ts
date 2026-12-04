@@ -73,7 +73,7 @@ const SERVER_STORE: Record<string, string> = {
   'src/lib/vapid-keys.ts': 'the push keys, a secret',
   'src/lib/watch-store.ts': 'the watch store',
   'src/lib/workspace-deletions.ts': 'its JSON',
-  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory goes through the agent side)',
+  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory: workspace-directory.ts)',
   'src/lib/workspace-token.ts': 'workspace-tokens.json, a secret',
   'src/pages/api/stats/uptime.ts': 'stats/',
 };
@@ -100,6 +100,7 @@ const AGENT_ONLY = [
   'src/lib/seat-host-io.ts',
   'src/lib/uploads-store.ts',
   'src/lib/workspace-prompt-refresh.ts',
+  'src/lib/workspace-directory.ts',
 ];
 
 /** Converted in S5b1, and keep a server-side read: they load fs, but none of their fs calls writes. */
@@ -197,6 +198,11 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
 
   it('scans the server entry too (review r2 (2))', () => {
     expect(scan.modules.has('server.ts')).toBe(true);
+  });
+
+  it('a server store makes no agent-side file call: a module is one side or the other (S5b1 r2, S5b2)', () => {
+    const mixed = Object.keys(SERVER_STORE).filter((file) => /agentSide\(\)\s*\.files\b/.test(fs.readFileSync(path.join(ROOT, file), 'utf-8')));
+    expect(mixed).toEqual([]);
   });
 
   it('no module re-exports fs', () => {
