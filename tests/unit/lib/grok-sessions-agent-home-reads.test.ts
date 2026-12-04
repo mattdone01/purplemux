@@ -506,6 +506,18 @@ describe('the grok session watch', () => {
       watcher.stop();
     });
 
+    it("an unknown detection after the hook never lets the arguments' session back (#214 r1 (1))", async () => {
+      const { watcher, seen } = await resumed();
+      const { readChildPids } = await import('@/lib/process-utils');
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      vi.mocked(readChildPids).mockResolvedValueOnce(null);
+      vi.advanceTimersToNextTimer();
+      await settle();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEXT]);
+      watcher.stop();
+    });
+
     it("names the arguments' session for a grok that already runs at the poll that finds the hook's grok gone", async () => {
       const { watcher, seen } = await resumed();
       const { processState } = await import('@/lib/process-utils');
@@ -565,6 +577,22 @@ describe('the grok session watch', () => {
       await vi.waitFor(() => expect(seen).toEqual([NEXT, 'not-running', SESSION]));
       watcher.stop();
     });
+  });
+
+  it('an end whose own detection could not be read is reported once, at the next poll that reads (#214 r1 (2))', async () => {
+    const { watcher, seen } = await watch();
+    const { readChildPids } = await import('@/lib/process-utils');
+    proc.state = 'gone';
+    vi.mocked(readChildPids).mockResolvedValueOnce(null);
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(seen).toEqual(['running', 'unknown']));
+    proc.children.set(PANE, []);
+    vi.advanceTimersToNextTimer();
+    await settle();
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual(['running', 'unknown', 'not-running']);
+    watcher.stop();
   });
 
   it('a process state that could not be read is no end; the end is reported once the state is known', async () => {

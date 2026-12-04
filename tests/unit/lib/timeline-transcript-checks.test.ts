@@ -382,6 +382,7 @@ describe('an agent that starts in the pane before its session is known', () => {
     expect(inits(ws)).toEqual([expect.not.objectContaining({ isClaudeStarting: true })]);
     expect(inits(ws)).toHaveLength(1);
     expect(claude().detectActiveSession).toHaveBeenCalledTimes(1);
+    expect(claude().watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({ baseline: expect.objectContaining({ status: 'not-running' }) }));
     ws.close();
   });
 
@@ -390,6 +391,8 @@ describe('an agent that starts in the pane before its session is known', () => {
     expect(waiting(ws)).toHaveLength(1);
     expect(claude().detectActiveSession).toHaveBeenCalledTimes(2);
     expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: '', isClaudeStarting: true })]);
+    // The watch starts from what the client shows: an agent that runs, so its end before any hook is reported (#214 r1 (5)).
+    expect(claude().watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({ baseline: expect.objectContaining({ status: 'running' }) }));
     ws.close();
   });
 

@@ -515,6 +515,24 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
       watcher.stop();
     });
 
+    it("an unknown detection after the hook never lets the arguments' session back, nor detects at every poll (#214 r1 (1))", async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      proc.unlisted.add(100);
+      vi.advanceTimersToNextTimer(); await settle();
+      proc.unlisted.delete(100);
+      const { readChildPids } = await import('@/lib/process-utils');
+      // The next poll that reads finds the codex: its process is all the news.
+      vi.advanceTimersToNextTimer(); await settle();
+      vi.mocked(readChildPids).mockClear();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW]);
+      expect(readChildPids).not.toHaveBeenCalled();
+      watcher.stop();
+    });
+
     it('names the arguments\' session for a codex that already runs at the poll that finds the hook\'s codex gone', async () => {
       const { watchSessionsDir } = await resumed();
       const seen: (string | null)[] = [];

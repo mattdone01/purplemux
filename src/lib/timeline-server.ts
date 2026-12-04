@@ -1466,7 +1466,9 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
           }
         }
       }
-    }, { skipInitial: true, tmuxSession: sessionName, baseline: sessionInfo });
+      // An agent that starts is what the client shows (it was told session-waiting): its end before any hook is an end
+      // (#214 r1 (5)).
+    }, { skipInitial: true, tmuxSession: sessionName, baseline: isAgentStarting ? { ...sessionInfo, status: 'running' } : sessionInfo });
     sessionWatchers.set(wsKey, sw);
   }
 

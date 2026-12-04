@@ -259,7 +259,8 @@ export const watchSessions = (
         if (info.pid) currentPid = info.pid;
         return;
       }
-      if (keepsHookSession(info)) return;
+      // An answer that could not be read changes nothing that the watch remembers (#214 r1 (1)).
+      if (info.status === 'unknown' || keepsHookSession(info)) return;
       const settlesEnd = showsRunning && settlesNone(info);
       rememberInfo(info, ask);
       if (info.sessionId || settlesEnd) report(info);
@@ -273,7 +274,7 @@ export const watchSessions = (
       report(info);
     } else if (!currentSessionId) {
       const info = await detect();
-      if (stopped || ask < answered || info.sessionId === currentSessionId) return;
+      if (stopped || ask < answered || info.status === 'unknown' || keepsHookSession(info) || info.sessionId === currentSessionId) return;
       rememberInfo(info, ask);
       report(info);
     }

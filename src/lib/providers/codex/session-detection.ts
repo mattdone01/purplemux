@@ -404,7 +404,8 @@ export const watchSessionsDir = (
     const hooksBefore = hooks;
     if (!currentPid) {
       const info = await detectActiveSession(panePid);
-      if (stopped || keepsHookSession(info, hooksBefore)) return;
+      // An answer that could not be read changes nothing that the watch remembers (#214 r1 (1)).
+      if (stopped || info.status === 'unknown' || keepsHookSession(info, hooksBefore)) return;
       const settlesEnd = showsRunning && settlesNone(info);
       rememberInfo(info);
       if (info.sessionId || info.jsonlPath || settlesEnd) report(info);
@@ -418,7 +419,7 @@ export const watchSessionsDir = (
       report(info);
     } else if (!currentSessionId && !currentJsonlPath) {
       const info = await detectActiveSession(panePid);
-      if (stopped || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
+      if (stopped || info.status === 'unknown' || keepsHookSession(info, hooksBefore) || !hasNewSessionInfo(info)) return;
       rememberInfo(info);
       report(info);
     }
