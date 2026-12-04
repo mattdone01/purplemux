@@ -1387,6 +1387,7 @@ describe('the scanner', () => {
     ['export * and export * as', "export * from './helper'; export * as h from './helper';", ['export *', 'export *']],
     ['a call on the server\'s own path, left out', "import { layout } from './helper'; layout(layoutFile(ws)); layout(s.layoutFile(ws));", []],
     ['the same helper on another path', "import { layout } from './helper'; layout(file); ws.map(layout);", ['layout(file)', 'layout as a value']],
+    ['the same helper on a path that another call makes', "import { layout } from './helper'; layout(agentFile(ws)); layout(layoutFile.of(ws));", ['layout(agentFile(ws))', 'layout(layoutFile.of(ws))']],
     ['another module\'s name', "import { real } from './other'; import x from './helper-list'; real(root);", []],
     ['another name of the module', "import { plain } from './helper'; plain(root);", []],
   ])('the helper list sees %s', (_why, code, sites) => {
