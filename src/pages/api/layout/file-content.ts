@@ -1,8 +1,9 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
-import { readFile } from 'fs/promises';
-import { resolve, sep } from 'path';
+import { lstat, readlink } from 'fs/promises';
+import { dirname, relative, resolve, sep } from 'path';
+import { readFileConfined, realpathInside } from '@/lib/confine';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
 
@@ -68,12 +69,21 @@ const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<I
   }
 };
 
+/**
+ * The worktree side: the file under the session's cwd, real paths checked, so a link cannot lead out (S10). A link in
+ * the last part is shown as its text, which is what git stores for it (review r1 F6); its folder must still be inside
+ * the cwd on real paths. Any other file is opened through `readFileConfined`.
+ */
 const readFromWorktree = async (cwd: string, relPath: string): Promise<ISideResult> => {
   try {
     const resolved = resolve(cwd, relPath);
     if (resolved !== cwd && !resolved.startsWith(cwd + sep)) return EMPTY_SIDE;
-    const buf = await readFile(resolved);
-    return fromBuffer(buf);
+    const info = await lstat(resolved);
+    if (info.isSymbolicLink()) {
+      if (!(await realpathInside(cwd, dirname(resolved)))) return EMPTY_SIDE;
+      return fromBuffer(Buffer.from(await readlink(resolved), 'utf-8'));
+    }
+    return fromBuffer(await readFileConfined(cwd, relative(cwd, resolved)));
   } catch {
     return EMPTY_SIDE;
   }

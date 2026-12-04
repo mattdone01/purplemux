@@ -53,7 +53,9 @@
       "auto": "自動",
       "always": "一律顯示",
       "never": "永不"
-    }
+    },
+    "programClipboard": "程式的剪貼簿要求",
+    "programClipboardDescription": "窗格中的程式可以要求複製文字（OSC 52）。關閉：拒絕。開啟：顯示全文，由你按下按鈕複製。僅適用於此瀏覽器。"
   },
   "editor": {
     "preset": "編輯器",
@@ -150,7 +152,8 @@
     "keyCauseSetup": "首次設定",
     "keyCauseRotation": "金鑰已輪替",
     "keyCauseStart": "啟動時發現新金鑰",
-    "keyCauseOther": "其他變更"
+    "keyCauseOther": "其他變更",
+    "eventWorkspaceTokenRotated": "工作區權杖已輪替"
   },
   "notification": {
     "enable": "啟用通知",

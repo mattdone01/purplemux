@@ -11,5 +11,12 @@
   "deleteFailed": "无法删除",
   "renameFailed": "重命名失败",
   "reorderFailed": "排序失败",
-  "validateFailed": "无法验证"
+  "validateFailed": "无法验证",
+  "tokenTitle": "工作区令牌",
+  "tokenDescription": "此工作区的标签页用于 purplemux CLI 的令牌。",
+  "tokenRotate": "轮换令牌",
+  "tokenRotateConfirmTitle": "要轮换工作区令牌吗？",
+  "tokenRotateConfirm": "要轮换“{name}”的令牌吗？拥有自己启动令牌的标签页会继续工作。只有旧工作区令牌的标签页，或通过 Claude 启动钩子获得标签页令牌的标签页，在重新启动前会被拒绝。",
+  "tokenRotated": "已轮换“{name}”的令牌。",
+  "tokenRotateFailed": "无法轮换令牌。"
 }

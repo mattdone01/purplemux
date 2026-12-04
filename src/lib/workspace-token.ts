@@ -26,12 +26,31 @@ const readTokens = (): Record<string, string> => {
   return parsed;
 };
 
+/** Durable write: the temporary file and then its directory reach the disk, so a crash cannot bring back a token. */
+const write = (tokens: Record<string, string>): void => {
+  const dir = path.dirname(TOKENS_FILE);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${TOKENS_FILE}.tmp`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeSync(fd, JSON.stringify(tokens, null, 2));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, TOKENS_FILE);
+  const dirFd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(dirFd);
+  } finally {
+    fs.closeSync(dirFd);
+  }
+};
+
 const persist = (tokens: Record<string, string>): void => {
   try {
-    fs.mkdirSync(path.dirname(TOKENS_FILE), { recursive: true });
-    const tmp = `${TOKENS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, TOKENS_FILE);
+    write(tokens);
   } catch {
     // in-memory copy still serves this process; a later write may succeed
   }
@@ -46,11 +65,34 @@ export const getWorkspaceToken = (wsId: string): string => {
   return tokens[wsId];
 };
 
-export const revokeWorkspaceToken = (wsId: string): void => {
+/** Ends a workspace's token; the next `getWorkspaceToken` mints a new one. Returns whether a token existed. */
+export const revokeWorkspaceToken = (wsId: string): boolean => {
   const tokens = readTokens();
-  if (!tokens[wsId]) return;
+  if (!tokens[wsId]) return false;
   delete tokens[wsId];
   persist(tokens);
+  return true;
+};
+
+/**
+ * Workspace token rotation: ends one workspace's token, and the file write must succeed, so the old token cannot come
+ * back at the next start. On a failed write the token stays as it was and the error is thrown. Returns whether a
+ * token existed.
+ */
+export const rotateWorkspaceToken = (wsId: string): boolean => {
+  const tokens = readTokens();
+  if (!tokens[wsId]) return false;
+  const next = { ...tokens };
+  delete next[wsId];
+  write(next);
+  delete tokens[wsId];
+  return true;
+};
+
+/** Synchronous: whether `value` is still the workspace's current token (a hook-time mint checks it, S12 r2). */
+export const isCurrentWorkspaceToken = (wsId: string, value: string): boolean => {
+  const current = readTokens()[wsId];
+  return !!current && current.length === value.length && timingSafeEqual(Buffer.from(current), Buffer.from(value));
 };
 
 const matches = (a: string, b: string): boolean =>

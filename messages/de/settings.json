@@ -53,7 +53,9 @@
       "auto": "Automatisch",
       "always": "Immer",
       "never": "Nie"
-    }
+    },
+    "programClipboard": "Zwischenablage-Anfragen von Programmen",
+    "programClipboardDescription": "Ein Programm in einem Bereich kann das Kopieren von Text anfordern (OSC 52). Aus: abgelehnt. An: Der ganze Text wird angezeigt und per Schaltfläche kopiert. Nur in diesem Browser."
   },
   "editor": {
     "preset": "Editor",
@@ -150,7 +152,8 @@
     "keyCauseSetup": "Ersteinrichtung",
     "keyCauseRotation": "Schlüssel rotiert",
     "keyCauseStart": "neuer Schlüssel beim Start erkannt",
-    "keyCauseOther": "andere Änderung"
+    "keyCauseOther": "andere Änderung",
+    "eventWorkspaceTokenRotated": "Workspace-Token erneuert"
   },
   "notification": {
     "enable": "Benachrichtigungen aktivieren",

@@ -25,6 +25,9 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
+import { realpathInsideSync } from '@/lib/confine';
+import { handoffRoots } from '@/lib/handoff-path';
+import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
@@ -703,6 +706,11 @@ export class StatusManager {
     });
   }
 
+  /** The roots a seat's handoff file is read from and written in (S10 review r1 F1, `handoff-path.ts`). */
+  private async handoffRootsOf(seat: ISeatTab, cwd: string | null, remote: boolean): Promise<string[]> {
+    return handoffRoots(seat.workspaceId, cwd, (await getWorkspaceByIdCached(seat.workspaceId))?.directories ?? [], remote);
+  }
+
   private contextLifecycleDeps(): IContextLifecycleDeps {
     const hostIo = createSeatHostIo();
     return {
@@ -715,12 +723,18 @@ export class StatusManager {
       send: async (seat, text, whenReady) => (await this.tabEvents.route({
         workspaceId: seat.workspaceId, tabId: seat.tabId, kind: 'rotate', text, class: classifyWake('rotate'), whenReady,
       })).delivered,
-      readHandoff: async (file, seat) => hostIo.readFile((await this.seatPlace(seat)).host, file),
+      readHandoff: async (file, seat) => {
+        const { host, cwd } = await this.seatPlace(seat);
+        return hostIo.readFile(host, file, await this.handoffRootsOf(seat, cwd, host !== null));
+      },
       gitFacts: async (seat, expectedHead) => {
         const { host, cwd } = await this.seatPlace(seat);
         return hostIo.gitFacts(host, cwd, expectedHead);
       },
-      placeCheckpoint: async (seat, checkpoint, restoreHandoff) => hostIo.placeCheckpoint((await this.seatPlace(seat)).host, checkpoint, restoreHandoff),
+      placeCheckpoint: async (seat, checkpoint, restoreHandoff) => {
+        const { host, cwd } = await this.seatPlace(seat);
+        return hostIo.placeCheckpoint(host, checkpoint, restoreHandoff, await this.handoffRootsOf(seat, cwd, host !== null));
+      },
       checkpoints: {
         put: (checkpoint, at) => getLedgerStore().checkpoints.put(checkpoint, at),
         get: (workspaceId, id) => getLedgerStore().checkpoints.get(workspaceId, id),
@@ -4517,6 +4531,11 @@ export class StatusManager {
     if (entry.agentProviderId !== providerId) {
       entry.agentProviderId = providerId;
       changed = true;
+    }
+    // S10 review r1 F7: a Codex hook's transcript becomes the tab's only when its real path is under ~/.codex/sessions.
+    if (providerId === CODEX_PROVIDER_ID && typeof meta.jsonlPath === 'string' && !realpathInsideSync(CODEX_SESSIONS_DIR, meta.jsonlPath)) {
+      hookLog.warn({ tabId, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
+      meta = { ...meta, jsonlPath: undefined };
     }
     const sessionBindingChanged = meta.sessionId !== undefined && entry.agentSessionId !== meta.sessionId;
     // A hook's binding is the provider's own word; the poll never moves it.

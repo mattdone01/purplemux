@@ -9,6 +9,8 @@ import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
 import { broadcastSessionStats } from '@/lib/timeline-server';
 import { createLogger } from '@/lib/logger';
 import { getStatusManager } from '@/lib/status-manager';
+import { realpathInside } from '@/lib/confine';
+import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
 
 const log = createLogger('statusline');
@@ -43,8 +45,28 @@ interface IClaudeStatusInput {
   exceeds_200k_tokens?: boolean;
 }
 
+/**
+ * The project directory the payload names, when it is a registered workspace's directory or inside one, on real
+ * paths (S10). Its `.claude/settings*.json` names a command this route runs, so a directory outside every workspace
+ * (`/tmp/x`) is never read: the statusline falls back to the user's own settings.
+ */
+export const workspaceProjectDir = async (
+  projectDir: unknown,
+  directories: () => Promise<readonly string[]>,
+): Promise<string | null> => {
+  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
+  for (const directory of await directories()) {
+    if (await realpathInside(directory, projectDir)) return projectDir;
+  }
+  log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
+  return null;
+};
+
+const workspaceDirectories = async (): Promise<string[]> =>
+  (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
+
 const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
-  const projectDir = input.workspace?.project_dir;
+  const projectDir = await workspaceProjectDir(input.workspace?.project_dir, workspaceDirectories);
   const candidates: string[] = [];
   if (projectDir) {
     candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));

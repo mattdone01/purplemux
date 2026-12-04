@@ -1,8 +1,13 @@
+import os from 'os';
+import path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
   processCodexHookPayload,
   shouldEmitCodexHookEvent,
 } from '@/lib/providers/codex/hook-handler';
+
+/** A rollout under ~/.codex/sessions: only such a path becomes the tab's transcript (S10). */
+const CODEX_ROLLOUT = path.join(os.homedir(), '.codex', 'sessions', '2026', '12', '04', 'rollout-a.jsonl');
 
 describe('processCodexHookPayload', () => {
   it.each(['PreToolUse', 'PostToolUse'])('reads %s as a prompt-submit from a tool, which starts no turn (story 15, review R5)', (name) => {
@@ -14,7 +19,7 @@ describe('processCodexHookPayload', () => {
     const { result, translation } = processCodexHookPayload({
       hook_event_name: 'UserPromptSubmit',
       session_id: '12345678-aaaa-bbbb-cccc-1234567890ab',
-      transcript_path: '/tmp/codex.jsonl',
+      transcript_path: CODEX_ROLLOUT,
       prompt: 'Implement the provider boundary',
     });
 
@@ -22,7 +27,7 @@ describe('processCodexHookPayload', () => {
     expect(translation.event).toEqual({ kind: 'prompt-submit' });
     expect(translation.meta).toMatchObject({
       sessionId: '12345678-aaaa-bbbb-cccc-1234567890ab',
-      jsonlPath: '/tmp/codex.jsonl',
+      jsonlPath: CODEX_ROLLOUT,
       lastUserMessage: 'Implement the provider boundary',
       agentSummary: 'Implement the provider boundary',
     });
@@ -32,7 +37,7 @@ describe('processCodexHookPayload', () => {
     const { translation } = processCodexHookPayload({
       hook_event_name: 'SessionStart',
       session_id: '12345678-aaaa-bbbb-cccc-1234567890ab',
-      transcript_path: '/tmp/codex.jsonl',
+      transcript_path: CODEX_ROLLOUT,
       cwd: '/workspace/app',
       source: 'clear',
     });
@@ -41,13 +46,13 @@ describe('processCodexHookPayload', () => {
     expect(translation.clearSession).toBe(true);
     expect(translation.meta).toMatchObject({
       sessionId: '12345678-aaaa-bbbb-cccc-1234567890ab',
-      jsonlPath: '/tmp/codex.jsonl',
+      jsonlPath: CODEX_ROLLOUT,
       clearMessages: true,
     });
     expect(translation.sessionInfo).toMatchObject({
       status: 'running',
       sessionId: '12345678-aaaa-bbbb-cccc-1234567890ab',
-      jsonlPath: '/tmp/codex.jsonl',
+      jsonlPath: CODEX_ROLLOUT,
       cwd: '/workspace/app',
     });
   });

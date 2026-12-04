@@ -6,6 +6,7 @@ import {
 } from '@/lib/providers/codex/hook-payload';
 import type { IAgentHookTranslation } from '@/lib/providers/types';
 import type { TCliState } from '@/types/timeline';
+import { isCodexJsonlPath } from '@/lib/path-validation';
 
 const SUMMARY_LIMIT = 80;
 
@@ -24,7 +25,10 @@ export const processCodexHookPayload = (
   const meta: NonNullable<IAgentHookTranslation['meta']> = {
     sessionId: payload.session_id ?? null,
   };
-  if (payload.transcript_path) meta.jsonlPath = payload.transcript_path;
+  // S10: only a rollout under ~/.codex/sessions becomes the tab's transcript; any other path is ignored.
+  if (typeof payload.transcript_path === 'string' && isCodexJsonlPath(payload.transcript_path)) {
+    meta.jsonlPath = payload.transcript_path;
+  }
 
   if (payload.hook_event_name === 'UserPromptSubmit' && typeof payload.prompt === 'string' && payload.prompt) {
     meta.lastUserMessage = payload.prompt;
@@ -46,7 +50,7 @@ export const processCodexHookPayload = (
     translation.sessionInfo = {
       status: 'running',
       sessionId: payload.session_id ?? null,
-      jsonlPath: payload.transcript_path ?? null,
+      jsonlPath: meta.jsonlPath ?? null,
       pid: null,
       startedAt: null,
       cwd: payload.cwd ?? null,

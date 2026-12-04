@@ -424,6 +424,11 @@ const failFromResponse = (resp, body) => {
   const message = typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
   // A refusal that names its fallback (ADR-0050: "use `purplemux tab send`; it queues") prints it on its own line.
   if (typeof body.hint === 'string' && body.hint) process.stderr.write(`hint: ${body.hint}\n`);
+  else if (resp.status === 403 && body.error === 'Forbidden' && !refusal && (TAB_TOKEN || ENV_TOKEN)) {
+    // A bare refusal: the server resolved no scope from the token this tab carries. After a workspace token
+    // rotation, only a relaunch gives the tab a new token. A refusal that names what it measured is not that case.
+    process.stderr.write("hint: the server does not accept this tab's token; if the workspace token was rotated, relaunch the tab to get a new one\n");
+  }
   return fail(code, code ? message : `${message} (HTTP ${resp.status})`, body);
 };
 
@@ -1059,7 +1064,7 @@ const missionAnswerRecord = async (rest) => {
 
 /**
  * `mission human-review-count --since MS [-w WS]`: how many items carry a human review and were created at or after MS
- * (epoch milliseconds), in WS or, with the admin token or an unbound service token, in every workspace (S6c).
+ * (epoch milliseconds), in WS or, with the admin token or a service token, in every workspace (S6c).
  */
 const missionHumanReviewCount = async (rest) => {
   const usage = 'usage: mission human-review-count --since EPOCH_MS [-w WS]';

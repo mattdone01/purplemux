@@ -165,5 +165,13 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok session is not running",
-  "grokStartSession": "Start Grok"
+  "grokStartSession": "Start Grok",
+  "programClipboardTitle": "A program in a pane wants to copy text",
+  "programClipboardDescription": "{chars} characters, {lines} lines. Nothing is copied unless you press Copy.",
+  "programClipboardCopy": "Copy",
+  "programClipboardCancel": "Cancel",
+  "programClipboardBlocked": "A program in a pane asked to copy text. Blocked. To be asked each time, turn on Settings › Terminal › Clipboard requests from programs.",
+  "programClipboardTooLarge": "A program asked to copy more than {max, number} characters. Blocked.",
+  "programClipboardFailed": "Could not copy to the clipboard",
+  "copySelectionMismatch": "Not copied: the copied text did not match the selection on screen."
 }

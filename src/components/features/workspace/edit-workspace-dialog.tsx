@@ -18,6 +18,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import useWorkspaceStore from '@/hooks/use-workspace-store';
+import WorkspaceTokenSection from '@/components/features/workspace/workspace-token-section';
 
 interface IEditWorkspaceDialogProps {
   open: boolean;
@@ -120,6 +121,8 @@ const EditWorkspaceDialog = ({
             </SelectContent>
           </Select>
         )}
+
+        <WorkspaceTokenSection workspaceId={workspaceId} workspaceName={currentName} />
 
         <DialogFooter>
           <Button

@@ -71,14 +71,27 @@ describe('POST /api/cli/tabs: a seat (ADR-0036 §1)', () => {
   });
 
   it('stores the handoff path and the tab\'s threshold, answers them and opens the seat item', async () => {
-    const r = await post({ name: 'v2-kit', handoff: '/srv/v2/.v2/seats/kit/../kit/handoff.md', rotateAt: '200000' });
+    // ADR-0036 §7: the workspace's seats folder (S10: a handoff stays inside the seat's roots)
+    const seats = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats');
+    const r = await post({ name: 'v2-kit', handoff: `${seats}/kit/../kit/handoff.md`, rotateAt: '200000' });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect(r.body).toMatchObject({ handoffPath: '/srv/v2/.v2/seats/kit/handoff.md', rotateAt: 200_000 });
+    expect(r.body).toMatchObject({ handoffPath: `${seats}/kit/handoff.md`, rotateAt: 200_000 });
     const stored = (await readTabs()).find((tab) => tab.id === r.body.tabId)!;
-    expect(stored).toMatchObject({ handoffPath: '/srv/v2/.v2/seats/kit/handoff.md', rotateAt: 200_000 });
+    expect(stored).toMatchObject({ handoffPath: `${seats}/kit/handoff.md`, rotateAt: 200_000 });
     expect(status.registerSeat).toHaveBeenCalledWith(r.body.tabId);
-    const off = await post({ handoff: '/srv/h.md', rotateAt: 'off' });
+    const off = await post({ handoff: `${seats}/h.md`, rotateAt: 'off' });
     expect(off.body).toMatchObject({ rotateAt: 'off' });
+  });
+
+  it('S10: refuses a handoff outside the seat roots with 400 path-not-allowed, and creates nothing', async () => {
+    const before = (await readTabs()).length;
+    const seats = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-a', 'seats');
+    for (const handoff of ['/etc/passwd', `${seats}/../../../cli-token`, path.join(mockHome.value, '.purplemux', 'cli-token')]) {
+      const r = await post({ handoff });
+      expect(r.status, handoff).toBe(400);
+      expect(r.body).toMatchObject({ code: 'path-not-allowed', error: expect.stringContaining('handoff must be inside') });
+    }
+    expect((await readTabs()).length).toBe(before);
   });
 
   it('a tab without --handoff is no seat', async () => {

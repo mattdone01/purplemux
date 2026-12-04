@@ -131,7 +131,11 @@ describe('status manager automated prompt call paths', () => {
   });
 
   it('binds, ingests, and rebinds a busy Codex tab when its JSONL path arrives or changes', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-status-watch-'));
+    // S10 review r1 F7: a Codex hook's transcript binds only under ~/.codex/sessions (HOME is a temporary root here).
+    const sessions = path.join(os.homedir(), '.codex', 'sessions');
+    await fs.mkdir(sessions, { recursive: true });
+    const dir = await fs.mkdtemp(path.join(sessions, 'purplemux-status-watch-'));
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'purplemux-status-outside-'));
     const firstPath = path.join(dir, 'first.jsonl');
     const secondPath = path.join(dir, 'second.jsonl');
     const thirdPath = path.join(dir, 'third.jsonl');
@@ -177,9 +181,19 @@ describe('status manager automated prompt call paths', () => {
       manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: thirdPath });
       await vi.waitFor(() => expect(codexRateLimits.cacheFromJsonl).toHaveBeenCalledWith(thirdPath));
       expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
+
+      // A transcript outside ~/.codex/sessions, by path or through a link from inside it, never becomes the tab's.
+      const elsewhere = path.join(outside, 'elsewhere.jsonl');
+      await fs.writeFile(elsewhere, '');
+      await fs.symlink(outside, path.join(dir, 'link'));
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: elsewhere });
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: path.join(dir, 'link', 'elsewhere.jsonl') });
+      expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
+      expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(elsewhere);
     } finally {
       manager.shutdown();
       await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(outside, { recursive: true, force: true });
     }
   });
 

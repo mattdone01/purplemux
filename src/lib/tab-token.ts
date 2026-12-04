@@ -183,17 +183,21 @@ export const notePresented = (tabId: string, record: ITabTokenRecord): void => {
 
 export type THookTokenResult =
   | { ok: true; token: string; minted: boolean }
-  | { ok: false; reason: 'tab-has-launch-identity' | 'tab-token-unsaved' };
+  | { ok: false; reason: 'tab-has-launch-identity' | 'tab-token-unsaved' | 'workspace-token-ended' };
 
 /**
  * A token for a tab created before tab tokens, asked for by its Claude
  * SessionStart hook (story 36; architect ruling). Mint-only: a tab that holds a
  * launch token never has it handed out here; a tab that already took a hook
  * token gets the same one back (compact, clear and resume each start a session).
- * The token resolves `identity: 'hook'`, never verified.
+ * The token resolves `identity: 'hook'`, never verified. `stillCurrent` says whether the workspace token the caller
+ * presented is still current: it is checked with no await before the insert, so a rotation cannot be outrun (S12 r2).
  */
-export const mintHookTabToken = async (identity: ITabIdentity, sessionName: string): Promise<THookTokenResult> => {
+export const mintHookTabToken = async (
+  identity: ITabIdentity, sessionName: string, stillCurrent: () => boolean = () => true,
+): Promise<THookTokenResult> => {
   const tokens = readTokens();
+  if (!stillCurrent()) return { ok: false, reason: 'workspace-token-ended' };
   const existing = tokens[identity.tabId];
   if (existing) {
     if (existing.workspaceId !== identity.workspaceId || tokenOrigin(existing) === 'launch') {
@@ -256,6 +260,25 @@ export const revokeWorkspaceTabTokens = async (workspaceId: string): Promise<str
     emitTabClosed({ workspaceId, tabId, sessionName: record.sessionName, reason: 'workspace-deleted' });
   }
   return revoked;
+};
+
+/**
+ * Workspace token rotation: ends the workspace's hook-time tab tokens. Each one was handed out to a holder of the
+ * workspace token (story 36), so it must not outlive that token. Launch tokens stay. On a failed write the records are
+ * put back, nothing is ended, and the result is `saved: false`.
+ */
+export const revokeWorkspaceHookTabTokens = async (workspaceId: string): Promise<{ saved: boolean; revoked: string[] }> => {
+  const tokens = readTokens();
+  const records = Object.entries(tokens).filter(
+    ([, record]) => record.workspaceId === workspaceId && tokenOrigin(record) === 'hook',
+  );
+  if (records.length === 0) return { saved: true, revoked: [] };
+  for (const [tabId] of records) delete tokens[tabId];
+  if (!(await persist())) {
+    for (const [tabId, record] of records) if (!tokens[tabId]) tokens[tabId] = record;
+    return { saved: false, revoked: [] };
+  }
+  return { saved: true, revoked: records.map(([tabId]) => tabId) };
 };
 
 export const revokeTabToken = async (tabId: string): Promise<boolean> => {

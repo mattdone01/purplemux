@@ -6,7 +6,11 @@ import {
   MSG_STDOUT,
   MSG_INPUT_ERROR,
   MSG_HEARTBEAT,
+  MSG_SELECTION_TEXT,
   encodeStdin,
+  encodeSelectionArm,
+  encodeSelectionCopy,
+  decodeSelectionText,
   encodeWebStdin,
   encodeResize,
   encodeHeartbeat,
@@ -22,6 +26,46 @@ const CLIENT_ID_PREFIX = 'pt-ws-cid-';
 export const RESTART_RETRY_DELAY_MS = 1_000;
 /** About as long as the server counts a restart as open (ADR-0028 §12). */
 export const MAX_RESTART_RETRIES = 120;
+/** The server waits up to 1.2 s for tmux to copy the drag; this covers that and the round trip. */
+export const SELECTION_REQUEST_TIMEOUT_MS = 2_500;
+
+/**
+ * Selection requests in flight on one socket, by request id. Each resolves once: with the
+ * server's text, or with '' on a timeout or when the socket goes away.
+ */
+export const createSelectionRequests = (timeoutMs = SELECTION_REQUEST_TIMEOUT_MS) => {
+  const pending = new Map<number, { resolve: (text: string) => void; timer: ReturnType<typeof setTimeout> }>();
+  let nextId = 1;
+
+  const settle = (requestId: number, text: string) => {
+    const entry = pending.get(requestId);
+    if (!entry) return;
+    pending.delete(requestId);
+    clearTimeout(entry.timer);
+    entry.resolve(text);
+  };
+
+  return {
+    /** A new request id and the promise its reply resolves. */
+    open: (): { requestId: number; text: Promise<string> } => {
+      const requestId = nextId;
+      nextId = nextId >= 0xffffffff ? 1 : nextId + 1;
+      const text = new Promise<string>((resolve) => {
+        const timer = setTimeout(() => settle(requestId, ''), timeoutMs);
+        pending.set(requestId, { resolve, timer });
+      });
+      return { requestId, text };
+    },
+    settle,
+    /** Every open request resolves with '' (the socket closed or was replaced). */
+    clear: () => {
+      for (const requestId of [...pending.keys()]) settle(requestId, '');
+    },
+    get size() {
+      return pending.size;
+    },
+  };
+};
 
 export type TTerminalCloseAction =
   | { kind: 'session-ended' }
@@ -85,6 +129,7 @@ const useTerminalWebSocket = ({
   const initialSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const callbacksRef = useRef({ onData, onConnected, onSessionEnded });
   const doConnectRef = useRef<(sessionName: string, connectId: number) => void>(() => {});
+  const [selectionRequests] = useState(() => createSelectionRequests());
 
   useEffect(() => {
     callbacksRef.current = { onData, onConnected, onSessionEnded };
@@ -104,6 +149,7 @@ const useTerminalWebSocket = ({
   const doConnect = useCallback(
     (sessionName: string, connectId: number) => {
       clearTimers();
+      selectionRequests.clear();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -150,12 +196,18 @@ const useTerminalWebSocket = ({
             break;
           case MSG_HEARTBEAT:
             break;
+          case MSG_SELECTION_TEXT: {
+            const reply = decodeSelectionText(payload);
+            if (reply) selectionRequests.settle(reply.requestId, reply.text);
+            break;
+          }
         }
       };
 
       ws.onclose = (event: CloseEvent) => {
         if (connectIdRef.current !== connectId) return;
         clearTimers();
+        selectionRequests.clear();
         wsRef.current = null;
 
         const action = terminalCloseAction(event.code, retryCountRef.current, restartRetryCountRef.current);
@@ -194,7 +246,7 @@ const useTerminalWebSocket = ({
         console.log('[terminal-ws] connection error');
       };
     },
-    [clearTimers],
+    [clearTimers, selectionRequests],
   );
 
   useEffect(() => {
@@ -248,6 +300,21 @@ const useTerminalWebSocket = ({
     }
   }, []);
 
+  /** A mouse-down in the pane: the server notes the selection buffers that exist now. */
+  const armSelection = useCallback(() => {
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(encodeSelectionArm());
+  }, []);
+
+  /** The drag ended: the text tmux copied, or '' when there is none or no socket. */
+  const requestSelection = useCallback((): Promise<string> => {
+    const ws = wsRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) return Promise.resolve('');
+    const { requestId, text } = selectionRequests.open();
+    ws.send(encodeSelectionCopy(requestId));
+    return text;
+  }, [selectionRequests]);
+
   const sendResize = useCallback((cols: number, rows: number) => {
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) {
@@ -259,6 +326,7 @@ const useTerminalWebSocket = ({
     return () => {
       connectIdRef.current++; // eslint-disable-line react-hooks/exhaustive-deps -- intentional mutation to invalidate pending callbacks
       clearTimers();
+      selectionRequests.clear();
       if (wsRef.current) {
         wsRef.current.close(1000);
         wsRef.current = null;
@@ -292,6 +360,8 @@ const useTerminalWebSocket = ({
     sendStdin,
     sendWebStdin,
     sendResize,
+    armSelection,
+    requestSelection,
   };
 };
 

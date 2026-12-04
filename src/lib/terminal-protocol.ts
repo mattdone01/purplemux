@@ -5,6 +5,12 @@ export const MSG_HEARTBEAT = 0x03;
 export const MSG_KILL_SESSION = 0x04;
 export const MSG_WEB_STDIN = 0x05;
 export const MSG_INPUT_ERROR = 0x06;
+/** Client → server, no payload: a mouse-down in the pane; note the selection buffers now. */
+export const MSG_SELECTION_ARM = 0x07;
+/** Client → server, a uint32 request id: the drag ended; send the new selection's text. */
+export const MSG_SELECTION_COPY = 0x08;
+/** Server → client: the request id, then the selection's UTF-8 text (empty: nothing to copy). */
+export const MSG_SELECTION_TEXT = 0x09;
 
 /**
  * The terminal socket's close code while the tab restarts (ADR-0028 §12): the
@@ -62,6 +68,32 @@ export const encodeHeartbeat = (): ArrayBuffer => {
 
 export const encodeKillSession = (): ArrayBuffer => {
   return new Uint8Array([MSG_KILL_SESSION]).buffer;
+};
+
+export const encodeSelectionArm = (): ArrayBuffer => new Uint8Array([MSG_SELECTION_ARM]).buffer;
+
+export const encodeSelectionCopy = (requestId: number): ArrayBuffer => {
+  const frame = new ArrayBuffer(5);
+  const view = new DataView(frame);
+  view.setUint8(0, MSG_SELECTION_COPY);
+  view.setUint32(1, requestId >>> 0);
+  return frame;
+};
+
+export const encodeSelectionText = (requestId: number, text: string): Uint8Array => {
+  const payload = encoder.encode(text);
+  const frame = new Uint8Array(5 + payload.length);
+  frame[0] = MSG_SELECTION_TEXT;
+  new DataView(frame.buffer).setUint32(1, requestId >>> 0);
+  frame.set(payload, 5);
+  return frame;
+};
+
+/** A MSG_SELECTION_TEXT payload (the bytes after the type), or null when it is too short. */
+export const decodeSelectionText = (payload: Uint8Array): { requestId: number; text: string } | null => {
+  if (payload.length < 4) return null;
+  const requestId = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0);
+  return { requestId, text: decoder.decode(payload.subarray(4)) };
 };
 
 export const decodeMessage = (

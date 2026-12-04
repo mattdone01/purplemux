@@ -53,7 +53,9 @@
       "auto": "Automático",
       "always": "Siempre",
       "never": "Nunca"
-    }
+    },
+    "programClipboard": "Solicitudes de portapapeles de programas",
+    "programClipboardDescription": "Un programa de un panel puede pedir copiar texto (OSC 52). Desactivado: se rechaza. Activado: ves todo el texto y lo copias con un botón. Solo en este navegador."
   },
   "editor": {
     "preset": "Editor",
@@ -150,7 +152,8 @@
     "keyCauseSetup": "configuración inicial",
     "keyCauseRotation": "clave rotada",
     "keyCauseStart": "clave nueva detectada al iniciar",
-    "keyCauseOther": "otro cambio"
+    "keyCauseOther": "otro cambio",
+    "eventWorkspaceTokenRotated": "Token del espacio de trabajo rotado"
   },
   "notification": {
     "enable": "Activar notificaciones",
