@@ -142,6 +142,7 @@ describe('the claude session detection (providers/claude/session-detection)', ()
   it('no pid files and no claude args: not running', async () => {
     await fs.mkdir(claudeDir(), { recursive: true });
     proc.children = [101];
+    proc.args.set(101, 'vim notes');
     expect((await detect()).status).toBe('not-running');
   });
 
