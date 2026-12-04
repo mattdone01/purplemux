@@ -24,6 +24,12 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
   listSessions: vi.fn(async () => []),
 }));
 vi.mock('@/lib/sync-server', () => ({ broadcastSync: vi.fn() }));
+// The orchestrator tab's live session is the run's binding, so a human review it names is current (the r1 probe's setup).
+vi.mock('@/lib/mission-control-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/mission-control-runtime')>()),
+  resolveMissionTargetIdentity: async (_workspaceId: string, tabId: string) => (tabId === 'tab-a'
+    ? { tabId: 'tab-a', providerId: 'claude', sessionId: 'session-1', runtimeGeneration: 'launch-1' } : null),
+}));
 vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/mission-control-store')>()),
   getMissionControlStore: () => holder.store,
@@ -90,7 +96,7 @@ describe('the S6c reads', () => {
     delete (globalThis as Record<string, unknown>).__ptSpendIndexer;
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-svc-s6c-'));
     await writeFixture(mockHome.value, [
-      { id: 'ws-a', name: 'Alpha', tabs: [{ id: 'tab-a', name: 'worker A' }] },
+      { id: 'ws-a', name: 'Alpha', tabs: [{ id: 'tab-a', name: 'worker A' }], orchestratorTabId: 'tab-a' },
       { id: 'ws-b', name: 'Beta', tabs: [{ id: 'tab-b', name: 'worker B' }] },
     ]);
     const { MissionControlStore: Store } = await import('@/lib/mission-control-store');
@@ -227,9 +233,9 @@ describe('the S6c reads', () => {
     const opened = (over: Record<string, unknown> = {}, payload: Record<string, unknown> = {}) => ({
       schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-item-a', producerAt: 9, eventId: 'evt-aws-sso-keeper-opened-aws-login-h-s-9',
       expectedRevision: 0, bindingGeneration: 1, type: 'attention.opened',
-      payload: { itemId: 'aws-login-h-s', kind: 'question', title: 'Sign in to the AWS session s?', context: 'An auth wait asks for it.',
-        storyIds: [], options: [{ id: 'done', label: 'Signed in' }, { id: 'skip', label: 'Not now' }], recommendation: null,
-        blockingScope: 'story', canContinue: true, class: 'bookkeeping', defaultOptionId: 'done', ...payload },
+      // The keeper's own question (aws_sso_keeper.py question_for), with its item id.
+      payload: { itemId: 'aws-login-h-s', kind: 'action', title: 'Sign in to the AWS session s', context: 'An auth wait asks for it.',
+        storyIds: [], options: [{ id: 'done', label: 'Done' }], recommendation: null, blockingScope: 'none', canContinue: true, ...payload },
       ...over,
     });
     const itemIds = (workspaceId: string): string[] => {
@@ -266,6 +272,94 @@ describe('the S6c reads', () => {
       expect(itemIds('ws-a')).not.toContain('aws-login-h-s');
     });
 
+    /** item-a as the owner answered it: state answered, its answer's delivery queued. */
+    const answerItemA = (): void => {
+      const db = new Database(dbFile);
+      try {
+        db.prepare("UPDATE attention_items SET state = 'answered' WHERE id = 'item-a'").run();
+        db.prepare(`INSERT INTO deliveries (id,answer_id,workspace_id,run_id,binding_json,state,attempts,next_attempt_at,last_error,submitted_at,acknowledged_at,updated_at)
+          VALUES ('dlv-a','ans-a','ws-a','run-item-a',NULL,'queued',0,NULL,NULL,NULL,NULL,5)`).run();
+      } finally {
+        db.close();
+      }
+    };
+    const itemAState = (): { item: string; delivery: string } => {
+      const db = new Database(dbFile, { readonly: true });
+      try {
+        const item = (db.prepare("SELECT state FROM attention_items WHERE id = 'item-a'").get() as { state: string }).state;
+        const delivery = (db.prepare("SELECT state FROM deliveries WHERE id = 'dlv-a'").get() as { state: string }).state;
+        return { item, delivery };
+      } finally {
+        db.close();
+      }
+    };
+
+    it('refuses every payload key the keeper does not send, by name: an answered item stays answered, its delivery queued', async () => {
+      answerItemA();
+      const token = keeper();
+      const ownerItem = { kind: 'decision', class: 'scope', options: ['a', 'b'] };
+      // A follow-up as the store accepts one (a human review to the configured orchestrator): without this check it
+      // resolves item-a and acknowledges the owner's answer (the r1 probe).
+      const humanReview = { humanNeed: 'approval', humanReason: 'Owner call.', handling: 'Checked.', reviewerTabId: binding.tabId };
+      const cases: Array<[Record<string, unknown>, string]> = [
+        [{ followsUp: 'item-a', humanReview }, 'payload keys followsUp are not keys the sign-in keeper sends with attention.opened'],
+        [{ ownerItem }, 'payload keys ownerItem are not keys the sign-in keeper sends with attention.opened'],
+        [{ note: 'x' }, 'payload keys note are not keys the sign-in keeper sends with attention.opened'],
+      ];
+      for (const [extra, reason] of cases) {
+        const got = await post(token, 'ws-a', [opened({}, extra)]);
+        expect(got.status).toBe(403);
+        expect(String(got.body.error)).toContain(reason);
+        expect(itemAState()).toEqual({ item: 'answered', delivery: 'queued' });
+      }
+      const updated = opened({ type: 'attention.updated', eventId: 'evt-aws-sso-keeper-updated-aws-login-h-s-9' }, { followsUp: 'item-a' });
+      expect(String((await post(token, 'ws-a', [updated])).body.error)).toContain('payload keys followsUp');
+      const cancel = opened({ type: 'attention.cancelled', eventId: 'evt-aws-sso-keeper-cancelled-aws-login-h-s-9' });
+      expect(String((await post(token, 'ws-a', [cancel])).body.error))
+        .toContain('payload keys kind, title, context, storyIds, options, recommendation, blockingScope, canContinue are not keys');
+      expect(itemAState()).toEqual({ item: 'answered', delivery: 'queued' });
+      expect(itemIds('ws-a')).not.toContain('aws-login-h-s');
+    });
+
+    it('writes nothing of a batch with one misfit, and refuses a batch over 25 events', async () => {
+      const token = keeper();
+      const good = opened();
+      const bad = opened({ eventId: 'evt-aws-sso-keeper-opened-aws-check-h-9' }, { itemId: 'aws-check-h', followsUp: 'item-a' });
+      const mixed = await post(token, 'ws-a', [good, bad]);
+      expect(mixed.status).toBe(403);
+      expect(String(mixed.body.error)).toContain('event 1: payload keys followsUp');
+      expect(itemIds('ws-a')).not.toContain('aws-login-h-s');
+      const many = Array.from({ length: 26 }, (_, n) => opened({ eventId: `evt-aws-sso-keeper-opened-aws-login-h-${n}` }, { itemId: `aws-login-h-${n}` }));
+      expect(String((await post(token, 'ws-a', many)).body.error)).toContain('a batch holds at most 25 events; measured 26');
+      expect(itemIds('ws-a').filter((id) => id.startsWith('aws-'))).toEqual([]);
+    });
+
+    it('passes the keeper\'s update, its human review included, to the store, and applies its cancel', async () => {
+      const token = keeper();
+      expect((await post(token, 'ws-a', [opened()])).status).toBe(200);
+      const revision = () => {
+        const db = new Database(dbFile, { readonly: true });
+        try {
+          return db.prepare("SELECT revision, state FROM attention_items WHERE id = 'aws-login-h-s'").get() as { revision: number; state: string };
+        } finally {
+          db.close();
+        }
+      };
+      const humanReview = { humanNeed: 'approval', humanReason: 'Only the owner can sign in.', handling: 'Checked.', reviewerTabId: binding.tabId };
+      const update = (n: number, extra: Record<string, unknown>) => opened(
+        { type: 'attention.updated', eventId: `evt-aws-sso-keeper-updated-aws-login-h-s-${n}`, expectedRevision: revision().revision },
+        { title: 'Sign in to the AWS session s, again', ...extra });
+      // humanReview is a key the keeper sends: the batch check passes it, and the store judges it as any producer's.
+      expect((await post(token, 'ws-a', [update(10, { humanReview })])).status).toBe(200);
+      expect((await post(token, 'ws-a', [update(11, {})])).status).toBe(200);
+      const cancel = {
+        schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-item-a', producerAt: 12, eventId: 'evt-aws-sso-keeper-cancelled-aws-login-h-s-12',
+        expectedRevision: revision().revision, bindingGeneration: 1, type: 'attention.cancelled', payload: { itemId: 'aws-login-h-s', reason: 'Signed in.' },
+      };
+      expect((await post(token, 'ws-a', [cancel])).status).toBe(200);
+      expect(revision().state).toBe('cancelled');
+    });
+
     it('is a bound route: an unbound issue is refused, and a token without the route is refused at the catalogue', async () => {
       expect(() => issue({ name: 'sso-loose', routes: ['sign-in-events'], createdBy: 'admin' })).toThrow('sign-in-events needs --workspaces');
       const reader = issue({ name: 'snap-only', routes: ['mission-snapshot'], createdBy: 'admin' }).token;
@@ -294,13 +388,15 @@ describe('the S6c reads', () => {
       expect((await get(tabToken, 'Status')).status).toBe(403);
     });
 
-    it('answers 404 with no file and 503 for a file that does not read: never an empty answer', async () => {
+    it('answers 404 with no file, and 503 for a file that does not read or an entry with no text: never an empty answer', async () => {
       const { token } = issue({ name: 'status-push', routes: ['quick-prompt'], createdBy: 'admin' });
       expect(await get(token, 'Status')).toMatchObject({ status: 404, body: { code: 'not-found' } });
       await fs.writeFile(file(), '{not json');
       expect(await get(token, 'Status')).toMatchObject({ status: 503, body: { code: 'quick-prompts-unavailable' } });
       await fs.writeFile(file(), JSON.stringify([{ id: 'c1', name: 'Status', prompt: 'x', enabled: true }]));
       expect(await get(token, 'Status')).toMatchObject({ status: 503, body: { code: 'quick-prompts-unavailable' } });
+      await fs.writeFile(file(), JSON.stringify({ custom: [{ id: 'c1', name: 'Status', prompt: 7, enabled: true }] }));
+      expect(await get(token, 'Status')).toMatchObject({ status: 503, body: { code: 'quick-prompts-unavailable', error: 'the quick prompt "Status" holds no text' } });
       expect((await get(token, '')).status).toBe(400);
     });
   });
@@ -312,7 +408,7 @@ describe('the S6c reads', () => {
 
     it('serves a bound token its workspace\'s spend buckets of one day, and refuses another workspace', async () => {
       await fs.mkdir(path.dirname(indexFile()), { recursive: true });
-      await fs.writeFile(indexFile(), JSON.stringify({ version: 1, indexedThrough: null, files: {
+      await fs.writeFile(indexFile(), JSON.stringify({ version: 1, indexedThrough: 1_764_800_000_000, files: {
         '/p/ws-a.jsonl': entry('ws-a', [bucket('2026-12-04', 's1'), bucket('2026-12-03', 's1')]),
         '/p/ws-b.jsonl': entry('ws-b', [bucket('2026-12-04', 's2')]),
       } }));
@@ -331,6 +427,20 @@ describe('the S6c reads', () => {
       const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index'], createdBy: 'admin', workspaces: ['ws-a'] });
       const { default: route } = await import('@/pages/api/cli/workspaces/[workspaceId]/spend-index');
       expect(await call(route, '/api/cli/workspaces/ws-a/spend-index', token, { workspaceId: 'ws-a' }))
+        .toMatchObject({ status: 503, body: { code: 'spend-index-unavailable' } });
+    });
+
+    it('answers 503 while the index holds no completed pass: no saved index, or one saved mid-pass', async () => {
+      const { token } = issue({ name: 'v2-flow-board', routes: ['spend-index'], createdBy: 'admin', workspaces: ['ws-a'] });
+      const { default: route } = await import('@/pages/api/cli/workspaces/[workspaceId]/spend-index');
+      expect(await call(route, '/api/cli/workspaces/ws-a/spend-index', token, { workspaceId: 'ws-a' })).toMatchObject({ status: 503,
+        body: { code: 'spend-index-unavailable', state: 'indexing', error: 'the spend index is indexing, with no completed pass' } });
+      delete (globalThis as Record<string, unknown>).__ptSpendIndexer;
+      vi.resetModules();
+      await fs.mkdir(path.dirname(indexFile()), { recursive: true });
+      await fs.writeFile(indexFile(), JSON.stringify({ version: 1, indexedThrough: null, files: { '/p/ws-a.jsonl': entry('ws-a', [bucket('2026-12-04', 's1')]) } }));
+      const { default: again } = await import('@/pages/api/cli/workspaces/[workspaceId]/spend-index');
+      expect(await call(again, '/api/cli/workspaces/ws-a/spend-index', token, { workspaceId: 'ws-a' }))
         .toMatchObject({ status: 503, body: { code: 'spend-index-unavailable' } });
     });
 

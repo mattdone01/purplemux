@@ -1749,13 +1749,15 @@ GET /api/cli/mission-control/human-review-count?since=<epoch ms>[&workspaceId=WS
 GET /api/cli/workspaces/<ws>/spend-index[?day=YYYY-MM-DD]   (CLI: spend index -w WS [--day D])
   { "workspaceId", "day", "state", "indexedThrough", "files": { "<transcript path>": { "sidechain", "buckets":
   [{ "day", "sessionId", "model", "input", "output", "cacheRead", "cacheCreation" }] } } }. 503
-  spend-index-unavailable while the index is not loaded: absent, never empty.
+  spend-index-unavailable (with "state") while the index is not loaded, failed or holds no completed pass:
+  absent, never empty.
 GET /api/cli/workspaces/<ws>/session-bindings   (CLI: spend bindings -w WS)
   { "workspaceId", "bindings": { "<provider>:<sessionId>": { "workspaceId", "tabId", "tabName"?, "firstSeenAt",
   "lastSeenAt" } } }. 503 session-bindings-unavailable when the file does not read.
 GET /api/cli/quick-prompts?name=NAME   (CLI: quick-prompt get NAME [--json])
   { "name", "prompt", "enabled" }: one saved quick prompt. The admin token or a service token; a tab is 403.
-  404 not-found for a name no saved prompt has; 503 quick-prompts-unavailable when the file does not read.
+  404 not-found for a name no saved prompt has; 503 quick-prompts-unavailable when the file does not read or
+  the entry holds no text.
 
 A timer passes its token with \`--token-file FILE\` (anywhere on the line). The flag is the CLI's own,
 except for ledger commands, whose --token-file is the ledger producer token. The file must be owner only

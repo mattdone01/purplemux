@@ -656,11 +656,12 @@ export interface IWorkspaceSpendFile {
 /**
  * The Claude transcripts of one workspace with their buckets (of `day` only, when given), keyed by transcript path, as
  * the index holds them in memory (token scoping, S6c: the read a flow board makes in place of the index file). Null
- * while the index is not loaded or failed: an unknown reading is absent, never empty.
+ * while the index is not loaded, failed, or holds no completed pass (`indexedThrough` null: no saved index, a damaged
+ * one moved aside, or a first pass still running): an unknown reading is absent, never empty.
  */
 export const spendIndexFilesOf = (workspaceId: string, day: string | null): Record<string, IWorkspaceSpendFile> | null => {
   const index = state.index;
-  if (!index || state.fatal) return null;
+  if (!index || state.fatal || index.indexedThrough === null) return null;
   const files: Record<string, IWorkspaceSpendFile> = {};
   for (const [file, entry] of Object.entries(index.files)) {
     if (entry.kind !== 'claude' || entry.workspaceId !== workspaceId) continue;

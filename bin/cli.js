@@ -1045,6 +1045,7 @@ const cmdQuickPrompt = async (argv) => {
   const json = rest.includes('--json');
   const positional = rest.filter((arg) => arg !== '--json');
   if (sub !== 'get' || positional.length !== 1 || positional[0].startsWith('-')) die('usage: quick-prompt get NAME [--json]');
+  requireEnv();
   const { body } = await api('GET', `/api/cli/quick-prompts?name=${encodeURIComponent(positional[0])}`);
   if (json) out(body);
   else if (body.enabled && typeof body.prompt === 'string') process.stdout.write(`${body.prompt}\n`);

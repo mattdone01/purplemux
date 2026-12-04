@@ -8,7 +8,8 @@ const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 /**
  * GET `[?day=YYYY-MM-DD]` — this workspace's Claude transcripts in the spend index, with their buckets (of that UTC day
  * only, when given), keyed by transcript path (token scoping, S6c: in place of a read of the index file). Read scope on
- * the workspace; a service token only on a workspace named at issue. 503 `spend-index-unavailable` while the index is not loaded: absent, never an empty reading.
+ * the workspace; a service token only on a workspace named at issue. 503 `spend-index-unavailable` while the index is not
+ * loaded, failed or holds no completed pass: absent, never an empty reading.
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -25,7 +26,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const files = spendIndexFilesOf(workspaceId, day);
   const status = spendIndexStatus();
   if (files === null) {
-    return res.status(503).json({ error: `the spend index is ${status.state}${status.error ? `: ${status.error}` : ''}`, code: 'spend-index-unavailable' });
+    const why = status.state === 'unavailable' ? `unavailable: ${status.error}` : `${status.state}, with no completed pass${status.error ? ` (${status.error})` : ''}`;
+    return res.status(503).json({ error: `the spend index is ${why}`, code: 'spend-index-unavailable', state: status.state });
   }
   return res.status(200).json({ workspaceId, day, state: status.state, indexedThrough: status.indexedThrough, files });
 };

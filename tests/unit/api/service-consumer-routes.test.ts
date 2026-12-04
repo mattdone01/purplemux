@@ -43,7 +43,16 @@ vi.mock('@/lib/mission-control-runtime', async (importOriginal) => ({
 }));
 vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/mission-control-store')>(),
-  getMissionControlStore: () => ({ thread: { attachmentsOfAnswers: () => new Map() }, humanInboxPolicy: () => 'normal' }),
+  getMissionControlStore: () => ({
+    thread: { attachmentsOfAnswers: () => new Map() },
+    humanInboxPolicy: () => 'normal',
+    // S6c: one answer of ws-b, and a count, for the auth matrix below.
+    answerRecord: (answerId: string) => (answerId === 'ans-b' ? {
+      answerId, workspaceId: 'ws-b', actor: 'user', request: { source: 'web', optionIds: ['yes'], appliedRevision: 2 }, itemId: 'item-b',
+      itemAnswerId: answerId, question: { title: 'Go?', context: 'c' }, autoAnswers: 0, changeRevisions: [],
+    } : null),
+    humanReviewCount: () => 3,
+  }),
 }));
 
 interface IAnswer { status: number; body: Record<string, unknown>; headers: Record<string, unknown> }
@@ -192,8 +201,26 @@ describe('the auth matrix of the service consumer routes', () => {
     method: 'GET' | 'POST';
     query: Record<string, string>;
     body?: unknown;
+    /** The route the `svc-in` token is issued for, when the row's name is not the route (S6c: a second row of one route). */
+    grant?: string;
+    /** Files the route reads, written before the row runs. */
+    setup?: (home: string) => Promise<void>;
     expected: Record<TCaller, number>;
   }
+
+  // S6c's flow board reads need their files: an index with a completed pass, and the session bindings.
+  const spendFiles = async (home: string): Promise<void> => {
+    const entry = (workspaceId: string) => ({ kind: 'claude', workspaceId, sidechain: false, size: 1, mtimeMs: 1, ino: 1, offset: 1, recentIds: [],
+      buckets: [{ day: '2026-12-04', model: 'm', sessionId: 's', input: 1, output: 1, cacheRead: 0, cacheCreation: 0, cacheCreation5m: 0, cacheCreation1h: 0 }] });
+    await fs.mkdir(path.join(home, '.purplemux', 'stats'), { recursive: true });
+    await fs.writeFile(path.join(home, '.purplemux', 'stats', 'spend-index.json'), JSON.stringify({ version: 1, indexedThrough: 1,
+      files: { '/p/a.jsonl': entry('ws-a'), '/p/b.jsonl': entry('ws-b') } }));
+  };
+  const bindingFiles = async (home: string): Promise<void> => {
+    const seen = { firstSeenAt: 1, lastSeenAt: Date.now() };
+    await fs.writeFile(path.join(home, '.purplemux', 'session-tabs.json'), JSON.stringify({ version: 1, bindings: {
+      'claude:s1': { workspaceId: 'ws-a', tabId: 'tab-a', ...seen }, 'claude:s2': { workspaceId: 'ws-b', tabId: 'tab-b', ...seen } } }));
+  };
 
   const ROWS: IRow[] = [
     { route: 'pool', load: () => import('@/pages/api/cli/pool/index'), url: '/api/cli/pool', method: 'GET', query: {},
@@ -209,12 +236,35 @@ describe('the auth matrix of the service consumer routes', () => {
     { route: 'standup-report', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/standup'), url: '/api/cli/workspaces/ws-b/standup',
       method: 'POST', query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'h' },
       expected: { admin: 403, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    // S6c. The bound routes' svc-in token reaches ws-b only, so the ws-a rows show it refused on another workspace.
+    { route: 'answer-record', load: () => import('@/pages/api/cli/mission-control/answers/[answerId]/record'),
+      url: '/api/cli/mission-control/answers/ans-b/record', method: 'GET', query: { answerId: 'ans-b' },
+      expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 401, none: 401 } },
+    { route: 'human-review-count', load: () => import('@/pages/api/cli/mission-control/human-review-count'),
+      url: '/api/cli/mission-control/human-review-count', method: 'GET', query: { since: '0' },
+      expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 401, none: 401 } },
+    { route: 'human-review-count (ws-a)', grant: 'human-review-count', load: () => import('@/pages/api/cli/mission-control/human-review-count'),
+      url: '/api/cli/mission-control/human-review-count', method: 'GET', query: { since: '0', workspaceId: 'ws-a' },
+      expected: { admin: 200, ws: 200, tab: 200, 'svc-in': 200, 'svc-out': 401, none: 401 } },
+    { route: 'spend-index', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/spend-index'), url: '/api/cli/workspaces/ws-b/spend-index',
+      method: 'GET', query: { workspaceId: 'ws-b' }, setup: spendFiles,
+      expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'spend-index (ws-a)', grant: 'spend-index', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/spend-index'),
+      url: '/api/cli/workspaces/ws-a/spend-index', method: 'GET', query: { workspaceId: 'ws-a' }, setup: spendFiles,
+      expected: { admin: 200, ws: 200, tab: 200, 'svc-in': 403, 'svc-out': 403, none: 403 } },
+    { route: 'session-bindings', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/session-bindings'),
+      url: '/api/cli/workspaces/ws-b/session-bindings', method: 'GET', query: { workspaceId: 'ws-b' }, setup: bindingFiles,
+      expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'session-bindings (ws-a)', grant: 'session-bindings', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/session-bindings'),
+      url: '/api/cli/workspaces/ws-a/session-bindings', method: 'GET', query: { workspaceId: 'ws-a' }, setup: bindingFiles,
+      expected: { admin: 200, ws: 200, tab: 200, 'svc-in': 403, 'svc-out': 403, none: 403 } },
   ];
 
   beforeEach(async () => {
     vi.resetModules();
     resetRouteGlobals();
     delete (globalThis as Record<string, unknown>).__ptServiceTokens;
+    delete (globalThis as Record<string, unknown>).__ptSpendIndexer;
     reported.standups = [];
     eventScopes.scopes = [];
     delete (globalThis as Record<string, unknown>).__ptWorkerEventsService;
@@ -240,10 +290,12 @@ describe('the auth matrix of the service consumer routes', () => {
   });
 
   it.each(ROWS.map((row) => [row.route, row] as const))('%s answers each caller as the table says', async (_name, row) => {
-    const { issueServiceToken } = await import('@/lib/service-token');
-    const workspaces = row.route === 'standup-report' ? ['ws-b'] : undefined;
-    tokens['svc-in'] = issueServiceToken({ name: 'svc-in', routes: [row.route], workspaces, createdBy: 'admin' }).token;
-    const other = row.route === 'tabs' ? 'workspaces' : 'tabs';
+    const { issueServiceToken, WORKSPACE_BOUND_ROUTES } = await import('@/lib/service-token');
+    const grant = row.grant ?? row.route;
+    const workspaces = (WORKSPACE_BOUND_ROUTES as ReadonlySet<string>).has(grant) ? ['ws-b'] : undefined;
+    tokens['svc-in'] = issueServiceToken({ name: 'svc-in', routes: [grant], workspaces, createdBy: 'admin' }).token;
+    await row.setup?.(mockHome.value);
+    const other = grant === 'tabs' ? 'workspaces' : 'tabs';
     tokens['svc-out'] = issueServiceToken({ name: 'svc-out', routes: [other], createdBy: 'admin' }).token;
     const { default: handler } = await row.load();
     const measured: Record<string, number> = {};

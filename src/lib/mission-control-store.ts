@@ -1026,7 +1026,6 @@ export interface IMissionSnapshotOptions {
 /** Why a bulk closer leaves an open role grant alone (R7 r2 L1). */
 export const ROLE_GRANT_OPEN_SKIP = 'role grant with an open record: only its own settle or 24 h expiry closes it';
 
-/** The session behind a human answer, as the answers route passes it. */
 /** `MissionControlStore.answerRecord`: what a release check reads of one answer, and nothing more. */
 export interface IMissionAnswerRecord {
   answerId: string;
@@ -1040,6 +1039,7 @@ export interface IMissionAnswerRecord {
   changeRevisions: number[];
 }
 
+/** The session behind a human answer, as the answers route passes it. */
 export interface IMissionAnswerAuth {
   /** The session's non-secret id from auth.sqlite; the jti itself never leaves that file. */
   sessionId: string | null;

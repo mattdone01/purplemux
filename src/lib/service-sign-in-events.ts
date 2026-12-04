@@ -7,12 +7,29 @@
  * The shape is the keeper's own (`aws_sso_keeper.py` MissionControl): each event id starts `evt-aws-sso-keeper-`,
  * its type opens, updates or cancels an item, and the item is one of the keeper's sign-in items (`aws-login-`,
  * `aws-sso-end-`, `aws-sso-unknown-`, `aws-network-`, `aws-check-`, `aws-config-`).
+ *
+ * The payload holds only the keys the keeper sends (`question_for`, `submit_question` and `cancel`): the item id, the
+ * question fields and the human review; a cancel holds the item id and the reason. Any other key is refused by name,
+ * so a field that reaches another item (`followsUp`, which resolves its target and acknowledges the target's answer)
+ * or classes the item for the owner (`ownerItem`) never rides this write, whatever mode the owner gate is in.
  */
 
 export const SIGN_IN_EVENT_TYPES: ReadonlySet<string> = new Set(['attention.opened', 'attention.updated', 'attention.cancelled']);
 export const SIGN_IN_EVENT_ID_PREFIX = 'evt-aws-sso-keeper-';
 export const SIGN_IN_ITEM_RE = /^aws-(login|sso-end|sso-unknown|network|check|config)-[A-Za-z0-9._:-]{1,120}$/;
 export const SIGN_IN_BATCH_MAX = 25;
+
+const QUESTION_KEYS = [
+  'itemId', 'humanReview', 'formatVersion', 'kind', 'title', 'decision', 'answerType', 'context', 'storyIds', 'options',
+  'recommendation', 'blockingScope', 'canContinue', 'class',
+] as const;
+
+/** The payload keys the keeper sends, per event type. */
+export const SIGN_IN_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  'attention.opened': new Set(QUESTION_KEYS),
+  'attention.updated': new Set(QUESTION_KEYS),
+  'attention.cancelled': new Set(['itemId', 'reason']),
+};
 
 export interface ISignInBatchVerdict {
   ok: boolean;
@@ -43,6 +60,11 @@ export const checkSignInBatch = (raw: unknown, workspaceId: string): ISignInBatc
     const payload = e.payload && typeof e.payload === 'object' && !Array.isArray(e.payload) ? e.payload as Record<string, unknown> : null;
     const itemId = typeof payload?.itemId === 'string' ? payload.itemId : '';
     if (!SIGN_IN_ITEM_RE.test(itemId)) return refuse(`event ${i}: itemId ${JSON.stringify(payload?.itemId ?? null)} is not a sign-in item`);
+    const allowed = SIGN_IN_PAYLOAD_KEYS[type];
+    const extra = Object.keys(payload ?? {}).filter((key) => !allowed.has(key));
+    if (extra.length > 0) {
+      return refuse(`event ${i}: payload keys ${extra.join(', ')} are not keys the sign-in keeper sends with ${type} (allowed: ${[...allowed].join(', ')})`);
+    }
     summary.push(`${type} ${itemId}`);
   }
   return { ok: true, reason: '', summary };
