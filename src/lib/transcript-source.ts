@@ -2,10 +2,11 @@ import { StringDecoder } from 'string_decoder';
 import {
   AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentFilePin, type IAgentFiles, type IAgentReadRule, type IAgentTail,
 } from '@/lib/agent-side/types';
+import { samePin } from '@/lib/agent-side/tail-grammar';
 import { isPathConfinementError, PathConfinementError } from '@/lib/confine';
 
 // One transcript, read through the agent side's `tail` (S5b2-2a; the consult ruling on the ticket). Every read is one
-// or more bounded tails, each judged on its own opened descriptor and checked against the source's pin (dev and ino)
+// or more bounded tails, each judged on its own opened descriptor and checked against the source's pin (dev, ino, birth)
 // before a byte is read. The pin is the caller's (a client's watch: the file checked at subscribe), or else the first
 // tail's. No reader of a transcript opens the file itself.
 
@@ -57,8 +58,6 @@ export interface ITranscriptSource {
   next(from: number): Promise<TTranscriptNext>;
 }
 
-/** Whether two pins name one file. */
-export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean => a.dev === b.dev && a.ino === b.ino;
 
 interface IMark {
   at: number;
@@ -95,7 +94,7 @@ class TranscriptSource implements ITranscriptSource {
   }
 
   adopt(pin: IAgentFilePin): boolean {
-    this.currentPin ??= { dev: pin.dev, ino: pin.ino };
+    this.currentPin ??= { dev: pin.dev, ino: pin.ino, birth: pin.birth };
     return samePin(this.currentPin, pin);
   }
 

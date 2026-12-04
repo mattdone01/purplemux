@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_HOME_CWD } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { encodeFrame, KILL_GRACE_MS, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
+import { encodeFrame, KILL_GRACE_MS, MAX_IN_FLIGHT, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
@@ -378,7 +378,7 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     expect(logs.find(([e]) => e === 'runner-dropped')?.[1]).toMatchObject({ reason: 'no hello' });
     logs = [];
     const quiet = net.createConnection(path).resume();
-    quiet.write(encodeFrame({ t: 'hello', v: 1 }));
+    quiet.write(encodeFrame({ t: 'hello', v: PROTOCOL_VERSION }));
     await new Promise((resolve) => quiet.once('close', resolve));
     expect(logs.find(([e]) => e === 'runner-dropped')?.[1]).toMatchObject({ reason: 'silent' });
   });
@@ -386,7 +386,7 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
   it('a silent runner is dropped within a second of its limit, not at the next heartbeat (review r1 F7)', async () => {
     const { path } = await serve({ heartbeatMs: 5_000, deadAfterMs: 100 });
     const quiet = net.createConnection(path).resume();
-    quiet.write(encodeFrame({ t: 'hello', v: 1 }));
+    quiet.write(encodeFrame({ t: 'hello', v: PROTOCOL_VERSION }));
     const started = Date.now();
     await new Promise((resolve) => quiet.once('close', resolve));
     expect(Date.now() - started).toBeLessThan(1_500);

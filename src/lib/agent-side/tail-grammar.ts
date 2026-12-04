@@ -1,5 +1,5 @@
 import { fileRefusal, isAgentPath, MAX_RULE_PATHS } from '@/lib/agent-side/file-grammar';
-import { AGENT_TAIL_MAX_BYTES, type IAgentTailRequest } from '@/lib/agent-side/types';
+import { AGENT_TAIL_MAX_BYTES, type IAgentFilePin, type IAgentTailRequest } from '@/lib/agent-side/types';
 
 // The one grammar of an agent tail (S5c-4): the local side, the server's check before it sends a tail to the runner,
 // and the runner's check of the frame all use it, so a tail refused in one mode is refused in the other, with the same
@@ -46,9 +46,15 @@ export const readRuleError = (rule: unknown): string | null => {
 
 /** Why a pin breaks the grammar, or null. */
 const pinError = (pin: unknown): string | null => {
-  if (!isPlainObject(pin) || keysError(pin, ['dev', 'ino'], []) !== null) return 'bad expect';
-  return isPinNumber(pin.dev) && isPinNumber(pin.ino) ? null : 'bad expect';
+  if (!isPlainObject(pin) || keysError(pin, ['dev', 'ino', 'birth'], []) !== null) return 'bad expect';
+  return isPinNumber(pin.dev) && isPinNumber(pin.ino) && isPinNumber(pin.birth) ? null : 'bad expect';
 };
+
+/**
+ * Whether two pins name one file: the same dev, ino and birth time. Where the file system keeps no birth time both are
+ * '0', so the check is dev and ino only there.
+ */
+export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean => a.dev === b.dev && a.ino === b.ino && a.birth === b.birth;
 
 const isOffset = (value: unknown): boolean => value === 'end' || (Number.isSafeInteger(value) && (value as number) >= 0);
 const isMaxBytes = (value: unknown): boolean =>

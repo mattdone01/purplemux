@@ -7,7 +7,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
-  checkServerMessage, encodeFrame, FILE_ERROR_CODES, FrameReader, isWireErrorCode, MAX_CHUNK_BYTES, MAX_TAILS, ProtocolError,
+  AGENT_TAIL_BUDGET_FULL, checkServerMessage, encodeFrame, FILE_ERROR_CODES, FrameReader, isWireErrorCode, MAX_CHUNK_BYTES,
+  MAX_PROCESS_TAILS, MAX_TAILS, ProtocolError, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
@@ -19,6 +20,7 @@ import {
 } from '@/lib/agent-side/types';
 import { isPathConfinementError, PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { transcriptSourceWith } from '@/lib/transcript-source';
+import { withBigintStat } from '../lib/bigint-stat-stub';
 
 // S5c-4: the agent tail over the runner protocol (S5b2-2a's `files.tail`, with #153's watch op as the pattern). The
 // server sends one `tail` request; the runner reads on its own side and answers the bytes as `out` frames, then the
@@ -53,9 +55,11 @@ const BAD_REQUESTS: Array<[string, string, IAgentTailRequest, 'TypeError' | 'Ran
   ['a relative home', FILE, { ...REQUEST, rule: { ...RULE, home: 'agent' } }, 'EINVAL'],
   ['a denied list with a relative path', FILE, { ...REQUEST, rule: { ...RULE, denied: ['x'] } }, 'EINVAL'],
   ['an allowed list that is no list', FILE, { ...REQUEST, rule: { ...RULE, allowed: '/x' as unknown as string[] } }, 'EINVAL'],
-  ['a pin with a leading zero', FILE, { ...REQUEST, expect: { dev: '01', ino: '2' } }, 'EINVAL'],
-  ['a pin past 64 bits', FILE, { ...REQUEST, expect: { dev: '18446744073709551616', ino: '2' } }, 'EINVAL'],
-  ['a pin with an extra key', FILE, { ...REQUEST, expect: { dev: '1', ino: '2', size: '3' } as unknown as IAgentTailRequest['expect'] }, 'EINVAL'],
+  ['a pin with a leading zero', FILE, { ...REQUEST, expect: { dev: '01', ino: '2', birth: '0' } }, 'EINVAL'],
+  ['a pin past 64 bits', FILE, { ...REQUEST, expect: { dev: '18446744073709551616', ino: '2', birth: '0' } }, 'EINVAL'],
+  ['a pin with no birth time', FILE, { ...REQUEST, expect: { dev: '1', ino: '2' } as unknown as IAgentTailRequest['expect'] }, 'EINVAL'],
+  ['a pin with a negative birth time', FILE, { ...REQUEST, expect: { dev: '1', ino: '2', birth: '-1' } }, 'EINVAL'],
+  ['a pin with an extra key', FILE, { ...REQUEST, expect: { dev: '1', ino: '2', birth: '0', size: '3' } as unknown as IAgentTailRequest['expect'] }, 'EINVAL'],
 ];
 
 const errorClass = async (call: () => Promise<unknown>): Promise<string> => {
@@ -87,7 +91,7 @@ describe('the tail grammar: one for the local side, the server and the runner', 
     const requests: Array<[string, IAgentTailRequest]> = [
       [FILE, REQUEST],
       [FILE, { offset: 'end', maxBytes: AGENT_TAIL_MAX_BYTES, rule: { ...RULE, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: [] } }],
-      [FILE, { offset: 9_000_000_000, maxBytes: 0, rule: RULE, expect: { dev: '2049', ino: '18446744073709551615' } }],
+      [FILE, { offset: 9_000_000_000, maxBytes: 0, rule: RULE, expect: { dev: '2049', ino: '18446744073709551615', birth: '1796397180088473554' } }],
     ];
     for (const [file, request] of requests) {
       const wire = tailRequestOf(file, request);
@@ -98,15 +102,15 @@ describe('the tail grammar: one for the local side, the server and the runner', 
   it('the request carries every field of the rule and the pin, and nothing else', () => {
     const rule: IAgentReadRule = { root: RULE.root, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: ['/srv/x'] };
     const extra = { ...rule, follow: true } as unknown as IAgentReadRule;
-    expect(tailRequestOf(FILE, { offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2' } })).toEqual({
-      op: 'tail', path: FILE, offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2' },
+    expect(tailRequestOf(FILE, { offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2', birth: '3' } })).toEqual({
+      op: 'tail', path: FILE, offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2', birth: '3' },
     });
     expect(() => tailRequestOf(FILE, { ...REQUEST, rule: extra })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
   });
 
   it('an answer is checked against its request alone, whatever frames carried it', () => {
     const request = wire({ maxBytes: 2 });
-    const facts3 = { offset: 0, end: 3, size: 10, mtimeMs: 1, dev: '1', ino: '2' };
+    const facts3 = { offset: 0, end: 3, size: 10, mtimeMs: 1, dev: '1', ino: '2', birth: '0' };
     // more bytes than maxBytes, though the file holds them
     expect(() => tailResultOf(request, { hasValue: true, value: facts3, bytes: Buffer.from('abc') }))
       .toThrow(new ProtocolError('a tail answer of 3 bytes, past its bound'));
@@ -124,7 +128,8 @@ describe('the tail grammar: one for the local side, the server and the runner', 
     ['maxBytes past the bound', { maxBytes: AGENT_TAIL_MAX_BYTES + 1 }, 'bad maxBytes'],
     ['a path with NUL', { path: '/a\0b' }, 'bad path'],
     ['a rule root that is relative', { rule: { root: 'x' } }, 'bad rule root'],
-    ['a bad pin', { expect: { dev: 'x', ino: '1' } }, 'bad expect'],
+    ['a bad pin', { expect: { dev: 'x', ino: '1', birth: '0' } }, 'bad expect'],
+    ['a pin with no birth time', { expect: { dev: '1', ino: '1' } }, 'bad expect'],
   ])('the runner drops a tail frame with %s', (_name, change, reason) => {
     const frame: Record<string, unknown> = { t: 'req', id: 1, op: 'tail', path: FILE, offset: 0, maxBytes: 1, rule: RULE, ...change };
     for (const [key, value] of Object.entries(change)) if (value === undefined) delete frame[key];
@@ -134,8 +139,11 @@ describe('the tail grammar: one for the local side, the server and the runner', 
   });
 
   it('the refusal codes of a tail cross the wire', () => {
-    for (const code of [AGENT_FILE_REPLACED, PATH_CONFINEMENT_CODE, 'ENOENT', 'ELOOP']) expect(isWireErrorCode(code), code).toBe(true);
+    for (const code of [AGENT_FILE_REPLACED, PATH_CONFINEMENT_CODE, 'ENOENT', 'ELOOP', 'EOVERFLOW', AGENT_TAIL_BUDGET_FULL]) {
+      expect(isWireErrorCode(code), code).toBe(true);
+    }
     expect(FILE_ERROR_CODES.has(AGENT_FILE_REPLACED)).toBe(true);
+    expect(FILE_ERROR_CODES.has(AGENT_TAIL_BUDGET_FULL)).toBe(true);
   });
 });
 
@@ -173,25 +181,27 @@ const connect = (timings: Partial<IRunnerTimings> = {}) => {
   const logs: TLogLine[] = [];
   const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), { ...RUNNER_TIMINGS, ...timings });
   cleanups.push(() => connection.close('test end'));
-  socket.feed({ t: 'hello', v: 1 });
+  socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
   return { socket, connection, logs };
 };
 
 const dropReason = (logs: TLogLine[]): unknown => logs.find(([event]) => event === 'runner-dropped')?.[1].reason;
 
+/** A birth time past 2^53 ns (2026): it is exact only as a string. */
+const BIRTH = '1796397180088473554';
 const wire = (request: Partial<TTailRequest> = {}): TTailRequest => ({ op: 'tail', path: FILE, offset: 0, maxBytes: 8, rule: RULE, ...request });
-const facts = (value: Record<string, unknown> = {}) => ({ offset: 0, end: 3, size: 10, mtimeMs: 1_700_000_000_000, dev: '2049', ino: '77', ...value });
+const facts = (value: Record<string, unknown> = {}) => ({ offset: 0, end: 3, size: 10, mtimeMs: 1_700_000_000_000, dev: '2049', ino: '77', birth: BIRTH, ...value });
 const out = (id: number, bytes: Buffer, fd = 1) => ({ t: 'out', id, fd, b64: bytes.toString('base64') });
 
 describe('a fake runner: a tail answer is exactly the read it asked for', () => {
   it('the request goes out as one frame; the bytes and the facts come back as the read', async () => {
     const { socket, connection } = connect();
-    const request = wire({ expect: { dev: '2049', ino: '77' } });
+    const request = wire({ expect: { dev: '2049', ino: '77', birth: BIRTH } });
     const call = connection.tail(request);
     expect(socket.sentRequests()).toEqual([{ t: 'req', id: 1, ...request }]);
     socket.feed(out(1, Buffer.from('abc')));
     socket.feed({ t: 'res', id: 1, ok: true, value: facts() });
-    expect(await call).toEqual({ data: Buffer.from('abc'), offset: 0, end: 3, size: 10, mtimeMs: 1_700_000_000_000, pin: { dev: '2049', ino: '77' } });
+    expect(await call).toEqual({ data: Buffer.from('abc'), offset: 0, end: 3, size: 10, mtimeMs: 1_700_000_000_000, pin: { dev: '2049', ino: '77', birth: BIRTH } });
     expect(connection.tailsInFlight).toBe(0);
   });
 
@@ -231,6 +241,7 @@ describe('a fake runner: a tail answer is exactly the read it asked for', () => 
     ['a time that is text', [{ t: 'res', id: 1, ok: true, value: facts({ end: 0, mtimeMs: '1' }) }], 'bad tail mtimeMs'],
     ['a dev with a leading zero', [{ t: 'res', id: 1, ok: true, value: facts({ end: 0, dev: '0049' }) }], 'bad tail pin'],
     ['an ino as a number', [{ t: 'res', id: 1, ok: true, value: facts({ end: 0, ino: 77 }) }], 'bad tail pin'],
+    ['a negative birth time', [{ t: 'res', id: 1, ok: true, value: facts({ end: 0, birth: '-1' }) }], 'bad tail pin'],
     ['bytes past maxBytes', [out(1, Buffer.alloc(9))], 'output past maxBuffer for request 1'],
     ['bytes on stderr', [out(1, Buffer.from('a'), 2)], 'stderr for a tail call 1'],
     ['bytes, then a refusal', [out(1, Buffer.from('a')), { t: 'res', id: 1, ok: false, err: { message: 'm', code: PATH_CONFINEMENT_CODE } }],
@@ -254,16 +265,25 @@ describe('a fake runner: a tail answer is exactly the read it asked for', () => 
     expect(dropReason(logs)).toBe('a tail answer at offset 0, not 6');
   });
 
-  it('an answer for another file than the pinned one is a lie: the runner refuses that file before it reads', async () => {
+  it.each([
+    ['another ino', { dev: '2049', ino: '78', birth: BIRTH }],
+    ['another dev', { dev: '2050', ino: '77', birth: BIRTH }],
+    // the same inode given to a new file (#172 F6): only the birth time tells them apart
+    ['another birth time under the same dev and ino', { dev: '2049', ino: '77', birth: '1796397180088473555' }],
+  ])('an answer for another file than the pinned one is a lie (%s): the runner refuses that file before it reads', async (_name, expectPin) => {
     const { socket, connection, logs } = connect();
-    const call = connection.tail(wire({ expect: { dev: '2049', ino: '78' } }));
+    const call = connection.tail(wire({ expect: expectPin }));
     socket.feed({ t: 'res', id: 1, ok: true, value: facts({ end: 0 }) });
     await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
     expect(dropReason(logs)).toBe('a tail answer for another file than the one pinned');
   });
 
-  it('a refusal keeps its code: another file, a path outside the rule, a missing file', async () => {
-    for (const [code, message] of [[AGENT_FILE_REPLACED, 'another file'], [PATH_CONFINEMENT_CODE, 'outside'], ['ENOENT', 'gone']]) {
+  it('a refusal keeps its code: another file, a path outside the rule, a missing file, a file too large, a full runner', async () => {
+    const refusals = [
+      [AGENT_FILE_REPLACED, 'another file'], [PATH_CONFINEMENT_CODE, 'outside'], ['ENOENT', 'gone'],
+      ['EOVERFLOW', 'too large for a tail'], [AGENT_TAIL_BUDGET_FULL, 'the runner reads 16 tails now'],
+    ];
+    for (const [code, message] of refusals) {
       const { socket, connection, logs } = connect();
       const call = connection.tail(wire());
       socket.feed({ t: 'res', id: 1, ok: false, err: { message, code } });
@@ -291,6 +311,25 @@ describe(`a connection holds at most ${MAX_TAILS} tails at the runner`, () => {
     expect(connection.tailsInFlight).toBe(MAX_TAILS);
     connection.close('test end');
     expect(connection.tailsInFlight).toBe(0);
+    await Promise.all(tails.map((tail) => tail.catch(() => {})));
+  });
+
+  it(`calls queued before the hello: after it, ${MAX_TAILS} tails go, the next waits, and a signal behind it still goes`, async () => {
+    const socket = new FakeSocket();
+    const connection = new RunnerConnection(socket, 4242, () => {}, RUNNER_TIMINGS);
+    cleanups.push(() => connection.close('test end'));
+    const tails = Array.from({ length: MAX_TAILS + 1 }, (_, i) => connection.tail(wire({ path: `${FILE}.${i}` })));
+    const signal = connection.signal({ pid: 4242, signal: 'SIGTERM' });
+    expect(socket.sentRequests()).toEqual([]);
+    socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
+    expect(socket.sentRequests().map((frame) => frame.op)).toEqual([...Array(MAX_TAILS).fill('tail'), 'signal']);
+    expect(socket.sentRequests().some((frame) => frame.path === `${FILE}.${MAX_TAILS}`)).toBe(false);
+    socket.feed({ t: 'res', id: MAX_TAILS + 1, ok: true });
+    await signal;
+    socket.feed({ t: 'res', id: 1, ok: true, value: facts({ end: 0 }) });
+    await tails[0];
+    expect(socket.sentRequests().at(-1)).toMatchObject({ op: 'tail', path: `${FILE}.${MAX_TAILS}` });
+    connection.close('test end');
     await Promise.all(tails.map((tail) => tail.catch(() => {})));
   });
 
@@ -369,10 +408,65 @@ describe.skipIf(process.platform !== 'linux')('the runner reads a tail on its ow
     expect(logs).toEqual([['runner-protocol-error', { reason: `more than ${MAX_TAILS} tails in flight` }]]);
   });
 
+  it(`the process reads at most ${MAX_PROCESS_TAILS} tails across its sessions: one more is refused, never the connection (#172 F4)`, async () => {
+    // Each read hangs until the test ends it: a session that ends keeps its reads, and their buffers, in the process.
+    const reads: Array<() => void> = [];
+    const answered: IAgentTail = { data: Buffer.alloc(0), offset: 0, end: 0, size: 0, mtimeMs: 5, pin: { dev: '1', ino: '2', birth: '0' } };
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: { ...LOCAL_AGENT_SIDE.files, tail: () => new Promise<IAgentTail>((resolve) => reads.push(() => resolve(answered))) },
+    };
+    const tailBudget = { held: 0 };
+    const logs: TLogLine[] = [];
+    const session = async () => {
+      const pair = await socketPair();
+      const done = runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side, tailBudget });
+      return { pair, done };
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+    // two sessions hold MAX_TAILS each; the first one ends with its reads still running
+    const first = await session();
+    const second = await session();
+    for (let id = 1; id <= MAX_TAILS; id += 1) {
+      first.pair.serverEnd.write(tailFrame(id));
+      second.pair.serverEnd.write(tailFrame(id));
+    }
+    await settle();
+    expect(tailBudget.held).toBe(MAX_PROCESS_TAILS);
+    first.pair.serverEnd.destroy();
+    await first.done;
+    expect(tailBudget.held).toBe(MAX_PROCESS_TAILS);
+    // a third session: its tail is refused with its code, and the session stays
+    const third = await session();
+    const refused = readFrames(third.pair.serverEnd, (seen) => seen.some((frame) => frame.t === 'res'));
+    third.pair.serverEnd.write(tailFrame(1));
+    expect((await refused).find((frame) => frame.t === 'res')).toEqual({
+      t: 'res', id: 1, ok: false, err: { message: `the runner reads ${MAX_PROCESS_TAILS} tails now`, code: AGENT_TAIL_BUDGET_FULL },
+    });
+    expect(logs.filter(([event]) => event === 'runner-tail-refused')).toEqual([
+      ['runner-tail-refused', { id: 1, held: MAX_PROCESS_TAILS, max: MAX_PROCESS_TAILS }],
+    ]);
+    expect(tailBudget.held).toBe(MAX_PROCESS_TAILS);
+    // a read of the ended session ends: its place is free, and the third session's next tail runs
+    reads[0]();
+    await settle();
+    expect(tailBudget.held).toBe(MAX_PROCESS_TAILS - 1);
+    const read = readFrames(third.pair.serverEnd, (seen) => seen.some((frame) => frame.t === 'res' && frame.id === 2));
+    third.pair.serverEnd.write(tailFrame(2));
+    await settle();
+    expect(tailBudget.held).toBe(MAX_PROCESS_TAILS);
+    reads.at(-1)?.();
+    expect((await read).find((frame) => frame.t === 'res' && frame.id === 2)).toMatchObject({ ok: true });
+    expect(logs.filter(([event]) => event === 'runner-protocol-error')).toEqual([]);
+    for (const end of reads) end();
+    await settle();
+    expect(tailBudget.held).toBe(0);
+  });
+
   it('an answered tail frees its slot at the runner; the bytes go in 64 KiB frames, then the facts', async () => {
     const pair = await socketPair();
     const data = Buffer.alloc(AGENT_TAIL_MAX_BYTES, 7);
-    const answered: IAgentTail = { data, offset: 0, end: data.length, size: data.length, mtimeMs: 5, pin: { dev: '1', ino: '2' } };
+    const answered: IAgentTail = { data, offset: 0, end: data.length, size: data.length, mtimeMs: 5, pin: { dev: '1', ino: '2', birth: '3' } };
     const side: IAgentSide = { ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, tail: async () => answered } };
     const logs: TLogLine[] = [];
     void runRunnerSession(pair.runnerEnd, { log: (event, fields) => logs.push([event, fields]), side });
@@ -390,7 +484,7 @@ describe.skipIf(process.platform !== 'linux')('the runner reads a tail on its ow
     expect(logs).toEqual([]);
     const ofFirst = seen.filter((frame) => frame.id === 1);
     expect(ofFirst.map((frame) => frame.t)).toEqual([...Array(AGENT_TAIL_MAX_BYTES / MAX_CHUNK_BYTES).fill('out'), 'res']);
-    expect(ofFirst.at(-1)).toEqual({ t: 'res', id: 1, ok: true, value: { offset: 0, end: data.length, size: data.length, mtimeMs: 5, dev: '1', ino: '2' } });
+    expect(ofFirst.at(-1)).toEqual({ t: 'res', id: 1, ok: true, value: { offset: 0, end: data.length, size: data.length, mtimeMs: 5, dev: '1', ino: '2', birth: '3' } });
   });
 
   it('a refused tail sends no byte, only its code', async () => {
@@ -450,7 +544,7 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     await fsp.writeFile(path.join(dir, 'outside.jsonl'), 'secret');
     await fsp.symlink(path.join(dir, 'outside.jsonl'), path.join(root, 'link.jsonl'));
     const st = await fsp.stat(file, { bigint: true });
-    const pin = { dev: st.dev.toString(), ino: st.ino.toString() };
+    const pin = { dev: st.dev.toString(), ino: st.ino.toString(), birth: st.birthtimeNs.toString() };
     const rule = { root };
     const cases: Array<[string, IAgentTailRequest]> = [
       [file, { offset: 0, maxBytes: 100, rule }],
@@ -461,6 +555,7 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
       [file, { offset: 999_999, maxBytes: 10, rule }],
       [file, { offset: 10, maxBytes: 10, rule, expect: pin }],
       [file, { offset: 10, maxBytes: 10, rule, expect: { ...pin, ino: String(BigInt(pin.ino) + BigInt(1)) } }],
+      [file, { offset: 10, maxBytes: 10, rule, expect: { ...pin, birth: String(BigInt(pin.birth) + BigInt(1)) } }],
       [file, { offset: 0, maxBytes: 10, rule: { root, rel: ['p', 's.jsonl'] } }],
       [file, { offset: 0, maxBytes: 10, rule: { root, rel: ['p', 'other.jsonl'] } }],
       [file, { offset: 0, maxBytes: 10, rule: { root, denied: [path.join(root, 'p')] } }],
@@ -476,6 +571,19 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     const codes = await Promise.all(cases.map(([target, request]) => outcome(files.tail(target, request))));
     // the cases reach each outcome: a read, another file, a path outside the rule, a missing file
     expect(codes.map((c) => (c as { code?: string }).code ?? 'read')).toEqual(expect.arrayContaining(['read', AGENT_FILE_REPLACED, PATH_CONFINEMENT_CODE, 'ENOENT']));
+  });
+
+  it('a file past Number.MAX_SAFE_INTEGER bytes: one refused call in both modes, and the runner stays (#172 F1)', async () => {
+    const files = await runnerFiles();
+    const file = path.join(root, 'sparse.jsonl');
+    await fsp.writeFile(file, 'sparse');
+    const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
+    await withBigintStat(() => ({ size: BigInt(10) * BigInt(2) ** BigInt(50) }), async () => {
+      expect(await outcome(files.tail(file, request))).toEqual({ code: 'EOVERFLOW' });
+      expect(await outcome(LOCAL.tail(file, request))).toEqual({ code: 'EOVERFLOW' });
+    });
+    // the same connection reads the next tail
+    expect(await outcome(files.tail(file, { ...request, maxBytes: 6 }))).toMatchObject({ data: Buffer.from('sparse').toString('base64') });
   });
 
   it('a transcript source over the runner reads a file of many tails whole', async () => {

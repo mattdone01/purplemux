@@ -4,7 +4,8 @@ import path from 'path';
 import { execFileSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { readRuleJudge } from '@/lib/agent-side/local-files';
+import { filePinOf, readRuleJudge } from '@/lib/agent-side/local-files';
+import { withBigintStat } from './bigint-stat-stub';
 import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentReadRule } from '@/lib/agent-side/types';
 
 // S5b2-2a: the agent side's `tail`, a bounded read from an offset (the consult ruling on the ticket). It judges the
@@ -39,7 +40,7 @@ describe('LocalAgentSide.files.tail: what it reads', () => {
     const st = await fs.stat(file, { bigint: true });
     const tail = await files.tail(file, { offset: 2, maxBytes: 5, rule: rule() });
     expect(tail.data.toString()).toBe('23456');
-    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString() } });
+    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString(), birth: st.birthtimeNs.toString() } });
     expect(tail.mtimeMs).toBe(Number(st.mtimeMs));
   });
 
@@ -99,6 +100,72 @@ describe('LocalAgentSide.files.tail: the pin (consult ruling 4)', () => {
     // a pin is compared as written: both parts must match
     await expect(files.tail(`${file}.old`, { offset: 0, maxBytes: 1, rule: rule(), expect: { ...pin, dev: `${pin.dev}0` } }))
       .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+  });
+
+  it('the pin is unsigned: a dev or ino at 2^63 or more, which a bigint stat reads negative, pins and reads again (#172 F2)', async () => {
+    expect(filePinOf({ dev: BigInt(-1), ino: BigInt(-5), birthtimeNs: BigInt(0) }))
+      .toEqual({ dev: '18446744073709551615', ino: '18446744073709551611', birth: '0' });
+    expect(filePinOf({ dev: BigInt(2049), ino: BigInt('9223372036854775807'), birthtimeNs: BigInt('1796397180088473554') }))
+      .toEqual({ dev: '2049', ino: '9223372036854775807', birth: '1796397180088473554' });
+    const file = await put(path.join(root, 'a.jsonl'), 'high inode');
+    const high = BigInt.asIntN(64, BigInt('0xc000000000000000'));
+    await withBigintStat(() => ({ ino: high }), async () => {
+      const { pin } = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect(pin.ino).toBe('13835058055282163712');
+      // the pin the side made is one the side takes back: no EINVAL on the next tail
+      expect((await files.tail(file, { offset: 0, maxBytes: 4, rule: rule(), expect: pin })).data.toString()).toBe('high');
+    });
+  });
+
+  it('the pin holds the birth time: a new file under the same dev and ino is another file (#172 F6)', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'first file');
+    const st = await fs.stat(file, { bigint: true });
+    const { pin } = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+    expect(pin.birth).toBe(st.birthtimeNs.toString());
+    // ext4 gives a removed file's inode to the next file at once; the stub makes that sure here
+    await withBigintStat(() => ({ dev: BigInt(7), ino: BigInt(9) }), async () => {
+      const before = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      await fs.unlink(file);
+      await put(file, 'second file');
+      const after = await fs.stat(file, { bigint: true });
+      expect(after.birthtimeNs === BigInt(0) || after.birthtimeNs !== BigInt(before.pin.birth)).toBe(true);
+      const read = files.tail(file, { offset: 0, maxBytes: 64, rule: rule(), expect: before.pin });
+      if (after.birthtimeNs === BigInt(0)) await expect(read).resolves.toMatchObject({ size: 11 });
+      else await expect(read).rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    });
+  });
+
+  it('where the file system keeps no birth time, the pin is dev and ino: birth 0 on both sides (#172 F6)', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'no birth');
+    await withBigintStat(() => ({ birthtimeNs: BigInt(0) }), async () => {
+      const { pin } = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect(pin.birth).toBe('0');
+      expect((await files.tail(file, { offset: 0, maxBytes: 2, rule: rule(), expect: pin })).data.toString()).toBe('no');
+      await expect(files.tail(file, { offset: 0, maxBytes: 2, rule: rule(), expect: { ...pin, ino: `${pin.ino}1` } }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+      // a pin made where the birth time was kept is not the same file as one with none
+      await expect(files.tail(file, { offset: 0, maxBytes: 2, rule: rule(), expect: { ...pin, birth: '5' } }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    });
+  });
+});
+
+describe('LocalAgentSide.files.tail: a size past Number.MAX_SAFE_INTEGER (#172 F1)', () => {
+  it('a sparse file of 10 PiB is refused with EOVERFLOW before a byte is read; MAX_SAFE_INTEGER itself is read', async () => {
+    const file = await put(path.join(root, 'a.jsonl'), 'sparse');
+    await withBigintStat(() => ({ size: BigInt(10) * BigInt(2) ** BigInt(50) }), async () => {
+      for (const offset of [0, 'end'] as const) {
+        await expect(files.tail(file, { offset, maxBytes: 0, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+        await expect(files.tail(file, { offset, maxBytes: 8, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+      }
+    });
+    await withBigintStat(() => ({ size: BigInt(Number.MAX_SAFE_INTEGER) + BigInt(1) }), async () => {
+      await expect(files.tail(file, { offset: 'end', maxBytes: 0, rule: rule() })).rejects.toMatchObject({ code: 'EOVERFLOW' });
+    });
+    await withBigintStat(() => ({ size: BigInt(Number.MAX_SAFE_INTEGER) }), async () => {
+      expect(await files.tail(file, { offset: 'end', maxBytes: 0, rule: rule() }))
+        .toMatchObject({ offset: Number.MAX_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER });
+    });
   });
 });
 

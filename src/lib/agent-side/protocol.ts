@@ -85,8 +85,16 @@ export const WATCH_TICK_MS = 10;
  * at once. The server holds a further tail in its queue; a runner that is sent one more drops the connection.
  */
 export const MAX_TAILS = 8;
-/** The protocol version in the hello. */
-export const PROTOCOL_VERSION = 1;
+/**
+ * The most tails one runner process reads at one time, across its connections (#172 F4, as #164 bounds writes). A read
+ * that hangs keeps its buffer after its connection ends; two connections' worth fit, so a new connection runs a full set
+ * while the hung reads of the one before it end. The runner refuses a tail past it (AGENT_TAIL_BUDGET_FULL).
+ */
+export const MAX_PROCESS_TAILS = 2 * MAX_TAILS;
+/** The code of the runner's refusal of a tail past MAX_PROCESS_TAILS: that tail only, never the connection. */
+export const AGENT_TAIL_BUDGET_FULL = 'agent-tail-budget-full';
+/** The protocol version in the hello. 2: the tail op (S5c-4), with the birth time in its pin. */
+export const PROTOCOL_VERSION = 2;
 /** The longest error message a runner may send; the runner cuts a longer one. */
 export const MAX_ERROR_MESSAGE = 8 * 1024;
 
@@ -558,10 +566,11 @@ const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 /**
  * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined create
  * or a tail refused by its rule, a read or write of a file that is not regular, a write past the runner's total of write
- * bytes in flight, and a tail of another file than the one pinned (S5c-4).
+ * bytes in flight, a tail of another file than the one pinned (S5c-4), and a tail past the runner's total of tails.
  */
 export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
   AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR, AGENT_UPLOAD_BUDGET_FULL, AGENT_FILE_REPLACED,
+  AGENT_TAIL_BUDGET_FULL,
 ]);
 
 /**
