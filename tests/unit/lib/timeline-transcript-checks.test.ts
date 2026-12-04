@@ -102,10 +102,18 @@ const claude = () => {
   return provider;
 };
 
-/** The pane's session, as the connect's detect names it: running with no transcript, or not running. */
-const connect = async (status: 'running' | 'not-running', hint = '', onSocket: (ws: FakeSocket) => void = () => {}) => {
+/**
+ * The pane's session, as the connect's detect names it: running with no transcript, or not running. `runState` is the
+ * answer of the check for an agent that starts before its session is known.
+ */
+const connect = async (
+  status: 'running' | 'not-running',
+  hint = '',
+  onSocket: (ws: FakeSocket) => void = () => {},
+  runState: 'running' | 'not-running' | 'unknown' = 'not-running',
+) => {
   vi.spyOn(claude(), 'watchSessions').mockReturnValue({ stop: () => {} });
-  vi.spyOn(claude(), 'agentRunState').mockResolvedValue('not-running');
+  vi.spyOn(claude(), 'agentRunState').mockResolvedValue(runState);
   const running = status === 'running';
   vi.spyOn(claude(), 'detectActiveSession').mockResolvedValue({
     status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
@@ -361,6 +369,52 @@ describe('the wait for a starting session\'s transcript asks the agent side', ()
     await settle();
     expect(made).toEqual([]);
     expect(armed).toEqual([]);
+  });
+});
+
+// #205: every other test here answers 'not-running' to the run-state check. These pin what each answer does.
+describe('an agent that starts in the pane before its session is known', () => {
+  const waiting = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed' && m.reason === 'session-waiting');
+
+  it('not running: one empty init, and no wait for a starting agent', async () => {
+    const ws = await connect('not-running');
+    expect(waiting(ws)).toEqual([]);
+    expect(inits(ws)).toEqual([expect.not.objectContaining({ isClaudeStarting: true })]);
+    expect(inits(ws)).toHaveLength(1);
+    expect(claude().detectActiveSession).toHaveBeenCalledTimes(1);
+    expect(claude().watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({
+      baseline: expect.objectContaining({ status: 'not-running' }), callerShowsRunning: false,
+    }));
+    ws.close();
+  });
+
+  it('running: the client waits for the agent, the session is detected again, and the init says it starts', async () => {
+    const ws = await connect('not-running', '', () => {}, 'running');
+    expect(waiting(ws)).toHaveLength(1);
+    expect(claude().detectActiveSession).toHaveBeenCalledTimes(2);
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: '', isClaudeStarting: true })]);
+    // The baseline stays the connect's own detect; the agent the client was told starts is a separate option (#214 r2 (1)).
+    expect(claude().watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({
+      baseline: expect.objectContaining({ status: 'not-running', sessionId: null }), callerShowsRunning: true,
+    }));
+    ws.close();
+  });
+
+  it('unknown: read-failed, never an empty init', async () => {
+    const ws = await connect('not-running', '', () => {}, 'unknown');
+    expect(errors(ws)).toEqual([readFailed('unreadable')]);
+    expect(inits(ws)).toEqual([]);
+    expect(waiting(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a session that the client names is not checked for a starting agent', async () => {
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('named'));
+    const ws = await connect('not-running', `&agentSessionId=${sessionId}`, () => {}, 'running');
+    expect(claude().agentRunState).not.toHaveBeenCalled();
+    expect(waiting(ws)).toEqual([]);
+    ws.close();
   });
 });
 
