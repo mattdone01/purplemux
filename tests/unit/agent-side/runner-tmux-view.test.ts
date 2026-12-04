@@ -11,6 +11,7 @@ import {
   tmuxSocketFile,
   type IRunnerHostReads,
 } from '@/lib/agent-side/runner-tmux-view';
+import { RUNNER_POOL_ENV, runnerPoolNeed } from '@/lib/agent-side/runner-budgets';
 
 // S8a-4 ruling: the runner refuses to start when it would look for tmux in another folder (step 1, TMUX_TMPDIR) or in
 // another /tmp (step 2': a sandbox, then the live tmux server's own view) than the live server's.
@@ -22,7 +23,7 @@ afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 /** The runner entry's environment: only what a unit gives it, never this test process's. */
 const unitEnv = (extra: Record<string, string>): NodeJS.ProcessEnv =>
-  ({ NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock'), ...extra });
+  ({ NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, PMUX_RUNNER_SOCKET: path.join(scratch, 'none.sock'), ...RUNNER_POOL_ENV, ...extra });
 
 const lines = (text: string): Array<Record<string, unknown>> =>
   text.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as Record<string, unknown>);
@@ -69,6 +70,31 @@ describe('the runner start guard (S8a-4)', () => {
     }
     expect(lines(err)[0]).toMatchObject({ event: 'runner-dial-failed', socket: path.join(scratch, 'none.sock'), code: 'ENOENT' });
     expect(err).not.toContain('runner-tmux-view-refused');
+  }, 70_000);
+
+  it('an entry whose pool started under what its thread budgets need logs it once, then dials (later_runner_proc D2)', async () => {
+    const { UV_THREADPOOL_SIZE: _size, ...env } = unitEnv({});
+    const child = spawn(TSX, [path.join(ROOT, 'runner.ts')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no dial line: ${err}`)), 60_000);
+        child.stderr!.on('data', (chunk: Buffer) => {
+          err += chunk.toString();
+          if (err.includes('runner-dial-failed')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+    } finally {
+      child.kill('SIGTERM');
+    }
+    expect(lines(err).map(({ time: _time, ...rest }) => rest).slice(0, 2)).toEqual([
+      { event: 'runner-threadpool-small', size: 4, need: runnerPoolNeed(), budgets: { procs: 1, finds: 1 } },
+      expect.objectContaining({ event: 'runner-dial-failed', code: 'ENOENT' }),
+    ]);
+    expect(err.split('runner-threadpool-small').length - 1).toBe(1);
   }, 70_000);
 });
 

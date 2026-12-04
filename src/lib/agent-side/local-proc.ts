@@ -8,6 +8,7 @@ import {
   AGENT_PROC_MAX_CHILDREN,
   assertAgentProc,
   assertAgentProcFind,
+  boundedProc,
   unreadableProc,
 } from '@/lib/agent-side/proc';
 import type {
@@ -242,7 +243,8 @@ export const localProcOn = (io: ILocalProcIo) => {
     // The same process from the first read to the last: a pid reused during the reads reads as gone.
     const last = await statOf(base);
     if (last === 'gone' || (last !== null && last.startTime !== first.startTime)) return gone(request);
-    return last === null ? unreadableProc(request) : record;
+    // A record past AGENT_PROC_ANSWER_BYTES reads as unreadable, here and through the runner (later_runner_proc).
+    return last === null ? unreadableProc(request) : boundedProc(request, record);
   };
 
   const procFind = async (request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> => {

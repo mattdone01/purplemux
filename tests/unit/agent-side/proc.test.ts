@@ -341,10 +341,12 @@ describe('the sides', () => {
     expect(fake.reads).toEqual([]);
   });
 
-  it('the runner side rejects ERUNNERUNSUPPORTED until its process calls land, connected or not', async () => {
+  it('the runner side applies the rule first (EINVAL), then with no runner rejects ERUNNERDOWN (later_runner_proc)', async () => {
     const side = new RunnerAgentSide();
-    await expect(side.proc({ pid: 42, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED', message: 'agent proc reads through the runner come in a later part' });
-    await expect(side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
+    await expect(side.proc({ pid: 1, fields: ['state'] })).rejects.toMatchObject({ code: 'EINVAL' });
+    await expect(side.procFind({ env: { name: 'PMUX_TAB_ID', value: 'a b' } })).rejects.toMatchObject({ code: 'EINVAL' });
+    await expect(side.proc({ pid: 42, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERDOWN', message: 'no runner is connected' });
+    await expect(side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
   });
 
   it('the refusing side rejects ENOAGENTSIDE', async () => {
