@@ -146,6 +146,8 @@ to an exit code through one table:
                                                  open-proposal or no-orchestrator-run)
      3  refused (Mission Control, rule 5)        owner-gate-refused                         after the item is fixed or sent
                                                                                             from the owner's chat
+     3  refused by state (receipts)              not-acknowledged, not-pinned               after the ack; never for not-pinned
+     2  usage error (receipts)                   receipt-required                           fix the command: ack with --receipt
      2  usage error (steer and send, story 14)   steer-reason-invalid,                      fix the command
                                                  terminal-not-command-line
      2  usage error (typed events, ADR-0043)     event-invalid,                             fix the command
@@ -2467,6 +2469,36 @@ GET /api/cli/mission-control?workspaceId=WS
   Read access follows the existing workspace/allowedPeers rules. Each answer carries
   "attachments": [{ "id", "filename", "size", "mime", "createdAt", "url", "path" }] (ADR-0051);
   "path" is the file on the server host. This read is never slimmed: it holds every item.
+  It writes nothing: reading the snapshot never stamps an answer received (mc-receipts).
+  Each answer carries "receipt" (mc-receipts §1), its stamps at generatedAt:
+  { "state": "waiting" | "late" | "no-receiver" | "received" | "overdue" | "pinned" | "pin-ended" | "done" | "closed",
+    "answeredAt", "deliveredAt", "receivedAt", "receivedBy": { "tabId", "tabName", "identity" } | null,
+    "receivedVia": "read" | "ack" | null, "acknowledgedAt", "acknowledgedBy": {...} | null,
+    "receipts": [{ "text", "at", "tabId" }], "pin": { "until", "tool", "reason", "at", "tabId", "unpinnedAt" } | null,
+    "resolvedAt", "closedAs": "resolved" | "followed-up" | "cancelled" | "record" | "workspace-deleted" | null,
+    "receiver": { "tabId" | null, "reason" }, "steps": [...] }
+  A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
+  only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
+  "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
+  (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
+  done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
+  pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
+  done"). acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
+  Clients must treat a state they do not know as unknown.
+
+GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
+  The pending view: each answer of an answered item whose delivery is not acknowledged, newest
+  first, with itemRevision, bindingGeneration, delivery and receipt. When the caller tab is the
+  answer's receiver (the run's bound tab; the workspace orchestrator when the bound tab is not
+  live), its first read of each answer stamps it received ("receivedVia": "read"); a later read,
+  a worker, the admin token and a tab-less token stamp nothing. "readStamped" lists the answers
+  this read stamped. A failed stamp never fails the read; the next read takes it.
+
+GET /api/cli/mission-control/receipts?workspaceId=WS | fleet=1 [&day=YYYY-MM-DD]   (purplemux mission receipts)
+  The owner's answers of one AEDT day (default today), counted by receipt per workspace and in
+  "total": ownerAnswers, receivedOnTime (within 2 min), receivedLate, notReceived (now, not
+  closed), overdue, pinned, done. fleet=1 needs the admin token (every workspace) or the selected
+  Scrum Master's verified tab (its selection's workspaces). It writes nothing.
 
 ## Mission Control answers thread and attachments (ADR-0051)
 
@@ -2508,7 +2540,8 @@ Owner (human session) routes, for the web page and the phone; mutations need the
   GET  /api/mission-control                     every open item, answered items still in delivery, and the
                                                 20 newest closed items; adds "historyTotal", "unreadReplyItems",
                                                 "answeredTotal", "acknowledgedUnresolvedTotal" (whole-store counts
-                                                of the lists the cut shortens: show "N of M"), and each item's
+                                                of the lists the cut shortens: show "N of M"; the second counts
+                                                pinned answers too), and each item's
                                                 "thread": { "comments", "attachments", "unreadReplies",
                                                 "lastCommentAt" }.
   GET  /api/mission-control/history?q=&state=closed|all|open|answered|resolved|cancelled&workspaceId=&before=&limit=1..50
@@ -2652,10 +2685,24 @@ POST /api/cli/mission-control/events?workspaceId=WS
   Resolve an acknowledged attention item:
   purplemux mission events -w WS --json '{"events":[{"eventId":"evt-question-resolve-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1","expectedRevision":2,"producerAt":1700000000004,"bindingGeneration":1,"type":"attention.resolved","payload":{"itemId":"question-1","resolution":"Applied the gradual rollout"}}]}'
 
-  Acknowledge an answer:
+  Acknowledge an answer at once, before acting on it, with a receipt (mc-receipts §2):
   {"events":[{"eventId":"evt-ack-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",
     "expectedRevision":2,"producerAt":1700000000002,"bindingGeneration":1,"type":"answer.acknowledged",
-    "payload":{"answerId":"ANSWER_ID"}}]}
+    "payload":{"answerId":"ANSWER_ID","receipt":"received; doing X; tracked on Y"}}]}
+  "receipt" is optional: one line, 1..500 characters after trim, never "<what you will do>". A
+  later ack with a new event id and a receipt adds one more receipt; a replay adds nothing. An
+  ack, a receipt, a pin and an unpin change no item revision, state or updatedAt.
+  mission.receipt.mode (fleet config, admin token only) = off | warn | block (unset: warn). In
+  warn, the first ack of an answer with no receipt is taken, logged receipt-missing, and answered
+  "receiptWarning": [{ "answerId", "itemId", "rule": "receipt-missing", "message" }] once; in
+  block it is refused 400 receipt-required. Server writers are not gated.
+
+  Pin an acknowledged answer that waits on a tool on purpose (it then reads "pinned", not overdue):
+  {"type":"answer.pinned","payload":{"answerId":"ANSWER_ID","until":1700086400000,"tool":"release-tool","reason":"waits for payment 1"}}
+  now < until <= now + 14 days; tool is 1..40 of A-Z a-z 0-9 . _ space -; reason is one line of
+  at most 200. A new pin replaces the old. Before the ack it is refused 409 not-acknowledged,
+  naming the ack command. {"type":"answer.unpinned","payload":{"answerId":"ANSWER_ID"}} ends the
+  live pin; with none it is refused 409 not-pinned.
 
   Orchestrator rebind (server-authored, never sent by a producer):
   A handoff, recovery or human replacement of the workspace orchestrator moves each open bound
@@ -2859,12 +2906,21 @@ CLI equivalents:
   purplemux mission snapshot -w WS
   purplemux mission bootstrap -w WS
   purplemux mission events -w WS --json '{"events":[...]}'
-  purplemux mission answers -w WS [--run RUN] [--all]
-  purplemux mission ack -w WS --run RUN --answer ANSWER --generation N --revision N --event-id EVENT --producer-at MS
-  By default answers returns only current answered items whose delivery is not acknowledged,
-  including the current item revision and run binding generation. --all includes history.
-  Both forms forward humanInboxPolicy so ordinary turns can review pending legacy candidates.
-  Reuse the exact event ID and producer timestamp after a lost response; changing either is a conflict.
+  purplemux mission answers -w WS [--run RUN] [--all | --unresolved]
+  purplemux mission ack -w WS --run RUN --answer ANSWER --generation N --revision N --producer-at MS --receipt "TEXT" [--event-id EVENT]
+  purplemux mission pin -w WS --answer ANSWER --until YYYY-MM-DD|ISO --tool NAME [--reason TEXT]
+  purplemux mission unpin -w WS --answer ANSWER
+  purplemux mission resolve -w WS --item ITEM --resolution TEXT
+  purplemux mission receipts [-w WS | --fleet] [--day YYYY-MM-DD] [--json]
+  By default answers reads the server's pending view (and stamps the receiver's first read
+  received; an older server: the snapshot, which stamps nothing), each with its item revision,
+  run binding generation, receipt and ackCommand. --all includes history; --unresolved lists the
+  acknowledged answers not closed, oldest first, each with a resolveCommand and a pinCommand.
+  Neither stamps. Both forms forward humanInboxPolicy so ordinary turns can review pending legacy
+  candidates. The ack's event ID is mission-ack-<answer> (plus -r<hash of the receipt> when one is
+  given): the same command sent again is a replay. An ack without --receipt prints "receipt owed:"
+  and the command to send one on stderr, once per answer. A bare --until date is 23:59 AEDT of
+  that day. pin, unpin and resolve read the run, revision and generation from the snapshot.
 
 ## Human coordination routes (ADR-0029 §6-§10)
 

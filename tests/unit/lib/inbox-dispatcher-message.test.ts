@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { InboxDispatcher, type IInboxDispatcherDeps } from '@/lib/inbox-dispatcher';
+import { InboxDispatcher, registerInboxPreflight, type IInboxDispatcherDeps } from '@/lib/inbox-dispatcher';
 import { MESSAGE_TTL_DEFAULT_MS, claimMessageInState, deliveryOf, enqueueMessageInState } from '@/lib/inbox-messages';
+import { enqueueInState } from '@/lib/inbox-store';
 import type { IInboxState } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
@@ -388,5 +389,25 @@ describe('inbox dispatcher: the allow-list at the paste (G2)', () => {
     await dispatcher.tick();
     expect(judge).not.toHaveBeenCalled();
     expect(item('i-m1')).toMatchObject({ state: 'queued', lastRefusal: 'composer-not-empty' });
+  });
+});
+
+// mc-receipts (design §2 G1/G2, line 1): the answer notice is purplemux's own: a G2 gate that refuses every sender still
+// lets it through, and the gate is never asked.
+describe('inbox dispatcher: the answer notice under the G2 gate in block (mc-receipts)', () => {
+  it('types the new answer notice, ack-before-act wording, without asking the allow gate', async () => {
+    const ctx = setup({ cliState: 'idle' });
+    const judge = vi.fn(async () => ({ outcome: 'refuse', refusal: { error: 'refuses every sender' } }) as never);
+    const dispatcher = new InboxDispatcher({ ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps, allowGate: judge });
+    ctx.world.state = enqueueInState(ctx.world.state, {
+      kind: 'mission', targetWorkspaceId: 'ws-A', targetTabId: 'tab-1', dedupeKey: 'mission:delivery:d-1',
+      fields: { answerId: '3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b', workspaceId: 'ws-A', readyAt: T0 },
+    }, ctx.world.clock, () => 'i-mission').state;
+    // The runtime's preflight (the answer is still answered and not acknowledged) passes; the gate is the subject here.
+    const unregister = registerInboxPreflight('mission', async () => ({ ok: true }));
+    await dispatcher.tick().finally(unregister);
+    expect(judge).not.toHaveBeenCalled();
+    expect(ctx.typed.join('')).toContain('[purplemux mission 3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b] an answer is ready at');
+    expect(ctx.typed.join('')).toContain('— purplemux mission answers -w ws-A; ack it now with --receipt "<what you will do>", then act; resolve it when done');
   });
 });

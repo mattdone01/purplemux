@@ -1,0 +1,122 @@
+import fs from 'fs';
+import path from 'path';
+import { describe, expect, it } from 'vitest';
+import {
+  RECEIPT_PLACEHOLDER,
+  RECEIPT_STATES,
+  isRedReceiptState,
+  parseReceiptMode,
+  pinFieldsRefusal,
+  pinUntilRefusal,
+  receiptLabel,
+  receiptModeValueRefusal,
+  receiptState,
+  receiptStateAt,
+  receiptTextRefusal,
+  type IReceiptLabelContext,
+} from '@/lib/mission-receipts';
+import type { IMissionAnswerReceipt } from '@/types/mission-control';
+
+interface IVector {
+  name: string;
+  now: number;
+  receipt: IMissionAnswerReceipt;
+  context: IReceiptLabelContext;
+  state: string;
+  label: string;
+  tone: string;
+}
+
+const file = path.resolve('tests/fixtures/mission-receipt-states.json');
+const { vectors } = JSON.parse(fs.readFileSync(file, 'utf8')) as { vectors: IVector[] };
+
+describe('mission receipts: the shared vectors (design §1, §5)', () => {
+  it.each(vectors.map((vector) => [vector.name, vector] as const))('%s', (_name, vector) => {
+    expect(receiptLabel(vector.receipt, vector.context, vector.now)).toEqual({ state: vector.state, label: vector.label, tone: vector.tone });
+  });
+
+  it('covers every state, the local turn to red and an unknown token', () => {
+    const states = new Set(vectors.map((vector) => vector.state));
+    for (const state of RECEIPT_STATES) expect(states.has(state), state).toBe(true);
+    expect(vectors.some((vector) => vector.receipt.state === 'waiting' && vector.state === 'late')).toBe(true);
+    expect(vectors.some((vector) => !(RECEIPT_STATES as readonly string[]).includes(vector.state))).toBe(true);
+  });
+
+  it('the server rule and the face rule agree on every known served state', () => {
+    for (const vector of vectors.filter((v) => (RECEIPT_STATES as readonly string[]).includes(v.receipt.state))) {
+      expect(receiptState(vector.receipt, vector.now), vector.name).toBe(receiptStateAt(vector.receipt, vector.now));
+    }
+  });
+
+  it('red is late and no-receiver only', () => {
+    expect(RECEIPT_STATES.filter(isRedReceiptState)).toEqual(['no-receiver', 'late']);
+    expect(isRedReceiptState('escalated')).toBe(false);
+  });
+
+  it('an unknown token never reaches the label', () => {
+    const vector = vectors.find((v) => v.state === 'escalated') as IVector;
+    expect(receiptLabel(vector.receipt, vector.context, vector.now).label).not.toContain('escalated');
+  });
+});
+
+describe('mission receipts: the receipt text grammar (design §2)', () => {
+  it.each([
+    ['received; doing X; tracked on Y', null],
+    ['  padded  ', null],
+    ['x'.repeat(500), null],
+  ])('accepts %j', (text, refusal) => {
+    expect(receiptTextRefusal(text)).toBe(refusal);
+  });
+
+  it.each([
+    ['', 'receipt is empty after trim; it must hold 1..500 characters'],
+    ['   ', 'receipt is empty after trim; it must hold 1..500 characters'],
+    ['x'.repeat(501), 'receipt is 501 characters after trim; it must hold 1..500'],
+    ['two\nlines', 'receipt holds a control character or a line break; it must be one line of plain text'],
+    ['tab\there', 'receipt holds a control character or a line break; it must be one line of plain text'],
+    [RECEIPT_PLACEHOLDER, 'receipt is the placeholder "<what you will do>"; replace it with what you will do'],
+    [` ${RECEIPT_PLACEHOLDER} `, 'receipt is the placeholder "<what you will do>"; replace it with what you will do'],
+  ])('refuses %j and says what it measured', (text, refusal) => {
+    expect(receiptTextRefusal(text)).toBe(refusal);
+  });
+});
+
+describe('mission receipts: pin rules (design §2)', () => {
+  const now = Date.UTC(2026, 11, 3, 23, 0, 0);
+  const day = 86_400_000;
+
+  it('accepts a pin up to 14 days ahead', () => {
+    expect(pinUntilRefusal(now + 1, now)).toBeNull();
+    expect(pinUntilRefusal(now + 14 * day, now)).toBeNull();
+  });
+
+  it('refuses a pin at or before now, and past 14 days, naming both times', () => {
+    expect(pinUntilRefusal(now, now)).toBe('until is 2026-12-03T23:00:00.000Z, not after now (2026-12-03T23:00:00.000Z)');
+    expect(pinUntilRefusal(now + 14 * day + 1, now))
+      .toBe('until is 2026-12-17T23:00:00.001Z, past the 14-day limit (2026-12-17T23:00:00.000Z); pin again later to renew');
+  });
+
+  it('checks the tool and the reason', () => {
+    expect(pinFieldsRefusal('release-tool v1.2', undefined)).toBeNull();
+    expect(pinFieldsRefusal('release-tool', 'holds the item')).toBeNull();
+    expect(pinFieldsRefusal('bad/tool', undefined)).toBe('tool is "bad/tool"; it must be 1..40 of A-Z a-z 0-9 . _ space -');
+    expect(pinFieldsRefusal('x'.repeat(41), undefined)).toContain('it must be 1..40');
+    expect(pinFieldsRefusal('tool', 'r'.repeat(201))).toBe('reason is 201 characters after trim; it must hold 1..200');
+    expect(pinFieldsRefusal('tool', 'a\nb')).toContain('one line');
+  });
+});
+
+describe('mission receipts: the mode (off | warn | block, default warn)', () => {
+  it('reads unset as warn and a bad value as warn with the problem', () => {
+    expect(parseReceiptMode(null)).toEqual({ mode: 'warn', problem: null });
+    expect(parseReceiptMode(' block ')).toEqual({ mode: 'block', problem: null });
+    expect(parseReceiptMode('off')).toEqual({ mode: 'off', problem: null });
+    expect(parseReceiptMode('strict')).toEqual({ mode: 'warn', problem: 'mission.receipt.mode is "strict", not off, warn, block; receipts run at warn' });
+  });
+
+  it('refuses a config write that is not a mode, and ignores other keys', () => {
+    expect(receiptModeValueRefusal('mission.receipt.mode', 'warn')).toBeNull();
+    expect(receiptModeValueRefusal('mission.receipt.mode', 'yes')).toBe('mission.receipt.mode must be off, warn, block, got "yes"');
+    expect(receiptModeValueRefusal('mission.opener.mode', 'yes')).toBeNull();
+  });
+});

@@ -39,7 +39,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const sender = !caller.admin && caller.tabId && caller.workspaceId === workspaceId
       ? { workspaceId, tabId: caller.tabId, identity: caller.identity }
       : { workspaceId, tabId: null, identity: caller.admin ? 'admin' : null };
-    return res.status(200).json(await applyMissionEventBatch(workspaceId, body?.events, opener, { ownerGate: { sender } }));
+    // mc-receipts: the ack, receipt and pin marks record the same tab; the batch is under mission.receipt.mode.
+    const callerTab = { tabId: sender.tabId, identity: sender.identity, tabName: sender.tabId ? caller.tabName : null };
+    return res.status(200).json(await applyMissionEventBatch(workspaceId, body?.events, opener, { ownerGate: { sender }, caller: callerTab }));
   } catch (error) {
     sendMissionError(res, error);
   }

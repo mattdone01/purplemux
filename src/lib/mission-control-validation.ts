@@ -9,6 +9,7 @@ import type {
 } from '@/types/mission-control';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { actionReviewLint, ownerStepsLint, reviewLint, validateMissionQuestion } from '@/lib/mission-question-format';
+import { pinFieldsRefusal, receiptTextRefusal } from '@/lib/mission-receipts';
 
 const id = z.string().trim().min(1).max(128);
 const timestamp = z.number().int().safe().nonnegative();
@@ -39,6 +40,11 @@ const humanReview = z.discriminatedUnion('humanNeed', [
     reviewerTabId: id,
   }).strict(),
 ]);
+/** One line, 1..500 characters after trim, never the printed placeholder (`receiptTextRefusal`). */
+const receiptText = z.string().superRefine((value, context) => {
+  const refusal = receiptTextRefusal(value);
+  if (refusal) context.addIssue({ code: 'custom', message: refusal });
+}).transform((value) => value.trim());
 const base = {
   eventId: id,
   schemaVersion: z.literal(1),
@@ -68,7 +74,15 @@ const eventSchema = z.discriminatedUnion('type', [
   z.object({ ...base, type: z.literal('attention.updated'), payload: z.object({ itemId: id, humanReview: humanReview.optional() }).loose() }).strict(),
   z.object({ ...base, type: z.literal('attention.resolved'), payload: z.object({ itemId: id, resolution: z.string().trim().min(1).max(8000) }).strict() }).strict(),
   z.object({ ...base, type: z.literal('attention.cancelled'), payload: z.object({ itemId: id, reason: z.string().trim().min(1).max(8000) }).strict() }).strict(),
-  z.object({ ...base, type: z.literal('answer.acknowledged'), payload: z.object({ answerId: id }).strict() }).strict(),
+  // mc-receipts §2: an ack may carry a receipt text (what the tab will do); a pin holds an acknowledged answer for a tool.
+  z.object({ ...base, type: z.literal('answer.acknowledged'), payload: z.object({ answerId: id, receipt: receiptText.optional() }).strict() }).strict(),
+  z.object({ ...base, type: z.literal('answer.pinned'), payload: z.object({
+    answerId: id, until: timestamp, tool: z.string(), reason: z.string().optional(),
+  }).strict().superRefine((value, context) => {
+    const refusal = pinFieldsRefusal(value.tool, value.reason);
+    if (refusal) context.addIssue({ code: 'custom', message: refusal });
+  }).transform((value) => (value.reason === undefined ? value : { ...value, reason: value.reason.trim() })) }).strict(),
+  z.object({ ...base, type: z.literal('answer.unpinned'), payload: z.object({ answerId: id }).strict() }).strict(),
 ]);
 
 const answerSchema = z.object({

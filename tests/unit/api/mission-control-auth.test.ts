@@ -209,6 +209,8 @@ describe('Mission Control agent authorization', () => {
       opener: null,
       // Rule 5: the owner gate rides every attention event of the route; unset config reads warn with no owner chat.
       ownerGate: { mode: 'warn', ownerChat: null, sender: { workspaceId: 'ws-a', tabId: null, identity: null }, fallback: null },
+      // mc-receipts: the request's tab rides every event, for the ack, receipt and pin marks; a tab-less token names none.
+      caller: { tabId: null, identity: null, tabName: null },
     });
     expect(state.body).toMatchObject({ humanInboxPolicy: { version: 1, legacyReviewPending: 0 } });
   });

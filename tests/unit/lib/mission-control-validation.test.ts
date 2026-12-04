@@ -162,3 +162,42 @@ describe('answer source (story 33 R3)', () => {
     expect(() => parseMissionAnswer({ ...answer, source: 'desktop' })).toThrowError(MissionControlError);
   });
 });
+
+describe('mc-receipts events: the receipt, the pin and the unpin (design §2)', () => {
+  const envelope = { eventId: 'e-1', schemaVersion: 1, workspaceId: 'ws-a', runId: 'run-a', expectedRevision: 2, producerAt: 1_700_000_000_000, bindingGeneration: 1 };
+  const refusalOf = (raw: unknown): string => {
+    try {
+      parseMissionEvents([raw]);
+    } catch (error) {
+      if (error instanceof MissionControlError) return `${error.status} ${error.code}: ${error.message}`;
+      throw error;
+    }
+    return 'accepted';
+  };
+
+  it('accepts an ack with no receipt, as before, and one with a trimmed receipt', () => {
+    expect(parseMissionEvents([{ ...envelope, type: 'answer.acknowledged', payload: { answerId: 'a' } }])[0].payload).toEqual({ answerId: 'a' });
+    expect(parseMissionEvents([{ ...envelope, type: 'answer.acknowledged', payload: { answerId: 'a', receipt: ' received; doing X ' } }])[0].payload)
+      .toEqual({ answerId: 'a', receipt: 'received; doing X' });
+  });
+
+  it.each([
+    ['the placeholder', '<what you will do>', '400 invalid-request: receipt is the placeholder "<what you will do>"; replace it with what you will do'],
+    ['a second line', 'a\nb', '400 invalid-request: receipt holds a control character or a line break; it must be one line of plain text'],
+    ['an empty text', '', '400 invalid-request: receipt is empty after trim; it must hold 1..500 characters'],
+    ['501 characters', 'x'.repeat(501), '400 invalid-request: receipt is 501 characters after trim; it must hold 1..500'],
+    ['a number', 5, '400 invalid-request'],
+  ])('refuses a receipt that is %s', (_name, receipt, message) => {
+    expect(refusalOf({ ...envelope, type: 'answer.acknowledged', payload: { answerId: 'a', receipt } })).toContain(message);
+  });
+
+  it('accepts a pin and an unpin, and refuses unknown fields', () => {
+    const [pinned] = parseMissionEvents([{ ...envelope, type: 'answer.pinned', payload: { answerId: 'a', until: 1_700_000_100_000, tool: 'release-tool', reason: ' waits ' } }]);
+    expect(pinned.payload).toEqual({ answerId: 'a', until: 1_700_000_100_000, tool: 'release-tool', reason: 'waits' });
+    expect(parseMissionEvents([{ ...envelope, type: 'answer.unpinned', payload: { answerId: 'a' } }])[0].type).toBe('answer.unpinned');
+    expect(refusalOf({ ...envelope, type: 'answer.unpinned', payload: { answerId: 'a', until: 1 } })).toContain('400 invalid-request');
+    expect(refusalOf({ ...envelope, type: 'answer.pinned', payload: { answerId: 'a', until: -1, tool: 't' } })).toContain('400 invalid-request');
+    expect(refusalOf({ ...envelope, type: 'answer.pinned', payload: { answerId: 'a', until: 1, tool: 'no/slash' } }))
+      .toBe('400 invalid-request: tool is "no/slash"; it must be 1..40 of A-Z a-z 0-9 . _ space -');
+  });
+});

@@ -124,6 +124,10 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   conflict: EXIT.CONFLICT,
   // Rule 5: Mission Control's owner gate in block mode refused the item (sender, kind, act, proof, record or party).
   'owner-gate-refused': EXIT.CONFLICT,
+  // mc-receipts: a pin before the ack, an unpin with no live pin, an ack with no receipt in block mode.
+  'not-acknowledged': EXIT.CONFLICT,
+  'not-pinned': EXIT.CONFLICT,
+  'receipt-required': EXIT.USAGE,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
@@ -854,9 +858,92 @@ const shellArg = (value) => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(String(value)) ? St
  * Story 12: the one-line inbox notice no longer carries the ack arguments or the reconcile steps; they
  * are pulled here, from the same snapshot, by an agent that chooses to read them.
  */
+// mc-receipts: the receipt the printed command carries in place of the text; the server refuses it unchanged.
+const RECEIPT_PLACEHOLDER = '<what you will do>';
+
+// mc-receipts §2: ack at once, with a receipt; the event id is derived from the answer and the receipt (missionAckEventId).
 const missionAckCommand = (wsId, answer, item, generation) => ['purplemux mission ack', '-w', shellArg(wsId), '--run', shellArg(answer.runId),
   '--answer', shellArg(answer.id), '--generation', String(generation), '--revision', String(item.revision),
-  '--event-id', shellArg(`mission-ack-${answer.id}`.slice(0, 128)), '--producer-at', String(answer.createdAt)].join(' ');
+  '--producer-at', String(answer.createdAt), '--receipt', `"${RECEIPT_PLACEHOLDER}"`].join(' ');
+
+const shortHash = (value) => require('crypto').createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
+
+/**
+ * One ack per answer and receipt text: the same text sent again is a replay; a new text is a new receipt. An explicit
+ * --event-id is kept as the base, so an older printed command still acks, and a receipt added to it never collides.
+ */
+const missionAckEventId = (answerId, receipt, explicit) => {
+  const base = (explicit || `mission-ack-${answerId}`).slice(0, receipt === null ? 128 : 113);
+  return receipt === null ? base : `${base}-r${shortHash(receipt.trim())}`;
+};
+
+/** GET a CLI route, or null when the server predates it (a 404 with no JSON body): the caller falls back. */
+const apiIfServed = async (path) => {
+  const resp = await request('GET', path, { headers: headersFor(path, undefined, undefined, 'GET') });
+  if (resp.status === 404 && !isJson(resp)) return null;
+  const body = isJson(resp) ? await readBody('GET', path, resp, 'json') : null;
+  if (!resp.ok) failFromResponse(resp, body);
+  if (!isJson(resp)) fail(null, `HTTP ${resp.status} without a JSON body — is purplemux the server ${SERVER_LABEL}?`);
+  return body;
+};
+
+// 23:59 of a date in the owner's zone (Australia/Sydney), or an ISO time with its zone; null when neither.
+const sydneyWallMs = (ms) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-AU', {
+    timeZone: 'Australia/Sydney', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
+  return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
+};
+const missionUntil = (text) => {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text || '');
+  if (date) {
+    const wall = Date.UTC(Number(date[1]), Number(date[2]) - 1, Number(date[3]), 23, 59);
+    if (new Date(wall).toISOString().slice(0, 10) !== text) return null;
+    // The zone offset at that wall time: guess, then correct once (a day that changes zone does it at 02:00 or 03:00).
+    const guess = wall - (sydneyWallMs(wall) - wall);
+    return wall - (sydneyWallMs(guess) - guess);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(text || '')) return null;
+  const ms = Date.parse(text);
+  return Number.isNaN(ms) ? null : ms;
+};
+
+/** The run, item and answer one pin, unpin or resolve names, read from the snapshot. */
+const missionTarget = (body, { answerId, itemId }) => {
+  const answer = answerId ? body.answers.find((entry) => entry.id === answerId) : null;
+  if (answerId && !answer) fail('not-found', `answer ${answerId} is not in this workspace's Mission Control snapshot`);
+  const item = body.items.find((entry) => entry.id === (answer ? answer.itemId : itemId));
+  if (!item) fail('not-found', `item ${answer ? answer.itemId : itemId} is not in this workspace's Mission Control snapshot`);
+  const run = body.runs.find((entry) => entry.id === item.runId);
+  if (!run || !run.binding) fail('conflict', `run ${item.runId} has no bound orchestrator: purplemux mission bootstrap -w WS names the open bound runs`);
+  return { answer, item, run };
+};
+
+const missionPost = async (wsId, event) => {
+  const { body } = await api('POST', `/api/cli/mission-control/events?workspaceId=${encodeURIComponent(wsId)}`, { events: [event] });
+  return body;
+};
+
+// The producer time is read from the record, not the clock: the same command sent again is a replay, not a conflict.
+const missionEnvelope = (wsId, run, item, eventId, producerAt) => ({
+  eventId, schemaVersion: 1, workspaceId: wsId, runId: run.id, expectedRevision: item.revision, producerAt, bindingGeneration: run.binding.generation,
+});
+
+// The daily count (mc-receipts §2): one row per workspace and the total.
+const RECEIPT_COLUMNS = [
+  ['ownerAnswers', 'ANSWERS'], ['receivedOnTime', 'ON TIME'], ['receivedLate', 'LATE'], ['notReceived', 'NOT RECEIVED'],
+  ['overdue', 'OVERDUE'], ['pinned', 'PINNED'], ['done', 'DONE'],
+];
+const printReceipts = (body) => {
+  const rows = [...body.workspaces.map((row) => [row.workspaceName ? `${row.workspaceName} (${row.workspaceId})` : row.workspaceId, row]), ['total', body.total]];
+  const width = Math.max(9, ...rows.map(([name]) => name.length));
+  const lines = [`owner answers of ${body.day} (AEDT): received within 2 min, late, not received now, overdue over 24 h (not pinned), pinned, done`,
+    [`${'WORKSPACE'.padEnd(width)}`, ...RECEIPT_COLUMNS.map(([, head]) => head)].join('  ')];
+  for (const [name, row] of rows) {
+    lines.push([name.padEnd(width), ...RECEIPT_COLUMNS.map(([key, head]) => String(row[key]).padStart(head.length))].join('  '));
+  }
+  process.stdout.write(`${lines.join('\n')}\n`);
+};
 
 // The key the notice line carries: the same hash the server makes (missionBootstrapKey).
 const missionBootstrapKey = (bootstrapId, workspaceId, runId) =>
@@ -914,6 +1001,7 @@ const cmdMission = async (args) => {
   requireEnv();
   const sub = args[0];
   const rest = args.slice(1);
+  if (sub === 'receipts') return missionReceipts(rest);
   const wsId = missionWorkspace(rest);
   const endpoint = `/api/cli/mission-control?workspaceId=${encodeURIComponent(wsId)}`;
   if (sub === 'snapshot') {
@@ -922,38 +1010,72 @@ const cmdMission = async (args) => {
   }
   if (sub === 'answers') {
     const runId = flagValue(rest, '--run');
-    const all = rest.includes('--all');
+    if (rest.includes('--all') || rest.includes('--unresolved')) {
+      // History reads the snapshot: it stamps nothing (mc-receipts §2). Each answer carries its receipt.
+      const { body } = await api('GET', endpoint);
+      const answers = body.answers.filter((answer) => !runId || answer.runId === runId);
+      if (rest.includes('--unresolved')) {
+        // An older server serves no receipt, so "acknowledged and not closed" cannot be read: refuse, never an empty list.
+        const missing = answers.filter((answer) => !answer.receipt).length;
+        if (missing > 0) {
+          fail('routes-absent', `the server predates receipts: ${missing} of ${answers.length} answers carry no receipt `
+            + `(expected one on each); --unresolved needs a purplemux ${SERVER_LABEL} with mc-receipts`);
+        }
+        const items = new Map(body.items.filter((item) => item.state === 'answered').map((item) => [item.id, item]));
+        return out({
+          workspaceId: wsId,
+          humanInboxPolicy: body.humanInboxPolicy,
+          answers: answers
+            .filter((answer) => items.get(answer.itemId)?.answerId === answer.id && answer.receipt && answer.receipt.acknowledgedAt !== null && answer.receipt.closedAs === null)
+            .sort((a, b) => a.createdAt - b.createdAt)
+            .map((answer) => ({
+              ...answer,
+              resolveCommand: `purplemux mission resolve -w ${shellArg(wsId)} --item ${shellArg(answer.itemId)} --resolution "<what was done>"`,
+              pinCommand: `purplemux mission pin -w ${shellArg(wsId)} --answer ${shellArg(answer.id)} --until YYYY-MM-DD --tool NAME --reason "<why it waits>"`,
+            })),
+        });
+      }
+      const deliveries = body.deliveries.filter((delivery) => !runId || delivery.runId === runId);
+      return out({ workspaceId: wsId, humanInboxPolicy: body.humanInboxPolicy, answers, deliveries });
+    }
+    // The pending view is built by the server, which stamps the receiver's first read received. An older server has no
+    // route: the snapshot serves the same list, and nothing is stamped.
+    const served = await apiIfServed(`/api/cli/mission-control/answers?workspaceId=${encodeURIComponent(wsId)}${runId ? `&runId=${encodeURIComponent(runId)}` : ''}`);
+    if (served) {
+      return out({
+        workspaceId: wsId,
+        humanInboxPolicy: served.humanInboxPolicy,
+        answers: served.answers.map((answer) => ({
+          ...answer,
+          // The exact acknowledgement for this answer (story 12); null while the run is unbound.
+          ackCommand: answer.bindingGeneration === null ? null : missionAckCommand(wsId, answer, { revision: answer.itemRevision }, answer.bindingGeneration),
+        })),
+        ...(Array.isArray(served.readStamped) && served.readStamped.length ? { readStamped: served.readStamped } : {}),
+      });
+    }
     const { body } = await api('GET', endpoint);
     const answers = body.answers.filter((answer) => !runId || answer.runId === runId);
     const deliveries = body.deliveries.filter((delivery) => !runId || delivery.runId === runId);
-    if (!all) {
-      const items = new Map(body.items.filter((item) => item.state === 'answered').map((item) => [item.id, item]));
-      const pending = new Map(deliveries.filter((delivery) => delivery.state !== 'acknowledged').map((delivery) => [delivery.answerId, delivery]));
-      return out({
-        workspaceId: wsId,
-        humanInboxPolicy: body.humanInboxPolicy,
-        answers: answers.flatMap((answer) => {
-          const item = items.get(answer.itemId);
-          const delivery = pending.get(answer.id);
-          if (!item || !delivery) return [];
-          const run = body.runs.find((candidate) => candidate.id === answer.runId);
-          const generation = run?.binding?.generation ?? null;
-          return [{
-            ...answer,
-            itemRevision: item.revision,
-            bindingGeneration: generation,
-            delivery,
-            // The exact acknowledgement for this answer (story 12); null while the run is unbound.
-            ackCommand: generation === null ? null : missionAckCommand(wsId, answer, item, generation),
-          }];
-        }),
-      });
-    }
+    const items = new Map(body.items.filter((item) => item.state === 'answered').map((item) => [item.id, item]));
+    const pending = new Map(deliveries.filter((delivery) => delivery.state !== 'acknowledged').map((delivery) => [delivery.answerId, delivery]));
     return out({
       workspaceId: wsId,
       humanInboxPolicy: body.humanInboxPolicy,
-      answers,
-      deliveries,
+      answers: answers.flatMap((answer) => {
+        const item = items.get(answer.itemId);
+        const delivery = pending.get(answer.id);
+        if (!item || !delivery) return [];
+        const run = body.runs.find((candidate) => candidate.id === answer.runId);
+        const generation = run?.binding?.generation ?? null;
+        return [{
+          ...answer,
+          itemRevision: item.revision,
+          bindingGeneration: generation,
+          delivery,
+          // The exact acknowledgement for this answer (story 12); null while the run is unbound.
+          ackCommand: generation === null ? null : missionAckCommand(wsId, answer, item, generation),
+        }];
+      }),
     });
   }
   if (sub === 'bootstrap') {
@@ -974,16 +1096,16 @@ const cmdMission = async (args) => {
     const answerId = flagValue(rest, '--answer');
     const generation = flagValue(rest, '--generation');
     const revision = flagValue(rest, '--revision');
-    const eventId = flagValue(rest, '--event-id');
     const producerAt = flagValue(rest, '--producer-at');
-    if (!runId || !answerId || !eventId) die('--run, --answer, and --event-id are required');
+    const receipt = flagValue(rest, '--receipt');
+    if (!runId || !answerId) die('--run and --answer are required');
     if (!generation || !/^\d+$/.test(generation)) die('--generation must be a nonnegative integer');
     if (!revision || !/^\d+$/.test(revision)) die('--revision must be a nonnegative integer');
     if (!producerAt || !/^\d+$/.test(producerAt) || !Number.isSafeInteger(Number(producerAt))) {
       die('--producer-at must be a nonnegative safe integer copied from the answer command');
     }
     const event = {
-      eventId,
+      eventId: missionAckEventId(answerId, receipt, flagValue(rest, '--event-id')),
       schemaVersion: 1,
       workspaceId: wsId,
       runId,
@@ -991,16 +1113,69 @@ const cmdMission = async (args) => {
       producerAt: Number(producerAt),
       bindingGeneration: Number(generation),
       type: 'answer.acknowledged',
-      payload: { answerId },
+      payload: { answerId, ...(receipt === null ? {} : { receipt }) },
     };
-    const { body } = await api('POST', `/api/cli/mission-control/events?workspaceId=${encodeURIComponent(wsId)}`, { events: [event] });
+    const body = await missionPost(wsId, event);
+    // Told once per answer (the server answers it only at the first ack with no text): what the owner sees, and the fix.
+    for (const warning of Array.isArray(body.receiptWarning) ? body.receiptWarning : []) {
+      process.stderr.write(`receipt owed: ${warning.message}\n  purplemux mission ack -w ${shellArg(wsId)} --run ${shellArg(runId)} --answer ${shellArg(warning.answerId)}`
+        + ` --generation ${generation} --revision ${revision} --producer-at ${producerAt} --receipt "${RECEIPT_PLACEHOLDER}"\n`);
+    }
     return out(body);
+  }
+  if (sub === 'pin' || sub === 'unpin') {
+    const answerId = flagValue(rest, '--answer');
+    if (!answerId) die('--answer is required');
+    const { body } = await api('GET', endpoint);
+    const { answer, item, run } = missionTarget(body, { answerId });
+    if (sub === 'unpin') {
+      const pin = answer.receipt && answer.receipt.pin;
+      const event = { ...missionEnvelope(wsId, run, item, `mission-unpin-${answerId}-${pin ? pin.at : 'none'}`.slice(0, 128), pin ? pin.at : answer.createdAt), type: 'answer.unpinned', payload: { answerId } };
+      return out(await missionPost(wsId, event));
+    }
+    const untilText = flagValue(rest, '--until');
+    const tool = flagValue(rest, '--tool');
+    const reason = flagValue(rest, '--reason');
+    if (!untilText || !tool) die('--until YYYY-MM-DD|ISO and --tool NAME are required');
+    const until = missionUntil(untilText);
+    if (until === null) die(`--until is ${JSON.stringify(untilText)}: give a date YYYY-MM-DD (23:59 AEDT of that day) or an ISO time with its zone`);
+    // The id carries the current pin state (the latest pin or unpin), as unpin's does: pin, unpin, then the same pin
+    // is a new pin, never a silent replay of the first (review R1 r1, finding 4). A re-run before a change replays.
+    const pin = answer.receipt && answer.receipt.pin;
+    const unpinnedAt = pin ? (pin.unpinnedAt ?? null) : null;
+    const pinState = pin ? `${pin.at}-${unpinnedAt === null ? 'live' : unpinnedAt}` : 'none';
+    const eventId = `mission-pin-${answerId}-${shortHash(JSON.stringify([until, tool, reason, pinState]))}`.slice(0, 128);
+    const producerAt = pin ? (unpinnedAt ?? pin.at) : answer.createdAt;
+    const event = { ...missionEnvelope(wsId, run, item, eventId, producerAt), type: 'answer.pinned', payload: { answerId, until, tool, ...(reason === null ? {} : { reason }) } };
+    return out(await missionPost(wsId, event));
+  }
+  if (sub === 'resolve') {
+    const itemId = flagValue(rest, '--item');
+    const resolution = flagValue(rest, '--resolution');
+    if (!itemId || !resolution) die('--item and --resolution are required');
+    const { body } = await api('GET', endpoint);
+    const { item, run } = missionTarget(body, { itemId });
+    const event = { ...missionEnvelope(wsId, run, item, `mission-resolve-${itemId}-r${item.revision}`.slice(0, 128), item.updatedAt), type: 'attention.resolved', payload: { itemId, resolution } };
+    return out(await missionPost(wsId, event));
   }
   if (sub === 'ask') return missionAsk(rest, wsId);
   if (sub === 'thread') return missionThread(rest, wsId);
   if (sub === 'comment') return missionComment(rest, wsId);
   if (sub === 'attachment') return missionAttachment(rest, wsId);
-  die('usage: mission snapshot|bootstrap|events|answers|ack|ask|thread|comment|attachment -w WS [options]');
+  die('usage: mission snapshot|bootstrap|events|answers|ack|pin|unpin|resolve|receipts|ask|thread|comment|attachment -w WS [options]');
+};
+
+// `mission receipts [-w WS | --fleet] [--day YYYY-MM-DD] [--json]` (mc-receipts §2): a read; it stamps nothing.
+const missionReceipts = async (rest) => {
+  const fleet = rest.includes('--fleet');
+  const wsId = flagValue(rest, '--workspace') || flagValue(rest, '-w');
+  if (fleet === Boolean(wsId)) die('mission receipts needs one of -w WS or --fleet');
+  const day = flagValue(rest, '--day');
+  const query = new URLSearchParams(fleet ? { fleet: '1' } : { workspaceId: wsId });
+  if (day) query.set('day', day);
+  const { body } = await api('GET', `/api/cli/mission-control/receipts?${query}`);
+  if (rest.includes('--json')) return out(body);
+  return printReceipts(body);
 };
 
 // ADR-0051 §6: the thread of an item, its reply, and its files. The first word after the subcommand is the id.
@@ -4464,7 +4639,12 @@ Commands:
   mission bootstrap -w WS                  Read the reconcile steps for this workspace's pending Mission Control bootstrap, and
                                            each open bound run with its revision, bound tab and binding generation
                                            (a handoff, recovery or replacement of the orchestrator moves the binding)
-  mission answers -w WS [--run ID] [--all] Read unacknowledged answers for current answered items, each with its ackCommand; --all includes history
+  mission answers -w WS [--run ID] [--all | --unresolved]
+                                           Read unacknowledged answers for current answered items, each with its
+                                           receipt and ackCommand; your read, when your tab receives the answer, stamps
+                                           it received (once). --all includes history; --unresolved lists acknowledged
+                                           answers not closed, oldest first (a server before receipts: exit 6, never an
+                                           empty list). Neither stamps
   mission thread ID -w WS [--json]       Print an item's question, answer and whole reply thread, oldest first, each
                                            attachment with its host path (ADR-0051). ID is an item id or the comment
                                            id a "the owner replied" notice names
@@ -4473,8 +4653,23 @@ Commands:
                                            uploads one file (pdf, txt, md, csv, png, jpg, webp, heic, zip; 25 MB max).
                                            The owner sees the reply as unread; nothing is typed into a tab
   mission attachment ID -w WS -o FILE      Download an attachment of this workspace (a remote tab cannot read the path)
-  mission ack -w WS --run ID --answer ID --generation N --revision N --event-id ID --producer-at MS
-                                           Acknowledge one persisted answer after reading and applying it
+  mission ack -w WS --run ID --answer ID --generation N --revision N --producer-at MS --receipt "TEXT"
+                                           Acknowledge one answer at once, before you act on it, with one line on what you
+                                           will do (1..500 characters; the placeholder "<what you will do>" is refused).
+                                           A later ack with a new --receipt adds the text; the item does not change. With
+                                           no --receipt, "receipt owed:" prints once per answer (mission.receipt.mode
+                                           off|warn|block, default warn; block refuses it). --event-id is optional
+  mission pin -w WS --answer ID --until YYYY-MM-DD|ISO --tool NAME [--reason TEXT]
+                                           Hold an acknowledged answer for a tool, until at most 14 days from now (a bare
+                                           date is 23:59 AEDT that day, so the 14th day's date passes only before 23:59
+                                           now); it reads pinned, not overdue. A new pin replaces the old
+  mission unpin -w WS --answer ID          End the answer's live pin
+  mission resolve -w WS --item ID --resolution TEXT
+                                           Resolve an answered, acknowledged item when the work is done
+  mission receipts [-w WS | --fleet] [--day YYYY-MM-DD] [--json]
+                                           The owner's answers of one AEDT day by receipt: received within 2 min, late,
+                                           not received, overdue over 24 h, pinned, done. --fleet: the admin token or the
+                                           selected Scrum Master
   mc ask -w WS --json @DRAFT [--follows-up ID] [--fix]
                                            Check one attention.opened/attention.updated event's question against the
                                            server's format rules (ADR-0037), then post it. Defects print one per line
@@ -4679,7 +4874,8 @@ Commands:
                                            5000..120000 (ADR-0047 amendment). Mission Control's owner gate (rule 5,
                                            admin token): mission.opener.mode off|warn|block (unset: warn),
                                            mission.opener.owner-chat <workspaceId>/<tabId>, the owner's chat, and
-                                           mission.opener.records-root <absolute directory>, where party records live
+                                           mission.opener.records-root <absolute directory>, where party records live.
+                                           Receipts (admin token): mission.receipt.mode off|warn|block (unset: warn)
   config unset KEY [--expect-version N] [--reason TEXT]
                                            Remove a value (same authority); exit 7 when unset
   config history [KEY] [--json]            The last 200 changes: when, key, old -> new, version, who

@@ -5,6 +5,8 @@ import path from 'path';
 import Database from 'better-sqlite3';
 import type {
   IMissionAnswer,
+  IMissionAnswerPin,
+  IMissionAnswerReceipt,
   IMissionAnswerClassCount,
   IMissionAnswerRequest,
   IMissionAnswerResponse,
@@ -30,6 +32,8 @@ import type {
   IMissionItemDetail,
   IMissionQuestion,
   IMissionQuestionChanges,
+  IMissionReceiptStep,
+  IMissionReceiptTab,
   IMissionRun,
   IMissionRunReboundPayload,
   IMissionReviewerMovedPayload,
@@ -45,6 +49,7 @@ import type {
   TMissionRebindCause,
   TSoProposalState,
   TMissionCommentAuthor,
+  TMissionClosedAs,
 } from '@/types/mission-control';
 import { AUTO_ANSWERED_LIMIT } from '@/types/mission-control';
 import { MissionThreadStore, attachmentView } from '@/lib/mission-thread-store';
@@ -87,6 +92,7 @@ import {
   autoAnswerSubmissionId,
   type IAutoAnswerRule,
 } from '@/lib/mission-control-auto-answer';
+import { isPinLive, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState } from '@/lib/mission-receipts';
 import {
   FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
 } from '@/lib/mission-control-validation';
@@ -150,6 +156,52 @@ export interface IMissionApplyEventsResult {
   followedUps?: IMissionFollowedUp[];
   /** The owner gate's refusals in warn mode: each item opened, and in block mode it would have been refused. */
   ownerGate?: IOwnerGateFinding[];
+  /** mc-receipts: each answer this batch acknowledged for the first time with no receipt text; absent when none. */
+  receiptOwed?: IMissionReceiptOwed[];
+}
+
+/** An answer acknowledged with no receipt text (design §2 line 5): told once, at its first ack. */
+export interface IMissionReceiptOwed {
+  answerId: string;
+  itemId: string;
+}
+
+/** Who reads `mission answers`, and the runs it receives (the receiver rule, design §3, `isAnswerReceiver`). */
+export interface IMissionAnswerReader {
+  tabId: string;
+  tabName?: string | null;
+  identity: string | null;
+  receiverRunIds: ReadonlySet<string>;
+}
+
+/** One answer of the pending view, as `mission answers` prints it (the CLI adds the ackCommand). */
+export interface IMissionPendingAnswer extends IMissionAnswer {
+  itemRevision: number;
+  bindingGeneration: number | null;
+  delivery: IMissionDelivery;
+  receipt: IMissionAnswerReceipt;
+}
+
+/** One workspace's day of owner answers, by receipt (`mission receipts`). */
+export interface IMissionReceiptCounts {
+  workspaceId: string;
+  ownerAnswers: number;
+  /** Received (read or acknowledged) within 2 min of the answer. */
+  receivedOnTime: number;
+  receivedLate: number;
+  /** Not received now, and not closed. */
+  notReceived: number;
+  /** Received over 24 h ago, not done, no live pin. */
+  overdue: number;
+  pinned: number;
+  done: number;
+}
+
+/** The tab a request came from, as the route resolved it from the credential; null fields when none (admin, tab-less token). */
+export interface IMissionCallerTab {
+  tabId: string | null;
+  identity: string | null;
+  tabName?: string | null;
 }
 
 /** What a follow-up names and carries, for the store's check (ADR-0037 amendment D2, edge cases). */
@@ -185,6 +237,8 @@ export interface IMissionEventAuthority {
    * Checked where the item would open for the owner: an `attention.opened` that opens, or an update that promotes.
    */
   ownerGate?: IMissionOwnerGateContext | null;
+  /** mc-receipts: the request's tab, for the ack, receipt and pin marks; absent for a server producer. */
+  caller?: IMissionCallerTab | null;
 }
 
 /** What the owner gate needs of one event: the mode, the bound owner chat, the sender and the party record's verdict. */
@@ -635,6 +689,107 @@ const deliveryFromRow = (row: IDeliveryRow): IMissionDelivery => ({
   updatedAt: row.updated_at,
 });
 
+/** One stamp of one answer (mc-receipts §1): a read, an ack (with its receipt text), a pin, an unpin or the close. */
+interface IMarkRow {
+  event_id: string;
+  answer_id: string;
+  item_id: string;
+  workspace_id: string;
+  kind: 'read' | 'ack' | 'pin' | 'unpin' | 'closed';
+  text: string | null;
+  until_at: number | null;
+  tool: string | null;
+  closed_as: TMissionClosedAs | null;
+  tab_id: string | null;
+  /** The tab's name when the mark was written; a later rename does not change it. */
+  tab_name: string | null;
+  identity: string | null;
+  at: number;
+}
+
+interface IStepRow {
+  key: string;
+  answer_id: string | null;
+  workspace_id: string;
+  step: string;
+  target_tab_id: string | null;
+  at: number;
+  outcome: string;
+  reason: string | null;
+}
+
+/** The tab of a mark; the admin token (no tab) is named as such; null when the mark records no tab. */
+const markTab = (mark: IMarkRow | undefined): IMissionReceiptTab | null => {
+  if (mark?.tab_id) return { tabId: mark.tab_id, tabName: mark.tab_name, identity: mark.identity };
+  return mark?.identity === 'admin' ? { tabId: null, tabName: null, identity: 'admin' } : null;
+};
+
+/** The latest pin, ended by a later unpin; null when the answer was never pinned. */
+const pinOf = (marks: readonly IMarkRow[]): IMissionAnswerPin | null =>
+  marks.reduce<IMissionAnswerPin | null>((pin, mark) => {
+    if (mark.kind === 'pin') {
+      return { until: mark.until_at as number, tool: mark.tool as string, reason: mark.text, at: mark.at, tabId: mark.tab_id, unpinnedAt: null };
+    }
+    return mark.kind === 'unpin' && pin !== null && pin.unpinnedAt === null ? { ...pin, unpinnedAt: mark.at } : pin;
+  }, null);
+
+/**
+ * One answer's receipt (mc-receipts §1, §2) from its stored stamps, at `now`. `marks` are the answer's own, oldest
+ * first. An ack from before the marks table (or the follow-up's own ack) is received by "a tab not recorded".
+ */
+const receiptOf = (
+  answer: IAnswerRow,
+  delivery: IDeliveryRow | undefined,
+  item: IItemRow | undefined,
+  run: IRunRow | undefined,
+  marks: readonly IMarkRow[],
+  steps: readonly IStepRow[],
+  now: number,
+): IMissionAnswerReceipt => {
+  const acknowledgedAt = delivery?.state === 'acknowledged' ? delivery.acknowledged_at : null;
+  // Only the mark the acknowledging ack wrote names who acknowledged: an ack from before the marks table has none, and
+  // a later receipt is not that ack (review R1 r1, finding 5).
+  const firstAck = acknowledgedAt === null ? undefined
+    : marks.find((mark) => mark.kind === 'ack' && mark.at === acknowledgedAt);
+  const firstRead = marks.find((mark) => mark.kind === 'read');
+  const viaRead = firstRead !== undefined && (acknowledgedAt === null || firstRead.at <= acknowledgedAt);
+  const receivedAt = viaRead ? firstRead.at : acknowledgedAt;
+  const closed = marks.find((mark) => mark.kind === 'closed');
+  // A close with no mark (written by a release from before the marks table, after the backfill ran) still closes.
+  const current = item?.answer_id === answer.id;
+  const closedAs: TMissionClosedAs | null = closed?.closed_as
+    ?? (current && item?.state === 'resolved' ? 'resolved' : current && item?.state === 'cancelled' ? 'cancelled' : null);
+  const binding = run ? parseJson<IMissionBinding>(run.binding_json) : null;
+  const stamps = {
+    answeredAt: answer.created_at,
+    receivedAt,
+    acknowledgedAt,
+    pin: pinOf(marks),
+    closedAs,
+    receiver: binding ? { tabId: binding.tabId, reason: 'binding' } : { tabId: null, reason: 'no-binding' },
+  };
+  return {
+    state: receiptState(stamps, now),
+    ...stamps,
+    deliveredAt: delivery?.submitted_at ?? null,
+    receivedBy: viaRead ? markTab(firstRead) : markTab(firstAck),
+    receivedVia: receivedAt === null ? null : viaRead ? 'read' : 'ack',
+    acknowledgedBy: acknowledgedAt === null ? null : markTab(firstAck),
+    receipts: marks.filter((mark) => mark.kind === 'ack' && mark.text !== null)
+      .map((mark) => ({ text: mark.text as string, at: mark.at, tabId: mark.tab_id })),
+    resolvedAt: closed?.at ?? (closedAs && item ? item.updated_at : null),
+    steps: steps.map((step): IMissionReceiptStep => ({
+      step: step.step, at: step.at, outcome: step.outcome, reason: step.reason, targetTabId: step.target_tab_id,
+    })),
+  };
+};
+
+const groupBy = <T, K>(rows: readonly T[], key: (row: T) => K): Map<K, T[]> => {
+  const groups = new Map<K, T[]>();
+  for (const row of rows) groups.set(key(row), [...(groups.get(key(row)) ?? []), row]);
+  return groups;
+};
+
 const eventFromRow = (row: IEventRow): IMissionEvent => ({
   seq: row.seq,
   id: row.id,
@@ -708,8 +863,110 @@ export class MissionControlStore {
     this.ensureLinkTable();
     this.ensureNeedsDecisionLineTable();
     this.ensureOwnerItemTable();
+    this.ensureReceiptTables();
     this.thread = new MissionThreadStore(this.database);
   }
+
+  /**
+   * The stamps of each answer (mc-receipts §1): unversioned side tables like the openers, so `user_version` stays 4 and
+   * a rolled-back release still opens the file (M10). Nothing here writes an item: an ack, a receipt, a pin or a read
+   * changes no revision, state or `updated_at`, and writes no `mission_item_changes` row.
+   * When the marks table is new, the close of every answered item already closed is copied from its event, once.
+   */
+  private ensureReceiptTables = (): void => {
+    this.database.transaction(() => {
+      const fresh = this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mission_answer_marks'").get() === undefined;
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS mission_answer_marks (
+          event_id TEXT PRIMARY KEY, answer_id TEXT NOT NULL, item_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
+          kind TEXT NOT NULL, text TEXT, until_at INTEGER, tool TEXT, closed_as TEXT, tab_id TEXT, tab_name TEXT,
+          identity TEXT, at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS mission_answer_marks_answer_idx ON mission_answer_marks(answer_id, at);
+        CREATE INDEX IF NOT EXISTS mission_answer_marks_workspace_idx ON mission_answer_marks(workspace_id);
+        CREATE TABLE IF NOT EXISTS mission_receipt_steps (
+          key TEXT PRIMARY KEY, answer_id TEXT, workspace_id TEXT NOT NULL, step TEXT NOT NULL,
+          target_tab_id TEXT, at INTEGER NOT NULL, outcome TEXT NOT NULL, reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS mission_receipt_steps_answer_idx ON mission_receipt_steps(answer_id, at);
+      `);
+      if (fresh) this.backfillClosedMarks();
+    })();
+  };
+
+  /** One `closed` mark per closed item's current answer, at its closing event (else its `updated_at`). */
+  private backfillClosedMarks = (): void => {
+    const closed = this.database.prepare(`SELECT * FROM attention_items
+      WHERE state IN ('resolved','cancelled') AND answer_id IS NOT NULL`).all() as IItemRow[];
+    const closing = this.database.prepare(`SELECT * FROM events WHERE entity_id = ? AND type = ?
+      ORDER BY seq DESC LIMIT 1`);
+    for (const item of closed) {
+      const type = item.state === 'resolved' ? 'attention.resolved' : 'attention.cancelled';
+      const event = closing.get(item.id, type) as IEventRow | undefined;
+      const closedAs: TMissionClosedAs = item.state === 'cancelled'
+        ? 'cancelled'
+        : event?.id.startsWith(FOLLOW_UP_EVENT_PREFIX) ? 'followed-up' : 'resolved';
+      this.writeClosedMark(item.answer_id as string, item, closedAs, event?.committed_at ?? item.updated_at);
+    }
+  };
+
+  /** The close of an answered item (resolve, cancel, follow-up), in the closing transaction. */
+  private writeClosedMark = (answerId: string, item: Pick<IItemRow, 'id' | 'workspace_id'>, closedAs: TMissionClosedAs, at: number): void => {
+    this.database.prepare(`INSERT OR IGNORE INTO mission_answer_marks
+      (event_id,answer_id,item_id,workspace_id,kind,closed_as,at) VALUES (?,?,?,?,'closed',?,?)`)
+      .run(`closed:${answerId}`, answerId, item.id, item.workspace_id, closedAs, at);
+  };
+
+  /**
+   * An agent's mark (ack, pin, unpin), keyed `event:<event id>`. The server's own keys (`read:`, `closed:`) never start
+   * so, so an event id an agent chose can never take a server mark's key (review R1 r1, finding 8).
+   */
+  private writeMark = (
+    eventId: string,
+    answer: { answerId: string; itemId: string; workspaceId: string },
+    kind: IMarkRow['kind'],
+    fields: { text?: string | null; untilAt?: number | null; tool?: string | null; caller?: IMissionCallerTab | null },
+    at: number,
+  ): void => {
+    this.database.prepare(`INSERT OR IGNORE INTO mission_answer_marks
+      (event_id,answer_id,item_id,workspace_id,kind,text,until_at,tool,closed_as,tab_id,tab_name,identity,at) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?)`)
+      .run(`event:${eventId}`, answer.answerId, answer.itemId, answer.workspaceId, kind, fields.text ?? null, fields.untilAt ?? null,
+        fields.tool ?? null, fields.caller?.tabId ?? null, fields.caller?.tabId ? fields.caller.tabName ?? null : null,
+        fields.caller?.identity ?? null, at);
+  };
+
+  /**
+   * The receipts of these answers at `now`, read in the caller's transaction. `scope` bounds the bulk reads: one item
+   * (an item page), one workspace, or the whole store; every answer in `answerRows` must lie inside it.
+   */
+  private receiptsOf = (
+    answerRows: readonly IAnswerRow[],
+    now: number,
+    scope: { itemId?: string; workspaceId?: string } = {},
+  ): Map<string, IMissionAnswerReceipt> => {
+    const receipts = new Map<string, IMissionAnswerReceipt>();
+    if (answerRows.length === 0) return receipts;
+    const [where, args] = scope.itemId !== undefined
+      ? ['WHERE item_id = ?', [scope.itemId]]
+      : scope.workspaceId !== undefined ? ['WHERE workspace_id = ?', [scope.workspaceId]] : ['', []];
+    const rows = <T>(sql: string): T[] => this.database.prepare(sql).all(...args) as T[];
+    const marks = groupBy(rows<IMarkRow>(`SELECT * FROM mission_answer_marks ${where} ORDER BY at, rowid`), (mark) => mark.answer_id);
+    const stepWhere = scope.itemId !== undefined
+      ? 'WHERE answer_id IN (SELECT id FROM answers WHERE item_id = ?)'
+      : where;
+    const steps = groupBy(rows<IStepRow>(`SELECT * FROM mission_receipt_steps ${stepWhere} ORDER BY at, key`), (step) => step.answer_id);
+    const deliveryWhere = scope.itemId !== undefined ? 'WHERE answer_id IN (SELECT id FROM answers WHERE item_id = ?)' : where;
+    const deliveries = new Map(rows<IDeliveryRow>(`SELECT * FROM deliveries ${deliveryWhere}`).map((row) => [row.answer_id, row]));
+    const items = new Map(rows<IItemRow>(`SELECT * FROM attention_items ${scope.itemId !== undefined ? 'WHERE id = ?' : where}`)
+      .map((row) => [row.id, row]));
+    const runs = new Map((this.database.prepare(`SELECT * FROM runs WHERE id IN (SELECT run_id FROM answers ${where})`).all(...args) as IRunRow[])
+      .map((row) => [row.id, row]));
+    for (const answer of answerRows) {
+      receipts.set(answer.id, receiptOf(answer, deliveries.get(answer.id), items.get(answer.item_id), runs.get(answer.run_id),
+        marks.get(answer.id) ?? [], steps.get(answer.id) ?? [], now));
+    }
+    return receipts;
+  };
 
   /**
    * The line keys of NEEDS-DECISION items (story PM-2): an unversioned side table like the openers, so a release from
@@ -1113,7 +1370,8 @@ export class MissionControlStore {
         suggestionsByItem.get(row.id) ?? [], proposalByItem.get(row.id) ?? null, linksByItem.get(row.id) ?? NO_LINKS));
       const answersByClass = this.answersByClass(generatedAt, workspaceId);
       const autoAnswered = this.autoAnswered(generatedAt, workspaceId);
-      const answers = answerRows.map(answerFromRow);
+      const receipts = this.receiptsOf(answerRows, generatedAt, workspaceId ? { workspaceId } : {});
+      const answers = answerRows.map((row) => ({ ...answerFromRow(row), receipt: receipts.get(row.id) }));
       const deliveries = (this.database.prepare(`SELECT * FROM deliveries${where} ORDER BY updated_at DESC`).all(...args) as IDeliveryRow[]).map(deliveryFromRow);
       const eventWhere = workspaceId ? 'WHERE workspace_id = ?' : '';
       const recentEvents = (this.database.prepare(`SELECT * FROM events ${eventWhere} ORDER BY seq DESC LIMIT 100`).all(...args) as IEventRow[]).reverse().map(eventFromRow);
@@ -1204,6 +1462,10 @@ export class MissionControlStore {
       const answeredItems = slim ? items.filter((item) => item.state === 'answered') : [];
       const acknowledgedUnresolved = answeredItems
         .filter((item) => item.answerId && deliveryByAnswer.get(item.answerId)?.state === 'acknowledged').length;
+      const currentReceipts = items.filter((item) => item.state === 'answered' && item.answerId)
+        .map((item) => receipts.get(item.answerId as string))
+        .filter((receipt): receipt is IMissionAnswerReceipt => receipt !== undefined);
+      const countOf = (...states: string[]): number => currentReceipts.filter((receipt) => states.includes(receipt.state)).length;
       const servedItems = slim ?? items;
       const servedIds = new Set(servedItems.map((item) => item.id));
       const servedAnswers = slim ? answers.filter((answer) => servedIds.has(answer.itemId)) : answers;
@@ -1228,6 +1490,12 @@ export class MissionControlStore {
         pendingBootstrapEntries,
         answersByClass,
         autoAnswered,
+        notReceivedTotal: countOf('late', 'no-receiver'),
+        overdueTotal: countOf('overdue', 'pin-ended'),
+        pinnedTotal: countOf('pinned'),
+        // The faces' "Received, not done": received (read or acknowledged), with no live pin. acknowledgedUnresolvedTotal
+        // keeps its ADR-0051 meaning (pinned included), which the installed phone reads (review R1 r1, finding 3).
+        receivedNotDoneTotal: currentReceipts.filter((receipt) => receipt.receivedAt !== null && receipt.state !== 'pinned').length,
         ...(slim ? {
           historyTotal: this.thread.closedItemCount(),
           unreadReplyItems: this.thread.unreadReplyItemCount(),
@@ -1248,17 +1516,106 @@ export class MissionControlStore {
       const files = this.thread.attachmentsOfAnswers(answerRows.map((answer) => answer.id));
       const deliveries = (this.database.prepare(`SELECT d.* FROM deliveries d JOIN answers a ON a.id = d.answer_id
         WHERE a.item_id = ? ORDER BY d.updated_at`).all(itemId) as IDeliveryRow[]).map(deliveryFromRow);
+      const receipts = this.receiptsOf(answerRows, Date.now(), { itemId });
       return {
         schemaVersion: 1 as const,
         item: { ...this.item(row), thread: this.thread.summaries([itemId]).get(itemId) },
         answers: answerRows.map((answer) => ({
           ...answerFromRow(answer),
+          receipt: receipts.get(answer.id),
           attachments: (files.get(answer.id) ?? []).map((stored) => attachmentView(stored, withPath)),
         })),
         deliveries,
         comments: this.thread.comments(itemId, withPath),
         readAt: this.thread.readAt(itemId),
       };
+    })();
+
+  /**
+   * The pending view of `mission answers` (mc-receipts §2): each answer of an answered item whose delivery is not
+   * acknowledged, newest first, with its item revision, binding generation, delivery and receipt. When `reader` names a
+   * run it receives, its first read of each answer of that run writes one `read` mark; a later read writes nothing, and
+   * no other reader writes anything. The stamp runs in its own write after the read: a failed stamp never fails the
+   * read; its error is returned, and the next read takes the stamp again.
+   */
+  pendingAnswers = (
+    workspaceId: string,
+    options: { runId?: string | null; reader?: IMissionAnswerReader | null; now?: number } = {},
+  ): { answers: IMissionPendingAnswer[]; stamped: string[]; stampError: string | null } => {
+    const now = options.now ?? Date.now();
+    const readRows = (): IAnswerRow[] => this.database.prepare(`SELECT a.* FROM answers a
+      JOIN attention_items i ON i.id = a.item_id AND i.answer_id = a.id AND i.state = 'answered'
+      JOIN deliveries d ON d.answer_id = a.id AND d.state <> 'acknowledged'
+      WHERE a.workspace_id = ?${options.runId ? ' AND a.run_id = ?' : ''}
+      ORDER BY a.created_at DESC, a.rowid DESC`).all(...(options.runId ? [workspaceId, options.runId] : [workspaceId])) as IAnswerRow[];
+    const reader = options.reader ?? null;
+    const toStamp = reader ? this.database.transaction(readRows)().filter((row) => reader.receiverRunIds.has(row.run_id)) : [];
+    const stamped: string[] = [];
+    let stampError: string | null = null;
+    if (reader && toStamp.length) {
+      try {
+        this.database.transaction(() => {
+          for (const row of toStamp) {
+            const result = this.database.prepare(`INSERT OR IGNORE INTO mission_answer_marks
+              (event_id,answer_id,item_id,workspace_id,kind,text,until_at,tool,closed_as,tab_id,tab_name,identity,at)
+              VALUES (?,?,?,?,'read',NULL,NULL,NULL,NULL,?,?,?,?)`)
+              .run(`read:${row.id}:${reader.tabId}`, row.id, row.item_id, row.workspace_id, reader.tabId, reader.tabName ?? null, reader.identity, now);
+            if (result.changes > 0) stamped.push(row.id);
+          }
+        })();
+      } catch (error) {
+        stamped.length = 0;
+        stampError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    const answers = this.database.transaction((): IMissionPendingAnswer[] => {
+      const rows = readRows();
+      const receipts = this.receiptsOf(rows, now, { workspaceId });
+      return rows.map((row) => {
+        const item = this.itemRow(row.item_id) as IItemRow;
+        const run = this.runRow(row.run_id);
+        const delivery = this.database.prepare('SELECT * FROM deliveries WHERE answer_id = ?').get(row.id) as IDeliveryRow;
+        return {
+          ...answerFromRow(row),
+          itemRevision: item.revision,
+          bindingGeneration: run ? parseJson<IMissionBinding>(run.binding_json)?.generation ?? null : null,
+          delivery: deliveryFromRow(delivery),
+          receipt: receipts.get(row.id) as IMissionAnswerReceipt,
+        };
+      });
+    })();
+    return { answers, stamped, stampError };
+  };
+
+  /**
+   * The daily receipt count (`mission receipts`, design §2): the owner's answers made in [dayStart, dayEnd), per
+   * workspace, each counted by its receipt at `now`. A workspace with no owner answer that day has no row.
+   */
+  receiptCounts = (input: { workspaceId: string | null; dayStart: number; dayEnd: number; now: number }): IMissionReceiptCounts[] =>
+    this.database.transaction((): IMissionReceiptCounts[] => {
+      const rows = this.database.prepare(`SELECT * FROM answers WHERE actor NOT LIKE 'system:%' AND created_at >= ? AND created_at < ?
+        ${input.workspaceId ? 'AND workspace_id = ?' : ''} ORDER BY workspace_id, created_at`)
+        .all(...[input.dayStart, input.dayEnd, ...(input.workspaceId ? [input.workspaceId] : [])]) as IAnswerRow[];
+      const receipts = this.receiptsOf(rows, input.now, input.workspaceId ? { workspaceId: input.workspaceId } : {});
+      const counts = new Map<string, IMissionReceiptCounts>();
+      for (const row of rows) {
+        const receipt = receipts.get(row.id) as IMissionAnswerReceipt;
+        const entry = counts.get(row.workspace_id) ?? {
+          workspaceId: row.workspace_id, ownerAnswers: 0, receivedOnTime: 0, receivedLate: 0, notReceived: 0, overdue: 0, pinned: 0, done: 0,
+        };
+        entry.ownerAnswers += 1;
+        if (receipt.receivedAt !== null) {
+          if (receipt.receivedAt - receipt.answeredAt <= RECEIPT_LATE_MS) entry.receivedOnTime += 1;
+          else entry.receivedLate += 1;
+        } else if (receipt.closedAs === null) {
+          entry.notReceived += 1;
+        }
+        if (receipt.state === 'overdue' || receipt.state === 'pin-ended') entry.overdue += 1;
+        if (receipt.state === 'pinned') entry.pinned += 1;
+        if (receipt.state === 'done') entry.done += 1;
+        counts.set(row.workspace_id, entry);
+      }
+      return [...counts.values()];
     })();
 
   /** Record one comment on an existing item of any state (ADR-0051 §4). */
@@ -1577,6 +1934,7 @@ export class MissionControlStore {
     const transaction = this.database.transaction(() => {
       const committed: IMissionEvent[] = [];
       const gateWarnings: IOwnerGateFinding[] = [];
+      const receiptOwed: IMissionReceiptOwed[] = [];
       let allReplayed = true;
       for (const event of events) {
         const requestHash = contentHash(event);
@@ -1592,7 +1950,7 @@ export class MissionControlStore {
           ? suppliedAuthority
           : { resolvedIdentity: suppliedAuthority, configuredOrchestratorTabId: null };
         committed.push(this.applyOneEvent(event, requestHash, authority, options.questionMinVersion ?? 1, options.soProposals?.get(event.eventId) ?? null,
-          options.ndLines?.get(event.eventId) ?? null, gateWarnings));
+          options.ndLines?.get(event.eventId) ?? null, gateWarnings, receiptOwed));
       }
       const cursor = Number((this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS cursor FROM events').get() as { cursor: number }).cursor);
       // A replay rebuilds the same answer from the stored link, so the asker reads it either way.
@@ -1605,6 +1963,7 @@ export class MissionControlStore {
         replayed: allReplayed,
         ...(followedUps.length === 1 ? { followedUp: followedUps[0] } : followedUps.length > 1 ? { followedUps } : {}),
         ...(gateWarnings.length ? { ownerGate: gateWarnings } : {}),
+        ...(receiptOwed.length ? { receiptOwed } : {}),
       };
     });
     try {
@@ -1624,6 +1983,7 @@ export class MissionControlStore {
     soProposal: TMissionSoProposalInput | null = null,
     ndLine: IMissionNeedsDecisionLineInput | null = null,
     gateWarnings: IOwnerGateFinding[] = [],
+    receiptOwed: IMissionReceiptOwed[] = [],
   ): IMissionEvent => {
     const now = Date.now();
     const resolvedIdentity = authority.resolvedIdentity;
@@ -1714,10 +2074,11 @@ export class MissionControlStore {
     }
 
     this.requireBindingGeneration(event, run);
-    const itemId = event.type === 'answer.acknowledged'
+    const answerEvent = event.type === 'answer.acknowledged' || event.type === 'answer.pinned' || event.type === 'answer.unpinned';
+    const itemId = answerEvent
       ? (this.database.prepare('SELECT item_id FROM answers WHERE id=?').get(event.payload.answerId) as { item_id: string } | undefined)?.item_id
       : event.payload.itemId;
-    if (!itemId) throw new MissionControlError(404, 'not-found', `answer ${event.type === 'answer.acknowledged' ? event.payload.answerId : ''} not found`);
+    if (!itemId) throw new MissionControlError(404, 'not-found', `answer ${answerEvent ? event.payload.answerId : ''} not found`);
     const itemRow = this.itemRow(itemId);
 
     if (event.type === 'attention.opened') {
@@ -1837,6 +2198,7 @@ export class MissionControlStore {
       if (item.answerId) {
         this.database.prepare(`UPDATE deliveries SET state='held', next_attempt_at=NULL, last_error='attention item cancelled', updated_at=? WHERE answer_id=? AND state IN ('queued','dispatching')`)
           .run(now, item.answerId);
+        this.writeClosedMark(item.answerId, itemRow, 'cancelled', now);
       }
       return this.insertEvent(event, item.id, revision, now, requestHash,
         this.eventPayloadWithRouting(event.payload, 'cancelled', item.candidateReason, item.humanReview));
@@ -1855,6 +2217,7 @@ export class MissionControlStore {
       const revision = item.revision + 1;
       this.database.prepare(`UPDATE attention_items SET revision=?, state='resolved', resolution=?, updated_at=? WHERE id=?`)
         .run(revision, event.payload.resolution, now, item.id);
+      this.writeClosedMark(item.answerId as string, itemRow, 'resolved', now);
       return this.insertEvent(event, item.id, revision, now, requestHash,
         this.eventPayloadWithRouting(event.payload, 'resolved', item.candidateReason, item.humanReview));
     }
@@ -1862,10 +2225,41 @@ export class MissionControlStore {
     if (item.state !== 'answered' || item.answerId !== event.payload.answerId) missionConflict('answer is not current for this attention item', item);
     const delivery = this.database.prepare('SELECT * FROM deliveries WHERE answer_id=?').get(event.payload.answerId) as IDeliveryRow | undefined;
     if (!delivery) throw new MissionControlError(404, 'not-found', `delivery for answer ${event.payload.answerId} not found`);
+    // mc-receipts: the ack, a receipt, a pin and an unpin write the delivery row and a mark only. The item's revision,
+    // state and updated_at stay, and no mission_item_changes row is written: a tool that waits on an unchanged item
+    // (the pinned owner item prod-standing-yes-7d-1204) may ack at once.
+    const answer = { answerId: event.payload.answerId, itemId: item.id, workspaceId: item.workspaceId };
+    const caller = authority.caller ?? null;
+    if (event.type === 'answer.pinned' || event.type === 'answer.unpinned') {
+      if (delivery.state !== 'acknowledged') {
+        throw new MissionControlError(409, 'not-acknowledged', `answer ${answer.answerId} is not acknowledged (delivery state ${delivery.state}); `
+          + `a pin needs the ack first: purplemux mission ack -w ${event.workspaceId} --run ${event.runId} --answer ${answer.answerId} `
+          + `--generation ${event.bindingGeneration} --revision ${item.revision} --producer-at ${event.producerAt} --receipt "${RECEIPT_PLACEHOLDER}"`, item);
+      }
+      const pin = pinOf(this.database.prepare('SELECT * FROM mission_answer_marks WHERE answer_id = ? ORDER BY at, rowid')
+        .all(answer.answerId) as IMarkRow[]);
+      if (event.type === 'answer.pinned') {
+        const refusal = pinUntilRefusal(event.payload.until, now);
+        if (refusal) invalidMissionRequest(refusal);
+        this.writeMark(event.eventId, answer, 'pin', { text: event.payload.reason?.trim() ?? null, untilAt: event.payload.until, tool: event.payload.tool, caller }, now);
+      } else {
+        if (!isPinLive(pin, now)) {
+          const ended = pinEndedAt(pin, now);
+          throw new MissionControlError(409, 'not-pinned', `answer ${answer.answerId} has no live pin `
+            + `(${ended === null ? 'it was never pinned' : `its last pin ended ${new Date(ended).toISOString()}`}); nothing to unpin`, item);
+        }
+        this.writeMark(event.eventId, answer, 'unpin', { caller }, now);
+      }
+      return this.insertEvent(event, item.id, item.revision, now, requestHash);
+    }
+    const receipt = event.payload.receipt?.trim() ?? null;
     if (delivery.state !== 'acknowledged') {
       this.database.prepare(`UPDATE deliveries SET state='acknowledged', next_attempt_at=NULL, acknowledged_at=?, updated_at=? WHERE id=?`)
         .run(now, now, delivery.id);
+      // Told once per answer: only the ack that first acknowledged it, and only when it carried no text.
+      if (receipt === null) receiptOwed.push({ answerId: answer.answerId, itemId: item.id });
     }
+    this.writeMark(event.eventId, answer, 'ack', { text: receipt, caller }, now);
     return this.insertEvent(event, item.id, item.revision, now, requestHash);
   };
 
@@ -1927,6 +2321,7 @@ export class MissionControlStore {
       // As `answer.acknowledged` does; the version moves, so a claim that read the old row cannot take it.
       this.database.prepare(`UPDATE deliveries SET state='acknowledged', next_attempt_at=NULL, acknowledged_at=?, updated_at=MAX(?,updated_at+1)
         WHERE answer_id=? AND state<>'acknowledged'`).run(now, now, target.answer_id);
+      this.writeClosedMark(target.answer_id, target, 'followed-up', now);
     }
     const revision = target.revision + 1;
     const resolution = `Followed up by ${itemId}.`;

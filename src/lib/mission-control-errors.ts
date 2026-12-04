@@ -18,6 +18,12 @@ export type TMissionErrorCode =
   | 'already-open'
   /** The owner gate in block mode (rule 5): `detail.ownerGate` names each rule, what it measured and what it expected. */
   | 'owner-gate-refused'
+  /** mc-receipts: a pin needs the answer acknowledged first; the message names the ack command. */
+  | 'not-acknowledged'
+  /** mc-receipts: an unpin needs a live pin. */
+  | 'not-pinned'
+  /** mc-receipts: `mission.receipt.mode` is block and the ack carries no receipt text. */
+  | 'receipt-required'
   | 'storage-unavailable';
 
 const MISSION_CONTROL_ERROR_BRAND = Symbol.for('purplemux.mission-control-error');
@@ -30,6 +36,9 @@ const ERROR_STATUS: Record<TMissionErrorCode, number> = {
   conflict: 409,
   'already-open': 409,
   'owner-gate-refused': 403,
+  'not-acknowledged': 409,
+  'not-pinned': 409,
+  'receipt-required': 400,
   'storage-unavailable': 503,
 };
 

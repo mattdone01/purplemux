@@ -232,3 +232,12 @@ and other content takes a new id. The item page marks read with `{ at }`, the ne
   `acknowledgedUnresolvedTotal` (MOB-3).
 - A comment is a pointer the agent pulls; no comment text is typed into a tab.
 - Attachments are durable until removed by hand; orphans are pruned after 7 days.
+
+## Amendment (mc-receipts R1, 4 Dec 2026): the totals stay additive
+
+`acknowledgedUnresolvedTotal` keeps the meaning of §1: every `answered` item whose delivery is `acknowledged`, pinned
+answers included. The installed phone reads it as the whole of "Acknowledged, awaiting resolution". mc-receipts adds,
+on every snapshot, `notReceivedTotal`, `overdueTotal`, `pinnedTotal` and `receivedNotDoneTotal`: the last is the
+current answers received (read or acknowledged) with no live pin, the "Received, not done" section of the web (R3)
+and phone (R4) faces, which show Pinned apart. No field changes its meaning; a face that reads the new fields shows
+"N of receivedNotDoneTotal" and "N of pinnedTotal".
