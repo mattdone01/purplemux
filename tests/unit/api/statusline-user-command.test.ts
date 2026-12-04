@@ -24,12 +24,17 @@ describe('runUserCommand', () => {
     expect(await runUserCommand('printf partial; printf why >&2; exit 3', '')).toBe('partial');
   });
 
+  it('answers the partial stdout when a signal ends the command (S5a r1 F2)', async () => {
+    const { runUserCommand } = await import('@/pages/api/status/statusline');
+    expect(await runUserCommand('printf partial; kill -TERM $$', '')).toBe('partial');
+  });
+
   it('runs as sh -c through the agent side', async () => {
     const calls: IAgentExecRequest[] = [];
     setAgentSide({ ...LOCAL_AGENT_SIDE, exec: async (request) => { calls.push(request); return { stdout: 'line', stderr: '' }; } });
     const { runUserCommand } = await import('@/pages/api/status/statusline');
     expect(await runUserCommand('my-status', 'in')).toBe('line');
-    expect(calls).toEqual([{ file: 'sh', args: ['-c', 'my-status'], input: 'in' }]);
+    expect(calls).toEqual([{ file: 'sh', args: ['-c', 'my-status'], input: 'in', maxBuffer: 1024 * 1024 }]);
   });
 
   it('rejects when the command cannot start (no exit code)', async () => {

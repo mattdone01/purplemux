@@ -56,6 +56,23 @@ const specifierOf = (node: ts.Node): string | null => {
   return null;
 };
 
+const BACK_DOOR_STRINGS = new Set(['child_process', 'node:child_process', 'node-pty', 'cluster', 'node:cluster']);
+
+/**
+ * A way around the import rule (S5a r1 F4): one of those module names as a string literal (a computed require or
+ * import, a type import), `createRequire`, `process.mainModule` or `module.require`. A generated script held in a
+ * template string is not code of this process and is not read.
+ */
+const backDoorOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
+  if (ts.isStringLiteral(node) && BACK_DOOR_STRINGS.has(node.text)) return `string '${node.text}'`;
+  if (ts.isIdentifier(node) && node.text === 'createRequire') return 'createRequire';
+  if (ts.isPropertyAccessExpression(node)) {
+    if (node.name.text === 'mainModule') return 'mainModule';
+    if (node.name.text === 'require' && node.expression.getText(sf) === 'module') return 'module.require';
+  }
+  return null;
+};
+
 const scanSources = (visit: (sf: ts.SourceFile) => IFound[]): IFound[] =>
   sourceFiles().flatMap((file) => visit(ts.createSourceFile(file, fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true,
     file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)));
@@ -106,6 +123,30 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       if (spec && CHILD_PROCESS.has(spec) && path.relative(ROOT, sf.fileName) !== WRAPPER) found.push(at(node, sf));
     });
     expect(direct).toEqual([]);
+  });
+
+  it('no other module names child_process, node-pty or cluster in a string, or reaches a loader around the import (S5a r1 F4)', () => {
+    const found = scan((node, sf, out) => {
+      if (path.relative(ROOT, sf.fileName) === WRAPPER) return;
+      const hit = backDoorOf(node, sf);
+      if (hit) out.push({ ...at(node, sf), text: hit });
+    });
+    expect(found).toEqual([]);
+  });
+
+  it('the back-door detector sees each form', () => {
+    const hits = (code: string) => {
+      const sf = ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (node: ts.Node) => { const hit = backDoorOf(node, sf); if (hit) out.push(hit); ts.forEachChild(node, walk); };
+      walk(sf);
+      return out;
+    };
+    expect(hits("const m = 'child_process'; const n = \"node:child_process\"; const p = 'node-pty'; const c = 'node:cluster';")).toHaveLength(4);
+    expect(hits("type T = typeof import('child_process');")).toHaveLength(1);
+    expect(hits("import { createRequire } from 'module'; const r = createRequire(x);")).toHaveLength(2);
+    expect(hits('process.mainModule; module.require(x);')).toHaveLength(2);
+    expect(hits('const s = `require("node:child_process")`; const t = "child_process_x";')).toEqual([]);
   });
 
   it('the agent side is used: the modules that start a child are the ones listed (a new one is added here on purpose)', () => {

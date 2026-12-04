@@ -14,7 +14,8 @@ export interface IAgentExecRequest {
   /** Written to stdin, which is then closed. Without it stdin is closed at once. */
   input?: string | Buffer;
   timeoutMs?: number;
-  maxBuffer?: number;
+  /** The most bytes of stdout or stderr; past it the child is killed and the call rejects. Every caller names one. */
+  maxBuffer: number;
   /** 'buffer' returns stdout and stderr as bytes. Default 'utf-8'. */
   encoding?: 'utf-8' | 'buffer';
 }
