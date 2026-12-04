@@ -1,12 +1,14 @@
 import net from 'net';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
   bytesOfBase64,
   checkServerMessage,
   DEAD_AFTER_MS,
+  DEAD_CHECK_MS,
   encodeFrame,
   FrameReader,
   HEARTBEAT_MS,
+  KILL_GRACE_MS,
   MAX_CHUNK_BYTES,
   MAX_ERROR_MESSAGE,
   MAX_IN_FLIGHT,
@@ -31,7 +33,30 @@ export interface IRunnerSessionOptions {
   side?: IAgentSide;
   heartbeatMs?: number;
   deadAfterMs?: number;
+  /** Between the SIGTERM and the SIGKILL of an exec that passed its timeout. */
+  killGraceMs?: number;
 }
+
+/** Rejects ETIMEDOUT if `run` has not settled in `ms`: the runner answers every exec (review r1 F1). */
+const answerBy = <T,>(run: Promise<T>, ms: number): Promise<T> =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(Object.assign(new Error(`no result in ${ms} ms`), { code: 'ETIMEDOUT', killed: false, signal: null }));
+    }, ms);
+    run.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+
+/** The slack past timeout + grace before a side that never settles is answered for. */
+const ANSWER_SLACK_MS = 250;
 
 /** An errno name or a Node error code that the protocol carries; another code is left out. */
 const SENDABLE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -59,6 +84,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
   new Promise((resolve) => {
     const side = options.side ?? LOCAL_AGENT_SIDE;
     const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
+    const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
     const reader = new FrameReader();
     const open = new Set<number>();
     const streams = new RunnerStreamHost(side, (message) => send(message), wireErrorOf);
@@ -73,14 +99,16 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       closed = true;
       clearInterval(beat);
       streams.closeAll();
+      clearInterval(dead);
       if (reason) options.log('runner-protocol-error', { reason });
       socket.destroy();
       resolve();
     };
-    const beat = setInterval(() => {
+    const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
+    const beat = setInterval(() => send({ t: 'hb' }), heartbeatMs);
+    const dead = setInterval(() => {
       if (Date.now() - lastHeardAt >= deadAfterMs) end('the server is silent');
-      else send({ t: 'hb' });
-    }, options.heartbeatMs ?? HEARTBEAT_MS);
+    }, Math.min(DEAD_CHECK_MS, heartbeatMs));
 
     const sendOutput = (id: number, fd: 1 | 2, bytes: Buffer): void => {
       for (let at = 0; at < bytes.length; at += MAX_CHUNK_BYTES) {
@@ -90,18 +118,21 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 
     const runExec = async (request: IExecWire): Promise<void> => {
       const input = request.inputB64 !== undefined ? bytesOfBase64(request.inputB64) : request.input;
+      const exec = {
+        file: request.file,
+        args: request.args,
+        cwd: request.cwd,
+        envBase: request.envBase,
+        env: request.env,
+        input,
+        timeoutMs: request.timeoutMs,
+        maxBuffer: request.maxBuffer,
+        encoding: request.encoding,
+      };
+      // This process's own side runs the bounded exec (a group kill); a side given by a test is answered for.
+      const run = options.side ? side.exec(exec) : execBounded(exec, killGraceMs);
       try {
-        const { stdout, stderr } = await side.exec({
-          file: request.file,
-          args: request.args,
-          cwd: request.cwd,
-          envBase: request.envBase,
-          env: request.env,
-          input,
-          timeoutMs: request.timeoutMs,
-          maxBuffer: request.maxBuffer,
-          encoding: request.encoding,
-        });
+        const { stdout, stderr } = await answerBy(run, request.timeoutMs + killGraceMs + ANSWER_SLACK_MS);
         sendOutput(request.id, 1, bytesOf(stdout));
         sendOutput(request.id, 2, bytesOf(stderr));
         send({ t: 'res', id: request.id, ok: true });

@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { STATUSLINE_SCRIPT_PATH, STATUSLINE_SCRIPT_CONTENT } from '@/lib/statusline-script';
@@ -75,9 +75,10 @@ export interface IEnsureHookSettingsResult {
 }
 
 export const ensureHookSettings = async (port: number): Promise<IEnsureHookSettingsResult> => {
-  await fs.mkdir(BASE_DIR, { recursive: true });
+  const files = agentSide().files;
+  await files.mkdir(BASE_DIR, { recursive: true });
 
-  await fs.writeFile(PORT_FILE, String(port), { mode: 0o600 });
+  await files.write(PORT_FILE, String(port), { mode: 0o600 });
 
   await writeScriptAtomic(HOOK_SCRIPT, HOOK_SCRIPT_CONTENT, 0o755);
   await writeScriptAtomic(STATUSLINE_SCRIPT_PATH, STATUSLINE_SCRIPT_CONTENT, 0o755);
@@ -103,20 +104,20 @@ export const ensureHookSettings = async (port: number): Promise<IEnsureHookSetti
   const content = JSON.stringify(settings, null, 2) + '\n';
 
   try {
-    const existing = await fs.readFile(HOOKS_FILE, 'utf-8');
+    const existing = await files.read(HOOKS_FILE);
     if (existing === content) return { codexHookInstallFailed, grokHookInstallFailed };
   } catch {
     // file doesn't exist yet
   }
 
-  await fs.writeFile(HOOKS_FILE, content, { mode: 0o600 });
+  await files.write(HOOKS_FILE, content, { mode: 0o600 });
   log.debug(`${HOOKS_FILE} created`);
   return { codexHookInstallFailed, grokHookInstallFailed };
 };
 
 export const removePortFile = async (): Promise<void> => {
   try {
-    await fs.unlink(PORT_FILE);
+    await agentSide().files.rm(PORT_FILE);
   } catch {
     // already removed
   }

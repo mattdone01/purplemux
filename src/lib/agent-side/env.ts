@@ -1,4 +1,3 @@
-import os from 'os';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { buildShellEnv } from '@/lib/shell-env';
 import { AGENT_HOME_CWD } from '@/lib/agent-side/types';
@@ -29,10 +28,20 @@ export const agentCwdOf = (cwd: string | undefined): string | undefined => (cwd 
 const errnoError = (code: string, message: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`${code}: ${message}`), { code });
 
+/**
+ * The signals the server may ask the agent side to send: a closed set (#140/#141 coordination ruling, review-S5b2-r1
+ * finding 3). agent-side/signal.ts (#141) owns it once that lands; this copy then gives way to its import.
+ */
+export const AGENT_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGKILL', 'SIGCONT'];
+
+/** Whether the server may ask for `value`. */
+export const isAgentSignal = (value: unknown): value is NodeJS.Signals =>
+  typeof value === 'string' && (AGENT_SIGNALS as readonly string[]).includes(value);
+
 /** Sends the signal, or throws: EINVAL for a pid or a signal it refuses, else what `process.kill` throws. */
 export const sendAgentSignal = (request: IAgentSignalRequest): void => {
   const { pid, signal, group } = request;
   if (!Number.isSafeInteger(pid) || pid <= 1) throw errnoError('EINVAL', `refused pid ${String(pid)}`);
-  if (!Object.hasOwn(os.constants.signals, signal)) throw errnoError('EINVAL', `unknown signal ${String(signal)}`);
+  if (!isAgentSignal(signal)) throw errnoError('EINVAL', `signal ${String(signal).slice(0, 20)} is not one the agent side sends`);
   process.kill(group ? -pid : pid, signal);
 };

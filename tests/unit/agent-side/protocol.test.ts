@@ -39,6 +39,19 @@ describe('frames', () => {
     expect(new FrameReader().push(head(MAX_FRAME_BYTES))).toEqual([]);
   });
 
+  it('a drip of one-byte chunks fills one body buffer, allocated when the head is in (review r1 F5)', () => {
+    const frame = encodeFrame({ t: 'x', pad: 'a'.repeat(100_000) });
+    const reader = new FrameReader();
+    const inner = reader as unknown as { body: Buffer | null };
+    for (let at = 0; at < 4; at += 1) reader.push(frame.subarray(at, at + 1));
+    const body = inner.body;
+    expect(body?.length).toBe(frame.length - 4);
+    for (let at = 4; at < 1000; at += 1) expect(reader.push(frame.subarray(at, at + 1))).toEqual([]);
+    expect(inner.body).toBe(body);
+    expect(reader.push(frame.subarray(1000))).toEqual([{ t: 'x', pad: 'a'.repeat(100_000) }]);
+    expect(inner.body).toBeNull();
+  });
+
   it('takes a frame of exactly 1 MiB, and encodes no larger one', () => {
     const text = JSON.stringify({ t: 'x', pad: '' });
     const pad = 'a'.repeat(MAX_FRAME_BYTES - Buffer.byteLength(text));
@@ -118,6 +131,19 @@ describe('the server\'s frames, as the runner checks them', () => {
     expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal: 'SIGNOPE', group: false })).toThrow(/bad signal/);
     expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal: 'SIGTERM', group: 1 })).toThrow(/bad group/);
     expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal: 'constructor', group: false })).toThrow(/bad signal/);
+  });
+
+  it('a signal request takes only the closed set: SIGTERM, SIGKILL, SIGCONT (#140/#141 ruling)', () => {
+    for (const signal of ['SIGTERM', 'SIGKILL', 'SIGCONT']) {
+      expect(checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal, group: false })).toMatchObject({ signal });
+    }
+    for (const signal of ['SIGHUP', 'SIGINT', 'SIGSTOP', 'SIGUSR1', 'SIGQUIT']) {
+      expect(() => checkServerMessage({ t: 'req', id: 2, op: 'signal', pid: 9, signal, group: false })).toThrow(/bad signal/);
+    }
+  });
+
+  it('a signal the runner reports (an exit) may be any the kernel knows: a pane ended by SIGHUP is not a lie', () => {
+    expect(checkRunnerMessage({ t: 'res', id: 3, ok: false, err: { message: 'm', signal: 'SIGHUP' } })).toMatchObject({ ok: false });
   });
 });
 

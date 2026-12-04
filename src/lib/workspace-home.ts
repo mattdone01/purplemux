@@ -1,9 +1,9 @@
-import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { resolveTrustTargets, trustedProjectEntry } from '@/lib/workspace-trust';
 import { segment } from '@/lib/confine';
+import { agentSide } from '@/lib/agent-side';
 import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('workspace-home');
@@ -48,22 +48,26 @@ export const claudeHomeForSession = (sessionName: string): string | null => {
  * every home is safe.
  */
 export const listWorkspaceClaudeHomes = async (): Promise<string[]> => {
+  const files = agentSide().files;
   let entries;
   try {
-    entries = await fs.readdir(WORKSPACES_DIR, { withFileTypes: true });
+    entries = await files.list(WORKSPACES_DIR);
   } catch {
     return [];
   }
   const homes = await Promise.all(
     entries
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.kind === 'dir')
       .map(async (e) => {
         const home = path.join(WORKSPACES_DIR, e.name, 'claude-home');
-        return (await fs.access(home).then(() => true).catch(() => false)) ? home : null;
+        return (await exists(home)) ? home : null;
       }),
   );
   return homes.filter((h): h is string => h !== null);
 };
+
+/** Whether `target` exists in the agents' home (a link counts when its target does, as fs.access). */
+const exists = (target: string): Promise<boolean> => agentSide().files.stat(target).then(() => true, () => false);
 
 const CREDENTIALS_FILE = '.credentials.json';
 const GLOBAL_CREDENTIALS = path.join(CLAUDE_HOME, CREDENTIALS_FILE);
@@ -80,37 +84,36 @@ const CREDENTIAL_SYNC_INTERVAL_MS = 30_000;
  * next refresh anywhere advances — a single lineage again.
  */
 export const promoteCredentialFork = async (home: string): Promise<void> => {
+  const files = agentSide().files;
   const link = path.join(home, CREDENTIALS_FILE);
   let st;
   try {
-    st = await fs.lstat(link);
+    st = await files.stat(link, { follow: false });
   } catch {
     return;
   }
-  if (st.isSymbolicLink()) return;
+  if (st.kind === 'symlink') return;
 
   let raw: string | null = null;
   try {
-    raw = await fs.readFile(link, 'utf-8');
+    raw = await files.read(link);
     const parsed = JSON.parse(raw) as { claudeAiOauth?: { refreshToken?: unknown } };
     if (!parsed.claudeAiOauth?.refreshToken) raw = null;
   } catch {
     raw = null;
   }
 
-  const globalSt = await fs.stat(GLOBAL_CREDENTIALS).catch(() => null);
+  const globalSt = await files.stat(GLOBAL_CREDENTIALS).catch(() => null);
   if (raw !== null && (!globalSt || st.mtimeMs > globalSt.mtimeMs)) {
-    const tmp = GLOBAL_CREDENTIALS + '.tmp';
-    await fs.writeFile(tmp, raw, { mode: 0o600 });
-    await fs.rename(tmp, GLOBAL_CREDENTIALS);
+    await files.write(GLOBAL_CREDENTIALS, raw, { mode: 0o600, atomic: true });
     log.info(`promoted refreshed credentials from ${path.basename(path.dirname(home))}`);
   } else if (!globalSt) {
     // Nothing shareable to link against; leave the fork alone.
     return;
   }
 
-  await fs.rm(link, { force: true });
-  await fs.symlink(GLOBAL_CREDENTIALS, link);
+  await files.rm(link, { force: true });
+  await files.symlink(GLOBAL_CREDENTIALS, link);
 };
 
 const syncCredentialForks = async (): Promise<void> => {
@@ -170,28 +173,28 @@ const INHERITED_PROJECT_KEYS = [
   'hasClaudeMdExternalIncludesWarningShown',
 ];
 
-const readJson = async (file: string): Promise<Record<string, unknown>> => {
+const parseObject = (text: string): Record<string, unknown> => {
   try {
-    return JSON.parse(await fs.readFile(file, 'utf-8'));
+    return JSON.parse(text);
   } catch {
     return {};
   }
 };
 
+/** A JSON file in the agents' home; `{}` when it is missing or broken. */
+const readAgentJson = async (file: string): Promise<Record<string, unknown>> =>
+  parseObject(await agentSide().files.read(file).catch(() => '{}'));
+
+/** This server's own store (workspaces.json): it stays on the server's side. */
+const readServerJson = async (file: string): Promise<Record<string, unknown>> =>
+  parseObject(await fs.readFile(file, 'utf-8').catch(() => '{}'));
+
 /**
- * A temporary of its own per write (pid + random, review r1 nit 2): two writers that shared `<file>.tmp`
- * could rename a half-written file into place, and the loser's rename failed with ENOENT.
+ * A temporary of its own per write (the agent side's atomic write: pid + random, review r1 nit 2): two writers that
+ * shared `<file>.tmp` could rename a half-written file into place, and the loser's rename failed with ENOENT.
  */
-const writeJsonAtomic = async (file: string, data: unknown): Promise<void> => {
-  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    await fs.rename(tmp, file);
-  } catch (err) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
-};
+const writeJsonAtomic = (file: string, data: unknown): Promise<void> =>
+  agentSide().files.write(file, JSON.stringify(data, null, 2), { mode: 0o600, atomic: true });
 
 // One seed at a time per config file, across every module copy in the process (the custom server and the
 // Next bundle each load this module): several tabs launched together each add their own key, and an
@@ -233,8 +236,8 @@ export const seedProjectDecisions = async (home: string, directories: string[], 
 };
 
 const seedOnce = async (target: string, directories: string[], cwd?: string): Promise<void> => {
-  const current = await readJson(target);
-  const source = await readJson(CLAUDE_STATE_FILE);
+  const current = await readAgentJson(target);
+  const source = await readAgentJson(CLAUDE_STATE_FILE);
   const sourceProjects = (source.projects ?? {}) as Record<string, Record<string, unknown>>;
   const projects = (current.projects ?? {}) as Record<string, Record<string, unknown>>;
 
@@ -285,7 +288,7 @@ export interface IWorkspaceSummary {
  * workspace-store pulls in tmux, and tmux calls back in here.
  */
 export const listWorkspaceSummaries = async (): Promise<IWorkspaceSummary[]> => {
-  const data = await readJson(WORKSPACES_FILE);
+  const data = await readServerJson(WORKSPACES_FILE);
   const workspaces = (data.workspaces ?? []) as Array<{
     id?: unknown;
     name?: unknown;
@@ -317,8 +320,9 @@ export const workspaceDirectories = async (wsId: string): Promise<string[]> =>
 export const ensureWorkspaceClaudeHome = async (wsId: string, cwd?: string): Promise<string> => {
   const directories = await workspaceDirectories(wsId);
   const home = workspaceHomeDir(wsId);
-  await fs.mkdir(home, { recursive: true });
-  await Promise.all(PRIVATE_DIRS.map((d) => fs.mkdir(path.join(home, d), { recursive: true })));
+  const files = agentSide().files;
+  await files.mkdir(home, { recursive: true });
+  await Promise.all(PRIVATE_DIRS.map((d) => files.mkdir(path.join(home, d), { recursive: true })));
 
   // Must run before the SHARED_ENTRIES loop below, which would otherwise
   // clobber a forked-but-fresher credentials file with a link to stale tokens.
@@ -329,11 +333,11 @@ export const ensureWorkspaceClaudeHome = async (wsId: string, cwd?: string): Pro
   await Promise.all(
     SHARED_ENTRIES.map(async (entry) => {
       const source = path.join(CLAUDE_HOME, entry);
-      if (!(await fs.access(source).then(() => true).catch(() => false))) return;
+      if (!(await exists(source))) return;
       const link = path.join(home, entry);
       try {
-        await fs.rm(link, { recursive: true, force: true });
-        await fs.symlink(source, link);
+        await files.rm(link, { recursive: true, force: true });
+        await files.symlink(source, link);
       } catch (err) {
         log.warn(`could not link ${entry} into ${wsId}'s claude home: ${err instanceof Error ? err.message : err}`);
       }
@@ -353,5 +357,5 @@ export const listClaudeProjectsDirs = async (): Promise<string[]> => [
 ];
 
 export const removeWorkspaceClaudeHome = async (wsId: string): Promise<void> => {
-  await fs.rm(workspaceHomeDir(wsId), { recursive: true, force: true });
+  await agentSide().files.rm(workspaceHomeDir(wsId), { recursive: true, force: true });
 };

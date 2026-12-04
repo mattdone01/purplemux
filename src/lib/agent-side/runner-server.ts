@@ -92,7 +92,12 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
     server.once('listening', () => resolve());
     server.once('error', reject);
   });
-  server.listen(options.path);
+  // An error after the listen (EMFILE on accept, say) is logged, never thrown: the server keeps its service.
+  server.on('error', (error: NodeJS.ErrnoException) => log('runner-server-error', { code: error.code ?? 'error', message: error.message }));
+  // 0666, as §R2-D1 says: the agents' user must connect, and the uid gate is the only gate. The 0755 folder and a stale
+  // socket file are S8's (RuntimeDirectory). An abstract socket (tests) has no mode.
+  const onDisk = !options.path.startsWith('\0');
+  server.listen({ path: options.path, readableAll: onDisk, writableAll: onDisk });
   return {
     side,
     server,

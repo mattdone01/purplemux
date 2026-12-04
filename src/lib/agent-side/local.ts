@@ -1,5 +1,7 @@
 import * as cp from 'child_process';
 import * as pty from 'node-pty';
+import { StringDecoder } from 'string_decoder';
+import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
 import { childEnv } from '@/lib/child-env';
 import { agentCwdOf, agentEnvOf, agentHomeCwd, sendAgentSignal } from '@/lib/agent-side/env';
 import type {
@@ -39,6 +41,97 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
         resolve({ stdout, stderr });
       },
     );
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(request.input ?? '');
+  });
+
+const timedOutError = (timeoutMs: number, signal: NodeJS.Signals): IAgentExecError =>
+  Object.assign(new Error(`Command timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT', killed: true, signal }) as IAgentExecError;
+
+/**
+ * The runner's exec (review r1 F1). The child leads its own process group (spawn `detached`; execFile does not pass that
+ * option on). At the timeout the group gets SIGTERM; a group still there `graceMs` later gets SIGKILL, the pipes are
+ * dropped, and the call rejects ETIMEDOUT at once. So a child that ignores SIGTERM, or a grandchild that holds a pipe,
+ * cannot keep the call open. Output past maxBuffer ends the group too, as execFile does for its child. The server's own
+ * exec stays `exec` above: single-user mode keeps today's behaviour.
+ */
+export const execBounded = (request: IAgentExecRequest, graceMs: number): Promise<IAgentExecResult> =>
+  new Promise((resolve, reject) => {
+    const text = request.encoding !== 'buffer';
+    const bytes: [Buffer[], Buffer[]] = [[], []];
+    const sizes = [0, 0];
+    const texts = ['', ''];
+    const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
+    let overflow: IAgentExecError | null = null;
+    let timedOutWith: NodeJS.Signals | null = null;
+    let settled = false;
+    const output = (): IAgentExecResult => (text
+      ? { stdout: texts[0], stderr: texts[1] }
+      : { stdout: Buffer.concat(bytes[0]), stderr: Buffer.concat(bytes[1]) });
+    const finish = (error: IAgentExecError | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(term);
+      clearTimeout(kill);
+      if (error) reject(Object.assign(error, output()));
+      else resolve(output());
+    };
+    const child = cp.spawn(request.file, [...request.args], {
+      cwd: agentCwdOf(request.cwd),
+      env: childEnv(agentEnvOf(request.envBase, request.env)),
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const group = (signal: NodeJS.Signals): void => {
+      try {
+        if (child.pid) process.kill(-child.pid, signal);
+      } catch {
+        // ESRCH: the group has already gone.
+      }
+    };
+    const take = (index: 0 | 1) => (chunk: Buffer): void => {
+      if (overflow) return;
+      let over: boolean;
+      if (text) {
+        const decoded = decoders[index].write(chunk);
+        const room = request.maxBuffer - texts[index].length;
+        texts[index] += decoded.slice(0, room);
+        over = decoded.length > room;
+      } else {
+        const room = request.maxBuffer - sizes[index];
+        bytes[index].push(chunk.subarray(0, room));
+        sizes[index] += Math.min(room, chunk.length);
+        over = chunk.length > room;
+      }
+      if (!over) return;
+      overflow = Object.assign(new RangeError(`${index === 0 ? 'stdout' : 'stderr'} maxBuffer length exceeded`), {
+        code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+      }) as IAgentExecError;
+      group('SIGTERM');
+    };
+    child.stdout?.on('data', take(0));
+    child.stderr?.on('data', take(1));
+    child.on('error', (error) => finish(error as IAgentExecError));
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (timedOutWith) finish(timedOutError(request.timeoutMs, timedOutWith));
+      else if (overflow) finish(Object.assign(overflow, { killed: true, signal }));
+      else if (code === 0 && signal === null) finish(null);
+      else {
+        const failed = new Error(`Command failed: ${[request.file, ...request.args].join(' ')}`.slice(0, 4096));
+        finish(Object.assign(failed, { code, killed: false, signal }) as IAgentExecError);
+      }
+    });
+    const term = setTimeout(() => {
+      timedOutWith = 'SIGTERM';
+      group('SIGTERM');
+    }, request.timeoutMs);
+    const kill = setTimeout(() => {
+      timedOutWith = 'SIGKILL';
+      group('SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(timedOutError(request.timeoutMs, 'SIGKILL'));
+    }, request.timeoutMs + graceMs);
     child.stdin?.on('error', () => {});
     child.stdin?.end(request.input ?? '');
   });
@@ -134,4 +227,5 @@ export const LOCAL_AGENT_SIDE: IAgentSide = {
   process: processOf,
   pty: ptyOf,
   signal,
+  files: LOCAL_AGENT_FILES,
 };

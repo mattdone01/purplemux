@@ -3,6 +3,7 @@ import {
   checkRunnerMessage,
   checkServerMessage,
   DEAD_AFTER_MS,
+  DEAD_CHECK_MS,
   encodeFrame,
   FrameReader,
   HEARTBEAT_MS,
@@ -18,6 +19,7 @@ import type {
   IAgentExecError,
   IAgentExecRequest,
   IAgentExecResult,
+  IAgentFiles,
   IAgentProcess,
   IAgentProcessRequest,
   IAgentPty,
@@ -100,6 +102,8 @@ const deadStream = (kind: TStreamKind): ServerStream => {
 
 interface IPending {
   kind: 'exec' | 'signal';
+  /** The call's deadline, from its submit: it covers the wait in the queue and the run. */
+  timer?: NodeJS.Timeout;
   resolve: (value: IAgentExecResult | undefined) => void;
   reject: (error: IAgentExecError) => void;
   out: [Buffer[], Buffer[]];
@@ -107,13 +111,13 @@ interface IPending {
   /** The most bytes of stdout, and of stderr, the runner may send: maxBuffer, times 3 for text (UTF-16 to UTF-8). */
   limit: number;
   encoding: 'utf-8' | 'buffer';
-  timer: NodeJS.Timeout;
 }
 
 interface IQueued {
   frame: Record<string, unknown>;
-  pending: Omit<IPending, 'timer'>;
-  deadlineMs: number;
+  pending: IPending;
+  /** Tells the deadline the id the call got when it went out. */
+  start?: (id: number) => void;
 }
 
 export class RunnerConnection {
@@ -122,6 +126,11 @@ export class RunnerConnection {
   private readonly pending = new Map<number, IPending>();
   private readonly streams = new Map<number, ServerStream>();
   private nextStream = 1;
+  /**
+   * The ids of calls the server gave up on at their deadline (review r1 F1). Each still holds a slot of the runner's
+   * 64 until the runner answers it; a late frame for one is discarded. 64 of them drop the runner.
+   */
+  private readonly tombstones = new Set<number>();
   private readonly queue: IQueued[] = [];
   private nextId = 1;
   private ready = false;
@@ -145,11 +154,12 @@ export class RunnerConnection {
     const hello = setTimeout(() => {
       if (!this.ready) this.drop('no hello');
     }, timings.helloWithinMs);
-    const beat = setInterval(() => {
+    const beat = setInterval(() => this.send({ t: 'hb' }), timings.heartbeatMs);
+    // Checked on a short tick, so a silent runner is dropped within a second of its 15 s (review r1 F7).
+    const dead = setInterval(() => {
       if (Date.now() - this.lastHeardAt >= timings.deadAfterMs) this.drop('silent');
-      else this.send({ t: 'hb' });
-    }, timings.heartbeatMs);
-    this.timers.push(hello, beat);
+    }, Math.min(DEAD_CHECK_MS, timings.heartbeatMs));
+    this.timers.push(hello, beat, dead);
   }
 
   get isOpen(): boolean {
@@ -177,6 +187,15 @@ export class RunnerConnection {
   process(request: IAgentProcessRequest): IAgentProcess {
     const frame = { t: 'open', kind: 'proc', ...commandOf(request), detached: request.detached ?? false, stdin: request.stdin ?? 'pipe' };
     return processOfStream(this.open(frame, 'proc'), checkSignal);
+  }
+
+  get abandoned(): number {
+    return this.tombstones.size;
+  }
+
+  /** Whether the runner has a free slot: open calls and abandoned ones both hold one. */
+  private get hasSlot(): boolean {
+    return this.pending.size + this.tombstones.size < MAX_IN_FLIGHT;
   }
 
   onReady(listener: () => void): void {
@@ -249,32 +268,51 @@ export class RunnerConnection {
         reject(error as IAgentExecError);
         return;
       }
-      const pending = { ...shape, resolve, reject, out: [[], []] as [Buffer[], Buffer[]], sizes: [0, 0] as [number, number] };
-      if (this.ready && this.pending.size < MAX_IN_FLIGHT) {
-        this.start(frame, pending, deadlineMs);
-        return;
-      }
-      if (this.queue.length >= MAX_QUEUED) {
+      if (!(this.ready && this.hasSlot) && this.queue.length >= MAX_QUEUED) {
         reject(codedError('EAGAIN', `the runner has ${MAX_QUEUED} calls waiting`));
         return;
       }
-      this.queue.push({ frame, pending, deadlineMs });
+      const pending: IPending = { ...shape, resolve, reject, out: [[], []], sizes: [0, 0] };
+      const queued: IQueued = { frame, pending };
+      let id: number | null = null;
+      pending.timer = setTimeout(() => {
+        const timedOut = codedError('ETIMEDOUT', `no answer from the runner in ${deadlineMs} ms`);
+        if (id === null) {
+          // Still in the queue: it leaves the queue, and the connection stays.
+          this.queue.splice(this.queue.indexOf(queued), 1);
+          reject(timedOut);
+          return;
+        }
+        this.abandon(id, timedOut);
+      }, deadlineMs);
+      queued.start = (startedId: number) => {
+        id = startedId;
+      };
+      if (this.ready && this.hasSlot) this.start(queued);
+      else this.queue.push(queued);
     });
   }
 
-  private start(frame: Record<string, unknown>, pending: Omit<IPending, 'timer'>, deadlineMs: number): void {
+  private start(queued: IQueued): void {
     const id = this.nextId;
     this.nextId += 1;
-    const timer = setTimeout(() => this.drop(`no answer to request ${id}`), deadlineMs);
-    this.pending.set(id, { ...pending, timer });
-    this.send({ ...frame, id });
+    queued.start?.(id);
+    this.pending.set(id, queued.pending);
+    this.send({ ...queued.frame, id });
+  }
+
+  /** The call `id` passed its deadline: it alone rejects; its id stays a tombstone until the runner answers it. */
+  private abandon(id: number, error: IAgentExecError): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    this.tombstones.add(id);
+    pending.reject(error);
+    if (this.tombstones.size >= MAX_IN_FLIGHT) this.drop(`${MAX_IN_FLIGHT} requests never answered`);
   }
 
   private startQueued(): void {
-    while (this.ready && !this.closed && this.pending.size < MAX_IN_FLIGHT && this.queue.length > 0) {
-      const next = this.queue.shift()!;
-      this.start(next.frame, next.pending, next.deadlineMs);
-    }
+    while (this.ready && !this.closed && this.hasSlot && this.queue.length > 0) this.start(this.queue.shift()!);
   }
 
   private send(message: object): void {
@@ -314,6 +352,14 @@ export class RunnerConnection {
       else stream.onPerr(message.err);
       return;
     }
+    if (this.tombstones.has(message.id)) {
+      // A late frame for a call the server gave up on: discarded. Its answer frees the runner's slot.
+      if (message.t === 'res') {
+        this.tombstones.delete(message.id);
+        this.startQueued();
+      }
+      return;
+    }
     const pending = this.pending.get(message.id);
     if (!pending) throw new ProtocolError(`id ${message.id} is not an open request`);
     if (message.t === 'out') {
@@ -351,7 +397,10 @@ export class RunnerConnection {
       pending.reject(lost());
     }
     this.pending.clear();
-    for (const queued of this.queue.splice(0)) queued.pending.reject(lost());
+    for (const queued of this.queue.splice(0)) {
+      clearTimeout(queued.pending.timer);
+      queued.pending.reject(lost());
+    }
     for (const stream of [...this.streams.values()]) stream.lost('ERUNNERLOST', `the runner connection ended: ${reason}`);
     this.streams.clear();
     for (const listener of this.closeListeners) listener();
@@ -366,9 +415,27 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
     ...output,
   }) as IAgentExecError;
 
+/** Agent files through the runner come with S5c-2: until then each call rejects, and none reaches a local file. */
+const filesNotYet = (): Promise<never> =>
+  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent files through the runner come with S5c-2'));
+
+export const RUNNER_FILES_NOT_YET: IAgentFiles = {
+  read: filesNotYet,
+  write: filesNotYet,
+  stat: filesNotYet,
+  list: filesNotYet,
+  rm: filesNotYet,
+  mkdir: filesNotYet,
+  symlink: filesNotYet,
+  rename: filesNotYet,
+  chmod: filesNotYet,
+  createConfined: filesNotYet,
+};
+
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
+  readonly files: IAgentFiles = RUNNER_FILES_NOT_YET;
   private connection: RunnerConnection | null = null;
 
   /** The connection that serves the calls from now on. */

@@ -20,7 +20,7 @@ import { cn } from '@/lib/utils';
 import CoordinationPanel from '@/components/features/mission-control/coordination-panel';
 import { MissionControlDeliveryCard } from '@/components/features/mission-control/mission-control-answer-card';
 import { EmptyPanel, SectionHeading } from '@/components/features/mission-control/mission-control-needs-you';
-import { cutCountText, historyPageUrl, isCutList } from '@/components/features/mission-control/answers-model';
+import { cutCountText, historyPageUrl, isCutList, itemStateLabel } from '@/components/features/mission-control/answers-model';
 import {
   formatMissionAge,
   isMissionHumanInboxItem,
@@ -154,7 +154,7 @@ const RetainedDraftCard = ({
       <CardContent className="space-y-3 p-4 sm:p-5">
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
           <span className="rounded bg-background/80 px-2 py-1 font-medium">{workspaceName}</span>
-          <span className="rounded bg-muted px-2 py-1 font-medium capitalize text-muted-foreground">{item.state}</span>
+          <span className="rounded bg-muted px-2 py-1 font-medium text-muted-foreground">{itemStateLabel(item.state, item.closedAs)}</span>
         </div>
         <p className="break-words text-sm font-medium">{item.title}</p>
         <div className="space-y-2 rounded-md border border-foreground/10 bg-background/70 p-3">

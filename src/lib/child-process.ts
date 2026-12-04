@@ -25,10 +25,10 @@ export interface IExecFileOptions {
   env?: TAgentEnv;
   timeout: number;
   maxBuffer?: number;
-  encoding?: BufferEncoding | 'buffer' | null;
+  encoding?: 'utf8' | 'utf-8' | 'buffer' | null;
 }
 type TBytesOptions = IExecFileOptions & { encoding: 'buffer' | null };
-type TTextOptions = IExecFileOptions & { encoding?: BufferEncoding };
+type TTextOptions = IExecFileOptions & { encoding?: 'utf8' | 'utf-8' };
 
 /**
  * Node's execFile call forms, each returning void: the facade starts no child this process holds, so `.stdin` or

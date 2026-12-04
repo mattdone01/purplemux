@@ -85,7 +85,8 @@ describe.skipIf(process.platform !== 'linux')('a terminal through the runner', (
     await waitFor(() => state.exit !== null);
     expect(state.text).toContain('30 100');
     expect(state.text).toContain('got:héllo');
-    expect(state.exit).toEqual({ exitCode: 3 });
+    // node-pty reports signal 0 on a plain exit, and the runner passes it on as the local side gives it.
+    expect(state.exit).toEqual({ exitCode: 3, signal: 0 });
   });
 
   it('the runner goes: the terminal exits with -1, and the runner ended its process', async () => {
