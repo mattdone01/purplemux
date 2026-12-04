@@ -2,6 +2,7 @@ import { StringDecoder } from 'string_decoder';
 import {
   AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentFilePin, type IAgentFiles, type IAgentReadRule, type IAgentTail,
 } from '@/lib/agent-side/types';
+import { isAgentSideDown } from '@/lib/agent-side/refusing';
 import { isPathConfinementError, PathConfinementError } from '@/lib/confine';
 
 // One transcript, read through the agent side's `tail` (S5b2-2a; the consult ruling on the ticket). Every read is one
@@ -66,6 +67,72 @@ export interface ITranscriptSource {
    */
   next(from: number): Promise<TTranscriptNext>;
 }
+
+/**
+ * Whether a failed read of `source` means the file is absent (S5b2-2c): ENOENT or ENOTDIR before the source held a pin.
+ * Any other failure (a refusal, a file put in place of the pinned one, a pinned file gone, an agent side that is down)
+ * leaves the file unreadable, which a reader never shows as empty or as zero.
+ */
+export const isAbsentRead = (source: ITranscriptSource, error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return !source.refused && (code === 'ENOENT' || code === 'ENOTDIR');
+};
+
+/** What one read of a transcript gave (S5b2-2c consult ruling): its value, an absent file, or an unreadable one. */
+export type TTranscriptRead<T> =
+  | { kind: 'read'; value: T }
+  | { kind: 'absent' }
+  | { kind: 'unreadable'; code: string };
+
+/** The code a failed read names: the error's own code, or `unreadable` when it names none. */
+const failureCode = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code !== '' ? code : 'unreadable';
+};
+
+/**
+ * Some transcripts a multi-file reader needed could not be read (S5b2-2c consult ruling): the reader gives no partial
+ * figure, and nothing it computed is cached. `code` is the first failure's code.
+ */
+export class TranscriptsUnreadableError extends Error {
+  readonly code: string;
+
+  constructor(code: string, readonly unreadable: number, readonly total: number) {
+    super(`${unreadable} of ${total} transcripts unreadable (${code})`);
+    this.name = 'TranscriptsUnreadableError';
+    this.code = code;
+  }
+}
+
+/**
+ * Runs `read` on `source` and sorts the outcome (S5b2-2c consult ruling). A file absent at the first tail is `absent`
+ * (`isAbsentRead`); every other failure is `unreadable`. An agent side that is down throws a TranscriptsUnreadableError
+ * at once: no other file of the list can be read either.
+ */
+export const readTranscript = async <T>(
+  source: ITranscriptSource, read: (source: ITranscriptSource) => Promise<T>,
+): Promise<TTranscriptRead<T>> => {
+  try {
+    return { kind: 'read', value: await read(source) };
+  } catch (error) {
+    if (isAgentSideDown(error)) throw new TranscriptsUnreadableError(failureCode(error), 1, 1);
+    return isAbsentRead(source, error) ? { kind: 'absent' } : { kind: 'unreadable', code: failureCode(error) };
+  }
+};
+
+/**
+ * The values of the reads of a multi-file reader: absent files drop out; any unreadable file throws a
+ * TranscriptsUnreadableError, so the caller never sums a part of the files as the whole.
+ */
+export const settleTranscriptReads = <T>(reads: readonly TTranscriptRead<T>[]): T[] => {
+  const unreadable = reads.filter((read): read is { kind: 'unreadable'; code: string } => read.kind === 'unreadable');
+  if (unreadable.length > 0) throw new TranscriptsUnreadableError(unreadable[0].code, unreadable.length, reads.length);
+  return reads.flatMap((read) => (read.kind === 'read' ? [read.value] : []));
+};
+
+/** The whole file from `from` as UTF-8 text, read in bounded tails up to the size the first tail saw. */
+export const transcriptText = async (source: ITranscriptSource, from = 0): Promise<string> =>
+  (await source.range(from)).data.toString('utf-8');
 
 /** Whether two pins name one file. */
 export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean => a.dev === b.dev && a.ino === b.ino;

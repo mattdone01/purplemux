@@ -461,11 +461,42 @@ describe('the server reader against a real git repository', () => {
   it('opens with O_NOFOLLOW and O_NONBLOCK: a symlink fails, and a FIFO is refused without blocking (ruling R1-7)', async () => {
     const link = path.join(dir, 'link.txt');
     fs.symlinkSync(path.join(dir, 'a.txt'), link);
-    await expect(fsEvidenceReader.readText(link, 100)).rejects.toMatchObject({ code: 'ELOOP' });
+    // S5b2-2c: the agent side's tail refuses the link (a path refusal), as the open with O_NOFOLLOW did.
+    await expect(fsEvidenceReader.readText(link, 100)).rejects.toMatchObject({ code: 'path-outside-root' });
     const fifo = path.join(dir, 'pipe');
     execFileSync('mkfifo', [fifo]);
     const started = Date.now();
     await expect(fsEvidenceReader.readText(fifo, 100)).rejects.toThrow(`${fifo} is not a regular file`);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe('the evidence text is read through the agent side (S5b2-2c)', () => {
+  it('rejects when the agent side cannot read, never an empty text', async () => {
+    const { agentSide, REFUSING_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'evidence-side-'));
+    const file = path.join(scratch, 'receipt.md');
+    fs.writeFileSync(file, 'verdict: PASS\n');
+    const side = agentSide();
+    setAgentSide(REFUSING_AGENT_SIDE);
+    try {
+      await expect(fsEvidenceReader.readText(file, 100)).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    } finally {
+      setAgentSide(side);
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a text longer than one tail whole, up to its cap', async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'evidence-big-'));
+    const file = path.join(scratch, 'gate.log');
+    const text = 'x'.repeat(700 * 1024);
+    fs.writeFileSync(file, text);
+    try {
+      await expect(fsEvidenceReader.readText(file, text.length)).resolves.toEqual({ text });
+      await expect(fsEvidenceReader.readText(file, text.length - 1)).resolves.toEqual({ tooLarge: text.length });
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });

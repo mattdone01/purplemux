@@ -183,3 +183,39 @@ describe('the curator store', () => {
     expect((await readCuratorState()).tasks).toEqual({ 'flag-owner-question': { state: 'shadow' } });
   });
 });
+
+describe('transcripts through the agent side (S5b2-2c)', () => {
+  const PROJECTS = '.purplemux/workspaces/ws-a/claude-home/projects/-home-x';
+  const LINKED = '1a6e2a3c-1111-4222-8333-944455556666';
+
+  /** A session-named transcript under the workspace's projects that is a link to a file outside every root. */
+  const linkOut = () => {
+    const target = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-curator-outside-')), 'real.jsonl');
+    fs.writeFileSync(target, assistant('x1', 'hidden'));
+    const link = path.join(directory, PROJECTS, `${LINKED}.jsonl`);
+    fs.symlinkSync(target, link);
+    return { link, outside: path.dirname(target) };
+  };
+
+  it('a transcript the side refuses rejects its reads and its labelled text: never an empty transcript', async () => {
+    const { link, outside } = linkOut();
+    try {
+      await expect(transcriptTurnEnds('ws-a', link)).rejects.toThrow();
+      await expect(transcriptUserEntries('ws-a', link)).rejects.toThrow();
+      await expect(resolveLabelledText(`ws-a/${LINKED}/x1`)).rejects.toThrow();
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a workspace with no claude home lists no transcripts', async () => {
+    expect(await workspaceTranscripts('ws-none')).toEqual([]);
+  });
+
+  it('a listing the agent side cannot make rejects, never reads as a workspace with no transcripts', async () => {
+    const { setAgentSide } = await import('@/lib/agent-side');
+    setAgentSide(null);
+    await expect(workspaceTranscripts('ws-a')).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    await expect(resolveLabelledText(`ws-a/${SESSION}/u1`)).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+  });
+});

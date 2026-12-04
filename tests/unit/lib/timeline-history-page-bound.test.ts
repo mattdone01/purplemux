@@ -32,7 +32,10 @@ describe('readHistoryPage bounds a grok page', () => {
   let jsonlPath: string;
 
   beforeEach(async () => {
-    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-page-bound-'));
+    // Under the grok transcript root, where an agent writes it: the reader goes through the agent side (S5b2-2c).
+    const root = path.join(os.homedir(), '.grok', 'sessions');
+    await fs.mkdir(root, { recursive: true });
+    dir = await fs.mkdtemp(path.join(root, 'pmux-page-bound-'));
     const sessionDir = path.join(dir, SESSION_ID);
     await fs.mkdir(sessionDir, { recursive: true });
     jsonlPath = path.join(sessionDir, 'updates.jsonl');

@@ -1,8 +1,8 @@
-import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import path from 'path';
-import readline from 'readline';
 import { createLogger } from '@/lib/logger';
+import { agentSide } from '@/lib/agent-side';
+import { agentDirEntries, isAbsentPath, transcriptSource } from '@/lib/path-validation';
+import { isAbsentRead, transcriptLines, type ITranscriptSource } from '@/lib/transcript-source';
 import { readCodexSessionStats } from '@/lib/stats/jsonl-parser-codex';
 import { agentHome } from '@/lib/homes';
 
@@ -65,10 +65,8 @@ const isDisplayableUserMessage = (text: string): boolean => {
   return true;
 };
 
-const extractMeta = async (jsonlPath: string): Promise<ICodexSessionEntry | null> => {
-  const stream = createReadStream(jsonlPath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
+const extractMeta = async (source: ITranscriptSource): Promise<ICodexSessionEntry | null> => {
+  const jsonlPath = source.path;
   let session_id: string | null = null;
   let startedAtIso: string | null = null;
   let cwd: string | null = null;
@@ -79,51 +77,46 @@ const extractMeta = async (jsonlPath: string): Promise<ICodexSessionEntry | null
   let isFirstLine = true;
   let metaParsed = false;
 
-  try {
-    for await (const line of rl) {
-      lineCount++;
+  for await (const line of transcriptLines(source)) {
+    lineCount++;
 
-      if (isFirstLine) {
-        isFirstLine = false;
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let parsed: { type?: string; payload?: ICodexSessionMetaPayload; timestamp?: string };
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch {
-          throw new Error('first-line-parse-failed');
-        }
-        if (parsed.type !== 'session_meta' || !parsed.payload) {
-          throw new Error('first-line-not-session-meta');
-        }
-        const payload = parsed.payload;
-        if (!payload.id) throw new Error('session-meta-missing-id');
-        session_id = payload.id;
-        const startedRaw = payload.timestamp ?? parsed.timestamp;
-        startedAtIso = startedRaw ?? null;
-        cwd = payload.cwd ?? null;
-        model = payload.model ?? null;
-        metaParsed = true;
-        continue;
-      }
-
-      if (!line.includes('"user_message"')) continue;
+    if (isFirstLine) {
+      isFirstLine = false;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: { type?: string; payload?: ICodexSessionMetaPayload; timestamp?: string };
       try {
-        const parsed = JSON.parse(line) as { type?: string; payload?: ICodexUserMessagePayload };
-        if (parsed.type !== 'event_msg') continue;
-        const payload = parsed.payload;
-        if (!payload || payload.type !== 'user_message') continue;
-        const text = typeof payload.message === 'string' ? payload.message.trim() : '';
-        if (!isDisplayableUserMessage(text)) continue;
-        turnCount++;
-        if (!firstUserMessage && lineCount <= MAX_LINES_FOR_FIRST_MESSAGE) {
-          firstUserMessage = truncateMessage(text);
-        }
-      } catch {}
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error('first-line-parse-failed');
+      }
+      if (parsed.type !== 'session_meta' || !parsed.payload) {
+        throw new Error('first-line-not-session-meta');
+      }
+      const payload = parsed.payload;
+      if (!payload.id) throw new Error('session-meta-missing-id');
+      session_id = payload.id;
+      const startedRaw = payload.timestamp ?? parsed.timestamp;
+      startedAtIso = startedRaw ?? null;
+      cwd = payload.cwd ?? null;
+      model = payload.model ?? null;
+      metaParsed = true;
+      continue;
     }
-  } finally {
-    rl.close();
-    stream.destroy();
+
+    if (!line.includes('"user_message"')) continue;
+    try {
+      const parsed = JSON.parse(line) as { type?: string; payload?: ICodexUserMessagePayload };
+      if (parsed.type !== 'event_msg') continue;
+      const payload = parsed.payload;
+      if (!payload || payload.type !== 'user_message') continue;
+      const text = typeof payload.message === 'string' ? payload.message.trim() : '';
+      if (!isDisplayableUserMessage(text)) continue;
+      turnCount++;
+      if (!firstUserMessage && lineCount <= MAX_LINES_FOR_FIRST_MESSAGE) {
+        firstUserMessage = truncateMessage(text);
+      }
+    } catch {}
   }
 
   if (!metaParsed || !session_id) return null;
@@ -144,10 +137,16 @@ const extractMeta = async (jsonlPath: string): Promise<ICodexSessionEntry | null
   };
 };
 
+/**
+ * One rollout's entry, read through the agent side (S5b2-2c): the stat is a tail of no bytes, so the stat and the
+ * reads see the same file. A rollout the side cannot read, or whose stats it cannot read, gives no entry (logged
+ * once), never an entry with absent figures.
+ */
 const getCachedEntry = async (jsonlPath: string): Promise<ICodexSessionEntry | null> => {
+  const source = transcriptSource(jsonlPath);
   let stat;
   try {
-    stat = await fs.stat(jsonlPath);
+    stat = await source.tail(0, 0);
   } catch (err) {
     warnOnce(`stat:${jsonlPath}`, { jsonlPath, err: err instanceof Error ? err.message : err });
     return null;
@@ -159,9 +158,10 @@ const getCachedEntry = async (jsonlPath: string): Promise<ICodexSessionEntry | n
   }
 
   try {
-    const entry = await extractMeta(jsonlPath);
+    const entry = await extractMeta(source);
     if (!entry) return null;
-    const stats = await readCodexSessionStats(jsonlPath).catch(() => null);
+    // null: no stats in the file; a rejection (unreadable) fails the entry below rather than read as no stats.
+    const stats = await readCodexSessionStats(jsonlPath);
     const enriched: ICodexSessionEntry = stats
       ? {
           ...entry,
@@ -233,11 +233,13 @@ const scanCodexSessions = async (daysBack: number): Promise<IListCodexSessionsRe
 
   const dirEntries: { dir: string; files: string[] }[] = [];
   for (const dir of dayPaths) {
+    // An absent day folder holds no sessions; any other listing failure rejects (the caller's scan-failed state).
     let names: string[];
     try {
-      names = await fs.readdir(dir);
-    } catch {
-      continue;
+      names = (await agentSide().files.list(dir)).map((entry) => entry.name);
+    } catch (error) {
+      if (isAbsentPath(error)) continue;
+      throw error;
     }
     scannedDirs++;
     const jsonlFiles = names.filter((n) => n.endsWith('.jsonl'));
@@ -265,6 +267,8 @@ const scanCodexSessions = async (daysBack: number): Promise<IListCodexSessionsRe
 export interface ICodexSessionHead {
   sessionId: string | null;
   cwd: string | null;
+  /** The agent side could not read the head (not an absent file): the nulls above are unknown, not empty. */
+  unreadable?: boolean;
 }
 
 const HEAD_BYTES = 8192;
@@ -275,18 +279,12 @@ const HEAD_BYTES = 8192;
  * workspace, and `extractMeta` pays for a full read to count turns.
  */
 export const readCodexSessionHead = async (jsonlPath: string): Promise<ICodexSessionHead> => {
+  const source = transcriptSource(jsonlPath);
   let raw: string;
   try {
-    const handle = await fs.open(jsonlPath, 'r');
-    try {
-      const buffer = Buffer.alloc(HEAD_BYTES);
-      const { bytesRead } = await handle.read(buffer, 0, HEAD_BYTES, 0);
-      raw = buffer.subarray(0, bytesRead).toString('utf-8');
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return { sessionId: null, cwd: null };
+    raw = (await source.range(0, HEAD_BYTES)).data.toString('utf-8');
+  } catch (error) {
+    return isAbsentRead(source, error) ? { sessionId: null, cwd: null } : { sessionId: null, cwd: null, unreadable: true };
   }
 
   const newline = raw.indexOf('\n');
@@ -304,23 +302,19 @@ export const readCodexSessionHead = async (jsonlPath: string): Promise<ICodexSes
 
 const YEAR_MONTH_DAY_DEPTH = 3;
 
+/** The rollouts below `dir`, listed by the agent side: an absent folder has none; any other failure rejects. */
 const walkSessionDir = async (dir: string, depth: number): Promise<string[]> => {
-  let dirents;
-  try {
-    dirents = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  const dirents = await agentDirEntries(dir);
 
   if (depth === 0) {
     return dirents
-      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .filter((entry) => entry.kind === 'file' && entry.name.endsWith('.jsonl'))
       .map((entry) => path.join(dir, entry.name));
   }
 
   const nested = await Promise.all(
     dirents
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.kind === 'dir')
       .map((entry) => walkSessionDir(path.join(dir, entry.name), depth - 1)),
   );
   return nested.flat();

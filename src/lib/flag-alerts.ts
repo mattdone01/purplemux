@@ -682,30 +682,27 @@ const readHoldLists = async (
 
 /**
  * A hold list: a regular file of at most CHAIN_HOLDS_MAX_BYTES of strict UTF-8 with no NUL; null when the file does not
- * exist. The open is non-blocking and anything but a regular file (a FIFO, a device, a directory) is refused, so a path
- * that an agent can replace never stalls the alert tick.
+ * exist. An agent writes it, so the agent side reads it (S5b2-2c): bounded tails of exactly that file, each on a
+ * descriptor opened non-blocking and refused unless it is a regular file, so a path that an agent can replace (a FIFO,
+ * a device, a directory, a link) never stalls the alert tick. A refusal throws: the caller logs it, and holds nothing.
  */
-export const readChainHoldsFile = async (path: string): Promise<string | null> => {
-  const fs = await import('fs/promises');
-  const { constants } = await import('fs');
-  let handle: Awaited<ReturnType<typeof fs.open>>;
+export const readChainHoldsFile = async (file: string): Promise<string | null> => {
+  const { agentFileSource } = await import('@/lib/path-validation');
+  const { isAbsentRead } = await import('@/lib/transcript-source');
+  const { isPathConfinementError } = await import('@/lib/confine');
+  const source = agentFileSource(file);
+  let data: Buffer;
   try {
-    handle = await fs.open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    ({ data } = await source.range(0, CHAIN_HOLDS_MAX_BYTES + 1));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (isAbsentRead(source, err)) return null;
+    if (isPathConfinementError(err) && err.reason === 'not-a-file') throw new Error('not a regular file');
     throw err;
   }
-  try {
-    if (!(await handle.stat()).isFile()) throw new Error('not a regular file');
-    const buffer = Buffer.alloc(CHAIN_HOLDS_MAX_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > CHAIN_HOLDS_MAX_BYTES) throw new Error(`larger than ${CHAIN_HOLDS_MAX_BYTES} bytes`);
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, bytesRead));
-    if (text.includes('\u0000')) throw new Error('holds a NUL');
-    return text;
-  } finally {
-    await handle.close();
-  }
+  if (data.length > CHAIN_HOLDS_MAX_BYTES) throw new Error(`larger than ${CHAIN_HOLDS_MAX_BYTES} bytes`);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  if (text.includes('\u0000')) throw new Error('holds a NUL');
+  return text;
 };
 
 const dispatchFlag = async (

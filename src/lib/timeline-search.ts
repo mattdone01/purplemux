@@ -1,13 +1,13 @@
-import fs from 'fs/promises';
 import { listCodexSessionFiles, readCodexSessionHead } from '@/lib/codex-session-list';
 import { entrySearchText, isSearchableEntry, type TSearchableEntryType, type TToolTextLookup } from '@/lib/entry-text';
-import { isAllowedJsonlPath } from '@/lib/path-validation';
+import { isAllowedJsonlPath, transcriptSource } from '@/lib/path-validation';
 import { listAllGrokSessions } from '@/lib/providers/grok/session-store';
 import { readSearchDocs, writeSearchDocs, type ISearchDoc } from '@/lib/search-cache';
 import { extractJsonlDocsFromContent, type TSearchProvider } from '@/lib/search-extract';
 import { buildSessionKey } from '@/lib/session-key';
 import { listClaudeTranscripts } from '@/lib/session-resolver';
 import { codexSessionIdFromJsonlPath } from '@/lib/session-parser-codex';
+import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
 import {
   globalScope,
   listSessionScopes,
@@ -68,6 +68,11 @@ export interface ISearchResponse {
   hits: ISearchHit[];
   total: number;
   truncated: boolean;
+  /**
+   * Transcripts in scope that the agent side could not read (S5b2-2c): their hits are unknown, not absent. 0 when
+   * every transcript was read.
+   */
+  unreadable: number;
 }
 
 export interface ISearchRequest {
@@ -161,17 +166,31 @@ interface ISearchSource {
   loader: ISourceLoader;
 }
 
-const claudeSources = async (scopes: ISessionScope[]): Promise<ISearchSource[]> => {
+/** A transcript the agent side could not read: it counts in `unreadable`, and gives no hits. */
+const UNREADABLE = 'unreadable' as const;
+type TSourceSlot = ISearchSource | typeof UNREADABLE | null;
+
+/**
+ * The size and mtime of a transcript, as the agent side's tail of no bytes sees them (S5b2-2c): null when it is absent,
+ * UNREADABLE when the side cannot read it.
+ */
+const statTranscript = async (jsonlPath: string): Promise<{ size: number; mtimeMs: number } | typeof UNREADABLE | null> => {
+  const source = transcriptSource(jsonlPath);
+  try {
+    const { size, mtimeMs } = await source.tail(0, 0);
+    return { size, mtimeMs };
+  } catch (error) {
+    return isAbsentRead(source, error) ? null : UNREADABLE;
+  }
+};
+
+const claudeSources = async (scopes: ISessionScope[]): Promise<TSourceSlot[]> => {
   const perScope = await Promise.all(scopes.map(async (scope) => {
     const transcripts = await listClaudeTranscripts(scope.workspaceId);
-    const sources = await Promise.all(transcripts.map(async ({ sessionId, jsonlPath }): Promise<ISearchSource | null> => {
+    return Promise.all(transcripts.map(async ({ sessionId, jsonlPath }): Promise<TSourceSlot> => {
       if (!isAllowedJsonlPath(jsonlPath)) return null;
-      let stat;
-      try {
-        stat = await fs.stat(jsonlPath);
-      } catch {
-        return null;
-      }
+      const stat = await statTranscript(jsonlPath);
+      if (stat === null || stat === UNREADABLE) return stat;
       return {
         cacheId: jsonlPath,
         fingerprint: `${stat.mtimeMs}:${stat.size}`,
@@ -187,7 +206,6 @@ const claudeSources = async (scopes: ISessionScope[]): Promise<ISearchSource[]> 
         loader: { jsonlPath, provider: 'claude' },
       };
     }));
-    return sources.filter((source): source is ISearchSource => source !== null);
   }));
 
   return perScope.flat();
@@ -203,19 +221,17 @@ const claudeSources = async (scopes: ISessionScope[]): Promise<ISearchSource[]> 
 const codexSources = async (
   scopes: ISessionScope[],
   requestedScope: ISessionScope | null,
-): Promise<ISearchSource[]> => {
+): Promise<TSourceSlot[]> => {
   const files = await listCodexSessionFiles();
 
-  const sources = await Promise.all(files.map(async (jsonlPath): Promise<ISearchSource | null> => {
+  return Promise.all(files.map(async (jsonlPath): Promise<TSourceSlot> => {
     if (!isAllowedJsonlPath(jsonlPath)) return null;
-    let stat;
-    try {
-      stat = await fs.stat(jsonlPath);
-    } catch {
-      return null;
-    }
+    const stat = await statTranscript(jsonlPath);
+    if (stat === null || stat === UNREADABLE) return stat;
 
     const head = await readCodexSessionHead(jsonlPath);
+    // A head the side cannot read leaves the session's workspace unknown: it is unreadable, not a global session.
+    if (head.unreadable) return UNREADABLE;
     const scope = scopeForCwd(scopes, head.cwd) ?? globalScope();
     if (requestedScope && scope.id !== requestedScope.id) return null;
 
@@ -237,8 +253,6 @@ const codexSources = async (
       loader: { jsonlPath, provider: 'codex' },
     };
   }));
-
-  return sources.filter((source): source is ISearchSource => source !== null);
 };
 
 /**
@@ -257,17 +271,13 @@ const codexSources = async (
 const grokSources = async (
   scopes: ISessionScope[],
   requestedScope: ISessionScope | null,
-): Promise<ISearchSource[]> => {
+): Promise<TSourceSlot[]> => {
   const refs = await listAllGrokSessions();
 
-  const sources = await Promise.all(refs.map(async (ref): Promise<ISearchSource | null> => {
+  return Promise.all(refs.map(async (ref): Promise<TSourceSlot> => {
     if (!isAllowedJsonlPath(ref.jsonlPath)) return null;
-    let stat;
-    try {
-      stat = await fs.stat(ref.jsonlPath);
-    } catch {
-      return null;
-    }
+    const stat = await statTranscript(ref.jsonlPath);
+    if (stat === null || stat === UNREADABLE) return stat;
 
     const owner = ref.workspaceId
       ? scopes.find((scope) => scope.id === ref.workspaceId)
@@ -290,8 +300,6 @@ const grokSources = async (
       loader: { jsonlPath: ref.jsonlPath, provider: 'grok' },
     };
   }));
-
-  return sources.filter((source): source is ISearchSource => source !== null);
 };
 
 export interface ISearchSourceSummary {
@@ -302,18 +310,19 @@ export interface ISearchSourceSummary {
 
 /** The sources one request would scan — exported so the cost accounting is testable. */
 export const collectSearchSources = async (request: ISearchRequest): Promise<ISearchSourceSummary[]> =>
-  (await collectSources(request)).map(({ sessionKey, workspaceId, sizeBytes }) => ({
+  (await collectSources(request)).sources.map(({ sessionKey, workspaceId, sizeBytes }) => ({
     sessionKey,
     workspaceId,
     sizeBytes,
   }));
 
-const collectSources = async (request: ISearchRequest): Promise<ISearchSource[]> => {
+/** The sources in scope, newest first, and how many transcripts in scope the agent side could not read. */
+const collectSources = async (request: ISearchRequest): Promise<{ sources: ISearchSource[]; unreadable: number }> => {
   const scopes = await listSessionScopes();
   const requestedScope = request.workspaceId
     ? scopes.find((scope) => scope.id === request.workspaceId) ?? null
     : null;
-  if (request.workspaceId && !requestedScope) return [];
+  if (request.workspaceId && !requestedScope) return { sources: [], unreadable: 0 };
 
   const claudeScopes = requestedScope ? [requestedScope] : scopes;
   const wants = (provider: TSearchProvider) => request.provider === null || request.provider === provider;
@@ -324,10 +333,13 @@ const collectSources = async (request: ISearchRequest): Promise<ISearchSource[]>
     wants('grok') ? grokSources(scopes, requestedScope) : Promise.resolve([]),
   ]);
 
-  return [...claude, ...codex, ...grok].sort((a, b) => (
+  const slots = [...claude, ...codex, ...grok];
+  const sources = slots.filter((slot): slot is ISearchSource => slot !== null && slot !== UNREADABLE);
+  sources.sort((a, b) => (
     b.lastActivityMs - a.lastActivityMs
     || (a.sessionKey < b.sessionKey ? -1 : a.sessionKey > b.sessionKey ? 1 : 0)
   ));
+  return { sources, unreadable: slots.filter((slot) => slot === UNREADABLE).length };
 };
 
 /**
@@ -354,9 +366,12 @@ export const canPrefilterRaw = (terms: string[]): boolean =>
 export const rawContainsAll = (content: string, terms: string[]): boolean =>
   terms.every((term) => new RegExp(escapeRegExp(term), 'i').test(content));
 
-const loadDocs = async (source: ISearchSource, terms: string[]): Promise<ISearchDoc[] | null> => {
+/** The whole transcript, read in bounded tails through the agent side (S5b2-2c). */
+const loadDocs = async (
+  source: ISearchSource, transcript: ITranscriptSource, terms: string[],
+): Promise<ISearchDoc[] | null> => {
   const { jsonlPath, provider } = source.loader;
-  const content = await fs.readFile(jsonlPath, 'utf-8');
+  const content = await transcriptText(transcript);
   if (canPrefilterRaw(terms) && !rawContainsAll(content, terms)) return null;
   return extractJsonlDocsFromContent(content, jsonlPath, provider);
 };
@@ -365,35 +380,39 @@ interface IScannedSource {
   hits: IRankedHit[];
   /** What this source cost, in the units of `MAX_SCAN_COST`. */
   cost: number;
+  /** The agent side could not read the transcript: its hits are unknown. */
+  unreadable: boolean;
 }
 
 /**
  * Cached extraction, or a fresh one. Neither a source the pre-filter ruled out
  * nor one that failed to read is cached: the first was never extracted and the
  * next query may well match it, and the second would pin an empty result under
- * a fingerprint that is still valid.
+ * a fingerprint that is still valid. A source that failed to read is unreadable
+ * unless the transcript is gone since its stat (S5b2-2c).
  */
 const docsFor = async (
   source: ISearchSource,
   terms: string[],
-): Promise<{ docs: ISearchDoc[]; cost: number }> => {
+): Promise<{ docs: ISearchDoc[]; cost: number; unreadable: boolean }> => {
   const cached = readSearchDocs(source.cacheId, source.fingerprint);
-  if (cached) return { docs: cached, cost: 0 };
+  if (cached) return { docs: cached, cost: 0, unreadable: false };
 
+  const transcript = transcriptSource(source.loader.jsonlPath);
   let docs: ISearchDoc[] | null;
   try {
-    docs = await loadDocs(source, terms);
-  } catch {
-    return { docs: [], cost: source.sizeBytes };
+    docs = await loadDocs(source, transcript, terms);
+  } catch (error) {
+    return { docs: [], cost: source.sizeBytes, unreadable: !isAbsentRead(transcript, error) };
   }
 
-  if (docs === null) return { docs: [], cost: source.sizeBytes };
+  if (docs === null) return { docs: [], cost: source.sizeBytes, unreadable: false };
   writeSearchDocs(source.cacheId, source.fingerprint, docs);
-  return { docs, cost: source.sizeBytes * PARSE_COST_FACTOR };
+  return { docs, cost: source.sizeBytes * PARSE_COST_FACTOR, unreadable: false };
 };
 
 const scanSource = async (source: ISearchSource, terms: string[]): Promise<IScannedSource> => {
-  const { docs, cost } = await docsFor(source, terms);
+  const { docs, cost, unreadable } = await docsFor(source, terms);
   const hits: IRankedHit[] = [];
 
   for (const doc of docs) {
@@ -411,7 +430,7 @@ const scanSource = async (source: ISearchSource, terms: string[]): Promise<IScan
     });
   }
 
-  return { hits, cost };
+  return { hits, cost, unreadable };
 };
 
 const toWireHit = ({ lastActivityMs: _lastActivityMs, ...hit }: IRankedHit): ISearchHit => hit;
@@ -429,9 +448,11 @@ const toWireHit = ({ lastActivityMs: _lastActivityMs, ...hit }: IRankedHit): ISe
  * across requests.
  */
 export const searchTimeline = async (request: ISearchRequest): Promise<ISearchResponse> => {
-  if (request.terms.length === 0) return { hits: [], total: 0, truncated: false };
+  if (request.terms.length === 0) return { hits: [], total: 0, truncated: false, unreadable: 0 };
 
-  const sources = await collectSources(request);
+  const collected = await collectSources(request);
+  const sources = collected.sources;
+  let unreadable = collected.unreadable;
   const hits: IRankedHit[] = [];
   let capped = false;
   let cost = 0;
@@ -442,6 +463,7 @@ export const searchTimeline = async (request: ISearchRequest): Promise<ISearchRe
     for (const group of scanned) {
       hits.push(...group.hits);
       cost += group.cost;
+      if (group.unreadable) unreadable += 1;
     }
     capped = hits.length >= MAX_SCAN_HITS || cost >= MAX_SCAN_COST;
   }
@@ -455,5 +477,6 @@ export const searchTimeline = async (request: ISearchRequest): Promise<ISearchRe
     // Budget-stopped, per ADR-0006 — NOT "more pages exist", which `total`
     // already tells the client.
     truncated: capped,
+    unreadable,
   };
 };

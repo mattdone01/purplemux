@@ -1,13 +1,12 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'crypto';
-import { createReadStream } from 'fs';
-import fs from 'fs/promises';
 import path from 'path';
-import { createInterface } from 'readline';
 import type { ILabelledItem, ITwinLocator } from '@/lib/curator-store';
 import { readMessageHistory } from '@/lib/message-history-store';
 import { TURN_TAIL_CHARS } from '@/lib/turn-end';
 import { agentHome, serverHome } from '@/lib/homes';
+import { agentDirEntries, transcriptSource } from '@/lib/path-validation';
+import { transcriptLines } from '@/lib/transcript-source';
 
 // Where a labelled id's text lives (AC 4): the sets hold ids, and the text is read here at evaluation time.
 //   owner message  `<workspaceId>/<historyEntryId>`             -> that workspace's message-history.json
@@ -49,14 +48,18 @@ export const assistantText = (entry: IAssistantEntry): string | null => {
 
 export const turnTail = (text: string): string => text.slice(-TURN_TAIL_CHARS);
 
-/** Every transcript of a workspace's Claude home: `<projects>/<dir>/<sessionId>.jsonl`. */
+/**
+ * Every transcript of a workspace's Claude home: `<projects>/<dir>/<sessionId>.jsonl`, listed by the agent side
+ * (S5b2-2c). An absent folder holds none; a listing the side cannot make rejects, so an evaluation fails rather than
+ * read the workspace as one with no transcripts.
+ */
 export const workspaceTranscripts = async (workspaceId: string): Promise<string[]> => {
   if (!WORKSPACE_ID.test(workspaceId)) return [];
   const projects = path.join(workspacesRoot(), workspaceId, 'claude-home', 'projects');
-  const dirs = await fs.readdir(projects, { withFileTypes: true }).catch(() => []);
+  const dirs = await agentDirEntries(projects);
   const files: string[] = [];
-  for (const dir of dirs.filter((d) => d.isDirectory())) {
-    const names = await fs.readdir(path.join(projects, dir.name)).catch(() => [] as string[]);
+  for (const dir of dirs.filter((d) => d.kind === 'dir')) {
+    const names = (await agentDirEntries(path.join(projects, dir.name))).map((entry) => entry.name);
     for (const name of names) {
       if (name.endsWith('.jsonl') && SESSION_ID.test(name.slice(0, -6))) files.push(path.join(projects, dir.name, name));
     }
@@ -64,12 +67,14 @@ export const workspaceTranscripts = async (workspaceId: string): Promise<string[
   return files.sort();
 };
 
-/** The turn endings of one transcript: main-thread assistant entries that stopped on `end_turn` with text. */
+/**
+ * The turn endings of one transcript: main-thread assistant entries that stopped on `end_turn` with text. The file is
+ * read in bounded tails through the agent side (S5b2-2c); a read the side cannot make rejects.
+ */
 export const transcriptTurnEnds = async (workspaceId: string, file: string): Promise<ITranscriptTurnEnd[]> => {
   const sessionId = path.basename(file, '.jsonl');
   const out: ITranscriptTurnEnd[] = [];
-  const lines = createInterface({ input: createReadStream(file, 'utf-8'), crlfDelay: Infinity });
-  for await (const line of lines) {
+  for await (const line of transcriptLines(transcriptSource(file))) {
     if (!line.includes('"end_turn"')) continue;
     let entry: IAssistantEntry;
     try {
@@ -147,11 +152,11 @@ export interface ITranscriptUserEntry {
   collapsed?: string;
 }
 
+/** The typed user entries of one transcript, read through the agent side (S5b2-2c); an unreadable one rejects. */
 export const transcriptUserEntries = async (workspaceId: string, file: string): Promise<ITranscriptUserEntry[]> => {
   const sessionId = path.basename(file, '.jsonl');
   const out: ITranscriptUserEntry[] = [];
-  const lines = createInterface({ input: createReadStream(file, 'utf-8'), crlfDelay: Infinity });
-  for await (const line of lines) {
+  for await (const line of transcriptLines(transcriptSource(file))) {
     if (!line.includes('"type":"user"') || line.includes('"tool_result"')) continue;
     let entry: IUserEntry;
     try {

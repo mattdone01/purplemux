@@ -1,6 +1,7 @@
 import { execFile } from '@/lib/child-process';
-import { constants as fsConstants } from 'fs';
+import { isPathConfinementError } from '@/lib/confine';
 import fs from 'fs/promises';
+import { agentFileSource } from '@/lib/path-validation';
 import path from 'path';
 import type { ICheckFailure, ILandedPayload, IReviewReadyPayload, TWorkerEvent, TWorkerEventType } from '@/types/worker-event';
 
@@ -402,18 +403,20 @@ export const fsEvidenceReader: IEvidenceReader = {
     return stat.isFile() ? 'file' : stat.isDirectory() ? 'dir' : 'other';
   },
   /**
-   * O_NOFOLLOW and O_NONBLOCK on the resolved path, then fstat on the open descriptor: a swap to a
-   * symlink fails the open, and a swap to a FIFO opens without blocking and is refused as not regular.
+   * The worker writes its evidence, so the agent side reads it (S5b2-2c): bounded tails of exactly the resolved path,
+   * each on a descriptor opened with O_NOFOLLOW and O_NONBLOCK and refused unless it is a regular file. A swap to a
+   * symlink is refused, and a swap to a FIFO opens without blocking and is refused as not regular.
    */
   readText: async (p, maxBytes) => {
-    const handle = await fs.open(p, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const source = agentFileSource(p);
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) throw new Error(`${p} is not a regular file`);
-      if (stat.size > maxBytes) return { tooLarge: stat.size };
-      return { text: await handle.readFile({ encoding: 'utf8' }) };
-    } finally {
-      await handle.close();
+      const { size } = await source.tail(0, 0);
+      if (size > maxBytes) return { tooLarge: size };
+      const { data } = await source.range(0, maxBytes + 1);
+      return data.length > maxBytes ? { tooLarge: data.length } : { text: data.toString('utf8') };
+    } catch (error) {
+      if (isPathConfinementError(error) && error.reason === 'not-a-file') throw new Error(`${p} is not a regular file`);
+      throw error;
     }
   },
   revParse: async (repo, rev) => {

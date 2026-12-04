@@ -1,5 +1,16 @@
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { __testing } from '@/lib/codex-rate-limits-cache';
+import { __testing, cacheCodexRateLimitsFromJsonl } from '@/lib/codex-rate-limits-cache';
+
+const written = vi.hoisted(() => ({ calls: [] as unknown[] }));
+vi.mock('@/lib/rate-limits-cache', () => ({
+  writeProviderRateLimitsIfNewer: async (provider: string, data: unknown) => {
+    written.calls.push([provider, data]);
+    return true;
+  },
+}));
 
 describe('codex rate limits cache parsing', () => {
   afterEach(() => {
@@ -75,5 +86,39 @@ describe('codex rate limits cache parsing', () => {
       JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: rateLimits } }),
       JSON.stringify({ type: 'event_msg', timestamp: 'invalid', payload: { type: 'token_count', rate_limits: rateLimits } }),
     ])).toBeNull();
+  });
+});
+
+// S5b2-2c: the last MiB comes through the agent side's tails. A refused read caches nothing.
+describe('cacheCodexRateLimitsFromJsonl reads through the agent side', () => {
+  const tokenCount = JSON.stringify({
+    type: 'event_msg',
+    timestamp: '2026-05-02T03:05:00.000Z',
+    payload: { type: 'token_count', rate_limits: { primary: { used_percent: 12, window_minutes: 300, resets_at: 1_800_000_000 } } },
+  });
+  const filler = JSON.stringify({ type: 'response_item', payload: { type: 'message', text: 'z'.repeat(1000) } });
+  const rollout = (lines: string[]) => `${lines.join('\n')}\n`;
+  const write = async (root: string, content: string): Promise<string> => {
+    await fs.mkdir(root, { recursive: true });
+    const file = path.join(await fs.mkdtemp(path.join(root, 'pmux-rl-')), 'rollout.jsonl');
+    await fs.writeFile(file, content);
+    return file;
+  };
+  afterEach(() => {
+    written.calls.length = 0;
+  });
+
+  it('reads the whole last MiB in several tails: a record past the first 512 KiB is found', async () => {
+    // About 700 KB before the record: the window is the whole file, and the record lies beyond its first tail.
+    const file = await write(path.join(os.homedir(), '.codex', 'sessions'), rollout([...Array(700).fill(filler), tokenCount]));
+    expect(await cacheCodexRateLimitsFromJsonl(file)).toBe(true);
+    expect(written.calls).toHaveLength(1);
+    expect(written.calls[0]).toMatchObject(['codex', { five_hour: { used_percentage: 12 } }]);
+  });
+
+  it('caches nothing for a rollout outside the sessions root', async () => {
+    const file = await write(path.join(os.tmpdir(), 'pmux-rl-out'), rollout([tokenCount]));
+    expect(await cacheCodexRateLimitsFromJsonl(file)).toBe(false);
+    expect(written.calls).toEqual([]);
   });
 });
