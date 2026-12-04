@@ -30,6 +30,10 @@ await Promise.all([
   import('@/lib/hook-dispatch'),
 ]);
 
+// S10: a transcript is read only under ~/.codex/sessions (HOME is a temporary root in every test worker).
+const CODEX_SESSIONS = path.join(os.homedir(), '.codex', 'sessions');
+const SESSION_ROLLOUT = path.join(CODEX_SESSIONS, '2026', '09', '29', 'rollout-2026-09-29T01-56-26-01a008c1-bb96-71d1-9769-b63ff478fd9f.jsonl');
+
 const response = () => ({
   status: vi.fn().mockReturnThis(),
   json: vi.fn().mockReturnThis(),
@@ -49,7 +53,7 @@ const request = (generation = 'codex-generation') => ({
   body: {
     hook_event_name: 'SessionStart',
     session_id: '01a008c1-bb96-71d1-9769-b63ff478fd9f',
-    transcript_path: '/tmp/session.jsonl',
+    transcript_path: SESSION_ROLLOUT,
     source: 'resume',
   },
 }) as unknown as NextApiRequest;
@@ -152,7 +156,7 @@ describe('Codex hook generation gate', () => {
       'pt-ws-pins-pane-one-tab-pins',
       {
         sessionId: '01a008c1-bb96-71d1-9769-b63ff478fd9f',
-        jsonlPath: '/tmp/session.jsonl',
+        jsonlPath: SESSION_ROLLOUT,
       },
       expect.any(Function),
     );
@@ -162,7 +166,8 @@ describe('Codex hook generation gate', () => {
     const ROOT = '01a0eacc-66cd-7700-a4ae-72adbd13aa58';
     const CHILD = '01a0eae0-a62b-79e1-b096-5c959155263e';
     const writeTranscript = (session: string, meta: unknown) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-subagent-route-'));
+      fs.mkdirSync(CODEX_SESSIONS, { recursive: true });
+      const dir = fs.mkdtempSync(path.join(CODEX_SESSIONS, 'pmux-subagent-route-'));
       const file = path.join(dir, `rollout-2026-09-29T01-56-26-${session}.jsonl`);
       fs.writeFileSync(file, `${JSON.stringify(meta)}\n`);
       return file;

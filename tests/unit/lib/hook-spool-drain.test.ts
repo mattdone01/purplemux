@@ -10,6 +10,9 @@ import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import { memoryLedgerTables } from './tab-events-harness';
 
+// S10: a Codex transcript counts only under ~/.codex/sessions (HOME is a temporary root in every test worker).
+const CODEX_C_ROLLOUT = path.join(os.homedir(), '.codex', 'sessions', '2026', '12', '04', 'rollout-c.jsonl');
+
 // ADR-0020: the server replays what hooks spooled while no server answered —
 // once it listens and on every poll, oldest first, through the hook route's own
 // dispatcher, with each event's original time.
@@ -400,7 +403,7 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     await manager.init();
     const entry: ITabStatusEntry = {
       cliState: 'idle', workspaceId: 'ws-1', tabName: 'c', tmuxSession: 'tmux-c', panelType: 'codex-cli',
-      agentProviderId: 'codex', agentSessionId: 'sess-c', jsonlPath: '/tmp/c.jsonl', lastEvent: null, eventSeq: 0,
+      agentProviderId: 'codex', agentSessionId: 'sess-c', jsonlPath: CODEX_C_ROLLOUT, lastEvent: null, eventSeq: 0,
     };
     manager.registerTab('c', entry);
     // A relaunch began: the status manager tracks generation g2 as pending.
@@ -547,7 +550,7 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     await manager.init();
     manager.registerTab('c', {
       cliState: 'busy', workspaceId: 'ws-1', tabName: 'c', tmuxSession: 'tmux-c', panelType: 'codex-cli',
-      agentProviderId: 'codex', agentSessionId: 'sess-c', jsonlPath: '/tmp/c.jsonl', lastEvent: null, eventSeq: 0,
+      agentProviderId: 'codex', agentSessionId: 'sess-c', jsonlPath: CODEX_C_ROLLOUT, lastEvent: null, eventSeq: 0,
     });
     const { dispatchHook } = await import('@/lib/hook-dispatch');
     const floorsFile = path.join(spoolDir(), '.floors.json');
@@ -557,7 +560,7 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
       for (let i = 0; i < 200; i += 1) {
         await dispatchHook({
           query: { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' },
-          body: { hook_event_name: i % 2 ? 'PostToolUse' : 'PreToolUse', session_id: 'sess-c', transcript_path: '/tmp/c.jsonl', tool_name: 'shell' },
+          body: { hook_event_name: i % 2 ? 'PostToolUse' : 'PreToolUse', session_id: 'sess-c', transcript_path: CODEX_C_ROLLOUT, tool_name: 'shell' },
         });
         await vi.advanceTimersByTimeAsync(10);
       }

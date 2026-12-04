@@ -7,6 +7,7 @@ import { buildSessionKey, GLOBAL_SESSION_SCOPE } from '@/lib/session-key';
 import { listClaudeTranscripts, type TSessionProvider } from '@/lib/session-resolver';
 import { listSessionScopes, sessionScopeFor, type ISessionScope } from '@/lib/session-scope';
 import { readLastSeq } from '@/lib/timeline-history';
+import { isSafeSegment } from '@/lib/confine';
 
 export const DEFAULT_SESSION_LIMIT = 200;
 export const MAX_SESSION_LIMIT = 500;
@@ -65,7 +66,8 @@ const parseInteger = (value: string | undefined, fallback: number): number | nul
 export const parseSessionsQuery = (query: NextApiRequest['query']): TSessionsQueryResult => {
   const scope = single(query.workspaceId);
   if (!scope) return { ok: false, error: 'bad-request' };
-  if (scope !== GLOBAL_SESSION_SCOPE && !WORKSPACE_ID.test(scope)) {
+  // S10: `.` and `..` match the character class but are not an id: a 400 here, never a confinement 500 later.
+  if (scope !== GLOBAL_SESSION_SCOPE && (!WORKSPACE_ID.test(scope) || !isSafeSegment(scope))) {
     return { ok: false, error: 'bad-request' };
   }
 

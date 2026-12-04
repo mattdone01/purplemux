@@ -2,6 +2,7 @@ import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authorizeWorkspace, authorizeWorkspaceInput, findTab } from '@/lib/cli-utils';
 import { getLivenessManager } from '@/lib/liveness-manager';
+import { outsideServerState, serverStateDir } from '@/lib/confine';
 import type { IBackgroundJob } from '@/types/liveness';
 import { TAB_NOT_FOUND_BODY } from '@/lib/cli-error';
 
@@ -39,6 +40,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     for (const [name, file] of [['stderrFile', stderrFile], ['exitCodeFile', exitCodeFile]] as const) {
       if (file !== undefined && !path.isAbsolute(file)) {
         return res.status(400).json({ error: `${name} must be an absolute path` });
+      }
+      if (file !== undefined && !(await outsideServerState(file))) {
+        return res.status(400).json({
+          error: `${name} must not be in the server's state directory (${serverStateDir()}); got ${file}`,
+          code: 'path-not-allowed',
+        });
       }
     }
 

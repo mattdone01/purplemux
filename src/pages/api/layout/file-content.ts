@@ -1,8 +1,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { execFile as execFileCb } from 'child_process';
 import { promisify } from 'util';
-import { readFile } from 'fs/promises';
-import { resolve, sep } from 'path';
+import { relative, resolve, sep } from 'path';
+import { readFileConfined } from '@/lib/confine';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
 
@@ -68,12 +68,12 @@ const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<I
   }
 };
 
+/** The worktree side: the file under the session's cwd, real paths checked, so a link cannot lead out (S10). */
 const readFromWorktree = async (cwd: string, relPath: string): Promise<ISideResult> => {
   try {
     const resolved = resolve(cwd, relPath);
     if (resolved !== cwd && !resolved.startsWith(cwd + sep)) return EMPTY_SIDE;
-    const buf = await readFile(resolved);
-    return fromBuffer(buf);
+    return fromBuffer(await readFileConfined(cwd, relative(cwd, resolved)));
   } catch {
     return EMPTY_SIDE;
   }

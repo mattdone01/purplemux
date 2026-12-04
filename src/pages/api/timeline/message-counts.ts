@@ -2,7 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 import { createInterface } from 'readline';
-import { isAllowedJsonlPath } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal } from '@/lib/path-validation';
 
 interface IRawEntry {
   type?: string;
@@ -196,12 +196,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const jsonlPath = req.query.jsonlPath as string;
+  const jsonlPath = typeof req.query.jsonlPath === 'string' ? req.query.jsonlPath : '';
   if (!jsonlPath) {
     return res.status(400).json({ error: 'jsonlPath parameter required' });
   }
 
-  if (!isAllowedJsonlPath(jsonlPath)) {
+  if (!(await isAllowedJsonlPathReal(jsonlPath))) {
     return res.status(403).json({ error: 'Path not allowed' });
   }
 

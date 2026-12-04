@@ -2,7 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { readEntriesBefore } from '@/lib/session-parser';
 import { readCodexEntriesBefore } from '@/lib/session-parser-codex';
 import { readGrokEntriesBefore } from '@/lib/session-parser-grok';
-import { isAllowedJsonlPath, isCodexJsonlPath, isGrokJsonlPath } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal, isCodexJsonlPath, isGrokJsonlPath } from '@/lib/path-validation';
 
 const DEFAULT_LIMIT = 256;
 
@@ -12,12 +12,12 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const jsonlPath = req.query.jsonlPath as string;
+  const jsonlPath = typeof req.query.jsonlPath === 'string' ? req.query.jsonlPath : '';
   if (!jsonlPath) {
     return res.status(400).json({ error: 'jsonlPath parameter required' });
   }
 
-  if (!isAllowedJsonlPath(jsonlPath)) {
+  if (!(await isAllowedJsonlPathReal(jsonlPath))) {
     return res.status(403).json({ error: 'Path not allowed' });
   }
 

@@ -15,6 +15,7 @@ import { grokHomeFromJsonlPath } from '@/lib/providers/grok/paths';
 import { workspaceIdForGrokHome } from '@/lib/grok-home';
 import { GrokParser, createGrokParser, readTailGrokEntries } from './session-parser-grok';
 import { isCodexJsonlPath, isGrokJsonlPath } from './path-validation';
+import { isSafeSegment } from './confine';
 import { open as fsOpen } from 'fs/promises';
 import { createReadStream } from 'fs';
 import { createInterface } from 'readline';
@@ -48,7 +49,7 @@ import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
 import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
 import path from 'path';
-import { isAllowedJsonlPath } from './path-validation';
+import { isAllowedJsonlPathReal } from './path-validation';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('timeline');
@@ -698,6 +699,8 @@ const resolveJsonlPath = async (
 
   const cwd = await getSessionCwd(tmuxSession);
   if (!cwd) return null;
+  // S10: the id is one path segment here by its own check, not only because an earlier step rejected a non-UUID.
+  if (!isSafeSegment(sessionId)) return null;
   const projectDir = cwdToProjectPath(cwd, tmuxSession);
   const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
   return existsSync(jsonlPath) ? jsonlPath : null;
@@ -844,7 +847,7 @@ const handleRemoteTimelineConnection = async (ws: WebSocket, sessionName: string
     try {
       const msg = JSON.parse(raw.toString()) as { type?: string; jsonlPath?: string; sessionId?: string; tmuxSession?: string };
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
-        if (!isAllowedJsonlPath(msg.jsonlPath)) {
+        if (!(await isAllowedJsonlPathReal(msg.jsonlPath))) {
           sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
           return;
         }
@@ -969,7 +972,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
-        if (!isAllowedJsonlPath(msg.jsonlPath)) {
+        if (!(await isAllowedJsonlPathReal(msg.jsonlPath))) {
           sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
           return;
         }

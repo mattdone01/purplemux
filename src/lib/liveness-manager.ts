@@ -2,9 +2,10 @@
 // background job is dead looks identical to an idle healthy one — these
 // registrations are how the watchdog tells them apart.
 import { execFile } from 'child_process';
-import { readFileSync } from 'fs';
+import { constants as fsConstants, readFileSync } from 'fs';
 import fs from 'fs/promises';
 import { createLogger } from '@/lib/logger';
+import { outsideServerState } from '@/lib/confine';
 import {
   readAllLiveness,
   upsertProbe,
@@ -570,9 +571,13 @@ export const isPidAliveReal = (pid: number, procState: (pid: number) => string |
   return state !== 'Z' && state !== 'X';
 };
 
-const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
+/** The tail of a job's stderr or exit-code file (exported for the S10 tests). */
+export const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
   try {
-    const handle = await fs.open(file, 'r');
+    // S10: a caller named this file; it is never the server's state, judged on real paths, and the open does not
+    // follow a link put in place of the file after the check.
+    if (!(await outsideServerState(file))) return null;
+    const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
     try {
       const { size } = await handle.stat();
       const start = Math.max(0, size - maxBytes);

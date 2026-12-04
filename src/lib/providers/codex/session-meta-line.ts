@@ -1,5 +1,7 @@
 import { createReadStream } from 'fs';
 import readline from 'readline';
+import { realpathInside } from '@/lib/confine';
+import { CODEX_SESSIONS_DIR, isCodexJsonlPath } from '@/lib/path-validation';
 
 /**
  * A Codex rollout's first line is its `session_meta` record. It carries the base instructions,
@@ -7,6 +9,8 @@ import readline from 'readline';
  * silently stop recognising a session whose instructions grew.
  */
 export const readTranscriptFirstLine = async (jsonlPath: string): Promise<string | null> => {
+  // S10: a hook names this path; read it only when it is a rollout under ~/.codex/sessions, on real paths.
+  if (!isCodexJsonlPath(jsonlPath) || !(await realpathInside(CODEX_SESSIONS_DIR, jsonlPath))) return null;
   const stream = createReadStream(jsonlPath, { encoding: 'utf-8' });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   try {

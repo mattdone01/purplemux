@@ -1,5 +1,8 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IBackgroundJob } from '@/types/liveness';
 import type { ITab } from '@/types/terminal';
 
@@ -66,5 +69,55 @@ describe('tab bg add names the host the pid lives on (D63)', () => {
     expect(state.statusCode).toBe(409);
     expect(state.body).toMatchObject({ code: 'caller-tab-gone', error: expect.stringContaining('tab-closed no longer exists') });
     expect(liveness.registerJob).not.toHaveBeenCalled();
+  });
+});
+
+describe('tab bg add: stderrFile and exitCodeFile are never in the server state directory (S10)', () => {
+  let scratch = '';
+  const state = path.join(os.homedir(), '.purplemux');
+  const add = async (body: Record<string, unknown>) => {
+    cli.authorizeWorkspaceInput.mockResolvedValue({ type: 'workspace', workspaceId: 'ws-1', tabId: 'tab-local', tabVerified: true });
+    const { state: out, res } = fakeResponse();
+    const { default: handler } = await import('@/pages/api/cli/tabs/[tabId]/bg');
+    await handler({ method: 'POST', query: { workspaceId: 'ws-1', tabId: 'tab-local' }, body: { pid: 157985, ...body } } as unknown as NextApiRequest, res);
+    return out as { statusCode: number; body: { code?: string; error?: string } };
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    cli.findTab.mockImplementation(async (ws: string, id: string) => (ws === 'ws-1' && id in hosts ? { workspaceId: ws, paneId: 'pane-a', tab: tab(id) } : null));
+    scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-s10-bg-')));
+    fs.mkdirSync(state, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it('registers files in a scratch folder', async () => {
+    const out = await add({ stderrFile: path.join(scratch, 'job.err'), exitCodeFile: path.join(scratch, 'job.exit') });
+    expect(out.statusCode).toBe(200);
+    expect(liveness.registerJob).toHaveBeenCalledWith(expect.objectContaining({ stderrFile: path.join(scratch, 'job.err') }));
+  });
+
+  it.each([
+    ['a file in the state directory', () => path.join(state, 'cli-token')],
+    ['a parent segment into it', () => path.join(scratch, '..', '..', path.relative('/', state), 'config.json')],
+    ['a link to it', () => { fs.symlinkSync(state, path.join(scratch, 'st')); return path.join(scratch, 'st', 'cli-token'); }],
+    ['NUL', () => path.join(scratch, 'job\0.err')],
+  ])('refuses %s with path-not-allowed and registers nothing', async (_name, file) => {
+    for (const field of ['stderrFile', 'exitCodeFile']) {
+      const out = await add({ [field]: file() });
+      expect(out.statusCode).toBe(400);
+      expect(out.body).toMatchObject({ code: 'path-not-allowed', error: expect.stringContaining(field) });
+      fs.rmSync(path.join(scratch, 'st'), { force: true });
+    }
+    expect(liveness.registerJob).not.toHaveBeenCalled();
+  });
+
+  it('keeps the absolute-path rule for a relative file', async () => {
+    const out = await add({ stderrFile: 'job.err' });
+    expect(out.statusCode).toBe(400);
+    expect(out.body.error).toBe('stderrFile must be an absolute path');
   });
 });

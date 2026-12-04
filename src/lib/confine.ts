@@ -1,5 +1,6 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
+import os from 'os';
 import path from 'path';
 
 export type TConfineRefusal = 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape';
@@ -22,6 +23,11 @@ export class PathConfinementError extends Error {
 export const isPathConfinementError = (error: unknown): error is PathConfinementError =>
   typeof error === 'object' && error !== null && (error as { code?: unknown }).code === CODE;
 
+// Next routes import this module, so Turbopack traces its path operations. Every root and part here is an argument
+// (an argument-built path can make the tracer take the whole project into .next/standalone, which scripts/post-build.js
+// refuses). The paths are runtime data, never project files, so each carries Next's own turbopackIgnore marker, as
+// src/lib/mission-attachment-files.ts does. A caller with a static root and segment() ids joins them itself, so the
+// tracer keeps that root (src/lib/workspace-home.ts).
 const isInside = (root: string, target: string): boolean =>
   target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
@@ -42,10 +48,10 @@ const checkPart = (part: unknown, root: string): string => {
  * Lexical only; use `confineReal` before opening a file a request named, so a symlink cannot lead out of the root.
  */
 export const confine = (root: string, ...parts: unknown[]): string => {
-  const base = path.resolve(root);
+  const base = path.resolve(/* turbopackIgnore: true */ root);
   if (parts.length === 0) throw new PathConfinementError('empty', base);
   const checked = parts.map((part) => checkPart(part, base));
-  const target = path.resolve(base, ...checked);
+  const target = path.resolve(/* turbopackIgnore: true */ base, ...checked);
   if (target === base || !isInside(base, target)) throw new PathConfinementError('outside-root', base);
   return target;
 };
@@ -81,7 +87,7 @@ const realOfDeepest = async (target: string, stop: string): Promise<string> => {
   for (;;) {
     try {
       const real = await fsp.realpath(current);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
+      return tail.length ? path.join(/* turbopackIgnore: true */ real, ...tail.reverse()) : real;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       if (current === stop || path.dirname(current) === current) return target;
@@ -97,12 +103,43 @@ const realOfDeepest = async (target: string, stop: string): Promise<string> => {
  */
 export const confineReal = async (root: string, ...parts: unknown[]): Promise<string> => {
   const target = confine(root, ...parts);
-  const base = path.resolve(root);
+  const base = path.resolve(/* turbopackIgnore: true */ root);
   const realRoot = await realOrSelf(base);
   const realTarget = await realOfDeepest(target, base);
   if (realTarget === realRoot || !isInside(realRoot, realTarget)) throw new PathConfinementError('symlink-escape', base);
   return target;
 };
+
+/**
+ * Whether `target`, symlinks followed, is `root` or inside it, both on real paths. An absolute path a request gives
+ * (a project directory, a transcript, a job's stderr file) is checked this way, so a link cannot lead out of the root.
+ * A target that does not exist yet is judged through its deepest existing parent; an unreadable root is never inside.
+ */
+export const realpathInside = async (root: string, target: string): Promise<boolean> => {
+  if (typeof target !== 'string' || target.includes('\0') || !path.isAbsolute(target)) return false;
+  let realRoot: string;
+  try {
+    realRoot = await fsp.realpath(path.resolve(/* turbopackIgnore: true */ root));
+  } catch {
+    return false;
+  }
+  const resolved = path.resolve(/* turbopackIgnore: true */ target);
+  const realTarget = await realOfDeepest(resolved, path.parse(resolved).root);
+  return isInside(realRoot, realTarget);
+};
+
+/** The server's own state: tokens, keys, stores. A path a request gives for the server to read never lies in it. */
+export const serverStateDir = (): string => path.join(os.homedir(), '.purplemux');
+
+/**
+ * Whether the server may read `file` for a request that named it anywhere on the host (a job's stderr or exit file,
+ * which lives in a scratch folder, /tmp or a repository): an absolute path, no NUL, and on real paths never the
+ * server's state directory or below it (S10). Today the server's home is the agents' home, so the state directory is
+ * the root this refuses; it is checked again where the file is opened.
+ */
+export const outsideServerState = async (file: unknown): Promise<boolean> =>
+  typeof file === 'string' && path.isAbsolute(file) && !file.includes('\0')
+  && !(await realpathInside(serverStateDir(), file));
 
 /**
  * Opens a file that a request named, read-only: `confineReal`, then `O_NOFOLLOW`, so a symlink put in place of the
@@ -113,7 +150,7 @@ export const openConfined = async (root: string, ...parts: unknown[]): Promise<f
   try {
     return await fsp.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', path.resolve(root));
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', path.resolve(/* turbopackIgnore: true */ root));
     throw error;
   }
 };

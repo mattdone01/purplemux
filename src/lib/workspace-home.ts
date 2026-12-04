@@ -4,7 +4,7 @@ import path from 'path';
 import os from 'os';
 import { createLogger } from '@/lib/logger';
 import { resolveTrustTargets, trustedProjectEntry } from '@/lib/workspace-trust';
-import { confine, segment } from '@/lib/confine';
+import { segment } from '@/lib/confine';
 
 const log = createLogger('workspace-home');
 
@@ -21,8 +21,12 @@ const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
 // and resume lists. Giving each workspace its own CLAUDE_CONFIG_DIR decouples
 // session identity from location, which is what lets several workspaces run from
 // one project root.
+//
+// S10: `segment` refuses a separator, `.`, `..` and NUL, so the id is one name and the path stays under
+// WORKSPACES_DIR. A plain join on the static root keeps the path visible to Next's file tracer; `confine` here made it
+// trace the whole project (scripts/post-build.js refused the build).
 export const workspaceHomeDir = (wsId: string): string =>
-  confine(WORKSPACES_DIR, segment(wsId), 'claude-home');
+  path.join(WORKSPACES_DIR, segment(wsId), 'claude-home');
 
 // Session names are `pt-<wsId>-<paneId>-<tabId>`, so the owning workspace is
 // recoverable anywhere a tmux session name is at hand, without threading it
