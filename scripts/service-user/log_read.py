@@ -1,11 +1,12 @@
 """Named log reads: one socket-activated read per name, for an agent user that holds no log group.
 
-Each name is one fixed read. Its argv is in this file and in a root-owned unit, and the caller sends nothing that
-reaches it: the read's input is /dev/null. The agent user connects to /run/pmux-log/<name>.sock and reads lines until
-the read ends. Each read runs as a fresh dynamic user in the journal's reader group, with no home, no network and no
-devices, for at most 20 seconds.
+Each name is one fixed read. Its argv is in this file and in a root-owned unit. Nothing the caller sends reaches the
+read: its input is /dev/null and its argv has no specifier. systemd sets $REMOTE_ADDR and $SO_COOKIE in the read's
+environment (Accept=yes), and nothing reads them. The agent user connects to /run/pmux-log/<name>.sock and reads lines
+until the read ends. Each read runs as a fresh dynamic user in the journal's reader group, with no home, no network and
+no devices, for at most 20 seconds. systemd collects each read's unit when it ends, failed or not.
 
-Root runs it with the system interpreter and no site packages:
+Root runs plan and apply --root / with the system interpreter and no site packages:
 
     /usr/bin/python3 -I -S log_read.py plan    install [--extra board-collect-v2] --agent-group <group>
     /usr/bin/python3 -I -S log_read.py apply   install [--extra ...] --agent-group <group> --root DIR
@@ -13,16 +14,19 @@ Root runs it with the system interpreter and no site packages:
     /usr/bin/python3 -I -S log_read.py apply   undo --root DIR
     /usr/bin/python3 -I -S log_read.py plan    reset <name>
     /usr/bin/python3 -I -S log_read.py apply   reset <name> --root DIR
+
+A user that is not root renders the units for review, runs a scratch apply (--root DIR, not /) and runs the probes.
+render and a scratch apply refuse to run as root: they write under a directory that another user may control, and
+they follow its links.
+
     /usr/bin/python3 -I -S log_read.py render  --agent-group <group> --out DIR [--extra ...]
-
-The agent user (no root) runs the probes:
-
     /usr/bin/python3 -I -S log_read.py probe [--extra ...] [--sock-dir DIR]
     /usr/bin/python3 -I -S log_read.py flood <name> [--sock-dir DIR]
 
 `plan` prints every step and what it reaches; it changes nothing. `apply --root /` runs the steps (root only).
 `apply --root DIR` for any other DIR writes the files under DIR and appends each command to DIR/commands.log in place
-of running it: the tests use that, and a test never reaches the host's systemd.
+of running it: the tests use that, and a test never reaches the host's systemd. A query step (reset reads the socket's
+state) reads DIR/show/<unit> there in place of `systemctl show`.
 
 The probes:
 - `probe`: each listed name returns its header line and the lines of its read; the bytes the probe sends never come
@@ -35,10 +39,16 @@ The probes:
   itself: it prints the read to confirm it, `systemctl show -p Result pmux-log-<name>.socket` (`trigger-limit-hit`).
   Exit 0 when a refusal came in the window, 1 otherwise.
 
+The reset: systemd keeps the trigger limit's window across reset-failed, start and daemon-reload (v259). A socket
+started again inside the window fails at its first read. So `apply reset <name>` reads the socket's state first: if
+the socket failed less than 60 s ago, it refuses with the seconds to wait and changes nothing. From 60 s after the
+refusal, the window that held the refusal is over, and the reset clears the failed state and starts the socket.
+
 Undo covers every name of the list, installed or not, and skips a unit whose file is gone, so it runs again safely. It
-removes only unit files that this tool wrote (their first line). Acceptance checks of the first live install: each
-probe passes; a flood refuses in its window with `Result=trigger-limit-hit`; after `apply reset <name>` the name reads
-again at once (the reset clears the limit's count).
+clears the failed per-read units of each name, and it removes only unit files that this tool wrote (their first line).
+Acceptance checks of the first live install: each probe passes; a flood refuses in its window with
+`Result=trigger-limit-hit`; `apply reset <name>` refuses inside 60 s of the refusal; from 60 s after it, the reset
+works and the name reads again.
 """
 
 from __future__ import annotations
@@ -52,6 +62,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import time
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 UNIT_DIR = 'etc/systemd/system'
@@ -148,12 +159,13 @@ def service_unit(name: str) -> str:
         f'# {PREFIX}{name}@.service: one read of {name!r} per connection. Its argv is fixed; its input is /dev/null.\n'
         '[Unit]\n'
         f'Description=purplemux named log read: {name}\n'
+        'CollectMode=inactive-or-failed\n'
         '\n'
         '[Service]\n'
         'Type=exec\n'
         'DynamicUser=yes\n'
         'SupplementaryGroups=systemd-journal\n'
-        f'ExecStartPre=/usr/bin/echo "# pmux-log {name}"\n'
+        f'ExecStartPre=-/usr/bin/echo "# pmux-log {name}"\n'
         f'ExecStart=-{argv}\n'
         'StandardInput=null\n'
         'StandardOutput=socket\n'
@@ -183,10 +195,11 @@ def units(names: Sequence[str], group: str) -> Dict[str, str]:
 
 
 class Step(NamedTuple):
-    """One step: write a file, remove a file, remove an empty directory, or run a command. `reach` says what it
-    changes. A run step with `unit` set runs only while that unit file is there (undo runs again safely)."""
+    """One step: write a file, remove a file, remove an empty directory, run a command, or wait out the trigger
+    limit's window (read only). `reach` says what it changes. A run step with `unit` set runs only while that unit file
+    is there (undo runs again safely)."""
 
-    kind: str  # write | remove | rmdir | run
+    kind: str  # write | remove | rmdir | run | wait
     target: str
     text: str
     reach: str
@@ -240,6 +253,15 @@ def undo_plan() -> List[Step]:
                 socket_file,
             )
         )
+        steps.append(
+            Step(
+                'run',
+                f'{SYSTEMCTL} reset-failed {PREFIX}{name}@*.service',
+                '',
+                f'the failed per-read units of {name!r} go from systemd (skipped when the unit file is absent)',
+                f'/{UNIT_DIR}/{PREFIX}{name}@.service',
+            )
+        )
     for name in READS:
         for unit in (f'{PREFIX}{name}.socket', f'{PREFIX}{name}@.service'):
             steps.append(Step('remove', f'/{UNIT_DIR}/{unit}', '', 'the unit file goes, if this tool wrote it'))
@@ -251,7 +273,15 @@ def undo_plan() -> List[Step]:
 def reset_plan(name: str) -> List[Step]:
     if name not in READS:
         raise Refusal(f'unknown name {name!r}: the names are {", ".join(sorted(READS))}')
+    unit = f'{PREFIX}{name}.socket'
     return [
+        Step(
+            'wait',
+            unit,
+            '',
+            f'reads only: refuses, with the seconds to wait, if {unit} failed less than {TRIGGER_INTERVAL_S} s ago '
+            '(systemd keeps the trigger limit\'s window across a reset)',
+        ),
         Step('run', f'{SYSTEMCTL} reset-failed {PREFIX}{name}.socket', '', 'clears the trigger limit\'s failed state'),
         Step('run', f'{SYSTEMCTL} start {PREFIX}{name}.socket', '', f'{SOCK_DIR}/{name}.sock listens again'),
     ]
@@ -261,6 +291,26 @@ def print_plan(steps: Sequence[Step]) -> None:
     for number, step in enumerate(steps, 1):
         print(f'{number:2d}. {step.kind:6s} {step.target}')
         print(f'    reach: {step.reach}')
+
+
+SHOW_KEYS = ('ActiveState', 'InactiveEnterTimestampMonotonic')
+
+
+def reset_wait(show: str, now_us: int) -> int:
+    """The seconds a reset must still wait, from `systemctl show` output of the socket and CLOCK_MONOTONIC now (in
+    microseconds). 0 when the socket is not failed, or failed TRIGGER_INTERVAL_S or more ago. A failed socket with no
+    readable failure time waits the whole interval."""
+    values = dict(line.split('=', 1) for line in show.splitlines() if '=' in line)
+    if values.get('ActiveState') != 'failed':
+        return 0
+    try:
+        failed_us = int(values.get('InactiveEnterTimestampMonotonic', ''))
+    except ValueError:
+        return TRIGGER_INTERVAL_S
+    if failed_us <= 0 or failed_us > now_us:
+        return TRIGGER_INTERVAL_S
+    left_us = failed_us + TRIGGER_INTERVAL_S * 1_000_000 - now_us
+    return max(0, -(-left_us // 1_000_000))
 
 
 class Applier:
@@ -276,6 +326,8 @@ class Applier:
         self.live = os.path.samefile(self.root, '/')
         if self.live and os.geteuid() != 0:
             raise Refusal('apply --root / acts on this host and must run as root')
+        if not self.live and os.geteuid() == 0:
+            raise Refusal('a scratch apply (--root other than /) does not run as root: it follows links under DIR')
 
     def path(self, target: str) -> str:
         return target if self.live else os.path.join(self.root, target.lstrip('/'))
@@ -347,6 +399,35 @@ class Applier:
                 return f'kept: not empty ({", ".join(sorted(os.listdir(self.path(target))))})'
             raise
 
+    def show(self, unit: str) -> str:
+        """`systemctl show` of the keys the wait reads; in a scratch root, the file DIR/show/<unit> (absent: active)."""
+        if not self.live:
+            try:
+                with open(os.path.join(self.root, 'show', unit), encoding='utf-8') as handle:
+                    return handle.read()
+            except FileNotFoundError:
+                return 'ActiveState=active\n'
+        argv = [SYSTEMCTL, 'show', *(f'--property={key}' for key in SHOW_KEYS), unit]
+        try:
+            done = subprocess.run(
+                argv, env=CLEAN_ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired:
+            raise Refusal(f'systemctl show {unit}: no end within {COMMAND_TIMEOUT_S} s') from None
+        if done.returncode != 0:
+            said = (done.stderr or done.stdout).strip()
+            raise Refusal(f'systemctl show {unit}: exit {done.returncode}: {said[:300]}')
+        return done.stdout
+
+    def wait(self, unit: str) -> str:
+        left = reset_wait(self.show(unit), time.monotonic_ns() // 1000)
+        if left:
+            raise Refusal(
+                f'{unit} failed less than {TRIGGER_INTERVAL_S} s ago, inside the trigger limit\'s window: a start now '
+                f'fails at its first read. Wait {left} s, then run the reset again. Nothing changed.'
+            )
+        return 'not failed, or failed long enough ago'
+
     def run(self, step: Step) -> str:
         if step.unit and not os.path.lexists(self.path(step.unit)):
             return 'skipped: the unit file is absent'
@@ -379,6 +460,8 @@ class Applier:
                 result = self.remove(step.target)
             elif step.kind == 'rmdir':
                 result = self.rmdir(step.target)
+            elif step.kind == 'wait':
+                result = self.wait(step.target)
             else:
                 result = self.run(step)
             print(f'{number:2d}. {step.kind:6s} {step.target}: {result}')
@@ -473,7 +556,10 @@ def flood(name: str, sock_dir: str, timeout: float) -> int:
         held = limit - FLOOD_SLACK <= attempt <= limit
         verdict = 'ok  ' if held else 'FAIL'
         print(f'{verdict} {name}: read {attempt} refused ({reason}); the limit refuses read {limit} at the latest')
-        print(f'RESULT {"PASS" if held else "FAIL"} refused_at={attempt}; then root runs: log_read.py apply reset {name}')
+        print(
+            f'RESULT {"PASS" if held else "FAIL"} refused_at={attempt}; then, {TRIGGER_INTERVAL_S} s after this '
+            f'refusal at the earliest (systemd keeps the window across a reset), root runs: log_read.py apply reset {name}'
+        )
         print(f'confirm: systemctl show -p Result {PREFIX}{name}.socket (expect Result=trigger-limit-hit)')
         return 0 if held else 1
     print(f'FAIL {name}: {limit + FLOOD_SLACK - 1} reads, none refused: the trigger limit did not hold')
@@ -506,6 +592,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == 'render':
+            if os.geteuid() == 0:
+                raise Refusal('render does not run as root: it writes under --out, which another user may control')
             for unit, text in units(selected(args.extra), args.agent_group).items():
                 with open(os.path.join(args.out, unit), 'w', encoding='utf-8') as handle:
                     handle.write(text)

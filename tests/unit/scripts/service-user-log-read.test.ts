@@ -50,21 +50,45 @@ function pyAsync(args: string[]): Promise<Run> {
   });
 }
 
+// systemd's trigger limit (ratelimit_below): a window opens at the first read and lasts the interval; the read after
+// `burst` reads in one window stops the socket. The window lives in PID 1, not in the socket: reset-failed, start and
+// daemon-reload keep it (v259). A test shares one Limit between a socket and its restart, and moves its clock.
+class Limit {
+  begin = -1;
+  count = 0;
+  now = 0;
+  constructor(
+    readonly burst: number,
+    readonly intervalS = 60,
+  ) {}
+  allow(): boolean {
+    if (this.begin < 0 || this.now - this.begin > this.intervalS) {
+      this.begin = this.now;
+      this.count = 0;
+    }
+    if (this.count < this.burst) {
+      this.count += 1;
+      return true;
+    }
+    return false;
+  }
+}
+
 interface FakeOptions {
   echo?: boolean;
   header?: boolean;
   body?: boolean;
   burst?: number;
+  limit?: Limit;
 }
 
 // One fake socket unit: each connection is one read (the header, then lines), its input is drained and never used,
-// and after `burst` reads the socket stops and its file goes (TriggerLimitBurst with RemoveOnStop=yes).
+// and when the limit refuses a read the socket stops and its file goes (TriggerLimitBurst with RemoveOnStop=yes).
 function fakeUnit(dir: string, name: string, options: FakeOptions = {}): Promise<net.Server> {
   const file = path.join(dir, `${name}.sock`);
-  let reads = 0;
+  const limit = options.limit ?? (options.burst !== undefined ? new Limit(options.burst) : undefined);
   const server = net.createServer({ allowHalfOpen: true }, (conn) => {
-    reads += 1;
-    if (options.burst !== undefined && reads > options.burst) {
+    if (limit && !limit.allow()) {
       conn.destroy();
       server.close();
       fs.rmSync(file, { force: true });
@@ -123,9 +147,21 @@ describe('the units', () => {
     expect(fs.readdirSync(out)).toEqual([]);
   });
 
-  it.each(DEFAULT_NAMES)('%s: the socket is the agent group only, one read per connection, with a trigger limit', (name) => {
-    const socket = lines(render()[`pmux-log-${name}.socket`]);
-    for (const line of [
+  // The whole text of each unit, pinned: a line added, removed or changed anywhere fails (review r1, F1).
+  const EXEC: Record<string, string> = {
+    kernel: '/usr/bin/journalctl -k -b --no-pager -o short-iso -n 500',
+    oom: '/usr/bin/journalctl -k --since -24h -g "Out of memory|oom-kill|oom_reaper" --no-pager -o short-iso -n 200',
+    docker: '/usr/bin/journalctl -u docker.service --since -24h --no-pager -o short-iso -n 300',
+    'board-collect-v2': '/usr/bin/journalctl -u board-collect-v2.service --since -24h --no-pager -o short-iso -n 100',
+  };
+
+  function socketText(name: string): string {
+    return [
+      `# pmux-log-${name}.socket: the named log read '${name}' (purplemux scripts/service-user/log_read.py).`,
+      '[Unit]',
+      `Description=purplemux named log read: ${name}`,
+      '',
+      '[Socket]',
       `ListenStream=/run/pmux-log/${name}.sock`,
       'SocketUser=root',
       `SocketGroup=${GROUP}`,
@@ -136,41 +172,57 @@ describe('the units', () => {
       'MaxConnections=2',
       'TriggerLimitIntervalSec=60',
       'TriggerLimitBurst=20',
+      '',
+      '[Install]',
       'WantedBy=sockets.target',
-    ]) {
-      expect(socket).toContain(line);
-    }
-  });
+      '',
+    ].join('\n');
+  }
 
-  it.each(DEFAULT_NAMES)('%s: the read is a fixed argv with no input, run by a dynamic user with no home or network', (name) => {
-    const service = lines(render()[`pmux-log-${name}@.service`]);
-    for (const line of [
-      'DynamicUser=yes',
+  function serviceText(name: string): string {
+    return [
+      `# pmux-log-${name}@.service: one read of '${name}' per connection. Its argv is fixed; its input is /dev/null.`,
+      '[Unit]',
+      `Description=purplemux named log read: ${name}`,
+      'CollectMode=inactive-or-failed',
+      '',
+      '[Service]',
       'Type=exec',
+      'DynamicUser=yes',
       'SupplementaryGroups=systemd-journal',
-      `ExecStartPre=/usr/bin/echo "# pmux-log ${name}"`,
+      `ExecStartPre=-/usr/bin/echo "# pmux-log ${name}"`,
+      `ExecStart=-${EXEC[name]}`,
       'StandardInput=null',
       'StandardOutput=socket',
       'StandardError=journal',
-      'PrivateTmp=yes',
       'RuntimeMaxSec=20',
       'ProtectSystem=strict',
       'ProtectHome=yes',
+      'PrivateTmp=yes',
       'PrivateNetwork=yes',
       'PrivateDevices=yes',
       'NoNewPrivileges=yes',
       'CapabilityBoundingSet=',
       'RestrictAddressFamilies=AF_UNIX',
       'MemoryMax=128M',
-    ]) {
-      expect(service).toContain(line);
+      '',
+    ].join('\n');
+  }
+
+  it.each([...DEFAULT_NAMES, 'board-collect-v2'])('%s: each unit is exactly the reviewed text', (name) => {
+    const files = render(['board-collect-v2']);
+    expect(files[`pmux-log-${name}.socket`]).toBe(socketText(name));
+    expect(files[`pmux-log-${name}@.service`]).toBe(serviceText(name));
+  });
+
+  it('the pinned service has one fixed ExecStart, no specifier and no shell', () => {
+    for (const name of Object.keys(EXEC)) {
+      const service = serviceText(name);
+      expect(service.split('\n').filter((line) => line.startsWith('ExecStart'))).toHaveLength(2);
+      // No specifier: nothing of the connection (%i, the instance) reaches the argv.
+      expect(service.replace(/%%/g, '')).not.toContain('%');
+      expect(service).not.toMatch(/^(User|Group|ExecStart(Pre|Post)?)=.*\bsh\b/m);
     }
-    const exec = service.filter((line) => line.startsWith('ExecStart='));
-    expect(exec).toHaveLength(1);
-    expect(exec[0]).toMatch(/^ExecStart=-\/usr\/bin\/journalctl /);
-    // No specifier: nothing of the connection (%i, the instance) reaches the argv.
-    expect(service.join('\n').replace(/%%/g, '')).not.toContain('%');
-    expect(service.join('\n')).not.toMatch(/^(User|Group|ExecStart(Post)?)=.*\bsh\b/m);
   });
 
   it('names the exact reads of the reviewed list', () => {
@@ -206,7 +258,9 @@ describe('the units', () => {
         'except log_read.Refusal as refusal:',
         '    print("REFUSED", refusal)',
       ].join('\n');
-      const done = spawnSync(PYTHON, ['-I', '-S', '-B', '-c', code], { encoding: 'utf8' }); // -B: no .pyc beside the script
+      const done = spawnSync(PYTHON, ['-I', '-S', '-B', '-c', code], {
+        encoding: 'utf8',
+      }); // -B: no .pyc beside the script
       expect(done.stdout, done.stderr).toContain('REFUSED');
     },
   );
@@ -298,15 +352,19 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
       ...DEFAULT_NAMES.flatMap((name) => [
         `/usr/bin/systemctl reset-failed pmux-log-${name}.socket`,
         `/usr/bin/systemctl disable --now pmux-log-${name}.socket`,
+        `/usr/bin/systemctl reset-failed pmux-log-${name}@*.service`,
       ]),
       '/usr/bin/systemctl daemon-reload',
     ]);
     expect(run.out).toContain('reset-failed pmux-log-board-collect-v2.socket: skipped: the unit file is absent');
+    expect(run.out).toContain('reset-failed pmux-log-board-collect-v2@*.service: skipped: the unit file is absent');
   });
 
   it('undo also removes a name installed with --extra, and runs again with nothing left to do', () => {
     const root = tmp();
-    expect(py(['apply', 'install', '--agent-group', GROUP, '--extra', 'board-collect-v2', '--root', root]).code).toBe(0);
+    expect(py(['apply', 'install', '--agent-group', GROUP, '--extra', 'board-collect-v2', '--root', root]).code).toBe(
+      0,
+    );
     fs.rmSync(path.join(root, 'commands.log'));
     expect(py(['apply', 'undo', '--root', root]).code).toBe(0);
     expect(applied(root)).toContain('/usr/bin/systemctl disable --now pmux-log-board-collect-v2.socket');
@@ -353,15 +411,91 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(run.out).toContain('rmdir  /run/pmux-log: kept: not empty (stray.sock)');
   });
 
-  it('reset clears the trigger limit failed state and starts the socket again, for a listed name only', () => {
+  it('reset reads the state first, then clears the failed state and starts the socket, for a listed name only', () => {
+    const plan = py(['plan', 'reset', 'oom']);
+    expect(plan.out).toContain('wait   pmux-log-oom.socket');
+    expect(plan.out).toContain('reach: reads only: refuses, with the seconds to wait, if pmux-log-oom.socket failed');
     const root = tmp();
-    expect(py(['apply', 'reset', 'oom', '--root', root]).code).toBe(0);
+    const run = py(['apply', 'reset', 'oom', '--root', root]);
+    expect(run.code, run.err).toBe(0);
+    expect(run.out).toContain('wait   pmux-log-oom.socket: not failed, or failed long enough ago');
     expect(applied(root)).toEqual([
       '/usr/bin/systemctl reset-failed pmux-log-oom.socket',
       '/usr/bin/systemctl start pmux-log-oom.socket',
     ]);
     expect(py(['plan', 'reset', 'auth']).err).toContain("unknown name 'auth'");
     expect(py(['plan', 'reset']).err).toContain('reset takes one name and nothing else');
+  });
+
+  function showFile(root: string, unit: string, text: string): void {
+    fs.mkdirSync(path.join(root, 'show'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'show', unit), text);
+  }
+
+  it('reset refuses, with the wait and nothing changed, inside the trigger window; it runs after the window', () => {
+    // A failure time after "now" can only be read as "just failed": it waits the whole interval.
+    const soon = tmp();
+    showFile(
+      soon,
+      'pmux-log-kernel.socket',
+      `ActiveState=failed\nInactiveEnterTimestampMonotonic=${Number.MAX_SAFE_INTEGER}\n`,
+    );
+    const refused = py(['apply', 'reset', 'kernel', '--root', soon]);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain('pmux-log-kernel.socket failed less than 60 s ago');
+    expect(refused.err).toContain('Wait 60 s, then run the reset again. Nothing changed.');
+    expect(applied(soon)).toEqual([]);
+
+    const late = tmp();
+    showFile(late, 'pmux-log-kernel.socket', 'ActiveState=failed\nInactiveEnterTimestampMonotonic=1\n');
+    expect(py(['apply', 'reset', 'kernel', '--root', late]).code).toBe(0);
+    expect(applied(late)).toEqual([
+      '/usr/bin/systemctl reset-failed pmux-log-kernel.socket',
+      '/usr/bin/systemctl start pmux-log-kernel.socket',
+    ]);
+  });
+
+  it.each([
+    ['ActiveState=active\nInactiveEnterTimestampMonotonic=99000000\n', 0],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=99000000\n', 59],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=40000001\n', 1],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=40000000\n', 0],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=70000000\n', 30],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=0\n', 60],
+    ['ActiveState=failed\nInactiveEnterTimestampMonotonic=\n', 60],
+    ['ActiveState=failed\n', 60],
+  ])('the wait at now=100 s for %j is %i s', (show, wait) => {
+    const code = [
+      'import sys',
+      `sys.path.insert(0, ${JSON.stringify(path.dirname(SCRIPT))})`,
+      'import log_read',
+      `print(log_read.reset_wait(${JSON.stringify(show)}, 100_000_000))`,
+    ].join('\n');
+    const done = spawnSync(PYTHON, ['-I', '-S', '-B', '-c', code], {
+      encoding: 'utf8',
+    });
+    expect(done.stdout.trim(), done.stderr).toBe(String(wait));
+  });
+
+  it('render and a scratch apply refuse to run as root; apply on this host is the only root step', () => {
+    for (const args of [
+      ['render', '--agent-group', GROUP, '--out', tmp()],
+      ['apply', 'reset', 'oom', '--root', tmp()],
+    ]) {
+      const code = [
+        'import os, sys',
+        `sys.path.insert(0, ${JSON.stringify(path.dirname(SCRIPT))})`,
+        'import log_read',
+        'os.geteuid = lambda: 0',
+        `sys.exit(log_read.main(${JSON.stringify(args)}))`,
+      ].join('\n');
+      const done = spawnSync(PYTHON, ['-I', '-S', '-B', '-c', code], {
+        encoding: 'utf8',
+      });
+      expect(done.status, done.stderr).toBe(2);
+      expect(done.stderr).toMatch(/REFUSED: (render|a scratch apply \(--root other than \/\)) does not run as root/);
+      expect(fs.readdirSync(args[args.length - 1])).toEqual([]);
+    }
   });
 
   it.skipIf(process.getuid?.() === 0).each(['/', '//', '/etc/..'])(
@@ -415,18 +549,29 @@ describe('the probes (fake socket units in this process)', () => {
     expect(run.out).toContain('ok   oom: 1 lines; input ignored');
   });
 
-  it('a flood meets the trigger limit at read 21, and after the reset step the name reads again', async () => {
-    const dir = await fakeHost(['kernel'], { burst: 20 });
+  it('a flood meets the trigger limit at read 21; a start inside the window fails at once, a start after it reads', async () => {
+    const limit = new Limit(20);
+    const dir = tmp();
+    await fakeUnit(dir, 'kernel', { limit });
     const flood = await pyAsync(['flood', 'kernel', '--sock-dir', dir, '--timeout', '5']);
     expect(flood.code, flood.out).toBe(0);
-    expect(flood.out).toContain('RESULT PASS refused_at=21');
+    expect(flood.out).toContain('RESULT PASS refused_at=21; then, 60 s after this refusal at the earliest');
+    expect(flood.out).toContain('root runs: log_read.py apply reset kernel');
     expect(flood.out).toContain('confirm: systemctl show -p Result pmux-log-kernel.socket');
     expect(fs.existsSync(path.join(dir, 'kernel.sock'))).toBe(false);
 
-    // The reset step (`apply reset kernel`: reset-failed, then start) makes the socket listen again.
-    await fakeUnit(dir, 'kernel', { burst: 20 });
-    const read = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
-    expect(read.out).toContain('ok   kernel: 2 lines; input ignored');
+    // reset-failed and start inside the window: systemd kept the window, so the first read stops the socket again.
+    limit.now = 30;
+    await fakeUnit(dir, 'kernel', { limit });
+    const inside = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
+    expect(inside.code).toBe(1);
+    expect(inside.out).toMatch(/FAIL kernel: (no read|expected the header)/);
+
+    // 60 s after the refusal the window is over: the reset works and the name reads again.
+    limit.now = 61;
+    await fakeUnit(dir, 'kernel', { limit });
+    const after = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
+    expect(after.out).toContain('ok   kernel: 2 lines; input ignored');
   });
 
   it.each([
