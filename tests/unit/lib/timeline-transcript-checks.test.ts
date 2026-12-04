@@ -105,7 +105,7 @@ const claude = () => {
 /** The pane's session, as the connect's detect names it: running with no transcript, or not running. */
 const connect = async (status: 'running' | 'not-running', hint = '', onSocket: (ws: FakeSocket) => void = () => {}) => {
   vi.spyOn(claude(), 'watchSessions').mockReturnValue({ stop: () => {} });
-  vi.spyOn(claude(), 'isAgentRunning').mockResolvedValue(false);
+  vi.spyOn(claude(), 'agentRunState').mockResolvedValue('not-running');
   const running = status === 'running';
   vi.spyOn(claude(), 'detectActiveSession').mockResolvedValue({
     status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
@@ -438,7 +438,7 @@ describe('a codex or grok tab, whose transcript is not in the Claude folder that
     if (!provider) throw new Error(`no ${panelType} provider`);
     const running = status === 'running';
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
-    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(false);
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('not-running');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
       status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
       ...(unread && { unread }),
