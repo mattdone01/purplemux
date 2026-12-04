@@ -53,7 +53,7 @@ describe('the contrast threshold in every purplemux theme', () => {
 });
 
 // tmux draws its selection black on yellow (mode-style, palette 0 on palette 3) and keeps the cell's bold and dim.
-// That exact pair is judged plain (review r1 F1): at least 2.39 in every theme, so a highlighted cell always copies.
+// tmux sends reverse as its own SGR 7 over the stored pair. That exact stored pair is judged plain (review r1 F1, r2): at least 2.39 in every theme, so a highlighted cell always copies.
 const styled = (style: { fg: number; bg: number; bold?: boolean; dim?: boolean; inverse?: boolean; invisible?: boolean }): ICellStyleLike => ({
   ...cell(COLOR_MODE.P16, style.fg, COLOR_MODE.P16, style.bg, !!style.dim),
   isBold: () => (style.bold ? 1 : 0),
@@ -66,8 +66,8 @@ const HIGHLIGHT_CELLS = {
   bold: { fg: 0, bg: 3, bold: true },
   dim: { fg: 0, bg: 3, dim: true },
   'bold+dim': { fg: 0, bg: 3, bold: true, dim: true },
-  inverse: { fg: 3, bg: 0, inverse: true },
-  'inverse bold+dim': { fg: 3, bg: 0, inverse: true, bold: true, dim: true },
+  inverse: { fg: 0, bg: 3, inverse: true },
+  'inverse bold+dim': { fg: 0, bg: 3, inverse: true, bold: true, dim: true },
 };
 
 describe('the tmux highlight copies in every theme', () => {
@@ -82,6 +82,13 @@ describe('the tmux highlight copies in every theme', () => {
     for (const theme of TERMINAL_THEMES) {
       expect(isHiddenCell(styled({ fg: 0, bg: 3, invisible: true }), { theme: theme.colors, drawBoldTextInBrightColors: true })).toBe(true);
     }
+  });
+
+  it('reads the stored pair, not the swapped one: SGR 7 over it is still the highlight', () => {
+    // Plain #000000 on #202020 is 1.26; swapped and dimmed, #202020 is drawn #101010 on #000000, 1.10.
+    const render = { theme: { black: '#000000', yellow: '#202020' }, drawBoldTextInBrightColors: false };
+    expect(isHiddenCell(styled({ fg: 0, bg: 3, inverse: true, dim: true }), render)).toBe(false);
+    expect(isHiddenCell(styled({ fg: 3, bg: 0, inverse: true, dim: true }), render)).toBe(true);
   });
 
   it('judges the same bold+dim colours with dim outside the highlight pair', () => {

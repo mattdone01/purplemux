@@ -153,15 +153,13 @@ export const resolveCellColors = (cell: ICellStyleLike, render: ICellRender): { 
 };
 
 /**
- * True for tmux's selection highlight: palette 0 on palette 3 after the inverse swap (mode-style `bg=yellow,fg=black`).
- * tmux keeps the cell's bold and dim under it, so the pair is judged plain (review r1 F1).
+ * True for tmux's selection highlight: stored foreground palette 0 on stored background palette 3 (mode-style
+ * `bg=yellow,fg=black`), whatever SGR 7 says, because tmux sends reverse as its own attribute. tmux keeps the cell's
+ * bold and dim under it, so the pair is judged plain (review r1 F1, r2).
  */
-const isHighlightPair = (cell: ICellStyleLike): boolean => {
-  const fg = [cell.getFgColorMode(), cell.getFgColor()];
-  const bg = [cell.getBgColorMode(), cell.getBgColor()];
-  const [drawnFg, drawnBg] = cell.isInverse() ? [bg, fg] : [fg, bg];
-  return drawnFg[0] === COLOR_MODE.P16 && drawnFg[1] === 0 && drawnBg[0] === COLOR_MODE.P16 && drawnBg[1] === 3;
-};
+const isHighlightPair = (cell: ICellStyleLike): boolean =>
+  cell.getFgColorMode() === COLOR_MODE.P16 && cell.getFgColor() === 0
+  && cell.getBgColorMode() === COLOR_MODE.P16 && cell.getBgColor() === 3;
 
 /**
  * True when the cell's character cannot be seen: concealed, or drawn with too little contrast to its background. The
