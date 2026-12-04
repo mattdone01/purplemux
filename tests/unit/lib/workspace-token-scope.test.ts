@@ -40,7 +40,10 @@ describe('resolveCliScope: service tokens and the token-file gate', () => {
     gate.mode = 'warn';
     gate.uses = [];
     gate.adminUses = [];
-    fs.rmSync(path.join(os.homedir(), '.purplemux'), { recursive: true, force: true });
+    // Only the stores these tests write: the worker's logger keeps its file in the same folder (later_flake_log_dir).
+    for (const store of ['service-tokens.json', 'workspace-tokens.json']) {
+      fs.rmSync(path.join(os.homedir(), '.purplemux', store), { force: true });
+    }
   });
 
   it('resolves a service token on a route it was issued for, as type service with its name', async () => {
