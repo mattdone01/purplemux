@@ -139,6 +139,13 @@ describe('Codex managed launch lifecycle', () => {
       expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary)
         .toEqual({ sessionId: SESSION_ID, jsonlPath, byteOffset: (await fsp.stat(jsonlPath)).size });
 
+      // A path that is no file has no boundary.
+      mocks.findSession.mockResolvedValue({ sessionId: SESSION_ID, jsonlPath: dir });
+      mocks.tab = makeTab();
+      await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID });
+      expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary).toBeNull();
+      mocks.findSession.mockResolvedValue({ sessionId: SESSION_ID, jsonlPath });
+
       // Unknown: no boundary, so the model observation of the resumed launch is unknown, never an old turn's model.
       stat.mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
       mocks.tab = makeTab();

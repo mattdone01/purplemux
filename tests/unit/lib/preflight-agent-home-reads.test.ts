@@ -147,6 +147,17 @@ describe('the grok and codex logins', () => {
     const { getRuntimePreflightStatus } = await import('@/lib/preflight');
     const result = await getRuntimePreflightStatus();
     expect(result.grok).toMatchObject({ installed: true, loggedIn: null, unread: { check: 'loggedIn', code: 'EACCES' } });
+    expect(result.claude).not.toHaveProperty('unread');
+  });
+
+  it('the runtime preflight carries an unread claude binary path, which the install check reads', async () => {
+    await failStat(home('.local', 'bin', 'claude'), 'EIO');
+    vi.doUnmock('@/lib/preflight');
+    const { getRuntimePreflightStatus } = await import('@/lib/preflight');
+    const result = await getRuntimePreflightStatus();
+    expect(result.claude).toMatchObject({ installed: false, binaryPath: null, loggedIn: null, unread: { check: 'binaryPath', code: 'EIO' } });
+    const { agentInstallBlocker } = await import('@/lib/agent-install-blocker');
+    expect(agentInstallBlocker(result, 'claude')).toBe('preflight-failed');
   });
 });
 
