@@ -160,13 +160,22 @@ describe('a compaction is not a turn end (L30)', () => {
       expect(after).not.toEqual({ ok: false, reason: 'composer-not-ready:busy' });
     });
 
-    it('a WAITING record of an older stop is no wait: the compaction records compacting, as in a turn', async () => {
-      const at = stoppedAt();
-      const { manager, entry } = await setup({ lastEvent: { name: 'prompt-submit', at, seq: 3 }, eventSeq: 3, turnEnd: { kind: 'waiting', at, seq: 2 } });
-      manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
-      expect(entry.turnEnd).toMatchObject({ kind: 'compacting', seq: 3 });
-      expect(manager.isWaitingAtPrompt('tab-w')).toBe(false);
-    });
+    // Each part of the wait: the record is WAITING, the newest state event is a stop, and the record is that stop's.
+    it.each([
+      ['a record at the stop that is not WAITING', { name: 'stop', seq: 2 }, { kind: 'compacting', seq: 2 }],
+      ['a WAITING record of an event that is no stop', { name: 'prompt-submit', seq: 2 }, { kind: 'waiting', seq: 2 }],
+      ['a WAITING record of an older stop (the newest stop is not classified yet)', { name: 'stop', seq: 3 }, { kind: 'waiting', seq: 2 }],
+    ] as Array<[string, { name: 'stop' | 'prompt-submit'; seq: number }, { kind: 'waiting' | 'compacting'; seq: number }]>)(
+      '%s is no wait: the compaction records compacting, as in a turn',
+      async (_name, last, record) => {
+        const at = stoppedAt();
+        const { manager, entry } = await setup({ lastEvent: { ...last, at }, eventSeq: last.seq, turnEnd: { ...record, at } });
+        expect(manager.isWaitingAtPrompt('tab-w')).toBe(false);
+        manager.handleProviderEvent('claude', 'tmux-tab-w', { kind: 'session-start', source: 'compact' });
+        expect(entry.turnEnd).toMatchObject({ kind: 'compacting', seq: last.seq });
+        expect(manager.isWaitingAtPrompt('tab-w')).toBe(false);
+      },
+    );
 
     it('a truly busy tab is unchanged: a compaction in its turn records compacting and it is not at its prompt', async () => {
       const { manager, entry } = await setup();
