@@ -1,4 +1,5 @@
 import type { TAgentRunState } from '@/lib/agent-run-state';
+import type { IPreflightUnread } from '@/types/preflight';
 import type { ISessionInfo } from '@/types/timeline';
 import type { ITab, TPanelType, IWorkspace, TTabRole } from '@/types/terminal';
 import type { ICurrentAction } from '@/types/status';
@@ -52,7 +53,9 @@ export interface IAgentPreflight {
   installed: boolean;
   version: string | null;
   binaryPath: string | null;
-  loggedIn: boolean;
+  /** null: unknown, the check could not be read (`unread`); never false for it (S5b2-2d). */
+  loggedIn: boolean | null;
+  unread?: IPreflightUnread;
 }
 
 export interface IRuntimeSnapshotOptions {

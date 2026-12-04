@@ -2,6 +2,8 @@ import type { ITab, IWorkspaceOrchestration } from '@/types/terminal';
 import type { IOrchestrationNudge } from '@/types/status';
 import type { IOrchestrationPrecondition } from '@/lib/orchestration-contract';
 import useWorkspaceStore from '@/hooks/use-workspace-store';
+import { t } from '@/lib/i18n';
+import { isReadFailedBody, READ_FAILED } from '@/lib/timeline-read-failure';
 
 export class OrchestrationClientError extends Error {
   constructor(public readonly code: string, message: string, public readonly orchestration?: IWorkspaceOrchestration, public readonly undesignatedTabId?: string) { super(message); }
@@ -9,6 +11,8 @@ export class OrchestrationClientError extends Error {
 const checkResponse = async (res: Response): Promise<void> => {
   if (res.ok) return;
   const body = await res.json().catch(() => ({}));
+  // The agent check could not be read (S5b2-2d): a sentence, never the contract's word.
+  if (isReadFailedBody(body)) throw new OrchestrationClientError(READ_FAILED, t('toolsRequired', 'preflightFailedDescription'));
   if (res.status === 409) await useWorkspaceStore.getState().syncWorkspaces();
   throw new OrchestrationClientError(body.code ?? 'orchestration-request-failed', body.error ?? 'Unable to change orchestration', body.orchestration, body.undesignatedTabId);
 };

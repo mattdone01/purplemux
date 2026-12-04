@@ -12,9 +12,11 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { agentInstallBlocker, type TAgentInstallProvider } from '@/lib/agent-install-blocker';
 import type { IRuntimePreflightResult } from '@/types/preflight';
 
-export type TAgentInstallProvider = 'claude' | 'codex' | 'grok';
+export type { TAgentInstallProvider };
+
 
 interface IInstallTarget {
   command: string;
@@ -29,12 +31,6 @@ interface IInstallPrompt {
   command?: string;
   label?: string;
 }
-
-const isInstalled = (status: IRuntimePreflightResult, provider: TAgentInstallProvider): boolean => {
-  if (provider === 'codex') return status.codex.installed;
-  if (provider === 'grok') return status.grok.installed;
-  return status.claude.installed;
-};
 
 const fetchRuntimePreflight = async (): Promise<IRuntimePreflightResult | null> => {
   try {
@@ -54,71 +50,63 @@ export const useAgentInstallCheck = () => {
   const [installPrompt, setInstallPrompt] = useState<IInstallPrompt | null>(null);
 
   const ensureAgentInstalled = useCallback(async (provider: TAgentInstallProvider): Promise<boolean> => {
-    const status = await fetchRuntimePreflight();
-    if (!status) {
-      setInstallPrompt({
-        title: t('preflightFailedTitle'),
-        description: t('preflightFailedDescription'),
-        confirmLabel: tc('close'),
-      });
-      return false;
-    }
-
-    if (isInstalled(status, provider)) {
+    const blocker = agentInstallBlocker(await fetchRuntimePreflight(), provider);
+    switch (blocker) {
+      case 'none':
+        return true;
+      case 'preflight-failed':
+        setInstallPrompt({
+          title: t('preflightFailedTitle'),
+          description: t('preflightFailedDescription'),
+          confirmLabel: tc('close'),
+        });
+        return false;
       // Grok Build signs in with browser OAuth and refuses to start a session
       // without it, so an installed-but-signed-out binary is the same blocker as
       // a missing one and gets its own hint.
-      if (provider === 'grok' && !status.grok.loggedIn) {
+      case 'grok-not-logged-in':
         setInstallPrompt({
           title: t('grokNotLoggedInTitle'),
           description: t('grokNotLoggedInDescription'),
           confirmLabel: tc('close'),
         });
         return false;
-      }
-      return true;
+      case 'codex-missing':
+        setInstallPrompt({
+          title: t('codexMissingTitle'),
+          description: t('codexMissingDescription'),
+          confirmLabel: t('codexInstallGuide'),
+          action: 'guide',
+        });
+        return false;
+      case 'grok-missing':
+        setInstallPrompt({
+          title: t('grokMissingTitle'),
+          description: t('grokMissingDescription'),
+          confirmLabel: tc('close'),
+        });
+        return false;
+      case 'claude-path':
+        setInstallPrompt({
+          title: t('agentPathPromptTitle'),
+          description: t('agentPathPromptDescription'),
+          confirmLabel: t('fixClaudePath'),
+          action: 'install',
+          command: 'claude-path',
+          label: t('fixClaudePath'),
+        });
+        return false;
+      case 'claude-install':
+        setInstallPrompt({
+          title: t('agentInstallPromptTitle'),
+          description: t('agentInstallPromptDescription'),
+          confirmLabel: t('installClaude'),
+          action: 'install',
+          command: 'claude',
+          label: t('installClaude'),
+        });
+        return false;
     }
-
-    if (provider === 'codex') {
-      setInstallPrompt({
-        title: t('codexMissingTitle'),
-        description: t('codexMissingDescription'),
-        confirmLabel: t('codexInstallGuide'),
-        action: 'guide',
-      });
-      return false;
-    }
-
-    if (provider === 'grok') {
-      setInstallPrompt({
-        title: t('grokMissingTitle'),
-        description: t('grokMissingDescription'),
-        confirmLabel: tc('close'),
-      });
-      return false;
-    }
-
-    if (status.claude.binaryPath) {
-      setInstallPrompt({
-        title: t('agentPathPromptTitle'),
-        description: t('agentPathPromptDescription'),
-        confirmLabel: t('fixClaudePath'),
-        action: 'install',
-        command: 'claude-path',
-        label: t('fixClaudePath'),
-      });
-      return false;
-    }
-
-    setInstallPrompt({
-      title: t('agentInstallPromptTitle'),
-      description: t('agentInstallPromptDescription'),
-      confirmLabel: t('installClaude'),
-      action: 'install',
-      command: 'claude',
-      label: t('installClaude'),
-    });
-    return false;
   }, [t, tc]);
 
   const handlePromptConfirm = useCallback(() => {

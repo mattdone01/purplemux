@@ -18,13 +18,14 @@ import { checkAgentDispatchPolicy } from '@/lib/agent-dispatch-policy';
 import { checkReportOn, checkReportsTo, isReportOnInvalid } from '@/lib/reports-to';
 import { tabIdentityOf } from '@/lib/tab-token';
 import { RemoteHostError, isValidRemoteHostName, originName, readRemoteHosts, remoteDirExists } from '@/lib/remote-host';
-import fs from 'fs/promises';
 import path from 'path';
 import type { TPanelType, TTabRole } from '@/types/terminal';
 import type { TCliState, TStartupPrompt } from '@/types/timeline';
 import { startupPromptBody } from '@/lib/startup-prompt';
 import type { ILastEvent } from '@/types/status';
 import { remoteHostUnreachableBody, remoteKitBrokenBody } from '@/lib/cli-error';
+import { agentStat } from '@/lib/path-validation';
+import { failureCode } from '@/lib/transcript-source';
 import { RemoteCwdMissingError, RemoteKitBrokenError } from '@/lib/remote-kit';
 import { WipCapError, admitAgentCreate, auditOverCap } from '@/lib/tab-cap';
 import { checkEvaluatorBrowser, checkTabRole } from '@/lib/tab-role';
@@ -102,7 +103,13 @@ const checkCwd = async (cwd: unknown, host: string | undefined): Promise<TCwdChe
       throw err;
     }
   } else {
-    exists = await fs.stat(cwd).then((st) => st.isDirectory(), () => false);
+    // A local tab runs as the agent user: its cwd is stat-ed through the agent side (S5b2-2d). Absent, or no
+    // directory, is cwd-missing; a stat the side cannot make is unknown, never "not a directory".
+    try {
+      exists = (await agentStat(cwd))?.kind === 'dir';
+    } catch (err) {
+      return { ok: false, status: 503, body: { error: 'read-failed', code: failureCode(err), cwd } };
+    }
   }
   if (!exists) return { ok: false, status: 400, body: { error: `${cwd} is not a directory on ${where}; create it there first (a remote worker uses its own checkout or worktree)`, code: 'cwd-missing', cwd, host: host ?? null } };
   return { ok: true };
