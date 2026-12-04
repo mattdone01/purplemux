@@ -1472,6 +1472,16 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       '  PF1 /etc/systemd/system/my-.socket.d/hand.conf (0646 0:0) gives other write: PF1 reads it, so it must be root\'s alone',
     ]);
     expect(r.line('PF1')).toContain('and docker.socket, my-dock-api.socket;');
+
+    // A double dash: the prefixes are my-- and my- (one trailing dash is cut, once). A leading dash makes no prefix.
+    const e = active(stateM());
+    e.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd://\n');
+    e.file('/etc/systemd/system/my--x.socket', '[Socket]\nListenStream=/run/x.sock\n');
+    e.file('/etc/systemd/system/my-.socket.d/hand.conf', '[Socket]\nService=docker.service\n');
+    e.file('/etc/systemd/system/my--.socket.d/port.conf', '[Socket]\nListenStream=2382\n');
+    e.file('/etc/systemd/system/-x.socket', '[Socket]\nListenStream=/run/y.sock\n');
+    e.file('/etc/systemd/system/-.socket.d/hand.conf', '[Socket]\nService=docker.service\nListenStream=2383\n');
+    expect(pf1(e).details('PF1')).toEqual([`  PF1 my--x.socket ListenStream: the daemon serves its API at 2382: ${why}`]);
   });
 
   it('takes a drop-in name that is in two folders from the one systemd lists first: names before the type, a search-path folder before a longer name', () => {
@@ -1510,8 +1520,11 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     h.file('/etc/systemd/system/my-api@.socket.d/a.conf', '[Socket]\nListenStream=2391\n');
     h.file('/etc/systemd/system/my-@one.socket.d/b.conf', '[Socket]\nListenStream=2392\n');
     h.file('/etc/systemd/system/my-@two.socket.d/c.conf', '[Socket]\nListenStream=2393\n');
-    expect(pf1(h).details('PF1')).toEqual(['2390', '2391', '2392'].map((port) =>
-      `  PF1 my-api@one.socket ListenStream: the daemon serves its API at ${port}: ${why}`));
+    const ports = (found: string[]) => found.map((port) => `  PF1 my-api@one.socket ListenStream: the daemon serves its API at ${port}: ${why}`);
+    expect(pf1(h).details('PF1')).toEqual(ports(['2390', '2391', '2392']));
+    // An instance's own file is loaded in place of its template's; the template's drop-ins still apply.
+    h.file('/usr/lib/systemd/system/my-api@one.socket', '[Socket]\nListenStream=2394\n');
+    expect(pf1(h).details('PF1')).toEqual(ports(['2394', '2391', '2392']));
   });
 
   it('reads the config file that a running dockerd names on its command line', () => {
