@@ -49,7 +49,6 @@ export const createRateLimitsWatcher = (onChange: TRateLimitsCallback) => {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    pending = null;
     unsubscribe?.();
     unsubscribe = null;
   };

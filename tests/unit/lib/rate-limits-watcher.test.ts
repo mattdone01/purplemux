@@ -115,6 +115,18 @@ describe('createRateLimitsWatcher hears the writes in the process', () => {
     w.stop();
   });
 
+  it('a start read that answers after stop broadcasts nothing', async () => {
+    await fs.mkdir(path.dirname(cacheFile()), { recursive: true });
+    await fs.writeFile(cacheFile(), JSON.stringify({ ts: 30, claude: claude(30) }));
+    const { watcher } = await load();
+    const onChange = vi.fn();
+    const w = watcher.createRateLimitsWatcher(onChange);
+    w.start();
+    w.stop();
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('stop ends the subscription and drops a pending change', async () => {
     const { cache, watcher } = await load();
     vi.useFakeTimers();

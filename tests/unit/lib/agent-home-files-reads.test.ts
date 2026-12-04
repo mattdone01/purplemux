@@ -10,9 +10,10 @@ import type { IAgentFiles } from '@/lib/agent-side/types';
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const workspaces = vi.hoisted(() => ({ dirs: [] as string[] }));
+const warn = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/logger', () => {
-  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn, error: () => {}, fatal: () => {}, child: () => logger };
   return { createLogger: () => logger };
 });
 vi.mock('os', async (importOriginal) => {
@@ -46,6 +47,7 @@ const failTail = async (target: string, code: string) => {
 beforeEach(async () => {
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-home-files-'));
   workspaces.dirs = [];
+  warn.mockClear();
   vi.resetModules();
 });
 
@@ -92,6 +94,7 @@ describe('the claude credentials (claude-usage-poller)', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     expect(await pollClaudeUsageOnce()).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith({ code: 'EACCES' }, 'claude credentials unreadable: no usage poll this round');
     tail.mockRestore();
     vi.spyOn(await sideFiles(), 'tail').mockRejectedValue(Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' }));
     expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'ENOAGENTSIDE' });
@@ -152,6 +155,12 @@ describe('the statusline settings (statusline route)', () => {
     const { StatusLineSettingsUnreadableError } = await import('@/pages/api/status/statusline');
     await expect(read()).rejects.toBeInstanceOf(StatusLineSettingsUnreadableError);
     await expect(read()).rejects.toMatchObject({ file: projectSettings(), code: 'EACCES' });
+  });
+
+  it('an agent side that is down stops the search too', async () => {
+    await writeFile(userSettings(), command('user-cmd'));
+    vi.spyOn(await sideFiles(), 'tail').mockRejectedValue(Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' }));
+    await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'ENOAGENTSIDE' });
   });
 
   it('a refused user settings file is unknown too, never no command', async () => {
