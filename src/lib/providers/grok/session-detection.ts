@@ -154,7 +154,8 @@ export const watchSessions = (
 ): ISessionWatcher => {
   let stopped = false;
   let currentPid: number | null = null;
-  let currentSessionId: string | null = null;
+  // A seeded watch knows the hook's session, so a poll after the first one reads only the process (no detection).
+  let currentSessionId: string | null = options?.hookSession?.sessionId ?? null;
   // The caller shows a grok that runs: the last answer given, or at the start the caller's detect or an agent that the
   // client was told starts. A detection that settles that no grok runs is then the end, whatever came between: a hook
   // never takes the end away (later_watch_end_report).

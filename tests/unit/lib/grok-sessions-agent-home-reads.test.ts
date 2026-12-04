@@ -528,6 +528,11 @@ describe('the grok session watch', () => {
       const { watcher, seen } = await seeded();
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
       expect(seen).toEqual([]);
+      // The first poll found the process; the later ones read only its state, and detect nothing again.
+      const { readChildPids } = await import('@/lib/process-utils');
+      vi.mocked(readChildPids).mockClear();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(readChildPids).not.toHaveBeenCalled();
       watcher.stop();
     });
 

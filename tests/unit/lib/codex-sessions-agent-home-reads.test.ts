@@ -470,6 +470,11 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
       const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, seeded());
       for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
       expect(seen).toEqual([]);
+      // The first poll found the process; the later ones read only its state, and detect nothing again.
+      const { readChildPids } = await import('@/lib/process-utils');
+      vi.mocked(readChildPids).mockClear();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(readChildPids).not.toHaveBeenCalled();
       watcher.stop();
     });
 
