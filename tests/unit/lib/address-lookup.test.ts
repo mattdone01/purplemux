@@ -314,6 +314,31 @@ describe('tab address (ADR-0050, S1)', () => {
     const source = (await import('fs')).readFileSync('src/lib/address-lookup.ts', 'utf-8') + (await import('fs')).readFileSync('src/lib/messaging-directory.ts', 'utf-8');
     expect(source).not.toMatch(/from 'net'|require\('net'\)|createConnection|\.connect\(/);
   });
+
+  it('S5b2-2d part 7c-2: the socket is stat-ed by the agent side, as the agents\' user sees it', async () => {
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
+    const asked: string[] = [];
+    const stat = async (file: string) => {
+      asked.push(file);
+      if (file === '/run/agent/only-the-agent-sees-it.sock') return { kind: 'other' as const, size: 0, mode: 0o600, mtimeMs: 1 };
+      if (file === '/run/agent/refused.sock') throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: Object.assign(Object.create(LOCAL_AGENT_FILES), { stat }) });
+    try {
+      const { defaultAddressLookupDeps } = await import('@/lib/address-lookup');
+      const deps = await defaultAddressLookupDeps();
+      expect(await deps.socketExists('/run/agent/only-the-agent-sees-it.sock')).toBe(true);
+      expect(await deps.socketExists('/run/agent/gone.sock')).toBe(false);
+      // A stat the side could not make reads as socket-missing, as before: the caller sends through the queue.
+      expect(await deps.socketExists('/run/agent/refused.sock')).toBe(false);
+      expect(asked).toEqual(['/run/agent/only-the-agent-sees-it.sock', '/run/agent/gone.sock', '/run/agent/refused.sock']);
+    } finally {
+      setAgentSide(null);
+    }
+  });
 });
 
 describe('the messaging directory (ADR-0050, A2-A3)', () => {
