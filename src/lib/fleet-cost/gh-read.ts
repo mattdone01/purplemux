@@ -1,5 +1,6 @@
 import type { IGhJob } from '@/lib/fleet-cost/estimate';
-import type { IGhRate, TGhResult } from '@/lib/gh-api';
+import { CALL_CAP, GhCallBudget, RATE_FLOOR, type IGhBudgetState, type IGhSkip } from '@/lib/fleet-cost/gh-budget';
+import type { TGhResult } from '@/lib/gh-api';
 import type { IGhRepoRow } from '@/types/fleet-cost';
 
 // GitHub Actions job minutes for the watched repos (MC-2, review r1). A bounded tracker, not a back-fill:
@@ -13,8 +14,15 @@ import type { IGhRepoRow } from '@/types/fleet-cost';
 // - Coverage is honest. `coverSince` is the oldest creation time the tracker has listed without a gap. A figure for a
 //   window that starts before it says "since"; a window with runs whose jobs are not read yet says "at least".
 //
-// It spends from the shared agent account's REST budget: below RATE_FLOOR it reads lists only, and a rate-limited
-// answer holds every read until GitHub's retry time, as the watch manager does.
+// It spends from the shared agent account's REST budget, inside the limits of gh-budget.ts (FC1): the floor, its own
+// hourly cap and the back-off. A call those limits refuse is not made, and the cycle stops where it is:
+//
+// - A repo the cut cycle did not list keeps what it read before, as a lower bound: its row names why, and the figures
+//   say "at least" for the runs created after its last complete listing. A repo with no complete listing yet is left
+//   out of the figures, with why.
+// - The newest run seen moves only when a listing ends, so a listing cut between its pages is listed again from the
+//   same point: a cut leaves no gap that `coverSince` does not show.
+// - Each cycle lists first the repo whose last complete listing is oldest, so a cut cannot starve one repo.
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -33,8 +41,6 @@ export const FIRST_READ_PAGES = 10;
 export const JOB_READS_PER_CYCLE = 25;
 /** Direct reads of runs not yet completed and in no list this cycle, per cycle across all repos. */
 export const RUN_READS_PER_CYCLE = 10;
-/** Below this many REST calls left, the reader reads lists only. */
-export const RATE_FLOOR = 1_500;
 /** A repo the agent account may not read is asked again after this long. */
 export const REFUSED_RETRY_MS = 30 * 60_000;
 const MAX_JOB_PAGES = 3;
@@ -56,7 +62,11 @@ export interface IGhRun {
   checkedAt: number | null;
 }
 
-type TRepoRead = { state: 'read'; at: number } | { state: 'refused' | 'failed'; reason: string; at: number };
+type TRepoRead =
+  | { state: 'read'; at: number }
+  | { state: 'refused' | 'failed'; reason: string; at: number }
+  /** The cycle stopped before it listed this repo (FC1). */
+  | { state: 'skipped'; skip: IGhSkip; reason: string; at: number };
 
 export interface IGhRepoState {
   runs: Map<number, IGhRun>;
@@ -66,6 +76,8 @@ export interface IGhRepoState {
   /** From the runs' `repository.private`; null until a run says. */
   private: boolean | null;
   read: TRepoRead | null;
+  /** When the last complete listing (new and active runs) started: every run created before it is listed. */
+  listedAt: number | null;
 }
 
 /** A repo whose lists read this cycle, with the runs those lists showed active. */
@@ -78,9 +90,11 @@ interface IListedRepo {
 export interface IGhReaderDeps {
   gh: (args: string[]) => Promise<TGhResult>;
   now: () => number;
+  /** Saves the call budget: before each call (so the call counts after a restart) and after each answer. */
+  saveBudget?: (body: string) => Promise<void>;
 }
 
-const emptyRepo = (): IGhRepoState => ({ runs: new Map(), coverSince: null, newestSeen: null, private: null, read: null });
+const emptyRepo = (): IGhRepoState => ({ runs: new Map(), coverSince: null, newestSeen: null, private: null, read: null, listedAt: null });
 
 const ms = (value: unknown): number | null => {
   if (typeof value !== 'string') return null;
@@ -154,8 +168,25 @@ export const parseJobs = (body: string, runId: number): { jobs: IGhJob[]; total:
 };
 
 class GhReadFailure extends Error {
-  constructor(readonly refused: boolean, message: string, readonly retryAt: number | null = null, readonly notFound = false) {
+  constructor(readonly refused: boolean, message: string, readonly notFound = false) {
     super(message);
+  }
+}
+
+/** Why the reader made no call, as a sentence for a row's reason; the face shows the reason word from `skip`. */
+export const skipReason = (skip: IGhSkip): string => {
+  switch (skip.reason) {
+    case 'back-off': return `rate limited: no GitHub call until ${iso(skip.until)}`;
+    case 'floor': return `the shared GitHub REST budget is under the reader's floor of ${RATE_FLOOR} calls left, until ${iso(skip.until)}`;
+    case 'cap': return `the reader's own cap of ${CALL_CAP} GitHub calls an hour is reached, until ${iso(skip.until)}`;
+    default: return `paused until ${iso(skip.until)}`;
+  }
+};
+
+/** A call the budget did not make (FC1): the cycle stops where it is. */
+class GhSkip extends Error {
+  constructor(readonly skip: IGhSkip) {
+    super(skipReason(skip));
   }
 }
 
@@ -164,10 +195,9 @@ const isRunGone = (err: unknown): boolean => err instanceof GhReadFailure && err
 
 const describeFailure = (result: Extract<TGhResult, { ok: false }>): GhReadFailure => {
   switch (result.code) {
-    case 'http-404': return new GhReadFailure(true, 'not readable by the agent account (HTTP 404)', null, true);
+    case 'http-404': return new GhReadFailure(true, 'not readable by the agent account (HTTP 404)', true);
     case 'http-403': return new GhReadFailure(true, `refused for the agent account (HTTP 403): ${result.message}`);
     case 'auth': return new GhReadFailure(true, `gh is not signed in: ${result.message}`);
-    case 'rate-limited': return new GhReadFailure(false, `rate limited until ${result.retryAt ? iso(result.retryAt) : 'unknown'}`, result.retryAt ?? null);
     case 'timeout': return new GhReadFailure(false, 'gh did not answer in time');
     case 'gh-missing': return new GhReadFailure(false, 'the gh CLI is not installed on this host');
     default: return new GhReadFailure(false, result.message);
@@ -184,16 +214,29 @@ export interface IGhReaderView {
   unreadRuns: number;
   /** The latest `coverSince` of the repos that read: a window that starts before it is covered only since then. */
   coverSince: number | null;
+  /** The oldest last complete listing of a repo in the figures that the last cycle did not list; null when none. */
+  listedThrough: number | null;
+  /** Why the last cycle stopped before it read everything, and until when; null when it did not stop. */
+  paused: IGhSkip | null;
 }
 
 export class GhActionsReader {
   private readonly repos = new Map<string, IGhRepoState>();
-  private rate: IGhRate | null = null;
-  /** A rate limit holds every read until then. */
-  private holdUntil: number | null = null;
-  private holdReason: string | null = null;
+  private budget = new GhCallBudget();
+  /** Why this cycle stopped; null while it may call. */
+  private cut: IGhSkip | null = null;
+  /** Why the last cycle stopped; null when it did not. */
+  private pause: IGhSkip | null = null;
 
   constructor(private readonly deps: IGhReaderDeps) {}
+
+  restoreBudget(state: IGhBudgetState): void {
+    this.budget = new GhCallBudget(state);
+  }
+
+  budgetBody(): string {
+    return this.budget.serialize();
+  }
 
   stateOf(repo: string): IGhRepoState | undefined {
     return this.repos.get(repoKey(repo));
@@ -203,16 +246,28 @@ export class GhActionsReader {
     this.repos.set(repoKey(repo), { ...state, read: null });
   }
 
+  /**
+   * One GitHub call, inside the budget: a call the floor, the cap or a back-off refuses is not made (GhSkip). The call
+   * counts, and the count is saved, before it runs. A rate-limited answer starts the back-off and stops the cycle.
+   */
   private async call(path: string, params: Record<string, string> = {}): Promise<string> {
     const args = ['api', '-X', 'GET', path, ...Object.entries(params).flatMap(([key, value]) => ['-f', `${key}=${value}`])];
+    const skip = this.budget.blocked(this.deps.now());
+    if (skip) throw new GhSkip(skip);
+    this.budget.spend(this.deps.now());
+    await this.deps.saveBudget?.(this.budget.serialize());
     const result = await this.deps.gh(args);
-    if (result.rate) this.rate = result.rate;
+    if (result.rate) this.budget.observe(result.rate);
+    const held = !result.ok && result.code === 'rate-limited' ? this.budget.backOff(this.deps.now(), result.retryAt) : null;
+    await this.deps.saveBudget?.(this.budget.serialize());
+    if (held) throw new GhSkip(held);
     if (!result.ok) throw describeFailure(result);
     return result.stdout;
   }
 
-  private lowBudget(): boolean {
-    return this.rate !== null && this.rate.remaining < RATE_FLOOR;
+  /** The newest run seen moves to the newest of `runs`. */
+  private advance(state: IGhRepoState, runs: readonly IListedRun[]): void {
+    for (const run of runs) if (state.newestSeen === null || run.createdAt > state.newestSeen) state.newestSeen = run.createdAt;
   }
 
   private remember(state: IGhRepoState, runs: readonly IListedRun[]): void {
@@ -225,20 +280,27 @@ export class GhActionsReader {
         jobs: known?.jobs ?? null, jobsKey: known?.jobsKey ?? null, checkedAt,
       };
       state.runs.set(listed.id, run);
-      if (state.newestSeen === null || listed.createdAt > state.newestSeen) state.newestSeen = listed.createdAt;
     }
   }
 
-  /** The runs created since `since`, up to LIST_PAGES_PER_CYCLE pages; true when the listing reached `since`. */
+  /**
+   * The runs created since `since`, up to `pages` pages; true when the listing reached `since`. The newest run seen
+   * moves only when the listing ends: a listing that stops between pages (a cut or a failure) starts again from the
+   * same point next cycle, so the runs it did not reach are never skipped.
+   */
   private async listSince(repo: string, state: IGhRepoState, since: number, pages: number): Promise<{ complete: boolean; oldest: number | null }> {
     let oldest: number | null = null;
-    for (let page = 1; page <= pages; page += 1) {
+    const seen: IListedRun[] = [];
+    let complete = false;
+    for (let page = 1; page <= pages && !complete; page += 1) {
       const runs = parseRuns(await this.call(`repos/${repo}/actions/runs`, { per_page: String(PAGE), page: String(page), created: `>=${iso(since)}` }));
       this.remember(state, runs);
+      seen.push(...runs);
       for (const run of runs) oldest = oldest === null ? run.createdAt : Math.min(oldest, run.createdAt);
-      if (runs.length < PAGE) return { complete: true, oldest };
+      complete = runs.length < PAGE;
     }
-    return { complete: false, oldest };
+    this.advance(state, seen);
+    return { complete, oldest };
   }
 
   private async readJobs(repo: string, run: IGhRun): Promise<void> {
@@ -255,14 +317,21 @@ export class GhActionsReader {
 
   private fail(state: IGhRepoState, err: unknown): void {
     const failure = err instanceof GhReadFailure ? err : new GhReadFailure(false, `answer not readable: ${(err as Error).message}`);
-    if (failure.retryAt !== null) {
-      this.holdUntil = failure.retryAt;
-      this.holdReason = failure.message;
-    }
     state.read = { state: failure.refused ? 'refused' : 'failed', reason: failure.message, at: this.deps.now() };
   }
 
-  /** Steps 1 and 2 for one repo: its new and active runs. Null when the repo is skipped or failed. */
+  /** This cycle stops: the first reason stays. */
+  private stop(skip: IGhSkip): void {
+    this.cut ??= skip;
+  }
+
+  /** A repo the cycle did not list. A refused repo stays refused: a skip says nothing new about it. */
+  private skipRepo(state: IGhRepoState, skip: IGhSkip): void {
+    if (state.read?.state === 'refused') return;
+    state.read = { state: 'skipped', skip, reason: skipReason(skip), at: this.deps.now() };
+  }
+
+  /** Steps 1 and 2 for one repo: its new and active runs. Null when the repo is skipped, cut or failed. */
   private async listRepo(repo: string, state: IGhRepoState): Promise<Set<number> | null> {
     const now = this.deps.now();
     if (state.read?.state === 'refused' && now - state.read.at < REFUSED_RETRY_MS) return null;
@@ -283,11 +352,18 @@ export class GhActionsReader {
       for (const status of ['in_progress', 'queued'] as const) {
         const runs = parseRuns(await this.call(`repos/${repo}/actions/runs`, { per_page: String(PAGE), status }));
         this.remember(state, runs);
+        this.advance(state, runs);
         runs.forEach((run) => seen.add(run.id));
       }
+      state.listedAt = now;
       return seen;
     } catch (err) {
-      this.fail(state, err);
+      if (err instanceof GhSkip) {
+        this.stop(err.skip);
+        this.skipRepo(state, err.skip);
+      } else {
+        this.fail(state, err);
+      }
       return null;
     }
   }
@@ -295,7 +371,8 @@ export class GhActionsReader {
   /**
    * Steps 3 and 4 spend one budget across every repo that listed, in one order across repos, so a repo early in the
    * list cannot starve a later one (review r3, N1x). A 404 on one run means the run is gone: it is dropped, and the
-   * repo still reads (r2, N2). Any other failure marks that repo failed and stops its reads this cycle.
+   * repo still reads (r2, N2). A call the budget refuses stops the whole cycle (FC1); the repo keeps what it listed. Any
+   * other failure marks that repo failed and stops its reads this cycle.
    */
   private async readAcross(
     listed: readonly IListedRepo[],
@@ -308,13 +385,15 @@ export class GhActionsReader {
     const queue = listed.flatMap((entry) => pick(entry).map((run) => ({ ...entry, run }))).sort((a, b) => order(a.run, b.run));
     let left = budget;
     for (const { repo, state, run } of queue) {
-      if (left <= 0 || this.lowBudget() || this.holdUntil !== null) break;
+      if (left <= 0 || this.cut !== null) break;
       if (failed.has(state)) continue;
       left -= 1;
       try {
         await read(repo, state, run);
       } catch (err) {
-        if (isRunGone(err)) {
+        if (err instanceof GhSkip) {
+          this.stop(err.skip);
+        } else if (isRunGone(err)) {
           state.runs.delete(run.id);
         } else {
           this.fail(state, err);
@@ -324,25 +403,26 @@ export class GhActionsReader {
     }
   }
 
+  /** The repos in listing order: the one whose last complete listing is oldest first (never listed is oldest). */
+  private listingOrder(repos: readonly string[]): string[] {
+    const listedAt = (repo: string): number => this.repos.get(repoKey(repo))?.listedAt ?? 0;
+    return [...repos].sort((a, b) => listedAt(a) - listedAt(b));
+  }
+
   async refresh(repos: readonly string[]): Promise<void> {
     const keys = new Set(repos.map(repoKey));
     for (const known of [...this.repos.keys()]) if (!keys.has(known)) this.repos.delete(known);
     const now = this.deps.now();
-    if (this.holdUntil !== null && now < this.holdUntil) {
-      for (const repo of repos) {
-        const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
-        state.read = { state: 'failed', reason: this.holdReason ?? 'rate limited', at: now };
-        this.repos.set(repoKey(repo), state);
-      }
-      return;
-    }
-    this.holdUntil = null;
-    // 1-2. Each repo's new and active runs.
+    this.cut = null;
+    // 1-2. Each repo's new and active runs. Once the budget stops the cycle, the rest are skipped, not called.
     const listed: IListedRepo[] = [];
-    for (const repo of repos) {
-      if (this.holdUntil !== null) break;
+    for (const repo of this.listingOrder(repos)) {
       const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
       this.repos.set(repoKey(repo), state);
+      if (this.cut !== null) {
+        this.skipRepo(state, this.cut);
+        continue;
+      }
       const seen = await this.listRepo(repo, state);
       if (seen) listed.push({ repo, state, seen });
     }
@@ -373,13 +453,7 @@ export class GhActionsReader {
       }
       state.read = { state: 'read', at: this.deps.now() };
     }
-    if (this.holdUntil !== null) {
-      for (const repo of repos) {
-        const state = this.repos.get(repoKey(repo)) ?? emptyRepo();
-        this.repos.set(repoKey(repo), state);
-        if (state.read?.state !== 'refused') state.read = { state: 'failed', reason: this.holdReason ?? 'rate limited', at: this.deps.now() };
-      }
-    }
+    this.pause = this.cut;
   }
 
   view(repos: readonly string[]): IGhReaderView {
@@ -388,37 +462,58 @@ export class GhActionsReader {
     const jobs: IGhJob[] = [];
     let unreadRuns = 0;
     let coverSince: number | null = null;
+    let listedThrough: number | null = null;
     for (const repo of repos) {
       const state = this.repos.get(repoKey(repo));
       const read = state?.read ?? null;
       const runs = state ? [...state.runs.values()].filter((run) => run.createdAt >= weekStart) : [];
       // Jobs out of date count too: a run that changed since its jobs were read may hold minutes not counted (r2, N1).
       const unread = runs.filter(jobsStale).length;
+      const skipped = read?.state === 'skipped' ? read : null;
+      // A repo the last cycle did not list stays in the figures, as a lower bound, when an earlier listing is complete.
+      const stale = skipped !== null && state !== undefined ? state.listedAt : null;
+      const counted = read?.state === 'read' || stale !== null;
       rows.push({
         repo,
-        state: read === null ? 'failed' : read.state,
+        state: counted ? 'read' : read === null || read.state === 'skipped' ? 'failed' : read.state,
         reason: read === null ? 'not read yet' : read.state === 'read' ? null : read.reason,
-        readAt: read?.at ?? null,
+        readAt: stale ?? read?.at ?? null,
+        skip: skipped?.skip.reason ?? null,
         runs7d: runs.length,
         runsWithJobs7d: runs.length - unread,
         coverSince: state?.coverSince ?? null,
         publicRepo: state?.private === false,
       });
-      if (read?.state !== 'read' || !state) continue;
+      if (!counted || !state) continue;
+      if (stale !== null) listedThrough = listedThrough === null ? stale : Math.min(listedThrough, stale);
       unreadRuns += unread;
       if (state.coverSince !== null) coverSince = coverSince === null ? state.coverSince : Math.max(coverSince, state.coverSince);
       const publicRepo = state.private === false;
       for (const run of state.runs.values()) for (const job of run.jobs ?? []) jobs.push({ ...job, publicRepo });
     }
-    return { repos: rows, jobs, unreadRuns, coverSince };
+    return { repos: rows, jobs, unreadRuns, coverSince, listedThrough, paused: this.pause };
   }
 
   /** Every repo's whole state, unread and active runs included; jobs are kept as compact tuples. */
   serialize(): string {
+    return this.snapshot(true);
+  }
+
+  /**
+   * The state without the listing times: it changes only when a read changed the figures. A cycle that only listed
+   * again moves `listedAt` and nothing else, and is no reason to write the cache (review r1 nit). A saved `listedAt`
+   * that is older than the real one only understates how far the figures reach.
+   */
+  contentKey(): string {
+    return this.snapshot(false);
+  }
+
+  private snapshot(withListedAt: boolean): string {
     return JSON.stringify(Object.fromEntries([...this.repos].map(([repo, state]) => [repo, {
       coverSince: state.coverSince,
       newestSeen: state.newestSeen,
       private: state.private,
+      ...(withListedAt ? { listedAt: state.listedAt } : {}),
       runs: [...state.runs.values()].map((run) => [
         run.id, run.createdAt, run.updatedAt, run.status, run.attempt, run.jobsKey,
         run.jobs === null ? null : run.jobs.map((job) => [job.labels, job.status, job.startedAt, job.completedAt]),
@@ -444,7 +539,7 @@ export const parseGhCache = (body: string): Map<string, IGhRepoState> => {
   }
   if (!parsed || typeof parsed !== 'object') return out;
   for (const [repo, value] of Object.entries(parsed as Record<string, unknown>)) {
-    const v = value as { coverSince?: unknown; newestSeen?: unknown; private?: unknown; runs?: unknown };
+    const v = value as { coverSince?: unknown; newestSeen?: unknown; private?: unknown; listedAt?: unknown; runs?: unknown };
     if (!Array.isArray(v?.runs) || typeof v.coverSince !== 'number' || !v.runs.every(isRunTuple)) continue;
     const runs = new Map<number, IGhRun>();
     for (const [id, createdAt, updatedAt, status, attempt, jobsKey, jobs] of v.runs as TRunTuple[]) {
@@ -461,6 +556,7 @@ export const parseGhCache = (body: string): Map<string, IGhRepoState> => {
       newestSeen: typeof v.newestSeen === 'number' ? v.newestSeen : null,
       private: typeof v.private === 'boolean' ? v.private : null,
       read: null,
+      listedAt: typeof v.listedAt === 'number' ? v.listedAt : null,
     });
   }
   return out;

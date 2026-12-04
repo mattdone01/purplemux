@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FIRST_READ_PAGES, GhActionsReader, JOB_READS_PER_CYCLE, LIST_PAGES_PER_CYCLE, REFUSED_RETRY_MS, parseGhCache, parseJobs, parseRun, parseRuns,
 } from '@/lib/fleet-cost/gh-read';
+import { CALL_CAP, RATE_FLOOR, parseGhBudget, type IGhBudgetState } from '@/lib/fleet-cost/gh-budget';
 import type { IGhRate, TGhResult } from '@/lib/gh-api';
 
 const NOW = Date.parse('2026-12-01T23:00:00Z');
@@ -59,6 +60,12 @@ const done = (id: number, created: number, label = 'ubuntu-24.04', minutes = 3):
   jobs: [{ labels: [label], status: 'completed', started: created + MIN, completed: created + MIN + minutes * MIN }],
 });
 
+/** A saved budget with `count` calls at `at`: the reader has CALL_CAP - count calls left in that hour. */
+const spent = (count: number, at: number, over: Partial<IGhBudgetState> = {}): IGhBudgetState =>
+  ({ calls: Array.from({ length: count }, () => at), rate: null, holdUntil: null, ...over });
+
+const repoOf = (path: string): string => path.split('/').slice(1, 3).join('/');
+
 const minutesOf = (reader: GhActionsReader, repos: string[], label: string): number => reader.view(repos).jobs
   .filter((job) => job.labels[0] === label && job.startedAt !== null && job.completedAt !== null)
   .reduce((sum, job) => sum + Math.ceil((job.completedAt! - job.startedAt!) / MIN), 0);
@@ -83,7 +90,8 @@ describe('GhActionsReader', () => {
     const reader = new GhActionsReader({ gh, now: () => NOW });
     await reader.refresh(R);
     const view = reader.view(R);
-    expect(view.repos).toEqual([{ repo: 'o/r', state: 'read', reason: null, readAt: NOW, runs7d: 2, runsWithJobs7d: 2, coverSince: NOW - 24 * HOUR, publicRepo: false }]);
+    expect(view.repos).toEqual([{ repo: 'o/r', state: 'read', reason: null, readAt: NOW, skip: null, runs7d: 2, runsWithJobs7d: 2, coverSince: NOW - 24 * HOUR, publicRepo: false }]);
+    expect(view).toMatchObject({ listedThrough: null, paused: null });
     expect(view.coverSince).toBe(NOW - 24 * HOUR);
     expect(view.unreadRuns).toBe(0);
   });
@@ -158,7 +166,9 @@ describe('GhActionsReader', () => {
     runs[runs.length - 1] = { ...runs[runs.length - 1], status: 'completed', updated: now + 10 * MIN, jobs: [{ labels: ['v2-ci-ec2'], status: 'completed', started: NOW - 4 * MIN, completed: NOW + 6 * MIN }] };
     now += 30 * MIN;
     const second = new GhActionsReader({ gh, now: () => now });
-    second.restore('o/r', parseGhCache(first.serialize()).get('o/r')!);
+    const cached = parseGhCache(first.serialize()).get('o/r')!;
+    expect(cached.listedAt).toBe(NOW);
+    second.restore('o/r', cached);
     await second.refresh(R);
     await second.refresh(R);
     const view = second.view(R);
@@ -189,37 +199,188 @@ describe('GhActionsReader', () => {
     expect(reader.stateOf('o/r')!.runs.has(1)).toBe(false);
   });
 
-  it('reads lists only once the shared REST budget is low', async () => {
-    const low: IGhRate = { resource: 'core', limit: 5000, remaining: 100, used: 4900, resetAt: NOW + HOUR, resetEpochS: 0 };
-    const { gh, calls } = fakeGh({ 'o/r': [done(1, NOW - HOUR)] }, { rate: low });
-    const reader = new GhActionsReader({ gh, now: () => NOW });
+  it('FC1 floor: under 3,500 calls left (the last answer) it makes no call at all, lists included; at 3,500 it reads', async () => {
+    const left = (remaining: number): IGhRate => ({ resource: 'core', limit: 5000, remaining, used: 5000 - remaining, resetAt: NOW + 30 * MIN, resetEpochS: 0 });
+    const runs = [done(1, NOW - HOUR)];
+    const at = fakeGh({ 'o/r': runs }, { rate: left(RATE_FLOOR) });
+    await new GhActionsReader({ gh: at.gh, now: () => NOW }).refresh(R);
+    expect(at.calls).toHaveLength(4);
+
+    const lowRate = left(RATE_FLOOR - 1);
+    const low = fakeGh({ 'o/r': runs }, { rate: lowRate });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh: low.gh, now: () => now });
     await reader.refresh(R);
-    expect(calls.some((path) => path.endsWith('/jobs'))).toBe(false);
-    expect(reader.view(R)).toMatchObject({ unreadRuns: 1 });
+    // The first answer says 3,499: the cycle stops there.
+    expect(low.calls).toHaveLength(1);
+    now += 2 * MIN;
+    await reader.refresh(R);
+    expect(low.calls).toHaveLength(1);
+    expect(reader.view(R).repos[0]).toMatchObject({ state: 'failed', skip: 'floor', reason: expect.stringContaining("under the reader's floor of 3500") });
+    expect(reader.view(R).paused).toEqual({ reason: 'floor', until: NOW + 30 * MIN });
+    // GitHub fills the budget at the reset: one call learns the new figure, which is low again here.
+    now = NOW + 30 * MIN;
+    lowRate.resetAt = NOW + 90 * MIN;
+    await reader.refresh(R);
+    expect(low.calls).toHaveLength(2);
   });
 
-  it('holds every read until a rate limit lifts, and marks the repos failed meanwhile', async () => {
+  it('FC1 back-off: after a rate-limited answer no call for 60 min, or to the retry time when later; each repo says why', async () => {
     let limited = true;
+    let retryAt: number | undefined = NOW + 10 * MIN;
     const inner = fakeGh({ 'o/r': [done(1, NOW - HOUR)] });
     const calls: string[] = [];
     const gh = async (args: string[]): Promise<TGhResult> => {
       calls.push(args[3]);
-      return limited ? { ok: false, code: 'rate-limited', message: 'limit', retryAt: NOW + 10 * MIN } : inner.gh(args);
+      return limited ? { ok: false, code: 'rate-limited', message: 'limit', retryAt } : inner.gh(args);
     };
     let now = NOW;
     const reader = new GhActionsReader({ gh, now: () => now });
     await reader.refresh(['o/r', 'o/s']);
     expect(calls).toHaveLength(1);
-    expect(reader.view(['o/r', 'o/s']).repos.map((repo) => [repo.state, repo.reason])).toEqual([
-      ['failed', 'rate limited until 2026-12-01T23:10:00Z'], ['failed', 'rate limited until 2026-12-01T23:10:00Z'],
+    const why = 'rate limited: no GitHub call until 2026-12-02T00:00:00Z';
+    expect(reader.view(['o/r', 'o/s']).repos.map((repo) => [repo.state, repo.skip, repo.reason])).toEqual([
+      ['failed', 'back-off', why], ['failed', 'back-off', why],
     ]);
-    now += 2 * MIN;
-    await reader.refresh(['o/r', 'o/s']);
-    expect(calls).toHaveLength(1);
+    expect(reader.view(['o/r']).paused).toEqual({ reason: 'back-off', until: NOW + HOUR });
     limited = false;
-    now = NOW + 11 * MIN;
+    now = NOW + HOUR - 1;
     await reader.refresh(['o/r']);
-    expect(reader.view(['o/r']).repos[0].state).toBe('read');
+    expect(calls).toHaveLength(1);
+    now = NOW + HOUR;
+    await reader.refresh(['o/r']);
+    expect(reader.view(['o/r']).repos[0]).toMatchObject({ state: 'read', skip: null, reason: null });
+    expect(reader.view(['o/r']).paused).toBeNull();
+
+    // A retry time past the 60 minutes holds to it; an answer with no retry time still holds 60 minutes.
+    limited = true;
+    retryAt = now + 65 * MIN;
+    const later = now;
+    await reader.refresh(['o/r']);
+    const made = calls.length;
+    now = later + 65 * MIN - 1;
+    await reader.refresh(['o/r']);
+    expect(calls).toHaveLength(made);
+    retryAt = undefined;
+    now = later + 65 * MIN;
+    await reader.refresh(['o/r']);
+    expect(calls).toHaveLength(made + 1);
+    now += HOUR - 1;
+    await reader.refresh(['o/r']);
+    expect(calls).toHaveLength(made + 1);
+  });
+
+  it('FC1 cap: the 301st call in an hour is not made, a failed call counts too, and the window rolls', async () => {
+    const { gh, calls } = fakeGh({ 'o/r': [done(1, NOW - HOUR)] }, { refuse: { 'o/t': { ok: false, code: 'timeout', message: 'killed' } } });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    reader.restoreBudget(spent(CALL_CAP - 3, NOW - 30 * MIN));
+    await reader.refresh(['o/t', 'o/r']);
+    // o/t: one failed call. o/r: the new runs and the runs in progress; its third list would be the 301st call.
+    expect(calls).toEqual(['repos/o/t/actions/runs', 'repos/o/r/actions/runs', 'repos/o/r/actions/runs']);
+    expect(JSON.parse(reader.budgetBody()).calls).toHaveLength(CALL_CAP);
+    expect(reader.view(['o/t', 'o/r'])).toMatchObject({ paused: { reason: 'cap', until: NOW + 30 * MIN } });
+    expect(reader.view(['o/r']).repos[0]).toMatchObject({ state: 'failed', skip: 'cap' });
+    now = NOW + 30 * MIN - 1;
+    await reader.refresh(['o/r']);
+    expect(calls).toHaveLength(3);
+    now = NOW + 30 * MIN;
+    await reader.refresh(['o/r']);
+    expect(calls).toHaveLength(7);
+    expect(reader.view(['o/r']).repos[0]).toMatchObject({ state: 'read', skip: null });
+  });
+
+  it('FC1: the count and the back-off survive a restart, and each call is saved before it runs', async () => {
+    const saved: string[] = [];
+    const inner = fakeGh({ 'o/r': [done(1, NOW - HOUR)] });
+    let made = 0;
+    let savedFirst = true;
+    let limited = false;
+    const gh = async (args: string[]): Promise<TGhResult> => {
+      made += 1;
+      savedFirst &&= JSON.parse(saved[saved.length - 1]).calls.length === made;
+      return limited ? { ok: false, code: 'rate-limited', message: 'limit' } : inner.gh(args);
+    };
+    const first = new GhActionsReader({ gh, now: () => NOW, saveBudget: async (body) => { saved.push(body); } });
+    await first.refresh(R);
+    expect(made).toBe(4);
+    expect(savedFirst).toBe(true);
+    limited = true;
+    await first.refresh(R);
+    expect(made).toBe(5);
+
+    // The server restarts 10 minutes later: the new reader holds, and serves what the old one read as a lower bound.
+    const second = new GhActionsReader({ gh, now: () => NOW + 10 * MIN });
+    second.restore('o/r', parseGhCache(first.serialize()).get('o/r')!);
+    second.restoreBudget(parseGhBudget(saved[saved.length - 1], NOW + 10 * MIN)!);
+    await second.refresh(R);
+    expect(made).toBe(5);
+    expect(second.view(R)).toMatchObject({ listedThrough: NOW, paused: { reason: 'back-off', until: NOW + HOUR }, jobs: [expect.anything()] });
+    expect(second.view(R).repos[0]).toMatchObject({ state: 'read', skip: 'back-off', readAt: NOW });
+  });
+
+  it('FC1: a repo the cut cycle did not list keeps its runs as a lower bound; its pool jobs are as they were then', async () => {
+    const a = [done(1, NOW - HOUR)];
+    const b = [done(2, NOW - 2 * HOUR, 'ubuntu-latest-8-core', 5)];
+    const { gh, calls } = fakeGh({ 'o/a': a, 'o/b': b });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    const repos = ['o/a', 'o/b'];
+    await reader.refresh(repos);
+    now = NOW + 2 * MIN;
+    b.push(done(3, NOW + MIN, 'ubuntu-latest-8-core', 1));
+    reader.restoreBudget(spent(CALL_CAP - 3, now - MIN));
+    await reader.refresh(repos);
+    expect(calls.slice(8).map(repoOf)).toEqual(['o/a', 'o/a', 'o/a']);
+    const view = reader.view(repos);
+    expect(view.repos[1]).toMatchObject({
+      state: 'read', skip: 'cap', readAt: NOW, reason: "the reader's own cap of 300 GitHub calls an hour is reached, until 2026-12-02T00:01:00Z",
+    });
+    expect(view).toMatchObject({ listedThrough: NOW, paused: { reason: 'cap', until: now - MIN + HOUR }, unreadRuns: 0 });
+    expect(minutesOf(reader, repos, 'ubuntu-latest-8-core')).toBe(5);
+  });
+
+  it('FC1: a listing cut between its pages starts again from the same point, so the runs it did not reach still count', async () => {
+    const runs = [done(1, NOW - 3 * HOUR)];
+    const { gh } = fakeGh({ 'o/r': runs });
+    let now = NOW - 2 * HOUR;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(R);
+    // 250 runs start in the next two hours: three pages.
+    for (let i = 0; i < 250; i += 1) runs.push(done(100 + i, NOW - (i + 1) * 20_000));
+    now = NOW;
+    reader.restoreBudget(spent(CALL_CAP - 1, NOW - MIN));
+    await reader.refresh(R);
+    expect(reader.stateOf('o/r')!.newestSeen).toBe(NOW - 3 * HOUR);
+    expect(reader.view(R)).toMatchObject({ listedThrough: NOW - 2 * HOUR, paused: { reason: 'cap' } });
+    now = NOW + HOUR;
+    await reader.refresh(R);
+    expect(reader.stateOf('o/r')!.runs.size).toBe(251);
+    expect(reader.view(R)).toMatchObject({ listedThrough: null, paused: null, coverSince: NOW - 2 * HOUR - 24 * HOUR });
+  });
+
+  it('FC1: each cycle lists first the repo listed longest ago, so a cut cannot starve one repo', async () => {
+    const { gh, calls } = fakeGh({ 'o/a': [], 'o/b': [] });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    reader.restoreBudget(spent(CALL_CAP - 3, NOW - MIN));
+    await reader.refresh(['o/a', 'o/b']);
+    expect(calls.map(repoOf)).toEqual(['o/a', 'o/a', 'o/a']);
+    now = NOW + 2 * MIN;
+    reader.restoreBudget(spent(CALL_CAP - 3, now - MIN));
+    await reader.refresh(['o/a', 'o/b']);
+    expect(calls.slice(3).map(repoOf)).toEqual(['o/b', 'o/b', 'o/b']);
+  });
+
+  it('FC1: a refused repo stays refused while the reader makes no call', async () => {
+    const { gh } = fakeGh({}, { refuse: { 'o/p': { ok: false, code: 'http-404', message: 'HTTP 404: Not Found' } } });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(['o/p']);
+    now += REFUSED_RETRY_MS;
+    reader.restoreBudget(spent(0, now, { holdUntil: now + HOUR }));
+    await reader.refresh(['o/p']);
+    expect(reader.view(['o/p']).repos[0]).toMatchObject({ state: 'refused', skip: null, reason: 'not readable by the agent account (HTTP 404)' });
   });
 
   it('shows a 404 repo as a refusal row, kept out of the jobs, and asks it again only after 30 minutes', async () => {
@@ -294,21 +455,15 @@ describe('GhActionsReader', () => {
 
   it('r2 N1: a run whose jobs are out of date counts as unread, so the totals say "at least"', async () => {
     const run = done(5, NOW - 3 * HOUR);
-    const inner = fakeGh({ 'o/r': [run] });
-    const low: IGhRate = { resource: 'core', limit: 5000, remaining: 100, used: 4900, resetAt: NOW + HOUR, resetEpochS: 0 };
-    let lowBudget = false;
-    const gh = async (args: string[]): Promise<TGhResult> => {
-      const result = await inner.gh(args);
-      return lowBudget ? { ...result, rate: low } : result;
-    };
+    const { gh } = fakeGh({ 'o/r': [run] });
     let now = NOW;
     const reader = new GhActionsReader({ gh, now: () => now });
     await reader.refresh(R);
     expect(reader.view(R).unreadRuns).toBe(0);
-    // A re-run starts while the budget is low: the lists see it, its jobs are not read.
+    // A re-run starts when the reader has three calls left in its hour: the lists see it, its jobs are not read.
     Object.assign(run, { status: 'in_progress', attempt: 2, updated: now + MIN });
-    lowBudget = true;
     now += 2 * MIN;
+    reader.restoreBudget(spent(CALL_CAP - 3, now - MIN));
     await reader.refresh(R);
     expect(reader.view(R)).toMatchObject({ unreadRuns: 1 });
     expect(reader.view(R).repos[0].runsWithJobs7d).toBe(0);

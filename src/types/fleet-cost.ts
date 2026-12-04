@@ -82,11 +82,22 @@ export interface IGhLabelRow {
   usd7d: IMoney;
 }
 
+/**
+ * Why the GitHub reader made no call (FC1): `floor`, the shared REST budget is under the reader's floor; `cap`, the
+ * reader's own hourly cap is reached; `back-off`, GitHub answered rate-limited. The face maps it to words.
+ */
+export type TGhSkip = 'floor' | 'cap' | 'back-off';
+
 export interface IGhRepoRow {
   repo: string;
+  /** `read`: in the figures. A repo the last cycle did not list is `read` when an earlier listing is complete. */
   state: 'read' | 'refused' | 'failed';
+  /** Null for a repo the last cycle read; else why not. */
   reason: string | null;
+  /** When it was read; for a repo the last cycle did not list, when its last complete listing started. */
   readAt: number | null;
+  /** Why the last cycle did not list this repo; null when it did, or when its read failed or was refused. */
+  skip: TGhSkip | null;
   /** Runs created in the last 7 days that the reader tracks, and of those whose jobs it has read. */
   runs7d: number;
   runsWithJobs7d: number;
@@ -104,6 +115,13 @@ export interface IGhCoverage {
   unreadRuns: number;
   /** Watched repos left out of the figures, with why. */
   excluded: Array<{ repo: string; state: 'refused' | 'failed'; reason: string }>;
+  /**
+   * Runs created after this, in a repo in the figures that the last cycle did not list, are not counted: the figures
+   * are a lower bound. Null when every repo in the figures was listed by the last cycle.
+   */
+  listedThrough: number | null;
+  /** The last cycle stopped before it read everything: why, and when the reader may call again. */
+  paused: { reason: TGhSkip; until: number } | null;
 }
 
 export interface IGhHostedView {

@@ -6,13 +6,13 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { aedtTime, ageText } from '@/components/features/mission-control/board-model';
 import {
-  FLEET_REFRESH_MS, FLEET_URL, alertLabel, boxStateLabel, bytesText, effortLabel, hoursText, modelLabel, moneyText,
+  FLEET_REFRESH_MS, FLEET_URL, alertLabel, boxStateLabel, bytesText, effortLabel, ghSkipLabel, hoursText, modelLabel, moneyText,
   providerLabel, roleLabel, tierLabel, usd,
 } from '@/components/features/mission-control/fleet-model';
 import { formatTokenCount } from '@/lib/claude-tokens';
 import { cn } from '@/lib/utils';
 import type {
-  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IMoney, IRunnerPoolView, TFleetSection,
+  IAgentHostRow, IAiSpendView, IFleetCostView, IFleetHeadline, IGhHostedView, IGhRepoRow, IMoney, IRunnerPoolView, TFleetSection,
 } from '@/types/fleet-cost';
 
 // Mission Control's fleet & cost view (MC-2): what runs, on how many machines, and what it costs. Read only.
@@ -129,26 +129,53 @@ const rowMoney = (money: IMoney, selfHosted: boolean): string => {
   return selfHosted ? 'in the pool' : `not available: ${money.why ?? 'no reason given'}`;
 };
 
-/** A hosted total with its coverage: "at least" while runs are unread, "since" when the window is not covered yet. */
-export const hostedFigure = (money: IMoney, window: string, since: number | null, unreadRuns: number): string => {
+/**
+ * A hosted total with its coverage: "at least" while it is a lower bound (runs unread, or runs not listed yet), "since"
+ * when the window is not covered yet.
+ */
+export const hostedFigure = (money: IMoney, window: string, since: number | null, lowerBound: boolean): string => {
   if (money.usd === null) return `${window}: not available: ${money.why ?? 'no reason given'}`;
   const scope = since === null ? window : `since ${aedtTime(since)} (the ${window} window is not covered yet)`;
-  return `${unreadRuns > 0 ? 'at least ' : ''}~${usd(money.usd)} ${scope}`;
+  return `${lowerBound ? 'at least ' : ''}~${usd(money.usd)} ${scope}`;
+};
+
+/** A repo in the figures that the last cycle did not list: since when, and why (FC1). */
+const repoSkipText = (repo: IGhRepoRow): string => {
+  if (repo.skip === null) return '';
+  return ` · not listed since ${repo.readAt === null ? 'its last read' : aedtTime(repo.readAt)}: ${ghSkipLabel(repo.skip)}`;
 };
 
 export const GithubSection = ({ github }: { github: IGhHostedView }) => {
   const c = github.coverage;
+  const lowerBound = c.unreadRuns > 0 || c.listedThrough !== null;
+  // A repo the budget skipped before its first listing is not read, not failed: its row gives the reason (FC1).
+  const skipped = new Set(github.repos.filter((repo) => repo.skip !== null).map((repo) => repo.repo));
+  const excludedWord = (repo: { repo: string; state: 'refused' | 'failed' }): string => {
+    if (repo.state === 'refused') return 'not readable';
+    return skipped.has(repo.repo) ? 'not read' : 'read failed';
+  };
   return (
     <div className="space-y-3">
       <p className="text-sm" data-hosted-totals>
-        Hosted runners: {hostedFigure(github.totals.usd24h, 'in 24 h', c.since24h, c.unreadRuns)} · {hostedFigure(github.totals.usd7d, 'in 7 days', c.since7d, c.unreadRuns)}
+        Hosted runners: {hostedFigure(github.totals.usd24h, 'in 24 h', c.since24h, lowerBound)} · {hostedFigure(github.totals.usd7d, 'in 7 days', c.since7d, lowerBound)}
       </p>
+      {c.paused !== null && (
+        <p className="text-xs text-ui-amber" data-hosted-paused>
+          GitHub reads stopped early: {ghSkipLabel(c.paused.reason)}. The next call is at {aedtTime(c.paused.until)} or later.
+        </p>
+      )}
+      {c.listedThrough !== null && (
+        <p className="text-xs text-ui-amber" data-hosted-listed-through>
+          Runs created after {aedtTime(c.listedThrough)} are not listed yet in every repo: the minutes and $ are a lower bound,
+          and those repos show their running and queued jobs as they were then.
+        </p>
+      )}
       {c.unreadRuns > 0 && (
         <p className="text-xs text-ui-amber" data-hosted-unread>Jobs of {c.unreadRuns} run{c.unreadRuns === 1 ? '' : 's'} not read yet: the minutes and $ are a lower bound.</p>
       )}
       {c.excluded.length > 0 && (
         <p className="text-xs text-ui-amber" data-hosted-partial>
-          Partial: excludes {c.excluded.map((repo) => `${repo.repo} (${repo.state === 'refused' ? 'not readable' : 'read failed'})`).join(', ')}.
+          Partial: excludes {c.excluded.map((repo) => `${repo.repo} (${excludedWord(repo)})`).join(', ')}.
         </p>
       )}
       <p className="text-xs text-muted-foreground" data-pool-jobs>
@@ -184,8 +211,8 @@ export const GithubSection = ({ github }: { github: IGhHostedView }) => {
         {github.repos.map((repo) => (
           <li key={repo.repo} className={cn(repo.state === 'refused' ? 'text-ui-amber' : repo.state === 'failed' ? 'text-ui-red' : 'text-muted-foreground')} data-repo={repo.repo} data-repo-state={repo.state}>
             <span className="font-mono">{repo.repo}</span>: {repo.state === 'read'
-              ? `${repo.runs7d} runs tracked${repo.coverSince === null ? '' : ` since ${aedtTime(repo.coverSince)}`}, jobs read for ${repo.runsWithJobs7d}${repo.publicRepo ? ' · public' : ''}`
-              : `${repo.state === 'refused' ? 'not readable' : 'read failed'} — ${repo.reason}; not in the totals`}
+              ? `${repo.runs7d} runs tracked${repo.coverSince === null ? '' : ` since ${aedtTime(repo.coverSince)}`}, jobs read for ${repo.runsWithJobs7d}${repo.publicRepo ? ' · public' : ''}${repoSkipText(repo)}`
+              : `${repo.state === 'refused' ? 'not readable' : repo.skip !== null ? 'not read' : 'read failed'} — ${repo.skip !== null ? ghSkipLabel(repo.skip) : repo.reason}; not in the totals`}
           </li>
         ))}
       </ul>
