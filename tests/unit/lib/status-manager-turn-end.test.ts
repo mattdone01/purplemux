@@ -93,8 +93,18 @@ const worker = (panelType: TPanelType, jsonlPath: string | null): ITabStatusEntr
   eventSeq: 1,
 });
 
+/**
+ * Where an agent writes the transcript `name` (`claude/...`, `codex/...`, `grok/...`): under its transcript root, the
+ * only place the status manager reads one (S5b2-2a).
+ */
+const transcriptAt = (name: string): string => {
+  const [provider, ...rest] = name.split('/');
+  const root = { claude: ['.claude', 'projects', '-t'], codex: ['.codex', 'sessions'], grok: ['.grok', 'sessions'] }[provider];
+  return root ? path.join(mockHome.value, ...root, ...rest) : path.join(mockHome.value, name);
+};
+
 const writeLines = async (name: string, lines: unknown[]): Promise<string> => {
-  const file = path.join(mockHome.value, name);
+  const file = transcriptAt(name);
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n');
   return file;
@@ -1477,7 +1487,7 @@ describe('busy-stuck check for a waiting tab (ADR-0018, L19, L25)', () => {
         toolUseResult: { isAsync: true, agentId: 'aw1' },
       },
     ]);
-    const sub = path.join(mockHome.value, 'claude', 'a', 'subagents', 'agent-aw1.jsonl');
+    const sub = transcriptAt('claude/a/subagents/agent-aw1.jsonl');
     await fs.mkdir(path.dirname(sub), { recursive: true });
     await fs.writeFile(sub, '{}\n');
     await setMtime(file, t0);

@@ -183,7 +183,7 @@ afterEach(async () => {
 const internalsOf = (manager: StatusManager) => manager as unknown as { tabs: Map<string, ITabStatusEntry> };
 
 const writeDoneTranscript = async (): Promise<string> => {
-  const transcript = path.join(state.home, 'claude', 's.jsonl');
+  const transcript = path.join(state.home, '.claude', 'projects', '-t', 's.jsonl');
   await fs.mkdir(path.dirname(transcript), { recursive: true });
   await fs.writeFile(transcript, `${JSON.stringify({
     type: 'assistant',

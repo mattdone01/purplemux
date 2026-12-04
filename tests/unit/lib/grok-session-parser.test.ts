@@ -10,6 +10,7 @@ import {
   readGrokEntriesBefore,
 } from '@/lib/session-parser-grok';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from './transcript-source-helper';
 
 const FIXTURES = path.join(process.cwd(), 'tests', 'fixtures');
 const PLAIN = path.join(FIXTURES, 'grok-session');
@@ -216,7 +217,7 @@ describe('GrokParser incremental reads', () => {
       })}\n`;
 
       await fs.writeFile(jsonlPath, chunk('Hel'));
-      const parser = createGrokParser(jsonlPath);
+      const parser = createGrokParser(sourceOf(jsonlPath));
       const first = await parser.parseIncremental();
       expect(first.newEntries).toMatchObject([{ seq: 0, markdown: 'Hel' }]);
 
@@ -226,21 +227,37 @@ describe('GrokParser incremental reads', () => {
     });
   });
 
-  it('re-parses from the head when the file shrinks under a rewind', async () => {
-    await withTempSession(async (jsonlPath) => {
-      const msg = (text: string) => `${JSON.stringify({
-        timestamp: 1,
-        method: 'session/update',
-        params: { sessionId: 'sid-1234', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } } },
-      })}\n`;
+  // S5b2-2a (consult ruling 3): a rewritten file is reported, never parsed as an append; the caller parses it again.
+  const grokMsg = (text: string) => `${JSON.stringify({
+    timestamp: 1,
+    method: 'session/update',
+    params: { sessionId: 'sid-1234', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } } },
+  })}\n`;
 
-      await fs.writeFile(jsonlPath, msg('one') + msg('two'));
-      const parser = createGrokParser(jsonlPath);
+  it('reports a file that shrinks under a rewind as rewritten, and parses it again from the head', async () => {
+    await withTempSession(async (jsonlPath) => {
+      await fs.writeFile(jsonlPath, grokMsg('one') + grokMsg('two'));
+      const parser = createGrokParser(sourceOf(jsonlPath));
       await parser.parseIncremental();
 
-      await fs.writeFile(jsonlPath, msg('one'));
+      await fs.writeFile(jsonlPath, grokMsg('one'));
       const after = await parser.parseIncremental();
-      expect(after.newEntries).toMatchObject([{ seq: 0, text: 'one' }]);
+      expect(after).toMatchObject({ newEntries: [], rewritten: true });
+      expect((await parser.parseTail(10)).entries).toMatchObject([{ seq: 0, text: 'one' }]);
+    });
+  });
+
+  it('reports a file truncated and written again under the same inode, past the old offset, as rewritten', async () => {
+    await withTempSession(async (jsonlPath) => {
+      await fs.writeFile(jsonlPath, grokMsg('one') + grokMsg('two'));
+      const parser = createGrokParser(sourceOf(jsonlPath));
+      await parser.parseIncremental();
+      const { ino } = await fs.stat(jsonlPath);
+
+      // writeFile truncates in place: the inode stays, and the new content is longer than the old.
+      await fs.writeFile(jsonlPath, grokMsg('uno') + grokMsg('dos') + grokMsg('tres'));
+      expect((await fs.stat(jsonlPath)).ino).toBe(ino);
+      expect(await parser.parseIncremental()).toMatchObject({ newEntries: [], rewritten: true });
     });
   });
 
@@ -253,7 +270,7 @@ describe('GrokParser incremental reads', () => {
       })}\n`;
 
       await fs.writeFile(jsonlPath, full.slice(0, 40));
-      const parser = createGrokParser(jsonlPath);
+      const parser = createGrokParser(sourceOf(jsonlPath));
       expect((await parser.parseIncremental()).newEntries).toEqual([]);
 
       await fs.appendFile(jsonlPath, full.slice(40));
@@ -262,7 +279,7 @@ describe('GrokParser incremental reads', () => {
   });
 
   it('parseTail slices the newest entries and reports that more exist', async () => {
-    const parser = createGrokParser(path.join(TOOLS, 'updates.jsonl'));
+    const parser = createGrokParser(sourceOf(path.join(TOOLS, 'updates.jsonl')));
     const tail = await parser.parseTail(3);
 
     expect(tail.entries).toHaveLength(3);
@@ -274,7 +291,7 @@ describe('GrokParser incremental reads', () => {
 describe('readGrokEntriesBefore', () => {
   it('pages backwards by seq and reports whether older entries remain', async () => {
     const jsonlPath = path.join(TOOLS, 'updates.jsonl');
-    const page = await readGrokEntriesBefore(jsonlPath, 4, 2);
+    const page = await readGrokEntriesBefore(sourceOf(jsonlPath), 4, 2);
 
     expect(page.entries.map((entry) => entry.seq)).toEqual([2, 3]);
     expect(page.hasMore).toBe(true);
@@ -282,7 +299,7 @@ describe('readGrokEntriesBefore', () => {
   });
 
   it('returns an empty page for a path that does not exist', async () => {
-    expect((await readGrokEntriesBefore('/nope/updates.jsonl', 10, 5)).entries).toEqual([]);
+    expect((await readGrokEntriesBefore(sourceOf('/nope/updates.jsonl'), 10, 5)).entries).toEqual([]);
   });
 });
 
@@ -334,7 +351,7 @@ describe('GrokParser — a tail cut inside a multi-byte character', () => {
 
   it.each(CASES)('parseTail reports the real byte size for %s', async (_name, char, keptBytes) => {
     await withTornFile(char, keptBytes, async ({ jsonlPath, cut }) => {
-      const tail = await createGrokParser(jsonlPath).parseTail(50);
+      const tail = await createGrokParser(sourceOf(jsonlPath)).parseTail(50);
       expect(tail.fileSize).toBe((await fs.stat(jsonlPath)).size);
       expect(tail.fileSize).toBe(cut);
       expect(tail.entries.map((entry) => entry.seq)).toEqual([0]);
@@ -343,7 +360,7 @@ describe('GrokParser — a tail cut inside a multi-byte character', () => {
 
   it.each(CASES)('the completing append restores the exact text for %s', async (_name, char, keptBytes) => {
     await withTornFile(char, keptBytes, async ({ jsonlPath, whole, cut }) => {
-      const parser = createGrokParser(jsonlPath);
+      const parser = createGrokParser(sourceOf(jsonlPath));
       const tail = await parser.parseTail(50);
 
       await fs.appendFile(jsonlPath, whole.subarray(cut));
@@ -368,14 +385,14 @@ describe('GrokParser — a tail cut inside a multi-byte character', () => {
 
   it.each(CASES)('readGrokEntriesBefore reports the real byte size for %s', async (_name, char, keptBytes) => {
     await withTornFile(char, keptBytes, async ({ jsonlPath }) => {
-      const page = await readGrokEntriesBefore(jsonlPath, 99, 10);
+      const page = await readGrokEntriesBefore(sourceOf(jsonlPath), 99, 10);
       expect(page.fileSize).toBe((await fs.stat(jsonlPath)).size);
     });
   });
 
   it('never hands a replacement character to the live timeline', async () => {
     await withTornFile('é', 1, async ({ jsonlPath, whole, cut }) => {
-      const parser = createGrokParser(jsonlPath);
+      const parser = createGrokParser(sourceOf(jsonlPath));
       const tail = await parser.parseTail(50);
       await fs.appendFile(jsonlPath, whole.subarray(cut));
       const live = await parser.parseIncremental();

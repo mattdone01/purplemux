@@ -46,11 +46,11 @@ const load = async () => {
   return import('@/lib/path-validation');
 };
 
-/** The text read through the verified descriptor, or the refusal's name. */
+/** The text read through the transcript's source (tails judged on each opened descriptor), or the refusal's name. */
 const readVia = async (file: string): Promise<string> => {
-  const { withVerifiedTranscript } = await load();
+  const { transcriptSource } = await load();
   try {
-    return await withVerifiedTranscript(file, async (io) => fs.promises.readFile(io, 'utf-8'));
+    return (await transcriptSource(file).range(0)).data.toString('utf-8');
   } catch (error) {
     return `refused: ${(error as Error).name}`;
   }

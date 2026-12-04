@@ -2,7 +2,7 @@ import { EventEmitter } from 'events';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ADR-0022: the browser timeline of a remote tab reads the tab's local transcript copy. Its pane is on
 // another host, so the local pane lookup must never decide it (it answered "Cannot resolve pane pid").
@@ -28,6 +28,9 @@ vi.mock('@/lib/layout-store', async (importOriginal) => ({
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUserMessage: vi.fn(), markAgentLaunch: vi.fn() }) }));
 
+// The transcript roots are fixed when the modules load (S5b2-2a reads every transcript under its root's rule), so the
+// home is made once, before the first import; each case starts from an empty home.
+fx.home = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-timeline-remote-'));
 await import('@/lib/timeline-server');
 
 const SESSION = 'pt-ws-a-pane-b-tab-r';
@@ -61,12 +64,15 @@ const connect = async () => {
 describe('timeline of a remote tab (ADR-0022)', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    fx.home = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-timeline-remote-'));
+    await fs.rm(fx.home, { recursive: true, force: true });
+    await fs.mkdir(fx.home, { recursive: true });
     fx.copy = null;
     fx.syncs = 0;
   });
   afterEach(async () => {
     vi.useRealTimers();
+  });
+  afterAll(async () => {
     await fs.rm(fx.home, { recursive: true, force: true });
   });
 

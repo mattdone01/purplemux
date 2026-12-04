@@ -147,6 +147,14 @@ export const AGENT_READ_MAX_BYTES = 8 * 1024 * 1024;
 export const AGENT_FILE_TOO_LARGE = 'agent-file-too-large';
 
 /**
+ * The most entries one list answers (S5c-2 review r1 (2)): 13 passes of the hook spool's 10,000-file bound. It bounds
+ * what the server holds for one answer to about 80 MB of names at 255 characters each, on both sides.
+ */
+export const AGENT_LIST_MAX_ENTRIES = 131_072;
+/** A folder with more entries than a list answers (`code` of the refusal). */
+export const AGENT_LIST_TOO_LARGE = 'agent-list-too-large';
+
+/**
  * Where `createConfined` may make its file (the S10 rules, as plain data a runner can apply): the OPENED file's real path
  * must be strictly inside the real path of one of `roots`, and in none of `denied` (each by its name and its real path)
  * unless it is strictly inside `exempt`, a folder that a denied folder holds.
@@ -157,6 +165,60 @@ export interface IAgentConfinedRule {
   exempt?: string;
   /** The mode of the new file; 0o600 when none is given. */
   mode?: number;
+}
+
+/** The most bytes one `tail` returns (S5b2-2 consult ruling 5): one answer fits a 1 MiB runner frame. */
+export const AGENT_TAIL_MAX_BYTES = 512 * 1024;
+
+/** The `code` of the error `tail` rejects with when the opened file is not the one `expect` names. */
+export const AGENT_FILE_REPLACED = 'agent-file-replaced';
+
+/**
+ * The identity of one file: its dev and ino, as decimal strings (a bigint stat), so an inode number past 2^53 stays
+ * exact on the wire.
+ */
+export interface IAgentFilePin {
+  dev: string;
+  ino: string;
+}
+
+/**
+ * Where `tail` may read (the S10 transcript rule, as plain data a runner can apply). The OPENED file's real path must
+ * be strictly inside the real path of `root`; with `rel`, it must be exactly that real path joined with `rel`. With
+ * `home`, the real path of `root` must be inside (or be) the real path of `home`, so a root swapped for a link
+ * elsewhere reads nothing. A real path inside (or equal to) the real path of a `denied` folder is refused, unless it is
+ * inside (or equal to) the real path of an `allowed` folder.
+ */
+export interface IAgentReadRule {
+  root: string;
+  rel?: readonly string[];
+  home?: string;
+  denied?: readonly string[];
+  allowed?: readonly string[];
+}
+
+export interface IAgentTailRequest {
+  /** The first byte to read, or 'end': the last `maxBytes` bytes of the file. */
+  offset: number | 'end';
+  /** The most bytes to read, at most AGENT_TAIL_MAX_BYTES; a larger request rejects. 0 reads nothing (a stat). */
+  maxBytes: number;
+  rule: IAgentReadRule;
+  /** The file the caller read before: a different dev or ino on the opened file rejects with AGENT_FILE_REPLACED. */
+  expect?: IAgentFilePin;
+}
+
+/**
+ * One bounded read, all of it from one opened descriptor. `size` is that descriptor's size before the read, and the read
+ * never passes it: `offset + data.length === end <= size`. `end` is the only next offset a caller stores; a caller that
+ * wants the rest reads again while `end < size`. An offset past `size` gives no data and the true `size`.
+ */
+export interface IAgentTail {
+  data: Buffer;
+  offset: number;
+  end: number;
+  size: number;
+  mtimeMs: number;
+  pin: IAgentFilePin;
 }
 
 /**
@@ -185,6 +247,13 @@ export interface IAgentFiles {
    * `rule`. A refusal removes the file it made and rejects with a PathConfinementError; nothing is written.
    */
   createConfined(file: string, data: string | Buffer, rule: IAgentConfinedRule): Promise<void>;
+  /**
+   * A bounded read of the file `rule` admits (S5b2-2a, consult ruling): it opens `file` without following a link in its
+   * last part and without waiting on a FIFO, judges the OPENED descriptor's real path against `rule`, compares its dev
+   * and ino with `expect` BEFORE it reads, then reads from that same descriptor. A refusal rejects with a
+   * PathConfinementError, another file with AGENT_FILE_REPLACED; neither sends a byte.
+   */
+  tail(file: string, request: IAgentTailRequest): Promise<IAgentTail>;
 }
 
 /**

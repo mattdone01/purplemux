@@ -51,6 +51,20 @@ describe('removeLayoutFile under two homes', () => {
     expect(fs.existsSync(other)).toBe(true);
   });
 
+  it('the agent home files go through the agent side (S5c-2): in service-user mode, the runner removes them', async () => {
+    const { removeLayoutFile } = await import('@/lib/layout-store');
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const calls: unknown[] = [];
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, rm: async (...args) => { calls.push(args); } } });
+    write(path.join(homes.server, '.purplemux', 'workspaces', 'ws-s', 'layout.json'));
+    const prompt = write(path.join(homes.agent, '.purplemux', 'workspaces', 'ws-s', 'claude-prompt.md'));
+    await removeLayoutFile('ws-s');
+    const dir = path.join(homes.agent, '.purplemux', 'workspaces', 'ws-s');
+    expect(calls).toEqual([[path.join(dir, 'claude-prompt.md'), { force: true }], [path.join(dir, 'seats'), { recursive: true, force: true }]]);
+    expect(fs.existsSync(prompt)).toBe(true);
+  });
+
   it('a refused removal in the agent home still leaves the store done: the sync goes out (r2 N1)', async () => {
     const { removeLayoutFile } = await import('@/lib/layout-store');
     const { broadcastSync } = await import('@/lib/sync-server');

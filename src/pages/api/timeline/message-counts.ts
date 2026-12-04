@@ -1,8 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { createReadStream } from 'fs';
-import { createInterface } from 'readline';
 import { isPathConfinementError } from '@/lib/confine';
-import { isAllowedJsonlPathReal, withVerifiedTranscript } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
+import { transcriptLines, type ITranscriptSource } from '@/lib/transcript-source';
 
 interface IRawEntry {
   type?: string;
@@ -107,7 +106,7 @@ const hasCodexUserText = (content: unknown): boolean => {
   });
 };
 
-export const countMessages = async (filePath: string): Promise<ICountResult> => {
+export const countMessages = async (source: ITranscriptSource): Promise<ICountResult> => {
   let claudeUserCount = 0;
   let toolCount = 0;
   const assistantIds = new Set<string>();
@@ -117,11 +116,8 @@ export const countMessages = async (filePath: string): Promise<ICountResult> => 
   let codexFallbackUserCount = 0;
   let codexFallbackAssistantCount = 0;
 
-  const stream = createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = createInterface({ input: stream, crlfDelay: Infinity });
-
-  try {
-    for await (const line of rl) {
+  {
+    for await (const line of transcriptLines(source)) {
       if (!line.trim()) continue;
       let obj: IRawEntry;
       try {
@@ -175,9 +171,6 @@ export const countMessages = async (filePath: string): Promise<ICountResult> => 
         }
       }
     }
-  } finally {
-    rl.close();
-    stream.destroy();
   }
 
   const hasCodexEventCounts = codexUserCount > 0 || codexAssistantCount > 0;
@@ -206,17 +199,15 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
 
   try {
-    // S10: stat and count through the verified descriptor, never the request's path.
-    const counts = await withVerifiedTranscript(jsonlPath, async (ioPath, st) => {
-      const mtime = Math.floor(st.mtimeMs);
-      const size = st.size;
-      const cached = cacheGet(jsonlPath, mtime, size);
-      if (cached) return cached;
-      const fresh = await countMessages(ioPath);
-      cacheSet(jsonlPath, fresh, mtime, size);
-      return fresh;
-    });
-    return res.status(200).json(counts);
+    // S10, S5b2-2a: the stat and the count are tails of one pinned file, judged on each opened descriptor.
+    const source = transcriptSource(jsonlPath);
+    const st = await source.tail(0, 0);
+    const mtime = Math.floor(st.mtimeMs);
+    const cached = cacheGet(jsonlPath, mtime, st.size);
+    if (cached) return res.status(200).json(cached);
+    const fresh = await countMessages(source);
+    cacheSet(jsonlPath, fresh, mtime, st.size);
+    return res.status(200).json(fresh);
   } catch (err) {
     if (isPathConfinementError(err)) return res.status(403).json({ error: 'Path not allowed' });
     return res.status(200).json({ userCount: 0, assistantCount: 0, toolCount: 0, toolBreakdown: {} });

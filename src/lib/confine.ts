@@ -5,7 +5,9 @@ import path from 'path';
 export type TConfineRefusal =
   | 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape' | 'not-a-file';
 
-const CODE = 'path-outside-root';
+/** The `code` of a PathConfinementError; the runner protocol carries it (S5c-2). */
+export const PATH_CONFINEMENT_CODE = 'path-outside-root';
+const CODE = PATH_CONFINEMENT_CODE;
 
 /**
  * A path built from request input that would leave its root. Duck-typed by `code`: server.ts and the API routes hold

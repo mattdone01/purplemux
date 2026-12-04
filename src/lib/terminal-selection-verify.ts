@@ -1,5 +1,7 @@
 import {
+  blanksAsSpaces,
   holdsInvisibleCodePoint,
+  holdsUnmappedBlank,
   isHiddenCell,
   type ICellRender,
   type ICellStyleLike,
@@ -32,7 +34,10 @@ import {
  * What the user saw is also what was visible: a non-blank character on a concealed cell, or on a cell
  * drawn with a contrast to its background under 1.2 (a dim cell as the renderer blends it), refuses the copy,
  * and so does a cell that holds a code point that draws nothing, outside an emoji
- * (src/lib/terminal-cell-visibility.ts).
+ * (src/lib/terminal-cell-visibility.ts). A blank that is not an ASCII space draws as a space, but a shell
+ * splits no word at it: a cell of exactly U+00A0, U+2000-U+200A, U+202F, U+205F, U+2800 or U+3000 copies
+ * as ASCII spaces, one per cell it fills; any other cell that holds such a blank refuses the copy.
+ * The check reads tmux's text as it is; the blanks change only in the text that is copied.
  *
  * Row ends stay R6: xterm.js's wrap flag (IBufferLine.isWrapped) misses rows that tmux wraps in copy
  * mode after a scroll, in a split pane and before a wide character that does not fit, so it cannot
@@ -167,7 +172,9 @@ export const verifySelectionText = (
     }
     const cell = cellAt(screen, row, col);
     // Before the width-0 skip: xterm.js gives a zero-width code point at a row start a cell of width 0.
-    if (holdsInvisibleCodePoint(cell.chars) || (cell.hidden && !isBlank(cell))) return fail('hidden-text');
+    if (holdsInvisibleCodePoint(cell.chars) || holdsUnmappedBlank(cell.chars) || (cell.hidden && !isBlank(cell))) {
+      return fail('hidden-text');
+    }
     if (cell.width === 0) {
       col += 1;
       continue;
@@ -245,8 +252,9 @@ export const cellAtPointer = (
 };
 
 /**
- * The text to copy: [pending] (the server's reply) if it is the text of the selection on [screen],
- * else '' and one call of [onRefused] with what the check measured.
+ * The text to copy: [pending] (the server's reply) if it is the text of the selection on [screen], with each
+ * blank that is not an ASCII space as the spaces the screen showed; else '' and one call of [onRefused] with
+ * what the check measured.
  */
 export const checkedSelectionText = async (
   pending: Promise<string>,
@@ -257,7 +265,7 @@ export const checkedSelectionText = async (
 ): Promise<string> => {
   const reply = await pending;
   const check = verifySelectionText(screen, press, release, reply);
-  if (check.ok) return reply;
+  if (check.ok) return blanksAsSpaces(reply);
   onRefused(check);
   return '';
 };

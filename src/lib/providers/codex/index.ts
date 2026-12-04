@@ -18,6 +18,7 @@ import {
 import type { IAgentLaunchCommandOptions, IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
 import type { IAgentState, ITab } from '@/types/terminal';
 import { agentHome } from '@/lib/homes';
+import { transcriptSource } from '@/lib/path-validation';
 
 const log = createLogger('codex-provider');
 
@@ -378,7 +379,7 @@ export const codexProvider: IAgentProvider = {
 
   parsePaneTitle,
   sessionIdFromJsonlPath,
-  readRuntimeSnapshot: readCodexRuntimeSnapshot,
+  readRuntimeSnapshot: (jsonlPath, options) => readCodexRuntimeSnapshot(transcriptSource(jsonlPath), options),
   readSessionHistoryStats: readCodexSessionHistoryStats,
   preflight: codexAgentPreflight,
   writeWorkspacePrompt: writeCodexPromptFile,

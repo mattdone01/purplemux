@@ -480,6 +480,11 @@ export interface IIncrementalResult {
    * the remainder would replace its lead bytes with U+FFFD unrecoverably.
    */
   pendingBuffer: Buffer;
+  /**
+   * The file was rewritten since the last read (S5b2-2a consult ruling 3): it is shorter than the offset, or the bytes
+   * before the offset changed. Nothing was parsed; the reader starts again from the file as it is now.
+   */
+  rewritten?: boolean;
 }
 
 export interface ISessionMeta {

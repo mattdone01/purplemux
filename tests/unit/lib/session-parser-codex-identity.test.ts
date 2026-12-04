@@ -9,6 +9,7 @@ import {
 } from '@/lib/session-parser-codex';
 import { hashEntryId } from '@/lib/entry-identity';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from './transcript-source-helper';
 
 const SESSION_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 
@@ -52,7 +53,7 @@ describe('Codex entry identity', () => {
     const lines = conversation(3);
     const file = await writeSession(lines);
 
-    const { entries } = await new CodexParser(file).parseAll();
+    const { entries } = await new CodexParser(sourceOf(file)).parseAll();
 
     let offset = 0;
     for (const [idx, line] of lines.entries()) {
@@ -100,7 +101,7 @@ describe('Codex entry identity', () => {
     ];
     const file = await writeSession(lines);
 
-    const { entries } = await new CodexParser(file).parseAll();
+    const { entries } = await new CodexParser(sourceOf(file)).parseAll();
 
     expect(entries.length).toBeGreaterThan(4);
     for (const entry of entries) {
@@ -120,7 +121,7 @@ describe('Codex entry identity', () => {
       }),
     ]);
 
-    const first = new CodexParser(file);
+    const first = new CodexParser(sourceOf(file));
     await first.parseAll();
     const flushed = first.flushStale(1_000);
 
@@ -131,7 +132,7 @@ describe('Codex entry identity', () => {
     }
     expect(new Set(flushed.map((e) => e.id)).size).toBe(flushed.length);
 
-    const second = new CodexParser(file);
+    const second = new CodexParser(sourceOf(file));
     await second.parseAll();
     expect(identity(second.flushStale(1_000))).toEqual(identity(flushed));
   });
@@ -139,8 +140,8 @@ describe('Codex entry identity', () => {
   it('produces identical ids and seqs when the same file is parsed twice', async () => {
     const file = await writeSession(conversation(8));
 
-    const first = await new CodexParser(file).parseAll();
-    const second = await new CodexParser(file).parseAll();
+    const first = await new CodexParser(sourceOf(file)).parseAll();
+    const second = await new CodexParser(sourceOf(file)).parseAll();
 
     expect(identity(second.entries)).toEqual(identity(first.entries));
     expect(new Set(first.entries.map((e) => e.id)).size).toBe(first.entries.length);
@@ -149,7 +150,7 @@ describe('Codex entry identity', () => {
   it('keeps seq strictly increasing in file order', async () => {
     const file = await writeSession(conversation(10));
 
-    const { entries } = await new CodexParser(file).parseAll();
+    const { entries } = await new CodexParser(sourceOf(file)).parseAll();
     const seqs = entries.map((e) => e.seq ?? -1);
 
     expect(seqs[0]).toBe(0);
@@ -161,8 +162,8 @@ describe('Codex entry identity', () => {
   it('gives parseTail the same identity a whole-file parse produces', async () => {
     const file = await writeSession(conversation(10));
 
-    const full = await new CodexParser(file).parseAll();
-    const tail = await new CodexParser(file).parseTail(4);
+    const full = await new CodexParser(sourceOf(file)).parseAll();
+    const tail = await new CodexParser(sourceOf(file)).parseTail(4);
 
     expect(identity(tail.entries)).toEqual(identity(full.entries.slice(-4)));
   });
@@ -170,9 +171,9 @@ describe('Codex entry identity', () => {
   it('gives readCodexEntriesBefore identity that matches a whole-file parse', async () => {
     const file = await writeSession(conversation(12));
 
-    const full = await new CodexParser(file).parseAll();
-    const tail = await new CodexParser(file).parseTail(4);
-    const page = await readCodexEntriesBefore(file, tail.startByteOffset, 4);
+    const full = await new CodexParser(sourceOf(file)).parseAll();
+    const tail = await new CodexParser(sourceOf(file)).parseTail(4);
+    const page = await readCodexEntriesBefore(sourceOf(file), tail.startByteOffset, 4);
 
     expect(page.entries.length).toBeGreaterThan(0);
     const byId = new Map(full.entries.map((e) => [e.id, e.seq]));
@@ -192,18 +193,18 @@ describe('Codex entry identity', () => {
     const tail = conversation(4).map((_, i) => userLine(100 + i));
     const file = await writeSession(head);
 
-    const parser = new CodexParser(file);
+    const parser = new CodexParser(sourceOf(file));
     const initial = await parser.parseAll();
     await fs.appendFile(file, `${tail.join('\n')}\n`, 'utf-8');
     const appended = await parser.parseIncremental();
 
-    const full = await new CodexParser(file).parseAll();
+    const full = await new CodexParser(sourceOf(file)).parseAll();
     expect(identity([...initial.entries, ...appended.newEntries])).toEqual(identity(full.entries));
   });
 
   it('resumes identity correctly when a partial line was buffered', async () => {
     const file = await writeSession(conversation(2));
-    const parser = new CodexParser(file);
+    const parser = new CodexParser(sourceOf(file));
     await parser.parseAll();
 
     const partial = userLine(50);
@@ -215,7 +216,7 @@ describe('Codex entry identity', () => {
     await fs.appendFile(file, `${partial.slice(split)}\n`, 'utf-8');
     const secondPass = await parser.parseIncremental();
 
-    const full = await new CodexParser(file).parseAll();
+    const full = await new CodexParser(sourceOf(file)).parseAll();
     expect(identity(secondPass.newEntries)).toEqual(identity(full.entries.slice(2)));
   });
 });

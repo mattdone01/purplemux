@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseJsonlContent, readEntriesBefore, readTailEntries } from '@/lib/session-parser';
 import { readHistoryPage, readLastSeq } from '@/lib/timeline-history';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from './transcript-source-helper';
 
 /**
  * Every chunked reader starts at an arbitrary byte, so its start regularly lands
@@ -95,7 +96,7 @@ describe('chunked readers across a multi-byte character boundary', () => {
 
     const file = await write('tail.jsonl', content);
     const whole = parseJsonlContent(content, 0);
-    const { entries } = await readTailEntries(file, 50);
+    const { entries } = await readTailEntries(sourceOf(file), 50);
 
     expect(entries.length).toBe(50);
     expect(identity(entries)).toEqual(identity(whole.slice(-50)));
@@ -113,7 +114,7 @@ describe('chunked readers across a multi-byte character boundary', () => {
     expect(beforeByte).toBeGreaterThan(0);
 
     const whole = parseJsonlContent(content, 0);
-    const { entries } = await readEntriesBefore(file, beforeByte, 50);
+    const { entries } = await readEntriesBefore(sourceOf(file), beforeByte, 50);
 
     expect(entries.length).toBeGreaterThan(0);
     // The window ends mid-record, so its final partial line is dropped; what is

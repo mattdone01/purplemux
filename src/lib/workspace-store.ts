@@ -327,6 +327,12 @@ export const initWorkspaceStore = async (mappingGuardsHeld = false): Promise<voi
   }
 
   const allTmuxSessions = await listSessions();
+  // An unknown list would read every agent tab as gone (a second session made for it) and adopt nothing: the
+  // cross-check waits for a list it can trust, the next boot or tmux reset.
+  if (allTmuxSessions === null) {
+    log.warn('tmux consistency check skipped: the session list is unknown (the agent side did not answer)');
+    return;
+  }
 
   for (const ws of data.workspaces) {
     const reconcile = async () => {

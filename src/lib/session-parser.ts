@@ -1,7 +1,7 @@
-import fs from 'fs/promises';
 import { z } from 'zod';
 import { diffLines } from 'diff';
 import { EMPTY_PENDING, sliceFromNextLine, splitCompleteLines } from '@/lib/buffer-lines';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import { PENDING_ENTRY_ID, assignEntryIdentity, entryIdFor, renumberGroupEntries } from '@/lib/entry-identity';
 import type {
   ITimelineEntry,
@@ -883,78 +883,65 @@ const parseContent = (content: string, byteBase = 0): IParseResult => {
 
 // --- Exported Functions ---
 
-export const parseSessionFile = async (filePath: string): Promise<IParseResult> => {
+// Every read below is a tail through the agent side (`ITranscriptSource`, S5b2-2a): no reader opens the file itself.
+
+export const parseSessionFile = async (source: ITranscriptSource): Promise<IParseResult> => {
   try {
-    const stat = await fs.stat(filePath);
-    if (stat.size === 0) {
+    const size = await source.size();
+    if (size === 0) {
       return { entries: [], entryLineOffsets: [], lastOffset: 0, totalLines: 0, errorCount: 0 };
     }
 
-    if (stat.size > TAIL_THRESHOLD) {
-      return parseTailMode(filePath, stat.size);
+    if (size > TAIL_THRESHOLD) {
+      return parseTailMode(source);
     }
 
-    const content = await fs.readFile(filePath, 'utf-8');
-    return parseContent(content);
+    const { data } = await source.range(0);
+    const result = parseContent(data.toString('utf-8'));
+    result.lastOffset = data.length;
+    return result;
   } catch {
     return { entries: [], entryLineOffsets: [], lastOffset: 0, totalLines: 0, errorCount: 0 };
   }
 };
 
-const parseTailMode = async (filePath: string, fileSize: number): Promise<IParseResult> => {
-  const readSize = Math.min(fileSize, 512_000);
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(readSize);
-    const offset = fileSize - readSize;
-    const { bytesRead } = await handle.read(buffer, 0, readSize, offset);
-    const bytes = buffer.subarray(0, bytesRead);
+const TAIL_MODE_BYTES = 512_000;
 
-    const slice = sliceFromNextLine(bytes, offset);
-    const validContent = slice?.content ?? bytes.toString('utf-8');
-    const validFrom = slice?.validFrom ?? offset;
+const parseTailMode = async (source: ITranscriptSource): Promise<IParseResult> => {
+  const { data: bytes, offset, end } = await source.tail('end', TAIL_MODE_BYTES);
+  const slice = sliceFromNextLine(bytes, offset);
+  const validContent = slice?.content ?? bytes.toString('utf-8');
+  const validFrom = slice?.validFrom ?? offset;
 
-    const result = parseContent(validContent, validFrom);
-    result.lastOffset = fileSize;
-    return result;
-  } finally {
-    await handle.close();
-  }
+  const result = parseContent(validContent, validFrom);
+  result.lastOffset = end;
+  return result;
 };
 
 const CHUNK_SIZE = 256_000; // 256KB
 const SMALL_FILE_THRESHOLD = CHUNK_SIZE;
 
 const readChunk = async (
-  filePath: string, from: number, to: number,
+  source: ITranscriptSource, from: number, to: number,
 ): Promise<{ content: string; validFrom: number }> => {
-  const readSize = to - from;
-  if (readSize <= 0) return { content: '', validFrom: from };
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(readSize);
-    const { bytesRead } = await handle.read(buffer, 0, readSize, from);
-    const bytes = buffer.subarray(0, bytesRead);
-    if (from === 0) return { content: bytes.toString('utf-8'), validFrom: 0 };
-    return sliceFromNextLine(bytes, from) ?? { content: '', validFrom: to };
-  } finally {
-    await handle.close();
-  }
+  if (to - from <= 0) return { content: '', validFrom: from };
+  const { data: bytes } = await source.range(from, to);
+  if (from === 0) return { content: bytes.toString('utf-8'), validFrom: 0 };
+  return sliceFromNextLine(bytes, from) ?? { content: '', validFrom: to };
 };
 
 export const readTailEntries = async (
-  filePath: string, maxEntries: number,
+  source: ITranscriptSource, maxEntries: number,
 ): Promise<IChunkReadResult> => {
   const empty: IChunkReadResult = {
     entries: [], startByteOffset: 0, fileSize: 0, hasMore: false, errorCount: 0,
   };
   try {
-    const stat = await fs.stat(filePath);
-    const fileSize = stat.size;
+    const fileSize = await source.size();
     if (fileSize === 0) return empty;
 
     if (fileSize <= SMALL_FILE_THRESHOLD) {
-      const content = await fs.readFile(filePath, 'utf-8');
+      const { content } = await readChunk(source, 0, fileSize);
       const result = parseContent(content);
       const sliced = result.entries.length > maxEntries;
       const sliceStart = sliced ? result.entries.length - maxEntries : 0;
@@ -973,7 +960,7 @@ export const readTailEntries = async (
     let chunkSize = CHUNK_SIZE;
     while (chunkSize < fileSize * 2) {
       const from = Math.max(0, fileSize - chunkSize);
-      const { content, validFrom } = await readChunk(filePath, from, fileSize);
+      const { content, validFrom } = await readChunk(source, from, fileSize);
       if (!content) { chunkSize *= 2; continue; }
       const result = parseContent(content, validFrom);
       if (result.entries.length >= maxEntries || from === 0) {
@@ -1003,19 +990,19 @@ export const readTailEntries = async (
 };
 
 export const readEntriesBefore = async (
-  filePath: string, beforeByte: number, maxEntries: number,
+  source: ITranscriptSource, beforeByte: number, maxEntries: number,
 ): Promise<IChunkReadResult> => {
   const empty: IChunkReadResult = {
     entries: [], startByteOffset: 0, fileSize: 0, hasMore: false, errorCount: 0,
   };
   try {
     if (beforeByte <= 0) return empty;
-    const stat = await fs.stat(filePath);
+    const fileSize = await source.size();
 
     let chunkSize = CHUNK_SIZE;
     while (true) {
       const from = Math.max(0, beforeByte - chunkSize);
-      const { content, validFrom } = await readChunk(filePath, from, beforeByte);
+      const { content, validFrom } = await readChunk(source, from, beforeByte);
       if (content) {
         const result = parseContent(content, validFrom);
         if (result.entries.length >= maxEntries || from === 0) {
@@ -1028,7 +1015,7 @@ export const readEntriesBefore = async (
           return {
             entries,
             startByteOffset,
-            fileSize: stat.size,
+            fileSize,
             hasMore: startByteOffset > 0,
             errorCount: result.errorCount,
           };
@@ -1051,44 +1038,31 @@ const isCompleteJsonRecord = (line: string): boolean => {
   }
 };
 
+/**
+ * The entries appended past `fromOffset` (S5b2-2a). `newOffset` is the end of the bytes read, never the size seen
+ * before the read, so bytes that come between the two are read next time (consult ruling 2). A rewritten file (consult
+ * ruling 3) gives `rewritten` and no entries: the caller reads it again from the start.
+ */
 export const parseIncremental = async (
-  filePath: string,
+  source: ITranscriptSource,
   fromOffset: number,
   pendingBuffer: Buffer = EMPTY_PENDING,
 ): Promise<IIncrementalResult> => {
   try {
-    const handle = await fs.open(filePath, 'r');
-    const stat = await handle.stat();
-    const size = stat.size;
-
-    if (size < fromOffset) {
-      await handle.close();
-      const content = await fs.readFile(filePath, 'utf-8');
-      const result = parseContent(content);
-      return { newEntries: result.entries, newOffset: size, pendingBuffer: EMPTY_PENDING };
-    }
-
-    if (fromOffset >= size) {
-      await handle.close();
-      return { newEntries: [], newOffset: fromOffset, pendingBuffer };
-    }
-
-    const buffer = Buffer.alloc(size - fromOffset);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, fromOffset);
-    await handle.close();
+    const next = await source.next(fromOffset);
+    if (next.rewritten) return { newEntries: [], newOffset: fromOffset, pendingBuffer: EMPTY_PENDING, rewritten: true };
+    if (next.data.length === 0) return { newEntries: [], newOffset: fromOffset, pendingBuffer };
 
     // The carried remainder is prepended as bytes, so a character torn by the
     // previous append is rejoined here rather than lost to U+FFFD. Its own
     // length is the byte count — never `Buffer.byteLength` of a decoding.
-    const bytes = pendingBuffer.length > 0
-      ? Buffer.concat([pendingBuffer, buffer.subarray(0, bytesRead)])
-      : buffer.subarray(0, bytesRead);
+    const bytes = pendingBuffer.length > 0 ? Buffer.concat([pendingBuffer, next.data]) : next.data;
     const { content, pending } = splitCompleteLines(bytes, isCompleteJsonRecord);
     const result = parseContent(content, fromOffset - pendingBuffer.length);
 
     return {
       newEntries: result.entries,
-      newOffset: size,
+      newOffset: next.end,
       pendingBuffer: pending,
     };
   } catch {
@@ -1096,30 +1070,7 @@ export const parseIncremental = async (
   }
 };
 
-// Backwards-compatible wrappers
-
-export const parseJsonlFile = async (filePath: string): Promise<ITimelineEntry[]> => {
-  const result = await parseSessionFile(filePath);
-  return result.entries;
-};
-
-export const parseJsonlIncremental = async (
-  filePath: string,
-  fromOffset: number,
-): Promise<{ entries: ITimelineEntry[]; newOffset: number }> => {
-  const result = await parseIncremental(filePath, fromOffset);
-  return { entries: result.newEntries, newOffset: result.newOffset };
-};
-
 export const parseJsonlContent = (content: string, byteBase = 0): ITimelineEntry[] => {
   return parseContent(content, byteBase).entries;
 };
 
-export const countJsonlEntries = async (filePath: string): Promise<number> => {
-  try {
-    const content = await fs.readFile(filePath, 'utf-8');
-    return content.split('\n').filter((line) => line.trim()).length;
-  } catch {
-    return 0;
-  }
-};
