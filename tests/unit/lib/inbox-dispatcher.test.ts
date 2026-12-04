@@ -895,6 +895,23 @@ describe('a notice claimed for its typing (later_notice_claim)', () => {
     expect(deliver).toHaveBeenCalledOnce();
   });
 
+  it('a claim left by a stop calls no preflight: its owner\'s record is never claimed for a line that is not typed', async () => {
+    const { world, dispatcher, deliver, item } = setup();
+    addMission(world);
+    world.state = { items: world.state.items.map((i) => ({ ...i, noticeClaimedAt: T0 })) };
+    world.clock += 1_000;
+    const preflight = vi.fn(async () => ({ ok: true as const }));
+    const unregister = registerInboxPreflight('mission', preflight);
+    try {
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(preflight).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(item('i-m1')).toMatchObject({ state: 'queued', attempts: 0, noticeClaimedAt: T0 });
+  });
+
   it('a claim left by a stop is never typed: the boot pass holds it, and without the boot pass the sweep does', async () => {
     for (const boot of [true, false]) {
       const { world, dispatcher, deliver, enqueue, item } = setup();
