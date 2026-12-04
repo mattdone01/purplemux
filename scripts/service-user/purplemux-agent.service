@@ -24,7 +24,7 @@ RestartPreventExitStatus=3
 # The tmux server that the runner starts stays in this unit's cgroup: a stop or a restart of the runner leaves it alive.
 KillMode=process
 UnsetEnvironment=TMUX_TMPDIR
-# The runner's threadpool (src/lib/agent-side/runner-budgets.ts): at least the sum of its class budgets and 2. The pool
+# The runner's threadpool (src/lib/agent-side/thread-budgets.ts): at least the sum of its class budgets and 2. The pool
 # starts before runner.ts's first import under tsx, so only the environment sets it. A smaller pool still serves: the
 # runner scales its budgets down and logs runner-threadpool-small once.
 Environment=UV_THREADPOOL_SIZE=128
