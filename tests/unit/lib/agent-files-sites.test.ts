@@ -361,7 +361,7 @@ const READ_HELPERS: Record<string, Readonly<Record<string, IReadHelper>>> = {
     readFileConfined: { paths: [0, 1] },
   },
   'src/lib/homes.ts': { realOrSelf: { paths: [0] } },
-  'src/lib/job-file-policy.ts': { deniedReason: { paths: [1] }, jobFileRefusal: { paths: [0] }, openJobFile: { paths: [0] } },
+  'src/lib/job-file-policy.ts': { deniedReason: { paths: [1] } },
   'src/lib/layout-store.ts': {
     readLayoutFile: { paths: [0], serverPath: 'resolveLayoutFile' }, writeLayoutFile: { paths: [1], serverPath: 'resolveLayoutFile' },
   },
@@ -408,34 +408,28 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   ],
   'src/lib/fcm-channel.ts': [['server', 'the push service account file the config names', 'loadServiceAccount(filePath)']],
   'src/lib/handoff-path.ts': [
-    ['S5b2-2d', 'a workspace\'s directories, a seat\'s cwd and its seats folder (realOf; it resolves the server state\'s own path too)',
+    ['server', 'the server\'s own state folder, by its real path (realServerState); the agents\' folders go through the agent side (S5b2-2d part 7c-4)',
       'realOfDeepest(resolved)'],
   ],
   'src/lib/homes.ts': [['server', 'the two home folders themselves, compared by real path: no read inside one', 'realOrSelf as a value']],
   'src/lib/host-signals.ts': [['server', 'config.json', 'readHostSignalCommand(path.join(serverHome(), \'.purplemux\', \'config.json\'))']],
   'src/lib/job-file-policy.ts': [
     ['server', 'the folders no job file may be in: the server\'s state, its home and the host\'s',
-      'deniedReason(deniedJobRoots(agentUser)) ×3'],
-    ['given', 'the job file its caller gives (jobFileRefusal, openJobFile)', 'openChecked(file)', 'realOfDeepest(resolved)'],
+      'deniedReason(deniedJobRoots(agentUser)) ×2'],
   ],
   'src/lib/layout-store.ts': [
     ['server', 'workspaces/<ws>/layout.json: filePath is resolveLayoutFile(wsId) in each, or the path writeLayoutFile is given (its callers are listed)',
       'readLayoutFile(filePath) ×13', 'writeLayoutFile(filePath) ×11'],
   ],
-  'src/lib/liveness-manager.ts': [['S5b2-2d', 'an agent job\'s stderr and exit-code files', 'openJobFile(file)']],
   'src/lib/lock.ts': [['server', '/proc/<pid> of the lock\'s holder, a server', 'LOCAL_PROC as a value']],
   'src/lib/path-validation.ts': [
     ['server', 'a remote transcript\'s copy, the server\'s own: its source, and its judge in isAllowedJsonlPathReal (#210 r1 (1))',
       'LOCAL_AGENT_FILES as a value ×2'],
     ['server', 'the remote transcript copies folder, the server\'s own (underRemoteCopies)', 'realOrSelf(remote)'],
   ],
-  'src/lib/seat-host-io.ts': [['S5b2-2d', 'a seat\'s handoff file and its folder', 'openChecked(file)', 'realOfDeepest(folder)']],
   'src/lib/workspace-store.ts': [
     ['server', 'the legacy layout file and workspaces/<ws>/layout.json',
       'readLayoutFile(LEGACY_LAYOUT_FILE)', 'readLayoutFile(layoutFile)', 'writeLayoutFile(layoutFile) ×2'],
-  ],
-  'src/pages/api/cli/tabs/[tabId]/bg.ts': [
-    ['S5b2-2d', 'the stderr and exit-code files an agent registers with its job', 'jobFileRefusal(file)'],
   ],
 };
 
@@ -447,8 +441,6 @@ const DERIVED_NOT_HELPERS: Record<string, string> = {
   localEntryOf: 'the app\'s own folder (__dirname); the parameter is for its test',
   generateDailyReport: 'a date, in a file name under stats/daily-reports/',
   readCachedReport: 'a date, in a file name under stats/daily-reports/',
-  handoffRefusal: `its read is ${AGENT_HOME_PART} itself, whoever calls it (handoff-path.ts realOf)`,
-  readTailReal: `its read is ${AGENT_HOME_PART} itself, whoever calls it (liveness-manager.ts)`,
 };
 
 /** Modules that read an agent file's bytes through the agent side and keep an fs metadata call: no other fs read. */
@@ -1109,12 +1101,7 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
   // Service-user mode needs this set to be {}: each site reads an agent's file that the server's own user cannot read.
   // The boot refusal belongs to the cut-over (S8); until then the empty set is a deploy gate.
   it(`the ${AGENT_HOME_PART} set: each module with the sites that are left; it must be {} before service-user mode`, () => {
-    expect(agentHomePart()).toEqual({
-      'src/lib/handoff-path.ts': 1,
-      'src/lib/liveness-manager.ts': 1,
-      'src/lib/seat-host-io.ts': 2,
-      'src/pages/api/cli/tabs/[tabId]/bg.ts': 1,
-    });
+    expect(agentHomePart()).toEqual({});
   });
 
   it('only load-local.ts makes a require of its own: a module loaded through one is not scanned', () => {
