@@ -165,7 +165,7 @@ const endAttach = async (conn: IActiveConnection, exitCode: number, signal?: num
     closeRestarting();
     return;
   }
-  const presence = await sessionPresence(conn.sessionName).catch(() => 'unknown' as const);
+  const presence = await sessionPresence(conn.sessionName, { reuseHostUnknown: true }).catch(() => 'unknown' as const);
   if (conn.cleaned) return;
   if (isSessionRestarting(conn.sessionName)) {
     closeRestarting();
@@ -451,7 +451,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
       return;
     }
     remoteHost = await sessionHostOf(sessionId);
-    const presence = await sessionPresence(sessionId);
+    const presence = await sessionPresence(sessionId, { reuseHostUnknown: true });
     if (presence === 'unknown') {
       // A remote host that did not answer, or (service-user mode) no runner to ask: the session may still run.
       log.warn({ sessionName, host: remoteHost }, remoteHost ? 'remote host did not answer; the client will retry' : 'no runner answered; the client will retry');
