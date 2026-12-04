@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { execFile as execFileCb } from '@/lib/child-process';
@@ -15,6 +14,8 @@ import {
   isProcessRunning,
 } from '@/lib/process-utils';
 import { agentHome } from '@/lib/homes';
+import { agentDirEntries, agentFileSource, agentStat, transcriptPresence } from '@/lib/path-validation';
+import { readTranscript, transcriptText } from '@/lib/transcript-source';
 
 const execFile = promisify(execFileCb);
 
@@ -75,41 +76,61 @@ const getClaudeSessionFromArgs = async (
   return null;
 };
 
-const readPidFile = async (filePath: string): Promise<IPidFileData | null> => {
+/**
+ * S5b2-2d: a read the agent side cannot make. The session state it would decide is unknown, never not running, and
+ * nothing is removed on its account.
+ */
+const UNREADABLE = 'unreadable' as const;
+
+const UNKNOWN_SESSION: ISessionInfo = { status: 'unknown', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+
+/** A session pid file, read through the agent side: null when it is absent or is no pid file. */
+const readPidFile = async (filePath: string): Promise<IPidFileData | null | typeof UNREADABLE> => {
+  let read;
   try {
-    const raw = await fs.readFile(filePath, 'utf-8');
-    const data = JSON.parse(raw);
-    if (!data.pid || !data.sessionId) return null;
+    read = await readTranscript(agentFileSource(filePath, { home: true }), transcriptText);
+  } catch {
+    return UNREADABLE;
+  }
+  if (read.kind === 'absent') return null;
+  if (read.kind === 'unreadable') return UNREADABLE;
+  try {
+    const data = JSON.parse(read.value);
+    if (!data?.pid || !data.sessionId) return null;
     return data as IPidFileData;
   } catch {
     return null;
   }
 };
 
-const findJsonlPath = async (projectDir: string, sessionId: string): Promise<string | null> => {
+const findJsonlPath = async (projectDir: string, sessionId: string): Promise<string | null | typeof UNREADABLE> => {
   const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
+  const presence = await transcriptPresence(jsonlPath);
+  if (presence === 'unreadable') return UNREADABLE;
+  return presence === 'present' ? jsonlPath : null;
+};
+
+/** Whether an agent-home path is there, by a stat through the agent side; UNREADABLE when the side cannot tell. */
+const agentPathExists = async (file: string): Promise<boolean | typeof UNREADABLE> => {
   try {
-    await fs.access(jsonlPath);
-    return jsonlPath;
+    return (await agentStat(file)) !== null;
   } catch {
-    return null;
+    return UNREADABLE;
   }
 };
 
-const isClaudeInstalled = async (): Promise<boolean> => {
+const isClaudeInstalled = async (): Promise<boolean | typeof UNREADABLE> => {
   try {
     await execFile('claude', ['--version'], { timeout: 5000, env: { PATH: await getShellPath() } });
     return true;
   } catch {
+    let unreadable = false;
     for (const p of CLAUDE_KNOWN_PATHS) {
-      try {
-        await fs.access(p);
-        return true;
-      } catch {
-        // not found
-      }
+      const exists = await agentPathExists(p);
+      if (exists === true) return true;
+      if (exists === UNREADABLE) unreadable = true;
     }
-    return false;
+    return unreadable ? UNREADABLE : false;
   }
 };
 
@@ -122,27 +143,41 @@ export const isClaudeRunning = async (panePid: number, preloadedChildPids?: numb
   return false;
 };
 
+/**
+ * The session of one claude-home whose pid file names a process of the pane. UNREADABLE when none was found but a
+ * listing, a pid file, a process's args or the transcript could not be read: the pane's session is then unknown.
+ */
 const findSessionInHome = async (
   home: string,
   childPidSet: Set<number>,
-): Promise<ISessionInfo | null> => {
+): Promise<ISessionInfo | null | typeof UNREADABLE> => {
   const sessionsDir = path.join(home, 'sessions');
   const projectsDir = path.join(home, 'projects');
 
   let pidFiles: string[];
   try {
-    pidFiles = await fs.readdir(sessionsDir);
+    pidFiles = (await agentDirEntries(sessionsDir)).map((entry) => entry.name);
   } catch {
-    return null;
+    return UNREADABLE;
   }
 
+  let unreadable = false;
   for (const file of pidFiles.filter((f) => f.endsWith('.json'))) {
     const data = await readPidFile(path.join(sessionsDir, file));
+    if (data === UNREADABLE) {
+      unreadable = true;
+      continue;
+    }
     if (!data) continue;
     if (!childPidSet.has(data.pid)) continue;
 
     const processArgs = await getProcessArgs(data.pid);
-    if (processArgs === null || !processArgs.includes('claude')) {
+    // No args read: the process is unknown, so its pid file stays (S5b2-2d). Only args that name no claude mark it stale.
+    if (processArgs === null) {
+      unreadable = true;
+      continue;
+    }
+    if (!processArgs.includes('claude')) {
       await agentSide().files.rm(path.join(sessionsDir, file)).catch(() => {});
       continue;
     }
@@ -155,12 +190,14 @@ const findSessionInHome = async (
       const resumeMatch = processArgs.match(/--resume\s+([0-9a-f-]{36})/);
       if (resumeMatch) {
         const resumeJsonlPath = await findJsonlPath(projectDir, resumeMatch[1]);
+        if (resumeJsonlPath === UNREADABLE) return UNREADABLE;
         if (resumeJsonlPath) {
           jsonlPath = resumeJsonlPath;
           effectiveSessionId = resumeMatch[1];
         }
       }
     }
+    if (jsonlPath === UNREADABLE) return UNREADABLE;
 
     return {
       status: 'running',
@@ -172,14 +209,19 @@ const findSessionInHome = async (
     };
   }
 
-  return null;
+  return unreadable ? UNREADABLE : null;
 };
 
+/**
+ * The pane's claude session. S5b2-2d: every read goes through the agent side, and a read it cannot make gives
+ * `unknown`, never `not-running` (or `not-installed`), unless the process args alone name the session.
+ */
 export const detectActiveSession = async (panePid: number, preloadedChildPids?: number[]): Promise<ISessionInfo> => {
-  try {
-    await fs.access(CLAUDE_DIR);
-  } catch {
+  const claudeDir = await agentPathExists(CLAUDE_DIR);
+  if (claudeDir === UNREADABLE) return UNKNOWN_SESSION;
+  if (!claudeDir) {
     const installed = await isClaudeInstalled();
+    if (installed === UNREADABLE) return UNKNOWN_SESSION;
     const status = installed ? 'not-initialized' : 'not-installed';
     return { status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
@@ -197,9 +239,11 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
   const childPidSet = new Set(allPids);
 
   const homes = await candidateClaudeHomes();
+  let unreadable = false;
   for (const home of homes) {
     const info = await findSessionInHome(home, childPidSet);
-    if (info) return info;
+    if (info === UNREADABLE) unreadable = true;
+    else if (info) return info;
   }
 
   const fromArgs = await getClaudeSessionFromArgs(allPids);
@@ -207,7 +251,9 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
     const projectName = toClaudeProjectName(fromArgs.cwd);
     let jsonlPath: string | null = null;
     for (const home of homes) {
-      jsonlPath = await findJsonlPath(path.join(home, 'projects', projectName), fromArgs.sessionId);
+      const found = await findJsonlPath(path.join(home, 'projects', projectName), fromArgs.sessionId);
+      if (found === UNREADABLE) return UNKNOWN_SESSION;
+      jsonlPath = found;
       if (jsonlPath) break;
     }
     return {
@@ -220,6 +266,7 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
     };
   }
 
+  if (unreadable) return UNKNOWN_SESSION;
   return { status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
 };
 
@@ -265,7 +312,8 @@ export const watchSessionsDir = (
     }, SESSION_DIR_DEBOUNCE);
   };
 
-  const dirExists = (dir: string) => fs.access(dir).then(() => true).catch(() => false);
+  // A dir the agent side cannot stat keeps its watch: only a dir that is not there loses it (S5b2-2d).
+  const dirExists = async (dir: string) => (await agentPathExists(dir)) !== false;
 
   // Sessions dirs can appear after the watch starts (the first claude run
   // creates ~/.claude/sessions, a repointed workspace recreates its

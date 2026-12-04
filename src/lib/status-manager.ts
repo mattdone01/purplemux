@@ -29,7 +29,7 @@ import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
 import { realpathInsideSync } from '@/lib/confine';
 import { handoffRoots } from '@/lib/handoff-path';
-import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
+import { CODEX_SESSIONS_DIR, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
@@ -107,7 +107,6 @@ import { nanoid } from 'nanoid';
 import { reconcileCodexLaunchTimeout } from '@/lib/providers/codex/launch-lifecycle';
 import { getOrchestratorPresenceMonitor } from '@/lib/orchestrator-presence';
 import type { IOrchestratorPresenceFacts } from '@/types/coordination';
-import fs from 'fs/promises';
 import { syncRemoteTranscript } from '@/lib/remote-transcript';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { OUTAGE_WINDOW_MS, ProviderOutageTracker, failureKeyId, type IFailureKey } from '@/lib/provider-outage';
@@ -1087,9 +1086,8 @@ export class StatusManager {
     // A remote tab's transcript is the local copy its hooks bound (ADR-0022); nothing else is local.
     if (paneInfo.host) {
       const copy = tab ? provider.readJsonlPath(tab) : null;
-      if (!copy) return empty;
+      if (!copy || await transcriptPresence(copy) !== 'present') return empty;
       try {
-        await fs.access(copy);
         const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(copy);
         return { lastAssistantSnippet, currentAction, jsonlPath: copy };
       } catch {
@@ -1101,11 +1099,15 @@ export class StatusManager {
     if (tab) {
       const persistedJsonlPath = provider.readJsonlPath(tab);
       if (persistedJsonlPath) {
-        try {
-          await fs.access(persistedJsonlPath);
-          const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(persistedJsonlPath);
-          return { lastAssistantSnippet, currentAction, jsonlPath: persistedJsonlPath };
-        } catch { /* fall through */ }
+        // S5b2-2d: a transcript the agent side cannot read is unknown, so no other one stands in for it this round.
+        const presence = await transcriptPresence(persistedJsonlPath);
+        if (presence === 'unreadable') return empty;
+        if (presence === 'present') {
+          try {
+            const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(persistedJsonlPath);
+            return { lastAssistantSnippet, currentAction, jsonlPath: persistedJsonlPath };
+          } catch { /* fall through */ }
+        }
       }
 
       // Codex and grok both key their stores by their own index rather than by
@@ -4903,10 +4905,10 @@ export class StatusManager {
             const cwd = await getSessionCwd(tmuxSession);
             if (cwd) {
               const candidate = `${cwdToProjectPath(cwd)}/${tabSessionId}.jsonl`;
-              try {
-                await fs.access(candidate);
-                jsonlPath = candidate;
-              } catch { /* noop */ }
+              const presence = await transcriptPresence(candidate);
+              // S5b2-2d: unknown, so no detect picks another transcript; a later resolve asks again.
+              if (presence === 'unreadable') return;
+              if (presence === 'present') jsonlPath = candidate;
             }
           }
         }
