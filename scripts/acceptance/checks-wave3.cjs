@@ -149,6 +149,24 @@ const judgeDeployWithdrawal = (before, after, withdrawn) => {
     && after.filter((r) => r.state === 'dropped' && ['queued', 'held'].includes(earlier.get(r.itemId))).length === withdrawn;
 };
 
+/** A notice whose line a tab may show (inbox-store.ts lineMayShow): delivered, or claimed for its typing. */
+const mayShow = (item) => item.state === 'delivered' || Number.isInteger(item.noticeClaimedAt) || item.noticeMayShow === true;
+
+/**
+ * The end of a deploy that does not restart (`deploy withdraw --no-restart`), judged on the final state: each recipient's
+ * notice is delivered or dropped, and exactly the tabs that may show one got the closing line. So a notice the withdraw
+ * missed fails, queued or typed later: its tab has no closing line. A closing line may still be queued: a coordinator is
+ * sent one line in 10 minutes (coordinator-window), and its notice was that line. `notices` and `closing` are inbox items.
+ */
+const judgeDeployEnd = (recipients, notices, closing, answer) => {
+  if (![recipients, notices, closing].every(Array.isArray) || notices.length !== recipients.length) return false;
+  const told = closing.map((i) => i.targetTabId).sort();
+  const shown = notices.filter(mayShow).map((i) => i.targetTabId).sort();
+  return recipients.every((r) => notices.some((i) => i.id === r.itemId && (i.state === 'delivered' || i.state === 'dropped')))
+    && JSON.stringify(told) === JSON.stringify(shown) && answer?.told === shown.length
+    && closing.every((i) => i.state === 'delivered' || i.state === 'queued');
+};
+
 /** A watch line (story 14) for `target` saying `text`, cleared. Exported for the unit suite. */
 const judgeWatchLine = (line, target, text) => {
   const ok = typeof line === 'string' && line.startsWith('[purplemux watch w-') && line.includes(` ${target} ${text}`) && line.endsWith('— watch cleared');
@@ -421,18 +439,32 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
   const refused = other?.tabId ? await inst.inTab(wsA, other.tabId, inst.tabCli(['deploy', 'announce', '--in', '5', '--reason', 'x'])) : { rc: -1, out: '', err: 'no tab' };
   check('deploy-announce-refused', 'a tab that is neither admin nor the deploy lease holder is refused (exit 3)', refused.rc === 3, brief(refused), 'exit 3');
   const status = body ? parseJson((await inst.cli(['deploy', 'status', body.id, '--json'])).out) : null;
-  const withdrawn = body ? parseJson((await inst.cli(['deploy', 'withdraw', body.id])).out) : null;
+  const withdrawn = body ? parseJson((await inst.cli(['deploy', 'withdraw', body.id, '--no-restart', 'refused'])).out) : null;
+  const answeredAt = Date.now();
+  // Every deploy item of both workspaces: the recipients' notices, and the closing lines. A notice in its typing is left
+  // to its outcome, so the state is judged once no notice waits, or after the limit, whatever it says then.
+  const deployState = async () => {
+    const items = body ? [...await inbox(wsA), ...await inbox(wsB)] : [];
+    return { notices: items.filter((i) => body.recipients.some((r) => r.itemId === i.id)), closing: items.filter((i) => i.dedupeKey === `deploy-${body.id}-withdrawn`) };
+  };
+  const left = await deployState();
+  let end = left;
+  await within(30000, async () => {
+    if (!end.notices.some((i) => i.state === 'queued' || i.state === 'held')) return true;
+    end = await deployState();
+    return false;
+  });
   const afterStatus = body ? parseJson((await inst.cli(['deploy', 'status', body.id, '--json'])).out) : null;
-  const afterItems = body ? (await inbox(wsA)).filter((i) => inA.some((r) => r.itemId === i.id)) : [];
+  const seen = (items) => items.map((i) => `${i.targetTabId}=${i.state}${i.noticeClaimedAt ? ` (claimed ${answeredAt - i.noticeClaimedAt} ms before the answer)` : ''}`).join(',') || 'none';
   check(
     'deploy-status-withdraw',
-    'deploy status names each recipient with its state and cliState; withdraw drops every notice still waiting',
+    'deploy status names each recipient with its state and cliState; withdraw --no-restart drops every notice still waiting, and each tab that may show one gets the closing line',
     Boolean(status?.reason === reason && status.recipients.length === body.recipients.length
       && status.recipients.every((r) => 'cliState' in r && typeof r.state === 'string')
-      && judgeDeployWithdrawal(status.recipients, afterStatus?.recipients, withdrawn?.withdrawn)
-      && afterItems.length === inA.length && afterItems.every((i) => i.state !== 'queued' && i.state !== 'held')),
-    `status ${status ? `${status.recipients.map((r) => `${r.tabId}=${r.state}`).join(',')} reason ${status.reason === reason}` : 'none'}; withdrawn ${withdrawn?.withdrawn ?? 'n/a'}; after ${afterStatus?.recipients?.map((r) => `${r.tabId}=${r.state}`).join(',') ?? 'none'}; workspace-A ${afterItems.map((i) => i.state).join(',')}`,
-    'the reason and every recipient; withdrawn = newly dropped notices; every recipient terminal and every workspace-A notice found',
+      && judgeDeployEnd(body.recipients, end.notices, end.closing, withdrawn)
+      && judgeDeployWithdrawal(status.recipients, afterStatus?.recipients, withdrawn?.withdrawn)),
+    `status ${status ? `${status.recipients.map((r) => `${r.tabId}=${r.state}`).join(',')} reason ${status.reason === reason}` : 'none'}; withdrawn ${withdrawn?.withdrawn ?? 'n/a'} told ${withdrawn?.told ?? 'n/a'}; at the answer ${seen(left.notices)}; at the end ${seen(end.notices)}; closing lines ${seen(end.closing)}`,
+    'the reason and every recipient; withdrawn = newly dropped notices; within 30 s every notice is delivered or dropped, and each tab that may show one, and no other, has a closing line, delivered or queued (told = their count)',
   );
   if (merger?.tabId) await inst.inTab(wsA, merger.tabId, inst.tabCli(['lease', 'release', `merge:acc/d-${nonce}`]));
 
@@ -445,4 +477,4 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
 
 };
 
-module.exports = { wave3, judgeDeployLine, judgeDeployWithdrawal, judgeWatchLine, alertsFor, installFakeGh, answer, answerPr, pullNode, writeWatchFixtures, SHA_A, SHA_B, SHA_C };
+module.exports = { wave3, judgeDeployLine, judgeDeployWithdrawal, judgeDeployEnd, judgeWatchLine, alertsFor, installFakeGh, answer, answerPr, pullNode, writeWatchFixtures, SHA_A, SHA_B, SHA_C };
