@@ -336,6 +336,27 @@ describe('GET /api/timeline/search', () => {
     expect((await search({ q: 'chartreuse', workspaceId: WORKSPACE_A, provider: 'codex' })).unreadable).toBe(0);
   });
 
+  it('counts a transcript listing the agent side refuses as unreadable, and the other scopes still answer (#188 r1 (3))', async () => {
+    await writeWorkspaceClaudeSession(home, claudeConversation());
+    const projects = path.join(home, '.claude', 'projects');
+    await fs.mkdir(projects, { recursive: true });
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const real = files.list.bind(files);
+    const list = vi.spyOn(files, 'list').mockImplementation(async (dir, ...rest) => {
+      if (dir === projects) throw Object.assign(new Error('refused'), { code: 'EACCES' });
+      return real(dir, ...rest);
+    });
+    try {
+      const body = await search({ q: 'chartreuse' });
+      expect(body.unreadable).toBe(1);
+      expect(body.total).toBe(4);
+      expect(body.hits.every((hit) => hit.workspaceId === WORKSPACE_A)).toBe(true);
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   it('reports no unreadable transcript when every one reads', async () => {
     await writeWorkspaceClaudeSession(home, claudeConversation());
     await writeCodexSession(home, codexConversation());

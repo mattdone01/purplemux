@@ -21,6 +21,7 @@
   "resumeBlocked": "Ein anderer Prozess läuft im Terminal",
   "resumeBlockedProcess": "Aktuell laufender Prozess: {name}",
   "resumeFailed": "Sitzung konnte nicht fortgesetzt werden",
+  "agentSwitchReadFailed": "Die Agent-Sitzung konnte nicht gelesen werden, daher wurde der Agent nicht neu gestartet.",
   "addFailed": "Hinzufügen fehlgeschlagen",
   "removeFailed": "Entfernen fehlgeschlagen",
   "openNewTab": "Neuen Tab öffnen",

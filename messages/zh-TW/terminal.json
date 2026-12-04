@@ -21,6 +21,7 @@
   "resumeBlocked": "終端機中有其他處理程序正在執行",
   "resumeBlockedProcess": "目前執行中的處理程序：{name}",
   "resumeFailed": "無法恢復工作階段",
+  "agentSwitchReadFailed": "無法讀取代理工作階段，因此未重新啟動代理。",
   "addFailed": "新增失敗",
   "removeFailed": "移除失敗",
   "openNewTab": "開啟新分頁",

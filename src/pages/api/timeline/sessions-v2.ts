@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { listAllCodexSessions } from '@/lib/codex-session-list';
 import { listAllGrokSessions, readGrokSummary } from '@/lib/providers/grok/session-store';
@@ -8,6 +7,9 @@ import { listClaudeTranscripts, type TSessionProvider } from '@/lib/session-reso
 import { listSessionScopes, sessionScopeFor, type ISessionScope } from '@/lib/session-scope';
 import { readLastSeq } from '@/lib/timeline-history';
 import { isSafeSegment } from '@/lib/confine';
+import { transcriptSource } from '@/lib/path-validation';
+import { READ_FAILED } from '@/lib/timeline-read-failure';
+import { failureCode, readTranscript, settleTranscriptReads } from '@/lib/transcript-source';
 
 export const DEFAULT_SESSION_LIMIT = 200;
 export const MAX_SESSION_LIMIT = 500;
@@ -87,19 +89,18 @@ export const parseSessionsQuery = (query: NextApiRequest['query']): TSessionsQue
   };
 };
 
+/**
+ * The claude transcripts, each with its last activity read through the agent side (S5b2-2d): a transcript gone since
+ * the listing drops out; one the side cannot read rejects the listing, so a page never shows a part as the whole.
+ */
 const claudeCandidates = async (workspaceId: string | null): Promise<ICandidate[]> => {
   const transcripts = await listClaudeTranscripts(workspaceId);
-  const candidates = await Promise.all(
-    transcripts.map(async ({ sessionId, jsonlPath }): Promise<ICandidate | null> => {
-      try {
-        const stat = await fs.stat(jsonlPath);
-        return { provider: 'claude', sessionId, jsonlPath, lastActivityMs: stat.mtimeMs, cwd: null };
-      } catch {
-        return null;
-      }
-    }),
-  );
-  return candidates.filter((candidate): candidate is ICandidate => candidate !== null);
+  const reads = await Promise.all(transcripts.map(({ sessionId, jsonlPath }) =>
+    readTranscript(transcriptSource(jsonlPath), async (source): Promise<ICandidate> => {
+      const { mtimeMs } = await source.tail(0, 0);
+      return { provider: 'claude', sessionId, jsonlPath, lastActivityMs: mtimeMs, cwd: null };
+    })));
+  return settleTranscriptReads(reads);
 };
 
 // Codex keys its rollouts by cwd, not by workspace. Membership is decided by the
@@ -246,7 +247,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const parsed = parseSessionsQuery(req.query);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
 
-  return res.status(200).json(await listSessionsV2(parsed.query));
+  let page: ISessionsPage;
+  try {
+    page = await listSessionsV2(parsed.query);
+  } catch (err) {
+    // A store the agent side could not list or read: the timeline routes' one read failure, never a short list.
+    return res.status(503).json({ error: READ_FAILED, code: failureCode(err) });
+  }
+  return res.status(200).json(page);
 };
 
 export default handler;
