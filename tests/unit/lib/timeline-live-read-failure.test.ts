@@ -447,6 +447,16 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     ws.close();
   });
 
+  it('a session the agent side cannot detect (unknown) is read-failed, never an empty init (S5b2-2d)', async () => {
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'unknown', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    const ws = await connect(false);
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
   it("the server's own watch: a file not written yet is an empty init, never read-failed or forbidden-path", async () => {
     useFaultySide();
     const file = await newFile();
