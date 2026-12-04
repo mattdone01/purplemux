@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FIRST_READ_PAGES, GhActionsReader, JOB_READS_PER_CYCLE, LIST_PAGES_PER_CYCLE, REFUSED_RETRY_MS, parseGhCache, parseJobs, parseRun, parseRuns,
 } from '@/lib/fleet-cost/gh-read';
-import { CALL_CAP, RATE_FLOOR, parseGhBudget, type IGhBudgetState } from '@/lib/fleet-cost/gh-budget';
+import { BACK_OFF_MS, CALL_CAP, RATE_FLOOR, parseGhBudget, type IGhBudgetState } from '@/lib/fleet-cost/gh-budget';
 import type { IGhRate, TGhResult } from '@/lib/gh-api';
 
 const NOW = Date.parse('2026-12-01T23:00:00Z');
@@ -288,6 +288,22 @@ describe('GhActionsReader', () => {
     await reader.refresh(['o/r']);
     expect(calls).toHaveLength(7);
     expect(reader.view(['o/r']).repos[0]).toMatchObject({ state: 'read', skip: null });
+  });
+
+  it('FC1: a cut cycle stops where it is, even when the limit ends before the cycle does', async () => {
+    const inner = fakeGh({ 'o/r': [done(1, NOW - HOUR), done(2, NOW - 2 * HOUR)] });
+    const calls: string[] = [];
+    let now = NOW;
+    const gh = async (args: string[]): Promise<TGhResult> => {
+      calls.push(args[3]);
+      return args[3].endsWith('/runs/1/jobs') ? { ok: false, code: 'rate-limited', message: 'limit' } : inner.gh(args);
+    };
+    // The back-off starts at the answer; then the clock passes its end before the next read of the same cycle.
+    const saveBudget = async (body: string): Promise<void> => { if (JSON.parse(body).holdUntil !== null) now = NOW + 2 * HOUR; };
+    const reader = new GhActionsReader({ gh, now: () => now, saveBudget });
+    await reader.refresh(['o/r']);
+    expect(calls).toEqual(['repos/o/r/actions/runs', 'repos/o/r/actions/runs', 'repos/o/r/actions/runs', 'repos/o/r/actions/runs/1/jobs']);
+    expect(reader.view(['o/r']).paused).toEqual({ reason: 'back-off', until: NOW + BACK_OFF_MS });
   });
 
   it('FC1: the count and the back-off survive a restart, and each call is saved before it runs', async () => {
