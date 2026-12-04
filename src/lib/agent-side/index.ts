@@ -3,6 +3,7 @@ import type { IAgentSide } from '@/lib/agent-side/types';
 
 export { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 export type * from '@/lib/agent-side/types';
+export { AGENT_HOME_CWD } from '@/lib/agent-side/types';
 
 // The one agent side this server uses. It is the local side until service-user mode installs a runner (S5c), which
 // calls setAgentSide when a runner connects.

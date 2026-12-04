@@ -1,0 +1,330 @@
+import os from 'os';
+import path from 'path';
+import { isAgentSignal } from '@/lib/agent-side/env';
+import { AGENT_HOME_CWD } from '@/lib/agent-side/types';
+import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
+
+// The runner protocol (service-user mode, S5c; design §R2-D1 "Runner protocol limits (F10)"). The server and the
+// runner exchange frames over one unix socket: a 4-byte big-endian length, then that many bytes of one JSON object.
+// Each side checks every frame it reads against the exact shapes below. A frame that breaks a limit or a shape is a
+// protocol error: the reader drops the connection and logs it, and never acts on any part of that frame.
+
+/** The most bytes in one frame's body. */
+export const MAX_FRAME_BYTES = 1024 * 1024;
+/** The deepest nesting of objects and arrays in one frame. */
+export const MAX_FRAME_DEPTH = 32;
+/** The most bytes of output in one `out` frame (and, from S5d, in one pty data frame). */
+export const MAX_CHUNK_BYTES = 64 * 1024;
+/** The most requests one side may have open at the other. */
+export const MAX_IN_FLIGHT = 64;
+/** The most pty and process streams at one time (S5d). */
+export const MAX_STREAMS = 256;
+/** Each side sends a heartbeat this often. */
+export const HEARTBEAT_MS = 5_000;
+/** A side that sent nothing for this long is dead, and its connection is dropped. */
+export const DEAD_AFTER_MS = 15_000;
+/** How often each side checks for a silent peer, so a dead one is dropped within a second of DEAD_AFTER_MS. */
+export const DEAD_CHECK_MS = 1_000;
+/**
+ * The runner's exec bound (review r1 F1): at the request's timeout it sends SIGTERM to the child's process group, this
+ * long after it SIGKILL, and then it answers ETIMEDOUT. So every exec is answered by timeoutMs plus this.
+ */
+export const KILL_GRACE_MS = 2_000;
+/** The runner sends its hello this soon after it connects, or the server drops it. */
+export const HELLO_WITHIN_MS = 5_000;
+/** The largest `maxBuffer` an exec may ask for: the runner buffers it whole. */
+export const MAX_EXEC_BUFFER = 64 * 1024 * 1024;
+/** The longest timeout an exec may ask for (one hour). */
+export const MAX_EXEC_TIMEOUT_MS = 60 * 60 * 1000;
+/** After an exec's own timeout, the server waits this long for the answer; then the runner is broken. */
+export const ANSWER_GRACE_MS = 10_000;
+/** A signal is answered within this. */
+export const SIGNAL_ANSWER_MS = 5_000;
+/** The protocol version in the hello. */
+export const PROTOCOL_VERSION = 1;
+/** The longest error message a runner may send; the runner cuts a longer one. */
+export const MAX_ERROR_MESSAGE = 8 * 1024;
+
+/** A broken limit or shape. The connection is dropped with this reason in the log line. */
+export class ProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProtocolError';
+  }
+}
+
+// --- frames -------------------------------------------------------------------------------------------------------
+
+/**
+ * The nesting depth of a JSON text, counted before it is parsed, so a deep text never reaches the parser. Brackets
+ * inside strings do not count.
+ */
+export const jsonDepth = (text: string): number => {
+  let depth = 0;
+  let max = 0;
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (c === 0x5c) i += 1; // a backslash: the next character is escaped
+      else if (c === 0x22) inString = false;
+      continue;
+    }
+    if (c === 0x22) inString = true;
+    else if (c === 0x7b || c === 0x5b) {
+      depth += 1;
+      if (depth > max) max = depth;
+    } else if (c === 0x7d || c === 0x5d) depth -= 1;
+  }
+  return max;
+};
+
+/** One frame for `message`. Throws a ProtocolError when the frame would break a limit: the caller refuses the call. */
+export const encodeFrame = (message: object): Buffer => {
+  const text = JSON.stringify(message);
+  const body = Buffer.from(text, 'utf-8');
+  if (body.length > MAX_FRAME_BYTES) throw new ProtocolError(`frame of ${body.length} bytes is over ${MAX_FRAME_BYTES}`);
+  if (jsonDepth(text) > MAX_FRAME_DEPTH) throw new ProtocolError(`frame nests deeper than ${MAX_FRAME_DEPTH}`);
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(body.length, 0);
+  return Buffer.concat([head, body]);
+};
+
+/**
+ * Reads frames from a byte stream. `push` returns every whole frame the bytes complete, as parsed JSON objects, or
+ * throws a ProtocolError: a length of 0 or over the limit (read from the 4-byte head, before any body is kept), text
+ * that is not UTF-8 JSON, a top level that is not an object, or nesting past the limit.
+ */
+export class FrameReader {
+  private readonly head = Buffer.alloc(4);
+  private headFill = 0;
+  /** The body of the frame being read: allocated whole when its head is in, so a drip of small chunks costs no more. */
+  private body: Buffer | null = null;
+  private bodyFill = 0;
+
+  push(chunk: Buffer): Record<string, unknown>[] {
+    const out: Record<string, unknown>[] = [];
+    let at = 0;
+    while (at < chunk.length) {
+      if (this.body === null) {
+        const count = Math.min(4 - this.headFill, chunk.length - at);
+        chunk.copy(this.head, this.headFill, at, at + count);
+        this.headFill += count;
+        at += count;
+        if (this.headFill < 4) break;
+        this.headFill = 0;
+        const length = this.head.readUInt32BE(0);
+        if (length === 0 || length > MAX_FRAME_BYTES) throw new ProtocolError(`frame length ${length} is outside 1..${MAX_FRAME_BYTES}`);
+        this.body = Buffer.allocUnsafe(length);
+        this.bodyFill = 0;
+      }
+      const count = Math.min(this.body.length - this.bodyFill, chunk.length - at);
+      chunk.copy(this.body, this.bodyFill, at, at + count);
+      this.bodyFill += count;
+      at += count;
+      if (this.bodyFill < this.body.length) break;
+      const body = this.body;
+      this.body = null;
+      out.push(parseBody(body));
+    }
+    return out;
+  }
+}
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+const parseBody = (body: Buffer): Record<string, unknown> => {
+  let text: string;
+  try {
+    text = UTF8.decode(body);
+  } catch {
+    throw new ProtocolError('frame is not UTF-8');
+  }
+  if (jsonDepth(text) > MAX_FRAME_DEPTH) throw new ProtocolError(`frame nests deeper than ${MAX_FRAME_DEPTH}`);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new ProtocolError('frame is not JSON');
+  }
+  if (!isPlainObject(value)) throw new ProtocolError('frame is not an object');
+  return value;
+};
+
+// --- shapes -------------------------------------------------------------------------------------------------------
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** The keys of `value` are all in `required` plus `optional`, and every required key is there. */
+const exactKeys = (value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): void => {
+  for (const key of required) if (!Object.hasOwn(value, key)) throw new ProtocolError(`missing key ${key}`);
+  for (const key of Object.keys(value)) {
+    if (!required.includes(key) && !optional.includes(key)) throw new ProtocolError(`unknown key ${key.slice(0, 40)}`);
+  }
+};
+
+const isId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+const isBool = (value: unknown): value is boolean => typeof value === 'boolean';
+const isString = (value: unknown): value is string => typeof value === 'string';
+/** A signal the runner reports (an exit, an error): any the kernel knows. A request takes only AGENT_SIGNALS. */
+const isSignalName = (value: unknown): value is NodeJS.Signals => isString(value) && Object.hasOwn(os.constants.signals, value);
+const isPositiveInt = (value: unknown, max: number): value is number => Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= max;
+
+/** An absolute, normalized path with no NUL, or AGENT_HOME_CWD. */
+const isCwd = (value: unknown): value is string =>
+  isString(value) && (value === AGENT_HOME_CWD || (path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')));
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** The bytes of a base64 field; throws for text that is not canonical base64. */
+export const bytesOfBase64 = (value: unknown): Buffer => {
+  if (!isString(value) || value.length % 4 !== 0 || !BASE64.test(value)) throw new ProtocolError('not base64');
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64') !== value) throw new ProtocolError('not canonical base64');
+  return bytes;
+};
+
+// --- server to runner ---------------------------------------------------------------------------------------------
+
+export interface IExecWire {
+  t: 'req';
+  id: number;
+  op: 'exec';
+  file: string;
+  args: string[];
+  cwd?: string;
+  envBase?: TAgentEnvBase;
+  env?: TAgentEnv;
+  input?: string;
+  inputB64?: string;
+  timeoutMs: number;
+  maxBuffer: number;
+  encoding: 'utf-8' | 'buffer';
+}
+
+export interface ISignalWire extends IAgentSignalRequest {
+  t: 'req';
+  id: number;
+  op: 'signal';
+  group: boolean;
+}
+
+export type TServerMessage = { t: 'hb' } | IExecWire | ISignalWire;
+
+const checkEnvBase = (value: unknown): TAgentEnvBase => {
+  if (value === 'own' || value === 'shell') return value;
+  if (isPlainObject(value)) {
+    exactKeys(value, ['only']);
+    if (Array.isArray(value.only) && value.only.every(isString)) return { only: value.only as string[] };
+  }
+  throw new ProtocolError('bad envBase');
+};
+
+const checkEnv = (value: unknown): TAgentEnv => {
+  if (!isPlainObject(value)) throw new ProtocolError('bad env');
+  for (const [name, entry] of Object.entries(value)) {
+    if (!name || name.includes('=') || name.includes('\0')) throw new ProtocolError('bad env name');
+    if (entry !== null && (!isString(entry) || entry.includes('\0'))) throw new ProtocolError('bad env value');
+  }
+  return value as TAgentEnv;
+};
+
+/** A frame the server sent, checked by the runner. */
+export const checkServerMessage = (message: Record<string, unknown>): TServerMessage => {
+  if (message.t === 'hb') {
+    exactKeys(message, ['t']);
+    return { t: 'hb' };
+  }
+  if (message.t !== 'req') throw new ProtocolError('unknown frame type');
+  if (!isId(message.id)) throw new ProtocolError('bad id');
+  if (message.op === 'exec') {
+    exactKeys(message, ['t', 'id', 'op', 'file', 'args', 'timeoutMs', 'maxBuffer', 'encoding'], ['cwd', 'envBase', 'env', 'input', 'inputB64']);
+    if (!isString(message.file) || !message.file || message.file.includes('\0')) throw new ProtocolError('bad file');
+    if (!Array.isArray(message.args) || !message.args.every((arg) => isString(arg) && !arg.includes('\0'))) throw new ProtocolError('bad args');
+    if (message.cwd !== undefined && !isCwd(message.cwd)) throw new ProtocolError('bad cwd');
+    if (message.envBase !== undefined) checkEnvBase(message.envBase);
+    if (message.env !== undefined) checkEnv(message.env);
+    if (message.input !== undefined && !isString(message.input)) throw new ProtocolError('bad input');
+    if (message.inputB64 !== undefined) bytesOfBase64(message.inputB64);
+    if (message.input !== undefined && message.inputB64 !== undefined) throw new ProtocolError('two inputs');
+    if (!isPositiveInt(message.timeoutMs, MAX_EXEC_TIMEOUT_MS)) throw new ProtocolError('bad timeoutMs');
+    if (!isPositiveInt(message.maxBuffer, MAX_EXEC_BUFFER)) throw new ProtocolError('bad maxBuffer');
+    if (message.encoding !== 'utf-8' && message.encoding !== 'buffer') throw new ProtocolError('bad encoding');
+    return message as unknown as IExecWire;
+  }
+  if (message.op === 'signal') {
+    exactKeys(message, ['t', 'id', 'op', 'pid', 'signal', 'group']);
+    if (!Number.isSafeInteger(message.pid) || (message.pid as number) <= 1) throw new ProtocolError('bad pid');
+    if (!isAgentSignal(message.signal)) throw new ProtocolError('bad signal');
+    if (!isBool(message.group)) throw new ProtocolError('bad group');
+    return message as unknown as ISignalWire;
+  }
+  throw new ProtocolError('unknown op');
+};
+
+// --- runner to server ---------------------------------------------------------------------------------------------
+
+export interface IWireError {
+  message: string;
+  code?: number | string | null;
+  signal?: NodeJS.Signals | null;
+  killed?: boolean;
+}
+
+export type TRunnerMessage =
+  | { t: 'hello'; v: number }
+  | { t: 'hb' }
+  | { t: 'out'; id: number; fd: 1 | 2; bytes: Buffer }
+  | { t: 'res'; id: number; ok: true }
+  | { t: 'res'; id: number; ok: false; err: IWireError };
+
+/** An errno name or a Node error code: what a caller compares `code` with. */
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+const checkWireError = (value: unknown): IWireError => {
+  if (!isPlainObject(value)) throw new ProtocolError('bad err');
+  exactKeys(value, ['message'], ['code', 'signal', 'killed']);
+  if (!isString(value.message) || value.message.length > MAX_ERROR_MESSAGE) throw new ProtocolError('bad err.message');
+  const { code, signal, killed } = value;
+  if (code !== undefined && code !== null && !Number.isSafeInteger(code) && !(isString(code) && ERROR_CODE.test(code))) {
+    throw new ProtocolError('bad err.code');
+  }
+  if (signal !== undefined && signal !== null && !isSignalName(signal)) throw new ProtocolError('bad err.signal');
+  if (killed !== undefined && !isBool(killed)) throw new ProtocolError('bad err.killed');
+  return value as unknown as IWireError;
+};
+
+/** A frame the runner sent, checked by the server. Ids are checked against the open requests by the caller. */
+export const checkRunnerMessage = (message: Record<string, unknown>): TRunnerMessage => {
+  switch (message.t) {
+    case 'hello':
+      exactKeys(message, ['t', 'v']);
+      if (message.v !== PROTOCOL_VERSION) throw new ProtocolError(`protocol version ${String(message.v).slice(0, 20)}`);
+      return { t: 'hello', v: PROTOCOL_VERSION };
+    case 'hb':
+      exactKeys(message, ['t']);
+      return { t: 'hb' };
+    case 'out': {
+      exactKeys(message, ['t', 'id', 'fd', 'b64']);
+      if (!isId(message.id)) throw new ProtocolError('bad id');
+      if (message.fd !== 1 && message.fd !== 2) throw new ProtocolError('bad fd');
+      const bytes = bytesOfBase64(message.b64);
+      if (bytes.length === 0 || bytes.length > MAX_CHUNK_BYTES) throw new ProtocolError(`chunk of ${bytes.length} bytes`);
+      return { t: 'out', id: message.id, fd: message.fd, bytes };
+    }
+    case 'res':
+      if (!isId(message.id)) throw new ProtocolError('bad id');
+      if (message.ok === true) {
+        exactKeys(message, ['t', 'id', 'ok']);
+        return { t: 'res', id: message.id, ok: true };
+      }
+      if (message.ok === false) {
+        exactKeys(message, ['t', 'id', 'ok', 'err']);
+        return { t: 'res', id: message.id, ok: false, err: checkWireError(message.err) };
+      }
+      throw new ProtocolError('bad ok');
+    default:
+      throw new ProtocolError('unknown frame type');
+  }
+};

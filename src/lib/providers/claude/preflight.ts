@@ -40,7 +40,7 @@ export const runClaudePreflight = async (): Promise<IAgentPreflight> => {
   try {
     const { stdout } = await execFile('claude', ['--version'], {
       timeout: CMD_TIMEOUT,
-      env: { ...process.env, PATH: resolvedPath },
+      env: { PATH: resolvedPath },
     });
     installed = true;
     version = parseSemanticVersion(stdout);

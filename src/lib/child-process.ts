@@ -1,6 +1,6 @@
 import { promisify } from 'util';
 import { agentSide } from '@/lib/agent-side';
-import type { IAgentExecError, IAgentExecRequest } from '@/lib/agent-side/types';
+import type { IAgentExecError, IAgentExecRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
 // The server's `execFile`, with Node's call forms, on the agent side (S5a). Every command the server runs goes through
 // `agentSide().exec`: the local side today (S2: `childEnv` drops the credentials there), a runner in service-user mode.
@@ -15,11 +15,15 @@ type TTextCallback = (error: IAgentExecError | null, stdout: string, stderr: str
 type TBytesCallback = (error: IAgentExecError | null, stdout: Buffer, stderr: Buffer) => void;
 type TArgs = readonly string[] | null | undefined;
 
-/** The options this facade reads; tsc refuses any other, so none is dropped without a word. */
+/**
+ * The options this facade reads; tsc refuses any other, so none is dropped without a word. `env` is a set of changes
+ * on top of `envBase` (S5a r1 F3), and `timeout` is required: every caller names its bound.
+ */
 export interface IExecFileOptions {
   cwd?: string;
-  env?: NodeJS.ProcessEnv;
-  timeout?: number;
+  envBase?: TAgentEnvBase;
+  env?: TAgentEnv;
+  timeout: number;
   maxBuffer?: number;
   encoding?: 'utf8' | 'utf-8' | 'buffer' | null;
 }
@@ -31,19 +35,17 @@ type TTextOptions = IExecFileOptions & { encoding?: 'utf8' | 'utf-8' };
  * `.kill()` on the result is a type error (S5a r1 F4). `promisify(execFile)` answers `{ stdout, stderr }`.
  */
 export interface IExecFileFacade {
-  (file: string, callback?: TTextCallback): void;
-  (file: string, args: TArgs, callback?: TTextCallback): void;
   (file: string, options: TBytesOptions, callback: TBytesCallback): void;
-  (file: string, options: TTextOptions | null | undefined, callback: TTextCallback): void;
+  (file: string, options: TTextOptions, callback: TTextCallback): void;
   (file: string, args: TArgs, options: TBytesOptions, callback: TBytesCallback): void;
-  (file: string, args: TArgs, options: TTextOptions | null | undefined, callback?: TTextCallback): void;
+  (file: string, args: TArgs, options: TTextOptions, callback?: TTextCallback): void;
   __promisify__: {
     (file: string, args: TArgs, options: TBytesOptions): Promise<{ stdout: Buffer; stderr: Buffer }>;
-    (file: string, args?: TArgs, options?: TTextOptions | null): Promise<{ stdout: string; stderr: string }>;
+    (file: string, args: TArgs, options: TTextOptions): Promise<{ stdout: string; stderr: string }>;
   };
 }
 
-const isOptions = (value: unknown): value is IExecFileOptions => !!value && typeof value === 'object' && !Array.isArray(value);
+const isOptions = (value: unknown): value is Partial<IExecFileOptions> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 /**
  * The request and the callback of one call, in any of Node's forms: `(file, [args], [options], [callback])`, where a
@@ -54,12 +56,17 @@ export const execRequestOf = (args: readonly unknown[]): { request: IAgentExecRe
   const callback = typeof rest.at(-1) === 'function' ? (rest.pop() as TExecCallback) : null;
   const argv = rest.find((value): value is readonly unknown[] => Array.isArray(value)) ?? [];
   const options = rest.find(isOptions) ?? {};
+  // tsc requires the bound; a call that still has none (plain JS, a cast) is a defect, not a command without a limit.
+  if (typeof options.timeout !== 'number' || !(options.timeout > 0)) {
+    throw new TypeError(`execFile ${String(file)}: a timeout in ms is required (S5a r1 F3)`);
+  }
   return {
     callback,
     request: {
       file: String(file),
       args: argv.map(String),
       cwd: options.cwd,
+      envBase: options.envBase,
       env: options.env,
       timeoutMs: options.timeout,
       maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,

@@ -1,4 +1,4 @@
-import { agentSide } from '@/lib/agent-side';
+import { AGENT_HOME_CWD, agentSide } from '@/lib/agent-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -410,7 +410,7 @@ export const createSession = async (
       ],
       {
         timeout: CMD_TIMEOUT,
-        cwd: cwd || PRISTINE_ENV.HOME || '/',
+        cwd: cwd || AGENT_HOME_CWD,
       },
     );
   } catch (err) {

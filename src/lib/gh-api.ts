@@ -169,7 +169,7 @@ export const classifyGhError = (
 export const runGhApi = (args: string[], now: () => number = Date.now): Promise<TGhResult> =>
   new Promise((resolve) => {
     const withHeaders = args[0] === 'api' ? ['api', '-i', ...args.slice(1)] : args;
-    execFile('gh', withHeaders, { timeout: GH_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (err, stdout, stderr) => {
+    execFile('gh', withHeaders, { timeout: GH_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { GH_PROMPT_DISABLED: '1' } }, (err, stdout, stderr) => {
       const at = now();
       const answer = parseIncluded(String(stdout ?? ''));
       const rate = rateOf(answer.headers, at);

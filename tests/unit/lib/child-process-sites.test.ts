@@ -64,6 +64,9 @@ const specifierOf = (node: ts.Node): string | null => {
   return null;
 };
 
+/** The one module that loads a native addon by hand: native/peercred (S5c, design §R3c-3). */
+const PEERCRED_LOADER = 'src/lib/agent-side/peercred.ts';
+
 const BACK_DOOR_STRINGS = new Set(['child_process', 'node:child_process', 'node-pty', 'cluster', 'node:cluster']);
 
 /**
@@ -76,6 +79,8 @@ const backDoorOf = (node: ts.Node, sf: ts.SourceFile): string | null => {
   if (ts.isIdentifier(node) && node.text === 'createRequire') return 'createRequire';
   if (ts.isPropertyAccessExpression(node)) {
     if (node.name.text === 'mainModule') return 'mainModule';
+    // A native module can start a process of its own: only the peer-credential addon is loaded so (S5c).
+    if (node.name.text === 'dlopen' && path.relative(ROOT, sf.fileName) !== PEERCRED_LOADER) return 'process.dlopen';
     if (node.name.text === 'require' && node.expression.getText(sf) === 'module') return 'module.require';
   }
   return null;
@@ -177,7 +182,8 @@ describe('every child process goes through the local agent side (src/lib/agent-s
       const env = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'env');
       found.push({ ...at(node, sf), text: `${callee.name.text}: ${env ? env.initializer.getText(sf).split('(')[0] : 'no env'}` });
     }).map((f) => f.text);
-    expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv']);
+    // exec, the runner's bounded exec (S5c review r1 F1), and process.
+    expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv', 'spawn: childEnv']);
   }, SCAN_TIMEOUT_MS);
 
   it("no module uses the return value of the facade's execFile (it returns no child: stdin goes in the request)", () => {

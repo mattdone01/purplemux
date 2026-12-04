@@ -13,7 +13,6 @@ import {
   deletePasteBuffer,
   refreshRemoteConfig,
 } from './tmux';
-import { buildShellEnv } from '@/lib/shell-env';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { withRecordedTerminalInput } from '@/lib/terminal-input';
 import {
@@ -62,11 +61,10 @@ export const REMOTE_ATTACH_LOST_CODE = 4001;
 const textDecoder = new TextDecoder();
 
 // The server selects its tmux socket at process start. Keep that server-owned value for the PTY
-// attach client without broadening the shell allowlist or accepting a socket from the browser.
-const terminalAttachEnv = (): NodeJS.ProcessEnv => ({
-  ...buildShellEnv(),
-  ...(PRISTINE_ENV.TMUX_TMPDIR ? { TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR } : {}),
-});
+// attach client without broadening the shell allowlist or accepting a socket from the browser. The attach starts from
+// the agent side's login-shell environment (envBase 'shell'); this is the one change on top of it.
+const terminalAttachEnv = (): Record<string, string> =>
+  PRISTINE_ENV.TMUX_TMPDIR ? { TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR } : {};
 
 interface IActiveConnection {
   ws: WebSocket;
@@ -110,7 +108,7 @@ const attachToSession = (sessionName: string, cols: number, rows: number, host: 
     name: 'xterm-256color',
     cols,
     rows,
-    cwd: PRISTINE_ENV.HOME || '/',
+    envBase: 'shell',
     env: terminalAttachEnv(),
   });
 };

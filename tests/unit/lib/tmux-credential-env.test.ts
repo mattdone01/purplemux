@@ -24,8 +24,10 @@ const hasTmux = (() => {
   }
 })();
 
-const run = promisify(execFile);
-const rawRun = promisify(rawChildProcess.execFile);
+type TRun = (file: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+/** Through the agent side, with the bound every caller names (S5a r1 F3). */
+const run: TRun = (file, args) => promisify(execFile)(file, args, { timeout: 15_000 });
+const rawRun: TRun = (file, args) => promisify(rawChildProcess.execFile)(file, args);
 const id = randomBytes(4).toString('hex');
 const SOCK = `pmux-s2-test-${id}`;
 const CONTROL_SOCK = `pmux-s2-control-${id}`;
@@ -50,7 +52,7 @@ afterAll(async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const globalEnv = async (runner: typeof run, sock: string): Promise<string> => (await runner('tmux', ['-L', sock, 'show-environment', '-g'])).stdout;
+const globalEnv = async (runner: TRun, sock: string): Promise<string> => (await runner('tmux', ['-L', sock, 'show-environment', '-g'])).stdout;
 
 describe.skipIf(!hasTmux)('a tmux server and a pane started by the server', { timeout: 30_000 }, () => {
   it('the control: tmux started with the credentials in its environment does show them (so the check below can see one)', async () => {

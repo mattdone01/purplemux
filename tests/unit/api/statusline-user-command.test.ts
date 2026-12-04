@@ -34,7 +34,7 @@ describe('runUserCommand', () => {
     setAgentSide({ ...LOCAL_AGENT_SIDE, exec: async (request) => { calls.push(request); return { stdout: 'line', stderr: '' }; } });
     const { runUserCommand } = await import('@/pages/api/status/statusline');
     expect(await runUserCommand('my-status', 'in')).toBe('line');
-    expect(calls).toEqual([{ file: 'sh', args: ['-c', 'my-status'], input: 'in', maxBuffer: 1024 * 1024 }]);
+    expect(calls).toEqual([{ file: 'sh', args: ['-c', 'my-status'], input: 'in', timeoutMs: 5_000, maxBuffer: 1024 * 1024 }]);
   });
 
   it('rejects when the command cannot start (no exit code)', async () => {
