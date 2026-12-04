@@ -523,10 +523,14 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
   it('a 503 then a refused connect: the reason names no code of the earlier answer (S5f r1 item 1)', () => {
     h.setHttpOnce('api/health', 503, { app: 'purplemux', version: '0.0.0', agentSide: 'down', code: 'ERUNNERDOWN' }, 1);
     h.setHttp('api/health', 0, '', 1);
-    const { status, out } = h.run([h.sha()]);
+    // The gate's window is whole seconds of bash SECONDS: a 1 s window can close after the first poll when the gate
+    // starts near a clock tick, and then no refused connect follows the 503. 3 s leaves at least 2 s for that poll.
+    const { status, out } = h.run([h.sha()], { DEPLOY_HEALTH_TIMEOUT_S: '3' });
 
     expect(status, out).toBe(4);
-    expect(h.log('curl').match(/api\/health/g)?.length ?? 0).toBeGreaterThan(2);
+    // The gate read the 503 with its code (the once answer was served), and its last answer was the refused connect.
+    expect(fs.existsSync(path.join(h.state, 'http.1', 'api_health.used'))).toBe(true);
+    expect(fs.existsSync(path.join(h.state, 'http.1', 'api_health.once'))).toBe(false);
     expect(field(out, 'HEALTH')).toBe('fail (GET /api/health: HTTP 000 app=<none>)');
     expect(field(out, 'ROLLBACK_HEALTH')).toBe('pass');
   });
