@@ -23,6 +23,8 @@
   "resumeFailed": "Oturum devam ettirilemedi",
   "agentSwitchReadFailed": "Ajan oturumu okunamadı, bu nedenle ajan yeniden başlatılmadı.",
   "claudeNotStartedAgain": "Claude kapandı ama yeniden başlatılmadı.",
+  "codexNotStartedAgain": "Codex kapandı ama yeniden başlatılmadı.",
+  "codexNotStartedAgainIn": "Codex {tab} içinde kapandı ama yeniden başlatılmadı.",
   "addFailed": "Ekleme başarısız",
   "removeFailed": "Kaldırma başarısız",
   "openNewTab": "Yeni sekme aç",

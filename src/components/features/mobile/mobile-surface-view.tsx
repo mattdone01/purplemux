@@ -33,12 +33,13 @@ import useCodexUpdatePromptDetector from '@/hooks/use-codex-update-prompt-detect
 import { useAgentInstallCheck, type TAgentInstallProvider } from '@/hooks/use-agent-install-check';
 import { fetchClaudeLaunchCommand } from '@/lib/providers/claude/client';
 import {
-  isCodexLaunchTarget,
   prepareCodexBrowserLaunch,
   submitCodexBrowserLaunch,
   type ICodexBrowserLaunchIntent,
 } from '@/lib/codex-browser-launch';
-import { sendCodexQuitCommand } from '@/lib/agent-terminal-commands';
+import { launchCodex, notStartedMessage, retryCodex, type ICodexLaunchActions } from '@/lib/codex-launch';
+import { sessionEndStep } from '@/lib/session-end';
+import { sendWebPrompt } from '@/lib/web-prompt-client';
 import { toast } from 'sonner';
 import type { IAgentSessionEntry } from '@/hooks/use-agent-sessions';
 import {
@@ -49,7 +50,7 @@ import {
 } from '@/lib/agent-check';
 import { runAgentModeSwitch } from '@/lib/agent-switch-check';
 import {
-  relaunchWaitingClaude,
+  relaunchWaitingAgent,
   restartClaude,
   retryClaude,
   showsTarget,
@@ -191,9 +192,7 @@ const MobileSurfaceView = ({
   const focusInputRef = useRef<(() => void) | undefined>(undefined);
   const setInputValueRef = useRef<((v: string) => void) | undefined>(undefined);
 
-  const pendingCodexRestartsRef = useRef<Map<string, ICodexBrowserLaunchIntent>>(new Map());
-  const relaunchClaudeRef = useRef<(opts: { record: boolean }) => Promise<void>>(async () => {});
-  const submitPendingCodexLaunchRef = useRef<(tabId: string, sessionName: string) => void>(() => {});
+  const relaunchAgentRef = useRef<(opts: { record: boolean }) => Promise<void>>(async () => {});
   const pendingAgentInputRef = useRef<{ text: string; provider: TGitAskProvider } | null>(null);
   const codexRelaunchRef = useRef<() => void | Promise<void>>(() => {});
   const lastTitleRef = useRef('');
@@ -305,8 +304,7 @@ const MobileSurfaceView = ({
       lastTitleRef.current = title;
       const formatted = formatTabTitle(title, activeTab?.panelType);
       useTabMetadataStore.getState().setTitle(tabId, formatted);
-      void relaunchClaudeRef.current({ record: false });
-      if (isShellProcess(title)) submitPendingCodexLaunchRef.current(tabId, activeTab.sessionName);
+      void relaunchAgentRef.current({ record: false });
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (tab) {
         const prevCheckedAt = useTabStore.getState().tabs[tabId]?.agentProcessCheckedAt ?? 0;
@@ -343,25 +341,16 @@ const MobileSurfaceView = ({
     clearRef.current = clear;
   });
 
-  const handleSessionEnded = useCallback(async () => {
+  const handleSessionEnded = useCallback(async (sessionName: string) => {
     if (closingTabIdRef.current) return;
 
-    const currentTabs = tabsRef.current;
-    const currentActiveTabId = activeTabIdRef.current;
-    if (!currentActiveTabId) return;
+    const step = sessionEndStep(tabsRef.current, activeTabIdRef.current, sessionName);
+    if (!step) return;
 
-    closingTabIdRef.current = currentActiveTabId;
-
-    const sorted = [...currentTabs].sort((a, b) => a.order - b.order);
-    const idx = sorted.findIndex((t) => t.id === currentActiveTabId);
-    const adjacent = sorted[idx + 1] || sorted[idx - 1];
-
-    if (adjacent) {
-      onSwitchTab(paneId, adjacent.id);
-    }
-
+    closingTabIdRef.current = step.closeTabId;
+    if (step.showTabId) onSwitchTab(paneId, step.showTabId);
     try {
-      await onDeleteTab(paneId, currentActiveTabId);
+      await onDeleteTab(paneId, step.closeTabId);
     } finally {
       closingTabIdRef.current = null;
     }
@@ -523,7 +512,18 @@ const MobileSurfaceView = ({
     }).then((response) => response.ok).catch(() => false);
   }, []);
 
-  const showClaudeStarting = useCallback((tabId: string) => useTabStore.getState().setSessionView(tabId, 'check'), []);
+  const showAgentStarting = useCallback((tabId: string) => useTabStore.getState().setSessionView(tabId, 'check'), []);
+
+  // Each guard and send of a codex launch is in codex-launch.ts, for both panels.
+  const codexActions = useMemo<ICodexLaunchActions>(() => ({
+    pane: readPane,
+    title: () => lastTitleRef.current,
+    agentRuns: (tabId) => useTabStore.getState().tabs[tabId]?.agentProcess === true,
+    send: sendStdin,
+    pressEnter: (intent) => sendWebPrompt(intent, '', { enterOnly: true }),
+    submit: submitCodexBrowserLaunch,
+    showStarting: showAgentStarting,
+  }), [readPane, sendStdin, showAgentStarting]);
 
   const claudeActionsRef = useRef<IClaudeLaunchActions | null>(null);
   // #195 r1: each wait, guard and send of a claude command is in claude-launch.ts, for both panels.
@@ -533,22 +533,26 @@ const MobileSurfaceView = ({
     ensureInstalled: ensureAgentInstalled,
     buildClaudeCommand,
     send: sendStdin,
-    showStarting: showClaudeStarting,
+    showStarting: showAgentStarting,
     showNotStarted: (pending) => {
       useTabStore.getState().setSessionView(pending.tabId, 'session-list');
-      toast.error(tt('claudeNotStartedAgain'), {
+      toast.error(notStartedMessage(pending, tabsRef.current, tt), {
         action: {
           label: tt('retryAction'),
-          onClick: () => { if (claudeActionsRef.current) void retryClaude(pending, claudeActionsRef.current); },
+          onClick: () => {
+            if (pending.codex) void retryCodex(pending.codex, codexActions).catch(() => toast.error(tt('codexLaunchFailed')));
+            else if (claudeActionsRef.current) void retryClaude(pending, claudeActionsRef.current);
+          },
         },
       });
     },
     recordLaunch: markAgentLaunch,
-  }), [buildClaudeCommand, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showClaudeStarting, tt]);
+    submitCodex: (intent) => submitCodexBrowserLaunch(intent).then(() => true, () => false),
+  }), [buildClaudeCommand, codexActions, ensureAgentInstalled, markAgentLaunch, readPane, sendStdin, showAgentStarting, tt]);
 
   useEffect(() => {
     claudeActionsRef.current = claudeActions;
-    relaunchClaudeRef.current = (opts) => relaunchWaitingClaude(claudeActions, opts);
+    relaunchAgentRef.current = (opts) => relaunchWaitingAgent(claudeActions, opts);
   }, [claudeActions]);
 
   const handleNewClaudeSession = useCallback(async () => {
@@ -564,30 +568,10 @@ const MobileSurfaceView = ({
     return prepareCodexBrowserLaunch({ workspaceId: layoutWsId, tabId: activeTabId, resumeSessionId });
   }, [activeTabId, layoutWsId]);
 
-  const submitPendingCodexLaunch = useCallback((tabId: string, sessionName: string) => {
-    const intent = pendingCodexRestartsRef.current.get(tabId);
-    if (!intent || !isCodexLaunchTarget(intent, { tabId, sessionName })) return;
-    pendingCodexRestartsRef.current.delete(tabId);
-    void submitCodexBrowserLaunch(intent).catch(() => toast.error(tt('codexLaunchFailed')));
-  }, [tt]);
-
-  useEffect(() => {
-    submitPendingCodexLaunchRef.current = submitPendingCodexLaunch;
-  }, [submitPendingCodexLaunch]);
-
-  const continueCodexBrowserLaunch = useCallback(async (intent: ICodexBrowserLaunchIntent) => {
-    useTabStore.getState().setSessionView(intent.tabId, 'check');
-    const targetsConnectedTerminal = isCodexLaunchTarget(intent, {
-      tabId: activeTabIdRef.current ?? '',
-      sessionName: connectedSessionRef.current ?? '',
-    });
-    if (targetsConnectedTerminal && agentProcess === true && !isShellProcess(lastTitleRef.current)) {
-      pendingCodexRestartsRef.current.set(intent.tabId, intent);
-      sendCodexQuitCommand(sendStdin);
-      return;
-    }
-    await submitCodexBrowserLaunch(intent);
-  }, [agentProcess, sendStdin]);
+  const continueCodexBrowserLaunch = useCallback(
+    (intent: ICodexBrowserLaunchIntent) => launchCodex(intent, codexActions),
+    [codexActions],
+  );
 
   const handleNewCodexSession = useCallback(async () => {
     if (status !== 'connected' || !activeTabId) return;
@@ -714,15 +698,8 @@ const MobileSurfaceView = ({
 
   useEffect(() => {
     if (agentProcess === true || status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
-    void relaunchWaitingClaude(claudeActions, { record: true });
+    void relaunchWaitingAgent(claudeActions, { record: true });
   }, [agentProcess, claudeActions, status]);
-
-  useEffect(() => {
-    if (!activeTabId || !pendingCodexRestartsRef.current.has(activeTabId) || agentProcess === true) return;
-    if (status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
-    if (!activeTab) return;
-    submitPendingCodexLaunch(activeTabId, activeTab.sessionName);
-  }, [activeTab, activeTabId, agentProcess, status, submitPendingCodexLaunch]);
 
   useEffect(() => {
     if (!activeTabId || agentProcess !== true || panelType !== 'terminal') {
@@ -774,9 +751,9 @@ const MobileSurfaceView = ({
       }
     },
     buildClaudeCommand,
-    showStarting: showClaudeStarting,
+    showStarting: showAgentStarting,
     sendInterrupt: () => sendStdin('\x03'),
-  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, readPane, sendStdin, showClaudeStarting, status, tt, tl]);
+  }), [buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, readPane, sendStdin, showAgentStarting, status, tt, tl]);
 
   useEffect(() => {
     switchToAgentModeRef.current = switchToAgentMode;

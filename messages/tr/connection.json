@@ -2,6 +2,8 @@
   "connecting": "Bağlanıyor...",
   "reconnecting": "Yeniden bağlanılıyor... ({count}/{max})",
   "lostAttachRunner": "Ajan çalıştırıcısı kullanılamıyor. Yeniden deneniyor...",
+  "lostAttachTmux": "Bu ana makinede tmux yanıt vermiyor. Yeniden deneniyor...",
+  "lostAttachTmuxMissing": "Bu ana makinede tmux yüklü değil. Yeniden deneniyor...",
   "lostAttachRemote": "Uzak ana bilgisayar yanıt vermiyor. Yeniden deneniyor...",
   "lostAttachSession": "Terminal oturumla bağlantısını kaybetti. Yeniden deneniyor...",
   "lostAttachUnknown": "Yeniden bağlanılıyor... Nedeni bilinmiyor.",

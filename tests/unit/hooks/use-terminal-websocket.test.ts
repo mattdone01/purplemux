@@ -23,6 +23,7 @@ import {
   REMOTE_HOST_UNREACHABLE_REASON,
   RUNNER_UNAVAILABLE_REASON,
   TAB_RESTARTING_CODE,
+  TMUX_UNANSWERED_REASON,
 } from '@/lib/terminal-protocol';
 
 // ADR-0028 §12: the terminal hook's close decision, pinned without a DOM. 1000 is the only code that
@@ -210,9 +211,10 @@ describe('terminalSocketStep: a run of lost attaches (4001 with no frame between
 });
 
 describe('lostAttachReason: the served reason of a 4001, through a label map', () => {
-  it('names the runner, the remote host and an attach that ended; any other reason and an inherited key are unknown', () => {
+  it('names the runner, tmux, the remote host and an attach that ended; any other reason and an inherited key are unknown', () => {
     expect(LOST_ATTACH_NOTICE_AFTER).toBe(3);
     expect(lostAttachReason(RUNNER_UNAVAILABLE_REASON)).toBe('runner-unavailable');
+    expect(lostAttachReason(TMUX_UNANSWERED_REASON)).toBe('tmux-unanswered');
     expect(lostAttachReason(REMOTE_HOST_UNREACHABLE_REASON)).toBe('remote-unreachable');
     expect(lostAttachReason(ATTACH_LOST_REASON)).toBe('attach-lost');
     expect(lostAttachReason(REMOTE_ATTACH_LOST_REASON)).toBe('attach-lost');

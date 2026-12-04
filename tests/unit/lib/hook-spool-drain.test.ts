@@ -1636,3 +1636,76 @@ describe('a lost turn end never leaves a tab busy (PMUX-STUCK-BUSY)', () => {
     });
   });
 });
+
+describe('a live Codex hook whose process proof could not be read (later_codex_unread_proof)', () => {
+  const QUERY = { provider: 'codex', tmuxSession: 'tmux-c', generation: 'g1' };
+  const codexHook = (event: string, fields: Record<string, unknown> = {}) =>
+    ({ hook_event_name: event, session_id: 'sess-c', transcript_path: CODEX_C_ROLLOUT, ...fields });
+  const UNREAD = { ok: false, reason: 'process-identity-unavailable' } as const;
+
+  /** Tab c runs Codex in a turn; `live` posts a hook at `at` as the hook script does, `spool` writes the file it spools. */
+  const codexTurn = async () => {
+    const { manager } = await managerWithPaste();
+    await manager.init();
+    const entry: ITabStatusEntry = {
+      cliState: 'busy', workspaceId: 'ws-1', tabName: 'c', tmuxSession: 'tmux-c', panelType: 'codex-cli',
+      agentProviderId: 'codex', agentSessionId: 'sess-c', jsonlPath: CODEX_C_ROLLOUT, lastEvent: null, eventSeq: 0,
+    };
+    manager.registerTab('c', entry);
+    const { dispatchHook } = await import('@/lib/hook-dispatch');
+    const lifecycle = await import('@/lib/providers/codex/launch-lifecycle');
+    return {
+      manager,
+      entry,
+      lifecycle,
+      live: (body: unknown, at: number) => dispatchHook({ query: { ...QUERY, occurredAt: String(at) }, body }),
+      spool: (body: unknown, at: number) => spoolEvent(at, body, new URLSearchParams(QUERY).toString(), 'tmux-c'),
+    };
+  };
+
+  it('a Stop answered 503 changes nothing; the drain applies it and ends the turn', async () => {
+    const { manager, entry, lifecycle, live, spool } = await codexTurn();
+    const at = Date.now() - 3_000;
+    await live(codexHook('UserPromptSubmit', { prompt: 'go' }), at - 1_000);
+    expect(entry.cliState).toBe('busy');
+    const before = structuredClone(entry);
+    vi.mocked(lifecycle.withValidatedCodexHookGeneration).mockResolvedValueOnce(UNREAD);
+    expect(await live(codexHook('Stop'), at)).toEqual({ status: 503, error: 'codex process proof unread' });
+    expect(entry).toEqual(before);
+    expect(logs.lines.filter((line) => line.msg === 'codex hook not applied: its process proof could not be read')).toHaveLength(1);
+
+    await spool(codexHook('Stop'), at);
+    await manager.drainHookSpool();
+    expect(entry.lastEvent).toMatchObject({ name: 'stop', at });
+    expect(manager.getHookHistory('c')).toContainEqual({ event: 'stop', at, replayed: true, stale: false });
+    await waitFor(() => expect(entry.cliState).not.toBe('busy'));
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+  });
+
+  it('a Stop answered 503 and then a newer live prompt: the tab stays busy, and the replayed stop is history only', async () => {
+    const { manager, entry, lifecycle, live, spool } = await codexTurn();
+    const at = Date.now() - 3_000;
+    vi.mocked(lifecycle.withValidatedCodexHookGeneration).mockResolvedValueOnce(UNREAD);
+    await live(codexHook('Stop'), at);
+    await live(codexHook('UserPromptSubmit', { prompt: 'next' }), at + 1_000);
+    await spool(codexHook('Stop'), at);
+    await manager.drainHookSpool();
+    expect(entry.cliState).toBe('busy');
+    expect(entry.lastEvent).toMatchObject({ name: 'prompt-submit', at: at + 1_000 });
+    expect(manager.getHookHistory('c')).toContainEqual({ event: 'stop', at, replayed: true, stale: true });
+  });
+
+  it('a tool hook answered 503 and then a live Stop: the tab stays stopped', async () => {
+    const { manager, entry, lifecycle, live, spool } = await codexTurn();
+    const at = Date.now() - 3_000;
+    await live(codexHook('UserPromptSubmit', { prompt: 'go' }), at - 1_000);
+    vi.mocked(lifecycle.withValidatedCodexHookGeneration).mockResolvedValueOnce(UNREAD);
+    await live(codexHook('PostToolUse', { tool_name: 'shell' }), at);
+    await live(codexHook('Stop'), at + 1_000);
+    const stopped = structuredClone({ cliState: entry.cliState, lastEvent: entry.lastEvent });
+    expect(stopped.lastEvent).toMatchObject({ name: 'stop' });
+    await spool(codexHook('PostToolUse', { tool_name: 'shell' }), at);
+    await manager.drainHookSpool();
+    expect({ cliState: entry.cliState, lastEvent: entry.lastEvent }).toEqual(stopped);
+  });
+});

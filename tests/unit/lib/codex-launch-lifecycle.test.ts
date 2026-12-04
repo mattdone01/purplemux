@@ -65,6 +65,7 @@ vi.mock('@/lib/providers/codex/model-observation', () => ({ getCodexModelStatus:
 
 import {
   beginCodexLaunch,
+  CODEX_MAX_PROCESS_TREE_NODES,
   claimCodexBootstrap,
   confirmCodexLaunchReceipt,
   markCodexLaunchSubmitted,
@@ -299,7 +300,7 @@ describe('Codex managed launch lifecycle', () => {
     expect(mocks.tab!.codexLaunchRuntime!.active!.heldReason).toBeUndefined();
   });
 
-  it('keeps persistent identity failure held and does not retry negative identity proof', async () => {
+  it('a persistent identity failure leaves the hold as it is, and a negative identity proof is not retried and replaces it', async () => {
     const prepared = await beginCodexLaunch('ws-test', 'tab-t');
     if (!prepared.ok) throw new Error('expected prepared launch');
     installValidProcessTree(prepared.intent.generation, false);
@@ -317,9 +318,9 @@ describe('Codex managed launch lifecycle', () => {
     expect(await confirmCodexLaunchReceipt({
       workspaceId: 'ws-test', tabId: 'tab-t', generation: prepared.intent.generation,
       launcherPid: 20, childPid: 30,
-    })).toEqual({ ok: false, state: 'held', reason: 'process-identity-unavailable' });
+    })).toEqual({ ok: false, state: 'unread', reason: 'process-identity-unavailable' });
     expect(mocks.start.mock.calls.filter(([pid]) => pid === 20)).toHaveLength(5);
-    expect(active.phase).toBe('held');
+    expect(active).toMatchObject({ phase: 'held', heldReason: 'process-identity-unavailable' });
 
     mocks.start.mockClear();
     mocks.start.mockImplementation(async (pid: number) => pid === 20 ? 99_999 : pid * 1_000);
@@ -328,7 +329,7 @@ describe('Codex managed launch lifecycle', () => {
       launcherPid: 20, childPid: 30,
     })).toEqual({ ok: false, state: 'held', reason: 'process-identity-replaced' });
     expect(mocks.start.mock.calls.filter(([pid]) => pid === 20)).toHaveLength(1);
-    expect(active.phase).toBe('held');
+    expect(active).toMatchObject({ phase: 'held', heldReason: 'process-identity-replaced' });
   });
 
   it('rejects held recovery for wrong identity, pending launch, and non-recoverable holds', async () => {
@@ -486,7 +487,7 @@ describe('Codex managed launch lifecycle', () => {
 
   describe('a process read that failed is "cannot tell" in the proof (S5b2-2d 4c)', () => {
     const receipt = (generation: string) => ({ workspaceId: 'ws-test', tabId: 'tab-t', generation, launcherPid: 20, childPid: 30 });
-    const UNREAD = { ok: false, state: 'held', reason: 'process-identity-unavailable' };
+    const UNREAD = { ok: false, state: 'unread', reason: 'process-identity-unavailable' };
     const submitted = async () => {
       const prepared = await beginCodexLaunch('ws-test', 'tab-t');
       if (!prepared.ok) throw new Error('expected prepared launch');
@@ -511,10 +512,15 @@ describe('Codex managed launch lifecycle', () => {
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
     });
 
-    it.each([10, 20, 30])('the children of %i could not be listed at all: held as unread, never as a lineage mismatch', async (pid) => {
+    it.each([10, 20, 30])('the children of %i could not be listed at all: unread, the launch stays submitted, and a receipt sent again confirms it', async (pid) => {
       const generation = await submitted();
       unlisted(pid, Infinity);
+      const before = structuredClone(mocks.tab);
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
+      expect(mocks.tab).toEqual(before);
+      expect(mocks.tab!.codexLaunchRuntime!.pending!.phase).toBe('submitted');
+      unlisted(pid, 0);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
     });
 
     it('a pane whose pid tmux does not give once is asked again, and confirmed', async () => {
@@ -523,16 +529,16 @@ describe('Codex managed launch lifecycle', () => {
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
     });
 
-    it.each(['the pane', 'the processes'])('an active generation held because %s could not be read is proven again later', async (what) => {
+    it.each(['the pane', 'the processes'])('an active generation stays active when %s could not be read', async (what) => {
       const generation = await submitted();
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
       if (what === 'the pane') mocks.panePid.mockResolvedValue(null);
       else unlisted(10, Infinity);
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
-      expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('held');
+      expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('active');
       mocks.panePid.mockResolvedValue(10);
       unlisted(10, 0);
-      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'revalidated' });
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'duplicate' });
     });
 
     it('a launcher whose direct children alone fail to list is unread too', async () => {
@@ -548,10 +554,9 @@ describe('Codex managed launch lifecycle', () => {
 
     it('an agent whose own children alone fail to list is unread, never an ambiguous tree', async () => {
       const generation = await submitted();
-      // The pane's walk lists 30 first, then the proof lists it again for the agent's own tree.
-      let reads = 0;
+      // One walk of the pane lists the agent's children too (#208 r1 (2)): that list alone fails.
       mocks.children.mockImplementation(async (pid: number) => {
-        if (pid === 30) return (reads += 1) % 2 === 0 ? null : [];
+        if (pid === 30) return null;
         return pid === 10 ? [20] : pid === 20 ? [30] : [];
       });
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
@@ -579,6 +584,352 @@ describe('Codex managed launch lifecycle', () => {
       expect(await relaunch(what === 'state' ? 'unknown' : 'running')).toEqual(UNREAD);
       mocks.tab!.codexLaunchRuntime = active;
       expect(await relaunch('gone')).toMatchObject({ ok: true, state: 'confirmed' });
+    });
+  });
+
+  describe('a proof that could not be read changes nothing (later_codex_unread_proof)', () => {
+    const REASON = 'process-identity-unavailable';
+    const UNREAD = { ok: false, reason: REASON };
+    const receipt = (generation: string) => ({ workspaceId: 'ws-test', tabId: 'tab-t', generation, launcherPid: 20, childPid: 30 });
+    const runtime = () => mocks.tab!.codexLaunchRuntime!.active!;
+    const activated = async () => {
+      const prepared = await beginCodexLaunch('ws-test', 'tab-t');
+      if (!prepared.ok) throw new Error('expected prepared launch');
+      const { generation } = prepared.intent;
+      installValidProcessTree(generation, false);
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toMatchObject({ ok: true, state: 'confirmed' });
+      const work = vi.fn(() => 'applied');
+      return {
+        generation,
+        work,
+        live: (inMs?: number) => withValidatedCodexHookGeneration(
+          mocks.tab!.sessionName, generation, work, inMs === undefined ? undefined : performance.now() + inMs),
+        replay: () => withReplayedCodexHookGeneration(mocks.tab!.sessionName, generation, work, untracked),
+      };
+    };
+    const unreadable = () => mocks.children.mockResolvedValue(null);
+    /** The agent is no child of the launcher any more. */
+    const wrongProcess = () => mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [20] : []));
+    const heldFor = (heldReason: string) => Object.assign(runtime(), { phase: 'held', heldReason });
+
+    it('five unread proofs of a live hook hold nothing and run nothing; a wrong process after them still holds', async () => {
+      const { generation, work, live, replay } = await activated();
+      const before = structuredClone(mocks.tab);
+      unreadable();
+      for (let i = 0; i < 5; i += 1) expect(await live()).toEqual(UNREAD);
+      expect(mocks.tab).toEqual(before);
+      expect(work).not.toHaveBeenCalled();
+
+      wrongProcess();
+      expect(await live()).toEqual({ ok: false, reason: 'process-lineage-mismatch' });
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: 'process-lineage-mismatch' });
+      expect(await replay()).toEqual({ ok: false, reason: 'generation-not-active' });
+      installValidProcessTree(generation, false);
+      expect(await live()).toEqual({ ok: false, reason: 'generation-not-active' });
+      expect(work).not.toHaveBeenCalled();
+    });
+
+    it('a generation held for an unread proof: a good proof clears it and the hook applies', async () => {
+      const { work, live } = await activated();
+      heldFor(REASON);
+      expect(await live()).toEqual({ ok: true, value: 'applied' });
+      expect(runtime().phase).toBe('active');
+      expect(runtime()).not.toHaveProperty('heldReason');
+      expect(work).toHaveBeenCalledOnce();
+    });
+
+    it('a generation held for an unread proof: an unread one leaves it, and a wrong one replaces the reason for good', async () => {
+      const { generation, work, live } = await activated();
+      heldFor(REASON);
+      unreadable();
+      expect(await live()).toEqual(UNREAD);
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: REASON });
+      wrongProcess();
+      expect(await live()).toEqual({ ok: false, reason: 'process-lineage-mismatch' });
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: 'process-lineage-mismatch' });
+      installValidProcessTree(generation, false);
+      expect(await live()).toEqual({ ok: false, reason: 'generation-not-active' });
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual({ ok: false, state: 'held', reason: 'process-lineage-mismatch' });
+      expect(work).not.toHaveBeenCalled();
+    });
+
+    it('a hold for a wrong process that lands during a good proof is not cleared, and the hook does not apply', async () => {
+      const { work, live } = await activated();
+      heldFor(REASON);
+      mocks.beforeMutate = () => { runtime().heldReason = 'process-identity-replaced'; };
+      expect(await live()).toEqual({ ok: false, reason: 'generation-not-active' });
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: 'process-identity-replaced' });
+      expect(work).not.toHaveBeenCalled();
+    });
+
+    it('a replay applies on a generation held for an unread proof, reads no process and leaves the hold', async () => {
+      const { work, replay } = await activated();
+      heldFor(REASON);
+      vi.clearAllMocks();
+      expect(await replay()).toEqual({ ok: true, value: 'applied' });
+      expect(work).toHaveBeenCalledOnce();
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: REASON });
+      for (const read of [mocks.panePid, mocks.children, mocks.argv, mocks.start, mocks.running]) expect(read).not.toHaveBeenCalled();
+    });
+
+    it('a receipt of an active generation: unread holds nothing, a wrong process holds', async () => {
+      const { generation } = await activated();
+      unreadable();
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual({ ok: false, state: 'unread', reason: REASON });
+      expect(runtime().phase).toBe('active');
+      wrongProcess();
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual({ ok: false, state: 'held', reason: 'process-lineage-mismatch' });
+      expect(runtime()).toMatchObject({ phase: 'held', heldReason: 'process-lineage-mismatch' });
+    });
+
+    it('a receipt of a generation held for an unread proof: a wrong process replaces the reason', async () => {
+      const { generation } = await activated();
+      heldFor(REASON);
+      wrongProcess();
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual({ ok: false, state: 'held', reason: 'process-lineage-mismatch' });
+      expect(runtime().heldReason).toBe('process-lineage-mismatch');
+    });
+
+    it.each([
+      ['after four unread ones', [null, null, null, null, [], [20]]],
+      ['that is not counted as an unread one', [null, null, null, [], null, [20]]],
+    ])('a wrong tree read %s is read once more before it holds', async (_what, answers) => {
+      const { live } = await activated();
+      let reads = 0;
+      mocks.children.mockImplementation(async (pid: number) => {
+        if (pid === 10) reads += 1;
+        return pid === 10 ? answers[reads - 1] as number[] | null : pid === 20 ? [30] : [];
+      });
+      expect(await live()).toEqual({ ok: true, value: 'applied' });
+      expect(reads).toBe(6);
+    });
+
+    describe('the argv of a process in the pane', () => {
+      /** 40 is a second child of the pane: the argv it answers decides. */
+      const withNeighbour = (argvOf40: () => Promise<string[] | null>) => {
+        mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [20, 40] : pid === 20 ? [30] : []));
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        mocks.argv.mockImplementation((pid: number) => (pid === 40 ? argvOf40() : argv(pid)));
+      };
+
+      it('that could not be read is unread: it may be a competing agent', async () => {
+        const { live } = await activated();
+        withNeighbour(async () => null);
+        expect(await live()).toEqual(UNREAD);
+        expect(runtime().phase).toBe('active');
+      });
+
+      it('that is empty (the process ended) is no competitor', async () => {
+        const { live } = await activated();
+        withNeighbour(async () => []);
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+      });
+
+      it.each([
+        ['codex', 'competing-agent-process', ['codex']],
+        ['a launcher', 'competing-launcher-process', ['node', LAUNCHER]],
+      ])('that names %s holds, also when another one could not be read', async (_what, reason, argv) => {
+        const { live } = await activated();
+        withNeighbour(async () => argv);
+        mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [20, 40, 41] : pid === 20 ? [30] : []));
+        const known = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[] | null>;
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 41 ? null : known(pid)));
+        expect(await live()).toEqual({ ok: false, reason });
+        expect(runtime()).toMatchObject({ phase: 'held', heldReason: reason });
+      });
+
+      // #208 r1 (1): node (or nodejs) running the launcher script is a launcher; another program given its path is not.
+      it.each([[['python3', LAUNCHER]], [['/usr/bin/cat', LAUNCHER]], [['/usr/bin/less', LAUNCHER, '--tab-id', 'tab-t']]])(
+        'that only names the launcher\'s path (%j) is no competing launcher', async (argv) => {
+          const { live } = await activated();
+          withNeighbour(async () => argv);
+          expect(await live()).toEqual({ ok: true, value: 'applied' });
+          expect(runtime().phase).toBe('active');
+        });
+
+      it.each(['node', '/usr/bin/nodejs'])('that is %s running the launcher holds', async (node) => {
+        const { live } = await activated();
+        withNeighbour(async () => [node, LAUNCHER]);
+        expect(await live()).toEqual({ ok: false, reason: 'competing-launcher-process' });
+      });
+
+      it('the proven launcher is read once for each proof: a second read that fails is no competing launcher', async () => {
+        const { live } = await activated();
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        let reads = 0;
+        mocks.argv.mockImplementation(async (pid: number) => {
+          if (pid === 20) reads += 1;
+          return pid === 20 && reads > 1 ? null : argv(pid);
+        });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+        expect(reads).toBe(1);
+      });
+
+      it.each([null, []])('of the launcher itself as %j is unread, never another launcher', async (answer) => {
+        const { live } = await activated();
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 20 ? answer : argv(pid)));
+        expect(await live()).toEqual(UNREAD);
+        expect(runtime().phase).toBe('active');
+      });
+    });
+
+    describe('a large pane', () => {
+      /** The agent runs `count` processes; the pane then has `count + 2` below it. */
+      const agentRuns = (count: number) => {
+        const builds = Array.from({ length: count }, (_, i) => 1_000 + i);
+        mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [20] : pid === 20 ? [30] : pid === 30 ? builds : []));
+      };
+
+      it.each([129, CODEX_MAX_PROCESS_TREE_NODES - 2])('with %i processes below the agent proves good', async (count) => {
+        const { live } = await activated();
+        agentRuns(count);
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+      });
+
+      it('over the limit cannot be decided: no hold, and it is walked once, not five times', async () => {
+        const { live, work } = await activated();
+        agentRuns(CODEX_MAX_PROCESS_TREE_NODES - 1);
+        mocks.panePid.mockClear();
+        expect(await live()).toEqual({ ...UNREAD, cause: 'process-tree-over-limit' });
+        expect(runtime().phase).toBe('active');
+        expect(mocks.panePid).toHaveBeenCalledOnce();
+        expect(work).not.toHaveBeenCalled();
+      });
+
+      // #208 r1 (2): the agent's lineage comes from the pane walk's parents, so nothing below the pane is listed twice.
+      it('lists each process\'s children once for each proof: the agent\'s lineage needs no second walk', async () => {
+        const { live } = await activated();
+        agentRuns(300);
+        const children = mocks.children.getMockImplementation() as (pid: number) => Promise<number[]>;
+        const listed = new Map<number, number>();
+        mocks.children.mockImplementation(async (pid: number) => {
+          listed.set(pid, (listed.get(pid) ?? 0) + 1);
+          return children(pid);
+        });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+        // The launcher (20) is listed twice: once in the walk, once for its direct children (agent-not-launcher-child).
+        expect([...listed].filter(([pid, n]) => n > (pid === 20 ? 2 : 1))).toEqual([]);
+        expect(listed.get(30)).toBe(1);
+      });
+
+      it('codex deep below the agent is its own; codex below another child of the pane is a competitor', async () => {
+        const { live } = await activated();
+        const argv = mocks.argv.getMockImplementation() as (pid: number) => Promise<string[]>;
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 33 || pid === 42 ? ['codex'] : argv(pid)));
+        // 30 (agent) -> 31 -> 32 -> 33 (codex); 40 -> 41 -> 42 (codex)
+        const tree: Record<number, number[]> = { 10: [20, 40], 20: [30], 30: [31], 31: [32], 32: [33], 40: [41], 41: [42] };
+        mocks.children.mockImplementation(async (pid: number) => tree[pid] ?? []);
+        expect(await live()).toEqual({ ok: false, reason: 'competing-agent-process' });
+        mocks.argv.mockImplementation(async (pid: number) => (pid === 33 ? ['codex'] : argv(pid)));
+        Object.assign(runtime(), { phase: 'active', heldReason: undefined });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+      });
+
+      it('is walked in batches, not one process at a time', async () => {
+        const { live } = await activated();
+        agentRuns(200);
+        const children = mocks.children.getMockImplementation() as (pid: number) => Promise<number[]>;
+        let open = 0;
+        let most = 0;
+        mocks.children.mockImplementation(async (pid: number) => {
+          open += 1;
+          most = Math.max(most, open);
+          await new Promise((resolve) => setImmediate(resolve));
+          open -= 1;
+          return children(pid);
+        });
+        expect(await live()).toEqual({ ok: true, value: 'applied' });
+        expect(most).toBe(32);
+      });
+    });
+
+    describe('the deadline of a live hook', () => {
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((settle) => { resolve = settle; });
+        return { promise, resolve };
+      };
+      const lockFree = () => withCodexTargetLock('ws-test', 'tab-t', async () => {});
+
+      it('a read that never settles is unread at the deadline; a good proof that comes later applies nothing', async () => {
+        const { live, work } = await activated();
+        const pane = deferred<number>();
+        mocks.panePid.mockReturnValueOnce(pane.promise);
+        expect(await live(60)).toEqual(UNREAD);
+        pane.resolve(10);
+        await lockFree();
+        expect(work).not.toHaveBeenCalled();
+        expect(runtime().phase).toBe('active');
+      });
+
+      it('a wrong process found after the deadline still holds', async () => {
+        const { live, work } = await activated();
+        const pane = deferred<number>();
+        mocks.panePid.mockReturnValueOnce(pane.promise);
+        expect(await live(60)).toEqual(UNREAD);
+        wrongProcess();
+        pane.resolve(10);
+        await lockFree();
+        expect(runtime()).toMatchObject({ phase: 'held', heldReason: 'process-lineage-mismatch' });
+        expect(work).not.toHaveBeenCalled();
+      });
+
+      it('a hook that waits for the lock past the deadline is unread, and runs no proof when its turn comes', async () => {
+        const { live, work } = await activated();
+        const held = deferred<void>();
+        const other = withCodexTargetLock('ws-test', 'tab-t', () => held.promise);
+        mocks.panePid.mockClear();
+        expect(await live(60)).toEqual(UNREAD);
+        held.resolve();
+        await other;
+        await lockFree();
+        expect(mocks.panePid).not.toHaveBeenCalled();
+        expect(work).not.toHaveBeenCalled();
+      });
+
+      // #208 r1 (3)
+      it('a hook whose read of the tab ends past the deadline runs no proof', async () => {
+        const { live, work } = await activated();
+        const found = deferred<unknown>();
+        const real = mocks.findTab.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+        mocks.findTab.mockImplementationOnce(() => found.promise);
+        mocks.panePid.mockClear();
+        expect(await live(40)).toEqual(UNREAD);
+        found.resolve(await real('ws-test', 'tab-t'));
+        await lockFree();
+        expect(mocks.panePid).not.toHaveBeenCalled();
+        expect(work).not.toHaveBeenCalled();
+      });
+
+      it('an unread proof is not asked again when one more would end past the deadline', async () => {
+        const { live } = await activated();
+        // Each attempt takes 60 ms: at 60 ms, 60 + 40 + 60 passes 150, so one attempt only (the old rule allowed a second).
+        mocks.panePid.mockClear();
+        mocks.panePid.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 60)));
+        expect(await live(150)).toEqual(UNREAD);
+        await lockFree();
+        expect(mocks.panePid).toHaveBeenCalledOnce();
+      });
+
+      it('unread proofs are not asked again past the deadline', async () => {
+        const { live } = await activated();
+        unreadable();
+        mocks.panePid.mockClear();
+        expect(await live(20)).toEqual(UNREAD);
+        await lockFree();
+        expect(mocks.panePid).toHaveBeenCalledOnce();
+      });
+
+      it('work that has started is answered as applied, however long it takes', async () => {
+        const { generation } = await activated();
+        const work = vi.fn(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          return 'applied';
+        });
+        expect(await withValidatedCodexHookGeneration(mocks.tab!.sessionName, generation, work, performance.now() + 100))
+          .toEqual({ ok: true, value: 'applied' });
+      });
     });
   });
 
@@ -679,7 +1030,7 @@ describe('Codex managed launch lifecycle', () => {
     });
     expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('active');
     // The process the spooled event came from has exited since.
-    mocks.running.mockResolvedValue('gone');
+    mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [20] : []));
     vi.clearAllMocks();
 
     // A live hook of the same tab holds the target lock (28 Sep: each live
@@ -710,12 +1061,12 @@ describe('Codex managed launch lifecycle', () => {
     releaseLive();
     await live;
 
-    // The live gate still proves the process running now, and holds on a failure.
+    // The live gate still proves the process running now, and holds on a wrong one.
     const livePath = await withValidatedCodexHookGeneration(mocks.tab!.sessionName, prepared.intent.generation, work);
     expect(livePath.ok).toBe(false);
     expect(mocks.tab!.codexLaunchRuntime!.active!.phase).toBe('held');
 
-    // A held generation applies no replay either.
+    // A generation held for a wrong process applies no replay either.
     expect(await withReplayedCodexHookGeneration(mocks.tab!.sessionName, prepared.intent.generation, work, untracked))
       .toEqual({ ok: false, reason: 'generation-not-active' });
     expect(work).toHaveBeenCalledTimes(1);

@@ -7,7 +7,7 @@ import { collectAllTabs, readLayoutFile, resolveLayoutFile } from '@/lib/layout-
 import { createLogger } from '@/lib/logger';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { getProviderByPanelType } from '@/lib/providers/registry';
-import { CODEX_PROCESS_UNREAD, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
+import { CODEX_PROCESS_UNREAD, isCurrentCodexRuntime, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
@@ -45,6 +45,7 @@ import type {
 import type { IInboxItem } from '@/types/inbox';
 import type { IWorkspaceStandup } from '@/types/status';
 import type { ITab } from '@/types/terminal';
+import { unanswered } from '@/lib/unanswered-side';
 
 const log = createLogger('mission-control-runtime');
 
@@ -181,7 +182,8 @@ const isSubstantiveStandup = (standup: IWorkspaceStandup): boolean =>
 const runtimeGenerationFor = (tab: ITab): string | null => {
   if (tab.panelType !== 'codex-cli') return null;
   const runtime = tab.codexLaunchRuntime;
-  if (runtime?.pending || runtime?.active?.phase !== 'active') return null;
+  // A generation held only for an unread proof is still the tab's: it is not shown as not live (later_codex_unread_proof).
+  if (runtime?.pending || !isCurrentCodexRuntime(runtime?.active)) return null;
   return runtime.active.generation;
 };
 
@@ -276,7 +278,7 @@ const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab 
   } else {
     const panes = await getAllPanesInfo();
     // This host's pane list is unknown (S5d r1 gate): cannot tell, never "not live".
-    if (paneUnread(panes, found.tab)) return { unknown: 'this host\'s pane list is unknown (the agent side did not answer)' };
+    if (paneUnread(panes, found.tab)) return { unknown: `this host's pane list is unknown (${unanswered()})` };
     const pane = panes.get(found.tab.sessionName);
     if (!pane?.pid) return null;
     if (!processMatchesPanelType(found.tab.panelType, pane.command)) return null;

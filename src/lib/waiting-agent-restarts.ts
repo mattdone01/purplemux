@@ -1,3 +1,4 @@
+import type { ICodexBrowserLaunchIntent } from '@/lib/codex-browser-launch';
 import { isShellProcess } from '@/lib/tab-title';
 
 /** A command that waits for the shell of one tab: its agent was told to quit at `sentAt`, and the command starts it again. */
@@ -8,6 +9,8 @@ export interface IPendingAgentRestart {
   /** The session the command resumes, null for a new one: a Retry builds the command again. */
   resumeSessionId: string | null;
   sentAt: number;
+  /** Set for codex: the server types the command of this prepared launch, the page does not. */
+  codex?: ICodexBrowserLaunchIntent;
 }
 
 /** A command that waited longer is not typed (#195 r1 (2)): the person has gone on, and the shell may be there for another reason. */

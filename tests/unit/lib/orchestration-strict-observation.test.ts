@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const fixture = vi.hoisted(() => ({ output: '', failure: null as unknown, read: vi.fn() }));
-// Node's execFile contract: the callback gets (error, stdout, stderr), and the call returns the child (its stdin is ended).
+// Node's execFile contract: the callback gets (error, stdout, stderr), and the call returns the child (its stdin is ended) before that.
 vi.mock('child_process', () => ({
   execFile: (_bin: string, _args: string[], _opts: unknown, callback: (error: unknown, stdout: string, stderr: string) => void) => {
     const failure = fixture.failure as { stderr?: string } | null;
-    callback(failure, failure ? '' : fixture.output, failure?.stderr ?? '');
+    const output = failure ? '' : fixture.output;
+    queueMicrotask(() => callback(failure, output, failure?.stderr ?? ''));
     return { stdin: { on: () => {}, end: () => {} } };
   },
 }));

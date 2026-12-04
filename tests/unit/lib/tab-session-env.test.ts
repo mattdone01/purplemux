@@ -16,10 +16,10 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  // Node's execFile contract: (error, stdout, stderr), and the call returns the child.
+  // Node's execFile contract: the call returns the child, then the callback gets (error, stdout, stderr).
   const execFile = (_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
     tmuxCalls.args.push(args);
-    cb(null, '', '');
+    queueMicrotask(() => cb(null, '', ''));
     return { stdin: { on: () => {}, end: () => {} } };
   };
   return { ...actual, default: { ...actual, execFile }, execFile };
@@ -96,19 +96,21 @@ describe('a tab created after this change carries its identity', () => {
   });
 
   it.each([
-    ['is not there: the file it wrote is removed', false, []],
-    ['started anyway (a lost answer): the file stays for the pane\'s loader', true, ['one']],
-    ['already existed (duplicate session): no pane of this call reads the file, so it is removed', true, [], 'duplicate session: pt-x'],
-  ])('a failed tmux create whose session %s (S2 r1 F5)', async (_name, sessionThere, files, stderr = '') => {
+    ['is not there: the file it wrote is removed', Object.assign(new Error('absent'), { code: 1, stderr: `can't find session: ${SESSION}\n` }), []],
+    ['started anyway (a lost answer): the file stays for the pane\'s loader', null, ['one']],
+    ['is unknown (tmux does not answer): it may still start, so the file stays', Object.assign(new Error('timed out'), { code: 'ETIMEDOUT', killed: true }), ['one']],
+    ['already existed (duplicate session): no pane of this call reads the file, so it is removed', null, [], 'duplicate session: pt-x'],
+  ])('a failed tmux create whose session %s (S2 r1 F5)', async (_name, presenceError, files, stderr = '') => {
     const { createSession } = await import('@/lib/tmux');
     const cp = await import('child_process');
     const spy = vi.spyOn(cp, 'execFile').mockImplementation(((...args: unknown[]) => {
       const argv = args[1] as string[];
-      // Node's execFile contract: (error, stdout, stderr), and the call returns the child.
+      // Node's execFile contract: the call returns the child, then the callback gets (error, stdout, stderr).
       const cb = args.at(-1) as (err: Error | null, stdout: string, stderr: string) => void;
-      if (argv.includes('new-session')) cb(Object.assign(new Error('invented tmux failure'), { stderr }), '', stderr);
-      else if (argv.includes('has-session')) cb(sessionThere ? null : new Error('invented: no session'), '', '');
-      else cb(null, '', '');
+      const failure: (Error & { stderr?: string }) | null = argv.includes('new-session')
+        ? Object.assign(new Error('invented tmux failure'), { stderr })
+        : argv.includes('has-session') ? presenceError : null;
+      queueMicrotask(() => cb(failure, '', failure?.stderr ?? ''));
       return { stdin: { on: () => {}, end: () => {} } };
     }) as unknown as typeof cp.execFile);
     await expect(createSession(SESSION, 80, 24, undefined, { workspaceId: 'ws-a', tabId: 'tab-t1' })).rejects.toThrow('invented tmux failure');

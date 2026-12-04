@@ -4,9 +4,9 @@ import {
   type ICodexUpdatePromptInfo,
   type TCodexUpdateAnswer,
 } from '@/lib/codex-update-prompt-detector';
+import { createCodexUpdateRelaunch } from '@/lib/codex-update-relaunch';
 
 const DEBOUNCE_MS = 200;
-const RELAUNCH_DELAY_MS = 700;
 
 interface IUseCodexUpdatePromptDetectorOptions {
   enabled: boolean;
@@ -36,8 +36,7 @@ const useCodexUpdatePromptDetector = ({
   const enabledRef = useRef(false);
   const scopeKeyRef = useRef(scopeKey ?? null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const relaunchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handledSuccessRef = useRef(false);
+  const [relaunch] = useState(() => createCodexUpdateRelaunch());
   const getBufferTextRef = useRef(getBufferText);
   const onUpdatedRef = useRef(onUpdated);
 
@@ -51,7 +50,8 @@ const useCodexUpdatePromptDetector = ({
 
   useEffect(() => {
     scopeKeyRef.current = scopeKey ?? null;
-  }, [scopeKey]);
+    relaunch.show(scopeKeyRef.current);
+  }, [relaunch, scopeKey]);
 
   const onTerminalData = useCallback(() => {
     if (!enabledRef.current || debounceRef.current) return;
@@ -61,19 +61,13 @@ const useCodexUpdatePromptDetector = ({
 
       const matched = matchCodexUpdatePrompt(getBufferTextRef.current());
       const currentScopeKey = scopeKeyRef.current;
+      if (matched?.status === 'success') relaunch.succeeded(currentScopeKey, () => onUpdatedRef.current?.());
       setUpdatePromptState((prevState) => {
         const prev = prevState.scopeKey === currentScopeKey ? prevState.prompt : null;
         if (!matched) {
           return prev?.status === 'prompt'
             ? prevState
             : { scopeKey: currentScopeKey, prompt: null };
-        }
-        if (matched.status === 'success' && !handledSuccessRef.current) {
-          handledSuccessRef.current = true;
-          relaunchTimerRef.current = setTimeout(() => {
-            relaunchTimerRef.current = null;
-            onUpdatedRef.current?.();
-          }, RELAUNCH_DELAY_MS);
         }
         if (
           prev
@@ -87,7 +81,7 @@ const useCodexUpdatePromptDetector = ({
         return { scopeKey: currentScopeKey, prompt: matched };
       });
     }, DEBOUNCE_MS);
-  }, []);
+  }, [relaunch]);
 
   useEffect(() => {
     const wasEnabled = enabledRef.current;
@@ -97,18 +91,18 @@ const useCodexUpdatePromptDetector = ({
         clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
-      handledSuccessRef.current = false;
+      relaunch.reset();
       return;
     }
     if (!wasEnabled) {
       onTerminalData();
     }
-  }, [enabled, onTerminalData]);
+  }, [enabled, onTerminalData, relaunch]);
 
   useEffect(() => () => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    if (relaunchTimerRef.current) clearTimeout(relaunchTimerRef.current);
-  }, []);
+    relaunch.reset();
+  }, [relaunch]);
 
   const onRespond = useCallback((answer: TCodexUpdateAnswer) => {
     if (answer === 'update') {
