@@ -40,7 +40,8 @@ export const INBOX_FIRST_TICK_MAX_WAIT_MS = 10_000;
  * cannot be persisted, and the owner registers it again when its runtime starts.
  */
 export type TInboxPreflight = (item: IInboxItem) => Promise<
-  | { ok: true; settle?: () => void | Promise<void> }
+  /** `line`: the line its owner rendered again at paste time (a count read now, R2c), typed in place of the item's own. */
+  | { ok: true; settle?: () => void | Promise<void>; line?: string }
   | { ok: false; reason: string; /** Cannot tell yet: refused and retried on the backoff, never rejected (ADR-0049 §6). */ retry?: boolean }
 >;
 
@@ -415,6 +416,7 @@ export class InboxDispatcher {
     if (!(await this.deps.hasSession(found.sessionName))) return { outcome: 'refused', reason: 'session-not-running' };
 
     let settle: (() => void | Promise<void>) | undefined;
+    let rendered: string | undefined;
     let result: TAttempt;
     try {
       result = await this.deps.withDispatchLock<TAttempt>(item.targetWorkspaceId, found, async (checkPolicy) => {
@@ -468,8 +470,9 @@ export class InboxDispatcher {
           }
           if (!verdict.ok) return { outcome: verdict.retry ? 'refused' : 'rejected', reason: `preflight:${verdict.reason}` };
           settle = verdict.settle;
+          rendered = verdict.line;
         }
-        const line = covers.length ? renderNoteBacklogLine(countNotes([item, ...covers])) : item.line;
+        const line = covers.length ? renderNoteBacklogLine(countNotes([item, ...covers])) : rendered ?? item.line;
         try {
           await this.deps.deliver(current.sessionName, line);
         } catch (err) {
@@ -480,7 +483,8 @@ export class InboxDispatcher {
         // No caller reads `submitted` here, so a stranded paste is held, never retried blind.
         const pending = await this.deps.isPending(current.sessionName, line).catch(() => false);
         if (pending) return { outcome: 'held', reason: 'stranded-in-composer' };
-        return covers.length ? { outcome: 'delivered', line, covers: covers.map((c) => c.id) } : { outcome: 'delivered' };
+        if (covers.length) return { outcome: 'delivered', line, covers: covers.map((c) => c.id) };
+        return line === item.line ? { outcome: 'delivered' } : { outcome: 'delivered', line };
       });
     } catch (err) {
       result = { outcome: 'refused', reason: `dispatch-error:${err instanceof Error ? err.message : String(err)}` };

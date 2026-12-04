@@ -2656,10 +2656,12 @@ GET /api/cli/mission-control?workspaceId=WS
   (not received 120 s after the answer) and "no-receiver"; "overdue" is received over 24 h ago, not
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
-  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], every orphaned
-  answer in the store by workspace, workspace ids in code-unit order: the fold line "<orphanedTotal> answers in <its
-  length> deleted workspaces" reads these, not the served rows). acknowledgedUnresolvedTotal keeps its ADR-0051
-  meaning and counts pinned answers too.
+  done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], the orphaned
+  answers by workspace, workspace ids in code-unit order). Each route counts only the answers it reads: this CLI route
+  reads the one workspace named, which must be live (404 otherwise), so it counts that workspace's orphaned answers
+  only; the owner's GET /api/mission-control reads every workspace, so its totals count every orphaned answer in the
+  store, and its fold line "<orphanedTotal> answers in <its length> deleted workspaces" reads these, not the served
+  rows. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
@@ -2718,6 +2720,12 @@ POST /api/cli/mission-control/close-deleted {"workspaceId","record","itemIds"?} 
        workspace's items only from a G3 delete record that carries "closeMissionWork": true (a confirmed delete whose
        own close failed). A record without it (an implicit delete, a record from before R2b, a close-deleted record)
        leaves the items to the orphaned line and close-deleted.
+    Both owner-chat lines read their count again when they are typed (R2c), so a line that waited for a busy or unheld
+       holder does not report work that a close before the paste ended: the orphaned line counts the workspace's open
+       orphaned owner answers, the workspace-deleted line what the delete closed. At 0 the line is not typed (inbox outcome
+       "preflight:mission-count-zero") and its step reads "dropped:count-zero"; otherwise the line names the counts of
+       that moment. A workspace listing that cannot be read leaves the line queued for the next attempt; after 30
+       refusals or 24 h the inbox holds the line and does not try it again.
     baseline, to the Scrum Master, at the first start (no "f:baseline" step yet, whatever other steps exist): every
        step already due, and the alarm of each owner answer 5 min or more old, is written "baseline" and not acted; the
        line gives the counts and is skipped when both are 0.

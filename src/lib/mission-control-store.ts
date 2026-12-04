@@ -2053,6 +2053,14 @@ export class MissionControlStore {
   retakeReceiptStep = (key: string, waitingOutcome: string, at: number): boolean =>
     this.database.prepare(`UPDATE mission_receipt_steps SET outcome='pending', at=? WHERE key=? AND outcome=?`).run(at, key, waitingOutcome).changes === 1;
 
+  /**
+   * Record what became of a step's queued line at paste time (R2c: `dropped:count-zero`): only from one of `from` (the
+   * line's own `queued:<inbox id>`, or `uncertain` after a restart), so a step is rewritten once and never re-acted.
+   */
+  replaceReceiptStepOutcome = (key: string, from: readonly string[], outcome: string, reason: string | null = null): boolean =>
+    from.length > 0 && this.database.prepare(`UPDATE mission_receipt_steps SET outcome=?, reason=? WHERE key=? AND outcome IN (${from.map(() => '?').join(',')})`)
+      .run(outcome, reason, key, ...from).changes === 1;
+
   /** The workspaces whose step `w:<ws>:<step>` waits with `outcome` (R2b r1 #1: a delete line waits for owner-chat). */
   waitingWorkspaceSteps = (step: string, outcome: string): string[] =>
     (this.database.prepare(`SELECT workspace_id FROM mission_receipt_steps WHERE answer_id IS NULL AND step = ? AND outcome = ?
