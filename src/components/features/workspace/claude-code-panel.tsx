@@ -95,6 +95,7 @@ const ClaudeCodePanel = ({
     wsStatus,
     isLoading: isTimelineLoading,
     error: timelineError,
+    readFailure: timelineReadFailure,
     loadMore: loadMoreTimeline,
     hasMore: timelineHasMore,
     retrySession,
@@ -319,6 +320,7 @@ const ClaudeCodePanel = ({
           wsStatus={wsStatus}
           isLoading={isTimelineLoading}
           error={timelineError}
+          readFailure={timelineReadFailure}
           onRetry={retrySession}
           onLoadMore={loadMoreTimeline}
           hasMore={timelineHasMore}
