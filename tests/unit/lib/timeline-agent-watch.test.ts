@@ -10,7 +10,7 @@ import type { IAgentWatchHandlers, IAgentWatchRequest } from '@/lib/agent-side/t
 // watch retries up to 3 times, only while the transcript is still watched), and the wait for a transcript that is not
 // written yet (the project folder, then the file; a file made while a watch arms is found when it is armed).
 
-const fx = vi.hoisted(() => ({ home: '' }));
+const fx = vi.hoisted(() => ({ home: '', children: [] as number[] }));
 vi.mock('os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('os')>();
   return { ...actual, default: { ...actual, homedir: () => fx.home }, homedir: () => fx.home };
@@ -22,6 +22,13 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
   getPaneTitle: vi.fn(async () => null),
 }));
 vi.mock('@/lib/session-host', () => ({ sessionHostOf: async () => null }));
+// The pane's children (pane 4242): none unless a test names them; a named child runs claude.
+vi.mock('@/lib/process-utils', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/process-utils')>(),
+  getChildPids: vi.fn(async (pid: number) => (pid === 4242 ? fx.children : [])),
+  getProcessArgs: vi.fn(async (pid: number) => (fx.children.includes(pid) ? 'claude' : null)),
+  getProcessCwd: vi.fn(async () => null),
+}));
 vi.mock('@/lib/layout-store', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/layout-store')>(),
   updateTabAgentSessionId: vi.fn(async () => {}),
@@ -104,6 +111,7 @@ const subscribe = async () => {
 const fileWatches = (file: string) => armed.filter((a) => a.request.path === file);
 
 afterEach(() => {
+  fx.children = [];
   setAgentSide(null);
   vi.restoreAllMocks();
 });
@@ -271,6 +279,32 @@ describe('the tab session watcher at connect (r3 1)', () => {
     expect(ws.sent.filter((m) => m.type === 'timeline:session-changed')).toEqual([]);
     expect(vi.mocked(layout.updateTabAgentSessionId).mock.calls.filter((call) => call[2] === null)).toEqual([]);
     expect(vi.mocked(layout.updateTabAgentSummary).mock.calls.filter((call) => call[2] === null)).toEqual([]);
+    ws.close();
+  });
+});
+
+describe('a session that starts during connect (r4, probe B)', () => {
+  it('is reported once the tab watcher arms: the connect detect is its baseline', async () => {
+    useFakeSide();
+    n += 1;
+    const sessionId = sid();
+    const cwd = `/srv/started-${n}`;
+    const childPid = 5_000 + n;
+    // The session starts between the connect's detect and the watch: the child runs claude, its PID file and its
+    // transcript exist before the watch arms, and the connect's own detect still said not running.
+    const claudeDir = path.join(fx.home, '.claude');
+    await fs.mkdir(path.join(claudeDir, 'sessions'), { recursive: true });
+    const project = path.join(claudeDir, 'projects', `-srv-started-${n}`);
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(path.join(project, `${sessionId}.jsonl`), line('u1', 'first'));
+    await fs.writeFile(path.join(claudeDir, 'sessions', `${childPid}.json`), JSON.stringify({ pid: childPid, sessionId, cwd, startedAt: 1 }));
+    fx.children = [childPid];
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null });
+    const ws = await connect(`pt-ws-a-pane-b-tab-s${n}`);
+    await vi.waitFor(() => expect(ws.sent.some((m) => m.type === 'timeline:session-changed'
+      && m.reason === 'new-session-started' && m.newSessionId === sessionId)).toBe(true), { timeout: 3000 });
     ws.close();
   });
 });
