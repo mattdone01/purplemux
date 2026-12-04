@@ -266,8 +266,8 @@ export const watchSessionsDir = (
   let stopped = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let currentPid: number | null = null;
-  let currentSessionId: string | null = options?.hookSession?.sessionId ?? null;
-  let currentJsonlPath: string | null = options?.hookSession?.jsonlPath ?? null;
+  let currentSessionId: string | null = null;
+  let currentJsonlPath: string | null = null;
   // The caller shows a codex that runs: the last answer given, or at the start the caller's detect or an agent that the
   // client was told starts. A detection that settles that no codex runs is then the end, whatever came between: a hook
   // never takes the end away (later_watch_end_report).
