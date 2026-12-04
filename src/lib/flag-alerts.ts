@@ -689,14 +689,14 @@ const readHoldLists = async (
 export const readChainHoldsFile = async (file: string): Promise<string | null> => {
   const { agentFileSource } = await import('@/lib/path-validation');
   const { isAbsentRead } = await import('@/lib/transcript-source');
-  const { isPathConfinementError } = await import('@/lib/confine');
+  const { confinementReason } = await import('@/lib/confine');
   const source = agentFileSource(file);
   let data: Buffer;
   try {
     ({ data } = await source.range(0, CHAIN_HOLDS_MAX_BYTES + 1));
   } catch (err) {
     if (isAbsentRead(source, err)) return null;
-    if (isPathConfinementError(err) && err.reason === 'not-a-file') throw new Error('not a regular file');
+    if (confinementReason(err) === 'not-a-file') throw new Error('not a regular file');
     throw err;
   }
   if (data.length > CHAIN_HOLDS_MAX_BYTES) throw new Error(`larger than ${CHAIN_HOLDS_MAX_BYTES} bytes`);

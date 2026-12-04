@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   confine,
   confineReal,
+  confinementReason,
   isPathConfinementError,
   isSafeSegment,
   openConfined,
@@ -135,5 +136,20 @@ describe('openConfined and readFileConfined', () => {
 
   it('passes a missing file through as ENOENT', async () => {
     await expect(readFileConfined(root, 'ws-a', 'missing.json')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe('confinementReason', () => {
+  it('reads the reason of a local refusal, and of one a runner sent (only its code and message)', () => {
+    expect(confinementReason(new PathConfinementError('not-a-file', '/r'))).toBe('not-a-file');
+    const sent = Object.assign(new Error('path refused: symlink-escape'), { code: 'path-outside-root' });
+    expect(confinementReason(sent)).toBe('symlink-escape');
+  });
+
+  it('is null for another error, and for a refusal that names no known reason', () => {
+    expect(confinementReason(Object.assign(new Error('EACCES'), { code: 'EACCES' }))).toBeNull();
+    expect(confinementReason(Object.assign(new Error('path refused: made-up'), { code: 'path-outside-root' }))).toBeNull();
+    expect(confinementReason(Object.assign(new Error('refused'), { code: 'path-outside-root' }))).toBeNull();
+    expect(confinementReason(null)).toBeNull();
   });
 });

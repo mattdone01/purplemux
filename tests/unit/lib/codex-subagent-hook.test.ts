@@ -6,6 +6,7 @@ import { agentSide } from '@/lib/agent-side';
 import { HOOK_MAX_TIME_SECONDS } from '@/lib/hook-scripts';
 import {
   isCodexSubagentHook,
+  isExecSessionMeta,
   isSubagentSessionMeta,
   resetSubagentTranscriptCache,
   ROLLOUT_READ_TIMEOUT_MS,
@@ -29,6 +30,10 @@ const childMeta = {
     base_instructions: PADDING,
   },
 };
+
+// later_codex_nested_exec: a `codex exec` run's session_meta, as measured 4 Dec 2026 on mdserver1 (codex-cli 0.160.1).
+const EXEC = '0190a1b2-c3d4-7e5f-8a6b-0000000000e1';
+const execMeta = { type: 'session_meta', payload: { id: EXEC, source: 'exec', thread_source: 'user', originator: 'codex_exec', base_instructions: PADDING } };
 
 describe('Codex subagent hooks', () => {
   let dir: string;
@@ -137,6 +142,37 @@ describe('Codex subagent hooks', () => {
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  describe('a codex exec that the agent runs (later_codex_nested_exec)', () => {
+    it('reads an exec run\'s session_meta: source exec, or originator codex_exec', () => {
+      expect(isExecSessionMeta(JSON.stringify(execMeta))).toBe(true);
+      expect(isExecSessionMeta(JSON.stringify({ type: 'session_meta', payload: { id: EXEC, originator: 'codex_exec' } }))).toBe(true);
+      expect(isExecSessionMeta(JSON.stringify({ type: 'session_meta', payload: { id: EXEC, source: 'exec' } }))).toBe(true);
+      expect(isExecSessionMeta(JSON.stringify(rootMeta))).toBe(false);
+      expect(isExecSessionMeta(JSON.stringify(childMeta))).toBe(false);
+      expect(isExecSessionMeta(JSON.stringify({ type: 'event_msg', payload: { source: 'exec' } }))).toBe(false);
+      expect(isExecSessionMeta('not json')).toBe(false);
+    });
+
+    it.each(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'PermissionRequest'])(
+      'its %s under a tab bound to another session is dropped like a subagent\'s', async (event) => {
+        expect(await isCodexSubagentHook({ hook_event_name: event, session_id: EXEC, transcript_path: transcript(EXEC, execMeta) }, ROOT)).toBe(true);
+      });
+
+    it('a tab with no bound session keeps today\'s rule: an exec run that is the root itself binds', async () => {
+      expect(await isCodexSubagentHook({ hook_event_name: 'SessionStart', session_id: EXEC, transcript_path: transcript(EXEC, execMeta) }, null)).toBe(false);
+    });
+
+    it('the tab\'s own bound exec session, and a resume of one, are never dropped', async () => {
+      const file = transcript(EXEC, execMeta);
+      expect(await isCodexSubagentHook({ hook_event_name: 'Stop', session_id: EXEC, transcript_path: file }, EXEC)).toBe(false);
+      expect(await isCodexSubagentHook({ hook_event_name: 'SessionStart', source: 'resume', session_id: EXEC, transcript_path: file }, ROOT)).toBe(false);
+    });
+
+    it('a root session\'s hook under a tab bound to another session is still not dropped (a new root binds)', async () => {
+      expect(await isCodexSubagentHook({ hook_event_name: 'SessionStart', session_id: ROOT, transcript_path: transcript(ROOT, rootMeta) }, CHILD)).toBe(false);
+    });
   });
 
   it('a hook without a transcript is the root', async () => {

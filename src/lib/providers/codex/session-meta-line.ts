@@ -47,22 +47,36 @@ export const readRolloutFirstLine = async (jsonlPath: string, root?: string): Pr
   }
 };
 
+/** A rollout's first line as one record, or null when it is no session_meta. */
+const sessionMetaPayload = (line: string): Record<string, unknown> | null => {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!record || typeof record !== 'object') return null;
+  const { type, payload } = record as { type?: unknown; payload?: unknown };
+  return type === 'session_meta' && payload && typeof payload === 'object' ? payload as Record<string, unknown> : null;
+};
+
+/**
+ * True when a rollout's first line marks a `codex exec` run (later_codex_nested_exec): `source: "exec"` or `originator:
+ * "codex_exec"`. Measured 4 Dec 2026 (codex-cli 0.160.1): an exec run says both, with `thread_source: "user"`.
+ */
+export const isExecSessionMeta = (line: string): boolean => {
+  const meta = sessionMetaPayload(line);
+  return !!meta && (meta.source === 'exec' || meta.originator === 'codex_exec');
+};
+
 /**
  * True when a rollout's first line marks a native subagent session (a `spawn_agent` thread):
  * `source.subagent` or `thread_source: "subagent"`. A root session says `source: "cli"` and
  * `thread_source: "user"`.
  */
 export const isSubagentSessionMeta = (line: string): boolean => {
-  let record: unknown;
-  try {
-    record = JSON.parse(line);
-  } catch {
-    return false;
-  }
-  if (!record || typeof record !== 'object') return false;
-  const { type, payload } = record as { type?: unknown; payload?: unknown };
-  if (type !== 'session_meta' || !payload || typeof payload !== 'object') return false;
-  const meta = payload as { source?: unknown; thread_source?: unknown };
+  const meta = sessionMetaPayload(line);
+  if (!meta) return false;
   if (meta.thread_source === 'subagent') return true;
   return !!meta.source && typeof meta.source === 'object' && 'subagent' in (meta.source as object);
 };
