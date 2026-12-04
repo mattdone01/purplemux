@@ -278,11 +278,15 @@ describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', ()
       // The pane list is unknown too for a while: no news of the processes.
       state.unknown = true;
       await manager.poll();
+      expect(about()).toHaveLength(1);
       state.unknown = false;
       tmux.readChildPids.mockImplementation(async () => [process.pid]);
       for (let i = 0; i < 2; i += 1) await manager.poll();
       expect(about()).toEqual([expect.stringContaining('could not be read'), expect.stringContaining('read again')]);
       expect(entry.processesUnreadSince).toBeUndefined();
+      state.unknown = true;
+      await manager.poll();
+      expect(about()).toHaveLength(2);
     });
 
     it('the stuck nudge goes on from the transcript, once; with the pane unread too it does not (#200 r1 (2))', async () => {

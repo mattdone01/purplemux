@@ -159,8 +159,9 @@ export const watchSessions = (
   let endUnreported = false;
   // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
-  // Polls and hooks in the order they came, and the latest one that answered: an earlier one that answers late never
-  // puts its session back (#197 r2 (4)).
+  // Polls and hooks in the order they came, and the latest one that named a session or settled that no grok runs: an
+  // earlier one that answers late never puts its session back (#197 r2 (4)). A running grok without a session settles
+  // nothing, so a hook that waits for its transcript still names it (r3 (1)).
   let asked = 0;
   let answered = 0;
   // A lookup of this watch runs: no other one starts, so a store that hangs holds one at a time (#197 r2 (1)).
@@ -170,7 +171,7 @@ export const watchSessions = (
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo, ask: number) => {
-    answered = ask;
+    if (info.sessionId || (info.status !== 'running' && info.status !== 'unknown')) answered = ask;
     if (info.pid) currentPid = info.pid;
     if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
@@ -279,8 +280,8 @@ export const watchSessions = (
       await look();
     } finally {
       looking = false;
+      void lookUpWaiting();
     }
-    void lookUpWaiting();
   };
 
   const pollTimer = setInterval(poll, PID_POLL_INTERVAL);
