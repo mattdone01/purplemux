@@ -57,18 +57,22 @@ describe('the source keeps the code of a failed read (failure)', () => {
     expect(source.refused).toBe(false);
   });
 
-  it('an error with no code is a failure named by a neutral code', async () => {
+  it('an error with no code is a failure named by failureCode\'s neutral code', async () => {
     const file = await put('a.jsonl', LINE);
     const source = transcriptSourceWith(file, { root: dir }, faulty({ 0: new Error('socket hang up') }));
     await expect(source.size()).rejects.toThrow('socket hang up');
-    expect(source.failure).toBe('EUNKNOWN');
+    expect(source.failure).toBe('unreadable');
   });
 
-  it('a file not written yet (ENOENT, no pin) is neither: the transcript is empty', async () => {
+  it('an absent file (isAbsentRead: ENOENT or ENOTDIR, no pin) is neither: the transcript is empty', async () => {
     const source = transcriptSourceWith(path.join(dir, 'none.jsonl'), { root: dir }, () => LOCAL_AGENT_FILES);
     await expect(source.size()).rejects.toMatchObject({ code: 'ENOENT' });
     expect(source.failure).toBeNull();
     expect(source.refused).toBe(false);
+    const file = await put('a.jsonl', LINE);
+    const underFile = transcriptSourceWith(path.join(file, 'b.jsonl'), { root: dir }, () => LOCAL_AGENT_FILES);
+    await expect(underFile.size()).rejects.toMatchObject({ code: 'ENOTDIR' });
+    expect([underFile.failure, underFile.refused]).toEqual([null, false]);
   });
 
   it('a refusal is a refusal, not a failure: another file, a pinned file gone, a path outside the rule', async () => {

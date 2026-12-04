@@ -25,7 +25,7 @@ describe('the label map of a read failure', () => {
     expect(['ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN', 'EACCES', 'EPERM'].map(readFailureReason)).toEqual([
       'runner', 'runner', 'timeout', 'timeout', 'access', 'access',
     ]);
-    for (const code of ['EIO', 'EUNKNOWN', '', 'toString', '__proto__', 'constructor', 42, null, undefined]) {
+    for (const code of ['EIO', 'unreadable', '', 'toString', '__proto__', 'constructor', 42, null, undefined]) {
       expect(readFailureReason(code)).toBe('unknown');
     }
   });

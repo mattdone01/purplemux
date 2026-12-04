@@ -146,7 +146,8 @@ describe('GET /api/timeline/history', () => {
     setAgentSide(null);
     const response = await call({ sessionKey: claudeKey, afterSeq: '-1', limit: '10' });
     expect(response.statusCode).toBe(503);
-    expect(response.body).toEqual({ error: 'transcript-unreadable' });
+    // later_timeline_empty_on_error: the timeline routes' one read-failure body, with the failed read's code.
+    expect(response.body).toEqual({ error: 'read-failed', code: 'ENOAGENTSIDE' });
   });
 
   it('pages a workspace Claude session forward with no gap and no overlap', async () => {

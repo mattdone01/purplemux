@@ -13,9 +13,6 @@ import { isPathConfinementError, PathConfinementError } from '@/lib/confine';
 /** The bytes the rewrite check compares: the bytes just before the offset an incremental reader stopped at. */
 export const REWRITE_CHECK_BYTES = 256;
 
-/** The failure of a read whose error carries no code. */
-export const READ_FAILURE_UNKNOWN = 'EUNKNOWN';
-
 /** What `next` read: the new bytes from the offset, or that the file was rewritten (re-read it from the start). */
 export type TTranscriptNext =
   | { rewritten: false; data: Buffer; end: number; size: number }
@@ -33,10 +30,10 @@ export interface ITranscriptSource {
    */
   readonly refused: boolean;
   /**
-   * The code of the last tail when it failed for another reason than a refusal or a file not written yet (ENOENT before
-   * a pin): an unknown read, never an empty transcript (later_timeline_empty_on_error). Null after a tail that read, a
+   * The code of the last tail when it failed for another reason than a refusal or an absent file (isAbsentRead: ENOENT
+   * or ENOTDIR before a pin): an unknown read, never an empty transcript (later_timeline_empty_on_error). Null after a tail that read, a
    * refusal or an absence. A reader that answers a failed read as empty still leaves this set, so its caller can serve
-   * an error with Retry. An error with no code is READ_FAILURE_UNKNOWN.
+   * an error with Retry. The code is failureCode's: the error's own, or `unreadable`.
    */
   readonly failure: string | null;
   /** Forgets the pin, the refusal, the failure and the rewrite mark: the next tail reads whatever file the path names now. */
@@ -85,7 +82,7 @@ export type TTranscriptRead<T> =
   | { kind: 'unreadable'; code: string };
 
 /** The code a failed read names: the error's own code, or `unreadable` when it names none. */
-const failureCode = (error: unknown): string => {
+export const failureCode = (error: unknown): string => {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && code !== '' ? code : 'unreadable';
 };
@@ -197,9 +194,8 @@ class TranscriptSource implements ITranscriptSource {
       const code = (error as NodeJS.ErrnoException).code;
       const refusal = code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && code === 'ENOENT');
       if (refusal) this.wasRefused = true;
-      // A file not written yet (no pin, ENOENT) is an empty transcript; any other failure is an unknown read.
-      const absent = this.currentPin === null && code === 'ENOENT';
-      this.lastFailure = refusal || absent ? null : typeof code === 'string' && code !== '' ? code : READ_FAILURE_UNKNOWN;
+      // An absent file (isAbsentRead) is an empty transcript; any other failure is an unknown read.
+      this.lastFailure = refusal || isAbsentRead(this, error) ? null : failureCode(error);
       throw error;
     }
     this.lastFailure = null;
