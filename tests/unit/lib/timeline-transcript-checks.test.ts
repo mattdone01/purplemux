@@ -715,6 +715,100 @@ describe('a codex or grok connect starts from the session that a hook named (lat
   });
 });
 
+describe('a read-failed at connect does not outlive the fault (later_timeline_read_failed_clear)', () => {
+  /** The session watch of the pane: its report callback and its requests to look again. */
+  const watch = { onChange: null as ((info: import('@/types/timeline').ISessionInfo) => void) | null, lookAgain: vi.fn() };
+  /** A codex or grok client whose connect finds the session running with no path; listings fail while `fault.down`. */
+  const fault = { down: true };
+  const connectIn = async (panelType: 'codex-cli' | 'grok-cli') => {
+    const provider = getProviderByPanelType(panelType)!;
+    vi.spyOn(provider, 'watchSessions').mockImplementation((_pid, onChange) => {
+      watch.onChange = onChange;
+      return { stop: () => {}, lookAgain: watch.lookAgain };
+    });
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('not-running');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
+      status: 'running', sessionId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}`,
+    });
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async (dir, ...rest) => {
+      if (fault.down) throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' });
+      return LOCAL_AGENT_FILES.list(dir, ...rest);
+    };
+    setAgentSide({ ...agentSide(), files });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
+    return ws;
+  };
+  const running = (jsonlPath: string | null) =>
+    ({ status: 'running' as const, sessionId, jsonlPath, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+  beforeEach(() => { fault.down = true; watch.onChange = null; watch.lookAgain = vi.fn(); });
+
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the connect whose lookup failed asks the watch to look again', async (panelType) => {
+    const ws = await connectIn(panelType);
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledWith(sessionId, 'ERUNNERDOWN');
+    ws.close();
+  });
+
+  it.each(['codex-cli', 'grok-cli'] as const)('%s: the lookup then reads and finds no transcript: the empty init replaces the read-failed', async (panelType) => {
+    const ws = await connectIn(panelType);
+    fault.down = false;
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    // Once cleared, a later report of the same kind sends nothing again.
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it('a second client that connects in the fault, while the watch exists, asks it to look again and is cleared with the first', async () => {
+    const first = await connectIn('codex-cli');
+    const second = await connectIn('codex-cli');
+    expect(errors(second)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(watch.lookAgain).toHaveBeenCalledTimes(2);
+    fault.down = false;
+    first.sent = [];
+    second.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(first)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    expect(inits(second)).toEqual([expect.objectContaining({ sessionId, entries: [] })]);
+    first.close();
+    second.close();
+  });
+
+  it('a client that shows no read-failed gets only the wait, as before', async () => {
+    fault.down = false;
+    const ws = await connectIn('codex-cli');
+    expect(errors(ws)).toEqual([]);
+    expect(watch.lookAgain).not.toHaveBeenCalled();
+    ws.sent = [];
+    watch.onChange!(running(null));
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    expect(ws.sent).toEqual([expect.objectContaining({ type: 'timeline:session-changed', reason: 'session-waiting' })]);
+    ws.close();
+  });
+
+  it('a report that is still unread keeps the read-failed, and the absent of another session clears nothing', async () => {
+    const ws = await connectIn('codex-cli');
+    ws.sent = [];
+    watch.onChange!({ ...running(null), unread: 'ERUNNERDOWN' });
+    await settle();
+    expect(inits(ws)).toEqual([]);
+    ws.sent = [];
+    watch.onChange!({ ...running(null), sessionId: '0f9e2c4a-dddd-4222-8333-0000000000dd' });
+    await settle();
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: '0f9e2c4a-dddd-4222-8333-0000000000dd' })]);
+    ws.close();
+  });
+});
+
 describe('a resume', () => {
   it('its transcript is found through the agent side and served', async () => {
     const ws = await connect('not-running');
