@@ -44,14 +44,16 @@ afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 describe('the runner unit (S8a-4)', () => {
   const entries = parseUnit(fs.readFileSync(UNIT, 'utf-8'));
 
-  it('holds exactly the keys and values the ruling names, each once', () => {
+  it('holds exactly the keys and values the rulings name, each once (RestartSec and the start limit: lead, 13:44Z)', () => {
     expect(entries).toEqual([
+      { section: 'Unit', key: 'StartLimitIntervalSec', value: '0' },
       {
         section: 'Service',
         key: 'ExecStart',
         value: `${NODE} ${RELEASE}node_modules/.bin/tsx --tsconfig ${RELEASE}tsconfig.json ${RELEASE}runner.ts`,
       },
       { section: 'Service', key: 'Restart', value: 'always' },
+      { section: 'Service', key: 'RestartSec', value: '2s' },
       { section: 'Service', key: 'RestartPreventExitStatus', value: '3' },
       { section: 'Service', key: 'KillMode', value: 'process' },
       { section: 'Service', key: 'UnsetEnvironment', value: 'TMUX_TMPDIR' },

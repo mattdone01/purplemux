@@ -9,10 +9,16 @@
 #
 # tests/unit/scripts/runner-unit.test.ts pins every key and value of this file: add no key without the design.
 
+[Unit]
+# No start limit: any crash must come back, however often. The refusal at start (exit 3) is out of the loop (below).
+StartLimitIntervalSec=0
+
 [Service]
 # A user unit starts in the user's home, where tsx finds no tsconfig and so no `@/` alias: the line names it.
 ExecStart=/opt/purplemux/node/bin/node /opt/purplemux/current/node_modules/.bin/tsx --tsconfig /opt/purplemux/current/tsconfig.json /opt/purplemux/current/runner.ts
 Restart=always
+# 2 s between a crash and the next start: with no start limit, a crash loop costs one start per 2 s, not a busy loop.
+RestartSec=2s
 # Exit 3 is the runner's refusal at start; a restart cannot change its cause.
 RestartPreventExitStatus=3
 # The tmux server that the runner starts stays in this unit's cgroup: a stop or a restart of the runner leaves it alive.
