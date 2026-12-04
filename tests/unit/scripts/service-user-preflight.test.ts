@@ -29,6 +29,7 @@ interface Entry {
   dev?: number;
   error?: string;
   elf?: Elf;
+  caps?: string;
 }
 interface Reply {
   rc?: number;
@@ -76,16 +77,36 @@ class FakeHost {
     return this;
   }
 
-  proc(pid: number, status: string, ns: { net?: string; user?: string } = {}): this {
+  proc(pid: number, status: string, ns: { net?: string; user?: string; mnt?: string; root?: string } = {}): this {
     this.file(`/proc/${pid}/status`, status, { mode: '0444' });
     this.link(`/proc/${pid}/ns/net`, ns.net ?? HOST_NET);
     this.link(`/proc/${pid}/ns/user`, ns.user ?? HOST_USER);
+    this.link(`/proc/${pid}/ns/mnt`, ns.mnt ?? HOST_MNT);
+    this.link(`/proc/${pid}/root`, ns.root ?? '/');
+    return this;
+  }
+
+  /** A descriptor of process [pid] on socket [inode] (fd number = the inode). */
+  hold(pid: number, inode: number): this {
+    return this.link(`/proc/${pid}/fd/${inode}`, `socket:[${inode}]`);
+  }
+
+  /** The host's unix socket table (PID 1's network namespace); each socket is held by PID 1 unless [holders] names
+   * other pids for its inode. */
+  unix(lines: string[], holders: Record<number, number[]> = {}, table = '/proc/1/net/unix'): this {
+    this.file(table, UNIX_HEADER + lines.join(''));
+    for (const line of lines) {
+      const inode = Number(line.trim().split(/\s+/)[6]);
+      if (Number.isInteger(inode)) for (const pid of holders[inode] ?? [1]) this.hold(pid, inode);
+    }
     return this;
   }
 }
 
 const HOST_NET = 'net:[4026531840]';
 const HOST_USER = 'user:[4026531837]';
+const HOST_MNT = 'mnt:[4026531841]';
+const TAILSCALED = 'Name:\ttailscaled\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\n';
 const ROOT_STATUS = 'Name:\tinit\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nCapEff:\t000001ffffffffff\n';
 
 /** A host where nothing is open: root owns every system path, the agent owns its home. */
@@ -93,7 +114,7 @@ function baseHost(): FakeHost {
   const h = new FakeHost();
   h.dir('/tmp', { mode: '1777' });
   h.dir('/home/mdone', { uid: AGENT, gid: AGENT, mode: '0750' });
-  for (const bin of ['getent', 'systemctl', 'ss', 'python3']) h.file(`/usr/bin/${bin}`, '', { mode: '0755' });
+  for (const bin of ['getent', 'systemctl', 'python3']) h.file(`/usr/bin/${bin}`, '', { mode: '0755' });
   h.file('/opt/preflight/preflight.py');
   h.self = ['/usr/bin/python3', '/opt/preflight/preflight.py'];
   h.cmd('getent passwd mdone', 'mdone:x:1000:1000::/home/mdone:/bin/bash\n');
@@ -104,16 +125,20 @@ function baseHost(): FakeHost {
   h.proc(2001, 'Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000 1500 1600\nCapEff:\t0000000000000000\n');
   h.file('/proc/self/mountinfo', '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n');
   h.file('/proc/sys/fs/protected_hardlinks', '1\n');
-  h.file('/proc/net/unix', UNIX_HEADER);
+  h.file('/proc/1/net/unix', UNIX_HEADER);
+  h.file('/proc/1/net/tcp', TCP_HEADER);
   h.file('/etc/hostname', 'host\n');
   h.file('/etc/shadow', '', { mode: '0640', gid: 42 });
   h.cmd('systemctl is-active docker.service', 'inactive\n', 3);
   h.cmd('systemctl is-enabled docker.socket', 'masked\n', 1);
-  h.cmd('ss -xlp', 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n');
+  h.cmd('systemctl is-active tailscaled.service', 'inactive\n', 3);
+  h.cmd('systemctl is-enabled tailscaled.service', 'not-found\n', 1);
   return h;
 }
 
 const UNIX_HEADER = 'Num       RefCount Protocol Flags    Type St Inode Path\n';
+const TCP_HEADER =
+  '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n';
 
 const KEY_BLOB = Buffer.from('a test key blob').toString('base64');
 const KEY_SHA = crypto.createHash('sha256').update(Buffer.from(KEY_BLOB, 'base64')).digest('base64').replace(/=+$/, '');
@@ -122,7 +147,7 @@ const HELPER_RULE = '    (root) NOPASSWD: /usr/local/sbin/purplemux-deploy\n';
 /** A host where every check holds: the base, plus what PF3, PF4 and PF6 to PF11 read. */
 function fullHost(): FakeHost {
   const h = baseHost();
-  for (const bin of ['tailscale', 'snap', 'id', 'node', 'git']) h.file(`/usr/bin/${bin}`, '', { mode: '0755' });
+  for (const bin of ['tailscale', 'id', 'node', 'git']) h.file(`/usr/bin/${bin}`, '', { mode: '0755' });
   h.file('/usr/bin/passwd', '', { mode: '4755' });
   h.file('/usr/bin/sudo', '', { mode: '4755' });
   h.file('/usr/bin/su', '', { mode: '4755' });
@@ -133,8 +158,9 @@ function fullHost(): FakeHost {
   h.file('/var/log/syslog', '', { mode: '0640', gid: 4 });
   h.cmd('tailscale debug prefs', JSON.stringify({ ControlURL: 'https://control', OperatorUser: '', RunSSH: false }, null, 2));
   h.cmd('systemctl is-enabled lxd-installer.socket', 'not-found\n', 1);
-  h.cmd('systemctl is-active snapd.service', 'active\n');
-  h.cmd('snap list lxd', 'error: no matching snaps installed\n', 1);
+  h.cmd('systemctl is-active tailscaled.service', 'active\n');
+  h.cmd('systemctl is-enabled tailscaled.service', 'enabled\n');
+  h.proc(500, TAILSCALED);
   h.cmd('passwd -S mdone', 'mdone L 12/04/2026 0 99999 7 -1\n');
   h.cmd('passwd -S root', 'root P 12/04/2026 0 99999 7 -1\n');
   h.cmd(
@@ -148,7 +174,7 @@ function fullHost(): FakeHost {
   h.file('/usr/share/polkit-1/actions/org.example.policy', POLICY('org.example.manage', 'auth_admin', 'auth_admin', 'auth_admin_keep'));
   h.file(
     '/usr/share/polkit-1/rules.d/50-default.rules',
-    '// root only\npolkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.YES; }\n});\n' +
+    '// root only\npolkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.AUTH_ADMIN_KEEP; }\n});\n' +
       'polkit.addAdminRule(function(action, subject) { return ["unix-group:sudo"]; });\n',
   );
   h.file('/var/lib/dpkg/info/passwd.list', '/.\n/usr/bin/passwd\n/bin/su\n');
@@ -156,13 +182,26 @@ function fullHost(): FakeHost {
   h.file('/var/lib/dpkg/diversions', '');
   h.dir('/root', { mode: '0700' });
   h.file('/root/.ssh/authorized_keys', `ssh-ed25519 ${KEY_BLOB} owner@device\n`, { mode: '0600' });
+  h.file('/etc/sudoers', 'Defaults secure_path="/usr/sbin:/usr/bin:/sbin:/bin"\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n', { mode: '0440' });
   h.file('/etc/sudoers.d/README', '# a comment\n#includedir /etc/sudoers.d\n', { mode: '0440' });
+  h.file('/etc/pam.d/common-auth', COMMON_AUTH);
+  h.file('/etc/pam.d/sudo', '#%PAM-1.0\nsession required pam_env.so readenv=1\n@include common-auth\n@include common-account\n');
+  h.file('/etc/pam.d/sudo-i', '#%PAM-1.0\n@include common-auth\n');
+  h.file('/etc/pam.d/polkit-1', '#%PAM-1.0\n@include common-auth\n');
+  h.cmd('getent passwd oadmin', 'oadmin:x:1001:1001::/home/oadmin:/bin/bash\n');
+  h.cmd('passwd -S oadmin', 'oadmin P 12/04/2026 0 99999 7 -1\n');
+  h.dir('/home/oadmin', { uid: 1001, gid: 1001, mode: '0750' });
+  h.file('/home/oadmin/.ssh/authorized_keys', `ssh-ed25519 ${KEY_BLOB} owner@laptop\n`, { uid: 1001, gid: 1001, mode: '0600' });
   h.file('/etc/sudoers.d/20-deploy', 'mdone ALL=(root) NOPASSWD: /usr/local/sbin/purplemux-deploy\n', { mode: '0440' });
   h.file('/boot/grub/grub.cfg', GRUB_CFG, { mode: '0600' });
   h.file('/etc/purplemux/previewer.paths', '# the review job\n/usr/bin/node\n/usr/bin/git\n');
   h.file('/etc/environment', 'PATH="/usr/local/bin:/usr/bin:/bin"\n');
   return h;
 }
+
+const COMMON_AUTH =
+  'auth\t[success=1 default=ignore]\tpam_unix.so nullok\nauth\trequisite\t\t\tpam_deny.so\nauth\trequired\t\t\tpam_permit.so\n' +
+  'auth\toptional\t\t\tpam_cap.so\n';
 
 function POLICY(id: string, any: string, inactive: string, active: string): string {
   return (
@@ -234,6 +273,21 @@ function run(h: FakeHost, ...args: string[]): Run {
   return runWith(FLAGS, h, ...args);
 }
 
+/** Runs the checker with [setup] (Python statements on the module `preflight`) applied first: the reviewed lists
+ * ship empty, and only a test fills one. Returns the finding lines of [check]. */
+function runPatched(h: FakeHost, setup: string[], check: string, ...args: string[]): string[] {
+  seq += 1;
+  const manifest = path.join(tmp, `host-${seq}.json`);
+  fs.writeFileSync(manifest, JSON.stringify({ paths: h.paths, commands: h.commands, self: h.self }));
+  const driver = path.join(tmp, `driver-${seq}.py`);
+  fs.writeFileSync(driver, ['import sys', 'sys.path.insert(0, sys.argv[1])', 'import preflight', ...setup, 'sys.exit(preflight.main(sys.argv[2:]))', ''].join('\n'));
+  const done = spawnSync('python3', [...FLAGS, driver, path.dirname(SCRIPT), '--fixture', manifest, '--agent-user', 'mdone', '--only', check, ...args], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' },
+  });
+  return done.stdout.split('\n').filter((l) => l.startsWith(`  ${check} `));
+}
+
 describe('frame', () => {
   it('prints the header, the identity line, one line per check and a RESULT line that names the fixture mode', () => {
     const r = run(baseHost(), '--only', 'PF2');
@@ -246,21 +300,20 @@ describe('frame', () => {
         'namespace holds a capability (CapEff, CapPrm or CapAmb); measured uid 1000; 1 live process(es); ' +
         'subordinate uids none; subordinate gids none; 0 process(es) with a capability',
     );
-    expect(r.line('PF2')).toMatch(/^PF2 PASS sockets: expected .*; measured 0 socket\(s\) that accept; 0 finding\(s\)$/);
+    expect(r.line('PF2')).toMatch(/^PF2 PASS sockets: expected .*; measured 1 network namespace\(s\); 0 unix socket\(s\) that accept; 0 TCP listener\(s\); 0 finding\(s\)$/);
     expect(r.result).toBe('RESULT PASS gate=only:PF2 refused=- reported=- mode=fixture');
     expect(r.code).toBe(0);
   });
 
-  it('refuses the default gate only for PF5, which is not built; every other check holds, and PF9 reports', () => {
-    const r = run(fullHost());
-    for (const check of ['PF1', 'PF2', 'PF3', 'PF4', 'PF6', 'PF7', 'PF8', 'PF10']) {
+  it('passes the default gate when every check holds, and PF9 reports', () => {
+    const r = run(fullHost(), '--admin-user', 'oadmin');
+    for (const check of ['PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF10']) {
       expect(r.line(check), r.out).toMatch(new RegExp(`^${check} PASS `));
     }
-    expect(r.line('PF5')).toMatch(/^PF5 REFUSE not built: expected .*; measured a partial scan, not a verdict \(review r1 findings 7 to 9 /);
     expect(r.line('PF9')).toMatch(/^PF9 REPORT /);
     expect(r.line('PF11')).toBe('');
-    expect(r.result).toBe('RESULT REFUSE gate=PF1-PF10 refused=PF5 reported=PF9 mode=fixture');
-    expect(r.code).toBe(1);
+    expect(r.result).toBe('RESULT PASS gate=PF1-PF10 refused=- reported=PF9 mode=fixture');
+    expect(r.code).toBe(0);
   });
 
   it('runs only PF11 for the pf11 gate', () => {
@@ -270,13 +323,27 @@ describe('frame', () => {
     expect(r.result).toBe('RESULT PASS gate=PF11 refused=- reported=- mode=fixture');
   });
 
+  it('stops the pf1-pf9 and pf1-pf10 gates with exit 2 without --admin-user; --only and the pf11 gate do not need it', () => {
+    for (const gate of [[], ['--gate', 'pf1-pf9']]) {
+      const r = run(fullHost(), ...gate);
+      expect(r.result).toMatch(/^RESULT REFUSE gate=PF1-PF\d+ reason="the pf1-pf\d+ gate needs --admin-user: PF7 reads its password and PF9 its keys"/);
+      expect(r.code).toBe(2);
+      expect(r.line('PF1')).toBe('');
+    }
+    expect(run(fullHost(), '--only', 'PF1').code).toBe(0);
+    expect(run(fullHost(), '--gate', 'pf11').code).toBe(0);
+  });
+
   it('refuses each check of the default gate that cannot measure', () => {
-    const r = run(baseHost());
-    expect(r.line('PF3')).toBe('PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured Tailscale is not installed');
+    const r = run(baseHost(), '--admin-user', 'oadmin');
+    expect(r.line('PF3')).toBe(
+      'PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured Tailscale is not there (no unit, ' +
+        'process, state file, socket or snap)',
+    );
     expect(r.line('PF7')).toBe(
       'PF7 REFUSE could not measure: expected every read answers; measured passwd is not at /usr/bin/passwd, /bin/passwd',
     );
-    expect(r.result).toBe('RESULT REFUSE gate=PF1-PF10 refused=PF4,PF5,PF7,PF9,PF10 reported=- mode=fixture');
+    expect(r.result).toBe('RESULT REFUSE gate=PF1-PF10 refused=PF4,PF7,PF8,PF9,PF10 reported=- mode=fixture');
   });
 
   it('documents the invocation with -I -S -B, and stops with exit 2 without -B', () => {
@@ -368,14 +435,14 @@ describe('frame', () => {
     h.file('/usr/lib/libc.so.6', '', { mode: '0755' });
     h.file('/usr/lib/sd/libshared.so', '', { mode: '0664', gid: 1500 });
     h.file('/usr/bin/ss', '', { mode: '0755', elf: { needed: ['libgone.so'] } });
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 9, path: '/run/root-only.sock' }));
+    h.unix([unixLine({ inode: 9, path: '/run/root-only.sock' })]);
     h.socket('/run/root-only.sock');
     const r = run(h, '--only', 'PF1,PF2');
     expect(r.line('PF1')).toBe(
       'PF1 REFUSE could not measure: expected every read answers; measured will not run /usr/bin/systemctl: ' +
         '/usr/lib/sd/libshared.so, which /usr/bin/systemctl loads: /usr/lib/sd/libshared.so (0664 0:1500) gives group write',
     );
-    // ss only names the processes in the report: PF2 still decides from /proc/net/unix.
+    // PF2 runs no command (not ss): it reads /proc only.
     expect(r.line('PF2')).toMatch(/^PF2 PASS/);
   });
 
@@ -441,7 +508,7 @@ describe('frame', () => {
 
   it('refuses a check that hits a defect, and never prints a traceback', () => {
     const h = baseHost();
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 9, path: '/run/odd.sock' }));
+    h.unix([unixLine({ inode: 9, path: '/run/odd.sock' })]);
     h.socket('/run/odd.sock', { mode: 'zz' });
     const r = run(h, '--only', 'PF2');
     expect(r.line('PF2')).toMatch(/^PF2 REFUSE could not measure: expected every read answers; measured internal error: ValueError: /);
@@ -452,11 +519,11 @@ describe('frame', () => {
   it('prints a control or bidi character in a path escaped', () => {
     const h = baseHost();
     const p = '/run/a\u202eb\u0007\\.sock';
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 9, path: p }));
+    h.unix([unixLine({ inode: 9, path: p })]);
     h.socket(p, { mode: '0666' });
     const r = run(h, '--only', 'PF2');
     expect(r.details('PF2')).toEqual([
-      '  PF2 /run/a\\u202eb\\x07\\\\.sock: the agent can connect: /run/a\\u202eb\\x07\\\\.sock (0666 0:0) gives the agent write',
+      '  PF2 /run/a\\u202eb\\x07\\\\.sock [init]: the agent can connect: /run/a\\u202eb\\x07\\\\.sock (0666 0:0) gives the agent write',
     ]);
     expect(r.out).not.toContain('\u202e');
     expect(r.out).not.toContain('\u0007');
@@ -468,7 +535,7 @@ describe('frame', () => {
       '/proc/self/mountinfo',
       '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n40 22 0:40 / /srv/auto rw,relatime shared:3 - autofs systemd-1 rw,fd=1\n',
     );
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 9, path: '/srv/auto/x.sock' }));
+    h.unix([unixLine({ inode: 9, path: '/srv/auto/x.sock' })]);
     h.socket('/srv/auto/x.sock', { mode: '0666' });
     expect(run(h, '--only', 'PF2').line('PF2')).toBe(
       'PF2 REFUSE could not measure: expected every read answers; measured /srv/auto is at or under the automount point ' +
@@ -497,22 +564,22 @@ describe('ID: the agent model', () => {
     h.file('/etc/subuid', 'svc:200000:65536\nmdone:100000:65536\n');
     h.file('/etc/subgid', '1000:300000:10\n');
     h.file('/etc/sub.conf', '', { uid: 100005 });
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 9, path: '/run/sub.sock' }));
+    h.unix([unixLine({ inode: 9, path: '/run/sub.sock' })]);
     h.socket('/run/sub.sock', { mode: '0660', gid: 300004 });
     const r = run(h, '--only', 'PF2,PF5');
     expect(r.out.split('\n')[0]).toContain('gids=50(staff:gshadow),990(prev:gshadow),1000(mdone:live+primary)');
     expect(r.line('ID')).toContain('subordinate uids 100000-165535; subordinate gids 300000-300009;');
-    expect(r.details('PF2')).toEqual(['  PF2 /run/sub.sock: the agent can connect: /run/sub.sock (0660 0:300004) gives the agent write']);
+    expect(r.details('PF2')).toEqual(['  PF2 /run/sub.sock [init]: the agent can connect: /run/sub.sock (0660 0:300004) gives the agent write']);
     expect(r.details('PF5')).toContain('  PF5 /etc/sub.conf (/etc): /etc/sub.conf (0644 100005:0) is owned by the agent');
   });
 });
 
-describe('PF5: paths that root acts on (a partial scan; not built)', () => {
+describe('PF5: paths that root acts on', () => {
   function pf5(h: FakeHost): Run {
     return run(h, '--only', 'PF5');
   }
 
-  it('lists nothing on a host with every source present and closed, and still refuses as not built', () => {
+  it('passes a host with every source present and closed', () => {
     const h = baseHost();
     h.file('/etc/systemd/system/app.service', '[Service]\nExecStart=/usr/bin/app --conf /etc/app.conf\n');
     h.file('/etc/cron.d/rotate', 'SHELL=/bin/sh\n0 3 * * * root /usr/sbin/rotate\n');
@@ -526,8 +593,10 @@ describe('PF5: paths that root acts on (a partial scan; not built)', () => {
     h.dir('/usr/local/lib');
     const r = pf5(h);
     expect(r.details('PF5')).toEqual([]);
-    expect(r.line('PF5')).toMatch(/^PF5 REFUSE not built: .*; measured a partial scan, not a verdict \(.*\): \d+ path\(s\) checked; 0 the agent controls/);
-    expect(r.code).toBe(1);
+    expect(r.line('PF5')).toMatch(
+      /^PF5 PASS root paths: .*; measured \d+ path\(s\) checked; 0 the agent controls; skipped as the agent's own or a dynamic user: 0 unit Exec line\(s\), 0 cron line\(s\)$/,
+    );
+    expect(r.code).toBe(0);
   });
 
   it('lists a file under /etc that the agent can write by its mode', () => {
@@ -576,24 +645,57 @@ describe('PF5: paths that root acts on (a partial scan; not built)', () => {
     ]);
   });
 
-  it('lists a root unit line that names an agent path, and skips it for a service that runs as another user', () => {
+  it('lists a unit line that names an agent path for any user but the agent; skips only the agent\'s and a dynamic user\'s Exec lines', () => {
+    const owned = (p: string, key: string, file = '/etc/systemd/system/sync.service'): string =>
+      `  PF5 ${p} (${key} in ${file}): /home/mdone (0750 1000:1000) is owned by the agent`;
     const asRoot = baseHost();
     asRoot.file('/etc/systemd/system/sync.service', '[Service]\nExecStart=/usr/bin/chown -R mdone /home/mdone/cache\n');
-    expect(pf5(asRoot).details('PF5')).toEqual([
-      '  PF5 /home/mdone/cache (ExecStart in /etc/systemd/system/sync.service): /home/mdone (0750 1000:1000) is owned by the agent',
-    ]);
+    expect(pf5(asRoot).details('PF5')).toEqual([owned('/home/mdone/cache', 'ExecStart')]);
 
-    const asUser = baseHost();
-    asUser.file('/etc/systemd/system/sync.service', '[Service]\nUser=svc\nExecStart=/usr/bin/tool /home/mdone/cache\n');
-    const r = pf5(asUser);
-    expect(r.details('PF5')).toEqual([]);
-    expect(r.line('PF5')).toContain('skipped as not root: 1 unit line(s), 0 cron line(s)');
+    // Another user, a uid-0 alias and a `%` specifier are not the agent: their lines count.
+    for (const user of ['svc', 'toor', '%i']) {
+      const h = baseHost();
+      h.cmd('getent passwd svc', 'svc:x:500:500::/:/usr/sbin/nologin\n');
+      h.cmd('getent passwd toor', 'toor:x:0:0::/root:/bin/sh\n');
+      h.file('/etc/systemd/system/sync.service', `[Service]\nUser=${user}\nExecStart=/usr/bin/tool /home/mdone/cache\n`);
+      expect(pf5(h).details('PF5'), user).toEqual([owned('/home/mdone/cache', 'ExecStart')]);
+    }
 
+    // The agent (by name or uid) or a dynamic user: its Exec lines are skipped; every other line still counts.
+    for (const user of ['User=mdone', 'User=1000', 'DynamicUser=yes']) {
+      const h = baseHost();
+      h.file(
+        '/etc/systemd/system/sync.service',
+        `[Service]\n${user}\nExecStart=/home/mdone/tool\nWorkingDirectory=/home/mdone/work\nEnvironment=PATH=/home/mdone/bin:/usr/bin\n`,
+      );
+      const r = pf5(h);
+      expect(r.details('PF5'), user).toEqual([
+        owned('/home/mdone/work', 'WorkingDirectory'),
+        owned('/home/mdone/bin:/usr/bin', 'Environment'),
+        owned('/home/mdone/bin', 'Environment'),
+      ]);
+      expect(r.line('PF5'), user).toContain('skipped as the agent\'s own or a dynamic user: 1 unit Exec line(s), 0 cron line(s)');
+    }
+
+    // A `+` or `!` prefix, and PermissionsStartOnly for every Exec line but ExecStart, run as root.
     const plus = baseHost();
-    plus.file('/etc/systemd/system/sync.service', '[Service]\nUser=svc\nExecStartPre=+/home/mdone/prep\n');
-    expect(pf5(plus).details('PF5')).toEqual([
-      '  PF5 /home/mdone/prep (ExecStartPre in /etc/systemd/system/sync.service): /home/mdone (0750 1000:1000) is owned by the agent',
-    ]);
+    plus.file(
+      '/etc/systemd/system/sync.service',
+      '[Service]\nUser=mdone\nExecStartPre=+/home/mdone/prep\nExecStartPost=!/home/mdone/post\nExecStart=/home/mdone/main\n',
+    );
+    expect(pf5(plus).details('PF5')).toEqual([owned('/home/mdone/prep', 'ExecStartPre'), owned('/home/mdone/post', 'ExecStartPost')]);
+    const startOnly = baseHost();
+    startOnly.file(
+      '/etc/systemd/system/sync.service',
+      '[Service]\nUser=mdone\nPermissionsStartOnly=yes\nExecStartPre=/home/mdone/prep\nExecStart=/home/mdone/main\n',
+    );
+    expect(pf5(startOnly).details('PF5')).toEqual([owned('/home/mdone/prep', 'ExecStartPre')]);
+
+    // A user that NSS does not know is not the agent.
+    const unknown = baseHost();
+    unknown.cmd('getent passwd ghost', '', 2);
+    unknown.file('/etc/systemd/system/sync.service', '[Service]\nUser=ghost\nExecStart=/home/mdone/main\n');
+    expect(pf5(unknown).details('PF5')).toEqual([owned('/home/mdone/main', 'ExecStart')]);
   });
 
   it('takes the user from the loaded unit file and its drop-ins: an empty User= resets to root', () => {
@@ -686,14 +788,71 @@ describe('PF5: paths that root acts on (a partial scan; not built)', () => {
     ]);
   });
 
-  it('lists a root cron line on an agent path, and skips a line for another user', () => {
+  it('lists a cron line on an agent path for any user but the agent, and every path on an environment line', () => {
     const h = baseHost();
-    h.file('/etc/cron.d/jobs', '*/5 * * * * root /home/mdone/run.sh\n@daily svc /home/mdone/svc.sh\n');
+    h.cmd('getent passwd svc', 'svc:x:500:500::/:/usr/sbin/nologin\n');
+    h.file(
+      '/etc/cron.d/jobs',
+      'SHELL=/home/mdone/sh\n*/5 * * * * root /home/mdone/run.sh\n@daily svc /home/mdone/svc.sh\n@hourly mdone /home/mdone/own.sh\n',
+    );
     const r = pf5(h);
     expect(r.details('PF5')).toEqual([
-      '  PF5 /home/mdone/run.sh (a root cron line in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
+      '  PF5 /home/mdone/sh (SHELL in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
+      '  PF5 /home/mdone/run.sh (a cron line of root in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
+      '  PF5 /home/mdone/svc.sh (a cron line of svc in /etc/cron.d/jobs): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
-    expect(r.line('PF5')).toContain('skipped as not root: 0 unit line(s), 1 cron line(s)');
+    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 0 unit Exec line(s), 1 cron line(s)');
+  });
+
+  it('checks each directory on root\'s command search path: the defaults and each file that sets one', () => {
+    const h = baseHost();
+    for (const d of ['/opt/cronbin', '/opt/envbin', '/opt/sudobin', '/opt/subin', '/opt/sdbin', '/opt/anabin', '/opt/crontabbin', '/opt/profbin']) {
+      h.dir(d, { mode: '0775', gid: 1500 });
+    }
+    h.dir('/usr/local/bin', { mode: '0775', gid: 1500 });
+    h.file('/etc/crontab', 'PATH=/usr/sbin:/opt/cronbin\n');
+    h.file('/etc/environment', 'PATH="/usr/bin:/opt/envbin"\n');
+    h.file('/etc/sudoers', 'Defaults secure_path="/usr/sbin:/opt/sudobin"\n', { mode: '0440' });
+    h.file('/etc/login.defs', 'ENV_SUPATH PATH=/opt/subin:/usr/bin\n');
+    h.file('/etc/systemd/system.conf.d/path.conf', '[Manager]\nDefaultEnvironment=PATH=/opt/sdbin:/usr/bin\n');
+    h.file('/etc/anacrontab', 'PATH=/opt/anabin\n1 5 daily run-parts /etc/cron.daily\n');
+    h.file('/var/spool/cron/crontabs/root', 'PATH=/opt/crontabbin\n0 1 * * * /usr/bin/true\n', { mode: '0600' });
+    h.file('/etc/profile.d/path.sh', 'export PATH="$PATH:/opt/profbin"\n');
+    const write = (d: string): string => `${d} (0775 0:1500) gives the agent write`;
+    expect(pf5(h).details('PF5')).toEqual([
+      `  PF5 /usr/local/bin (root's default command search path): ${write('/usr/local/bin')}`,
+      `  PF5 /opt/cronbin (PATH in /etc/crontab): ${write('/opt/cronbin')}`,
+      `  PF5 /opt/envbin (PATH in /etc/environment): ${write('/opt/envbin')}`,
+      `  PF5 /opt/subin (ENV_SUPATH in /etc/login.defs): ${write('/opt/subin')}`,
+      `  PF5 /opt/sudobin (Defaults in /etc/sudoers): ${write('/opt/sudobin')}`,
+      `  PF5 /opt/anabin (PATH in /etc/anacrontab): ${write('/opt/anabin')}`,
+      `  PF5 /opt/crontabbin (PATH in /var/spool/cron/crontabs/root): ${write('/opt/crontabbin')}`,
+      `  PF5 /opt/profbin (export in /etc/profile.d/path.sh): ${write('/opt/profbin')}`,
+      `  PF5 /opt/sdbin (DefaultEnvironment in /etc/systemd/system.conf.d/path.conf): ${write('/opt/sdbin')}`,
+    ]);
+
+    // An ld.so.preload object stops the run before the first command: the loader route is stricter than PF5.
+    h.file('/etc/ld.so.preload', '/opt/sdbin/libhook.so\n');
+    expect(pf5(h).result).toContain('will not run /usr/bin/getent: /opt/sdbin/libhook.so, which /etc/ld.so.preload names');
+  });
+
+  it('checks every absolute path in sshd_config, sysctl, modprobe, PAM, anacrontab and root\'s crontab', () => {
+    const h = baseHost();
+    h.file('/etc/ssh/sshd_config', 'Subsystem sftp /home/mdone/sftp\n# ForceCommand /home/mdone/commented\n');
+    h.file('/usr/lib/sysctl.d/50-core.conf', 'kernel.core_pattern = |/home/mdone/core %p\n');
+    h.file('/etc/modprobe.d/x.conf', 'install usb-storage /home/mdone/mod.sh\n');
+    h.file('/etc/pam.d/login', 'auth required /home/mdone/pam_x.so\n');
+    h.file('/etc/anacrontab', '7 10 weekly /home/mdone/weekly.sh\n');
+    h.file('/var/spool/cron/crontabs/root', '0 1 * * * /home/mdone/nightly.sh\n', { mode: '0600' });
+    const owned = (p: string, src: string): string => `  PF5 ${p} (${src}): /home/mdone (0750 1000:1000) is owned by the agent`;
+    expect(pf5(h).details('PF5')).toEqual([
+      owned('/home/mdone/sftp', 'Subsystem in /etc/ssh/sshd_config'),
+      owned('/home/mdone/weekly.sh', '7 in /etc/anacrontab'),
+      owned('/home/mdone/nightly.sh', '0 in /var/spool/cron/crontabs/root'),
+      owned('/home/mdone/pam_x.so', 'auth in /etc/pam.d/login'),
+      owned('/home/mdone/core', 'kernel.core_pattern in /usr/lib/sysctl.d/50-core.conf'),
+      owned('/home/mdone/mod.sh', 'install in /etc/modprobe.d/x.conf'),
+    ]);
   });
 
   it('lists a udev program on an agent path', () => {
@@ -708,7 +867,7 @@ describe('PF5: paths that root acts on (a partial scan; not built)', () => {
     const h = baseHost();
     h.file('/etc/pam.d/common-session', 'session optional pam_exec.so seteuid quiet /home/mdone/pam.sh\n');
     expect(pf5(h).details('PF5')).toEqual([
-      '  PF5 /home/mdone/pam.sh (pam_exec in /etc/pam.d/common-session): /home/mdone (0750 1000:1000) is owned by the agent',
+      '  PF5 /home/mdone/pam.sh (session in /etc/pam.d/common-session): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
   });
 
@@ -1090,26 +1249,47 @@ describe('PF1: the root Docker daemon, from its files only', () => {
   });
 });
 
-describe('PF2: unix sockets', () => {
+describe('PF2: sockets and TCP listeners, in each network namespace', () => {
   function pf2(h: FakeHost): Run {
     return run(h, '--only', 'PF2');
   }
 
-  function sockets(h: FakeHost, lines: string[], ss = ''): FakeHost {
-    h.file('/proc/net/unix', UNIX_HEADER + lines.join(''));
-    h.cmd('ss -xlp', `Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n${ss}`);
-    return h;
+  const AGENT_BASH = 2001;
+  const CONTAINER_NET = 'net:[4026532999]';
+  const CONTAINER_MNT = 'mnt:[4026532888]';
+  const ROOT_PROC = (name: string): string => `Name:\t${name}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\n`;
+  const AGENT_PROC = (name: string): string => `Name:\t${name}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n`;
+
+  function tcpLine(local: string, inode: number, st = '0A'): string {
+    return `   0: ${local} 00000000:0000 ${st} 00000000:00000000 00:00000000 00000000     0        0 ${inode} 1 0000000000000000 100 0 0 10 0\n`;
+  }
+
+  /** A rootful container: pid 4001 (root) in its own network and mount namespaces, on an overlay that the host
+   * mounts at /var/lib/docker/overlay2/abc/merged, with /shared bound from the host's /srv/shared. */
+  function container(h: FakeHost, lines: string[], holders: Record<number, number[]> = {}): FakeHost {
+    h.proc(4001, ROOT_PROC('worker'), { net: CONTAINER_NET, mnt: CONTAINER_MNT });
+    h.file('/proc/4001/mountinfo', '500 400 0:50 / / rw - overlay overlay rw\n501 500 8:1 /srv/shared /shared rw - ext4 /dev/sda1 rw\n502 500 0:77 / /data rw - tmpfs tmpfs rw\n');
+    h.file(
+      '/proc/self/mountinfo',
+      '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n60 22 0:50 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw\n',
+    );
+    h.file('/proc/4001/net/tcp', TCP_HEADER);
+    const held = Object.fromEntries(lines.map((l) => [Number(l.trim().split(/\s+/)[6]), [4001]]));
+    return h.unix(lines, { ...held, ...holders }, '/proc/4001/net/unix');
   }
 
   it('passes listed sockets, the reviewed notify socket, the agent\'s own socket and one the agent cannot connect to', () => {
-    const h = sockets(baseHost(), [
-      unixLine({ inode: 11, path: '/run/dbus/system_bus_socket' }),
-      unixLine({ inode: 12, path: '/run/user/1000/bus' }),
-      unixLine({ inode: 13, path: '/run/root-only.sock' }),
-      unixLine({ flags: '00000000', st: '03', inode: 14 }),
-      unixLine({ flags: '00000000', st: '03', inode: 15, path: '/run/client-bound.sock' }),
-      unixLine({ flags: '00000000', type: '0002', st: '01', inode: 16, path: '/run/systemd/notify' }),
-    ]);
+    const h = baseHost().unix(
+      [
+        unixLine({ inode: 11, path: '/run/dbus/system_bus_socket' }),
+        unixLine({ inode: 12, path: '/run/user/1000/bus' }),
+        unixLine({ inode: 13, path: '/run/root-only.sock' }),
+        unixLine({ flags: '00000000', st: '03', inode: 14 }),
+        unixLine({ flags: '00000000', st: '03', inode: 15, path: '/run/client-bound.sock' }),
+        unixLine({ flags: '00000000', type: '0002', st: '01', inode: 16, path: '/run/systemd/notify' }),
+      ],
+      { 12: [AGENT_BASH] },
+    );
     h.socket('/run/dbus/system_bus_socket', { mode: '0666' });
     h.socket('/run/user/1000/bus', { mode: '0666', uid: AGENT });
     h.socket('/run/root-only.sock', { mode: '0600' });
@@ -1117,31 +1297,35 @@ describe('PF2: unix sockets', () => {
     h.socket('/run/systemd/notify', { mode: '0777' });
     const r = pf2(h);
     expect(r.details('PF2')).toEqual([]);
-    expect(r.line('PF2')).toMatch(/^PF2 PASS sockets: .*; measured 4 socket\(s\) that accept; 0 finding\(s\)$/);
+    expect(r.line('PF2')).toMatch(
+      /^PF2 PASS sockets: .*; measured 1 network namespace\(s\); 4 unix socket\(s\) that accept; 0 TCP listener\(s\); 0 finding\(s\)$/,
+    );
   });
 
-  it('passes a socket in the agent\'s runtime directories only when the agent owns it, at its resolved path', () => {
-    const h = sockets(baseHost(), [
-      unixLine({ inode: 31, path: '/run/user/1000/root.sock' }),
-      unixLine({ inode: 32, path: '/tmp/tmux-1000/default' }),
-      unixLine({ inode: 33, path: '/tmp/tmux-1001/default' }),
-    ]);
+  it('passes a socket in the agent\'s runtime directories only when the agent owns it, at its resolved path, and only the agent holds it', () => {
+    const h = baseHost().unix(
+      [
+        unixLine({ inode: 31, path: '/run/user/1000/root.sock' }),
+        unixLine({ inode: 32, path: '/tmp/tmux-1000/default' }),
+        unixLine({ inode: 33, path: '/tmp/tmux-1001/default' }),
+        unixLine({ inode: 34, path: '/run/user/1000/shared.sock' }),
+      ],
+      { 31: [AGENT_BASH], 32: [AGENT_BASH], 34: [AGENT_BASH, 1] },
+    );
     h.socket('/run/user/1000/root.sock', { mode: '0666' });
     h.link('/tmp/tmux-1000', '/srv/elsewhere');
     h.socket('/srv/elsewhere/default', { mode: '0600', uid: AGENT });
     h.socket('/tmp/tmux-1001/default', { mode: '0600', uid: 1001 });
+    h.socket('/run/user/1000/shared.sock', { mode: '0600', uid: AGENT });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 /run/user/1000/root.sock: the agent can connect: /run/user/1000/root.sock (0666 0:0) gives the agent write',
-      '  PF2 /tmp/tmux-1000/default: the agent can connect: /srv/elsewhere/default (0600 1000:0) gives the agent write',
+      '  PF2 /run/user/1000/root.sock [bash]: the agent can connect: /run/user/1000/root.sock (0666 0:0) gives the agent write',
+      '  PF2 /tmp/tmux-1000/default [bash]: the agent can connect: /srv/elsewhere/default (0600 1000:0) gives the agent write',
+      '  PF2 /run/user/1000/shared.sock [init,bash]: the agent can connect: /run/user/1000/shared.sock (0600 1000:0) gives the agent write',
     ]);
   });
 
-  it('refuses a socket off the list that the agent can connect to, and names its process', () => {
-    const h = sockets(
-      baseHost(),
-      [unixLine({ inode: 21, path: '/run/app.sock' })],
-      'u_str LISTEN 0 4096 /run/app.sock 21 * 0 users:(("appd",pid=77,fd=3))\n',
-    );
+  it('refuses a socket off the list that the agent can connect to, and names the processes that hold it', () => {
+    const h = baseHost().proc(77, ROOT_PROC('appd')).unix([unixLine({ inode: 21, path: '/run/app.sock' })], { 21: [77] });
     h.socket('/run/app.sock', { mode: '0660', gid: 1600 });
     expect(pf2(h).details('PF2')).toEqual([
       '  PF2 /run/app.sock [appd]: the agent can connect: /run/app.sock (0660 0:1600) gives the agent write',
@@ -1149,79 +1333,216 @@ describe('PF2: unix sockets', () => {
   });
 
   it('refuses through an ACL entry for a gid the agent holds', () => {
-    const h = sockets(baseHost(), [unixLine({ type: '0005', inode: 22, path: '/run/seq.sock' })]);
+    const h = baseHost().unix([unixLine({ type: '0005', inode: 22, path: '/run/seq.sock' })]);
     h.socket('/run/seq.sock', { mode: '0660', acl: [['user_obj', 0, 6], ['group_obj', 0, 0], ['group', 1500, 6], ['mask', 0, 6], ['other', 0, 0]] });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 /run/seq.sock: the agent can connect: /run/seq.sock (0660 0:0 with an ACL) gives the agent write',
+      '  PF2 /run/seq.sock [init]: the agent can connect: /run/seq.sock (0660 0:0 with an ACL) gives the agent write',
     ]);
   });
 
   it('reads a socket path that holds a space, and refuses a relative path', () => {
-    const h = sockets(baseHost(), [unixLine({ inode: 27, path: '/run/my app/app.sock' }), unixLine({ inode: 28, path: 'rel.sock' })]);
+    const h = baseHost().unix([unixLine({ inode: 27, path: '/run/my app/app.sock' }), unixLine({ inode: 28, path: 'rel.sock' })]);
     h.dir('/run/my app');
     h.socket('/run/my app/app.sock', { mode: '0666' });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 /run/my app/app.sock: the agent can connect: /run/my app/app.sock (0666 0:0) gives the agent write',
-      '  PF2 rel.sock: a relative path, so it cannot be checked',
+      '  PF2 /run/my app/app.sock [init]: the agent can connect: /run/my app/app.sock (0666 0:0) gives the agent write',
+      '  PF2 rel.sock [init]: a relative path, so it cannot be checked',
     ]);
   });
 
-  it('refuses every abstract socket: there is no reviewed list for them', () => {
-    const h = sockets(baseHost(), [unixLine({ inode: 23, path: '@/tmp/.X11-unix/X0' })]);
+  it('refuses a filesystem socket that no process holds: the file it is bound to cannot be told', () => {
+    const h = baseHost().unix([unixLine({ inode: 29, path: '/run/orphan.sock' })], { 29: [] });
+    h.socket('/run/orphan.sock', { mode: '0600' });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 @/tmp/.X11-unix/X0: an abstract socket: any process in its network namespace can connect',
+      '  PF2 /run/orphan.sock: held by no process in /proc, so the file it is bound to cannot be told',
+    ]);
+  });
+
+  it('passes an abstract socket only when every holder runs only as the agent; there is no reviewed list for them', () => {
+    const h = baseHost()
+      .proc(2101, 'Name:\tsetuid\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n')
+      .unix(
+        [
+          unixLine({ inode: 23, path: '@/tmp/.X11-unix/X0' }),
+          unixLine({ inode: 24, path: '@agent-own' }),
+          unixLine({ inode: 25, path: '@nobody' }),
+          unixLine({ inode: 26, path: '@mixed' }),
+        ],
+        { 24: [AGENT_BASH], 25: [], 26: [AGENT_BASH, 2101] },
+      );
+    expect(pf2(h).details('PF2')).toEqual([
+      '  PF2 @/tmp/.X11-unix/X0: an abstract socket held by 1 init (uid 0): any process in its network namespace can connect',
+      '  PF2 @nobody: an abstract socket held by no process in /proc: any process in its network namespace can connect',
+      '  PF2 @mixed: an abstract socket held by 2101 setuid (uid 1000,0): any process in its network namespace can connect',
     ]);
     expect(fs.readFileSync(SCRIPT, 'utf8')).not.toContain('ABSTRACT_REVIEWED');
   });
 
   it('counts a named datagram socket in either state column as one that receives', () => {
-    const h = sockets(baseHost(), [
+    const h = baseHost().unix([
       unixLine({ flags: '00000000', type: '0002', st: '03', inode: 24, path: '/run/log.sock' }),
       unixLine({ flags: '00000000', type: '0002', st: '01', inode: 25, path: '/run/systemd/journal/syslog' }),
     ]);
     h.socket('/run/log.sock', { mode: '0666' });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 /run/log.sock: the agent can connect: /run/log.sock (0666 0:0) gives the agent write',
+      '  PF2 /run/log.sock [init]: the agent can connect: /run/log.sock (0666 0:0) gives the agent write',
     ]);
   });
 
   it('refuses an open socket behind a directory the agent cannot search: a bind mount or a hard link reaches it', () => {
-    const h = sockets(baseHost(), [unixLine({ inode: 26, path: '/run/private/app.sock' })]);
+    const h = baseHost().unix([unixLine({ inode: 26, path: '/run/private/app.sock' })]);
     h.dir('/run/private', { mode: '0700' });
     h.socket('/run/private/app.sock', { mode: '0666' });
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 /run/private/app.sock: the agent can connect: /run/private/app.sock (0666 0:0) gives the agent write ' +
+      '  PF2 /run/private/app.sock [init]: the agent can connect: /run/private/app.sock (0666 0:0) gives the agent write ' +
         '(behind /run/private, which the agent cannot search: a bind mount, a hard link or an open descriptor still reaches it)',
     ]);
   });
 
-  it('refuses while a process sits in a network namespace other than the host\'s', () => {
-    const h = baseHost();
-    h.proc(4001, 'Name:\tworker\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\n', { net: 'net:[4026532999]' });
+  it('reads the table of each other network namespace and maps each path through its holder\'s mounts to the host', () => {
+    const h = container(baseHost(), [
+      unixLine({ inode: 41, path: '/run/app.sock' }),
+      unixLine({ inode: 42, path: '/run/closed.sock' }),
+      unixLine({ inode: 43, path: '/shared/s.sock' }),
+      unixLine({ inode: 44, path: '/data/x.sock' }),
+      unixLine({ inode: 45, path: '@inside' }),
+    ]);
+    h.dir('/var/lib/docker', { mode: '0710' });
+    h.socket('/var/lib/docker/overlay2/abc/merged/run/app.sock', { mode: '0666' });
+    h.socket('/var/lib/docker/overlay2/abc/merged/run/closed.sock', { mode: '0600' });
+    h.socket('/srv/shared/s.sock', { mode: '0666' });
+    const r = pf2(h);
+    expect(r.details('PF2')).toEqual([
+      `  PF2 /run/app.sock in ${CONTAINER_NET} [worker]: at /var/lib/docker/overlay2/abc/merged/run/app.sock on the host: the agent ` +
+        'can connect: /var/lib/docker/overlay2/abc/merged/run/app.sock (0666 0:0) gives the agent write (behind /var/lib/docker, ' +
+        'which the agent cannot search: a bind mount, a hard link or an open descriptor still reaches it)',
+      `  PF2 /shared/s.sock in ${CONTAINER_NET} [worker]: at /srv/shared/s.sock on the host: the agent can connect: ` +
+        '/srv/shared/s.sock (0666 0:0) gives the agent write',
+      `  PF2 @inside in ${CONTAINER_NET}: an abstract socket held by 4001 worker (uid 0): any process in its network namespace can connect`,
+    ]);
+    // /data is a tmpfs that no host mount shows: only /proc/4001/root reaches it, which the agent cannot open.
+    expect(r.line('PF2')).toContain('measured 2 network namespace(s); 5 unix socket(s) that accept; 0 TCP listener(s); 3 finding(s)');
+  });
+
+  it('checks a socket in a mount namespace where an agent process runs by the holder rule', () => {
+    const h = container(baseHost(), [unixLine({ inode: 51, path: '/run/api.sock' }), unixLine({ inode: 52, path: '/run/own.sock' })], {
+      52: [4101],
+    });
+    h.proc(4101, AGENT_PROC('podman'), { net: CONTAINER_NET, mnt: CONTAINER_MNT });
     expect(pf2(h).details('PF2')).toEqual([
-      "  PF2 net:[4026532999] (pids 4001 worker): a network namespace other than the host's; its socket table is not read " +
-        'in this version (not built)',
+      `  PF2 /run/api.sock in ${CONTAINER_NET} [worker]: bound in the mount namespace of pid 4001, where an agent process runs, and held ` +
+        'by 4001 worker (uid 0)',
     ]);
   });
 
-  it('refuses when the socket table cannot be read or does not parse, with a RESULT line', () => {
+  it('maps a socket of a chrooted holder in the host\'s mount namespace through its mounts', () => {
+    const h = baseHost().proc(78, ROOT_PROC('jailed'), { root: '/srv/jail' }).unix([unixLine({ inode: 53, path: '/run/j.sock' })], { 53: [78] });
+    h.file('/proc/78/mountinfo', '30 22 8:1 /srv/jail / rw - ext4 /dev/sda1 rw\n');
+    h.socket('/srv/jail/run/j.sock', { mode: '0666' });
+    h.socket('/run/j.sock', { mode: '0600' });
+    expect(pf2(h).details('PF2')).toEqual([
+      '  PF2 /run/j.sock [jailed]: at /srv/jail/run/j.sock on the host: the agent can connect: /srv/jail/run/j.sock (0666 0:0) gives the agent write',
+    ]);
+  });
+
+  it('refuses a TCP listener on any address that a process other than the agent holds, with its program and sha256', () => {
     const h = baseHost();
-    delete h.paths['/proc/net/unix'];
+    h.proc(300, ROOT_PROC('sshd'));
+    h.link('/proc/300/exe', '/usr/sbin/sshd');
+    h.file('/usr/sbin/sshd', 'sshd binary', { mode: '0755' });
+    h.proc(301, ROOT_PROC('gone'));
+    h.link('/proc/301/exe', '/usr/local/bin/gone (deleted)');
+    h.hold(300, 61).hold(AGENT_BASH, 62).hold(301, 64);
+    h.file(
+      '/proc/1/net/tcp',
+      TCP_HEADER +
+        tcpLine('0100007F:0016', 61) +
+        tcpLine('00000000:1F90', 62) +
+        tcpLine('0100007F:0017', 63) +
+        tcpLine('0100007F:C350', 65, '01') +
+        tcpLine('00000000:0050', 64),
+    );
+    h.file('/proc/1/net/tcp6', TCP_HEADER + tcpLine('00000000000000000000000001000000:0035', 61));
+    const sha = crypto.createHash('sha256').update('sshd binary').digest('hex');
+    const r = pf2(h);
+    expect(r.details('PF2')).toEqual([
+      `  PF2 tcp 127.0.0.1:22: held by 300 sshd (uid 0; /usr/sbin/sshd; sha256 ${sha}): not a reviewed port and program`,
+      '  PF2 tcp 127.0.0.1:23: held by no process in /proc, so its program cannot be checked',
+      '  PF2 tcp 0.0.0.0:80: held by 301 gone (uid 0; /usr/local/bin/gone (deleted); sha256 not read): not a reviewed port and program',
+      `  PF2 tcp [0000:0000:0000:0000:0000:0000:0000:0001]:53: held by 300 sshd (uid 0; /usr/sbin/sshd; sha256 ${sha}): not a reviewed ` +
+        'port and program',
+    ]);
+    expect(r.line('PF2')).toContain('0 unix socket(s) that accept; 5 TCP listener(s); 4 finding(s)');
+  });
+
+  it('reads the TCP listeners of each other network namespace too: a host route reaches a container address', () => {
+    const h = container(baseHost(), []);
+    h.link('/proc/4001/exe', '/usr/bin/worker');
+    h.file('/usr/bin/worker', 'w', { mode: '0755' });
+    h.hold(4001, 71);
+    h.file('/proc/4001/net/tcp', TCP_HEADER + tcpLine('00000000:0050', 71));
+    const sha = crypto.createHash('sha256').update('w').digest('hex');
+    expect(pf2(h).details('PF2')).toEqual([
+      `  PF2 tcp 0.0.0.0:80 in ${CONTAINER_NET}: held by 4001 worker (uid 0; /usr/bin/worker; sha256 ${sha}): not a reviewed port and program`,
+    ]);
+  });
+
+  it('passes a TCP listener whose port and program are reviewed by path and sha256, and refuses another sha256', () => {
+    const h = baseHost();
+    h.proc(300, ROOT_PROC('sshd'));
+    h.link('/proc/300/exe', '/usr/sbin/sshd');
+    h.file('/usr/sbin/sshd', 'sshd binary', { mode: '0755' });
+    h.hold(300, 61);
+    h.file('/proc/1/net/tcp', TCP_HEADER + tcpLine('00000000:0016', 61) + tcpLine('00000000:0017', 61));
+    const sha = crypto.createHash('sha256').update('sshd binary').digest('hex');
+    const pinned = (digest: string): string =>
+      runPatched(h, [`preflight.TCP_REVIEWED[22] = (('/usr/sbin/sshd', '${digest}'),)`], 'PF2').join('\n');
+    expect(pinned(sha)).toBe(
+      `  PF2 tcp 0.0.0.0:23: held by 300 sshd (uid 0; /usr/sbin/sshd; sha256 ${sha}): not a reviewed port and program`,
+    );
+    expect(pinned('0'.repeat(64))).toContain('  PF2 tcp 0.0.0.0:22: held by 300 sshd');
+  });
+
+  it('refuses when a socket table cannot be read or does not parse, with a RESULT line', () => {
+    const h = baseHost();
+    delete h.paths['/proc/1/net/unix'];
     expect(pf2(h).line('PF2')).toBe(
-      'PF2 REFUSE could not measure: expected every read answers; measured /proc/net/unix is not there',
+      'PF2 REFUSE could not measure: expected every read answers; measured net:[4026531840]: no process in it gives a unix socket table',
     );
 
-    const odd = sockets(baseHost(), ['0000000000000000: 00000002 00000000 zz 0001 01 9 /run/x.sock\n']);
+    const noNet = baseHost();
+    delete noNet.paths['/proc/1/ns/net'];
+    expect(pf2(noNet).line('PF2')).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/1/ns/net is not there');
+
+    const lost = baseHost().proc(4003, ROOT_PROC('lost'), { net: 'net:[4026533000]' });
+    expect(pf2(lost).line('PF2')).toBe(
+      'PF2 REFUSE could not measure: expected every read answers; measured net:[4026533000]: no process in it gives a unix socket table',
+    );
+
+    const noTcp = baseHost();
+    delete noTcp.paths['/proc/1/net/tcp'];
+    expect(pf2(noTcp).line('PF2')).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/1/net/tcp is not there');
+
+    const unmapped = container(baseHost(), [unixLine({ inode: 41, path: '/run/app.sock' })]);
+    delete unmapped.paths['/proc/4001/mountinfo'];
+    expect(pf2(unmapped).line('PF2')).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/4001/mountinfo is not there');
+
+    const odd = baseHost().unix(['0000000000000000: 00000002 00000000 zz 0001 01 9 /run/x.sock\n']);
     const r = pf2(odd);
-    expect(r.line('PF2')).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/net/unix line 2 does not parse');
+    expect(r.line('PF2')).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/1/net/unix line 2 does not parse');
     expect(r.result).toBe('RESULT REFUSE gate=only:PF2 refused=PF2 reported=- mode=fixture');
     expect(r.out).not.toContain('Traceback');
 
     // A line with too few columns, and an inode that is not a number, do not parse either: neither is skipped.
     for (const bad of ['0000000000000000: 00000002 00000000 00010000\n', '0000000000000000: 00000002 00000000 00010000 0001 01 x9 /run/x.sock\n']) {
-      expect(pf2(sockets(baseHost(), [bad])).line('PF2')).toBe(
-        'PF2 REFUSE could not measure: expected every read answers; measured /proc/net/unix line 2 does not parse',
+      expect(pf2(baseHost().unix([bad])).line('PF2')).toBe(
+        'PF2 REFUSE could not measure: expected every read answers; measured /proc/1/net/unix line 2 does not parse',
       );
+    }
+    for (const bad of [tcpLine('0100007F:0016', 0).replace(' 0 1 0000', ' x 1 0000'), tcpLine('0100007:0016', 61), '   0: 0100007F:0016\n']) {
+      const t = baseHost();
+      t.file('/proc/1/net/tcp', TCP_HEADER + bad);
+      expect(pf2(t).line('PF2'), bad).toBe('PF2 REFUSE could not measure: expected every read answers; measured /proc/1/net/tcp line 2 does not parse');
     }
   });
 });
@@ -1295,7 +1616,7 @@ try:
 except pf.HostError as err:
     out['cap'] = str(err).replace(base, '<base>')
 auto = pf.RealHost()
-auto._automount = (f'{base}/d',)
+auto.memo['automount'] = (f'{base}/d',)
 try:
     auto.lstat(f'{base}/ld/f')
     out['auto'] = 'read'
@@ -1309,6 +1630,20 @@ try:
     out['bad_acl'] = 'parsed'
 except pf.HostError as err:
     out['bad_acl'] = str(err)
+out['sha'] = host.sha256(f'{base}/d/f')
+out['sha_link'] = host.sha256(f'{base}/l')
+out['sha_fifo'] = host.sha256(f'{base}/fifo')
+out['sha_absent'] = host.sha256(f'{base}/none')
+out['caps'] = [host.file_caps(f'{base}/{n}') for n in ('d/f', 'l', 'none')]
+out['readlink'] = [host.readlink(f'{base}/l'), host.readlink(f'{base}/d/f')]
+lines = pf.parse_mountinfo('36 35 98:0 /mnt1 /mnt/parent\\040x rw,noatime master:1 - ext3 /dev/root rw\n'
+                           '37 36 0:51 / /run/x rw shared:2 - tmpfs tmpfs rw')
+out['mountinfo'] = [[m.point, list(m.options), m.fstype, m.root, m.device] for m in lines]
+try:
+    pf.parse_mountinfo('36 35 98:0 /mnt1')
+    out['bad_mountinfo'] = 'parsed'
+except pf.HostError as err:
+    out['bad_mountinfo'] = str(err)
 print(json.dumps(out))
 `;
 
@@ -1347,10 +1682,22 @@ print(json.dumps(out))
     expect(out.auto).toBe('<base>/d is at or under the automount point <base>/d, which the checker never enters');
     expect(out.acl).toEqual([6, [[1000, 6]], 4, [], 4, 4]);
     expect(out.bad_acl).toBe('an ACL that is not version 2');
+    // sha256('text'); a link resolves to its file, a FIFO and an absent path give no digest.
+    const TEXT_SHA = '982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1';
+    expect([out.sha, out.sha_link, out.sha_fifo, out.sha_absent]).toEqual([TEXT_SHA, TEXT_SHA, null, null]);
+    expect(out.caps).toEqual([null, null, null]);
+    expect(out.readlink).toEqual(['d/f', null]);
+    expect(out.mountinfo).toEqual([
+      ['/mnt/parent x', ['rw', 'noatime'], 'ext3', '/mnt1', '98:0'],
+      ['/run/x', ['rw'], 'tmpfs', '/', '0:51'],
+    ]);
+    expect(out.bad_mountinfo).toBe('mountinfo line 1 does not parse');
   });
 });
 
 describe('PF3: Tailscale', () => {
+  const CLI_PATHS = '/usr/bin/tailscale, /usr/sbin/tailscale, /usr/local/bin/tailscale';
+
   it('passes with no operator and SSH off, and prints no other preference', () => {
     const h = fullHost();
     h.cmd(
@@ -1359,8 +1706,19 @@ describe('PF3: Tailscale', () => {
         JSON.stringify({ OperatorUser: '', RunSSH: false, Persist: { PrivateNodeKey: 'privkey:not-printed' } }),
     );
     const r = run(h, '--only', 'PF3');
-    expect(r.line('PF3')).toBe('PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured operator (none); SSH off');
+    expect(r.line('PF3')).toBe(
+      'PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured present (tailscaled.service ' +
+        'active; tailscaled.service enabled; tailscaled pid 500); operator (none); SSH off',
+    );
     expect(r.out).not.toContain('not-printed');
+  });
+
+  it('passes a host where no sign of Tailscale is, and runs no tailscale command', () => {
+    const r = run(baseHost(), '--only', 'PF3');
+    expect(r.line('PF3')).toBe(
+      'PF3 PASS tailscale: expected no Tailscale operator user, and Tailscale SSH off; measured Tailscale is not there (no unit, ' +
+        'process, state file, socket or snap)',
+    );
   });
 
   it('refuses an operator user and Tailscale SSH', () => {
@@ -1374,10 +1732,45 @@ describe('PF3: Tailscale', () => {
     expect(r.code).toBe(1);
   });
 
-  it('refuses when the daemon socket is there but the command is not, or the daemon does not answer', () => {
-    const noCli = baseHost();
-    noCli.socket('/run/tailscale/tailscaled.sock', { mode: '0666' });
-    expect(run(noCli, '--only', 'PF3').line('PF3')).toContain('measured /run/tailscale/tailscaled.sock is there, but the tailscale command is not');
+  it('refuses when any one sign says Tailscale is there and its command is at no known path', () => {
+    const signs: [string, (h: FakeHost) => void][] = [
+      ['tailscaled.service failed', (h) => h.cmd('systemctl is-active tailscaled.service', 'failed\n', 3)],
+      ['tailscaled.service disabled', (h) => h.cmd('systemctl is-enabled tailscaled.service', 'disabled\n', 1)],
+      ['tailscaled pid 600', (h) => h.proc(600, TAILSCALED)],
+      ['/var/lib/tailscale/tailscaled.state', (h) => h.file('/var/lib/tailscale/tailscaled.state', '', { mode: '0600' })],
+      ['/run/tailscale/tailscaled.sock', (h) => h.socket('/run/tailscale/tailscaled.sock', { mode: '0666' })],
+      ['/var/lib/snapd/snaps/tailscale_108.snap', (h) => h.file('/var/lib/snapd/snaps/tailscale_108.snap')],
+      ['/snap/tailscale', (h) => h.dir('/snap/tailscale')],
+      ['/etc/systemd/system/snap-tailscale_x-108.mount', (h) => h.file('/etc/systemd/system/snap-tailscale_x-108.mount')],
+    ];
+    for (const [sign, add] of signs) {
+      const h = baseHost();
+      add(h);
+      const r = run(h, '--only', 'PF3');
+      expect(r.line('PF3'), sign).toMatch(/^PF3 REFUSE tailscale: .*; measured present \((.*; )?/);
+      expect(r.line('PF3'), sign).toContain(`${sign}`);
+      expect(r.line('PF3'), sign).toMatch(/; no command$/);
+      expect(r.details('PF3'), sign).toEqual([
+        `  PF3 Tailscale is there, but its command is at no known path (${CLI_PATHS}): its settings cannot be read`,
+      ]);
+    }
+  });
+
+  it('refuses when Tailscale is there but tailscaled does not run, and asks the command nothing', () => {
+    const h = fullHost();
+    h.cmd('systemctl is-active tailscaled.service', 'inactive\n', 3);
+    delete h.paths['/proc/500/status'];
+    delete h.commands['tailscale debug prefs'];
+    const r = run(h, '--only', 'PF3');
+    expect(r.line('PF3')).toMatch(/; measured present \(tailscaled\.service enabled\); not running$/);
+    expect(r.details('PF3')).toEqual(['  PF3 Tailscale is there, but tailscaled does not run: its settings cannot be read']);
+  });
+
+  it('runs the command from /usr/local/bin, and refuses when the daemon does not answer', () => {
+    const local = fullHost();
+    delete local.paths['/usr/bin/tailscale'];
+    local.file('/usr/local/bin/tailscale', '', { mode: '0755' });
+    expect(run(local, '--only', 'PF3').line('PF3')).toMatch(/^PF3 PASS /);
 
     const down = fullHost();
     down.cmd('tailscale debug prefs', 'failed to connect to local tailscaled\n', 1);
@@ -1385,33 +1778,39 @@ describe('PF3: Tailscale', () => {
   });
 });
 
-describe('PF4: LXD', () => {
-  it('refuses the installer unit, the snap and each socket', () => {
+describe('PF4: LXD, from files only', () => {
+  it('refuses the installer unit, each snap file of lxd or an instance, and each data folder', () => {
     const h = fullHost();
     h.cmd('systemctl is-enabled lxd-installer.socket', 'enabled\n');
-    h.cmd('snap list lxd', 'Name  Version  Rev    Tracking     Publisher   Notes\nlxd   5.21.3   33110  5.21/stable  canonical  -\n');
-    h.socket('/var/snap/lxd/common/lxd/unix.socket', { mode: '0660' });
-    h.socket('/var/snap/lxd/common/lxd-user/unix.socket', { mode: '0666' });
+    h.file('/var/lib/snapd/snaps/lxd_33110.snap');
+    h.file('/var/lib/snapd/snaps/lxd_x_33110.snap');
+    h.dir('/snap/lxd');
+    h.file('/etc/systemd/system/snap-lxd-33110.mount');
+    h.dir('/var/snap/lxd/common/lxd');
+    h.dir('/var/snap/lxd_x');
+    h.dir('/var/lib/lxd');
     const r = run(h, '--only', 'PF4');
     expect(r.details('PF4')).toEqual([
       '  PF4 lxd-installer.socket is enabled',
-      '  PF4 the lxd snap is installed',
-      '  PF4 /var/snap/lxd/common/lxd/unix.socket is there',
-      '  PF4 /var/snap/lxd/common/lxd-user/unix.socket is there',
+      '  PF4 /var/lib/snapd/snaps/lxd_33110.snap is there: an lxd snap',
+      '  PF4 /var/lib/snapd/snaps/lxd_x_33110.snap is there: an lxd snap',
+      '  PF4 /snap/lxd is there: an lxd snap',
+      '  PF4 /etc/systemd/system/snap-lxd-33110.mount is there: an lxd snap',
+      '  PF4 /var/snap/lxd is there: LXD data',
+      '  PF4 /var/snap/lxd_x is there: LXD data',
+      '  PF4 /var/lib/lxd is there: LXD data',
     ]);
+    expect(r.line('PF4')).toContain('measured lxd-installer.socket enabled; 4 lxd snap file(s); 2 snap data folder(s)');
   });
 
-  it('reads a stopped snapd from its files and never asks it', () => {
+  it('passes with no LXD file, never asks snapd, and does not count another snap whose name starts with lxd', () => {
     const h = fullHost();
-    h.cmd('systemctl is-active snapd.service', 'inactive\n', 3);
-    delete h.commands['snap list lxd'];
-    h.file('/var/lib/snapd/snaps/lxd_33110.snap', '');
+    h.file('/var/lib/snapd/snaps/lxd-ui_5.snap');
+    h.dir('/snap/lxdx');
+    h.dir('/var/snap/lxd-ui');
     const r = run(h, '--only', 'PF4');
-    expect(r.line('PF4')).toContain('measured lxd-installer.socket not-found; lxd snap installed (snapd inactive; files read)');
-    expect(r.details('PF4')).toEqual(['  PF4 the lxd snap is installed']);
-
-    delete h.paths['/var/lib/snapd/snaps/lxd_33110.snap'];
-    expect(run(h, '--only', 'PF4').line('PF4')).toMatch(/^PF4 PASS lxd: .*lxd snap absent \(snapd inactive; files read\)$/);
+    expect(r.line('PF4')).toMatch(/^PF4 PASS lxd: .*; measured lxd-installer.socket not-found; 0 lxd snap file\(s\); 0 snap data folder\(s\)$/);
+    expect(fs.readFileSync(SCRIPT, 'utf8')).not.toMatch(/'snap', 'list'|snapd\.service/);
   });
 
   it('reads the older systemctl answer for a missing unit as absent', () => {
@@ -1421,12 +1820,18 @@ describe('PF4: LXD', () => {
   });
 });
 
-describe('PF6: what each live gid opens', () => {
-  it('passes a gid that reads logs only, and lists each gid with what it opens', () => {
+describe('PF6: what each gid of the agent opens', () => {
+  it('passes a gid that reads logs only, and lists each gid, with its sources, and what it opens', () => {
     const r = run(fullHost(), '--only', 'PF6');
-    expect(r.line('PF6')).toMatch(/^PF6 PASS live gids: .*; measured 4 live gid\(s\); \d+ object\(s\) the agent reaches; 0 beyond a log read$/);
-    expect(r.notes('PF6')).toContain('  PF6 (info) gid 4 (adm): 1 log read(s); 0 other');
-    expect(r.notes('PF6')).toContain('  PF6 (info) gid 1600 (?): 0 log read(s); 0 other');
+    expect(r.line('PF6')).toMatch(
+      /^PF6 PASS gids: .*; measured 4 gid\(s\); \d+ object\(s\) the agent reaches; 0 beyond a log read; mounts not walked: none$/,
+    );
+    expect(r.notes('PF6')).toEqual([
+      '  PF6 (info) gid 4 (adm; live): 1 log read(s); 0 other',
+      '  PF6 (info) gid 1000 (mdone; live+primary): 0 log read(s); 0 other',
+      '  PF6 (info) gid 1500 (ops; live+member): 0 log read(s); 0 other',
+      '  PF6 (info) gid 1600 (?; live): 0 log read(s); 0 other',
+    ]);
     expect(r.details('PF6')).toEqual([]);
   });
 
@@ -1437,30 +1842,77 @@ describe('PF6: what each live gid opens', () => {
     h.file('/run/app/state', '', { mode: '0644' });
     h.file('/var/log/app.log', '', { mode: '0660', gid: 4 });
     h.file('/etc/shared.conf', '', { mode: '0666' });
-    h.file('/proc/net/unix', UNIX_HEADER + unixLine({ inode: 31, path: '/srv/sock/app.sock' }));
     h.socket('/srv/sock/app.sock', { mode: '0660', gid: 1500 });
     const r = run(h, '--only', 'PF6');
     expect(r.notes('PF6')).toEqual([
-      '  PF6 (info) gid 4 (adm): 1 log read(s); 1 other',
-      '  PF6 (info) gid 1000 (mdone): 0 log read(s); 0 other',
-      '  PF6 (info) gid 1500 (ops): 0 log read(s); 1 other',
-      '  PF6 (info) gid 1600 (?): 0 log read(s); 3 other',
+      '  PF6 (info) gid 4 (adm; live): 1 log read(s); 1 other',
+      '  PF6 (info) gid 1000 (mdone; live+primary): 0 log read(s); 0 other',
+      '  PF6 (info) gid 1500 (ops; live+member): 0 log read(s); 1 other',
+      '  PF6 (info) gid 1600 (?; live): 0 log read(s); 3 other',
     ]);
     expect(r.details('PF6')).toEqual([
-      '  PF6 gid 4 (adm): /var/log/app.log (file, 0660 0:4): read+write',
-      '  PF6 gid 1500 (ops): /srv/sock/app.sock (socket, 0660 0:1500): read+write',
-      '  PF6 gid 1600 (?): /dev/kvm (char, 0660 0:1600): read+write',
-      '  PF6 gid 1600 (?): /run/app (dir, 0750 0:1600): read',
-      '  PF6 gid 1600 (?): /run/app/state (file, 0644 0:0): read',
+      '  PF6 gid 4 (adm; live): /var/log/app.log (file, 0660 0:4): read+write',
+      '  PF6 gid 1500 (ops; live+member): /srv/sock/app.sock (socket, 0660 0:1500): read+write',
+      '  PF6 gid 1600 (?; live): /run/app (dir, 0750 0:1600): read',
+      '  PF6 gid 1600 (?; live): /run/app/state (file, 0644 0:0): read',
+      '  PF6 gid 1600 (?; live): /dev/kvm (char, 0660 0:1600): read+write',
     ]);
     expect(r.out).not.toContain('/etc/shared.conf');
+  });
+
+  it('checks every gid, not only the live ones: a primary, a member and a gshadow gid each count', () => {
+    const h = fullHost();
+    h.file('/etc/gshadow', 'staff:$6$salt$hash::\n', { mode: '0640', gid: 42 });
+    h.file('/srv/team.conf', '', { mode: '0660', gid: 1000 });
+    h.file('/srv/staff.conf', '', { mode: '0620', gid: 50 });
+    const r = run(h, '--only', 'PF6');
+    expect(r.details('PF6')).toEqual([
+      '  PF6 gid 50 (staff; gshadow): /srv/staff.conf (file, 0620 0:50): write',
+      '  PF6 gid 1000 (mdone; live+primary): /srv/team.conf (file, 0660 0:1000): read+write',
+    ]);
+  });
+
+  it('counts a write behind a directory the agent cannot search, a read only where the agent reaches, and a read through a directory a gid opens', () => {
+    const h = fullHost();
+    h.dir('/srv/locked', { mode: '0700' });
+    h.file('/srv/locked/w', '', { mode: '0660', gid: 1600 });
+    h.file('/srv/locked/r', '', { mode: '0640', gid: 1600 });
+    h.dir('/srv/g', { mode: '0710', gid: 1500 });
+    h.file('/srv/g/pub', '', { mode: '0644' });
+    h.dir('/home/mdone/own', { uid: AGENT, mode: '0770', gid: 1600 });
+    expect(run(h, '--only', 'PF6').details('PF6')).toEqual([
+      '  PF6 gid 1500 (ops; live+member): /srv/g/pub (file, 0644 0:0): read',
+      '  PF6 gid 1600 (?; live): /srv/locked/w (file, 0660 0:1600): write',
+    ]);
+  });
+
+  it('walks / and each local mount from its own base, and counts each other mount by type', () => {
+    const h = fullHost();
+    h.file(
+      '/proc/self/mountinfo',
+      '22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:30 / /srv/tmp rw - tmpfs tmpfs rw\n' +
+        '31 22 0:31 / /srv/ov rw - overlay overlay rw\n32 22 0:32 / /srv/pr rw - proc proc rw\n',
+    );
+    h.file('/srv/tmp/open', '', { mode: '0660', gid: 1600 });
+    h.file('/srv/ov/open', '', { mode: '0660', gid: 1600 });
+    h.file('/srv/pr/open', '', { mode: '0660', gid: 1600 });
+    const r = run(h, '--only', 'PF6');
+    expect(r.details('PF6')).toEqual(['  PF6 gid 1600 (?; live): /srv/tmp/open (file, 0660 0:1600): read+write']);
+    expect(r.line('PF6')).toMatch(/; mounts not walked: 1 overlay, 1 proc$/);
   });
 });
 
 describe('PF7: password and sudo', () => {
-  it('passes a locked password with only the helper rule', () => {
+  it('passes a locked password with only the helper rule, and reads the admin user\'s password when it is given', () => {
     const r = run(fullHost(), '--only', 'PF7');
-    expect(r.line('PF7')).toMatch(/^PF7 PASS password and sudo: .*; measured password L; 1 sudo rule\(s\)$/);
+    expect(r.line('PF7')).toMatch(/^PF7 PASS password and sudo: .*; measured password L; sudoers from files; 1 sudo rule\(s\)$/);
+    expect(r.notes('PF7')).toEqual(['  PF7 (info) admin user not given: its password is not read']);
+
+    const h = fullHost();
+    h.cmd('passwd -S oadmin', 'oadmin P 12/04/2026 0 99999 7 -1\n');
+    const admin = run(h, '--only', 'PF7', '--admin-user', 'oadmin');
+    expect(admin.line('PF7')).toContain('measured password L; oadmin P; sudoers from files; 1 sudo rule(s)');
+    expect(admin.notes('PF7')).toEqual([]);
   });
 
   it('refuses a usable password, another sudo rule and a timestamp record', () => {
@@ -1476,10 +1928,90 @@ describe('PF7: password and sudo', () => {
     ]);
   });
 
+  it('refuses an admin user with no password: with nullok, su to it from the agent needs none', () => {
+    const h = fullHost();
+    h.cmd('passwd -S oadmin', 'oadmin NP 12/04/2026 0 99999 7 -1\n');
+    expect(run(h, '--only', 'PF7', '--admin-user', 'oadmin').details('PF7')).toEqual([
+      '  PF7 passwd -S oadmin: NP: no password, so `su - oadmin` with nullok needs none',
+    ]);
+  });
+
+  it('refuses a deploy helper whose command the agent can change', () => {
+    const h = fullHost();
+    h.dir('/usr/local/sbin', { mode: '0775', gid: 1500 });
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 the deploy helper /usr/local/sbin/purplemux-deploy: /usr/local/sbin/purplemux-deploy is absent, and ' +
+        '/usr/local/sbin (0775 0:1500) gives the agent write, so the agent can create it',
+    ]);
+  });
+
+  it('refuses sudo rules from outside the files, and does not ask sudo then', () => {
+    const h = fullHost();
+    h.file('/etc/nsswitch.conf', 'passwd: files systemd\nsudoers:   files   sss # from the directory\n');
+    delete h.commands['sudo -l -U mdone'];
+    const r = run(h, '--only', 'PF7');
+    expect(r.details('PF7')).toEqual(['  PF7 /etc/nsswitch.conf sudoers: files sss: sudo reads rules from outside the files, so sudo is not asked']);
+    expect(r.line('PF7')).toContain('sudoers from files sss; 0 sudo rule(s)');
+
+    h.file('/etc/nsswitch.conf', 'passwd: files\nsudoers: files\n');
+    h.cmd('sudo -l -U mdone', 'User mdone is not allowed to run sudo on host.\n');
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([]);
+  });
+
+  it('refuses a sudo or sudo-i auth stack that can pass without the password', () => {
+    const cases: [string, string, string[]][] = [
+      ['a module that is not a password one', 'auth sufficient pam_sss.so\n' + COMMON_AUTH, [
+        '  PF7 PAM sudo: pam_sss.so (sufficient) in /etc/pam.d/common-auth is not a password module',
+        '  PF7 PAM sudo-i: pam_sss.so (sufficient) in /etc/pam.d/common-auth is not a password module',
+      ]],
+      ['pam_permit as sufficient', 'auth required pam_unix.so\nauth sufficient pam_permit.so\n', [
+        '  PF7 PAM sudo: pam_permit.so (sufficient) in /etc/pam.d/common-auth can pass without a password',
+        '  PF7 PAM sudo-i: pam_permit.so (sufficient) in /etc/pam.d/common-auth can pass without a password',
+      ]],
+      ['pam_permit before pam_unix', 'auth required pam_permit.so\nauth required /lib/security/pam_unix.so\n', [
+        '  PF7 PAM sudo: pam_permit.so (required) in /etc/pam.d/common-auth can pass without a password',
+        '  PF7 PAM sudo-i: pam_permit.so (required) in /etc/pam.d/common-auth can pass without a password',
+      ]],
+      ['no pam_unix', 'auth required pam_deny.so\n', ['  PF7 PAM sudo: no pam_unix.so in its auth stack', '  PF7 PAM sudo-i: no pam_unix.so in its auth stack']],
+    ];
+    for (const [name, stack, want] of cases) {
+      const h = fullHost();
+      h.file('/etc/pam.d/common-auth', stack);
+      expect(run(h, '--only', 'PF7').details('PF7'), name).toEqual(want);
+    }
+  });
+
+  it('reads include and substack, and the other service when a service has no file', () => {
+    const h = fullHost();
+    h.file('/etc/pam.d/sudo', 'auth include common-auth\n');
+    delete h.paths['/etc/pam.d/sudo-i'];
+    h.file('/etc/pam.d/other', 'auth substack extra\nauth required pam_unix.so\n');
+    h.file('/etc/pam.d/extra', '-auth optional pam_gnome_keyring.so\n');
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 PAM sudo-i: pam_gnome_keyring.so (optional) in /etc/pam.d/extra is not a password module',
+    ]);
+    delete h.paths['/etc/pam.d/other'];
+    expect(run(h, '--only', 'PF7').line('PF7')).toContain('measured /etc/pam.d/sudo-i and /etc/pam.d/other are not there');
+  });
+
+  it('refuses a sudoers group the agent holds, by name or gid, in any included file; a stale live gid counts', () => {
+    const h = fullHost();
+    h.file('/etc/sudoers.d/30-ops', '%ops ALL=(ALL) NOPASSWD: ALL\n', { mode: '0440' });
+    h.file('/etc/sudoers.d/40-live', '@include ../sudoers.extra\n', { mode: '0440' });
+    h.file('/etc/sudoers.extra', '# %#1500 is a comment\n%#1600 ALL=(root) ALL\nUser_Alias OPS = %:ops, \\\n  %sudo\n', { mode: '0440' });
+    h.file('/etc/sudoers.d/50-skip.bak', '%ops ALL=(ALL) ALL\n', { mode: '0440' });
+    h.file('/etc/sudoers.d/60-skip~', '%ops ALL=(ALL) ALL\n', { mode: '0440' });
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 /etc/sudoers.d/30-ops names %ops, a group the agent holds (gid 1500; live+member)',
+      '  PF7 /etc/sudoers.d/../sudoers.extra names %#1600, a group the agent holds (gid 1600; live)',
+      '  PF7 /etc/sudoers.d/../sudoers.extra names %ops, a group the agent holds (gid 1500; live+member)',
+    ]);
+  });
+
   it('passes no sudo rule at all, and refuses a sudo answer it cannot read', () => {
     const none = fullHost();
     none.cmd('sudo -l -U mdone', 'User mdone is not allowed to run sudo on host.\n');
-    expect(run(none, '--only', 'PF7').line('PF7')).toContain('measured password L; 0 sudo rule(s)');
+    expect(run(none, '--only', 'PF7').line('PF7')).toContain('measured password L; sudoers from files; 0 sudo rule(s)');
 
     const odd = fullHost();
     odd.cmd('sudo -l -U mdone', 'sudo: unable to resolve host\n', 1);
@@ -1488,70 +2020,154 @@ describe('PF7: password and sudo', () => {
 });
 
 describe('PF8: polkit', () => {
-  it('passes a rule for another user, an admin rule and an action that asks for a password', () => {
+  const sha = (text: string): string => crypto.createHash('sha256').update(text).digest('hex');
+
+  it('passes rules with no yes, an admin rule for another group and an action that asks for a password', () => {
     const r = run(fullHost(), '--only', 'PF8');
     expect(r.line('PF8')).toMatch(/^PF8 PASS polkit: .*; measured 2 rule\(s\); 1 action\(s\); 0 unreviewed yes default\(s\)$/);
   });
 
-  it('ends a rule at its own parenthesis: a parenthesis in a string does not join the next rule to it', () => {
+  it('ends a rule at its own parenthesis, and reads no yes in a comment', () => {
     const h = fullHost();
     h.file(
       '/etc/polkit-1/rules.d/40-no.rules',
       'polkit.addRule(function(action, subject) {\n  if (subject.user == "mdone" && action.id.indexOf("(") == 0) { return polkit.Result.NO; }\n});\n' +
-        'polkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.YES; }\n});\n',
+        '// return polkit.Result.YES;\npolkit.addRule(function(action, subject) {\n  /* "yes" */ return polkit.Result.AUTH_ADMIN;\n});\n',
     );
     const r = run(h, '--only', 'PF8');
     expect(r.details('PF8')).toEqual([]);
     expect(r.line('PF8')).toContain('measured 4 rule(s)');
   });
 
-  it('refuses a yes for the agent\'s group, a yes for everyone, a local-authority yes, an unreviewed action and a file the agent can change', () => {
+  it('refuses any rule body with a yes, in each of the four folders, whoever it names, unless its file is reviewed by sha256', () => {
     const h = fullHost();
-    h.file(
-      '/etc/polkit-1/rules.d/60-ops.rules',
-      'polkit.addRule(function(action, subject) {\n  if (subject.isInGroup("ops") && action.id.indexOf(")") == 0) {\n    return polkit.Result.YES;\n  }\n});\n',
-    );
-    h.file('/usr/share/polkit-1/rules.d/70-all.rules', 'polkit.addRule(function(action, subject) { if (subject.local) return polkit.Result.YES; });\n');
+    const ops = 'polkit.addRule(function(action, subject) {\n  if (subject.isInGroup("ops") && action.id.indexOf(")") == 0) {\n    return polkit.Result.YES;\n  }\n});\n';
+    const other = 'polkit.addRule(function(action, subject) { if (subject.user == "svc") return "Yes"; });\n';
+    h.file('/etc/polkit-1/rules.d/60-ops.rules', ops);
+    h.file('/run/polkit-1/rules.d/70-svc.rules', other);
+    h.file('/usr/local/share/polkit-1/rules.d/75-x.rules', 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n');
     h.file('/usr/share/polkit-1/rules.d/80-off.rules', '/* polkit.addRule(function(a, s) { return polkit.Result.YES; }); */\n');
-    h.file('/var/lib/polkit-1/localauthority/50-local.d/x.pkla', '[mine]\nIdentity=unix-user:mdone\nAction=*\nResultAny=yes\n');
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      `  PF8 /etc/polkit-1/rules.d/60-ops.rules: a rule body holds a yes, and the file (sha256 ${sha(ops)}) is not reviewed`,
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: a rule body holds a yes, and the file (sha256 ${sha(other)}) is not reviewed`,
+      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: a rule body holds a yes, and the file (sha256 ' +
+        `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
+    ]);
+    const reviewed = [
+      `preflight.RULES_REVIEWED['/etc/polkit-1/rules.d/60-ops.rules'] = '${sha(ops)}'`,
+      `preflight.RULES_REVIEWED['/run/polkit-1/rules.d/70-svc.rules'] = '${sha('changed')}'`,
+    ];
+    expect(runPatched(h, reviewed, 'PF8')).toEqual([
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: a rule body holds a yes, and the file (sha256 ${sha(other)}) is not reviewed`,
+      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: a rule body holds a yes, and the file (sha256 ' +
+        `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
+    ]);
+  });
+
+  it('refuses an admin rule or a local-authority yes that can name the agent: by name, group, pattern or netgroup', () => {
+    const h = fullHost();
+    h.file('/etc/polkit-1/rules.d/20-admin.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-group:ops", "unix-user:root"]; });\n');
+    h.file(
+      '/var/lib/polkit-1/localauthority/50-local.d/x.pkla',
+      '[mine]\nIdentity=unix-user:md*\nAction=*\nResultAny=yes\n[net]\nIdentity=unix-netgroup:staff\nAction=*\nResultActive=yes\n' +
+        '[other]\nIdentity=unix-user:svc;unix-group:sudo\nAction=*\nResultAny=yes\n[no]\nIdentity=unix-group:ops\nAction=*\nResultAny=auth_admin\n',
+    );
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      '  PF8 /etc/polkit-1/rules.d/20-admin.rules: an admin rule names unix-group:ops',
+      '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [mine]: ResultAny=yes for unix-user:md*',
+      '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [net]: ResultActive=yes for unix-netgroup:staff',
+    ]);
+  });
+
+  it('refuses an action with a yes default unless it is reviewed with its three defaults, and a file the agent can change', () => {
+    const h = fullHost();
     h.file('/usr/share/polkit-1/actions/org.example.open.policy', POLICY('org.example.open', 'no', 'no', 'yes'));
     h.file('/usr/share/polkit-1/actions/org.example.policy', POLICY('org.example.manage', 'auth_admin', 'auth_admin', 'auth_admin_keep'), { gid: 1500, mode: '0664' });
+    const unsafe =
+      '  PF8 /usr/share/polkit-1/actions/org.example.policy: the agent can change it: /usr/share/polkit-1/actions/org.example.policy ' +
+      '(0664 0:1500) gives the agent write';
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      '  PF8 /etc/polkit-1/rules.d/60-ops.rules: a rule returns YES and applies to the agent',
-      '  PF8 /usr/share/polkit-1/rules.d/70-all.rules: a rule returns YES and applies to the agent',
-      '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [mine]: ResultAny=yes for unix-user:mdone',
-      '  PF8 org.example.open (org.example.open.policy): allow_active=yes, not reviewed',
-      '  PF8 /usr/share/polkit-1/actions/org.example.policy: the agent can change it: /usr/share/polkit-1/actions/org.example.policy (0664 0:1500) gives the agent write',
+      '  PF8 org.example.open (org.example.open.policy): any=no inactive=no active=yes, not reviewed',
+      unsafe,
+    ]);
+    expect(runPatched(h, ["preflight.ACTIONS_REVIEWED['org.example.open'] = ('no', 'no', 'yes')"], 'PF8')).toEqual([unsafe]);
+    expect(runPatched(h, ["preflight.ACTIONS_REVIEWED['org.example.open'] = ('no', 'yes', 'yes')"], 'PF8')).toEqual([
+      '  PF8 org.example.open (org.example.open.policy): any=no inactive=no active=yes, not reviewed',
+      unsafe,
+    ]);
+  });
+
+  it('refuses a polkit-1 auth stack that can pass without the password', () => {
+    const h = fullHost();
+    h.file('/etc/pam.d/polkit-1', 'auth sufficient pam_fprintd.so\n@include common-auth\n');
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      '  PF8 PAM polkit-1: pam_fprintd.so (sufficient) in /etc/pam.d/polkit-1 is not a password module',
     ]);
   });
 });
 
 describe('PF9: the owner\'s list', () => {
-  it('reports files and keys and never refuses', () => {
+  // vfs_cap_data v2: magic 0x02000001 (effective), permitted net_raw (13) and net_admin (12), nothing inheritable.
+  const CAPS = '010000020030000000000000000000000000000000';
+
+  it('reports files, capabilities and keys and never refuses', () => {
     const h = fullHost();
     h.file('/usr/local/bin/tool', '', { mode: '2755' });
+    h.file('/usr/local/bin/capped', '', { mode: '0755', caps: CAPS });
+    h.file('/usr/bin/ping', '', { mode: '0755', caps: CAPS });
+    h.file('/var/lib/dpkg/info/iputils-ping.list', '/bin/ping\n');
+    h.file('/usr/local/share/notes', '', { mode: '0644', caps: CAPS });
     h.dir('/mnt/disk', { dev: 7 });
     h.file('/mnt/disk/other', '', { mode: '4755', dev: 7 });
-    h.dir('/home/admin', { uid: 1001, mode: '0750' });
-    h.file('/home/admin/.ssh/authorized_keys', `from="10.0.0.1" ssh-ed25519 ${KEY_BLOB} c\n# old\n`, { uid: 1001, mode: '0600' });
-    h.cmd('getent passwd admin', 'admin:x:1001:1001::/home/admin:/bin/bash\n');
+    h.file('/home/oadmin/.ssh/authorized_keys', `from="10.0.0.1" ssh-ed25519 ${KEY_BLOB} c\n# old\n`, { uid: 1001, mode: '0600' });
     h.file('/etc/systemd/system/custom.service', '[Service]\nExecStart=/usr/local/bin/tool --serve\n');
     h.link('/etc/systemd/system/masked.service', '/dev/null');
     h.file('/dev/null', '', { kind: 'socket', mode: '0666' });
     h.file('/srv/locked', '', { error: 'Permission denied' });
-    const r = run(h, '--only', 'PF9', '--admin-user', 'admin');
+    const r = run(h, '--only', 'PF9', '--admin-user', 'oadmin');
     expect(r.details('PF9')).toEqual([
       '  PF9 setuid or setgid, not from a package: /usr/local/bin/tool (2755 0:0)',
+      '  PF9 file capabilities, not from a package: /usr/local/bin/capped (0755 0:0): net_admin,net_raw (effective and permitted)',
       '  PF9 not read: lstat /srv/locked: Permission denied',
       `  PF9 /root/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA}`,
-      `  PF9 /home/admin/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA} with options`,
+      `  PF9 /home/oadmin/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA} with options`,
       '  PF9 /etc/sudoers.d/20-deploy: mdone ALL=(root) NOPASSWD: /usr/local/sbin/purplemux-deploy',
       '  PF9 /etc/sudoers.d/README: #includedir /etc/sudoers.d',
       '  PF9 unit custom.service, not from a package: /etc/systemd/system/custom.service: ExecStart=/usr/local/bin/tool --serve',
     ]);
-    expect(r.line('PF9')).toMatch(/^PF9 REPORT report: .*measured 1 setuid or setgid file\(s\) not from a package; 1 path\(s\) not read;/);
+    expect(r.line('PF9')).toMatch(
+      /^PF9 REPORT report: .*measured 2 setuid, setgid or capability file\(s\) not from a package; 1 path\(s\) not read; 2 authorized_keys line\(s\) \(\.ssh\/authorized_keys \.ssh\/authorized_keys2\);/,
+    );
     expect(r.result).toBe('RESULT PASS gate=only:PF9 refused=- reported=PF9 mode=fixture');
     expect(r.code).toBe(0);
+  });
+
+  it('skips a mount point before any read of it, and says when no admin user is given', () => {
+    const h = fullHost();
+    h.file('/proc/self/mountinfo', '22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:40 / /srv/auto rw - autofs systemd-1 rw\n');
+    h.file('/srv/auto', '', { error: 'a read here starts a mount' });
+    const r = run(h, '--only', 'PF9');
+    expect(r.out).not.toContain('/srv/auto');
+    expect(r.details('PF9')).toContain('  PF9 admin user not given: its authorized_keys are not read');
+  });
+
+  it('reads AuthorizedKeysFile from sshd_config and its folder, with %h, %u, %U and %%', () => {
+    const h = fullHost();
+    h.file('/etc/ssh/sshd_config', 'Include /etc/ssh/sshd_config.d/*.conf\nAuthorizedKeysFile .ssh/authorized_keys /etc/ssh/keys/%u\n');
+    h.file('/etc/ssh/sshd_config.d/20-keys.conf', 'Match User oadmin\n  AuthorizedKeysFile %h/keys.%U /srv/%%u none\n');
+    h.file('/etc/ssh/keys/root', `ssh-ed25519 ${KEY_BLOB} root-key\n`, { mode: '0600' });
+    h.file('/home/oadmin/keys.1001', '', { uid: 1001, mode: '0600' });
+    h.file('/srv/%u', `ssh-ed25519 ${KEY_BLOB} literal\n`);
+    const r = run(h, '--only', 'PF9', '--admin-user', 'oadmin');
+    expect(r.details('PF9').filter((l) => l.includes('authorized_keys') || l.includes('/keys') || l.includes('/srv/'))).toEqual([
+      `  PF9 /root/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA}`,
+      `  PF9 /etc/ssh/keys/root: ssh-ed25519 SHA256:${KEY_SHA}`,
+      `  PF9 /srv/%u: ssh-ed25519 SHA256:${KEY_SHA}`,
+      `  PF9 /home/oadmin/.ssh/authorized_keys: ssh-ed25519 SHA256:${KEY_SHA}`,
+      '  PF9 /home/oadmin/keys.1001: no keys',
+      `  PF9 /srv/%u: ssh-ed25519 SHA256:${KEY_SHA}`,
+    ]);
+    expect(r.line('PF9')).toContain('(.ssh/authorized_keys /etc/ssh/keys/%u %h/keys.%U /srv/%%u)');
   });
 
   it('refuses when it cannot read the package lists', () => {
@@ -1567,8 +2183,9 @@ describe('PF10: boot and root passwords', () => {
   it('passes a GRUB password, no recovery entry and a root password, and prints no hash', () => {
     const r = run(fullHost(), '--only', 'PF10');
     expect(r.line('PF10')).toBe(
-      'PF10 PASS boot and root: expected grub.cfg sets superusers and a password_pbkdf2 and has no recovery entry; ' +
-        'root\'s password is set (P); measured superusers set; password_pbkdf2 set; 3 entries; root P',
+      'PF10 PASS boot and root: expected grub.cfg sets superusers and a password_pbkdf2; no recovery entry; no entry that ' +
+        'opens with no password boots to a shell or single-user mode; root\'s password is set (P); measured superusers set; ' +
+        'password_pbkdf2 set; 3 entries; root P',
     );
     expect(r.out).not.toContain('HASHVALUE');
   });
@@ -1595,6 +2212,23 @@ describe('PF10: boot and root passwords', () => {
     ]);
   });
 
+  it('refuses an entry that opens with no password and boots to a shell or single-user mode, in grub.cfg or custom.cfg', () => {
+    const h = fullHost();
+    h.file(
+      '/boot/grub/grub.cfg',
+      GRUB_CFG.replace("--unrestricted $menuentry_id_option 'gnulinux-simple' {", "--unrestricted $menuentry_id_option 'gnulinux-simple' {\n\tlinux\t/boot/vmlinuz root=UUID=x ro single") +
+        "submenu 'Open' --unrestricted {\n  menuentry 'Inner' {\n    linuxefi /boot/vmlinuz ro init=/bin/sh\n  }\n}\n" +
+        "menuentry 'Locked' {\n  linux /boot/vmlinuz ro rescue\n}\n",
+      { mode: '0600' },
+    );
+    h.file('/boot/grub/custom.cfg', "menuentry \"Custom\" --unrestricted {\n  linux16 /boot/vmlinuz ro systemd.unit=emergency.target rd.break=pre-mount quiet\n}\n", { mode: '0600' });
+    expect(run(h, '--only', 'PF10').details('PF10')).toEqual([
+      '  PF10 Ubuntu: opens with no GRUB password and boots with single',
+      '  PF10 Inner: opens with no GRUB password and boots with init=/bin/sh',
+      '  PF10 Custom: opens with no GRUB password and boots with systemd.unit=emergency.target rd.break=pre-mount',
+    ]);
+  });
+
   it('refuses when grub.cfg is not there', () => {
     const h = fullHost();
     delete h.paths['/boot/grub/grub.cfg'];
@@ -1603,32 +2237,86 @@ describe('PF10: boot and root passwords', () => {
 });
 
 describe('PF11: the previewer user', () => {
+  const sha = (text: string): string => crypto.createHash('sha256').update(text).digest('hex');
+
+  it('passes a separate previewer with a root list, and prints the list\'s sha256', () => {
+    const r = run(fullHost(), '--gate', 'pf11');
+    expect(r.line('PF11')).toMatch(
+      new RegExp(`^PF11 PASS previewer: .*; measured 1 group\\(s\\); /etc/purplemux/previewer.paths sha256 ${sha('# the review job\n/usr/bin/node\n/usr/bin/git\n')}; \\d+ path\\(s\\) checked; 0 finding\\(s\\)$`),
+    );
+  });
+
   it('refuses an extra group, a sudo rule, a polkit rule, and paths the agent can change', () => {
     const h = fullHost();
     h.cmd('id -G previewer', '990 1500\n');
     h.cmd('sudo -l -U previewer', 'User previewer may run the following commands on host:\n    (root) /usr/bin/true\n');
-    h.file('/etc/polkit-1/rules.d/10-prev.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-user:previewer"]; });\n');
-    h.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n/opt/model/bin/tool\n');
+    h.file('/etc/polkit-1/rules.d/10-prev.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-user:prev*"]; });\n');
+    h.file('/var/lib/polkit-1/localauthority/50-local.d/p.pkla', '[p]\nIdentity=unix-user:previewer\nAction=*\nResultAny=yes\n');
+    h.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n/opt/model\n');
     h.dir('/opt/model/bin', { mode: '0775', gid: 1600 });
     h.file('/opt/model/bin/tool', '', { mode: '0755' });
     h.file('/etc/environment', 'PATH="/home/mdone/bin:/usr/bin"\n');
+    const owned = (p: string): string => `  PF11 ${p}: /home/mdone (0750 1000:1000) is owned by the agent`;
     const r = run(h, '--gate', 'pf11');
     expect(r.details('PF11')).toEqual([
       '  PF11 previewer is in group 1500 (ops)',
       '  PF11 a sudo rule: (root) /usr/bin/true',
-      '  PF11 /etc/polkit-1/rules.d/10-prev.rules: a polkit admin rule applies',
+      '  PF11 /etc/polkit-1/rules.d/10-prev.rules: an admin rule names unix-user:prev*',
+      '  PF11 /var/lib/polkit-1/localauthority/50-local.d/p.pkla [p]: ResultAny=yes for unix-user:previewer',
+      owned('/home/mdone/bin'),
+      owned('/home/mdone/bin/node'),
+      owned('/home/mdone/bin/git'),
+      owned('/home/mdone/bin/claude'),
+      '  PF11 /opt/model/bin: /opt/model/bin (0775 0:1600) gives the agent write',
       '  PF11 /opt/model/bin/tool: /opt/model/bin (0775 0:1600) gives the agent write, so the agent can replace tool',
-      '  PF11 /home/mdone/bin: /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
     expect(r.result).toBe('RESULT REFUSE gate=PF11 refused=PF11 reported=- mode=fixture');
   });
 
-  it('refuses a path list that is missing or not root\'s alone', () => {
+  it('refuses a previewer that is root or the agent, or whose primary gid the agent holds', () => {
+    for (const [line, want] of [
+      ['previewer:x:0:990::/var/lib/purplemux-review/home:/usr/sbin/nologin', '  PF11 previewer has uid 0: root'],
+      ['previewer:x:1000:990::/var/lib/purplemux-review/home:/usr/sbin/nologin', '  PF11 previewer has uid 1000: the agent'],
+      ['previewer:x:990:1000::/var/lib/purplemux-review/home:/usr/sbin/nologin', "  PF11 previewer's primary gid 1000 is a gid the agent holds"],
+    ]) {
+      const h = fullHost();
+      h.cmd('getent passwd previewer', `${line}\n`);
+      h.cmd('id -G previewer', `${line.split(':')[3]}\n`);
+      expect(run(h, '--gate', 'pf11').details('PF11'), line).toContain(want);
+    }
+  });
+
+  it('checks the previewer\'s shell, every entry of its home, and its own ~/.local/bin', () => {
+    const h = fullHost();
+    h.dir('/var/lib/purplemux-review/home', { uid: 990, gid: 990, mode: '0755' });
+    h.file('/var/lib/purplemux-review/home/.bashrc', '', { uid: AGENT, mode: '0644' });
+    h.dir('/var/lib/purplemux-review/home/.local/bin', { uid: 990, gid: 1600, mode: '0775' });
+    h.cmd('getent passwd previewer', 'previewer:x:990:990::/var/lib/purplemux-review/home:/opt/shell/sh\n');
+    h.dir('/opt/shell', { uid: AGENT });
+    const r = run(h, '--gate', 'pf11');
+    expect(r.details('PF11')).toEqual([
+      '  PF11 /opt/shell/sh: /opt/shell (0755 1000:0) is owned by the agent',
+      '  PF11 /var/lib/purplemux-review/home/.bashrc: /var/lib/purplemux-review/home/.bashrc (0644 1000:0) is owned by the agent',
+      '  PF11 /var/lib/purplemux-review/home/.local/bin: /var/lib/purplemux-review/home/.local/bin (0775 990:1600) gives the agent write',
+      '  PF11 /var/lib/purplemux-review/home/.local/bin/node: /var/lib/purplemux-review/home/.local/bin/node is absent, and ' +
+        '/var/lib/purplemux-review/home/.local/bin (0775 990:1600) gives the agent write, so the agent can create it',
+      '  PF11 /var/lib/purplemux-review/home/.local/bin/git: /var/lib/purplemux-review/home/.local/bin/git is absent, and ' +
+        '/var/lib/purplemux-review/home/.local/bin (0775 990:1600) gives the agent write, so the agent can create it',
+      '  PF11 /var/lib/purplemux-review/home/.local/bin/claude: /var/lib/purplemux-review/home/.local/bin/claude is absent, and ' +
+        '/var/lib/purplemux-review/home/.local/bin (0775 990:1600) gives the agent write, so the agent can create it',
+    ]);
+  });
+
+  it('refuses a path list that is missing, empty or not root\'s alone', () => {
     const missing = fullHost();
     delete missing.paths['/etc/purplemux/previewer.paths'];
-    expect(run(missing, '--gate', 'pf11').details('PF11')).toEqual([
-      '  PF11 /etc/purplemux/previewer.paths is not there: the paths previewer runs cannot be checked',
-    ]);
+    const r = run(missing, '--gate', 'pf11');
+    expect(r.details('PF11')).toEqual(['  PF11 /etc/purplemux/previewer.paths is not there: the paths previewer runs cannot be checked']);
+    expect(r.line('PF11')).toContain('previewer.paths sha256 not read;');
+
+    const empty = fullHost();
+    empty.file('/etc/purplemux/previewer.paths', '# nothing yet\n');
+    expect(run(empty, '--gate', 'pf11').details('PF11')).toEqual(['  PF11 /etc/purplemux/previewer.paths lists no path']);
 
     const agents = fullHost();
     agents.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n', { uid: AGENT });
