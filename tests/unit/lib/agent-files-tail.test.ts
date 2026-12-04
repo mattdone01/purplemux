@@ -41,7 +41,9 @@ describe('LocalAgentSide.files.tail: what it reads', () => {
     const st = await fs.stat(file, { bigint: true });
     const tail = await files.tail(file, { offset: 2, maxBytes: 5, rule: rule() });
     expect(tail.data.toString()).toBe('23456');
-    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString(), birth: st.birthtimeNs.toString() } });
+    // a file written in the tick of its birth has a ctime equal to its birth on a coarse clock: it pins '0' (#172 r2)
+    const birth = st.birthtimeNs === st.ctimeNs ? '0' : st.birthtimeNs.toString();
+    expect(tail).toMatchObject({ offset: 2, end: 7, size: 10, pin: { dev: st.dev.toString(), ino: st.ino.toString(), birth } });
     expect(tail.mtimeMs).toBe(Number(st.mtimeMs));
   });
 
