@@ -7,6 +7,7 @@ import { needsSetup } from '@/lib/config-store';
 import { verifyRequestSession } from '@/lib/auth';
 import { sessionClientOfSocket } from '@/lib/session-client';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
+import { LOGIN_SHELL_PICK } from '@/lib/shell-env';
 import { MSG_STDIN, MSG_RESIZE, encodeStdout, textDecoder } from '@/lib/terminal-protocol';
 import { createLogger } from '@/lib/logger';
 
@@ -62,7 +63,7 @@ const disposeAll = (disposables: IAgentDisposable[]) => {
  * In service-user mode the shell is the agents' user's, chosen on the runner's side: its own $SHELL, else its passwd
  * entry, else /bin/sh (S5d). This server's user and its shell do not apply there.
  */
-export const RUNNER_LOGIN_SHELL = 's="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "$(id -u)" | cut -d: -f7)"; exec "${s:-/bin/sh}" -il';
+export const RUNNER_LOGIN_SHELL = `${LOGIN_SHELL_PICK}exec "\${s:-/bin/sh}" -il`;
 
 /** The install terminal's login shell: this server's user's in single-user mode, as before S5. */
 export const installShellOf = (kind: string): Pick<IAgentPtyRequest, 'file' | 'args' | 'env'> => {

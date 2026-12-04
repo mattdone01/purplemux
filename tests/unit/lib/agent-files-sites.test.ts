@@ -205,9 +205,9 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
   'src/lib/stats/stats-cache.ts': { paths: ['CACHE_PATH', 'CACHE_DIR'], what: 'stats/cache.json' },
   'src/lib/stats/daily-report-builder.ts': {
     paths: ['CACHE_DIR', 'path.join(CACHE_DIR, file)', 'path.join(CACHE_DIR, `${report.date}.json`)',
-      'path.join(CACHE_DIR, `${date}.json`)', 'outputPath'],
-    // outputPath: the temporary file in os.tmpdir() that the codex child writes its answer to, read once and removed.
-    what: 'stats/daily-reports/ (its cache), and the summary child\'s output file',
+      'path.join(CACHE_DIR, `${date}.json`)'],
+    // The codex child's output file is agent-side, in stats/codex-summary.ts (#170 r1 finding 2).
+    what: 'stats/daily-reports/ (its cache)',
   },
 };
 
@@ -272,7 +272,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/spend/spend-index.ts': [1, 'stats/ (the spend index)'],
   'src/lib/standing-orders-store.ts': [2, 'the standing orders and their sequence'],
   'src/lib/standup-store.ts': [2, 'workspaces/<ws>/standup.json'],
-  'src/lib/stats/daily-report-builder.ts': [3, 'stats/daily-reports/, and the summary child\'s output file'],
+  'src/lib/stats/daily-report-builder.ts': [2, 'stats/daily-reports/'],
   'src/lib/stats/stats-cache.ts': [1, 'stats/cache.json'],
   'src/lib/tab-lifecycle.ts': [1, 'workspaces/<ws>/layout.json'],
   'src/lib/tab-orphans-service.ts': [1, 'workspaces/<ws>/layout.json'],
@@ -357,7 +357,7 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, TReads> = {
   'src/lib/tmux.ts': [3, 'it reads the app\'s own tmux.conf and bin/ files'],
   'src/pages/api/stats/uptime.ts': [1, 'it reads its stats/ cache; transcripts through the stats parsers'],
   'src/lib/stats/stats-cache.ts': [1, 'it reads stats/cache.json; transcripts and their folders through the agent side'],
-  'src/lib/stats/daily-report-builder.ts': [4, 'it reads stats/daily-reports/ and its child\'s output; transcripts through their source'],
+  'src/lib/stats/daily-report-builder.ts': [3, 'it reads stats/daily-reports/; transcripts through their source'],
   'src/lib/tab-role.ts': [1, 'it checks the server\'s own node folder (process.execPath) for npx'],
   'src/lib/workspace-home.ts': [1, 'it reads workspaces.json (readServerJson); the agent home only through agentSide()'],
   'src/lib/workspace-store.ts': [8, 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory'],
