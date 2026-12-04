@@ -723,6 +723,7 @@ describe('the real host reader, on files this test makes (never a host check)', 
   // A driver imports the checker and calls the reader on a temporary tree; it runs no check.
   const DRIVER = String.raw`
 import json, os, struct, sys
+sys.dont_write_bytecode = True  # no __pycache__ in the repository tree
 sys.path.insert(0, sys.argv[1])
 import preflight as pf
 base = sys.argv[2]
