@@ -1,4 +1,5 @@
 import net from 'net';
+import os from 'os';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
   AGENT_TAIL_BUDGET_FULL,
@@ -34,6 +35,7 @@ import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
+import { realOrSelf } from '@/lib/homes';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
 // socket and runs what the server asks, as that user, on its own local agent side. It sends back bytes and exit
@@ -62,6 +64,11 @@ export interface IRunnerSessionOptions {
    * F4, as #164 r1 L1). startRunner gives every session the same one; a session with none counts alone.
    */
   tailBudget?: IRunnerTailBudget;
+  /**
+   * This runner's own home (default `os.homedir()`, the agents' user): the only `linkHome` a tail rule may name
+   * (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read past this home.
+   */
+  home?: string;
 }
 
 export interface IRunnerUploadBudget {
@@ -255,9 +262,17 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     const tails = new Set<number>();
     /** The tails this process reads now, in every session: past MAX_PROCESS_TAILS, a tail is refused, never the connection. */
     const tailBudget = options.tailBudget ?? { held: 0 };
+    /** The real path of this runner's home: the one `linkHome` it reads with. */
+    const ownHome = realOrSelf(options.home ?? os.homedir());
 
     /** A tail on this runner's own side: its bytes on fd 1, then its facts. A refusal sends no byte. */
     const runTail = async (request: ITailWire): Promise<void> => {
+      const { linkHome } = request.rule;
+      if (linkHome !== undefined && realOrSelf(linkHome) !== ownHome) {
+        options.log('runner-tail-refused', { id: request.id, reason: 'linkHome is not the runner home' });
+        send({ t: 'res', id: request.id, ok: false, err: { message: 'the rule\'s linkHome is not this runner\'s home', code: 'EINVAL' } });
+        return;
+      }
       if (tailBudget.held >= MAX_PROCESS_TAILS) {
         options.log('runner-tail-refused', { id: request.id, held: tailBudget.held, max: MAX_PROCESS_TAILS });
         const message = `the runner reads ${MAX_PROCESS_TAILS} tails now`;

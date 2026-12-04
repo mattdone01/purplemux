@@ -169,8 +169,8 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
  * `transcriptReadRule` allows it. `home`: the file's folder must also lie in the agent home.
  *
  * S5b2-2d: `within` admits any file strictly inside that folder (a workspace directory, for a project's settings) in
- * place of exactly `file`. `link` lets the file be one final link whose real target is inside the agent home (a
- * dotfile manager's link), never in the server's state (`IAgentReadRule.linkHome`).
+ * place of exactly `file`. `link` lets the file be a link whose final target, through any chain of links, is inside the
+ * agent home (a dotfile manager's link) and in no denied folder (`IAgentReadRule.linkHome`).
  */
 export const agentFileReadRule = (file: string, options: IAgentFileReadOptions = {}): IAgentReadRule => {
   const resolved = path.resolve(file);

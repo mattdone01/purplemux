@@ -156,9 +156,9 @@ const deniedJudge = async (rule: IAgentReadRule): Promise<(realPath: string) => 
 };
 
 /**
- * The file a tail opens, and its judge (S5b2-2d). With `linkHome`, a final link is followed when the link itself sits
- * where the rule places a file: its real target is then judged by `accept`, or by being strictly inside `linkHome` and
- * in no denied folder. A link placed elsewhere, or a target out of both, is refused as before (`symlink-escape`). A
+ * The file a tail opens, and its judge (S5b2-2d). With `linkHome`, a link is followed when the link itself sits where
+ * the rule places a file: its final target, through any chain of links, is then judged by `accept`, or by being
+ * strictly inside `linkHome` and in no denied folder (openChecked judges the opened descriptor's real path). A link placed elsewhere, or a target out of both, is refused as before (`symlink-escape`). A
  * link with no target gives ENOENT, as an absent file does.
  */
 const tailTarget = async (

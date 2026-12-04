@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IAgentFiles } from '@/lib/agent-side/types';
 
 // S5b2-2d (home files): the claude credentials and the statusline settings are read through the agent side; an absent
@@ -25,6 +25,14 @@ vi.mock('@/lib/workspace-store', async (importOriginal) => ({
   getWorkspaces: vi.fn(async () => ({ workspaces: [{ id: 'ws-1', name: 'w', directories: workspaces.dirs }] })),
 }));
 
+// The route's heavy imports, mocked as statusline-settings-unreadable.test.ts does: an import that takes long on a
+// loaded host must not time a test out (#180 r2 (2)). No test here writes the rate-limit cache.
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true, verifyTokenValue: () => true }));
+vi.mock('@/lib/rate-limits-cache', () => ({ readRateLimitsCache: vi.fn(async () => ({})), writeProviderRateLimits: vi.fn(async () => {}) }));
+vi.mock('@/lib/session-stats', () => ({ writeSessionStats: vi.fn(async () => {}), readSessionStats: vi.fn(async () => null) }));
+vi.mock('@/lib/timeline-server', () => ({ broadcastSessionStats: vi.fn() }));
+vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ recordContextReading: vi.fn() }) }));
+
 const ROOT = path.resolve(__dirname, '../../..');
 
 const writeFile = async (file: string, content: string) => {
@@ -44,6 +52,12 @@ const failTail = async (target: string, code: string) => {
   });
 };
 
+// The transform of the modules under test, once, with its own time: each test then loads them fresh (resetModules).
+beforeAll(async () => {
+  await import('@/pages/api/status/statusline');
+  await import('@/lib/claude-usage-poller');
+}, 60_000);
+
 beforeEach(async () => {
   mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-home-files-'));
   workspaces.dirs = [];
@@ -59,7 +73,8 @@ afterEach(async () => {
 
 describe('the server port (server-port)', () => {
   it('is PORT, else 8022: a port file in the agents\' home is theirs, never read by the server', async () => {
-    await writeFile(path.join(mockHome.value, '.purplemux', 'port'), '9123\n');
+    const home = mockHome.value;
+    await writeFile(path.join(home, '.purplemux', 'port'), '9123\n');
     const { readServerPort } = await import('@/lib/server-port');
     vi.stubEnv('PORT', '8444');
     expect(readServerPort()).toBe(8444);
@@ -71,25 +86,27 @@ describe('the server port (server-port)', () => {
 });
 
 describe('the claude credentials (claude-usage-poller)', () => {
-  const credentials = () => path.join(mockHome.value, '.claude', '.credentials.json');
+  const credentials = (home: string) => path.join(home, '.claude', '.credentials.json');
 
   it('reads the token through the agent side; an absent file, or one with no token, is none', async () => {
+    const home = mockHome.value;
     const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
     expect(await readClaudeCredentials()).toEqual({ kind: 'none' });
-    await writeFile(credentials(), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-1' } }));
+    await writeFile(credentials(home), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-1' } }));
     const tail = vi.spyOn(await sideFiles(), 'tail');
     expect(await readClaudeCredentials()).toEqual({ kind: 'token', token: 'tok-1' });
-    expect(tail.mock.calls.map(([file]) => file)).toEqual([credentials()]);
-    await writeFile(credentials(), JSON.stringify({ claudeAiOauth: {} }));
+    expect(tail.mock.calls.map(([file]) => file)).toEqual([credentials(home)]);
+    await writeFile(credentials(home), JSON.stringify({ claudeAiOauth: {} }));
     expect(await readClaudeCredentials()).toEqual({ kind: 'none' });
-    await writeFile(credentials(), '{ not json');
+    await writeFile(credentials(home), '{ not json');
     expect(await readClaudeCredentials()).toEqual({ kind: 'none' });
   });
 
   it('a refused read, or an agent side that is down, is unreadable, never none; the poll then fetches nothing', async () => {
-    await writeFile(credentials(), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-1' } }));
+    const home = mockHome.value;
+    await writeFile(credentials(home), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-1' } }));
     const { readClaudeCredentials, pollClaudeUsageOnce } = await import('@/lib/claude-usage-poller');
-    const tail = await failTail(credentials(), 'EACCES');
+    const tail = await failTail(credentials(home), 'EACCES');
     expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'EACCES' });
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     expect(await pollClaudeUsageOnce()).toBe(false);
@@ -101,11 +118,12 @@ describe('the claude credentials (claude-usage-poller)', () => {
   });
 
   it('refuses a credentials file that is a link out of the agent home', async () => {
+    const home = mockHome.value;
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-cred-outside-'));
     try {
       await writeFile(path.join(outside, 'c.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'stolen' } }));
-      await fs.mkdir(path.dirname(credentials()), { recursive: true });
-      await fs.symlink(path.join(outside, 'c.json'), credentials());
+      await fs.mkdir(path.dirname(credentials(home)), { recursive: true });
+      await fs.symlink(path.join(outside, 'c.json'), credentials(home));
       const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
       expect(await readClaudeCredentials()).toMatchObject({ kind: 'unreadable' });
     } finally {
@@ -115,69 +133,75 @@ describe('the claude credentials (claude-usage-poller)', () => {
 });
 
 describe('the statusline settings (statusline route)', () => {
-  const userSettings = () => path.join(mockHome.value, '.claude', 'settings.json');
-  const project = () => path.join(mockHome.value, 'repo');
-  const projectSettings = (name = 'settings.json') => path.join(project(), '.claude', name);
+  const userSettings = (home: string) => path.join(home, '.claude', 'settings.json');
+  const project = (home: string) => path.join(home, 'repo');
+  const projectSettings = (home: string, name = 'settings.json') => path.join(project(home), '.claude', name);
   const command = (cmd: string) => JSON.stringify({ statusLine: { type: 'command', command: cmd } });
-  const read = async () => {
+  const read = async (home: string) => {
     const { readUserStatusLineCommand } = await import('@/pages/api/status/statusline');
-    return readUserStatusLineCommand({ workspace: { project_dir: project() } });
+    return readUserStatusLineCommand({ workspace: { project_dir: project(home) } });
   };
 
   beforeEach(async () => {
-    await fs.mkdir(project(), { recursive: true });
-    workspaces.dirs = [project()];
+    const home = mockHome.value;
+    await fs.mkdir(project(home), { recursive: true });
+    workspaces.dirs = [project(home)];
   });
 
   it('reads in order through the agent side: the project\'s local settings, its settings, then the user\'s', async () => {
-    expect(await read()).toBeNull();
-    await writeFile(userSettings(), command('user-cmd'));
+    const home = mockHome.value;
+    expect(await read(home)).toBeNull();
+    await writeFile(userSettings(home), command('user-cmd'));
     const tail = vi.spyOn(await sideFiles(), 'tail');
-    expect(await read()).toBe('user-cmd');
-    expect(tail.mock.calls.map(([file]) => file)).toEqual([projectSettings('settings.local.json'), projectSettings(), userSettings()]);
-    await writeFile(projectSettings(), command('project-cmd'));
-    expect(await read()).toBe('project-cmd');
-    await writeFile(projectSettings('settings.local.json'), command('local-cmd'));
-    expect(await read()).toBe('local-cmd');
+    expect(await read(home)).toBe('user-cmd');
+    expect(tail.mock.calls.map(([file]) => file)).toEqual([projectSettings(home, 'settings.local.json'), projectSettings(home), userSettings(home)]);
+    await writeFile(projectSettings(home), command('project-cmd'));
+    expect(await read(home)).toBe('project-cmd');
+    await writeFile(projectSettings(home, 'settings.local.json'), command('local-cmd'));
+    expect(await read(home)).toBe('local-cmd');
   });
 
   it('a file that names no command, or does not parse, passes to the next one', async () => {
-    await writeFile(userSettings(), command('user-cmd'));
-    await writeFile(projectSettings('settings.local.json'), '{ not json');
-    await writeFile(projectSettings(), JSON.stringify({ model: 'x' }));
-    expect(await read()).toBe('user-cmd');
+    const home = mockHome.value;
+    await writeFile(userSettings(home), command('user-cmd'));
+    await writeFile(projectSettings(home, 'settings.local.json'), '{ not json');
+    await writeFile(projectSettings(home), JSON.stringify({ model: 'x' }));
+    expect(await read(home)).toBe('user-cmd');
   });
 
   it('a refused file stops the search: the command is unknown, so no later file names it', async () => {
-    await writeFile(userSettings(), command('user-cmd'));
-    await writeFile(projectSettings(), command('project-cmd'));
-    await failTail(projectSettings(), 'EACCES');
+    const home = mockHome.value;
+    await writeFile(userSettings(home), command('user-cmd'));
+    await writeFile(projectSettings(home), command('project-cmd'));
+    await failTail(projectSettings(home), 'EACCES');
     const { StatusLineSettingsUnreadableError } = await import('@/pages/api/status/statusline');
-    await expect(read()).rejects.toBeInstanceOf(StatusLineSettingsUnreadableError);
-    await expect(read()).rejects.toMatchObject({ file: projectSettings(), code: 'EACCES' });
+    await expect(read(home)).rejects.toBeInstanceOf(StatusLineSettingsUnreadableError);
+    await expect(read(home)).rejects.toMatchObject({ file: projectSettings(home), code: 'EACCES' });
   });
 
   it('an agent side that is down stops the search too', async () => {
-    await writeFile(userSettings(), command('user-cmd'));
+    const home = mockHome.value;
+    await writeFile(userSettings(home), command('user-cmd'));
     vi.spyOn(await sideFiles(), 'tail').mockRejectedValue(Object.assign(new Error('no agent side'), { code: 'ENOAGENTSIDE' }));
-    await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'ENOAGENTSIDE' });
+    await expect(read(home)).rejects.toMatchObject({ file: projectSettings(home, 'settings.local.json'), code: 'ENOAGENTSIDE' });
   });
 
   it('a refused user settings file is unknown too, never no command', async () => {
-    await writeFile(userSettings(), command('user-cmd'));
-    await failTail(userSettings(), 'EIO');
-    await expect(read()).rejects.toMatchObject({ code: 'EIO' });
+    const home = mockHome.value;
+    await writeFile(userSettings(home), command('user-cmd'));
+    await failTail(userSettings(home), 'EIO');
+    await expect(read(home)).rejects.toMatchObject({ code: 'EIO' });
   });
 });
 
 describe('linked settings and credentials (#180 r1: a dotfile manager links them)', () => {
-  const claude = () => path.join(mockHome.value, '.claude');
-  const userSettings = () => path.join(claude(), 'settings.json');
-  const credentials = () => path.join(claude(), '.credentials.json');
-  const project = () => path.join(mockHome.value, 'repo');
-  const projectSettings = (name = 'settings.json') => path.join(project(), '.claude', name);
+  const claude = (home: string) => path.join(home, '.claude');
+  const userSettings = (home: string) => path.join(claude(home), 'settings.json');
+  const credentials = (home: string) => path.join(claude(home), '.credentials.json');
+  const project = (home: string) => path.join(home, 'repo');
+  const projectSettings = (home: string, name = 'settings.json') => path.join(project(home), '.claude', name);
   const command = (cmd: string) => JSON.stringify({ statusLine: { type: 'command', command: cmd } });
-  const read = async (projectDir = project()) => {
+  const read = async (home: string, projectDir = project(home)) => {
     const { readUserStatusLineCommand } = await import('@/pages/api/status/statusline');
     return readUserStatusLineCommand({ workspace: { project_dir: projectDir } });
   };
@@ -190,8 +214,9 @@ describe('linked settings and credentials (#180 r1: a dotfile manager links them
   };
 
   beforeEach(async () => {
-    await fs.mkdir(project(), { recursive: true });
-    workspaces.dirs = [project()];
+    const home = mockHome.value;
+    await fs.mkdir(project(home), { recursive: true });
+    workspaces.dirs = [project(home)];
   });
 
   afterEach(async () => {
@@ -199,158 +224,189 @@ describe('linked settings and credentials (#180 r1: a dotfile manager links them
   });
 
   it('a settings file linked to a file inside the agent home is read', async () => {
-    const target = path.join(mockHome.value, 'dotfiles', 'claude-settings.json');
+    const home = mockHome.value;
+    const target = path.join(home, 'dotfiles', 'claude-settings.json');
     await writeFile(target, command('user-cmd'));
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(target, userSettings());
-    expect(await read()).toBe('user-cmd');
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(target, userSettings(home));
+    expect(await read(home)).toBe('user-cmd');
   });
 
   it('a settings file linked out of the agent home is refused, with one line that names the cause and the remedy', async () => {
+    const home = mockHome.value;
     const target = path.join(await outside(), 'settings.json');
     await writeFile(target, command('foreign-cmd'));
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(target, userSettings());
-    await expect(read()).rejects.toMatchObject({ name: 'StatusLineSettingsUnreadableError', file: userSettings(), code: 'path-outside-root' });
-    await expect(read()).rejects.toMatchObject({ code: 'path-outside-root' });
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(target, userSettings(home));
+    await expect(read(home)).rejects.toMatchObject({ name: 'StatusLineSettingsUnreadableError', file: userSettings(home), code: 'path-outside-root' });
+    await expect(read(home)).rejects.toMatchObject({ code: 'path-outside-root' });
     const lines = warn.mock.calls.filter(([, message]) => LINK_OUT.test(String(message)));
-    expect(lines).toEqual([[{ file: userSettings(), code: 'path-outside-root' }, expect.stringMatching(LINK_OUT)]]);
+    expect(lines).toEqual([[{ file: userSettings(home), code: 'path-outside-root' }, expect.stringMatching(LINK_OUT)]]);
   });
 
   it('a refused settings file whose stat then fails is unreadable, never absent', async () => {
+    const home = mockHome.value;
     const target = path.join(await outside(), 'settings.json');
     await writeFile(target, command('foreign-cmd'));
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(target, userSettings());
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(target, userSettings(home));
     const files = await sideFiles();
     vi.spyOn(files, 'stat').mockRejectedValue(Object.assign(new Error('EIO'), { code: 'EIO' }));
-    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'EIO' });
+    await expect(read(home)).rejects.toMatchObject({ file: userSettings(home), code: 'EIO' });
   });
 
   it('a settings file linked into the server\'s state is refused', async () => {
-    const target = path.join(mockHome.value, '.purplemux', 'other.json');
+    const home = mockHome.value;
+    const target = path.join(home, '.purplemux', 'other.json');
     await writeFile(target, command('state-cmd'));
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(target, userSettings());
-    await expect(read()).rejects.toMatchObject({ code: 'path-outside-root' });
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(target, userSettings(home));
+    await expect(read(home)).rejects.toMatchObject({ code: 'path-outside-root' });
   });
 
   it('a link with no target is absent', async () => {
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(path.join(mockHome.value, 'dotfiles', 'gone.json'), userSettings());
-    expect(await read()).toBeNull();
+    const home = mockHome.value;
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(path.join(home, 'dotfiles', 'gone.json'), userSettings(home));
+    expect(await read(home)).toBeNull();
   });
 
   it('~/.claude linked out of the agent home: the settings and the credentials are refused, never absent', async () => {
+    const home = mockHome.value;
     const away = await outside();
     await writeFile(path.join(away, 'settings.json'), command('foreign-cmd'));
     await writeFile(path.join(away, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-away' } }));
-    await fs.symlink(away, claude());
-    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'path-outside-root' });
+    await fs.symlink(away, claude(home));
+    await expect(read(home)).rejects.toMatchObject({ file: userSettings(home), code: 'path-outside-root' });
     expect(warn.mock.calls.filter(([, message]) => LINK_OUT.test(String(message)))).toHaveLength(1);
     const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
     expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'path-outside-root' });
   });
 
   it('a link into the home is refused when it sits in a ~/.claude that links out (the link must sit in its place)', async () => {
-    const target = path.join(mockHome.value, 'dotfiles', 'claude-settings.json');
+    const home = mockHome.value;
+    const target = path.join(home, 'dotfiles', 'claude-settings.json');
     await writeFile(target, command('user-cmd'));
     const away = await outside();
     await fs.symlink(target, path.join(away, 'settings.json'));
-    await fs.symlink(away, claude());
-    await expect(read()).rejects.toMatchObject({ file: userSettings(), code: 'path-outside-root' });
+    await fs.symlink(away, claude(home));
+    await expect(read(home)).rejects.toMatchObject({ file: userSettings(home), code: 'path-outside-root' });
   });
 
   it('~/.claude linked to a folder inside the agent home reads as before', async () => {
-    const dotfiles = path.join(mockHome.value, 'dotfiles', 'claude');
+    const home = mockHome.value;
+    const dotfiles = path.join(home, 'dotfiles', 'claude');
     await writeFile(path.join(dotfiles, 'settings.json'), command('user-cmd'));
-    await fs.symlink(dotfiles, claude());
-    expect(await read()).toBe('user-cmd');
+    await fs.symlink(dotfiles, claude(home));
+    expect(await read(home)).toBe('user-cmd');
   });
 
   it('credentials linked inside the home are read; linked out of it, or into the server\'s state, are unreadable', async () => {
+    const home = mockHome.value;
     const { readClaudeCredentials } = await import('@/lib/claude-usage-poller');
-    const inHome = path.join(mockHome.value, 'dotfiles', 'creds.json');
+    const inHome = path.join(home, 'dotfiles', 'creds.json');
     await writeFile(inHome, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-home' } }));
-    await fs.mkdir(claude(), { recursive: true });
-    await fs.symlink(inHome, credentials());
+    await fs.mkdir(claude(home), { recursive: true });
+    await fs.symlink(inHome, credentials(home));
     expect(await readClaudeCredentials()).toEqual({ kind: 'token', token: 'tok-home' });
-    await fs.rm(credentials());
-    const state = path.join(mockHome.value, '.purplemux', 'creds.json');
+    await fs.rm(credentials(home));
+    const state = path.join(home, '.purplemux', 'creds.json');
     await writeFile(state, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-state' } }));
-    await fs.symlink(state, credentials());
+    await fs.symlink(state, credentials(home));
     expect(await readClaudeCredentials()).toEqual({ kind: 'unreadable', code: 'path-outside-root' });
   });
 
   it('a project settings file linked inside the home is read; linked out of it stops the search', async () => {
-    const inHome = path.join(mockHome.value, 'dotfiles', 'project.json');
+    const home = mockHome.value;
+    const inHome = path.join(home, 'dotfiles', 'project.json');
     await writeFile(inHome, command('project-cmd'));
-    await writeFile(userSettings(), command('user-cmd'));
-    await fs.mkdir(path.dirname(projectSettings()), { recursive: true });
-    await fs.symlink(inHome, projectSettings());
-    expect(await read()).toBe('project-cmd');
+    await writeFile(userSettings(home), command('user-cmd'));
+    await fs.mkdir(path.dirname(projectSettings(home)), { recursive: true });
+    await fs.symlink(inHome, projectSettings(home));
+    expect(await read(home)).toBe('project-cmd');
     const target = path.join(await outside(), 'project.json');
     await writeFile(target, command('foreign-cmd'));
-    await fs.symlink(target, projectSettings('settings.local.json'));
-    await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'path-outside-root' });
+    await fs.symlink(target, projectSettings(home, 'settings.local.json'));
+    await expect(read(home)).rejects.toMatchObject({ file: projectSettings(home, 'settings.local.json'), code: 'path-outside-root' });
   });
 
   it('a folder in place of a settings file is absent: the next file is read', async () => {
-    await fs.mkdir(projectSettings('settings.local.json'), { recursive: true });
-    await writeFile(projectSettings(), command('project-cmd'));
-    expect(await read()).toBe('project-cmd');
-    await fs.rm(projectSettings(), { force: true });
-    await writeFile(userSettings(), command('user-cmd'));
-    expect(await read()).toBe('user-cmd');
+    const home = mockHome.value;
+    await fs.mkdir(projectSettings(home, 'settings.local.json'), { recursive: true });
+    await writeFile(projectSettings(home), command('project-cmd'));
+    expect(await read(home)).toBe('project-cmd');
+    await fs.rm(projectSettings(home), { force: true });
+    await writeFile(userSettings(home), command('user-cmd'));
+    expect(await read(home)).toBe('user-cmd');
   });
 
   it('a project whose settings folder cannot be read stops the search, never the user\'s command', async () => {
-    await writeFile(userSettings(), command('user-cmd'));
-    const dir = path.dirname(projectSettings());
+    const home = mockHome.value;
+    await writeFile(userSettings(home), command('user-cmd'));
+    const dir = path.dirname(projectSettings(home));
     await fs.mkdir(dir, { recursive: true });
     await fs.chmod(dir, 0o000);
     try {
-      await expect(read()).rejects.toMatchObject({ file: projectSettings('settings.local.json'), code: 'EACCES' });
+      await expect(read(home)).rejects.toMatchObject({ file: projectSettings(home, 'settings.local.json'), code: 'EACCES' });
     } finally {
       await fs.chmod(dir, 0o755);
     }
   });
 
   it('a project reached through a link is read in the workspace directory that holds its real path', async () => {
-    const other = path.join(mockHome.value, 'other');
+    const home = mockHome.value;
+    const other = path.join(home, 'other');
     await fs.mkdir(other, { recursive: true });
-    workspaces.dirs = [other, project()];
-    await writeFile(projectSettings(), command('project-cmd'));
-    const alias = path.join(mockHome.value, 'alias');
-    await fs.symlink(project(), alias);
-    expect(await read(alias)).toBe('project-cmd');
+    workspaces.dirs = [other, project(home)];
+    await writeFile(projectSettings(home), command('project-cmd'));
+    const alias = path.join(home, 'alias');
+    await fs.symlink(project(home), alias);
+    expect(await read(home, alias)).toBe('project-cmd');
+  });
+
+  it('the directory that holds the project by name is tried first, whatever the order: a project linked out of it stops the search (#180 r2 L1)', async () => {
+    const home = mockHome.value;
+    const ws1 = path.join(home, 'ws1');
+    const ws2 = path.join(home, 'ws2');
+    await writeFile(path.join(ws2, 'real', '.claude', 'settings.json'), command('ws2-cmd'));
+    await writeFile(userSettings(home), command('user-cmd'));
+    await fs.mkdir(ws1, { recursive: true });
+    await fs.symlink(path.join(ws2, 'real'), path.join(ws1, 'proj'));
+    // ws2 first: without the holder-first order, ws2 would admit the real path and its command would run
+    workspaces.dirs = [ws2, ws1];
+    await expect(read(home, path.join(ws1, 'proj'))).rejects.toMatchObject({
+      file: path.join(ws1, 'proj', '.claude', 'settings.json'), code: 'path-outside-root',
+    });
   });
 
   it('a project outside every workspace directory is not read, and the user\'s command runs', async () => {
+    const home = mockHome.value;
     const away = await outside();
     await writeFile(path.join(away, '.claude', 'settings.json'), command('foreign-cmd'));
-    await writeFile(userSettings(), command('user-cmd'));
-    expect(await read(away)).toBe('user-cmd');
+    await writeFile(userSettings(home), command('user-cmd'));
+    expect(await read(home, away)).toBe('user-cmd');
   });
 
   it('a refusal is logged once per file: another tab\'s clean read does not log it again', async () => {
-    const other = path.join(mockHome.value, 'other');
+    const home = mockHome.value;
+    const other = path.join(home, 'other');
     await fs.mkdir(other, { recursive: true });
-    workspaces.dirs = [project(), other];
-    await writeFile(userSettings(), command('user-cmd'));
-    await writeFile(projectSettings(), command('project-cmd'));
-    await failTail(projectSettings(), 'EIO');
-    const refusals = () => warn.mock.calls.filter(([fields]) => (fields as { file?: string }).file === projectSettings());
-    await expect(read()).rejects.toMatchObject({ code: 'EIO' });
-    expect(await read(other)).toBe('user-cmd');
-    await expect(read()).rejects.toMatchObject({ code: 'EIO' });
+    workspaces.dirs = [project(home), other];
+    await writeFile(userSettings(home), command('user-cmd'));
+    await writeFile(projectSettings(home), command('project-cmd'));
+    await failTail(projectSettings(home), 'EIO');
+    const refusals = () => warn.mock.calls.filter(([fields]) => (fields as { file?: string }).file === projectSettings(home));
+    await expect(read(home)).rejects.toMatchObject({ code: 'EIO' });
+    expect(await read(home, other)).toBe('user-cmd');
+    await expect(read(home)).rejects.toMatchObject({ code: 'EIO' });
     expect(refusals()).toHaveLength(1);
   });
 });
 
 describe('the unreadable credentials log (#180 r1 (6))', () => {
   it('logs once per run of unreadable rounds, and again after a readable round', async () => {
-    const credentials = path.join(mockHome.value, '.claude', '.credentials.json');
+    const home = mockHome.value;
+    const credentials = path.join(home, '.claude', '.credentials.json');
     await writeFile(credentials, JSON.stringify({ claudeAiOauth: {} }));
     const { pollClaudeUsageOnce } = await import('@/lib/claude-usage-poller');
     const lines = () => warn.mock.calls.filter(([, message]) => String(message).startsWith('claude credentials'));

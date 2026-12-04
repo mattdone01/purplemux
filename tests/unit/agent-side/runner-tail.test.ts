@@ -4,7 +4,7 @@ import fsp from 'fs/promises';
 import net from 'net';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { filePinOf } from '@/lib/agent-side/local-files';
 import {
@@ -102,6 +102,7 @@ describe('the tail grammar: one for the local side, the server and the runner', 
       [FILE, REQUEST],
       [FILE, { offset: 'end', maxBytes: AGENT_TAIL_MAX_BYTES, rule: { ...RULE, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: [] } }],
       [FILE, { offset: 9_000_000_000, maxBytes: 0, rule: RULE, expect: { dev: '2049', ino: '18446744073709551615', birth: '1796397180088473554' } }],
+      [FILE, { offset: 0, maxBytes: 8, rule: { ...RULE, rel: ['p', 's.jsonl'], home: '/home/agent', linkHome: '/home/agent' } }],
     ];
     for (const [file, request] of requests) {
       const wire = tailRequestOf(file, request);
@@ -110,7 +111,9 @@ describe('the tail grammar: one for the local side, the server and the runner', 
   });
 
   it('the request carries every field of the rule and the pin, and nothing else', () => {
-    const rule: IAgentReadRule = { root: RULE.root, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: ['/srv/x'] };
+    const rule: IAgentReadRule = {
+      root: RULE.root, rel: ['p', 's.jsonl'], home: '/home/agent', denied: ['/home/agent/.purplemux'], allowed: ['/srv/x'], linkHome: '/home/agent',
+    };
     const extra = { ...rule, follow: true } as unknown as IAgentReadRule;
     expect(tailRequestOf(FILE, { offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2', birth: '3' } })).toEqual({
       op: 'tail', path: FILE, offset: 'end', maxBytes: 3, rule, expect: { dev: '1', ino: '2', birth: '3' },
@@ -516,13 +519,13 @@ describe.skipIf(process.platform !== 'linux')('the runner reads a tail on its ow
 const UID = process.getuid?.() ?? 0;
 let serverSeq = 0;
 
-const runnerFiles = async (): Promise<IAgentFiles> => {
+const runnerFiles = async (home?: string): Promise<IAgentFiles> => {
   serverSeq += 1;
   const socketPath = `\0pmux-s5c4-test-${process.pid}-${serverSeq}`;
   const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 70_000 + serverSeq, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
   await server.listening;
   cleanups.push(() => server.close());
-  const handle = startRunner({ socketPath, log: () => {}, side: LOCAL_AGENT_SIDE, retryMs: 20 });
+  const handle = startRunner({ socketPath, log: () => {}, side: LOCAL_AGENT_SIDE, retryMs: 20, ...(home === undefined ? {} : { home }) });
   cleanups.push(() => handle.stop());
   const until = Date.now() + 5_000;
   while (server.side.live === null) {
@@ -720,5 +723,78 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     for await (const chunk of source.chunks()) chunks.push(chunk);
     expect(Buffer.concat(chunks).toString('utf-8')).toBe(`${lines.join('\n')}\n`);
     expect(chunks.length).toBeGreaterThan(2);
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('a link read over the runner (S5b2-2d, #180 r2 (1) and (5))', () => {
+  let home: string;
+  let away: string;
+  beforeEach(async () => {
+    home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-s5b2-home-')));
+    away = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-s5b2-away-')));
+    cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }), () => fs.rmSync(away, { recursive: true, force: true }));
+    await fsp.mkdir(path.join(home, '.claude'));
+    await fsp.mkdir(path.join(home, 'dotfiles'));
+    await fsp.mkdir(path.join(home, '.purplemux'));
+  });
+
+  /** The settings rule of the statusline route, with `linkHome`: the file is ~/.claude/<name>. */
+  const settingsRule = (name: string, linkHome: string = home): IAgentReadRule => ({
+    root: home, rel: ['.claude', name], home, denied: [path.join(home, '.purplemux')], linkHome,
+  });
+  const at = (name: string) => path.join(home, '.claude', name);
+
+  it('the runner follows a link to a file in its home, and refuses a link out of it or into the denied folder, as the local side does', async () => {
+    const files = await runnerFiles(home);
+    await fsp.writeFile(path.join(home, 'dotfiles', 'settings.json'), '{"in":1}');
+    await fsp.writeFile(path.join(away, 'settings.json'), '{"out":1}');
+    await fsp.writeFile(path.join(home, '.purplemux', 'state.json'), '{"state":1}');
+    await fsp.symlink(path.join(home, 'dotfiles', 'settings.json'), at('in.json'));
+    await fsp.symlink(path.join(away, 'settings.json'), at('out.json'));
+    await fsp.symlink(path.join(home, '.purplemux', 'state.json'), at('state.json'));
+    const request = (name: string): IAgentTailRequest => ({ offset: 0, maxBytes: 64, rule: settingsRule(name) });
+    const read = await files.tail(at('in.json'), request('in.json'));
+    expect(read.data.toString()).toBe('{"in":1}');
+    for (const name of ['in.json', 'out.json', 'state.json']) {
+      expect(await outcome(files.tail(at(name), request(name))), name).toEqual(await outcome(LOCAL.tail(at(name), request(name))));
+    }
+    expect(await outcome(files.tail(at('out.json'), request('out.json')))).toEqual({ code: PATH_CONFINEMENT_CODE });
+    expect(await outcome(files.tail(at('state.json'), request('state.json')))).toEqual({ code: PATH_CONFINEMENT_CODE });
+  });
+
+  it('the runner refuses a rule whose linkHome is not its own home, before any read', async () => {
+    const files = await runnerFiles(home);
+    await fsp.writeFile(path.join(away, 'settings.json'), '{"out":1}');
+    await fsp.symlink(path.join(away, 'settings.json'), at('out.json'));
+    const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+    expect(await outcome(files.tail(at('out.json'), { offset: 0, maxBytes: 64, rule: settingsRule('out.json', away) }))).toEqual({ code: 'EINVAL' });
+    expect(tail).not.toHaveBeenCalled();
+    tail.mockRestore();
+    // the same connection reads on; a linkHome that is a link to the runner's home is its home
+    await fsp.symlink(home, path.join(away, 'home-link'));
+    await fsp.writeFile(path.join(home, 'dotfiles', 's.json'), '{"in":1}');
+    await fsp.symlink(path.join(home, 'dotfiles', 's.json'), at('in.json'));
+    const read = await files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', path.join(away, 'home-link')) });
+    expect(read.data.toString()).toBe('{"in":1}');
+  });
+
+  it('a runner of protocol 2 (the tail with no linkHome) is refused at its hello, before any request', async () => {
+    serverSeq += 1;
+    const socketPath = `\0pmux-s5b2-v2-${process.pid}-${serverSeq}`;
+    const logs: TLogLine[] = [];
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 93_000, uid: UID, gid: 0 }), log: (event, fields) => logs.push([event, fields]), timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    const frames: Buffer[] = [];
+    await new Promise<void>((resolve) => {
+      const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: 2 })));
+      client.on('data', (chunk: Buffer) => frames.push(chunk));
+      client.on('error', () => {});
+      client.on('close', () => resolve());
+    });
+    expect(logs.find(([event]) => event === 'runner-dropped')?.[1]).toMatchObject({ reason: 'protocol version 2' });
+    expect(server.side.live).toBeNull();
+    // the server sent the refused runner no request
+    expect(Buffer.concat(frames).length).toBe(0);
   });
 });
