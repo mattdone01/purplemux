@@ -1,7 +1,10 @@
 // later_timeline_empty_on_error (GATES, from #172 r1 Q3): a transcript read that failed for another reason than a
 // refusal or a file not written yet is served as an error the client can retry, never as an empty page or zero counts.
 // This module owns that vocabulary: the error word of the 503 body, and the label map from a failure code to the words
-// the face shows. It runs on both sides, so it imports nothing from the server.
+// the face shows. It runs on both sides: its one import, the agent side's down codes, is a module with no runtime import
+// (a test pins that).
+
+import { AGENT_SIDE_DOWN_CODES } from '@/lib/agent-side/refusing';
 
 /** The `error` of a timeline route's 503 body; `code` names the failed read (ITranscriptSource.failure). */
 export const READ_FAILED = 'read-failed';
@@ -14,9 +17,9 @@ export interface IReadFailedBody {
 /** Why a transcript read failed, as the face names it: a label key, never the code. */
 export type TReadFailureReason = 'runner' | 'timeout' | 'access' | 'unknown';
 
+/** The runner label covers every code of a call that no agent side could take (ENOAGENTSIDE, ERUNNERDOWN, ERUNNERLOST). */
 const READ_FAILURE_REASONS: Readonly<Record<string, TReadFailureReason>> = {
-  ERUNNERDOWN: 'runner',
-  ERUNNERLOST: 'runner',
+  ...Object.fromEntries([...AGENT_SIDE_DOWN_CODES].map((code): [string, TReadFailureReason] => [code, 'runner'])),
   ETIMEDOUT: 'timeout',
   EAGAIN: 'timeout',
   EACCES: 'access',

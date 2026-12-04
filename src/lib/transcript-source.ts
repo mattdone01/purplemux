@@ -25,15 +25,16 @@ export interface ITranscriptSource {
   readonly pin: IAgentFilePin | null;
   /**
    * Whether a tail was refused: the path now names another file than the pin (AGENT_FILE_REPLACED) or, once pinned, no
-   * file (ENOENT), or the opened file broke the rule. A reader that answers a failed read as empty still leaves this
-   * set, so its caller can refuse.
+   * file (ENOENT or ENOTDIR), or the opened file broke the rule. A reader that answers a failed read as empty still
+   * leaves this set, so its caller can refuse.
    */
   readonly refused: boolean;
   /**
-   * The code of the last tail when it failed for another reason than a refusal or an absent file (isAbsentRead: ENOENT
-   * or ENOTDIR before a pin): an unknown read, never an empty transcript (later_timeline_empty_on_error). Null after a tail that read, a
-   * refusal or an absence. A reader that answers a failed read as empty still leaves this set, so its caller can serve
-   * an error with Retry. The code is failureCode's: the error's own, or `unreadable`.
+   * The code of the last tail when it failed for another reason than a refusal or an absent file: an unknown read,
+   * never an empty transcript (later_timeline_empty_on_error). An absent file is ENOENT or ENOTDIR before a pin
+   * (isAbsentRead); after a pin, either one is a refusal. Null after a tail that read, a refusal or an absence. A reader
+   * that answers a failed read as empty still leaves this set, so its caller can serve an error with Retry. The code is
+   * failureCode's: the error's own, or `unreadable`.
    */
   readonly failure: string | null;
   /** Forgets the pin, the refusal, the failure and the rewrite mark: the next tail reads whatever file the path names now. */
@@ -190,9 +191,11 @@ class TranscriptSource implements ITranscriptSource {
         offset, maxBytes, rule: this.rule, ...(this.currentPin ? { expect: this.currentPin } : {}),
       });
     } catch (error) {
-      // A pinned file the path no longer opens (ENOENT) is gone from it, as a file put in its place is.
+      // A pinned file the path no longer opens (ENOENT, or ENOTDIR: a folder on the path is now a file) is gone from it,
+      // as a file put in its place is.
       const code = (error as NodeJS.ErrnoException).code;
-      const refusal = code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && code === 'ENOENT');
+      const gone = code === 'ENOENT' || code === 'ENOTDIR';
+      const refusal = code === AGENT_FILE_REPLACED || isPathConfinementError(error) || (this.currentPin !== null && gone);
       if (refusal) this.wasRefused = true;
       // An absent file (isAbsentRead) is an empty transcript; any other failure is an unknown read.
       this.lastFailure = refusal || isAbsentRead(this, error) ? null : failureCode(error);

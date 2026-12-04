@@ -39,6 +39,7 @@ import ContextCompactedItem from '@/components/features/timeline/context-compact
 import ErrorNoticeItem from '@/components/features/timeline/error-notice-item';
 import LoadOlderFailure from '@/components/features/timeline/load-older-failure';
 import { READ_FAILURE_LABEL_KEYS, type TReadFailureReason } from '@/lib/timeline-read-failure';
+import { loadOlderFace, nextFailedLoad, standingLoadFailure, type IFailedLoad } from '@/lib/timeline-load-older';
 import { reloadForReconnectRecovery, shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
 
 interface ITimelineViewProps {
@@ -800,8 +801,9 @@ const TimelineView = ({
 
   // An older page that could not be read (later_timeline_empty_on_error), kept with the loader that read it: a new
   // loader (another session, or a page that changed hasMore) starts with no failure.
-  const [failedLoad, setFailedLoad] = useState<{ reason: TReadFailureReason; loader: typeof onLoadMore } | null>(null);
-  const loadOlderFailure = failedLoad !== null && failedLoad.loader === onLoadMore ? failedLoad.reason : null;
+  const [failedLoad, setFailedLoad] = useState<IFailedLoad<typeof onLoadMore> | null>(null);
+  const loadOlderFailure = standingLoadFailure(failedLoad, onLoadMore);
+  const olderFace = loadOlderFace(hasMore, isLoadingMore, loadOlderFailure);
 
   /** The one read of an older page: the button, the scroll trigger and Retry all start it. */
   const startLoadMore = useCallback(() => {
@@ -817,7 +819,7 @@ const TimelineView = ({
     }
 
     onLoadMore().then((reason) => {
-      setFailedLoad(reason === null ? null : { reason, loader: onLoadMore });
+      setFailedLoad(nextFailedLoad(reason, onLoadMore));
     }).finally(() => {
       isLoadingMoreRef.current = false;
       setIsLoadingMore(false);
@@ -906,15 +908,15 @@ const TimelineView = ({
       >
         <div ref={contentRef} className="mx-auto max-w-content">
           {hasMore && <div ref={sentinelRef} className="h-px" />}
-          {hasMore && !isLoadingMore && loadOlderFailure && (
+          {olderFace.kind === 'failure' && (
             <LoadOlderFailure
               message={t('loadOlderFailed')}
-              reason={t(READ_FAILURE_LABEL_KEYS[loadOlderFailure])}
+              reason={t(READ_FAILURE_LABEL_KEYS[olderFace.reason])}
               retryLabel={tc('retry')}
               onRetry={retryLoadOlder}
             />
           )}
-          {hasMore && !isLoadingMore && !loadOlderFailure && (
+          {olderFace.kind === 'button' && (
             <div className="flex justify-center py-2">
               <Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground" onClick={triggerLoadMore}>
                 <ChevronsUp size={12} className="mr-1" />
@@ -922,7 +924,7 @@ const TimelineView = ({
               </Button>
             </div>
           )}
-          {isLoadingMore && (
+          {olderFace.kind === 'loading' && (
             <div className="flex flex-col gap-3 px-4 py-3">
               {[44, 32, 48].map((w, i) => (
                 <div key={i} className="flex flex-col gap-1.5">
