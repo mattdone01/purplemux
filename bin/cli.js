@@ -3207,6 +3207,9 @@ const cmdTabClose = async (args) => {
   for (const p of Array.isArray(body.survivors) ? body.survivors : []) lines.push(`survivor ${p.pid} ${p.comm} ${p.args}`);
   // Signalled, then unreadable: not known to be gone, and never counted killed.
   for (const p of Array.isArray(body.unknown) ? body.unknown : []) lines.push(`unknown ${p.pid} ${p.comm} ${p.args}`);
+  // later_reap_protected_set: a reap whose list could not be read is never printed as a clean one.
+  if (body.unread === 'protected-set') lines.push('reap: skipped (the server\'s own processes could not be listed): the reaper signalled nothing; the pane\'s process group and its session were closed; `purplemux tab orphans --reap` can reap what is left');
+  if (body.unread === 'targets') lines.push('reap: incomplete (a list of the tab\'s processes could not be read): a process it did not list was not signalled; `purplemux tab orphans --reap` can reap what is left');
   if (body.reaper === 'unavailable') lines.push('reaper: unavailable (no /proc): only the pane group was signalled');
   if (body.reaper === 'remote-skipped') lines.push('reaper: skipped (the host is out of remote.hosts and did not answer): nothing on it was reaped');
   if (body.envMarker === 'absent') lines.push('envMarker: absent (a tab created before per-tab identity): only its pane descendants were reaped');

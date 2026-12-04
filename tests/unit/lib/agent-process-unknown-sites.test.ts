@@ -10,7 +10,7 @@ const ROOT = path.resolve(__dirname, '../../..');
 
 /** The readers with a third answer, and the functions that hand it on: a provider's run state, Mission Control's target. */
 const READERS = [
-  'agentRunState', 'claudeRunState', 'codexRunState', 'findAgentProcess', 'grokRunState', 'observeMissionTarget', 'paneProcesses',
+  'agentRunState', 'claudeRunState', 'codexRunState', 'findAgentProcess', 'getDescendantPids', 'grokRunState', 'observeMissionTarget', 'paneProcesses',
   'processState', 'readChildPids', 'readProcChildren', 'resolveMissionTargetIdentity',
 ];
 
@@ -55,15 +55,19 @@ const CALLERS: Record<string, { names: Record<string, number>; onUnknown: string
   'src/lib/auto-resume.ts': { names: { readChildPids: 2 }, onUnknown: 'types nothing, creates nothing, logs why' },
   'src/lib/timeline-server.ts': { names: { agentRunState: 1 }, onUnknown: 'read-failed, never an empty init' },
   'src/pages/api/check-agent.ts': { names: { agentRunState: 1, readChildPids: 2 }, onUnknown: '503' },
-  // later_reap_protected_set: the walk in tmux.ts still reads a failed listing as no children.
-  'src/lib/tmux.ts': { names: { readProcChildren: 2 }, onUnknown: 'asks pgrep; a failed pgrep is still no children (open)' },
+  // later_reap_protected_set: the walk answers null; each user of it decides what that means.
+  'src/lib/tmux.ts': {
+    names: { getDescendantPids: 4, readChildPids: 2 },
+    onUnknown: 'the walk is null; a close reaps what it listed and says unread (targets), or signals nothing (protected-set); ports show none',
+  },
+  'src/lib/tab-orphans-service.ts': { names: { getDescendantPids: 2 }, onUnknown: 'the host is unread with why; nothing is reaped' },
 };
 
 /** The modules that run `pgrep` themselves. A caller elsewhere uses `readChildPids`. */
 const PGREP_SITES: Record<string, number> = {
   'src/lib/process-utils.ts': 1,
-  // later_reap_protected_set: the descendant walk, and the last command of a shell.
-  'src/lib/tmux.ts': 2,
+  // The last command of a shell (getLastCommand): a display read, null for none and for unread; it signals nothing.
+  'src/lib/tmux.ts': 1,
 };
 
 /** The removed readers: each answered a failed listing with `[]` or `false`. */

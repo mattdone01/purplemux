@@ -12,7 +12,7 @@ import { agentLaunchOptionsForTab } from '@/lib/agent-launch-policy';
 // the same tab id, without the close events that drop what is keyed on it.
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
-const REAP = { reaper: 'linux', envMarker: 'present', killed: [{ pid: 4242, comm: 'claude', args: 'claude --resume' }], survivors: [] };
+const REAP = { reaper: 'linux', envMarker: 'present', killed: [{ pid: 4242, comm: 'claude', args: 'claude --resume' }], survivors: [], unknown: [] };
 const tmux = vi.hoisted(() => ({
   killSession: vi.fn(),
   hasSession: vi.fn(async (_name: string) => false),
@@ -566,6 +566,25 @@ describe('restartTab (ADR-0028)', () => {
     expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
     expect(events).toEqual(['restart:tab-t:restarting', 'restart:tab-t:failed']);
     expect(await auditLines()).toEqual([expect.objectContaining({ outcome: 'not-confirmed', reaped: { killed: 1, survivors: 1 } })]);
+  });
+
+  // later_reap_protected_set: a reap whose listing failed, or whose targets it cannot read, killed not known all.
+  // #212 r1 (6): an unread list has its own reason, and `unread` is in reaped and in the audit line.
+  it.each([
+    ['the protected set was not listed', { unread: 'protected-set', killed: [] }, { killed: 0, survivors: 0, unread: 'protected-set' },
+      'the reap could not read a list it needed (protected-set): not every process is known to be gone; nothing was relaunched'],
+    ['the targets were not all listed', { unread: 'targets' }, { killed: 1, survivors: 0, unread: 'targets' },
+      'the reap could not read a list it needed (targets): not every process is known to be gone; nothing was relaunched'],
+    ['a target is unknown', { unknown: [{ pid: 78, comm: 'sleep', args: 'sleep 600' }] }, { killed: 1, survivors: 0 },
+      'the reap left a process or the session behind; nothing was relaunched'],
+  ])('%s: 500 restart-not-confirmed with its own reason, and nothing is relaunched', async (_name, part, reaped, error) => {
+    tmux.killSession.mockResolvedValue({ ...REAP, unknown: [], ...part });
+    await writeLayout([claudeTab()]);
+    const { restartTab } = await import('@/lib/tab-restart');
+    expect((await restartTab(input())).body).toEqual({ code: 'restart-not-confirmed', tabId: 'tab-t', reaped, error });
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+    expect(await auditLines()).toEqual([expect.objectContaining({ outcome: 'not-confirmed', reaped })]);
   });
 
   it('a session still present after the reap answers 500 restart-not-confirmed', async () => {

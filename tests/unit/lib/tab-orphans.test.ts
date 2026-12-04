@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { filterEnviron } from '@/lib/agent-side/local-proc';
-import { defaultReaperDeps } from '@/lib/tab-reaper';
+import { defaultReaperDeps, ProtectedSetUnreadError } from '@/lib/tab-reaper';
 import {
   ORPHAN_ENV_NAMES,
   ORPHAN_MIN_AGE_MS,
@@ -259,8 +259,28 @@ describe('collectLocalOrphanFacts and classifyOrphans (fake /proc)', () => {
   });
 });
 
+describe('collectLocalOrphanFacts: a listing that failed (later_reap_protected_set)', () => {
+  it('the server\'s own processes not listed: no facts, an error that says why, never a host of orphans', async () => {
+    const fake = fakeProc(fleet());
+    fake.deps.serverDescendants = async () => null;
+    await expect(collectLocalOrphanFacts(fake.deps, scopeOf())).rejects.toBeInstanceOf(ProtectedSetUnreadError);
+    await expect(collectLocalOrphanFacts(fake.deps, scopeOf())).rejects.toThrow(/could not be listed/);
+  });
+});
+
 describe('reapLocalOrphans', () => {
   const readable = async () => TREE;
+
+  // later_reap_protected_set: a reap whose protected set is unknown signals nothing and says why.
+  it('the server\'s own processes not listed: every target is refused protected-set-unread, and nothing is signalled', async () => {
+    const { facts, deps, signals } = await collect();
+    const targets = targetsOf(classifyOrphans(null, facts, owned)).filter((t) => t.entry.kind === 'duplicate-agent');
+    expect(targets.length).toBeGreaterThan(0);
+    deps.serverDescendants = async () => null;
+    const outcomes = await reapLocalOrphans(deps, targets, facts.tree, readable);
+    expect(outcomes.map((o) => [o.pid, o.outcome, o.refusal])).toEqual(targets.map((t) => [t.entry.process.pid, 'refused', 'protected-set-unread']));
+    expect(signals).toEqual([]);
+  });
 
   it('the duplicate case: only the agent outside the current pane tree is signalled; the agent in it stays', async () => {
     const { facts, deps, signals, alive } = await collect();

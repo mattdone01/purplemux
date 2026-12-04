@@ -63,7 +63,7 @@ vi.mock('@/lib/tmux', () => ({
   killSession: vi.fn(async (name: string) => {
     fake.events.push('kill');
     fake.live.delete(name);
-    return { reaper: 'linux', envMarker: 'present', killed: [], survivors: [] };
+    return { reaper: 'linux', envMarker: 'present', killed: [], survivors: [], unknown: [] };
   }),
   probeRemoteKit: vi.fn(async () => {}),
   resolveExistingDir: vi.fn(async (cwd?: string) => cwd),
