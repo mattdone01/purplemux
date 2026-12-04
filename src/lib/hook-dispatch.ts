@@ -192,6 +192,8 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
   // quiet while a subagent's prompt held the tab in needs-input and no longer does. None of this can
   // happen while Codex tabs launch with --yolo (dangerouslySkipPermissions, true on this host; the
   // Codex orchestrators record approval_policy "never"). A dialog-aware send guard is its own story.
+  // A `codex exec` that the agent runs is dropped the same way under a tab bound to another session
+  // (later_codex_nested_exec): it inherits the tab's generation and tmux session (subagent-hook.ts, rule 3).
   // S5b2-2d part 7c-2: a transcript that is not under ~/.codex/sessions by the words or the real path known asks the
   // agent side for the root's real path again, beside the rollout read and inside the same deadline, never after it.
   const rootRefresh = typeof payload.transcript_path === 'string' && !isCodexJsonlPath(payload.transcript_path)
