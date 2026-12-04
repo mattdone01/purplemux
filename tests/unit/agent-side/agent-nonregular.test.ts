@@ -1,14 +1,16 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
+import fsp from 'fs/promises';
 import net from 'net';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
 import { AGENT_NOT_REGULAR, type IAgentFiles } from '@/lib/agent-side/types';
+import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 
 // #146 r1 gate: an agent read or write of a FIFO (or a socket, or a device) must never hold a threadpool thread. A
 // blocking open of a FIFO with no writer waits for ever; libuv has four threads, so four such reads stop every file
@@ -99,6 +101,34 @@ describe.skipIf(process.platform !== 'linux').each([
     expect(await settle(files.read(fifo))).toBe(AGENT_NOT_REGULAR);
   });
 
+  it('the check reads the opened descriptor, not the path: a regular file renamed over the FIFO after the open', async () => {
+    const files = await filesOf();
+    const fifo = path.join(dir, 'pipe');
+    mkfifo(fifo);
+    holdReader(fifo);
+    const realOpen = fsp.open.bind(fsp);
+    const swapAfterOpen = vi.spyOn(fsp, 'open').mockImplementation((async (file: fs.PathLike, flags?: number, mode?: number) => {
+      const handle = await realOpen(file, flags, mode);
+      if (String(file) === fifo) {
+        fs.writeFileSync(path.join(dir, 'plain'), 'a regular file');
+        fs.renameSync(path.join(dir, 'plain'), fifo);
+      }
+      return handle;
+    }) as never);
+    try {
+      expect(await settle(files.read(fifo))).toBe(AGENT_NOT_REGULAR);
+      expect(fs.lstatSync(fifo).isFile()).toBe(true);
+      // The write: the FIFO is made again, opened (a reader holds it), then a regular file goes over the path.
+      fs.rmSync(fifo);
+      mkfifo(fifo);
+      holdReader(fifo);
+      expect(await settle(files.write(fifo, 'never written'))).toBe(AGENT_NOT_REGULAR);
+      expect(fs.readFileSync(fifo, 'utf-8')).toBe('a regular file');
+    } finally {
+      swapAfterOpen.mockRestore();
+    }
+  });
+
   it('a read of a unix socket file refuses with the not-regular code', async () => {
     const files = await filesOf();
     const sock = path.join(dir, 'sock');
@@ -186,4 +216,53 @@ describe.skipIf(process.platform !== 'linux').each([
     await files.write(path.join(dir, 'link'), 'through the link');
     expect(fs.readFileSync(file, 'utf-8')).toBe('through the link');
   });
+});
+
+// #160 r1 (2): a service is a session leader with no controlling terminal (setsid). An open of a tty without O_NOCTTY
+// makes it the session's controlling terminal, and a later hangup of that tty ends the service with SIGHUP. A setsid
+// child calls each open on a fresh pty slave and reads its own tty_nr (/proc/self/stat field 7) after each.
+const ttyNrScript = `(async () => {
+  const fs = require('fs');
+  const pick = (m) => (m.default ?? m);
+  const { LOCAL_AGENT_SIDE } = pick(await import('@/lib/agent-side/local'));
+  const { openChecked } = pick(await import('@/lib/confine'));
+  const slave = process.argv[process.argv.length - 1];
+  const ttyNr = () => Number(fs.readFileSync('/proc/self/stat', 'utf-8').split(') ')[1].split(' ')[4]);
+  const codeOf = (call) => call.then(() => 'ok', (error) => error.code);
+  const out = { start: ttyNr() };
+  out.read = [await codeOf(LOCAL_AGENT_SIDE.files.read(slave)), ttyNr()];
+  out.write = [await codeOf(LOCAL_AGENT_SIDE.files.write(slave, 'x')), ttyNr()];
+  out.openChecked = [await codeOf(openChecked(slave, () => true, '/dev')), ttyNr()];
+  // The control: an open with no O_NOCTTY does take the tty, so the three checks above can fail.
+  fs.closeSync(fs.openSync(slave, fs.constants.O_RDWR));
+  out.control = ttyNr();
+  console.log(JSON.stringify(out));
+})()`;
+
+const hasSetsid = process.platform === 'linux' && spawnSync('sh', ['-c', 'command -v setsid && command -v python3']).status === 0;
+
+describe.skipIf(!hasSetsid)('a tty under the agent paths never becomes the controlling terminal (O_NOCTTY)', () => {
+  it('a setsid process reads, writes and opens a fresh pty slave, and keeps tty_nr 0', async () => {
+    // A fresh pty: the master stays open in a helper; the slave is closed there, so no session holds it.
+    const helper = spawn('python3', ['-I', '-c', 'import os,sys\nm,s=os.openpty()\nprint(os.ttyname(s), flush=True)\nos.close(s)\nsys.stdin.read()'], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    cleanups.push(() => helper.kill());
+    const slave = await new Promise<string>((resolve, reject) => {
+      helper.stdout.once('data', (chunk: Buffer) => resolve(chunk.toString().trim()));
+      helper.once('error', reject);
+    });
+    expect(slave).toMatch(/^\/dev\/pts\/\d+$/);
+    // node itself is the session leader (the tsx CLI would run the script in a child): node --import tsx.
+    const child = spawnSync('setsid', ['-w', process.execPath, '--import', 'tsx', '-e', ttyNrScript, slave], {
+      cwd: process.cwd(), encoding: 'utf-8', timeout: 60_000,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    const out = JSON.parse(child.stdout.trim().split('\n').at(-1) ?? '{}');
+    expect(out.start).toBe(0);
+    expect(out.read).toEqual([AGENT_NOT_REGULAR, 0]);
+    expect(out.write).toEqual([AGENT_NOT_REGULAR, 0]);
+    expect(out.openChecked).toEqual([PATH_CONFINEMENT_CODE, 0]);
+    expect(out.control).not.toBe(0);
+  }, 90_000);
 });

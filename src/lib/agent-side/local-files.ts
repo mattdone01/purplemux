@@ -52,12 +52,13 @@ const notRegular = (file: string, isDirectory: boolean): NodeJS.ErrnoException =
  * Opens an agent file for a read or a write that waits for nothing (#146 r1 gate): `O_NONBLOCK`, so a FIFO never holds
  * a threadpool thread (a read open with no writer, a write open with no reader), then the descriptor must be a regular
  * file before any byte moves. A FIFO with no reader refuses a write open (ENXIO): that is the same refusal. A link is
- * still followed, as before. On a regular file `O_NONBLOCK` changes nothing.
+ * still followed, as before. On a regular file with a lease, `O_NONBLOCK` gives EAGAIN at once (no wait for the break).
+ * `O_NOCTTY`: a tty never becomes the controlling terminal of a session leader (a service), so no hangup ends it.
  */
 const openRegular = async (file: string, flags: number, mode?: number): Promise<{ handle: fs.FileHandle; st: Stats }> => {
   let handle: fs.FileHandle;
   try {
-    handle = await fs.open(file, flags | fsConstants.O_NONBLOCK, mode);
+    handle = await fs.open(file, flags | fsConstants.O_NONBLOCK | fsConstants.O_NOCTTY, mode);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENXIO') throw notRegular(file, false);
     throw error;
