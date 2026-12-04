@@ -27,6 +27,19 @@ export const REAL_HOMES_ENV = 'PMUX_TEST_REAL_HOMES';
 export const HOME_ROOT_ENV = 'PMUX_TEST_HOME_ROOT';
 /** The real TMUX_TMPDIR (default /tmp): the acceptance e2e names the LIVE socket directory with it. */
 export const REAL_TMUX_TMPDIR_ENV = 'PMUX_TEST_REAL_TMUX_TMPDIR';
+/** The temp directory the run started with (os.tmpdir() before the run moved it): what the temp guard watches. */
+export const REAL_TMPDIR_ENV = 'PMUX_TEST_REAL_TMPDIR';
+/** This run's own folder in the real temp directory: TMPDIR of every test process, removed at the end of the run. */
+export const RUN_TMPDIR_ENV = 'PMUX_TEST_RUN_TMPDIR';
+/** The prefix of a run folder: short, because a unix socket path under it has a limit of about 107 bytes. */
+export const RUN_TMPDIR_PREFIX = 'pmt-';
+
+/**
+ * Makes this run's folder in `realTmp` (later_test_tmp_leak). Every test process gets it as TMPDIR, so os.tmpdir() and
+ * mktemp in a child put what a test makes there, and the run removes it all at its end. Measured 4 Dec 2026: the unit
+ * tests left about 51k folders a day in mdserver1's /tmp, and the engineering gates refuse below 15% free inodes.
+ */
+export const makeRunTmpdir = (realTmp: string): string => fs.mkdtempSync(path.join(realTmp, RUN_TMPDIR_PREFIX));
 
 /**
  * Variables a test process must not inherit (later_test_home_isolation). Each names a home other than HOME (the agent
@@ -194,7 +207,16 @@ export const verifyNoLeaks = (realHome: string, root: string): void => {
 
 export default function setup(): () => void {
   const realHome = os.homedir();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-test-home-'));
+  // First the run folder: the home root and the tmux folder below are made in it, with short names (socket paths).
+  const realTmp = os.tmpdir();
+  const runTmp = makeRunTmpdir(realTmp);
+  const saved = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+  process.env[REAL_TMPDIR_ENV] = realTmp;
+  process.env[RUN_TMPDIR_ENV] = runTmp;
+  process.env.TMPDIR = runTmp;
+  process.env.TMP = runTmp;
+  process.env.TEMP = runTmp;
+  const root = fs.mkdtempSync(path.join(runTmp, 'h'));
   fs.writeFileSync(path.join(root, OFFSETS_FILE), JSON.stringify(snapshotLogSizes(realHome)));
   const readPasswd = () => { try { return fs.readFileSync('/etc/passwd', 'utf-8'); } catch { return null; } };
   process.env[REAL_HOMES_ENV] = realHomesAt(process.env, realHome, os.userInfo().homedir, readPasswd).join(path.delimiter);
@@ -206,7 +228,7 @@ export default function setup(): () => void {
   // LIVE server's sessions (story 16 review r2: a prefix `-t` match could kill one).
   const realTmuxTmpdir = process.env.TMUX_TMPDIR;
   process.env[REAL_TMUX_TMPDIR_ENV] = realTmuxTmpdir ?? '/tmp';
-  process.env.TMUX_TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-test-tmux-'));
+  process.env.TMUX_TMPDIR = fs.mkdtempSync(path.join(runTmp, 't'));
   const tmuxDir = process.env.TMUX_TMPDIR;
 
   return () => {
@@ -219,6 +241,12 @@ export default function setup(): () => void {
       else process.env.TMUX_TMPDIR = realTmuxTmpdir;
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(tmuxDir, { recursive: true, force: true });
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      // Everything the test processes made in os.tmpdir() goes with it.
+      fs.rmSync(runTmp, { recursive: true, force: true });
     }
   };
 }

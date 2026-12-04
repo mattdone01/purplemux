@@ -104,7 +104,8 @@ describe('job files: anywhere but the denied folders, judged on real paths and o
       '/dev/null',
       '/run/credentials/x.service/token',
       path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`, 'default'),
-      path.join(scratch, '..', '..', path.relative('/', state()), 'config.json'),
+      // Up from the scratch folder to / by its own depth (a run folder adds one), then down: the '..' segments stay.
+      [scratch, path.relative(scratch, '/'), path.relative('/', state()), 'config.json'].join(path.sep),
     ]) {
       expect(await jobFileRefusal(denied, ''), denied).toMatch(/a file a seat names may not be in/);
     }

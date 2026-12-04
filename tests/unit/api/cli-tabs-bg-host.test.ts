@@ -104,7 +104,8 @@ describe('tab bg add: stderrFile and exitCodeFile are never in the server state 
 
   it.each([
     ['a file in the state directory', () => path.join(state, 'cli-token')],
-    ['a parent segment into it', () => path.join(scratch, '..', '..', path.relative('/', state), 'config.json')],
+    // Up from the scratch folder to / by its own depth (a run folder adds one), then down: the '..' segments stay.
+    ['a parent segment into it', () => [scratch, path.relative(scratch, '/'), path.relative('/', state), 'config.json'].join(path.sep)],
     ['a link to it', () => { fs.symlinkSync(state, path.join(scratch, 'st')); return path.join(scratch, 'st', 'cli-token'); }],
     ['NUL', () => path.join(scratch, 'job\0.err')],
   ])('refuses %s with path-not-allowed and registers nothing', async (_name, file) => {
