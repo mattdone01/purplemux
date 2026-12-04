@@ -10,6 +10,11 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts', 'tests/**/*.test.tsx'],
     environment: 'node',
+    // Load-safe budgets (later_flake_load_timing): under a full-suite load of about 40, a cold module transform alone
+    // took 10.5 s (2.1 s idle), and suites that spawn the CLI or import route modules per test passed 5 s. A hang still
+    // fails, later.
+    testTimeout: 20_000,
+    hookTimeout: 30_000,
     globals: false,
     // HOME is a temporary root for every test process; the run fails if a test
     // process writes into the real ~/.purplemux/logs (see the setup files).
