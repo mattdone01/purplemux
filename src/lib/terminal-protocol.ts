@@ -21,6 +21,19 @@ export const MSG_SELECTION_TEXT = 0x09;
 export const TAB_RESTARTING_CODE = 4002;
 export const TAB_RESTARTING_REASON = 'Tab restarting';
 
+/**
+ * An attach (ssh, or a local tmux client) ended or could not start while the session may still run (ADR-0022, review
+ * r1 B1; ADR-0028 §12). Not 1000: the client reads 1000 as the session's end and closes the tab, which reaps the work.
+ * Not 1011: the client reads that as "not found" and restarts the session. The client retries a 4001.
+ */
+export const REMOTE_ATTACH_LOST_CODE = 4001;
+/** The reasons of a 4001 before an attach: the presence probe had no runner, or no remote host, to ask. */
+export const RUNNER_UNAVAILABLE_REASON = 'Runner unavailable';
+export const REMOTE_HOST_UNREACHABLE_REASON = 'Remote host unreachable';
+/** The reasons of a 4001 after an attach: it ended while the session may still run. */
+export const ATTACH_LOST_REASON = 'Attach lost';
+export const REMOTE_ATTACH_LOST_REASON = 'Remote attach lost';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 

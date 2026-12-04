@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { nanoid } from 'nanoid';
-import type { TConnectionStatus, TDisconnectReason } from '@/types/terminal';
+import type { TConnectionStatus, TDisconnectReason, TLostAttachReason } from '@/types/terminal';
 import {
   MSG_STDOUT,
   MSG_INPUT_ERROR,
@@ -15,6 +15,11 @@ import {
   encodeResize,
   encodeHeartbeat,
   decodeMessage,
+  ATTACH_LOST_REASON,
+  REMOTE_ATTACH_LOST_CODE,
+  REMOTE_ATTACH_LOST_REASON,
+  REMOTE_HOST_UNREACHABLE_REASON,
+  RUNNER_UNAVAILABLE_REASON,
   TAB_RESTARTING_CODE,
 } from '@/lib/terminal-protocol';
 import { shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
@@ -94,15 +99,64 @@ export const terminalCloseAction = (code: number, retries: number, restartRetrie
   return { kind: 'exhausted' };
 };
 
-/** The retry counts of one terminal: the backoff budget and the 4002 restart count (ADR-0028 §12). */
+/**
+ * The retry counts of one terminal: the backoff budget, the 4002 restart count (ADR-0028 §12), and the lost attaches in
+ * a row (4001 closes with no frame between: the runner, or a remote host, stays away).
+ */
 export interface ITerminalRetryCounts {
   retries: number;
   restartRetries: number;
+  lostAttaches: number;
 }
 
-export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, restartRetries: 0 });
+export const NO_RETRIES: ITerminalRetryCounts = Object.freeze({ retries: 0, restartRetries: 0, lostAttaches: 0 });
 
-export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: number };
+/** A socket event: an open, a close, or a frame from the server (the attach holds). */
+export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'frame' } | { kind: 'close'; code: number };
+
+/** The lost attaches in a row retried after 1 s, before the run backs off: a runner restart (about 2.3 s) fits. */
+const LOST_ATTACH_FAST_RETRIES = 5;
+
+/** The wait before the next attach, after the [lostAttaches]-th lost attach in a row: 1 s five times, then 2 to 16 s. */
+export const lostAttachDelay = (lostAttaches: number): number =>
+  lostAttaches <= LOST_ATTACH_FAST_RETRIES
+    ? RECONNECT_DELAYS[0]
+    : RECONNECT_DELAYS[Math.min(lostAttaches - LOST_ATTACH_FAST_RETRIES, RECONNECT_DELAYS.length - 1)];
+
+/** From this many lost attaches in a row, the terminal names the served reason in place of the retry count. */
+export const LOST_ATTACH_NOTICE_AFTER = 3;
+
+const LOST_ATTACH_REASONS: Readonly<Record<string, TLostAttachReason>> = {
+  [RUNNER_UNAVAILABLE_REASON]: 'runner-unavailable',
+  [REMOTE_HOST_UNREACHABLE_REASON]: 'remote-unreachable',
+  [ATTACH_LOST_REASON]: 'attach-lost',
+  [REMOTE_ATTACH_LOST_REASON]: 'attach-lost',
+};
+
+/** The served reason of a 4001 as a label key; a reason the map does not name is 'unknown', never the served text. */
+export const lostAttachReason = (served: string): TLostAttachReason =>
+  Object.hasOwn(LOST_ATTACH_REASONS, served) ? LOST_ATTACH_REASONS[served] : 'unknown';
+
+/** The connection.json key of each reason: what the terminal shows in place of the retry count. */
+export const LOST_ATTACH_LABEL_KEYS: Readonly<Record<TLostAttachReason, string>> = {
+  'runner-unavailable': 'lostAttachRunner',
+  'remote-unreachable': 'lostAttachRemote',
+  'attach-lost': 'lostAttachSession',
+  unknown: 'lostAttachUnknown',
+};
+
+/**
+ * The notice after a close, from the counts after it: the served reason of a 4001 once the run reaches
+ * LOST_ATTACH_NOTICE_AFTER lost attaches; none for a shorter run or any other close.
+ */
+export const lostAttachNotice = (counts: ITerminalRetryCounts, code: number, served: string): TLostAttachReason | null =>
+  code === REMOTE_ATTACH_LOST_CODE && counts.lostAttaches >= LOST_ATTACH_NOTICE_AFTER ? lostAttachReason(served) : null;
+
+/** What the overlay says while it reconnects: the notice's reason, or the retry count when there is no notice. */
+export const reconnectingMessage = (
+  retryCount: number, notice: TLostAttachReason | null,
+): { key: string; values?: { count: number; max: number } } =>
+  notice === null ? { key: 'reconnecting', values: { count: retryCount, max: MAX_RETRIES } } : { key: LOST_ATTACH_LABEL_KEYS[notice] };
 
 /**
  * The longest a terminal's socket can fail to open before the terminal gives up: the sum of the backoff waits (31 s).
@@ -112,12 +166,14 @@ export type TTerminalSocketEvent = { kind: 'open' } | { kind: 'close'; code: num
 export const TERMINAL_UNOPENED_WINDOW_MS = RECONNECT_DELAYS.slice(0, MAX_RETRIES).reduce((sum, ms) => sum + ms, 0);
 
 /**
- * One socket event and the counts after it (the hook's onopen and onclose apply it). An open starts both counts again:
- * the server answered, so a close after an open never spends the backoff budget. A 4001 (the runner, or a remote host,
- * is not there yet) is thus retried every second until the attach holds, and a runner restart under a live server
- * never makes a terminal give up. A close of a socket that never opened spends the budget (TERMINAL_UNOPENED_WINDOW_MS).
+ * One socket event and the counts after it (the hook's onopen, onmessage and onclose apply it). An open starts the
+ * backoff and restart counts again: the server answered, so a close after an open never spends the backoff budget. A
+ * 4001 (the runner, or a remote host, is not there) is thus retried until the attach holds, and a runner restart under
+ * a live server never makes a terminal give up. The open does not end a run of lost attaches; the first frame does. A
+ * 4001 waits lostAttachDelay: 1 s five times, then backs off to 16 s. A close of a socket that never opened spends the
+ * budget (TERMINAL_UNOPENED_WINDOW_MS).
  */
-export function terminalSocketStep(counts: ITerminalRetryCounts, event: { kind: 'open' }): { counts: ITerminalRetryCounts; action: null };
+export function terminalSocketStep(counts: ITerminalRetryCounts, event: { kind: 'open' } | { kind: 'frame' }): { counts: ITerminalRetryCounts; action: null };
 export function terminalSocketStep(
   counts: ITerminalRetryCounts,
   event: { kind: 'close'; code: number },
@@ -130,13 +186,15 @@ export function terminalSocketStep(
   counts: ITerminalRetryCounts,
   event: TTerminalSocketEvent,
 ): { counts: ITerminalRetryCounts; action: TTerminalCloseAction | null } {
-  if (event.kind === 'open') return { counts: NO_RETRIES, action: null };
+  if (event.kind === 'open') return { counts: counts.lostAttaches === 0 ? NO_RETRIES : { ...NO_RETRIES, lostAttaches: counts.lostAttaches }, action: null };
+  if (event.kind === 'frame') return { counts: counts.lostAttaches === 0 ? counts : { ...counts, lostAttaches: 0 }, action: null };
   const action = terminalCloseAction(event.code, counts.retries, counts.restartRetries);
   if (action.kind !== 'retry') return { counts, action };
-  const next = action.restart
-    ? { ...counts, restartRetries: counts.restartRetries + 1 }
-    : { ...counts, retries: counts.retries + 1 };
-  return { counts: next, action };
+  if (action.restart) return { counts: { ...counts, restartRetries: counts.restartRetries + 1 }, action };
+  const retries = counts.retries + 1;
+  if (event.code !== REMOTE_ATTACH_LOST_CODE) return { counts: { ...counts, retries }, action };
+  const lostAttaches = counts.lostAttaches + 1;
+  return { counts: { ...counts, retries, lostAttaches }, action: { ...action, delay: lostAttachDelay(lostAttaches) } };
 }
 
 const getOrCreateClientId = (sessionName: string): string => {
@@ -152,19 +210,33 @@ const getOrCreateClientId = (sessionName: string): string => {
   }
 };
 
+/** What the hook knows at an open (later_runner_down_ui (4)). */
+export interface ITerminalOpen {
+  /**
+   * The open follows a lost attach (lostAttaches > 0): the attach may be refused again at once, so a caller skips the
+   * work that reads the session (the cwd) until onReattached. The server sends no frame of its own on an attach, so the
+   * open stays the point of 'connected'.
+   */
+  reattaching: boolean;
+}
+
 interface IUseTerminalWebSocketOptions {
   onData?: (data: Uint8Array) => void;
-  onConnected?: () => void;
+  onConnected?: (open: ITerminalOpen) => void;
+  /** The first frame after a run of lost attaches: the attach holds again. */
+  onReattached?: () => void;
   onSessionEnded?: () => void;
 }
 
 const useTerminalWebSocket = ({
   onData,
   onConnected,
+  onReattached,
   onSessionEnded,
 }: IUseTerminalWebSocketOptions = {}) => {
   const [status, setStatus] = useState<TConnectionStatus>('disconnected');
   const [retryCount, setRetryCount] = useState(0);
+  const [lostAttachNoticeState, setLostAttachNotice] = useState<TLostAttachReason | null>(null);
   const [disconnectReason, setDisconnectReason] =
     useState<TDisconnectReason>(null);
 
@@ -175,13 +247,13 @@ const useTerminalWebSocket = ({
   const sessionNameRef = useRef('');
   const connectIdRef = useRef(0);
   const initialSizeRef = useRef<{ cols: number; rows: number } | null>(null);
-  const callbacksRef = useRef({ onData, onConnected, onSessionEnded });
+  const callbacksRef = useRef({ onData, onConnected, onReattached, onSessionEnded });
   const doConnectRef = useRef<(sessionName: string, connectId: number) => void>(() => {});
   const [selectionRequests] = useState(() => createSelectionRequests());
 
   useEffect(() => {
-    callbacksRef.current = { onData, onConnected, onSessionEnded };
-  }, [onData, onConnected, onSessionEnded]);
+    callbacksRef.current = { onData, onConnected, onReattached, onSessionEnded };
+  }, [onData, onConnected, onReattached, onSessionEnded]);
 
   const clearTimers = useCallback(() => {
     if (heartbeatRef.current) {
@@ -221,7 +293,7 @@ const useTerminalWebSocket = ({
         setStatus('connected');
         countsRef.current = terminalSocketStep(countsRef.current, { kind: 'open' }).counts;
         setRetryCount(0);
-        callbacksRef.current.onConnected?.();
+        callbacksRef.current.onConnected?.({ reattaching: countsRef.current.lostAttaches > 0 });
 
         heartbeatRef.current = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -236,6 +308,12 @@ const useTerminalWebSocket = ({
 
         switch (type) {
           case MSG_STDOUT:
+            // The first frame of an attach that holds ends a run of lost attaches, and its notice.
+            if (countsRef.current.lostAttaches > 0) {
+              countsRef.current = terminalSocketStep(countsRef.current, { kind: 'frame' }).counts;
+              setLostAttachNotice(null);
+              callbacksRef.current.onReattached?.();
+            }
             callbacksRef.current.onData?.(payload);
             break;
           case MSG_INPUT_ERROR:
@@ -259,6 +337,7 @@ const useTerminalWebSocket = ({
 
         const step = terminalSocketStep(countsRef.current, { kind: 'close', code: event.code });
         countsRef.current = step.counts;
+        setLostAttachNotice(lostAttachNotice(step.counts, event.code, event.reason));
         const { action } = step;
         if (action.kind === 'session-ended') {
           setStatus('session-ended');
@@ -302,6 +381,7 @@ const useTerminalWebSocket = ({
       sessionNameRef.current = sessionName;
       initialSizeRef.current = cols && rows ? { cols, rows } : null;
       countsRef.current = NO_RETRIES;
+      setLostAttachNotice(null);
       setRetryCount(0);
       connectIdRef.current++;
       doConnect(sessionName, connectIdRef.current);
@@ -323,6 +403,7 @@ const useTerminalWebSocket = ({
   const reconnect = useCallback(() => {
     if (!sessionNameRef.current) return;
     countsRef.current = NO_RETRIES;
+    setLostAttachNotice(null);
     setRetryCount(0);
     connectIdRef.current++;
     doConnect(sessionNameRef.current, connectIdRef.current);
@@ -383,6 +464,7 @@ const useTerminalWebSocket = ({
       const ws = wsRef.current;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
       countsRef.current = NO_RETRIES;
+      setLostAttachNotice(null);
       setRetryCount(0);
       connectIdRef.current++;
       doConnectRef.current(sessionNameRef.current, connectIdRef.current);
@@ -394,6 +476,8 @@ const useTerminalWebSocket = ({
   return {
     status,
     retryCount,
+    /** The served reason of a run of lost attaches, from LOST_ATTACH_NOTICE_AFTER on (the overlay's words). */
+    lostAttachNotice: lostAttachNoticeState,
     disconnectReason,
     connect,
     disconnect,
