@@ -7,14 +7,40 @@ import type { IAgentExecError, IAgentExecRequest } from '@/lib/agent-side/types'
 // The call returns nothing: a caller that needs stdin passes `input` to `agentSide().exec` itself
 // (tests/unit/lib/child-process-sites.test.ts refuses a use of the returned value).
 
-type TExecCallback = (error: IAgentExecError | null, stdout: string | Buffer, stderr: string | Buffer) => void;
+/** Node's default `maxBuffer` for execFile: a call that names none keeps this bound (S5a r1 F1). */
+export const DEFAULT_MAX_BUFFER = 1024 * 1024;
 
-interface IExecFileOptions {
+type TExecCallback = (error: IAgentExecError | null, stdout: string | Buffer, stderr: string | Buffer) => void;
+type TTextCallback = (error: IAgentExecError | null, stdout: string, stderr: string) => void;
+type TBytesCallback = (error: IAgentExecError | null, stdout: Buffer, stderr: Buffer) => void;
+type TArgs = readonly string[] | null | undefined;
+
+/** The options this facade reads; tsc refuses any other, so none is dropped without a word. */
+export interface IExecFileOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeout?: number;
   maxBuffer?: number;
   encoding?: BufferEncoding | 'buffer' | null;
+}
+type TBytesOptions = IExecFileOptions & { encoding: 'buffer' | null };
+type TTextOptions = IExecFileOptions & { encoding?: BufferEncoding };
+
+/**
+ * Node's execFile call forms, each returning void: the facade starts no child this process holds, so `.stdin` or
+ * `.kill()` on the result is a type error (S5a r1 F4). `promisify(execFile)` answers `{ stdout, stderr }`.
+ */
+export interface IExecFileFacade {
+  (file: string, callback?: TTextCallback): void;
+  (file: string, args: TArgs, callback?: TTextCallback): void;
+  (file: string, options: TBytesOptions, callback: TBytesCallback): void;
+  (file: string, options: TTextOptions | null | undefined, callback: TTextCallback): void;
+  (file: string, args: TArgs, options: TBytesOptions, callback: TBytesCallback): void;
+  (file: string, args: TArgs, options: TTextOptions | null | undefined, callback?: TTextCallback): void;
+  __promisify__: {
+    (file: string, args: TArgs, options: TBytesOptions): Promise<{ stdout: Buffer; stderr: Buffer }>;
+    (file: string, args?: TArgs, options?: TTextOptions | null): Promise<{ stdout: string; stderr: string }>;
+  };
 }
 
 const isOptions = (value: unknown): value is IExecFileOptions => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -36,7 +62,7 @@ export const execRequestOf = (args: readonly unknown[]): { request: IAgentExecRe
       cwd: options.cwd,
       env: options.env,
       timeoutMs: options.timeout,
-      maxBuffer: options.maxBuffer,
+      maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
       encoding: options.encoding === 'buffer' || options.encoding === null ? 'buffer' : 'utf-8',
     },
   };
@@ -55,5 +81,5 @@ Object.defineProperty(execFileImpl, promisify.custom, {
   value: (...args: unknown[]) => agentSide().exec(execRequestOf(args).request),
 });
 
-/** Node's `execFile` call forms; the return value is not a child process (see above). */
-export const execFile = execFileImpl as unknown as typeof import('child_process').execFile;
+/** Node's `execFile` call forms; it returns nothing (see IExecFileFacade). */
+export const execFile = execFileImpl as unknown as IExecFileFacade;

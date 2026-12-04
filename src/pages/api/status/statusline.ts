@@ -88,16 +88,22 @@ const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<str
   return null;
 };
 
-/** The user's statusLine command's stdout, also when it exits non-zero; a start failure rejects. */
+/** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
+const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
+
+/**
+ * The user's statusLine command's stdout, also when it exits non-zero or a signal ends it (S5a r1 F2): its partial
+ * output is the answer, as before. Only a command that never ran (no exit code, no signal) rejects.
+ */
 export const runUserCommand = async (cmd: string, input: string): Promise<string> => {
   try {
-    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input });
+    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input, maxBuffer: STATUS_LINE_MAX_BUFFER });
     return String(stdout);
   } catch (err) {
     const failed = err as IAgentExecError;
-    if (typeof failed.code !== 'number') throw err;
+    if (typeof failed.code !== 'number' && !failed.signal) throw err;
     const stderr = String(failed.stderr ?? '');
-    if (stderr) log.debug({ code: failed.code, stderr }, 'user statusLine exited non-zero');
+    if (stderr) log.debug({ code: failed.code, signal: failed.signal, stderr }, 'user statusLine did not exit 0');
     return String(failed.stdout ?? '');
   }
 };
