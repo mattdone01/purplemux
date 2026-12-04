@@ -309,12 +309,11 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
       ['rename', () => files.rename('/tmp/s5c2', '/tmp/s5c2b')],
       ['chmod', () => files.chmod('/tmp/s5c2', 0o600)],
       ['createConfined', () => files.createConfined('/tmp/s5c2', 'x', { roots: ['/tmp'] })],
+      // S5c-4: a tail goes over the wire as the other calls do (tests/unit/agent-side/runner-tail.test.ts).
+      ['tail', () => files.tail('/tmp/s5c2', { offset: 0, maxBytes: 1, rule: { root: '/tmp' } })],
     ];
-    expect([...calls.map(([name]) => name), 'tail'].sort()).toEqual(Object.keys(files).sort());
+    expect(calls.map(([name]) => name).sort()).toEqual(Object.keys(files).sort());
     for (const [, call] of calls) await expect(call()).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
-    // A tail has no wire call yet: it rejects as unsupported, with a runner or without one.
-    await expect(files.tail('/tmp/s5c2', { offset: 0, maxBytes: 1, rule: { root: '/tmp' } }))
-      .rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     // S5b2-2b: process reads through the runner come in a later part: until then they reject, and none reads a local /proc.
     await expect(server.side.proc({ pid: 4242, fields: ['state'] })).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     await expect(server.side.procFind({})).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });

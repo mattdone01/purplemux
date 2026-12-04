@@ -13,6 +13,7 @@ import {
   MAX_ERROR_MESSAGE,
   MAX_IN_FLIGHT,
   MAX_LIST_CHUNK,
+  MAX_TAILS,
   PROTOCOL_VERSION,
   ProtocolError,
   fileChunkBytes,
@@ -20,10 +21,12 @@ import {
   type IExecWire,
   type IFileWire,
   type ISignalWire,
+  type ITailWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
+import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
@@ -202,6 +205,23 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       void runFile(upload.request, Buffer.concat(upload.chunks)).finally(upload.done);
     };
 
+    /** The tails this runner reads now (S5c-4): the server sends at most MAX_TAILS; one more breaks the protocol. */
+    const tails = new Set<number>();
+
+    /** A tail on this runner's own side: its bytes on fd 1, then its facts. A refusal sends no byte. */
+    const runTail = async (request: ITailWire): Promise<void> => {
+      try {
+        const tail = await side.files.tail(request.path, {
+          offset: request.offset, maxBytes: request.maxBytes, rule: request.rule,
+          ...(request.expect === undefined ? {} : { expect: request.expect }),
+        });
+        sendOutput(request.id, 1, tail.data);
+        send({ t: 'res', id: request.id, ok: true, value: tailAnswerOf(tail) });
+      } catch (error) {
+        send({ t: 'res', id: request.id, ok: false, err: wireErrorOf(error) });
+      }
+    };
+
     const runSignal = async (request: ISignalWire): Promise<void> => {
       try {
         await side.signal({ pid: request.pid, signal: request.signal, group: request.group });
@@ -232,9 +252,14 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
           }
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
+          if (message.op === 'tail' && tails.size >= MAX_TAILS) throw new ProtocolError(`more than ${MAX_TAILS} tails in flight`);
           open.add(message.id);
           let run: Promise<void>;
-          if (message.op === 'watch') run = watches.watch(message);
+          if (message.op === 'tail') {
+            const id = message.id;
+            tails.add(id);
+            run = runTail(message).finally(() => tails.delete(id));
+          } else if (message.op === 'watch') run = watches.watch(message);
           else if (message.op === 'unwatch') run = Promise.resolve(watches.unwatch(message));
           else run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
           void run.finally(() => open.delete(message.id));

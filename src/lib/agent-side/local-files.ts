@@ -6,9 +6,10 @@ import { createChecked, isSafeSegment, openChecked, realOfDeepest } from '@/lib/
 import { isInsideOrSame } from '@/lib/homes';
 import { deniedReason } from '@/lib/job-file-policy';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
+import { assertTailRequest } from '@/lib/agent-side/tail-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES, AGENT_TAIL_MAX_BYTES,
+  AGENT_FILE_REPLACED, AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
   type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentReadRule, type IAgentStat, type IAgentTail,
   type IAgentTailRequest, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
@@ -122,18 +123,9 @@ export const readRuleJudge = async (rule: IAgentReadRule): Promise<(realPath: st
 const replaced = (file: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`${file} is no longer the file read before`), { code: AGENT_FILE_REPLACED });
 
-const checkTailRequest = ({ offset, maxBytes }: IAgentTailRequest): void => {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > AGENT_TAIL_MAX_BYTES) {
-    throw new RangeError(`tail maxBytes must be an integer from 0 to ${AGENT_TAIL_MAX_BYTES}: ${String(maxBytes)}`);
-  }
-  if (offset !== 'end' && (!Number.isSafeInteger(offset) || offset < 0)) {
-    throw new RangeError(`tail offset must be 'end' or an integer from 0: ${String(offset)}`);
-  }
-};
-
 const tail = async (file: string, request: IAgentTailRequest): Promise<IAgentTail> => {
-  assertAgentPath(file);
-  checkTailRequest(request);
+  // The one tail grammar (tail-grammar.ts): the runner side applies it before it sends (S5c-4).
+  assertTailRequest(file, request);
   const accept = await readRuleJudge(request.rule);
   const { handle } = await openChecked(file, (realPath) => accept(realPath), request.rule.root);
   try {
