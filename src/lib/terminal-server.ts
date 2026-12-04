@@ -32,6 +32,7 @@ import { sessionUsesTypedDelivery } from '@/lib/agent-prompt-delivery';
 import { remoteTmuxCommand, sshArgv } from '@/lib/remote-host';
 import { sessionHostOf } from '@/lib/session-host';
 import { createStdinTypedWriter } from '@/lib/stdin-typed-writer';
+import { TMUX_SOCKET } from '@/lib/tmux-socket';
 
 const log = createLogger('terminal');
 
@@ -49,7 +50,6 @@ const BACKPRESSURE_LOW = 256 * 1024;
 const THROTTLE_WINDOW_MS = 500;
 const THROTTLE_FLUSH_INTERVAL_MS = 250;
 
-const TMUX_SOCKET = 'purple';
 /**
  * An attach (ssh, or a local tmux client) ended or could not start while the
  * session may still run (ADR-0022, review r1 B1; ADR-0028 §12). Not 1000: the
