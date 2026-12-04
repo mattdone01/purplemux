@@ -174,6 +174,7 @@ describe('the runner\'s frames, as the server checks them', () => {
     // a runner from before the realpath file call (S5b2-2d part 5)
     ['a hello of version 2', { t: 'hello', v: 2 }],
     ['a hello of version 3 (no linkHome in a tail rule)', { t: 'hello', v: 3 }],
+    ['a hello of version 4 (no readlink file call)', { t: 'hello', v: 4 }],
     ['a hello that claims an identity', { t: 'hello', v: PROTOCOL_VERSION, uid: 1000, pid: 1 }],
     ['output on fd 3', { t: 'out', id: 3, fd: 3, b64: 'aGk=' }],
     ['output that is not base64', { t: 'out', id: 3, fd: 1, b64: 'a-b_' }],
