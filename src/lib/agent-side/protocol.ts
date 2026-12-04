@@ -22,6 +22,13 @@ export const MAX_STREAMS = 256;
 export const HEARTBEAT_MS = 5_000;
 /** A side that sent nothing for this long is dead, and its connection is dropped. */
 export const DEAD_AFTER_MS = 15_000;
+/** How often each side checks for a silent peer, so a dead one is dropped within a second of DEAD_AFTER_MS. */
+export const DEAD_CHECK_MS = 1_000;
+/**
+ * The runner's exec bound (review r1 F1): at the request's timeout it sends SIGTERM to the child's process group, this
+ * long after it SIGKILL, and then it answers ETIMEDOUT. So every exec is answered by timeoutMs plus this.
+ */
+export const KILL_GRACE_MS = 2_000;
 /** The runner sends its hello this soon after it connects, or the server drops it. */
 export const HELLO_WITHIN_MS = 5_000;
 /** The largest `maxBuffer` an exec may ask for: the runner buffers it whole. */
@@ -88,37 +95,38 @@ export const encodeFrame = (message: object): Buffer => {
  * that is not UTF-8 JSON, a top level that is not an object, or nesting past the limit.
  */
 export class FrameReader {
-  private chunks: Buffer[] = [];
-  private buffered = 0;
-  /** The body length of the frame being read, once its head is in. */
-  private need: number | null = null;
+  private readonly head = Buffer.alloc(4);
+  private headFill = 0;
+  /** The body of the frame being read: allocated whole when its head is in, so a drip of small chunks costs no more. */
+  private body: Buffer | null = null;
+  private bodyFill = 0;
 
   push(chunk: Buffer): Record<string, unknown>[] {
-    this.chunks.push(chunk);
-    this.buffered += chunk.length;
     const out: Record<string, unknown>[] = [];
-    for (;;) {
-      if (this.need === null) {
-        if (this.buffered < 4) break;
-        const length = this.take(4).readUInt32BE(0);
+    let at = 0;
+    while (at < chunk.length) {
+      if (this.body === null) {
+        const count = Math.min(4 - this.headFill, chunk.length - at);
+        chunk.copy(this.head, this.headFill, at, at + count);
+        this.headFill += count;
+        at += count;
+        if (this.headFill < 4) break;
+        this.headFill = 0;
+        const length = this.head.readUInt32BE(0);
         if (length === 0 || length > MAX_FRAME_BYTES) throw new ProtocolError(`frame length ${length} is outside 1..${MAX_FRAME_BYTES}`);
-        this.need = length;
+        this.body = Buffer.allocUnsafe(length);
+        this.bodyFill = 0;
       }
-      if (this.buffered < this.need) break;
-      const body = this.take(this.need);
-      this.need = null;
+      const count = Math.min(this.body.length - this.bodyFill, chunk.length - at);
+      chunk.copy(this.body, this.bodyFill, at, at + count);
+      this.bodyFill += count;
+      at += count;
+      if (this.bodyFill < this.body.length) break;
+      const body = this.body;
+      this.body = null;
       out.push(parseBody(body));
     }
     return out;
-  }
-
-  /** The first `count` bytes, taken off the buffer; the caller knows they are there. */
-  private take(count: number): Buffer {
-    const all = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.buffered);
-    const rest = all.subarray(count);
-    this.chunks = rest.length ? [rest] : [];
-    this.buffered = rest.length;
-    return all.subarray(0, count);
   }
 }
 

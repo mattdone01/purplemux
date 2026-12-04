@@ -93,11 +93,52 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     expect(dropReason(junk.logs)).toMatch(/frame length/);
   });
 
-  it('no answer by the request\'s timeout and its grace: the runner is broken', async () => {
-    const { connection, logs } = connect({ answerGraceMs: 20 });
+  it('no answer by the deadline: that call alone rejects ETIMEDOUT; late frames for it are discarded (review r1 F1)', async () => {
+    const { socket, connection, logs } = connect({ answerGraceMs: 20 });
     const call = connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 });
-    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
-    expect(dropReason(logs)).toBe('no answer to request 1');
+    await expect(call).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+    expect(connection.isOpen).toBe(true);
+    expect(connection.abandoned).toBe(1);
+    const other = execOne(connection);
+    socket.feed({ t: 'out', id: 1, fd: 1, b64: Buffer.alloc(1000).toString('base64') });
+    socket.feed({ t: 'res', id: 1, ok: true });
+    expect(connection.abandoned).toBe(0);
+    socket.feed({ t: 'res', id: 2, ok: true });
+    expect(await other).toEqual({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    expect(dropReason(logs)).toBeUndefined();
+  });
+
+  it('an abandoned call keeps its slot until the runner answers; 64 abandoned drop the runner', async () => {
+    const { socket, connection, logs } = connect({ answerGraceMs: 20 });
+    const calls = Array.from({ length: MAX_IN_FLIGHT - 1 }, () => connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 }).catch((e) => e.code));
+    expect(await Promise.all(calls)).toEqual(Array(MAX_IN_FLIGHT - 1).fill('ETIMEDOUT'));
+    expect(connection.abandoned).toBe(MAX_IN_FLIGHT - 1);
+    const reqs = () => socket.sent.filter((m) => m.t === 'req').length;
+    const last = connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 }).catch((e) => e.code);
+    const waiting = execOne(connection).catch((e) => e.code);
+    // One slot was left: the first call takes it, the second waits.
+    expect(reqs()).toBe(MAX_IN_FLIGHT);
+    expect(await last).toBe('ETIMEDOUT');
+    expect(dropReason(logs)).toBe('64 requests never answered');
+    expect(await waiting).toBe('ERUNNERLOST');
+  });
+
+  it('a call waiting in the queue has its deadline from submit: it leaves the queue, and the connection stays (review r1 F2)', async () => {
+    const { socket, connection, logs } = connect({ answerGraceMs: 20 }, false);
+    const call = connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 });
+    await expect(call).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+    socket.feed({ t: 'hello', v: 1 });
+    expect(socket.sent.filter((m) => m.t === 'req')).toHaveLength(0);
+    expect(connection.isOpen).toBe(true);
+    expect(dropReason(logs)).toBeUndefined();
+  });
+
+  it('buffer mode: exactly maxBuffer bytes is taken (review r1 F4)', async () => {
+    const { socket, connection } = connect();
+    const call = execOne(connection, 16);
+    socket.feed({ t: 'out', id: 1, fd: 1, b64: Buffer.alloc(16, 7).toString('base64') });
+    socket.feed({ t: 'res', id: 1, ok: true });
+    expect((await call).stdout).toEqual(Buffer.alloc(16, 7));
   });
 
   it('a path in the output is text: the server returns it and opens nothing', async () => {

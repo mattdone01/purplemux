@@ -39,6 +39,19 @@ describe('frames', () => {
     expect(new FrameReader().push(head(MAX_FRAME_BYTES))).toEqual([]);
   });
 
+  it('a drip of one-byte chunks fills one body buffer, allocated when the head is in (review r1 F5)', () => {
+    const frame = encodeFrame({ t: 'x', pad: 'a'.repeat(100_000) });
+    const reader = new FrameReader();
+    const inner = reader as unknown as { body: Buffer | null };
+    for (let at = 0; at < 4; at += 1) reader.push(frame.subarray(at, at + 1));
+    const body = inner.body;
+    expect(body?.length).toBe(frame.length - 4);
+    for (let at = 4; at < 1000; at += 1) expect(reader.push(frame.subarray(at, at + 1))).toEqual([]);
+    expect(inner.body).toBe(body);
+    expect(reader.push(frame.subarray(1000))).toEqual([{ t: 'x', pad: 'a'.repeat(100_000) }]);
+    expect(inner.body).toBeNull();
+  });
+
   it('takes a frame of exactly 1 MiB, and encodes no larger one', () => {
     const text = JSON.stringify({ t: 'x', pad: '' });
     const pad = 'a'.repeat(MAX_FRAME_BYTES - Buffer.byteLength(text));

@@ -1,9 +1,11 @@
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
+import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AGENT_HOME_CWD, LOCAL_AGENT_SIDE } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { encodeFrame, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
+import { encodeFrame, KILL_GRACE_MS, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
 import { PRISTINE_ENV } from '@/lib/pristine-env';
 import { startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
@@ -41,7 +43,7 @@ const serve = async (timings: Partial<IRunnerTimings> = {}): Promise<{ server: I
   return { server, path };
 };
 
-const runner = (path: string, side?: IAgentSide, extra: { heartbeatMs?: number; deadAfterMs?: number } = {}) => {
+const runner = (path: string, side?: IAgentSide, extra: { heartbeatMs?: number; deadAfterMs?: number; killGraceMs?: number } = {}) => {
   const handle = startRunner({ socketPath: path, log: runnerLog, side, retryMs: 20, ...extra });
   cleanups.push(() => handle.stop());
   return handle;
@@ -56,9 +58,9 @@ const waitFor = async (check: () => boolean, ms = 5_000): Promise<void> => {
 };
 
 /** A server with one runner connected and ready. */
-const ready = async (side?: IAgentSide, timings: Partial<IRunnerTimings> = {}) => {
+const ready = async (side?: IAgentSide, timings: Partial<IRunnerTimings> = {}, extra: { killGraceMs?: number } = {}) => {
   const { server, path } = await serve(timings);
-  const handle = runner(path, side);
+  const handle = runner(path, side, extra);
   // The hello attaches the side.
   await waitFor(() => server.side.live !== null);
   return { server, path, handle };
@@ -89,6 +91,52 @@ describe.skipIf(process.platform !== 'linux')('exec through the runner', () => {
     await expect(exec(server, { file: 'sleep', args: ['5'], timeoutMs: 100 })).rejects.toMatchObject({ killed: true, signal: 'SIGTERM' });
     await expect(exec(server, { file: 'head', args: ['-c', '2000', '/dev/zero'], maxBuffer: 1000 })).rejects.toMatchObject({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
     await expect(exec(server, { file: '/no/such/program', args: [] })).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a child that ignores SIGTERM: its group gets SIGKILL after the grace, that call alone rejects ETIMEDOUT, and a call beside it succeeds (review r1 F1)', async () => {
+    const { server } = await ready(undefined, {}, { killGraceMs: 300 });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 's5c-term-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const pidFile = path.join(dir, 'pid');
+    const started = Date.now();
+    const stubborn = exec(server, { file: 'sh', args: ['-c', `trap "" TERM; sleep 30 & echo $! > ${pidFile}; wait`], timeoutMs: 200 });
+    const beside = exec(server, { file: 'printf', args: ['beside'] });
+    expect((await beside).stdout).toBe('beside');
+    await expect(stubborn).rejects.toMatchObject({ code: 'ETIMEDOUT', killed: true, signal: 'SIGKILL' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    const grandchild = Number(fs.readFileSync(pidFile, 'utf-8'));
+    await waitFor(() => {
+      try {
+        process.kill(grandchild, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    expect(logs.some(([e]) => e === 'runner-dropped')).toBe(false);
+    expect((await exec(server, { file: 'printf', args: ['after'] })).stdout).toBe('after');
+  });
+
+  it('a side that never settles is answered ETIMEDOUT at timeout plus grace, and the connection stays', async () => {
+    const hang: IAgentSide = { ...LOCAL_AGENT_SIDE, exec: () => new Promise(() => {}) };
+    const { server } = await ready(hang, {}, { killGraceMs: 100 });
+    const pid = server.side.live!.pid;
+    await expect(exec(server, { file: 'x', args: [], timeoutMs: 100 })).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+    expect(server.side.live?.pid).toBe(pid);
+    expect(server.side.live?.abandoned).toBe(0);
+  });
+
+  it('the runner\'s own grace is 2 s', () => {
+    expect(KILL_GRACE_MS).toBe(2_000);
+  });
+
+  it('text past maxBuffer, in characters of three bytes, rejects as execFile does and the connection stays (review r1 F4)', async () => {
+    const { server } = await ready();
+    const pid = server.side.live!.pid;
+    await expect(exec(server, { file: 'printf', args: ['€'.repeat(20)], maxBuffer: 10 }))
+      .rejects.toMatchObject({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stdout: '€'.repeat(10) });
+    expect(server.side.live?.pid).toBe(pid);
+    expect(logs.some(([e]) => e === 'runner-dropped')).toBe(false);
   });
 
   it('carries output larger than a frame, in 64 KiB chunks, to the byte', async () => {
@@ -214,6 +262,16 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     const quiet = net.createConnection(path).resume();
     quiet.write(encodeFrame({ t: 'hello', v: 1 }));
     await new Promise((resolve) => quiet.once('close', resolve));
+    expect(logs.find(([e]) => e === 'runner-dropped')?.[1]).toMatchObject({ reason: 'silent' });
+  });
+
+  it('a silent runner is dropped within a second of its limit, not at the next heartbeat (review r1 F7)', async () => {
+    const { path } = await serve({ heartbeatMs: 5_000, deadAfterMs: 100 });
+    const quiet = net.createConnection(path).resume();
+    quiet.write(encodeFrame({ t: 'hello', v: 1 }));
+    const started = Date.now();
+    await new Promise((resolve) => quiet.once('close', resolve));
+    expect(Date.now() - started).toBeLessThan(1_500);
     expect(logs.find(([e]) => e === 'runner-dropped')?.[1]).toMatchObject({ reason: 'silent' });
   });
 

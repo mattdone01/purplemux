@@ -105,9 +105,19 @@ describe.skipIf(process.platform !== 'linux')('the peer-credential addon', () =>
 });
 
 describe.skipIf(process.platform !== 'linux')('the gate', () => {
-  it('listens with pauseOnConnect', async () => {
-    const { server } = await serve(UID);
+  it('listens with pauseOnConnect, on a socket of mode 0666: the uid gate is the only gate (review r1 F3)', async () => {
+    const { server, file } = await serve(UID);
     expect((server.server as unknown as { pauseOnConnect?: boolean }).pauseOnConnect).toBe(true);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o666);
+  });
+
+  it('an error after the listen is logged, and the server keeps listening (review r1 F6)', async () => {
+    const { server, file } = await serve(UID);
+    server.server.emit('error', Object.assign(new Error('accept failed'), { code: 'EMFILE' }));
+    expect(logs).toEqual([['runner-server-error', { code: 'EMFILE', message: 'accept failed' }]]);
+    const proc = child(file, { t: 'hello', v: 1 });
+    await waitFor(() => server.side.live !== null);
+    expect(logs[1]).toEqual(['runner-accepted', { pid: proc.pid, uid: UID }]);
   });
 
   it('accepts the allowed uid, and logs the kernel\'s pid, not the one the hello claims', async () => {
