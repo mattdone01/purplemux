@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ILayoutData } from '@/types/terminal';
+import type { ILayoutData, ITab } from '@/types/terminal';
 
 // ADR-0016 / story 16 review r1 finding 2: every close path hands the tab id
 // to killSession, so the tab's processes are reaped whichever way it closes.
@@ -16,6 +16,7 @@ const tmux = vi.hoisted(() => ({
   listSessions: vi.fn(async (): Promise<string[]> => []),
   createSession: vi.fn(async () => {}),
   hasSessionOrUnreachable: vi.fn(async (_name: string) => true),
+  observeSessionStrict: vi.fn(async (_name: string) => ({ state: 'absent' as const })),
 }));
 
 vi.mock('@/lib/logger', () => {
@@ -30,6 +31,7 @@ vi.mock('@/lib/tmux', () => ({
   createSession: tmux.createSession,
   hasSession: vi.fn(async () => true),
   hasSessionOrUnreachable: tmux.hasSessionOrUnreachable,
+  observeSessionStrict: tmux.observeSessionStrict,
   killSession: tmux.killSession,
   assertRemoteHostsAnswer: tmux.assertRemoteHostsAnswer,
   assertLocalSessionsKnown: tmux.assertLocalSessionsKnown,
@@ -78,6 +80,93 @@ describe('every close path reaps by tab id (ADR-0016)', () => {
 
   afterEach(async () => {
     await fs.rm(mockHome.value, { recursive: true, force: true });
+  });
+
+  // #223 r2 (1): a pending close of a tab whose session is gone, with three old daemons (systemd --user, (sd-pam),
+  // ssh-agent) that the marker scan cannot read. The real killSession and reaper run on a fake agent side: tmux answers
+  // that the session is gone, and a scan counts the daemons unless its start bound is past their start.
+  describe('a pending close of a tab whose session is gone, with the old daemons unread (#223 r2)', () => {
+    const DAEMONS_START = BigInt(100);
+    const HOUR = 3_600_000;
+    const scans: Array<string | undefined> = [];
+    const PENDING: ITab['orchestrationActivity'] = { sessionName: 's-a2', runtimeGeneration: 'g1', turn: { generation: 't1', runtimeGeneration: 'g1', at: 1 } };
+
+    const pendingLayout = (over: Partial<ITab>): ILayoutData => {
+      const data = layout();
+      const pane = (data.root as { children: Array<{ tabs?: ITab[] }> }).children[0];
+      pane.tabs = pane.tabs!.map((tab) => (tab.id === 'tab-a2' ? { ...tab, orchestrationActivity: PENDING, ...over } : tab));
+      return data;
+    };
+
+    const goneSessionSide = async () => {
+      const agentSide = await import('@/lib/agent-side');
+      const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+      const gone = Object.assign(new Error('has-session failed'), { code: 1, stderr: "can't find session: s-a2\n", killed: false, signal: null });
+      agentSide.setAgentSide({
+        ...LOCAL_AGENT_SIDE,
+        exec: async (request) => {
+          if (request.args.includes('has-session')) throw gone;
+          if (request.args.includes('display-message')) return { stdout: '4321\n', stderr: '' };
+          return { stdout: '', stderr: '' };
+        },
+        signal: async () => {},
+        procFind: async (request) => {
+          if (request.env) scans.push(request.startedAfter);
+          const bounded = request.startedAfter !== undefined && BigInt(request.startedAfter) > DAEMONS_START;
+          return { matches: [], unread: request.env && !bounded ? 3 : 0 };
+        },
+      });
+      const actual = await vi.importActual<typeof import('@/lib/tmux')>('@/lib/tmux');
+      tmux.killSession.mockImplementation((name: string, opts: Parameters<typeof actual.killSession>[1]) => actual.killSession(name, opts));
+    };
+
+    beforeEach(async () => {
+      scans.length = 0;
+      (await import('@/lib/session-host')).forgetSessionHost('s-a2');
+      tmux.killSession.mockReset();
+      (globalThis as Record<string, unknown>).__ptSessionStarts = undefined;
+      (globalThis as Record<string, unknown>).__ptSessionStartsWrite = undefined;
+    });
+
+    afterEach(async () => {
+      (await import('@/lib/agent-side')).setAgentSide(null);
+    });
+
+    it.each([
+      ['the session\'s record', {}, true],
+      ['the tab\'s createdAt', { createdAt: Date.now() - HOUR }, false],
+      ['the tab\'s lastRestartAt', { lastRestartAt: Date.now() - HOUR }, false],
+    ] as Array<[string, Partial<ITab>, boolean]>)('%s bounds the scans: the close is confirmed and the tab goes', async (_name, over, recorded) => {
+      await goneSessionSide();
+      if (recorded) await (await import('@/lib/tab-start-bound')).recordSessionStarts(new Map([['s-a2', '5000']]));
+      const store = await import('@/lib/layout-store');
+      await store.writeLayoutFile(pendingLayout(over), store.resolveLayoutFile(WS));
+      const result = await store.closeTab(WS, 'pane-a', 'tab-a2');
+      expect(result).toMatchObject({ ok: true, reap: { reaper: 'linux', killed: [], survivors: [] } });
+      expect(result).not.toHaveProperty('reap.unread');
+      expect(scans).toHaveLength(2);
+      for (const startedAfter of scans) expect(BigInt(startedAfter!) > DAEMONS_START).toBe(true);
+      const tabs = store.collectAllTabs((await store.readLayoutFile(store.resolveLayoutFile(WS)))!.root);
+      expect(tabs.map((tab) => tab.id)).not.toContain('tab-a2');
+    });
+
+    it('a legacy tab with no record, no createdAt and no lastRestartAt: no bound, the daemons count, and the pending tab is kept (fails safe)', async () => {
+      await goneSessionSide();
+      const store = await import('@/lib/layout-store');
+      await store.writeLayoutFile(pendingLayout({}), store.resolveLayoutFile(WS));
+      await expect(store.closeTab(WS, 'pane-a', 'tab-a2')).rejects.toThrow('Pending work retained');
+      expect(scans).toEqual([undefined, undefined]);
+      const tabs = store.collectAllTabs((await store.readLayoutFile(store.resolveLayoutFile(WS)))!.root);
+      expect(tabs.map((tab) => tab.id)).toContain('tab-a2');
+    });
+
+    it('closeTab passes the tab\'s start time to the kill: createdAt before lastRestartAt', async () => {
+      tmux.killSession.mockResolvedValue(REAP);
+      const store = await import('@/lib/layout-store');
+      await store.writeLayoutFile(pendingLayout({ createdAt: 1_000, lastRestartAt: 2_000, orchestrationActivity: undefined }), store.resolveLayoutFile(WS));
+      await store.closeTab(WS, 'pane-a', 'tab-a2');
+      expect(tmux.killSession).toHaveBeenCalledWith('s-a2', { tabId: 'tab-a2', keepProcesses: undefined, tabSinceMs: 1_000 });
+    });
   });
 
   it('closeTab (CLI `tab close`) passes the tab id and returns the reap', async () => {

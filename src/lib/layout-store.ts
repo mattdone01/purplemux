@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { assertLocalSessionsKnown, assertRemoteHostsAnswer, createSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, sessionPresence, workspaceSessionName } from '@/lib/tmux';
+import { tabSinceMs, tabSinceOption } from '@/lib/tab-start-bound';
 import { broadcastSync } from '@/lib/sync-server';
 import { isAgentPanelType as isAgentPanel, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { recordSessionTab } from '@/lib/spend/session-tabs-store';
@@ -113,6 +114,7 @@ const createDefaultTab = (wsId: string, paneId: string, order = 0, cwd?: string)
     sessionName: workspaceSessionName(wsId, paneId, tabId),
     name: '',
     order,
+    createdAt: Date.now(),
   };
   if (cwd) tab.cwd = cwd;
   return tab;
@@ -375,10 +377,12 @@ export const createPane = async (wsId: string, cwd?: string): Promise<{ paneId: 
   const paneId = generatePaneId();
   const tabId = generateTabId();
   const sessionName = workspaceSessionName(wsId, paneId, tabId);
+  // Before the session: the tab's start time is never after its first process (#223 r2).
+  const createdAt = Date.now();
 
   await createSession(sessionName, 80, 24, cwd, { workspaceId: wsId, tabId });
 
-  const tab: ITab = { id: tabId, sessionName, name: '', order: 0, ...(cwd ? { cwd } : {}) };
+  const tab: ITab = { id: tabId, sessionName, name: '', order: 0, createdAt, ...(cwd ? { cwd } : {}) };
   return { paneId, tab };
 };
 
@@ -454,6 +458,8 @@ export const addTabToPane = async (wsId: string, paneId: string, name?: string, 
     const sessionName = workspaceSessionName(wsId, paneId, tabId);
     const host = !isWebBrowser ? opts?.host : undefined;
     const trustCwd = host && opts?.trustCwd ? opts.trustCwd : undefined;
+    // Before the session: the tab's start time is never after its first process (#223 r2).
+    const createdAt = Date.now();
     if (!isWebBrowser) {
       // Before the session exists: every tmux call for it must already go to its host.
       if (host) registerSessionHost(sessionName, host);
@@ -471,7 +477,7 @@ export const addTabToPane = async (wsId: string, paneId: string, name?: string, 
     const defaultName = defaultTabNameForPanelType(panelType as ITab['panelType']);
     const tabName = name?.trim() || defaultName;
     const scope = opts?.scope?.map((s) => s.trim()).filter(Boolean);
-    const tab: ITab = { id: tabId, sessionName, name: tabName, order: nextOrder, ...(cwd ? { cwd } : {}), ...(panelType ? { panelType: panelType as ITab['panelType'] } : {}), ...(scope?.length ? { scope } : {}), ...(opts?.agentLaunchConfig ? { agentLaunchConfig: opts.agentLaunchConfig } : {}), ...(opts?.reportsTo ? { reportsTo: opts.reportsTo } : {}), ...(opts?.reportOn?.length ? { reportOn: [...opts.reportOn] } : {}), ...(host ? { host } : {}), ...(trustCwd ? { trustCwd } : {}), ...(opts?.role ? { role: opts.role } : {}), ...(opts?.previewOrigin ? { previewOrigin: opts.previewOrigin } : {}), ...(opts?.pgService ? { pgService: opts.pgService } : {}), ...(opts?.handoffPath ? { handoffPath: opts.handoffPath } : {}), ...(opts?.rotateAt !== undefined ? { rotateAt: opts.rotateAt } : {}) };
+    const tab: ITab = { id: tabId, sessionName, name: tabName, order: nextOrder, createdAt, ...(cwd ? { cwd } : {}), ...(panelType ? { panelType: panelType as ITab['panelType'] } : {}), ...(scope?.length ? { scope } : {}), ...(opts?.agentLaunchConfig ? { agentLaunchConfig: opts.agentLaunchConfig } : {}), ...(opts?.reportsTo ? { reportsTo: opts.reportsTo } : {}), ...(opts?.reportOn?.length ? { reportOn: [...opts.reportOn] } : {}), ...(host ? { host } : {}), ...(trustCwd ? { trustCwd } : {}), ...(opts?.role ? { role: opts.role } : {}), ...(opts?.previewOrigin ? { previewOrigin: opts.previewOrigin } : {}), ...(opts?.pgService ? { pgService: opts.pgService } : {}), ...(opts?.handoffPath ? { handoffPath: opts.handoffPath } : {}), ...(opts?.rotateAt !== undefined ? { rotateAt: opts.rotateAt } : {}) };
 
     if (command && !isWebBrowser) prepareOrchestrationLaunch(tab);
     pane.tabs.push(tab);
@@ -510,7 +516,10 @@ export const closeTab = async (
 
     const tab = pane.tabs.find((t) => t.id === tabId);
     if (!tab) return null;
-    return { sessionName: tab.sessionName, panelType: tab.panelType, pending: !!(tab.orchestrationActivity?.launch || tab.orchestrationActivity?.turn) };
+    return {
+      sessionName: tab.sessionName, panelType: tab.panelType, pending: !!(tab.orchestrationActivity?.launch || tab.orchestrationActivity?.turn),
+      sinceMs: tabSinceMs(tab),
+    };
   });
 
   if (!tabInfo) return { ok: false, reap: null };
@@ -548,12 +557,14 @@ const removeClosedTab = async (
   wsId: string,
   paneId: string,
   tabId: string,
-  tabInfo: { sessionName: string; panelType: TPanelType | undefined; pending: boolean },
+  tabInfo: { sessionName: string; panelType: TPanelType | undefined; pending: boolean; sinceMs?: number },
   opts: { keepProcesses?: boolean },
 ): Promise<ICloseTabResult> => {
   if (tabInfo.pending && opts.keepProcesses) throw new Error('Pending work requires a confirmed process reap');
   const reap = tabInfo.panelType !== 'web-browser'
-    ? await killSession(tabInfo.sessionName, { tabId, keepProcesses: opts.keepProcesses })
+    ? await killSession(tabInfo.sessionName, {
+      tabId, keepProcesses: opts.keepProcesses, ...(tabInfo.sinceMs === undefined ? {} : { tabSinceMs: tabInfo.sinceMs }),
+    })
     : null;
   if (tabInfo.pending) {
     try {
@@ -1027,13 +1038,15 @@ export const splitPaneInLayout = async (
   const paneId = generatePaneId();
   const tabId = generateTabId();
   const sessionName = workspaceSessionName(wsId, paneId, tabId);
+  // Before the session: the tab's start time is never after its first process (#223 r2).
+  const createdAt = Date.now();
 
   if (!isWebBrowser) {
     await createSession(sessionName, 80, 24, cwd, { workspaceId: wsId, tabId });
   }
 
   const defaultName = defaultTabNameForPanelType(panelType as ITab['panelType']);
-  const tab: ITab = { id: tabId, sessionName, name: defaultName, order: 0, ...(cwd ? { cwd } : {}) };
+  const tab: ITab = { id: tabId, sessionName, name: defaultName, order: 0, createdAt, ...(cwd ? { cwd } : {}) };
   if (panelType) tab.panelType = panelType as ITab['panelType'];
 
   const newPane: IPaneNode = { type: 'pane', id: paneId, tabs: [tab], activeTabId: tabId };
@@ -1091,7 +1104,7 @@ export const closePaneInLayout = async (wsId: string, paneId: string): Promise<I
       for (const tab of pane.tabs.filter((t) => t.panelType !== 'web-browser')) {
         const reap = remoteReaps.has(tab.sessionName)
           ? remoteReaps.get(tab.sessionName) ?? null
-          : await killSession(tab.sessionName, { tabId: tab.id });
+          : await killSession(tab.sessionName, { tabId: tab.id, ...tabSinceOption(tab) });
         if (tab.orchestrationActivity?.launch || tab.orchestrationActivity?.turn) await requireAbandonedRuntime(tab.sessionName, reap);
       }
       const wasEqualized = isEqualized(layout.root);

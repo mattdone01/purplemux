@@ -3,6 +3,7 @@ import { findTab } from '@/lib/cli-utils';
 import { withAgentDispatchLock } from '@/lib/agent-dispatch-policy';
 import { getStatusManager } from '@/lib/status-manager';
 import { hasSessionOrUnreachable, killSession, probeRemoteKit, sessionPresence } from '@/lib/tmux';
+import { tabSinceOption } from '@/lib/tab-start-bound';
 import { registerSessionHost } from '@/lib/session-host';
 import { emitTabRestart } from '@/lib/tab-lifecycle';
 import { markTabRestarted, mutateTabAtomically, restartTabSessionUnguarded } from '@/lib/layout-store';
@@ -166,7 +167,8 @@ const restartLocked = async (request: IRestartTabInput, run: IRestartRun): Promi
     return { status: 500, body: { error, code: 'restart-not-confirmed', tabId, reaped } };
   };
   try {
-    const reap = await killSession(tab.sessionName, { tabId });
+    // The tab's own start time bounds the marker scan when its session is gone and has no record (#223 r2).
+    const reap = await killSession(tab.sessionName, { tabId, ...tabSinceOption(tab) });
     // With a tab id, killSession always answers with a reap; none means nothing proves the processes died.
     if (!reap) return await notConfirmed('no reap came back; nothing was relaunched', 'not-confirmed');
     reaped = { killed: reap.killed.length, survivors: reap.survivors.length, ...(reap.unread ? { unread: reap.unread } : {}) };

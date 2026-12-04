@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import { agentSide, readAgentProc } from '@/lib/agent-side';
 import type { IAgentProcFindRequest, IAgentProcFindResult, TAgentProcEnvName, TAgentSignal } from '@/lib/agent-side/types';
+import type { TTabStartBoundSource } from '@/lib/tab-start-bound';
 
 // A tab's processes die with the tab (ADR-0016, story 16). `killSession` signals
 // only the pane shell's process group; jobs started with `&` have their own
@@ -365,9 +366,20 @@ export const terminateProcesses = async (
  * then one rescan for anything a target forked meanwhile. `keepProcesses`
  * skips the environ scan (today's behaviour: the pane's process group only).
  */
+/** What a reap is told of the tab's start (#223 r2): the marker scans' bound, from tab-start-bound.ts. */
+export interface IReapStartBound {
+  /**
+   * The start bound of the marker scans, in clock ticks; null for no bound. Undefined: the reaper reads the pane
+   * shell's start itself.
+   */
+  startedAfter?: string | null;
+  /** Which source gave the bound: it goes into the audit line. */
+  startBound?: TTabStartBoundSource;
+}
+
 export const reapTabProcesses = async (
   deps: ITabReaperDeps,
-  opts: { tabId: string; panePid: number | null; keepProcesses?: boolean },
+  opts: { tabId: string; panePid: number | null; keepProcesses?: boolean } & IReapStartBound,
 ): Promise<IReapResult> => {
   const result: IReapResult = { reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [], unknown: [] };
   if (!(await deps.procAvailable())) return result;
@@ -377,9 +389,12 @@ export const reapTabProcesses = async (
     const paneEnv = await deps.readEnv(opts.panePid, ['PMUX_TAB_ID']);
     if (paneEnv) result.envMarker = hasTabId(paneEnv, opts.tabId) ? 'present' : 'absent';
   }
-  // The pane shell's start: the marker's origin, so the scans count no unread process older than it (#223 r1 (2), (F)).
-  // Unknown (no pane, a stat it cannot read), the scans have no bound.
-  const paneStart = opts.panePid !== null && !opts.keepProcesses ? await deps.startTime(opts.panePid) : null;
+  // The start bound: the marker's origin, so the scans count no unread process older than it (#223 r1 (2), (F)). The
+  // close and the restart pass it (tab-start-bound.ts, #223 r2); else it is the pane shell's start. Unknown (no pane,
+  // a stat it cannot read), the scans have no bound.
+  const paneStart = opts.startedAfter !== undefined
+    ? opts.startedAfter
+    : opts.panePid !== null && !opts.keepProcesses ? await deps.startTime(opts.panePid) : null;
   const candidates: ICandidate[] = [];
   let targetsUnread = false;
   if (opts.panePid !== null) {
@@ -449,9 +464,12 @@ export interface IReapAudit {
 export const reapTabForClose = async (
   deps: ITabReaperDeps,
   audit: IReapAudit,
-  opts: { tabId: string; session: string; sessionAlive: boolean; panePid: number | null; keepProcesses?: boolean },
+  opts: { tabId: string; session: string; sessionAlive: boolean; panePid: number | null; keepProcesses?: boolean } & IReapStartBound,
 ): Promise<IReapResult> => {
-  const reap = await reapTabProcesses(deps, { tabId: opts.tabId, panePid: opts.panePid, keepProcesses: opts.keepProcesses });
+  const reap = await reapTabProcesses(deps, {
+    tabId: opts.tabId, panePid: opts.panePid, keepProcesses: opts.keepProcesses,
+    ...(opts.startedAfter === undefined ? {} : { startedAfter: opts.startedAfter }),
+  });
   if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0 || reap.unread) {
     await audit({
       event: 'tab-reap',
@@ -463,6 +481,7 @@ export const reapTabForClose = async (
       survivors: reap.survivors,
       unknown: reap.unknown,
       ...(reap.unread ? { unread: reap.unread } : {}),
+      ...(opts.startBound ? { startBound: opts.startBound } : {}),
     });
   }
   return reap;

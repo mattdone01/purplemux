@@ -550,6 +550,105 @@ describe('restartTab (ADR-0028)', () => {
     expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
   });
 
+  // #223 r2 (1): a restart of a tab whose session is gone, with three old daemons (systemd --user, (sd-pam), ssh-agent)
+  // that the marker scan cannot read. The real killSession and reaper run on a fake agent side: tmux answers that the
+  // session is gone, and a scan counts the daemons unless its start bound is past their start. The bound comes from
+  // the session's record, else from the tab's own start time; a legacy tab with neither fails safe.
+  describe('a tab whose session is gone, with the old daemons unread (#223 r2)', () => {
+    const DAEMONS_START = BigInt(100);
+    const HOUR = 3_600_000;
+    const scans: Array<string | undefined> = [];
+
+    const goneSessionSide = async () => {
+      const agentSide = await import('@/lib/agent-side');
+      const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+      const gone = Object.assign(new Error('has-session failed'), { code: 1, stderr: `can't find session: ${session('tab-t')}\n`, killed: false, signal: null });
+      agentSide.setAgentSide({
+        ...LOCAL_AGENT_SIDE,
+        exec: async (request) => {
+          if (request.args.includes('has-session')) throw gone;
+          if (request.args.includes('display-message')) return { stdout: '4321\n', stderr: '' };
+          return { stdout: '', stderr: '' };
+        },
+        signal: async () => {},
+        procFind: async (request) => {
+          if (request.env) scans.push(request.startedAfter);
+          const bounded = request.startedAfter !== undefined && BigInt(request.startedAfter) > DAEMONS_START;
+          return { matches: [], unread: request.env && !bounded ? 3 : 0 };
+        },
+      });
+      const actual = await vi.importActual<typeof import('@/lib/tmux')>('@/lib/tmux');
+      tmux.killSession.mockImplementation((name: string, opts: Parameters<typeof actual.killSession>[1]) => actual.killSession(name, opts));
+    };
+
+    beforeEach(async () => {
+      scans.length = 0;
+      // The host register outlives resetModules: an earlier remote test's host must not send the real kill remote.
+      (await import('@/lib/session-host')).forgetSessionHost(session('tab-t'));
+      // clearAllMocks keeps a queued once-answer of an earlier test: none may answer for the real kill here.
+      tmux.killSession.mockReset();
+      tmux.killSession.mockResolvedValue(REAP);
+      (globalThis as Record<string, unknown>).__ptSessionStarts = undefined;
+      (globalThis as Record<string, unknown>).__ptSessionStartsWrite = undefined;
+    });
+
+    afterEach(async () => {
+      (await import('@/lib/agent-side')).setAgentSide(null);
+    });
+
+    it.each([
+      ['the session\'s record', {}, true],
+      ['the tab\'s createdAt', { createdAt: Date.now() - HOUR }, false],
+      ['the tab\'s lastRestartAt (a tab made before createdAt)', { lastRestartAt: Date.now() - HOUR }, false],
+    ] as Array<[string, Partial<ITab>, boolean]>)('%s bounds the scans: the restart is confirmed and relaunches', async (_name, over, recorded) => {
+      await goneSessionSide();
+      if (recorded) {
+        const bound = await import('@/lib/tab-start-bound');
+        await bound.recordSessionStarts(new Map([[session('tab-t'), '5000']]));
+      }
+      await writeLayout([claudeTab(over)]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      const result = await restartTab(input());
+      expect(result).toMatchObject({ status: 200, body: { ok: true, tabId: 'tab-t', reaped: { killed: 0, survivors: 0 } } });
+      expect(result.body).not.toHaveProperty('reaped.unread');
+      expect(launcher.launchAgentInTab).toHaveBeenCalledTimes(1);
+      // both marker scans carry the bound, and it is past the daemons
+      expect(scans).toHaveLength(2);
+      for (const startedAfter of scans) expect(BigInt(startedAfter!) > DAEMONS_START).toBe(true);
+      if (recorded) expect(scans).toEqual(['5000', '5000']);
+    });
+
+    it('a legacy tab with no record, no createdAt and no lastRestartAt: no bound, the daemons count, and the restart is not confirmed (fails safe)', async () => {
+      await goneSessionSide();
+      await writeLayout([claudeTab()]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed', reaped: { unread: 'targets' } });
+      expect(scans).toEqual([undefined, undefined]);
+      expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+    });
+
+    it('a record of another boot is no record: the tab\'s createdAt bounds the scan', async () => {
+      await goneSessionSide();
+      await fs.mkdir(path.join(mockHome.value, '.purplemux'), { recursive: true });
+      await fs.writeFile(
+        path.join(mockHome.value, '.purplemux', 'session-starts.json'),
+        JSON.stringify({ bootId: 'another-boot', sessions: { [session('tab-t')]: { start: '99999999999', at: 1 } } }),
+      );
+      await writeLayout([claudeTab({ createdAt: Date.now() - HOUR })]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      expect(await restartTab(input())).toMatchObject({ status: 200, body: { reaped: { killed: 0, survivors: 0 } } });
+      expect(scans).toHaveLength(2);
+      expect(scans[0]).not.toBe('99999999999');
+    });
+
+    it('the restart passes the tab\'s start time to the kill: createdAt before lastRestartAt', async () => {
+      await writeLayout([claudeTab({ createdAt: 1_000, lastRestartAt: 2_000 })]);
+      const { restartTab } = await import('@/lib/tab-restart');
+      await restartTab(input());
+      expect(tmux.killSession).toHaveBeenCalledWith(session('tab-t'), { tabId: 'tab-t', tabSinceMs: 1_000 });
+    });
+  });
+
   it('a survivor after the reap answers 500 restart-not-confirmed and relaunches nothing', async () => {
     tmux.killSession.mockResolvedValue({ ...REAP, survivors: [{ pid: 77, comm: 'sleep', args: 'sleep 600' }] });
     await writeLayout([claudeTab()]);
