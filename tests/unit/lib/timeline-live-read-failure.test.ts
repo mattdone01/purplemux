@@ -71,7 +71,13 @@ vi.mock('@/lib/layout-store', async (importOriginal) => ({
   updateTabAgentSummary: vi.fn(async () => {}),
   updateTabLastUserMessage: vi.fn(async () => {}),
 }));
-vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUserMessage: vi.fn(), markAgentLaunch: vi.fn() }) }));
+vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({
+  notifyLastUserMessage: vi.fn(),
+  markAgentLaunch: vi.fn(),
+  // No hook named a session: the connect reads the detect (later_connect_hook_session).
+  hookSessionFor: () => null,
+  agentSessionIdForTmuxSession: () => null,
+}) }));
 
 fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-read-failed-'));
 
