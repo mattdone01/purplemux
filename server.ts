@@ -66,7 +66,7 @@ import { initShellPath } from './src/lib/preflight';
 import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
 import { createLogger } from './src/lib/logger';
-import { startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
+import { awaitServiceUserAgentSide, startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
 import pkg from './package.json';
 
 const log = createLogger('server');
@@ -402,7 +402,11 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   await acquireLock(port);
   registerLockCleanup();
   // Service-user mode: the runner socket listens before the first command; single-user mode: nothing here.
-  startServiceUserAgentSide((event, fields) => log.info({ ...fields }, event));
+  const runnerLog = (event: string, fields: Record<string, unknown>) => log.info({ ...fields }, event);
+  startServiceUserAgentSide(runnerLog);
+  // Service-user mode: no step below runs before a runner sent its hello; none comes within 30 s, the boot refuses and
+  // exits 3 (S5f). Single-user mode: returns at once.
+  await awaitServiceUserAgentSide(runnerLog);
 
   await Promise.all([initConfigStore(), initShellPath()]);
 

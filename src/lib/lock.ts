@@ -102,7 +102,8 @@ export const lockHolder = (
   return 'live';
 };
 
-const checkHealth = (port: number): Promise<boolean> =>
+/** Whether a purplemux answers on `port`: only the body's `app` counts, so a 503 of a server with no runner counts too. */
+export const checkHealth = (port: number): Promise<boolean> =>
   new Promise((resolve) => {
     const req = http.get(`http://127.0.0.1:${port}/api/health`, { timeout: 2000 }, (res) => {
       let body = '';
