@@ -1,6 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
-import { isSubagentSessionMeta, readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { createLogger } from '@/lib/logger';
+import { agentDirEntries, agentStat } from '@/lib/path-validation';
+import { isSubagentSessionMeta, readRolloutFirstLine } from '@/lib/providers/codex/session-meta-line';
+import { failureCode } from '@/lib/transcript-source';
 import type { ISessionInfo } from '@/types/timeline';
 import type { IAgentSessionDetectionOptions, IAgentSessionWatchOptions, ISessionWatcher } from '@/lib/providers/types';
 import { codexHookEvents } from '@/lib/providers/codex/hook-events';
@@ -25,6 +27,8 @@ const CODEX_RESUME_ARG_RE = new RegExp(
   'i',
 );
 
+const log = createLogger('codex-session-detection');
+
 const NOT_RUNNING: ISessionInfo = {
   status: 'not-running',
   sessionId: null,
@@ -33,6 +37,24 @@ const NOT_RUNNING: ISessionInfo = {
   startedAt: null,
   cwd: null,
 };
+
+/** The codex store could not be read and no codex runs (S5b2-2d): unknown, never "not running" or "not installed". */
+const UNKNOWN: ISessionInfo = { ...NOT_RUNNING, status: 'unknown' };
+
+/**
+ * A read of the codex session store the agent side could not make (S5b2-2d): a day folder it could not list, a rollout
+ * it could not stat or read. `code` is the failure's code. A lookup that rejects with it found no session it can vouch
+ * for; it never answers an older session, or none, in its place.
+ */
+export class CodexSessionsUnreadableError extends Error {
+  constructor(readonly code: string) {
+    super(`codex sessions unreadable (${code})`);
+    this.name = 'CodexSessionsUnreadableError';
+  }
+}
+
+const unreadable = (error: unknown): CodexSessionsUnreadableError =>
+  (error instanceof CodexSessionsUnreadableError ? error : new CodexSessionsUnreadableError(failureCode(error)));
 
 const matchesCodexArgs = (args: string): boolean => args.includes('codex');
 
@@ -64,10 +86,19 @@ const dayDirPath = (sessionsRoot: string, date: Date): string =>
     String(date.getDate()).padStart(2, '0'),
   );
 
-/** Reads a rollout found by scanning `sessionsRoot`; the read stays inside that root (S10). */
+/**
+ * Reads a rollout found by scanning `sessionsRoot`; the read stays inside that root (S10). An absent rollout, one the
+ * rule refuses, and one whose first line is no session_meta are null; one the agent side cannot read rejects.
+ */
 const readCodexSessionMeta = async (jsonlPath: string, sessionsRoot: string): Promise<ICodexSessionMeta | null> => {
-  const firstLine = await readTranscriptFirstLine(jsonlPath, sessionsRoot);
-  if (!firstLine) return null;
+  let read;
+  try {
+    read = await readRolloutFirstLine(jsonlPath, sessionsRoot);
+  } catch (error) {
+    throw unreadable(error);
+  }
+  if (read.kind !== 'read' || !read.line) return null;
+  const firstLine = read.line;
 
   try {
     const parsed = JSON.parse(firstLine) as {
@@ -96,16 +127,31 @@ const readCodexSessionMeta = async (jsonlPath: string, sessionsRoot: string): Pr
   }
 };
 
+/** The meta with its rollout's mtime, through the agent side; a stat that fails leaves the mtime null (not known). */
 const withJsonlMtime = async (meta: ICodexSessionMeta): Promise<ICodexSessionMeta> => {
   try {
-    const stat = await fs.stat(meta.jsonlPath);
-    return { ...meta, mtimeMs: stat.mtimeMs };
+    const stat = await agentStat(meta.jsonlPath);
+    return stat ? { ...meta, mtimeMs: stat.mtimeMs } : meta;
   } catch {
     return meta;
   }
 };
 
-export const findLatestCodexSessionForCwd = async (
+/** The `.jsonl` names in one day folder, listed by the agent side: an absent folder has none; any other failure rejects. */
+const rolloutNames = async (dir: string): Promise<string[]> => {
+  try {
+    return (await agentDirEntries(dir)).map((entry) => entry.name).filter((name) => name.endsWith('.jsonl'));
+  } catch (error) {
+    throw unreadable(error);
+  }
+};
+
+/**
+ * The latest root session (not a subagent's) whose cwd is `cwd`, by rollout mtime, newest first, through the agent side
+ * (S5b2-2d). Strict: a day folder it cannot list, or a rollout newer than the match that it cannot stat or read, rejects
+ * with CodexSessionsUnreadableError: that rollout may be the latest one, so no older session stands in for it.
+ */
+export const findLatestCodexSessionForCwdOrFail = async (
   cwd: string,
   {
     sessionsRoot = SESSIONS_ROOT,
@@ -120,21 +166,17 @@ export const findLatestCodexSessionForCwd = async (
     date.setDate(now.getDate() - i);
     const dir = dayDirPath(sessionsRoot, date);
 
-    let names: string[];
-    try {
-      names = await fs.readdir(dir);
-    } catch {
-      continue;
-    }
-
-    await Promise.all(names.filter((name) => name.endsWith('.jsonl')).map(async (name) => {
+    const names = await rolloutNames(dir);
+    await Promise.all(names.map(async (name) => {
       const jsonlPath = path.join(dir, name);
+      let stat;
       try {
-        const stat = await fs.stat(jsonlPath);
-        candidates.push({ jsonlPath, mtimeMs: stat.mtimeMs });
-      } catch {
-        // Ignore files that disappeared while scanning.
+        stat = await agentStat(jsonlPath);
+      } catch (error) {
+        throw unreadable(error);
       }
+      // A rollout gone while scanning, or a name that is no file, is no candidate.
+      if (stat?.kind === 'file') candidates.push({ jsonlPath, mtimeMs: stat.mtimeMs });
     }));
   }
 
@@ -149,7 +191,28 @@ export const findLatestCodexSessionForCwd = async (
   return null;
 };
 
-export const findCodexSessionById = async (
+/** The lenient form of a strict lookup: a store it cannot read is no session (logged). For the callers not yet moved. */
+const orNull = async <T>(lookup: Promise<T | null>, what: string): Promise<T | null> => {
+  try {
+    return await lookup;
+  } catch (error) {
+    if (!(error instanceof CodexSessionsUnreadableError)) throw error;
+    log.warn({ code: error.code }, `${what}: the codex sessions could not be read; answered as no session`);
+    return null;
+  }
+};
+
+export const findLatestCodexSessionForCwd = (
+  cwd: string,
+  options: IFindLatestCodexSessionOptions = {},
+): Promise<ICodexSessionMeta | null> => orNull(findLatestCodexSessionForCwdOrFail(cwd, options), 'latest session for a cwd');
+
+/**
+ * The session `sessionId`, through the agent side (S5b2-2d). A session found is decisive (its rollout names the id
+ * and its session_meta says it). Strict: when it is not found and a day folder or a rollout of that id could not be
+ * read, it rejects with CodexSessionsUnreadableError (the first failure's code), never "not found".
+ */
+export const findCodexSessionByIdOrFail = async (
   sessionId: string,
   {
     sessionsRoot = SESSIONS_ROOT,
@@ -157,6 +220,7 @@ export const findCodexSessionById = async (
     now = new Date(),
   }: IFindLatestCodexSessionOptions = {},
 ): Promise<ICodexSessionMeta | null> => {
+  let failure: CodexSessionsUnreadableError | null = null;
   for (let i = 0; i < daysBack; i++) {
     const date = new Date(now);
     date.setDate(now.getDate() - i);
@@ -164,20 +228,32 @@ export const findCodexSessionById = async (
 
     let names: string[];
     try {
-      names = await fs.readdir(dir);
-    } catch {
+      names = await rolloutNames(dir);
+    } catch (error) {
+      failure ??= unreadable(error);
       continue;
     }
 
-    const matchingNames = names.filter((name) => name.endsWith('.jsonl') && name.includes(sessionId));
-    for (const name of matchingNames) {
-      const meta = await readCodexSessionMeta(path.join(dir, name), sessionsRoot);
+    for (const name of names.filter((n) => n.includes(sessionId))) {
+      let meta: ICodexSessionMeta | null;
+      try {
+        meta = await readCodexSessionMeta(path.join(dir, name), sessionsRoot);
+      } catch (error) {
+        failure ??= unreadable(error);
+        continue;
+      }
       if (meta?.sessionId === sessionId) return withJsonlMtime(meta);
     }
   }
 
+  if (failure) throw failure;
   return null;
 };
+
+export const findCodexSessionById = (
+  sessionId: string,
+  options: IFindLatestCodexSessionOptions = {},
+): Promise<ICodexSessionMeta | null> => orNull(findCodexSessionByIdOrFail(sessionId, options), 'session by id');
 
 const collectDescendants = async (
   panePid: number,
@@ -245,22 +321,31 @@ export const detectActiveSession = async (
   preloadedChildPids?: number[],
   options: IAgentSessionDetectionOptions = {},
 ): Promise<ISessionInfo> => {
+  // ~/.codex through the agent side (S5b2-2d): absent is not initialized (or not installed); a stat the side cannot make
+  // is unknown, which the pane keeps only when no codex runs in it.
+  let storeUnknown = false;
   try {
-    await fs.access(CODEX_DIR);
-  } catch {
-    const { installed } = await runCodexPreflight();
-    const status = installed ? 'not-initialized' : 'not-installed';
-    return { status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    if (await agentStat(CODEX_DIR) === null) {
+      const { installed } = await runCodexPreflight();
+      const status = installed ? 'not-initialized' : 'not-installed';
+      return { status, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    }
+  } catch (error) {
+    log.warn({ code: failureCode(error) }, '~/.codex could not be read');
+    storeUnknown = true;
   }
+  const none = storeUnknown ? UNKNOWN : NOT_RUNNING;
 
   const all = await collectDescendants(panePid, preloadedChildPids);
-  if (all.length === 0) return NOT_RUNNING;
+  if (all.length === 0) return none;
 
   const found = await findCodexProcess(all);
-  if (!found) return NOT_RUNNING;
+  if (!found) return none;
 
   const resumeSessionId = extractResumeSessionId(found.args);
   if (resumeSessionId) {
+    // A rollout the side cannot read leaves the session's rollout unknown (null): the id from the arguments stands,
+    // and no other session is looked up in its place.
     const meta = await findCodexSessionById(resumeSessionId);
     return toRunningSessionInfo(
       found,
@@ -275,6 +360,7 @@ export const detectActiveSession = async (
   }
 
   if (options.allowCwdFallback && found.cwd) {
+    // A newer rollout the side cannot read means the latest session is unknown: no session is attached.
     const meta = await findLatestCodexSessionForCwd(found.cwd);
     if (meta && await isLikelySessionForProcess(found.pid, meta)) {
       return toRunningSessionInfo(found, meta);

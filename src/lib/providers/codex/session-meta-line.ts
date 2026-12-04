@@ -1,7 +1,8 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { CODEX_SESSIONS_DIR, transcriptSource } from '@/lib/path-validation';
-import { transcriptLines, transcriptSourceWith } from '@/lib/transcript-source';
+import { isPathConfinementError } from '@/lib/confine';
+import { failureCode, isAbsentRead, transcriptLines, transcriptSourceWith } from '@/lib/transcript-source';
 
 const isRolloutUnder = (root: string, jsonlPath: string): boolean => {
   const resolved = path.resolve(jsonlPath);
@@ -14,18 +15,45 @@ const isRolloutUnder = (root: string, jsonlPath: string): boolean => {
  * silently stop recognising a session whose instructions grew.
  */
 export const readTranscriptFirstLine = async (jsonlPath: string, root?: string): Promise<string | null> => {
+  try {
+    const read = await readRolloutFirstLine(jsonlPath, root);
+    return read.kind === 'read' ? read.line : null;
+  } catch {
+    return null;
+  }
+};
+
+/** One read of a rollout's first line: the line (null for an empty file), an absent file, or a path the rule refuses. */
+export type TRolloutFirstLine = { kind: 'read'; line: string | null } | { kind: 'absent' } | { kind: 'refused' };
+
+/** A rollout read the agent side could not make (S5b2-2d): its code, never an absent file. */
+export class RolloutUnreadableError extends Error {
+  constructor(readonly code: string, readonly file: string) {
+    super(`codex rollout unreadable (${code}): ${file}`);
+    this.name = 'RolloutUnreadableError';
+  }
+}
+
+/**
+ * A rollout's first line, strictly (S5b2-2d): an absent file is `absent`; a path no rule admits (not a rollout under
+ * `root`, or a link out of it: S10) is `refused`, which a scan skips; any other failure (a read error, an agent side
+ * that is down) rejects with RolloutUnreadableError, so a caller never reads it as no session.
+ */
+export const readRolloutFirstLine = async (jsonlPath: string, root?: string): Promise<TRolloutFirstLine> => {
   // S10: a hook names this path; read it only when it is a rollout under `root` (~/.codex/sessions unless the caller
   // scans its own sessions root). The agent side reads it in bounded tails (S5b2-2c), each judged on the OPENED
   // descriptor, so a folder swapped for a link after a check is not followed.
-  if (!isRolloutUnder(root ?? CODEX_SESSIONS_DIR, jsonlPath)) return null;
+  if (!isRolloutUnder(root ?? CODEX_SESSIONS_DIR, jsonlPath)) return { kind: 'refused' };
   const source = root === undefined
     ? transcriptSource(jsonlPath)
     : transcriptSourceWith(path.resolve(jsonlPath), { root }, () => agentSide().files);
   try {
-    for await (const line of transcriptLines(source)) return line;
-    return null;
-  } catch {
-    return null;
+    for await (const line of transcriptLines(source)) return { kind: 'read', line };
+    return { kind: 'read', line: null };
+  } catch (error) {
+    if (isPathConfinementError(error)) return { kind: 'refused' };
+    if (isAbsentRead(source, error)) return { kind: 'absent' };
+    throw new RolloutUnreadableError(failureCode(error), jsonlPath);
   }
 };
 

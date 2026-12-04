@@ -4,6 +4,8 @@ import path from 'path';
 import { isValidCodexEffort } from '@/lib/agent-effort';
 import { isValidModelName } from '@/lib/claude-command-shared';
 import { getDangerouslySkipPermissions } from '@/lib/config-store';
+import { agentPresence } from '@/lib/path-validation';
+import { loginFields } from '@/types/preflight';
 import { createLogger } from '@/lib/logger';
 import { buildCodexHookFlags } from '@/lib/providers/codex/hook-config';
 import { runCodexPreflight } from '@/lib/providers/codex/preflight';
@@ -63,23 +65,14 @@ const sessionIdFromJsonlPath = (jsonlPath: string | null | undefined): string | 
 
 const parsePaneTitle = (_paneTitle: string | null): string | null => null;
 
-const checkCodexLogin = async (): Promise<boolean> => {
-  try {
-    await agentSide().files.stat(path.join(agentHome(), '.codex', 'auth.json'));
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 const codexAgentPreflight = async (): Promise<IAgentPreflight> => {
   const status = await runCodexPreflight();
-  const loggedIn = status.installed ? await checkCodexLogin() : false;
+  // ~/.codex/auth.json through the agent side: a stat it could not make is unknown (null), never "not logged in".
   return {
     installed: status.installed,
     version: status.version,
     binaryPath: status.binaryPath,
-    loggedIn,
+    ...(status.installed ? loginFields(await agentPresence(path.join(agentHome(), '.codex', 'auth.json'))) : { loggedIn: false }),
   };
 };
 

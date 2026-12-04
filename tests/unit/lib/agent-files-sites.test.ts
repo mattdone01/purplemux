@@ -327,17 +327,11 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
   'src/lib/rate-limits-watcher.ts': [1, '~/.purplemux/rate-limits.json, on each change', AGENT_HOME_PART],
   'src/lib/server-port.ts': [1, '~/.purplemux/port under the agent home', AGENT_HOME_PART],
   'src/lib/workspace-trust.ts': [6, 'a workspace checkout\'s .git file and commondir', AGENT_HOME_PART],
-  // Found by the agent-home namers check (facts and folders, no bytes):
-  'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
-  'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
   // The transcript folders of listClaudeProjectsDirs, listed and stat'ed with fs (and, in session-stats, its own
   // session-stats/ files, counted here with them):
   // r2 (1), found by the derived names:
   'src/lib/status-manager.ts': [3, 'a tab\'s persisted and cwd-derived transcript paths, by access (and a remote tab\'s copy, the server\'s)', AGENT_HOME_PART],
   'src/pages/api/timeline/sessions-v2.ts': [1, 'a claude transcript\'s stat (its last activity)', AGENT_HOME_PART],
-  'src/lib/providers/grok/preflight.ts': [1, '~/.grok/bin and auth.json, by access', AGENT_HOME_PART],
-  'src/lib/providers/codex/launch-lifecycle.ts': [1, 'a codex transcript\'s stat (the resume boundary)', AGENT_HOME_PART],
-  'src/pages/api/cli/tabs/index.ts': [1, 'the stat of a cwd the request names, for a local tab', AGENT_HOME_PART],
   // r2 (3): a party record is written by an agent (the /party skill writes it under mission.opener.records-root); the
   // server never writes one, so its read (lstat, realpath, the O_NOFOLLOW readFile) moves with the agent reads.
   'src/lib/mission-owner-gate.ts': [3, 'a party record under mission.opener.records-root: lstat, realpath, readFile', AGENT_HOME_PART],

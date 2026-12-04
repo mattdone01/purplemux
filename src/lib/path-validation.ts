@@ -4,7 +4,7 @@ import { LOCAL_AGENT_FILES, readRuleJudge } from '@/lib/agent-side/local-files';
 import type { IAgentDirEntry, IAgentFilePin, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
 import { isSafeSegment, realOfDeepest } from '@/lib/confine';
 import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
-import { refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
+import { failureCode, refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
  * The transcript folders, from the homes as they are now (S5b2-2a): `agentHome()` and `serverHome()` resolve on each
@@ -213,6 +213,18 @@ export const agentStat = async (file: string): Promise<IAgentStat | null> => {
   } catch (error) {
     if (isAbsentPath(error)) return null;
     throw error;
+  }
+};
+
+/**
+ * Whether an agent-home path is there, asked of the agent side (S5b2-2d; the 2d-4 consult ruling): true, false when
+ * absent (ENOENT, ENOTDIR), or the code of a stat the side could not make, never false for it.
+ */
+export const agentPresence = async (file: string): Promise<boolean | { code: string }> => {
+  try {
+    return (await agentStat(file)) !== null;
+  } catch (error) {
+    return { code: failureCode(error) };
   }
 };
 

@@ -1,0 +1,217 @@
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { IAgentFiles } from '@/lib/agent-side/types';
+
+// S5b2-2d part 4 (codex): the codex session detection and the resume boundary read the agents' home through the agent
+// side. An absent folder or rollout is none; a read the side cannot make is unknown: never "not installed", never
+// "not running", and never an older session standing in for one that could not be read.
+
+const mockHome = vi.hoisted(() => ({ value: '' }));
+const proc = vi.hoisted(() => ({
+  children: [] as number[],
+  args: new Map<number, string | null>(),
+  cwd: null as string | null,
+  startedAt: null as number | null,
+}));
+
+vi.mock('@/lib/logger', () => {
+  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  return { createLogger: () => logger };
+});
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return { ...actual, default: { ...actual, homedir: () => mockHome.value }, homedir: () => mockHome.value };
+});
+vi.mock('@/lib/process-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/process-utils')>()),
+  getChildPids: vi.fn(async (pid: number) => (pid === 100 ? proc.children : [])),
+  getProcessArgs: vi.fn(async (pid: number) => (proc.args.has(pid) ? proc.args.get(pid) : null)),
+  getProcessCwd: vi.fn(async () => proc.cwd),
+  getProcessStartTimeMs: vi.fn(async () => proc.startedAt),
+  isProcessRunning: vi.fn(async () => true),
+}));
+// `codex --version` never answers here: with no ~/.codex the agent is not installed.
+vi.mock('@/lib/child-process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/child-process')>()),
+  execFile: (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
+    callback(Object.assign(new Error('no codex'), { code: 'ENOENT' }));
+  },
+}));
+
+const OLD = '11111111-1111-4111-8111-111111111111';
+const NEW = '22222222-2222-4222-8222-222222222222';
+const CWD = '/srv/project';
+const NOW = new Date('2026-05-02T12:00:00.000Z');
+
+const codexDir = () => path.join(mockHome.value, '.codex');
+const sessionsRoot = () => path.join(codexDir(), 'sessions');
+const dayDir = (day = '02') => path.join(sessionsRoot(), '2026', '05', day);
+const rollout = (id: string, day = '02') => path.join(dayDir(day), `rollout-2026-05-${day}T01-00-00-${id}.jsonl`);
+
+const writeRollout = async (id: string, mtime: string, day = '02', cwd = CWD) => {
+  const file = rollout(id, day);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, `${JSON.stringify({ type: 'session_meta', payload: { id, cwd, timestamp: mtime } })}\n`);
+  await fs.utimes(file, new Date(mtime), new Date(mtime));
+  return file;
+};
+
+const sideFiles = async (): Promise<IAgentFiles> => (await import('@/lib/agent-side')).agentSide().files;
+const refused = (code: string) => Object.assign(new Error(code), { code });
+
+/** The agent side's `op` fails with `code` for the paths `match` picks; every other call is the real one. */
+const failOn = async <K extends 'list' | 'stat' | 'tail'>(op: K, match: (file: string) => boolean, code = 'EACCES') => {
+  const files = await sideFiles();
+  const real = (files[op] as (...args: unknown[]) => Promise<unknown>).bind(files);
+  return vi.spyOn(files, op).mockImplementation((async (file: string, ...rest: unknown[]) => {
+    if (match(file)) throw refused(code);
+    return real(file, ...rest);
+  }) as never);
+};
+
+const detection = () => import('@/lib/providers/codex/session-detection');
+const scan = { sessionsRoot: '', daysBack: 2, now: NOW };
+const options = () => ({ ...scan, sessionsRoot: sessionsRoot() });
+
+beforeEach(async () => {
+  mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-codex-sessions-'));
+  proc.children = [];
+  proc.args.clear();
+  proc.cwd = null;
+  proc.startedAt = null;
+  vi.resetModules();
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await fs.rm(mockHome.value, { recursive: true, force: true });
+});
+
+describe('the codex session lookups (providers/codex/session-detection)', () => {
+  it('list the day folders and stat the rollouts through the agent side', async () => {
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+    const files = await sideFiles();
+    const list = vi.spyOn(files, 'list');
+    const stat = vi.spyOn(files, 'stat');
+    const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
+    expect((await findLatestCodexSessionForCwdOrFail(CWD, options()))?.sessionId).toBe(NEW);
+    expect((await findCodexSessionByIdOrFail(OLD, options()))?.jsonlPath).toBe(rollout(OLD));
+    expect(list.mock.calls.map(([dir]) => dir)).toContain(dayDir());
+    expect(stat.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([rollout(OLD), rollout(NEW)]));
+  });
+
+  it('an absent sessions root, day folder or rollout is no session', async () => {
+    const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
+    expect(await findLatestCodexSessionForCwdOrFail(CWD, options())).toBeNull();
+    expect(await findCodexSessionByIdOrFail(OLD, options())).toBeNull();
+  });
+
+  it('a newer rollout the side cannot read is unknown: the older match of the cwd never stands in for it', async () => {
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+    await failOn('tail', (file) => file === rollout(NEW), 'EIO');
+    const { findLatestCodexSessionForCwdOrFail, findLatestCodexSessionForCwd } = await detection();
+    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EIO' });
+    // The lenient form keeps its contract for the callers that have not moved yet: no session, never the older one.
+    expect(await findLatestCodexSessionForCwd(CWD, options())).toBeNull();
+  });
+
+  it('a day folder the side cannot list, or a rollout it cannot stat, is unknown for the cwd lookup', async () => {
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    await writeRollout(NEW, '2026-05-01T23:00:00.000Z', '01');
+    const { findLatestCodexSessionForCwdOrFail } = await detection();
+    const list = await failOn('list', (dir) => dir === dayDir('01'));
+    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EACCES' });
+    list.mockRestore();
+    await failOn('stat', (file) => file === rollout(NEW, '01'), 'EIO');
+    await expect(findLatestCodexSessionForCwdOrFail(CWD, options())).rejects.toMatchObject({ code: 'EIO' });
+  });
+
+  it('the id lookup finds its session past a folder it cannot list, and is unknown only when nothing found it', async () => {
+    await writeRollout(OLD, '2026-05-01T01:00:00.000Z', '01');
+    const { findCodexSessionByIdOrFail, findCodexSessionById } = await detection();
+    await failOn('list', (dir) => dir === dayDir('02'));
+    expect((await findCodexSessionByIdOrFail(OLD, options()))?.jsonlPath).toBe(rollout(OLD, '01'));
+    await expect(findCodexSessionByIdOrFail(NEW, options())).rejects.toMatchObject({ code: 'EACCES' });
+    expect(await findCodexSessionById(NEW, options())).toBeNull();
+  });
+
+  it('a rollout of the id the side cannot read is unknown, never not found', async () => {
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    await failOn('tail', (file) => file === rollout(OLD), 'EIO');
+    const { findCodexSessionByIdOrFail } = await detection();
+    await expect(findCodexSessionByIdOrFail(OLD, options())).rejects.toMatchObject({ code: 'EIO' });
+  });
+
+  it('a rollout the rule refuses (a link out of the sessions root) is skipped, not unknown (S10)', async () => {
+    await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-codex-outside-'));
+    try {
+      const target = path.join(outside, 'rollout.jsonl');
+      await fs.writeFile(target, `${JSON.stringify({ type: 'session_meta', payload: { id: NEW, cwd: CWD } })}\n`);
+      await fs.symlink(target, rollout(NEW));
+      await fs.utimes(target, new Date('2026-05-02T03:00:00.000Z'), new Date('2026-05-02T03:00:00.000Z'));
+      const { findLatestCodexSessionForCwdOrFail, findCodexSessionByIdOrFail } = await detection();
+      expect((await findLatestCodexSessionForCwdOrFail(CWD, options()))?.sessionId).toBe(OLD);
+      expect(await findCodexSessionByIdOrFail(NEW, options())).toBeNull();
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the codex session detection (detectActiveSession)', () => {
+  const detect = async () => (await detection()).detectActiveSession(100);
+
+  it('with no ~/.codex and no codex binary the agent is not installed', async () => {
+    expect((await detect()).status).toBe('not-installed');
+  });
+
+  it('a ~/.codex the side cannot stat is unknown when no codex runs, never not installed', async () => {
+    await failOn('stat', (file) => file === codexDir());
+    expect((await detect()).status).toBe('unknown');
+  });
+
+  it('a ~/.codex the side cannot stat still finds a codex that runs', async () => {
+    await failOn('stat', (file) => file === codexDir());
+    proc.children = [101];
+    proc.args.set(101, 'codex');
+    proc.cwd = CWD;
+    expect(await detect()).toMatchObject({ status: 'running', pid: 101, sessionId: null, jsonlPath: null });
+  });
+
+  it('a ~/.codex with no codex in the pane is not running', async () => {
+    await fs.mkdir(codexDir());
+    expect((await detect()).status).toBe('not-running');
+  });
+
+  it('a resumed codex whose rollout the side cannot read runs with its id and no rollout, never another session', async () => {
+    await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+    proc.children = [101];
+    proc.args.set(101, `codex resume ${NEW}`);
+    proc.cwd = CWD;
+    await failOn('tail', (file) => file === rollout(NEW), 'EIO');
+    const { detectActiveSession } = await detection();
+    expect(await detectActiveSession(100)).toMatchObject({ status: 'running', sessionId: NEW, jsonlPath: null });
+  });
+
+  it('the cwd fallback attaches no session when a newer rollout cannot be read', async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
+    try {
+      await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+      await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+      proc.children = [101];
+      proc.args.set(101, 'codex');
+      proc.cwd = CWD;
+      const { detectActiveSession } = await detection();
+      expect(await detectActiveSession(100, undefined, { allowCwdFallback: true })).toMatchObject({ status: 'running', sessionId: NEW });
+      await failOn('tail', (file) => file === rollout(NEW), 'EIO');
+      expect(await detectActiveSession(100, undefined, { allowCwdFallback: true })).toMatchObject({ status: 'running', sessionId: null, jsonlPath: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
