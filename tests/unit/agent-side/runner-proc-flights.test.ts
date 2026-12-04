@@ -232,7 +232,7 @@ describe('a read that takes no memory lock never waits', () => {
     const both = h.read(req(77, ['state', 'cwd', 'comm']));
     const env = h.read(req(77, ['env'], { env: ['TMUX'] }));
     expect(h.sent.slice(1).map(({ request }) => request.fields)).toEqual([['state'], ['startTime'], ['ppid'], ['pgid'], ['children'], ['cwd'], ['comm'], ['state', 'cwd', 'comm']]);
-    h.sent.slice(1).forEach((sent, i) => sent.answer(rec(77, { argv: undefined, [sent.request.fields[0]]: null, ...(i === 7 ? {} : {}) })));
+    h.sent.slice(1).forEach((sent) => sent.answer(rec(77, { argv: undefined, [sent.request.fields[0]]: null })));
     await settle();
     expect(quick.every((read) => read.value !== undefined)).toBe(true);
     expect(both.value).toBeDefined();
@@ -304,7 +304,7 @@ describe('a read that was never sent', () => {
     expect(h.flights.flightsOf(77)).toBe(0);
   });
 
-  it('with no caller left, nothing goes again, and the reads behind it go', async () => {
+  it('with no caller left, nothing goes again; a read behind it with the same deadline fails at it too', async () => {
     const h = harness();
     const first = h.read(req(77, ['argv']));
     const behind = h.read(req(77, ['env'], { env: ['TMUX'] }));
