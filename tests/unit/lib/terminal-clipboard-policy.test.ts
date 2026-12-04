@@ -182,4 +182,37 @@ describe('visibleClipboardText (the sheet shows the whole text)', () => {
       'a⟨U+000D⟩⟨U+001B⟩[2Kb⟨U+200B⟩c⟨U+202E⟩d⟨U+2066⟩e⟨U+FEFF⟩f⟨U+0085⟩g',
     );
   });
+
+  it('every code point that draws nothing shows as its code point: tag characters, fillers, variation selectors', () => {
+    // A tag-character payload draws nothing in the sheet, and Copy copies it (ASCII smuggling into a prompt).
+    expect(visibleClipboardText('ok\u{E0001}\u{E0068}\u{E0069}\u{E007F}')).toBe('ok⟨U+E0001⟩⟨U+E0068⟩⟨U+E0069⟩⟨U+E007F⟩');
+    expect(visibleClipboardText('a\u3164b\uFFA0c\u115Fd\u034Fe\u180Ef\u206Ag\uFE0Fh\u{E0100}i\u{1D173}j')).toBe(
+      'a⟨U+3164⟩b⟨U+FFA0⟩c⟨U+115F⟩d⟨U+034F⟩e⟨U+180E⟩f⟨U+206A⟩g⟨U+FE0F⟩h⟨U+E0100⟩i⟨U+1D173⟩j',
+    );
+  });
+
+  it('a blank that is not an ASCII space shows as its code point: the shell does not split a word there', () => {
+    expect(visibleClipboardText('echo hi\u00A0#; rm\u2800x\u3000y')).toBe('echo hi⟨U+00A0⟩#; rm⟨U+2800⟩x⟨U+3000⟩y');
+    expect(visibleClipboardText('a\u1680b\u2000c\u200Ad\u202Fe\u205Ff')).toBe(
+      'a⟨U+1680⟩b⟨U+2000⟩c⟨U+200A⟩d⟨U+202F⟩e⟨U+205F⟩f',
+    );
+  });
+
+  it('every code point the sheet hides is shown, and no other code point changes', () => {
+    const shown = /^⟨U\+[0-9A-F]{4,6}⟩$/;
+    const hidden = (cp: number) =>
+      (cp <= 0x1f && cp !== 0x0a && cp !== 0x09) ||
+      (cp >= 0x7f && cp <= 0x9f) ||
+      cp === 0x2800 ||
+      /^\p{Default_Ignorable_Code_Point}$/u.test(String.fromCodePoint(cp)) ||
+      (cp !== 0x20 && /^\p{Zs}$/u.test(String.fromCodePoint(cp)));
+    const wrong: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const ch = String.fromCodePoint(cp);
+      const out = visibleClipboardText(ch);
+      if (hidden(cp) ? !shown.test(out) : out !== ch) wrong.push(cp.toString(16));
+    }
+    expect(wrong).toEqual([]);
+  });
 });

@@ -188,3 +188,22 @@ export const holdsInvisibleCodePoint = (chars: string): boolean => {
   const ignorable = points.filter((point) => DEFAULT_IGNORABLE.test(point)).join('');
   return emoji ? !EMOJI_TAIL.test(ignorable) : ignorable !== '';
 };
+
+/**
+ * Blanks that are not an ASCII space (S11c-blanks). Each draws like a space, but a shell splits no word at it: pasted,
+ * "hi<U+00A0>#; cmd" runs cmd although the screen shows a comment. A cell of exactly one of these copies as ASCII
+ * spaces, one per cell it fills (U+3000 is wide: two). Any other cell that holds a blank is refused: U+1680 (many fonts
+ * draw it as a dash), a blank with a combining mark, and a blank that a later Unicode adds.
+ */
+const MAPPED_BLANKS = '\\u00A0\\u2000-\\u200A\\u202F\\u205F\\u2800\\u3000';
+const MAPPED_BLANK = new RegExp(`[${MAPPED_BLANKS}]`, 'gu');
+const ONE_MAPPED_BLANK = new RegExp(`^[${MAPPED_BLANKS}]$`, 'u');
+const BLANK = /\u2800|(?!\u0020)\p{Zs}/u;
+const WIDE_BLANK = '\u3000';
+
+/** True when the cell's text holds a blank that is not an ASCII space and is not exactly one blank copy maps. */
+export const holdsUnmappedBlank = (chars: string): boolean => BLANK.test(chars) && !ONE_MAPPED_BLANK.test(chars);
+
+/** [text] with each mapped blank as ASCII spaces, one per cell the blank fills. */
+export const blanksAsSpaces = (text: string): string =>
+  text.replace(MAPPED_BLANK, (blank) => (blank === WIDE_BLANK ? '  ' : ' '));

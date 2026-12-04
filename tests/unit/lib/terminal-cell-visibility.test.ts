@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  blanksAsSpaces,
   COLOR_MODE,
   contrastRatio,
   HIDDEN_CONTRAST,
   holdsInvisibleCodePoint,
+  holdsUnmappedBlank,
   isHiddenCell,
   resolveCellColors,
   type ICellRender,
@@ -219,5 +221,49 @@ describe('holdsInvisibleCodePoint', () => {
     // Other default-ignorables stay refused after a pictograph.
     expect(holdsInvisibleCodePoint('\u2764\u200B')).toBe(true);
     expect(holdsInvisibleCodePoint('\u{1F3F4}\u{E0067}\u{E007F}')).toBe(true);
+  });
+});
+
+describe('blanks that are not an ASCII space (S11c-blanks; the shell splits no word at them)', () => {
+  /** Copied as ASCII spaces, one per cell: the consult ruling of 4 Dec. */
+  const MAPPED: Record<number, string> = { 0x00a0: ' ', 0x202f: ' ', 0x205f: ' ', 0x2800: ' ', 0x3000: '  ' };
+  for (let cp = 0x2000; cp <= 0x200a; cp += 1) MAPPED[cp] = ' ';
+  const isClassBlank = (ch: string) => ch === '\u2800' || (ch !== ' ' && /^\p{Zs}$/u.test(ch));
+
+  it('a cell of exactly one mapped blank copies as ASCII spaces, one per cell it fills', () => {
+    expect(blanksAsSpaces('echo hi\u00A0#; rm\u2800x\u3000y end')).toBe('echo hi #; rm x  y end');
+    expect(holdsUnmappedBlank('\u00A0')).toBe(false);
+    expect(holdsUnmappedBlank('\u2800')).toBe(false);
+    expect(holdsUnmappedBlank('\u3000')).toBe(false);
+  });
+
+  it('refuses a cell where a blank is not alone, and a blank that draws as a dash (U+1680)', () => {
+    expect(holdsUnmappedBlank('\u1680')).toBe(true);
+    expect(holdsUnmappedBlank('\u00A0\u0301')).toBe(true);
+    expect(holdsUnmappedBlank('\u2800\u0301')).toBe(true);
+    expect(holdsUnmappedBlank('\u3000\u3000')).toBe(true);
+    expect(holdsUnmappedBlank('a\u00A0')).toBe(true);
+  });
+
+  it('leaves text with no such blank alone', () => {
+    expect(holdsUnmappedBlank('')).toBe(false);
+    expect(holdsUnmappedBlank(' ')).toBe(false);
+    expect(holdsUnmappedBlank('e\u0301')).toBe(false);
+    expect(holdsUnmappedBlank('\u2801')).toBe(false);
+    expect(blanksAsSpaces('a b\tc\n\u2801\u3001')).toBe('a b\tc\n\u2801\u3001');
+  });
+
+  it('every code point: the mapped set copies as its spaces, every other blank refuses, and nothing else changes', () => {
+    const wrong: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const ch = String.fromCodePoint(cp);
+      const mapped = MAPPED[cp];
+      const ok = mapped !== undefined
+        ? !holdsUnmappedBlank(ch) && blanksAsSpaces(ch) === mapped
+        : holdsUnmappedBlank(ch) === isClassBlank(ch) && blanksAsSpaces(ch) === ch;
+      if (!ok) wrong.push(cp.toString(16));
+    }
+    expect(wrong).toEqual([]);
   });
 });
