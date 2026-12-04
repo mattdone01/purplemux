@@ -1,14 +1,14 @@
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
-import os from 'os';
 import readline from 'readline';
 import { createLogger } from '@/lib/logger';
 import { readCodexSessionStats } from '@/lib/stats/jsonl-parser-codex';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('codex-session-list');
 
-const SESSIONS_ROOT = path.join(os.homedir(), '.codex', 'sessions');
+const SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
 const DEFAULT_DAYS_BACK = 30;
 const MAX_FIRST_MESSAGE_LENGTH = 200;
 const MAX_LINES_FOR_FIRST_MESSAGE = 60;

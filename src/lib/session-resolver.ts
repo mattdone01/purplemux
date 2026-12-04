@@ -1,11 +1,11 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { isAllowedJsonlPathReal } from '@/lib/path-validation';
 import { findCodexSessionById } from '@/lib/providers/codex/session-detection';
 import { findGrokSessionById } from '@/lib/providers/grok/session-store';
 import { parseSessionKey } from '@/lib/session-key';
 import { workspaceHomeDir } from '@/lib/workspace-home';
+import { agentHome } from '@/lib/homes';
 
 export const SESSION_PROVIDERS = ['claude', 'codex', 'grok'] as const;
 export type TSessionProvider = (typeof SESSION_PROVIDERS)[number];
@@ -37,7 +37,7 @@ const isSupportedProvider = (provider: string): provider is TSessionProvider =>
 export const claudeProjectsRoot = (workspaceId: string | null): string =>
   workspaceId
     ? path.join(workspaceHomeDir(workspaceId), 'projects')
-    : path.join(os.homedir(), '.claude', 'projects');
+    : path.join(agentHome(), '.claude', 'projects');
 
 const fileExists = async (filePath: string): Promise<boolean> => {
   try {

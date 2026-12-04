@@ -4,16 +4,16 @@
 // merge the scoped windows into the claude rate-limits entry.
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { createLogger } from '@/lib/logger';
 import { readRateLimitsCache, writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import type { IRateLimitsCache, IRateLimitsData, IScopedRateLimitWindow } from '@/types/status';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('claude-usage');
 
 export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 export const CLAUDE_USAGE_POLL_MS = 5 * 60_000;
-const CREDENTIALS_FILE = path.join(os.homedir(), '.claude', '.credentials.json');
+const CREDENTIALS_FILE = path.join(agentHome(), '.claude', '.credentials.json');
 const FETCH_TIMEOUT_MS = 10_000;
 
 interface IUsageLimit {

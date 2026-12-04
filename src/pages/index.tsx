@@ -2,7 +2,6 @@ import Head from 'next/head';
 import dynamic from 'next/dynamic';
 import type { GetServerSideProps } from 'next';
 import { SWRConfig } from 'swr';
-import os from 'os';
 import { getWorkspaces, createWorkspace } from '@/lib/workspace-store';
 import { clientSafeConfig, getConfig } from '@/lib/config-store';
 import { readQuickPrompts } from '@/lib/quick-prompts-store';
@@ -19,6 +18,7 @@ import useBrowserTitle from '@/hooks/use-browser-title';
 import { getPageShellLayout } from '@/components/layout/page-shell';
 import { requireAuth } from '@/lib/require-auth';
 import { loadMessagesServer } from '@/lib/load-messages';
+import { agentHome } from '@/lib/homes';
 
 const TerminalPage = dynamic(
   () => import('@/components/features/workspace/terminal-page'),
@@ -71,7 +71,7 @@ export const getServerSideProps: GetServerSideProps<IIndexProps> = async (contex
     const [data, configData, quickPrompts, sidebarItems, messages] = await Promise.all([getWorkspaces(), getConfig(), readQuickPrompts(), readSidebarItems(), loadMessagesServer()]);
 
     if (data.workspaces.length === 0) {
-      const ws = await createWorkspace(os.homedir());
+      const ws = await createWorkspace(agentHome());
       data.workspaces.push(ws);
     }
 

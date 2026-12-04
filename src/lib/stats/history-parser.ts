@@ -1,13 +1,13 @@
 import { createReadStream } from 'fs';
 import path from 'path';
-import os from 'os';
 import readline from 'readline';
 import dayjs from 'dayjs';
 import type { IHistoryResponse, TPeriod } from '@/types/stats';
 import { isWithinPeriod } from './period-filter';
 import { parseCodexHistory } from './jsonl-parser-codex';
+import { agentHome } from '@/lib/homes';
 
-const HISTORY_PATH = path.join(os.homedir(), '.claude', 'history.jsonl');
+const HISTORY_PATH = path.join(agentHome(), '.claude', 'history.jsonl');
 
 interface IRawHistoryEntry {
   display: string;

@@ -2,12 +2,12 @@ import Database from 'better-sqlite3';
 import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { createInterface } from 'readline';
 import type { ILabelledItem, ITwinLocator } from '@/lib/curator-store';
 import { readMessageHistory } from '@/lib/message-history-store';
 import { TURN_TAIL_CHARS } from '@/lib/turn-end';
+import { agentHome, serverHome } from '@/lib/homes';
 
 // Where a labelled id's text lives (AC 4): the sets hold ids, and the text is read here at evaluation time.
 //   owner message  `<workspaceId>/<historyEntryId>`             -> that workspace's message-history.json
@@ -20,7 +20,7 @@ import { TURN_TAIL_CHARS } from '@/lib/turn-end';
 const WORKSPACE_ID = /^ws-[A-Za-z0-9_-]+$/;
 const SESSION_ID = /^[0-9a-f-]{36}$/;
 
-export const workspacesRoot = (): string => path.join(os.homedir(), '.purplemux', 'workspaces');
+export const workspacesRoot = (): string => path.join(agentHome(), '.purplemux', 'workspaces');
 
 export interface ITranscriptTurnEnd {
   id: string;
@@ -97,7 +97,7 @@ export const missionAskText = (questionJson: string): string | null => {
   }
 };
 
-export const missionControlFile = (): string => path.join(os.homedir(), '.purplemux', 'mission-control.sqlite');
+export const missionControlFile = (): string => path.join(serverHome(), '.purplemux', 'mission-control.sqlite');
 
 /** Read-only: the evaluation never writes Mission Control, and a reader beside the server's WAL writer is safe. */
 export const readMissionAsks = (ids: readonly string[] | null): Array<{ id: string; workspaceId: string; humanNeed: string | null; text: string; createdAt: number }> => {

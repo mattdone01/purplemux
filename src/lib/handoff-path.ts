@@ -1,8 +1,8 @@
 import type fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { realOfDeepest, segment, serverStateDir } from '@/lib/confine';
 import { deniedPathReason, descriptorRefusal } from '@/lib/job-file-policy';
+import { agentHome } from '@/lib/homes';
 
 /**
  * A seat's handoff file (ADR-0036, `tab create --handoff <path>`): the server reads it back into the seat's own
@@ -15,7 +15,7 @@ import { deniedPathReason, descriptorRefusal } from '@/lib/job-file-policy';
  * file the agent's user owns.
  */
 export const seatsDir = (workspaceId: string): string =>
-  path.join(os.homedir(), '.purplemux', 'workspaces', segment(workspaceId), 'seats');
+  path.join(agentHome(), '.purplemux', 'workspaces', segment(workspaceId), 'seats');
 
 const isInsideOrSame = (root: string, target: string): boolean =>
   target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);

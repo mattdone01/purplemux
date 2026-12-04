@@ -1,12 +1,12 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import crypto from 'crypto';
 import { broadcastSync } from '@/lib/sync-server';
 import { createLogger } from '@/lib/logger';
 import type { TNetworkAccess } from '@/lib/network-access';
 import type { TEditorPreset } from '@/lib/editor-url';
 import type { TToastPosition } from '@/lib/toast-position';
+import { serverHome } from '@/lib/homes';
 
 export type TAgentProvider = 'claude' | 'codex';
 export type TGitAskProvider = TAgentProvider;
@@ -60,7 +60,7 @@ export interface IConfigData {
   updatedAt: string;
 }
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const CONFIG_FILE = path.join(BASE_DIR, 'config.json');
 
 const g = globalThis as unknown as {
