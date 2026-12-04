@@ -43,8 +43,8 @@ const TREE_READ_REASONS: ReadonlySet<string> = new Set([
 ]);
 /**
  * The proof's one "cannot tell": the pane, a process, its identity or its children could not be read. It is asked again
- * at once, and an active generation held for it is proven again later (`revalidateHeldCodexRuntime`). It never says
- * that the agent is gone.
+ * at once; an active generation held for it is the only kind a later receipt can prove again
+ * (`revalidateHeldCodexRuntime`). It never says that the agent is gone.
  */
 export const CODEX_PROCESS_UNREAD = 'process-identity-unavailable';
 const MAX_PROCESS_TREE_NODES = 128;

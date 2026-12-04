@@ -19,7 +19,10 @@ const mocks = vi.hoisted(() => ({
   running: vi.fn(),
   modelStatus: vi.fn(),
   beforeMutate: null as (() => void) | null,
+  warn: vi.fn(),
 }));
+
+vi.mock('@/lib/logger', () => ({ createLogger: () => ({ trace: () => {}, debug: () => {}, info: () => {}, warn: mocks.warn, error: () => {}, fatal: () => {} }) }));
 
 vi.mock('@/lib/cli-utils', () => ({ findTab: mocks.findTab }));
 vi.mock('@/lib/layout-store', () => ({
@@ -161,6 +164,7 @@ describe('Codex managed launch lifecycle', () => {
     mocks.findSession.mockRejectedValue(Object.assign(new Error('unreadable'), { code: 'EACCES' }));
     expect(await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID })).toMatchObject({ ok: true, state: 'prepared' });
     expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary).toBeNull();
+    expect(mocks.warn).toHaveBeenCalledWith(expect.objectContaining({ code: 'EACCES', resumeSessionId: SESSION_ID }), expect.any(String));
   });
 
   it('persists an immutable prepared intent before resolving launcher arguments', async () => {
@@ -542,7 +546,18 @@ describe('Codex managed launch lifecycle', () => {
       expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
     });
 
-    it('a prior runtime whose state cannot be read never counts as gone; one that is gone does', async () => {
+    it('an agent whose own children alone fail to list is unread, never an ambiguous tree', async () => {
+      const generation = await submitted();
+      // The pane's walk lists 30 first, then the proof lists it again for the agent's own tree.
+      let reads = 0;
+      mocks.children.mockImplementation(async (pid: number) => {
+        if (pid === 30) return (reads += 1) % 2 === 0 ? null : [];
+        return pid === 10 ? [20] : pid === 20 ? [30] : [];
+      });
+      expect(await confirmCodexLaunchReceipt(receipt(generation))).toEqual(UNREAD);
+    });
+
+    it.each(['state', 'start time'])('a prior runtime whose %s cannot be read never counts as gone; one that is gone does', async (what) => {
       const first = await submitted();
       expect(await confirmCodexLaunchReceipt(receipt(first))).toMatchObject({ ok: true });
       // The relaunch runs as 21 and 31; the prior runtime is 20 and 30.
@@ -555,11 +570,13 @@ describe('Codex managed launch lifecycle', () => {
         mocks.argv.mockImplementation(async (pid: number) => (pid === 21 ? argv(20) : pid === 31 ? argv(30) : ['bash']));
         mocks.children.mockImplementation(async (pid: number) => (pid === 10 ? [21] : pid === 21 ? [31] : []));
         mocks.running.mockImplementation(async (pid: number) => (pid === 20 || pid === 30 ? prior : 'running'));
+        const start = mocks.start.getMockImplementation() as (pid: number) => Promise<number | null>;
+        mocks.start.mockImplementation(async (pid: number) => (prior === 'running' && (pid === 20 || pid === 30) ? null : start(pid)));
         await markCodexLaunchSubmitted('ws-test', 'tab-t', generation);
         return confirmCodexLaunchReceipt({ ...receipt(generation), launcherPid: 21, childPid: 31 });
       };
       const active = structuredClone(mocks.tab!.codexLaunchRuntime!);
-      expect(await relaunch('unknown')).toEqual(UNREAD);
+      expect(await relaunch(what === 'state' ? 'unknown' : 'running')).toEqual(UNREAD);
       mocks.tab!.codexLaunchRuntime = active;
       expect(await relaunch('gone')).toMatchObject({ ok: true, state: 'confirmed' });
     });

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   deliverPrompt: vi.fn(),
   agentRunning: true,
   processesUnread: false,
+  runStateRejects: false,
   verifyCodex: vi.fn(),
   halted: new Set<string>(),
   observe: vi.fn(),
@@ -72,7 +73,10 @@ vi.mock('@/lib/providers/registry', () => ({
     ? {
         id: panelType === 'codex-cli' ? 'codex' : 'claude',
         matchesProcess: (command: string) => command === 'claude',
-        agentRunState: vi.fn(async () => (mocks.processesUnread ? 'unknown' : mocks.agentRunning ? 'running' : 'not-running')),
+        agentRunState: vi.fn(async () => {
+          if (mocks.runStateRejects) throw new Error('no answer');
+          return mocks.processesUnread ? 'unknown' : mocks.agentRunning ? 'running' : 'not-running';
+        }),
         isValidSessionId: (value: unknown) => typeof value === 'string' && value.length > 0,
       }
     : null,
@@ -310,6 +314,17 @@ describe('Mission Control runtime discovery', () => {
       expect(workspace.activity).toBe('unknown');
       expect(workspace.evidence.confidence).toBe('unknown');
       expect(workspace.identities).toEqual([]);
+    });
+
+    it('a run state that rejects reads as unknown too', async () => {
+      mocks.runStateRejects = true;
+      try {
+        const [workspace] = await discoverMissionControlWorkspaces();
+        expect(workspace.agents.map((agent) => agent.alive)).toEqual(workspace.agents.map(() => null));
+        expect(workspace.activity).toBe('unknown');
+      } finally {
+        mocks.runStateRejects = false;
+      }
     });
 
     it('a codex whose process proof could not be read is unknown; any other failed proof is not live', async () => {
