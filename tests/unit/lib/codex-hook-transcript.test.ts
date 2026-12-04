@@ -36,7 +36,9 @@ vi.mock('@/lib/providers/codex/launch-lifecycle', () => {
 const { setAgentSide } = await import('@/lib/agent-side');
 const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
-const { codexTranscriptPlace } = await import('@/lib/providers/codex/hook-transcript');
+const { codexTranscriptPlace, TRANSCRIPT_PLACE_TIMEOUT_MS } = await import('@/lib/providers/codex/hook-transcript');
+const { ROLLOUT_READ_TIMEOUT_MS } = await import('@/lib/providers/codex/subagent-hook');
+const { HOOK_MAX_TIME_SECONDS } = await import('@/lib/hook-scripts');
 const { dispatchHook } = await import('@/lib/hook-dispatch');
 
 const SID = '01a008c1-bb96-71d1-9769-b63ff478fd9f';
@@ -118,14 +120,16 @@ describe('codexTranscriptPlace', () => {
     }
   });
 
-  it('a real path that does not come in a second is unread, and the hook stays bound', async () => {
+  it('a real path that does not come in time is unread, and the hook stays bound', async () => {
+    // With the rollout read before it, the hook script still sees the answer: its POST is cut at HOOK_MAX_TIME_SECONDS.
+    expect(ROLLOUT_READ_TIMEOUT_MS + TRANSCRIPT_PLACE_TIMEOUT_MS).toBeLessThanOrEqual(HOOK_MAX_TIME_SECONDS * 1_000 - 500);
     const file = write(path.join(dir, 'a.jsonl'));
     setAgentSide({ ...LOCAL_AGENT_SIDE, files: Object.assign(Object.create(LOCAL_AGENT_FILES), { realpath: () => new Promise(() => {}) }) });
     vi.useFakeTimers();
     try {
       let place: string | undefined;
       void codexTranscriptPlace(file).then((answer) => { place = answer; });
-      await vi.advanceTimersByTimeAsync(999);
+      await vi.advanceTimersByTimeAsync(TRANSCRIPT_PLACE_TIMEOUT_MS - 1);
       expect(place).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
       expect(place).toBe('unread');

@@ -7,8 +7,12 @@ const NO_REAL_PATH: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP'
 
 type TTranscriptPlace = 'inside' | 'outside' | 'unread';
 
-/** How long a live hook's check may hold the tab's lock. One call over the runner can take 30 s, and holds add up. */
-export const TRANSCRIPT_PLACE_TIMEOUT_MS = 1_000;
+/**
+ * How long a live hook's check may hold the tab's lock. One call over the runner can take 30 s, and holds add up. With
+ * the rollout read before it (ROLLOUT_READ_TIMEOUT_MS, 1 s) it ends at 1.5 s: the hook script's POST is cut at 2 s, and
+ * an event cut after the connect is never spooled.
+ */
+export const TRANSCRIPT_PLACE_TIMEOUT_MS = 500;
 
 /**
  * Where the transcript a Codex hook names lies, on real paths the agent side resolves (S5b2-2d; S10 review r1 F7):
