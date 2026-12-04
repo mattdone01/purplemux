@@ -1,18 +1,18 @@
-import fs from 'fs/promises';
-import { createReadStream, type Stats } from 'fs';
 import path from 'path';
-import readline from 'readline';
-import { createLogger } from '@/lib/logger';
 import { isWithinPeriod } from './period-filter';
 import { calculateOpenAICost } from '@/lib/openai-tokens';
 import { shortenCwd } from './daily-report-builder';
 import type { IProjectStats, ISessionStats, TPeriod } from '@/types/stats';
 import type { ISessionStats as ITimelineSessionStats } from '@/types/timeline';
 import { agentHome } from '@/lib/homes';
+import { agentDirEntries, agentStat, transcriptSource } from '@/lib/path-validation';
+import {
+  readTranscript, settleTranscriptReads, transcriptLines, TranscriptsUnreadableError, type ITranscriptSource,
+  type TTranscriptRead,
+} from '@/lib/transcript-source';
 
-const log = createLogger('codex-stats-parser');
-
-const SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
+/** The Codex sessions folder, from the agent home as it is now. */
+const sessionsRoot = (): string => path.join(agentHome(), '.codex', 'sessions');
 const TAIL_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 30_000;
 const CONCURRENCY_LIMIT = 10;
@@ -75,7 +75,7 @@ const cache = g.__ptCodexStatsCache;
 
 const dayDirPath = (date: Date): string =>
   path.join(
-    SESSIONS_ROOT,
+    sessionsRoot(),
     String(date.getFullYear()),
     String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0'),
@@ -106,21 +106,18 @@ const runWithConcurrency = async <T>(tasks: (() => Promise<T>)[], limit: number)
   return results;
 };
 
-const collectAllCodexJsonlPaths = async (dir = SESSIONS_ROOT): Promise<string[]> => {
-  let names: string[];
-  try {
-    names = await fs.readdir(dir);
-  } catch {
-    return [];
-  }
-
+/**
+ * Every transcript below `dir`, listed by the agent side (S5b2-2c): an absent folder has none; any other listing
+ * failure rejects, so a listing the side cannot make never reads as no transcripts. A link counts as what it leads to.
+ */
+const collectAllCodexJsonlPaths = async (dir = sessionsRoot()): Promise<string[]> => {
   const paths: string[] = [];
-  for (const name of names) {
-    const entryPath = path.join(dir, name);
-    const stat = await fs.stat(entryPath).catch(() => null);
-    if (stat?.isDirectory()) {
+  for (const entry of await agentDirEntries(dir)) {
+    const entryPath = path.join(dir, entry.name);
+    const kind = entry.kind === 'symlink' ? (await agentStat(entryPath))?.kind : entry.kind;
+    if (kind === 'dir') {
       paths.push(...await collectAllCodexJsonlPaths(entryPath));
-    } else if (stat?.isFile() && name.endsWith('.jsonl')) {
+    } else if (kind === 'file' && entry.name.endsWith('.jsonl')) {
       paths.push(entryPath);
     }
   }
@@ -132,13 +129,7 @@ const collectCodexJsonlPathsForDates = async (dates: Iterable<string>): Promise<
   for (const date of dates) {
     const parsed = dateFromString(date);
     if (!parsed) continue;
-    let names: string[];
-    try {
-      names = await fs.readdir(dayDirPath(parsed));
-    } catch {
-      continue;
-    }
-    for (const name of names) {
+    for (const { name } of await agentDirEntries(dayDirPath(parsed))) {
       if (name.endsWith('.jsonl')) allPaths.push(path.join(dayDirPath(parsed), name));
     }
   }
@@ -192,50 +183,41 @@ interface ITokenCountRecord {
 const num = (raw: unknown): number | null =>
   typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 
-const readSessionMetaLine = async (jsonlPath: string): Promise<{ sessionId: string | null; startedAt: number; cwd: string | null }> => {
-  const stream = createReadStream(jsonlPath, { encoding: 'utf-8', start: 0 });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+/** The first non-empty line, when it is the `session_meta` record; read through the source until that line ends. */
+const readSessionMetaLine = async (source: ITranscriptSource): Promise<{ sessionId: string | null; startedAt: number; cwd: string | null }> => {
   let result = { sessionId: null as string | null, startedAt: 0, cwd: null as string | null };
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as { type?: string; payload?: { id?: string; timestamp?: string; cwd?: string }; timestamp?: string };
-        if (parsed.type !== 'session_meta' || !parsed.payload) break;
-        result = {
-          sessionId: parsed.payload.id ?? null,
-          startedAt: parsed.payload.timestamp ? Date.parse(parsed.payload.timestamp) : (parsed.timestamp ? Date.parse(parsed.timestamp) : 0),
-          cwd: parsed.payload.cwd ?? null,
-        };
-      } catch {}
-      break;
-    }
-  } finally {
-    rl.close();
-    stream.destroy();
+  for await (const line of transcriptLines(source)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { type?: string; payload?: { id?: string; timestamp?: string; cwd?: string }; timestamp?: string };
+      if (parsed.type !== 'session_meta' || !parsed.payload) break;
+      result = {
+        sessionId: parsed.payload.id ?? null,
+        startedAt: parsed.payload.timestamp ? Date.parse(parsed.payload.timestamp) : (parsed.timestamp ? Date.parse(parsed.timestamp) : 0),
+        cwd: parsed.payload.cwd ?? null,
+      };
+    } catch {}
+    break;
   }
   return result;
 };
 
-const readTailLines = async (jsonlPath: string, sizeBytes: number, fileSize: number): Promise<string[]> => {
+/** The lines of the last `sizeBytes` of the file (its size `fileSize`), without the cut first line. */
+const readTailLines = async (source: ITranscriptSource, sizeBytes: number, fileSize: number): Promise<string[]> => {
   const start = Math.max(0, fileSize - sizeBytes);
-  const stream = createReadStream(jsonlPath, { encoding: 'utf-8', start });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  const lines: string[] = [];
-  try {
-    for await (const line of rl) lines.push(line);
-  } finally {
-    rl.close();
-    stream.destroy();
-  }
+  const lines = (await source.range(start, fileSize)).data.toString('utf-8').split('\n')
+    .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  if (lines.at(-1) === '') lines.pop();
   if (start > 0 && lines.length > 0) lines.shift();
   return lines;
 };
 
-const parseCodexActivityFile = async (jsonlPath: string): Promise<ICodexSessionActivity> => {
-  const stream = createReadStream(jsonlPath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+/** One transcript's activity, read in full through its source (S5b2-2c consult ruling: a failed read is no activity). */
+const parseCodexActivityFile = (jsonlPath: string): Promise<TTranscriptRead<ICodexSessionActivity>> =>
+  readTranscript(transcriptSource(jsonlPath), parseCodexActivity);
+
+const parseCodexActivity = async (source: ITranscriptSource): Promise<ICodexSessionActivity> => {
   const activity: ICodexSessionActivity = {
     sessionId: null,
     cwd: null,
@@ -245,52 +227,45 @@ const parseCodexActivityFile = async (jsonlPath: string): Promise<ICodexSessionA
     userMessages: [],
   };
 
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as {
+  for await (const line of transcriptLines(source)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        timestamp?: string;
+        type?: string;
+        payload?: {
+          id?: string;
           timestamp?: string;
+          cwd?: string;
           type?: string;
-          payload?: {
-            id?: string;
-            timestamp?: string;
-            cwd?: string;
-            type?: string;
-            message?: string;
-          };
+          message?: string;
         };
-        const timestampMs = parsed.timestamp ? Date.parse(parsed.timestamp) : 0;
-        if (timestampMs && timestampMs > activity.lastActivityAt) {
-          activity.lastActivityAt = timestampMs;
-        }
-
-        if (parsed.type === 'session_meta' && parsed.payload) {
-          activity.sessionId = parsed.payload.id ?? activity.sessionId;
-          activity.cwd = parsed.payload.cwd ?? activity.cwd;
-          const startedAt = parsed.payload.timestamp ? Date.parse(parsed.payload.timestamp) : timestampMs;
-          if (startedAt) activity.startedAt = startedAt;
-          continue;
-        }
-
-        if (parsed.type === 'event_msg' && parsed.payload?.type === 'user_message') {
-          const text = typeof parsed.payload.message === 'string' ? parsed.payload.message : '';
-          const ts = timestampMs || activity.startedAt;
-          if (text && ts) {
-            activity.messageCount++;
-            activity.userMessages.push({ timestamp: ts, text });
-          }
-        }
-      } catch {
-        // skip malformed lines
+      };
+      const timestampMs = parsed.timestamp ? Date.parse(parsed.timestamp) : 0;
+      if (timestampMs && timestampMs > activity.lastActivityAt) {
+        activity.lastActivityAt = timestampMs;
       }
+
+      if (parsed.type === 'session_meta' && parsed.payload) {
+        activity.sessionId = parsed.payload.id ?? activity.sessionId;
+        activity.cwd = parsed.payload.cwd ?? activity.cwd;
+        const startedAt = parsed.payload.timestamp ? Date.parse(parsed.payload.timestamp) : timestampMs;
+        if (startedAt) activity.startedAt = startedAt;
+        continue;
+      }
+
+      if (parsed.type === 'event_msg' && parsed.payload?.type === 'user_message') {
+        const text = typeof parsed.payload.message === 'string' ? parsed.payload.message : '';
+        const ts = timestampMs || activity.startedAt;
+        if (text && ts) {
+          activity.messageCount++;
+          activity.userMessages.push({ timestamp: ts, text });
+        }
+      }
+    } catch {
+      // skip malformed lines
     }
-  } catch {
-    // file read error
-  } finally {
-    rl.close();
-    stream.destroy();
   }
 
   if (!activity.startedAt && activity.userMessages.length > 0) {
@@ -375,11 +350,14 @@ const buildExtras = (record: ITokenCountRecord, capturedAt: number): ICodexExtra
   };
 };
 
-const parseCodexJsonlFile = async (jsonlPath: string, stat: Stats): Promise<ICodexSessionStats | null> => {
-  const meta = await readSessionMetaLine(jsonlPath);
+const parseCodexJsonlFile = async (
+  source: ITranscriptSource, stat: { size: number; mtimeMs: number },
+): Promise<ICodexSessionStats | null> => {
+  const jsonlPath = source.path;
+  const meta = await readSessionMetaLine(source);
   if (!meta.sessionId || !meta.startedAt) return null;
 
-  const tailLines = await readTailLines(jsonlPath, TAIL_BYTES, stat.size);
+  const tailLines = await readTailLines(source, TAIL_BYTES, stat.size);
   const { tokenCount, model } = extractTailInfo(tailLines);
   const info = tokenCount?.info;
   const usage = info?.total_token_usage ?? info?.last_token_usage;
@@ -419,35 +397,35 @@ const parseCodexJsonlFile = async (jsonlPath: string, stat: Stats): Promise<ICod
   };
 };
 
-const getCachedSessionStats = async (jsonlPath: string): Promise<ICodexSessionStats | null> => {
-  let stat: Stats;
-  try {
-    stat = await fs.stat(jsonlPath);
-  } catch {
-    return null;
-  }
-
-  const cached = cache.get(jsonlPath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
-    return cached.stats;
-  }
-
-  try {
-    const stats = await parseCodexJsonlFile(jsonlPath, stat);
+/**
+ * One transcript's stats, read through one source (S5b2-2c consult ruling): the stat is a tail of no bytes, so every
+ * read sees the one file. The cache keeps only a read that succeeded; a failed read is never stored.
+ */
+const readSessionStats = (jsonlPath: string): Promise<TTranscriptRead<ICodexSessionStats | null>> =>
+  readTranscript(transcriptSource(jsonlPath), async (source) => {
+    const stat = await source.tail(0, 0);
+    const cached = cache.get(jsonlPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
+      return cached.stats;
+    }
+    const stats = await parseCodexJsonlFile(source, stat);
     cache.set(jsonlPath, { stats, mtimeMs: stat.mtimeMs, cachedAt: Date.now() });
     return stats;
-  } catch (err) {
-    log.warn({ err: err instanceof Error ? err.message : err, jsonlPath }, 'codex jsonl parse failed');
-    cache.set(jsonlPath, { stats: null, mtimeMs: stat.mtimeMs, cachedAt: Date.now() });
-    return null;
-  }
+  });
+
+/** The value of one read: null for an absent file; an unreadable file throws a TranscriptsUnreadableError. */
+const valueOrThrow = <T>(read: TTranscriptRead<T>): T | null => {
+  if (read.kind === 'read') return read.value;
+  if (read.kind === 'absent') return null;
+  throw new TranscriptsUnreadableError(read.code, 1, 1);
 };
 
-export const readCodexSessionStats = (jsonlPath: string): Promise<ICodexSessionStats | null> =>
-  getCachedSessionStats(jsonlPath);
+/** A session's stats: null when the file is absent or holds no session; rejects when the file is unreadable. */
+export const readCodexSessionStats = async (jsonlPath: string): Promise<ICodexSessionStats | null> =>
+  valueOrThrow(await readSessionStats(jsonlPath));
 
 export const readCodexTimelineSessionStats = async (jsonlPath: string): Promise<ITimelineSessionStats | null> => {
-  const stats = await getCachedSessionStats(jsonlPath);
+  const stats = await readCodexSessionStats(jsonlPath);
   if (!stats) return null;
 
   return {
@@ -490,7 +468,9 @@ export const parseCodexJsonl = async (period: TPeriod): Promise<ICodexProviderSt
     return { daily: [], totals: { tokens: 0, tokensWithCached: 0, sessions: 0, cachedInputTokens: 0 }, extras: null, sessions: [] };
   }
 
-  const results = await Promise.all(jsonlPaths.map(getCachedSessionStats));
+  const results = settleTranscriptReads(await runWithConcurrency(
+    jsonlPaths.map((jsonlPath) => () => readSessionStats(jsonlPath)), CONCURRENCY_LIMIT,
+  ));
   const sessions: ICodexSessionStats[] = [];
   for (const r of results) {
     if (!r) continue;
@@ -541,32 +521,41 @@ export const parseCodexSessions = async (period: TPeriod): Promise<ISessionStats
   const jsonlPaths = await collectCodexJsonlPathsForPeriod(period);
   if (jsonlPaths.length === 0) return [];
 
-  const tasks = jsonlPaths.map((jsonlPath) => async (): Promise<ISessionStats | null> => {
-    const [stats, activity] = await Promise.all([
-      getCachedSessionStats(jsonlPath),
+  const tasks = jsonlPaths.map((jsonlPath) => async (): Promise<TTranscriptRead<ISessionStats | null>> => {
+    const [statsRead, activityRead] = await Promise.all([
+      readSessionStats(jsonlPath),
       parseCodexActivityFile(jsonlPath),
     ]);
-    if (!stats) return null;
-    if (!isWithinPeriod(stats.startedAt, period)) return null;
-
-    const startedAt = stats.startedAt || activity.startedAt;
-    const lastActivityAt = Math.max(activity.lastActivityAt, startedAt);
-    return {
-      sessionId: stats.sessionId,
-      project: stats.cwd ? shortenCwd(stats.cwd) : (activity.cwd ? shortenCwd(activity.cwd) : ''),
-      startedAt: new Date(startedAt).toISOString(),
-      lastActivityAt: new Date(lastActivityAt).toISOString(),
-      messageCount: activity.messageCount,
-      totalTokens: stats.totalTokens,
-      totalTokensWithCached: stats.totalTokens + stats.cachedInputTokens,
-      model: stats.model ?? '',
-    };
+    if (statsRead.kind === 'unreadable') return statsRead;
+    if (activityRead.kind === 'unreadable') return activityRead;
+    if (statsRead.kind === 'absent' || activityRead.kind === 'absent') return { kind: 'absent' };
+    return { kind: 'read', value: sessionStatsOf(statsRead.value, activityRead.value, period) };
   });
 
-  const results = await runWithConcurrency(tasks, CONCURRENCY_LIMIT);
+  const results = settleTranscriptReads(await runWithConcurrency(tasks, CONCURRENCY_LIMIT));
   return results
     .filter((s): s is ISessionStats => s !== null)
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+};
+
+const sessionStatsOf = (
+  stats: ICodexSessionStats | null, activity: ICodexSessionActivity, period: TPeriod,
+): ISessionStats | null => {
+  if (!stats) return null;
+  if (!isWithinPeriod(stats.startedAt, period)) return null;
+
+  const startedAt = stats.startedAt || activity.startedAt;
+  const lastActivityAt = Math.max(activity.lastActivityAt, startedAt);
+  return {
+    sessionId: stats.sessionId,
+    project: stats.cwd ? shortenCwd(stats.cwd) : (activity.cwd ? shortenCwd(activity.cwd) : ''),
+    startedAt: new Date(startedAt).toISOString(),
+    lastActivityAt: new Date(lastActivityAt).toISOString(),
+    messageCount: activity.messageCount,
+    totalTokens: stats.totalTokens,
+    totalTokensWithCached: stats.totalTokens + stats.cachedInputTokens,
+    model: stats.model ?? '',
+  };
 };
 
 export const parseCodexProjects = async (period: TPeriod): Promise<IProjectStats[]> => {
@@ -599,8 +588,8 @@ export const parseCodexTimestampsByDay = async (
   const jsonlPaths = await collectCodexJsonlPathsForDates(targetDates);
   if (jsonlPaths.length === 0) return new Map();
 
-  const tasks = jsonlPaths.map((jsonlPath) => async () => parseCodexActivityFile(jsonlPath));
-  const activities = await runWithConcurrency(tasks, CONCURRENCY_LIMIT);
+  const tasks = jsonlPaths.map((jsonlPath) => () => parseCodexActivityFile(jsonlPath));
+  const activities = settleTranscriptReads(await runWithConcurrency(tasks, CONCURRENCY_LIMIT));
   const days = new Map<string, Map<string, number[]>>();
 
   for (const activity of activities) {
@@ -629,8 +618,8 @@ export const parseCodexHistory = async (period: TPeriod): Promise<ICodexHistoryE
   const jsonlPaths = await collectCodexJsonlPathsForPeriod(period);
   if (jsonlPaths.length === 0) return [];
 
-  const tasks = jsonlPaths.map((jsonlPath) => async () => parseCodexActivityFile(jsonlPath));
-  const activities = await runWithConcurrency(tasks, CONCURRENCY_LIMIT);
+  const tasks = jsonlPaths.map((jsonlPath) => () => parseCodexActivityFile(jsonlPath));
+  const activities = settleTranscriptReads(await runWithConcurrency(tasks, CONCURRENCY_LIMIT));
   return activities
     .flatMap((activity) => activity.userMessages)
     .filter((entry) => isWithinPeriod(entry.timestamp, period))

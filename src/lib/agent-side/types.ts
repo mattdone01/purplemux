@@ -181,6 +181,12 @@ export const AGENT_TAIL_MAX_BYTES = 512 * 1024;
 export const AGENT_FILE_REPLACED = 'agent-file-replaced';
 
 /**
+ * The `code` of the error `read` and `write` reject with when the file is not a regular file: a FIFO, a socket, a
+ * device (#146 r1 gate). A folder keeps EISDIR. No byte is read or written.
+ */
+export const AGENT_NOT_REGULAR = 'agent-not-a-regular-file';
+
+/**
  * The identity of one file: its dev and ino, as decimal strings (a bigint stat), so an inode number past 2^53 stays
  * exact on the wire.
  */

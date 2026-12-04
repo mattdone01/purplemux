@@ -94,6 +94,24 @@ describe('spend index', () => {
     expect((await fs.stat(indexFile())).mode & 0o777).toBe(0o600);
   });
 
+  it('keeps the entry of a transcript the agent side refuses, and reads a long transcript in full (S5b2-2c)', async () => {
+    const file = path.join(globalProjects(), 'g.jsonl');
+    const filler = Array.from({ length: 700 }, () => JSON.stringify({ type: 'progress', data: 'x'.repeat(1000) }));
+    await write(file, [assistant({ id: 'g1', session: 'g' }), ...filler, assistant({ id: 'g2', session: 'g' })]);
+    const index = await load();
+    expect(await index.runSpendIndexPass()).toMatchObject({ filesParsed: 1, filesGone: 0 });
+    const before = index.spendIndexUsage();
+    expect(tokens(before)).toBe(2 * LINE_TOKENS);
+
+    // A link out of the root in its place: refused, so the entry stays as it was, never gone and never empty.
+    const target = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-spend-outside-')), 'g.jsonl');
+    await write(target, [assistant({ id: 'g3', session: 'g', input: 9000 })]);
+    await fs.rm(file);
+    await fs.symlink(target, file);
+    expect(await index.runSpendIndexPass()).toMatchObject({ filesParsed: 0, filesGone: 0, filesTotal: 0 });
+    expect(index.spendIndexUsage()).toEqual(before);
+  });
+
   it('parses no transcript again when nothing changed, and a read parses nothing (NFR-7)', async () => {
     await write(path.join(wsProjects('ws-a'), 's-main.jsonl'), [assistant({ id: 'm1' })]);
     const index = await load();
@@ -194,19 +212,18 @@ describe('spend index', () => {
     expect((await index.runSpendIndexPass()).filesParsed).toBe(0);
     expect(index.spendIndexParseCount()).toBe(0);
 
-    // 4. An I/O error on a live file changes no number and forces no reread.
-    const realStat = fs.stat.bind(fs);
-    const spy = vi.spyOn(fs, 'stat').mockImplementation((async (target: Parameters<typeof fs.stat>[0], ...rest: unknown[]) => {
-      if (String(target) === kept) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
-      return (realStat as (...args: unknown[]) => unknown)(target, ...rest);
-    }) as typeof fs.stat);
+    // 4. An I/O error on a live file changes no number and forces no reread. The stat is a tail through the agent side.
+    const files = (await import('@/lib/agent-side')).agentSide().files;
+    const realTail = files.tail.bind(files);
+    const failTail = (code: string) => (async (target: string, request: Parameters<typeof files.tail>[1]) => {
+      if (target === kept) throw Object.assign(new Error(code), { code });
+      return realTail(target, request);
+    }) as typeof files.tail;
+    const spy = vi.spyOn(files, 'tail').mockImplementation(failTail('EACCES'));
     expect(await index.runSpendIndexPass()).toMatchObject({ filesParsed: 0, filesGone: 0, filesTotal: 0 });
-    expect(spy.mock.calls.some(([target]) => String(target) === kept)).toBe(true);
+    expect(spy.mock.calls.some(([target]) => target === kept)).toBe(true);
     expect(index.spendIndexUsage()).toEqual(before);
-    spy.mockImplementation((async (target: Parameters<typeof fs.stat>[0], ...rest: unknown[]) => {
-      if (String(target) === kept) throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
-      return (realStat as (...args: unknown[]) => unknown)(target, ...rest);
-    }) as typeof fs.stat);
+    spy.mockImplementation(failTail('EMFILE'));
     expect(await index.runSpendIndexPass()).toMatchObject({ filesParsed: 0, filesGone: 0 });
     spy.mockRestore();
     expect((await index.runSpendIndexPass()).filesParsed).toBe(0);

@@ -1,7 +1,5 @@
 import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import path from 'path';
-import readline from 'readline';
 import dayjs from 'dayjs';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import { readClaudeUsage } from '@/lib/stats/claude-usage-line';
@@ -14,6 +12,10 @@ import type {
   ITokenBreakdown,
 } from '@/types/stats';
 import { serverHome } from '@/lib/homes';
+import { agentDirEntries, agentStat, transcriptSource } from '@/lib/path-validation';
+import {
+  readTranscript, settleTranscriptReads, transcriptLines, type ITranscriptSource, type TTranscriptRead,
+} from '@/lib/transcript-source';
 
 const CACHE_VERSION = 3;
 const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats');
@@ -52,126 +54,125 @@ interface IStatsFileCache {
 
 // --- JSONL parsing ---
 
+/**
+ * Every main Claude transcript, listed by the agent side (S5b2-2c): an absent folder has none; any other listing
+ * failure rejects, so a listing the side cannot make never reads as no transcripts. A linked project folder counts
+ * when it leads to a folder.
+ */
 export const collectJsonlFiles = async (): Promise<string[]> => {
   const result: string[] = [];
-  try {
-    for (const projectsRoot of await listClaudeProjectsDirs()) {
-      const projectDirs = await fs.readdir(projectsRoot).catch(() => [] as string[]);
-      for (const dir of projectDirs) {
-        const projectPath = path.join(projectsRoot, dir);
-        const stat = await fs.stat(projectPath).catch(() => null);
-        if (!stat?.isDirectory()) continue;
+  for (const projectsRoot of await listClaudeProjectsDirs()) {
+    for (const entry of await agentDirEntries(projectsRoot)) {
+      const projectPath = path.join(projectsRoot, entry.name);
+      const kind = entry.kind === 'symlink' ? (await agentStat(projectPath))?.kind : entry.kind;
+      if (kind !== 'dir') continue;
 
-        const files = await fs.readdir(projectPath).catch(() => []);
-        for (const file of files) {
-          if (file.endsWith('.jsonl') && !/^agent-/.test(file)) {
-            result.push(path.join(projectPath, file));
-          }
+      for (const { name: file } of await agentDirEntries(projectPath)) {
+        if (file.endsWith('.jsonl') && !/^agent-/.test(file)) {
+          result.push(path.join(projectPath, file));
         }
       }
     }
-  } catch {
-    // projects dir doesn't exist
   }
   return result;
 };
 
-const parseDaysFromFile = async (
+/** One transcript's day buckets for `targetDates`, read in full through its source (S5b2-2c consult ruling). */
+const parseDaysFromFile = (
   filePath: string,
+  targetDates: Set<string>,
+): Promise<TTranscriptRead<Map<string, IStatsDailyData>>> =>
+  readTranscript(transcriptSource(filePath), (source) => parseDays(source, targetDates));
+
+const parseDays = async (
+  source: ITranscriptSource,
   targetDates: Set<string>,
 ): Promise<Map<string, IStatsDailyData>> => {
   const days = new Map<string, IStatsDailyData>();
   const sessionsByDay = new Map<string, Map<string, { start: string; end: string; messages: number }>>();
   const countedUsageIds = new Set<string>();
 
-  try {
-    const stream = createReadStream(filePath, { encoding: 'utf-8' });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  for await (const line of transcriptLines(source)) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as Record<string, unknown>;
+      const timestamp = String(entry.timestamp ?? '');
+      if (!timestamp) continue;
 
-    for await (const line of rl) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line) as Record<string, unknown>;
-        const timestamp = String(entry.timestamp ?? '');
-        if (!timestamp) continue;
+      const date = timestamp.slice(0, 10);
+      if (!targetDates.has(date)) continue;
 
-        const date = timestamp.slice(0, 10);
-        if (!targetDates.has(date)) continue;
+      const type = String(entry.type ?? '');
+      if (type !== 'user' && type !== 'assistant') continue;
 
-        const type = String(entry.type ?? '');
-        if (type !== 'user' && type !== 'assistant') continue;
+      const sessionId = String(entry.sessionId ?? '');
+      const hour = String(new Date(timestamp).getHours());
 
-        const sessionId = String(entry.sessionId ?? '');
-        const hour = String(new Date(timestamp).getHours());
-
-        let day = days.get(date);
-        if (!day) {
-          day = { messageCount: 0, sessionCount: 0, toolCallCount: 0, hourCounts: {}, modelTokens: {}, sessions: [] };
-          days.set(date, day);
-          sessionsByDay.set(date, new Map());
-        }
-
-        const daySessions = sessionsByDay.get(date)!;
-
-        if (type === 'user') {
-          day.messageCount++;
-          day.hourCounts[hour] = (day.hourCounts[hour] ?? 0) + 1;
-
-          if (sessionId) {
-            const sess = daySessions.get(sessionId);
-            if (sess) {
-              sess.messages++;
-              if (timestamp > sess.end) sess.end = timestamp;
-              if (timestamp < sess.start) sess.start = timestamp;
-            } else {
-              daySessions.set(sessionId, { start: timestamp, end: timestamp, messages: 1 });
-            }
-          }
-        }
-
-        if (type === 'assistant') {
-          const message = entry.message as Record<string, unknown> | undefined;
-          if (!message) continue;
-
-          const content = message.content as unknown[];
-          if (Array.isArray(content)) {
-            const toolUseCount = content.filter(
-              (c) => typeof c === 'object' && c !== null && (c as Record<string, unknown>).type === 'tool_use',
-            ).length;
-            day.toolCallCount += toolUseCount;
-          }
-
-          const usage = readClaudeUsage(entry);
-          if (usage && (!usage.messageId || !countedUsageIds.has(usage.messageId))) {
-            if (usage.messageId) countedUsageIds.add(usage.messageId);
-            if (!day.modelTokens[usage.model]) {
-              day.modelTokens[usage.model] = emptyModelTokens();
-            }
-            const mt = day.modelTokens[usage.model];
-            mt.input += usage.input;
-            mt.output += usage.output;
-            mt.cacheRead += usage.cacheRead;
-            mt.cacheCreation += usage.cacheCreation;
-            mt.cacheCreation5m += usage.cacheCreation5m;
-            mt.cacheCreation1h += usage.cacheCreation1h;
-          }
-
-          if (sessionId) {
-            const sess = daySessions.get(sessionId);
-            if (sess) {
-              if (timestamp > sess.end) sess.end = timestamp;
-              if (timestamp < sess.start) sess.start = timestamp;
-            } else {
-              daySessions.set(sessionId, { start: timestamp, end: timestamp, messages: 0 });
-            }
-          }
-        }
-      } catch {
-        // skip malformed lines
+      let day = days.get(date);
+      if (!day) {
+        day = { messageCount: 0, sessionCount: 0, toolCallCount: 0, hourCounts: {}, modelTokens: {}, sessions: [] };
+        days.set(date, day);
+        sessionsByDay.set(date, new Map());
       }
+
+      const daySessions = sessionsByDay.get(date)!;
+
+      if (type === 'user') {
+        day.messageCount++;
+        day.hourCounts[hour] = (day.hourCounts[hour] ?? 0) + 1;
+
+        if (sessionId) {
+          const sess = daySessions.get(sessionId);
+          if (sess) {
+            sess.messages++;
+            if (timestamp > sess.end) sess.end = timestamp;
+            if (timestamp < sess.start) sess.start = timestamp;
+          } else {
+            daySessions.set(sessionId, { start: timestamp, end: timestamp, messages: 1 });
+          }
+        }
+      }
+
+      if (type === 'assistant') {
+        const message = entry.message as Record<string, unknown> | undefined;
+        if (!message) continue;
+
+        const content = message.content as unknown[];
+        if (Array.isArray(content)) {
+          const toolUseCount = content.filter(
+            (c) => typeof c === 'object' && c !== null && (c as Record<string, unknown>).type === 'tool_use',
+          ).length;
+          day.toolCallCount += toolUseCount;
+        }
+
+        const usage = readClaudeUsage(entry);
+        if (usage && (!usage.messageId || !countedUsageIds.has(usage.messageId))) {
+          if (usage.messageId) countedUsageIds.add(usage.messageId);
+          if (!day.modelTokens[usage.model]) {
+            day.modelTokens[usage.model] = emptyModelTokens();
+          }
+          const mt = day.modelTokens[usage.model];
+          mt.input += usage.input;
+          mt.output += usage.output;
+          mt.cacheRead += usage.cacheRead;
+          mt.cacheCreation += usage.cacheCreation;
+          mt.cacheCreation5m += usage.cacheCreation5m;
+          mt.cacheCreation1h += usage.cacheCreation1h;
+        }
+
+        if (sessionId) {
+          const sess = daySessions.get(sessionId);
+          if (sess) {
+            if (timestamp > sess.end) sess.end = timestamp;
+            if (timestamp < sess.start) sess.start = timestamp;
+          } else {
+            daySessions.set(sessionId, { start: timestamp, end: timestamp, messages: 0 });
+          }
+        }
+      }
+    } catch {
+      // skip malformed lines
     }
-  } catch {
-    // file read error
   }
 
   for (const [date, daySessions] of sessionsByDay) {
@@ -265,12 +266,10 @@ let memoryCache: { data: IStatsCache; expiresAt: number } | null = null;
 
 // --- Main: build or update cache, return IStatsCache ---
 
-const findFirstDateFromFile = async (filePath: string): Promise<string | null> => {
-  try {
-    const stream = createReadStream(filePath, { encoding: 'utf-8' });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    for await (const line of rl) {
+/** The date of a transcript's first timestamped line, read through its source until that line. */
+const findFirstDateFromFile = (filePath: string): Promise<TTranscriptRead<string | null>> =>
+  readTranscript(transcriptSource(filePath), async (source) => {
+    for await (const line of transcriptLines(source)) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line) as Record<string, unknown>;
@@ -280,18 +279,15 @@ const findFirstDateFromFile = async (filePath: string): Promise<string | null> =
         // skip
       }
     }
-  } catch {
-    // skip
-  }
-  return null;
-};
+    return null;
+  });
 
 const findFirstDate = async (): Promise<string | null> => {
   const files = await collectJsonlFiles();
   if (files.length === 0) return null;
 
   const tasks = files.map((f) => () => findFirstDateFromFile(f));
-  const results = await runWithConcurrency(tasks, CONCURRENCY_LIMIT);
+  const results = settleTranscriptReads(await runWithConcurrency(tasks, CONCURRENCY_LIMIT));
   const dates = results.filter((d): d is string => d !== null);
   if (dates.length === 0) return null;
   dates.sort();
@@ -303,7 +299,7 @@ const computeMissingDays = async (targetDates: Set<string>): Promise<Map<string,
 
   const files = await collectJsonlFiles();
   const tasks = files.map((f) => () => parseDaysFromFile(f, targetDates));
-  const allResults = await runWithConcurrency(tasks, CONCURRENCY_LIMIT);
+  const allResults = settleTranscriptReads(await runWithConcurrency(tasks, CONCURRENCY_LIMIT));
 
   const merged = new Map<string, IStatsDailyData>();
   for (const fileResult of allResults) {
@@ -320,6 +316,10 @@ const computeMissingDays = async (targetDates: Set<string>): Promise<Map<string,
   return merged;
 };
 
+/**
+ * The stats of every past day and of today. An unreadable transcript rejects (S5b2-2c consult ruling): nothing is
+ * written to the disk cache and nothing is kept in memory, so a stored past day is never replaced by a part of it.
+ */
 export const getStatsCache = async (): Promise<IStatsCache> => {
   if (memoryCache && Date.now() < memoryCache.expiresAt) {
     return memoryCache.data;

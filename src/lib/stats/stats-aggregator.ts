@@ -6,10 +6,11 @@ export type TAggregatedProvider = 'claude' | 'codex';
 
 export interface IAggregatedDailyEntry {
   date: string;
-  claudeTokens: number;
-  codexTokens: number;
-  claudeSessions: number;
-  codexSessions: number;
+  /** Null when the provider's stats failed: a gap on the chart, never 0. */
+  claudeTokens: number | null;
+  codexTokens: number | null;
+  claudeSessions: number | null;
+  codexSessions: number | null;
 }
 
 export interface IAggregatedTotals {
@@ -111,8 +112,11 @@ const mergeStats = (
   const daily: IAggregatedDailyEntry[] = Array.from(allDates)
     .sort()
     .map((date) => {
-      const c = claudeAgg.dailyMap.get(date) ?? { tokens: 0, sessions: 0 };
-      const x = codexDailyMap.get(date) ?? { tokens: 0, sessions: 0 };
+      // A provider that failed has no figure on any day (S5b2-2c consult ruling); a provider that read well and has no
+      // entry for the date had no activity that day.
+      const failed = { tokens: null, sessions: null };
+      const c = claude ? claudeAgg.dailyMap.get(date) ?? { tokens: 0, sessions: 0 } : failed;
+      const x = codex ? codexDailyMap.get(date) ?? { tokens: 0, sessions: 0 } : failed;
       return {
         date,
         claudeTokens: c.tokens,

@@ -2,7 +2,9 @@ import os from 'os';
 import path from 'path';
 import { fileRequestError, isAgentPath, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { isAgentSignal } from '@/lib/agent-side/signal';
-import { AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
+import {
+  AGENT_FILE_TOO_LARGE, AGENT_HOME_CWD, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_NOT_REGULAR, AGENT_UNKNOWN_CODE,
+} from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
@@ -525,10 +527,10 @@ const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
  * The codes of the file calls that are not errno names: a read past its bound, a list past its bound, a confined create
- * refused, and a write past the runner's total of write bytes in flight.
+ * refused, a read or write of a file that is not regular, and a write past the runner's total of write bytes in flight.
  */
 export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
-  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_UPLOAD_BUDGET_FULL,
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR, AGENT_UPLOAD_BUDGET_FULL,
 ]);
 
 /**

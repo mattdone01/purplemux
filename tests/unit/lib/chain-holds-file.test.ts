@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ vi.mock('@/lib/logger', () => {
 });
 
 const { readChainHoldsFile } = await import('@/lib/flag-alerts');
+const { agentSide, REFUSING_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
 const { CHAIN_HOLDS_MAX_BYTES } = await import('@/lib/chain-down-quiet');
 
 // vel-WATCHDOG-F6-NOISE review r1: the hold-list reader is bounded in bytes AND in time. A path an agent can replace
@@ -56,5 +57,24 @@ describe('readChainHoldsFile', () => {
     const started = Date.now();
     await expect(readChainHoldsFile(fifo)).rejects.toThrow(/not a regular file/);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  // S5b2-2c: an agent writes the hold list, so the agent side reads it; a read it cannot make is never "no file".
+  it('refuses a link in place of the hold list: unreadable, never an absent list', async () => {
+    const link = join(dir, 'linked.txt');
+    symlinkSync(file('target.txt', 'visa:abcdef01 held 2026-11-13T09:00:00Z x\n'), link);
+    await expect(readChainHoldsFile(link)).rejects.toThrow(/refused/);
+  });
+
+  it('reads through the agent side: with none installed the read rejects, never null', async () => {
+    const ok = file('side.txt', 'x\n');
+    const side = agentSide();
+    setAgentSide(REFUSING_AGENT_SIDE);
+    try {
+      await expect(readChainHoldsFile(ok)).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+      await expect(readChainHoldsFile(join(dir, 'absent-too.txt'))).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
+    } finally {
+      setAgentSide(side);
+    }
   });
 });
