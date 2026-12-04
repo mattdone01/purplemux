@@ -56,7 +56,19 @@ describe.skipIf(!linux)('kids_read on a fake process dir', () => {
   };
 
   it('every thread read: the union of their children files', async () => {
-    expect(await kids(proc({ 42: '50 52 ', 43: '', 44: '51' }))).toEqual({ rc: 0, kids: [50, 51, 52] });
+    expect(await kids(proc({ 42: '50 52 ', 43: '', 44: '51 ' }))).toEqual({ rc: 0, kids: [50, 51, 52] });
+  });
+
+  it('a text that does not end with the kernel\'s separator stopped part way: unknown, never a short list', async () => {
+    expect((await kids(proc({ 42: '50 52 ', 43: '51 5' }))).rc).toBe(1);
+  });
+
+  // The limit (#220 r1 (7)): sh's read gives the same status for a read error and for the end of the file (dash,
+  // busybox), so an error before the first byte reads as no children. Here the "file" is a dir: it opens, and reads fail.
+  it('limit: a read error before the first byte reads as an empty file', async () => {
+    const base = proc({ 42: '50 ', 43: null });
+    fs.mkdirSync(path.join(base, 'task', '43', 'children'));
+    expect(await kids(base)).toEqual({ rc: 0, kids: [50] });
   });
 
   it('a process that is gone has no children', async () => {
@@ -69,7 +81,7 @@ describe.skipIf(!linux)('kids_read on a fake process dir', () => {
 
   // Root reads a mode-000 file, so this case runs only as another user.
   it.skipIf(process.getuid?.() === 0)('a children file that cannot be opened while its thread is there: unknown, never the other thread\'s list', async () => {
-    const base = proc({ 42: '50', 43: '51' });
+    const base = proc({ 42: '50 ', 43: '51 ' });
     fs.chmodSync(path.join(base, 'task', '43', 'children'), 0o000);
     expect((await kids(base)).rc).toBe(1);
   });
@@ -80,23 +92,53 @@ describe.skipIf(!linux)('kids_read on a fake process dir', () => {
 kid_line() {
   case "$1" in ${pattern}) ${onRead} ;; esac
   { command exec 3< "$1"; } 2>/dev/null || return 1
-  r=; read -r r <&3; exec 3<&-
+  r=; IFS= read -r r <&3; exec 3<&-
+  case "$r" in ''|*' ') return 0 ;; esac
+  return 1
+}`;
+  /** The same, with a read that works: the exit is acted out after the file is read, as the kernel can order it. */
+  const exitingAfterRead = (pattern: string, onRead: string) => `
+kid_line() {
+  { command exec 3< "$1"; } 2>/dev/null || return 1
+  r=; IFS= read -r r <&3; exec 3<&-
+  case "$1" in ${pattern}) ${onRead} ;; esac
   return 0
 }`;
 
+  it('the helper\'s kid_line is the one these tests act out (a change to it changes them)', () => {
+    expect(REMOTE_PROC_HELPERS).toContain(`kid_line() {
+  { command exec 3< "$1"; } 2>/dev/null || return 1
+  r=; IFS= read -r r <&3; exec 3<&-
+  case "$r" in ''|*' ') return 0 ;; esac
+  return 1
+}`);
+  });
+
   it('a thread that exits while it is read: its child moved to a sibling, so the pass starts again and finds it', async () => {
-    const base = proc({ 42: '50', 43: '51' });
+    const base = proc({ 42: '50 ', 43: '51 ' });
     // The exit: thread 43's dir goes, and the kernel gives its child 51 to thread 42, which was read before it.
     const onRead = `rm -r "$(dirname "$1")"; printf '50 51 ' > "${base}/task/42/children"; return 1`;
     expect(await kids(base, exitingThread('*/task/43/children', onRead))).toEqual({ rc: 0, kids: [50, 51] });
   });
 
+  // #220 r1 (1), measured on the real kernel: an exiting thread's file opens and reads empty, its child already moved.
+  it('a thread that reads empty as it exits: its dir is gone at the end of the pass, so the pass starts again', async () => {
+    const base = proc({ 42: '50 ', 43: '51 ' });
+    const onRead = `r=; rm -r "$(dirname "$1")"; printf '50 51 ' > "${base}/task/42/children"`;
+    expect(await kids(base, exitingAfterRead('*/task/43/children', onRead))).toEqual({ rc: 0, kids: [50, 51] });
+  });
+
+  it('a process that ends after its threads are read: no children', async () => {
+    const base = proc({ 42: '50 ', 43: '51 ' });
+    expect(await kids(base, exitingAfterRead('*/task/43/children', `rm -r "${base}"`))).toEqual({ rc: 0, kids: [] });
+  });
+
   it('a thread exits in every pass: unknown after 3 passes', async () => {
-    const base = proc({ 42: '50', 43: '51' });
+    const base = proc({ 42: '50 ', 43: '51 ' });
     // Each read of a thread other than 42 ends it and starts the next one, so no pass reads every thread.
     const onRead = `n=$(cat "${root}/passes" 2>/dev/null || echo 0); echo $((n + 1)) > "${root}/passes"
     t=$(basename "$(dirname "$1")"); rm -r "$(dirname "$1")"
-    mkdir "${base}/task/$((t + 1))"; printf '51' > "${base}/task/$((t + 1))/children"; return 1`;
+    mkdir "${base}/task/$((t + 1))"; printf '51 ' > "${base}/task/$((t + 1))/children"; return 1`;
     const read = await kids(base, exitingThread('*/task/42/children) ;; *', onRead));
     expect(read.rc).toBe(1);
     expect(fs.readFileSync(path.join(root, 'passes'), 'utf-8').trim()).toBe('3');
@@ -168,6 +210,94 @@ describe.skipIf(!linux)('the remote reap reads the tmux server pid with the no_s
     expect(out).not.toContain('unread\t');
     expect(out).toMatch(new RegExp(`^killed\\t${pid}\\t`, 'm'));
     await vi.waitFor(() => expect(alive(pid)).toBe(false));
+  });
+  const NO_SERVER = `printf '%s\\n' 'no server running on /tmp/tmux-1000/pmux-fake' >&2; exit 1`;
+  /**
+   * A tmux on PATH that answers by the call: the server pid read, the pane pid read and has-session each run their own
+   * shell; any other call is "no server". Each call is counted in `calls/<kind>`.
+   */
+  const fakeTmuxBy = (answers: { pid?: string; pane?: string; has?: string }) => {
+    fs.mkdirSync(path.join(bin, 'calls'));
+    const count = (kind: string) => `n=$(cat '${bin}/calls/${kind}' 2>/dev/null || echo 0); echo $((n + 1)) > '${bin}/calls/${kind}'`;
+    const file = path.join(bin, 'tmux');
+    fs.writeFileSync(file, `#!/bin/sh
+case "$*" in
+  *'#{pid}'*) ${count('pid')}; ${answers.pid ?? NO_SERVER} ;;
+  *'#{pane_pid}'*) ${count('pane')}; ${answers.pane ?? NO_SERVER} ;;
+  *has-session*) ${count('has')}; ${answers.has ?? NO_SERVER} ;;
+  *) ${NO_SERVER} ;;
+esac
+`);
+    fs.chmodSync(file, 0o755);
+    return { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` };
+  };
+  const calls = (kind: string) => Number(fs.readFileSync(path.join(bin, 'calls', kind), 'utf-8').trim());
+  const reap = (env: NodeJS.ProcessEnv, script = REMOTE_REAP_SCRIPT) =>
+    runSh(script, ['pmux-fake', 'pt-ws-x-pane-p-' + tab, tab, '0', ''], env);
+
+  it.each([
+    ['an empty pid', `exit 0`],
+    ['a pid that is not a number', `printf 'abc\\n'; exit 0`],
+  ])('#220 r1 (3): tmux exits 0 with %s: the protected set is unknown, and the marked process lives', async (_name, answer) => {
+    const pid = await startMarked();
+    const out = await reap(fakeTmuxBy({ pid: answer }));
+    expect(parseRemoteReap(out)).toMatchObject({ unread: 'protected-set', killed: [], survivors: [] });
+    expect(alive(pid)).toBe(true);
+  });
+
+  /** The pid read says the server exited for its first `times` calls, then runs `then`. */
+  const exitedThen = (times: number, then: string) =>
+    `[ "$(cat '${bin}/calls/pid')" -le ${times} ] && { printf 'server exited unexpectedly\\n' >&2; exit 1; }; ${then}`;
+
+  it('#220 r1 (4): "server exited unexpectedly" is asked again; then tmux\'s "no server" reaps', async () => {
+    const pid = await startMarked();
+    const env = fakeTmuxBy({ pid: exitedThen(2, NO_SERVER) });
+    const out = await reap(env);
+    expect(calls('pid')).toBe(3);
+    expect(out).not.toContain('unread\t');
+    expect(out).toMatch(new RegExp(`^killed\\t${pid}\\t`, 'm'));
+  });
+
+  it('#220 r1 (4): a server that exits on every ask is unknown after 4 reads, and nothing is signalled', async () => {
+    const pid = await startMarked();
+    const out = await reap(fakeTmuxBy({ pid: exitedThen(99, NO_SERVER) }));
+    expect(calls('pid')).toBe(4);
+    expect(parseRemoteReap(out)).toMatchObject({ unread: 'protected-set', killed: [] });
+    expect(alive(pid)).toBe(true);
+  });
+
+  it.each([
+    ['tmux says it is there', 'exit 0', { sessionGone: false }, false],
+    ['can\'t find session', `printf "can't find session: =x\\n" >&2; exit 1`, { sessionGone: true }, false],
+    ['no server', NO_SERVER, { sessionGone: true }, false],
+    ['another failure', `printf 'error connecting to /tmp/tmux-1000/pmux-fake (Permission denied)\\n' >&2; exit 1`, { sessionGone: false, sessionUnknown: true }, true],
+  ])('#220 r1 (5): the last has-session, %s', async (_name, has, expected, unknown) => {
+    await startMarked();
+    const out = await reap(fakeTmuxBy({ has }));
+    const result = parseRemoteReap(out);
+    expect(result).toMatchObject(expected);
+    if (!unknown) expect(result).not.toHaveProperty('sessionUnknown');
+    expect(out).toContain(`session\t${unknown ? 'unknown' : expected.sessionGone ? 'gone' : 'present'}\n`);
+  });
+
+  it('#220 r1 (6): a host with no /proc is `unread\ttargets`; the protected set is read, so the line is targets', async () => {
+    expect(REMOTE_REAP_SCRIPT.split('[ -r /proc/self/stat ]')).toHaveLength(2);
+    const noProc = REMOTE_REAP_SCRIPT.replace('[ -r /proc/self/stat ]', '[ -r /nonexistent-proc/self/stat ]');
+    const out = await reap(fakeTmuxBy({}), noProc);
+    expect(parseRemoteReap(out)).toMatchObject({ unread: 'targets' });
+  });
+
+  it.each([
+    ['a failure that is not "no server" or "can\'t find"', `printf 'error connecting to /tmp/tmux-1000/pmux-fake (Permission denied)\\n' >&2; exit 1`, 'targets'],
+    ['an answer that is not a pid', `printf 'abc\\n'; exit 0`, 'targets'],
+    ['can\'t find session', `printf "can't find session: =x\\n" >&2; exit 1`, undefined],
+  ])('the pane pid read, %s', async (_name, pane, unread) => {
+    const pid = await startMarked();
+    const out = await reap(fakeTmuxBy({ pane }));
+    const result = parseRemoteReap(out);
+    expect(result.unread).toBe(unread);
+    // The marker scan still reaps the marked process.
+    expect(out).toMatch(new RegExp(`^killed\\t${pid}\\t`, 'm'));
   });
 });
 

@@ -286,8 +286,34 @@ describe('proc: the record', () => {
       };
       const fake = fakeIo({ 42: proc });
       expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toEqual([50, 51]);
-      // The first listing, the second look after the failed read, and the second pass's listing.
-      expect(tasksRead(fake.reads)).toBe(3);
+      // The first listing, the second look after the failed read, and the second pass's listing and its end check.
+      expect(tasksRead(fake.reads)).toBe(4);
+    });
+
+    // #220 r1 (1), measured on the real kernel: an exiting thread's file can open and read empty, its children already
+    // moved; the listing at the end of the pass no longer has the thread, so the pass starts again.
+    it('a thread that reads empty as it exits: gone from the listing at the end of the pass, so the pass starts again', async () => {
+      const proc: IFake = { tasks: {} };
+      proc.tasks = {
+        42: '50',
+        43: () => {
+          delete proc.tasks![43];
+          proc.tasks![42] = '50 51';
+          return '';
+        },
+      };
+      const fake = fakeIo({ 42: proc });
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toEqual([50, 51]);
+      // Each pass lists the threads at its start and at its end.
+      expect(tasksRead(fake.reads)).toBe(4);
+    });
+
+    it('a listing that cannot be read at the end of the pass: unknown (null), never the pass\'s list', async () => {
+      const procs: Record<number, IFake> = {};
+      procs[42] = { tasks: { 42: '50', 43: () => { delete procs[42]; return '51'; } } };
+      const fake = fakeIo(procs);
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      expect(tasksRead(fake.reads)).toBe(2);
     });
 
     it('a thread exits in every pass: unknown (null) after 3 passes', async () => {
@@ -311,10 +337,11 @@ describe('proc: the record', () => {
       expect(tasksRead(fake.reads)).toBe(2);
     });
 
-    it('every thread read: the union in one pass, one listing', async () => {
+    it('every thread read: the union in one pass, two listings', async () => {
       const fake = fakeIo({ 42: { tasks: { 42: '50 52', 43: '', 44: '51' } } });
       expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toEqual([50, 51, 52]);
-      expect(tasksRead(fake.reads)).toBe(1);
+      // The listing at the start of the pass and the one at its end.
+      expect(tasksRead(fake.reads)).toBe(2);
     });
   });
 
