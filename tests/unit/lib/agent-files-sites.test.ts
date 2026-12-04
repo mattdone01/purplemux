@@ -379,7 +379,14 @@ const READ_HELPERS: Record<string, Readonly<Record<string, IReadHelper>>> = {
   'src/lib/agent-side/local.ts': { LOCAL_AGENT_SIDE: { paths: [] } },
   'src/lib/agent-side/local-files.ts': { LOCAL_AGENT_FILES: { paths: [] }, readRuleJudge: { paths: [0] }, confinedRefusal: { paths: [1] } },
   'src/lib/agent-side/local-proc.ts': { LOCAL_PROC: { paths: [] }, NODE_PROC_IO: { paths: [] }, localProcOn: { paths: [0] } },
+  'src/lib/agent-side/runner-tmux-view.ts': { HOST_READS: { paths: [] } },
 };
+
+/** The modules that may hold an agent-side site: the local side, the runner that serves it, and the boot that installs it. */
+const AGENT_SIDE_READERS = [
+  'src/lib/agent-side/boot.ts', 'src/lib/agent-side/local-files.ts', 'src/lib/agent-side/local-proc.ts', 'src/lib/agent-side/local.ts',
+  'src/lib/agent-side/runner-tmux-view.ts', 'src/lib/agent-side/runner.ts',
+];
 
 /** Every use of a read helper in src, its own module included, classed as FS_READS classes a read. */
 const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
@@ -396,6 +403,7 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
     ['agent-side', 'the parts of LOCAL_AGENT_SIDE', 'LOCAL_AGENT_FILES as a value', 'LOCAL_PROC as a value ×2'],
   ],
   'src/lib/agent-side/runner-server.ts': [['server', 'the runner socket the server listens on', 'placeRunnerSocket(options.path)']],
+  'src/lib/agent-side/runner-tmux-view.ts': [['agent-side', 'the start guard reads the host through it', 'HOST_READS as a value']],
   'src/lib/agent-side/runner.ts': [
     ['agent-side', 'the runner serves the local side, and compares its own home: it runs as the agents\' user',
       'LOCAL_AGENT_SIDE as a value', 'realOrSelf(linkHome)', 'realOrSelf(options.home ?? os.homedir())'],
@@ -724,7 +732,7 @@ const pathOrigins = (expr: ts.Expression, seen: Set<ts.Node> = new Set()): ts.No
 type TReadParams = ReadonlySet<number>;
 
 /** A module with its fs read calls, for the helper pass. */
-interface IReadModule extends INameModule { reads: ReadonlySet<ts.CallExpression> }
+interface IReadModule extends INameModule { reads: ReadonlyMap<ts.CallExpression, string> }
 
 /** The read parameters of the function `call` calls: one of `local`, an import, a default import or a namespace member. */
 const helperOf = (call: ts.CallExpression, m: INameModule, helpers: ReadonlyMap<string, TReadParams>, local: ReadonlyMap<string, TReadParams>): TReadParams | undefined => {
@@ -806,12 +814,19 @@ const agentHomeHelperReads = (m: INameModule, helpers: ReadonlyMap<string, TRead
   });
 };
 
-/** Each fs read call of `sf` (READ_CALLS). */
-const fsReadCalls = (sf: ts.SourceFile, fsb: IBindings): Set<ts.CallExpression> => {
-  const calls = new Set<ts.CallExpression>();
-  memberUses(sf, fsb, READ_CALLS, (use) => {
+/** The fs reads of `m` whose path is seen to come from the agents' home, as `siteText`. */
+const agentHomeFsReads = (m: IReadModule, names: ReadonlySet<string>): string[] => {
+  const own = closeOver(m.decls, m, names, new Set());
+  return [...m.reads].filter(([call]) => call.arguments.slice(0, 1).some((arg) => pathOrigins(arg).some((origin) => isHomeOrigin(origin, m, names, own))))
+    .map(([, site]) => site);
+};
+
+/** Each fs read call of `sf` (READ_CALLS), with its `siteText`. */
+const fsReadCalls = (sf: ts.SourceFile, fsb: IBindings): Map<ts.CallExpression, string> => {
+  const calls = new Map<ts.CallExpression, string>();
+  memberUses(sf, fsb, READ_CALLS, (use, member) => {
     const call = calleeCall(use);
-    if (call) calls.add(call);
+    if (call) calls.set(call, siteText(sf, use, member));
     return null;
   });
   return calls;
@@ -873,6 +888,8 @@ interface IScan {
   derivedHelpers: Map<string, TReadParams>;
   /** The helper calls that the derivation sees an agent-home path in, as `siteText`, by module. */
   homeHelperReads: Map<string, string[]>;
+  /** The fs reads that the derivation sees an agent-home path in, as `siteText`, by module. */
+  homeFsReads: Map<string, string[]>;
   modules: Map<string, string[]>;
   /** The modules that bind a source read (`sourceReads`). */
   readers: Set<string>;
@@ -975,7 +992,7 @@ const scanTree = (): IScan => {
     const uses = Object.entries(READ_HELPERS).flatMap(([helper, names]) => helperUsesOf(sf, helper, names));
     if (uses.length) helperUses.set(name, uses);
     if (['transcript-source', 'path-validation'].some((module) => namesModule(sf, module)) && sourceReads(sf).length) readers.add(name);
-    readModules.push({ ...nameModule(sf, resolveRel), reads: loadsFs ? fsReadCalls(sf, b) : new Set() });
+    readModules.push({ ...nameModule(sf, resolveRel), reads: loadsFs ? fsReadCalls(sf, b) : new Map() });
   }
   const agentHomeNames = deriveAgentHomeNames(readModules);
   const derivedHelpers = deriveReadHelpers(readModules);
@@ -983,7 +1000,8 @@ const scanTree = (): IScan => {
     const found = agentHomeHelperReads(m, derivedHelpers, agentHomeNames).map((call) => call.expression.getText(m.sf).split('.').at(-1) as string);
     return found.length ? [[m.sf.fileName, found]] : [];
   }));
-  return { files, reexporters, writes, reads, helperUses, agentHomeNames, derivedHelpers, homeHelperReads, modules, readers };
+  const homeFsReads = new Map(readModules.map((m) => [m.sf.fileName, agentHomeFsReads(m, agentHomeNames)]));
+  return { files, reexporters, writes, reads, helperUses, agentHomeNames, derivedHelpers, homeHelperReads, homeFsReads, modules, readers };
 };
 
 let scan: IScan;
@@ -1004,6 +1022,14 @@ const listed = (list: Record<string, readonly TReadEntry[]>): Record<string, str
 /** The sites of `file` in both lists that are of one of `classes`. */
 const sitesOf = (file: string, ...classes: TReadClass[]): string[] =>
   [...(FS_READS[file] ?? []), ...(HELPER_CALLS[file] ?? [])].filter(([whose]) => classes.includes(whose)).flatMap(([, , ...sites]) => sites);
+
+/** The reads of `found` (each module's sites) that `list` gives neither to S5b2-2d nor to the agent side. */
+const misclassed = (found: ReadonlyMap<string, readonly string[]>, list: Record<string, readonly TReadEntry[]>): string[] =>
+  [...found].flatMap(([file, sites]) => {
+    const agents = new Set((list[file] ?? []).filter(([whose]) => whose === AGENT_HOME_PART || whose === 'agent-side')
+      .flatMap(([, , ...texts]) => texts.map((text) => text.replace(/ ×\d+$/, ''))));
+    return sites.filter((site) => !agents.has(site)).map((site) => `${file} ${site}`);
+  });
 
 const timesOf = (site: string): number => Number(/ ×(\d+)$/.exec(site)?.[1] ?? 1);
 
@@ -1063,6 +1089,12 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
     expect(byModule(scan.helperUses)).toEqual(listed(HELPER_CALLS));
   });
 
+  it('each entry says what its files are', () => {
+    const blank = [FS_READS, HELPER_CALLS].flatMap((list) =>
+      Object.entries(list).flatMap(([file, entries]) => entries.filter(([, what]) => what.trim() === '').map(([whose]) => `${file} ${whose}`)));
+    expect(blank).toEqual([]);
+  });
+
   it('a site text is of one class in a module, so its count is one class\'s', () => {
     const twice = [FS_READS, HELPER_CALLS].flatMap((list) => Object.entries(list).flatMap(([file, entries]) => {
       const texts = entries.flatMap(([, , ...sites]) => sites.map((site) => site.replace(/ ×\d+$/, '')));
@@ -1083,7 +1115,7 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
 
   it('only the agent side\'s own modules hold an agent-side read', () => {
     const files = [...Object.keys(FS_READS), ...Object.keys(HELPER_CALLS)].filter((file) => sitesOf(file, 'agent-side').length > 0);
-    expect(files.filter((file) => !file.startsWith('src/lib/agent-side/'))).toEqual([]);
+    expect([...new Set(files)].sort()).toEqual(AGENT_SIDE_READERS);
   });
 
   // Service-user mode needs this set to be {}: each site reads an agent's file that the server's own user cannot read.
@@ -1126,6 +1158,10 @@ describe('the second check: the read helpers and the agent-home paths that can b
     const wrong = [...scan.homeHelperReads].flatMap(([file, names]) =>
       names.filter((name) => !sitesOf(file, AGENT_HOME_PART).some((site) => site.startsWith(`${name}(`))).map((name) => `${file} ${name}`));
     expect(wrong).toEqual([]);
+  });
+
+  it(`an fs read of a path that comes from the agents' home is classed ${AGENT_HOME_PART} or agent-side`, () => {
+    expect(misclassed(scan.homeFsReads, FS_READS)).toEqual([]);
   });
 
   it('the derived agent-home names hold every name the reviews named (the floor)', () => {
@@ -1214,6 +1250,28 @@ describe('the second check: the read helpers and the agent-home paths that can b
     ['a helper that reads nothing', "import { real } from './helper'; real('x', agentHome());", "export const real = (l, p) => path.resolve(p);", []],
   ])('the helper pass judges %s', (_why, caller, helper, found) => {
     expect(helperReadsIn(caller, helper)).toEqual(found);
+  });
+
+  /** The agent-home fs reads of `code`, and those of them that are misclassed when `whose` is the class of every read in it. */
+  const homeReadsIn = (code: string, whose: TReadClass) => {
+    const file = sf('caller.ts', `import fs from 'fs/promises'; ${HOME}${code}`);
+    const m: IReadModule = { ...nameModule(file, synthetic), reads: fsReadCalls(file, fsBindings(file)) };
+    const found = new Map([['caller.ts', agentHomeFsReads(m, deriveAgentHomeNames([m]))]]);
+    return { found: found.get('caller.ts'), wrong: misclassed(found, { 'caller.ts': [[whose, 'x', ...counted([...m.reads.values()])]] }) };
+  };
+
+  it.each<[why: string, code: string, found: string[]]>([
+    ['a path built in the call', "fs.readFile(path.join(agentHome(), 'a'));", ["readFile(path.join(agentHome(), 'a'))"]],
+    ['a module const', 'const ROOT = agentHome(); const f = () => fs.readdir(ROOT);', ['readdir(ROOT)']],
+    ['a variable of the function', 'const f = async () => { const p = `${agentHome()}/a`; await fs.stat(p); };', ['stat(p)']],
+    ['two reads of one text', 'const ROOT = agentHome(); fs.stat(ROOT); fs.stat(ROOT);', ['stat(ROOT)', 'stat(ROOT)']],
+    ['a path of the server, and a home in another argument', "fs.readFile('/srv/x', agentHome()); fs.stat(serverHome());", []],
+  ])('an fs read of the agents\' home is the server\'s in no class: %s', (_why, code, found) => {
+    const wrong = found.map((site) => `caller.ts ${site}`);
+    expect(homeReadsIn(code, 'server')).toEqual({ found, wrong });
+    expect(homeReadsIn(code, 'given')).toEqual({ found, wrong });
+    expect(homeReadsIn(code, AGENT_HOME_PART)).toEqual({ found, wrong: [] });
+    expect(homeReadsIn(code, 'agent-side')).toEqual({ found, wrong: [] });
   });
 
   it('the helper pass follows a helper through a re-export of another module', () => {

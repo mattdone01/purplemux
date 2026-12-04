@@ -28,7 +28,7 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
   });
 
   it('queues a connected running target and submits an exact shell target', () => {
-    const body = between(source, 'const continueCodexBrowserLaunch', 'const markAgentLaunch');
+    const body = between(source, 'const continueCodexBrowserLaunch', 'const handleNewCodexSession');
 
     expect(body).toContain('pendingCodexRestartsRef.current.set(intent.tabId, intent)');
     expect(body).toContain('isCodexLaunchTarget(intent');
@@ -40,14 +40,15 @@ describe.each(callerPaths)('%s managed Codex launches', (callerPath) => {
   });
 
   it('awaits non-Codex launch persistence and checks the connected target before terminal input', () => {
-    const marker = between(source, 'const markAgentLaunch', 'const handleNewCodexSession');
+    const marker = between(source, 'const markAgentLaunch', 'const showClaudeStarting');
     expect(marker).toContain('return fetch(');
     expect(marker).toContain('response.ok');
     expect(marker).toContain("panelType: options?.panelType ?? 'claude-code'");
     const grok = between(source, 'const handleNewGrokSession', 'const handleNewClaudeFromSessionList');
     expect(grok.indexOf('await markAgentLaunch')).toBeLessThan(grok.indexOf('sendStdin('));
     expect(grok).toContain('connectedSessionRef.current !== sessionName');
-    expect(source).toContain('if (recorded && activeTabIdRef.current === tabId && connectedSessionRef.current === sessionName) sendStdin');
+    // A waiting claude command: claude-launch.test.ts proves the record, then the compare, then the send.
+    expect(source).toContain('relaunchWaitingClaude(claudeActions, { record: true })');
   });
 
   it('uses the title event tab and session when releasing a queued replacement', () => {
