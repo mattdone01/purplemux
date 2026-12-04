@@ -14,6 +14,7 @@ import {
   MAX_STREAMS,
   ProtocolError,
   SIGNAL_ANSWER_MS,
+  runnerCodeOf,
   type IWireError,
   type TRunnerMessage,
 } from '@/lib/agent-side/protocol';
@@ -199,6 +200,7 @@ export class RunnerConnection {
   private nextId = 1;
   private ready = false;
   private closed = false;
+  private unknownCodeLogged = false;
   private lastHeardAt: number;
   private readonly readyListeners: Array<() => void> = [];
   private readonly closeListeners: Array<() => void> = [];
@@ -476,12 +478,27 @@ export class RunnerConnection {
     this.lastHeardAt = Date.now();
     try {
       for (const frame of this.reader.push(chunk)) {
-        this.onMessage(checkRunnerMessage(frame));
+        const message = checkRunnerMessage(frame);
+        this.onMessage(message);
+        this.noteUnknownCode(message);
         if (this.closed) return;
       }
     } catch (error) {
       this.drop(error instanceof ProtocolError ? error.message : `bad frame: ${(error as Error).message}`);
     }
+  }
+
+  /**
+   * A runner newer than this server can send an error code this server does not know (later_wire_code_skew): the
+   * call gets a generic error, and the first such code of a connection logs one line, so the skew is not silent. It
+   * runs after `onMessage` accepted the frame: a frame that drops the connection logs no skew.
+   */
+  private noteUnknownCode(message: TRunnerMessage): void {
+    if (this.unknownCodeLogged) return;
+    const err = message.t === 'perr' || (message.t === 'res' && !message.ok) ? message.err : undefined;
+    if (err?.runnerCode === undefined) return;
+    this.unknownCodeLogged = true;
+    this.log('runner-unknown-code', { pid: this.pid, runnerCode: err.runnerCode });
   }
 
   private onMessage(message: TRunnerMessage): void {
@@ -603,6 +620,7 @@ export class RunnerConnection {
 const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: string | Buffer }): IAgentExecError =>
   Object.assign(new Error(wire.message), {
     ...(wire.code === undefined ? {} : { code: wire.code }),
+    ...runnerCodeOf(wire),
     signal: wire.signal ?? null,
     killed: wire.killed ?? false,
     ...output,
@@ -610,7 +628,7 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
 
 /** A file call's error as fs throws it: the message and the `code` a caller compares (ENOENT, EEXIST, ...). */
 const fileErrorOf = (wire: IWireError): Error =>
-  Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code });
+  Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code }, runnerCodeOf(wire));
 
 /** A tail through the runner has no wire call yet: it rejects, and the caller reads the transcript as unreadable. */
 const tailNotYet = (): Promise<never> =>

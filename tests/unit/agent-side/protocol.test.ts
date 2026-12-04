@@ -15,7 +15,7 @@ import {
   ProtocolError,
   isWireErrorCode,
 } from '@/lib/agent-side/protocol';
-import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
+import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
 
 // The runner protocol's frames and shapes (S5c; design §R2-D1 F10): every limit and every shape rule, from both sides.
 
@@ -174,7 +174,8 @@ describe('the runner\'s frames, as the server checks them', () => {
     ['output that is not base64', { t: 'out', id: 3, fd: 1, b64: 'a-b_' }],
     ['an answer with an extra key', { t: 'res', id: 3, ok: true, data: 'x' }],
     ['an answer whose ok is not a boolean', { t: 'res', id: 3, ok: 1 }],
-    ['an error code in lower case', { t: 'res', id: 3, ok: false, err: { message: 'm', code: 'enoent' } }],
+    // A lower-case word such as 'enoent' is a code this server does not know, not a lie (later_wire_code_skew).
+    ['an error code in no code shape', { t: 'res', id: 3, ok: false, err: { message: 'm', code: 'enoent/x' } }],
     ['an error code that is a path', { t: 'res', id: 3, ok: false, err: { message: 'm', code: '/etc/passwd' } }],
     ['an error message over 8 KiB', { t: 'res', id: 3, ok: false, err: { message: 'x'.repeat(MAX_ERROR_MESSAGE + 1) } }],
     ['an error with an extra key', { t: 'res', id: 3, ok: false, err: { message: 'm', path: '/etc' } }],
@@ -271,6 +272,29 @@ describe('file frames (S5c-2)', () => {
     for (const code of ['ENOENT', 'ERR_FS_EISDIR', -2, 'agent-file-too-large', 'agent-list-too-large', 'path-outside-root']) expect(isWireErrorCode(code)).toBe(true);
     for (const code of ['enoent', '../../etc', 'path-outside', 2.5, '', 'constructor']) expect(isWireErrorCode(code)).toBe(false);
     expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'path-outside-root' } })).not.toThrow();
+  });
+
+  it('a code this server does not know, in the shape of a code, is a generic error carrying it (later_wire_code_skew)', () => {
+    // A newer runner on the same PROTOCOL_VERSION may send a code added after this server was built.
+    for (const code of ['agent-new-code', 'path-outside', 'enoent', 'constructor', 'Agent-New', 'a'.repeat(64)]) {
+      expect(checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code } })).toEqual({
+        t: 'res', id: 1, ok: false, err: { message: 'm', code: AGENT_UNKNOWN_CODE, runnerCode: code },
+      });
+      expect(checkRunnerMessage({ t: 'perr', s: 1, err: { message: 'm', code, killed: true } })).toEqual({
+        t: 'perr', s: 1, err: { message: 'm', code: AGENT_UNKNOWN_CODE, runnerCode: code, killed: true },
+      });
+    }
+    expect(checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'ENOENT' } })).toEqual({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'ENOENT' } });
+  });
+
+  it('a code in no code shape is still a lie: a path, empty, too long, a fraction, a leading digit or dash, a control character', () => {
+    // No control character, at the end of a code or inside it (a multi-line match would take 'agent-x\n').
+    const controls = ['agent-x\n', 'a\u0000b', 'a\u001b[0m', 'ENOENT\n'];
+    for (const code of ['../../etc', '/etc/passwd', 'a/b', '', 'X'.repeat(65), 'a'.repeat(65), 2.5, '1abc', '-x', 'a b', 'a.b', true, {}, ...controls]) {
+      expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code } }), String(code)).toThrow('bad err.code');
+    }
+    expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'agent-new-code', signal: 'NOPE' } })).toThrow('bad err.signal');
+    expect(() => checkRunnerMessage({ t: 'res', id: 1, ok: false, err: { message: 'm', code: 'agent-new-code', runnerCode: 'x' } })).toThrow('unknown key runnerCode');
   });
 });
 
