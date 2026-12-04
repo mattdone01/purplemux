@@ -9,7 +9,8 @@ import type { IAgentExecError, IAgentProc } from '@/lib/agent-side/types';
 
 const ANSWER_MS = 5_000;
 
-/** A clock the test moves: timers fire in their order when it passes their time. */
+/** A clock the test moves: timers fire in their order when it passes their time, with the promise jobs run after each
+ * one, as Node runs them between timers. */
 const fakeClock = () => {
   let now = 0;
   let seq = 0;
@@ -29,6 +30,7 @@ const fakeClock = () => {
       if (timer.at > now) continue;
       timers.delete(id);
       timer.run();
+      await settle();
     }
     await settle();
   };
