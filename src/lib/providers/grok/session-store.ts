@@ -1,5 +1,5 @@
 import path from 'path';
-import { listGrokHomes, workspaceIdForGrokHome } from '@/lib/grok-home';
+import { listGrokHomes, listGrokHomesOrFail, workspaceIdForGrokHome } from '@/lib/grok-home';
 import { createLogger } from '@/lib/logger';
 import { agentDirEntries, agentFileSource, agentStat } from '@/lib/path-validation';
 import { isAbsentRead, transcriptText } from '@/lib/transcript-source';
@@ -191,7 +191,7 @@ export const listGrokSessionsInHome = async (home: string): Promise<IGrokSession
 
 /** Every session across the unscoped home and every workspace home, newest first. */
 export const listAllGrokSessions = async (): Promise<IGrokSessionRef[]> => {
-  const homes = await listGrokHomes();
+  const homes = await listGrokHomesOrFail();
   const perHome = await Promise.all(homes.map(listGrokSessionsInHome));
   return perHome.flat().sort((a, b) => b.lastActivityMs - a.lastActivityMs);
 };

@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { isPathConfinementError } from '@/lib/confine';
 import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
+import { READ_FAILED } from '@/lib/timeline-read-failure';
 import { transcriptLines, type ITranscriptSource } from '@/lib/transcript-source';
 
 interface IRawEntry {
@@ -198,9 +199,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     return res.status(403).json({ error: 'Path not allowed' });
   }
 
+  // S10, S5b2-2a: the stat and the count are tails of one pinned file, judged on each opened descriptor.
+  const source = transcriptSource(jsonlPath);
   try {
-    // S10, S5b2-2a: the stat and the count are tails of one pinned file, judged on each opened descriptor.
-    const source = transcriptSource(jsonlPath);
     const st = await source.tail(0, 0);
     const mtime = Math.floor(st.mtimeMs);
     const cached = cacheGet(jsonlPath, mtime, st.size);
@@ -209,7 +210,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     cacheSet(jsonlPath, fresh, mtime, st.size);
     return res.status(200).json(fresh);
   } catch (err) {
-    if (isPathConfinementError(err)) return res.status(403).json({ error: 'Path not allowed' });
+    if (isPathConfinementError(err) || source.refused) return res.status(403).json({ error: 'Path not allowed' });
+    // An unknown read is never zero counts (later_timeline_empty_on_error): the client keeps the counts it had.
+    if (source.failure) return res.status(503).json({ error: READ_FAILED, code: source.failure });
+    // A file not written yet holds no messages.
     return res.status(200).json({ userCount: 0, assistantCount: 0, toolCount: 0, toolBreakdown: {} });
   }
 };

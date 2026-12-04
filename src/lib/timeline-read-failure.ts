@@ -1,0 +1,69 @@
+// later_timeline_empty_on_error (GATES, from #172 r1 Q3): a transcript read that failed for another reason than a
+// refusal or a file not written yet is served as an error the client can retry, never as an empty page or zero counts.
+// This module owns that vocabulary: the error word of the 503 body, and the label map from a failure code to the words
+// the face shows. It runs on both sides: its one import, the agent side's down codes, is a module with no runtime import
+// (a test pins that).
+
+import { AGENT_SIDE_DOWN_CODES } from '@/lib/agent-side/refusing';
+
+/** The `error` of a timeline route's 503 body; `code` names the failed read (ITranscriptSource.failure). */
+export const READ_FAILED = 'read-failed';
+
+export interface IReadFailedBody {
+  error: typeof READ_FAILED;
+  code: string;
+}
+
+/** Why a transcript read failed, as the face names it: a label key, never the code. */
+export type TReadFailureReason = 'runner' | 'timeout' | 'access' | 'unknown';
+
+/** The runner label covers every code of a call that no agent side could take (ENOAGENTSIDE, ERUNNERDOWN, ERUNNERLOST). */
+const READ_FAILURE_REASONS: Readonly<Record<string, TReadFailureReason>> = {
+  ...Object.fromEntries([...AGENT_SIDE_DOWN_CODES].map((code): [string, TReadFailureReason] => [code, 'runner'])),
+  ETIMEDOUT: 'timeout',
+  EAGAIN: 'timeout',
+  EACCES: 'access',
+  EPERM: 'access',
+};
+
+/** The label key of a failure code; a code the map does not name is 'unknown' (own-property check). */
+export const readFailureReason = (code: unknown): TReadFailureReason =>
+  typeof code === 'string' && Object.hasOwn(READ_FAILURE_REASONS, code) ? READ_FAILURE_REASONS[code] : 'unknown';
+
+/** Whether a response body is a timeline route's read failure (the contract's field, not any non-OK answer). */
+export const isReadFailedBody = (body: unknown): body is IReadFailedBody =>
+  typeof body === 'object' && body !== null && Object.hasOwn(body, 'error') && Object.hasOwn(body, 'code')
+  && (body as { error: unknown }).error === READ_FAILED && typeof (body as { code: unknown }).code === 'string';
+
+/** The timeline.json key of each reason: the words under the failure sentence. */
+export const READ_FAILURE_LABEL_KEYS: Readonly<Record<TReadFailureReason, string>> = {
+  runner: 'readFailureRunner',
+  timeout: 'readFailureTimeout',
+  access: 'readFailureAccess',
+  unknown: 'readFailureUnknown',
+};
+
+/** The part of a fetch answer the readers below use. */
+export interface IFetchAnswer {
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+}
+
+/**
+ * What the timeline does with the answer to an older page: a page; a failure to show with Retry (a 5xx, the read-failed
+ * 503 with its reason, or a body that does not parse), which keeps the cursor and hasMore; or nothing (a 4xx, as before).
+ */
+export type TLoadOlderAnswer = { kind: 'page'; body: unknown } | { kind: 'failed'; reason: TReadFailureReason } | { kind: 'ignored' };
+
+export const readLoadOlderAnswer = async (res: IFetchAnswer): Promise<TLoadOlderAnswer> => {
+  if (!res.ok && res.status < 500) return { kind: 'ignored' };
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return { kind: 'failed', reason: 'unknown' };
+  }
+  if (res.ok) return { kind: 'page', body };
+  return { kind: 'failed', reason: isReadFailedBody(body) ? readFailureReason(body.code) : 'unknown' };
+};

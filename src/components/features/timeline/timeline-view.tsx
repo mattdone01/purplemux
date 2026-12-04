@@ -37,6 +37,9 @@ import McpToolCallItem from '@/components/features/timeline/mcp-tool-call-item';
 import PatchApplyItem from '@/components/features/timeline/patch-apply-item';
 import ContextCompactedItem from '@/components/features/timeline/context-compacted-item';
 import ErrorNoticeItem from '@/components/features/timeline/error-notice-item';
+import LoadOlderFailure from '@/components/features/timeline/load-older-failure';
+import { READ_FAILURE_LABEL_KEYS, type TReadFailureReason } from '@/lib/timeline-read-failure';
+import { loadOlderFace, nextFailedLoad, standingLoadFailure, type IFailedLoad } from '@/lib/timeline-load-older';
 import { reloadForReconnectRecovery, shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
 
 interface ITimelineViewProps {
@@ -53,7 +56,7 @@ interface ITimelineViewProps {
   isLoading: boolean;
   error: string | null;
   onRetry: () => void;
-  onLoadMore: () => Promise<void>;
+  onLoadMore: () => Promise<TReadFailureReason | null>;
   hasMore: boolean;
   scrollToBottomRef?: React.MutableRefObject<(() => void) | undefined>;
 }
@@ -562,6 +565,7 @@ const TimelineView = ({
   scrollToBottomRef,
 }: ITimelineViewProps) => {
   const t = useTranslations('timeline');
+  const tc = useTranslations('common');
   const needsInput = cliState === 'needs-input';
   const isCompacting = compactingSince != null && Date.now() - compactingSince < 60_000;
   const anchorElRef = useRef<HTMLDivElement | null>(null);
@@ -795,7 +799,14 @@ const TimelineView = ({
   const needsManualAnchor = typeof CSS !== 'undefined' && !CSS.supports?.('overflow-anchor', 'auto');
   const scrollAnchorRef = useRef<{ scrollHeight: number } | null>(null);
 
-  const triggerLoadMore = useCallback(() => {
+  // An older page that could not be read (later_timeline_empty_on_error), kept with the loader that read it: a new
+  // loader (another session, or a page that changed hasMore) starts with no failure.
+  const [failedLoad, setFailedLoad] = useState<IFailedLoad<typeof onLoadMore> | null>(null);
+  const loadOlderFailure = standingLoadFailure(failedLoad, onLoadMore);
+  const olderFace = loadOlderFace(hasMore, isLoadingMore, loadOlderFailure);
+
+  /** The one read of an older page: the button, the scroll trigger and Retry all start it. */
+  const startLoadMore = useCallback(() => {
     if (!hasMore || isLoadingMoreRef.current) return;
     isLoadingMoreRef.current = true;
     setIsLoadingMore(true);
@@ -807,11 +818,24 @@ const TimelineView = ({
       }
     }
 
-    onLoadMore().finally(() => {
+    onLoadMore().then((reason) => {
+      setFailedLoad(nextFailedLoad(reason, onLoadMore));
+    }).finally(() => {
       isLoadingMoreRef.current = false;
       setIsLoadingMore(false);
     });
   }, [hasMore, onLoadMore, scrollRef, needsManualAnchor]);
+
+  /** The button and the scroll trigger: nothing while a failure stands, so a scroll does not read again and again. */
+  const triggerLoadMore = useCallback(() => {
+    if (loadOlderFailure) return;
+    startLoadMore();
+  }, [loadOlderFailure, startLoadMore]);
+
+  const retryLoadOlder = useCallback(() => {
+    setFailedLoad(null);
+    startLoadMore();
+  }, [startLoadMore]);
 
   useLayoutEffect(() => {
     if (!needsManualAnchor) return;
@@ -884,7 +908,15 @@ const TimelineView = ({
       >
         <div ref={contentRef} className="mx-auto max-w-content">
           {hasMore && <div ref={sentinelRef} className="h-px" />}
-          {hasMore && !isLoadingMore && (
+          {olderFace.kind === 'failure' && (
+            <LoadOlderFailure
+              message={t('loadOlderFailed')}
+              reason={t(READ_FAILURE_LABEL_KEYS[olderFace.reason])}
+              retryLabel={tc('retry')}
+              onRetry={retryLoadOlder}
+            />
+          )}
+          {olderFace.kind === 'button' && (
             <div className="flex justify-center py-2">
               <Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground" onClick={triggerLoadMore}>
                 <ChevronsUp size={12} className="mr-1" />
@@ -892,7 +924,7 @@ const TimelineView = ({
               </Button>
             </div>
           )}
-          {isLoadingMore && (
+          {olderFace.kind === 'loading' && (
             <div className="flex flex-col gap-3 px-4 py-3">
               {[44, 32, 48].map((w, i) => (
                 <div key={i} className="flex flex-col gap-1.5">
