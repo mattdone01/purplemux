@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Token scoping, ruling Q1: GET /api/cli/mission-control with a service token serves the snapshot without its sign-in
+// Token scoping: GET /api/cli/mission-control with a service token serves the snapshot without its sign-in
 // fields, its tokens and the attachments' host paths; a tab's read is unchanged.
 
 const scope = vi.hoisted(() => ({ value: null as Record<string, unknown> | null }));

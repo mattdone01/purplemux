@@ -4,14 +4,15 @@ import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { SERVICE_NAME_RE } from '@/lib/service-name';
+import { noteServiceUse } from '@/lib/token-scope-config';
 
 /**
  * Service tokens: one named, read-mostly credential per timer or tool that runs outside a tab.
  *
  * A token is `pmsv_<name>_<64 hex>`. The server keeps only its SHA-256 and the routes it may call, in
  * `service-tokens.json` (0600). A token never acts as a human, never mutates a tab, a workspace or the fleet config,
- * and never holds a lease. Its writes are a note, sent as `svc:<name>`, and a standup report (schema-checked by its
- * route). Each call is logged with the name; a call
+ * and never holds a lease. Its writes are a note, sent as `svc:<name>`, and a standup report to a workspace named at
+ * issue (schema-checked by its route, recorded as reported by `svc:<name>`). Each call is counted with the name; a call
  * off the token's route list is refused and the refusal names the route and the list.
  */
 
@@ -30,8 +31,9 @@ export interface IServiceRoute {
 
 /**
  * Every route a service token can be given: GET reads of fleet-wide lists and boards, the note send, and the standup
- * report (schema-checked by its route). Pane captures (`tab result`), grants, the fleet config, ledger writes, Mission
- * Control answers and every other mutation stay off this list. A Mission Control snapshot read with a service token
+ * report (schema-checked by its route). Pane captures (`tab result`), grants, the fleet config, every ledger read
+ * and write (ADR-0033 §7: no one token reads every workspace's ledger), Mission Control answers and every other mutation
+ * stay off this list. A Mission Control snapshot read with a service token
  * carries no sign-in field and no token (`mission-snapshot-redact.ts`).
  */
 export const SERVICE_ROUTES = {
@@ -46,10 +48,9 @@ export const SERVICE_ROUTES = {
   pool: { method: 'GET', path: /^\/api\/cli\/pool$/, summary: 'pool view (every workspace)' },
   scopes: { method: 'GET', path: /^\/api\/cli\/worker-events\/scope$/, summary: 'worker event scopes (every workspace)' },
   board: { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/board$/, summary: 'board show' },
-  'ledger-items': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/ledger\/items$/, summary: 'ledger item list' },
   'mission-snapshot': { method: 'GET', path: /^\/api\/cli\/mission-control$/, summary: 'mission snapshot, without sign-in fields' },
   'standup-read': { method: 'GET', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/standup$/, summary: 'standup read (one workspace\'s latest and history)' },
-  'standup-report': { method: 'POST', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/standup$/, summary: 'standup report (one workspace\'s tick)' },
+  'standup-report': { method: 'POST', path: /^\/api\/cli\/workspaces\/[A-Za-z0-9_-]+\/standup$/, summary: 'standup report (a workspace named at issue)' },
 } as const satisfies Record<string, IServiceRoute>;
 
 export type TServiceRouteId = keyof typeof SERVICE_ROUTES;
@@ -62,6 +63,11 @@ export interface IServiceTokenRecord {
   /** SHA-256 of the whole token, hex. */
   hash: string;
   routes: TServiceRouteId[];
+  /**
+   * The workspaces whose standup this token may report: named at issue, and required with `standup-report`. Absent
+   * on every other token. A token without the list writes no standup.
+   */
+  workspaces?: string[];
   createdAt: string;
   /** Who issued it: `admin`, or the web session subject. */
   createdBy: string;
@@ -69,6 +75,8 @@ export interface IServiceTokenRecord {
 }
 
 export type TServiceTokens = Record<string, IServiceTokenRecord>;
+
+const WORKSPACE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export class ServiceTokenError extends Error {
   constructor(readonly code: 'service-token-invalid' | 'service-token-exists' | 'service-token-not-found', message: string) {
@@ -85,6 +93,8 @@ const isRecord = (value: unknown): value is IServiceTokenRecord => {
   const r = value as Record<string, unknown>;
   return typeof r.name === 'string' && typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash)
     && Array.isArray(r.routes) && r.routes.every((id) => typeof id === 'string' && isServiceRouteId(id))
+    && (r.workspaces === undefined || (Array.isArray(r.workspaces)
+      && r.workspaces.every((id) => typeof id === 'string' && WORKSPACE_ID_RE.test(id))))
     && typeof r.createdAt === 'string' && typeof r.createdBy === 'string'
     && (r.revokedAt === null || typeof r.revokedAt === 'string');
 };
@@ -154,11 +164,18 @@ export const serviceRouteDecision = (record: IServiceTokenRecord, method: string
 export const serviceRefusalText = (record: IServiceTokenRecord, measured: string): string =>
   `service token ${record.name} may not call ${measured}; its routes: ${record.routes.join(', ') || 'none'}`;
 
-/** One log line per call, with the name. */
-export const logServiceCall = (record: IServiceTokenRecord, decision: IServiceRouteDecision): void => {
-  if (decision.allowed) log.info(`service ${record.name}: ${decision.measured} (${decision.routeId})`);
-  else log.warn(`service ${record.name}: refused ${decision.measured}; its routes: ${record.routes.join(', ') || 'none'}`);
+/**
+ * Count one call with the name: the first call of a (name, call) pair logs a line, then one line a minute with the
+ * count (`noteServiceUse`), so a 30 s timer stays readable in the log. A refusal is counted on its own key.
+ */
+export const logServiceCall = (record: IServiceTokenRecord, decision: IServiceRouteDecision, now: number = Date.now()): void => {
+  noteServiceUse(record.name, decision.measured, decision.allowed ? decision.routeId : null,
+    decision.allowed ? '' : `its routes: ${record.routes.join(', ') || 'none'}`, now);
 };
+
+/** Whether this token may report the standup of `workspaceId`: only a workspace named at issue. */
+export const serviceMayReportStandup = (record: Pick<IServiceTokenRecord, 'workspaces'>, workspaceId: string): boolean =>
+  (record.workspaces ?? []).includes(workspaceId);
 
 export const parseServiceRoutes = (raw: unknown): TServiceRouteId[] => {
   // No default: each token names the routes it calls, so a new catalogue route never widens an old token.
@@ -177,6 +194,28 @@ export const parseServiceRoutes = (raw: unknown): TServiceRouteId[] => {
   return ids as TServiceRouteId[];
 };
 
+/**
+ * The workspaces a `standup-report` token may report. Required with that route and refused without it: a list on a
+ * token that writes no standup would read as a grant it does not hold.
+ */
+export const parseServiceWorkspaces = (raw: unknown, routes: TServiceRouteId[]): string[] | undefined => {
+  const reports = routes.includes('standup-report');
+  const given = raw !== undefined && raw !== null;
+  if (!reports) {
+    if (given) throw new ServiceTokenError('service-token-invalid', '--workspaces names the standups a token reports; it needs the standup-report route');
+    return undefined;
+  }
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
+  if (!given || !list) {
+    throw new ServiceTokenError('service-token-invalid', 'standup-report needs --workspaces ws-a,ws-b: the workspaces whose standup this token reports');
+  }
+  const ids = [...new Set(list.map((item) => String(item).trim()).filter(Boolean))];
+  const bad = ids.filter((id) => !WORKSPACE_ID_RE.test(id));
+  if (bad.length) throw new ServiceTokenError('service-token-invalid', `workspace id ${bad.map((id) => JSON.stringify(id)).join(', ')} is not 1..64 of A-Z, a-z, 0-9, _ and -`);
+  if (!ids.length) throw new ServiceTokenError('service-token-invalid', 'standup-report needs at least one workspace in --workspaces');
+  return ids;
+};
+
 export interface IIssuedServiceToken {
   token: string;
   record: IServiceTokenRecord;
@@ -186,11 +225,14 @@ export interface IIssuedServiceToken {
  * Issue a token. A name already live is refused unless `replace` is set, which revokes the old token in the same
  * write: a timer gets one token at a time.
  */
-export const issueServiceToken = (input: { name: string; routes?: unknown; createdBy: string; replace?: boolean; now?: Date }): IIssuedServiceToken => {
+export const issueServiceToken = (input: {
+  name: string; routes?: unknown; workspaces?: unknown; createdBy: string; replace?: boolean; now?: Date;
+}): IIssuedServiceToken => {
   if (!SERVICE_NAME_RE.test(input.name)) {
     throw new ServiceTokenError('service-token-invalid', `name ${JSON.stringify(input.name)} is not 2..32 of a-z, 0-9 and -, starting with a letter`);
   }
   const routes = parseServiceRoutes(input.routes);
+  const workspaces = parseServiceWorkspaces(input.workspaces, routes);
   const tokens = { ...readTokens() };
   const existing = tokens[input.name];
   if (existing && existing.revokedAt === null && !input.replace) {
@@ -201,6 +243,7 @@ export const issueServiceToken = (input: { name: string; routes?: unknown; creat
     name: input.name,
     hash: sha256(token),
     routes,
+    ...(workspaces ? { workspaces } : {}),
     createdAt: (input.now ?? new Date()).toISOString(),
     createdBy: input.createdBy,
     revokedAt: null,
@@ -208,7 +251,7 @@ export const issueServiceToken = (input: { name: string; routes?: unknown; creat
   tokens[input.name] = record;
   persist(tokens);
   g.__ptServiceTokens = tokens;
-  log.info(`service token ${input.name} issued by ${input.createdBy}${existing && existing.revokedAt === null ? ' (replaced the live one)' : ''}; routes: ${routes.join(', ')}`);
+  log.info(`service token ${input.name} issued by ${input.createdBy}${existing && existing.revokedAt === null ? ' (replaced the live one)' : ''}; routes: ${routes.join(', ')}${workspaces ? `; standup workspaces: ${workspaces.join(', ')}` : ''}`);
   return { token, record };
 };
 

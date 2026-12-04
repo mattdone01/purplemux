@@ -5,9 +5,10 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
 
-// Token scoping, S6a: the reads a timer outside a tab makes (the board collector, the owner page, the status push)
-// and its one write, the standup report, with a real service token against the real routes and stores. Each read
-// sees every workspace; each route outside the token's list is refused; the write is schema-checked and logged.
+// Token scoping: the reads a timer outside a tab makes (a board collector, a status page) and its one write, the
+// standup report, with a real service token against the real routes and stores. Each read sees every workspace; each
+// route outside the token's list is refused; the write goes only to a workspace named at issue, is schema-checked,
+// and is recorded as reported by svc:<name>.
 
 const mockHome = vi.hoisted(() => ({ value: '' }));
 const logs = vi.hoisted(() => ({ info: [] as string[] }));
@@ -36,12 +37,20 @@ vi.mock('@/lib/event-scope-store', async (importOriginal) => ({
   readEventScopes: async () => ({ scopes: eventScopes.scopes }),
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ reportStandup: async (s: unknown) => { reported.standups.push(s); } }) }));
+vi.mock('@/lib/mission-control-runtime', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/mission-control-runtime')>(),
+  getMissionSnapshot: async () => ({ items: [], answers: [] }),
+}));
+vi.mock('@/lib/mission-control-store', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/mission-control-store')>(),
+  getMissionControlStore: () => ({ thread: { attachmentsOfAnswers: () => new Map() }, humanInboxPolicy: () => 'normal' }),
+}));
 
 interface IAnswer { status: number; body: Record<string, unknown>; headers: Record<string, unknown> }
 
 type THandler = (req: NextApiRequest, res: NextApiResponse) => unknown;
 
-const call = async (handler: THandler, url: string, init: { method?: string; token: string; query?: Record<string, string>; body?: unknown }): Promise<IAnswer> => {
+const call = async (handler: THandler, url: string, init: { method?: string; token?: string; query?: Record<string, string>; body?: unknown }): Promise<IAnswer> => {
   const answer: IAnswer = { status: 0, body: {}, headers: {} };
   let done!: () => void;
   const finished = new Promise<void>((resolve) => { done = resolve; });
@@ -52,15 +61,15 @@ const call = async (handler: THandler, url: string, init: { method?: string; tok
     setHeader(name: string, value: unknown) { answer.headers[name] = value; return res; },
     end() { done(); return res; },
   } as unknown as NextApiResponse;
-  await handler({ method: init.method ?? 'GET', url, query: init.query ?? {}, body: init.body, headers: { 'x-pmux-token': init.token } } as unknown as NextApiRequest, res);
+  await handler({ method: init.method ?? 'GET', url, query: init.query ?? {}, body: init.body, headers: init.token ? { 'x-pmux-token': init.token } : {} } as unknown as NextApiRequest, res);
   await finished;
   return answer;
 };
 
-const ALL = ['pool', 'scopes', 'board', 'ledger-items', 'mission-snapshot', 'standup-report'];
+const ALL = ['pool', 'scopes', 'board', 'mission-snapshot', 'standup-report'];
 const WITH_READ = [...ALL, 'standup-read'];
 
-describe('the S6a service routes', () => {
+describe('the service consumer routes', () => {
   let token: string;
   let tabToken: string;
 
@@ -68,6 +77,7 @@ describe('the S6a service routes', () => {
     vi.resetModules();
     resetRouteGlobals();
     delete (globalThis as Record<string, unknown>).__ptServiceTokens;
+    delete (globalThis as Record<string, unknown>).__ptTokenFileUses;
     logs.info = [];
     reported.standups = [];
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-svc-routes-'));
@@ -76,7 +86,7 @@ describe('the S6a service routes', () => {
       { id: 'ws-b', name: 'Beta', tabs: [{ id: 'tab-b', name: 'worker B' }] },
     ]);
     const { issueServiceToken } = await import('@/lib/service-token');
-    token = issueServiceToken({ name: 'board-collect', routes: ALL, createdBy: 'admin' }).token;
+    token = issueServiceToken({ name: 'board-collect', routes: ALL, workspaces: ['ws-b'], createdBy: 'admin' }).token;
     const { ensureTabToken } = await import('@/lib/tab-token');
     tabToken = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-a' }, 'pt-ws-a-pane-1-tab-a');
   });
@@ -111,52 +121,137 @@ describe('the S6a service routes', () => {
     expect((await call(route, '/api/cli/worker-events/scope', { token: tabToken })).body).toEqual({ scopes: [scopes[0]] });
   });
 
-  it('reads the board and the open ledger items of a workspace no tab of its own names', async () => {
+  it('reads the board of a workspace no tab of its own names, and no ledger', async () => {
     const { default: board } = await import('@/pages/api/cli/workspaces/[workspaceId]/board');
     const shown = await call(board, '/api/cli/workspaces/ws-b/board', { token, query: { workspaceId: 'ws-b' } });
     expect(shown.status).toBe(200);
+    // ADR-0033 §7: no one token reads every workspace's ledger; the catalogue holds no ledger route.
     const { default: items } = await import('@/pages/api/cli/workspaces/[workspaceId]/ledger/items');
-    const listed = await call(items, '/api/cli/workspaces/ws-b/ledger/items', { token, query: { workspaceId: 'ws-b', open: '1', limit: '500' } });
-    expect(listed.status).toBe(200);
-    expect(listed.body).toMatchObject({ items: [] });
+    const listed = await call(items, '/api/cli/workspaces/ws-b/ledger/items', { token, query: { workspaceId: 'ws-b', open: '1' } });
+    expect(listed.status).toBe(403);
+    expect(String(listed.headers['X-Pmux-Refusal'])).toContain('GET /api/cli/workspaces/ws-b/ledger/items');
   });
 
-  it('reports a standup for a workspace, schema-checked and logged with its name; it reads no standup', async () => {
+  it('reports the standup of a workspace named at issue, stamped svc:<name>, schema-checked; it reads no standup', async () => {
     const { default: standup } = await import('@/pages/api/cli/workspaces/[workspaceId]/standup');
     const url = '/api/cli/workspaces/ws-b/standup';
-    const ok = await call(standup, url, { method: 'POST', token, query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'all green' } });
-    expect(ok.status).toBe(200);
-    expect(reported.standups).toHaveLength(1);
+    const ok = await call(standup, url, { method: 'POST', token, query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'all green', reportedBy: 'svc:someone-else' } });
+    expect(ok).toMatchObject({ status: 200, body: { standup: { workspaceId: 'ws-b', reportedBy: 'svc:board-collect' } } });
+    expect(reported.standups).toEqual([expect.objectContaining({ workspaceId: 'ws-b', headline: 'all green', reportedBy: 'svc:board-collect' })]);
     expect(logs.info).toContain('standup for ws-b reported by svc:board-collect');
     const bad = await call(standup, url, { method: 'POST', token, query: { workspaceId: 'ws-b' }, body: { state: 'fine' } });
     expect(bad.status).toBe(400);
     const read = await call(standup, url, { method: 'GET', token, query: { workspaceId: 'ws-b' } });
     expect(read.status).toBe(403);
     expect(String(read.headers['X-Pmux-Refusal'])).toContain('GET /api/cli/workspaces/ws-b/standup');
-    // A tab still writes only its own workspace's standup (ADR-0046).
-    const foreign = await call(standup, url, { method: 'POST', token: tabToken, query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'x' } });
-    expect(foreign).toMatchObject({ status: 403, body: { rule: 'own-workspace-only' } });
     expect(reported.standups).toHaveLength(1);
+  });
+
+  it('refuses a standup report for a workspace the token was not issued for (403), and writes nothing', async () => {
+    const { default: standup } = await import('@/pages/api/cli/workspaces/[workspaceId]/standup');
+    const foreign = await call(standup, '/api/cli/workspaces/ws-a/standup', {
+      method: 'POST', token, query: { workspaceId: 'ws-a' }, body: { state: 'blocked', headline: 'x', needsHuman: true, blockers: [{ what: 'w', needs: 'n' }] },
+    });
+    expect(foreign).toMatchObject({ status: 403, body: { code: 'forbidden', error: 'service token board-collect may not report the standup of ws-a' } });
+    expect(foreign.headers['X-Pmux-Refusal']).toBe('service token board-collect may report the standup of ws-b, not ws-a');
+    expect(reported.standups).toEqual([]);
+  });
+
+  it('a tab\'s own report carries no reportedBy, whatever its body says', async () => {
+    const { default: standup } = await import('@/pages/api/cli/workspaces/[workspaceId]/standup');
+    const own = await call(standup, '/api/cli/workspaces/ws-a/standup', {
+      method: 'POST', token: tabToken, query: { workspaceId: 'ws-a' }, body: { state: 'on-track', headline: 'mine', reportedBy: 'svc:board-collect' },
+    });
+    expect(own.status).toBe(200);
+    expect(reported.standups).toHaveLength(1);
+    expect(reported.standups[0]).not.toHaveProperty('reportedBy');
   });
 
   it('reads the standups of a workspace with standup-read, the same answer a tab gets', async () => {
     const { issueServiceToken } = await import('@/lib/service-token');
-    const reader = issueServiceToken({ name: 'status-push', routes: WITH_READ, createdBy: 'admin' }).token;
+    const reader = issueServiceToken({ name: 'status-push', routes: WITH_READ, workspaces: ['ws-b'], createdBy: 'admin' }).token;
     const { default: standup } = await import('@/pages/api/cli/workspaces/[workspaceId]/standup');
     const read = await call(standup, '/api/cli/workspaces/ws-b/standup', { method: 'GET', token: reader, query: { workspaceId: 'ws-b' } });
     expect(read).toMatchObject({ status: 200, body: { latest: null, history: [] } });
   });
+});
 
-  it('refuses a route the token was not issued for, naming it', async () => {
+// Every new route against every kind of caller, at the route: the admin token, a workspace token and a tab token (both
+// of ws-a, so ws-b is foreign to them), a service token issued for the route, one issued for another route, and none.
+// A refusal keeps each route's own status: Mission Control answers an unresolved caller 401 ('CLI token required'),
+// the other routes 403. The admin token reads every workspace and writes no standup (ADR-0046).
+describe('the auth matrix of the service consumer routes', () => {
+  type TCaller = 'admin' | 'ws' | 'tab' | 'svc-in' | 'svc-out' | 'none';
+  const CALLERS: TCaller[] = ['admin', 'ws', 'tab', 'svc-in', 'svc-out', 'none'];
+  const tokens = {} as Record<TCaller, string | undefined>;
+
+  interface IRow {
+    route: string;
+    load: () => Promise<{ default: THandler }>;
+    url: string;
+    method: 'GET' | 'POST';
+    query: Record<string, string>;
+    body?: unknown;
+    expected: Record<TCaller, number>;
+  }
+
+  const ROWS: IRow[] = [
+    { route: 'pool', load: () => import('@/pages/api/cli/pool/index'), url: '/api/cli/pool', method: 'GET', query: {},
+      expected: { admin: 200, ws: 200, tab: 200, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'scopes', load: () => import('@/pages/api/cli/worker-events/scope'), url: '/api/cli/worker-events/scope', method: 'GET', query: {},
+      expected: { admin: 200, ws: 200, tab: 200, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'board', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/board'), url: '/api/cli/workspaces/ws-b/board', method: 'GET',
+      query: { workspaceId: 'ws-b' }, expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'mission-snapshot', load: () => import('@/pages/api/cli/mission-control/index'), url: '/api/cli/mission-control', method: 'GET',
+      query: { workspaceId: 'ws-b' }, expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 401, none: 401 } },
+    { route: 'standup-read', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/standup'), url: '/api/cli/workspaces/ws-b/standup',
+      method: 'GET', query: { workspaceId: 'ws-b' }, expected: { admin: 200, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+    { route: 'standup-report', load: () => import('@/pages/api/cli/workspaces/[workspaceId]/standup'), url: '/api/cli/workspaces/ws-b/standup',
+      method: 'POST', query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'h' },
+      expected: { admin: 403, ws: 403, tab: 403, 'svc-in': 200, 'svc-out': 403, none: 403 } },
+  ];
+
+  beforeEach(async () => {
+    vi.resetModules();
+    resetRouteGlobals();
+    delete (globalThis as Record<string, unknown>).__ptServiceTokens;
+    reported.standups = [];
+    eventScopes.scopes = [];
+    delete (globalThis as Record<string, unknown>).__ptWorkerEventsService;
+    mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-svc-matrix-'));
+    await writeFixture(mockHome.value, [
+      { id: 'ws-a', name: 'Alpha', tabs: [{ id: 'tab-a', name: 'worker A' }] },
+      { id: 'ws-b', name: 'Beta', tabs: [{ id: 'tab-b', name: 'worker B' }] },
+    ]);
+    const { getCliToken } = await import('@/lib/cli-token');
+    const { getWorkspaceToken } = await import('@/lib/workspace-token');
+    const { ensureTabToken } = await import('@/lib/tab-token');
+    tokens.admin = getCliToken();
+    tokens.ws = getWorkspaceToken('ws-a');
+    tokens.tab = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-a' }, 'pt-ws-a-pane-1-tab-a');
+    tokens.none = undefined;
+  });
+
+  afterEach(async () => {
+    await drainRouteLocks();
+    resetRouteGlobals();
+    delete (globalThis as Record<string, unknown>).__ptServiceTokens;
+    await fs.rm(mockHome.value, { recursive: true, force: true });
+  });
+
+  it.each(ROWS.map((row) => [row.route, row] as const))('%s answers each caller as the table says', async (_name, row) => {
     const { issueServiceToken } = await import('@/lib/service-token');
-    const narrow = issueServiceToken({ name: 'owner-page', routes: ['workspaces'], createdBy: 'admin' }).token;
-    const { default: pool } = await import('@/pages/api/cli/pool/index');
-    const refused = await call(pool, '/api/cli/pool', { token: narrow });
-    expect(refused.status).toBe(403);
-    expect(String(refused.headers['X-Pmux-Refusal'])).toContain('GET /api/cli/pool');
-    const { default: standup } = await import('@/pages/api/cli/workspaces/[workspaceId]/standup');
-    const write = await call(standup, '/api/cli/workspaces/ws-b/standup', { method: 'POST', token: narrow, query: { workspaceId: 'ws-b' }, body: { state: 'on-track', headline: 'x' } });
-    expect(write.status).toBe(403);
-    expect(reported.standups).toHaveLength(0);
+    const workspaces = row.route === 'standup-report' ? ['ws-b'] : undefined;
+    tokens['svc-in'] = issueServiceToken({ name: 'svc-in', routes: [row.route], workspaces, createdBy: 'admin' }).token;
+    const other = row.route === 'tabs' ? 'workspaces' : 'tabs';
+    tokens['svc-out'] = issueServiceToken({ name: 'svc-out', routes: [other], createdBy: 'admin' }).token;
+    const { default: handler } = await row.load();
+    const measured: Record<string, number> = {};
+    for (const who of CALLERS) {
+      const answer = await call(handler, row.url, { method: row.method, token: tokens[who], query: row.query, body: row.body });
+      measured[who] = answer.status;
+    }
+    expect(measured).toEqual(row.expected);
+    expect(reported.standups).toHaveLength(row.route === 'standup-report' ? 1 : 0);
   });
 });

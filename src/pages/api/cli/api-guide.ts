@@ -1705,25 +1705,31 @@ Issued, listed and revoked by the admin token or a signed-in web session of this
 workspace or service token is 403 forbidden.
 
 GET /api/cli/service-tokens   (CLI: service-token list [--json])
-  { "tokens": [{ "name", "routes", "createdAt", "createdBy", "revokedAt" }], "routes": [{ "id", "method",
-  "summary" }] }. No hash is ever returned. Route ids: tabs (GET /api/cli/tabs), tab-status, workspaces,
-  watches, leases (list and check), standing-orders, roles (GET), pool (GET /api/cli/pool, every workspace),
-  scopes (GET /api/cli/worker-events/scope, every workspace), board (GET .../workspaces/<ws>/board),
-  ledger-items (GET .../workspaces/<ws>/ledger/items), mission-snapshot (GET /api/cli/mission-control, without
-  sign-in fields, tokens or attachment host paths), note-send (POST /api/cli/notes, to a role only, sent as
-  svc:<name>), standup-read (GET .../workspaces/<ws>/standup), standup-report (POST
-  .../workspaces/<ws>/standup, the one other write: schema-checked and logged with the name).
-POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "replace"?: true }
-  (CLI: service-token issue NAME --routes a,b [--replace] [--out FILE])
+  { "tokens": [{ "name", "routes", "workspaces"?, "createdAt", "createdBy", "revokedAt" }], "routes": [{ "id",
+  "method", "summary" }] }. No hash is ever returned. Route ids: tabs (GET /api/cli/tabs), tab-status,
+  workspaces, watches, leases (list and check), standing-orders, roles (GET), pool (GET /api/cli/pool, every
+  workspace), scopes (GET /api/cli/worker-events/scope, every workspace), board (GET .../workspaces/<ws>/board),
+  mission-snapshot (GET /api/cli/mission-control, without sign-in fields, tokens or attachment host paths),
+  note-send (POST /api/cli/notes, to a role only, sent as svc:<name>), standup-read (GET
+  .../workspaces/<ws>/standup), standup-report (POST .../workspaces/<ws>/standup, the one other write: only to a
+  workspace named at issue, else 403; schema-checked; the standup and its Mission Control evidence carry
+  "reportedBy": "svc:<name>"). No route reads a ledger (ADR-0033 §7). Each call is logged with the name: the
+  first call of a route, then one line a minute with the count.
+POST /api/cli/service-tokens   { "name", "routes": ["tabs", ...] (one or more; required), "workspaces"?:
+  ["ws-a", ...], "replace"?: true }
+  (CLI: service-token issue NAME --routes a,b [--workspaces ws-a,ws-b] [--replace] [--out FILE])
   { "token", "record" }: the token is in this answer once, and nothing keeps it. A name is 2..32 of a-z, 0-9 and
-  -, starting with a letter. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
+  -, starting with a letter. "workspaces" is required with standup-report and refused without it; each must
+  exist. 400 service-token-invalid (exit 2); 409 service-token-exists (exit 3) for a live
   name without replace (replace revokes the old token in the same write). --out writes the token to a new
   0600 file and refuses an existing one.
 DELETE /api/cli/service-tokens?name=NAME   (CLI: service-token revoke NAME)
   { "record" } with revokedAt set. 404 service-token-not-found (exit 7).
 
 A timer passes its token with \`--token-file FILE\` (anywhere on the line). The flag is the CLI's own,
-except for ledger commands, whose --token-file is the ledger producer token.
+except for ledger commands, whose --token-file is the ledger producer token. The file must be owner only
+(0600 or 0400): the CLI refuses any group or other bit before it reads the file (exit 2 token-file-mode), as the
+board collector and the engineering helper do.
 
 ## Orchestration
 

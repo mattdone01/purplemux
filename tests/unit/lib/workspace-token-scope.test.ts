@@ -46,7 +46,7 @@ describe('resolveCliScope: service tokens and the token-file gate', () => {
   it('resolves a service token on a route it was issued for, as type service with its name', async () => {
     const { scope, svc } = await load();
     const { token } = svc.issueServiceToken({ name: 'board-collect', routes: ['tabs'], createdBy: 'admin' });
-    expect(scope.resolveCliScope(req(token, 'GET', '/api/cli/tabs'))).toEqual({ type: 'service', name: 'board-collect' });
+    expect(scope.resolveCliScope(req(token, 'GET', '/api/cli/tabs'))).toEqual({ type: 'service', name: 'board-collect', workspaces: [] });
   });
 
   it('refuses a service token off its routes, and the refusal header names the route and the list', async () => {

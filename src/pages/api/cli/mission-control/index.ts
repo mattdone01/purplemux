@@ -24,7 +24,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     if (!(await getWorkspaceById(workspaceId))) throw new MissionControlError(404, 'not-found', 'Workspace not found');
     const snapshot = await getMissionSnapshot(workspaceId);
     // A tab's read carries each answer attachment's host path, so the agent can read the file (ADR-0051 §5). A
-    // service token reads no host path, no sign-in field and no token (token scoping, ruling Q1).
+    // service token reads no host path, no sign-in field and no token (token scoping).
     const service = scope.type === 'service';
     const files = getMissionControlStore().thread.attachmentsOfAnswers(snapshot.answers.map((answer) => answer.id));
     const body = {

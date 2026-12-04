@@ -140,6 +140,9 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'service-token-invalid': EXIT.USAGE,
   'service-token-exists': EXIT.CONFLICT,
   'service-token-not-found': EXIT.NOT_FOUND,
+  // A --token-file that a group or other user can read, write or run: one policy with the board collector and the
+  // Python helper (owner only, 0600 or 0400).
+  'token-file-mode': EXIT.USAGE,
   unauthorized: EXIT.CONFLICT,
   'not-found': EXIT.NOT_FOUND,
   'gh-unavailable': EXIT.UNEXPECTED,
@@ -4984,13 +4987,14 @@ Commands:
                                            3 forbidden (admin token, not a launch tab, not the holder) or
                                            role-grant-refused (already holds it, nothing to unset, a grant is open,
                                            no run bound to your orchestrator)
-  service-token issue NAME --routes a,b [--replace] [--out FILE]
+  service-token issue NAME --routes a,b [--workspaces ws-a,ws-b] [--replace] [--out FILE]
                                            Issue a service token for a timer or tool outside a tab (token scoping):
                                            admin token or web session only. Routes (one or more): tabs, tab-status,
                                            workspaces, watches, leases, standing-orders, roles, pool, scopes, board,
-                                           ledger-items, mission-snapshot (no sign-in fields), note-send (to a role
-                                           only, as svc:NAME), standup-read, standup-report. Prints the token once, or
-                                           writes it to a new 0600 FILE.
+                                           mission-snapshot (no sign-in fields), note-send (to a role only, as
+                                           svc:NAME), standup-read, standup-report. standup-report needs --workspaces:
+                                           the token reports only those workspaces' standups, recorded as reported by
+                                           svc:NAME. Prints the token once, or writes it to a new 0600 FILE.
                                            Exit 2 service-token-invalid; 3 service-token-exists (use --replace)
   service-token list [--json]              Every service token: name, routes, issuer, revoked (never the token)
   service-token revoke NAME                Revoke it now. Exit 7 service-token-not-found
@@ -5122,12 +5126,13 @@ Environment:
   until every caller outside a tab holds a service token, a token file on disk (the -w workspace's, else the host's);
   the request says so, and the server's auth.token-file.mode logs it (warn, the default), refuses it (block) or
   passes it (off). At block, a tab without PMUX_TAB_TOKEN gets 403 on its hooks until it relaunches, and a
-  request with no file mark still passes. With no token at all: exit 3 no-token, nothing sent.
+  request with no file mark still passes. With no token at all: exit 3 no-token, nothing sent. A --token-file that
+  a group or other user can read, write or run is refused before it is read: exit 2 token-file-mode (chmod 600).
 `);
 };
 
 /**
- * `service-token issue NAME --routes a,b [--replace] [--out FILE]`, `service-token list [--json]`,
+ * `service-token issue NAME --routes a,b [--workspaces ws-a,ws-b] [--replace] [--out FILE]`, `service-token list [--json]`,
  * `service-token revoke NAME`. The server takes these from the admin token or a web session only. `issue` prints the
  * token once, or writes it to FILE (mode 0600; an existing FILE is refused) and prints the path.
  */
@@ -5137,7 +5142,8 @@ const cmdServiceToken = async (args) => {
     const { body } = await api('GET', '/api/cli/service-tokens');
     if (rest.includes('--json')) return out(body);
     for (const t of body.tokens) {
-      process.stdout.write(`${t.name}\t${t.revokedAt ? `revoked ${t.revokedAt}` : 'live'}\t${t.routes.join(',')}\tissued ${t.createdAt} by ${t.createdBy}\n`);
+      const standups = t.workspaces ? `\tstandups ${t.workspaces.join(',')}` : '';
+      process.stdout.write(`${t.name}\t${t.revokedAt ? `revoked ${t.revokedAt}` : 'live'}\t${t.routes.join(',')}${standups}\tissued ${t.createdAt} by ${t.createdBy}\n`);
     }
     if (!body.tokens.length) process.stdout.write('no service tokens\n');
     process.stdout.write(`routes: ${body.routes.map((r) => `${r.id} (${r.method} ${r.summary})`).join('; ')}\n`);
@@ -5155,10 +5161,11 @@ const cmdServiceToken = async (args) => {
   if (!name) die('service-token issue needs NAME');
   const routes = flagValue(rest, '--routes');
   if (!routes) die('service-token issue needs --routes a,b: the routes this token calls (service-token list shows them)');
+  const workspaces = flagValue(rest, '--workspaces');
   const outFile = flagValue(rest, '--out');
   if (outFile && fs.existsSync(outFile)) die(`--out ${outFile} exists; remove it first`);
   const { body } = await api('POST', '/api/cli/service-tokens', {
-    name, ...(routes ? { routes: routes.split(',') } : {}), replace: rest.includes('--replace'),
+    name, routes: routes.split(','), ...(workspaces ? { workspaces: workspaces.split(',') } : {}), replace: rest.includes('--replace'),
   });
   if (!outFile) {
     process.stdout.write(`${body.token}\n`);
@@ -5166,7 +5173,8 @@ const cmdServiceToken = async (args) => {
   }
   fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true, mode: 0o700 });
   fs.writeFileSync(outFile, `${body.token}\n`, { mode: 0o600, flag: 'wx' });
-  process.stdout.write(`service token ${body.record.name} written to ${outFile} (routes: ${body.record.routes.join(', ')})\n`);
+  const standups = body.record.workspaces ? `; standups: ${body.record.workspaces.join(', ')}` : '';
+  process.stdout.write(`service token ${body.record.name} written to ${outFile} (routes: ${body.record.routes.join(', ')}${standups})\n`);
   return undefined;
 };
 
@@ -5174,7 +5182,8 @@ const SERVICE_TOKEN_RE = /^pmsv_[a-z][a-z0-9-]{1,31}_[0-9a-f]{64}$/;
 
 /**
  * `--token-file FILE`, anywhere in the command: the service token a timer or a tool outside any tab presents. It is
- * taken out of the arguments here, so no command sees it. `ledger` keeps its own `--token-file` (a ledger token).
+ * taken out of the arguments here, so no command sees it. A file with any group or other bit is refused
+ * (`token-file-mode`, exit 2) before it is read. `ledger` keeps its own `--token-file` (a ledger token).
  */
 const takeTokenFileFlag = (args) => {
   if (args[0] === 'ledger') return args;
@@ -5185,6 +5194,10 @@ const takeTokenFileFlag = (args) => {
   if (!file || (!inline && file.startsWith('--'))) die('--token-file needs a file');
   let token;
   try {
+    const mode = fs.statSync(file).mode & 0o777;
+    if (mode & 0o077) {
+      return fail('token-file-mode', `--token-file ${file} is mode ${mode.toString(8).padStart(4, '0')}; a service token file must be owner only (chmod 600)`);
+    }
     token = fs.readFileSync(file, 'utf-8').trim();
   } catch (err) {
     return die(`--token-file: cannot read ${file}: ${err.code || err.message}`);

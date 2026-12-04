@@ -25,6 +25,10 @@ vi.mock('@/lib/tab-token', () => ({
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => status }));
 vi.mock('@/lib/access-filter', () => ({ isRequestAllowed: () => true }));
+vi.mock('@/lib/workspace-store', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/workspace-store')>(),
+  getWorkspaceById: async (id: string) => (id === 'ws-a' ? { id, name: 'Alpha', directories: [] } : null),
+}));
 vi.mock('@/lib/rate-limits-cache', () => ({ writeProviderRateLimits: vi.fn(async () => {}) }));
 vi.mock('@/lib/session-stats', () => ({ writeSessionStats: vi.fn(async () => {}), readSessionStats: vi.fn(async () => null) }));
 vi.mock('@/lib/timeline-server', () => ({ broadcastSessionStats: vi.fn() }));
@@ -169,6 +173,17 @@ describe('/api/cli/service-tokens', () => {
   ])('answers %j with %i %s', async (body, code, errorCode) => {
     const r = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body });
     expect(r).toMatchObject({ status: code, body: { code: errorCode } });
+  });
+
+  it('issues a standup-report token only with workspaces that exist, and keeps the list', async () => {
+    const file = path.join(os.homedir(), '.purplemux', 'service-tokens.json');
+    const none = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'status-push', routes: ['standup-report'] } });
+    expect(none).toMatchObject({ status: 400, body: { code: 'service-token-invalid' } });
+    const unknown = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a', 'ws-zz'] } });
+    expect(unknown).toMatchObject({ status: 400, body: { code: 'service-token-invalid', error: 'no workspace ws-zz' } });
+    expect(fs.existsSync(file)).toBe(false);
+    const issued = await call('@/pages/api/cli/service-tokens', { token: 'admin-token', body: { name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a'] } });
+    expect(issued).toMatchObject({ status: 200, body: { record: { name: 'status-push', routes: ['standup-report'], workspaces: ['ws-a'] } } });
   });
 
   it('answers 409 for a live name and 404 for a revoke of none', async () => {

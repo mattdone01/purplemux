@@ -23,6 +23,8 @@ export interface IMissionEvidence {
   sourceId: string;
   observedAt: number;
   confidence: TMissionConfidence;
+  /** Who wrote the standup this evidence came from, when a service token did: `svc:<name>`. */
+  reportedBy?: string;
 }
 
 export interface IMissionEpic {

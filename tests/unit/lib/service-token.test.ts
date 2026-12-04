@@ -89,19 +89,19 @@ describe('service tokens', () => {
       .toBe('service token timer-a may not call GET /api/cli/workspaces; its routes: tabs, leases, note-send');
   });
 
-  // S6a: the consumer routes. Each admits its one method and path; a near path, another method or a write beside it
-  // (ledger item writes, a Mission Control answer) stays refused; the standup read and its report are two routes.
+  // The consumer routes. Each admits its one method and path; a near path, another method or a write beside it (a
+  // Mission Control answer) stays refused; the standup read and its report are two routes.
   it.each([
     ['pool', 'GET', '/api/cli/pool', ['POST /api/cli/pool', 'GET /api/cli/pool/tickets']],
     ['scopes', 'GET', '/api/cli/worker-events/scope', ['PUT /api/cli/worker-events/scope', 'POST /api/cli/worker-events']],
     ['board', 'GET', '/api/cli/workspaces/ws-a/board?mine=0', ['GET /api/cli/workspaces/ws-a/board-goal', 'POST /api/cli/workspaces/ws-a/board']],
-    ['ledger-items', 'GET', '/api/cli/workspaces/ws-a/ledger/items?open=1', ['POST /api/cli/workspaces/ws-a/ledger/items', 'GET /api/cli/workspaces/ws-a/ledger/tokens']],
     ['mission-snapshot', 'GET', '/api/cli/mission-control?workspaceId=ws-a', ['GET /api/cli/mission-control/answers', 'POST /api/cli/mission-control/events']],
     ['standup-read', 'GET', '/api/cli/workspaces/ws-a/standup', ['POST /api/cli/workspaces/ws-a/standup', 'GET /api/cli/workspaces/ws-a/standups']],
     ['standup-report', 'POST', '/api/cli/workspaces/ws-a/standup', ['GET /api/cli/workspaces/ws-a/standup', 'POST /api/cli/workspaces/ws-a/standup/x']],
   ] as const)('route %s admits %s %s and nothing beside it', async (id, method, url, refused) => {
     const st = await load();
-    const { record } = st.issueServiceToken({ name: 'timer-a', routes: [id], createdBy: 'admin' });
+    const workspaces = id === 'standup-report' ? ['ws-a'] : undefined;
+    const { record } = st.issueServiceToken({ name: 'timer-a', routes: [id], workspaces, createdBy: 'admin' });
     expect(st.serviceRouteDecision(record, method, url)).toMatchObject({ allowed: true, routeId: id });
     for (const call of refused) {
       const [m, u] = call.split(' ');
@@ -109,13 +109,55 @@ describe('service tokens', () => {
     }
   });
 
-  it('logs every call with the name, and a refusal with the routes', async () => {
+  it('counts every call with the name: the first logs, then one line a minute with the count; a refusal on its own key', async () => {
+    delete (globalThis as Record<string, unknown>).__ptTokenFileUses;
     const st = await load();
     const { record } = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
-    st.logServiceCall(record, st.serviceRouteDecision(record, 'GET', '/api/cli/tabs'));
-    st.logServiceCall(record, st.serviceRouteDecision(record, 'GET', '/api/cli/grants'));
-    expect(logs.info).toContain('service timer-a: GET /api/cli/tabs (tabs)');
-    expect(logs.warn).toContain('service timer-a: refused GET /api/cli/grants; its routes: tabs');
+    const allowed = st.serviceRouteDecision(record, 'GET', '/api/cli/tabs');
+    const refused = st.serviceRouteDecision(record, 'GET', '/api/cli/grants');
+    const t0 = Date.parse('2026-12-04T00:00:00Z');
+    for (let s = 0; s < 60; s += 30) st.logServiceCall(record, allowed, t0 + s * 1000);
+    st.logServiceCall(record, refused, t0);
+    st.logServiceCall(record, refused, t0 + 1000);
+    expect(logs.info.filter((m) => m.startsWith('service timer-a'))).toEqual(['service timer-a: GET /api/cli/tabs (tabs)']);
+    expect(logs.warn).toEqual(['service timer-a: refused GET /api/cli/grants; its routes: tabs']);
+    st.logServiceCall(record, allowed, t0 + 61_000);
+    expect(logs.info.at(-1)).toBe('service timer-a: GET /api/cli/tabs (tabs), 2 more in 61 s');
+  });
+
+  it('logs a service call once per request, however often the route resolves its caller', async () => {
+    delete (globalThis as Record<string, unknown>).__ptTokenFileUses;
+    const st = await load();
+    const { resolveCliScope } = await import('@/lib/workspace-token');
+    const { token } = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
+    logs.info = [];
+    const req = { method: 'GET', url: '/api/cli/tabs', headers: { 'x-pmux-token': token }, socket: { remoteAddress: '127.0.0.1' } } as unknown as Parameters<typeof resolveCliScope>[0];
+    expect(resolveCliScope(req)).toEqual({ type: 'service', name: 'timer-a', workspaces: [] });
+    expect(resolveCliScope(req)).toEqual({ type: 'service', name: 'timer-a', workspaces: [] });
+    expect(logs.info.filter((m) => m.startsWith('service timer-a'))).toEqual(['service timer-a: GET /api/cli/tabs (tabs)']);
+  });
+
+  it('binds a standup-report token to the workspaces named at issue, and refuses the list anywhere else', async () => {
+    const st = await load();
+    const { record } = st.issueServiceToken({ name: 'status-push', routes: ['standup-report', 'board'], workspaces: 'ws-a, ws-b,ws-a', createdBy: 'admin' });
+    expect(record.workspaces).toEqual(['ws-a', 'ws-b']);
+    expect(st.serviceMayReportStandup(record, 'ws-a')).toBe(true);
+    expect(st.serviceMayReportStandup(record, 'ws-c')).toBe(false);
+    expect((await load()).listServiceTokens()[0]).toMatchObject({ name: 'status-push', workspaces: ['ws-a', 'ws-b'] });
+    const refusal = (input: { routes: string[]; workspaces?: unknown }) => {
+      try {
+        st.issueServiceToken({ name: 'timer-x', createdBy: 'admin', ...input });
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return 'issued';
+    };
+    expect(refusal({ routes: ['standup-report'] })).toBe('standup-report needs --workspaces ws-a,ws-b: the workspaces whose standup this token reports');
+    expect(refusal({ routes: ['standup-report'], workspaces: ' , ' })).toBe('standup-report needs at least one workspace in --workspaces');
+    expect(refusal({ routes: ['standup-report'], workspaces: ['ws a'] })).toBe('workspace id "ws a" is not 1..64 of A-Z, a-z, 0-9, _ and -');
+    expect(refusal({ routes: ['board'], workspaces: ['ws-a'] })).toBe('--workspaces names the standups a token reports; it needs the standup-report route');
+    // A record from before the list (or with it removed) reports no standup.
+    expect(st.serviceMayReportStandup({}, 'ws-a')).toBe(false);
   });
 
   it('honours no malformed entry and no unreadable file', async () => {
@@ -139,7 +181,7 @@ describe('service tokens', () => {
     expect(list.every((t) => !('hash' in t))).toBe(true);
   });
 
-  it('records an unknown or revoked service token at a CLI route as token-rejected (S4 audit), and a live one not', async () => {
+  it('records an unknown or revoked service token at a CLI route as token-rejected (session audit), and a live one not', async () => {
     const st = await load();
     const { resetAuthSessionStoreForTests, getAuthSessionStore } = await import('@/lib/auth-session-store');
     const db = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-svc-audit-')), 'auth.sqlite');
@@ -151,7 +193,7 @@ describe('service tokens', () => {
         method: 'GET', url: '/api/cli/tabs?workspaceId=ws-a', headers: { 'x-pmux-token': value }, socket: { remoteAddress: '127.0.0.1' },
       } as unknown as Parameters<typeof resolveCliScope>[0]);
       const rejected = () => getAuthSessionStore().recentEvents(50).filter((e) => e.kind === 'token-rejected');
-      expect(ask(token)).toEqual({ type: 'service', name: 'timer-a' });
+      expect(ask(token)).toEqual({ type: 'service', name: 'timer-a', workspaces: [] });
       expect(rejected()).toEqual([]);
       expect(ask(`pmsv_timer-b_${'0'.repeat(64)}`)).toBeNull();
       st.revokeServiceToken('timer-a', 'admin');
