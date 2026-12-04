@@ -252,7 +252,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/ledger-token.ts': [1, 'ledger-tokens.json'],
   'src/lib/liveness-store.ts': [2, 'workspaces/<ws>/liveness.json'],
   'src/lib/load-messages.ts': [1, 'the app\'s own message files'],
-  'src/lib/lock.ts': [3, 'pmux.lock, and the kernel boot_id (#168)'],
+  'src/lib/lock.ts': [6, 'pmux.lock, the kernel boot_id (#168), and the takeover guard and a moved file whose content is checked before removal (#173)'],
   'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
   'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
