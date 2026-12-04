@@ -87,5 +87,6 @@ public: no real Mission Control text goes in, not even with names stripped.
 `labels.json` is the shared label vector of the R8 follow-up: for each served item state and `closedAs`, the
 closed-answer label that every face gives, or null when the face keeps its own state words. The web
 (`tests/unit/components/mission-answers-thread.test.tsx`), the CLI (`tests/unit/lib/cli-mission-thread.test.ts`, in
-lower case) and the phone (purplemux-mobile, copied by its `tool/sync-mc-fixtures.sh`) read the same file. It is
+lower case) and the phone (purplemux-mobile, a byte-for-byte copy at `test/fixtures/mission_closed_as_labels.json`, as for
+`mission-receipt-states.json`) read the same file. It is
 hand-written: never regenerate it from the code under test.
