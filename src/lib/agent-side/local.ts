@@ -231,6 +231,7 @@ const ptyOf = (request: IAgentPtyRequest): IAgentPty => {
 
 export const LOCAL_AGENT_SIDE: IAgentSide = {
   kind: 'local',
+  isLive: () => true,
   exec,
   process: processOf,
   pty: ptyOf,
