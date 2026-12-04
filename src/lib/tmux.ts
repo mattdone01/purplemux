@@ -54,6 +54,7 @@ import {
   shQuote,
   runSsh,
 } from '@/lib/remote-host';
+import { remoteBudget, remoteTimeoutMs } from '@/lib/remote-timeouts';
 import {
   REMOTE_KIT_BROKEN_EXIT,
   REMOTE_CWD_FALLBACK_NOTE,
@@ -653,7 +654,7 @@ export type TSessionPresence = 'present' | 'absent' | 'unknown';
  * the runner only tmux's own word is absence, as on a remote host (S5d r1 F1).
  * So a terminal retries (4001) and never reads a runner fault as a closed tab.
  */
-export const sessionPresence = async (name: string): Promise<TSessionPresence> => {
+export const sessionPresence = async (name: string, opts: ISessionPresenceOptions = {}): Promise<TSessionPresence> => {
   const host = await sessionHostOf(name);
   if (!host) {
     try {
@@ -666,11 +667,120 @@ export const sessionPresence = async (name: string): Promise<TSessionPresence> =
       return 'absent';
     }
   }
+  return remoteSessionPresence(host, name, opts.reuseHostUnknown === true);
+};
+
+export interface ISessionPresenceOptions {
+  /**
+   * A remote session: take the host's recent `unknown` (REMOTE_PRESENCE_UNKNOWN_MS) without a probe, and wait for a
+   * probe of the host already running before this one starts (later_presence_cache). Only a read whose `unknown` just
+   * means "try again later" opts in: the terminal's attach and its lost attach. A local session ignores it.
+   */
+  reuseHostUnknown?: boolean;
+}
+
+/**
+ * How long a remote host's `unknown` presence is reused by the reads that opt in (later_presence_cache). N tabs of a
+ * gone host each retry their attach every 16 s, on one schedule, so each round was N ssh calls of up to CMD_TIMEOUT.
+ * With this, a round is one call, and a host that is back is seen at most this much later.
+ */
+export const REMOTE_PRESENCE_UNKNOWN_MS = 10_000;
+
+/** A read that waits for a running probe of its host waits at most the probe's own budget plus this (#187 r1 (5)). */
+export const REMOTE_PRESENCE_WAIT_GRACE_MS = 1_000;
+
+interface IRemotePresenceState {
+  /** How many probes of the host tmux answered (present or absent), whatever their order. */
+  answered: number;
+  /** When (Date.now) the newest `unknown` opened the window; null: no window. */
+  unknown: number | null;
+  /** The probe of the host now running; it settles after this state holds its answer. */
+  running: Promise<TSessionPresence> | null;
+}
+
+const gPresence = globalThis as unknown as { __ptRemotePresence?: Map<string, IRemotePresenceState> };
+if (!gPresence.__ptRemotePresence) gPresence.__ptRemotePresence = new Map();
+const remotePresenceStates = gPresence.__ptRemotePresence;
+
+/**
+ * Whether the host's window is open now. A clock that stepped back before the window opened ends it (#187 r1 (2)):
+ * the window is open only from its start, for REMOTE_PRESENCE_UNKNOWN_MS.
+ */
+const hostUnknownNow = (state: IRemotePresenceState): boolean => {
+  if (state.unknown === null) return false;
+  const elapsed = Date.now() - state.unknown;
+  return elapsed >= 0 && elapsed < REMOTE_PRESENCE_UNKNOWN_MS;
+};
+
+/**
+ * Records a probe's answer for its host. `answeredAtStart` is the host's answer count when the probe started. Probes
+ * overlap and settle in any order, so an `unknown` opens the window only if tmux answered no probe of the host while
+ * this one ran: one dropped connection in a burst never holds a host that answered (#187 r1 (1), r2 (1)). Any answer
+ * of tmux that arrives ends the window.
+ */
+const recordPresence = (state: IRemotePresenceState, answeredAtStart: number, presence: TSessionPresence): void => {
+  if (presence === 'unknown') {
+    if (state.answered === answeredAtStart) state.unknown = Date.now();
+    return;
+  }
+  state.answered += 1;
+  state.unknown = null;
+};
+
+/** The running probe's answer, or `unknown` once the bound passes (#187 r1 (5)). The timer never holds the process. */
+const waitBounded = (running: Promise<TSessionPresence>, boundMs: number): Promise<TSessionPresence | 'timeout'> => {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), boundMs);
+    timer.unref?.();
+  });
+  return Promise.race([running, bound]).finally(() => clearTimeout(timer));
+};
+
+/**
+ * One remote presence probe. Every probe records its answer for the host (recordPresence). Only a read that opts in
+ * takes a reused `unknown`; the reads that create, revive, reap or refuse a send always probe. Only `unknown` is
+ * reused, never present or absent: those are per session.
+ */
+const remoteSessionPresence = async (host: string, name: string, reuseHostUnknown: boolean): Promise<TSessionPresence> => {
+  let state = remotePresenceStates.get(host);
+  if (!state) {
+    state = { answered: 0, unknown: null, running: null };
+    remotePresenceStates.set(host, state);
+  }
+  if (reuseHostUnknown) {
+    if (hostUnknownNow(state)) return 'unknown';
+    // One round of waiting at most, bounded by the probe's own budget: its answer is in the state when it settles.
+    const waitedOn = state.running;
+    if (waitedOn) {
+      const bound = remoteBudget(CMD_TIMEOUT, await remoteTimeoutMs(host)).timeoutMs + REMOTE_PRESENCE_WAIT_GRACE_MS;
+      if ((await waitBounded(waitedOn, bound)) === 'timeout') {
+        // A probe that never ends must not hold the host: the next read starts its own (#187 r2 (2)). Its late answer
+        // is still recorded.
+        if (state.running === waitedOn) state.running = null;
+        return 'unknown';
+      }
+      if (hostUnknownNow(state)) return 'unknown';
+    }
+  }
+  const held = state;
+  const answeredAtStart = held.answered;
+  const running = (async (): Promise<TSessionPresence> => {
+    let presence: TSessionPresence;
+    try {
+      await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
+      presence = 'present';
+    } catch (err) {
+      presence = isTmuxAbsence(err) ? 'absent' : 'unknown';
+    }
+    recordPresence(held, answeredAtStart, presence);
+    return presence;
+  })();
+  held.running = running;
   try {
-    await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
-    return 'present';
-  } catch (err) {
-    return isTmuxAbsence(err) ? 'absent' : 'unknown';
+    return await running;
+  } finally {
+    if (held.running === running) held.running = null;
   }
 };
 
