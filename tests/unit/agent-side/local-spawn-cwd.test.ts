@@ -137,6 +137,8 @@ const PARITY: Array<[string, TFailing]> = [
   ['a name whose PATH match is not executable', () => ['prog', dir, { PATH: nonExecDir }]],
   ['a name whose PATH match is a folder', () => ['prog', dir, { PATH: folderDir }]],
   ['a name under a PATH folder with no permission', () => ['prog', dir, { PATH: shut }]],
+  ['a name whose PATH match is not executable, then a link that does not resolve', () => ['prog', dir, { PATH: `${nonExecDir}:${danglingDir}` }]],
+  ['a name whose PATH match is a link that does not resolve, then one not executable', () => ['prog', dir, { PATH: `${danglingDir}:${nonExecDir}` }]],
 ];
 
 /**
