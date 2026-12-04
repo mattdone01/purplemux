@@ -23,6 +23,8 @@
   "resumeFailed": "Не удалось возобновить сессию",
   "agentSwitchReadFailed": "Не удалось прочитать сеанс агента, поэтому агент не был перезапущен.",
   "claudeNotStartedAgain": "Claude завершил работу, но не был запущен снова.",
+  "codexNotStartedAgain": "Codex завершил работу, но не был запущен снова.",
+  "codexNotStartedAgainIn": "Codex завершил работу в {tab}, но не был запущен снова.",
   "addFailed": "Не удалось добавить",
   "removeFailed": "Не удалось удалить",
   "openNewTab": "Открыть новую вкладку",
