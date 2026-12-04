@@ -1,3 +1,4 @@
+import { agentSide } from '@/lib/agent-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -326,7 +327,7 @@ const createRemoteSession = async (
   const [tmuxConf, cli, prompt] = await Promise.all([
     fs.readFile(TMUX_CONFIG_PATH, 'utf-8'),
     readRemoteKitCli(host),
-    identity ? fs.readFile(getClaudePromptPath(identity.workspaceId), 'utf-8').catch(() => null) : Promise.resolve(null),
+    identity ? agentSide().files.read(getClaudePromptPath(identity.workspaceId)).catch(() => null) : Promise.resolve(null),
   ]);
   const launch = buildRemoteShellLaunchCommand(env, tabEnv ? remoteKitPath(remoteTabEnvRelative(tabEnv.tabId)) : undefined);
   const trust = await remoteTrustTarget(name, identity, cwd, trustCwd);
@@ -417,7 +418,7 @@ export const createSession = async (
     // the file, so it stays. Only a session that is not there loses its file (S2 r1 F5). A name that already existed
     // (tmux: "duplicate session") started no pane of this call, so its file goes too (S2 r2).
     const duplicate = /duplicate session/.test(String((err as { stderr?: unknown }).stderr ?? (err as Error).message ?? ''));
-    if (envFile && (duplicate || !(await localSessionExists(name)))) await fs.rm(envFile, { force: true }).catch(() => {});
+    if (envFile && (duplicate || !(await localSessionExists(name)))) await agentSide().files.rm(envFile, { force: true }).catch(() => {});
     throw err;
   }
   await applyConfig();
@@ -580,11 +581,12 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
 export const resolveExistingDir = async (preferred?: string): Promise<string> => {
   const fallback = PRISTINE_ENV.HOME || '/';
   if (!preferred) return fallback;
-  let candidate = preferred;
+  // S5b1 r2 (3): a saved tab cwd is user text ('/a//b'); the agent side takes only a normalized path.
+  let candidate = path.resolve(preferred);
   while (true) {
     try {
-      const stat = await fs.stat(candidate);
-      if (stat.isDirectory()) return candidate;
+      const stat = await agentSide().files.stat(candidate);
+      if (stat.kind === 'dir') return candidate;
     } catch {
       // walk up
     }

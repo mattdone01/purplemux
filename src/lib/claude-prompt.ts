@@ -1,6 +1,5 @@
-import { randomBytes } from 'crypto';
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { agentWorkspaceDir } from '@/lib/layout-store';
 import { promptSectionFor } from '@/lib/standing-orders-store';
 import type { IWorkspace } from '@/types/terminal';
@@ -95,21 +94,15 @@ ${standingOrders ? `\n${standingOrders}` : ''}`;
  */
 export const writeClaudePromptFile = async (ws: Pick<IWorkspace, 'id'>): Promise<void> => {
   const filePath = getClaudePromptPath(ws.id);
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const files = agentSide().files;
+  await files.mkdir(path.dirname(filePath), { recursive: true });
   const body = buildClaudePromptBody(ws, await promptSectionFor(ws.id));
   try {
-    const existing = await fs.readFile(filePath, 'utf-8');
+    const existing = await files.read(filePath);
     if (existing === body) return;
   } catch {
     // missing — write below
   }
-  // A launch reads this file while another writer may be mid-write: tmp + rename, a name per writer (review r1, R6).
-  const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    await fs.writeFile(tmp, body, 'utf-8');
-    await fs.rename(tmp, filePath);
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
+  // A launch reads this file while another writer may be mid-write: an atomic write, a temporary per writer (review r1, R6).
+  await files.write(filePath, body, { atomic: true });
 };

@@ -1,5 +1,5 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { parse as parseToml } from 'smol-toml';
 import { CODEX_HOOK_SCRIPT_PATH } from '@/lib/hook-settings';
 import { enqueueSystemToast } from '@/lib/sync-server';
@@ -63,7 +63,7 @@ let cache: { mtimeMs: number; entries: IUserHookEntries } | null = null;
 const readUserHookEntries = async (): Promise<IUserHookEntries> => {
   let stat: { mtimeMs: number };
   try {
-    stat = await fs.stat(USER_CONFIG_PATH);
+    stat = await agentSide().files.stat(USER_CONFIG_PATH);
   } catch {
     cache = null;
     return { byEvent: new Map(), parseError: false };
@@ -71,7 +71,7 @@ const readUserHookEntries = async (): Promise<IUserHookEntries> => {
 
   if (cache && cache.mtimeMs === stat.mtimeMs) return cache.entries;
 
-  const raw = await fs.readFile(USER_CONFIG_PATH, 'utf-8');
+  const raw = await agentSide().files.read(USER_CONFIG_PATH);
   const byEvent = new Map<TCodexHookEvent, ICodexHookEntry[]>();
   let parseError = false;
 

@@ -1,5 +1,5 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { createLogger } from '@/lib/logger';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { HOOK_SPOOL_DIR, HOOK_SPOOL_BAD_DIRNAME, drainHookSpool, parseSpooledHook, spooledHookQuery, type IHookSpoolDrainResult } from '@/lib/hook-spool';
@@ -95,11 +95,10 @@ const pullHost = async (host: string, spoolDir: string): Promise<IRemoteSpoolPul
       result.dropped += 1;
       continue;
     }
-    await fs.mkdir(spoolDir, { recursive: true, mode: 0o700 });
+    await agentSide().files.mkdir(spoolDir, { recursive: true, mode: 0o700 });
     const local = path.join(spoolDir, `${match[1]}-r${match[2]}-${match[3] || '0'}.json`);
-    const tmp = path.join(spoolDir, `.${path.basename(local)}.tmp`);
-    await fs.writeFile(tmp, JSON.stringify({ v: 1, at: hook.at, pulledAt, session: hook.session, query: hook.query, body: hook.body, ...(hook.bodyDropped ? { bodyDropped: true, bodyLength: hook.bodyLength } : {}), ...(hook.why ? { why: hook.why } : {}) }), { mode: 0o600 });
-    await fs.rename(tmp, local);
+    // An atomic write: its temporary is a dot file, which the drain treats as a temporary until the rename.
+    await agentSide().files.write(local, JSON.stringify({ v: 1, at: hook.at, pulledAt, session: hook.session, query: hook.query, body: hook.body, ...(hook.bodyDropped ? { bodyDropped: true, bodyLength: hook.bodyLength } : {}), ...(hook.why ? { why: hook.why } : {}) }), { mode: 0o600, atomic: true });
     result.taken += 1;
   }
   if (done.length > 0) {

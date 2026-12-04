@@ -225,12 +225,13 @@ export const createChecked = async (
   file: string,
   accept: (realPath: string) => boolean | Promise<boolean>,
   root = '',
+  mode = 0o600,
 ): Promise<fsp.FileHandle> => {
   if (file.includes('\0')) throw new PathConfinementError('nul', root);
   if (!path.isAbsolute(file)) throw new PathConfinementError('outside-root', root);
   let handle: fsp.FileHandle;
   try {
-    handle = await fsp.open(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    handle = await fsp.open(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, mode);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', root);
     throw error;

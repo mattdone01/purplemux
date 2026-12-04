@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { listSessions, killSession } from '@/lib/tmux';
@@ -489,7 +490,7 @@ export const createWorkspace = async (
 
     if (plan.action === 'create') {
       try {
-        await fs.mkdir(directory, { recursive: true });
+        await agentSide().files.mkdir(directory, { recursive: true });
       } catch (err) {
         throw directoryError(`Could not create directory: ${err instanceof Error ? err.message : 'unknown error'}`);
       }

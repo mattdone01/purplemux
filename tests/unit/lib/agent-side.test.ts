@@ -2,7 +2,7 @@ import { promisify } from 'util';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import { agentSide, LOCAL_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import type { IAgentExecRequest, IAgentSide } from '@/lib/agent-side/types';
-import { DEFAULT_MAX_BUFFER, execFile } from '@/lib/child-process';
+import { DEFAULT_MAX_BUFFER, execFile, type IExecFileOptions } from '@/lib/child-process';
 
 const MB = 1024 * 1024;
 
@@ -119,6 +119,12 @@ describe('agentSide() and the child-process facade', () => {
 
   it("the facade returns void: a caller cannot reach a child's stdin or kill it (S5a r1 F4)", () => {
     expectTypeOf<ReturnType<typeof execFile>>().toBeVoid();
+  });
+
+  // S5a r2 N2, pinned as a type equality rather than a ts-expect-error line (no suppression comment in committed code):
+  // a wider encoding such as 'latin1' would change this type and fail tsc here.
+  it("the facade's text mode takes 'utf8' or 'utf-8' only (S5a r2 N2)", () => {
+    expectTypeOf<NonNullable<IExecFileOptions['encoding']>>().toEqualTypeOf<'utf8' | 'utf-8' | 'buffer'>();
   });
 
   it('a facade call that names no maxBuffer keeps the 1 MiB bound (S5a r1 F1)', async () => {

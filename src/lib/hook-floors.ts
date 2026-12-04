@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 
@@ -45,7 +45,7 @@ export class HookFloorStore {
   async load(): Promise<void> {
     let text: string;
     try {
-      text = await fs.readFile(this.file, 'utf-8');
+      text = await agentSide().files.read(this.file);
     } catch (err) {
       if (!isMissing(err)) log.warn({ err: String(err) }, 'hook floors unreadable: every tab starts without a floor');
       return;
@@ -118,14 +118,10 @@ export class HookFloorStore {
   }
 
   private async write(snapshot: string): Promise<void> {
-    await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(this.dir, `${HOOK_FLOORS_FILENAME}.${process.pid}.tmp`);
-    try {
-      await fs.writeFile(tmp, `${snapshot}\n`, { mode: 0o600 });
-      await fs.rename(tmp, this.file);
-    } catch (err) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw err;
-    }
+    const files = agentSide().files;
+    await files.mkdir(this.dir, { recursive: true, mode: 0o700 });
+    // The temporary is `..floors.json.<pid>.<hex>.tmp` (a dot added to `.floors.json`): a dot file, which the drain treats
+    // as a temporary.
+    await files.write(this.file, `${snapshot}\n`, { mode: 0o600, atomic: true });
   }
 }
