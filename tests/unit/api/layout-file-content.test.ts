@@ -154,6 +154,17 @@ describe('GET /api/layout/file-content', () => {
     expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ truncated: false, unavailable: { new: null } });
   });
 
+  it('a worktree file over the limit costs one tail: the first states its size, and nothing more is read', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES + 1, 0x61));
+    const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+    try {
+      expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ truncated: true });
+      expect(tail).toHaveBeenCalledTimes(1);
+    } finally {
+      tail.mockRestore();
+    }
+  });
+
   it.each([
     ['another size', (r: IAgentTail) => ({ ...r, size: r.size + 1 })],
     ['another mtime', (r: IAgentTail) => ({ ...r, mtimeMs: r.mtimeMs + 1000 })],
