@@ -50,5 +50,6 @@
   "toolUsageCount": "使用了 {count} 個工具",
   "diffShow": "顯示差異",
   "diffHide": "隱藏差異",
-  "closeAria": "關閉"
+  "closeAria": "關閉",
+  "imageNotLoaded": "圖片未能載入"
 }

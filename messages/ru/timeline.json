@@ -50,5 +50,6 @@
   "toolUsageCount": "{count} вызовов инструментов",
   "diffShow": "Показать diff",
   "diffHide": "Скрыть diff",
-  "closeAria": "Закрыть"
+  "closeAria": "Закрыть",
+  "imageNotLoaded": "Изображение не загрузилось"
 }

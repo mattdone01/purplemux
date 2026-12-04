@@ -1,8 +1,10 @@
 import path from 'path';
 import { randomBytes } from 'crypto';
 import { agentSide } from '@/lib/agent-side';
-import { confine, isSafeSegment, openConfined } from '@/lib/confine';
+import { confine, isSafeSegment } from '@/lib/confine';
 import { agentHome } from '@/lib/homes';
+import { uploadSource } from '@/lib/path-validation';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 
 const BASE_DIR = path.join(agentHome(), '.purplemux');
 const UPLOADS_DIR = path.join(BASE_DIR, 'uploads');
@@ -85,8 +87,8 @@ const resolveUploadImagePath = (segments: string[]): string | null => {
   return getImageMimeForPath(resolved) ? resolved : null;
 };
 
-/** Opens the upload a GET names without following a symlink out of the uploads root (or in its last component). */
-const openUploadImage = (segments: string[]) => openConfined(UPLOADS_DIR, ...segments);
+/** The source of the upload `resolveUploadImagePath` gave: bounded tails through the agent side, confined to the uploads root. */
+const uploadImageSource = (filePath: string): ITranscriptSource => uploadSource(UPLOADS_DIR, filePath);
 
 const buildFilename = (originalName: string | undefined, mime: string): string => {
   const ext = MIME_EXTENSIONS[mime];
@@ -243,7 +245,7 @@ export {
   isValidMime,
   getImageMimeForPath,
   resolveUploadImagePath,
-  openUploadImage,
+  uploadImageSource,
   uploadPathToImageUrl,
   MAX_BYTES,
   GENERIC_MAX_BYTES,

@@ -7,6 +7,7 @@ import { isEpicSlug } from '@/lib/notes-store';
 import { WorkerEventError, parseWorkerEvent } from '@/lib/worker-event-schema';
 import {
   DEFAULT_VALIDATORS,
+  evidenceRoots,
   validateWorkerEvent,
   type IEvidenceReader,
   type IEventValidator,
@@ -219,9 +220,9 @@ export class WorkerEventsService {
       throw new WorkerEventError('event-stale',
         `attempt ${event.payload.attempt} is not the current attempt ${scope.attempt} of this tab's scope; an old attempt's result is not delivered`);
     }
-    const roots = await this.roots(workspaceId);
+    const roots = await evidenceRoots(this.deps.reader, [...(await this.deps.workspaceDirectories(workspaceId)), ...this.deps.extraRoots()]);
     const { passed, failures } = await validateWorkerEvent(event, {
-      reader: this.deps.reader, roots, patchIdCommand: this.deps.patchIdCommand,
+      reader: this.deps.reader, ...roots, patchIdCommand: this.deps.patchIdCommand,
     }, this.deps.validators ?? DEFAULT_VALIDATORS);
     const unavailable = failures.filter((f) => f.unavailable);
     if (unavailable.length) {
@@ -262,12 +263,6 @@ export class WorkerEventsService {
     }
   }
 
-  private async roots(workspaceId: string): Promise<string[]> {
-    const given = [...(await this.deps.workspaceDirectories(workspaceId)), ...this.deps.extraRoots()];
-    const real = await Promise.all(given.map((dir) => this.deps.reader.realpath(dir)));
-    return [...new Set(real.filter((dir): dir is string => dir !== null))];
-  }
-
   private noteInput(caller: ICaller, scope: IEventScope, event: TWorkerEvent, toEpic: string, checks: string[]): IEventNoteInput {
     const from = `${caller.workspaceId}/${caller.tabId}`;
     const scopeRecord = { epic: scope.epic, story: scope.story, dependsOn: scope.dependsOn, attempt: scope.attempt };
@@ -303,7 +298,7 @@ export class WorkerEventsService {
 
 const g = globalThis as unknown as { __ptWorkerEventsService?: WorkerEventsService };
 
-const evidenceRoots = (): string[] =>
+const extraEvidenceRoots = (): string[] =>
   (process.env.PMUX_EVENT_EVIDENCE_ROOTS ?? '').split(':').map((dir) => dir.trim()).filter((dir) => dir.startsWith('/'));
 
 export const getWorkerEventsService = async (): Promise<WorkerEventsService> => {
@@ -336,7 +331,7 @@ export const getWorkerEventsService = async (): Promise<WorkerEventsService> => 
       return (await leaseHttp.viewOf(lease)).holderState === 'live' ? { workspaceId: lease.holder.workspaceId, tabId: lease.holder.tabId } : null;
     },
     workspaceDirectories: async (workspaceId) => (await workspaceStore.getWorkspaceById(workspaceId))?.directories ?? [],
-    extraRoots: evidenceRoots,
+    extraRoots: extraEvidenceRoots,
     reader: validators.fsEvidenceReader,
     patchIdCommand: validators.patchIdCommandFrom(process.env[validators.PATCH_ID_ENV]),
     tabHost: async (workspaceId, tabId) => {
