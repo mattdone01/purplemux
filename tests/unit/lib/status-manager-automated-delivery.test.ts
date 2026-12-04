@@ -183,12 +183,11 @@ describe('status manager automated prompt call paths', () => {
       await vi.waitFor(() => expect(codexRateLimits.cacheFromJsonl).toHaveBeenCalledWith(thirdPath));
       expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
 
-      // A transcript outside ~/.codex/sessions, by path or through a link from inside it, never becomes the tab's.
+      // A transcript outside ~/.codex/sessions never becomes the tab's. The dispatcher judges the real path, so a link
+      // out of it is refused before this (codex-hook-transcript.test.ts).
       const elsewhere = path.join(outside, 'elsewhere.jsonl');
       await fs.writeFile(elsewhere, '');
-      await fs.symlink(outside, path.join(dir, 'link'));
       manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: elsewhere });
-      manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: path.join(dir, 'link', 'elsewhere.jsonl') });
       expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
       expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(elsewhere);
     } finally {
