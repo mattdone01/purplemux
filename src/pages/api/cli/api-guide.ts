@@ -2650,6 +2650,11 @@ GET /api/cli/mission-control?workspaceId=WS
   (R2b, design §8) is an answer not closed whose workspace is gone: amber, counted in orphanedTotal and in no other
   total. steps are the receipt watchdog's rows for the answer and its workspace: { "key", "step", "at", "outcome",
   "targetTabId", "reason" }.
+  Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
+  receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older
+  server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by
+  close-deleted or a workspace delete, not by its agent: the faces label it "Answered · closed with a record" or
+  "Answered · workspace deleted". Its state stays "cancelled", in the snapshot, the events and the history filter.
   A stamp not yet set is null. receivedBy and acknowledgedBy name the tab of the acknowledging ack
   only: an ack from before receipts names no tab (null); the admin token reads { "tabId": null,
   "identity": "admin" }. Any close that is not a resolve is "closed", never red. Red is "late"
@@ -2800,8 +2805,9 @@ Owner (human session) routes, for the web page and the phone; mutations need the
                                                 decision, whyNow, option labels, descriptions and consequences,
                                                 answer text and thread text. 200 { "schemaVersion": 1, "rows":
                                                 [{ "id", "title", "state", "workspaceId", "workspaceName", "askedAt",
-                                                "answeredAt", "updatedAt", "answerSummary", "replyCount",
-                                                "attachmentCount", "unreadReplies" }], "nextCursor" | null, "total" }
+                                                "answeredAt", "closedAs" (R8, as on the item), "updatedAt",
+                                                "answerSummary", "replyCount", "attachmentCount",
+                                                "unreadReplies" }], "nextCursor" | null, "total" }
   GET  /api/mission-control/items/<id>          the item detail above, without host paths
   POST /api/mission-control/items/<id>/comments { "submissionId", "text", "attachmentIds"? }: the owner's reply
   POST /api/mission-control/items/<id>/comments/<commentId>/resend

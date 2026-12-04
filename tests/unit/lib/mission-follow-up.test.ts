@@ -254,6 +254,7 @@ describe('the follow-up-* fixtures are served items (the phone reads them)', () 
     expect(keysOf(newFixture.followsUp)).toEqual(keysOf(later?.followsUp));
     expect(keysOf((newFixture.followsUp as { answer: unknown }).answer)).toEqual(keysOf(later?.followsUp?.answer));
     expect(keysOf(earlierFixture.followedBy)).toEqual(keysOf(earlier?.followedBy));
+    expect([earlier?.closedAs, later?.closedAs]).toEqual([earlierFixture.closedAs, newFixture.closedAs]);
   });
 });
 

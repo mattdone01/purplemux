@@ -219,6 +219,12 @@ export interface IMissionAttentionItem extends Omit<IMissionQuestion, 'evidence'
   evidence: IMissionEvidence;
   answerId: string | null;
   resolution: string | null;
+  /**
+   * How the item closed (R8): the closed mark of its current answer, else its own close. `record` or
+   * `workspace-deleted` on a `cancelled` item means the owner answered and a close ended the item, not the agent.
+   * Null while the item is open or when it has no answer. Absent from an older server.
+   */
+  closedAs?: TMissionClosedAs | null;
   humanReview: TMissionHumanReview | null;
   candidateReason: TMissionCandidateReason | null;
   class: TAttentionClass | null;
@@ -362,6 +368,12 @@ export interface IMissionHistoryRow {
   workspaceName: string | null;
   askedAt: number;
   answeredAt: number | null;
+  /**
+   * How the item closed (R8): the closed mark of its current answer, else its own close. `record` or
+   * `workspace-deleted` on a `cancelled` item means the owner answered and a close ended the item, not the agent.
+   * Null while the item is open or when it has no answer. Absent from an older server.
+   */
+  closedAs?: TMissionClosedAs | null;
   updatedAt: number;
   answerSummary: string | null;
   replyCount: number;

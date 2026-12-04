@@ -116,6 +116,19 @@ describe('purplemux mission thread', () => {
     expect(stdout).toContain('Thread: no replies');
   });
 
+  it('names how an answered item that a close cancelled closed, never [cancelled] alone (R8)', async () => {
+    const closed = (closedAs: string | null | undefined) => ({ ...detail, item: { ...detail.item, state: 'cancelled', closedAs } });
+    const head = async (closedAs: string | null | undefined): Promise<string> => {
+      const { port } = await stub(() => ({ status: 200, body: closed(closedAs) }));
+      return (await mission(port, ['thread', 'item-a'])).stdout.split('\n')[0];
+    };
+    expect(await head('record')).toBe('Mission Control item nd-0123456789abcdef [answered · closed with a record] in Payments');
+    expect(await head('workspace-deleted')).toBe('Mission Control item nd-0123456789abcdef [answered · workspace deleted] in Payments');
+    expect(await head('cancelled')).toBe('Mission Control item nd-0123456789abcdef [cancelled] in Payments');
+    expect(await head(undefined)).toBe('Mission Control item nd-0123456789abcdef [cancelled] in Payments');
+    expect(await head('toString')).toBe('Mission Control item nd-0123456789abcdef [cancelled] in Payments');
+  });
+
   it('exits 2 with no id', async () => {
     const { port } = await stub(() => ({ status: 200, body: {} }));
     await expect(mission(port, ['thread'])).rejects.toMatchObject({ code: 2 });

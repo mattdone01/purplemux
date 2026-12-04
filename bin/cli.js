@@ -1325,12 +1325,18 @@ const missionTime = (ms) => (typeof ms === 'number' ? new Date(ms).toISOString()
 const missionFileLines = (attachments, indent) => (Array.isArray(attachments) ? attachments : [])
   .map((file) => `${indent}attachment: ${file.filename} (${file.mime}, ${file.size} bytes) ${file.path || file.url}`);
 
+// R8: an answered item that close-deleted or a workspace delete ended is `cancelled` on the wire; the owner did answer,
+// so the state words say how it closed. Any other closedAs token, or none (an older server), keeps the state.
+const MISSION_CLOSED_ANSWER_WORDS = { record: 'answered · closed with a record', 'workspace-deleted': 'answered · workspace deleted' };
+const missionItemStateWords = (item) => (item.state === 'cancelled' && typeof item.closedAs === 'string'
+  && Object.hasOwn(MISSION_CLOSED_ANSWER_WORDS, item.closedAs) ? MISSION_CLOSED_ANSWER_WORDS[item.closedAs] : item.state);
+
 /** The thread as text an agent reads: question, answer, every comment oldest first, each file with its host path. */
 const missionThreadText = (detail, wsId) => {
   const { item } = detail;
   const labels = new Map((item.options || []).map((option) => [option.id, option.label]));
   const lines = [
-    `Mission Control item ${item.id} [${item.state}] in ${detail.workspaceName || item.workspaceId}`,
+    `Mission Control item ${item.id} [${missionItemStateWords(item)}] in ${detail.workspaceName || item.workspaceId}`,
     `Asked: ${missionTime(item.createdAt)}`,
     `Question: ${item.title}`,
   ];

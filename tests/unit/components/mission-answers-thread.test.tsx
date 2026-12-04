@@ -102,6 +102,16 @@ describe('answers model', () => {
   it('labels every state and delivery through a map with a neutral fallback', () => {
     expect(itemStateLabel('cancelled')).toBe('Cancelled');
     expect(itemStateLabel('toString')).toBe('State not in the label map');
+  });
+
+  it('labels an answered item that a close cancelled by how it closed, never as cancelled (R8)', () => {
+    expect(itemStateLabel('cancelled', 'record')).toBe('Answered · closed with a record');
+    expect(itemStateLabel('cancelled', 'workspace-deleted')).toBe('Answered · workspace deleted');
+    expect(itemStateLabel('cancelled', 'cancelled')).toBe('Cancelled');
+    expect(itemStateLabel('cancelled', null)).toBe('Cancelled');
+    expect(itemStateLabel('cancelled', undefined)).toBe('Cancelled');
+    expect(itemStateLabel('cancelled', 'toString')).toBe('Cancelled');
+    expect(itemStateLabel('resolved', 'record')).toBe('Resolved');
     expect(commentDeliveryText(null)).toBeNull();
     expect(commentDeliveryText({ state: 'queued', route: 'orchestrator', tabId: 't', reason: null, deliveredAt: null }))
       .toBe('Waiting for the agent tab (the workspace orchestrator)');
@@ -188,6 +198,9 @@ describe('the item page states', () => {
     });
     expect(html).toContain('data-item-state="answered"');
     expect(html).toContain('>Answered<');
+    const closed = view({ kind: 'data', refreshError: null, data: detail({ item: item({ state: 'cancelled', closedAs: 'workspace-deleted' }) }) });
+    expect(closed).toContain('data-item-state="cancelled"');
+    expect(closed).toContain('>Answered · workspace deleted<');
     expect(html).toContain('Payments');
     expect(html).toContain('<strong>bank</strong>');
     expect(html).toContain('Yes, send it — cc the bank');
@@ -426,6 +439,16 @@ describe('History', () => {
     expect(failedOlder).not.toContain('data-history-older');
   });
 
+  it('labels an answered row that a close cancelled by how it closed (R8)', () => {
+    const html = historyView({ kind: 'data', rows: [row({ state: 'cancelled', closedAs: 'record' }),
+      row({ id: 'item-b', state: 'cancelled', closedAs: 'workspace-deleted' }), row({ id: 'item-c', state: 'cancelled', answeredAt: null, closedAs: null })],
+    total: 3, nextCursor: null, olderLoading: false, olderError: null });
+    expect(html).toContain('>Answered · closed with a record<');
+    expect(html).toContain('>Answered · workspace deleted<');
+    // The state chips only: the filter list also offers a "Cancelled" option.
+    expect(html.match(/py-0\.5">[^<]*</g)?.filter((chip) => chip.includes('Cancelled'))).toHaveLength(1);
+  });
+
   it('merges older pages after the first, and reads a refused first page as refused', () => {
     const first = { data: { schemaVersion: 1 as const, rows: [row()], total: 2, nextCursor: 'c1' }, error: undefined };
     expect(historyStateOf(first, null)).toMatchObject({ kind: 'data', rows: [row()], nextCursor: 'c1' });
@@ -448,6 +471,12 @@ describe('Recent, thread links and the nav badge', () => {
     expect(html).toContain('data-unread="2"');
     expect(html).toContain('History (57)');
     expect(html).toContain('href="/mission-control?view=history"');
+  });
+
+  it('labels a Recent item that a close cancelled after the owner answered (R8)', () => {
+    const html = render(<RecentSection snapshot={snapshotOf([item({ state: 'cancelled', closedAs: 'record' })])} />);
+    expect(html).toContain('>Answered · closed with a record<');
+    expect(html).not.toContain('>Cancelled<');
   });
 
   it('shows the empty Recent state, and History with no count from an older server', () => {

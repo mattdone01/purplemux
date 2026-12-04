@@ -96,7 +96,8 @@ import {
   type IAutoAnswerRule,
 } from '@/lib/mission-control-auto-answer';
 import {
-  isPinLive, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState, receiverOf, type IMissionReceiverView,
+  isPinLive, itemClosedAs, pinEndedAt, pinUntilRefusal, RECEIPT_LATE_MS, RECEIPT_PLACEHOLDER, receiptState, receiverOf,
+  type IMissionReceiverView,
 } from '@/lib/mission-receipts';
 import {
   FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, ROLE_GRANT_EVENT_PREFIX, ROLE_GRANT_ITEM_PREFIX,
@@ -777,6 +778,7 @@ const itemFromRow = (
   suggestions: IMissionAnswerSuggestion[] = [],
   proposal: IMissionSoProposalView | null = null,
   links: IMissionItemLinks = NO_LINKS,
+  closedMark: TMissionClosedAs | null = null,
 ): IMissionAttentionItem => {
   const { evidence: evidenceLinks, ...question } = JSON.parse(row.question_json) as TMissionStoredQuestion;
   return {
@@ -792,6 +794,7 @@ const itemFromRow = (
     evidence: JSON.parse(row.evidence_json) as IMissionEvidence,
     answerId: row.answer_id,
     resolution: row.resolution,
+    closedAs: itemClosedAs(row.state, row.answer_id, closedMark),
     humanReview: parseJson<TMissionHumanReview>(row.human_review_json),
     candidateReason: row.candidate_reason,
     ...(suggestions.length ? { suggestedAnswers: suggestions } : {}),
@@ -1673,7 +1676,12 @@ export class MissionControlStore {
 
   private item = (row: IItemRow): IMissionAttentionItem =>
     itemFromRow(row, this.autoAnswerOf(row.id), this.changesOf(row.id), this.suggestionsOf(row.id), soProposalView(this.proposalRow(row.id)),
-      this.linksOf(row.id));
+      this.linksOf(row.id), this.closedMarkOf(row.answer_id));
+
+  /** The closed mark of one answer (R8); null with no answer or no mark. */
+  private closedMarkOf = (answerId: string | null): TMissionClosedAs | null => (answerId === null ? null
+    : (this.database.prepare(`SELECT closed_as FROM mission_answer_marks WHERE answer_id = ? AND kind = 'closed'`).pluck().get(answerId) as
+      TMissionClosedAs | null | undefined) ?? null);
 
   private insertEvent = (
     event: TMissionProducerEvent,
@@ -1722,8 +1730,11 @@ export class MissionControlStore {
       const itemRows = this.database.prepare(`SELECT * FROM attention_items${where} ORDER BY updated_at DESC`).all(...args) as IItemRow[];
       const answerRows = this.database.prepare(`SELECT * FROM answers${where} ORDER BY created_at DESC`).all(...args) as IAnswerRow[];
       const linksByItem = this.snapshotLinks(itemRows, answerRows, workspaceId);
+      const closedMarks = new Map(this.database.prepare(`SELECT answer_id, closed_as FROM mission_answer_marks WHERE kind = 'closed'${workspaceId ? ' AND workspace_id = ?' : ''}`)
+        .all(...args).map((row) => { const mark = row as { answer_id: string; closed_as: TMissionClosedAs | null }; return [mark.answer_id, mark.closed_as]; }));
       const items = itemRows.map((row) => itemFromRow(row, autoAnswerByItem.get(row.id) ?? null, changesByItem.get(row.id) ?? null,
-        suggestionsByItem.get(row.id) ?? [], proposalByItem.get(row.id) ?? null, linksByItem.get(row.id) ?? NO_LINKS));
+        suggestionsByItem.get(row.id) ?? [], proposalByItem.get(row.id) ?? null, linksByItem.get(row.id) ?? NO_LINKS,
+        row.answer_id === null ? null : closedMarks.get(row.answer_id) ?? null));
       const answersByClass = this.answersByClass(generatedAt, workspaceId);
       const autoAnswered = this.autoAnswered(generatedAt, workspaceId);
       const receipts = this.receiptsOf(answerRows, generatedAt, workspaceId ? { workspaceId } : {}, options.receivers ?? null);

@@ -22,7 +22,22 @@ const ITEM_STATE_LABELS: Readonly<Record<string, string>> = {
   cancelled: 'Cancelled',
 };
 
-export const itemStateLabel = (state: string): string => own(ITEM_STATE_LABELS, state) ?? 'State not in the label map';
+/**
+ * An answered item that close-deleted or a workspace delete ended reads `cancelled` on the wire; the owner did answer,
+ * so its words say how it closed (R8). Only these two closes change the words; any other token keeps the state label.
+ */
+const CLOSED_ANSWER_LABELS: Readonly<Record<string, string>> = {
+  record: 'Answered · closed with a record',
+  'workspace-deleted': 'Answered · workspace deleted',
+};
+
+/** The words of a cancelled item that the owner answered and a close ended; null for every other item. */
+export const closedAnswerLabel = (state: string, closedAs: string | null | undefined): string | null =>
+  (state === 'cancelled' && closedAs ? own(CLOSED_ANSWER_LABELS, closedAs) : null);
+
+/** An item's state words; `closedAs` (served since R8) names how a cancelled item that the owner answered closed. */
+export const itemStateLabel = (state: string, closedAs?: string | null): string =>
+  closedAnswerLabel(state, closedAs) ?? own(ITEM_STATE_LABELS, state) ?? 'State not in the label map';
 
 export const HISTORY_FILTERS: ReadonlyArray<{ value: TMissionHistoryState; label: string }> = [
   { value: 'closed', label: 'All closed' },

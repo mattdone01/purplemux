@@ -26,6 +26,7 @@ import {
   questionView,
   selectOption,
 } from '@/components/features/mission-control/question-card-model';
+import { closedAnswerLabel } from '@/components/features/mission-control/answers-model';
 import type { IQuestionOptionView, IQuestionView } from '@/components/features/mission-control/question-card-model';
 import type { IMissionDraft, IMissionDraftPatch } from '@/components/features/mission-control/mission-control-utils';
 import type {
@@ -174,10 +175,10 @@ export const FollowsUpNote = ({ item }: { item: Pick<IMissionAttentionItem, 'fol
 };
 
 /** "Followed up by: <new title>" with a link, and the state the earlier card is in (ADR-0037 amendment D2). */
-export const FollowedByNote = ({ item }: { item: Pick<IMissionAttentionItem, 'followedBy' | 'state'> }) => {
+export const FollowedByNote = ({ item }: { item: Pick<IMissionAttentionItem, 'followedBy' | 'state' | 'closedAs'> }) => {
   const view = followedByView(item);
   if (!view) return null;
-  const own = itemStateLabel(item.state);
+  const own = itemStateLabel(item.state, item.closedAs);
   const next = itemStateLabel(view.state);
   return (
     <p className="break-words text-sm" data-followed-by>
@@ -589,7 +590,12 @@ const ITEM_STATE_LABELS: Readonly<Record<TMissionItemState, string>> = {
   cancelled: 'Cancelled',
 };
 
-const itemStateLabel = (state: string): { label: string; served: string | null } =>
+const itemStateLabel = (state: string, closedAs?: string | null): { label: string; served: string | null } => {
+  const closed = closedAnswerLabel(state, closedAs);
+  return closed ? { label: closed, served: null } : stateLabelOf(state);
+};
+
+const stateLabelOf = (state: string): { label: string; served: string | null } =>
   Object.hasOwn(ITEM_STATE_LABELS, state)
     ? { label: ITEM_STATE_LABELS[state as TMissionItemState], served: null }
     : { label: 'Unknown state', served: state };
