@@ -1185,9 +1185,10 @@ export class StatusManager {
   private logHookSpoolDrain(result: IHookSpoolDrainResult, stale: number, durationMs: number): void {
     const { applied, timedOut, bad, dropped, metadataOnly } = result;
     const deferred = result.deferred ?? 0;
-    if (applied + bad + dropped + metadataOnly + deferred === 0) return;
-    const fields = { applied, stale, timedOut, deferred, bad, dropped, metadataOnly, durationMs };
-    const line = `hook spool drain: ${applied} applied (${stale} stale), ${timedOut} timed out, ${deferred} deferred, ${bad} bad, in ${durationMs} ms`;
+    const refused = result.refused ?? 0;
+    if (applied + bad + dropped + metadataOnly + deferred + refused === 0) return;
+    const fields = { applied, stale, timedOut, deferred, bad, dropped, metadataOnly, refused, durationMs };
+    const line = `hook spool drain: ${applied} applied (${stale} stale), ${timedOut} timed out, ${deferred} deferred, ${bad} bad, ${refused} refused, in ${durationMs} ms`;
     if (timedOut > 0 || bad > 0) hookLog.warn(fields, line);
     else hookLog.info(fields, line);
   }
@@ -3869,6 +3870,14 @@ export class StatusManager {
   }
 
   /** The agent session a tab's pane is bound to, or null when none is bound (or no tab owns the pane). */
+  /** The tmux session of the tab bound to an agent session, or null when no tab is bound to it. */
+  tmuxSessionForAgentSession(agentSessionId: string): string | null {
+    for (const entry of this.tabs.values()) {
+      if (entry.agentSessionId === agentSessionId) return entry.tmuxSession;
+    }
+    return null;
+  }
+
   agentSessionIdForTmuxSession(tmuxSession: string): string | null {
     const tabId = this.findTabIdBySession(tmuxSession);
     return tabId ? this.tabs.get(tabId)?.agentSessionId ?? null : null;

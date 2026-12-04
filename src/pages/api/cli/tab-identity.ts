@@ -4,6 +4,7 @@ import { findTabBySessionName } from '@/lib/layout-store';
 import { createLogger } from '@/lib/logger';
 import { mintHookTabToken } from '@/lib/tab-token';
 import { isCurrentWorkspaceToken, resolveCliScope } from '@/lib/workspace-token';
+import { serviceUserMode } from '@/lib/service-user-mode';
 
 const log = createLogger('tab-identity');
 
@@ -19,6 +20,10 @@ const SESSION = /^[A-Za-z0-9_.:-]{1,200}$/;
  */
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!requireMethod(req, res, 'POST')) return;
+  // In service-user mode no pane holds a workspace token: a tab without a launch token gets one at its next launch.
+  if (serviceUserMode()) {
+    return res.status(409).json({ error: 'hook-time tab identity is off in service-user mode; the tab gets its token at its next launch', code: 'tab-identity-unsupported' });
+  }
   const scope = resolveCliScope(req, { response: res });
   // The workspace token only: the admin token is not tied to a workspace (a wrong session
   // would hand the agent another workspace's tab), and a tab token already names its tab.

@@ -19,10 +19,12 @@ export interface INoteAdmission {
    * Event admission is a verified worker tab whose typed event the server validated in its declared
    * scope (ADR-0043); it routes like `coordinator`.
    */
-  mode: 'local' | 'coordinator' | 'human' | 'owner' | 'event';
+  mode: 'local' | 'coordinator' | 'human' | 'owner' | 'event' | 'service';
   sender: { workspaceId: string | null; tabId: string | null };
   /** The owner grant that admitted an `owner` note. */
   grantId?: string;
+  /** The service token that admitted a `service` note (a `--to-role` send from a timer); it routes like `coordinator`. */
+  service?: string;
   humanActor?: string;
   targetWorkspaceId?: string;
   authorizedAt: number;
@@ -39,6 +41,8 @@ export interface INoteParty {
   epic: string | null;
   /** Authenticated browser-session subject; never a CLI tab identity. */
   humanActor?: string;
+  /** The service token's name, for a note a service token sent; shown as `svc:<name>`. */
+  service?: string;
 }
 
 export interface INoteTarget {

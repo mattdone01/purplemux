@@ -224,7 +224,7 @@ describe('who opens a role grant', () => {
   });
 
   it.each([
-    [{ key: 'mission.owner-gate.mode', value: 'block' }, 'key must be one of mission.opener.owner-chat, got "mission.owner-gate.mode"'],
+    [{ key: 'mission.owner-gate.mode', value: 'block' }, 'key must be one of mission.opener.owner-chat, deploy.deployer, got "mission.owner-gate.mode"'],
     [{ key: OWNER_CHAT_KEY, value: 'Owner Chat' }, 'mission.opener.owner-chat must be <workspaceId>/<tabId> (ws-.../tab-...), got "Owner Chat"'],
     [{ key: OWNER_CHAT_KEY, value: ' ws-oc/tab-oc' }, 'mission.opener.owner-chat must be <workspaceId>/<tabId> with no space around it, got " ws-oc/tab-oc"'],
     [{ key: OWNER_CHAT_KEY, value: undefined }, 'value must be <workspaceId>/<tabId> (ws-.../tab-...) or null to unset, got nothing'],
@@ -282,6 +282,23 @@ describe('the owner\'s Yes', () => {
     expect(db.prepare('SELECT id, type FROM events WHERE entity_id = ? ORDER BY seq').all(itemId).map((e) => (e as { id: string }).id))
       .toContain(`${ROLE_GRANT_EVENT_PREFIX}resolve:${itemId}`);
     db.close();
+  });
+
+  it('a deployer grant: the owner\'s Yes writes deploy.deployer as the server, and the deployer role resolves to the tab', async () => {
+    startRun('ws-desk');
+    liveTabs.add('ws-oc/tab-oc');
+    const h = new Harness();
+    h.roles = { ...h.roles, deployerValue: async () => valueOf(await readFleetConfig(), 'deploy.deployer')?.value ?? null };
+    const opened = await openRoleGrant(h.deps(), DESK, { key: 'deploy.deployer', value: 'ws-oc/tab-oc' });
+    expect(opened.current).toBe('deployer: nobody (deployer-unset: the fleet key deploy.deployer is not set) — source fleet-config:deploy.deployer');
+    expect(store.attentionItem(opened.itemId)!.context).toContain('What the deployer role allows: it with its own launch-bound tab token');
+    const answered = answer(opened.itemId, ['yes']);
+    h.now = T0 + 60_000;
+    expect(await settleRoleGrant(h.deps(), opened.itemId)).toBe('granted');
+    expect(valueOf(await readFleetConfig(), 'deploy.deployer')).toMatchObject({ value: 'ws-oc/tab-oc', setBy: { role: 'owner-answer', answerId: answered.answer.id } });
+    expect(await fleetValue()).toBeNull();
+    expect(await resolveRole(h.roles, 'deployer')).toMatchObject({ status: 'held', holder: { workspaceId: 'ws-oc', tabId: 'tab-oc', live: true } });
+    expect(store.attentionItem(opened.itemId)!.resolution).toContain('deploy.deployer set to ws-oc/tab-oc by your answer');
   });
 
   it('a replay writes once: the route step, the pass and a second pass leave one version and one audit row', async () => {
@@ -424,7 +441,7 @@ describe('every refusal resolves "refused: <reason>" and writes nothing', () => 
         .run(createHash('sha256').update(edited).digest('hex'), itemId);
       db.close();
     });
-    expect(item.resolution).toBe('refused: key must be one of mission.opener.owner-chat, got "mission.owner-gate.mode"; nothing was written');
+    expect(item.resolution).toBe('refused: key must be one of mission.opener.owner-chat, deploy.deployer, got "mission.owner-gate.mode"; nothing was written');
     expect(record.reasonCode).toBe('value-invalid');
   });
 
@@ -625,7 +642,7 @@ describe('F2: after the answer the server owns the closure', () => {
 
 describe('F4: writeByOwnerAnswer keeps its own allow-list', () => {
   it.each([
-    [{ key: 'mission.owner-gate.mode', value: 'block' }, 'key must be one of mission.opener.owner-chat, got "mission.owner-gate.mode"'],
+    [{ key: 'mission.owner-gate.mode', value: 'block' }, 'key must be one of mission.opener.owner-chat, deploy.deployer, got "mission.owner-gate.mode"'],
     [{ key: OWNER_CHAT_KEY, value: 'Owner Chat' }, 'mission.opener.owner-chat must be <workspaceId>/<tabId> (ws-.../tab-...), got "Owner Chat"'],
   ])('refuses %j and writes nothing', async (input, message) => {
     await expect(writeByOwnerAnswer({ ...input, expected: null, answerId: 'ans-x', itemId: 'item-x' }))

@@ -6,10 +6,11 @@ import type {
   IMissionItemOpener, IMissionOpenRunBinding, IMissionRoleGrantOutcome, IMissionRoleGrantRecord, MissionControlStore, TMissionRoleGrantInput,
 } from '@/lib/mission-control-store';
 import { ROLE_GRANT_EVENT_PREFIX } from '@/lib/mission-control-validation';
+import { OWNER_CHAT_KEY } from '@/lib/mission-owner-gate';
 import {
   DECLINED_RESOLUTION, EDITED_REASON, EXPIRED_RESOLUTION, ITEM_CLOSED_REASON, NO, NO_YES_RESOLUTION, ROLE_GRANT_TTL_MS, YES,
   buildRoleGrantQuestion, contextCarriesPayload, grantedResolution, isHumanSessionActor, notOwnerSessionReason, refusedResolution,
-  roleChangedReason, roleGrantItemId, roleGrantRefusal, type IRoleGrantPayload, type TRoleGrantRefusalCode, type TRoleGrantState,
+  roleChangedReason, roleGrantItemId, roleGrantRefusal, roleOfKey, type IRoleGrantPayload, type TGrantableKey, type TRoleGrantRefusalCode, type TRoleGrantState,
 } from '@/lib/role-grant';
 import {
   describeHolder, holderAddressWords, liveWords, resolveRole, roleShowLine, type IRoleHolderDeps, type TRoleResolution,
@@ -84,6 +85,10 @@ const holderRefusal = (role: TRoleResolution, workspaceId: string, tabId: string
   (role.status === 'held' && role.holder.live !== false && (role.holder.workspaceId !== workspaceId || role.holder.tabId !== tabId)
     ? `${holderAddressWords(role.holder)}, ${liveWords(role.holder.live)}` : null);
 
+/** The key's raw stored value: what a grant compares against at open and at the write. */
+const storedValue = async (roles: IRoleHolderDeps, key: TGrantableKey): Promise<string | null> =>
+  (key === OWNER_CHAT_KEY ? roles.ownerChatValue() : roles.deployerValue ? roles.deployerValue() : Promise.resolve(null));
+
 /** The role as a refusal names it: the holder with its liveness, or nobody. */
 const roleNowWords = (role: TRoleResolution): string =>
   (role.status === 'held' ? `${holderAddressWords(role.holder)}, ${liveWords(role.holder.live)}` : `nobody holds it (${role.reason})`);
@@ -106,16 +111,17 @@ export const openRoleGrant = async (deps: IRoleGrantDeps, caller: ICaller, input
   const refusal = roleGrantRefusal(input.key, input.value);
   if (refusal) throw invalid(refusal);
   const payload: IRoleGrantPayload = { key: input.key as string, value: input.value as string | null };
+  const roleName = roleOfKey(payload.key as TGrantableKey);
   return withLock(async () => {
-    const role = await resolveRole(deps.roles, 'owner-chat');
+    const role = await resolveRole(deps.roles, roleName);
     if (role.status === 'unheld' && role.reason === 'source-unreadable') {
-      throw refused(`who holds owner-chat could not be read (${role.detail}); nothing was opened`);
+      throw refused(`who holds ${roleName} could not be read (${role.detail}); nothing was opened`);
     }
     const held = holderRefusal(role, workspaceId, tabId);
     if (held) {
-      throw forbidden(`owner-chat is held by ${held}; only that tab opens a role grant while it holds the role, and this caller is ${workspaceId}/${tabId}`);
+      throw forbidden(`${roleName} is held by ${held}; only that tab opens a role grant while it holds the role, and this caller is ${workspaceId}/${tabId}`);
     }
-    const stored = await deps.roles.ownerChatValue();
+    const stored = await storedValue(deps.roles, payload.key as TGrantableKey);
     if (payload.value === null && stored === null) throw refused(`${payload.key} is not set, so there is nothing to unset`);
     if (payload.value !== null && stored === payload.value) throw refused(`${payload.key} already holds ${payload.value}`);
     const store = deps.store();
@@ -235,8 +241,9 @@ export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<T
   }
   // G1 at settle: while the key still holds its value at open, the opener must still be allowed to ask for the role.
   // Once the key moved, the compare-and-set below decides (this answer's own earlier write, or a refusal).
-  const roleNow = await resolveRole(deps.roles, 'owner-chat');
-  if ((await deps.roles.ownerChatValue()) === record.valueAtOpen && holderRefusal(roleNow, record.workspaceId, record.openerTabId)) {
+  const roleName = roleOfKey(record.key as TGrantableKey);
+  const roleNow = await resolveRole(deps.roles, roleName);
+  if ((await storedValue(deps.roles, record.key as TGrantableKey)) === record.valueAtOpen && holderRefusal(roleNow, record.workspaceId, record.openerTabId)) {
     return refuse('role-changed', roleChangedReason(roleNowWords(roleNow)));
   }
   let written: IOwnerAnswerWriteResult;
@@ -253,9 +260,9 @@ export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<T
     throw err;
   }
   if (written.closed !== null) return refuse('item-closed', written.closed);
-  if (written.stale) return refuse('role-changed', roleChangedReason(roleNowWords(await resolveRole(deps.roles, 'owner-chat'))));
+  if (written.stale) return refuse('role-changed', roleChangedReason(roleNowWords(await resolveRole(deps.roles, roleName))));
   const version = written.changed || written.earlier ? written.version : null;
-  const readBack = roleShowLine(await resolveRole(deps.roles, 'owner-chat'));
+  const readBack = roleShowLine(await resolveRole(deps.roles, roleName));
   return close(deps, record, {
     ...base, version, state: 'granted', reasonCode: null, resolution: grantedResolution(payload, answer.id, version, readBack, written.earlier),
   }, now);

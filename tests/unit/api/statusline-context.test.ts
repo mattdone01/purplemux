@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const status = vi.hoisted(() => ({ recordContextReading: vi.fn() }));
 
-vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true }));
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: () => true, verifyTokenValue: () => true }));
 vi.mock('@/lib/rate-limits-cache', () => ({ writeProviderRateLimits: vi.fn(async () => {}) }));
 vi.mock('@/lib/session-stats', () => ({ writeSessionStats: vi.fn(async () => {}), readSessionStats: vi.fn(async () => null) }));
 vi.mock('@/lib/timeline-server', () => ({ broadcastSessionStats: vi.fn() }));
@@ -19,7 +19,7 @@ vi.mock('@/lib/logger', () => {
 const post = async (body: unknown) => {
   const { default: handler } = await import('@/pages/api/status/statusline');
   const res = { status: () => res, end: () => res, send: () => res, json: () => res, setHeader: () => res } as unknown as NextApiResponse;
-  await handler({ method: 'POST', headers: {}, body } as unknown as NextApiRequest, res);
+  await handler({ method: 'POST', headers: { 'x-pmux-token': 'host-token' }, query: {}, body } as unknown as NextApiRequest, res);
 };
 
 describe('POST /api/status/statusline: the context reading', () => {

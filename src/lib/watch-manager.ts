@@ -1,6 +1,6 @@
 import os from 'os';
 import { SsoConfigError, findSsoProfile, readSsoToken, type TSsoTokenState } from '@/lib/aws-sso-cache';
-import type { ICaller } from '@/lib/caller';
+import { readsFleet, type ICaller } from '@/lib/caller';
 import { RATE_LIMIT_MAX_HOLD_MS, boundRetryAt, runGhApi, type IGhRate, type TGhResult } from '@/lib/gh-api';
 import type { IEnqueueRequest } from '@/lib/inbox-store';
 import type { IWatchFields } from '@/lib/inbox-templates';
@@ -645,7 +645,7 @@ export class WatchManager {
 
   async list(caller: ICaller, workspaceId: string | null): Promise<IWatchView[]> {
     const ws = workspaceId ?? caller.workspaceId;
-    if (!caller.admin && (!ws || ws !== caller.workspaceId)) throw new WatchError('forbidden', 'a workspace token reads its own workspace\'s watches');
+    if (!readsFleet(caller) && (!ws || ws !== caller.workspaceId)) throw new WatchError('forbidden', 'a workspace token reads its own workspace\'s watches');
     const [{ watches }, live] = await Promise.all([this.deps.read(), this.deps.liveTabs()]);
     const open = new Set(live.tabs.map((t) => `${t.workspaceId}/${t.tabId}`));
     const now = this.deps.now();

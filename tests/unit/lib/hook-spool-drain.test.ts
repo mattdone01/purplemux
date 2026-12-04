@@ -373,7 +373,7 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     // 28 Sep: a drain stuck on its replays held every poll for 7 minutes.
     let releaseDrain!: () => void;
     const drain = vi.fn(() => new Promise<IHookSpoolDrainResult>((resolve) => {
-      releaseDrain = () => resolve({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, prunedBad: 0, prunedTmp: 0 });
+      releaseDrain = () => resolve({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
     }));
     manager.setHookSpoolDrain(drain);
     const readLayout = vi.mocked((await import('@/lib/layout-store')).readLayoutFile);
@@ -810,6 +810,28 @@ describe('drainHookSpool (ADR-0020)', () => {
     expect(summary?.fields).toMatchObject({ spooledBecause: { 'curl-7': 1, 'http-5xx': 1, unknown: 1 } });
   });
 
+  // Token scoping: an event the hook route refused on its token (401 or 403) is never replayed, so the drain does not
+  // apply what the route refused (the token-file gate at block, a tab token posting for another tab's session).
+  it('deletes an event the route refused on its token, unreplayed, and replays a 404 or a reasonless one', async () => {
+    const { seen, apply } = collect();
+    const now = Date.now();
+    const write = async (at: number, why?: string) => {
+      await fs.mkdir(spoolDir(), { recursive: true });
+      await fs.writeFile(path.join(spoolDir(), `${at}-${5000 + (at % 1000)}-0a0b0c0d.json`),
+        `${JSON.stringify({ v: 1, at, session: 'pt-s', query: 'kind=state&session=pt-s', ...(why ? { why } : {}), body: {} })}\n`);
+    };
+    await write(now - 4_000, '0:403');
+    await write(now - 3_000, '0:401');
+    await write(now - 2_000, '0:404');
+    await write(now - 1_000);
+
+    expect(await drain(apply, { now })).toMatchObject({ applied: 2, refused: 2, bad: 0, dropped: 0 });
+    expect(seen.map((d) => d.replayedAt)).toEqual([now - 2_000, now - 1_000]);
+    expect(await fs.readdir(spoolDir())).toEqual([]);
+    const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 2 event(s) the hook route refused'));
+    expect(line?.fields).toEqual({ refused: 2, sessions: ['pt-s'] });
+  });
+
   it('spoolReasonClass keeps the count bounded; parseSpooledHook takes only a plain reason', async () => {
     const { parseSpooledHook, spoolReasonClass } = await import('@/lib/hook-spool');
     expect([null, 'no-url', 'no-token', 'no-curl', '7:000', '6:000', '28:000', '127:', '99:000', '0:503', '0:404', '0:308', '0:', '0:200x', 'weird']
@@ -1039,7 +1061,7 @@ describe('drainHookSpool (ADR-0020)', () => {
     const floors = path.join(spoolDir(), '.floors.json');
     await fs.writeFile(floors, '{"w":1}\n');
     await age(floors, 30 * 24 * 60 * MIN);
-    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, prunedBad: 0, prunedTmp: 0 });
+    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
     expect(seen).toEqual([]);
     expect(await fs.readdir(spoolDir())).toEqual(['.floors.json']);
   });
@@ -1077,7 +1099,7 @@ describe('drainHookSpool (ADR-0020)', () => {
 
   it('an absent spool directory is an empty spool', async () => {
     const { seen, apply } = collect();
-    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, prunedBad: 0, prunedTmp: 0 });
+    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
     expect(seen).toEqual([]);
   });
 });

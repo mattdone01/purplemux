@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { isDeployerTab } from '@/lib/token-scope-config';
 import { resolveCaller, type ICaller } from '@/lib/caller';
 import { LeasePolicyError } from '@/lib/lease-policy';
 import {
@@ -23,6 +24,7 @@ export const leaseAuthority: ILeaseAuthority = {
     const orchestration = (await getWorkspaceById(workspaceId))?.orchestration;
     return !!orchestration?.enabled && orchestration.orchestratorTabId === tabId;
   },
+  isDeployer: isDeployerTab,
 };
 
 /**

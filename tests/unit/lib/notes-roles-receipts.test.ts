@@ -206,6 +206,23 @@ describe('notes to a role (design §2, M11)', () => {
     await expectCode(svc.send(WORKER, { toRole: 'orchestrator', roleWorkspace: 'ws-nope', subject: 's', body: 'b' }), 'note-target-missing');
   });
 
+  it('a service token sends to a role only, as svc:<name>, and never to a workspace or an epic', async () => {
+    const SERVICE = { scope: { type: 'service', name: 'board-collect' }, workspaceId: null, tabId: null, tabName: null, verified: false,
+      identity: 'none', admin: false, service: 'board-collect' } as unknown as ICaller;
+    const sent = await svc.send(SERVICE, { toRole: 'scrum-master', subject: 'board', body: 'tick' });
+    expect(sent.admission).toMatchObject({ mode: 'service', service: 'board-collect', sender: { workspaceId: null, tabId: null } });
+    expect(sent.from).toMatchObject({ workspaceId: null, tabId: null, service: 'board-collect' });
+    expect(sent.deliveredTo).toEqual({ workspaceId: 'ws-SpQPPj', tabId: 'tab-dBMEnw' });
+    expect(f.sent.at(-1)!.line).toContain('svc:board-collect');
+    await expect(svc.send(SERVICE, { toWorkspace: 'ws-SpQPPj', subject: 's', body: 'b' })).rejects.toMatchObject({
+      code: 'forbidden', message: 'service token board-collect sends to a role only (--to-role); measured: --to-workspace ws-SpQPPj',
+    });
+    await expect(svc.send(SERVICE, { toEpic: 'some-epic', subject: 's', body: 'b' })).rejects.toMatchObject({
+      code: 'forbidden', message: 'service token board-collect sends to a role only (--to-role); measured: --to-epic some-epic',
+    });
+    expect(f.state.notes).toHaveLength(1);
+  });
+
   it('refuses a target that is not exactly one of epic, workspace or role', async () => {
     await expectCode(svc.send(LEAD, { toRole: 'scrum-master', toWorkspace: 'ws-SpQPPj', subject: 's', body: 'b' }), 'note-target-missing');
     await expectCode(svc.send(LEAD, { toRole: 'Scrum Master', subject: 's', body: 'b' }), 'note-target-missing');

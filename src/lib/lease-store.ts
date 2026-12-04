@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { DEPLOYER_KEY, DEPLOYER_LEASE } from '@/lib/token-scope-config';
 import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
@@ -424,6 +425,8 @@ export interface ILeaseAuthority {
   now: () => number;
   /** The workspace's orchestration is enabled and names this tab. */
   isWorkspaceOrchestrator: (workspaceId: string, tabId: string) => Promise<boolean>;
+  /** The tab `deploy.deployer` names: it may also hold `deploy:purplemux` (token scoping). Absent: no tab. */
+  isDeployer?: (workspaceId: string, tabId: string) => Promise<boolean>;
 }
 
 export const holderFromCaller = (caller: ICaller): ILeaseHolder => ({
@@ -447,6 +450,21 @@ const requireHolder = (holder: ILeaseHolder): void => {
   }
 };
 
+/**
+ * Who may hold an orchestrator-only lease: the admin token, the workspace's enabled orchestrator tab, and for
+ * `deploy:purplemux` also the launch-verified tab `deploy.deployer` names. An authority refusal, not a malformed
+ * request: `forbidden` (exit 3), as for fleet config.
+ */
+const requireLeaseAuthority = async (name: string, kind: string, holder: ILeaseHolder, authority: ILeaseAuthority, when: string): Promise<void> => {
+  if (holder.admin) return;
+  const allowed = await authority.isWorkspaceOrchestrator(holder.workspaceId!, holder.tabId!)
+    || (name === DEPLOYER_LEASE && holder.verified && !!(await authority.isDeployer?.(holder.workspaceId!, holder.tabId!)));
+  if (allowed) return;
+  throw new LeaseError('forbidden', name === DEPLOYER_LEASE
+    ? `${name} needs the admin token, the workspace's enabled orchestrator tab, or the launch-verified tab ${DEPLOYER_KEY} names${when}`
+    : `${kind} leases need the admin token or the workspace's enabled orchestrator tab${when}`);
+};
+
 export interface IAcquireInput {
   name: unknown;
   ttlSeconds?: number | null;
@@ -464,11 +482,7 @@ export const acquireLease = async (
   const requestedTtl = input.ttlSeconds === undefined ? undefined : resolveTtl(kind, input.ttlSeconds, holder);
   const epic = resolveEpic(kind, input.epic);
   const note = resolveNote(input.note);
-  if (policyFor(kind).orchestratorOnly && !holder.admin) {
-    const allowed = await authority.isWorkspaceOrchestrator(holder.workspaceId!, holder.tabId!);
-    // An authority refusal, not a malformed request: `forbidden` (exit 3), as for fleet config.
-    if (!allowed) throw new LeaseError('forbidden', `${kind} leases need the admin token or the workspace's enabled orchestrator tab`);
-  }
+  if (policyFor(kind).orchestratorOnly) await requireLeaseAuthority(name, kind, holder, authority, '');
   const now = authority.now();
   const result = await transact(now, (state) => {
     const existing = state.leases.find((l) => l.name === name);
@@ -533,6 +547,9 @@ export const renewLease = async (
 ): Promise<ILease> => {
   requireHolder(holder);
   const { name, kind } = parseLeaseName(rawName);
+  // The deploy lease is renewed only while its holder still may take it: a deployer whose role moved, or an
+  // orchestrator whose orchestration ended, keeps it until its TTL and no longer.
+  if (name === DEPLOYER_LEASE) await requireLeaseAuthority(name, kind, holder, authority, ' (checked again on renew)');
   const requested = ttlSeconds === undefined ? undefined : resolveTtl(kind, ttlSeconds, holder);
   const now = authority.now();
   const lease = await transact(now, (state) => {
