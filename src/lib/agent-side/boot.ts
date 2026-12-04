@@ -77,17 +77,31 @@ export interface IAgentSideBootWait {
   writeSync?: (line: string) => void;
   exit?: (code: number) => void;
   /** Where a stop comes from during the wait (SIGTERM, SIGINT): the process. */
-  signals?: Pick<NodeJS.EventEmitter, 'on' | 'removeListener'>;
+  signals?: ISignalSource;
 }
+
+type TStopListener = (signal: string) => void;
+
+/** The part of the process the wait uses for a stop. */
+export interface ISignalSource {
+  on(signal: string, listener: TStopListener): unknown;
+  removeListener(signal: string, listener: TStopListener): unknown;
+}
+
+/** The process's own signals, by member access only (the agent-side signal site guard). */
+const PROCESS_SIGNALS: ISignalSource = {
+  on: (signal, listener) => process.on(signal as NodeJS.Signals, listener),
+  removeListener: (signal, listener) => process.removeListener(signal as NodeJS.Signals, listener),
+};
 
 type TFirstLive = { ready: true } | { ready: false; reason: string } | { stopped: string };
 
 const STOP_SIGNALS = ['SIGTERM', 'SIGINT'] as const;
 
 /** The first of: a runner's hello, the listen failing, a stop signal, or `waitMs` with none of them. */
-const firstLive = (server: IRunnerServer, waitMs: number, signals: Pick<NodeJS.EventEmitter, 'on' | 'removeListener'>): Promise<TFirstLive> => {
+const firstLive = (server: IRunnerServer, waitMs: number, signals: ISignalSource): Promise<TFirstLive> => {
   let timer: NodeJS.Timeout | undefined;
-  let onStop: (signal: string) => void = () => {};
+  let onStop: TStopListener = () => {};
   const stopped = new Promise<TFirstLive>((resolve) => {
     onStop = (signal) => resolve({ stopped: signal });
   });
@@ -120,7 +134,7 @@ export const awaitServiceUserAgentSide = async (log: TRunnerLog, options: IAgent
   const started = now();
   const server = running;
   const outcome: TFirstLive = server
-    ? await firstLive(server, options.waitMs ?? RUNNER_BOOT_WAIT_MS, options.signals ?? process)
+    ? await firstLive(server, options.waitMs ?? RUNNER_BOOT_WAIT_MS, options.signals ?? PROCESS_SIGNALS)
     : { ready: false, reason: gateRefusal ?? 'no runner server is listening' };
   const waitedMs = now() - started;
   const exit = options.exit ?? ((code: number) => process.exit(code));

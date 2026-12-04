@@ -3,11 +3,12 @@ It only reads.
 
 Root runs it before any install step, with the system interpreter, no site packages and no bytecode writes:
 
-    /usr/bin/python3 -I -S -B preflight.py --agent-user <name> --admin-user <name> [--gate pf1-pf9|pf1-pf10|pf11]
-                                           [--only PF1,PF2]
+    /usr/bin/python3 -I -S -B preflight.py --agent-user <name> --admin-user <name>
+                                           [--gate install|pf1-pf9|pf1-pf10|pf11] [--only PF1,PF2]
 
-Without all three of -I, -S and -B it stops with exit 2. The pf1-pf9 and pf1-pf10 gates (pf1-pf10 is the default)
-stop with exit 2 without --admin-user: PF7 reads that user's password and PF9 lists its keys.
+Without all three of -I, -S and -B it stops with exit 2. The install gate (the default: PF1-PF10 and PF12), and the
+pf1-pf9 and pf1-pf10 gates, stop with exit 2 without --admin-user: PF7 reads that user's password and PF9 lists its
+keys.
 
 Output: a header line, an ID line (the agent's identity), one line per check (what it expected beside what it
 measured), an indented line per finding, and one RESULT line. Exit 0: PASS. Exit 1: REFUSE. Exit 2: the checker
@@ -59,9 +60,12 @@ the directories of each command binary and of the interpreter's files, and each 
 a socket path, a path that root acts on), with each directory on the way: lstat, readlink and ACL reads there, and a
 file read only where a check reads a file. PF6 and PF9 walk / and (PF6) each local file system: lstat, readlink and
 ACL reads, and (PF9) the security.capability attribute of each executable file; the walk opens no file and enters no
-mount point from above. A sha256 is read of a TCP listener's executable at its host path (PF2), each polkit rules file
-that no package owns (PF8) and the previewer's path list (PF11); an md5 of each polkit rules file that a package owns,
-against the sum in dpkg's md5sums file or, for a conffile, in /var/lib/dpkg/status (PF8).
+mount point from above. PF12 reads the agent's CLI link (<agent home>/.local/bin/purplemux), the cli.js beside the
+file that the link resolves to (as text: it never runs the CLI), and the links of the agent's four transcript folders.
+A sha256 is read of a TCP listener's executable at its host path (PF2), each polkit rules file that is not a stock file
+of the release (PF8) and the previewer's path list (PF11); an md5 of each stock polkit rules file, against the pin of
+the release that this program carries (PF8: taken from the archive's packages, never from dpkg's records, which
+root can rewrite). The release is read from /etc/os-release (or /usr/lib/os-release).
 A read never opens a device, a FIFO or a socket: it opens the path with O_PATH, checks the type with fstat, and
 reopens /proc/self/fd/N read-only only for a regular file. Links are resolved by lstat and readlink, not by the
 kernel, and no read enters a path at or under an autofs mount point (from mountinfo): such a path refuses.
@@ -72,7 +76,8 @@ blobs in /var/lib/snapd/snaps, /snap/<name> and the snap-<name>-<revision>.mount
 Checks: PF1 the root Docker daemon, PF2 unix sockets and TCP listeners in each network namespace, PF3 Tailscale,
 PF4 LXD (files only), PF5 paths that root acts on, PF6 what each gid of the agent opens, PF7 passwords, sudo and its
 PAM stacks, PF8 polkit, PF9 a report for the owner (it never refuses), PF10 the GRUB and root passwords and the boot
-entries that open with no password, PF11 the previewer user's separation (its own gate).
+entries that open with no password, PF11 the previewer user's separation (its own gate), PF12 the agent's CLI takes a
+service token file (--token-file), and a note for each transcript folder that a link takes out of the agent's home.
 
 --fixture <manifest.json> reads a described host instead of this one (the tests). Its RESULT line says
 mode=fixture; only a mode=host result counts.
@@ -121,8 +126,11 @@ BINARIES: Dict[str, Tuple[str, ...]] = {
     'id': ('/usr/bin/id', '/bin/id'),
 }
 
-ALL_CHECKS = ('PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF9', 'PF10', 'PF11')
+ALL_CHECKS = ('PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF9', 'PF10', 'PF11', 'PF12')
+#: The install gate is the default: PF1-PF10 and PF12 (S8a-3). PF11 has its own gate. pf1-pf9 and pf1-pf10 keep the
+#: sets they had.
 GATES: Dict[str, Tuple[str, ...]] = {
+    'install': ALL_CHECKS[:10] + ('PF12',),
     'pf1-pf9': ALL_CHECKS[:9],
     'pf1-pf10': ALL_CHECKS[:10],
     'pf11': ('PF11',),
@@ -3427,10 +3435,81 @@ POLKIT_RULE_DIRS = ('/etc/polkit-1/rules.d', '/run/polkit-1/rules.d', '/usr/loca
                     '/usr/share/polkit-1/rules.d')
 POLKIT_PKLA_DIRS = ('/etc/polkit-1/localauthority', '/var/lib/polkit-1/localauthority')
 POLKIT_ACTIONS = '/usr/share/polkit-1/actions'
-#: Rules files that no package owns, added after a review of a host report: path -> sha256. Empty: every such file
-#: refuses, whatever its text (review r2, PF8 ruling (c)). A changed file has another sha256, so it refuses again. A
-#: file that a package owns is judged by the sum its package recorded, never by this list.
+#: Rules files that are not stock files of the release, added after a review of a host report: path -> sha256. Empty:
+#: every such file refuses, whatever its text (review r2, PF8 ruling (c)). A changed file has another sha256, so it
+#: refuses again. A stock path is judged by its pin, never by this list.
 RULES_REVIEWED: Dict[str, str] = {}
+#: Where the release is named (os-release(5)): the first file that reads.
+OS_RELEASE = ('/etc/os-release', '/usr/lib/os-release')
+#: The stock polkit rules files of each Ubuntu release, by VERSION_CODENAME: path -> the md5 of what polkitd reads
+#: there (for a link that the package ships, its target), in each package version that the indexes of the release,
+#: -updates and -security listed when the pin was taken. A superseded version is not in the pin. Taken from the
+#: archive's .deb files, verified from the signed InRelease down, never from a host's dpkg records: root can rewrite
+#: those (S8a-2 r3), so a rewritten record no longer clears a planted rule. A package older or newer than the pin
+#: refuses until it is upgraded or the pin is taken again. A release with no pin refuses.
+#: resolute: taken with `python3 -I scripts/service-user/polkit-pin.py resolute --python` (it prints this entry), from
+#: the indexes dated 23 Apr 2026 17:07Z (resolute), 04 Dec 2026 09:03Z (-updates) and 04 Dec 2026 05:43Z (-security):
+#: 67 .deb files, 50 paths, 53 md5 values.
+#: The limit of S1-design §R3-2 stands: root access planted elsewhere is not closed by this; only a reinstall from
+#: install media is the full answer.
+_STOCK_DIR = '/usr/share/polkit-1/rules.d'
+POLKIT_STOCK: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    'resolute': {
+        f'{_STOCK_DIR}/01-unity-greeter.rules': ('b258c3717af38210e4423fd7f818fc4d',),
+        f'{_STOCK_DIR}/10-systemd-logind-root-ignore-inhibitors.rules': ('3b37ca6c6d3e7945e2214d2bb7253d64',),
+        f'{_STOCK_DIR}/20-gdm.rules': ('d22fb711306854d90a8b3543946ceaf4',),
+        f'{_STOCK_DIR}/20-gnome-initial-setup.rules': ('8a0f66740ab23630012855c57e6e3312',),
+        f'{_STOCK_DIR}/20-gnome-remote-desktop.rules': ('efcc4b787ffeb12346739ec26540c437',),
+        f'{_STOCK_DIR}/49-ubuntu-admin.rules': ('d409d937357948631c07ffa1fe77b253',),
+        f'{_STOCK_DIR}/50-com.lomiri.AccountsService.rules': ('8538336dd42ac5c322fba4ba35b69b0f',),
+        f'{_STOCK_DIR}/50-com.lomiri.TelephonyServiceApprover.rules': ('4aa0068c076105c72ca604c06779c4e2',),
+        f'{_STOCK_DIR}/50-com.lomiri.wizard.rules': ('3e81a285bec585d2a379b952bfdc807c',),
+        f'{_STOCK_DIR}/50-default.rules': ('62a5bcae7b67280c4a52b8d167e8c825',),
+        f'{_STOCK_DIR}/50-freedombox-firewalld.rules': ('132aae18afc35378e1c8cbef63feca2c',),
+        f'{_STOCK_DIR}/50-freedombox-network-manager.rules': ('d4c4ae4e7a83bce0b31f14cbc4d53f2c',),
+        f'{_STOCK_DIR}/50-freedombox-udisks2.rules': ('0be696386a165042fcf818fe073bcf2f',),
+        f'{_STOCK_DIR}/50-org.Arctica-Project.arctica-greeter.rules': ('2e5860443ecd75d500d85f33deabb3b2',),
+        f'{_STOCK_DIR}/50-org.ayatana.indicator.a11y.AccountsService.rules': ('345e06e5e3f5ceb57cdc416432ae7732',),
+        f'{_STOCK_DIR}/50-org.ayatana.indicator.display.AccountsService.rules': ('2deb2453daef7a42ea6bcaaca9669670',),
+        f'{_STOCK_DIR}/50-org.ayatana.indicator.keyboard.AccountsService.rules': ('6df9b3f8b6adb4701e0d636bd0e2bd0d',),
+        f'{_STOCK_DIR}/50-org.ayatana.indicator.sound.AccountsService.rules': ('0bd1fc55149a6dee6cd925fa9da50893',),
+        f'{_STOCK_DIR}/60-libvirt.rules': ('98895e717c9d2b674b9e0cec45339155',),
+        f'{_STOCK_DIR}/blueman.rules': ('503f618c0491653b5f9eb866b2ad3a7f',),
+        f'{_STOCK_DIR}/budgie-control-center.rules': ('d8f41f6ac9c26bc8382ea752cd3dca81',),
+        f'{_STOCK_DIR}/com.endlessm.ParentalControls.rules': ('2b03b28c0f02f8fb7e6fd7033974c213',),
+        f'{_STOCK_DIR}/com.kylin.enable-hibernate.rules': ('b0e031f7c265bf20c2970c16977f8608',),
+        f'{_STOCK_DIR}/com.ubuntu.desktop.rules': ('2369d72f6e1f356559426f1d73ef67b0',),
+        f'{_STOCK_DIR}/com.zoneminder.systemctl.rules': ('176294d55f322804317befe0c8129348',),
+        f'{_STOCK_DIR}/dev.tchx84.Portfolio.rules': ('67325fdb4c637dcf01f62f0a43035e53',),
+        f'{_STOCK_DIR}/empower.rules': ('7b69775e38c751e0b55db6023dde6094',),
+        f'{_STOCK_DIR}/gamemode.rules': ('39c398d282aa93691f3c5e7c6f6fca62',),
+        f'{_STOCK_DIR}/gnome-control-center.rules': ('e95762bbf303c9852a56e3ab0ba1eb1b',),
+        f'{_STOCK_DIR}/libvirt-dbus.rules': ('0787b3f00143afcec060d1ea4f767bd2',),
+        f'{_STOCK_DIR}/lomiri-greeter.rules': ('7dd3884efeeeed55f7e46fd29bc522be',),
+        f'{_STOCK_DIR}/net.openvpn.v3.rules': ('05270708a5d96626b448779de25ac6d4',),
+        f'{_STOCK_DIR}/org.a11y.brlapi.rules': ('047fd954b31c4e4266aeb44d08628d36',),
+        f'{_STOCK_DIR}/org.erikreider.swayosd.rules': ('4eb0efe30a85fb87a1d5117e1d8ecdbc',),
+        f'{_STOCK_DIR}/org.freedesktop.Flatpak.rules': ('ee12b69e06738a3157e81528293509d2',),
+        f'{_STOCK_DIR}/org.freedesktop.GeoClue2.rules': ('f8869ec2e64e7c34445e0647089b8f94',),
+        f'{_STOCK_DIR}/org.freedesktop.NetworkManager.rules': ('cb4255cab7a65e2c5796b36478044430',),
+        f'{_STOCK_DIR}/org.freedesktop.bolt.rules': ('23ec4f47aa26dff72e764f705df8e530',),
+        f'{_STOCK_DIR}/org.freedesktop.fwupd.rules':
+            ('549eeff1babad95e701eab8c21c3b3c3', 'ae8bdbb690bfe2303bd39b6188098c88',),
+        f'{_STOCK_DIR}/org.freedesktop.packagekit.rules': ('09ca10c54a2a60c45fae3cf9f78a5cba',),
+        f'{_STOCK_DIR}/org.gtk.vfs.file-operations.rules': ('6d3318214e4206439efce4fe0c312086',),
+        f'{_STOCK_DIR}/org.rnd2.cpupower-gui.rules':
+            ('1674db07628720c6858179d7efba92d1', 'ab1aaf30da423da164e6cb40f0e3c97c',),
+        f'{_STOCK_DIR}/org.rpm.dnf.v0.rules': ('48948bbd39957d0ba07838593464f118',),
+        f'{_STOCK_DIR}/org.usbguard1.rules': ('a10e9963bb83b8299fcd571393fcac64',),
+        f'{_STOCK_DIR}/sms4you.rules': ('9e6f3aab765cc7bfb020f16060c9b8c0',),
+        f'{_STOCK_DIR}/sssd-pcsc.rules': ('b99f547401ba7f511a16a4e3ae955f41',),
+        f'{_STOCK_DIR}/sssd-realmd.rules': ('173e870925ebe33344efa765445abe9d',),
+        f'{_STOCK_DIR}/systemd-networkd.rules':
+            ('6395ad998fddbda00908075d08735d37', '8f9cd6290cfcb9eb7becb456b7053643',),
+        f'{_STOCK_DIR}/unity-control-center.rules': ('31f25ed75c3d7c71752cf6049bea4a26',),
+        f'{_STOCK_DIR}/xrdp-colord.rules': ('335a2303622ef5d8245e5311fc581063',),
+    },
+}
 #: Actions with a `yes` default, added after a review of a host report: id -> (allow_any, allow_inactive,
 #: allow_active) as reviewed (review r1, ruling 10). Empty: every such action refuses.
 ACTIONS_REVIEWED: Dict[str, Tuple[str, str, str]] = {}
@@ -3532,41 +3611,74 @@ def _identity_applies(identity: str, user: str, groups: Set[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, identity) for name in names)
 
 
-def rules_file_problem(ctx: Ctx, file: str) -> Tuple[str, Optional[str]]:
-    """How a rules file passes ('package' or 'reviewed'), or why it refuses (review r2, PF8 ruling (c)). A rule can
-    build a yes with no yes token, so no reading of the text can clear a file. A file that a package owns passes only
-    with the md5 that the package recorded, so a package update needs no review and an edit always refuses. Every
-    other file needs its sha256 in RULES_REVIEWED, whatever its text."""
-    owners, sums = recorded_sums(ctx, file)
-    if owners:
-        named = ', '.join(owners)
-        if not sums:
-            return 'refused', f'package {named} lists the file and records no sum for it'
+def os_release(ctx: Ctx) -> Dict[str, str]:
+    """The fields of the first os-release file that reads (KEY=VALUE, the value unquoted)."""
+    for path in OS_RELEASE:
+        text = ctx.host.read(path)
+        if text is None:
+            continue
+        fields = {}
+        for line in text.splitlines():
+            key, eq, value = line.strip().partition('=')
+            if eq and re.match(r'^[A-Z0-9_]+$', key):
+                try:
+                    words = shlex.split(value)
+                except ValueError:
+                    words = []
+                fields[key] = words[0] if len(words) == 1 else ''
+        return fields
+    raise HostError(f'no os-release file reads ({", ".join(OS_RELEASE)}), so the release is not known')
+
+
+def polkit_pin(ctx: Ctx) -> Tuple[str, Optional[Dict[str, Tuple[str, ...]]]]:
+    """The release as os-release names it, and the pin of its stock rules files: None for a release with no pin."""
+    fields = os_release(ctx)
+    name = ' '.join(v for v in (fields.get('ID', ''), fields.get('VERSION_ID', '')) if v) or 'an unnamed release'
+    codename = fields.get('VERSION_CODENAME', '')
+    name = f'{name} ({codename})' if codename else name
+    pin = POLKIT_STOCK.get(codename) if fields.get('ID') == 'ubuntu' and codename else None
+    return name, pin
+
+
+def rules_file_problem(ctx: Ctx, file: str, pin: Dict[str, Tuple[str, ...]]) -> Tuple[str, Optional[str]]:
+    """How a rules file passes ('stock' or 'reviewed'), or why it refuses (S8a-3). A rule can build a yes with no yes
+    token, so no reading of the text can clear a file (review r2, PF8 ruling (c)). A stock path passes only with an md5
+    of the release's pin: a forged dpkg record cannot clear it, and an edit always refuses. Every other file needs its
+    sha256 in RULES_REVIEWED, whatever its text."""
+    if file in pin:
         data = ctx.host.read_bytes(file)
         digest = None if data is None else hashlib.md5(data).hexdigest()
-        if digest in sums:
-            return 'package', None
-        return 'refused', (f'modified package file: md5 {digest or "not read"} is not the sum that package {named} '
-                           'recorded')
+        if digest in pin[file]:
+            return 'stock', None
+        return 'refused', (f'changed stock file: md5 {digest or "not read"} is not in the pin (the versions the '
+                           'release\'s indexes listed when it was taken): upgrade the package, or take the pin again '
+                           'with scripts/service-user/polkit-pin.py')
     digest = ctx.host.sha256(file)
     if digest is not None and RULES_REVIEWED.get(file) == digest:
         return 'reviewed', None
-    return 'refused', f'no package owns the file, and the file (sha256 {digest or "not read"}) is not reviewed'
+    return 'refused', f'not a stock file of the release, and the file (sha256 {digest or "not read"}) is not reviewed'
 
 
 def rules_file_findings(ctx: Ctx, polkit: Polkit) -> Tuple[List[str], str]:
-    """A finding for each rules file that is neither a package file with its recorded sum nor reviewed, and the
-    measured text: how each file passed, and the files with a yes outside a comment (the second signal)."""
-    out, passed = [], {'package': 0, 'reviewed': 0}
+    """A finding for each rules file that is neither a stock file with a pinned md5 nor reviewed, one for a release
+    with no pin, and the measured text: the release, how each file passed, and the files with a yes outside a comment
+    (the second signal)."""
+    release, pin = polkit_pin(ctx)
+    out, passed = [], {'stock': 0, 'reviewed': 0}
+    if pin is None:
+        out.append(f'{release} has no pin of its stock polkit rules files, so no rules file can pass as stock: the '
+                   'pin is taken from the release\'s archive packages, never from the host')
     for file in sorted(polkit.files):
-        how, why = rules_file_problem(ctx, file)
+        how, why = rules_file_problem(ctx, file, pin or {})
         if why is None:
             passed[how] += 1
         else:
             out.append(f'{file}: {why}{"; it holds a yes outside a comment" if file in polkit.yes_files else ""}')
     yes = ', '.join(sorted(polkit.yes_files)) or 'no file'
-    measured = (f'{len(polkit.rules)} rule(s) in {len(polkit.files)} file(s), {passed["package"]} with the sum '
-                f'its package recorded and {passed["reviewed"]} reviewed by sha256; a yes outside a comment in {yes}')
+    pinned = f'{len(pin)} pinned' if pin is not None else 'no pin'
+    measured = (f'{len(polkit.rules)} rule(s) in {len(polkit.files)} file(s) on {release} ({pinned}), '
+                f'{passed["stock"]} stock with a pinned md5 and {passed["reviewed"]} reviewed by sha256; a yes outside '
+                f'a comment in {yes}')
     return out, measured
 
 
@@ -3648,10 +3760,10 @@ def _agent_group_names(ctx: Ctx) -> Set[str]:
 
 
 def check_pf8(ctx: Ctx) -> Result:
-    expected = ('each polkit rules file is a package file with the md5 its package recorded, or is reviewed by '
-                'sha256; no admin rule or local-authority yes names the agent or its groups; every action whose '
-                'default is yes is reviewed with its three defaults; the polkit-1 auth stack asks for a password; the '
-                'agent cannot change a rule or an action')
+    expected = ('each polkit rules file is a stock file of the host\'s release with an md5 that its pin holds, or is '
+                'reviewed by sha256; no admin rule or local-authority yes names the agent or its groups; every action '
+                'whose default is yes is reviewed with its three defaults; the polkit-1 auth stack asks for a '
+                'password; the agent cannot change a rule or an action')
     user, groups = ctx.agent.name, _agent_group_names(ctx)
     polkit = polkit_rules(ctx)
     details = rule_findings(ctx, polkit, user, groups)
@@ -3669,7 +3781,6 @@ def check_pf8(ctx: Ctx) -> Result:
 
 DPKG_INFO = '/var/lib/dpkg/info'
 DPKG_DIVERSIONS = '/var/lib/dpkg/diversions'
-DPKG_STATUS = '/var/lib/dpkg/status'
 #: Since the /usr merge a package can list a file under either name.
 USR_ALIASES = (('/usr/bin/', '/bin/'), ('/usr/sbin/', '/sbin/'), ('/usr/lib/', '/lib/'), ('/usr/lib64/', '/lib64/'),
                ('/usr/lib32/', '/lib32/'), ('/usr/libx32/', '/libx32/'))
@@ -3721,55 +3832,6 @@ def package_owns(path: str, owned: Set[str]) -> bool:
     return False
 
 
-_MD5 = re.compile(r'^[0-9a-f]{32}$')
-
-
-def dpkg_md5sums(ctx: Ctx, package: str) -> Dict[str, str]:
-    """The sums in a package's md5sums file (`<md5>  <path without the leading slash>`): path -> md5."""
-    sums = {}
-    for line in (ctx.host.read(posixpath.join(DPKG_INFO, f'{package}.md5sums')) or '').splitlines():
-        words = line.split(maxsplit=1)
-        if len(words) == 2 and _MD5.match(words[0]):
-            sums['/' + words[1].lstrip('/')] = words[0]
-    return sums
-
-
-def dpkg_conffiles(ctx: Ctx) -> Dict[str, Dict[str, str]]:
-    """The conffile sums in dpkg's status file: package name -> path -> md5. A package's conffiles are not in its
-    md5sums file. Read once for each host."""
-    if 'dpkg_conffiles' not in ctx.host.memo:
-        text = ctx.host.read(DPKG_STATUS)
-        if text is None:
-            raise HostError(f'{DPKG_STATUS} is not there')
-        found: Dict[str, Dict[str, str]] = {}
-        for stanza in re.split(r'\n[ \t]*\n', text):
-            package, conffiles, in_conffiles = '', {}, False
-            for line in stanza.splitlines():
-                if line[:1] in (' ', '\t'):
-                    words = line.split()
-                    if in_conffiles and len(words) >= 2 and words[0].startswith('/') and _MD5.match(words[1]):
-                        conffiles[words[0]] = words[1]
-                    continue
-                key, _, value = line.partition(':')
-                in_conffiles = key == 'Conffiles'
-                if key == 'Package':
-                    package = value.strip()
-            found.setdefault(package, {}).update(conffiles)
-        ctx.host.memo['dpkg_conffiles'] = found
-    return ctx.host.memo['dpkg_conffiles']
-
-
-def recorded_sums(ctx: Ctx, path: str) -> Tuple[List[str], Set[str]]:
-    """The packages that list [path], and every md5 that they record for it: in their md5sums files, and as a
-    conffile in dpkg's status (by the package name, without its architecture). A sum that another package records
-    does not count. The polkit folders are outside the /usr merge, so a path there has one name."""
-    owners = sorted(dpkg_lists(ctx).get(path, ()))
-    sums: Set[str] = set()
-    for package in owners:
-        for table in (dpkg_md5sums(ctx, package), dpkg_conffiles(ctx).get(package.split(':')[0], {})):
-            if path in table:
-                sums.add(table[path])
-    return owners, sums
 
 
 def capability_text(data: bytes) -> str:
@@ -4086,12 +4148,135 @@ def check_pf11(ctx: Ctx) -> Result:
 
 
 # --------------------------------------------------------------------------------------------------------------
+# PF12: the agent's CLI and transcript folders
+# --------------------------------------------------------------------------------------------------------------
+
+#: The agent's CLI, under its home: where the deploy links it (scripts/deploy-live.sh, CLI_LINK). The service timers
+#: run it with their token files (S1-design §4).
+CLI_LINK = '.local/bin/purplemux'
+#: The code the CLI entry loads for each command: bin/purplemux.js requires ./cli.js from its own real folder.
+CLI_CODE = 'cli.js'
+#: The help lines that mark the global --token-file flag in bin/cli.js (since #121), oldest first. A CLI with none of
+#: them predates the flag: in release 55b6b72e2393 only the ledger commands take --token-file, so a note sent with a
+#: token file fails. Append-only: a release that rewords the help adds its line here, and a line stays while a release
+#: that prints it can be installed.
+TOKEN_FILE_MARKERS = ('--token-file FILE (a service token',)
+#: The file systems whose files are kernel interfaces, not files: a read of one can take what it reads (/proc/kmsg).
+PSEUDO_FS = (('/proc', 'proc'), ('/sys', 'sysfs'))
+#: The folders under the agent's home that the server reads transcripts from (src/lib/path-validation.ts). With an
+#: agent user, a folder whose real path leaves the real agent home reads nothing (S5e r1 F1).
+TRANSCRIPT_ROOTS = ('.claude/projects', '.codex/sessions', '.grok/sessions', '.purplemux/workspaces')
+
+
+def cli_problem(ctx: Ctx, home: str) -> Tuple[Optional[str], str]:
+    """Why the agent's CLI cannot take a service token file (None when it can), and what was read. The CLI is read as
+    text and never run: it is the agent's file, and root runs nothing that the agent can change."""
+    link = posixpath.join(home, CLI_LINK)
+    entry = ctx.trust.resolve(link)[0]
+    if entry is None:
+        return (f'no CLI at {link}, so a service token file has no CLI that reads it with --token-file',
+                f'no CLI at {link}')
+    code = posixpath.join(posixpath.dirname(entry), CLI_CODE)
+    real = ctx.trust.resolve(code)[0]
+    if real is None:
+        return f'{code}, the code the CLI at {link} loads, is not there', f'{link} is {entry}; {code} not there'
+    pseudo = pseudo_fs(ctx, real)
+    if pseudo is not None:
+        return (f'{code}, the code the CLI at {link} loads, resolves to {real}, on {pseudo}: the checker reads no '
+                'file there, because a read of a kernel file can take what it reads', f'{code} is {real}, not read')
+    text = ctx.host.read(real)
+    if text is None:
+        return f'{code}, the code the CLI at {link} loads, is not a file', f'{code} is {real}, not a file'
+    if not any(marker in text for marker in TOKEN_FILE_MARKERS):
+        return (f'the CLI at {link} ({code}) predates the global --token-file flag (its help has no '
+                f'"{TOKEN_FILE_MARKERS[-1]}"), so each note a timer sends with a token file fails: install a release '
+                'with the flag before a service token file is written', f'{code} without the flag')
+    return None, f'{code} with the flag'
+
+
+def pseudo_fs(ctx: Ctx, real: str) -> Optional[str]:
+    """The procfs or sysfs that holds the real path [real] ('proc at /proc', say), or None. Both the usual places and
+    every such mount in the mount table count."""
+    kinds = {fstype for _point, fstype in PSEUDO_FS}
+    places = list(PSEUDO_FS) + [(m.point, m.fstype) for m in ctx.host.mounts() if m.fstype in kinds]
+    for point, fstype in places:
+        if _within(real, point):
+            return f'{fstype} at {point}'
+    return None
+
+
+def linked_roots(ctx: Ctx, home: str) -> List[str]:
+    """A note for each transcript folder whose real path leaves the agent's real home: under the flag the server reads
+    no transcript there (S5e r1 F1). A link inside the home reads as before. A link loop makes the measure unknown, so
+    PF12 refuses (HostError)."""
+    real_home = ctx.trust.resolve(home)[0]
+    if real_home is None:
+        raise HostError(f'{home}, the agent\'s home, is not there')
+    out = []
+    for root in TRANSCRIPT_ROOTS:
+        path, real, there = landing(ctx, home, real_home, root)
+        if _within(real, real_home):
+            continue
+        how = f'resolves to {real}' if there else f'links to {real}, which is not there now'
+        out.append(f'{path} {how}, outside the agent\'s home ({real_home}): under the flag the server reads no '
+                   'transcript there, so those sessions do not show')
+    return out
+
+
+def landing(ctx: Ctx, home: str, real_home: str, root: str) -> Tuple[str, str, bool]:
+    """Where the transcript folder [root] under [home] lands: the path judged, its real path, and whether it is there.
+    The folders are walked from the home. At a folder that is not there, its parent is judged: the folder is made where
+    the parent points. At a link to nothing (a disk that is not mounted, say), the path that the link names is judged.
+    """
+    shown, real = home, real_home
+    for name in root.split('/'):
+        path = posixpath.join(shown, name)
+        found = ctx.trust.resolve(path)[0]
+        if found is not None:
+            shown, real = path, found
+            continue
+        if ctx.host.readlink(posixpath.join(real, name)) is None:
+            return shown, real, True
+        return path, named_by(ctx, posixpath.join(real, name)), False
+    return shown, real, True
+
+
+def named_by(ctx: Ctx, link: str) -> str:
+    """The path that the link to nothing at [link] names: each further link on the way is followed while the folder
+    that holds it is there. A loop raises HostError."""
+    at = link
+    for _hop in range(MAX_LINKS):
+        target = ctx.host.readlink(at)
+        if target is None:
+            return at
+        aim = posixpath.normpath(posixpath.join(posixpath.dirname(at), target))
+        parent = ctx.trust.resolve(posixpath.dirname(aim))[0]
+        at = aim if parent is None else posixpath.join(parent, posixpath.basename(aim))
+    raise HostError(f'{link}: too many links')
+
+
+def check_pf12(ctx: Ctx) -> Result:
+    user = ctx.agent.name
+    expected = (f'the CLI at ~{user}/{CLI_LINK} has the global --token-file flag (read from its help text; the CLI is '
+                f'never run); a note names each transcript folder that a link takes out of the agent\'s home')
+    fields = _passwd_line(ctx, user)
+    if fields is None:
+        raise HostError(f'getent passwd {user}: no such user')
+    home = fields[5]
+    problem, cli = cli_problem(ctx, home)
+    notes = linked_roots(ctx, home)
+    measured = f'{cli}; {len(notes)} of {len(TRANSCRIPT_ROOTS)} transcript folder(s) outside {home}'
+    return Result('PF12', 'REFUSE' if problem else 'PASS', 'CLI and folders', expected, measured,
+                  (problem,) if problem else (), tuple(notes))
+
+
+# --------------------------------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------------------------------
 
 CHECKS: Dict[str, Callable[[Ctx], Result]] = {
     'PF1': check_pf1, 'PF2': check_pf2, 'PF3': check_pf3, 'PF4': check_pf4, 'PF5': check_pf5, 'PF6': check_pf6,
-    'PF7': check_pf7, 'PF8': check_pf8, 'PF9': check_pf9, 'PF10': check_pf10, 'PF11': check_pf11,
+    'PF7': check_pf7, 'PF8': check_pf8, 'PF9': check_pf9, 'PF10': check_pf10, 'PF11': check_pf11, 'PF12': check_pf12,
 }
 
 
@@ -4180,10 +4365,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog='preflight.py', description='Service-user preflight (read-only).')
     parser.add_argument('--agent-user', required=True, help='the service user the checks are about')
     parser.add_argument('--admin-user', default='',
-                        help='PF7 reads this user\'s password and PF9 lists its authorized_keys; the pf1-pf9 and '
-                             'pf1-pf10 gates need it')
+                        help='PF7 reads this user\'s password and PF9 lists its authorized_keys; the install, '
+                             'pf1-pf9 and pf1-pf10 gates need it')
     parser.add_argument('--previewer-user', default='previewer', help='the user PF11 checks')
-    parser.add_argument('--gate', choices=sorted(GATES), default='pf1-pf10')
+    parser.add_argument('--gate', choices=sorted(GATES), default='install')
     parser.add_argument('--only', help='a comma-separated list of checks, for a re-run of one; never the install gate')
     parser.add_argument('--fixture', help='a manifest of a described host (tests only)')
     args = parser.parse_args(argv)

@@ -173,6 +173,25 @@ describe('awaitServiceUserAgentSide', () => {
     expect(signals.listenerCount('SIGTERM') + signals.listenerCount('SIGINT')).toBe(0);
   });
 
+  it("by default the wait listens on the process's own SIGTERM and SIGINT, and takes the handlers off after", async () => {
+    const file = socketPath();
+    const server = startOn(file)!;
+    await server.listening;
+    const before = { SIGTERM: process.listeners('SIGTERM'), SIGINT: process.listeners('SIGINT') };
+    const r = refusal();
+    const waiting = awaitServiceUserAgentSide(log, r.options(file));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const added = process.listeners('SIGTERM').filter((listener) => !before.SIGTERM.includes(listener));
+    expect(added).toHaveLength(1);
+    expect(process.listeners('SIGINT').filter((listener) => !before.SIGINT.includes(listener))).toHaveLength(1);
+    (added[0] as (signal: string) => void)('SIGTERM');
+    await waiting;
+    expect(r.exits).toEqual([0]);
+    expect(r.atExit()).toEqual({ side: REFUSING_AGENT_SIDE, socketGone: true });
+    expect(process.listeners('SIGTERM')).toEqual(before.SIGTERM);
+    expect(process.listeners('SIGINT')).toEqual(before.SIGINT);
+  });
+
   it('a runner that sends its hello before the wait ends: the boot goes on, with no exit and no signal handler left', async () => {
     const file = socketPath();
     const server = startOn(file)!;
