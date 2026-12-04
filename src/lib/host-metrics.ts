@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
-import path from 'path';
 import type { IDiskUse, THostMetrics } from '@/types/coordination';
+import { serverStateDir } from '@/lib/homes';
 
 // Host pressure for the coordination panel (story 20; NFR-7: Linux only).
 // Measured 2026-09-25: the disk reached 99 % (~940 GB of worktrees) with no
@@ -25,7 +25,7 @@ export const defaultHostMetricsDeps = (): IHostMetricsDeps => ({
   loadavg: () => os.loadavg(),
   meminfo: () => fs.readFile('/proc/meminfo', 'utf-8').catch(() => null),
   freemem: () => os.freemem(),
-  purplemuxDir: path.join(os.homedir(), '.purplemux'),
+  purplemuxDir: serverStateDir(),
 });
 
 /** A zero total is unknown, never 0 %. */

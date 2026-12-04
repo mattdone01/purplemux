@@ -563,11 +563,13 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     try {
     vi.stubEnv('PMUX_AGENT_USER', String(own));
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
+    // The server's home is denied. The roots are built while the agent user is one /etc/passwd names: the seats
+    // folder is in the agent home, and homes.ts fails closed on a user with no home.
+    const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
+    expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
     vi.stubEnv('PMUX_AGENT_USER', String(own + 4242));
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), stat, roots)).toBe(false);
     expect(await isHandoffDescriptorAllowed(fs.realpathSync(file), { ...stat, uid: own + 4242 } as fs.Stats, roots)).toBe(true);
-    const homeRoots = await handoffRoots('ws-h', null, [os.homedir()]);
-    expect(await handoffRefusal(path.join(os.homedir(), 'notes', 'h.md'), homeRoots, false)).toMatch(/may not be in/);
     } finally {
       vi.unstubAllEnvs();
     }

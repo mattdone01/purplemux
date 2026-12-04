@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
+import { serverStateDir } from '@/lib/homes';
 
 interface ISidebarItem {
   id: string;
@@ -22,7 +22,7 @@ interface ISidebarItemsData {
   order: string[];
 }
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = serverStateDir();
 const FILE_PATH = path.join(BASE_DIR, 'sidebar-items.json');
 
 const BUILTIN_ITEMS: ISidebarItem[] = [

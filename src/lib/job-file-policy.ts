@@ -3,6 +3,7 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { isPathConfinementError, openChecked, realOfDeepest, serverStateDir, type IVerifiedFile } from '@/lib/confine';
+import { serverHome } from '@/lib/homes';
 
 /**
  * A background job's stderr and exit-code files (`tab bg add --stderr-file/--exit-code-file`, S10 review r1 F2). A
@@ -32,7 +33,7 @@ export const deniedJobRoots = (agentUser: string | undefined = process.env[AGENT
   '/dev',
   '/run/credentials',
   tmuxSocketDir(),
-  ...(agentUser ? [os.homedir()] : []),
+  ...(agentUser ? [serverHome()] : []),
 ];
 
 /**

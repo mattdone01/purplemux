@@ -1,15 +1,15 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { existsSync } from 'fs';
 import { createLogger } from '@/lib/logger';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import type { ISessionStats } from '@/types/timeline';
 import { segment } from '@/lib/confine';
+import { serverStateDir } from '@/lib/homes';
 
 const log = createLogger('session-stats');
 
-const SESSION_STATS_DIR = path.join(os.homedir(), '.purplemux', 'session-stats');
+const SESSION_STATS_DIR = path.join(serverStateDir(), 'session-stats');
 
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

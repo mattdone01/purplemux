@@ -95,7 +95,8 @@ describe('POST /api/cli/tab-identity', () => {
   });
 
   it('is off in service-user mode (409): no token is minted, and the tab gets one at its next launch', async () => {
-    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    // A user /etc/passwd names, so the agent home resolves (homes.ts fails closed on one it does not).
+    vi.stubEnv('PMUX_AGENT_USER', 'root');
     try {
       const r = await post(await wsToken('ws-a'), { session: 'pt-ws-a-pane-1-tab-old' });
       expect(r.status).toBe(409);

@@ -2,7 +2,6 @@ import { prepareOrchestrationLaunch } from '@/lib/orchestration-activity';
 import { withOrchestrationMappingRead, withOrchestrationMappingWrite } from '@/lib/orchestration-mapping-lock';
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { nanoid } from 'nanoid';
 import { assertRemoteHostsAnswer, createSession, hasSession, hasSessionOrUnreachable, killSession, resolveExistingDir, sendKeys, workspaceSessionName } from '@/lib/tmux';
 import { broadcastSync } from '@/lib/sync-server';
@@ -32,10 +31,11 @@ import { claudeProvider } from '@/lib/providers/claude';
 import { defaultTabNameForPanelType, resolveTabNameForPanelTypeChange } from '@/lib/tab-name';
 import type { IReapResult } from '@/lib/tab-reaper';
 import { segment } from '@/lib/confine';
+import { agentStateDir, serverStateDir } from '@/lib/homes';
 
 const log = createLogger('layout');
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = serverStateDir();
 
 const g = globalThis as unknown as {
   __ptLayoutLock?: Promise<void>;
@@ -93,8 +93,13 @@ export const mutateTabAtomically = async <T>(
 export const generatePaneId = (): string => `pane-${nanoid(6)}`;
 export const generateTabId = (): string => `tab-${nanoid(6)}`;
 
+/** The workspace's server folder: its layout and the other workspace stores. */
 export const resolveLayoutDir = (wsId: string): string =>
   path.join(BASE_DIR, 'workspaces', segment(wsId));
+
+/** The workspace's folder in the agent home: the prompts, `claude-home`, `grok-home` and `seats` the agents read. */
+export const agentWorkspaceDir = (wsId: string): string =>
+  path.join(agentStateDir(), 'workspaces', segment(wsId));
 
 export const resolveLayoutFile = (wsId: string): string =>
   path.join(resolveLayoutDir(wsId), 'layout.json');

@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
+import { serverStateDir } from '@/lib/homes';
 
 const log = createLogger('coordination-audit');
 
@@ -11,7 +11,7 @@ export const AUDIT_KEEP = 3;
 const g = globalThis as unknown as { __ptCoordinationAuditLock?: Promise<void> };
 if (!g.__ptCoordinationAuditLock) g.__ptCoordinationAuditLock = Promise.resolve();
 
-export const auditFile = (): string => path.join(os.homedir(), '.purplemux', 'audit', 'coordination.jsonl');
+export const auditFile = (): string => path.join(serverStateDir(), 'audit', 'coordination.jsonl');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

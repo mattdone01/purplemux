@@ -1,6 +1,5 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import dayjs from 'dayjs';
 import type {
   IStatsCache,
@@ -15,8 +14,9 @@ import type {
 import { isDateStringWithinPeriod } from './period-filter';
 import { calculateCostByFullId } from '@/lib/claude-tokens';
 import { addProviderUsage, createEmptyByProvider, sumProviderModelTokens } from './provider-usage';
+import { agentHome } from '@/lib/homes';
 
-const STATS_CACHE_PATH = path.join(os.homedir(), '.claude', 'stats-cache.json');
+const STATS_CACHE_PATH = path.join(agentHome(), '.claude', 'stats-cache.json');
 
 const estimateCostFromUsage = (
   model: string,

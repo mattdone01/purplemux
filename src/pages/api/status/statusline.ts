@@ -1,7 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { agentSide } from '@/lib/agent-side';
 import type { IAgentExecError } from '@/lib/agent-side/types';
 import { authorizeStatusPost, measuredOf, sendStatusRefusal } from '@/lib/status-auth';
@@ -13,6 +12,7 @@ import { getStatusManager } from '@/lib/status-manager';
 import { realpathInside } from '@/lib/confine';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('statusline');
 
@@ -73,7 +73,7 @@ const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<str
     candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));
     candidates.push(path.join(projectDir, '.claude', 'settings.json'));
   }
-  candidates.push(path.join(os.homedir(), '.claude', 'settings.json'));
+  candidates.push(path.join(agentHome(), '.claude', 'settings.json'));
 
   for (const file of candidates) {
     try {

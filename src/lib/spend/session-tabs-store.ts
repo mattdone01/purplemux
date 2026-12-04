@@ -1,11 +1,11 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { spendFloor, utcDay } from '@/lib/spend/spend-model';
 import type { TSpendProvider } from '@/types/spend';
+import { serverStateDir } from '@/lib/homes';
 
-const STORE_FILE = path.join(os.homedir(), '.purplemux', 'session-tabs.json');
+const STORE_FILE = path.join(serverStateDir(), 'session-tabs.json');
 // A hook reports the same session many times a turn; a binding that is already
 // known and fresh needs no write.
 const TOUCH_INTERVAL_MS = 60 * 60 * 1000;

@@ -1,16 +1,16 @@
 import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { isHeldOut } from '@/lib/curator';
 import { isCuratorTask } from '@/lib/curator-tasks';
 import type { IReshapeEvalResult, IReshapeJudgeFile } from '@/lib/curator-reshape-gate';
 import type { ICuratorEvalResult, ICuratorState, ISpotCheckFile, TCuratorLabelTask, TCuratorTask } from '@/types/curator';
+import { serverStateDir } from '@/lib/homes';
 
 // `~/.purplemux/curator/` (ADR-0038): the task states, the labelled sets (ids and labels only, AC 4), the
 // latest evaluation per task and the spot check's number map. No file here holds message text.
 
-export const curatorDir = (): string => path.join(os.homedir(), '.purplemux', 'curator');
+export const curatorDir = (): string => path.join(serverStateDir(), 'curator');
 export const evalDir = (): string => path.join(curatorDir(), 'eval');
 const stateFile = (): string => path.join(curatorDir(), 'state.json');
 export const labelledSetFile = (task: TCuratorLabelTask): string => path.join(evalDir(), `${task}.json`);

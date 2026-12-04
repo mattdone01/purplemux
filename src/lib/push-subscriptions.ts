@@ -1,8 +1,8 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import type { PushSubscription } from 'web-push';
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+import { serverStateDir } from '@/lib/homes';
+const BASE_DIR = serverStateDir();
 const SUBS_FILE = path.join(BASE_DIR, 'push-subscriptions.json');
 
 /**

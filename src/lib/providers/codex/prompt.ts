@@ -1,10 +1,10 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { resolveLayoutDir } from '@/lib/layout-store';
+import { agentWorkspaceDir } from '@/lib/layout-store';
 import type { IWorkspace } from '@/types/terminal';
 
 export const getCodexPromptPath = (workspaceId: string): string =>
-  path.join(resolveLayoutDir(workspaceId), 'codex-prompt.md');
+  path.join(agentWorkspaceDir(workspaceId), 'codex-prompt.md');
 
 export const sanitizeForTomlTripleQuote = (s: string): string =>
   s.replace(/'''/g, "' ''");

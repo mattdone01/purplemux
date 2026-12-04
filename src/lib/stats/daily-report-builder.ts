@@ -9,9 +9,10 @@ import { getShellPath } from '@/lib/preflight';
 import { getConfig, type TNoteSummaryProvider } from '@/lib/config-store';
 import { collectJsonlFiles } from './stats-cache';
 import type { IDailyReportDay } from '@/types/stats';
+import { agentHome, serverStateDir } from '@/lib/homes';
 
-const CACHE_DIR = path.join(os.homedir(), '.purplemux', 'stats', 'daily-reports');
-const CODEX_SESSIONS_ROOT = path.join(os.homedir(), '.codex', 'sessions');
+const CACHE_DIR = path.join(serverStateDir(), 'stats', 'daily-reports');
+const CODEX_SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
 
 // --- Cache read/write ---
 
@@ -58,7 +59,7 @@ interface ISessionData {
 }
 
 export const shortenCwd = (cwd: string): string => {
-  const home = os.homedir();
+  const home = agentHome();
   const rel = cwd.startsWith(home) ? cwd.slice(home.length + 1) : cwd;
   return rel
     .replace(/^Workspace\/github\.com\//g, '')

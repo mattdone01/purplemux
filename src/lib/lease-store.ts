@@ -1,6 +1,5 @@
 import fs from 'fs/promises';
 import { DEPLOYER_KEY, DEPLOYER_LEASE } from '@/lib/token-scope-config';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
@@ -18,6 +17,7 @@ import type {
   TLeaseErrorCode,
   TLeaseReleaseReason,
 } from '@/types/lease';
+import { serverStateDir } from '@/lib/homes';
 
 const log = createLogger('lease-store');
 
@@ -238,7 +238,7 @@ const g = globalThis as unknown as {
 if (!g.__ptLeaseLock) g.__ptLeaseLock = Promise.resolve();
 if (!g.__ptLeaseListeners) g.__ptLeaseListeners = { acquired: new Set(), released: new Set() };
 
-export const leasesFile = (): string => path.join(os.homedir(), '.purplemux', 'leases.json');
+export const leasesFile = (): string => path.join(serverStateDir(), 'leases.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

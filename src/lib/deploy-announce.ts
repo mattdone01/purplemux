@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import type { ICaller } from '@/lib/caller';
@@ -17,6 +16,7 @@ import type {
   TDeployErrorCode,
   TDeployRecipientReason,
 } from '@/types/deploy';
+import { serverStateDir } from '@/lib/homes';
 
 // `purplemux deploy announce` (story 13, ADR-0017): the one broadcast path. It
 // tells every enabled orchestrator tab and every live holder of a tab-bound
@@ -121,7 +121,7 @@ export const recipientsOf = (facts: IRecipientFacts, except: ReadonlySet<string>
 const g = globalThis as unknown as { __ptDeployAnnounceLock?: Promise<void> };
 if (!g.__ptDeployAnnounceLock) g.__ptDeployAnnounceLock = Promise.resolve();
 
-export const announcementsFile = (): string => path.join(os.homedir(), '.purplemux', 'deploy-announcements.json');
+export const announcementsFile = (): string => path.join(serverStateDir(), 'deploy-announcements.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

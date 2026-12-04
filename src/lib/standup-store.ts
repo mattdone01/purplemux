@@ -1,14 +1,14 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { resolveLayoutDir } from '@/lib/layout-store';
 import { MAX_STANDUP_HISTORY, parseStandupReport } from '@/lib/standup';
 import { createLogger } from '@/lib/logger';
 import type { IWorkspaceStandup } from '@/types/status';
+import { serverStateDir } from '@/lib/homes';
 
 const log = createLogger('standup-store');
 
-const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
+const WORKSPACES_DIR = path.join(serverStateDir(), 'workspaces');
 
 interface IStandupFile {
   standups: IWorkspaceStandup[];

@@ -1,8 +1,8 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import type { IMissionCloseFile, IMissionCloseRowOutcome, MissionControlStore } from '@/lib/mission-control-store';
+import { serverStateDir } from '@/lib/homes';
 
 // Close files (mc-receipts design §8.1): records of owner answers no live seat can receive, each closed `cancelled`
 // with its record at the runtime's start, before its first tick and before the receipt watchdog, so no snapshot and no
@@ -11,7 +11,7 @@ import type { IMissionCloseFile, IMissionCloseRowOutcome, MissionControlStore } 
 
 const log = createLogger('mission-close-files');
 
-export const missionClosesDir = (): string => path.join(os.homedir(), '.purplemux', 'mission-closes');
+export const missionClosesDir = (): string => path.join(serverStateDir(), 'mission-closes');
 
 const FILE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const WORKSPACE_ID = /^ws-[A-Za-z0-9_-]{1,32}$/;

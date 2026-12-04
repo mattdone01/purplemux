@@ -1,7 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { limiterKey } from '@/lib/login-guard';
@@ -12,6 +11,7 @@ import {
   startSessionSocketRecheck,
   stopSessionSocketRecheck,
 } from '@/lib/auth-socket-registry';
+import { serverStateDir } from '@/lib/homes';
 
 const log = createLogger('auth');
 
@@ -145,7 +145,7 @@ interface IEventRow {
 }
 
 /** Read when the store opens, not at import: HOME may be set after this module loads. */
-const defaultDbPath = (): string => path.join(os.homedir(), '.purplemux', 'auth.sqlite');
+const defaultDbPath = (): string => path.join(serverStateDir(), 'auth.sqlite');
 
 const clip = (value: string | null | undefined): string | null =>
   value ? value.slice(0, MAX_TEXT) : null;

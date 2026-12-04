@@ -1,10 +1,10 @@
 import { randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import type { NextApiRequest } from 'next';
+import { serverStateDir } from '@/lib/homes';
 
-const TOKEN_FILE = path.join(os.homedir(), '.purplemux', 'cli-token');
+const TOKEN_FILE = path.join(serverStateDir(), 'cli-token');
 
 const g = globalThis as unknown as { __ptCliToken?: string };
 

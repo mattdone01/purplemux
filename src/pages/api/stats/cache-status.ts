@@ -1,11 +1,11 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { countCodexJsonlFiles } from '@/lib/stats/jsonl-parser-codex';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
+import { serverStateDir } from '@/lib/homes';
 
-const CACHE_PATH = path.join(os.homedir(), '.purplemux', 'stats', 'cache.json');
+const CACHE_PATH = path.join(serverStateDir(), 'stats', 'cache.json');
 
 const countJsonlFiles = async (): Promise<number> => {
   let count = 0;

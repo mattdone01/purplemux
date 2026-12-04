@@ -1,16 +1,16 @@
 import path from 'path';
-import os from 'os';
 import type { Stats } from 'fs';
 import fsp from 'fs/promises';
 import { isSafeSegment, openChecked, PathConfinementError, realOfDeepest, type IVerifiedFile } from '@/lib/confine';
+import { agentHome, agentStateDir, serverStateDir } from '@/lib/homes';
 
-const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
-export const CODEX_SESSIONS_DIR = path.join(os.homedir(), '.codex', 'sessions');
-const WORKSPACES_DIR = path.join(os.homedir(), '.purplemux', 'workspaces');
+const CLAUDE_PROJECTS_DIR = path.join(agentHome(), '.claude', 'projects');
+export const CODEX_SESSIONS_DIR = path.join(agentHome(), '.codex', 'sessions');
+const WORKSPACES_DIR = path.join(agentStateDir(), 'workspaces');
 const CLAUDE_HOME_PROJECTS_SEGMENT = path.sep + path.join('claude-home', 'projects') + path.sep;
-const GROK_SESSIONS_DIR = path.join(os.homedir(), '.grok', 'sessions');
+const GROK_SESSIONS_DIR = path.join(agentHome(), '.grok', 'sessions');
 // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
-const REMOTE_TRANSCRIPTS_DIR = path.join(os.homedir(), '.purplemux', 'remote-transcripts');
+const REMOTE_TRANSCRIPTS_DIR = path.join(serverStateDir(), 'remote-transcripts');
 const GROK_HOME_SESSIONS_SEGMENT = path.sep + path.join('grok-home', 'sessions') + path.sep;
 
 // Workspace panes run claude with CLAUDE_CONFIG_DIR under

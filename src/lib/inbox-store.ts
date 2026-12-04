@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { WINDOWED_INBOX_KINDS, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS } from '@/lib/coordinator-window';
@@ -7,6 +6,7 @@ import { humanRetryRefusal } from '@/lib/human-actions';
 import { renderInboxLine, type IInboxFields } from '@/lib/inbox-templates';
 import type { IInboxItem, IInboxState, THumanRetryRefusal, TInboxErrorCode, TInboxKind } from '@/types/inbox';
 import type { TNoteQueueRefusal } from '@/types/note';
+import { serverStateDir } from '@/lib/homes';
 
 export class InboxError extends Error {
   constructor(readonly code: TInboxErrorCode, message: string, readonly reason: THumanRetryRefusal | null = null) {
@@ -413,7 +413,7 @@ const notifyHeld = (before: IInboxState, after: IInboxState): void => {
   }
 };
 
-export const inboxFile = (): string => path.join(os.homedir(), '.purplemux', 'inbox.json');
+export const inboxFile = (): string => path.join(serverStateDir(), 'inbox.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

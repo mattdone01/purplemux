@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { aedtTime } from '@/components/features/mission-control/board-model';
 import { runGhApi } from '@/lib/gh-api';
@@ -13,6 +12,7 @@ import { buildBoardQueries } from '@/lib/github-board/query';
 import { readFleetConfig, valueOf, versionOf } from '@/lib/fleet-config-store';
 import { createLogger } from '@/lib/logger';
 import type { IGithubBoard, IGithubBoardResponse, IGithubList, IGithubRepoBoard, IGithubSection } from '@/types/github-board';
+import { serverStateDir } from '@/lib/homes';
 
 // The GitHub board's poller and cache (MC-1). The server reads GitHub every 10 minutes through the shared `gh`
 // runner, keeps the last good read in memory and in ~/.purplemux/github-board.json, and serves it with its age: a
@@ -59,7 +59,7 @@ export const readGithubConfig = async (): Promise<IGithubConfig> => {
   };
 };
 
-export const githubBoardFile = (): string => path.join(os.homedir(), '.purplemux', 'github-board.json');
+export const githubBoardFile = (): string => path.join(serverStateDir(), 'github-board.json');
 
 const defaultDeps: IGithubBoardDeps = {
   runGraphql: (query) => runGhApi(['api', 'graphql', '-f', `query=${query}`]),

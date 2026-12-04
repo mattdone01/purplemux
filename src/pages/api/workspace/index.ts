@@ -1,7 +1,6 @@
 import { recordOrchestrationLaunch } from '@/lib/orchestration-activity';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { authorizeHumanMutation } from '@/lib/human-mutation';
-import os from 'os';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getWorkspaces, createWorkspace } from '@/lib/workspace-store';
 import { isDirectoryError } from '@/lib/path-safety';
@@ -12,6 +11,7 @@ import { checkAgentAvailabilityForPanelType, toAgentAvailabilityError } from '@/
 import { sendKeys } from '@/lib/tmux';
 import { getStatusManager } from '@/lib/status-manager';
 import { createLogger } from '@/lib/logger';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('workspace-api');
 
@@ -40,7 +40,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
     }
     const resolvedDirectory =
-      directory && typeof directory === 'string' ? directory : os.homedir();
+      directory && typeof directory === 'string' ? directory : agentHome();
 
     try {
       const layoutOptions = provider ? { panelType: provider.panelType } : undefined;
