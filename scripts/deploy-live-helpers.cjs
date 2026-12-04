@@ -116,6 +116,13 @@ const announceProgress = (status) => {
   return { delivered, settled, total: recipients.length };
 };
 
+/** Whether a roles answer (GET /api/cli/roles?role=deployer) names this tab as the held deployer (token scoping). */
+const isDeployer = (body, workspaceId, tabId) => {
+  const roles = body && Array.isArray(body.roles) ? body.roles : [];
+  const held = roles.find((r) => r && r.role === 'deployer' && r.status === 'held');
+  return !!held && !!workspaceId && !!tabId && held.holder?.workspaceId === workspaceId && held.holder?.tabId === tabId;
+};
+
 const commands = {
   // shape TABS_JSON -> new|old
   shape: ([file]) => console.log(listShape(readJson(file).tabs ?? [])),
@@ -140,6 +147,16 @@ const commands = {
     const tokens = fs.existsSync(tokensFile) ? readJson(tokensFile) : {};
     const picked = pickWorkspaceToken(readJson(tabsFile).tabs ?? [], tokens);
     if (picked) console.log(`${picked.workspaceId}\t${picked.token}`);
+  },
+  // deployer-is ROLES_FILE WS TAB -> exit 0 when GET /api/cli/roles?role=deployer names that tab as the holder
+  'deployer-is': ([file, workspaceId, tabId]) => {
+    let body = null;
+    try {
+      body = readJson(file);
+    } catch {
+      // not JSON: not the deployer
+    }
+    if (!isDeployer(body, workspaceId, tabId)) process.exitCode = 1;
   },
   // field JSON_FILE KEY -> the top-level value, or nothing
   field: ([file, key]) => {
@@ -189,4 +206,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress };
+module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress, isDeployer };

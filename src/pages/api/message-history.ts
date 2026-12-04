@@ -2,6 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { readMessageHistory, addMessageHistory, deleteMessageHistory } from '@/lib/message-history-store';
 import { curatorOnOwnerMessage } from '@/lib/curator-service';
 import { createLogger } from '@/lib/logger';
+import { isSafeSegment } from '@/lib/confine';
 
 const log = createLogger('message-history');
 
@@ -9,6 +10,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method === 'GET') {
     const wsId = req.query.wsId as string | undefined;
     if (!wsId) return res.status(400).json({ error: 'wsId is required' });
+    // S10: the id names one folder under ~/.purplemux/workspaces; `..`, a separator or NUL is a bad request.
+    if (!isSafeSegment(wsId)) return res.status(400).json({ error: 'wsId must be one workspace id' });
 
     const entries = await readMessageHistory(wsId);
     return res.status(200).json({ entries });
@@ -17,6 +20,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method === 'POST') {
     const { wsId, message, tabId } = req.body as { wsId?: string; message?: string; tabId?: unknown };
     if (!wsId) return res.status(400).json({ error: 'wsId is required' });
+    // S10: the id names one folder under ~/.purplemux/workspaces; `..`, a separator or NUL is a bad request.
+    if (!isSafeSegment(wsId)) return res.status(400).json({ error: 'wsId must be one workspace id' });
     if (!message?.trim()) return res.status(400).json({ error: 'message is required' });
 
     try {
@@ -32,6 +37,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method === 'DELETE') {
     const { wsId, id } = req.body as { wsId?: string; id?: string };
     if (!wsId) return res.status(400).json({ error: 'wsId is required' });
+    // S10: the id names one folder under ~/.purplemux/workspaces; `..`, a separator or NUL is a bad request.
+    if (!isSafeSegment(wsId)) return res.status(400).json({ error: 'wsId must be one workspace id' });
     if (!id) return res.status(400).json({ error: 'id is required' });
 
     try {

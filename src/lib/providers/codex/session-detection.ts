@@ -64,8 +64,9 @@ const dayDirPath = (sessionsRoot: string, date: Date): string =>
     String(date.getDate()).padStart(2, '0'),
   );
 
-const readCodexSessionMeta = async (jsonlPath: string): Promise<ICodexSessionMeta | null> => {
-  const firstLine = await readTranscriptFirstLine(jsonlPath);
+/** Reads a rollout found by scanning `sessionsRoot`; the read stays inside that root (S10). */
+const readCodexSessionMeta = async (jsonlPath: string, sessionsRoot: string): Promise<ICodexSessionMeta | null> => {
+  const firstLine = await readTranscriptFirstLine(jsonlPath, sessionsRoot);
   if (!firstLine) return null;
 
   try {
@@ -140,7 +141,7 @@ export const findLatestCodexSessionForCwd = async (
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   for (const candidate of candidates) {
-    const meta = await readCodexSessionMeta(candidate.jsonlPath);
+    const meta = await readCodexSessionMeta(candidate.jsonlPath, sessionsRoot);
     // A native subagent shares its root's cwd and writes more recently: never the tab's session.
     if (meta?.cwd === cwd && !meta.subagent) return { ...meta, mtimeMs: candidate.mtimeMs };
   }
@@ -170,7 +171,7 @@ export const findCodexSessionById = async (
 
     const matchingNames = names.filter((name) => name.endsWith('.jsonl') && name.includes(sessionId));
     for (const name of matchingNames) {
-      const meta = await readCodexSessionMeta(path.join(dir, name));
+      const meta = await readCodexSessionMeta(path.join(dir, name), sessionsRoot);
       if (meta?.sessionId === sessionId) return withJsonlMtime(meta);
     }
   }

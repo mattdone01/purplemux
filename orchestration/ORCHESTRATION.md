@@ -234,7 +234,7 @@ get desktop notifications on needs-input.
 
 ## Visibility cheat-sheet
 
-- `pmux-board.sh -w WS` (or under `watch -n 5`) — every tab, its cliState, and
+- `pmux-board.sh -w WS` (or under `watch -n 5`; run it inside a tab: it sends `PMUX_TAB_TOKEN`) — every tab, its cliState, and
   the last line it printed.
 - **agent-sessions tab**: `purplemux tab create -w WS -t agent-sessions` — the
   built-in UI dashboard over all agent sessions in the app.

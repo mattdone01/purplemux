@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { randomBytes } from 'crypto';
+import { confine, isSafeSegment, openConfined } from '@/lib/confine';
 
 const BASE_DIR = path.join(os.homedir(), '.purplemux');
 const UPLOADS_DIR = path.join(BASE_DIR, 'uploads');
@@ -77,27 +78,15 @@ const uploadPathToImageUrl = (filePath: string): string | null => {
   return `/api/uploads/${segments.map(encodeURIComponent).join('/')}`;
 };
 
+/** The upload a GET names, under the uploads root and with an image extension; null for anything else. */
 const resolveUploadImagePath = (segments: string[]): string | null => {
-  if (segments.length === 0) return null;
-  if (
-    segments.some(
-      (part) =>
-        !part ||
-        part === '.' ||
-        part === '..' ||
-        part.includes('\0') ||
-        part.includes('/') ||
-        part.includes('\\'),
-    )
-  ) {
-    return null;
-  }
-
-  const resolved = path.resolve(UPLOADS_DIR, ...segments);
-  if (!isPathInsideUploads(resolved)) return null;
-  if (!getImageMimeForPath(resolved)) return null;
-  return resolved;
+  if (segments.length === 0 || !segments.every(isSafeSegment)) return null;
+  const resolved = confine(UPLOADS_DIR, ...segments);
+  return getImageMimeForPath(resolved) ? resolved : null;
 };
+
+/** Opens the upload a GET names without following a symlink out of the uploads root (or in its last component). */
+const openUploadImage = (segments: string[]) => openConfined(UPLOADS_DIR, ...segments);
 
 const buildFilename = (originalName: string | undefined, mime: string): string => {
   const ext = MIME_EXTENSIONS[mime];
@@ -252,6 +241,7 @@ export {
   isValidMime,
   getImageMimeForPath,
   resolveUploadImagePath,
+  openUploadImage,
   uploadPathToImageUrl,
   MAX_BYTES,
   GENERIC_MAX_BYTES,

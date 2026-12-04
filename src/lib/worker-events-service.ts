@@ -1,6 +1,6 @@
 import { SEAT_ROLES, type TSeatRole } from '@/lib/turn-end-row';
 import { createHash } from 'crypto';
-import type { ICaller } from '@/lib/caller';
+import { readsFleet, type ICaller } from '@/lib/caller';
 import { createLogger } from '@/lib/logger';
 import type { IEventNoteInput, ILiveTabs, NotesService } from '@/lib/notes-service';
 import { isEpicSlug } from '@/lib/notes-store';
@@ -169,7 +169,8 @@ export class WorkerEventsService {
   /** The scopes of the caller's workspace; the admin token reads every workspace's. */
   async listScopes(caller: ICaller): Promise<IEventScope[]> {
     const { scopes } = await this.deps.readScopes();
-    return caller.admin ? scopes : scopes.filter((s) => s.workspaceId === caller.workspaceId);
+    // The admin token and a service token with the `scopes` route read every workspace's scopes (token scoping).
+    return readsFleet(caller) ? scopes : scopes.filter((s) => s.workspaceId === caller.workspaceId);
   }
 
   async send(caller: ICaller, input: ISendEventInput): Promise<IWorkerEventResult> {

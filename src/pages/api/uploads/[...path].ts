@@ -1,8 +1,7 @@
-import { createReadStream } from 'fs';
-import { stat } from 'fs/promises';
 import { pipeline } from 'stream/promises';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getImageMimeForPath, resolveUploadImagePath } from '@/lib/uploads-store';
+import { isPathConfinementError } from '@/lib/confine';
+import { getImageMimeForPath, openUploadImage, resolveUploadImagePath } from '@/lib/uploads-store';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('uploads');
@@ -31,14 +30,20 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!mime) return res.status(415).json({ error: 'Unsupported image type' });
 
   try {
-    const info = await stat(filePath);
-    if (!info.isFile()) return res.status(404).json({ error: 'Not found' });
+    const handle = await openUploadImage(parts);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) return res.status(404).json({ error: 'Not found' });
 
-    res.setHeader('Content-Type', mime);
-    res.setHeader('Content-Length', String(info.size));
-    res.setHeader('Cache-Control', 'private, max-age=86400');
-    await pipeline(createReadStream(filePath), res);
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Length', String(info.size));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      await pipeline(handle.createReadStream({ autoClose: false }), res);
+    } finally {
+      await handle.close();
+    }
   } catch (err) {
+    if (isPathConfinementError(err)) return res.status(403).json({ error: 'Path not allowed' });
     const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : '';
     if (code === 'ENOENT') return res.status(404).json({ error: 'Not found' });
     log.error(`serve upload failed: ${err instanceof Error ? err.message : err}`);

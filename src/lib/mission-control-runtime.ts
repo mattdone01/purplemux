@@ -315,6 +315,10 @@ export const resolveMissionTargetIdentity = async (
   return live ? missionIdentityFor(live.tab, live.providerId, live.sessionId) : null;
 };
 
+/** A service-written standup's writer rides its evidence; a tab's own report adds nothing. */
+const reportedByOf = (standup: IWorkspaceStandup): Pick<IMissionEvidence, 'reportedBy'> =>
+  typeof standup.reportedBy === 'string' && /^svc:[a-z][a-z0-9-]{1,31}$/.test(standup.reportedBy) ? { reportedBy: standup.reportedBy } : {};
+
 export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscoveryWorkspace[]> => {
   const now = Date.now();
   const [{ workspaces }, panes] = await Promise.all([getWorkspaces(), getAllPanesInfo()]);
@@ -408,6 +412,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
           sourceId: `standup:${workspace.id}:${standupEvidenceAt}`,
           observedAt: standupEvidenceAt,
           confidence: 'provisional',
+          ...reportedByOf(latestStandup),
         }
       : {
           source: 'bootstrap',
@@ -447,6 +452,7 @@ export const discoverMissionControlWorkspaces = async (): Promise<IMissionDiscov
         sourceId: `standup:${workspace.id}:${latestStandup!.at}:blocker:${index}`,
         observedAt: latestStandup!.at,
         confidence: 'provisional',
+        ...reportedByOf(latestStandup!),
       },
     }));
 

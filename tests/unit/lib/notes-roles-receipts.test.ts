@@ -223,6 +223,17 @@ describe('notes to a role (design §2, M11)', () => {
     expect(f.state.notes).toHaveLength(1);
   });
 
+  it('caps the open notes of each service on its own name: one timer never fills another\'s cap', async () => {
+    const { NOTE_OPEN_PER_SENDER } = await import('@/lib/notes-store');
+    const serviceCaller = (name: string) => ({ scope: { type: 'service', name }, workspaceId: null, tabId: null, tabName: null,
+      verified: false, identity: 'none', admin: false, service: name }) as unknown as ICaller;
+    const A = serviceCaller('board-collect');
+    const B = serviceCaller('status-push');
+    for (let i = 0; i < NOTE_OPEN_PER_SENDER; i += 1) await svc.send(A, { toRole: 'scrum-master', subject: `a${i}`, body: 'b' });
+    await expectCode(svc.send(A, { toRole: 'scrum-master', subject: 'one more', body: 'b' }), 'note-cap');
+    await expect(svc.send(B, { toRole: 'scrum-master', subject: 'b0', body: 'b' })).resolves.toMatchObject({ from: { service: 'status-push' } });
+  });
+
   it('refuses a target that is not exactly one of epic, workspace or role', async () => {
     await expectCode(svc.send(LEAD, { toRole: 'scrum-master', toWorkspace: 'ws-SpQPPj', subject: 's', body: 'b' }), 'note-target-missing');
     await expectCode(svc.send(LEAD, { toRole: 'Scrum Master', subject: 's', body: 'b' }), 'note-target-missing');
