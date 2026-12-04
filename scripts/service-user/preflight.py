@@ -6,9 +6,9 @@ Root runs it before any install step, with the system interpreter, no site packa
     /usr/bin/python3 -I -S -B preflight.py --agent-user <name> --admin-user <name>
                                            [--gate install|pf1-pf9|pf1-pf10|pf11] [--only PF1,PF2]
 
-Without all three of -I, -S and -B it stops with exit 2. The install gate (the default: PF1-PF10 and PF12), and the
-pf1-pf9 and pf1-pf10 gates, stop with exit 2 without --admin-user: PF7 reads that user's password and PF9 lists its
-keys.
+Without all three of -I, -S and -B it stops with exit 2. The install gate (the default: PF1-PF10, PF12 and PF13), and
+the pf1-pf9 and pf1-pf10 gates, stop with exit 2 without --admin-user: PF7 reads that user's password and PF9 lists
+its keys.
 
 Output: a header line, an ID line (the agent's identity), one line per check (what it expected beside what it
 measured), an indented line per finding, and one RESULT line. Exit 0: PASS. Exit 1: REFUSE. Exit 2: the checker
@@ -62,6 +62,10 @@ file read only where a check reads a file. PF6 and PF9 walk / and (PF6) each loc
 ACL reads, and (PF9) the security.capability attribute of each executable file; the walk opens no file and enters no
 mount point from above. PF12 reads the agent's CLI link (<agent home>/.local/bin/purplemux), the cli.js beside the
 file that the link resolves to (as text: it never runs the CLI), and the links of the agent's four transcript folders.
+PF13 reads /var/lib/systemd/linger/<agent>, each process's cmdline and cgroup under /proc, and the user unit search path
+(the agent's ~/.config/systemd and ~/.local/share/systemd, /run/user/<uid>/systemd, /etc/xdg/systemd/user,
+/etc/systemd/user, /run/systemd/user and the user folders under /usr/local and /usr) with each drop-in folder there;
+a file there that resolves into procfs or sysfs is not read. It never reads a process's environment.
 A sha256 is read of a TCP listener's executable at its host path (PF2), each polkit rules file that is not a stock file
 of the release (PF8) and the previewer's path list (PF11); an md5 of each stock polkit rules file, against the pin of
 the release that this program carries (PF8: taken from the archive's packages, never from dpkg's records, which
@@ -77,7 +81,10 @@ Checks: PF1 the root Docker daemon, PF2 unix sockets and TCP listeners in each n
 PF4 LXD (files only), PF5 paths that root acts on, PF6 what each gid of the agent opens, PF7 passwords, sudo and its
 PAM stacks, PF8 polkit, PF9 a report for the owner (it never refuses), PF10 the GRUB and root passwords and the boot
 entries that open with no password, PF11 the previewer user's separation (its own gate), PF12 the agent's CLI takes a
-service token file (--token-file), and a note for each transcript folder that a link takes out of the agent's home.
+service token file (--token-file), and a note for each transcript folder that a link takes out of the agent's home,
+PF13 the runner unit (purplemux-agent.service) sees the agent's tmux server: the user manager and the tmux server in
+the host /tmp, no unit line that gives the runner another /tmp or a TMUX_TMPDIR, and each process of the unit in the
+same view.
 
 --fixture <manifest.json> reads a described host instead of this one (the tests). Its RESULT line says
 mode=fixture; only a mode=host result counts.
@@ -126,11 +133,11 @@ BINARIES: Dict[str, Tuple[str, ...]] = {
     'id': ('/usr/bin/id', '/bin/id'),
 }
 
-ALL_CHECKS = ('PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF9', 'PF10', 'PF11', 'PF12')
-#: The install gate is the default: PF1-PF10 and PF12 (S8a-3). PF11 has its own gate. pf1-pf9 and pf1-pf10 keep the
-#: sets they had.
+ALL_CHECKS = ('PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF9', 'PF10', 'PF11', 'PF12', 'PF13')
+#: The install gate is the default: PF1-PF10, PF12 (S8a-3) and PF13 (S8a-4). PF11 has its own gate. pf1-pf9 and
+#: pf1-pf10 keep the sets they had.
 GATES: Dict[str, Tuple[str, ...]] = {
-    'install': ALL_CHECKS[:10] + ('PF12',),
+    'install': ALL_CHECKS[:10] + ('PF12', 'PF13'),
     'pf1-pf9': ALL_CHECKS[:9],
     'pf1-pf10': ALL_CHECKS[:10],
     'pf11': ('PF11',),
@@ -2635,8 +2642,13 @@ class UnitPaths(NamedTuple):
 
 
 def _unit_lines(ctx: Ctx, file: str) -> List[Tuple[str, str]]:
+    return parse_unit_lines(ctx.host.read(file) or '')
+
+
+def parse_unit_lines(text: str) -> List[Tuple[str, str]]:
+    """The (key, value) assignments of a unit file's text, a continued line joined."""
     out = []
-    for raw in (ctx.host.read(file) or '').replace('\\\n', ' ').splitlines():
+    for raw in text.replace('\\\n', ' ').splitlines():
         raw = raw.strip()
         if '=' not in raw or raw.startswith(('#', ';', '[')):
             continue
@@ -4271,12 +4283,322 @@ def check_pf12(ctx: Ctx) -> Result:
 
 
 # --------------------------------------------------------------------------------------------------------------
+# PF13: the runner unit's view of the agent's tmux server (S8a-4)
+# --------------------------------------------------------------------------------------------------------------
+
+RUNNER_UNIT = 'purplemux-agent.service'
+#: The one folder that may hold the runner's unit file: the installer copies it there, owned by root.
+RUNNER_UNIT_HOME = '/etc/systemd/user'
+LINGER_DIR = '/var/lib/systemd/linger'
+#: Every tmux call of purplemux is `tmux -L purple`: the socket is ${TMUX_TMPDIR:-/tmp}/tmux-<uid>/purple.
+TMUX_SOCKET_NAME = 'purple'
+#: The values of PrivateTmp= that keep the host /tmp (an empty value resets the option to its default, no).
+PRIVATE_TMP_OFF = ('', 'no', 'false', '0', 'off')
+#: The options whose paths can hide, cover or freeze the tmux socket folder.
+PATH_OPTIONS = ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths', 'InaccessiblePaths', 'ReadOnlyPaths',
+                'MountImages')
+
+
+def user_unit_dirs(home: str, uid: int) -> Tuple[str, ...]:
+    """The unit search path of a user manager, highest precedence first (systemd.unit(5), "User Unit Search Path"),
+    with the XDG defaults: the manager's environment is not read, so a changed XDG_CONFIG_DIRS, XDG_DATA_DIRS or
+    SYSTEMD_UNIT_PATH is out of this check's sight."""
+    run = f'/run/user/{uid}/systemd'
+    return (f'{home}/.config/systemd/user.control', f'{run}/user.control', f'{run}/transient',
+            f'{run}/generator.early', f'{home}/.config/systemd/user', '/etc/xdg/systemd/user', '/etc/systemd/user',
+            f'{run}/user', '/run/systemd/user', f'{run}/generator', f'{home}/.local/share/systemd/user',
+            '/usr/local/share/systemd/user', '/usr/share/systemd/user', '/usr/local/lib/systemd/user',
+            '/usr/lib/systemd/user', f'{run}/generator.late')
+
+
+def dropin_folders(unit: str) -> List[str]:
+    """The drop-in folder names that apply to [unit]: its type's (service.d), one for each dash prefix of its name
+    (purplemux-.service.d) and its own (purplemux-agent.service.d)."""
+    name, _, kind = unit.rpartition('.')
+    parts = name.split('-')
+    return [f'{kind}.d'] + [f'{"-".join(parts[:i])}-.{kind}.d' for i in range(1, len(parts))] + [f'{unit}.d']
+
+
+class UserUnit(NamedTuple):
+    #: Each file of the unit's name in the search path, the one systemd loads first.
+    fragments: List[str]
+    #: Each .conf file in each drop-in folder that applies.
+    dropins: List[str]
+
+
+def user_unit_sources(ctx: Ctx, unit: str, home: str, uid: int) -> UserUnit:
+    """Every file that can configure the user unit [unit]. A drop-in that one of the same name in a folder of higher
+    precedence shadows is read too: a wrong guess of which one wins could hide a line, and an extra line can only
+    refuse."""
+    fragments: List[str] = []
+    dropins: List[str] = []
+    for base in user_unit_dirs(home, uid):
+        path = posixpath.join(base, unit)
+        if ctx.host.lstat(path) is not None:
+            fragments.append(path)
+        for folder in dropin_folders(unit):
+            where = posixpath.join(base, folder)
+            dropins += [posixpath.join(where, name) for name in ctx.host.listdir(where) or [] if name.endswith('.conf')]
+    return UserUnit(fragments, dropins)
+
+
+def agent_text(ctx: Ctx, path: str) -> Tuple[Optional[str], Optional[str]]:
+    """The text of [path], a file the agent can change, with its links followed (None when it is not there); or why
+    it is not read: a file on procfs or sysfs is never read, because a read of a kernel file can take what it reads."""
+    real = ctx.trust.resolve(path)[0]
+    if real is None:
+        return None, None
+    pseudo = pseudo_fs(ctx, real)
+    if pseudo is not None:
+        return None, f'{path} resolves to {real}, on {pseudo}: not read'
+    return ctx.host.read(real), None
+
+
+def expand_specifiers(value: str, home: str, uid: int, user: str) -> Optional[str]:
+    """[value] with the user unit specifiers that can name a path expanded (%T as /tmp: the manager's TMPDIR is not
+    read); None when it holds another specifier, which this check does not judge."""
+    table = {'%': '%', 'h': home, 't': f'/run/user/{uid}', 'T': '/tmp', 'V': '/var/tmp', 'U': str(uid), 'u': user}
+    if any(m.group(1) not in table for m in re.finditer(r'%(.?)', value)):
+        return None
+    return re.sub(r'%(.)', lambda m: table[m.group(1)], value)
+
+
+def option_targets(key: str, value: str) -> List[str]:
+    """The paths in the unit's mount namespace that a value of the path option [key] changes."""
+    out = []
+    for word in shlex.split(value):
+        word = word.lstrip('-+')
+        fields = word.split(':')
+        if key in ('BindPaths', 'BindReadOnlyPaths'):
+            out.append(fields[1] if len(fields) > 1 else fields[0])
+        elif key == 'MountImages':
+            out.append(fields[1] if len(fields) > 1 else '')
+        elif key == 'TemporaryFileSystem':
+            out.append(fields[0])
+        else:
+            out.append(word)
+    return out
+
+
+def _environment_names(ctx: Ctx, key: str, value: str, home: str, uid: int, user: str) -> Tuple[Set[str], str]:
+    """The names that an Environment, EnvironmentFile or PassEnvironment line gives the unit, or why they are
+    unknown."""
+    if key == 'PassEnvironment':
+        return set(value.split()), ''
+    if key == 'Environment':
+        items = shlex.split(value)
+    else:
+        path = expand_specifiers(value.lstrip('-'), home, uid, user)
+        if path is None or not path.startswith('/'):
+            return set(), f'names {value}, which this check cannot place'
+        text, why = agent_text(ctx, path)
+        if why:
+            return set(), why
+        items = [line.strip() for line in (text or '').splitlines() if line.strip() and line.strip()[0] not in '#;']
+    return {item.partition('=')[0].strip() for item in items if '=' in item}, ''
+
+
+def runner_line_problem(ctx: Ctx, key: str, value: str, home: str, uid: int, user: str) -> Optional[str]:
+    """Why the loaded line `key=value` would stop the runner from seeing the agent's tmux server; None when it
+    does not."""
+    folder = f'/tmp/tmux-{uid}'
+    try:
+        if key == 'PrivateTmp' and value.lower() not in PRIVATE_TMP_OFF:
+            return 'gives the runner its own /tmp'
+        if key == 'DynamicUser' and _yes(value):
+            return 'runs the runner as another uid, with its own /tmp'
+        if key in ('RootDirectory', 'RootImage') and value:
+            return 'gives the runner another root, so another /tmp'
+        if key == 'ProtectSystem' and value.lower() == 'strict':
+            return 'makes /tmp read-only for the runner, so tmux cannot make its socket'
+        if key in PATH_OPTIONS:
+            for target in option_targets(key, value):
+                path = expand_specifiers(target, home, uid, user)
+                if path is None or not path.startswith('/'):
+                    return f'names {target or "no mount point"}, which this check cannot place'
+                if _within(folder, clean(path)) or _within(clean(path), folder):
+                    return f'changes {clean(path)}, at or around the tmux socket folder {folder}'
+        if key in ('Environment', 'EnvironmentFile', 'PassEnvironment'):
+            names, why = _environment_names(ctx, key, value, home, uid, user)
+            if why:
+                return why
+            if 'TMUX_TMPDIR' in names:
+                return 'sets TMUX_TMPDIR, so tmux looks for its server outside /tmp'
+    except ValueError as err:
+        return f'does not parse ({err})'
+    return None
+
+
+def seen_on_host(ctx: Ctx, pid: str, path: str) -> Optional[str]:
+    """[path] as process [pid] names it, as a host path: the path itself for a process in the host's mount namespace
+    and root, else through its mountinfo (host_path)."""
+    mnt = _namespace(ctx.host, pid, 'mnt')
+    if mnt is not None and mnt == _namespace(ctx.host, '1', 'mnt') and ctx.host.readlink(f'/proc/{pid}/root') == '/':
+        return path
+    return host_path(ctx, pid, path)
+
+
+class TmuxServer(NamedTuple):
+    #: The socket path as its process bound it.
+    path: str
+    #: The socket path as the host names it, once for each view (mount namespace and root) of its holders.
+    on_host: Tuple[Optional[str], ...]
+    pids: Tuple[str, ...]
+
+
+def purple_servers(ctx: Ctx, uid: int) -> List[TmuxServer]:
+    """Each listening stream socket named tmux-<uid>/purple, in each network namespace: a tmux server of the agent
+    for `-L purple`, wherever its TMUX_TMPDIR put it."""
+    holders = socket_holders(ctx.host)
+    out: List[TmuxServer] = []
+    seen: Set[str] = set()
+    for space in network_spaces(ctx):
+        for sock in space.unix:
+            if sock.kind != 1 or not _accepts(sock) or sock.inode in seen:
+                continue
+            if posixpath.basename(sock.path) != TMUX_SOCKET_NAME or \
+                    posixpath.basename(posixpath.dirname(sock.path)) != f'tmux-{uid}':
+                continue
+            seen.add(sock.inode)
+            procs = holders.get(sock.inode, [])
+            views = tuple(dict.fromkeys(seen_on_host(ctx, p.pid, sock.path) for p in procs))
+            out.append(TmuxServer(sock.path, views, tuple(p.pid for p in procs)))
+    return out
+
+
+def tmux_view(servers: List[TmuxServer], socket: str) -> Tuple[List[str], List[str], str]:
+    """The findings, the notes and the measure for the agent's tmux servers: the runner, with TMUX_TMPDIR unset in
+    the host /tmp, finds only a server at [socket] on the host."""
+    findings: List[str] = []
+    notes: List[str] = []
+    live = [s for s in servers if s.on_host == (socket,)]
+    for server in servers:
+        if server in live:
+            continue
+        who = f'pid {", ".join(server.pids)}' if server.pids else 'no process'
+        where = ', '.join(view or 'no host path' for view in server.on_host) or 'no host path'
+        if server.path == socket:
+            findings.append(f'the tmux server that {who} holds binds {socket} in its own view, which is {where} on the '
+                            'host: the runner, in the host /tmp, would not find it')
+        elif live:
+            notes.append(f'another tmux server for -L purple listens at {server.path} ({where} on the host; {who}); '
+                         f'the runner uses the one at {socket}')
+        else:
+            findings.append(f'no tmux server listens at {socket} on the host, but the one that {who} holds listens '
+                            f'at {server.path} ({where} on the host): the runner, with TMUX_TMPDIR unset, would not '
+                            'find it')
+    if not servers:
+        notes.append(f'no tmux server listens for -L purple: the runner starts the only one, at {socket}')
+    measured = f'the tmux server at {socket}' if live else ('no tmux server' if not servers else f'none at {socket}')
+    return findings, notes, measured
+
+
+def _cmdline(host: Host, pid: str) -> List[str]:
+    raw = host.read_bytes(f'/proc/{pid}/cmdline') or b''
+    return [word.decode('utf-8', 'surrogateescape') for word in raw.split(bytes(1)) if word]
+
+
+def user_managers(ctx: Ctx, uid: int) -> List[Proc]:
+    """Each running `systemd --user` whose four uids are [uid]."""
+    out = []
+    for proc in processes(ctx.host):
+        uids = proc.ids.get('Uid:', ())
+        if proc.name != 'systemd' or not uids or any(u != uid for u in uids):
+            continue
+        words = _cmdline(ctx.host, proc.pid)
+        if words and posixpath.basename(words[0]) == 'systemd' and '--user' in words[1:]:
+            out.append(proc)
+    return out
+
+
+def unit_processes(ctx: Ctx, unit: str) -> List[Proc]:
+    """Each process whose cgroup (/proc/<pid>/cgroup, v1 or v2) is [unit]'s or one below it."""
+    out = []
+    for proc in processes(ctx.host):
+        text = ctx.host.read(f'/proc/{proc.pid}/cgroup') or ''
+        if any(unit in line.split(':', 2)[-1].split('/') for line in text.splitlines()):
+            out.append(proc)
+    return out
+
+
+def unit_findings(ctx: Ctx, unit: UserUnit, home: str, uid: int, user: str) -> List[str]:
+    findings = []
+    allowed = posixpath.join(RUNNER_UNIT_HOME, RUNNER_UNIT)
+    for fragment in unit.fragments:
+        st = ctx.host.lstat(fragment)
+        if fragment != allowed or (st is not None and st.kind == 'link'):
+            how = 'is a link' if fragment == allowed else f'is outside {RUNNER_UNIT_HOME}'
+            findings.append(f'{fragment}: a unit file of that name {how}: only the copy that the installer puts in '
+                            f'{RUNNER_UNIT_HOME}, owned by root, may define the runner')
+    for file in unit.fragments[:1] + unit.dropins:
+        text, why = agent_text(ctx, file)
+        if why:
+            findings.append(why)
+            continue
+        for key, value in parse_unit_lines(text or ''):
+            problem = runner_line_problem(ctx, key, value, home, uid, user)
+            if problem:
+                findings.append(f'{file}: {key}={value} {problem}')
+    return findings
+
+
+def check_pf13(ctx: Ctx) -> Result:
+    agent = ctx.me()
+    user, uid = agent.name, agent.uid
+    socket = f'/tmp/tmux-{uid}/purple'
+    expected = (f'linger on and one user manager of {user}, which sees the host /tmp; the agent\'s tmux server for -L '
+                f'purple at {socket} on the host; no line of {RUNNER_UNIT} or of a drop-in for it that gives the '
+                f'runner another /tmp, changes {posixpath.dirname(socket)} or sets TMUX_TMPDIR, and its file only in '
+                f'{RUNNER_UNIT_HOME}; each process of the unit sees {socket} at that path')
+    fields = _passwd_line(ctx, user)
+    if fields is None:
+        raise HostError(f'getent passwd {user}: no such user')
+    home = fields[5]
+    linger = ctx.host.lstat(posixpath.join(LINGER_DIR, user)) is not None
+    managers = user_managers(ctx, uid)
+    if not linger or len(managers) != 1:
+        blind = [] if linger else [f'{LINGER_DIR}/{user} is not there: with linger off, no user manager starts the '
+                                   'runner after a reboot']
+        if len(managers) != 1:
+            pids = f' (pids {", ".join(p.pid for p in managers)})' if managers else ''
+            blind.append(f'{len(managers)} user managers (systemd --user) of uid {uid} run{pids}, not one: the '
+                         'runner\'s view cannot be told')
+        measured = f'cannot measure: linger {"on" if linger else "off"}, {len(managers)} user manager(s)'
+        return Result('PF13', 'REFUSE', 'runner tmux view', expected, measured, tuple(blind))
+    manager = managers[0]
+    findings: List[str] = []
+    tmp = seen_on_host(ctx, manager.pid, '/tmp')
+    if tmp != '/tmp':
+        findings.append(f'the user manager (pid {manager.pid}) sees /tmp as {tmp or "no host path"} on the host: each '
+                        'unit it starts does too')
+    tmux_findings, notes, tmux_text = tmux_view(purple_servers(ctx, uid), socket)
+    findings += tmux_findings
+    unit = user_unit_sources(ctx, RUNNER_UNIT, home, uid)
+    findings += unit_findings(ctx, unit, home, uid, user)
+    if not unit.fragments:
+        notes.append(f'{RUNNER_UNIT} is not installed: the {len(unit.dropins)} drop-in(s) that would apply to it '
+                     'were read')
+    members = unit_processes(ctx, RUNNER_UNIT)
+    for proc in members:
+        seen = seen_on_host(ctx, proc.pid, socket)
+        if seen != socket:
+            findings.append(f'pid {proc.pid} ({proc.name}) of {RUNNER_UNIT} sees {socket} as {seen or "no host path"} '
+                            'on the host')
+    loaded = unit.fragments[0] if unit.fragments else 'not installed'
+    measured = (f'user manager pid {manager.pid}; {tmux_text}; unit {loaded} with {len(unit.dropins)} drop-in(s); '
+                f'{len(members)} process(es) in the unit; {len(findings)} finding(s)')
+    return Result('PF13', 'REFUSE' if findings else 'PASS', 'runner tmux view', expected, measured, tuple(findings),
+                  tuple(notes))
+
+
+# --------------------------------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------------------------------
 
 CHECKS: Dict[str, Callable[[Ctx], Result]] = {
     'PF1': check_pf1, 'PF2': check_pf2, 'PF3': check_pf3, 'PF4': check_pf4, 'PF5': check_pf5, 'PF6': check_pf6,
     'PF7': check_pf7, 'PF8': check_pf8, 'PF9': check_pf9, 'PF10': check_pf10, 'PF11': check_pf11, 'PF12': check_pf12,
+    'PF13': check_pf13,
 }
 
 

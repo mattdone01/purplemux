@@ -243,6 +243,15 @@ function fullHost(): FakeHost {
   h.file('/boot/grub/grub.cfg', GRUB_CFG, { mode: '0600' });
   h.file('/etc/purplemux/previewer.paths', '# the review job\n/usr/bin/node\n/usr/bin/git\n');
   h.file('/etc/environment', 'PATH="/usr/local/bin:/usr/bin:/bin"\n');
+  userManager(h);
+  return h;
+}
+
+/** The agent's user manager (PF13, S8a-4): linger on, and `systemd --user` of uid 1000 in the host's namespaces. */
+function userManager(h: FakeHost, pid = 2396, ns: { mnt?: string } = {}): FakeHost {
+  h.file('/var/lib/systemd/linger/mdone', '');
+  h.proc(pid, 'Name:\tsystemd\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000\n', ns);
+  h.file(`/proc/${pid}/cmdline`, '/usr/lib/systemd/systemd\0--user\0');
   return h;
 }
 
@@ -357,9 +366,9 @@ describe('frame', () => {
     expect(r.code).toBe(0);
   });
 
-  it('passes the default gate (install: PF1-PF10 and PF12) when every check holds, and PF9 reports', () => {
+  it('passes the default gate (install: PF1-PF10, PF12 and PF13) when every check holds, and PF9 reports', () => {
     const r = run(fullHost(), '--admin-user', 'oadmin');
-    for (const check of ['PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF10', 'PF12']) {
+    for (const check of ['PF1', 'PF2', 'PF3', 'PF4', 'PF5', 'PF6', 'PF7', 'PF8', 'PF10', 'PF12', 'PF13']) {
       expect(r.line(check), r.out).toMatch(new RegExp(`^${check} PASS `));
     }
     expect(r.line('PF9')).toMatch(/^PF9 REPORT /);
@@ -368,11 +377,12 @@ describe('frame', () => {
     expect(r.code).toBe(0);
   });
 
-  it('keeps the sets of the pf1-pf9 and pf1-pf10 gates: neither runs PF12 (S8a-3)', () => {
+  it('keeps the sets of the pf1-pf9 and pf1-pf10 gates: neither runs PF12 (S8a-3) or PF13 (S8a-4)', () => {
     for (const [gate, last] of [['pf1-pf9', 'PF9'], ['pf1-pf10', 'PF10']]) {
       const r = run(fullHost(), '--admin-user', 'oadmin', '--gate', gate);
       expect(r.line(last)).not.toBe('');
       expect(r.line('PF12')).toBe('');
+      expect(r.line('PF13')).toBe('');
       expect(r.result).toBe(`RESULT PASS gate=${gate.toUpperCase()} refused=- reported=PF9 mode=fixture`);
     }
   });
@@ -408,7 +418,8 @@ describe('frame', () => {
       'PF7 REFUSE could not measure: expected every read answers; measured passwd is not at /usr/bin/passwd, /bin/passwd',
     );
     expect(r.line('PF12')).toMatch(/^PF12 REFUSE CLI and folders: .*; measured no CLI at \/home\/mdone\/\.local\/bin\/purplemux; 0 of 4 transcript folder\(s\) outside \/home\/mdone$/);
-    expect(r.result).toBe('RESULT REFUSE gate=INSTALL refused=PF4,PF7,PF8,PF9,PF10,PF12 reported=- mode=fixture');
+    expect(r.line('PF13')).toMatch(/^PF13 REFUSE runner tmux view: .*; measured cannot measure: linger off, 0 user manager\(s\)$/);
+    expect(r.result).toBe('RESULT REFUSE gate=INSTALL refused=PF4,PF7,PF8,PF9,PF10,PF12,PF13 reported=- mode=fixture');
   });
 
   it('documents the invocation with -I -S -B, and stops with exit 2 without -B', () => {
@@ -3137,5 +3148,260 @@ describe('PF12: the agent\'s CLI and transcript folders (S8a-3)', () => {
     expect(run(h, '--only', 'PF12').line('PF12')).toBe(
       'PF12 REFUSE could not measure: expected every read answers; measured /nonexistent, the agent\'s home, is not there',
     );
+  });
+});
+
+describe('PF13: the runner unit sees the agent\'s tmux server (S8a-4)', () => {
+  const SOCKET = '/tmp/tmux-1000/purple';
+  const UNIT_FILE = '/etc/systemd/user/purplemux-agent.service';
+  /** The runner's unit as the repo ships it: PF13 passes it (the S8a-4 ruling). */
+  const SHIPPED = fs.readFileSync(path.resolve(__dirname, '../../../scripts/service-user/purplemux-agent.service'), 'utf8');
+  const PRIVATE_MNT = 'mnt:[4026532500]';
+  /** A view whose /tmp is a folder of the host's /tmp, as PrivateTmp=yes gives it. */
+  const PRIVATE_TMP = '22 1 8:1 / / rw - ext4 /dev/sda1 rw\n23 22 8:1 /tmp/systemd-private-abc/tmp /tmp rw - ext4 /dev/sda1 rw\n';
+  const AGENT_STATUS = (name: string): string => `Name:\t${name}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000\n`;
+  const IN_UNIT = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/purplemux-agent.service\n';
+  const own = { uid: AGENT, gid: AGENT };
+  const EXPECTED =
+    'expected linger on and one user manager of mdone, which sees the host /tmp; the agent\'s tmux server for -L purple at ' +
+    '/tmp/tmux-1000/purple on the host; no line of purplemux-agent.service or of a drop-in for it that gives the runner ' +
+    'another /tmp, changes /tmp/tmux-1000 or sets TMUX_TMPDIR, and its file only in /etc/systemd/user; each process of the ' +
+    'unit sees /tmp/tmux-1000/purple at that path';
+
+  function pf13(h: FakeHost): Run {
+    return run(h, '--only', 'PF13');
+  }
+
+  const measured = (r: Run): string => r.line('PF13').replace(/^.*; measured /, '');
+
+  /** Tmux servers of the agent, each [pid, socket path, inode], listening in the host's network namespace. */
+  function tmuxServers(h: FakeHost, servers: [number, string, number][], mnt: Record<number, string> = {}): FakeHost {
+    for (const [pid] of servers) h.proc(pid, AGENT_STATUS('tmux: server'), mnt[pid] ? { mnt: mnt[pid] } : {});
+    return h.unix(
+      servers.map(([, p, inode]) => unixLine({ inode, path: p })),
+      Object.fromEntries(servers.map(([pid, , inode]) => [inode, [pid]])),
+    );
+  }
+
+  it('passes linger on, one user manager in the host view and no tmux server, before the unit is installed', () => {
+    const r = pf13(fullHost());
+    expect(r.line('PF13')).toBe(
+      `PF13 PASS runner tmux view: ${EXPECTED}; measured user manager pid 2396; no tmux server; unit not installed with ` +
+        '0 drop-in(s); 0 process(es) in the unit; 0 finding(s)',
+    );
+    expect(r.notes('PF13')).toEqual([
+      '  PF13 (info) no tmux server listens for -L purple: the runner starts the only one, at /tmp/tmux-1000/purple',
+      '  PF13 (info) purplemux-agent.service is not installed: the 0 drop-in(s) that would apply to it were read',
+    ]);
+    expect(r.details('PF13')).toEqual([]);
+    expect(r.code).toBe(0);
+  });
+
+  it('passes the unit file that the repo ships, installed, with the live tmux server and the runner in the host view', () => {
+    const h = tmuxServers(fullHost(), [[3001, SOCKET, 7001]]);
+    h.file(UNIT_FILE, SHIPPED);
+    h.proc(3100, AGENT_STATUS('node'));
+    h.file('/proc/3100/cgroup', IN_UNIT);
+    // The tmux server that the runner started stays in the unit's cgroup (KillMode=process).
+    h.file('/proc/3001/cgroup', IN_UNIT);
+    const r = pf13(h);
+    expect(measured(r)).toBe(
+      `user manager pid 2396; the tmux server at ${SOCKET}; unit ${UNIT_FILE} with 0 drop-in(s); 2 process(es) in the unit; 0 finding(s)`,
+    );
+    expect(r.details('PF13')).toEqual([]);
+    expect(r.notes('PF13')).toEqual([]);
+    expect(r.code).toBe(0);
+  });
+
+  it('notes a second tmux server in another folder beside the live one, and refuses when only that one listens', () => {
+    const both = pf13(tmuxServers(fullHost(), [[3001, SOCKET, 7001], [3002, '/var/tmp/tmux-1000/purple', 7002]]));
+    expect(both.notes('PF13')).toEqual([
+      '  PF13 (info) another tmux server for -L purple listens at /var/tmp/tmux-1000/purple (/var/tmp/tmux-1000/purple on ' +
+        'the host; pid 3002); the runner uses the one at /tmp/tmux-1000/purple',
+      '  PF13 (info) purplemux-agent.service is not installed: the 0 drop-in(s) that would apply to it were read',
+    ]);
+    expect(both.code).toBe(0);
+    const only = pf13(tmuxServers(fullHost(), [[3002, '/var/tmp/tmux-1000/purple', 7002]]));
+    expect(only.details('PF13')).toEqual([
+      '  PF13 no tmux server listens at /tmp/tmux-1000/purple on the host, but the one that pid 3002 holds listens at ' +
+        '/var/tmp/tmux-1000/purple (/var/tmp/tmux-1000/purple on the host): the runner, with TMUX_TMPDIR unset, would not find it',
+    ]);
+    expect(measured(only)).toMatch(/^user manager pid 2396; none at \/tmp\/tmux-1000\/purple; .*; 1 finding\(s\)$/);
+    expect(only.code).toBe(1);
+  });
+
+  it('counts only a listening stream socket named tmux-<agent uid>/purple as a tmux server', () => {
+    const h = fullHost().unix([
+      unixLine({ inode: 7101, path: SOCKET, flags: '00000000', st: '03' }), // a client's end, connected
+      unixLine({ inode: 7102, path: SOCKET, type: '0002' }), // a datagram socket
+      unixLine({ inode: 7103, path: '/tmp/tmux-1001/purple' }), // another uid's server
+      unixLine({ inode: 7104, path: '/tmp/tmux-1000/default' }), // the agent's other tmux server
+    ]);
+    const r = pf13(h);
+    expect(measured(r)).toMatch(/^user manager pid 2396; no tmux server; /);
+    expect(r.code).toBe(0);
+  });
+
+  it('refuses a tmux server that binds /tmp/tmux-1000/purple in a private /tmp, and one that no process holds', () => {
+    const h = tmuxServers(fullHost(), [[3001, SOCKET, 7001]], { 3001: PRIVATE_MNT });
+    h.file('/proc/3001/mountinfo', PRIVATE_TMP);
+    expect(pf13(h).details('PF13')).toEqual([
+      `  PF13 the tmux server that pid 3001 holds binds ${SOCKET} in its own view, which is ` +
+        '/tmp/systemd-private-abc/tmp/tmux-1000/purple on the host: the runner, in the host /tmp, would not find it',
+    ]);
+    const orphan = fullHost();
+    orphan.file('/proc/1/net/unix', UNIX_HEADER + unixLine({ inode: 7001, path: SOCKET }));
+    expect(pf13(orphan).details('PF13')).toEqual([
+      `  PF13 the tmux server that no process holds binds ${SOCKET} in its own view, which is no host path on the host: ` +
+        'the runner, in the host /tmp, would not find it',
+    ]);
+  });
+
+  it('cannot measure with linger off, or with no user manager of the agent, or with two', () => {
+    const noLinger = fullHost();
+    delete noLinger.paths['/var/lib/systemd/linger/mdone'];
+    const a = pf13(noLinger);
+    expect(measured(a)).toBe('cannot measure: linger off, 1 user manager(s)');
+    expect(a.details('PF13')).toEqual([
+      '  PF13 /var/lib/systemd/linger/mdone is not there: with linger off, no user manager starts the runner after a reboot',
+    ]);
+    expect(a.code).toBe(1);
+    const none = fullHost();
+    delete none.paths['/proc/2396/status'];
+    expect(pf13(none).details('PF13')).toEqual([
+      '  PF13 0 user managers (systemd --user) of uid 1000 run, not one: the runner\'s view cannot be told',
+    ]);
+    expect(pf13(userManager(fullHost(), 2397)).details('PF13')).toEqual([
+      '  PF13 2 user managers (systemd --user) of uid 1000 run (pids 2396, 2397), not one: the runner\'s view cannot be told',
+    ]);
+  });
+
+  it('counts as the user manager only a systemd --user whose four uids are the agent\'s', () => {
+    const h = fullHost();
+    h.proc(2401, AGENT_STATUS('systemd')).file('/proc/2401/cmdline', '/sbin/init\0'); // an init of uid 1000
+    h.proc(2402, ROOT_STATUS.replace('init', 'systemd')).file('/proc/2402/cmdline', '/usr/lib/systemd/systemd\0--user\0');
+    h.proc(2403, 'Name:\tsystemd\nUid:\t1000\t0\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n');
+    h.file('/proc/2403/cmdline', '/usr/lib/systemd/systemd\0--user\0');
+    h.proc(2404, AGENT_STATUS('systemd')).file('/proc/2404/cmdline', '/usr/lib/systemd/systemd\0--system\0');
+    h.proc(2405, AGENT_STATUS('bash')).file('/proc/2405/cmdline', '/usr/lib/systemd/systemd\0--user\0');
+    const r = pf13(h);
+    expect(measured(r)).toMatch(/^user manager pid 2396; /);
+    expect(r.code).toBe(0);
+  });
+
+  it('refuses a user manager whose /tmp is not the host /tmp', () => {
+    const h = userManager(fullHost(), 2396, { mnt: PRIVATE_MNT });
+    h.file('/proc/2396/mountinfo', PRIVATE_TMP);
+    const r = pf13(h);
+    expect(r.details('PF13')).toEqual([
+      '  PF13 the user manager (pid 2396) sees /tmp as /tmp/systemd-private-abc/tmp on the host: each unit it starts does too',
+    ]);
+    expect(r.code).toBe(1);
+  });
+
+  it('refuses each loaded line that gives the runner another /tmp, changes the tmux folder or sets TMUX_TMPDIR, in each drop-in folder that applies', () => {
+    const h = fullHost();
+    for (const d of ['/home/mdone/.config', '/home/mdone/.config/systemd', '/home/mdone/.config/systemd/user']) h.dir(d, own);
+    h.dir('/run/user/1000/systemd', own).dir('/run/user/1000/systemd/transient', own);
+    h.file('/etc/systemd/user/service.d/10-tmp.conf',
+      '[Service]\nPrivateTmp=yes\nPrivateTmp=disconnected\nDynamicUser=yes\nRootDirectory=/srv/root\nRootImage=/srv/root.img\nProtectSystem=strict\n');
+    h.file('/home/mdone/.config/systemd/user/purplemux-.service.d/20-paths.conf',
+      'TemporaryFileSystem=/tmp:ro\nBindPaths=/srv/t:/tmp\nBindReadOnlyPaths=-/srv/x:/tmp/tmux-1000\nInaccessiblePaths=-/tmp/tmux-1000/purple\n' +
+        'ReadOnlyPaths=%T\nMountImages=/srv/i.raw:/tmp\nInaccessiblePaths=%E/x\nMountImages=/srv/i.raw\n', own);
+    h.file('/run/user/1000/systemd/transient/purplemux-agent.service.d/30-env.conf',
+      'Environment="TMUX_TMPDIR=/var/tmp"\nEnvironmentFile=-%h/.runner-env\nPassEnvironment=LANG TMUX_TMPDIR\nEnvironmentFile=%E/env\n' +
+        'Environment="A=1\n', own);
+    h.file('/home/mdone/.runner-env', '# the runner\nTMUX_TMPDIR=/var/tmp\n', own);
+    const r = pf13(h);
+    const env = '/run/user/1000/systemd/transient/purplemux-agent.service.d/30-env.conf';
+    const paths = '/home/mdone/.config/systemd/user/purplemux-.service.d/20-paths.conf';
+    const tmp = '/etc/systemd/user/service.d/10-tmp.conf';
+    const sets = 'sets TMUX_TMPDIR, so tmux looks for its server outside /tmp';
+    const near = (p: string): string => `changes ${p}, at or around the tmux socket folder /tmp/tmux-1000`;
+    expect(r.details('PF13')).toEqual([
+      `  PF13 ${env}: Environment="TMUX_TMPDIR=/var/tmp" ${sets}`,
+      `  PF13 ${env}: EnvironmentFile=-%h/.runner-env ${sets}`,
+      `  PF13 ${env}: PassEnvironment=LANG TMUX_TMPDIR ${sets}`,
+      `  PF13 ${env}: EnvironmentFile=%E/env names %E/env, which this check cannot place`,
+      `  PF13 ${env}: Environment="A=1 does not parse (No closing quotation)`,
+      `  PF13 ${paths}: TemporaryFileSystem=/tmp:ro ${near('/tmp')}`,
+      `  PF13 ${paths}: BindPaths=/srv/t:/tmp ${near('/tmp')}`,
+      `  PF13 ${paths}: BindReadOnlyPaths=-/srv/x:/tmp/tmux-1000 ${near('/tmp/tmux-1000')}`,
+      `  PF13 ${paths}: InaccessiblePaths=-/tmp/tmux-1000/purple ${near('/tmp/tmux-1000/purple')}`,
+      `  PF13 ${paths}: ReadOnlyPaths=%T ${near('/tmp')}`,
+      `  PF13 ${paths}: MountImages=/srv/i.raw:/tmp ${near('/tmp')}`,
+      `  PF13 ${paths}: InaccessiblePaths=%E/x names %E/x, which this check cannot place`,
+      `  PF13 ${paths}: MountImages=/srv/i.raw names no mount point, which this check cannot place`,
+      `  PF13 ${tmp}: PrivateTmp=yes gives the runner its own /tmp`,
+      `  PF13 ${tmp}: PrivateTmp=disconnected gives the runner its own /tmp`,
+      `  PF13 ${tmp}: DynamicUser=yes runs the runner as another uid, with its own /tmp`,
+      `  PF13 ${tmp}: RootDirectory=/srv/root gives the runner another root, so another /tmp`,
+      `  PF13 ${tmp}: RootImage=/srv/root.img gives the runner another root, so another /tmp`,
+      `  PF13 ${tmp}: ProtectSystem=strict makes /tmp read-only for the runner, so tmux cannot make its socket`,
+    ]);
+    expect(measured(r)).toBe('user manager pid 2396; no tmux server; unit not installed with 3 drop-in(s); 0 process(es) in the unit; 19 finding(s)');
+    expect(r.code).toBe(1);
+  });
+
+  it('passes lines that keep the host /tmp and leave the tmux folder and TMUX_TMPDIR alone, and skips folders that do not apply', () => {
+    const h = fullHost();
+    h.file('/etc/systemd/user/purplemux-agent.service.d/10-ok.conf',
+      'PrivateTmp=no\nPrivateTmp=\nPrivateTmp=false\nDynamicUser=no\nRootDirectory=\nProtectSystem=full\nBindPaths=/srv/a:/srv/b\n' +
+        'InaccessiblePaths=%h/secret /tmp/other /srv/100%%\nReadOnlyPaths=/var/tmp\nEnvironment=FOO=1 "BAR=two words"\nPassEnvironment=LANG\n' +
+        'EnvironmentFile=-/etc/purplemux/runner.env\nEnvironmentFile=-/etc/purplemux/none.env\n');
+    h.file('/etc/purplemux/runner.env', 'LANG=C\n');
+    h.file('/etc/systemd/user/other.service.d/10-x.conf', 'PrivateTmp=yes\n');
+    h.file('/etc/systemd/user/purplemux-agentx.service.d/10-x.conf', 'PrivateTmp=yes\n');
+    h.file('/etc/systemd/user/purplemux-agent.service.d/10-x.txt', 'PrivateTmp=yes\n');
+    const r = pf13(h);
+    expect(r.details('PF13')).toEqual([]);
+    expect(measured(r)).toBe('user manager pid 2396; no tmux server; unit not installed with 1 drop-in(s); 0 process(es) in the unit; 0 finding(s)');
+    expect(r.code).toBe(0);
+  });
+
+  it('refuses a unit file of that name outside /etc/systemd/user, or a link there', () => {
+    const h = fullHost();
+    for (const d of ['/home/mdone/.config', '/home/mdone/.config/systemd', '/home/mdone/.config/systemd/user']) h.dir(d, own);
+    h.file('/home/mdone/.config/systemd/user/purplemux-agent.service', SHIPPED, own);
+    h.file(UNIT_FILE, SHIPPED);
+    const r = pf13(h);
+    expect(r.details('PF13')).toEqual([
+      '  PF13 /home/mdone/.config/systemd/user/purplemux-agent.service: a unit file of that name is outside /etc/systemd/user: ' +
+        'only the copy that the installer puts in /etc/systemd/user, owned by root, may define the runner',
+    ]);
+    expect(measured(r)).toContain('unit /home/mdone/.config/systemd/user/purplemux-agent.service with 0 drop-in(s)');
+    const linked = fullHost();
+    linked.file('/srv/unit', SHIPPED).link(UNIT_FILE, '/srv/unit');
+    expect(pf13(linked).details('PF13')).toEqual([
+      `  PF13 ${UNIT_FILE}: a unit file of that name is a link: only the copy that the installer puts in /etc/systemd/user, ` +
+        'owned by root, may define the runner',
+    ]);
+  });
+
+  it('never reads a drop-in that resolves into /proc: it refuses', () => {
+    const h = fullHost();
+    for (const d of ['/home/mdone/.config', '/home/mdone/.config/systemd', '/home/mdone/.config/systemd/user']) h.dir(d, own);
+    h.dir('/home/mdone/.config/systemd/user/service.d', own);
+    h.file('/proc/kmsg', 'PrivateTmp=yes\n', { mode: '0400' });
+    h.link('/home/mdone/.config/systemd/user/service.d/x.conf', '/proc/kmsg');
+    expect(pf13(h).details('PF13')).toEqual([
+      '  PF13 /home/mdone/.config/systemd/user/service.d/x.conf resolves to /proc/kmsg, on proc at /proc: not read',
+    ]);
+  });
+
+  it('refuses a process of the runner unit that sees the tmux socket elsewhere; cgroup v1 and v2 lines both count', () => {
+    const h = tmuxServers(fullHost(), [[3001, SOCKET, 7001]]);
+    h.file(UNIT_FILE, SHIPPED);
+    h.proc(3100, AGENT_STATUS('node'), { mnt: PRIVATE_MNT }).file('/proc/3100/mountinfo', PRIVATE_TMP).file('/proc/3100/cgroup', IN_UNIT);
+    h.proc(3101, AGENT_STATUS('git')).file('/proc/3101/cgroup', '1:name=systemd:/user.slice/user@1000.service/app.slice/purplemux-agent.service\n');
+    h.proc(3102, AGENT_STATUS('vim')).file('/proc/3102/cgroup', '0::/user.slice/user@1000.service/app.slice/purplemux-agent.services\n');
+    const r = pf13(h);
+    expect(r.details('PF13')).toEqual([
+      '  PF13 pid 3100 (node) of purplemux-agent.service sees /tmp/tmux-1000/purple as /tmp/systemd-private-abc/tmp/tmux-1000/purple on the host',
+    ]);
+    expect(measured(r)).toBe(
+      `user manager pid 2396; the tmux server at ${SOCKET}; unit ${UNIT_FILE} with 0 drop-in(s); 2 process(es) in the unit; 1 finding(s)`,
+    );
+    expect(r.code).toBe(1);
   });
 });
