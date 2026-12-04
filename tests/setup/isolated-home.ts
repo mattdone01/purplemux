@@ -25,6 +25,17 @@ export const HOME_ROOT_ENV = 'PMUX_TEST_HOME_ROOT';
 /** The real TMUX_TMPDIR (default /tmp): the acceptance e2e names the LIVE socket directory with it. */
 export const REAL_TMUX_TMPDIR_ENV = 'PMUX_TEST_REAL_TMUX_TMPDIR';
 
+/**
+ * Variables a test process must not inherit (later_test_home_isolation). Each names a home other than HOME (the agent
+ * user, an agent CLI's config home, an XDG base), or the live server and tab this run was started from (its token,
+ * tab, workspace, port and tmux client). A test that needs one sets its own value.
+ */
+export const SCRUBBED_ENV = [
+  'PMUX_AGENT_USER', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'CODEX_HOME',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+  'PMUX_TOKEN', 'PMUX_TAB_TOKEN', 'PMUX_TAB_ID', 'PMUX_WORKSPACE_ID', 'PMUX_PORT', 'TMUX', 'TMUX_PANE',
+] as const;
+
 const OFFSETS_FILE = '.log-offsets.json';
 const PIDS_DIR = '.pids';
 
@@ -163,6 +174,8 @@ export default function setup(): () => void {
   process.env[REAL_HOME_ENV] = realHome;
   process.env[HOME_ROOT_ENV] = root;
   process.env.HOME = root;
+  const scrubbed = new Map(SCRUBBED_ENV.map((name) => [name, process.env[name]] as const));
+  for (const name of SCRUBBED_ENV) delete process.env[name];
   // tmux sockets too: a test that reaches `tmux -L purple` must never reach the
   // LIVE server's sessions (story 16 review r2: a prefix `-t` match could kill one).
   const realTmuxTmpdir = process.env.TMUX_TMPDIR;
@@ -175,6 +188,7 @@ export default function setup(): () => void {
       verifyNoLeaks(realHome, root);
     } finally {
       process.env.HOME = realHome;
+      for (const [name, value] of scrubbed) if (value !== undefined) process.env[name] = value;
       if (realTmuxTmpdir === undefined) delete process.env.TMUX_TMPDIR;
       else process.env.TMUX_TMPDIR = realTmuxTmpdir;
       fs.rmSync(root, { recursive: true, force: true });

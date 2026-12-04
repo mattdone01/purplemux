@@ -15,6 +15,7 @@ export default defineConfig({
     // process writes into the real ~/.purplemux/logs (see the setup files).
     globalSetup: ['tests/setup/isolated-home.ts'],
     // local-agent-side.ts installs the local agent side, as agent-side/boot.ts does in single-user mode.
-    setupFiles: ['tests/setup/record-pid.ts', 'tests/setup/local-agent-side.ts'],
+    // real-home-guard.ts comes first: it refuses any fs path under the real home before a test module loads.
+    setupFiles: ['tests/setup/real-home-guard.ts', 'tests/setup/record-pid.ts', 'tests/setup/local-agent-side.ts'],
   },
 });
