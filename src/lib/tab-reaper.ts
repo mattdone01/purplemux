@@ -51,8 +51,9 @@ export interface IReapResult {
   /** A remote reap only: tmux on the host reported the session gone after the kill. */
   sessionGone?: boolean;
   /**
-   * later_reap_protected_set: a list the reap needed could not be read. `protected-set`: the server's own descendants;
-   * nothing was signalled. `targets`: the pane's descendants or the marker scan; what the reap did list was reaped, and
+   * later_reap_protected_set: a list the reap needed could not be read. `protected-set`: the server's own processes (its
+   * descendants, its ancestors or the tmux server); the reaper signalled nothing, and the close still ends the pane's
+   * process group and its session. `targets`: the pane's descendants or the marker scan; what the reap did list was reaped, and
    * a process it did not list was not. Either way the result is never "all gone": the orphan sweep can reap the rest.
    */
   unread?: 'protected-set' | 'targets';
@@ -60,7 +61,7 @@ export interface IReapResult {
 
 /** The log line of a reap whose list could not be read, by `IReapResult.unread`. */
 export const REAP_UNREAD_LOG: Record<NonNullable<IReapResult['unread']>, string> = {
-  'protected-set': 'tab reap skipped: the server\'s own processes could not be listed, so nothing of the tab was signalled',
+  'protected-set': 'tab reap skipped: the server\'s own processes could not be listed, so the reaper signalled nothing; the pane\'s process group and its session are still closed',
   targets: 'tab reap incomplete: a list of the tab\'s processes could not be read, and a process it did not list was not signalled',
 };
 
@@ -98,8 +99,11 @@ export interface ITabReaperDeps {
   liveStart: (pid: number) => Promise<string | 'gone' | null>;
   /** The process start time (/proc/<pid>/stat field 22), or null when it is gone: a pid's identity. */
   startTime: (pid: number) => Promise<string | null>;
-  /** Pids never signalled: the server's ancestors and the tmux server. */
-  protectedPids: () => Promise<number[]>;
+  /**
+   * Pids never signalled: the server's ancestors and the tmux server. Null when a link of the ancestors, or the tmux
+   * server's pid, could not be read (#212 r1 (3)): then no process may be signalled (readProtectedSet).
+   */
+  protectedPids: () => Promise<number[] | null>;
   /**
    * The server's own descendants (terminal connections, tmux calls): never
    * a tab's, even when the server runs inside that tab's shell under nohup. Null when they could not be listed: then
@@ -120,21 +124,32 @@ export const hasTabId = (env: TEnvValues | null, tabId: string): boolean => !!en
 /** The parent pid (/proc/<pid>/stat field 4), read through the agent side; null when it is gone or cannot be read. */
 export const parentPid = async (pid: number): Promise<number | null> => (await readAgentProc({ pid, fields: ['ppid'] })).ppid ?? null;
 
-/** Every ancestor of `pid` up to init. */
-const ancestorsOf = async (pid: number): Promise<number[]> => {
+/** The parent pid, read through the agent side: `gone` when the process is gone, null when it cannot be read. */
+const readParent = async (pid: number): Promise<number | 'gone' | null> => {
+  const read = await readAgentProc({ pid, fields: ['ppid'] });
+  return read.gone ? 'gone' : read.ppid ?? null;
+};
+
+/**
+ * Every ancestor of `pid` up to init; null when a link before init could not be read (#212 r1 (3)): a chain cut there
+ * would leave an ancestor out of the protected set. A link that is gone ends the chain: nothing above it is ours.
+ */
+const ancestorsOf = async (pid: number): Promise<number[] | null> => {
   const found: number[] = [];
-  let current = await parentPid(pid);
-  while (current !== null && current > 1 && !found.includes(current)) {
+  let current = await readParent(pid);
+  while (current !== 'gone') {
+    if (current === null) return null;
+    if (current <= 1 || found.includes(current)) break;
     found.push(current);
-    current = await parentPid(current);
+    current = await readParent(current);
   }
   return found;
 };
 
 export interface IDefaultReaperSources {
   descendants: (pid: number) => Promise<number[] | null>;
-  /** The tmux server's pid, or null when it cannot be read. */
-  tmuxServerPid: () => Promise<number | null>;
+  /** The tmux server's pid; null when no server runs (tmux's own word); `unknown` when it cannot be read. */
+  tmuxServerPid: () => Promise<number | null | 'unknown'>;
 }
 
 export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaperSources): ITabReaperDeps => ({
@@ -165,8 +180,10 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
   startTime: async (pid) => (await readAgentProc({ pid, fields: ['startTime'] })).startTime ?? null,
   serverDescendants: () => descendants(process.pid),
   protectedPids: async () => {
-    const tmux = await tmuxServerPid().catch(() => null);
-    return [...(await ancestorsOf(process.pid)), ...(tmux ? [tmux] : [])];
+    const tmux = await tmuxServerPid().catch(() => 'unknown' as const);
+    const ancestors = await ancestorsOf(process.pid);
+    if (tmux === 'unknown' || ancestors === null) return null;
+    return [...ancestors, ...(tmux === null ? [] : [tmux])];
   },
   kill: (pid, signal) => agentSide().signal({ pid, signal }),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -176,12 +193,13 @@ export const defaultReaperDeps = ({ descendants, tmuxServerPid }: IDefaultReaper
 
 /**
  * The pids no reap may signal: this server, its ancestors, the tmux server and the server's own descendants. Null when
- * the descendants could not be listed: a reap or a sweep with an unknown protected set signals nothing
+ * the descendants, a link of the ancestors or the tmux server's pid could not be read: a reap or a sweep with an unknown
+ * protected set signals nothing
  * (later_reap_protected_set).
  */
 export const readProtectedSet = async (deps: ITabReaperDeps): Promise<Set<number> | null> => {
   const [protectedPids, own] = [await deps.protectedPids(), await deps.serverDescendants()];
-  return own === null ? null : new Set<number>([deps.selfPid, ...protectedPids, ...own]);
+  return own === null || protectedPids === null ? null : new Set<number>([deps.selfPid, ...protectedPids, ...own]);
 };
 
 /** A candidate: a pid, with the start time its scan read when the scan read one (a marked process). */

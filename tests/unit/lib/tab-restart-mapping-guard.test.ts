@@ -53,7 +53,7 @@ vi.mock('@/lib/claude-command', async (importOriginal) => ({
 const WS = 'ws-g';
 const SESSION = `pt-${WS}-pane-a-tab-t`;
 const SESSION_ID = '0b5c3a3e-6a8e-4c39-9f1e-2a5f3c1d9e70';
-const REAP = { reaper: 'linux', envMarker: 'present', killed: [], survivors: [] };
+const REAP = { reaper: 'linux', envMarker: 'present', killed: [], survivors: [], unknown: [] };
 
 describe('tab restart under a queued mapping writer (ADR-0028 §2)', () => {
   beforeEach(async () => {

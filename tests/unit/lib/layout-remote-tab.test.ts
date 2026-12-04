@@ -194,7 +194,7 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
       { id: 'tab-r', sessionName: 'pt-ws-a-pane-1-tab-r', name: '', order: 0, panelType: 'claude-code', host: 'host-b',
         orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-r', runtimeGeneration: 'g', launch: { at: 1 }, turn: { generation: 't', runtimeGeneration: 'g', at: 2 } } },
     ]));
-    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [] } as never);
+    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [] } as never);
     const { closeTab } = await import('@/lib/layout-store');
     expect((await closeTab('ws-a', 'pane-1', 'tab-r')).ok).toBe(true);
   });
@@ -204,7 +204,7 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
       { id: 'tab-r', sessionName: 'pt-ws-a-pane-1-tab-r', name: '', order: 0, panelType: 'claude-code', host: 'host-b',
         orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-r', runtimeGeneration: 'g', launch: { at: 1 } } },
     ]));
-    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], sessionGone: true } as never);
+    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [], sessionGone: true } as never);
     tmux.observeSessionStrict.mockResolvedValueOnce({ state: 'unknown', reason: 'no server running' } as never);
     const { closeTab } = await import('@/lib/layout-store');
     expect((await closeTab('ws-a', 'pane-1', 'tab-r')).ok).toBe(true);
@@ -215,7 +215,7 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
       { id: 'tab-r', sessionName: 'pt-ws-a-pane-1-tab-r', name: '', order: 0, panelType: 'claude-code', host: 'host-b',
         orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-r', runtimeGeneration: 'g', turn: { generation: 't', runtimeGeneration: 'g', at: 2 } } },
     ]));
-    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [] } as never);
+    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote-skipped', envMarker: 'unknown', killed: [], survivors: [], unknown: [] } as never);
     tmux.observeSessionStrict.mockResolvedValueOnce({ state: 'unknown', reason: 'host does not answer' } as never);
     const { closeTab } = await import('@/lib/layout-store');
     expect((await closeTab('ws-a', 'pane-1', 'tab-r')).ok).toBe(true);
@@ -229,7 +229,7 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
     const { ensureTabToken, getTabTokenRecord } = await import('@/lib/tab-token');
     await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-r' }, 'pt-ws-a-pane-1-tab-r');
     expect(getTabTokenRecord('tab-r')).not.toBeNull();
-    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }], sessionGone: false } as never);
+    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }], unknown: [], sessionGone: false } as never);
     const { closeTab } = await import('@/lib/layout-store');
     await expect(closeTab('ws-a', 'pane-1', 'tab-r')).rejects.toThrow('Pending work retained');
     expect(getTabTokenRecord('tab-r')).toBeNull();
@@ -240,9 +240,85 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
       { id: 'tab-r', sessionName: 'pt-ws-a-pane-1-tab-r', name: '', order: 0, panelType: 'claude-code', host: 'host-b',
         orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-r', runtimeGeneration: 'g', launch: { at: 1 } } },
     ]));
-    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }] } as never);
+    tmux.killSession.mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }], unknown: [] } as never);
     const { closeTab } = await import('@/lib/layout-store');
     await expect(closeTab('ws-a', 'pane-1', 'tab-r')).rejects.toThrow('Pending work retained');
+  });
+
+  // #212 r1 (1): a reap that could not read a list, or a target it could not read, killed not known all.
+  const BUSY = { launch: { at: 1 } } as const;
+  // tmux's own word is 'absent' here, so only the reap can keep the tab (no answer queued by an earlier test is left).
+  const tmuxSaysAbsent = () => {
+    tmux.observeSessionStrict.mockReset();
+    tmux.observeSessionStrict.mockResolvedValue({ state: 'absent', reason: 'tmux said so' });
+  };
+  const LOCAL_READ = { reaper: 'linux', envMarker: 'present', killed: [], survivors: [], unknown: [] } as const;
+  it.each([
+    ['the targets were unread', { ...LOCAL_READ, unread: 'targets' }],
+    ['the protected set was unread', { ...LOCAL_READ, unread: 'protected-set' }],
+    ['a target could not be read', { ...LOCAL_READ, unknown: [{ pid: 9, comm: 'x', args: 'x' }] }],
+  ])('a busy local tab is kept when %s (#212 r1)', async (_why, reap) => {
+    await writeLayout('ws-a', baseLayout([
+      { id: 'tab-l', sessionName: 'pt-ws-a-pane-1-tab-l', name: '', order: 0, panelType: 'claude-code',
+        orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-l', runtimeGeneration: 'g', ...BUSY } },
+    ]));
+    tmux.killSession.mockResolvedValueOnce(reap as never);
+    tmuxSaysAbsent();
+    const { closeTab } = await import('@/lib/layout-store');
+    await expect(closeTab('ws-a', 'pane-1', 'tab-l')).rejects.toThrow('Pending work retained');
+    expect((JSON.parse(await fs.readFile(layoutFile('ws-a'), 'utf-8')) as { root: { tabs: Array<{ id: string }> } }).root.tabs.map((t) => t.id)).toEqual(['tab-l']);
+  });
+
+  it('a busy local tab with a turn in progress is kept on an unread reap (#212 r1)', async () => {
+    await writeLayout('ws-a', baseLayout([
+      { id: 'tab-l', sessionName: 'pt-ws-a-pane-1-tab-l', name: '', order: 0, panelType: 'claude-code',
+        orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-l', runtimeGeneration: 'g', turn: { generation: 't', runtimeGeneration: 'g', at: 2 } } },
+    ]));
+    tmux.killSession.mockResolvedValueOnce({ ...LOCAL_READ, unread: 'targets' } as never);
+    tmuxSaysAbsent();
+    const { closeTab } = await import('@/lib/layout-store');
+    await expect(closeTab('ws-a', 'pane-1', 'tab-l')).rejects.toThrow('Pending work retained');
+  });
+
+  it('the same busy local tab closes on a reap that read everything (#212 r1 control)', async () => {
+    await writeLayout('ws-a', baseLayout([
+      { id: 'tab-l', sessionName: 'pt-ws-a-pane-1-tab-l', name: '', order: 0, panelType: 'claude-code',
+        orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-l', runtimeGeneration: 'g', ...BUSY } },
+    ]));
+    tmux.killSession.mockResolvedValueOnce(LOCAL_READ as never);
+    tmuxSaysAbsent();
+    const { closeTab } = await import('@/lib/layout-store');
+    expect((await closeTab('ws-a', 'pane-1', 'tab-l')).ok).toBe(true);
+  });
+
+  it('an idle local tab closes on an unread reap: nothing is in progress to keep (#212 r1, ADR-0016)', async () => {
+    await writeLayout('ws-a', baseLayout([
+      { id: 'tab-l', sessionName: 'pt-ws-a-pane-1-tab-l', name: '', order: 0, panelType: 'claude-code' },
+    ]));
+    tmux.killSession.mockResolvedValueOnce({ ...LOCAL_READ, unread: 'protected-set' } as never);
+    const { closeTab } = await import('@/lib/layout-store');
+    const closed = await closeTab('ws-a', 'pane-1', 'tab-l');
+    expect(closed.ok).toBe(true);
+    expect(closed.reap).toMatchObject({ unread: 'protected-set' });
+  });
+
+  it('a pane close keeps a busy local tab on an unread reap (#212 r1)', async () => {
+    const twoPanes: ILayoutData = {
+      root: { type: 'split', orientation: 'horizontal', ratio: 50, children: [
+        { type: 'pane', id: 'pane-1', activeTabId: 'tab-l', tabs: [
+          { id: 'tab-l', sessionName: 'pt-ws-a-pane-1-tab-l', name: '', order: 0, panelType: 'claude-code',
+            orchestrationActivity: { sessionName: 'pt-ws-a-pane-1-tab-l', runtimeGeneration: 'g', ...BUSY } },
+        ] },
+        { type: 'pane', id: 'pane-2', activeTabId: null, tabs: [] },
+      ] } as never,
+      activePaneId: 'pane-1',
+      updatedAt: '2026-10-10T00:00:00.000Z',
+    };
+    await writeLayout('ws-a', twoPanes);
+    tmux.killSession.mockResolvedValueOnce({ ...LOCAL_READ, unread: 'targets' } as never);
+    tmuxSaysAbsent();
+    const { closePaneInLayout } = await import('@/lib/layout-store');
+    await expect(closePaneInLayout('ws-a', 'pane-1')).rejects.toThrow('Pending work retained');
   });
 
   it('a pane close refused by a later busy-work check revokes the tokens of the remote tabs it already reaped (review r4)', async () => {
@@ -262,8 +338,8 @@ describe('remote tabs in the layout store (ADR-0022)', () => {
     const { ensureTabToken, getTabTokenRecord } = await import('@/lib/tab-token');
     await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-r' }, 'pt-ws-a-pane-1-tab-r');
     tmux.killSession
-      .mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], sessionGone: true } as never)
-      .mockResolvedValueOnce({ reaper: 'linux', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }] } as never);
+      .mockResolvedValueOnce({ reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [], sessionGone: true } as never)
+      .mockResolvedValueOnce({ reaper: 'linux', envMarker: 'present', killed: [], survivors: [{ pid: 9, comm: 'x', args: 'x' }], unknown: [] } as never);
     const { closePaneInLayout } = await import('@/lib/layout-store');
     await expect(closePaneInLayout('ws-a', 'pane-1')).rejects.toThrow('Pending work retained');
     expect(getTabTokenRecord('tab-r')).toBeNull();

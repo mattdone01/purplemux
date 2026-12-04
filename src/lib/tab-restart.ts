@@ -99,11 +99,11 @@ const busyWork = (tab: ITab): IAbandonedWork | null => {
 };
 
 /**
- * The reap killed every tab-owned process and the session is gone; abandoned work also needs a proven reaper. A reap
- * whose list could not be read, or a target it cannot read, killed not known all (later_reap_protected_set).
+ * The reap killed every tab-owned process and the session is gone; abandoned work also needs a proven reaper. A target
+ * the reap cannot read killed not known all (later_reap_protected_set); an unread list has its own answer, before this.
  */
 const reapConfirmed = async (tab: ITab, reap: IReapResult, abandoned: boolean): Promise<boolean> => {
-  if (reap.unread || reap.survivors.length > 0 || reap.unknown.length > 0) return false;
+  if (reap.survivors.length > 0 || reap.unknown.length > 0) return false;
   if (abandoned && reap.reaper !== 'linux' && reap.reaper !== 'remote') return false;
   if (tab.host) return reap.reaper === 'remote' && reap.sessionGone === true;
   // Only tmux's own word confirms the session is gone: an unknown presence confirms nothing (S5d r1 gate).
@@ -169,7 +169,10 @@ const restartLocked = async (request: IRestartTabInput, run: IRestartRun): Promi
     const reap = await killSession(tab.sessionName, { tabId });
     // With a tab id, killSession always answers with a reap; none means nothing proves the processes died.
     if (!reap) return await notConfirmed('no reap came back; nothing was relaunched', 'not-confirmed');
-    reaped = { killed: reap.killed.length, survivors: reap.survivors.length };
+    reaped = { killed: reap.killed.length, survivors: reap.survivors.length, ...(reap.unread ? { unread: reap.unread } : {}) };
+    if (reap.unread) {
+      return await notConfirmed(`the reap could not read a list it needed (${reap.unread}): not every process is known to be gone; nothing was relaunched`, 'not-confirmed');
+    }
     if (!(await reapConfirmed(tab, reap, abandoned !== null))) {
       return await notConfirmed('the reap left a process or the session behind; nothing was relaunched', 'not-confirmed');
     }

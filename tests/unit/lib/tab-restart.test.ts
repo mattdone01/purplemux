@@ -569,17 +569,22 @@ describe('restartTab (ADR-0028)', () => {
   });
 
   // later_reap_protected_set: a reap whose listing failed, or whose targets it cannot read, killed not known all.
+  // #212 r1 (6): an unread list has its own reason, and `unread` is in reaped and in the audit line.
   it.each([
-    ['the protected set was not listed', { unread: 'protected-set', killed: [] }],
-    ['the targets were not all listed', { unread: 'targets' }],
-    ['a target is unknown', { unknown: [{ pid: 78, comm: 'sleep', args: 'sleep 600' }] }],
-  ])('%s: 500 restart-not-confirmed, and nothing is relaunched', async (_name, part) => {
+    ['the protected set was not listed', { unread: 'protected-set', killed: [] }, { killed: 0, survivors: 0, unread: 'protected-set' },
+      'the reap could not read a list it needed (protected-set): not every process is known to be gone; nothing was relaunched'],
+    ['the targets were not all listed', { unread: 'targets' }, { killed: 1, survivors: 0, unread: 'targets' },
+      'the reap could not read a list it needed (targets): not every process is known to be gone; nothing was relaunched'],
+    ['a target is unknown', { unknown: [{ pid: 78, comm: 'sleep', args: 'sleep 600' }] }, { killed: 1, survivors: 0 },
+      'the reap left a process or the session behind; nothing was relaunched'],
+  ])('%s: 500 restart-not-confirmed with its own reason, and nothing is relaunched', async (_name, part, reaped, error) => {
     tmux.killSession.mockResolvedValue({ ...REAP, unknown: [], ...part });
     await writeLayout([claudeTab()]);
     const { restartTab } = await import('@/lib/tab-restart');
-    expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed' });
+    expect((await restartTab(input())).body).toEqual({ code: 'restart-not-confirmed', tabId: 'tab-t', reaped, error });
     expect(tmux.createSession).not.toHaveBeenCalled();
     expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+    expect(await auditLines()).toEqual([expect.objectContaining({ outcome: 'not-confirmed', reaped })]);
   });
 
   it('a session still present after the reap answers 500 restart-not-confirmed', async () => {

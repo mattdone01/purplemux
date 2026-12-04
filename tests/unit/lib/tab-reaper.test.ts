@@ -97,6 +97,76 @@ describe('the default reaper deps read through the agent side (S5b2-2b)', () => 
   });
 });
 
+// #212 r1 (3): the ancestor half of the protected set and the tmux server's pid. An unread link, or an unread tmux pid,
+// makes the whole set unknown; a link that is gone ends the chain.
+describe('the protected pids of the default deps (later_reap_protected_set, #212 r1 (3))', () => {
+  afterEach(() => setAgentSide(null));
+  const SERVER = process.pid;
+  /** A parent chain SERVER -> 900 -> 800 -> 1, where `at` answers for one link instead. */
+  const chain = (at?: { pid: number; answer: 'unread' | 'gone' | 'refused' }) => {
+    const parents: Record<number, number> = { [SERVER]: 900, 900: 800, 800: 1 };
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => {
+        if (at?.pid === request.pid && at.answer === 'refused') throw Object.assign(new Error('no runner'), { code: 'ERUNNERDOWN' });
+        if (at?.pid === request.pid && at.answer === 'unread') return { pid: request.pid, gone: false, ppid: null } as never;
+        if (at?.pid === request.pid && at.answer === 'gone') return { pid: request.pid, gone: true, ppid: null } as never;
+        return { pid: request.pid, gone: false, ppid: parents[request.pid] ?? null } as never;
+      },
+    });
+  };
+  const deps = (tmux: () => Promise<number | null | 'unknown'>) => defaultReaperDeps({ descendants: async () => [], tmuxServerPid: tmux });
+
+  it('every link read: the ancestors up to init and the tmux server', async () => {
+    chain();
+    expect(await deps(async () => 4242).protectedPids()).toEqual([900, 800, 4242]);
+  });
+
+  it('no tmux server (tmux\'s own word): the ancestors only', async () => {
+    chain();
+    expect(await deps(async () => null).protectedPids()).toEqual([900, 800]);
+  });
+
+  it.each(['unread', 'refused'] as const)('a link before init that is %s: the set is unknown (null), never cut short', async (answer) => {
+    chain({ pid: 900, answer });
+    expect(await deps(async () => 4242).protectedPids()).toBeNull();
+  });
+
+  it('the server\'s own link unread: unknown too', async () => {
+    chain({ pid: SERVER, answer: 'unread' });
+    expect(await deps(async () => 4242).protectedPids()).toBeNull();
+  });
+
+  it('a link that is gone ends the chain: nothing above it is the server\'s', async () => {
+    chain({ pid: 900, answer: 'gone' });
+    expect(await deps(async () => 4242).protectedPids()).toEqual([900, 4242]);
+  });
+
+  it.each([
+    ['answers unknown', async () => 'unknown' as const],
+    ['rejects', async () => { throw new Error('tmux did not answer'); }],
+  ])('a tmux server pid that %s: the set is unknown (null)', async (_how, tmux) => {
+    chain();
+    expect(await deps(tmux).protectedPids()).toBeNull();
+  });
+
+  it('an unknown protected set: a reap signals nothing, and says why', async () => {
+    chain({ pid: 900, answer: 'unread' });
+    const sent: IAgentSignalRequest[] = [];
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => ({ pid: request.pid, gone: false, ppid: request.pid === SERVER ? 900 : null }) as never,
+      procFind: async () => [{ pid: 4343, startTime: 's' }] as never,
+      signal: async (request) => { sent.push(request); },
+    });
+    const real = deps(async () => null);
+    const result = await reapTabProcesses({ ...real, procAvailable: async () => true, descendants: async () => [4343], serverDescendants: async () => [] },
+      { tabId: 'tab-t', panePid: 4343 });
+    expect(sent).toEqual([]);
+    expect(result).toMatchObject({ unread: 'protected-set', killed: [], survivors: [], unknown: [] });
+  });
+});
+
 describe('reapTabProcesses (fake /proc)', () => {
   const fake = (opts: {
     procs: Record<number, { environ?: string[]; uid?: number; pgid?: number; ignoresTerm?: boolean; stopped?: boolean }>;

@@ -613,10 +613,12 @@ DELETE /api/cli/tabs/<tabId>?workspaceId=WS[&keepProcesses=1]
   the layout kept the tab; the CLI then exits 1 (close-not-confirmed) instead of printing ok. unknown
   lists processes that were signalled and then could not be read: not known to be gone, never counted
   killed. unread: a list the reap needed could not be read. "protected-set": the server's own
-  processes, so nothing of the tab was signalled; "targets": the pane's descendants or the marker
-  scan, so a process the reap did not list was not signalled. Neither is "all gone": the CLI prints a
-  "reap:" line, a restart is not confirmed, and "purplemux tab orphans --reap" can reap what is left. Every kill
-  is audited in ~/.purplemux/audit/coordination.jsonl.
+  processes (its descendants, its ancestors or the tmux server), so the reaper signalled nothing, while
+  the pane's process group and its session were still closed; "targets": the pane's descendants or the
+  marker scan, so a process the reap did not list was not signalled. Neither is "all gone": the close
+  still answers ok (CLI exit 0) with a "reap:" line that names what is left; a tab with a turn or a
+  launch in progress is kept, a restart is not confirmed, and "purplemux tab orphans --reap" can reap
+  what is left. Every kill is audited in ~/.purplemux/audit/coordination.jsonl.
 
 POST /api/cli/tabs/<tabId>/restart?workspaceId=WS
   Body: { "clear"?: boolean, "interrupt"?: boolean }   (ADR-0028; own workspace only)

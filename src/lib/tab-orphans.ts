@@ -207,7 +207,10 @@ export interface IOrphanSessionReapOutcome {
   session: string;
   workspaceId: string | null;
   tabId: string | null;
-  /** `unknown`: the close threw (a remote host stopped answering); the session may still run. */
+  /**
+   * `unknown`: the close threw (a remote host stopped answering), and the session may still run; or the reap left a target
+   * it cannot read, or could not read a list it needed (`unread`), so not every process is known to be gone.
+   */
   outcome: 'closed' | 'survivor' | 'refused' | 'unknown';
   refusal?: TOrphanRefusal;
   /** A refusal's sentence: what was read and what a reap needs. */
@@ -215,6 +218,8 @@ export interface IOrphanSessionReapOutcome {
   /** The processes the tab reaper ended with the session, and those it could not. */
   killed?: number[];
   survivors?: number[];
+  /** The tab reap's own `unread` (later_reap_protected_set): which list it could not read. */
+  unread?: 'protected-set' | 'targets';
 }
 
 /**

@@ -98,9 +98,14 @@ Amendment, 4 Dec 2026 (later_reap_protected_set): a list that the reap needs and
 descendant walk (`getDescendantPids`) answers null when one list of children cannot be read. If the server's own
 descendants cannot be listed, the protected set is unknown: the reap signals nothing, and the result says
 `unread: protected-set`. If the pane's descendants or the marker scan cannot be read, the reap signals what it listed, and
-the result says `unread: targets`. Either way the audit line and the server log say why, the CLI prints a `reap:` line, a
-restart is not confirmed, and `tab orphans --reap` can reap what is left. The orphan sweep obeys the same rule: a local
-scan reports the host `unread`, and a local reap refuses every target `protected-set-unread`.
+the result says `unread: targets`. Either way the audit line and the server log say why, and `tab orphans --reap` can reap
+what is left. The close of an idle tab still completes: the pane's process group and its session are closed, the route
+answers `ok: true` with `unread`, and the CLI exits 0 and prints a `reap:` line that names what is left. A tab with a turn
+or a launch in progress is kept (the pending-work check refuses the close, as for a survivor or an `unknown` target), and
+a restart is not confirmed: it answers 500 `restart-not-confirmed` with `reaped.unread`. The protected set is unknown also
+when a link of the server's ancestors, or the tmux server's pid, cannot be read (only tmux's own word is no server:
+"no server running on <path>", or "error connecting to <path> (No such file or directory)"). The orphan sweep obeys the same rule: a local scan reports the host `unread`, a local reap refuses every target
+`protected-set-unread`, and a session it closed with an unread reap is `unknown`, with `unread` in its audit line.
 
 ## Consequences
 - A caller branches on the exit code alone. Exit 4 is the one to never retry. `session-not-running` is exit 4 although a person can restart the session under the same tab id (`restartTabSession`, `crossCheckLayout`): no caller retry brings it back, so the CLI hint says a person must restart the tab.
