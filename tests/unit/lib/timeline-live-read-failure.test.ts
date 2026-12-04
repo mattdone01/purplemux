@@ -501,6 +501,14 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     openWatches(file)[0].handlers.onChange();
     await vi.waitFor(() => expect(JSON.stringify(appends(ws))).toContain('after the fault'), { timeout: 3000 });
 
+    // Another session is unread: its client never keeps the old session's transcript (#197 r2 (3)).
+    ws.sent = [];
+    await report({ ...info, sessionId: '0f9e2c4a-1111-2222-3333-444455558888', jsonlPath: null, unread: 'EIO' });
+    expect(openWatches(file)).toHaveLength(0);
+    expect(ws.sent).toEqual([readFailed('EIO')]);
+    await report(info);
+    await vi.waitFor(() => expect(openWatches(file)).toHaveLength(1));
+
     // A settled answer that the session has no transcript still ends the subscription, as before.
     await report({ ...info, jsonlPath: null });
     expect(openWatches(file)).toHaveLength(0);

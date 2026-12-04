@@ -164,90 +164,140 @@ export const watchSessions = (
   let endUnreported = false;
   // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
+  // Polls and hooks in the order they came, and the latest one that answered: an earlier one that answers late never
+  // puts its session back (#197 r2 (4)).
+  let asked = 0;
+  let answered = 0;
+  // A lookup of this watch runs: no other one starts, so a store that hangs holds one at a time (#197 r2 (1)).
+  let looking = false;
+  // The latest hook whose transcript is still to look up.
+  let waiting: { info: ISessionInfo; ask: number } | null = null;
+  const latestWaiting = () => waiting;
   const watchedSession = options?.tmuxSession;
 
-  const rememberInfo = (info: ISessionInfo) => {
+  const rememberInfo = (info: ISessionInfo, ask: number) => {
+    answered = ask;
     if (info.pid) currentPid = info.pid;
     if (info.status !== 'unknown') endUnreported = false;
     currentSessionId = info.sessionId;
     unreadInfo = info.unread !== undefined && info.sessionId ? info : null;
   };
 
+  const settleHook = (info: ISessionInfo, ask: number) => {
+    if (stopped || ask < answered) return;
+    rememberInfo(info, ask);
+    onChange(info);
+  };
+
+  const lookUpWaiting = async () => {
+    if (looking) return;
+    looking = true;
+    try {
+      for (let hook = latestWaiting(); hook && !stopped; hook = latestWaiting()) {
+        const { sessionId } = hook.info;
+        const found: Partial<ISessionInfo> = sessionId
+          ? await findGrokSessionByIdOrFail(sessionId).then(
+            (ref) => ({ jsonlPath: ref?.jsonlPath ?? null }),
+            (error: unknown) => ({ unread: failureCode(error) }),
+          )
+          : {};
+        // A later hook of the same session gets this answer too; one of another session is looked up next.
+        const latest = latestWaiting();
+        if (latest?.info.sessionId !== sessionId) continue;
+        waiting = null;
+        settleHook({ ...latest.info, ...found }, latest.ask);
+      }
+    } finally {
+      looking = false;
+    }
+  };
+
   // A hook lands before the transcript file exists, so the id it carries is
   // resolved to a path here rather than trusted to be complete.
-  const handleSessionInfo = async (tmuxSession: string, info: ISessionInfo) => {
+  const handleSessionInfo = (tmuxSession: string, info: ISessionInfo) => {
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
-    let resolved: ISessionInfo = info;
-    if (!info.jsonlPath && info.sessionId) {
-      try {
-        resolved = { ...info, jsonlPath: (await findGrokSessionByIdOrFail(info.sessionId))?.jsonlPath ?? null };
-      } catch (error) {
-        resolved = { ...info, unread: failureCode(error) };
-      }
+    asked += 1;
+    if (info.jsonlPath || !info.sessionId) {
+      waiting = null;
+      settleHook(info, asked);
+      return;
     }
-    if (stopped) return;
-    rememberInfo(resolved);
-    onChange(resolved);
+    waiting = { info, ask: asked };
+    void lookUpWaiting();
   };
 
   if (watchedSession) grokHookEvents.on('session-info', handleSessionInfo);
 
-  const poll = async () => {
-    if (stopped) return;
-    if (!currentPid) {
-      const info = await detectActiveSession(panePid, undefined, {
-        tmuxSession: watchedSession,
-      });
-      if (stopped) return;
-      const settlesEnd = endUnreported && info.status !== 'unknown';
-      rememberInfo(info);
-      if (info.sessionId || settlesEnd) onChange(info);
-      return;
-    }
-    // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
-    const state = await processState(currentPid);
-    if (stopped || state === 'unknown') return;
-    if (state === 'gone') {
-      currentPid = null;
-      endUnreported = true;
-      const info = await detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
-      if (stopped) return;
-      // A later poll or a hook reported the end, or the next session, while this detection ran.
-      if (!endUnreported && !info.sessionId) return;
-      rememberInfo(info);
-      onChange(info);
-      return;
-    }
+  const detect = () => detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
+
+  /** The session of the grok that runs: its first detection, its unread transcript again, or a session it had not yet. */
+  const look = async () => {
+    asked += 1;
+    const ask = asked;
     const unread = unreadInfo;
-    if (unread?.sessionId) {
+    if (!currentPid) {
+      const info = await detect();
+      if (stopped) return;
+      if (ask < answered) {
+        // A hook named the session meanwhile: only the process is news.
+        if (info.pid) currentPid = info.pid;
+        return;
+      }
+      const settlesEnd = endUnreported && info.status !== 'unknown';
+      rememberInfo(info, ask);
+      if (info.sessionId || settlesEnd) onChange(info);
+    } else if (unread?.sessionId) {
       const ref = await findGrokSessionByIdOrFail(unread.sessionId).catch(() => 'unread' as const);
       // Still unread, or a hook or another poll answered meanwhile.
       if (stopped || ref === 'unread' || unreadInfo !== unread) return;
       const info: ISessionInfo = { ...unread, jsonlPath: ref?.jsonlPath ?? null, cwd: ref?.cwd ?? unread.cwd };
       delete info.unread;
-      rememberInfo(info);
+      rememberInfo(info, ask);
       onChange(info);
-      return;
+    } else if (!currentSessionId) {
+      const info = await detect();
+      if (stopped || ask < answered || info.sessionId === currentSessionId) return;
+      rememberInfo(info, ask);
+      onChange(info);
     }
-    if (!currentSessionId) {
-      const info = await detectActiveSession(panePid, undefined, {
-        tmuxSession: watchedSession,
-      });
-      if (info.sessionId !== currentSessionId) {
-        rememberInfo(info);
+  };
+
+  const poll = async () => {
+    if (stopped) return;
+    if (currentPid) {
+      // Only a process known to be gone has ended; one whose state could not be read is asked again at the next poll.
+      const state = await processState(currentPid);
+      if (stopped || state === 'unknown') return;
+      if (state === 'gone') {
+        currentPid = null;
+        endUnreported = true;
+        asked += 1;
+        const ask = asked;
+        const info = await detect();
+        if (stopped || ask < answered) return;
+        rememberInfo(info, ask);
         onChange(info);
+        return;
       }
     }
+    if (looking) return;
+    looking = true;
+    try {
+      await look();
+    } finally {
+      looking = false;
+    }
+    void lookUpWaiting();
   };
 
   const pollTimer = setInterval(poll, PID_POLL_INTERVAL);
 
   if (!options?.skipInitial) {
-    detectActiveSession(panePid, undefined, {
-      tmuxSession: watchedSession,
-    }).then((info) => {
-      if (stopped) return;
-      rememberInfo(info);
+    asked += 1;
+    const ask = asked;
+    detect().then((info) => {
+      if (stopped || ask < answered) return;
+      rememberInfo(info, ask);
       onChange(info);
     });
   }
