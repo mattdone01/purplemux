@@ -1,6 +1,6 @@
 import os from 'os';
 import path from 'path';
-import { isAgentSignal } from '@/lib/agent-side/env';
+import { isAgentSignal } from '@/lib/agent-side/signal';
 import { AGENT_HOME_CWD } from '@/lib/agent-side/types';
 import type { IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 

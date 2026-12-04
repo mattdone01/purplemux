@@ -23,6 +23,9 @@ import type {
   IAgentPty,
   IAgentSide,
   IAgentSignalRequest,
+  IAgentWatch,
+  IAgentWatchHandlers,
+  IAgentWatchRequest,
 } from '@/lib/agent-side/types';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
@@ -394,5 +397,12 @@ export class RunnerAgentSide implements IAgentSide {
 
   pty(): IAgentPty {
     return notYet('a terminal');
+  }
+
+  /** A watch through the runner comes with S5c-2 (it fires once on every arm, r2 B): until then `ready` rejects. */
+  watch(_request: IAgentWatchRequest, _handlers: IAgentWatchHandlers): IAgentWatch {
+    const ready = Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent watches through the runner come with S5c-2'));
+    ready.catch(() => {});
+    return { ready, close: () => {} };
   }
 }
