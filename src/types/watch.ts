@@ -60,4 +60,42 @@ export interface IWatchView extends IWatch {
   owner: 'live' | 'closed' | 'unknown';
 }
 
+/**
+ * A watch's state in the host list (W1): `live`; `holder-gone`, its owner tab is closed (the next full pass of the
+ * server ends it and frees its slot); `holder-unknown`, its workspace layout cannot be read (kept, never ended on a
+ * guess); `past-until`, its expiry passed and its notice is still waiting to be queued.
+ */
+export type THostWatchState = 'live' | 'holder-gone' | 'holder-unknown' | 'past-until';
+
+/**
+ * One watch of the host list (W1): server words only. The caller's label and the last error's text are left out: the
+ * list is read across workspaces, and a label is another tab's free text.
+ */
+export interface IHostWatchView {
+  id: string;
+  kind: TWatchKind;
+  target: string;
+  until: TWatchUntil;
+  workspaceId: string;
+  tabId: string;
+  /** True for a pr or ref watch: it holds one slot of the host's GitHub cap. */
+  github: boolean;
+  createdAt: number;
+  lastCheckedAt: number | null;
+  expiresAt: number;
+  ageSeconds: number;
+  expiresInSeconds: number;
+  state: THostWatchState;
+  failures: number;
+  lastErrorCode: TWatchFailure | null;
+}
+
+export interface IHostWatchList {
+  /** The GitHub watches the host holds against its cap. */
+  github: { host: number; cap: number; tabShare: number };
+  /** How many watches are in each state. */
+  states: Record<THostWatchState, number>;
+  watches: IHostWatchView[];
+}
+
 export type TWatchErrorCode = 'watch-invalid' | 'watch-cap' | 'watch-not-found' | 'gh-unavailable' | 'forbidden' | 'caller-unresolved';

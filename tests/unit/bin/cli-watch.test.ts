@@ -59,6 +59,7 @@ await Promise.all([
   import('@/lib/watch-store'),
   import('@/pages/api/cli/watches/index'),
   import('@/pages/api/cli/watches/[id]'),
+  import('@/pages/api/cli/watches/host'),
   loadLeaseRoutes(),
 ]);
 
@@ -82,7 +83,11 @@ describe('purplemux watch — the installed CLI against the real watch routes (A
     ]);
     const { ensureTabToken } = await import('@/lib/tab-token');
     const clear = (await import('@/pages/api/cli/watches/[id]')).default;
-    routes = { ...(await loadLeaseRoutes()), '/api/cli/watches': (await import('@/pages/api/cli/watches/index')).default };
+    routes = {
+      ...(await loadLeaseRoutes()),
+      '/api/cli/watches': (await import('@/pages/api/cli/watches/index')).default,
+      '/api/cli/watches/host': (await import('@/pages/api/cli/watches/host')).default,
+    };
     // The harness serves exact paths from this same object: `mountClear` adds `/api/cli/watches/<id>`.
     mountClear = (id: string) => {
       routes[`/api/cli/watches/${id}`] = (req, res) => {
@@ -152,6 +157,32 @@ describe('purplemux watch — the installed CLI against the real watch routes (A
     // await that mutation (the lock tail) so the list read sees its write (int-pmx r1, 05 r4 read it in between).
     await (globalThis as unknown as Record<string, Promise<void> | undefined>).__ptWatchLock;
     expect(JSON.parse((await cli(['watch', 'list', '--json'], tabB)).stdout).watches).toEqual([]);
+  });
+
+  it('watch list --host: a tab token is refused with exit 3; the admin lists every workspace, server words only (W1)', async () => {
+    const made = await cli(['watch', 'lease', 'merge:x/host', '--until', 'free', '--label', 'words of tab b'], tabB);
+    expect(made.code, made.stderr).toBe(0);
+    const { watch } = JSON.parse(made.stdout);
+    expect((await cli(['watch', 'lease', 'merge:x/host2', '--until', 'free'], tabA)).code).toBe(0);
+
+    const refused = await cli(['watch', 'list', '--host'], tabB);
+    expect(refused.code).toBe(3);
+    expect(refused.stderr).toContain('read by the Scrum Master and the admin');
+
+    const { getCliToken } = await import('@/lib/cli-token');
+    const admin = { PMUX_PORT: tabA.PMUX_PORT, PMUX_TOKEN: getCliToken() };
+    const listed = await cli(['watch', 'list', '--host'], admin);
+    expect(listed.code, listed.stderr).toBe(0);
+    expect(listed.stdout).toContain('github watches: 0 of 60 (tab share 6)  states: live=2 holder-gone=0 holder-unknown=0 past-until=0');
+    expect(listed.stdout).toMatch(new RegExp(`${watch.id}  lease merge:x/host --until free  owner=ws-b/tab-b  state=live  age=`));
+    expect(listed.stdout).not.toContain('words of tab b');
+    const json = JSON.parse((await cli(['watch', 'list', '--host', '--json'], admin)).stdout);
+    expect(json.watches.map((w: { workspaceId: string }) => w.workspaceId).sort()).toEqual(['ws-a', 'ws-b']);
+    expect(json.watches[0]).not.toHaveProperty('label');
+
+    const both = await cli(['watch', 'list', '--host', '-w', 'ws-b'], admin);
+    expect(both.code).toBe(2);
+    expect(both.stderr).toContain('give --host or -w, not both');
   });
 
   it('a lease held by the admin token is not free: no notice while any record of it remains', async () => {

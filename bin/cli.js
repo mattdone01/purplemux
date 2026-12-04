@@ -1793,7 +1793,7 @@ const cmdDeploy = async (args) => {
 
 // Harness watches (ADR-0015): tab-owned, one-shot, server-evaluated. The
 // notice reaches the owner tab through the inbox; the label is list-only.
-const WATCH_USAGE = 'usage: watch pr OWNER/REPO#N --until merged|closed|head-moved|checks-settled | watch ref OWNER/REPO@REF --until moved | watch lease NAME --until free  [--ttl 24h] [--interval 120] [--label TEXT]; watch list [-w WS] [--json]; watch clear ID';
+const WATCH_USAGE = 'usage: watch pr OWNER/REPO#N --until merged|closed|head-moved|checks-settled | watch ref OWNER/REPO@REF --until moved | watch lease NAME --until free  [--ttl 24h] [--interval 120] [--label TEXT]; watch list [-w WS] [--json]; watch list --host [--json]; watch clear ID';
 const WATCH_VALUE_FLAGS = ['--until', '--ttl', '--interval', '--label', '-w', '--workspace'];
 
 const printWatches = (watches) => {
@@ -1814,6 +1814,28 @@ const printWatches = (watches) => {
     if (w.failures) parts.push(`failures=${w.failures}`);
     if (w.lastError) parts.push(`error=${w.lastError.code}: ${JSON.stringify(w.lastError.message)}`);
     if (w.label) parts.push(`label=${JSON.stringify(w.label)}`);
+    process.stdout.write(parts.join('  ') + '\n');
+  }
+};
+
+// The host list (W1): every watch on the host, server words only, for finding the ones that hold a slot for nothing.
+const printHostWatches = (body) => {
+  const g = body.github || {};
+  const st = body.states || {};
+  process.stdout.write(`github watches: ${g.host} of ${g.cap} (tab share ${g.tabShare})  states: live=${st.live || 0} holder-gone=${st['holder-gone'] || 0} holder-unknown=${st['holder-unknown'] || 0} past-until=${st['past-until'] || 0}\n`);
+  for (const w of body.watches || []) {
+    const parts = [
+      w.id,
+      `${w.kind} ${w.target} --until ${w.until}`,
+      `owner=${w.workspaceId}/${w.tabId}`,
+      `state=${w.state}`,
+      `age=${age(w.ageSeconds)}`,
+      `expires-in=${age(w.expiresInSeconds)}`,
+      `created=${new Date(w.createdAt).toISOString()}`,
+      `last-check=${w.lastCheckedAt ? new Date(w.lastCheckedAt).toISOString() : 'never'}`,
+    ];
+    if (w.failures) parts.push(`failures=${w.failures}`);
+    if (w.lastErrorCode) parts.push(`error=${w.lastErrorCode}`);
     process.stdout.write(parts.join('  ') + '\n');
   }
 };
@@ -1848,9 +1870,16 @@ const cmdWatch = async (args) => {
       return out(body);
     }
     case 'list': {
-      if (positional.length) die(WATCH_USAGE);
+      const host = rest.includes('--host');
+      if (stripBooleanFlags(positional, ['--host']).length) die(WATCH_USAGE);
       const ws = flagValue(rest, '--workspace') || flagValue(rest, '-w');
+      if (host && ws) die('watch list --host lists every workspace: give --host or -w, not both');
       requireEnv();
+      if (host) {
+        const { body } = await api('GET', '/api/cli/watches/host');
+        if (rest.includes('--json')) return out(body);
+        return printHostWatches(body);
+      }
       const { body } = await api('GET', `/api/cli/watches${ws ? `?workspaceId=${encodeURIComponent(ws)}` : ''}`);
       if (rest.includes('--json')) return out(body);
       return printWatches(body.watches || []);
@@ -5147,6 +5176,10 @@ Commands:
                                            (exit 3 watch-cap); 2 bad target/until; 7 unknown id on clear
   watch list [-w WS] [--json]              Watches of your workspace: owner tab (live/closed), age, expiry, last check,
                                            the last error text
+  watch list --host [--json]               Every watch on the host (the Scrum Master or admin; else exit 3 forbidden):
+                                           owner, state (live, holder-gone, holder-unknown, past-until), age, expiry,
+                                           created and last check, and the host's GitHub count against its cap. No
+                                           label and no error text: those are each tab's own
   watch clear ID                           Remove a watch (its owner tab or admin)
   wait add --auth PROFILE [--item KEY] [--ttl 24h] [--label TEXT]
                                            Wait on the owner's AWS SSO sign-in: the server reads that profile's SSO
