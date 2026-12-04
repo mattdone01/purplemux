@@ -152,6 +152,13 @@ describe('the event log', () => {
       ['login-failed', 'rate-limited', 1],
       ['login-failed', 'bad-password', 2],
     ]);
+    const loop = (remoteAddr: string) => ({ ...PHONE, remoteAddr });
+    expect(store.record('token-rejected', { client: loop('127.0.0.1'), detail: '/api/a' }, T0)).toBe(true);
+    expect(store.record('token-rejected', { client: loop('127.0.0.77'), detail: '/api/b' }, T0 + 1)).toBe(false);
+    expect(store.record('client-header-dropped', { client: loop('2001:db8:1:2::1'), detail: '/x' }, T0)).toBe(true);
+    expect(store.record('client-header-dropped', { client: loop('2001:db8:1:2::9'), detail: '/y' }, T0 + 1)).toBe(false);
+    expect(store.recentEvents().filter((e) => e.kind === 'token-rejected' || e.kind === 'client-header-dropped')
+      .map((e) => [e.kind, e.detail, e.count])).toEqual([['client-header-dropped', '/x', 2], ['token-rejected', '/api/a', 2]]);
     expect(store.record('login-ok', { client: PHONE }, T0 + 4)).toBe(true);
     expect(store.record('login-ok', { client: PHONE }, T0 + 5)).toBe(true);
   });

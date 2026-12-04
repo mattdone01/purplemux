@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
+import { limiterKey } from '@/lib/login-guard';
 import {
   closeAllSessionSockets,
   closeSessionSockets,
@@ -170,8 +171,14 @@ const grantFromRow = (row: ISessionRow): ISessionGrant => ({ jti: row.jti, iatS:
 const isActive = (row: ISessionRow, now: number): boolean =>
   row.expires_at > now && (row.revoked_at === null || row.revoked_at > now);
 
+/**
+ * One throttle row per kind and client (the login limiter's key: all loopback is one client, IPv6 is its /64). A sign-in
+ * keeps its reason apart; other details are client-chosen (a path), so they never split a row.
+ */
 const throttleKey = (kind: TAuthEventKind, remoteAddr: string | null, detail: string | null | undefined): string =>
-  `${kind}|${remoteAddr ?? ''}|${detail ?? ''}`;
+  kind === 'login-refused' || kind === 'login-failed'
+    ? `${kind}|${limiterKey(remoteAddr)}|${detail ?? ''}`
+    : `${kind}|${limiterKey(remoteAddr)}`;
 
 /** The first 8 characters of an id: enough to match journal lines to rows. */
 export const shortId = (id: string | null | undefined): string => (id ? id.slice(0, 8) : '-');
