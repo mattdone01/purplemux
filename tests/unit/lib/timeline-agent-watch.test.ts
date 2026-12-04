@@ -25,7 +25,7 @@ vi.mock('@/lib/session-host', () => ({ sessionHostOf: async () => null }));
 // The pane's children (pane 4242): none unless a test names them; a named child runs claude.
 vi.mock('@/lib/process-utils', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/process-utils')>(),
-  getChildPids: vi.fn(async (pid: number) => (pid === 4242 ? fx.children : [])),
+  readChildPids: vi.fn(async (pid: number) => (pid === 4242 ? fx.children : [])),
   getProcessArgs: vi.fn(async (pid: number) => (fx.children.includes(pid) ? 'claude' : null)),
   getProcessCwd: vi.fn(async () => null),
 }));

@@ -149,6 +149,41 @@ describe('GET /api/check-agent with the real providers', () => {
     expect(await get()).toEqual(READ_FAILURE);
   });
 
+  it('answers 503 when the children of a child cannot be listed: an agent may run among them', async () => {
+    child('bash\n');
+    proc.children.set(101, UNREADABLE);
+    expect(await get()).toEqual(READ_FAILURE);
+    proc.children.delete(101);
+    expect(await get()).toMatchObject(NOT_RUNNING);
+  });
+
+  /** The agent side's `op` fails with EIO for every path under `root`. */
+  const failUnder = async (op: 'list' | 'tail', root: string) => {
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const real = (files[op] as (...args: unknown[]) => Promise<unknown>).bind(files);
+    return vi.spyOn(files, op).mockImplementation((async (file: string, ...rest: unknown[]) => {
+      if (file.startsWith(root)) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      return real(file, ...rest);
+    }) as never);
+  };
+
+  it.each([
+    { name: 'codex', panelType: 'codex-cli' as const, args: `codex resume ${SESSION}\n`, store: '.codex' },
+    { name: 'grok', panelType: 'grok-cli' as const, args: `grok --resume ${SESSION}\n`, store: '.grok' },
+  ])('answers 503 with the code for a resumed $name whose transcript cannot be read, and the switch is refused', async ({ panelType, args, store }) => {
+    // No ~/.claude session names the pid here, so only this agent can answer.
+    await fs.rm(path.join(mockHome.value, '.claude', 'sessions', '101.json'));
+    await fs.mkdir(path.join(mockHome.value, store, 'sessions'), { recursive: true });
+    child(args);
+    expect(await get()).toMatchObject({ status: 200, body: { running: true, sessionId: SESSION, providerPanelType: panelType } });
+    await failUnder('list', path.join(mockHome.value, store, 'sessions'));
+    const answer = await get();
+    expect(answer).toEqual({ status: 503, body: { error: 'read-failed', code: 'EIO' } });
+    const check = await checkBeforeAgentSwitch('pt-x', panelType, async () => new Response(JSON.stringify(answer.body), { status: answer.status }));
+    expect(check).toEqual({ kind: 'refused', reason: 'unknown' });
+  });
+
   it('answers 503 when tmux did not say whether the session is there, and not running when it is absent', async () => {
     child('claude\n');
     tmux.presence = 'unknown';

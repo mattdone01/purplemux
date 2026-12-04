@@ -18,6 +18,11 @@ export interface ISessionInfo {
   pid: number | null;
   startedAt: number | null;
   cwd: string | null;
+  /**
+   * The code of a lookup of this session's transcript that the agent side could not make (S5b2-2d): `jsonlPath` is then
+   * unknown, not absent, and a session it names may be resumable.
+   */
+  unread?: string;
 }
 
 export type TTaskStatus = 'pending' | 'in_progress' | 'completed' | 'blocked';
