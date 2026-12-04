@@ -306,6 +306,16 @@ describe('linked settings and credentials (#180 r1: a dotfile manager links them
     }
   });
 
+  it('a project reached through a link is read in the workspace directory that holds its real path', async () => {
+    const other = path.join(mockHome.value, 'other');
+    await fs.mkdir(other, { recursive: true });
+    workspaces.dirs = [other, project()];
+    await writeFile(projectSettings(), command('project-cmd'));
+    const alias = path.join(mockHome.value, 'alias');
+    await fs.symlink(project(), alias);
+    expect(await read(alias)).toBe('project-cmd');
+  });
+
   it('a project outside every workspace directory is not read, and the user\'s command runs', async () => {
     const away = await outside();
     await writeFile(path.join(away, '.claude', 'settings.json'), command('foreign-cmd'));
