@@ -23,6 +23,7 @@ vi.mock('@/lib/cli-token', () => ({
 }));
 
 import { signSessionToken } from '@/lib/auth';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 import { getAuthSessionStore, resetAuthSessionStoreForTests } from '@/lib/auth-session-store';
 import { CLIENT_HEADER, signClientHeader } from '@/lib/client-header';
 import { ensureTabToken } from '@/lib/tab-token';
@@ -60,7 +61,7 @@ const owner = async (extra: Record<string, string> = {}) => ({
 });
 
 beforeAll(() => {
-  process.env.NEXTAUTH_SECRET = 'ws-token-rotate-test-secret-0123456789abcdef';
+  setAuthCredentials({ passwordHash: 'unused', secret: 'ws-token-rotate-test-secret-0123456789abcdef' });
 });
 let storeCount = 0;
 beforeEach(() => {
