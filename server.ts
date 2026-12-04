@@ -54,7 +54,8 @@ import { autoResumeOnStartup } from './src/lib/auto-resume';
 import { initAuthCredentials } from './src/lib/auth-credentials';
 import { initConfigStore, getConfig } from './src/lib/config-store';
 import { listInterfaceIps, resolveBindPlan } from './src/lib/network-access';
-import { getCurrentSpec, initAccessFilter, isRequestAllowed, setBoundHost } from './src/lib/access-filter';
+import { getCurrentSpec, initAccessFilter, isBoundToLocalhostOnly, isRequestAllowed, setBoundHost } from './src/lib/access-filter';
+import { describeLocalRefusal, localRefusalState } from './src/lib/login-guard';
 import { initShellPath } from './src/lib/preflight';
 import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
@@ -442,6 +443,7 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   const accessSpec = getCurrentSpec();
   const bindPlan = resolveBindPlan(accessSpec);
   setBoundHost(bindPlan.host);
+  log.info(describeLocalRefusal(localRefusalState(configData.loginRefuseLocal, isBoundToLocalhostOnly())));
 
   const result = dev
     ? await startDev(port, appDir, bindPlan.host)

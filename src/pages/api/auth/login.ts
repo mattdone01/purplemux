@@ -6,6 +6,7 @@ import {
   checkLoginSource,
   clearLoginFailures,
   isLoginRateLimited,
+  localRefusalState,
   loginSourcePolicy,
   recordLoginFailure,
 } from '@/lib/login-guard';
@@ -28,8 +29,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   const config = await getConfig();
   const policy = loginSourcePolicy(config.loginRefusedSources);
   if (policy.invalid.length > 0) log.warn(`loginRefusedSources: ${policy.invalid.length} entries are not an address or a range`);
-  // A server that listens on loopback alone has no other place to sign in from.
-  const refuseLocal = config.loginRefuseLocal !== false && !isBoundToLocalhostOnly();
+  const refuseLocal = localRefusalState(config.loginRefuseLocal, isBoundToLocalhostOnly()).on;
   const source = checkLoginSource(policy, client.remoteAddr, { refuseLocal });
   if (!source.allowed) {
     store.record('login-refused', { client, detail: source.reason });
@@ -38,7 +38,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
   if (isLoginRateLimited(client.remoteAddr)) {
     store.record('login-failed', { client, detail: 'rate-limited' });
-    return res.status(429).json({ error: 'Too many login attempts. Please try again later.' });
+    return res.status(429).json({ error: 'Too many login attempts. Please try again later.', code: 'rate-limited' });
   }
 
   const { password } = req.body ?? {};
@@ -47,7 +47,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!password || !storedHash || !(await verifyPassword(password, storedHash))) {
     recordLoginFailure(client.remoteAddr);
     store.record('login-failed', { client, detail: 'bad-password' });
-    return res.status(401).json({ error: 'Invalid password.' });
+    return res.status(401).json({ error: 'Invalid password.', code: 'bad-password' });
   }
 
   clearLoginFailures(client.remoteAddr);

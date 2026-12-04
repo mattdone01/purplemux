@@ -195,3 +195,19 @@ export const checkLoginSource = (
     ? { allowed: false, reason: 'refused-source' }
     : { allowed: true };
 };
+
+export type TLocalRefusalState = { on: true } | { on: false; why: 'loopback-bind' | 'config' };
+
+/**
+ * Whether a password sign-in from this host is refused. Off while the server listens on loopback alone (no other place
+ * to sign in from), or when the config sets `loginRefuseLocal: false`. On otherwise.
+ */
+export const localRefusalState = (loginRefuseLocal: unknown, boundToLoopbackOnly: boolean): TLocalRefusalState => {
+  if (boundToLoopbackOnly) return { on: false, why: 'loopback-bind' };
+  if (loginRefuseLocal === false) return { on: false, why: 'config' };
+  return { on: true };
+};
+
+/** The start log line: the state only, never an address. */
+export const describeLocalRefusal = (state: TLocalRefusalState): string =>
+  state.on ? 'login local refusal: on' : `login local refusal: off (${state.why})`;

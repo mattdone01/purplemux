@@ -12,5 +12,10 @@
   "resetPassword": "Restablecer contraseña",
   "resetPasswordHelp": "Elimina el archivo de abajo y {action} para establecer una nueva contraseña en la pantalla de configuración.",
   "restartServer": "reinicia el servidor",
-  "restartApp": "cierra y reinicia la aplicación"
+  "restartApp": "cierra y reinicia la aplicación",
+  "refusedLocalSource": "El inicio de sesión con contraseña desde este equipo está desactivado. Inicia sesión desde otro dispositivo de tu red, o establece \"loginRefuseLocal\": false en ~/.purplemux/config.json.",
+  "refusedSource": "No se acepta el inicio de sesión con contraseña desde esta dirección.",
+  "addressUnknown": "El servidor no pudo confirmar tu dirección, así que rechaza el inicio de sesión con contraseña. Abre purplemux en su dirección habitual.",
+  "rateLimited": "Demasiados intentos de inicio de sesión. Inténtalo más tarde.",
+  "loginFailed": "No se pudo iniciar sesión. Inténtalo de nuevo."
 }

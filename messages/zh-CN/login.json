@@ -12,5 +12,10 @@
   "resetPassword": "重置密码",
   "resetPasswordHelp": "删除以下文件并{action}，即可在引导页面设置新密码。",
   "restartServer": "重启服务器",
-  "restartApp": "退出并重启应用"
+  "restartApp": "退出并重启应用",
+  "refusedLocalSource": "已关闭从本机使用密码登录。请从网络中的其他设备登录，或在 ~/.purplemux/config.json 中设置 \"loginRefuseLocal\": false。",
+  "refusedSource": "不接受来自此地址的密码登录。",
+  "addressUnknown": "服务器无法确认你的地址，因此拒绝密码登录。请通过常用地址打开 purplemux。",
+  "rateLimited": "登录尝试次数过多。请稍后再试。",
+  "loginFailed": "登录失败。请重试。"
 }

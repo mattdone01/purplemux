@@ -12,5 +12,10 @@
   "resetPassword": "Şifre sıfırla",
   "resetPasswordHelp": "Aşağıdaki dosyayı silin ve kurulum ekranında yeni şifre belirlemek için {action}.",
   "restartServer": "sunucuyu yeniden başlatın",
-  "restartApp": "uygulamadan çıkıp yeniden başlatın"
+  "restartApp": "uygulamadan çıkıp yeniden başlatın",
+  "refusedLocalSource": "Bu makineden parolayla oturum açma kapalı. Ağınızdaki başka bir cihazdan oturum açın veya ~/.purplemux/config.json içinde \"loginRefuseLocal\": false ayarlayın.",
+  "refusedSource": "Bu adresten parolayla oturum açma kabul edilmiyor.",
+  "addressUnknown": "Sunucu adresinizi doğrulayamadı, bu yüzden parolayla oturum açma reddedildi. purplemux'u her zamanki adresinden açın.",
+  "rateLimited": "Çok fazla oturum açma denemesi. Daha sonra yeniden deneyin.",
+  "loginFailed": "Oturum açılamadı. Yeniden deneyin."
 }

@@ -114,7 +114,7 @@ App-wide settings. `authPassword` is scrypt-hashed (`scrypt:{salt}:{hash}`); del
 | `editorUrl` / `editorPreset` | External editor (e.g. code-server, VS Code) |
 | `networkAccess` | `localhost` / `network` — server bind scope |
 | `loginRefusedSources` | Addresses and CIDR ranges (IPv4 or IPv6) of other hosts a password sign-in is refused from (this host's own sources are refused without it). Set in the file only; `/api/config` never writes it or serves it. Unset = no other host refused. When set, a sign-in with no attested address is refused too |
-| `loginRefuseLocal` | `false` turns off the refusal of a password sign-in from this host itself: loopback, every address of its interfaces, and the subnets of its bridge interfaces (`docker*`, `br-*`, `veth*`, `lxdbr*`, `virbr*`), read at each sign-in. Set in the file only. Unset = on. Off while the server listens on loopback alone |
+| `loginRefuseLocal` | `false` turns off the refusal of a password sign-in from this host itself: loopback, every address of its interfaces, and the subnets of its bridge interfaces (`docker*`, `br-*`, `veth*`, `lxdbr*`, `virbr*`), read at each sign-in. Set in the file only. Unset = on. Off while the server listens on loopback alone. The server writes the state once at start: `login local refusal: on`, or `off (loopback-bind)` / `off (config)`. The login page shows the reason of a refusal and both ways to sign in |
 | `systemResourcesEnabled` | CPU/memory stats display toggle |
 | `updatedAt` | ISO timestamp |
 

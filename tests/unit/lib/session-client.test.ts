@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { describe, expect, it } from 'vitest';
 import { CLIENT_HEADER, readClientHeader, signClientHeader, stampClientHeader } from '@/lib/client-header';
 import { deviceLabel, sessionClientFrom, sessionClientOfSocket } from '@/lib/session-client';
@@ -6,7 +8,9 @@ import {
   LOGIN_WINDOW_MS,
   checkLoginSource,
   clearLoginFailures,
+  describeLocalRefusal,
   isLoginRateLimited,
+  localRefusalState,
   limiterKey,
   localLoginSources,
   loginSourcePolicy,
@@ -177,5 +181,29 @@ describe('the login source policy', () => {
     const bad = loginSourcePolicy(['10.0.0.0/33', 'host.local', '10.0.0.1/8/1', 42, '10.0.0.0/x', '::1/129']);
     expect(bad.invalid).toEqual(['10.0.0.0/33', 'host.local', '10.0.0.1/8/1', '42', '10.0.0.0/x', '::1/129']);
     expect(bad.configured).toBe(false);
+  });
+});
+
+describe('the local refusal state and its start line', () => {
+  it('is on by default, off while bound to loopback alone, and off by config', () => {
+    expect(localRefusalState(undefined, false)).toEqual({ on: true });
+    expect(localRefusalState(true, false)).toEqual({ on: true });
+    expect(localRefusalState('false', false)).toEqual({ on: true });
+    expect(localRefusalState(false, false)).toEqual({ on: false, why: 'config' });
+    expect(localRefusalState(undefined, true)).toEqual({ on: false, why: 'loopback-bind' });
+    expect(localRefusalState(false, true)).toEqual({ on: false, why: 'loopback-bind' });
+  });
+
+  it('writes one line with the state and no address', () => {
+    expect(describeLocalRefusal({ on: true })).toBe('login local refusal: on');
+    expect(describeLocalRefusal({ on: false, why: 'loopback-bind' })).toBe('login local refusal: off (loopback-bind)');
+    expect(describeLocalRefusal({ on: false, why: 'config' })).toBe('login local refusal: off (config)');
+  });
+
+  it('server.ts writes the line once at start, after the bind host is set', () => {
+    const source = fs.readFileSync(path.resolve(__dirname, '../../../server.ts'), 'utf8');
+    const calls = source.match(/describeLocalRefusal\(/g) ?? [];
+    expect(calls).toHaveLength(1);
+    expect(source.indexOf('describeLocalRefusal(')).toBeGreaterThan(source.indexOf('setBoundHost(bindPlan.host)'));
   });
 });
