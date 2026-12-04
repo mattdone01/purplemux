@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT } from '@/lib/agent-side/protocol';
+import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP } from '@/lib/agent-side/protocol';
+import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 
 // A runner that lies (S5c; design §R3-5): the server treats every byte from the runner as data, checks every frame,
@@ -134,6 +135,126 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
   });
 });
 
+const openPty = (connection: RunnerConnection) => connection.pty({ file: 'tmux', args: ['attach'], cols: 80, rows: 24 });
+const chunk = (bytes: number): string => Buffer.alloc(bytes, 0x61).toString('base64');
+
+describe('a fake runner on a stream: every lie drops the connection, and the stream ends', () => {
+  it.each([
+    ['data for a stream that is not open', { t: 'data', s: 9, fd: 1, b64: 'aGk=' }, 'stream 9 is not open'],
+    ['stderr on a terminal', { t: 'data', s: 1, fd: 2, b64: 'aGk=' }, 'stderr on terminal stream 1'],
+    ['an exit with a signal name for a terminal', { t: 'exit', s: 1, code: 0, signal: 'SIGTERM' }, 'bad exit for terminal stream 1'],
+    ['an exit with no code for a terminal', { t: 'exit', s: 1, code: null, signal: null }, 'bad exit for terminal stream 1'],
+    ['an error frame for a terminal', { t: 'perr', s: 1, err: { message: 'm' } }, 'an error frame for terminal stream 1'],
+    ['a data frame with a path key', { t: 'data', s: 1, fd: 1, b64: 'aGk=', path: '/etc/shadow' }, 'unknown key path'],
+    ['a stream chunk over 64 KiB', { t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES + 1) }, 'chunk of 65537 bytes'],
+  ])('%s', (_name, lie, reason) => {
+    const { socket, connection, logs } = connect();
+    const term = openPty(connection);
+    const exits: unknown[] = [];
+    term.onExit((event) => exits.push(event));
+    socket.feed(lie);
+    expect(dropReason(logs)).toBe(reason);
+    expect(exits).toEqual([{ exitCode: PTY_LOST_EXIT_CODE }]);
+  });
+
+  it('opened twice', () => {
+    const { socket, connection, logs } = connect();
+    openPty(connection);
+    socket.feed({ t: 'opened', s: 1, pid: 5 });
+    socket.feed({ t: 'opened', s: 1, pid: 6 });
+    expect(dropReason(logs)).toBe('stream 1 opened twice');
+  });
+
+  it('bytes past the credit: one step at the open, the next step only after the server passed bytes on', () => {
+    const { socket, connection, logs } = connect();
+    const term = openPty(connection);
+    let got = 0;
+    term.onData((text) => { got += text.length; });
+    for (let sent = 0; sent < STREAM_CREDIT_STEP; sent += MAX_CHUNK_BYTES) socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES) });
+    expect(got).toBe(STREAM_CREDIT_STEP);
+    // The first chunk passed on left fewer than one step open, so the server gave one more step: two at most are open.
+    expect(socket.sent.filter((m) => m.t === 'credit')).toEqual([{ t: 'credit', n: STREAM_CREDIT_STEP, s: 1 }]);
+    expect(connection.isOpen).toBe(true);
+    // A paused stream gets no more credit: the runner may send the one step still open, and the next byte is a lie.
+    term.pause();
+    for (let sent = 0; sent < STREAM_CREDIT_STEP; sent += MAX_CHUNK_BYTES) socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES) });
+    expect(connection.isOpen).toBe(true);
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(1) });
+    expect(dropReason(logs)).toBe('stream 1 past its credit');
+  });
+
+  it('a paused stream gives no credit; resume gives the step it holds back', () => {
+    const { socket, connection } = connect();
+    const term = openPty(connection);
+    term.pause();
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES) });
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES) });
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: chunk(MAX_CHUNK_BYTES) });
+    expect(socket.sent.filter((m) => m.t === 'credit')).toHaveLength(0);
+    term.resume();
+    expect(socket.sent.filter((m) => m.t === 'credit')).toHaveLength(1);
+  });
+
+  it('a character split across two data frames reaches the listener whole', () => {
+    const { socket, connection } = connect();
+    const term = openPty(connection);
+    const out: string[] = [];
+    term.onData((text) => out.push(text));
+    const bytes = Buffer.from('a€b', 'utf-8');
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: bytes.subarray(0, 2).toString('base64') });
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: bytes.subarray(2).toString('base64') });
+    expect(out.join('')).toBe('a€b');
+    expect(out.every((text) => !text.includes('\uFFFD'))).toBe(true);
+  });
+
+  it(`${MAX_STREAMS} streams open; one more is refused to the caller (EAGAIN), and the connection stays`, () => {
+    const { connection } = connect();
+    for (let i = 0; i < MAX_STREAMS; i += 1) openPty(connection);
+    expect(() => openPty(connection)).toThrow(expect.objectContaining({ code: 'EAGAIN' }));
+    expect(connection.openStreams).toBe(MAX_STREAMS);
+    expect(connection.isOpen).toBe(true);
+  });
+
+  it('a request the runner would refuse throws to the caller (EINVAL) and sends nothing', () => {
+    const { socket, connection } = connect();
+    expect(() => connection.pty({ file: 'tmux', args: [], cols: 0, rows: 24 })).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+    const term = openPty(connection);
+    expect(() => term.resize(80, 100_000)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+    expect(() => term.kill('SIGNOPE')).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+    expect(socket.sent.filter((m) => m.t !== 'hb').map((m) => m.t)).toEqual(['open']);
+  });
+
+  it('a process: its error, its bytes by fd, and its exit with a signal name', () => {
+    const { socket, connection } = connect();
+    const child = connection.process({ file: 'sh', args: ['-c', 'x'], detached: true });
+    const seen: unknown[] = [];
+    child.onStdout((b) => seen.push(['out', b.toString()]));
+    child.onStderr((b) => seen.push(['err', b.toString()]));
+    child.onError((e) => seen.push(['error', (e as NodeJS.ErrnoException).code]));
+    child.onExit((code, signal) => seen.push(['exit', code, signal]));
+    socket.feed({ t: 'opened', s: 1, pid: 4242 });
+    socket.feed({ t: 'data', s: 1, fd: 1, b64: Buffer.from('o').toString('base64') });
+    socket.feed({ t: 'data', s: 1, fd: 2, b64: Buffer.from('e').toString('base64') });
+    socket.feed({ t: 'perr', s: 1, err: { message: 'm', code: 'EPIPE' } });
+    socket.feed({ t: 'exit', s: 1, code: null, signal: 'SIGTERM' });
+    expect(child.pid).toBe(4242);
+    expect(seen).toEqual([['out', 'o'], ['err', 'e'], ['error', 'EPIPE'], ['exit', null, 'SIGTERM']]);
+    expect(connection.openStreams).toBe(0);
+  });
+
+  it('the runner goes: a terminal exits with -1, a process gets ERUNNERLOST, then its exit', () => {
+    const { connection } = connect();
+    const term = openPty(connection);
+    const child = connection.process({ file: 'sh', args: [] });
+    const seen: unknown[] = [];
+    term.onExit((event) => seen.push(['pty', event.exitCode]));
+    child.onError((e) => seen.push(['error', (e as NodeJS.ErrnoException).code]));
+    child.onExit((code, signal) => seen.push(['exit', code, signal]));
+    connection.close('test');
+    expect(seen).toEqual([['pty', PTY_LOST_EXIT_CODE], ['error', 'ERUNNERLOST'], ['exit', null, null]]);
+  });
+});
+
 /** A small deterministic generator, so a failing case can be replayed by its seed. */
 const prng = (seed: number) => () => {
   seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -147,17 +268,24 @@ const TEMPLATES: Record<string, unknown>[] = [
   { t: 'res', id: 1, ok: false, err: { message: 'm', code: 2, signal: null, killed: false } },
   { t: 'hb' },
   { t: 'hello', v: 1 },
+  { t: 'opened', s: 1, pid: 4242 },
+  { t: 'data', s: 1, fd: 1, b64: 'aGk=' },
+  { t: 'exit', s: 1, code: 0, signal: null },
+  { t: 'perr', s: 1, err: { message: 'm', code: 'EPIPE' } },
 ];
 const VALUES: unknown[] = [0, 1, 2, -1, 1.5, 99, 2 ** 53, '', 'x', 'SIGTERM', '/etc/passwd', '..', null, true, false, [], {}, { a: 1 }, 'aGk=', 'a'.repeat(70_000)];
-const KEYS = ['t', 'id', 'fd', 'b64', 'ok', 'err', 'v', 'path', '__proto__', 'constructor', 'message', 'code'];
+const KEYS = ['t', 'id', 's', 'pid', 'fd', 'b64', 'ok', 'err', 'v', 'path', '__proto__', 'constructor', 'message', 'code', 'signal'];
 
-describe('fuzz: random frames and bytes never escape the protocol check', () => {
+describe('fuzz: random frames and bytes never escape the protocol check (exec and a terminal stream)', () => {
   it('3000 mutated frames: each is processed as valid or drops the connection with one log line', async () => {
     const next = prng(20261204);
     const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
     for (let i = 0; i < 3000; i += 1) {
       const { socket, connection, logs } = connect();
       const call = execOne(connection, 16).then((r) => r, (e: { code?: string }) => e);
+      const term = openPty(connection);
+      let termExits = 0;
+      term.onExit(() => { termExits += 1; });
       let bytes: Buffer;
       if (next() < 0.15) {
         bytes = Buffer.from(Array.from({ length: Math.floor(next() * 40) + 1 }, () => Math.floor(next() * 256)));
@@ -186,6 +314,7 @@ describe('fuzz: random frames and bytes never escape the protocol check', () => 
         expect(await call).toMatchObject({ code: 'ERUNNERLOST' });
       }
       connection.close('next case');
+      expect(termExits).toBeLessThanOrEqual(1);
       const settled = await call;
       if ('stdout' in (settled as object)) expect(((settled as { stdout: Buffer }).stdout).length).toBeLessThanOrEqual(16);
     }

@@ -79,6 +79,9 @@ export interface IAgentProcess {
   signal(signal: NodeJS.Signals): void;
   /** Drops this side's ends of stdout and stderr: a grandchild that holds them cannot keep the call open. */
   release(): void;
+  /** Stops reading stdout and stderr until `resume`: the child blocks when its pipe fills (flow control, S5d). */
+  pause(): void;
+  resume(): void;
 }
 
 /** A command on a terminal: a web terminal's attach, the install shell. */

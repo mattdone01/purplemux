@@ -86,6 +86,14 @@ const processOf = (request: IAgentProcessRequest): IAgentProcess => {
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
+    pause: () => {
+      child.stdout?.pause();
+      child.stderr?.pause();
+    },
+    resume: () => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    },
   };
 };
 

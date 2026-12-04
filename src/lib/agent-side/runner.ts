@@ -16,6 +16,7 @@ import {
   type ISignalWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
+import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import type { IAgentExecError, IAgentSide } from '@/lib/agent-side/types';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
@@ -60,6 +61,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
     const reader = new FrameReader();
     const open = new Set<number>();
+    const streams = new RunnerStreamHost(side, (message) => send(message), wireErrorOf);
     let lastHeardAt = Date.now();
     let closed = false;
 
@@ -70,6 +72,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       if (closed) return;
       closed = true;
       clearInterval(beat);
+      streams.closeAll();
       if (reason) options.log('runner-protocol-error', { reason });
       socket.destroy();
       resolve();
@@ -126,6 +129,14 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         for (const frame of reader.push(chunk)) {
           const message = checkServerMessage(frame);
           if (message.t === 'hb') continue;
+          if (message.t === 'open') {
+            streams.open(message);
+            continue;
+          }
+          if (message.t !== 'req') {
+            streams.frame(message);
+            continue;
+          }
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
           open.add(message.id);
