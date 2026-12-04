@@ -11,6 +11,12 @@ export const noteLocalTmuxMissing = (missing: boolean): void => {
   g.__ptLocalTmuxMissing = missing;
 };
 
+/** Why the session `name` of this host is unknown. With no tmux binary, no session of this host runs (#202 r2 (4)). */
+export const unansweredFor = (name: string): string => {
+  const why = unanswered();
+  return why === TMUX_MISSING_REASON ? why : `${why}; ${name} may still run on this host`;
+};
+
 /** What did not answer when a session, or the session list, of this host is unknown: `<side> did not answer`. */
 export const unanswered = (): string => {
   if (!runsTmuxItself()) return 'the agent side did not answer';

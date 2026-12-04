@@ -13,7 +13,7 @@ const coded = (code: string | number, stderr = '') => Object.assign(new Error(`f
 const absent = () => coded(1, `can't find session: ${LOCAL}\n`);
 
 /** A fake agent side: each has-session answers from `presence` in turn (the last one repeats); other calls succeed. */
-const sideWith = (presence: Array<'present' | 'absent' | 'timeout'>, kind: 'runner' | 'local') => {
+const sideWith = (presence: Array<'present' | 'absent' | 'timeout' | 'missing'>, kind: 'runner' | 'local') => {
   const calls: string[][] = [];
   let next = 0;
   const side = {
@@ -24,7 +24,7 @@ const sideWith = (presence: Array<'present' | 'absent' | 'timeout'>, kind: 'runn
       const answer = presence[Math.min(next, presence.length - 1)];
       next += 1;
       if (answer === 'present') return { stdout: '', stderr: '' };
-      throw answer === 'absent' ? absent() : coded('ETIMEDOUT');
+      throw answer === 'absent' ? absent() : coded(answer === 'missing' ? 'ENOENT' : 'ETIMEDOUT');
     },
     signal: async () => {},
   } as unknown as IAgentSide;
@@ -109,5 +109,15 @@ describe.each(SIDES)('assertLocalSessionsKnown (#152 r1 (4), %s side)', (kind, w
     const side = sideWith(['timeout'], kind);
     await expect(assertLocalSessionsKnown([])).resolves.toBeUndefined();
     expect(side.calls).toEqual([]);
+  });
+});
+
+// #202 r2 (4): with no tmux binary on this host, no session of this host runs; the text does not say that it may.
+describe('a local session with no tmux binary', () => {
+  it('names the missing tmux, and not a session that may still run', async () => {
+    sideWith(['missing'], 'local');
+    expect(await hasSessionOrUnreachable(LOCAL).catch((e: unknown) => (e as Error).message)).toBe('tmux is not installed');
+    const err = await assertLocalSessionsKnown([LOCAL]).catch((e: unknown) => e);
+    expect(err).toMatchObject({ host: 'unknown', nothingClosed: true, message: 'tmux is not installed; nothing was closed' });
   });
 });

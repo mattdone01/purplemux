@@ -367,7 +367,7 @@ const runUnknownChain = async (chain: IUnknownChain, deps: IUnknownRetryDeps): P
       const left = [...chain.pending.values()];
       chain.gaveUp.push(...left);
       chain.pending.clear();
-      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} still unknown (${unanswered()})`);
+      log.warn(`auto-resume gave up after ${UNKNOWN_RETRY_PASSES} passes: ${left.map((target) => target.tmuxSession).join(', ')} not resumed; each was unknown, or its create failed (the lines above say which)`);
     }
   }
 };

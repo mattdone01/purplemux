@@ -1,5 +1,5 @@
 import { AGENT_HOME_CWD, agentSide, isAgentSideDown, readAgentProc } from '@/lib/agent-side';
-import { noteLocalTmuxMissing, unanswered } from '@/lib/unanswered-side';
+import { noteLocalTmuxMissing, unanswered, unansweredFor } from '@/lib/unanswered-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -825,7 +825,7 @@ export const hasSessionOrUnreachable = async (name: string): Promise<boolean> =>
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
     const host = await sessionHostOf(name);
-    if (!host) throw new RemoteHostError('unknown', `${unanswered()}; ${name} may still run on this host`);
+    if (!host) throw new RemoteHostError('unknown', unansweredFor(name));
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';
@@ -1005,7 +1005,7 @@ export const assertLocalSessionsKnown = async (sessionNames: readonly string[]):
   for (const name of sessionNames) {
     if (await sessionHostOf(name)) continue;
     if ((await sessionPresence(name)) === 'unknown') {
-      throw new RemoteHostError('unknown', `${unanswered()}; ${name} may still run on this host; nothing was closed`, true);
+      throw new RemoteHostError('unknown', `${unansweredFor(name)}; nothing was closed`, true);
     }
   }
 };

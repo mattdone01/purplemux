@@ -276,3 +276,14 @@ describe('createSession, on this host', () => {
     await expect(createSession(session('t9'), 80, 24)).rejects.toMatchObject({ stderr: 'some tmux error\n' });
   });
 });
+
+// #202 r2 (2): a target can end on the chain because its create failed, not only because tmux did not answer.
+describe('the retry chain that gives up', () => {
+  it('names the sessions, and no cause of its own: the line of each failure says why', async () => {
+    const { mergeUnknownTargets, newUnknownChain } = await import('@/lib/auto-resume');
+    const target = { workspaceId: WS, tabId: 'tab-a', tmuxSession: session('tab-a'), sessionId: SESSION_ID } as Parameters<typeof mergeUnknownTargets>[1][number];
+    await mergeUnknownTargets(newUnknownChain(), [target], { runner: () => null, sleep: async () => {}, resume: async (left) => left });
+    const gaveUp = warnings.filter((line) => line.includes('gave up'));
+    expect(gaveUp).toEqual([`auto-resume gave up after 3 passes: ${session('tab-a')} not resumed; each was unknown, or its create failed (the lines above say which)`]);
+  });
+});
