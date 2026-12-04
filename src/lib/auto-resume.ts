@@ -178,6 +178,8 @@ const presenceThenCreate = (target: IAutoResumeTarget) => withSessionCreateGate(
   if (isSessionRestarting(target.tmuxSession)) return 'restarting' as const;
   const presence = await sessionPresence(target.tmuxSession);
   if (presence === 'absent') {
+    // A restart that began during the read killed the session: its revive makes it, in the tab's cwd (#175 r2).
+    if (isSessionRestarting(target.tmuxSession)) return 'restarting' as const;
     log.debug(`No tmux session, creating new: ${target.tmuxSession}`);
     await createSession(target.tmuxSession, 80, 24, undefined, { workspaceId: target.workspaceId, tabId: target.tabId });
   }
