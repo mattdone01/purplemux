@@ -175,7 +175,7 @@ type TReads = [sites: number, what: string];
 const SERVER_TAIL_READS: Record<string, TReads> = {
   'src/lib/agent-side/runner-socket.ts': [1, '/run/purplemux, opened to check its mode (and to set it on a folder this start made)'],
   'src/lib/flow-store.ts': [1, 'workspaces/<ws>/flow.json'],
-  'src/lib/lock.ts': [2, 'pmux.lock and its takeover guard pmux.lock.takeover (each an exclusive create)'],
+  'src/lib/lock.ts': [1, 'pmux.lock or its takeover guard, made by an exclusive open where the filesystem offers no link()'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored (mission-attachment-files.ts)'],
   'src/lib/pulse-fs.ts': [1, 'the pulse reads, server-only (the S5b2-2 brief)'],
   'src/lib/workspace-token.ts': [2, 'workspace-tokens.json and its folder (a durable write)'],
@@ -254,7 +254,7 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/ledger-token.ts': [1, 'ledger-tokens.json'],
   'src/lib/liveness-store.ts': [2, 'workspaces/<ws>/liveness.json'],
   'src/lib/load-messages.ts': [1, 'the app\'s own message files'],
-  'src/lib/lock.ts': [3, 'pmux.lock, and the kernel boot_id (#168)'],
+  'src/lib/lock.ts': [6, 'pmux.lock, the kernel boot_id (#168), and the takeover guard and a moved file whose content is checked before removal (#173)'],
   'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
   'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
