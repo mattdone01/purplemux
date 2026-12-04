@@ -1,7 +1,7 @@
 import { getProviderByPanelType } from '@/lib/providers';
 import type { IAgentProvider } from '@/lib/providers';
 
-export type TAgentAvailabilityFailureCode = 'agent-not-installed' | 'agent-path-missing' | 'agent-not-logged-in';
+export type TAgentAvailabilityFailureCode = 'agent-not-installed' | 'agent-path-missing' | 'agent-not-logged-in' | 'read-failed';
 
 export interface IAgentAvailabilityOk {
   ok: true;
@@ -10,8 +10,11 @@ export interface IAgentAvailabilityOk {
 
 export interface IAgentAvailabilityFailure {
   ok: false;
-  status: 409;
+  /** 503 with `read-failed`: a preflight check the agent side could not read (S5b2-2d); else 409. */
+  status: 409 | 503;
   code: TAgentAvailabilityFailureCode;
+  /** The code of the unread check, with `read-failed`. */
+  readCode?: string;
   providerId: string;
   providerDisplayName: string;
   panelType: string;
@@ -27,10 +30,22 @@ export const checkAgentAvailabilityForPanelType = async (
   if (!provider) return { ok: true, provider: null };
 
   const status = await provider.preflight();
+  const readFailed = (code: string): IAgentAvailabilityFailure => ({
+    ok: false,
+    status: 503,
+    code: 'read-failed',
+    readCode: code,
+    providerId: provider.id,
+    providerDisplayName: provider.displayName,
+    panelType: provider.panelType,
+    suggestedCommand: null,
+  });
   if (status.installed) {
     // Grok Build refuses to open a session without a signed-in token, so
     // launching one would drop the user into an error screen inside the pane.
-    if (provider.id === 'grok' && !status.loggedIn) {
+    // A login the agent side could not read is unknown: read-failed, never "not logged in" (S5b2-2d).
+    if (provider.id === 'grok' && status.loggedIn === null) return readFailed(status.unread?.code ?? 'unreadable');
+    if (provider.id === 'grok' && status.loggedIn === false) {
       return {
         ok: false,
         status: 409,
@@ -44,6 +59,8 @@ export const checkAgentAvailabilityForPanelType = async (
     return { ok: true, provider };
   }
 
+  // A binary path the side could not read: unknown, never "not installed" with an install to offer (S5b2-2d).
+  if (status.unread?.check === 'binaryPath') return readFailed(status.unread.code);
   const isPathMissing = provider.id === 'claude' && !!status.binaryPath;
   return {
     ok: false,
@@ -62,4 +79,5 @@ export const toAgentAvailabilityError = (availability: IAgentAvailabilityFailure
   providerDisplayName: availability.providerDisplayName,
   panelType: availability.panelType,
   suggestedCommand: availability.suggestedCommand,
+  ...(availability.readCode === undefined ? {} : { code: availability.readCode }),
 });

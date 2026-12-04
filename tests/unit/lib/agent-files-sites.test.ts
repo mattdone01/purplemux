@@ -332,17 +332,7 @@ const ANY_READ_CALLS: ReadonlySet<string> = new Set([...WHOLE_READ_CALLS, ...TAI
  * these. Each entry holds exactly its fs read sites of every kind (whole-file, tail, facts, folder), so a new read in
  * one fails, as a stale entry does. The list must be empty before service-user mode.
  */
-const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, part: typeof AGENT_HOME_PART]> = {
-  // Found by the agent-home namers check (facts and folders, no bytes):
-  'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
-  'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
-  // The transcript folders of listClaudeProjectsDirs, listed and stat'ed with fs (and, in session-stats, its own
-  // session-stats/ files, counted here with them):
-  // r2 (1), found by the derived names:
-  'src/lib/providers/grok/preflight.ts': [1, '~/.grok/bin and auth.json, by access', AGENT_HOME_PART],
-  'src/lib/providers/codex/launch-lifecycle.ts': [1, 'a codex transcript\'s stat (the resume boundary)', AGENT_HOME_PART],
-  'src/pages/api/cli/tabs/index.ts': [1, 'the stat of a cwd the request names, for a local tab', AGENT_HOME_PART],
-};
+const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, part: typeof AGENT_HOME_PART]> = {};
 
 /**
  * Modules that name `agentHome` and read with fs, but read only the server's files or the host's: each says why. A
