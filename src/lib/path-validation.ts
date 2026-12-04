@@ -162,6 +162,12 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
   return (await readRuleJudge(rule))(await realOfDeepest(resolved, path.parse(resolved).root));
 };
 
+/** The folders no agent-file read may reach (the server's state; with an agent user, the server's home), and the exception. */
+const agentReadLimits = (): Pick<IAgentReadRule, 'denied' | 'allowed'> => {
+  const user = agentUser();
+  return { denied: [serverStateDir(), ...(user ? [serverHome()] : [])], allowed: user ? [] : [transcriptDirs().workspaces] };
+};
+
 /**
  * The rule for one agent-home file that is not a transcript (S5b2-2c): exactly `file` (a link in its last part, or a
  * folder swapped for a link, is refused), never in the server's state and, with an agent user, never in the server's
@@ -170,15 +176,19 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
  */
 export const agentFileReadRule = (file: string, options: { home?: boolean } = {}): IAgentReadRule => {
   const resolved = path.resolve(file);
-  const user = agentUser();
   return {
     root: path.dirname(resolved),
     rel: [path.basename(resolved)],
     ...(options.home ? { home: agentHome() } : {}),
-    denied: [serverStateDir(), ...(user ? [serverHome()] : [])],
-    allowed: user ? [] : [transcriptDirs().workspaces],
+    ...agentReadLimits(),
   };
 };
+
+/**
+ * The rule for a file anywhere under `root` that an agent wrote (S5b2-2d: a party record): the opened file's real path
+ * strictly inside the root's real path, with the limits of `agentFileReadRule`.
+ */
+export const agentTreeReadRule = (root: string): IAgentReadRule => ({ root: path.resolve(root), ...agentReadLimits() });
 
 /**
  * The source that reads one agent-home file that is not a transcript (S5b2-2c), through the agent side's tail under

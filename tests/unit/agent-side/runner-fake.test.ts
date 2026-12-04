@@ -545,6 +545,42 @@ describe('a fake runner: file-call answers (S5c-2, §R3-5)', () => {
     expect(dropReason(logs)).toBe(reason);
   });
 
+  it.each([
+    ['no value', undefined, 'a realpath answer with no value'],
+    ['a relative path', 'home/agent', 'bad realpath answer'],
+    ['a path with a .. part', '/home/agent/../root', 'bad realpath answer'],
+    ['a path that is not normalized', '/home//agent', 'bad realpath answer'],
+    ['a path with NUL', '/home/agent\0x', 'bad realpath answer'],
+    ['a path past MAX_LINK_TARGET', `/${'a'.repeat(4096)}`, 'bad realpath answer'],
+    ['a stat-shaped answer', { kind: 'file', size: 1, mode: 0o644, mtimeMs: 1 }, 'bad realpath answer'],
+    ['a list of paths', ['/home/agent'], 'bad realpath answer'],
+  ])('a realpath answer that is %s is a lie (S5b2-2d part 5)', async (_name, value, reason) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.realpath('/home/agent/ws/link'));
+    socket.feed(value === undefined ? { t: 'res', id: 1, ok: true } : { t: 'res', id: 1, ok: true, value });
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe(reason);
+  });
+
+  it('a realpath answers one path; bytes or a list for it are lies; its errno passes through', async () => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.realpath('/home/agent/ws/link'));
+    expect(socket.sent.find((m) => m.id === 1)).toEqual({ t: 'req', id: 1, op: 'file', call: 'realpath', path: '/home/agent/ws/link' });
+    socket.feed({ t: 'res', id: 1, ok: true, value: '/home/agent/ws/real' });
+    expect(await call).toBe('/home/agent/ws/real');
+    for (const code of ['ENOENT', 'EACCES', 'ELOOP', 'ENOTDIR']) {
+      const failed = connection.file(fileCalls.realpath('/home/agent/ws/x'));
+      const id = (socket.sent.at(-1) as { id: number }).id;
+      socket.feed({ t: 'res', id, ok: false, err: { code, message: `${code}: realpath` } });
+      await expect(failed).rejects.toMatchObject({ code });
+    }
+    expect(dropReason(logs)).toBeUndefined();
+    const none = { hasValue: true, value: '/a' };
+    expect(() => fileResultOf(fileCalls.realpath('/a').request, { ...none, bytes: Buffer.from('x') })).toThrow('output for a realpath call');
+    expect(() => fileResultOf(fileCalls.realpath('/a').request, { ...none, bytes: Buffer.alloc(0), list: { count: 0, entries: [] } }))
+      .toThrow('a list answer for a realpath call');
+  });
+
   it('a stat that does not follow may answer a link; a list may name one', async () => {
     const { socket, connection, logs } = connect();
     const stat = connection.file(fileCalls.stat('/home/agent/ws/a', { follow: false }));
