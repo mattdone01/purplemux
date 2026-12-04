@@ -109,9 +109,14 @@ export const listSessions = async (): Promise<string[]> => {
 /**
  * The workspace token reaches a pane only where the pane gets no tab token (no identity, or the mint failed), so such
  * a pane keeps its workspace scope; a pane with its tab token needs none. In service-user mode no pane gets one.
+ *
+ * The token is minted for every pane all the same, as before token scoping: a shell outside a tab (`-w WS`) and the
+ * acceptance gate read it from `workspace-tokens.json` for a workspace mutation, which the admin token may not make.
  */
-export const paneWorkspaceToken = (wsId: string, tab: Record<string, string>): Record<string, string> =>
-  tab.PMUX_TAB_TOKEN || serviceUserMode() ? {} : { PMUX_TOKEN: getWorkspaceToken(wsId) };
+export const paneWorkspaceToken = (wsId: string, tab: Record<string, string>): Record<string, string> => {
+  const token = getWorkspaceToken(wsId);
+  return tab.PMUX_TAB_TOKEN || serviceUserMode() ? {} : { PMUX_TOKEN: token };
+};
 
 /**
  * Per-workspace environment for a pane's login shell.

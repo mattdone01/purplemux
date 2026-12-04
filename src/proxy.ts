@@ -11,8 +11,9 @@ import { verifyTokenValue } from '@/lib/cli-token';
 export const proxy = async (request: NextRequest) => {
   const cliToken = request.headers.get('x-pmux-token');
   const machineLaunch = /^\/api\/(?:codex\/launch-(?:command|args|submit|confirm)|claude\/launch-command)$/.test(request.nextUrl.pathname);
+  // Browser-only writes: a CLI token never makes them. `/api/config` holds the sign-in password (token scoping).
   const uiMutation = !['GET', 'HEAD', 'OPTIONS'].includes(request.method)
-    && /^\/api\/(?:layout(?:\/|$)|workspace(?:\/|$)|tabs\/[^/]+\/send$|tmux\/(?:send-input|reset|recover-unknown)$|status\/agent-launch$)/.test(request.nextUrl.pathname);
+    && /^\/api\/(?:layout(?:\/|$)|workspace(?:\/|$)|config$|tabs\/[^/]+\/send$|tmux\/(?:send-input|reset|recover-unknown)$|status\/agent-launch$)/.test(request.nextUrl.pathname);
   if (cliToken && (machineLaunch || (!uiMutation && verifyTokenValue(cliToken)))) {
     return NextResponse.next();
   }

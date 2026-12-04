@@ -66,6 +66,14 @@ describe('the workspace token in a pane', () => {
     expect(paneWorkspaceToken('ws-a', { PMUX_TAB_TOKEN: 'tab-token' })).toEqual({});
   });
 
+  it('is minted for a pane with a tab token too, so a shell outside a tab can read it for -w (a fresh host)', async () => {
+    const { paneWorkspaceToken } = await import('@/lib/tmux');
+    const minted = () => (globalThis as { __ptWorkspaceTokens?: Record<string, string> }).__ptWorkspaceTokens?.['ws-new'];
+    expect(minted()).toBeUndefined();
+    expect(paneWorkspaceToken('ws-new', { PMUX_TAB_TOKEN: 'tab-token' })).toEqual({});
+    expect(minted()).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it('goes to no pane in service-user mode', async () => {
     vi.stubEnv('PMUX_AGENT_USER', 'agent');
     const { paneWorkspaceToken } = await import('@/lib/tmux');
