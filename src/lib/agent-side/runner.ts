@@ -248,6 +248,9 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
     send({ t: 'hello', v: PROTOCOL_VERSION });
   });
 
+/** The wait before the runner dials again: after a lost server, the runner's hello reaches a new one within this. */
+export const RUNNER_REDIAL_MS = 1_000;
+
 export interface IRunnerOptions extends IRunnerSessionOptions {
   /** The server's socket: /run/purplemux/agent.sock in a service-user install. */
   socketPath: string;
@@ -279,7 +282,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   };
   const again = (): void => {
     current = null;
-    if (!stopped) retry = setTimeout(dial, options.retryMs ?? 1_000);
+    if (!stopped) retry = setTimeout(dial, options.retryMs ?? RUNNER_REDIAL_MS);
   };
   dial();
   return {
