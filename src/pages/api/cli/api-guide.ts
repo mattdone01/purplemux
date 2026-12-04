@@ -2695,11 +2695,14 @@ GET /api/cli/mission-control?workspaceId=WS
   done, with no live pin. Totals: notReceivedTotal (late + no-receiver), overdueTotal (overdue +
   pin-ended), pinnedTotal, receivedNotDoneTotal (received, no live pin: the faces' "Received, not
   done"; orphaned answers excluded), orphanedTotal, orphanedByWorkspace ([{ "workspaceId", "count" }], the orphaned
-  answers by workspace, workspace ids in code-unit order). Each route counts only the answers it reads: this CLI route
-  reads the one workspace named, which must be live (404 otherwise), so it counts that workspace's orphaned answers
-  only; the owner's GET /api/mission-control reads every workspace, so its totals count every orphaned answer in the
-  store, and its fold line "<orphanedTotal> answers in <its length> deleted workspaces" reads these, not the served
-  rows. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
+  answers by workspace, workspace ids in code-unit order). This CLI route serves orphanedScope beside them, and the
+  scope depends on the caller (R8c). "fleet": the caller is the tab that holds owner-chat (mission.opener.owner-chat,
+  the role close-deleted needs), and the two totals count every orphaned answer in the store. "workspace": any other
+  caller (another tab, a workspace token, the admin token, a service token), and the two totals count the named
+  workspace's orphaned answers only; the workspace must be live (404 otherwise), so these totals are 0. If the role
+  cannot be read, the answer is "workspace". The owner's GET /api/mission-control serves no orphanedScope: its totals
+  always count every orphaned answer in the store. Its fold line "<orphanedTotal> answers in <its length> deleted
+  workspaces" reads these totals, not the served rows. acknowledgedUnresolvedTotal keeps its ADR-0051 meaning and counts pinned answers too.
   Clients must treat a state they do not know as unknown.
 
 GET /api/cli/mission-control/answers?workspaceId=WS[&runId=RUN]   (purplemux mission answers -w WS)
