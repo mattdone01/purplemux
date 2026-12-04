@@ -638,6 +638,19 @@ describe('a codex or grok connect starts from the session that a hook named (lat
       ws.close();
     });
 
+    it('a hook that names the same session with a transcript, while the connect\'s own lookup fails, serves it', async () => {
+      const rollout = await codexRollout(A, 'its transcript, from the hook');
+      const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+      files.list = async () => {
+        sm.hookSessions.codex = { sessionId: A, jsonlPath: rollout };
+        throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' });
+      };
+      setAgentSide({ ...agentSide(), files });
+      const { ws } = await connectWith('codex-cli', 'running', A);
+      await vi.waitFor(() => expect(served(ws, 'its transcript, from the hook')).toHaveLength(1));
+      ws.close();
+    });
+
     it('no hook during the connect: the change path does not run', async () => {
       const { ws } = await connectWhileHook(() => {});
       await vi.waitFor(() => expect(served(ws, 'the arguments session')).toHaveLength(1));

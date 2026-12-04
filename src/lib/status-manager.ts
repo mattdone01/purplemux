@@ -573,7 +573,7 @@ export class StatusManager {
    * unknown tab resolved to none), at a launch, and at a close.
    */
   private hookSessions = new Map<string, { providerId: string; sessionId: string; jsonlPath: string | null; seq: number }>();
-  /** Counts the records made: a read of the processes clears only a record made before the read began. */
+  /** Counts the sessions recorded: a read of the processes clears only a record whose session was named before it began. */
   private hookSessionSeq = 0;
   /** `<tabId>\0<handle>` of each refused background-ledger read already logged (#215 r1 (3)). */
   private unknownCountLogged = new Set<string>();
@@ -4758,7 +4758,7 @@ export class StatusManager {
     }
     const kept = this.hookSessions.get(tabId);
     if (meta.jsonlPath !== undefined && kept && kept.providerId === providerId && kept.sessionId === entry.agentSessionId) {
-      this.hookSessions.set(tabId, { ...kept, jsonlPath: entry.jsonlPath ?? null, seq: ++this.hookSessionSeq });
+      this.hookSessions.set(tabId, { ...kept, jsonlPath: entry.jsonlPath ?? null });
     }
   }
 
