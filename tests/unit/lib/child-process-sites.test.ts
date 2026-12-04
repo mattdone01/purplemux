@@ -219,14 +219,100 @@ describe('every child process goes through the local agent side (src/lib/agent-s
     ]) expect(users).toContain(file);
   }, SCAN_TIMEOUT_MS);
 
+  /**
+   * What a call's `env` option is, by the name of the call that makes it. `env` may name a const of the enclosing function
+   * (later_spawn_cwd_hung: the same env also goes to the working-folder step); the guard then reads that one const.
+   */
+  const envOf = (call: ts.Node, options: ts.ObjectLiteralExpression | undefined, sf: ts.SourceFile): string => {
+    const prop = options?.properties.find((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name.getText(sf) === 'env');
+    if (!prop) return 'no env';
+    const value = ts.isShorthandPropertyAssignment(prop) ? prop.name : (prop as ts.PropertyAssignment).initializer;
+    if (!ts.isIdentifier(value)) return value.getText(sf).split('(')[0];
+    return constCallOf(call, value.text, sf);
+  };
+
+  /** The call that makes `name`, when `name` is one const of the function around `call`; else why not. */
+  const constCallOf = (call: ts.Node, name: string, sf: ts.SourceFile): string => {
+    let fn: ts.Node | undefined = call.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const decls: ts.VariableDeclaration[] = [];
+    const walk = (n: ts.Node) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === name) decls.push(n);
+      ts.forEachChild(n, walk);
+    };
+    if (fn) walk(fn);
+    const [decl] = decls;
+    if (decls.length !== 1 || !decl.initializer || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return `${name}: not one const`;
+    return decl.initializer.getText(sf).split('(')[0];
+  };
+
+  /**
+   * What a cp call starts: its program, its arguments and its folder, as the text of each, and the call that makes
+   * `start`. A direct spawn of the request (later_spawn_cwd_hung) reads `request.file`, `request.cwd`: CI has no FUSE to
+   * run the hung-mount test, so this scan is what keeps every call on the folder step.
+   */
+  const startOf = (call: ts.CallExpression, sf: ts.SourceFile): string => {
+    const [file, args] = call.arguments;
+    const options = call.arguments.find(ts.isObjectLiteralExpression);
+    const cwd = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'cwd');
+    return [file?.getText(sf), args?.getText(sf), cwd ? cwd.initializer.getText(sf) : 'no cwd', constCallOf(call, 'start', sf)].join(', ');
+  };
+
+  it('every child_process call in the local agent side starts what the folder step gives (later_spawn_cwd_hung)', () => {
+    const calls = scan((node, sf, found) => {
+      if (path.relative(ROOT, sf.fileName) !== WRAPPER || !ts.isCallExpression(node)) return;
+      const callee = node.expression;
+      if (!ts.isPropertyAccessExpression(callee) || callee.expression.getText(sf) !== 'cp') return;
+      found.push({ ...at(node, sf), text: `${callee.name.text}: ${startOf(node, sf)}` });
+    }).map((f) => f.text);
+    expect(calls).toEqual(['execFile', 'spawn', 'spawn'].map((name) => `${name}: start.file, start.args, start.cwd, folderStart`));
+  }, SCAN_TIMEOUT_MS);
+
+  it('the start reader names a direct spawn, and a start that is not one const of folderStart', () => {
+    const read = (code: string) => {
+      const sf = ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && n.expression.getText(sf) === 'cp.spawn') out.push(startOf(n, sf));
+        ts.forEachChild(n, walk);
+      };
+      walk(sf);
+      return out;
+    };
+    expect(read('const f = () => { const start = folderStart(a); cp.spawn(start.file, start.args, { cwd: start.cwd }); };'))
+      .toEqual(['start.file, start.args, start.cwd, folderStart']);
+    expect(read('const f = () => { cp.spawn(request.file, request.args, { cwd: request.cwd }); };'))
+      .toEqual(['request.file, request.args, request.cwd, start: not one const']);
+    expect(read('const f = () => { const start = other(a); cp.spawn(start.file, start.args, {}); };'))
+      .toEqual(['start.file, start.args, no cwd, other']);
+  });
+
+  it('the env reader follows a name to its one const, and refuses any other', () => {
+    const read = (code: string) => {
+      const sf = ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && n.expression.getText(sf) === 'cp.spawn') out.push(envOf(n, n.arguments.find(ts.isObjectLiteralExpression), sf));
+        ts.forEachChild(n, walk);
+      };
+      walk(sf);
+      return out;
+    };
+    expect(read('const f = () => { const env = childEnv(x); cp.spawn(a, b, { env }); };')).toEqual(['childEnv']);
+    expect(read('const f = () => { const env = childEnv(x); cp.spawn(a, b, { env: env }); };')).toEqual(['childEnv']);
+    expect(read('const f = () => { const env = process.env; cp.spawn(a, b, { env }); };')).toEqual(['process.env']);
+    expect(read('const f = () => { let env = childEnv(x); cp.spawn(a, b, { env }); };')).toEqual(['env: not one const']);
+    expect(read('const env = childEnv(x); const f = () => { cp.spawn(a, b, { env }); };')).toEqual(['env: not one const']);
+    expect(read('const f = () => { cp.spawn(a, b, {}); };')).toEqual(['no env']);
+  });
+
   it('every child_process call in the local agent side passes env through childEnv(...)', () => {
     const calls = scan((node, sf, found) => {
       if (path.relative(ROOT, sf.fileName) !== WRAPPER || !ts.isCallExpression(node)) return;
       const callee = node.expression;
       if (!ts.isPropertyAccessExpression(callee) || callee.expression.getText(sf) !== 'cp') return;
       const options = node.arguments.find(ts.isObjectLiteralExpression);
-      const env = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'env');
-      found.push({ ...at(node, sf), text: `${callee.name.text}: ${env ? env.initializer.getText(sf).split('(')[0] : 'no env'}` });
+      found.push({ ...at(node, sf), text: `${callee.name.text}: ${envOf(node, options, sf)}` });
     }).map((f) => f.text);
     // exec, the runner's bounded exec (S5c review r1 F1), and process.
     expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv', 'spawn: childEnv']);
