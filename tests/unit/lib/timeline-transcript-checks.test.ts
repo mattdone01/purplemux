@@ -55,9 +55,11 @@ const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
 const { getProviderByPanelType } = await import('@/lib/providers');
 const { handleTimelineConnection } = await import('@/lib/timeline-server');
+const { updateTabAgentSessionId } = await import('@/lib/layout-store');
 
 interface IArmed { request: IAgentWatchRequest; handlers: IAgentWatchHandlers; closed: boolean }
 let armed: IArmed[] = [];
+let made: string[] = [];
 
 const failing = async (call: string) => {
   const code = fx.fault[call];
@@ -117,6 +119,7 @@ const resume = async (ws: FakeSocket) => {
 beforeEach(() => {
   n += 1;
   armed = [];
+  made = [];
   session = `pt-ws-a-pane-b-tab-c${n}`;
   sessionId = `0f9e2c4a-1111-4222-8333-4444555588${String(n).padStart(2, '0')}`;
   // The tab's own Claude home (workspace ws-a).
@@ -126,7 +129,7 @@ beforeEach(() => {
   const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
   files.tail = async (target, request) => { await fx.gate; await failing('tail'); return LOCAL_AGENT_FILES.tail(target, request); };
   files.stat = async (target, options) => { await failing('stat'); return LOCAL_AGENT_FILES.stat(target, options); };
-  files.mkdir = async (dir, options) => { await failing('mkdir'); return LOCAL_AGENT_FILES.mkdir(dir, options); };
+  files.mkdir = async (dir, options) => { made.push(dir); await failing('mkdir'); return LOCAL_AGENT_FILES.mkdir(dir, options); };
   setAgentSide({
     ...LOCAL_AGENT_SIDE,
     files,
@@ -240,7 +243,20 @@ describe('the wait for a starting session\'s transcript asks the agent side', ()
     ws.close();
   });
 
-  it('a client that leaves while the first check runs arms no watch', async () => {
+  it('a client that leaves while a check of a written file runs: the check that ends later binds nothing', async () => {
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('too late'));
+    let open = () => {};
+    fx.gate = new Promise<void>((resolve) => { open = resolve; });
+    const ws = await connect('running');
+    ws.close();
+    vi.mocked(updateTabAgentSessionId).mockClear();
+    open();
+    await settle();
+    expect(updateTabAgentSessionId).not.toHaveBeenCalled();
+  });
+
+  it('a client that leaves while the first check runs makes no folder and arms no watch', async () => {
     let open = () => {};
     fx.gate = new Promise<void>((resolve) => { open = resolve; });
     const ws = await connect('running');
@@ -249,6 +265,7 @@ describe('the wait for a starting session\'s transcript asks the agent side', ()
     expect(pending().has(session)).toBe(false);
     open();
     await settle();
+    expect(made).toEqual([]);
     expect(armed).toEqual([]);
   });
 });

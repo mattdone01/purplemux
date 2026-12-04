@@ -74,6 +74,7 @@ describe('codexTranscriptPlace', () => {
   it('a file, and a file not written yet in a folder not made yet, are inside', async () => {
     expect(await codexTranscriptPlace(write(path.join(dir, 'a.jsonl')))).toBe('inside');
     expect(await codexTranscriptPlace(path.join(dir, '12', '04', 'new.jsonl'))).toBe('inside');
+    expect(await codexTranscriptPlace(path.join(ROOT, 'no-such-year', 'new.jsonl'))).toBe('inside');
   });
 
   it('a link out, a file not written yet below a linked folder, and a path elsewhere are outside', async () => {
