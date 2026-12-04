@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import { watch, type FSWatcher } from 'fs';
 import path from 'path';
 import os from 'os';
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
 import type { ISessionInfo } from '@/types/timeline';
 import type { ISessionWatcher } from '@/lib/providers/types';

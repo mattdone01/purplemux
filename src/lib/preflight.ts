@@ -1,4 +1,4 @@
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import os from 'os';
 import { promisify } from 'util';
 import type { IRuntimePreflightResult } from '@/types/preflight';

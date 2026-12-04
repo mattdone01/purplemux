@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { authSessionSecret } from '@/lib/auth-secret-holder';
 
 // A new password starts a new session key; every sign-in made before it ends, with its open sockets.
 
@@ -31,7 +32,6 @@ const call = async (path: string, method: string, body: unknown) => {
 beforeEach(() => {
   mocks.sessionKeyChanged.mockClear();
   mocks.updateConfig.mockClear();
-  delete process.env.INIT_PASSWORD;
 });
 
 describe('PATCH /api/config', () => {
@@ -39,8 +39,8 @@ describe('PATCH /api/config', () => {
     const result = await call('@/pages/api/config', 'PATCH', { authPassword: 'new-password' });
     expect(result.status).toBe(200);
     expect(mocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ authPassword: 'scrypt:new-password' }));
-    expect(mocks.sessionKeyChanged).toHaveBeenCalledExactlyOnceWith('password-change', process.env.NEXTAUTH_SECRET);
-    expect(mocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ authSecret: process.env.NEXTAUTH_SECRET }));
+    expect(mocks.sessionKeyChanged).toHaveBeenCalledExactlyOnceWith('password-change', authSessionSecret());
+    expect(mocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ authSecret: authSessionSecret() }));
   });
 
   it('ends no session for another change, or for an empty password', async () => {
@@ -60,7 +60,7 @@ describe('POST /api/auth/setup', () => {
     mocks.needsSetup.mockResolvedValueOnce(true);
     const result = await call('@/pages/api/auth/setup', 'POST', { authPassword: 'first-password' });
     expect(result.status).toBe(200);
-    expect(mocks.sessionKeyChanged).toHaveBeenCalledExactlyOnceWith('setup', process.env.NEXTAUTH_SECRET);
+    expect(mocks.sessionKeyChanged).toHaveBeenCalledExactlyOnceWith('setup', authSessionSecret());
   });
 
   it('ends no session when setup is refused', async () => {

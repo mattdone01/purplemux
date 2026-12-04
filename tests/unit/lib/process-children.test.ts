@@ -132,7 +132,8 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
 
     expect(await readProcChildren(process.pid)).toBeNull();
     expect(await getChildPids(process.pid)).toEqual([41, 42]);
-    expect(execFile).toHaveBeenCalledWith('pgrep', ['-P', String(process.pid)], expect.any(Function));
+    // The wrapper (child-process.ts) adds the options with a scrubbed env before the callback.
+    expect(execFile).toHaveBeenCalledWith('pgrep', ['-P', String(process.pid)], expect.objectContaining({ env: expect.any(Object) }), expect.any(Function));
   });
 
   it('getDescendantPids (tmux) uses pgrep for the frontier', async () => {

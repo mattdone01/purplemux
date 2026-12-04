@@ -42,7 +42,9 @@ import { CLIENT_HEADER, signClientHeader } from '@/lib/client-header';
 import { getAuthSessionStore, resetAuthSessionStoreForTests, RENEWAL_GRACE_MS } from '@/lib/auth-session-store';
 import { resetLoginFailuresForTests, LOGIN_MAX_FAILURES } from '@/lib/login-guard';
 import { hashPassword } from '@/lib/config-store';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
+const SECRET = 'auth-session-routes-test-secret-0123456789';
 const PHONE_UA = 'Dart/3.5 (dart:io)';
 const LAPTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const HOST = 'mux.test:8022';
@@ -98,8 +100,7 @@ const proxyGet = async (token: string | null, address = PHONE_ADDR, extra: Recor
 const events = () => getAuthSessionStore().recentEvents(200);
 
 beforeAll(async () => {
-  process.env.NEXTAUTH_SECRET = 'auth-session-routes-test-secret-0123456789';
-  process.env.AUTH_PASSWORD = await hashPassword('correct-horse');
+  setAuthCredentials({ passwordHash: await hashPassword('correct-horse'), secret: SECRET });
 });
 
 let storeDir = '';
@@ -278,14 +279,14 @@ describe('the session check at the proxy', () => {
 
   it('refuses a token signed with the right key but no jti (a token from before session records)', async () => {
     const legacy = await new SignJWT({ sub: 'user' }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h')
-      .sign(new TextEncoder().encode(process.env.NEXTAUTH_SECRET));
+      .sign(new TextEncoder().encode(SECRET));
     expect((await proxyGet(legacy)).status).toBe(401);
     expect(events()[0]).toMatchObject({ kind: 'unknown-jti', detail: 'no jti' });
   });
 
   it('refuses a well-signed token whose jti the server never issued', async () => {
     const minted = await new SignJWT({ sub: 'user' }).setProtectedHeader({ alg: 'HS256' }).setJti('b'.repeat(32))
-      .setIssuedAt().setExpirationTime('1h').sign(new TextEncoder().encode(process.env.NEXTAUTH_SECRET));
+      .setIssuedAt().setExpirationTime('1h').sign(new TextEncoder().encode(SECRET));
     expect((await proxyGet(minted)).status).toBe(401);
     expect(events()[0]).toMatchObject({ kind: 'unknown-jti', jti: 'b'.repeat(32) });
   });
@@ -365,16 +366,16 @@ describe('the signed-in devices routes', () => {
     const { keyFingerprint } = await import('@/lib/auth-session-store');
     const store = getAuthSessionStore();
     for (let i = 0; i < 11; i++) store.recordKeyChange('rotation', `earlier-key-${i}`, 1_000 + i);
-    store.recordKeyChange('password-change', process.env.NEXTAUTH_SECRET!, 5_000);
+    store.recordKeyChange('password-change', SECRET, 5_000);
     const laptop = cookieOf(await login(LAPTOP_ADDR, LAPTOP_UA));
     const result = await callRoute(await sessionsHandler(), { headers: asHuman(laptop) });
     const key = result.body.key as { fingerprint: string; changes: Array<{ cause: string; fingerprint: string }> };
-    expect(key.fingerprint).toBe(keyFingerprint(process.env.NEXTAUTH_SECRET!));
+    expect(key.fingerprint).toBe(keyFingerprint(SECRET));
     expect(key.changes).toHaveLength(10);
     expect(key.changes[0]).toMatchObject({ cause: 'password-change', fingerprint: key.fingerprint });
     expect(key.changes[1].fingerprint).toBe(keyFingerprint('earlier-key-10'));
     const text = JSON.stringify(result.body);
-    expect(text).not.toContain(process.env.NEXTAUTH_SECRET!);
+    expect(text).not.toContain(SECRET);
     for (const event of result.body.events as Array<Record<string, unknown>>) expect(event).not.toHaveProperty('fingerprint');
     // No token route reaches it: the route takes a cookie session only.
     for (const headers of [{ 'x-pmux-token': 'admin-token' }, { authorization: 'Bearer admin-token' }, {}]) {

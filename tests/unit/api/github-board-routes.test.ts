@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IGithubBoardResponse } from '@/types/github-board';
 import { callRoute, drainRouteLocks, resetRouteGlobals, writeFixture } from './leases-harness';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // The GitHub board routes (MC-1) against the real fleet-config store, the real token checks and a signed session.
 // gh never runs: the runner answers "gh not installed", so a read fails the way a host without gh would.
@@ -52,7 +53,7 @@ describe('GitHub board routes', () => {
     delete (globalThis as Record<string, unknown>).__ptFleetConfigLock;
     ghCalls.count = 0;
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-gh-board-routes-'));
-    process.env.NEXTAUTH_SECRET = 'github-board-route-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'github-board-route-test-secret-at-least-32-bytes' });
     await writeFixture(mockHome.value, [{ id: 'ws-a', name: 'alpha', tabs: [{ id: 'tab-a1', name: 'orchestrator a' }], orchestratorTabId: 'tab-a1' }]);
     admin = (await import('@/lib/cli-token')).getCliToken();
     cookie = await (await import('@/lib/auth')).signSessionToken();

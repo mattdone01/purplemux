@@ -1,5 +1,6 @@
 import { SignJWT, jwtVerify, errors as joseErrors } from 'jose';
 import type { JWTPayload } from 'jose';
+import { authSessionSecret } from '@/lib/auth-secret-holder';
 import {
   SESSION_LIFETIME_S,
   getAuthSessionStore,
@@ -15,7 +16,7 @@ export const MAX_AGE = SESSION_LIFETIME_S;
 
 const UNKNOWN_CLIENT: ISessionClient = { remoteAddr: null, userAgent: null, device: 'unknown' };
 
-const getSecret = () => new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
+const getSecret = () => new TextEncoder().encode(authSessionSecret() ?? undefined);
 
 const signGrant = async ({ jti, iatS, expS }: ISessionGrant): Promise<string> =>
   new SignJWT({ sub: SESSION_SUBJECT })

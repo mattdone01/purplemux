@@ -32,9 +32,11 @@ import {
   trackSessionWebSocket,
   verifyWebSocketAuth,
 } from '@/lib/server-forward';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const CLIENT = { remoteAddr: '100.64.0.7', userAgent: 'Dart/3.5 (dart:io)', device: 'phone app' };
-const secret = () => new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
+const SECRET = 'server-forward-test-secret-0123456789abcdef';
+const secret = () => new TextEncoder().encode(SECRET);
 
 const closers: Array<() => Promise<void> | void> = [];
 const listen = async (server: http.Server | net.Server): Promise<number> => {
@@ -45,7 +47,7 @@ const listen = async (server: http.Server | net.Server): Promise<number> => {
 
 let storeDir = '';
 beforeAll(() => {
-  process.env.NEXTAUTH_SECRET = 'server-forward-test-secret-0123456789abcdef';
+  setAuthCredentials({ passwordHash: 'unused', secret: SECRET });
 });
 beforeEach(() => {
   storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'server-forward-'));

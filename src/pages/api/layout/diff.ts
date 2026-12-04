@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { createHash } from 'crypto';
 import { promisify } from 'util';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
