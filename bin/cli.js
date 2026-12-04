@@ -418,12 +418,13 @@ const legacyCode = (body) => {
 
 const defectLines = (defects) => defects.map((d) => `  ${d.eventId ? `${d.eventId} ` : ''}${d.message}`).join('\n');
 
-const failFromResponse = (resp, body) => {
+const failFromResponse = (resp, body, refusalLines) => {
   // A scope refusal (a service token off its routes, a token file under block) names what it measured in a header.
   const refusal = resp.headers?.get?.('x-pmux-refusal');
   if (refusal) process.stderr.write(`refusal: ${refusal}\n`);
   if (!body || typeof body !== 'object') return fail(null, `HTTP ${resp.status}`);
   if (Array.isArray(body.defects) && body.defects.length) process.stderr.write(`question defects:\n${defectLines(body.defects)}\n`);
+  for (const line of refusalLines ? refusalLines(body) : []) process.stderr.write(`${line}\n`);
   const code = typeof body.code === 'string' ? body.code : legacyCode(body);
   const message = typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
   // A refusal that names its fallback (ADR-0050: "use `purplemux tab send`; it queues") prints it on its own line.
@@ -455,7 +456,8 @@ const failIfRouteAbsent = (resp, requestPath) => {
   }
 };
 
-const api = async (method, path, data, token) => {
+// `refusalLines(body)`: the lines a command prints on a refusal, before the error line (mc ask: the owner gate's fix).
+const api = async (method, path, data, token, refusalLines) => {
   const opts = {
     method,
     headers: token
@@ -466,7 +468,7 @@ const api = async (method, path, data, token) => {
   const resp = await request(method, path, opts);
   failIfRouteAbsent(resp, path);
   const body = isJson(resp) ? await readBody(method, path, resp, 'json') : null;
-  if (!resp.ok) failFromResponse(resp, body);
+  if (!resp.ok) failFromResponse(resp, body, refusalLines);
   // Every CLI route answers JSON; a success without it is not a purplemux
   // answer (another server on the port), and printing `null` would pass it off
   // as one.
@@ -1445,10 +1447,19 @@ const missionAsk = async (rest, wsId) => {
   }
   const body = await postAsk(event, wsId, rest.includes('--fix'));
   for (const entry of body.followedUps || (body.followedUp ? [body.followedUp] : [])) process.stderr.write(`${followedUpLine(entry)}\n`);
-  for (const finding of body.ownerGate || []) process.stderr.write(`owner gate (warn mode; block refuses this): ${finding.message}\n`);
+  for (const finding of body.ownerGate || []) process.stderr.write(`owner gate (warn mode; block refuses this): ${ownerGateLine(finding)}\n`);
   writeCandidateNotes(body);
   return out(body);
 };
+
+// Rule 5: the server's finding names the payload field (ownerItem); for these rules mc ask's own flags are the fix.
+const OWNER_ITEM_RULES = ['kind', 'act', 'proof', 'record'];
+const OWNER_ITEM_FIX = 'add --act KIND --proof TEXT, or --record PATH';
+const ownerGateLine = (finding) => (OWNER_ITEM_RULES.includes(finding?.rule) ? `${finding.message}; ${OWNER_ITEM_FIX}` : finding?.message);
+// In block mode the events route refuses with each finding in `ownerGate`: each prints with its fix, then the error.
+const ownerGateRefusalLines = (body) => (body?.code === 'owner-gate-refused' && Array.isArray(body.ownerGate)
+  ? body.ownerGate.map((finding) => `owner gate (block mode): ${ownerGateLine(finding)}`)
+  : []);
 
 // G2: an item that opened as a candidate is one the owner cannot see yet; the opener reads that at once, on stderr.
 const writeCandidateNotes = (body) => {
@@ -1528,7 +1539,7 @@ const postAsk = async (event, wsId, fix) => {
     return fail('question-invalid', `${check.defects.length} defect${check.defects.length === 1 ? '' : 's'}; nothing was posted`);
   }
   if (check.lint.length) process.stderr.write(`question lint (accepted at min-version ${check.minVersion}):\n${defectLines(check.lint)}\n`);
-  const { body } = await api('POST', `/api/cli/mission-control/events?${query}`, { events: [event] });
+  const { body } = await api('POST', `/api/cli/mission-control/events?${query}`, { events: [event] }, undefined, ownerGateRefusalLines);
   return body;
 };
 
