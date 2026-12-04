@@ -5,12 +5,14 @@ import { cn } from '@/lib/utils';
 
 interface IPaneAgentModePromptProps {
   modeName: string;
+  /** The switch runs: its check asks the server first. */
+  switching: boolean;
   onSwitch: () => void;
   onDismiss: () => void;
   className?: string;
 }
 
-const PaneAgentModePrompt = ({ modeName, onSwitch, onDismiss, className }: IPaneAgentModePromptProps) => {
+const PaneAgentModePrompt = ({ modeName, switching, onSwitch, onDismiss, className }: IPaneAgentModePromptProps) => {
   const t = useTranslations('terminal');
   const tc = useTranslations('common');
 
@@ -26,6 +28,7 @@ const PaneAgentModePrompt = ({ modeName, onSwitch, onDismiss, className }: IPane
         variant="default"
         size="sm"
         className="h-6 px-2 text-[11px]"
+        disabled={switching}
         onClick={onSwitch}
       >
         {t('switchMode')}

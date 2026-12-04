@@ -31,13 +31,17 @@ export const detectAnyActiveSession = async (
 ): Promise<IProviderSessionScan> => {
   const providers = listProviders();
   let allNotInstalled = providers.length > 0;
+  let unknown = false;
 
   for (const provider of providers) {
     const info = await provider.detectActiveSession(panePid, childPids);
     if (info.status === 'running') return { provider, info };
     if (info.status !== 'not-installed') allNotInstalled = false;
+    if (info.status === 'unknown') unknown = true;
   }
 
+  // S5b2-2d: a provider that could not read its store leaves the pane unknown, never not running.
+  if (unknown) return { provider: null, info: { ...NOT_RUNNING, status: 'unknown' } };
   return { provider: null, info: allNotInstalled ? NOT_INSTALLED : NOT_RUNNING };
 };
 

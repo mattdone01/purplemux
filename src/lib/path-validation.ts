@@ -4,7 +4,7 @@ import { LOCAL_AGENT_FILES, readRuleJudge } from '@/lib/agent-side/local-files';
 import type { IAgentDirEntry, IAgentFilePin, IAgentReadRule, IAgentStat } from '@/lib/agent-side/types';
 import { isSafeSegment, realOfDeepest } from '@/lib/confine';
 import { agentHome, agentUser, realOrSelf, serverHome, serverStateDir } from '@/lib/homes';
-import { refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
+import { isAbsentRead, refusedTranscriptSource, transcriptSourceWith, type ITranscriptSource } from '@/lib/transcript-source';
 
 /**
  * The transcript folders, from the homes as they are now (S5b2-2a): `agentHome()` and `serverHome()` resolve on each
@@ -248,4 +248,22 @@ export const transcriptSource = (filePath: unknown, pin: IAgentFilePin | null = 
   if (rule === null) return refusedTranscriptSource(String(filePath), 'transcript roots');
   const files = rule.root === transcriptDirs().remote ? () => LOCAL_AGENT_FILES : () => agentSide().files;
   return transcriptSourceWith(path.resolve(filePath as string), rule, files, pin);
+};
+
+/** Whether a transcript is there (S5b2-2d). */
+export type TTranscriptPresence = 'present' | 'absent' | 'unreadable';
+
+/**
+ * Whether a transcript is there, by a zero-byte read through its source (the agent side, or the server for a remote
+ * tab's copy): `absent` only for a file not there; a refusal or an agent side that is down is `unreadable`, never
+ * absent.
+ */
+export const transcriptPresence = async (filePath: string): Promise<TTranscriptPresence> => {
+  const source = transcriptSource(filePath);
+  try {
+    await source.tail(0, 0);
+    return 'present';
+  } catch (error) {
+    return isAbsentRead(source, error) ? 'absent' : 'unreadable';
+  }
 };

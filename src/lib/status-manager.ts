@@ -29,7 +29,7 @@ import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
 import { realpathInsideSync } from '@/lib/confine';
 import { handoffRoots } from '@/lib/handoff-path';
-import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
+import { CODEX_SESSIONS_DIR, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
@@ -107,7 +107,6 @@ import { nanoid } from 'nanoid';
 import { reconcileCodexLaunchTimeout } from '@/lib/providers/codex/launch-lifecycle';
 import { getOrchestratorPresenceMonitor } from '@/lib/orchestrator-presence';
 import type { IOrchestratorPresenceFacts } from '@/types/coordination';
-import fs from 'fs/promises';
 import { syncRemoteTranscript } from '@/lib/remote-transcript';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
 import { OUTAGE_WINDOW_MS, ProviderOutageTracker, failureKeyId, type IFailureKey } from '@/lib/provider-outage';
@@ -197,6 +196,14 @@ const nudgeFromEvent = (row: ITabEvent): IOrchestrationNudge => ({
   wakeClass: row.class,
 });
 const hookLog = createLogger('hooks');
+
+/** What a tab's transcript says now. `unreadable` (S5b2-2d): the agent side could not read it, so it says nothing. */
+interface ITabMetadata {
+  lastAssistantSnippet: string | null;
+  currentAction: ICurrentAction | null;
+  jsonlPath: string | null;
+  unreadable?: true;
+}
 
 const entryAgentFields = (
   provider: IAgentProvider | null,
@@ -944,6 +951,16 @@ export class StatusManager {
         const persisted: TCliState = (tab.cliState as TCliState | undefined) ?? 'idle';
         const cliState: TCliState = restoredCliState(persisted);
 
+        // A transcript the agent side could not read says nothing: the entry keeps what the last scan showed (S5b2-2d).
+        // Not across another panel type, nor over another session id in the layout: that binding is newer (as in the poll).
+        const last = detected.unreadable ? before.get(tab.id) : undefined;
+        const boundSessionId = provider?.readSessionId(tab) ?? null;
+        const sameBinding = !boundSessionId || boundSessionId === last?.agentSessionId;
+        const old = last?.panelType === tab.panelType && sameBinding ? last : undefined;
+        const metadata: ITabMetadata = old
+          ? { lastAssistantSnippet: old.lastAssistantMessage ?? null, currentAction: old.currentAction ?? null, jsonlPath: old.jsonlPath ?? null }
+          : detected;
+
         const kept = paneUnreadIn(panesInfo, tab) ? before.get(tab.id) : undefined;
         const { terminalStatus, listeningPorts } = kept
           ? { terminalStatus: kept.terminalStatus ?? 'idle', listeningPorts: kept.listeningPorts ?? [] }
@@ -967,19 +984,20 @@ export class StatusManager {
           panelType: tab.panelType,
           terminalStatus,
           listeningPorts,
-          ...entryAgentFields(provider, tab, detected.jsonlPath),
+          ...entryAgentFields(provider, tab, metadata.jsonlPath),
+          ...(old ? { agentSessionId: old.agentSessionId ?? null } : {}),
           reportsTo: tab.reportsTo ?? null,
           reportOn: tab.reportOn ?? null,
           handoffPath: tab.handoffPath ?? null,
           rotateAt: tab.rotateAt ?? null,
           host: tab.host ?? null,
           lastUserMessage: tab.lastUserMessage,
-          lastAssistantMessage: detected.lastAssistantSnippet,
-          currentAction: detected.currentAction,
+          lastAssistantMessage: metadata.lastAssistantSnippet,
+          currentAction: metadata.currentAction,
           readyForReviewAt: cliState === 'ready-for-review' ? Date.now() : null,
           busySince: null,
           dismissedAt: tab.dismissedAt ?? null,
-          jsonlPath: detected.jsonlPath,
+          jsonlPath: metadata.jsonlPath,
           lastEvent: syntheticLastEvent,
           eventSeq: 0,
         });
@@ -1079,8 +1097,9 @@ export class StatusManager {
     paneInfo: IPaneInfo | undefined,
     provider: IAgentProvider | null,
     tab?: ITab,
-  ): Promise<{ lastAssistantSnippet: string | null; currentAction: ICurrentAction | null; jsonlPath: string | null }> {
-    const empty = { lastAssistantSnippet: null, currentAction: null, jsonlPath: null };
+  ): Promise<ITabMetadata> {
+    const empty: ITabMetadata = { lastAssistantSnippet: null, currentAction: null, jsonlPath: null };
+    const unknown: ITabMetadata = { ...empty, unreadable: true };
     // The cheap foreground check only: this read changes no state, so it spends no ssh process proof.
     const running = paneInfo?.host ? !!provider?.matchesProcess(paneInfo.command) : await agentRunningIn(paneInfo, provider);
     if (!running || !paneInfo || !provider) return empty;
@@ -1088,8 +1107,9 @@ export class StatusManager {
     if (paneInfo.host) {
       const copy = tab ? provider.readJsonlPath(tab) : null;
       if (!copy) return empty;
+      const presence = await transcriptPresence(copy);
+      if (presence !== 'present') return presence === 'unreadable' ? unknown : empty;
       try {
-        await fs.access(copy);
         const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(copy);
         return { lastAssistantSnippet, currentAction, jsonlPath: copy };
       } catch {
@@ -1101,11 +1121,15 @@ export class StatusManager {
     if (tab) {
       const persistedJsonlPath = provider.readJsonlPath(tab);
       if (persistedJsonlPath) {
-        try {
-          await fs.access(persistedJsonlPath);
-          const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(persistedJsonlPath);
-          return { lastAssistantSnippet, currentAction, jsonlPath: persistedJsonlPath };
-        } catch { /* fall through */ }
+        // S5b2-2d: a transcript the agent side cannot read is unknown, so no other one stands in for it this round.
+        const presence = await transcriptPresence(persistedJsonlPath);
+        if (presence === 'unreadable') return unknown;
+        if (presence === 'present') {
+          try {
+            const { lastAssistantSnippet, currentAction } = await provider.readRuntimeSnapshot(persistedJsonlPath);
+            return { lastAssistantSnippet, currentAction, jsonlPath: persistedJsonlPath };
+          } catch { /* fall through */ }
+        }
       }
 
       // Codex and grok both key their stores by their own index rather than by
@@ -1130,6 +1154,7 @@ export class StatusManager {
     }
 
     const session = await provider.detectActiveSession(paneInfo.pid, childPids);
+    if (session.status === 'unknown') return unknown;
     if (session.status !== 'running' || !session.jsonlPath) {
       return { lastAssistantSnippet: null, currentAction: null, jsonlPath: session.jsonlPath ?? null };
     }
@@ -1561,9 +1586,12 @@ export class StatusManager {
         existing.workspaceId = ws.id;
         existing.panelType = tab.panelType;
         existing.agentProviderId = provider?.id;
-        existing.agentSessionId = provider?.sessionIdFromJsonlPath(refreshed.jsonlPath)
-          ?? provider?.readSessionId(tab) ?? null;
-        this.persistPolledSession(tab.id, tab, provider, refreshed.jsonlPath);
+        // A transcript the agent side could not read says nothing about the session: the known one stays (S5b2-2d).
+        if (!refreshed.unreadable || panelTypeChanged) {
+          existing.agentSessionId = provider?.sessionIdFromJsonlPath(refreshed.jsonlPath)
+            ?? provider?.readSessionId(tab) ?? null;
+          this.persistPolledSession(tab.id, tab, provider, refreshed.jsonlPath);
+        }
         existing.jsonlPath = refreshed.jsonlPath ?? existing.jsonlPath;
         existing.lastUserMessage = tab.lastUserMessage;
         existing.reportsTo = tab.reportsTo ?? null;
@@ -4903,10 +4931,10 @@ export class StatusManager {
             const cwd = await getSessionCwd(tmuxSession);
             if (cwd) {
               const candidate = `${cwdToProjectPath(cwd)}/${tabSessionId}.jsonl`;
-              try {
-                await fs.access(candidate);
-                jsonlPath = candidate;
-              } catch { /* noop */ }
+              const presence = await transcriptPresence(candidate);
+              // S5b2-2d: unknown, so no detect picks another transcript; a later resolve asks again.
+              if (presence === 'unreadable') return;
+              if (presence === 'present') jsonlPath = candidate;
             }
           }
         }
