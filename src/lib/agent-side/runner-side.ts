@@ -23,6 +23,10 @@ import type {
   IAgentExecResult,
   IAgentDirEntry,
   IAgentFiles,
+  IAgentProc,
+  IAgentProcFindRequest,
+  IAgentProcMatch,
+  IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
   IAgentPty,
@@ -707,6 +711,15 @@ export class RunnerAgentSide implements IAgentSide {
   pty(request: IAgentPtyRequest): IAgentPty {
     const live = this.live;
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
+  }
+
+  /** Process reads through the runner come in a later part: until then each call rejects, and none reads a local /proc. */
+  proc(_request: IAgentProcRequest): Promise<IAgentProc> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
+  }
+
+  procFind(_request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
+    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
   }
 
   /**

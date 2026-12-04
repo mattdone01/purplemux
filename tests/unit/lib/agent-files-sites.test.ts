@@ -150,6 +150,14 @@ const SERVER_TAIL_READS: Record<string, TReads> = {
 };
 
 /**
+ * S5b2-2b: the agent side's own tail-form reads that are no file call of IAgentFiles: the bounded cmdline and environ
+ * reads behind `proc` and `procFind`.
+ */
+const AGENT_SIDE_READS: Record<string, TReads> = {
+  'src/lib/agent-side/local-proc.ts': [1, 'the first bytes of /proc/<pid>/cmdline and environ (agentSide().proc)'],
+};
+
+/**
  * Tail-form reads of the agents' home not yet on the agent side, each with the part that moves it. S5b2-2a moved the
  * transcript readers the brief named (TRANSCRIPT_READERS); these read an agent's files by the same forms and move in
  * S5b2-2c, the reads part. A new one goes here with its part, or moves now.
@@ -286,7 +294,8 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
 
 describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
   const lists = () => [
-    ...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(SERVER_TAIL_READS), ...Object.keys(AGENT_TAIL_READS_PENDING),
+    ...Object.keys(AGENT_SIDE_IMPL), ...Object.keys(AGENT_SIDE_READS), ...Object.keys(SERVER_TAIL_READS),
+    ...Object.keys(AGENT_TAIL_READS_PENDING),
   ];
 
   it('each module that opens, reads from a descriptor or streams a file is the agent side, the server, or listed to move', () => {
@@ -295,7 +304,7 @@ describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
   });
 
   it('each read list entry holds exactly its listed read sites (none stale, none added), and no module is on two lists', () => {
-    const listed = { ...SERVER_TAIL_READS, ...AGENT_TAIL_READS_PENDING };
+    const listed = { ...AGENT_SIDE_READS, ...SERVER_TAIL_READS, ...AGENT_TAIL_READS_PENDING };
     const counted = Object.fromEntries(Object.keys(listed).map((file) => [file, scan.tailReads.get(file)?.length ?? 0]));
     expect(counted).toEqual(Object.fromEntries(Object.entries(listed).map(([file, [sites]]) => [file, sites])));
     const entries = lists();

@@ -175,7 +175,10 @@ describe('a replaced tab is target-changed', () => {
 
 describe('DELETE reports what the close reaped (ADR-0016)', () => {
   it('passes keepProcesses through and returns the reap result', async () => {
-    const reap = { reaper: 'linux', envMarker: 'present', killed: [{ pid: 7, comm: 'sleep', args: 'sleep 600' }], survivors: [] };
+    const reap = {
+      reaper: 'linux', envMarker: 'present', killed: [{ pid: 7, comm: 'sleep', args: 'sleep 600' }], survivors: [],
+      unknown: [{ pid: 8, comm: 'bash', args: 'bash' }],
+    };
     layout.closeTab.mockResolvedValue({ ok: true, reap });
     const response = await call('@/pages/api/cli/tabs/[tabId]/index', 'DELETE', {}, { ...QUERY, keepProcesses: '1' });
     expect(layout.closeTab).toHaveBeenCalledWith(expect.any(String), expect.any(String), expect.any(String), { keepProcesses: true });

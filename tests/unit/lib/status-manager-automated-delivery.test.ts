@@ -8,6 +8,7 @@ import type { TLivenessEvent } from '@/types/liveness';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
 import { memoryLedgerTables } from './tab-events-harness';
+import { removeTempHome } from './temp-home';
 
 const workspaceStore = vi.hoisted(() => ({
   getWorkspaceByIdCached: vi.fn(),
@@ -191,9 +192,9 @@ describe('status manager automated prompt call paths', () => {
       expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
       expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(elsewhere);
     } finally {
-      manager.shutdown();
-      await fs.rm(dir, { recursive: true, force: true });
-      await fs.rm(outside, { recursive: true, force: true });
+      await manager.shutdown();
+      await removeTempHome(dir);
+      await removeTempHome(outside);
     }
   });
 
@@ -235,9 +236,9 @@ describe('status manager automated prompt call paths', () => {
       await vi.waitFor(() => expect(watchers.has('worker')).toBe(false));
       expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(secondPath);
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
       setAgentSide(null);
-      await fs.rm(dir, { recursive: true, force: true });
+      await removeTempHome(dir);
     }
   });
 
@@ -269,10 +270,10 @@ describe('status manager automated prompt call paths', () => {
       await vi.waitFor(() => expect(read).toHaveBeenCalledWith(jsonlPath));
       expect(read).toHaveBeenCalledTimes(1);
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
       setAgentSide(null);
       read.mockRestore();
-      await fs.rm(dir, { recursive: true, force: true });
+      await removeTempHome(dir);
     }
   });
 
