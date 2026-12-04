@@ -116,5 +116,6 @@
   "facetsReadFailureTimeout": "The read took too long.",
   "facetsReadFailureAccess": "The facets cannot be read with the current access.",
   "facetsReadFailureUnknown": "The cause is not known.",
-  "facetsEmpty": "No session facets in this period."
+  "facetsEmpty": "No session facets in this period.",
+  "facetsNothingToChart": "This period has session facets, but none with a category or an outcome to chart."
 }

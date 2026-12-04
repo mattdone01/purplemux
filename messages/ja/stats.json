@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "読み込みに時間がかかりすぎました。",
   "facetsReadFailureAccess": "現在のアクセス権ではファセットを読み取れません。",
   "facetsReadFailureUnknown": "原因は不明です。",
-  "facetsEmpty": "この期間のセッションファセットはありません。"
+  "facetsEmpty": "この期間のセッションファセットはありません。",
+  "facetsNothingToChart": "この期間にはセッションファセットがありますが、グラフにできるカテゴリや結果はありません。"
 }

@@ -63,9 +63,17 @@ describe('the session section\'s facets', () => {
     expect(html).not.toContain('data-testid="facets-failure"');
   });
 
+  it('a period with facets but nothing to chart says that, never "no facets"', () => {
+    const html = render({ facets: { ...EMPTY, categoryDistribution: { debugging: 0 }, totalFacets: 3 }, facetsLoading: false, facetsError: null });
+    expect(html).toContain(`data-testid="facets-uncharted"`);
+    expect(html).toContain(stats.facetsNothingToChart);
+    expect(html).not.toContain(stats.facetsEmpty);
+    expect(html).not.toContain(stats.categoryDistribution);
+  });
+
   it('before any answer (no facets, no failure, not loading) the facets part shows nothing', () => {
     const html = render({ facets: null, facetsLoading: false, facetsError: null });
-    for (const mark of ['data-testid="facets-failure"', 'data-testid="facets-empty"', 'data-slot="skeleton"', stats.categoryDistribution]) {
+    for (const mark of ['data-testid="facets-failure"', 'data-testid="facets-empty"', 'data-testid="facets-uncharted"', 'data-slot="skeleton"', stats.categoryDistribution]) {
       expect(html).not.toContain(mark);
     }
   });

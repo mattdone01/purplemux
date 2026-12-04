@@ -17,7 +17,7 @@ import type { ISessionsResponse, IFacetsResponse, IHistoryResponse } from '@/typ
 import { formatNumberWithComma, formatDuration, formatAxisTick } from '@/components/features/stats/stats-utils';
 import SectionSkeleton from '@/components/features/stats/section-skeleton';
 import FacetsFailure from '@/components/features/stats/facets-failure';
-import { FACETS_EMPTY_KEY, FACETS_FAILURE_LABEL_KEYS, FACETS_READ_FAILED_KEY, facetsFace } from '@/lib/stats/facets-read';
+import { FACETS_EMPTY_KEY, FACETS_FAILURE_LABEL_KEYS, FACETS_READ_FAILED_KEY, FACETS_UNCHARTED_KEY, facetsFace } from '@/lib/stats/facets-read';
 import type { TReadFailureReason } from '@/lib/timeline-read-failure';
 
 interface ISessionSectionProps {
@@ -164,6 +164,11 @@ const SessionSection = ({ sessions, facets, history, facetsLoading, facetsError,
       {face.kind === 'empty' && (
         <p className="rounded-xl bg-card py-6 text-center text-sm text-muted-foreground ring-1 ring-foreground/10" data-testid="facets-empty">
           {t(FACETS_EMPTY_KEY)}
+        </p>
+      )}
+      {face.kind === 'uncharted' && (
+        <p className="rounded-xl bg-card py-6 text-center text-sm text-muted-foreground ring-1 ring-foreground/10" data-testid="facets-uncharted">
+          {t(FACETS_UNCHARTED_KEY)}
         </p>
       )}
       {face.kind === 'data' && (

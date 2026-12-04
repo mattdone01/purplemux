@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "讀取耗時過長。",
   "facetsReadFailureAccess": "目前的存取權限無法讀取分面。",
   "facetsReadFailureUnknown": "原因不明。",
-  "facetsEmpty": "此期間沒有工作階段分面。"
+  "facetsEmpty": "此期間沒有工作階段分面。",
+  "facetsNothingToChart": "此期間有工作階段分面，但沒有可繪製圖表的類別或結果。"
 }

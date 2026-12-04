@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  FACETS_EMPTY_KEY, FACETS_FAILURE_LABEL_KEYS, FACETS_READ_FAILED_KEY, facetsFace, loadFacets, readFacetsAnswer,
+  FACETS_EMPTY_KEY, FACETS_FAILURE_LABEL_KEYS, FACETS_READ_FAILED_KEY, FACETS_UNCHARTED_KEY, facetsFace, loadFacets, readFacetsAnswer,
 } from '@/lib/stats/facets-read';
 import type { IFacetsResponse } from '@/types/stats';
 
@@ -66,19 +66,65 @@ describe('loadFacets', () => {
 });
 
 describe('facetsFace', () => {
-  it('names one state for each input: loading, failure, empty, data, and none before any answer', () => {
+  it('names one state for each input: loading, failure, empty, uncharted, data, and none before any answer', () => {
     expect(facetsFace(true, 'runner', FACETS)).toEqual({ kind: 'loading' });
     expect(facetsFace(false, 'timeout', FACETS)).toEqual({ kind: 'failure', reason: 'timeout' });
     expect(facetsFace(false, null, EMPTY)).toEqual({ kind: 'empty' });
-    expect(facetsFace(false, null, { ...EMPTY, categoryDistribution: { debugging: 0 }, totalFacets: 1 })).toEqual({ kind: 'empty' });
+    // Empty keys on the facet count, never on the chart counts: facets with nothing to chart are not "no facets".
+    expect(facetsFace(false, null, { ...EMPTY, categoryDistribution: { debugging: 0 }, totalFacets: 1 })).toEqual({ kind: 'uncharted' });
+    expect(facetsFace(false, null, { ...FACETS, totalFacets: 0 })).toEqual({ kind: 'empty' });
     expect(facetsFace(false, null, FACETS)).toEqual({ kind: 'data', facets: FACETS });
     expect(facetsFace(false, null, null)).toEqual({ kind: 'none' });
   });
 });
 
+describe('startFacetsLoad', () => {
+  const deferred = () => {
+    let resolve!: (value: ReturnType<typeof answer>) => void;
+    const promise = new Promise<ReturnType<typeof answer>>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  it('dispatches the start at once, then the answer\'s action, for the period\'s route', async () => {
+    const { startFacetsLoad } = await import('@/hooks/use-stats');
+    const pending = deferred();
+    const fetchImpl = vi.fn(() => pending.promise);
+    const dispatch = vi.fn();
+    startFacetsLoad(fetchImpl, '30d', dispatch);
+    expect(dispatch.mock.calls).toEqual([[{ type: 'FACETS_START' }]]);
+    expect(fetchImpl).toHaveBeenCalledWith('/api/stats/facets?period=30d', { signal: expect.any(AbortSignal) });
+    pending.resolve(answer(503, { error: 'read-failed', code: 'ERUNNERDOWN' }));
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls[1]).toEqual([{ type: 'FACETS_ERR', reason: 'runner' }]);
+  });
+
+  it('dispatches the facets of a success', async () => {
+    const { startFacetsLoad } = await import('@/hooks/use-stats');
+    const dispatch = vi.fn();
+    startFacetsLoad(async () => answer(200, FACETS), '7d', dispatch);
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls).toEqual([[{ type: 'FACETS_START' }], [{ type: 'FACETS_OK', data: FACETS }]]);
+  });
+
+  it('dispatches nothing after its cleanup: the answer of a load that was cleaned up is dropped, and its fetch aborted', async () => {
+    const { startFacetsLoad } = await import('@/hooks/use-stats');
+    const pending = deferred();
+    let signal: AbortSignal | undefined;
+    const fetchImpl = vi.fn((_url: string, init: { signal: AbortSignal }) => { signal = init.signal; return pending.promise; });
+    const dispatch = vi.fn();
+    const cleanup = startFacetsLoad(fetchImpl, '7d', dispatch);
+    cleanup();
+    expect(signal?.aborted).toBe(true);
+    pending.resolve(answer(200, FACETS));
+    await pending.promise;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(dispatch.mock.calls).toEqual([[{ type: 'FACETS_START' }]]);
+  });
+});
+
 describe('the facets failure words', () => {
   it('every reason has a label, never a code, and the sentence, labels and empty line are in all 11 locales', () => {
-    const keys = [FACETS_READ_FAILED_KEY, FACETS_EMPTY_KEY, ...Object.values(FACETS_FAILURE_LABEL_KEYS)];
+    const keys = [FACETS_READ_FAILED_KEY, FACETS_EMPTY_KEY, FACETS_UNCHARTED_KEY, ...Object.values(FACETS_FAILURE_LABEL_KEYS)];
     expect(Object.keys(FACETS_FAILURE_LABEL_KEYS).sort()).toEqual(['access', 'runner', 'timeout', 'unknown']);
     const locales = fs.readdirSync(path.join(ROOT, 'messages'));
     expect(locales).toHaveLength(11);
@@ -100,6 +146,12 @@ describe('the stats reducer and the facets', () => {
     const again = statsReducer(failed, { type: 'FACETS_START' });
     expect(again).toMatchObject({ facetsLoading: true, facetsError: null });
     expect(statsReducer(again, { type: 'FACETS_OK', data: FACETS })).toMatchObject({ facetsLoading: false, facetsError: null, facets: FACETS });
+  });
+
+  it('a facets success clears a standing failure on its own, with no start before it', async () => {
+    const { statsReducer, initialStatsState } = await import('@/hooks/use-stats');
+    const failed = statsReducer({ ...initialStatsState, facetsLoading: false }, { type: 'FACETS_ERR', reason: 'runner' });
+    expect(statsReducer(failed, { type: 'FACETS_OK', data: FACETS })).toMatchObject({ facetsLoading: false, facetsError: null, facets: FACETS });
   });
 
   it('an answer gives its action: the facets, or the failure\'s reason', async () => {

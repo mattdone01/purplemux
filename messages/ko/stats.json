@@ -116,5 +116,6 @@
   "facetsReadFailureTimeout": "읽기 시간이 너무 오래 걸렸습니다.",
   "facetsReadFailureAccess": "현재 접근 권한으로는 패싯을 읽을 수 없습니다.",
   "facetsReadFailureUnknown": "원인을 알 수 없습니다.",
-  "facetsEmpty": "이 기간에는 세션 패싯이 없습니다."
+  "facetsEmpty": "이 기간에는 세션 패싯이 없습니다.",
+  "facetsNothingToChart": "이 기간에는 세션 패싯이 있지만 차트로 표시할 카테고리나 결과가 없습니다."
 }

@@ -10,6 +10,8 @@ import type { IFacetsResponse } from '@/types/stats';
 export const FACETS_READ_FAILED_KEY = 'facetsReadFailed';
 /** The stats.json key of the line for a period with no facets. */
 export const FACETS_EMPTY_KEY = 'facetsEmpty';
+/** The stats.json key of the line for a period whose facets have no category or outcome count to chart. */
+export const FACETS_UNCHARTED_KEY = 'facetsNothingToChart';
 
 /** The stats.json key of each reason: the words under the sentence, never the served code. */
 export const FACETS_FAILURE_LABEL_KEYS: Readonly<Record<TReadFailureReason, string>> = {
@@ -65,6 +67,7 @@ export type TFacetsFace =
   | { kind: 'loading' }
   | { kind: 'failure'; reason: TReadFailureReason }
   | { kind: 'empty' }
+  | { kind: 'uncharted' }
   | { kind: 'data'; facets: IFacetsResponse }
   | { kind: 'none' };
 
@@ -72,12 +75,14 @@ const anyCount = (counts: Record<string, number>): boolean => Object.values(coun
 
 /**
  * What the facets part of the session section shows. A failure stands over facets kept from an earlier load: they are
- * not shown as current. Facets with no count above zero are a period with no facets, said in words.
+ * not shown as current. A period with no facets (totalFacets 0) says so; a period with facets but no category or
+ * outcome count above zero says that there is nothing to chart. Neither is a hidden section.
  */
 export const facetsFace = (loading: boolean, failure: TReadFailureReason | null, facets: IFacetsResponse | null): TFacetsFace => {
   if (loading) return { kind: 'loading' };
   if (failure) return { kind: 'failure', reason: failure };
   if (!facets) return { kind: 'none' };
-  if (!anyCount(facets.categoryDistribution) && !anyCount(facets.outcomeDistribution)) return { kind: 'empty' };
+  if (facets.totalFacets === 0) return { kind: 'empty' };
+  if (!anyCount(facets.categoryDistribution) && !anyCount(facets.outcomeDistribution)) return { kind: 'uncharted' };
   return { kind: 'data', facets };
 };

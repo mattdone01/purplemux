@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useReducer } from 'react';
 import { useRouter } from 'next/router';
-import { loadFacets, type TFacetsAnswer } from '@/lib/stats/facets-read';
+import { loadFacets, type TFacetsAnswer, type TFacetsFetch } from '@/lib/stats/facets-read';
 import type { TReadFailureReason } from '@/lib/timeline-read-failure';
 import type { TPeriod, IOverviewResponse, IProjectsResponse, ISessionsResponse, IFacetsResponse, IHistoryResponse, IUptimeResponse, IAggregatedStatsResponse } from '@/types/stats';
 
@@ -83,6 +83,20 @@ export const initialStatsState: IStatsState = {
 export const facetsActionOf = (answer: TFacetsAnswer): TStatsAction =>
   (answer.kind === 'facets' ? { type: 'FACETS_OK', data: answer.body } : { type: 'FACETS_ERR', reason: answer.reason });
 
+/**
+ * One load of the facets for `period`, apart from every other section, so that their Retry reads them again and leaves
+ * the rest as it is: FACETS_START at once, then the answer's action. The answer of a load that was cleaned up (a newer
+ * load, or the page went) is dropped. Returns the cleanup.
+ */
+export const startFacetsLoad = (fetchImpl: TFacetsFetch, period: TPeriod, dispatch: (action: TStatsAction) => void): (() => void) => {
+  const controller = new AbortController();
+  dispatch({ type: 'FACETS_START' });
+  void loadFacets(fetchImpl, `/api/stats/facets?period=${period}`, controller.signal).then((answer) => {
+    if (answer) dispatch(facetsActionOf(answer));
+  });
+  return () => controller.abort();
+};
+
 export const statsReducer = (state: IStatsState, action: TStatsAction): IStatsState => {
   switch (action.type) {
     case 'FETCH_START':
@@ -124,7 +138,7 @@ export const statsReducer = (state: IStatsState, action: TStatsAction): IStatsSt
     case 'FACETS_START':
       return { ...state, facetsLoading: true, facetsError: null };
     case 'FACETS_OK':
-      return { ...state, facets: action.data, facetsLoading: false };
+      return { ...state, facets: action.data, facetsLoading: false, facetsError: null };
     case 'FACETS_ERR':
       return { ...state, facetsError: action.reason, facetsLoading: false };
     case 'HISTORY_OK':
@@ -236,15 +250,8 @@ const useStats = (): IUseStatsReturn => {
     return () => controller.abort();
   }, [period, fetchKey]);
 
-  // The facets load on their own, so that their Retry reads them again and leaves every other section as it is.
-  useEffect(() => {
-    const controller = new AbortController();
-    dispatch({ type: 'FACETS_START' });
-    loadFacets(fetch, `/api/stats/facets?period=${period}`, controller.signal).then((answer) => {
-      if (answer) dispatch(facetsActionOf(answer));
-    });
-    return () => controller.abort();
-  }, [period, fetchKey, facetsRetryKey]);
+  // The facets load on their own (startFacetsLoad); fetchKey and facetsRetryKey only start a new load.
+  useEffect(() => startFacetsLoad(fetch, period, dispatch), [period, fetchKey, facetsRetryKey]);
 
   const refetch = useCallback(() => {
     setFetchKey((k) => k + 1);

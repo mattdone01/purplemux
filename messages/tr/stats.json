@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "Okuma çok uzun sürdü.",
   "facetsReadFailureAccess": "Özellikler mevcut erişimle okunamıyor.",
   "facetsReadFailureUnknown": "Nedeni bilinmiyor.",
-  "facetsEmpty": "Bu dönemde oturum özelliği yok."
+  "facetsEmpty": "Bu dönemde oturum özelliği yok.",
+  "facetsNothingToChart": "Bu dönemde oturum özellikleri var, ancak grafikte gösterilecek bir kategori veya sonuç yok."
 }

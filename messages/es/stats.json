@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "La lectura tardó demasiado.",
   "facetsReadFailureAccess": "Las facetas no se pueden leer con el acceso actual.",
   "facetsReadFailureUnknown": "Se desconoce la causa.",
-  "facetsEmpty": "No hay facetas de sesión en este periodo."
+  "facetsEmpty": "No hay facetas de sesión en este periodo.",
+  "facetsNothingToChart": "Este periodo tiene facetas de sesión, pero ninguna con una categoría o un resultado que graficar."
 }

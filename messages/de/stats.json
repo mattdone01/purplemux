@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "Das Lesen hat zu lange gedauert.",
   "facetsReadFailureAccess": "Die Facetten können mit dem aktuellen Zugriff nicht gelesen werden.",
   "facetsReadFailureUnknown": "Die Ursache ist nicht bekannt.",
-  "facetsEmpty": "Keine Sitzungs-Facetten in diesem Zeitraum."
+  "facetsEmpty": "Keine Sitzungs-Facetten in diesem Zeitraum.",
+  "facetsNothingToChart": "Dieser Zeitraum hat Sitzungs-Facetten, aber keine mit einer Kategorie oder einem Ergebnis für ein Diagramm."
 }

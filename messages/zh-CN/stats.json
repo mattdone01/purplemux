@@ -106,5 +106,6 @@
   "facetsReadFailureTimeout": "读取耗时过长。",
   "facetsReadFailureAccess": "当前权限无法读取分面。",
   "facetsReadFailureUnknown": "原因未知。",
-  "facetsEmpty": "此时间段内没有会话分面。"
+  "facetsEmpty": "此时间段内没有会话分面。",
+  "facetsNothingToChart": "此时间段内有会话分面，但没有可绘制图表的类别或结果。"
 }
