@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ILayoutData, ITab } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // ADR-0030 §3: the status manager saves hook, launch and poll session ids through
 // updateTabAgentState; each non-null id it saves binds the session to its tab.
@@ -83,7 +84,7 @@ describe('status manager session saves record the spend binding (ADR-0030 §3)',
   });
   afterEach(async () => {
     vi.restoreAllMocks();
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   it('binds the session a SessionStart hook reports for a tab made after boot', async () => {
@@ -95,7 +96,7 @@ describe('status manager session saves record the spend binding (ADR-0030 §3)',
         .toMatchObject({ tabId: 'tab-new' });
       await vi.waitFor(async () => expect((await bindings())['codex:codex-s1']).toMatchObject({ workspaceId: WS, tabId: 'tab-new' }));
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
     }
   });
 
@@ -117,7 +118,7 @@ describe('status manager session saves record the spend binding (ADR-0030 §3)',
       manager.applyAgentHookMeta('claude', session('tab-c'), { sessionId: 'claude-new', jsonlPath: null });
       await vi.waitFor(async () => expect((await bindings())['claude:claude-new']).toMatchObject({ workspaceId: WS, tabId: 'tab-c' }));
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
     }
   });
 
@@ -136,7 +137,7 @@ describe('status manager session saves record the spend binding (ADR-0030 §3)',
       });
       expect(await fs.readFile(storeFile, 'utf-8')).toBe('not json');
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
     }
   });
 
@@ -160,7 +161,7 @@ describe('status manager session saves record the spend binding (ADR-0030 §3)',
       expect(readFile.mock.calls.filter(([target]) => target === storeFile)).toHaveLength(1);
       expect(warn).toHaveBeenCalledTimes(1);
     } finally {
-      manager.shutdown();
+      await manager.shutdown();
     }
   });
 });
