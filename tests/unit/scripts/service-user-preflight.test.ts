@@ -1707,6 +1707,14 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       '  PF1 /etc/docker/alt.json (0644 1500:0) is owned by uid 1500, not root: PF1 reads it (docker.service ExecStart in ' +
         "/lib/systemd/system/docker.service --config-file), so it must be root's alone",
     ]);
+    // A path read for two reasons is named once, with the first: here the flag's data root before the config file's.
+    const twice = active(baseHost()).dir('/srv/d', { mode: '0775', gid: 999 });
+    twice.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd:// --data-root /srv/d\n');
+    twice.file('/etc/docker/daemon.json', '{"data-root": "/srv/d"}\n');
+    expect(pf1(twice).details('PF1')).toEqual([
+      '  PF1 /srv/d (0775 0:999) gives group write: PF1 reads it (data root /srv/d: docker.service ExecStart in ' +
+        "/lib/systemd/system/docker.service), so it must be root's alone",
+    ]);
   });
 
   it('keeps a refusal whatever a drop-in adds: each Service=, ExecStart= and variable counts with each default (#190 r2)', () => {
