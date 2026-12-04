@@ -457,6 +457,44 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
       return detection();
     };
 
+    /** The options of a connect that found the codex of OLD running, after a hook named NEW (later_connect_hook_session). */
+    const seeded = () => ({
+      skipInitial: true, tmuxSession: 'pt-x',
+      baseline: { status: 'running' as const, sessionId: OLD, jsonlPath: rollout(OLD), pid: 200, startedAt: null, cwd: CWD },
+      hookSession: { sessionId: NEW, jsonlPath: rollout(NEW) },
+    });
+
+    it("a watch seeded with the hook's session at connect keeps it: no poll reports the arguments' session (later_connect_hook_session)", async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, seeded());
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([]);
+      watcher.stop();
+    });
+
+    it('after the seeded codex ends, the next codex shows its own session again', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, seeded());
+      proc.children = [];
+      await poll(() => expect(seen).toEqual(['not-running']));
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual(['not-running', OLD]));
+      watcher.stop();
+    });
+
+    it('a later hook still names the session over the seed', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, seeded());
+      await hook(OLD);
+      for (let i = 0; i < 2; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([OLD]);
+      watcher.stop();
+    });
+
     it("keeps the hook's session at each later poll: the arguments name the older one", async () => {
       const { watchSessionsDir } = await resumed();
       const seen: (string | null)[] = [];

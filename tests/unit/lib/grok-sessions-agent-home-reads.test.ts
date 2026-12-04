@@ -509,6 +509,52 @@ describe('the grok session watch', () => {
       return { watcher, seen };
     };
 
+    /** A watch that a connect seeded: it found the grok of SESSION running after a hook named NEXT (later_connect_hook_session). */
+    const seeded = async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      runGrok(`grok --resume ${SESSION}`);
+      await seedSession(unscopedHome());
+      const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+      const seen: (string | null)[] = [];
+      const watcher = watchSessions(PANE, (info) => { seen.push(info.sessionId ?? info.status); }, {
+        skipInitial: true, tmuxSession: 'pt-x',
+        baseline: { status: 'running', sessionId: SESSION, jsonlPath: null, pid: GROK, startedAt: null, cwd: null },
+        hookSession: { sessionId: NEXT, jsonlPath: '/srv/next/updates.jsonl' },
+      });
+      return { watcher, seen };
+    };
+
+    it("a watch seeded with the hook's session at connect keeps it: no poll reports the arguments' session (later_connect_hook_session)", async () => {
+      const { watcher, seen } = await seeded();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([]);
+      watcher.stop();
+    });
+
+    it('after the seeded grok ends, the next grok shows its own session again', async () => {
+      const { watcher, seen } = await seeded();
+      const { processState } = await import('@/lib/process-utils');
+      vi.advanceTimersToNextTimer(); await settle();
+      vi.mocked(processState).mockResolvedValueOnce('gone');
+      proc.children.set(PANE, []);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual(['not-running']));
+      proc.children.set(PANE, [GROK + 1]);
+      proc.args.set(GROK + 1, `grok --resume ${SESSION}`);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual(['not-running', SESSION]));
+      watcher.stop();
+    });
+
+    it('a later hook still names the session over the seed', async () => {
+      const { watcher, seen } = await seeded();
+      await emitHook(SESSION, null);
+      for (let i = 0; i < 2; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen[0]).toBe(SESSION);
+      expect(seen).not.toContain(NEXT);
+      watcher.stop();
+    });
+
     it("keeps the hook's session at each later poll: the arguments name the older one", async () => {
       const { watcher, seen } = await resumed();
       await emitHook(NEXT, '/srv/next/updates.jsonl');

@@ -46,7 +46,7 @@ import type { IAgentProvider } from '@/lib/providers';
 import { resolveAgentLaunchPolicyForSession } from '@/lib/agent-launch-policy';
 import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats';
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
-import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
+import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionInfo, ISessionStats } from '@/types/timeline';
 import path from 'path';
 import { agentPresence, isAllowedJsonlPathReal, transcriptSource } from './path-validation';
 import { READ_FAILED } from './timeline-read-failure';
@@ -1216,6 +1216,37 @@ const handleRemoteTimelineConnection = async (ws: WebSocket, sessionName: string
   }, REMOTE_TIMELINE_REFRESH_MS);
 };
 
+/** The session that a hook named for the running codex or grok of this tab, from the status manager. */
+const hookSessionOf = (sessionName: string, provider: IAgentProvider): { sessionId: string; jsonlPath: string | null } | null =>
+  provider.id === CODEX_PROVIDER_ID || provider.id === GROK_PROVIDER_ID
+    ? getStatusManager().hookSessionFor(sessionName, provider.id)
+    : null;
+
+/**
+ * A detect that finds a running codex or grok, with the session that its last hook named in place of the session of its
+ * arguments, which name only the session that the agent started with (later_connect_hook_session). The record lives in
+ * the status manager's memory: after a server restart there is none, and the detect stands.
+ */
+const withHookSession = (info: ISessionInfo, sessionName: string, provider: IAgentProvider): ISessionInfo => {
+  if (info.status !== 'running') return info;
+  const hook = hookSessionOf(sessionName, provider);
+  if (!hook || (hook.sessionId === info.sessionId && (hook.jsonlPath === null || hook.jsonlPath === info.jsonlPath))) return info;
+  // The detect's transcript and its unread answer belong to the arguments' session.
+  return { ...info, sessionId: hook.sessionId, jsonlPath: hook.jsonlPath, unread: undefined };
+};
+
+/** The watch option that seeds a codex or grok watch with the hook's session. */
+const hookSessionOption = (sessionName: string, provider: IAgentProvider): { hookSession?: { sessionId: string; jsonlPath: string | null } } => {
+  const hook = hookSessionOf(sessionName, provider);
+  return hook ? { hookSession: hook } : {};
+};
+
+/** The tab's session after a connect: one from a hook is written only when the stored one differs. */
+const bindConnectSession = async (sessionName: string, provider: IAgentProvider, sessionId: string, fromHook: boolean): Promise<void> => {
+  if (fromHook && getStatusManager().agentSessionIdForTmuxSession(sessionName) === sessionId) return;
+  await updateTabAgentSessionId(sessionName, provider, sessionId).catch(() => {});
+};
+
 export const handleTimelineConnection = async (ws: WebSocket, request: IncomingMessage) => {
   if (connections.size >= MAX_CONNECTIONS) {
     ws.close(1013, 'Too many connections');
@@ -1321,7 +1352,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   });
 
   const hintSessionId = url.searchParams.get('agentSessionId') ?? url.searchParams.get('claudeSessionId');
-  const sessionInfo = await provider.detectActiveSession(panePid);
+  const detected = await provider.detectActiveSession(panePid);
+  // A running codex or grok shows the session that its last hook named (later_connect_hook_session).
+  const sessionInfo = withHookSession(detected, sessionName, provider);
+  const bindSession = (id: string) => bindConnectSession(sessionName, provider, id, sessionInfo !== detected);
 
   if (conn.cleaned) return;
 
@@ -1354,12 +1388,12 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   if (sessionInfo.jsonlPath) {
     conn.currentJsonlPath = sessionInfo.jsonlPath;
     if (sessionInfo.sessionId) {
-      await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
+      await bindSession(sessionInfo.sessionId);
     }
     await subscribeAndUpdateSummary(ws, sessionInfo.jsonlPath, sessionInfo.sessionId ?? undefined, conn.sessionName, provider);
   } else if (effectiveSessionId) {
     if (sessionInfo.sessionId) {
-      await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
+      await bindSession(sessionInfo.sessionId);
     }
     const transcript = await resolveJsonlPath(sessionName, effectiveSessionId, provider);
     if (conn.cleaned) return;
@@ -1468,7 +1502,12 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       }
       // The baseline is the connect's own detect, for every provider. An agent that starts is what the client shows (it
       // was told session-waiting), so its end before any hook is an end (#214 r1 (5), r2 (1)).
-    }, { skipInitial: true, tmuxSession: sessionName, baseline: sessionInfo, callerShowsRunning: isAgentStarting });
+    }, {
+      skipInitial: true, tmuxSession: sessionName, baseline: detected, callerShowsRunning: isAgentStarting,
+      // Read with no await before the watch starts, so a later hook reaches the watch's own listener. Only for an agent
+      // that the detect found running: no hook session stands for an agent that is not seen.
+      ...(detected.status === 'running' ? hookSessionOption(sessionName, provider) : {}),
+    });
     sessionWatchers.set(wsKey, sw);
   }
 
@@ -1489,11 +1528,12 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   // initial detection misses it and watchSessions won't fire for an existing file.
   // Re-check after watcher setup to cover this gap.
   if (isAgentStarting) {
-    const recheckInfo = await provider.detectActiveSession(panePid);
+    const recheckDetected = await provider.detectActiveSession(panePid);
     if (conn.cleaned) return;
+    const recheckInfo = withHookSession(recheckDetected, sessionName, provider);
 
     if (recheckInfo.status === 'running' && recheckInfo.sessionId && !conn.currentJsonlPath) {
-      await updateTabAgentSessionId(sessionName, provider, recheckInfo.sessionId).catch(() => {});
+      await bindConnectSession(sessionName, provider, recheckInfo.sessionId, recheckInfo !== recheckDetected);
 
       if (recheckInfo.jsonlPath) {
         conn.currentJsonlPath = recheckInfo.jsonlPath;

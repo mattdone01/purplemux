@@ -41,6 +41,12 @@ export interface IAgentSessionWatchOptions {
    * any hook (#214 r2 (1)). The claude watch does not read it: its baseline alone is the caller's detect.
    */
   callerShowsRunning?: boolean;
+  /**
+   * The session that the tab's last hook named for the agent that runs, from the status manager
+   * (later_connect_hook_session). A codex or grok watch starts with it as the session that a hook named, so a poll that
+   * reads the arguments' session gives only its process. The claude watch does not read it.
+   */
+  hookSession?: { sessionId: string; jsonlPath: string | null };
 }
 
 export interface IAgentSessionDetectionOptions {

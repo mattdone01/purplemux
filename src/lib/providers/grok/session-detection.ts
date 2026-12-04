@@ -154,14 +154,16 @@ export const watchSessions = (
 ): ISessionWatcher => {
   let stopped = false;
   let currentPid: number | null = null;
-  let currentSessionId: string | null = null;
+  let currentSessionId: string | null = options?.hookSession?.sessionId ?? null;
   // The caller shows a grok that runs: the last answer given, or at the start the caller's detect or an agent that the
   // client was told starts. A detection that settles that no grok runs is then the end, whatever came between: a hook
   // never takes the end away (later_watch_end_report).
   let showsRunning = options?.callerShowsRunning === true || options?.baseline?.status === 'running';
   // A hook named the session of the grok that runs. Its arguments name only the session it started with, so no
   // detection replaces the hook's session until the watch sees that grok end (a resume, then /new).
-  let hookNamed = false;
+  // A connect that found a running grok seeds the session that its last hook named (later_connect_hook_session): the
+  // watch starts as after that hook, so a poll that reads the arguments' session gives only its process.
+  let hookNamed = options?.hookSession !== undefined;
   // The last answer, while it names a session whose transcript could not be read (#197 r1 (2)): each poll looks again.
   let unreadInfo: ISessionInfo | null = null;
   // Polls and hooks in the order they came, and the latest one that named a session or settled that no grok runs: an

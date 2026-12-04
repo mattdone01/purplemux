@@ -51,7 +51,18 @@ vi.mock('@/lib/layout-store', async (importOriginal) => ({
   updateTabAgentSummary: vi.fn(async () => {}),
   updateTabLastUserMessage: vi.fn(async () => {}),
 }));
-vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUserMessage: vi.fn(), markAgentLaunch: vi.fn() }) }));
+const sm = vi.hoisted(() => ({
+  /** The session that a hook named for the tab, by provider (later_connect_hook_session). */
+  hookSessions: {} as Record<string, { sessionId: string; jsonlPath: string | null }>,
+  /** The tab's stored session. */
+  stored: null as string | null,
+}));
+vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({
+  notifyLastUserMessage: vi.fn(),
+  markAgentLaunch: vi.fn(),
+  hookSessionFor: (_tmuxSession: string, providerId: string) => sm.hookSessions[providerId] ?? null,
+  agentSessionIdForTmuxSession: () => sm.stored,
+}) }));
 
 fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-checks-'));
 
@@ -185,6 +196,8 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  sm.hookSessions = {};
+  sm.stored = null;
   fx.cwd = null;
   fx.fault = {};
   fx.gate = null;
@@ -556,6 +569,149 @@ describe('a codex or grok tab, whose transcript is not in the Claude folder that
     fx.cwd = `/srv/checks-${n}`;
     await resume(ws);
     await expectErrorStays(ws);
+  });
+});
+
+describe('a codex or grok connect starts from the session that a hook named (later_connect_hook_session)', () => {
+  const B = '0f9e2c4a-bbbb-4222-8333-0000000000bb';
+  const codexRollout = async (id: string, text: string) => {
+    const rollout = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${id}.jsonl`);
+    await fs.mkdir(path.dirname(rollout), { recursive: true });
+    await fs.writeFile(rollout, [
+      JSON.stringify({ timestamp: '2026-12-04T06:00:00.000Z', type: 'session_meta', payload: { id, cwd: `/srv/checks-${n}`, timestamp: '2026-12-04T06:00:00.000Z' } }),
+      JSON.stringify({ timestamp: '2026-12-04T06:00:01.000Z', type: 'event_msg', payload: { type: 'user_message', message: text } }),
+    ].join('\n') + '\n');
+    return rollout;
+  };
+  /** A connect whose detect names `detected` (the session of the arguments, or none). */
+  const connectWith = async (
+    panelType: 'codex-cli' | 'grok-cli' | 'claude-code',
+    status: 'running' | 'not-running' | 'unknown',
+    detected: string | null,
+  ) => {
+    const provider = getProviderByPanelType(panelType);
+    if (!provider) throw new Error(`no ${panelType} provider`);
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('not-running');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
+      status, sessionId: detected, jsonlPath: null, pid: status === 'running' ? 7 : null, startedAt: null, cwd: status === 'running' ? `/srv/checks-${n}` : null,
+    });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
+    return { ws, provider };
+  };
+  const changed = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:session-changed').map((m) => m.newSessionId);
+
+  it('gap 2: a codex with no session in its arguments, whose SessionStart came before the connect, shows that session', async () => {
+    const rollout = await codexRollout(B, 'named by the hook');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const { ws, provider } = await connectWith('codex-cli', 'running', null);
+    await vi.waitFor(() => expect(served(ws, 'named by the hook')).toHaveLength(1));
+    expect(changed(ws)).toEqual([B]);
+    expect(inits(ws)).toEqual([expect.objectContaining({ sessionId: B, jsonlPath: rollout })]);
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({
+      hookSession: { sessionId: B, jsonlPath: rollout },
+      // The baseline stays the connect's own detect (#214 r2 (1)).
+      baseline: expect.objectContaining({ status: 'running', sessionId: null }),
+    }));
+    ws.close();
+  });
+
+  it('gap 1: a codex resumed with A, after /new gave B, shows B and never reads A', async () => {
+    const A = sessionId;
+    await codexRollout(A, 'the old session');
+    const rollout = await codexRollout(B, 'after /new');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    sm.stored = B;
+    const { ws, provider } = await connectWith('codex-cli', 'running', A);
+    await vi.waitFor(() => expect(served(ws, 'after /new')).toHaveLength(1));
+    expect(served(ws, 'the old session')).toEqual([]);
+    expect(changed(ws)).toEqual([B]);
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({
+      hookSession: { sessionId: B, jsonlPath: rollout },
+    }));
+    // The tab already stores B (the hook stored it): no write per connect.
+    expect(updateTabAgentSessionId).not.toHaveBeenCalledWith(session, expect.anything(), A);
+    expect(updateTabAgentSessionId).not.toHaveBeenCalledWith(session, expect.anything(), B);
+    ws.close();
+  });
+
+  it('writes the tab\'s session when the stored one differs', async () => {
+    const rollout = await codexRollout(B, 'after /new');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    sm.stored = sessionId;
+    const { ws } = await connectWith('codex-cli', 'running', sessionId);
+    await vi.waitFor(() => expect(served(ws, 'after /new')).toHaveLength(1));
+    expect(updateTabAgentSessionId).toHaveBeenCalledWith(session, expect.objectContaining({ id: 'codex' }), B);
+    expect(updateTabAgentSessionId).not.toHaveBeenCalledWith(session, expect.anything(), sessionId);
+    ws.close();
+  });
+
+  it('a grok after /new: the hook session with no path is found in the grok store', async () => {
+    const group = path.join(fx.home, '.purplemux', 'workspaces', 'ws-a', 'grok-home', 'sessions', `%2Fsrv%2Fchecks-${n}`, B);
+    await fs.mkdir(group, { recursive: true });
+    await fs.writeFile(path.join(group, 'updates.jsonl'), `${JSON.stringify({ timestamp: 1_796_000_000, method: 'session/update', params: { sessionId: B, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'grok after /new' } } } })}\n`);
+    sm.hookSessions.grok = { sessionId: B, jsonlPath: null };
+    const { ws, provider } = await connectWith('grok-cli', 'running', sessionId);
+    await vi.waitFor(() => expect(served(ws, 'grok after /new')).toHaveLength(1));
+    expect(changed(ws)).toEqual([B]);
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.objectContaining({
+      hookSession: { sessionId: B, jsonlPath: null },
+    }));
+    ws.close();
+  });
+
+  it('with no hook session, or one of another provider, the connect reads the detect as before', async () => {
+    const A = sessionId;
+    await codexRollout(A, 'the arguments\' session');
+    sm.hookSessions.grok = { sessionId: B, jsonlPath: null };
+    const { ws, provider } = await connectWith('codex-cli', 'running', A);
+    await vi.waitFor(() => expect(served(ws, 'the arguments\' session')).toHaveLength(1));
+    expect(changed(ws)).toEqual([A]);
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    ws.close();
+  });
+
+  it('a hook session never stands for an agent the detect does not find running', async () => {
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: await codexRollout(B, 'gone agent') };
+    const stopped = await connectWith('codex-cli', 'not-running', null);
+    expect(served(stopped.ws, 'gone agent')).toEqual([]);
+    expect(inits(stopped.ws)).toEqual([expect.objectContaining({ sessionId: '', entries: [] })]);
+    expect(stopped.provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    stopped.ws.close();
+    const unknown = await connectWith('codex-cli', 'unknown', null);
+    expect(errors(unknown.ws)).toEqual([readFailed('unreadable')]);
+    expect(served(unknown.ws, 'gone agent')).toEqual([]);
+    unknown.ws.close();
+  });
+
+  it('the recheck of a codex that starts during the connect also reads the hook session', async () => {
+    const rollout = await codexRollout(B, 'started with a hook');
+    sm.hookSessions.codex = { sessionId: B, jsonlPath: rollout };
+    const provider = getProviderByPanelType('codex-cli')!;
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    vi.spyOn(provider, 'agentRunState').mockResolvedValue('running');
+    vi.spyOn(provider, 'detectActiveSession')
+      .mockResolvedValueOnce({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })
+      .mockResolvedValue({ status: 'running', sessionId: sessionId, jsonlPath: null, pid: 7, startedAt: null, cwd: `/srv/checks-${n}` });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=codex-cli` } as never);
+    await vi.waitFor(() => expect(served(ws, 'started with a hook')).toHaveLength(1));
+    expect(changed(ws)).toEqual(['', B]);
+    // The connect saw no running codex: its watch is not seeded, and the codex's own hooks reach it live.
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    ws.close();
+  });
+
+  it('claude reads its own detect: a hook session is not asked for', async () => {
+    sm.hookSessions.claude = { sessionId: B, jsonlPath: null };
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('claude detect'));
+    const { ws, provider } = await connectWith('claude-code', 'running', sessionId);
+    await vi.waitFor(() => expect(served(ws, 'claude detect')).toHaveLength(1));
+    expect(changed(ws)).toEqual([sessionId]);
+    expect(provider.watchSessions).toHaveBeenCalledWith(4242, expect.any(Function), expect.not.objectContaining({ hookSession: expect.anything() }));
+    ws.close();
   });
 });
 
