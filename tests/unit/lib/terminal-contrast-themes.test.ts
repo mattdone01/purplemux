@@ -49,7 +49,47 @@ describe('the contrast threshold in every purplemux theme', () => {
     // The default foreground, plain and dim, always copies.
     expect(isHiddenCell(cell(COLOR_MODE.DEFAULT, -1, COLOR_MODE.DEFAULT, -1, false), render)).toBe(false);
     expect(isHiddenCell(cell(COLOR_MODE.DEFAULT, -1, COLOR_MODE.DEFAULT, -1, true), render)).toBe(false);
-    // tmux draws its selection black on yellow (mode-style): a highlighted cell always copies.
-    expect(isHiddenCell(cell(COLOR_MODE.P16, 0, COLOR_MODE.P16, 3, false), render)).toBe(false);
+  });
+});
+
+// tmux draws its selection black on yellow (mode-style, palette 0 on palette 3) and keeps the cell's bold and dim.
+// That exact pair is judged plain (review r1 F1): at least 2.39 in every theme, so a highlighted cell always copies.
+const styled = (style: { fg: number; bg: number; bold?: boolean; dim?: boolean; inverse?: boolean; invisible?: boolean }): ICellStyleLike => ({
+  ...cell(COLOR_MODE.P16, style.fg, COLOR_MODE.P16, style.bg, !!style.dim),
+  isBold: () => (style.bold ? 1 : 0),
+  isInverse: () => (style.inverse ? 1 : 0),
+  isInvisible: () => (style.invisible ? 1 : 0),
+});
+
+const HIGHLIGHT_CELLS = {
+  plain: { fg: 0, bg: 3 },
+  bold: { fg: 0, bg: 3, bold: true },
+  dim: { fg: 0, bg: 3, dim: true },
+  'bold+dim': { fg: 0, bg: 3, bold: true, dim: true },
+  inverse: { fg: 3, bg: 0, inverse: true },
+  'inverse bold+dim': { fg: 3, bg: 0, inverse: true, bold: true, dim: true },
+};
+
+describe('the tmux highlight copies in every theme', () => {
+  it.each(TERMINAL_THEMES.flatMap((theme) => Object.entries(HIGHLIGHT_CELLS).map(([form, style]) => [theme.id, form, theme, style] as const)))(
+    '%s, %s',
+    (_id, _form, theme, style) => {
+      expect(isHiddenCell(styled(style), { theme: theme.colors, drawBoldTextInBrightColors: true })).toBe(false);
+    },
+  );
+
+  it('still refuses a concealed cell (SGR 8) under the highlight', () => {
+    for (const theme of TERMINAL_THEMES) {
+      expect(isHiddenCell(styled({ fg: 0, bg: 3, invisible: true }), { theme: theme.colors, drawBoldTextInBrightColors: true })).toBe(true);
+    }
+  });
+
+  it('judges the same bold+dim colours with dim outside the highlight pair', () => {
+    // github-light: bold+dim black (brightBlack #57606a, dimmed) on its yellow #9a6700 is 1.17. As palette 0 on
+    // palette 3 it is the highlight and copies; on the same yellow given as truecolor it is refused.
+    const render = { theme: TERMINAL_THEMES.find((theme) => theme.id === 'github-light')!.colors, drawBoldTextInBrightColors: true };
+    const boldDim = { ...cell(COLOR_MODE.P16, 0, COLOR_MODE.RGB, 0x9a6700, true), isBold: () => 1 };
+    expect(isHiddenCell(boldDim, render)).toBe(true);
+    expect(isHiddenCell(styled({ fg: 0, bg: 3, bold: true, dim: true }), render)).toBe(false);
   });
 });

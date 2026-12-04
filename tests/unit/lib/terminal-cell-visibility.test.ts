@@ -170,6 +170,19 @@ describe('isHiddenCell: contrast under HIDDEN_CONTRAST', () => {
     expect(resolveCellColors(cell({ inverse: true, dim: true }), RENDER)).toEqual({ fg: '#787878', bg: '#e0e0e0' });
   });
 
+  it('blends a dim foreground over the cell background, not the theme background', () => {
+    const grey = { ...RENDER, theme: { ...THEME, white: '#333333' } };
+    // #333333 at half opacity over a black cell background is #1a1a1a.
+    expect(resolveCellColors(cell({ fg: P16(7), bg: RGB(0x000000), dim: true }), grey)).toEqual({ fg: '#1a1a1a', bg: '#000000' });
+  });
+
+  it('dims an inverse cell by the colour drawn as its foreground', () => {
+    // Inverse truecolor foreground on the default background: the drawn foreground is the theme background, dimmed.
+    expect(resolveCellColors(cell({ fg: RGB(0x404040), inverse: true, dim: true }), RENDER)).toEqual({ fg: '#282828', bg: '#404040' });
+    // Inverse default foreground on a truecolor background: the drawn foreground is that truecolor, not dimmed.
+    expect(resolveCellColors(cell({ bg: RGB(0x404040), inverse: true, dim: true }), RENDER)).toEqual({ fg: '#404040', bg: '#e0e0e0' });
+  });
+
   it('draws a dim truecolor foreground at full colour: its inline colour wins over the dim class', () => {
     expect(isHiddenCell(cell({ fg: RGB(0x333333), dim: true }), RENDER)).toBe(false);
     expect(resolveCellColors(cell({ fg: RGB(0x333333), dim: true }), RENDER).fg).toBe('#333333');

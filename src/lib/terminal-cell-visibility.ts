@@ -22,7 +22,8 @@ import type { ITheme } from '@xterm/xterm';
  * it; above 1.2 the text is drawn readably, which is what this check promises. A colour that is not #rgb or #rrggbb
  * is compared exactly. A theme with minimumContrastRatio above 1 would draw low-contrast text visibly; purplemux sets
  * none, and such a cell is then refused on the safe side. The snapshot reads the cells under tmux's selection highlight: 31;41 cells are refused only
- * where the screen shows them un-highlighted; SGR 8 holds under the highlight.
+ * where the screen shows them un-highlighted. tmux keeps bold and dim under the highlight, so its exact pair (palette
+ * 0 on palette 3) is judged plain; SGR 8 holds under the highlight.
  *
  * A visible cell can also hold code points that draw nothing (a zero-width space, a Unicode tag character, a
  * bidirectional control): xterm.js keeps a zero-width code point in the cell before it. Such a cell is hidden text
@@ -151,10 +152,27 @@ export const resolveCellColors = (cell: ICellStyleLike, render: ICellRender): { 
   return { fg: dimmed ? halfOver(fg, bg) : fg, bg };
 };
 
-/** True when the cell's character cannot be seen: concealed, or drawn with too little contrast to its background. */
+/**
+ * True for tmux's selection highlight: palette 0 on palette 3 after the inverse swap (mode-style `bg=yellow,fg=black`).
+ * tmux keeps the cell's bold and dim under it, so the pair is judged plain (review r1 F1).
+ */
+const isHighlightPair = (cell: ICellStyleLike): boolean => {
+  const fg = [cell.getFgColorMode(), cell.getFgColor()];
+  const bg = [cell.getBgColorMode(), cell.getBgColor()];
+  const [drawnFg, drawnBg] = cell.isInverse() ? [bg, fg] : [fg, bg];
+  return drawnFg[0] === COLOR_MODE.P16 && drawnFg[1] === 0 && drawnBg[0] === COLOR_MODE.P16 && drawnBg[1] === 3;
+};
+
+/**
+ * True when the cell's character cannot be seen: concealed, or drawn with too little contrast to its background. The
+ * tmux highlight pair is judged as plain palette 0 on palette 3, with no bold colour and no dim: at least 2.39 in
+ * every purplemux theme, so a highlighted cell copies. SGR 8 still refuses it.
+ */
 export const isHiddenCell = (cell: ICellStyleLike, render: ICellRender): boolean => {
   if (cell.isInvisible()) return true;
-  const { fg, bg } = resolveCellColors(cell, render);
+  const { fg, bg } = isHighlightPair(cell)
+    ? { fg: paletteColor(0, render.theme), bg: paletteColor(3, render.theme) }
+    : resolveCellColors(cell, render);
   return contrastRatio(fg, bg) < HIDDEN_CONTRAST;
 };
 
