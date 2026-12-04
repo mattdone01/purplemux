@@ -38,7 +38,6 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {
     const encoding = request.encoding === 'buffer' ? 'buffer' : 'utf-8';
     let settled = false;
-    let bound: NodeJS.Timeout | undefined;
     const env = childEnv(agentEnvOf(request.envBase, request.env));
     const start = folderStart(request.file, request.args, agentCwdOf(request.cwd), env, 'stderr');
     const child = cp.execFile(
@@ -75,7 +74,8 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
         resolve({ stdout, stderr });
       },
     );
-    bound = setTimeout(() => {
+    // The callback runs after this line: execFile never calls it from the call itself.
+    const bound = setTimeout(() => {
       if (settled) return;
       settled = true;
       child.kill('SIGKILL');

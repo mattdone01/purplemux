@@ -404,9 +404,11 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
         replies.fn = () => new Promise<TReply>((resolve) => { settle = resolve; });
         const first = sessionPresence(REMOTE);
         await vi.waitFor(() => expect(sshCalls()).toBe(1));
+        // The probe's own exec holds its bound; the wait adds one timer of its own.
+        const beforeWait = vi.getTimerCount();
         const waiter = sessionPresence(TABS[0], opted);
         await vi.advanceTimersByTimeAsync(0);
-        expect(vi.getTimerCount()).toBe(1);
+        expect(vi.getTimerCount()).toBe(beforeWait + 1);
         settle(hostGone());
         expect(await Promise.all([first, waiter])).toEqual(['unknown', 'unknown']);
         expect(vi.getTimerCount()).toBe(0);

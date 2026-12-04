@@ -219,14 +219,54 @@ describe('every child process goes through the local agent side (src/lib/agent-s
     ]) expect(users).toContain(file);
   }, SCAN_TIMEOUT_MS);
 
+  /**
+   * What a call's `env` option is, by the name of the call that makes it. `env` may name a const of the enclosing function
+   * (later_spawn_cwd_hung: the same env also goes to the working-folder step); the guard then reads that one const.
+   */
+  const envOf = (call: ts.Node, options: ts.ObjectLiteralExpression | undefined, sf: ts.SourceFile): string => {
+    const prop = options?.properties.find((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name.getText(sf) === 'env');
+    if (!prop) return 'no env';
+    const value = ts.isShorthandPropertyAssignment(prop) ? prop.name : (prop as ts.PropertyAssignment).initializer;
+    if (!ts.isIdentifier(value)) return value.getText(sf).split('(')[0];
+    let fn: ts.Node | undefined = call.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const decls: ts.VariableDeclaration[] = [];
+    const walk = (n: ts.Node) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === value.text) decls.push(n);
+      ts.forEachChild(n, walk);
+    };
+    if (fn) walk(fn);
+    const [decl] = decls;
+    if (decls.length !== 1 || !decl.initializer || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return `${value.text}: not one const`;
+    return decl.initializer.getText(sf).split('(')[0];
+  };
+
+  it('the env reader follows a name to its one const, and refuses any other', () => {
+    const read = (code: string) => {
+      const sf = ts.createSourceFile('invented.ts', code, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const walk = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && n.expression.getText(sf) === 'cp.spawn') out.push(envOf(n, n.arguments.find(ts.isObjectLiteralExpression), sf));
+        ts.forEachChild(n, walk);
+      };
+      walk(sf);
+      return out;
+    };
+    expect(read('const f = () => { const env = childEnv(x); cp.spawn(a, b, { env }); };')).toEqual(['childEnv']);
+    expect(read('const f = () => { const env = childEnv(x); cp.spawn(a, b, { env: env }); };')).toEqual(['childEnv']);
+    expect(read('const f = () => { const env = process.env; cp.spawn(a, b, { env }); };')).toEqual(['process.env']);
+    expect(read('const f = () => { let env = childEnv(x); cp.spawn(a, b, { env }); };')).toEqual(['env: not one const']);
+    expect(read('const env = childEnv(x); const f = () => { cp.spawn(a, b, { env }); };')).toEqual(['env: not one const']);
+    expect(read('const f = () => { cp.spawn(a, b, {}); };')).toEqual(['no env']);
+  });
+
   it('every child_process call in the local agent side passes env through childEnv(...)', () => {
     const calls = scan((node, sf, found) => {
       if (path.relative(ROOT, sf.fileName) !== WRAPPER || !ts.isCallExpression(node)) return;
       const callee = node.expression;
       if (!ts.isPropertyAccessExpression(callee) || callee.expression.getText(sf) !== 'cp') return;
       const options = node.arguments.find(ts.isObjectLiteralExpression);
-      const env = options?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'env');
-      found.push({ ...at(node, sf), text: `${callee.name.text}: ${env ? env.initializer.getText(sf).split('(')[0] : 'no env'}` });
+      found.push({ ...at(node, sf), text: `${callee.name.text}: ${envOf(node, options, sf)}` });
     }).map((f) => f.text);
     // exec, the runner's bounded exec (S5c review r1 F1), and process.
     expect(calls).toEqual(['execFile: childEnv', 'spawn: childEnv', 'spawn: childEnv']);
