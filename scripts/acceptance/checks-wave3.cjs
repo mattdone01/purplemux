@@ -155,7 +155,8 @@ const mayShow = (item) => item.state === 'delivered' || Number.isInteger(item.no
 /**
  * The end of a deploy that does not restart (`deploy withdraw --no-restart`), judged on the final state: each recipient's
  * notice is delivered or dropped, and exactly the tabs that may show one got the closing line. So a notice the withdraw
- * missed fails, queued or typed later: its tab has no closing line. `notices` and `closing` are inbox items.
+ * missed fails, queued or typed later: its tab has no closing line. A closing line may still be queued: a coordinator is
+ * sent one line in 10 minutes (coordinator-window), and its notice was that line. `notices` and `closing` are inbox items.
  */
 const judgeDeployEnd = (recipients, notices, closing, answer) => {
   if (![recipients, notices, closing].every(Array.isArray) || notices.length !== recipients.length) return false;
@@ -163,7 +164,7 @@ const judgeDeployEnd = (recipients, notices, closing, answer) => {
   const shown = notices.filter(mayShow).map((i) => i.targetTabId).sort();
   return recipients.every((r) => notices.some((i) => i.id === r.itemId && (i.state === 'delivered' || i.state === 'dropped')))
     && JSON.stringify(told) === JSON.stringify(shown) && answer?.told === shown.length
-    && closing.every((i) => i.state === 'delivered');
+    && closing.every((i) => i.state === 'delivered' || i.state === 'queued');
 };
 
 /** A watch line (story 14) for `target` saying `text`, cleared. Exported for the unit suite. */
@@ -441,7 +442,7 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
   const withdrawn = body ? parseJson((await inst.cli(['deploy', 'withdraw', body.id, '--no-restart', 'refused'])).out) : null;
   const answeredAt = Date.now();
   // Every deploy item of both workspaces: the recipients' notices, and the closing lines. A notice in its typing is left
-  // to its outcome, so the state is judged once nothing waits, or after the limit, whatever it says then.
+  // to its outcome, so the state is judged once no notice waits, or after the limit, whatever it says then.
   const deployState = async () => {
     const items = body ? [...await inbox(wsA), ...await inbox(wsB)] : [];
     return { notices: items.filter((i) => body.recipients.some((r) => r.itemId === i.id)), closing: items.filter((i) => i.dedupeKey === `deploy-${body.id}-withdrawn`) };
@@ -449,7 +450,7 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
   const left = await deployState();
   let end = left;
   await within(30000, async () => {
-    if (![...end.notices, ...end.closing].some((i) => i.state === 'queued' || i.state === 'held')) return true;
+    if (!end.notices.some((i) => i.state === 'queued' || i.state === 'held')) return true;
     end = await deployState();
     return false;
   });
@@ -463,7 +464,7 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
       && judgeDeployEnd(body.recipients, end.notices, end.closing, withdrawn)
       && judgeDeployWithdrawal(status.recipients, afterStatus?.recipients, withdrawn?.withdrawn)),
     `status ${status ? `${status.recipients.map((r) => `${r.tabId}=${r.state}`).join(',')} reason ${status.reason === reason}` : 'none'}; withdrawn ${withdrawn?.withdrawn ?? 'n/a'} told ${withdrawn?.told ?? 'n/a'}; at the answer ${seen(left.notices)}; at the end ${seen(end.notices)}; closing lines ${seen(end.closing)}`,
-    'the reason and every recipient; withdrawn = newly dropped notices; within 30 s every notice is delivered or dropped, and each tab that may show one, and no other, has a delivered closing line (told = their count)',
+    'the reason and every recipient; withdrawn = newly dropped notices; within 30 s every notice is delivered or dropped, and each tab that may show one, and no other, has a closing line, delivered or queued (told = their count)',
   );
   if (merger?.tabId) await inst.inTab(wsA, merger.tabId, inst.tabCli(['lease', 'release', `merge:acc/d-${nonce}`]));
 
