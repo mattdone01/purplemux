@@ -12,6 +12,7 @@ import type { Duplex } from 'stream';
 import { checkSessionToken, extractCookie, SESSION_COOKIE, type TSessionVerdict } from '@/lib/auth';
 import { registerSessionSocket, SESSION_ENDED_CLOSE_CODE } from '@/lib/auth-socket-registry';
 import { stampClientHeader } from '@/lib/client-header';
+import { needsSetup } from '@/lib/config-store';
 import { sessionClientOfSocket } from '@/lib/session-client';
 
 export type TWebSocketAuth = TSessionVerdict | { ok: false; refusal: 'no-cookie' };
@@ -21,6 +22,18 @@ export const verifyWebSocketAuth = async (request: IncomingMessage): Promise<TWe
   const value = extractCookie(request.headers.cookie ?? '', SESSION_COOKIE);
   if (!value) return { ok: false, refusal: 'no-cookie' };
   return checkSessionToken(value, sessionClientOfSocket(request.socket.remoteAddress, request.headers['user-agent']));
+};
+
+export type TInstallUpgrade = { allow: true; rootJti: string | null } | { allow: false };
+
+/**
+ * The install socket (`/api/install`). Before the first password exists it serves onboarding with no session, as
+ * before. Once setup is complete it needs a live session, and its socket is tied to that sign-in like any other.
+ */
+export const installUpgradeAuth = async (request: IncomingMessage): Promise<TInstallUpgrade> => {
+  if (await needsSetup()) return { allow: true, rootJti: null };
+  const auth = await verifyWebSocketAuth(request);
+  return auth.ok ? { allow: true, rootJti: auth.session.rootJti } : { allow: false };
 };
 
 /** How long a closed WebSocket may take to answer the close frame before its socket is cut. */

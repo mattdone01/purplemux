@@ -200,10 +200,13 @@ describe('POST /api/auth/login', () => {
       expect(getAuthSessionStore().listActive()).toHaveLength(3);
     });
 
-    it('logs every refusal, not one a minute', async () => {
+    it('keeps every refusal: repeats from one address within a minute add to the count of one row', async () => {
       await login('127.0.0.1');
       await login('127.0.0.1');
-      expect(events().filter((e) => e.kind === 'login-refused')).toHaveLength(2);
+      await login('127.0.0.77');
+      await login('192.0.2.6');
+      const refusals = events().filter((e) => e.kind === 'login-refused');
+      expect(refusals.map((e) => [e.remoteAddr, e.count])).toEqual([['192.0.2.6', 1], ['127.0.0.77', 1], ['127.0.0.1', 2]]);
     });
 
     it('allows loopback while the server listens on loopback alone, or when the config turns the refusal off', async () => {
@@ -390,7 +393,7 @@ describe('the signed-in devices routes', () => {
     expect(served[0]).toMatchObject({ remoteAddr: '127.0.0.1', device: 'other: curl', detail: 'local-source', count: 1 });
     expect(served[2].sessionId).toBe(getAuthSessionStore().listActive()[0].sessionId);
     for (const event of served) expect(event).not.toHaveProperty('jti');
-    for (let i = 0; i < 60; i++) getAuthSessionStore().record('login-failed', { client: null, detail: `n${i}` });
+    for (let i = 0; i < 60; i++) getAuthSessionStore().record('logout', { client: null, detail: `n${i}` });
     const capped = await callRoute(await sessionsHandler(), { headers: asHuman(laptop) });
     expect(capped.body.events).toHaveLength(50);
     expect((capped.body.events as Array<{ detail: string }>)[0].detail).toBe('n59');

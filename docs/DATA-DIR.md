@@ -363,8 +363,8 @@ Every web and phone sign-in (better-sqlite3, WAL, 0600). Only the server opens i
   user agent: `phone app`, `web: Chrome on macOS`, …).
 - `auth_events` — `login-ok`, `login-failed`, `login-refused`, `logout`, `renew`, `revoke`, `bad-signature`,
   `unknown-jti`, `revoked-session`, `token-rejected`, `client-header-dropped`, `key-changed`, each with `at`, `last_at`, `count`, the
-  `session_id`, the address, the user agent and a detail. A refusal a client can repeat is one row a minute per kind and
-  address: a repeat adds to `count` and moves `last_at`. The device list shows the last 50, newest first.
+  `session_id`, the address, the user agent and a detail. A refusal a client can repeat (a failed or refused sign-in, a token
+  refusal) is one row a minute per kind, address and reason: a repeat adds to `count` and moves `last_at`. The device list shows the last 50, newest first.
   A `key-changed` row has the cause (`password-change`, `setup`, `rotation`, or `start`: the key at start differs from
   the last one recorded) and `fingerprint`, the first 12 hex characters of SHA-256 over `purplemux-key-fp:` and the
   key. The key is never stored here, and the log line (`session key changed cause=…`) has no fingerprint. Only a
@@ -374,7 +374,8 @@ A session token (`{sub, jti, iat, exp}`) passes only while its `jti` has a row t
 half its life, the proxy issues a child token; the parent stays valid for 60 s, so requests in flight do not fail. A
 logout or a revoke from the Settings "Signed-in devices" list ends the whole chain at once, and closes its open
 WebSockets with code 1008; a new password (`PATCH /api/config`, first setup) ends every session. A check once a minute
-closes the sockets of a sign-in that ended any other way (expiry). Each event also writes one log line with the kind and
+closes the sockets of a sign-in that ended any other way (expiry). The install socket (`/api/install`) needs no session
+before the first password exists; after that it needs one and closes with its sign-in like the others. Each event also writes one log line with the kind and
 the first 8 characters of the `session_id` only.
 
 A password sign-in from this host itself is refused (see `loginRefuseLocal`), and so is one from `loginRefusedSources`;
