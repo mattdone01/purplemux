@@ -1,0 +1,129 @@
+import fs from 'fs';
+import fsp from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { startRunner } from '@/lib/agent-side/runner';
+import { startRunnerServer } from '@/lib/agent-side/runner-server';
+import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
+import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
+import { drainHookSpool, HOOK_SPOOL_BAD_DIRNAME } from '@/lib/hook-spool';
+
+// S5c-2 review r2 (1): a spool, or its bad/ folder, past the list bound (AGENT_LIST_MAX_ENTRIES) can never be listed,
+// so a drain would never shrink it, in either mode. The drain treats the refusal as an overflow: one recursive rm with
+// no list, the folder made again, and the entries counted as dropped, with one log line. Making 131,073 files is slow,
+// so the folder's list (fs readdir, which both modes reach) reports one entry past the bound.
+
+const logs = vi.hoisted(() => ({ lines: [] as Array<{ level: string; fields: unknown; msg: string }> }));
+vi.mock('@/lib/logger', () => {
+  const record = (level: string) => (fields: unknown, msg?: string) => {
+    logs.lines.push({ level, fields, msg: msg ?? '' });
+  };
+  const logger = { trace: () => {}, debug: () => {}, info: record('info'), warn: record('warn'), error: record('error'), fatal: () => {}, child: () => logger };
+  return { createLogger: () => logger };
+});
+
+const UID = process.getuid?.() ?? 0;
+let pidSeq = 70_000;
+const stubCred = () => ({ pid: (pidSeq += 1), uid: UID, gid: 0 });
+let n = 0;
+const cleanups: Array<() => unknown> = [];
+let spool: string;
+
+beforeEach(() => {
+  spool = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-spool-'))), 'hook-spool');
+  fs.mkdirSync(path.join(spool, HOOK_SPOOL_BAD_DIRNAME), { recursive: true });
+  cleanups.push(() => fs.rmSync(path.dirname(spool), { recursive: true, force: true }));
+  logs.lines = [];
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  setAgentSide(LOCAL_AGENT_SIDE);
+});
+
+/** The runner side in place, with a runner on the local side: service-user mode in this process. */
+const useRunner = async (): Promise<void> => {
+  n += 1;
+  const socketPath = `\0pmux-spool-test-${process.pid}-${n}`;
+  const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: stubCred, log: () => {}, timings: RUNNER_TIMINGS });
+  await server.listening;
+  cleanups.push(() => server.close());
+  const handle = startRunner({ socketPath, log: () => {}, side: LOCAL_AGENT_SIDE, retryMs: 20 });
+  cleanups.push(() => handle.stop());
+  const until = Date.now() + 5_000;
+  while (server.side.live === null) {
+    if (Date.now() > until) throw new Error('no runner');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  setAgentSide(server.side);
+};
+
+/** fs readdir reports one entry past the list bound for `folder`, and the real entries elsewhere. */
+const overflow = (folder: string) => {
+  const readdir = fsp.readdir.bind(fsp);
+  return vi.spyOn(fsp, 'readdir').mockImplementation((async (target: fs.PathLike, options?: unknown) => {
+    if (String(target) === folder) return new Array(OVER);
+    return readdir(target, options as never);
+  }) as never);
+};
+
+/** Entries the overflowed folder holds: past the bound by 7, so the count is read, not assumed. */
+const OVER = AGENT_LIST_MAX_ENTRIES + 7;
+
+const event = (at: number) => `${at}-4242-0000abcd.json`;
+const spooled = (at: number) => `${JSON.stringify({ v: 1, at, session: 'tmux-w', query: 'provider=claude', body: { hook_event_name: 'Stop' } })}\n`;
+
+describe.each([
+  ['single-user mode (the local side)', async () => {}],
+  ['service-user mode (through the runner)', useRunner],
+] as const)('%s', (_mode, setUp) => {
+  it('a spool past the list bound: one drain pass empties it (bad/ with it), counts the entries and logs once', async () => {
+    await setUp();
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    fs.writeFileSync(path.join(spool, HOOK_SPOOL_BAD_DIRNAME, event(1)), spooled(1));
+    overflow(spool);
+    const apply = vi.fn(async () => {});
+    const result = await drainHookSpool(apply, { dir: spool });
+    expect(result.dropped).toBe(OVER);
+    expect(result.applied).toBe(0);
+    expect(apply).not.toHaveBeenCalled();
+    expect(fs.statSync(spool).isDirectory()).toBe(true);
+    expect(fs.readdirSync(spool)).toEqual([]);
+    const lines = logs.lines.filter((line) => /more than a list reads/.test(line.msg));
+    expect(lines).toHaveLength(1);
+    expect(lines[0].fields).toMatchObject({ folder: 'hook-spool', dropped: OVER, max: AGENT_LIST_MAX_ENTRIES });
+    // The next pass reads the folder again, and a new event replays.
+    vi.restoreAllMocks();
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    expect((await drainHookSpool(apply, { dir: spool })).applied).toBe(1);
+  });
+
+  it('a bad/ past the list bound is reset with mode 0700; the spool\'s events still replay', async () => {
+    await setUp();
+    const badDir = path.join(spool, HOOK_SPOOL_BAD_DIRNAME);
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    // One event past the replay window: its drop adds to the overflow's count.
+    fs.writeFileSync(path.join(spool, event(1_000)), spooled(1_000));
+    fs.writeFileSync(path.join(badDir, event(1)), spooled(1));
+    overflow(badDir);
+    const apply = vi.fn(async () => {});
+    const result = await drainHookSpool(apply, { dir: spool });
+    expect(result.applied).toBe(1);
+    expect(result.dropped).toBe(OVER + 1);
+    expect(fs.readdirSync(badDir)).toEqual([]);
+    expect(fs.statSync(badDir).mode & 0o777).toBe(0o700);
+    expect(logs.lines.filter((line) => /bad\/ held/.test(line.msg))).toHaveLength(1);
+  });
+
+  it('any other list failure still throws, and nothing is removed', async () => {
+    await setUp();
+    fs.writeFileSync(path.join(spool, event(Date.now())), spooled(Date.now()));
+    vi.spyOn(fsp, 'readdir').mockRejectedValueOnce(Object.assign(new Error('EACCES: denied'), { code: 'EACCES' }));
+    await expect(drainHookSpool(vi.fn(async () => {}), { dir: spool })).rejects.toMatchObject({ code: 'EACCES' });
+    expect(fs.readdirSync(spool)).toHaveLength(2);
+  });
+});

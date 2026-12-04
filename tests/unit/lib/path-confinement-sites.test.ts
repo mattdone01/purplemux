@@ -15,7 +15,8 @@ import { execFileSync } from 'child_process';
 import { isPathConfinementError, openVerified, realpathInside, realpathInsideSync, segment, serverStateDir } from '@/lib/confine';
 import { checkSeatOptions } from '@/lib/context-lifecycle';
 import { workspaceGrokHomeDir } from '@/lib/grok-home';
-import { handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { handoffCreateRule, handoffRefusal, handoffRoots, isHandoffDescriptorAllowed, seatsDir } from '@/lib/handoff-path';
 import { resolveLayoutDir } from '@/lib/layout-store';
 import { mirrorPathFor, sidecarPath } from '@/lib/remote-transcript';
 import { statsFilePath } from '@/lib/session-stats';
@@ -522,6 +523,25 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1, r2 A)', ()
     // a remote seat: the same rule on normalized paths
     expect(await handoffRoots('ws-h', '/srv/wt', ['/home/u/code'], true)).toEqual(['/home/u/code', seatsDir('ws-h')]);
     expect(await handoffRoots('ws-h', '/home/u/code/wt', ['/home/u/code'], true)).toEqual(['/home/u/code/wt', '/home/u/code', seatsDir('ws-h')]);
+  });
+
+  it('a stored folder that is not in normal form (// or a trailing /.) is a root in normal form (S5c-2 review r2 (2))', async () => {
+    const repo = path.join(scratch, 'repo-n');
+    fs.mkdirSync(path.join(repo, 'wt'), { recursive: true });
+    const stored = [`${scratch}//repo-n`, `${repo}/.`, `${repo}/`];
+    for (const dir of stored) {
+      expect(await handoffRoots('ws-h', `${repo}//wt/.`, [dir]), dir).toEqual([path.join(repo, 'wt'), repo, seatsDir('ws-h')]);
+      expect(await handoffRoots('ws-h', null, [dir], true), dir).toEqual([repo, seatsDir('ws-h')]);
+    }
+    // The create rule the agent side takes holds only normal paths, so its grammar never refuses a stored folder; a
+    // relative TMUX_TMPDIR (the tmux socket folder is a denied one) is resolved too.
+    vi.stubEnv('TMUX_TMPDIR', 'tmux-relative');
+    const rule = await handoffCreateRule(await handoffRoots('ws-h', null, stored));
+    vi.unstubAllEnvs();
+    expect([...rule.roots, ...(rule.denied ?? [])].every((dir) => path.isAbsolute(dir) && path.normalize(dir) === dir && !dir.endsWith('/'))).toBe(true);
+    const handoff = path.join(repo, 'handoff.md');
+    await LOCAL_AGENT_SIDE.files.createConfined(handoff, 'h', rule);
+    expect(fs.readFileSync(handoff, 'utf-8')).toBe('h');
   });
 
   it('a workspace directory never opens a denied folder: the server state outside this seats folder, /proc, /dev', async () => {

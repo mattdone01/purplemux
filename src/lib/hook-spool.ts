@@ -1,5 +1,6 @@
 import { agentSide } from '@/lib/agent-side';
-import type { IAgentDirEntry } from '@/lib/agent-side/types';
+import { listTooLargeCount } from '@/lib/agent-side/file-grammar';
+import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry } from '@/lib/agent-side/types';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { HOOK_SPOOL_DIRNAME } from '@/lib/hook-scripts';
@@ -207,16 +208,32 @@ const pruneOlderThan = async (dir: string, names: string[], now: number, maxAgeM
   return pruned;
 };
 
-const pruneBad = async (dir: string, now: number): Promise<number> => {
+/**
+ * A folder past the list bound (S5c-2 review r2 (1)): no list can read it, so the drain would never shrink it. Every
+ * event in a folder that large is stale: one recursive rm (no list) removes it, and the folder is made again. Returns
+ * how many entries went, as the refused list counted them, with one log line.
+ */
+const resetOverflowed = async (folder: string, count: number, mode: number | undefined): Promise<number> => {
+  await agentSide().files.rm(folder, { recursive: true, force: true });
+  await agentSide().files.mkdir(folder, { recursive: true, ...(mode === undefined ? {} : { mode }) });
+  log.warn({ folder: path.basename(folder), dropped: count, max: AGENT_LIST_MAX_ENTRIES },
+    `hook spool: ${path.basename(folder)}/ held ${count} entries, more than a list reads; dropped them all, unreplayed`);
+  return count;
+};
+
+/** `bad/` pruned by age; a `bad/` past the list bound is reset. */
+const pruneBad = async (dir: string, now: number): Promise<{ pruned: number; dropped: number }> => {
   const badDir = path.join(dir, HOOK_SPOOL_BAD_DIRNAME);
   let names: string[];
   try {
     names = (await agentSide().files.list(badDir)).map((entry) => entry.name);
   } catch (err) {
-    if (isMissing(err)) return 0;
-    throw err;
+    if (isMissing(err)) return { pruned: 0, dropped: 0 };
+    const count = listTooLargeCount(err);
+    if (count === null) throw err;
+    return { pruned: 0, dropped: await resetOverflowed(badDir, count, 0o700) };
   }
-  return pruneOlderThan(badDir, names, now, HOOK_SPOOL_BAD_MAX_AGE_MS);
+  return { pruned: await pruneOlderThan(badDir, names, now, HOOK_SPOOL_BAD_MAX_AGE_MS), dropped: 0 };
 };
 
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -303,9 +320,21 @@ export const drainHookSpool = async (
   const refusedSessions = new Set<string>();
   const deferredSessions = new Set<string>();
 
-  const { entries, unnamed, temporaries } = await listSpool(dir);
+  let listing: ISpoolListing;
+  try {
+    listing = await listSpool(dir);
+  } catch (err) {
+    const count = listTooLargeCount(err);
+    if (count === null) throw err;
+    // The spool past the list bound: reset it (bad/ inside it goes too). Nothing is left to replay.
+    result.dropped = await resetOverflowed(dir, count, undefined);
+    return result;
+  }
+  const { entries, unnamed, temporaries } = listing;
   result.prunedTmp = await pruneOlderThan(dir, temporaries, now, HOOK_SPOOL_TMP_MAX_AGE_MS);
-  result.prunedBad = await pruneBad(dir, now);
+  const bad = await pruneBad(dir, now);
+  result.prunedBad = bad.pruned;
+  result.dropped += bad.dropped;
   if (result.prunedTmp > 0 || result.prunedBad > 0) {
     log.info({ prunedTmp: result.prunedTmp, prunedBad: result.prunedBad }, 'hook spool pruned');
   }
@@ -323,7 +352,7 @@ export const drainHookSpool = async (
   const dropped = entries.filter((entry) => !keptNames.has(entry.name));
   if (dropped.length > 0) {
     for (const entry of dropped) await agentSide().files.rm(path.join(dir, entry.name), { force: true });
-    result.dropped = dropped.length;
+    result.dropped += dropped.length;
     log.warn(
       { dropped: dropped.length, expired: entries.length - fresh.length, oldestAt: dropped[0].at, maxFiles, maxAgeMs },
       `hook spool: dropped ${dropped.length} event(s) past the replay window or the file bound, unreplayed`,

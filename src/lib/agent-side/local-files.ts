@@ -4,9 +4,10 @@ import fs from 'fs/promises';
 import path from 'path';
 import { createChecked, realOfDeepest } from '@/lib/confine';
 import { deniedReason } from '@/lib/job-file-policy';
+import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { fileCalls } from '@/lib/agent-side/file-wire';
 import {
-  AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, AGENT_READ_MAX_BYTES,
+  AGENT_FILE_TOO_LARGE, AGENT_LIST_MAX_ENTRIES, AGENT_READ_MAX_BYTES,
   type IAgentConfinedRule, type IAgentDirEntry, type IAgentFiles, type IAgentStat, type IAgentWriteOptions, type TAgentFileKind,
 } from '@/lib/agent-side/types';
 
@@ -132,14 +133,11 @@ const stat = async (file: string, options: { follow?: boolean } = {}): Promise<I
   return { kind: kindOf(st), size: st.size, mode: st.mode & 0o7777, mtimeMs: st.mtimeMs };
 };
 
-/** A folder with more entries than a list answers (S5c-2 review r1 (2)); the runner side answers the same. */
-const tooManyEntries = (dir: string, count: number): NodeJS.ErrnoException =>
-  Object.assign(new Error(`${dir} holds ${count} entries, more than ${AGENT_LIST_MAX_ENTRIES}`), { code: AGENT_LIST_TOO_LARGE });
-
 const list = async (dir: string): Promise<IAgentDirEntry[]> => {
   fileCalls.list(dir);
   const entries = await fs.readdir(assertAgentPath(dir), { withFileTypes: true });
-  if (entries.length > AGENT_LIST_MAX_ENTRIES) throw tooManyEntries(dir, entries.length);
+  // More entries than a list answers (S5c-2 review r1 (2)); the runner side refuses the same.
+  if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(dir, entries.length);
   return entries.map((entry) => ({ name: assertEntryName(entry.name), kind: kindOf(entry) }));
 };
 

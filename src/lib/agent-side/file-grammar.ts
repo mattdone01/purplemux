@@ -1,4 +1,5 @@
 import path from 'path';
+import { AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE } from '@/lib/agent-side/types';
 
 // The one grammar of an agent file call (S5c-2 review r1 (3)): the local side, the runner side and the wire check all
 // use it, so a call refused in one mode is refused in the other, with the same code (EINVAL) and the same reason. The
@@ -86,6 +87,17 @@ export const fileRequestError = (fields: Record<string, unknown>): string | null
 /** The refusal of a call that breaks the grammar: an Error (not a TypeError, the #140/#141 ruling) with code EINVAL. */
 export const fileRefusal = (reason: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`EINVAL: agent-side path or field refused: ${reason}`), { code: 'EINVAL' });
+
+/** A folder with more entries than a list answers. Both sides make it here, so the count reads the same in each mode. */
+export const listTooLarge = (dir: string, count: number): NodeJS.ErrnoException =>
+  Object.assign(new Error(`${dir} holds ${count} entries, more than ${AGENT_LIST_MAX_ENTRIES}`), { code: AGENT_LIST_TOO_LARGE });
+
+/** The entry count of a `listTooLarge` refusal (its message carries it over the runner), or null for another error. */
+export const listTooLargeCount = (error: unknown): number | null => {
+  if ((error as NodeJS.ErrnoException | null)?.code !== AGENT_LIST_TOO_LARGE) return null;
+  const match = / holds (\d+) entries, more than \d+$/.exec(String((error as Error).message));
+  return match ? Number(match[1]) : AGENT_LIST_MAX_ENTRIES + 1;
+};
 
 /** Throws the EINVAL refusal unless `fields` keep the grammar. */
 export const assertFileRequest = (fields: Record<string, unknown>): void => {

@@ -275,6 +275,23 @@ describe.skipIf(process.platform !== 'linux')('agent files through the runner', 
     expect(await files.list(dir)).toHaveLength(AGENT_LIST_MAX_ENTRIES);
   }, 60_000);
 
+  it('the local cap at its exact edge: AGENT_LIST_MAX_ENTRIES entries arrive whole, on the local side and through the runner (r2 (3))', async () => {
+    const dirent = (i: number) => ({ name: `f${i}`, isSymbolicLink: () => false, isFile: () => true, isDirectory: () => false });
+    const atCap = Array.from({ length: AGENT_LIST_MAX_ENTRIES }, (_, i) => dirent(i));
+    const { files } = await runnerFiles();
+    const readdir = fsp.readdir.bind(fsp);
+    vi.spyOn(fsp, 'readdir').mockImplementation((async (target: fs.PathLike, options?: unknown) =>
+      (String(target) === dir ? atCap : readdir(target, options as never))) as never);
+    try {
+      const local = await LOCAL.list(dir);
+      expect(local).toHaveLength(AGENT_LIST_MAX_ENTRIES);
+      expect(local.at(-1)).toEqual({ name: `f${AGENT_LIST_MAX_ENTRIES - 1}`, kind: 'file' });
+      expect(await files.list(dir)).toEqual(local);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
+
   it('a read at its bound of bytes that are not UTF-8 arrives whole: the * 3 bound at its lower edge (r1 (4))', async () => {
     const { files } = await runnerFiles();
     const file = path.join(dir, 'ff');

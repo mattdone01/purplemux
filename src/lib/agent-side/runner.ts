@@ -22,9 +22,10 @@ import {
   type ISignalWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
+import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
-import { AGENT_LIST_MAX_ENTRIES, AGENT_LIST_TOO_LARGE, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
+import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 
 // The runner (service-user mode, S5c; design §2.3, §R2-D1): a process of the agents' user that dials the server's
 // socket and runs what the server asks, as that user, on its own local agent side. It sends back bytes and exit
@@ -163,9 +164,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
         } else if (request.call === 'list') {
           // The count first, then the entries in chunks under the frame bound (review r1 (2)). The side bounds the count.
           const entries = value as IAgentDirEntry[];
-          if (entries.length > AGENT_LIST_MAX_ENTRIES) {
-            throw Object.assign(new Error(`${request.path} holds more than ${AGENT_LIST_MAX_ENTRIES} entries`), { code: AGENT_LIST_TOO_LARGE });
-          }
+          if (entries.length > AGENT_LIST_MAX_ENTRIES) throw listTooLarge(request.path, entries.length);
           send({ t: 'ls', id: request.id, count: entries.length });
           for (let at = 0; at < entries.length; at += MAX_LIST_CHUNK) {
             send({ t: 'ent', id: request.id, entries: entries.slice(at, at + MAX_LIST_CHUNK) });
