@@ -15,6 +15,7 @@ import { agentUid, agentUserRefusal } from '@/lib/job-file-policy';
 import { AgentHomeError } from '@/lib/homes';
 import { failureCode } from '@/lib/transcript-source';
 import { couldNotRun } from '@/lib/worker-event-validators';
+import { isSideEagain } from '@/lib/agent-side/server-made';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -40,12 +41,14 @@ export class HandoffTooLarge extends HandoffRefused {
  * A seat's call on this host's agent side (S5b2-2d part 7c-4). A call that could not run (the side is down, busy or
  * late: `couldNotRun`) is this host not answering, as ssh failing is for a remote seat: `SeatHostUnreachable`, and the
  * rotation waits. Without it the rotation would read a failed check, and `placeCheckpoint` would write the handoff again.
+ * An EAGAIN that the side answered for one file (`isSideEagain`, #217 r2 (2)) is that file's answer and goes to the
+ * caller: only an EAGAIN that this server made (a full runner queue) is the host not answering.
  */
 export const onAgentSide = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
   try {
     return await run();
   } catch (err) {
-    if (couldNotRun(err)) throw new SeatHostUnreachable(`the agent side on this host did not answer for ${what} (${failureCode(err)})`);
+    if (couldNotRun(err) && !isSideEagain(err)) throw new SeatHostUnreachable(`the agent side on this host did not answer for ${what} (${failureCode(err)})`);
     throw err;
   }
 };

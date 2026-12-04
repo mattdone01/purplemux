@@ -2052,7 +2052,9 @@ export class StatusManager {
 
   /**
    * A remote job whose host failed the bounded probes (D63): its state is unknown, so it is never
-   * reported as an exit. The notice goes to the reportsTo tab or the orchestrator even for
+   * reported as an exit. A local job whose pid is gone, and whose files this host's agent side could
+   * not read in REMOTE_JOB_UNREACHABLE_BOUND ticks (#217 r1 (2)): its result is unknown (r2 (3)).
+   * Either job stays watched. The notice goes to the reportsTo tab or the orchestrator even for
    * `--notify self`, since the registering tab runs on the host that does not answer, and it pages.
    */
   private async reportUnreachableJobHost(
@@ -2062,7 +2064,9 @@ export class StatusManager {
   ): Promise<void> {
     const { job, host, failures, error } = event;
     const label = job.label ? `"${job.label}" ` : '';
-    const detail = `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown`;
+    const detail = job.host
+      ? `${label}pid ${job.pid} on ${host}: the host did not answer ${failures} probes in a row (last: ${error}); the job's state is unknown. It is NOT known to have exited and stays watched: its real exit is reported when the host answers`
+      : `${label}pid ${job.pid} on this host is gone, and its result is unknown: ${host} could not read its files ${failures} times in a row (last: ${error}). It stays watched: its result is reported when a read runs`;
     await this.nudgeLiveness(job.workspaceId, job.tabId, tabName, 'bg-host-unreachable', detail, undefined, `pid:${job.pid}:unreachable`);
     const ws = await getWorkspaceByIdCached(job.workspaceId);
     await this.dispatchAlert({

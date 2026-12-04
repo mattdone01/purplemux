@@ -364,6 +364,34 @@ describe('the handoff read and write on the agent side', () => {
     expect(fs.readdirSync(repo)).toEqual(['handoff.md']);
   });
 
+  it('#217 r2 (2): an EAGAIN that the side answers goes to the caller; only an EAGAIN this server makes is SeatHostUnreachable', async () => {
+    const repo = path.join(scratch, 'repo');
+    const file = write(path.join(repo, 'handoff.md'), 'edited by the seat\n');
+    const roots = await handoffRoots('ws-h', repo, [repo]);
+    const io = createSeatHostIo(noSsh);
+    // The side's answer for this one file (a lease on it): the file's answer, never the host not answering.
+    recordSide({ tail: async () => { throw errno('EAGAIN'); } });
+    const answered = await io.readFile(null, file, roots).catch((error: unknown) => error);
+    expect(answered).not.toBeInstanceOf(SeatHostUnreachable);
+    expect(answered).toMatchObject({ code: 'EAGAIN' });
+    // A full runner queue: the side was never asked, so the host did not answer.
+    const socket = { write: () => true, destroy: () => {}, on: () => undefined };
+    const connection = new RunnerConnection(socket, 4242, () => {}, RUNNER_TIMINGS);
+    const side = new RunnerAgentSide();
+    side.attach(connection);
+    setAgentSide(side);
+    const queued = Array.from({ length: MAX_QUEUED }, () => side.files.tail(file, { offset: 0, maxBytes: 1, rule: { root: '/' } }).catch(() => null));
+    try {
+      const full = await io.readFile(null, file, roots).catch((error: unknown) => error);
+      expect(full).toBeInstanceOf(SeatHostUnreachable);
+      expect((full as Error).message).toBe(`the agent side on this host did not answer for ${file} (EAGAIN)`);
+    } finally {
+      connection.close('test end');
+      await Promise.all(queued);
+    }
+    expect(fs.readFileSync(file, 'utf-8')).toBe('edited by the seat\n');
+  });
+
   it('T13: the write walks up to the deepest folder there, and a folder link into the state writes nothing', async () => {
     const { realState, repo } = serverFixture();
     const io = createSeatHostIo(noSsh);

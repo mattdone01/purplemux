@@ -427,7 +427,7 @@ export class RunnerConnection {
   private open(frame: Record<string, unknown>, kind: TStreamKind): ServerStream {
     if (this.closed) return deadStream(kind);
     precheck({ ...frame, s: 1 });
-    if (this.streams.size >= MAX_STREAMS) throw codedError('EAGAIN', `the runner has ${MAX_STREAMS} streams open`);
+    if (this.streams.size >= MAX_STREAMS) throw localError('EAGAIN', `the runner has ${MAX_STREAMS} streams open`);
     const s = this.nextStream;
     this.nextStream += 1;
     const stream = new ServerStream(s, kind, (message) => this.send(message), (ended) => this.streams.delete(ended.s));

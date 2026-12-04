@@ -3,7 +3,7 @@
 // registrations are how the watchdog tells them apart.
 import path from 'path';
 import { agentSide, readAgentProc } from '@/lib/agent-side';
-import { isServerMade } from '@/lib/agent-side/server-made';
+import { isSideEagain } from '@/lib/agent-side/server-made';
 import { execFile } from '@/lib/child-process';
 import { createLogger } from '@/lib/logger';
 import { agentUid, jobFileReadRule } from '@/lib/job-file-policy';
@@ -636,8 +636,7 @@ export const readTailReal = async (file: string, maxBytes: number): Promise<stri
   } catch (err) {
     // An EAGAIN that the side answers for this one file (an O_NONBLOCK open of a leased file) is the file's answer, as
     // before 7c-4: null. Only an EAGAIN that this server makes (a full runner queue) is a read that could not run (#217 r1 (2)).
-    const sideAnswered = (err as { code?: unknown } | null)?.code === 'EAGAIN' && !isServerMade(err);
-    if (couldNotRun(err) && !sideAnswered) throw err;
+    if (couldNotRun(err) && !isSideEagain(err)) throw err;
     return null;
   }
 };
