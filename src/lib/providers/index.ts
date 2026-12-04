@@ -7,10 +7,7 @@ registerProvider(claudeProvider);
 registerProvider(codexProvider);
 registerProvider(grokProvider);
 
-export {
-  detectAnyActiveSession,
-  isAnyAgentRunning,
-} from '@/lib/providers/session-scan';
+export { detectAnyActiveSession } from '@/lib/providers/session-scan';
 export type {
   IProviderSessionScan,
 } from '@/lib/providers/session-scan';

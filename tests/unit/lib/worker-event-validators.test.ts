@@ -3,19 +3,24 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import type { IAgentSide } from '@/lib/agent-side/types';
 import { parseWorkerEvent } from '@/lib/worker-event-schema';
 import {
   EVIDENCE_TEXT_MAX_BYTES,
   GIT_CONFIG_OVERRIDES,
   GATE_LOG_MAX_BYTES,
+  evidenceRoots,
   fsEvidenceReader,
   lastGateRun,
   patchIdCommandFrom,
+  patchIdValidator,
   resolveEvidence,
   validateWorkerEvent,
   type IEventValidator,
   type IValidationContext,
 } from '@/lib/worker-event-validators';
+import type { TWorkerEvent } from '@/types/worker-event';
 import { BASE, FakeEvidence, HEAD, KEY, PATCH_ID_ENV_VALUE, PATCH_ID_PROGRAM, REPO, TREE, landedPayload, range, reviewReadyPayload } from './worker-event-fakes';
 
 // ADR-0043 §3: each evidence check against a fake file system and git; then the real reader once.
@@ -48,7 +53,10 @@ describe('evidence-paths (confinement before any read)', () => {
   it('refuses a path that resolves outside the roots, and reads nothing at it', async () => {
     f.files.set('/home/u/.purplemux/notes.json', '{}');
     f.links.set('/w/gate.log', '/home/u/.purplemux/notes.json');
-    const result = await checksOf();
+    const kinds: string[] = [];
+    const base = f.reader();
+    const result = await validateWorkerEvent(reviewReady(), { ...ctx, reader: { ...base, kind: (p) => (kinds.push(p), base.kind(p)) } });
+    expect(kinds).not.toContain('/home/u/.purplemux/notes.json');
     expect(result.passed).toEqual([]);
     expect(result.failures).toEqual([{
       check: 'evidence-paths', measured: 'gateLog=/w/gate.log resolves to /home/u/.purplemux/notes.json', expected: 'a path under /w',
@@ -80,6 +88,68 @@ describe('evidence-paths (confinement before any read)', () => {
   it('refuses every event when the workspace has no directories', async () => {
     const { failures } = await validateWorkerEvent(reviewReady(), { ...ctx, roots: [] });
     expect(failures).toEqual([{ check: 'evidence-paths', measured: 'the sender workspace has no directories', expected: expect.any(String) }]);
+  });
+
+  it.each([
+    ['EACCES', false], ['ELOOP', false], ['agent-unknown-code', false],
+    // The side was busy or gave no answer in time (#196 r2 (3)).
+    ['ETIMEDOUT', true], ['EAGAIN', true], ['agent-tail-budget-full', true],
+    ['ENOAGENTSIDE', true], ['ERUNNERDOWN', true], ['ERUNNERLOST', true],
+  ])('a path that cannot be read (%s) is named with its code, never as one that does not exist (part 7a)', async (code, down) => {
+    f.unreadable.set('/w/gate.log', code);
+    expect(await checksOf()).toEqual({ passed: [], failures: [{
+      check: 'evidence-paths', measured: `gateLog=/w/gate.log cannot be read (${code})`, expected: 'an existing file', ...(down ? { unavailable: true } : {}),
+    }] });
+  });
+
+  it('a path that resolves and whose kind cannot be read is named so; one gone between the two does not exist', async () => {
+    f.links.set('/w/link-to-log', '/w/gate.log');
+    f.unreadable.set('/w/gate.log', 'EACCES');
+    expect((await checksOf(reviewReady({ gateLog: '/w/link-to-log' }))).failures).toEqual([
+      expect.objectContaining({ measured: 'gateLog=/w/link-to-log cannot be read (EACCES)' }),
+    ]);
+    f.unreadable.clear();
+    const reader = { ...f.reader(), kind: async () => null };
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, reader })).failures[0])
+      .toEqual({ check: 'evidence-paths', measured: `repo=${REPO} does not exist`, expected: 'an existing directory' });
+  });
+
+  it('a path outside the known roots is unavailable, not refused, while a root is unread', async () => {
+    f.dirs.add('/x');
+    f.files.set('/x/gate.log', 'START=1\n');
+    const unreadRoots = [{ dir: '/y', code: 'EACCES' }];
+    const outside = (await validateWorkerEvent(reviewReady({ gateLog: '/x/gate.log' }), { ...ctx, unreadRoots })).failures;
+    expect(outside).toEqual([{
+      check: 'evidence-paths', measured: 'gateLog=/x/gate.log resolves to /x/gate.log; these roots cannot be read: /y (EACCES)',
+      expected: 'a path under /w', unavailable: true,
+    }]);
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, roots: [], unreadRoots })).failures).toEqual([
+      expect.objectContaining({ measured: 'no workspace directory resolves; these roots cannot be read: /y (EACCES)', unavailable: true }),
+    ]);
+    // Evidence in the unread root itself (#196 r1 (5)): its own read fails for the root's reason, so it is not judged.
+    f.unreadable.set('/y/gate.log', 'EACCES');
+    expect((await validateWorkerEvent(reviewReady({ gateLog: '/y/gate.log' }), { ...ctx, unreadRoots })).failures).toEqual([{
+      check: 'evidence-paths', measured: 'gateLog=/y/gate.log cannot be read (EACCES); these roots cannot be read: /y (EACCES)',
+      expected: 'an existing file', unavailable: true,
+    }]);
+    // A file the worker made unreadable in a root that resolved is the worker's, whatever another root does.
+    f.unreadable.set('/w/closed.log', 'EACCES');
+    f.unreadable.set('/yy/gate.log', 'EACCES');
+    for (const gateLog of ['/w/closed.log', '/yy/gate.log']) {
+      expect((await validateWorkerEvent(reviewReady({ gateLog }), { ...ctx, unreadRoots })).failures).toEqual([
+        { check: 'evidence-paths', measured: `gateLog=${gateLog} cannot be read (EACCES)`, expected: 'an existing file' },
+      ]);
+    }
+    // Evidence inside a root that resolved is not touched by another root's failure.
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, unreadRoots })).failures).toEqual([]);
+  });
+
+  it('evidenceRoots: an absent directory holds nothing, an unreadable one is named, a repeated one counts once, in order', async () => {
+    f.links.set('/link-w', '/w');
+    f.dirs.add('/z');
+    f.unreadable.set('/y', 'EACCES');
+    await expect(evidenceRoots(f.reader(), ['/w', '/absent', '/y', '/link-w', '/z']))
+      .resolves.toEqual({ roots: ['/w', '/z'], unreadRoots: [{ dir: '/y', code: 'EACCES' }] });
   });
 
   it('hands the validators the resolved real paths', async () => {
@@ -293,11 +363,32 @@ describe('patch-id: the key recomputes from base..head', () => {
     expect((await validateWorkerEvent(reviewReady(), { ...ctx, patchIdCommand: absent })).failures[0]).toMatchObject({
       unavailable: true, measured: 'PMUX_EVENT_PATCH_ID_CMD names /opt/absent.sh, which does not exist',
     });
+    f.unreadable.set('/opt/absent.sh', 'EACCES');
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, patchIdCommand: absent })).failures[0]).toMatchObject({
+      unavailable: true, measured: 'PMUX_EVENT_PATCH_ID_CMD names /opt/absent.sh, which cannot be read (EACCES)',
+    });
     expect(f.runs).toEqual([]);
   });
 });
 
 describe('review-folder: the five files, reviewing this key', () => {
+  it('a file whose kind cannot be read is a check that could not run, never a missing file', async () => {
+    f.unreadable.set('/w/review/x-r1/status.txt', 'EACCES');
+    expect((await checksOf()).failures).toEqual([{
+      check: 'review-folder', measured: 'the check could not run: EACCES: /w/review/x-r1/status.txt', expected: 'a check that runs',
+    }]);
+    f.unreadable.set('/w/review/x-r1/status.txt', 'ERUNNERLOST');
+    expect((await checksOf()).failures).toEqual([expect.objectContaining({ check: 'review-folder', unavailable: true })]);
+  });
+
+  it('a patch-id.txt outside the known roots is unavailable while a root is unread', async () => {
+    f.files.set('/etc/key', KEY);
+    f.links.set('/w/review/x-r1/patch-id.txt', '/etc/key');
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, unreadRoots: [{ dir: '/y', code: 'EACCES' }] })).failures).toEqual([
+      expect.objectContaining({ check: 'review-folder', unavailable: true, measured: expect.stringContaining('/y (EACCES)') }),
+    ]);
+  });
+
   it('names every missing file', async () => {
     f.files.delete('/w/review/x-r1/status.txt');
     f.files.delete('/w/review/x-r1/record.md');
@@ -471,9 +562,94 @@ describe('the server reader against a real git repository', () => {
   });
 });
 
+describe('the evidence paths are resolved through the agent side (S5b2-2d part 7a)', () => {
+  const withSide = async (change: (side: IAgentSide) => IAgentSide, body: () => Promise<void>): Promise<void> => {
+    const side = agentSide();
+    setAgentSide(change(side));
+    try {
+      await body();
+    } finally {
+      setAgentSide(side);
+    }
+  };
+
+  it('realpath, kind and every command reject when no agent side answers: no null, no absent ref', async () => {
+    const here = os.tmpdir();
+    await withSide(() => REFUSING_AGENT_SIDE, async () => {
+      const down = { code: 'ENOAGENTSIDE' };
+      await expect(fsEvidenceReader.realpath(here)).rejects.toMatchObject(down);
+      await expect(fsEvidenceReader.kind(here)).rejects.toMatchObject(down);
+      await expect(fsEvidenceReader.run(['git', 'status'], here)).rejects.toMatchObject(down);
+      await expect(fsEvidenceReader.revParse(here, 'HEAD')).rejects.toMatchObject(down);
+      await expect(fsEvidenceReader.isAncestor(here, 'a', 'b')).rejects.toMatchObject(down);
+    });
+  });
+
+  it.each<[why: string, error: Record<string, unknown>, code: string]>([
+    ['no free process', { code: 'EAGAIN' }, 'EAGAIN'],
+    ['a timeout with its code', { code: 'ETIMEDOUT' }, 'ETIMEDOUT'],
+    ['a timeout that killed it', { code: null, killed: true, signal: 'SIGTERM' }, 'ETIMEDOUT'],
+    ['a signal', { code: null, killed: false, signal: 'SIGKILL' }, 'SIGKILL'],
+  ])('a git read with no exit code (%s) rejects: no absent ref, no "not an ancestor" (#196 r1 (2))', async (_why, error, code) => {
+    const here = os.tmpdir();
+    const exec = () => Promise.reject(Object.assign(new Error('no exit'), { stdout: '', stderr: '', ...error }));
+    await withSide((side) => ({ ...side, exec }), async () => {
+      await expect(fsEvidenceReader.revParse(here, 'HEAD')).rejects.toMatchObject({ name: 'CommandNotRunError', code });
+      await expect(fsEvidenceReader.isAncestor(here, 'a', 'b')).rejects.toMatchObject({ name: 'CommandNotRunError', code });
+      await expect(fsEvidenceReader.run(['git', 'status'], here)).resolves.toMatchObject({ code: null, failure: code });
+    });
+  });
+
+  it('a program or a folder that is absent (ENOENT) stays an answer: an absent ref', async () => {
+    await expect(fsEvidenceReader.revParse(path.join(os.tmpdir(), 'no-such-folder'), 'HEAD')).resolves.toBeNull();
+  });
+
+  it('a check whose git read gave no exit code is unavailable, and names the command', async () => {
+    const event = { type: 'blocked-on', payload: { repo: '/w', branch: 'b', head: 'h', base: 'h', attempt: 1 } } as unknown as TWorkerEvent;
+    const reader = { ...fsEvidenceReader, realpath: async (p: string) => p, kind: async () => 'dir' as const };
+    const exec = () => Promise.reject(Object.assign(new Error('EAGAIN'), { code: 'EAGAIN', stdout: '', stderr: '' }));
+    await withSide((side) => ({ ...side, exec }), async () => {
+      const { failures } = await validateWorkerEvent(event, { reader, roots: ['/w'], patchIdCommand: { unavailable: 'x' } });
+      expect(failures).toEqual([expect.objectContaining({
+        check: 'range', measured: expect.stringContaining('git -C /w rev-parse --verify gave no exit code (EAGAIN)'), unavailable: true,
+      })]);
+    });
+  });
+
+  it('a patch-id command with no exit code is unavailable; one whose program is gone stays a refusal', async () => {
+    const event = { type: 'landed', payload: { base: 'b', head: 'h', key: 'k' } } as unknown as TWorkerEvent;
+    const patchIdCommand = { argv: () => ['/opt/patch-id'] };
+    const check = (failure: string) => patchIdValidator.check(event, { repo: '/w' } as never, {
+      reader: { ...fsEvidenceReader, realpath: async (p: string) => p, run: async () => ({ code: null, stdout: '', stderr: 'x', failure }) },
+      roots: ['/w'], patchIdCommand,
+    });
+    await expect(check('ETIMEDOUT')).rejects.toMatchObject({ name: 'CommandNotRunError', code: 'ETIMEDOUT' });
+    await expect(check('ENOENT')).resolves.toEqual([expect.objectContaining({ check: 'patch-id', measured: '/opt/patch-id exited abnormally: x' })]);
+  });
+
+  it('asks the agent side with a normalized path, and only an absent path is null', async () => {
+    const asked: string[] = [];
+    let code = 'ENOENT';
+    const answer = async (p: string): Promise<never> => {
+      asked.push(p);
+      throw Object.assign(new Error(code), { code });
+    };
+    await withSide((side) => ({ ...side, files: { ...side.files, realpath: answer, stat: answer } }), async () => {
+      for (code of ['ENOENT', 'ENOTDIR']) {
+        await expect(fsEvidenceReader.realpath('/w//a/./b/')).resolves.toBeNull();
+        await expect(fsEvidenceReader.kind('/w/a/b')).resolves.toBeNull();
+      }
+      for (code of ['EACCES', 'ELOOP', 'ETIMEDOUT']) {
+        await expect(fsEvidenceReader.realpath('/w/a/b')).rejects.toMatchObject({ code });
+        await expect(fsEvidenceReader.kind('/w/a/b')).rejects.toMatchObject({ code });
+      }
+    });
+    expect(new Set(asked)).toEqual(new Set(['/w/a/b']));
+  });
+});
+
 describe('the evidence text is read through the agent side (S5b2-2c)', () => {
   it('rejects when the agent side cannot read, never an empty text', async () => {
-    const { agentSide, REFUSING_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'evidence-side-'));
     const file = path.join(scratch, 'receipt.md');
     fs.writeFileSync(file, 'verdict: PASS\n');

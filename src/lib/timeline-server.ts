@@ -1244,9 +1244,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   // Check if agent process is running in pane before PID file is created
-  const isAgentStarting = sessionInfo.status === 'not-running'
-    && !hintSessionId
-    && await provider.isAgentRunning(panePid);
+  const startState = sessionInfo.status === 'not-running' && !hintSessionId ? await provider.agentRunState(panePid) : null;
+  const isAgentStarting = startState === 'running';
 
   if (sessionInfo.status === 'running') {
     sendJson(ws, {
@@ -1284,9 +1283,9 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     } else {
       sendEmptyInit(ws, effectiveSessionId);
     }
-  } else if (sessionInfo.status === 'unknown') {
-    // S5b2-2d: the agent side could not read the session store, so the session is unknown: read-failed with Retry,
-    // never an empty init (later_timeline_empty_on_error).
+  } else if (sessionInfo.status === 'unknown' || startState === 'unknown') {
+    // S5b2-2d: the agent side could not read the session store or the pane's processes, so the session is unknown:
+    // read-failed with Retry, never an empty init (later_timeline_empty_on_error).
     sendJson(ws, readFailedMessage('unreadable'));
   } else if (!isAgentStarting) {
     sendEmptyInit(ws, '', sessionInfo.status === 'running');
@@ -1394,7 +1393,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   }
 
   // Race condition mitigation for isAgentStarting:
-  // If PID file is created between detectActiveSession and isAgentRunning,
+  // If PID file is created between detectActiveSession and agentRunState,
   // initial detection misses it and watchSessions won't fire for an existing file.
   // Re-check after watcher setup to cover this gap.
   if (isAgentStarting) {

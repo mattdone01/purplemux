@@ -1,6 +1,6 @@
 import { alertOpenedAttention } from '@/lib/attention-alerts';
 import { MissionControlError } from '@/lib/mission-control-errors';
-import { resolveMissionTargetIdentity } from '@/lib/mission-control-runtime';
+import { observeMissionTarget, type TMissionTargetObservation } from '@/lib/mission-control-runtime';
 import {
   getMissionControlStore, type IMissionEventAuthority, type IMissionItemOpener, type IMissionNeedsDecisionLineInput, type TMissionRoleGrantInput,
   type TMissionSoProposalInput,
@@ -90,7 +90,7 @@ export const applyMissionEventBatch = async (
   // the configured orchestrator on the run's binding, so the opener's own live identity and the orchestrator are read.
   const unreviewedAction = (event: (typeof events)[number]): boolean => event.type === 'attention.opened'
     && event.payload.humanReview === undefined && (event.payload as { kind?: unknown }).kind === 'action' && opener !== null;
-  const identities = new Map<string, Awaited<ReturnType<typeof resolveMissionTargetIdentity>>>();
+  const targets = new Map<string, TMissionTargetObservation>();
   await Promise.all(events.map(async (event) => {
     if (!unreplayed.has(event.eventId)) return;
     const tabId = event.type === 'run.started' || event.type === 'run.resumed'
@@ -98,7 +98,7 @@ export const applyMissionEventBatch = async (
       : (event.type === 'attention.opened' || event.type === 'attention.updated')
         ? event.payload.humanReview?.reviewerTabId ?? (unreviewedAction(event) ? opener?.tabId : undefined)
         : undefined;
-    if (tabId) identities.set(event.eventId, await resolveMissionTargetIdentity(event.workspaceId, tabId));
+    if (tabId) targets.set(event.eventId, await observeMissionTarget(event.workspaceId, tabId));
   }));
   const needsReviewAuthority = events.some((event) => unreplayed.has(event.eventId)
     && (event.type === 'attention.opened' || event.type === 'attention.updated')
@@ -106,13 +106,22 @@ export const applyMissionEventBatch = async (
   const configuredOrchestratorTabId = needsReviewAuthority
     ? (await getWorkspaceById(workspaceId))?.orchestration?.orchestratorTabId ?? null
     : null;
+  // An agent that could not be read is not "not live" (#200 r1 (1)): the batch is refused whole, and can be sent again.
+  // An unreviewed action needs its opener's identity only when the store could stamp it: the orchestrator's own launch.
+  for (const event of events) {
+    const target = targets.get(event.eventId);
+    if (target?.state !== 'unknown') continue;
+    if (unreviewedAction(event) && !(opener?.identity === 'launch' && opener.tabId === configuredOrchestratorTabId)) continue;
+    throw new MissionControlError(503, 'target-unknown', `the target agent's state is unknown: ${target.reason}. Nothing was written; send the same events again`);
+  }
   const gates = await ownerGateContexts(events.filter((event) => unreplayed.has(event.eventId)), options.ownerGate);
   const receiptMode = options.caller !== undefined ? await receiptModeOf(events.filter((event) => unreplayed.has(event.eventId))) : 'off';
   const authorities = new Map<string, IMissionEventAuthority>();
   for (const event of events) {
     if (!unreplayed.has(event.eventId)) continue;
+    const target = targets.get(event.eventId);
     authorities.set(event.eventId, {
-      resolvedIdentity: identities.get(event.eventId) ?? null,
+      resolvedIdentity: target?.state === 'live' ? target.identity : null,
       configuredOrchestratorTabId,
       opener: event.type === 'attention.opened' ? opener : null,
       ownerGate: gates.get(event.eventId) ?? null,

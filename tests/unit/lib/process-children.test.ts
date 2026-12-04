@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// The Codex hook's process proof walks the pane's process tree with getChildPids, one call per
+// The Codex hook's process proof walks the pane's process tree with readChildPids, one call per
 // node, under the tab's lock. It spawned `pgrep -P` per node: measured 2026-09-29 on this host
 // (load ~140), a walk of the tmux tree (437 nodes) took 80.6 s with pgrep and 68 ms reading
 // /proc/<pid>/task/*/children, and live Codex hook POSTs were held 26-50 s server-side.
@@ -30,14 +30,14 @@ const waitFor = async (until: () => boolean, ms = 15_000) => {
   while (!until() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
 };
 
-describe.skipIf(!isLinux)('getChildPids on Linux', () => {
+describe.skipIf(!isLinux)('readChildPids on Linux', () => {
   it('returns the same children as pgrep -P, ascending', async () => {
     const parent = spawn('bash', ['-c', 'sleep 30 & sleep 30 & sleep 30 & wait'], { stdio: 'ignore' });
     children.push(parent);
     await waitFor(() => pgrepChildren(parent.pid!).length === 3);
-    const { getChildPids } = await import('@/lib/process-utils');
+    const { readChildPids } = await import('@/lib/process-utils');
 
-    const kids = await getChildPids(parent.pid!);
+    const kids = await readChildPids(parent.pid!);
 
     expect(kids).toHaveLength(3);
     expect(kids).toEqual(pgrepChildren(parent.pid!));
@@ -55,9 +55,9 @@ describe.skipIf(!isLinux)('getChildPids on Linux', () => {
     await waitFor(() => pgrepChildren(parent.pid!).length === 1);
     const expected = pgrepChildren(parent.pid!);
     expect(expected).toHaveLength(1);
-    const { getChildPids } = await import('@/lib/process-utils');
+    const { readChildPids } = await import('@/lib/process-utils');
 
-    expect(await getChildPids(parent.pid!)).toEqual(expected);
+    expect(await readChildPids(parent.pid!)).toEqual(expected);
   }, 30_000);
 
   it('spawns no process: the tree walk is file reads only', async () => {
@@ -72,17 +72,17 @@ describe.skipIf(!isLinux)('getChildPids on Linux', () => {
     });
     vi.doMock('child_process', async (original) => ({ ...(await original<typeof import('child_process')>()), execFile }));
     vi.resetModules();
-    const { getChildPids } = await import('@/lib/process-utils');
+    const { readChildPids } = await import('@/lib/process-utils');
 
-    expect(await getChildPids(parent.pid!)).toHaveLength(1);
+    expect(await readChildPids(parent.pid!)).toHaveLength(1);
     expect(execFile).not.toHaveBeenCalled();
   }, 30_000);
 
   it('a process that is gone has no children', async () => {
-    const { getChildPids } = await import('@/lib/process-utils');
+    const { readChildPids } = await import('@/lib/process-utils');
     const gone = spawnSync('bash', ['-c', 'echo $$'], { encoding: 'utf-8' });
 
-    expect(await getChildPids(Number(gone.stdout.trim()))).toEqual([]);
+    expect(await readChildPids(Number(gone.stdout.trim()))).toEqual([]);
   });
 });
 
@@ -134,27 +134,27 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
     setAgentSide((await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE);
   };
 
-  it('readProcChildren answers null and getChildPids uses pgrep', async () => {
+  it('readProcChildren answers null and readChildPids uses pgrep', async () => {
     const execFile = mockNoChildrenFiles('41\n42\n');
     await useFreshLocalSide();
-    const { getChildPids, readProcChildren } = await import('@/lib/process-utils');
+    const { readChildPids, readProcChildren } = await import('@/lib/process-utils');
 
     expect(await readProcChildren(process.pid)).toBeNull();
-    expect(await getChildPids(process.pid)).toEqual([41, 42]);
+    expect(await readChildPids(process.pid)).toEqual([41, 42]);
     // The wrapper (child-process.ts) adds the options with a scrubbed env before the callback.
     expect(execFile).toHaveBeenCalledWith('pgrep', ['-P', String(process.pid)], expect.objectContaining({ env: expect.any(Object) }), expect.any(Function));
   });
 
-  it('S5b2-2b: a children read the agent side cannot make is null (never "none"), and getChildPids uses pgrep', async () => {
+  it('S5b2-2b: a children read the agent side cannot make is null (never "none"), and readChildPids uses pgrep', async () => {
     const execFile = mockNoChildrenFiles('41\n42\n');
     const { setAgentSide } = await import('@/lib/agent-side');
     const local = (await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE;
     const refused = () => Promise.reject(Object.assign(new Error('no runner'), { code: 'ERUNNERUNSUPPORTED' }));
     setAgentSide({ ...local, proc: refused });
-    const { getChildPids, getProcessArgv, getProcessCwd, readProcChildren } = await import('@/lib/process-utils');
+    const { readChildPids, getProcessArgv, getProcessCwd, readProcChildren } = await import('@/lib/process-utils');
 
     expect(await readProcChildren(process.pid)).toBeNull();
-    expect(await getChildPids(process.pid)).toEqual([41, 42]);
+    expect(await readChildPids(process.pid)).toEqual([41, 42]);
     expect(execFile).toHaveBeenCalled();
     expect(await getProcessCwd(process.pid)).toBeNull();
     expect(await getProcessArgv(process.pid)).toBeNull();

@@ -213,13 +213,16 @@ describe('the grok session watch', () => {
     const { grokHookEvents } = await import('@/lib/providers/grok/hook-events');
     grokHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId, jsonlPath, pid: null, startedAt: null, cwd: null });
   };
-  /** Every listing of the agent side waits for the release. */
-  const holdLists = async () => {
+  /** Every listing of the agent side waits for the release, or only the next one. */
+  const holdLists = async (only?: 'next') => {
     const files: IAgentFiles = (await import('@/lib/agent-side')).agentSide().files;
     const real = files.list.bind(files);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    const list = vi.spyOn(files, 'list').mockImplementation(async (...args) => { await held; return real(...args); });
+    const list = vi.spyOn(files, 'list');
+    const hold: typeof real = async (...args) => { await held; return real(...args); };
+    if (only) list.mockImplementationOnce(hold);
+    else list.mockImplementation(hold);
     return { list, release };
   };
 
@@ -276,6 +279,23 @@ describe('the grok session watch', () => {
       watcher.stop();
     },
   );
+
+  it('a plain grok that a poll finds without a session never drops the hook that waits for its transcript (#197 r3 (1))', async () => {
+    const { processState } = await import('@/lib/process-utils');
+    const { watcher, infos } = await watch();
+    const { list, release } = await holdLists('next');
+    // A new grok took the pane: its hook names the session, and its transcript's lookup is slow.
+    await emitHook(NEXT, null);
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    proc.children.set(PANE, [GROK + 1]);
+    proc.args.set(GROK + 1, 'grok');
+    vi.mocked(processState).mockResolvedValueOnce('gone');
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(infos.at(-1)).toMatchObject({ status: 'running', sessionId: null, pid: GROK + 1 }));
+    release();
+    await vi.waitFor(() => expect(infos.at(-1)?.sessionId).toBe(NEXT));
+    watcher.stop();
+  });
 
   it('a late hook lookup is dropped once a poll has reported the end (#197 r2 (4))', async () => {
     const { watcher, infos } = await watch();

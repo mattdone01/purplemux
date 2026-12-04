@@ -29,6 +29,7 @@ interface IWorld {
   turnEndAt: number | null;
   recordFails?: boolean;
   compacting?: boolean;
+  unreadShell?: boolean;
   provider?: string;
 }
 
@@ -58,6 +59,7 @@ const setup = (overrides: Partial<IWorld> = {}, extra: Partial<IInboxDispatcherD
       cliState: world.cliState,
       permissionRequest: world.permission ? { id: 'p' } : null,
       turnEnd: world.turnEndAt === null ? null : { kind: 'turn-marker', at: world.turnEndAt },
+      ...(world.unreadShell ? { shellOverUnreadAgent: true } : {}),
       ...(world.compacting ? { compactingSince: world.clock - 1_000 } : {}),
       agentProviderId: world.provider ?? 'claude',
     } as unknown as IClientTabStatusEntry),
@@ -139,6 +141,19 @@ describe('inbox dispatcher (ADR-0012)', () => {
     await dispatcher.tick();
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(item().state).toBe('delivered');
+  });
+
+  it('waits over a shell whose agent could not be read, with its backoff, then delivers within one tick (#200 r1 (3))', async () => {
+    const { world, dispatcher, deliver, enqueue, item } = setup({ unreadShell: true });
+    enqueue();
+    await dispatcher.tick();
+    expect(item()).toMatchObject({ state: 'queued', attempts: 1, lastRefusal: 'composer-not-ready:agent-unread' });
+    world.clock += 2_000;
+    await dispatcher.tick();
+    expect(item().attempts).toBe(1);
+    world.unreadShell = false;
+    await dispatcher.tick();
+    expect(deliver).toHaveBeenCalledTimes(1);
   });
 
   it('delivers to a WAITING agent (ruling A′-inbox) within one tick of its stop being classified', async () => {

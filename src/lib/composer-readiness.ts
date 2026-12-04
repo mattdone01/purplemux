@@ -244,6 +244,9 @@ export const composerHoldsSentText = (panelType: TPanelType | undefined, capture
     && parsePermissionOptions(boxRows).options.length === 0 && parseChoiceOptions(boxRows).options.length === 0;
 };
 
+/** The refusal of a pane whose foreground is a shell while its agent's processes cannot be read (#200 r1 (3)). */
+export const AGENT_UNREAD = 'agent-unread';
+
 export type TComposerReadiness = { ok: true } | { ok: false; reason: string };
 
 export type TComposerScreenRefusal = 'composer-unreadable' | 'interactive-prompt-active' | 'composer-not-empty';
@@ -264,7 +267,7 @@ export const readComposerScreen = (panelType: TPanelType | undefined, captured: 
 
 export interface IComposerReadinessInput {
   panelType: TPanelType | undefined;
-  status: Pick<IClientTabStatusEntry, 'cliState' | 'permissionRequest'> | undefined;
+  status: Pick<IClientTabStatusEntry, 'cliState' | 'permissionRequest' | 'shellOverUnreadAgent'> | undefined;
   /** The pane, captured only after the status checks pass; with escapes, so a dim suggestion reads as empty. */
   capture: () => Promise<string | null>;
   /**
@@ -284,6 +287,7 @@ export const checkComposerReady = async (input: IComposerReadinessInput): Promis
   const { status } = input;
   if (!status) return { ok: false, reason: 'status-unavailable' };
   if (status.permissionRequest) return { ok: false, reason: 'native-prompt-active' };
+  if (status.shellOverUnreadAgent) return { ok: false, reason: `composer-not-ready:${AGENT_UNREAD}` };
   const stateReady = status.cliState === 'idle' || status.cliState === 'ready-for-review'
     || (status.cliState === 'busy' && input.waitingAtPrompt === true);
   if (!stateReady) return { ok: false, reason: `composer-not-ready:${status.cliState}` };

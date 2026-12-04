@@ -71,7 +71,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
     ['tmux-v', { pid: 4343, command: 'bash', path: '/work/shared' }],
     ['tmux-root', { pid: 4444, command: 'claude', path: '/work/root' }],
   ])),
-  getChildPids: vi.fn(async () => []),
+  readChildPids: vi.fn(async () => []),
   getPaneTitle: vi.fn(async () => ''),
   getSessionPanePid: vi.fn(async () => null),
   getSessionCwd: vi.fn(async () => null),
@@ -79,7 +79,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
 }));
 vi.mock('@/lib/providers/claude/session-detection', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/providers/claude/session-detection')>()),
-  isClaudeRunning: vi.fn(async () => false),
+  claudeRunState: vi.fn(async () => 'not-running'),
   detectActiveSession: vi.fn(async () => ({ status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null })),
   watchSessionsDir: vi.fn(() => ({ stop: () => {} })),
 }));

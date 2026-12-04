@@ -429,6 +429,7 @@ describe('the code → exit table', () => {
     ['target-changed', 4],
     ['readiness-timeout', 5],
     ['startup-prompt', 5],
+    ['target-unknown', 5],
     ['lease-not-found', 7],
     ['note-not-found', 7],
     ['watch-not-found', 7],

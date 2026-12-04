@@ -182,7 +182,14 @@ to an exit code through one table:
      3  refused by state (events, ADR-0043)      event-refused (each failed check),         after the evidence, scope
                                                  event-out-of-scope,                        or attempt changes
                                                  event-stale, event-check-unavailable
+     2  usage error (done, ADR-0044)             turn-end-invalid                           fix the command
+     3  refused by state (done, ADR-0044)        turn-end-refused (each failed check),      after the evidence changes
+                                                 turn-end-no-turn
+     3  not checked (done, ADR-0044)             turn-end-check-unavailable: no row written yes, bounded, or end the
+                                                                                            turn with the end line
      5  not ready (typed events, ADR-0043)       event-no-recipient                         yes, bounded
+     5  not ready (Mission Control events)       target-unknown (the named agent could      yes, bounded: the
+                                                 not be read; nothing written)              same events
      3  refused by state (note point, G7)        note-point-too-soon (one pointer per note  after 10 min
                                                  and per target tab in 10 min)
      3  refused (token scoping)                  no-token, service-token-exists             inside a tab, or with
@@ -719,7 +726,8 @@ POST /api/cli/tabs/<tabId>/send?workspaceId=WS
               "notSubmitted"?: "typed-not-submitted" | "submit-unconfirmed" }
   Before it types into idle, ready-for-review or busy-waiting-at-prompt, an agent tab must also show an empty
   composer on screen; a timeout then carries "screen": "composer-not-empty" | "composer-unreadable" |
-  "interactive-prompt-active". After the typing, an agent tab must prove the submission: a turn-starting
+  "interactive-prompt-active" | "agent-unread" (a shell is in the foreground and the server could not read
+  whether the agent still runs: nothing is typed). After the typing, an agent tab must prove the submission: a turn-starting
   prompt-submit hook (or busy from a state that was not busy) within 5 s (10 s for a remote tab,
   scaled by the host's remote.timeout-ms / 5000 when it is set, at most 60 s). The hook is read again
   after every capture, so one that lands during a slow remote capture still counts. A remote tab's
@@ -1306,7 +1314,8 @@ POST /api/cli/worker-events
   "failures": [{ "check", "measured", "expected" }] (exit 3); 403 event-out-of-scope or forbidden
   (exit 3); 409 event-stale (exit 3): an old attempt, a scope changed during the checks, or an
   event already sent whose note has not expired ("noteId", "noteState"); 409
-  event-check-unavailable (exit 3); 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
+  event-check-unavailable (exit 3), also when the agent side or an evidence root cannot be read, a file
+  read times out, or a command gives no exit code; 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
   live holder or coordinator, nothing stored.
 
 ## Harness watches (ADR-0015)
@@ -2879,6 +2888,9 @@ POST /api/cli/mission-control/events?workspaceId=WS
   owner gate (rule 5): it must come from the owner's chat (mission.opener.owner-chat) and carry an owner item
   (an act with its proof, or a question with a party record that needs the owner), else it is refused
   owner-gate-refused. The note says so. mission ask and mission events print each note on stderr.
+
+  503 target-unknown (exit 5): the named agent's processes or host could not be read, so it is not known to be live.
+  Nothing was written; send the same events again. An agent known not to be live is still 409 conflict.
 
   Start a run:
   {"events":[{"eventId":"evt-start-1","schemaVersion":1,"workspaceId":"WS","runId":"run-1",
