@@ -778,6 +778,17 @@ describe.skipIf(process.platform !== 'linux')('a link read over the runner (S5b2
     expect(read.data.toString()).toBe('{"in":1}');
   });
 
+  it('the mirror: a runner whose home option is a link reads with the real path of that home as linkHome (#180 r2 L)', async () => {
+    await fsp.symlink(home, path.join(away, 'home-link'));
+    const files = await runnerFiles(path.join(away, 'home-link'));
+    await fsp.writeFile(path.join(home, 'dotfiles', 's.json'), '{"in":1}');
+    await fsp.symlink(path.join(home, 'dotfiles', 's.json'), at('in.json'));
+    const read = await files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', home) });
+    expect(read.data.toString()).toBe('{"in":1}');
+    // a folder beside the home is still no home of this runner
+    expect(await outcome(files.tail(at('in.json'), { offset: 0, maxBytes: 64, rule: settingsRule('in.json', away) }))).toEqual({ code: 'EINVAL' });
+  });
+
   it('a runner of protocol 2 (the tail with no linkHome) is refused at its hello, before any request', async () => {
     serverSeq += 1;
     const socketPath = `\0pmux-s5b2-v2-${process.pid}-${serverSeq}`;
