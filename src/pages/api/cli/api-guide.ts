@@ -1300,6 +1300,17 @@ GET /api/cli/watches[?workspaceId=WS]
   "live"|"closed"|"unknown", "ageSeconds", "expiresInSeconds", "failures", "lastError" }] }.
 DELETE /api/cli/watches/<id>
   The owner tab or admin (else 403). 404 watch-not-found (exit 7). Response: { "removed" }.
+GET /api/cli/watches/host
+  Every watch on the host, read only (W1): the admin token, or the Scrum Master (the launch-verified
+  manager tab of the current portfolio selection); any other caller 403 forbidden (exit 3). The Scrum
+  Master reads every workspace's watches, because the cap is host-wide (as the lease register); other
+  SM reads stay within its selection.
+  Response: { "github": { "host", "cap", "tabShare" }, "states": { "live", "holder-gone",
+  "holder-unknown", "past-until" }, "watches": [{ "id", "kind", "target", "until", "workspaceId",
+  "tabId", "github", "createdAt", "lastCheckedAt", "expiresAt", "ageSeconds", "expiresInSeconds",
+  "state", "failures", "lastErrorCode" }] }. No label and no error text. holder-gone: the owner tab is
+  closed, and the next full pass (15 s) ends the watch and frees its slot; holder-unknown: its workspace
+  layout cannot be read, so it is kept; past-until: expired, its notice not yet queued.
 
 Auth waits (ADR-0041): kind "auth", target an AWS profile (stored as "aws-sso:<profile>"), until
 "signed-in", optional "ledgerItem" (a ledger item key). The server reads only that profile's AWS

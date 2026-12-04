@@ -7,6 +7,8 @@ import type { IWatchFields } from '@/lib/inbox-templates';
 import { createLogger } from '@/lib/logger';
 import {
   WATCH_FAILURES_BEFORE_NOTICE,
+  WATCH_GITHUB_CAP,
+  WATCH_GITHUB_TAB_SHARE,
   WatchError,
   authProfile,
   checkCaps,
@@ -27,7 +29,7 @@ import {
   type TWatchShareMode,
 } from '@/lib/watch-store';
 import type { IInboxItem } from '@/types/inbox';
-import type { IWatch, IWatchesState, IWatchView, TWatchFailure } from '@/types/watch';
+import type { IHostWatchList, IHostWatchView, IWatch, IWatchesState, IWatchView, THostWatchState, TWatchFailure } from '@/types/watch';
 
 // Evaluates harness watches (ADR-0015) and reports each outcome to the owner tab
 // through the inbox. GitHub reads use the server's own `gh` (reads need no
@@ -68,6 +70,11 @@ export interface IWatchDeps {
   mutate: typeof mutateWatches;
   /** The share gate's mode (fleet config `watch.share-mode`); absent reads as `block` in a test, `warn` at runtime. */
   shareMode?: () => Promise<TWatchShareMode>;
+  /**
+   * True when the caller is the Scrum Master: the launch-verified manager tab of the current portfolio selection
+   * (`scrum-master-access.ts`, ADR-0045). Absent: nobody is, and only the admin reads the host list.
+   */
+  scrumMaster?: (caller: ICaller) => Promise<boolean>;
 }
 
 type TFired = Omit<IWatchFields, 'watchId' | 'target'>;
@@ -185,6 +192,20 @@ export const prEnded = (p: IPullState): TFired | null => {
 
 /** An auth watch's baseline: the valid token it was created under, or null when it was raised on none. */
 export const authBaseline = (token: TSsoTokenState): string | null => (token.state === 'valid' ? `sso:${token.expiresAt}` : null);
+
+/**
+ * One line per watch that ends, however it ends, with how long it lived (W1): the evidence a change of the default
+ * expiry needs. `ended` is the notice (merged, expired, ...), 'dropped', 'cleared' or 'holder-gone'.
+ */
+const logEnded = (w: IWatch, how: string, now: number): void => {
+  log.info({ watchId: w.id, kind: w.kind, until: w.until, ended: how, lifetimeS: Math.max(0, Math.round((now - w.createdAt) / 1000)),
+    ttlS: Math.round((w.expiresAt - w.createdAt) / 1000) }, 'watch ended');
+};
+
+const endedAll = (before: IWatch[], keep: IWatch[], how: string, now: number): void => {
+  const kept = new Set(keep);
+  for (const w of before) if (!kept.has(w)) logEnded(w, how, now);
+};
 
 export class WatchManager {
   constructor(private readonly deps: IWatchDeps) {}
@@ -491,11 +512,14 @@ export class WatchManager {
   }
 
   private async apply(list: IWatch[], w: IWatch, outcome: TOutcome | 'expired' | 'dropped', now: number): Promise<IWatch[]> {
-    const without = () => list.filter((x) => x.id !== w.id);
+    const ended = (how: string) => {
+      logEnded(w, how, now);
+      return list.filter((x) => x.id !== w.id);
+    };
     const replace = (x: IWatch) => list.map((y) => (y.id === w.id ? x : y));
     if (outcome === 'dropped') {
       log.error(`watch ${w.id} dropped: its ${String(w.pendingNotice?.notice)} notice could not be queued for a day past expiry`);
-      return without();
+      return ended('dropped');
     }
     if (outcome === 'expired' || outcome.type === 'fire') {
       const fields: TFired = outcome === 'expired' ? { notice: 'expired', until: w.until } : outcome.fields;
@@ -521,7 +545,7 @@ export class WatchManager {
         log.warn(`watch ${w.id} notice not queued: ${err instanceof Error ? err.message : err}`);
         return replace({ ...w, pendingNotice: fields as Record<string, unknown>, lastCheckedAt: now });
       }
-      return without();
+      return ended(String(fields.notice));
     }
     if (outcome.type === 'wait') {
       const baseline = w.baselinePending && outcome.baseline ? { baseline: outcome.baseline, baselinePending: false } : {};
@@ -552,6 +576,7 @@ export class WatchManager {
   async removeTab(workspaceId: string, tabId: string): Promise<number> {
     return this.deps.mutate(async (state) => {
       const keep = state.watches.filter((w) => !(w.workspaceId === workspaceId && w.tabId === tabId));
+      endedAll(state.watches, keep, 'holder-gone', this.deps.now());
       return { state: keep.length === state.watches.length ? state : { watches: keep }, value: state.watches.length - keep.length };
     });
   }
@@ -565,6 +590,7 @@ export class WatchManager {
     const open = new Set(live.tabs.map((t) => `${t.workspaceId}/${t.tabId}`));
     return this.deps.mutate(async (state) => {
       const keep = state.watches.filter((w) => open.has(`${w.workspaceId}/${w.tabId}`) || live.uncertainWorkspaceIds.has(w.workspaceId));
+      endedAll(state.watches, keep, 'holder-gone', this.deps.now());
       return { state: keep.length === state.watches.length ? state : { watches: keep }, value: state.watches.length - keep.length };
     });
   }
@@ -659,6 +685,48 @@ export class WatchManager {
       }));
   }
 
+  /**
+   * Every watch on the host, for finding the ones that hold a slot for nothing (W1). Read only. The admin and the
+   * Scrum Master read it; a workspace or tab token reads its own workspace with `list`. No label and no error text:
+   * server words only.
+   */
+  async hostList(caller: ICaller): Promise<IHostWatchList> {
+    if (!caller.admin && !(this.deps.scrumMaster && await this.deps.scrumMaster(caller))) {
+      throw new WatchError('forbidden', 'the host watch list is read by the Scrum Master and the admin; a tab reads its own workspace with purplemux watch list');
+    }
+    const [{ watches }, live] = await Promise.all([this.deps.read(), this.deps.liveTabs()]);
+    const open = new Set(live.tabs.map((t) => `${t.workspaceId}/${t.tabId}`));
+    const now = this.deps.now();
+    const stateOf = (w: IWatch): THostWatchState => {
+      if (open.has(`${w.workspaceId}/${w.tabId}`)) return now >= w.expiresAt ? 'past-until' : 'live';
+      return live.uncertainWorkspaceIds.has(w.workspaceId) ? 'holder-unknown' : 'holder-gone';
+    };
+    const views: IHostWatchView[] = watches.map((w) => ({
+      id: w.id,
+      kind: w.kind,
+      target: w.target,
+      until: w.until,
+      workspaceId: w.workspaceId,
+      tabId: w.tabId,
+      github: isGithub(w),
+      createdAt: w.createdAt,
+      lastCheckedAt: w.lastCheckedAt,
+      expiresAt: w.expiresAt,
+      ageSeconds: Math.max(0, Math.floor((now - w.createdAt) / 1000)),
+      expiresInSeconds: Math.max(0, Math.floor((w.expiresAt - now) / 1000)),
+      state: stateOf(w),
+      failures: w.failures,
+      lastErrorCode: w.lastError?.code ?? null,
+    }));
+    const states: Record<THostWatchState, number> = { live: 0, 'holder-gone': 0, 'holder-unknown': 0, 'past-until': 0 };
+    for (const v of views) states[v.state]++;
+    return {
+      github: { host: views.filter((v) => v.github).length, cap: WATCH_GITHUB_CAP, tabShare: WATCH_GITHUB_TAB_SHARE },
+      states,
+      watches: views,
+    };
+  }
+
   /** The owner tab, or admin. */
   async clear(caller: ICaller, id: unknown): Promise<IWatch> {
     if (!isWatchId(id)) throw new WatchError('watch-not-found', `no watch ${String(id)}`);
@@ -668,6 +736,7 @@ export class WatchManager {
       if (!caller.admin && !(caller.workspaceId === w.workspaceId && caller.tabId === w.tabId)) {
         throw new WatchError('forbidden', `watch ${id} belongs to ${w.workspaceId}/${w.tabId}; only that tab or admin clears it`);
       }
+      logEnded(w, 'cleared', this.deps.now());
       return { state: { watches: state.watches.filter((x) => x !== w) }, value: w };
     });
   }
@@ -702,6 +771,10 @@ export const defaultWatchDeps = async (): Promise<IWatchDeps> => {
       return tab ? { known: true, host: tab.host ?? null } : { known: false };
     },
     hostName: () => os.hostname(),
+    scrumMaster: async (caller) => {
+      const { scrumMasterSnapshot } = await import('@/lib/scrum-master-access');
+      return (await scrumMasterSnapshot(caller.scope)) !== null;
+    },
     onFired: async (watch, fields) => {
       if (watch.kind === 'auth') {
         // The notice is out: a ledger that cannot be written must not send it twice.

@@ -10,10 +10,11 @@ import {
 import type { IInboxItem } from '@/types/inbox';
 import type { IWatchesState } from '@/types/watch';
 
-const logs = vi.hoisted(() => ({ warn: [] as string[] }));
+const logs = vi.hoisted(() => ({ warn: [] as string[], info: [] as Array<{ fields: unknown; msg: unknown }> }));
 vi.mock('@/lib/logger', () => {
   const logger = {
-    trace: () => {}, debug: () => {}, info: () => {}, error: () => {}, fatal: () => {},
+    trace: () => {}, debug: () => {}, error: () => {}, fatal: () => {},
+    info: (fields: unknown, msg?: unknown) => { logs.info.push({ fields, msg }); },
     warn: (...args: unknown[]) => { logs.warn.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')); },
     child: () => logger,
   };
@@ -946,5 +947,118 @@ describe('each tab a share of the host GitHub cap (G3)', () => {
     expect(parseWatchShareMode('BLOCK')).toBe('warn');
     expect(parseWatchShareMode(null)).toBe('warn');
     expect(parseWatchShareMode(undefined)).toBe('warn');
+  });
+});
+
+describe('the host watch list (W1): every watch on the host, read only, for the Scrum Master and the admin', () => {
+  let f: Fakes;
+  const SM = caller('ws-sm', 'tab-sm');
+  const managerFor = (isSm: (c: ICaller) => boolean) => new WatchManager({ ...f.deps(), scrumMaster: async (c) => isSm(c) });
+  const smOnly = (c: ICaller) => c.workspaceId === 'ws-sm' && c.tabId === 'tab-sm';
+  beforeEach(() => {
+    f = new Fakes();
+    f.answer('number=', f.pull(false, 'open', SHA_A));
+    f.live.add('ws-sm/tab-sm');
+  });
+
+  it('refuses a plain workspace or tab caller, and every caller when no Scrum Master check is wired', async () => {
+    const m = managerFor(smOnly);
+    await m.create(B, { kind: 'lease', target: 'merge:x/y', until: 'free' });
+    expect(await code(m.hostList(B))).toBe('forbidden');
+    expect(await code(m.hostList(caller('ws-b', null)))).toBe('forbidden');
+    const err = await m.hostList(B).catch((e: unknown) => e as WatchError);
+    expect((err as WatchError).message).toContain('read by the Scrum Master and the admin');
+    // The tab's own workspace list still works for it.
+    expect((await m.list(B, null)).length).toBe(1);
+    const unwired = new WatchManager(f.deps());
+    expect(await code(unwired.hostList(SM))).toBe('forbidden');
+    expect((await unwired.hostList(ADMIN)).watches).toHaveLength(1);
+  });
+
+  it('lists every workspace for the Scrum Master and the admin, with each state, the cap count, and no free text', async () => {
+    const m = managerFor(smOnly);
+    const live = await m.create(caller('ws-a', 'tab-a'), { kind: 'pr', target: 'o/r#1', until: 'merged', label: 'secret words of tab a' });
+    f.live.add('ws-c/tab-c');
+    f.live.add('ws-d/tab-d');
+    const gone = await m.create(caller('ws-c', 'tab-c'), { kind: 'pr', target: 'o/r#2', until: 'merged' });
+    const unknown = await m.create(caller('ws-d', 'tab-d'), { kind: 'lease', target: 'merge:a/b', until: 'free' });
+    const past = await m.create(B, { kind: 'lease', target: 'merge:c/d', until: 'free', ttlSeconds: 60 });
+    f.live.delete('ws-c/tab-c');
+    f.live.delete('ws-d/tab-d');
+    f.uncertain.add('ws-d');
+    f.state = { watches: f.state.watches.map((w) => (w.id === live.id
+      ? { ...w, failures: 2, lastError: { code: 'timeout', message: 'free text of the error', at: f.now } } : w)) };
+    f.now += 2 * MIN;
+
+    for (const reader of [SM, ADMIN]) {
+      const list = await m.hostList(reader);
+      expect(list.github).toEqual({ host: 2, cap: WATCH_GITHUB_CAP, tabShare: WATCH_GITHUB_TAB_SHARE });
+      expect(list.states).toEqual({ live: 1, 'holder-gone': 1, 'holder-unknown': 1, 'past-until': 1 });
+      const byId = new Map(list.watches.map((w) => [w.id, w]));
+      expect(byId.get(live.id)).toEqual({
+        id: live.id, kind: 'pr', target: 'o/r#1', until: 'merged', workspaceId: 'ws-a', tabId: 'tab-a', github: true,
+        createdAt: T0, lastCheckedAt: T0, expiresAt: T0 + WATCH_DEFAULT_TTL_S * 1000, ageSeconds: 120,
+        expiresInSeconds: WATCH_DEFAULT_TTL_S - 120, state: 'live', failures: 2, lastErrorCode: 'timeout',
+      });
+      expect(byId.get(gone.id)!.state).toBe('holder-gone');
+      expect(byId.get(unknown.id)!.state).toBe('holder-unknown');
+      expect(byId.get(past.id)).toMatchObject({ state: 'past-until', expiresInSeconds: 0, github: false });
+      const text = JSON.stringify(list);
+      expect(text).not.toContain('secret words');
+      expect(text).not.toContain('free text of the error');
+      expect(text).not.toContain('baseline');
+    }
+  });
+
+  it('a watch whose holder tab is gone is ended by the next full pass, and its slot of a full GitHub cap is free again', async () => {
+    const m = managerFor(smOnly);
+    for (let i = 0; i < WATCH_GITHUB_CAP; i++) {
+      f.live.add(`ws-o/tab-o${i}`);
+      await m.create(caller('ws-o', `tab-o${i}`), { kind: 'pr', target: `o/r#${100 + i}`, until: 'merged' });
+    }
+    expect(await code(m.create(B, { kind: 'pr', target: 'o/r#999', until: 'merged' }))).toBe('watch-cap');
+    f.live.delete('ws-o/tab-o7');
+    expect((await m.hostList(SM)).states['holder-gone']).toBe(1);
+    await m.tick();
+    const after = await m.hostList(SM);
+    expect(after.states['holder-gone']).toBe(0);
+    expect(after.github.host).toBe(WATCH_GITHUB_CAP - 1);
+    expect(f.sent).toEqual([]);
+    expect((await m.create(B, { kind: 'pr', target: 'o/r#999', until: 'merged' })).target).toBe('o/r#999');
+  });
+
+  it('logs one line per watch that ends, with its lifetime and its expiry: the evidence for a default expiry', async () => {
+    const m = managerFor(smOnly);
+    logs.info.length = 0;
+    const merged = await m.create(B, { kind: 'pr', target: 'o/r#5', until: 'merged' });
+    const short = await m.create(B, { kind: 'lease', target: 'merge:e/f', until: 'free', ttlSeconds: 60 });
+    f.now += 3 * MIN; // past the pr watch's 120 s interval and the lease watch's 60 s expiry
+    f.gh.clear(); // the beforeEach answer for every number= would match first
+    f.answer('number=5', f.pull(true, 'closed', SHA_B));
+    await m.tick();
+    const ended = logs.info.filter((l) => l.msg === 'watch ended').map((l) => l.fields);
+    expect(ended).toEqual(expect.arrayContaining([
+      { watchId: merged.id, kind: 'pr', until: 'merged', ended: 'merged', lifetimeS: 180, ttlS: WATCH_DEFAULT_TTL_S },
+      { watchId: short.id, kind: 'lease', until: 'free', ended: 'expired', lifetimeS: 180, ttlS: 60 },
+    ]));
+    expect(ended).toHaveLength(2);
+  });
+
+  it('logs the same line when a watch is cleared, its tab closes, or a pass finds its holder gone (r1 item 2)', async () => {
+    const m = managerFor(smOnly);
+    const cleared = await m.create(B, { kind: 'lease', target: 'merge:a/b', until: 'free' });
+    const closed = await m.create(B, { kind: 'lease', target: 'merge:c/d', until: 'free' });
+    f.live.add('ws-o/tab-o1');
+    const gone = await m.create(caller('ws-o', 'tab-o1'), { kind: 'lease', target: 'merge:e/f', until: 'free' });
+    f.now += 2 * MIN;
+    logs.info.length = 0;
+    await m.clear(B, cleared.id);
+    await m.removeTab('ws-b', 'tab-b');
+    f.live.delete('ws-o/tab-o1');
+    expect(await m.hydrate()).toBe(1);
+    const ended = logs.info.filter((l) => l.msg === 'watch ended').map((l) => l.fields);
+    const row = (w: { id: string; target: string }, how: string) =>
+      ({ watchId: w.id, kind: 'lease', until: 'free', ended: how, lifetimeS: 120, ttlS: WATCH_DEFAULT_TTL_S });
+    expect(ended).toEqual([row(cleared, 'cleared'), row(closed, 'holder-gone'), row(gone, 'holder-gone')]);
   });
 });
