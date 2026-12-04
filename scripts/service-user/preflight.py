@@ -1579,8 +1579,7 @@ def unit_instances(ctx: Ctx) -> List[str]:
     in a .wants folder or one started by hand, loads what its template is read with (unit_sources)."""
     found = unit_files(ctx)
     out = {with_instance(template, unit_instance(folder)) for template in found.fragments if is_template(template)
-           for folder in found.dropins if unit_instance(folder) and folder.endswith('.' + template.rpartition('.')[2])
-           and _applies(folder, template)}
+           for folder in found.dropins if unit_instance(folder) and _applies(folder, template)}
     return sorted(out - set(found.fragments))
 
 

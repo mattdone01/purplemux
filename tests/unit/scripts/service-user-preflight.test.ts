@@ -1537,11 +1537,20 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       'ListenStream=\n',
       // A header with no closing bracket ends the file.
       '[Unit\n[Socket]\nListenStream=\n',
+      // A backslash before a CRLF line end joins the next line.
+      '[Socket]\nFileDescriptorName=a\\\r\nListenStream=\n',
     ]) {
       expect(withDropin(ignored), ignored).toEqual([served('my-x.socket', '2381')]);
     }
     // systemd applies these: the port is cleared, or the socket goes to another service.
-    for (const applied of ['[Socket]\nListenStream=\n', '[Unit]\nDescription=x\n[Socket]\nService=other.service\n', '\ufeff[Socket]\r\nListenStream=\r\n']) {
+    for (const applied of [
+      '[Socket]\nListenStream=\n',
+      '[Unit]\nDescription=x\n[Socket]\nService=other.service\n',
+      '\ufeff[Socket]\r\nListenStream=\r\n',
+      // A carriage return alone, and a NUL after a line feed, end a line too.
+      '[Socket]\rListenStream=\r',
+      '[Socket]\n\0ListenStream=\n\0',
+    ]) {
       expect(withDropin(applied), applied).toEqual([]);
     }
   });
@@ -1573,6 +1582,10 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     const none = dockerHost();
     none.file('/etc/systemd/system/gone@one.socket.d/p.conf', '[Socket]\nService=docker.service\nListenStream=2378\n');
     expect(pf1(none).details('PF1')).toEqual([]);
+    // A folder of another template's instance, or of another type, names no instance of this template.
+    none.file('/etc/systemd/system/my-x@.socket', '[Socket]\nListenStream=2379\nService=docker.service\n');
+    none.file('/etc/systemd/system/my-x@two.service.d/p.conf', '[Service]\n');
+    expect(pf1(none).details('PF1')).toEqual([served('my-x@.socket', '2379')]);
   });
 
   it('follows an alias of docker.service, and refuses a socket unit with drop-ins under an alias name (#190 r1)', () => {
@@ -1616,6 +1629,22 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       h.file(`${E}/${folder}/p.conf`, port);
       expect(pf1(h).details('PF1'), folder).toEqual([why(`${E}/${folder}/p.conf`, 'al-x@.socket', 'real@.socket')]);
     }
+
+    // An alias of docker.service: its drop-ins are refused. Those of an alias of another service are PF5's, not PF1's.
+    const engine = dockerHost();
+    engine.link('/lib/systemd/system/dkr.service', 'docker.service');
+    engine.file(`${E}/dkr.service.d/p.conf`, '[Service]\nExecStart=\nExecStart=/usr/bin/dockerd -H tcp://0.0.0.0:2375\n');
+    engine.file('/lib/systemd/system/job.service', '[Service]\nExecStart=/usr/bin/true\n');
+    engine.link('/lib/systemd/system/al-x.service', 'job.service');
+    engine.file(`${E}/al-x.service.d/p.conf`, '[Service]\nNice=5\n');
+    expect(pf1(engine).details('PF1')).toEqual([why(`${E}/dkr.service.d/p.conf`, 'dkr.service', 'docker.service')]);
+
+    // An instance of an alias template is the same instance of the template it names, with that template's drop-ins.
+    const instance = dockerHost('[Service]\nSockets=al-x@one.socket\nExecStart=/usr/bin/dockerd -H fd://\n');
+    instance.file('/lib/systemd/system/real@.socket', '[Socket]\nListenStream=/run/%i.sock\n');
+    instance.link(`${E}/al-x@.socket`, '/lib/systemd/system/real@.socket');
+    instance.file(`${E}/real@.socket.d/p.conf`, port);
+    expect(pf1(instance).details('PF1')).toEqual([served('al-x@one.socket', '2375')]);
 
     // No alias: a link to a file outside the search path is a unit of its own name, and a folder that both names share is read.
     const linked = dockerHost();
