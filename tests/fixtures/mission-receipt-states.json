@@ -178,7 +178,7 @@
         "resolution": null
       },
       "state": "late",
-      "label": "Not received after 10 min · a reminder was not sent (the tab refused it 30 times)",
+      "label": "Not received after 10 min · a reminder was not sent (it was refused 30 times)",
       "tone": "red"
     },
     {
@@ -227,7 +227,7 @@
       "tone": "red"
     },
     {
-      "name": "late: the tab closed before the reminder was typed, then a repeat was refused at its paste (R2d)",
+      "name": "late: the old tab closed before the reminder was typed, then a repeat to the new receiver was refused 30 times (R2d)",
       "now": 1796338800000,
       "receipt": {
         "state": "late",
@@ -252,13 +252,13 @@
             "at": 1796338320000,
             "outcome": "dropped:target-tab-closed",
             "reason": "inbox inbox-1: target-tab-closed",
-            "targetTabId": "tab-orch"
+            "targetTabId": "tab-old"
           },
           {
             "step": "repeat:1",
             "at": 1796338680000,
-            "outcome": "rejected:answers-done",
-            "reason": "inbox inbox-2: preflight:mission-answers-done",
+            "outcome": "held:refusals-30",
+            "reason": "inbox inbox-2: agent-busy (30 refusals)",
             "targetTabId": "tab-orch"
           }
         ]
@@ -268,7 +268,128 @@
         "resolution": null
       },
       "state": "late",
-      "label": "Not received after 10 min · a reminder was not sent (the answers were done before it was typed)",
+      "label": "Not received after 10 min · a reminder was not sent (it was refused 30 times)",
+      "tone": "red"
+    },
+    {
+      "name": "late: the reminder was refused at its paste because the answer moved to another tab; it is still not received (R2d)",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "orchestrator"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "rejected:answers-received",
+            "reason": "inbox inbox-1: preflight:mission-answers-received",
+            "targetTabId": "tab-old"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · a reminder was not sent (it was no longer due to that tab)",
+      "tone": "red"
+    },
+    {
+      "name": "late: the inbox held the retype, then a repeat was typed (R2d); only the typed reminder shows",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "held:refusals-30",
+            "reason": "inbox inbox-1: agent-busy (30 refusals)",
+            "targetTabId": "tab-orch"
+          },
+          {
+            "step": "repeat:1",
+            "at": 1796338680000,
+            "outcome": "queued:inbox-2",
+            "reason": null,
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min · reminder typed 09:58 AEDT",
+      "tone": "red"
+    },
+    {
+      "name": "late: the reminder paste may have typed the line (held transport-uncertain, step uncertain; R2d); it never reads not sent",
+      "now": 1796338800000,
+      "receipt": {
+        "state": "late",
+        "answeredAt": 1796338200000,
+        "deliveredAt": 1796338202000,
+        "receivedAt": null,
+        "receivedBy": null,
+        "receivedVia": null,
+        "acknowledgedAt": null,
+        "acknowledgedBy": null,
+        "receipts": [],
+        "pin": null,
+        "resolvedAt": null,
+        "closedAs": null,
+        "receiver": {
+          "tabId": "tab-orch",
+          "reason": "binding"
+        },
+        "steps": [
+          {
+            "step": "retype",
+            "at": 1796338320000,
+            "outcome": "uncertain",
+            "reason": "inbox inbox-1: transport-uncertain:invented error",
+            "targetTabId": "tab-orch"
+          }
+        ]
+      },
+      "context": {
+        "workspaceName": "Payments",
+        "resolution": null
+      },
+      "state": "late",
+      "label": "Not received after 10 min",
       "tone": "red"
     },
     {
@@ -1670,7 +1791,7 @@
         "resolution": null
       },
       "state": "orphaned",
-      "label": "Workspace deleted; the line to the Owner desk was not sent (the tab was not ready within 24 h)",
+      "label": "Workspace deleted; the line to the Owner desk was not sent (it was not typed within 24 h)",
       "tone": "amber"
     },
     {

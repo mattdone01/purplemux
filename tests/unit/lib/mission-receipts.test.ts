@@ -6,6 +6,7 @@ import {
   endedLineOutcome,
   heldStepOutcome,
   unsentStepWords,
+  UNCERTAIN_STEP_OUTCOME,
   RECEIPT_PLACEHOLDER,
   RECEIPT_STATES,
   deletedWorkspacesFold,
@@ -46,7 +47,7 @@ describe('mission receipts: the shared vectors (design §1, §5)', () => {
 
   it('covers every state, the local turn to red and an unknown token', () => {
     // The phone copies this file byte for byte: a lost vector fails here, not on the phone alone.
-    expect(vectors).toHaveLength(48);
+    expect(vectors).toHaveLength(51);
     const states = new Set(vectors.map((vector) => vector.state));
     for (const state of RECEIPT_STATES) expect(states.has(state), state).toBe(true);
     expect(vectors.some((vector) => vector.receipt.state === 'waiting' && vector.state === 'late')).toBe(true);
@@ -196,7 +197,10 @@ describe('a line that was not sent: its step (R2d)', () => {
     expect(heldStepOutcome('agent-busy (30 refusals)')).toBe('held:refusals-30');
     expect(heldStepOutcome('never ready (undelivered after 24 h)')).toBe('held:undelivered-24h');
     expect(heldStepOutcome('agent-busy (undelivered after 24 h)')).toBe('held:undelivered-24h');
-    expect(heldStepOutcome('transport-uncertain:invented error')).toBe('held:transport-uncertain');
+    // R2d review r1, ruling 2: that paste may have typed the line, so the step reads uncertain, never held.
+    expect(heldStepOutcome('transport-uncertain:invented error')).toBe(UNCERTAIN_STEP_OUTCOME);
+    expect(UNCERTAIN_STEP_OUTCOME).toBe('uncertain');
+    expect(heldStepOutcome('transport-uncertain:agent-busy (30 refusals)')).toBe('uncertain');
     expect(heldStepOutcome('stranded-in-composer')).toBe('held:stranded-in-composer');
     expect(heldStepOutcome('target-not-agent')).toBe('held:target-not-agent');
     expect(heldStepOutcome('invented reason')).toBe('held:other');
@@ -204,8 +208,11 @@ describe('a line that was not sent: its step (R2d)', () => {
   });
 
   it('says each cause in words, never the token; an unknown cause and any other outcome read neutrally', () => {
-    expect(unsentStepWords('held:refusals-30')).toBe('the tab refused it 30 times');
-    expect(unsentStepWords('held:undelivered-24h')).toBe('the tab was not ready within 24 h');
+    expect(unsentStepWords('held:refusals-30')).toBe('it was refused 30 times');
+    expect(unsentStepWords('held:undelivered-24h')).toBe('it was not typed within 24 h');
+    // A step that may have typed its line is not an unsent one.
+    expect(unsentStepWords('uncertain')).toBeNull();
+    expect(unsentStepWords(heldStepOutcome('transport-uncertain:invented error'))).toBeNull();
     for (const cause of ['transport-uncertain', 'stranded-in-composer', 'target-not-agent', 'other', 'toString', 'invented']) {
       const words = unsentStepWords(`held:${cause}`) as string;
       expect(words, cause).toMatch(/^[a-z]/);
@@ -230,6 +237,7 @@ describe('a line that was not sent: its step (R2d)', () => {
     expect(droppedStepOutcome('preflight:invented')).toBe('rejected:other');
     expect(endedLineOutcome({ state: 'held', heldReason: 'agent-busy (30 refusals)', droppedReason: null })).toBe('held:refusals-30');
     expect(endedLineOutcome({ state: 'dropped', heldReason: null, droppedReason: 'stale' })).toBe('dropped:stale');
+    expect(endedLineOutcome({ state: 'held', heldReason: 'transport-uncertain:invented error', droppedReason: null })).toBe('uncertain');
     expect(endedLineOutcome({ state: 'queued', heldReason: null, droppedReason: null })).toBeNull();
     expect(endedLineOutcome({ state: 'delivered', heldReason: null, droppedReason: null })).toBeNull();
   });
@@ -239,9 +247,12 @@ describe('a line that was not sent: its step (R2d)', () => {
     expect(unsentStepWords('dropped:stale')).toBe('it was out of date before it was typed');
     expect(unsentStepWords('dropped:count-zero')).toBe('nothing was left to report');
     expect(unsentStepWords('dropped:toString')).toBe('the inbox dropped it');
-    expect(unsentStepWords('rejected:answers-received')).toBe('the answers were picked up before it was typed');
+    // R2d review r1, ruling 1: neutral words that name no actor; the answer may have moved to another receiver.
+    expect(unsentStepWords('rejected:answers-received')).toBe('it was no longer due to that tab');
     expect(unsentStepWords('rejected:receipt-sent')).toBe('the receipt was sent before it was typed');
     expect(unsentStepWords('rejected:answers-done')).toBe('the answers were done before it was typed');
+    expect(unsentStepWords('rejected:record-not-waiting')).toBe('the answer no longer waited for it');
+    expect(unsentStepWords('rejected:count-zero')).toBe('nothing was left to report');
     expect(unsentStepWords('rejected:constructor')).toBe('it was no longer needed when it was due');
     // A refusal count is a held cause only.
     expect(unsentStepWords('rejected:refusals-30')).toBe('it was no longer needed when it was due');

@@ -11,7 +11,7 @@ vi.mock('@/lib/logger', () => {
 
 import type { TAlertDraft } from '@/lib/alert-policy';
 import {
-  deliverInState, dropForTabInState, enqueueInState, refuseInState, retryInState, sweepInState, withdrawInState, INBOX_MAX_AGE_MS, INBOX_MAX_REFUSALS, type IEnqueueRequest,
+  deliverInState, dropForTabInState, enqueueInState, holdInState, refuseInState, retryInState, sweepInState, withdrawInState, INBOX_MAX_AGE_MS, INBOX_MAX_REFUSALS, type IEnqueueRequest,
 } from '@/lib/inbox-store';
 import { MissionControlStore, type IMissionCallerTab } from '@/lib/mission-control-store';
 import { closeAtDelete } from '@/lib/mission-deleted-workspaces';
@@ -19,7 +19,7 @@ import {
   ALARM_AFTER_MS, MissionReceiptWatchdog, REPEAT_EVERY_MS, RETYPE_AFTER_MS, isReceiptNotice, phoneFallbackText, planSteps,
   repeatWindow, type IReceiptWatchdogDeps,
 } from '@/lib/mission-receipt-watchdog';
-import type { IMissionReceiverView } from '@/lib/mission-receipts';
+import { receiptLabel, type IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TRoleResolution } from '@/lib/role-holders';
 import type { IWorkspaceDeletion } from '@/lib/workspace-deletions';
 import type { IMissionBinding, IMissionQuestion, TMissionProducerEvent } from '@/types/mission-control';
@@ -951,6 +951,88 @@ describe('R2d: a line that ended unsent settles its step', () => {
     h.inbox = deliverInState(h.inbox, 'inbox-1', T0 + RETYPE_AFTER_MS + 1);
     await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
     expect([stepRow(`a:${first}:retype`)?.outcome, stepRow(`a:${second}:retype`)?.outcome]).toEqual(['queued:inbox-1', 'queued:inbox-2']);
+  });
+
+  it('a line held transport-uncertain may have been typed: its step reads uncertain, and no face says it was not sent (r1, ruling 2)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    // The paste reached the pane and its outcome is not known.
+    h.inbox = holdInState(h.inbox, 'inbox-1', 'transport-uncertain:invented paste error', T0 + RETYPE_AFTER_MS + 1);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)).toEqual({ outcome: 'uncertain', reason: 'inbox inbox-1: transport-uncertain:invented paste error' });
+    const now = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    await passAt(h, now);
+    expect(stepRow(key)?.outcome).toBe('uncertain');
+    const served = store.watchAnswers(now, await h.deps.receivers()).find((answer) => answer.answerId === answerId);
+    const label = receiptLabel(served!.receipt, { workspaceName: null, resolution: null }, now).label;
+    expect(label).not.toMatch(/not sent/);
+    expect(label).toMatch(/^Not received after \d+ min$/);
+    expect(h.lines.filter((line) => line.dedupeKey === 'mission:reminder:tab-orch')).toHaveLength(1);
+  });
+
+  it('a held line a person retries, refused at its paste before the next pass: its step reads the new cause (r1, ruling 3)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    // Retry, then the paste-time check refuses it 5 s later, inside one 15 s tick.
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    act('ws-a', ack(answerId, 'ev-ack-after-retry'));
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', 'preflight:mission-answers-received', retriedAt + 5_000);
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'rejected:answers-received', reason: 'inbox inbox-1: preflight:mission-answers-received' });
+  });
+
+  it('a held line a person retries, held again with another reason before the next pass: its step names the new reason', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    for (let i = 0; i < INBOX_MAX_REFUSALS; i += 1) h.inbox = refuseInState(h.inbox, 'inbox-1', 'composer-busy', retriedAt + i);
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'held:refusals-30', reason: 'inbox inbox-1: composer-busy (30 refusals)' });
+  });
+
+  it('a held line a person retries, typed before the next pass: one pass reads queued:<id> (r1, ruling 4)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    h.inbox = deliverInState(h.inbox, 'inbox-1', retriedAt + 1_000);
+    expect(itemOf(h, 'inbox-1')?.state).toBe('delivered');
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'queued:inbox-1', reason: null });
+  });
+
+  it('the settle runs while mission.watchdog is off: an off period does not strand a step on a line that ended (r1, nit)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    h.switches.enabled = false;
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)?.outcome).toBe('held:refusals-30');
+    expect(h.lines).toHaveLength(1);
   });
 });
 

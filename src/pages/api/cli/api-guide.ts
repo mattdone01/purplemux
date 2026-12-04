@@ -2663,14 +2663,16 @@ GET /api/cli/mission-control?workspaceId=WS
   "targetTabId", "reason" }. A step that queued a line reads "queued:<inbox id>". If that line ends untyped (R2d),
   the next watchdog pass settles the step:
     "held:<cause>": the inbox held it. "refusals-<n>" after the 30th refusal, "undelivered-24h" at 24 h, or
-       "transport-uncertain", "stranded-in-composer", "target-not-agent" or "other".
+       "stranded-in-composer", "target-not-agent" or "other".
     "dropped:<cause>": the inbox dropped it. "target-tab-closed", "stale" or "other". R2c's "dropped:count-zero" is
        written at the paste instead.
     "rejected:<cause>": its paste-time check refused it. "answers-received", "receipt-sent", "answers-done",
        "record-not-waiting", "count-zero" or "other".
-  The step's reason is "inbox <id>: <inbox reason>". Such a step did not type its line: the faces say "was not sent"
-  with the cause in words, and never claim the line went. It is not acted again; if a person retries a held line, its
-  step reads "queued:<inbox id>" again.
+    "uncertain": the inbox held it "transport-uncertain": its paste may have typed the line, as a "pending" step found
+       at boot may have acted. The faces never say it was not sent, and never claim it went.
+  The step's reason is "inbox <id>: <inbox reason>". A held, dropped or rejected step did not type its line: the faces
+  say "was not sent" with the cause in words, and never claim the line went. None is acted again. If a person retries a
+  held line, its step reads "queued:<inbox id>" again, or the line's new end when the retry ends before the next pass.
   Each item carries "closedAs" too (R8): the closed mark of its current answer, else its own close, the rule the
   receipt reads; null while the item is open or answered and not closed, or when it has no answer; absent from an older
   server. A "cancelled" item with closedAs "record" or "workspace-deleted" was answered by the owner and ended by

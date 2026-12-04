@@ -240,24 +240,38 @@ const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || o
  * R2d: the outcome of a step whose line ended without being typed, in the vocabulary of `dropped:count-zero`:
  * `held:<cause>` (the inbox held it: after 30 refusals, at 24 h, or a paste that cannot be typed again),
  * `dropped:<cause>` (the inbox dropped it: the tab closed, or the line went stale) or `rejected:<cause>` (its
- * paste-time check refused it). The step did not run.
+ * paste-time check refused it). The step did not run. One hold is not in this set: a `transport-uncertain` hold
+ * follows a paste that may have reached the pane, so its step reads `uncertain` (R2d review r1, ruling 2), the
+ * outcome of a step that may have acted, and no face says it was not sent.
  */
 export const HELD_STEP_PREFIX = 'held:';
 export const DROPPED_STEP_PREFIX = 'dropped:';
 export const REJECTED_STEP_PREFIX = 'rejected:';
 const UNSENT_PREFIXES = [HELD_STEP_PREFIX, DROPPED_STEP_PREFIX, REJECTED_STEP_PREFIX] as const;
 
-const HELD_PASTE_CAUSES: ReadonlySet<string> = new Set(['transport-uncertain', 'stranded-in-composer', 'target-not-agent']);
+/** The outcome of a step that may have acted: R2c's `pending` found at boot, and a `transport-uncertain` hold. */
+export const UNCERTAIN_STEP_OUTCOME = 'uncertain';
+
+const HELD_PASTE_CAUSES: ReadonlySet<string> = new Set(['stranded-in-composer', 'target-not-agent']);
+// `stale`: a mission line carries no `staleAt` today, so the sweep never drops one as stale. Mapped so that a later
+// mission kind with a `staleAt` reads its own words.
 const DROPPED_CAUSES: ReadonlySet<string> = new Set(['target-tab-closed', 'stale']);
+// `record-not-waiting`: the runtime gives a watchdog line this refusal only when no receipt check is wired
+// (mission-control-runtime preflight), and the server always wires the watchdog's own check. Mapped so that a line
+// refused that way reads its own words.
 const REJECTED_CAUSES: ReadonlySet<string> = new Set(['answers-received', 'receipt-sent', 'answers-done', 'record-not-waiting', 'count-zero']);
 
-/** The step outcome for an inbox hold reason: the refusal count, the 24 h age, or the paste cause; `held:other` else. */
+/**
+ * The step outcome for an inbox hold reason: the refusal count, the 24 h age, or the paste cause; `held:other` else.
+ * A `transport-uncertain` hold is `uncertain`: that paste may have typed the line.
+ */
 export const heldStepOutcome = (heldReason: string | null): string => {
   const reason = heldReason ?? '';
+  const token = reason.split(':', 1)[0];
+  if (token === 'transport-uncertain') return UNCERTAIN_STEP_OUTCOME;
   const refusals = / \((\d+) refusals\)$/.exec(reason);
   if (refusals) return `${HELD_STEP_PREFIX}refusals-${refusals[1]}`;
   if (reason.endsWith(' (undelivered after 24 h)')) return `${HELD_STEP_PREFIX}undelivered-24h`;
-  const token = reason.split(':', 1)[0];
   return `${HELD_STEP_PREFIX}${HELD_PASTE_CAUSES.has(token) ? token : 'other'}`;
 };
 
@@ -283,8 +297,7 @@ export const endedLineOutcome = (item: Pick<IInboxItem, 'state' | 'heldReason' |
 
 const UNSENT_WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   [HELD_STEP_PREFIX]: {
-    'undelivered-24h': 'the tab was not ready within 24 h',
-    'transport-uncertain': 'the paste outcome is not known',
+    'undelivered-24h': 'it was not typed within 24 h',
     'stranded-in-composer': 'it may sit unsent in the tab',
     'target-not-agent': 'the tab is not an agent',
     other: 'the inbox held it',
@@ -296,10 +309,10 @@ const UNSENT_WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     other: 'the inbox dropped it',
   },
   [REJECTED_STEP_PREFIX]: {
-    'answers-received': 'the answers were picked up before it was typed',
+    'answers-received': 'it was no longer due to that tab',
     'receipt-sent': 'the receipt was sent before it was typed',
     'answers-done': 'the answers were done before it was typed',
-    'record-not-waiting': 'it was no longer needed when it was due',
+    'record-not-waiting': 'the answer no longer waited for it',
     'count-zero': 'nothing was left to report',
     other: 'it was no longer needed when it was due',
   },
@@ -314,7 +327,7 @@ export const unsentStepWords = (outcome: string): string | null => {
   if (!prefix) return null;
   const cause = outcome.slice(prefix.length);
   const refusals = prefix === HELD_STEP_PREFIX ? /^refusals-(\d+)$/.exec(cause) : null;
-  if (refusals) return `the tab refused it ${refusals[1]} times`;
+  if (refusals) return `it was refused ${refusals[1]} times`;
   const words = UNSENT_WORDS[prefix];
   return Object.hasOwn(words, cause) ? words[cause] : words.other;
 };

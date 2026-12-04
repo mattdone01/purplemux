@@ -260,13 +260,16 @@ export class MissionReceiptWatchdog {
   }
 
   private async pass(): Promise<void> {
+    const store = this.deps.store();
+    // R2d: the settle types nothing, so it runs while the watchdog is off too; an off period never strands a step on a
+    // line that ended (R2d review r1, nit).
+    await this.settleLineSteps(store, this.deps.now());
     const switches = await this.deps.switches();
     if (!switches.enabled) {
       // Off: nothing is typed or pushed, and an event is not kept for later. The faces still read red from the stamps.
       this.events = [];
       return;
     }
-    const store = this.deps.store();
     let firstStart = false;
     if (!this.booted) {
       const uncertain = store.markPendingReceiptSteps();
@@ -277,7 +280,6 @@ export class MissionReceiptWatchdog {
       this.booted = true;
     }
     const now = this.deps.now();
-    await this.settleLineSteps(store, now);
     const view = await this.deps.receivers();
     const answers = store.watchAnswers(now, view);
     const events = this.events;
@@ -348,11 +350,18 @@ export class MissionReceiptWatchdog {
         if (item && ended) store.replaceReceiptStepOutcome(step.key, [step.outcome], ended, endedStepReason(item));
         continue;
       }
+      // A held line a person retried: queued again or typed, the step reads queued:<id>; ended again with another
+      // cause between two passes (a retry refused in under 15 s), the step reads that cause (R2d review r1, ruling 3).
       const itemId = heldLineId(step.reason);
       const item = itemId === null ? undefined : items.get(itemId);
-      if (item && (item.state === 'queued' || item.state === 'delivered')) {
+      if (!item) continue;
+      if (item.state === 'queued' || item.state === 'delivered') {
         store.replaceReceiptStepOutcome(step.key, [step.outcome], `queued:${item.id}`, null);
+        continue;
       }
+      const ended = endedLineOutcome(item);
+      const reason = endedStepReason(item);
+      if (ended && (ended !== step.outcome || reason !== step.reason)) store.replaceReceiptStepOutcome(step.key, [step.outcome], ended, reason);
     }
   }
 
