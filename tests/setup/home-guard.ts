@@ -6,26 +6,38 @@ import { fileURLToPath } from 'url';
 // (tests/setup/isolated-home.ts), but a module can still name a path under the real home by another route: a path
 // built before a mock applied, a constant joined from a home that is not HOME, or a path that a test spells out. On
 // 2026-12-04 at 15:48Z one test escaped its mock and wrote this host's live ~/.purplemux/rate-limits.json. So each
-// worker wraps every fs call that names a path. A path under the real home, outside the roots a test may use, is
-// refused (EACCES) and recorded, and the setup file fails the test that made the call. The refusal stops the write,
-// and the record catches a caller that swallows the error.
+// worker wraps the path-taking calls of fs and fs/promises that the lists below name. A path under a real home,
+// outside the roots a test may use, is refused (EACCES) and recorded, and the setup file fails the test that made the
+// call. The refusal stops the write, and the record catches a caller that swallows the error.
 //
-// Scope: the fs module and fs/promises in the worker process, for every call that takes a path, metadata reads
-// included. A child process is out of scope; it runs with the temporary HOME, which it inherits. A file descriptor
-// carries no path, so a call on one is out of scope too; its open was checked.
+// The real homes: the HOME the run started with, the passwd home of the user (os.userInfo().homedir), and the agent
+// user's home when PMUX_AGENT_USER was set (tests/setup/isolated-home.ts, realHomesAt).
+//
+// Covered: the calls in ONE_PATH and TWO_PATHS in their Sync, callback and promise forms, the streams and watchers,
+// exists and existsSync, glob (its patterns and its cwd), openAsBlob, and realpath.native and realpathSync.native. A path
+// is a string, a Buffer or another typed array, or a file: URL.
+//
+// Not covered, so still open: a child process (it runs with the temporary HOME, which it inherits, and no guard); a
+// worker thread (it loads its own fs, unwrapped); a native addon; a call on a file descriptor (it carries no path; its
+// open was checked); and a symlink inside an allowed root that points into a home (the guard reads the path a call
+// names, not where its links lead).
 //
 // Read roots: where a host keeps node or its PATH under the home (nvm, ~/.local/bin, the node_modules/.bin folders that
-// npm puts on PATH), a command lookup reads there. A read root allows reads and metadata reads only; a write is refused.
+// npm puts on PATH), a command lookup reads there; and the repository holds the code under test. A read root allows
+// reads and metadata reads only; a write is refused.
 
 export interface IHomeGuardViolation {
   call: string;
   path: string;
 }
 
-/** One file-system path from an fs argument: a string, a Buffer or a file: URL. Anything else (a descriptor) is null. */
+/**
+ * One file-system path from an fs argument: a string, a Buffer or another typed array (as UTF-8), or a file: URL.
+ * Anything else (a descriptor, an options object) is null.
+ */
 export const argPath = (arg: unknown): string | null => {
   if (typeof arg === 'string') return arg;
-  if (Buffer.isBuffer(arg)) return arg.toString('utf-8');
+  if (ArrayBuffer.isView(arg)) return Buffer.from(arg.buffer, arg.byteOffset, arg.byteLength).toString('utf-8');
   if (arg instanceof URL) return arg.protocol === 'file:' ? fileURLToPath(arg) : null;
   return null;
 };
@@ -48,12 +60,12 @@ const spellings = (p: string): string[] => {
 export type THomeGuardTest = (p: string, write: boolean) => boolean;
 
 /**
- * The test for one path: it lies under the real home (or is the home itself), under none of the allowed roots, and,
- * for a write, or for a read outside them, under none of the read roots. A relative path is resolved against the
- * working directory, as fs resolves it.
+ * The test for one path: it lies under one of the real homes (or is one), under none of the allowed roots, and, for a
+ * write, or for a read outside them, under none of the read roots. A relative path is resolved against the working
+ * directory, as fs resolves it.
  */
-export const homeGuardTest = (realHome: string, allowedRoots: readonly string[], readRoots: readonly string[] = []): THomeGuardTest => {
-  const homes = spellings(realHome);
+export const homeGuardTest = (realHomes: readonly string[], allowedRoots: readonly string[], readRoots: readonly string[] = []): THomeGuardTest => {
+  const homes = realHomes.flatMap(spellings);
   const allowed = allowedRoots.flatMap(spellings);
   const readable = readRoots.flatMap(spellings);
   return (p: string, write: boolean): boolean => {
@@ -77,7 +89,7 @@ export const executableRoots = (envPath: string | undefined, execPath: string): 
 
 /** The calls that only read: every other call writes, and `open` writes when its flags do (openWrites). */
 const READS = new Set(['readFile', 'readdir', 'opendir', 'stat', 'lstat', 'access', 'realpath', 'readlink', 'statfs', 'exists',
-  'createReadStream', 'watch', 'watchFile']);
+  'createReadStream', 'watch', 'watchFile', 'glob', 'openAsBlob']);
 
 const WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND;
 
@@ -90,14 +102,27 @@ export const openWrites = (flags: unknown): boolean => {
 
 /** fs calls whose first argument is a path. */
 const ONE_PATH = [
-  'open', 'readFile', 'writeFile', 'appendFile', 'mkdir', 'mkdtemp', 'rm', 'rmdir', 'unlink', 'truncate', 'chmod',
-  'chown', 'lchown', 'utimes', 'lutimes', 'readdir', 'opendir', 'stat', 'lstat', 'access', 'realpath', 'readlink',
-  'statfs',
+  'open', 'readFile', 'writeFile', 'appendFile', 'mkdir', 'mkdtemp', 'mkdtempDisposable', 'rm', 'rmdir', 'unlink',
+  'truncate', 'chmod', 'chown', 'lchown', 'utimes', 'lutimes', 'readdir', 'opendir', 'stat', 'lstat', 'access', 'realpath',
+  'readlink', 'statfs',
 ] as const;
 /** fs calls whose first two arguments are paths. */
 const TWO_PATHS = ['rename', 'copyFile', 'cp', 'link', 'symlink'] as const;
 /** fs calls with neither a Sync form nor a callback: they throw at once. */
 const STREAMS = ['createReadStream', 'createWriteStream', 'watch', 'watchFile'] as const;
+
+/** The paths a glob call names: each pattern, resolved against its `cwd` option, and the cwd itself. */
+export const globPaths = (args: readonly unknown[]): string[] => {
+  const options = args[1];
+  const cwdArg = typeof options === 'object' && options !== null ? (options as { cwd?: unknown }).cwd : undefined;
+  const cwd = cwdArg === undefined ? null : argPath(cwdArg);
+  const patterns = (Array.isArray(args[0]) ? args[0] : [args[0]]).map(argPath).filter((p): p is string => p !== null);
+  return [...(cwd === null ? [] : [cwd]), ...patterns.map((p) => (cwd === null ? p : path.resolve(cwd, p)))];
+};
+
+/** The paths of the first `count` arguments. */
+const leadingPaths = (count: number) => (args: readonly unknown[]): string[] =>
+  args.slice(0, count).map(argPath).filter((p): p is string => p !== null);
 
 const MARK = Symbol.for('pmux.test.homeGuard');
 
@@ -115,15 +140,16 @@ export const recordHomeGuardViolation = (violation: IHomeGuardViolation): void =
 export const takeHomeGuardViolations = (): IHomeGuardViolation[] => (g.__pmuxHomeGuardViolations ?? []).splice(0);
 
 /** The failure for `found` refusals by `who` (a test, or a file outside its tests), or null when there were none. */
-export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHome: string, who: string): string | null => {
+export const homeGuardFailure = (found: readonly IHomeGuardViolation[], realHomes: string, who: string): string | null => {
   if (found.length === 0) return null;
   const shown = [...new Set(found.map((v) => `fs.${v.call} ${v.path}`))].slice(0, 5).join('; ');
-  return `${who} called fs ${found.length} time(s) on a path under the real home ${realHome}. The guard refused each call. `
+  return `${who} called fs ${found.length} time(s) on a path under the real home ${realHomes}. The guard refused each call. `
     + `Use the worker's temporary HOME, os.tmpdir() or a mock. First: ${shown}`;
 };
 
 type TFn = (...args: unknown[]) => unknown;
 type TTarget = Record<string, unknown>;
+type TDeny = (v: IHomeGuardViolation, args: unknown[]) => unknown;
 
 export const guardError = (call: string, p: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`EACCES: a test called fs.${call} on ${p}, under the real home (tests/setup/home-guard.ts)`), {
@@ -131,9 +157,10 @@ export const guardError = (call: string, p: string): NodeJS.ErrnoException =>
   });
 
 /**
- * Wraps the path-taking calls of `fsModule` and `promises` in place. `refused` says whether a path is refused;
- * `record` gets each refusal. A refused call throws (Sync and stream forms), rejects (promises) or calls back with the
- * error (callback forms); `existsSync` and `exists` answer false. Wrapping twice is a no-op. Returns the undo.
+ * Wraps the covered calls of `fsModule` and `promises` in place (see the header). `refused` says whether a path is
+ * refused; `record` gets each refusal. A refused call throws (Sync, stream and glob iterator forms), rejects (promises)
+ * or calls back with the error (callback forms); `existsSync` and `exists` answer false. A wrapper keeps no property of
+ * the original: `realpath.native` and `realpathSync.native` are wrapped too. Wrapping twice is a no-op. Returns the undo.
  */
 export const installHomeGuard = (
   fsModule: TTarget,
@@ -143,32 +170,31 @@ export const installHomeGuard = (
 ): (() => void) => {
   if (homeGuardInstalled(fsModule)) return () => {};
   const undo: Array<() => void> = [];
-  const firstRefused = (call: string, base: string, args: unknown[], count: number): IHomeGuardViolation | null => {
-    const write = base === 'open' ? openWrites(args[1]) : !READS.has(base);
-    for (const arg of args.slice(0, count)) {
-      const p = argPath(arg);
-      if (p !== null && refused(p, write)) return { call, path: p };
-    }
-    return null;
-  };
-  const wrap = (target: TTarget, name: string, call: string, count: number, deny: (v: IHomeGuardViolation, args: unknown[]) => unknown) => {
-    const original = target[name];
-    if (typeof original !== 'function') return;
-    const base = name.replace(/Sync$/, '');
+  const guarded = (original: TFn, call: string, base: string, pathsOf: (args: readonly unknown[]) => string[], deny: TDeny): TFn => {
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-      const violation = firstRefused(call, base, args, count);
-      if (!violation) return (original as TFn).apply(this, args);
+      const write = base === 'open' ? openWrites(args[1]) : !READS.has(base);
+      const hit = pathsOf(args).find((p) => refused(p, write));
+      if (hit === undefined) return original.apply(this, args);
+      const violation = { call, path: hit };
       record(violation);
       return deny(violation, args);
     };
-    // Keep the function's own properties (realpathSync.native, realpath.native) and its name.
-    Object.assign(wrapped, original);
-    Object.defineProperty(wrapped, 'name', { value: (original as TFn).name });
+    Object.defineProperty(wrapped, 'name', { value: original.name });
+    return wrapped;
+  };
+  const wrap = (target: TTarget, name: string, call: string, pathsOf: (args: readonly unknown[]) => string[], deny: TDeny) => {
+    const original = target[name];
+    if (typeof original !== 'function') return;
+    const base = name.replace(/Sync$/, '');
+    const wrapped = guarded(original as TFn, call, base, pathsOf, deny) as TFn & { native?: TFn };
+    const native = (original as { native?: unknown }).native;
+    if (typeof native === 'function') wrapped.native = guarded(native as TFn, `${call}.native`, base, pathsOf, deny);
     target[name] = wrapped;
     undo.push(() => { target[name] = original; });
   };
-  const throwIt = (v: IHomeGuardViolation) => { throw guardError(v.call, v.path); };
-  const callBack = (answer: (v: IHomeGuardViolation) => unknown[]) => (v: IHomeGuardViolation, args: unknown[]) => {
+  const throwIt: TDeny = (v) => { throw guardError(v.call, v.path); };
+  const rejectIt: TDeny = (v) => Promise.reject(guardError(v.call, v.path));
+  const callBack = (answer: (v: IHomeGuardViolation) => unknown[]): TDeny => (v, args) => {
     const cb = args.at(-1);
     if (typeof cb !== 'function') throw guardError(v.call, v.path);
     process.nextTick(() => (cb as TFn)(...answer(v)));
@@ -176,15 +202,19 @@ export const installHomeGuard = (
   };
   for (const [names, count] of [[ONE_PATH, 1], [TWO_PATHS, 2]] as const) {
     for (const name of names) {
-      wrap(fsModule, `${name}Sync`, `${name}Sync`, count, throwIt);
-      wrap(fsModule, name, name, count, callBack((v) => [guardError(v.call, v.path)]));
-      wrap(promises, name, `promises.${name}`, count, (v) => Promise.reject(guardError(v.call, v.path)));
+      wrap(fsModule, `${name}Sync`, `${name}Sync`, leadingPaths(count), throwIt);
+      wrap(fsModule, name, name, leadingPaths(count), callBack((v) => [guardError(v.call, v.path)]));
+      wrap(promises, name, `promises.${name}`, leadingPaths(count), rejectIt);
     }
   }
-  for (const name of STREAMS) wrap(fsModule, name, name, 1, throwIt);
-  wrap(promises, 'watch', 'promises.watch', 1, throwIt);
-  wrap(fsModule, 'existsSync', 'existsSync', 1, () => false);
-  wrap(fsModule, 'exists', 'exists', 1, callBack(() => [false]));
+  for (const name of STREAMS) wrap(fsModule, name, name, leadingPaths(1), throwIt);
+  wrap(promises, 'watch', 'promises.watch', leadingPaths(1), throwIt);
+  wrap(fsModule, 'globSync', 'globSync', globPaths, throwIt);
+  wrap(fsModule, 'glob', 'glob', globPaths, callBack((v) => [guardError(v.call, v.path)]));
+  wrap(promises, 'glob', 'promises.glob', globPaths, throwIt);
+  wrap(fsModule, 'openAsBlob', 'openAsBlob', leadingPaths(1), rejectIt);
+  wrap(fsModule, 'existsSync', 'existsSync', leadingPaths(1), () => false);
+  wrap(fsModule, 'exists', 'exists', leadingPaths(1), callBack(() => [false]));
   (fsModule as Record<symbol, unknown>)[MARK] = true;
   undo.push(() => { delete (fsModule as Record<symbol, unknown>)[MARK]; });
   return () => { for (const step of undo.splice(0).reverse()) step(); };

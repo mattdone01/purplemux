@@ -5,8 +5,10 @@ import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { argPath, executableRoots, homeGuardFailure, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation } from '../setup/home-guard';
-import { HOME_ROOT_ENV, REAL_HOME_ENV, SCRUBBED_ENV } from '../setup/isolated-home';
+import {
+  argPath, executableRoots, globPaths, homeGuardFailure, homeGuardTest, installHomeGuard, openWrites, takeHomeGuardViolations, type IHomeGuardViolation,
+} from '../setup/home-guard';
+import { HOME_ROOT_ENV, REAL_HOME_ENV, REAL_HOMES_ENV, realHomesAt, SCRUBBED_ENV, scrubEnv } from '../setup/isolated-home';
 
 // later_test_home_isolation: the guard that refuses, in every test worker, an fs call on a path under the real home.
 
@@ -66,14 +68,47 @@ describe('the real-home guard in this worker', () => {
     expect(existsOutside(live)).toBe(false);
   });
 
-  it('lets a test use the worker HOME, the temp directory and this repository', () => {
+  it('refuses the glob, openAsBlob, mkdtempDisposable and realpath.native routes under the real home', async () => {
+    const dir = probe('d');
+    expect(() => fs.globSync(path.join(realHome(), '.purplemux', '*.json'))).toThrow(/under the real home/);
+    expect(() => fs.globSync('*.json', { cwd: path.join(realHome(), '.purplemux') })).toThrow(/under the real home/);
+    expect(() => fs.promises.glob('*.json', { cwd: realHome() })).toThrow(/under the real home/);
+    await expect(fs.openAsBlob(dir)).rejects.toMatchObject({ code: 'EACCES' });
+    expect(() => fs.mkdtempDisposableSync(dir)).toThrow(/under the real home/);
+    await expect(fs.promises.mkdtempDisposable(dir)).rejects.toMatchObject({ code: 'EACCES' });
+    expect(() => fs.realpathSync.native(dir)).toThrow(/under the real home/);
+    expect(takeHomeGuardViolations().map((v) => v.call)).toEqual([
+      'globSync', 'globSync', 'promises.glob', 'openAsBlob', 'mkdtempDisposableSync', 'promises.mkdtempDisposable', 'realpathSync.native',
+    ]);
+    expect(existsOutside(dir)).toBe(false);
+  });
+
+  it('guards every real home the run started with, the passwd home among them', () => {
+    const homes = process.env[REAL_HOMES_ENV]!.split(path.delimiter);
+    expect(homes).toContain(path.resolve(realHome()));
+    expect(homes).toContain(path.resolve(os.userInfo().homedir));
+    const target = path.join(os.userInfo().homedir, `.home-guard-probe-${process.pid}`);
+    expect(() => fs.writeFileSync(target, 'x')).toThrow(/under the real home/);
+    expect(takeHomeGuardViolations()).toEqual([{ call: 'writeFileSync', path: target }]);
+    expect(existsOutside(target)).toBe(false);
+  });
+
+  it('lets a test read this repository, and refuses a write in it when it lies under a real home', () => {
+    expect(fs.readFileSync(path.resolve('package.json'), 'utf-8')).toContain('"name"');
+    const inRepo = path.resolve(`home-guard-probe-${process.pid}`);
+    if (!process.env[REAL_HOMES_ENV]!.split(path.delimiter).some((home) => inRepo.startsWith(home + path.sep))) return;
+    expect(() => fs.writeFileSync(inRepo, 'x')).toThrow(/under the real home/);
+    expect(takeHomeGuardViolations()).toEqual([{ call: 'writeFileSync', path: inRepo }]);
+    expect(existsOutside(inRepo)).toBe(false);
+  });
+
+  it('lets a test use the worker HOME and the temp directory', () => {
     const own = path.join(os.homedir(), '.purplemux', 'rate-limits.json');
     fs.mkdirSync(path.dirname(own), { recursive: true });
     fs.writeFileSync(own, '{"claude":{}}');
     expect(fs.readFileSync(own, 'utf-8')).toBe('{"claude":{}}');
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'home-guard-'));
     fs.rmSync(scratch, { recursive: true });
-    expect(fs.readFileSync(path.resolve('package.json'), 'utf-8')).toContain('"name"');
   });
 
   it('lets a test read the node that runs it, and refuses a write beside it when it lies under the real home', () => {
@@ -99,7 +134,7 @@ describe('homeGuardTest', () => {
   it('refuses the home and what lies below it, but not an allowed root inside it or a sibling with the same prefix', () => {
     const base = tmp();
     const home = path.join(base, 'ann');
-    const refused = homeGuardTest(home, [path.join(home, 'code', 'repo')]);
+    const refused = homeGuardTest([home], [path.join(home, 'code', 'repo')]);
     expect(refused(home, true)).toBe(true);
     expect(refused(path.join(home, '.purplemux', 'rate-limits.json'), true)).toBe(true);
     expect(refused(path.join(home, 'code', 'repo', 'src', 'a.ts'), true)).toBe(false);
@@ -112,22 +147,53 @@ describe('homeGuardTest', () => {
     const base = tmp();
     fs.mkdirSync(path.join(base, 'real-home'));
     fs.symlinkSync(path.join(base, 'real-home'), path.join(base, 'home-link'));
-    const refused = homeGuardTest(path.join(base, 'home-link'), []);
+    const refused = homeGuardTest([path.join(base, 'home-link')], []);
     expect(refused(path.join(base, 'home-link', 'x'), true)).toBe(true);
     expect(refused(path.join(base, 'real-home', 'x'), true)).toBe(true);
   });
 
   it('resolves a relative path against the working directory', () => {
-    const refused = homeGuardTest(process.cwd(), []);
+    const refused = homeGuardTest([process.cwd()], []);
     expect(refused('package.json', true)).toBe(true);
   });
 
   it('lets a read root be read and its metadata read, but refuses a write there', () => {
     const home = path.join(tmp(), 'ann');
-    const refused = homeGuardTest(home, [], [path.join(home, '.nvm', 'node')]);
+    const refused = homeGuardTest([home], [], [path.join(home, '.nvm', 'node')]);
     expect(refused(path.join(home, '.nvm', 'node', 'bin', 'npx'), false)).toBe(false);
     expect(refused(path.join(home, '.nvm', 'node', 'bin', 'npx'), true)).toBe(true);
     expect(refused(path.join(home, '.purplemux', 'port'), false)).toBe(true);
+  });
+
+  it('refuses under each real home it is given', () => {
+    const base = tmp();
+    const refused = homeGuardTest([path.join(base, 'ann'), path.join(base, 'agent')], []);
+    expect(refused(path.join(base, 'ann', 'x'), false)).toBe(true);
+    expect(refused(path.join(base, 'agent', '.claude', 'x'), false)).toBe(true);
+    expect(refused(path.join(base, 'bob', 'x'), true)).toBe(false);
+  });
+});
+
+describe('realHomesAt and scrubEnv', () => {
+  const PASSWD = 'pmuxagent:x:4242:4242::/srv/pmuxagent:/bin/sh\n';
+
+  it('names the start HOME, the passwd home and the agent user\'s home, each once', () => {
+    expect(realHomesAt({}, '/home/ann', '/home/ann', () => PASSWD)).toEqual(['/home/ann']);
+    expect(realHomesAt({}, '/tmp/other-home', '/home/ann', () => PASSWD)).toEqual(['/tmp/other-home', '/home/ann']);
+    expect(realHomesAt({ PMUX_AGENT_USER: ' pmuxagent ' }, '/home/ann', '/home/ann', () => PASSWD)).toEqual(['/home/ann', '/srv/pmuxagent']);
+  });
+
+  it('adds no agent home when passwd names no such user or cannot be read', () => {
+    expect(realHomesAt({ PMUX_AGENT_USER: 'nobody-s5e' }, '/home/ann', '/home/ann', () => PASSWD)).toEqual(['/home/ann']);
+    expect(realHomesAt({ PMUX_AGENT_USER: 'pmuxagent' }, '/home/ann', '/home/ann', () => null)).toEqual(['/home/ann']);
+  });
+
+  it('removes each named variable, and puts back only those that were set', () => {
+    const env: Record<string, string | undefined> = { PMUX_TOKEN: 'invented-token', TMUX: '/tmp/s,1,0', KEEP: 'x' };
+    const restore = scrubEnv(env, ['PMUX_TOKEN', 'TMUX', 'PORT']);
+    expect(env).toEqual({ KEEP: 'x' });
+    restore();
+    expect(env).toEqual({ PMUX_TOKEN: 'invented-token', TMUX: '/tmp/s,1,0', KEEP: 'x' });
   });
 });
 
@@ -197,10 +263,26 @@ describe('installHomeGuard', () => {
     expect(writes).toEqual([true, true, true, false, true]);
   });
 
-  it('keeps a wrapped call\'s own properties (realpathSync.native)', () => {
-    const { target } = fakeFs();
-    installHomeGuard(target, {}, refused, () => {});
-    expect((target.realpathSync as { native: (p: string) => string }).native('/scratch/x')).toBe('done');
+  it('guards realpathSync.native as its own call, and copies no other property of the original', () => {
+    const { target, calls } = fakeFs();
+    const original = target.realpathSync as { native: unknown; extra?: unknown };
+    original.extra = 'unguarded';
+    const seen: IHomeGuardViolation[] = [];
+    installHomeGuard(target, {}, refused, (v) => seen.push(v));
+    const wrapped = target.realpathSync as { native: (p: string) => string; extra?: unknown };
+    expect(wrapped.native).not.toBe(original.native);
+    expect(wrapped.extra).toBeUndefined();
+    expect(wrapped.native('/scratch/x')).toBe('done');
+    expect(() => wrapped.native('/live/x')).toThrow(/EACCES/);
+    expect(calls).toEqual(['realpathSync.native /scratch/x']);
+    expect(seen).toEqual([{ call: 'realpathSync.native', path: '/live/x' }]);
+  });
+
+  it('reads a glob\'s patterns against its cwd, and its cwd', () => {
+    expect(globPaths(['/a/*.json'])).toEqual(['/a/*.json']);
+    expect(globPaths([['x/*', '/b/*'], { cwd: '/c' }])).toEqual(['/c', '/c/x/*', '/b/*']);
+    expect(globPaths(['*', { cwd: pathToFileURL('/d') }])).toEqual(['/d', '/d/*']);
+    expect(globPaths(['*', () => {}])).toEqual(['*']);
   });
 
   it('wraps once, and its undo puts every original back', () => {
@@ -223,9 +305,12 @@ describe('installHomeGuard', () => {
     expect(() => (target.readFile as (p: string) => void)('/live/a')).toThrow(/EACCES/);
   });
 
-  it('reads a string, a Buffer and a file: URL as paths, and nothing else', () => {
+  it('reads a string, a Buffer or another typed array, and a file: URL as paths, and nothing else', () => {
     expect(argPath('/a')).toBe('/a');
     expect(argPath(Buffer.from('/b'))).toBe('/b');
+    expect(argPath(new TextEncoder().encode('/live/u8'))).toBe('/live/u8');
+    const bytes = new TextEncoder().encode('xx/live/view');
+    expect(argPath(new DataView(bytes.buffer, 2))).toBe('/live/view');
     expect(argPath(pathToFileURL('/c'))).toBe('/c');
     expect(argPath(new URL('https://example.invalid/d'))).toBeNull();
     expect(argPath(3)).toBeNull();

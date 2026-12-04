@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { agentUser, homeInPasswd } from '../../src/lib/homes';
 
 // Every test process runs with HOME pointed at a temporary root, so nothing a
 // test does — the pino file logger above all, which resolves ~/.purplemux/logs
@@ -21,6 +22,8 @@ import path from 'path';
 // not by this check.
 
 export const REAL_HOME_ENV = 'PMUX_TEST_REAL_HOME';
+/** Every real home the run started with, joined by path.delimiter: what the worker's home guard refuses (realHomesAt). */
+export const REAL_HOMES_ENV = 'PMUX_TEST_REAL_HOMES';
 export const HOME_ROOT_ENV = 'PMUX_TEST_HOME_ROOT';
 /** The real TMUX_TMPDIR (default /tmp): the acceptance e2e names the LIVE socket directory with it. */
 export const REAL_TMUX_TMPDIR_ENV = 'PMUX_TEST_REAL_TMUX_TMPDIR';
@@ -31,10 +34,32 @@ export const REAL_TMUX_TMPDIR_ENV = 'PMUX_TEST_REAL_TMUX_TMPDIR';
  * tab, workspace, port and tmux client). A test that needs one sets its own value.
  */
 export const SCRUBBED_ENV = [
-  'PMUX_AGENT_USER', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'CODEX_HOME',
+  'PMUX_AGENT_USER', 'PMUX_AGENT_UID', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'CODEX_HOME',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
-  'PMUX_TOKEN', 'PMUX_TAB_TOKEN', 'PMUX_TAB_ID', 'PMUX_WORKSPACE_ID', 'PMUX_PORT', 'TMUX', 'TMUX_PANE',
+  'PMUX_TOKEN', 'PMUX_TAB_TOKEN', 'PMUX_TAB_ID', 'PMUX_WORKSPACE_ID', 'PMUX_PORT', 'PMUX_URL', 'PORT', 'TMUX', 'TMUX_PANE',
+  '__PMUX_APP_DIR', '__PMUX_APP_DIR_UNPACKED',
 ] as const;
+
+/** Removes `names` from `env`; the answer puts back each one that was set. */
+export const scrubEnv = (env: Record<string, string | undefined>, names: readonly string[]): (() => void) => {
+  const saved = new Map(names.map((name) => [name, env[name]] as const));
+  for (const name of names) delete env[name];
+  return () => { for (const [name, value] of saved) if (value !== undefined) env[name] = value; };
+};
+
+/**
+ * The real homes of a run, each once: the HOME it started with, the user's passwd home (it differs when HOME was set to
+ * another folder), and, when PMUX_AGENT_USER is set, the agent user's home in passwd. `readPasswd` gives null when
+ * passwd cannot be read; an agent user passwd does not name adds nothing.
+ */
+export const realHomesAt = (env: Readonly<Record<string, string | undefined>>, home: string, userHome: string, readPasswd: () => string | null): string[] => {
+  const homes = [home, userHome];
+  const user = agentUser(env);
+  const passwd = user ? readPasswd() : null;
+  const agent = user && passwd !== null ? homeInPasswd(user, passwd) : null;
+  if (agent) homes.push(agent);
+  return [...new Set(homes.filter((h) => h !== '').map((h) => path.resolve(h)))];
+};
 
 const OFFSETS_FILE = '.log-offsets.json';
 const PIDS_DIR = '.pids';
@@ -171,11 +196,12 @@ export default function setup(): () => void {
   const realHome = os.homedir();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-test-home-'));
   fs.writeFileSync(path.join(root, OFFSETS_FILE), JSON.stringify(snapshotLogSizes(realHome)));
+  const readPasswd = () => { try { return fs.readFileSync('/etc/passwd', 'utf-8'); } catch { return null; } };
+  process.env[REAL_HOMES_ENV] = realHomesAt(process.env, realHome, os.userInfo().homedir, readPasswd).join(path.delimiter);
   process.env[REAL_HOME_ENV] = realHome;
   process.env[HOME_ROOT_ENV] = root;
   process.env.HOME = root;
-  const scrubbed = new Map(SCRUBBED_ENV.map((name) => [name, process.env[name]] as const));
-  for (const name of SCRUBBED_ENV) delete process.env[name];
+  const restoreScrubbed = scrubEnv(process.env, SCRUBBED_ENV);
   // tmux sockets too: a test that reaches `tmux -L purple` must never reach the
   // LIVE server's sessions (story 16 review r2: a prefix `-t` match could kill one).
   const realTmuxTmpdir = process.env.TMUX_TMPDIR;
@@ -188,7 +214,7 @@ export default function setup(): () => void {
       verifyNoLeaks(realHome, root);
     } finally {
       process.env.HOME = realHome;
-      for (const [name, value] of scrubbed) if (value !== undefined) process.env[name] = value;
+      restoreScrubbed();
       if (realTmuxTmpdir === undefined) delete process.env.TMUX_TMPDIR;
       else process.env.TMUX_TMPDIR = realTmuxTmpdir;
       fs.rmSync(root, { recursive: true, force: true });
