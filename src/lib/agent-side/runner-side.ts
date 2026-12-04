@@ -11,6 +11,7 @@ import {
   HELLO_WITHIN_MS,
   MAX_CHUNK_BYTES,
   MAX_IN_FLIGHT,
+  MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_STREAMS,
   ProtocolError,
   SIGNAL_ANSWER_MS,
@@ -192,6 +193,12 @@ export class RunnerConnection {
    */
   private readonly tombstones = new Set<number>();
   private readonly queue: IQueued[] = [];
+  /**
+   * The bytes of each write sent and not yet answered (a tombstone's too: the runner still holds them), and their sum,
+   * kept under MAX_UPLOAD_BYTES_IN_FLIGHT. A write past it waits in the queue.
+   */
+  private readonly uploadSizes = new Map<number, number>();
+  private uploadBytes = 0;
   private nextId = 1;
   private ready = false;
   private closed = false;
@@ -260,6 +267,11 @@ export class RunnerConnection {
 
   get abandoned(): number {
     return this.tombstones.size;
+  }
+
+  /** The bytes of writes sent to the runner and not yet answered. */
+  get uploadBytesInFlight(): number {
+    return this.uploadBytes;
   }
 
   /** Whether the runner has a free slot: open calls and abandoned ones both hold one. */
@@ -410,7 +422,8 @@ export class RunnerConnection {
         reject(error as IAgentExecError);
         return;
       }
-      if (!(this.ready && this.hasSlot) && this.queue.length >= MAX_QUEUED) {
+      const startsNow = this.ready && this.hasSlot && this.uploadFits(data?.length ?? 0);
+      if (!startsNow && this.queue.length >= MAX_QUEUED) {
         reject(unsentError('EAGAIN', `the runner has ${MAX_QUEUED} calls waiting`));
         return;
       }
@@ -420,9 +433,11 @@ export class RunnerConnection {
       pending.timer = setTimeout(() => {
         const message = `no answer from the runner in ${deadlineMs} ms`;
         if (id === null) {
-          // Still in the queue: it leaves the queue, never sent, and the connection stays.
+          // Still in the queue: it leaves the queue, never sent, and the connection stays. A write that waited for
+          // upload bytes no longer holds back the writes behind it.
           this.queue.splice(this.queue.indexOf(queued), 1);
           reject(unsentError('ETIMEDOUT', message));
+          this.startQueued();
           return;
         }
         this.abandon(id, localError('ETIMEDOUT', message));
@@ -430,9 +445,27 @@ export class RunnerConnection {
       queued.start = (startedId: number) => {
         id = startedId;
       };
-      if (this.ready && this.hasSlot) this.start(queued);
+      if (startsNow) this.start(queued);
       else this.queue.push(queued);
     });
+  }
+
+  /**
+   * Whether a new write of `size` bytes may go out now. Writes go out in their order: one waits while an earlier write
+   * waits in the queue, so a large write is never passed for ever by small ones. A call with no bytes always may.
+   */
+  private uploadFits(size: number): boolean {
+    if (size === 0) return true;
+    if (this.queue.some((queued) => (queued.data?.length ?? 0) > 0)) return false;
+    return this.uploadBytes + size <= MAX_UPLOAD_BYTES_IN_FLIGHT;
+  }
+
+  /** The runner answered `id`, or the connection ended: the bytes of its write are free. */
+  private releaseUpload(id: number): void {
+    const size = this.uploadSizes.get(id);
+    if (size === undefined) return;
+    this.uploadSizes.delete(id);
+    this.uploadBytes -= size;
   }
 
   private start(queued: IQueued): void {
@@ -442,6 +475,10 @@ export class RunnerConnection {
     this.pending.set(id, queued.pending);
     this.send({ ...queued.frame, id });
     const data = queued.data ?? Buffer.alloc(0);
+    if (data.length > 0) {
+      this.uploadSizes.set(id, data.length);
+      this.uploadBytes += data.length;
+    }
     for (let at = 0; at < data.length; at += MAX_CHUNK_BYTES) {
       this.send({ t: 'win', id, b64: data.subarray(at, at + MAX_CHUNK_BYTES).toString('base64') });
     }
@@ -458,8 +495,24 @@ export class RunnerConnection {
     if (this.tombstones.size >= MAX_IN_FLIGHT) this.drop(`${MAX_IN_FLIGHT} requests never answered`);
   }
 
+  /**
+   * Sends the queued calls that may go out, in their order. A write that does not fit stays, with every write behind it;
+   * a call with no bytes behind it still goes.
+   */
   private startQueued(): void {
-    while (this.ready && !this.closed && this.hasSlot && this.queue.length > 0) this.start(this.queue.shift()!);
+    let writeWaits = false;
+    let at = 0;
+    while (this.ready && !this.closed && this.hasSlot && at < this.queue.length) {
+      const queued = this.queue[at];
+      const size = queued.data?.length ?? 0;
+      if (size > 0 && (writeWaits || this.uploadBytes + size > MAX_UPLOAD_BYTES_IN_FLIGHT)) {
+        writeWaits = true;
+        at += 1;
+        continue;
+      }
+      this.queue.splice(at, 1);
+      this.start(queued);
+    }
   }
 
   private send(message: object): void {
@@ -511,6 +564,7 @@ export class RunnerConnection {
       // A late frame for a call the server gave up on: discarded. Its answer frees the runner's slot.
       if (message.t === 'res') {
         this.tombstones.delete(message.id);
+        this.releaseUpload(message.id);
         // A late unwatch answer: the runner holds the watch no more.
         const w = this.lateUnwatches.get(message.id);
         this.lateUnwatches.delete(message.id);
@@ -550,6 +604,7 @@ export class RunnerConnection {
       : undefined;
     if (pending.kind !== 'file' && message.ok && Object.hasOwn(message, 'value')) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
     this.pending.delete(message.id);
+    this.releaseUpload(message.id);
     clearTimeout(pending.timer);
     // A watch is armed from its ok answer on, here and in the registry at once: a frame later in the same read (a chg,
     // a lost) finds it armed in both (#153 r1 F2).
@@ -584,6 +639,8 @@ export class RunnerConnection {
       pending.reject(lost());
     }
     this.pending.clear();
+    this.uploadSizes.clear();
+    this.uploadBytes = 0;
     for (const queued of this.queue.splice(0)) {
       clearTimeout(queued.pending.timer);
       queued.pending.reject(lost());

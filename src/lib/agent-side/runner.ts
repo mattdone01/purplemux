@@ -1,6 +1,7 @@
 import net from 'net';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
+  AGENT_UPLOAD_BUDGET_FULL,
   bytesOfBase64,
   checkServerMessage,
   DEAD_AFTER_MS,
@@ -12,6 +13,7 @@ import {
   MAX_CHUNK_BYTES,
   MAX_ERROR_MESSAGE,
   MAX_IN_FLIGHT,
+  MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -109,6 +111,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       watches.closeAll();
       for (const upload of uploads.values()) upload.done();
       uploads.clear();
+      uploadBytes = 0;
       clearInterval(dead);
       if (reason) options.log('runner-protocol-error', { reason });
       socket.destroy();
@@ -156,9 +159,11 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
 
     /**
      * The bytes of a write or confined create, until all `size` of them are in; then the call runs. `done` settles the
-     * request's slot.
+     * request's slot. A `refused` write keeps no bytes: its chunks are counted and dropped, then it is refused.
      */
-    const uploads = new Map<number, { request: IFileWire; chunks: Buffer[]; got: number; done: () => void }>();
+    const uploads = new Map<number, { request: IFileWire; chunks: Buffer[]; got: number; done: () => void; refused: boolean }>();
+    /** The declared bytes of the writes held or running, from their request to their answer. */
+    let uploadBytes = 0;
 
     const runFile = async (request: IFileWire, data: Buffer): Promise<void> => {
       try {
@@ -183,10 +188,18 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       }
     };
 
-    /** A file request: a call with bytes waits for its chunks; any other runs now. */
+    /**
+     * A file request: a call with bytes waits for its chunks; any other runs now. The server queues a write past
+     * MAX_UPLOAD_BYTES_IN_FLIGHT, so one that comes anyway is a server fault: that write alone is refused, after its
+     * chunks, and the connection stays (one bad write must not end every tab's terminal).
+     */
     const fileRequest = (request: IFileWire): Promise<void> => {
-      if (!request.size) return runFile(request, Buffer.alloc(0));
-      return new Promise((done) => uploads.set(request.id, { request, chunks: [], got: 0, done }));
+      const size = request.size ?? 0;
+      if (size === 0) return runFile(request, Buffer.alloc(0));
+      const refused = uploadBytes + size > MAX_UPLOAD_BYTES_IN_FLIGHT;
+      if (refused) options.log('runner-upload-refused', { id: request.id, size, held: uploadBytes, max: MAX_UPLOAD_BYTES_IN_FLIGHT });
+      else uploadBytes += size;
+      return new Promise((done) => uploads.set(request.id, { request, chunks: [], got: 0, done, refused }));
     };
 
     const fileChunk = (id: number, b64: string): void => {
@@ -196,10 +209,19 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       const size = upload.request.size ?? 0;
       upload.got += bytes.length;
       if (upload.got > size) throw new ProtocolError(`file bytes past the size of request ${id}`);
-      upload.chunks.push(bytes);
+      if (!upload.refused) upload.chunks.push(bytes);
       if (upload.got < size) return;
       uploads.delete(id);
-      void runFile(upload.request, Buffer.concat(upload.chunks)).finally(upload.done);
+      if (upload.refused) {
+        const message = `the runner holds ${MAX_UPLOAD_BYTES_IN_FLIGHT} bytes of writes in flight`;
+        send({ t: 'res', id, ok: false, err: { message, code: AGENT_UPLOAD_BUDGET_FULL } });
+        upload.done();
+        return;
+      }
+      void runFile(upload.request, Buffer.concat(upload.chunks)).finally(() => {
+        uploadBytes -= size;
+        upload.done();
+      });
     };
 
     const runSignal = async (request: ISignalWire): Promise<void> => {
