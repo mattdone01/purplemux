@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import {
   RECEIPT_PLACEHOLDER,
   RECEIPT_STATES,
+  deletedWorkspacesFold,
+  deletedWorkspacesLine,
   faceNow,
+  isDeletedWorkspaceAnswer,
   isRedReceiptState,
   parseReceiptMode,
   pinFieldsRefusal,
@@ -145,5 +148,41 @@ describe('mission receipts: the mode (off | warn | block, default warn)', () => 
     expect(receiptModeValueRefusal('mission.receipt.mode', 'warn')).toBeNull();
     expect(receiptModeValueRefusal('mission.receipt.mode', 'yes')).toBe('mission.receipt.mode must be off, warn, block, got "yes"');
     expect(receiptModeValueRefusal('mission.opener.mode', 'yes')).toBeNull();
+  });
+});
+
+// mc-receipts R8: the fold rule and its wording, from the vectors the phone copies byte for byte.
+describe('mission receipts: answers of deleted workspaces fold into one line (R8)', () => {
+  const folds = JSON.parse(fs.readFileSync(path.resolve('tests/fixtures/mission-receipt-folds.json'), 'utf8')) as {
+    fold: Array<{ name: string; now: number; receipt: IMissionAnswerReceipt; folded: boolean }>;
+    line: Array<{ answers: number; workspaces: number; text: string }>;
+    totals: Array<{
+      name: string;
+      orphanedTotal: number | null;
+      orphanedByWorkspace: Array<{ workspaceId: string; count: number }> | null;
+      served: string[];
+      line: string | null;
+      groups: Array<{ workspaceId: string; count: number; shown: number; heading: string; cut: string | null }>;
+    }>;
+  };
+
+  it.each(folds.fold.map((vector) => [vector.name, vector] as const))('%s', (_name, vector) => {
+    expect(isDeletedWorkspaceAnswer(vector.receipt, vector.now)).toBe(vector.folded);
+  });
+
+  it.each(folds.line.map((vector) => [vector.text, vector] as const))('%s', (_text, vector) => {
+    expect(deletedWorkspacesLine(vector.answers, vector.workspaces)).toBe(vector.text);
+  });
+
+  // Review r1, F1: the line and the groups from the served totals, never from the rows the slim snapshot served.
+  it.each(folds.totals.map((vector) => [vector.name, vector] as const))('%s', (_name, vector) => {
+    expect(deletedWorkspacesFold(vector, vector.served)).toEqual({ line: vector.line, groups: vector.groups });
+  });
+
+  it('the vectors fold and keep, and name one and many', () => {
+    expect(folds.fold).toHaveLength(9);
+    expect(folds.fold.filter((vector) => vector.folded)).toHaveLength(4);
+    expect(folds.line).toHaveLength(3);
+    expect(folds.totals).toHaveLength(9);
   });
 });

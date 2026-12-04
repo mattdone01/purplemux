@@ -108,32 +108,41 @@ const query = (patch: Partial<IMissionHistoryQuery> = {}): IMissionHistoryQuery 
 const noName = () => null;
 
 describe('slim snapshot (ADR-0051 §1)', () => {
-  it('keeps every open item and only the 20 newest closed items, with their answers and deliveries', () => {
+  it('keeps every open item, every answer not done, and only the 20 newest done items, with their answers and deliveries', () => {
     const store = newStore();
+    // mc-receipts R8 review r1, F4: an acknowledged answer that is not done is never cut, however old.
+    for (let index = 0; index < 3; index += 1) {
+      const id = `received-${index}`;
+      open(store, id);
+      acknowledge(store, answer(store, id).answer.id);
+    }
     for (let index = 0; index < 25; index += 1) {
       const id = `closed-${String(index).padStart(2, '0')}`;
       open(store, id);
       acknowledge(store, answer(store, id).answer.id);
+      cancel(store, id);
     }
     open(store, 'open-1');
     const full = store.snapshot();
     const slim = store.snapshot([], undefined, { closedLimit: 20 });
 
-    expect(full.items).toHaveLength(26);
+    expect(full.items).toHaveLength(29);
     expect(full.historyTotal).toBeUndefined();
     expect(slim.items.map((item) => item.id)).toContain('open-1');
-    const closed = slim.items.filter((item) => item.state !== 'open');
+    expect(slim.items.filter((item) => item.state === 'answered').map((item) => item.id).sort()).toEqual(['received-0', 'received-1', 'received-2']);
+    const closed = slim.items.filter((item) => item.state === 'cancelled');
     expect(closed).toHaveLength(20);
-    expect(closed.map((item) => item.id)).not.toContain('closed-00');
+    expect(closed.map((item) => item.id)).not.toContain('closed-04');
     expect(closed[0].id).toBe('closed-24');
-    expect(slim.answers).toHaveLength(20);
-    expect(slim.deliveries).toHaveLength(20);
-    expect(new Set(slim.answers.map((entry) => entry.itemId))).toEqual(new Set(closed.map((item) => item.id)));
-    expect(slim.historyTotal).toBe(25);
+    expect(slim.answers).toHaveLength(23);
+    expect(slim.deliveries).toHaveLength(23);
+    expect(new Set(slim.answers.map((entry) => entry.itemId)))
+      .toEqual(new Set(slim.items.filter((item) => item.state !== 'open').map((item) => item.id)));
+    expect(slim.historyTotal).toBe(28);
     expect(slim.unreadReplyItems).toBe(0);
     // The cut lists carry their whole count, so no client shows 20 as all (review r1, finding 2).
-    expect(slim.answeredTotal).toBe(25);
-    expect(slim.acknowledgedUnresolvedTotal).toBe(25);
+    expect(slim.answeredTotal).toBe(3);
+    expect(slim.acknowledgedUnresolvedTotal).toBe(3);
     expect(full.answeredTotal).toBeUndefined();
     expect(full.acknowledgedUnresolvedTotal).toBeUndefined();
     store.close();
