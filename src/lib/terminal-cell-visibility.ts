@@ -20,7 +20,7 @@ import type { ITheme } from '@xterm/xterm';
  *
  * A visible cell can also hold code points that draw nothing (a zero-width space, a Unicode tag character, a
  * bidirectional control): xterm.js keeps a zero-width code point in the cell before it. Such a cell is hidden text
- * too, except for the three that build an emoji (ZWJ, VS15, VS16) in a cell whose first code point is pictographic.
+ * too, except one variation selector then one ZWJ in a cell whose first code point is pictographic, and a keycap.
  */
 
 /** The cell style fields of an xterm.js IBufferCell. The flags are numbers: 0 is off. */
@@ -121,13 +121,15 @@ export const isHiddenCell = (cell: ICellStyleLike, render: ICellRender): boolean
 
 const DEFAULT_IGNORABLE = /^\p{Default_Ignorable_Code_Point}$/u;
 const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
-/** ZWJ, VS15 and VS16: the default-ignorable code points that join or style an emoji. */
-const EMOJI_JOINERS = new Set(['\u200D', '\uFE0E', '\uFE0F']);
+/** In an emoji cell, the code points that draw nothing may be one variation selector, then one ZWJ. */
+const EMOJI_TAIL = /^[\uFE0E\uFE0F]?\u200D?$/u;
+const KEYCAP = /^[0-9#*]\uFE0F\u20E3$/u;
 
 /** True when the cell's text holds a code point that draws nothing (Default_Ignorable_Code_Point), outside an emoji. */
 export const holdsInvisibleCodePoint = (chars: string): boolean => {
+  if (KEYCAP.test(chars)) return false;
   const points = [...chars];
   const emoji = points.length > 0 && PICTOGRAPHIC.test(points[0]);
-  // A joiner is never pictographic itself, so in an emoji cell it always follows the base.
-  return points.some((point) => DEFAULT_IGNORABLE.test(point) && !(emoji && EMOJI_JOINERS.has(point)));
+  const ignorable = points.filter((point) => DEFAULT_IGNORABLE.test(point)).join('');
+  return emoji ? !EMOJI_TAIL.test(ignorable) : ignorable !== '';
 };

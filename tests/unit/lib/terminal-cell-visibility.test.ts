@@ -153,8 +153,10 @@ describe('holdsInvisibleCodePoint', () => {
     expect(holdsInvisibleCodePoint('a\u200D')).toBe(true);
     expect(holdsInvisibleCodePoint('a\uFE0F')).toBe(true);
     expect(holdsInvisibleCodePoint('\u200D')).toBe(true);
-    // A keycap's base is a digit, not a pictograph: refused (the ruled exception names a pictographic base).
-    expect(holdsInvisibleCodePoint('1\uFE0F\u20E3')).toBe(true);
+    // A keycap copies; a keycap with a tag character after it does not. Repeated selectors after an emoji do not.
+    expect(holdsInvisibleCodePoint('1\uFE0F\u20E3')).toBe(false);
+    expect(holdsInvisibleCodePoint('#\uFE0F\u20E3\u{E0021}')).toBe(true);
+    expect(holdsInvisibleCodePoint('\u2764' + '\uFE0F'.repeat(8))).toBe(true);
     // Other default-ignorables stay refused after a pictograph.
     expect(holdsInvisibleCodePoint('\u2764\u200B')).toBe(true);
     expect(holdsInvisibleCodePoint('\u{1F3F4}\u{E0067}\u{E007F}')).toBe(true);
