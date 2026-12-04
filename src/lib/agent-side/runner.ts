@@ -14,10 +14,14 @@ import {
   MAX_IN_FLIGHT,
   PROTOCOL_VERSION,
   ProtocolError,
+  fileChunkBytes,
+  isWireErrorCode,
   type IExecWire,
+  type IFileWire,
   type ISignalWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
+import { runFileCall } from '@/lib/agent-side/file-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import type { IAgentExecError, IAgentSide } from '@/lib/agent-side/types';
 
@@ -58,16 +62,13 @@ const answerBy = <T,>(run: Promise<T>, ms: number): Promise<T> =>
 /** The slack past timeout + grace before a side that never settles is answered for. */
 const ANSWER_SLACK_MS = 250;
 
-/** An errno name or a Node error code that the protocol carries; another code is left out. */
-const SENDABLE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
-
 const wireErrorOf = (error: unknown): IWireError => {
   const failed = error as IAgentExecError;
   const code = failed?.code;
   return {
     message: String(failed?.message ?? error).slice(0, MAX_ERROR_MESSAGE),
-    ...(typeof code === 'number' && Number.isSafeInteger(code) ? { code } : {}),
-    ...(typeof code === 'string' && SENDABLE_CODE.test(code) ? { code } : {}),
+    // An errno name, a Node error code, or a file call's own code (S5c-2); another code is left out.
+    ...(isWireErrorCode(code) ? { code } : {}),
     ...(typeof failed?.signal === 'string' ? { signal: failed.signal } : {}),
     ...(typeof failed?.killed === 'boolean' ? { killed: failed.killed } : {}),
   };
@@ -99,6 +100,8 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       closed = true;
       clearInterval(beat);
       streams.closeAll();
+      for (const upload of uploads.values()) upload.done();
+      uploads.clear();
       clearInterval(dead);
       if (reason) options.log('runner-protocol-error', { reason });
       socket.destroy();
@@ -144,6 +147,45 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       }
     };
 
+    /**
+     * The bytes of a write or confined create, until all `size` of them are in; then the call runs. `done` settles the
+     * request's slot.
+     */
+    const uploads = new Map<number, { request: IFileWire; chunks: Buffer[]; got: number; done: () => void }>();
+
+    const runFile = async (request: IFileWire, data: Buffer): Promise<void> => {
+      try {
+        const value = await runFileCall(side.files, request, data);
+        if (request.call === 'read') {
+          sendOutput(request.id, 1, Buffer.from(value as string, 'utf-8'));
+          send({ t: 'res', id: request.id, ok: true });
+        } else {
+          send(value === undefined ? { t: 'res', id: request.id, ok: true } : { t: 'res', id: request.id, ok: true, value });
+        }
+      } catch (error) {
+        send({ t: 'res', id: request.id, ok: false, err: wireErrorOf(error) });
+      }
+    };
+
+    /** A file request: a call with bytes waits for its chunks; any other runs now. */
+    const fileRequest = (request: IFileWire): Promise<void> => {
+      if (!request.size) return runFile(request, Buffer.alloc(0));
+      return new Promise((done) => uploads.set(request.id, { request, chunks: [], got: 0, done }));
+    };
+
+    const fileChunk = (id: number, b64: string): void => {
+      const upload = uploads.get(id);
+      if (!upload) throw new ProtocolError(`file bytes for id ${id}, which takes none`);
+      const bytes = fileChunkBytes(b64);
+      const size = upload.request.size ?? 0;
+      upload.got += bytes.length;
+      if (upload.got > size) throw new ProtocolError(`file bytes past the size of request ${id}`);
+      upload.chunks.push(bytes);
+      if (upload.got < size) return;
+      uploads.delete(id);
+      void runFile(upload.request, Buffer.concat(upload.chunks)).finally(upload.done);
+    };
+
     const runSignal = async (request: ISignalWire): Promise<void> => {
       try {
         await side.signal({ pid: request.pid, signal: request.signal, group: request.group });
@@ -164,6 +206,10 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
             streams.open(message);
             continue;
           }
+          if (message.t === 'win') {
+            fileChunk(message.id, message.b64);
+            continue;
+          }
           if (message.t !== 'req') {
             streams.frame(message);
             continue;
@@ -171,7 +217,7 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
           open.add(message.id);
-          const run = message.op === 'exec' ? runExec(message) : runSignal(message);
+          const run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
           void run.finally(() => open.delete(message.id));
         }
       } catch (error) {

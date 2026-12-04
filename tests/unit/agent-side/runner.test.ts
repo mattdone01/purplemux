@@ -231,6 +231,48 @@ describe.skipIf(process.platform !== 'linux')('limits', () => {
     await done;
     expect(runnerLogs.at(-1)).toEqual(['runner-protocol-error', { reason: 'more than 64 requests in flight' }]);
   });
+
+  it.each([
+    ['file bytes for an id that is not open', [{ t: 'win', id: 7, b64: 'eA==' }], 'file bytes for id 7, which takes none'],
+    ['file bytes for a call that takes none', [
+      { t: 'req', id: 1, op: 'file', call: 'list', path: '/nonexistent-s5c2' }, { t: 'win', id: 1, b64: 'eA==' },
+    ], 'file bytes for id 1, which takes none'],
+    ['file bytes past the size', [
+      { t: 'req', id: 1, op: 'file', call: 'write', path: '/nonexistent-s5c2/f', size: 1 }, { t: 'win', id: 1, b64: 'eHg=' },
+    ], 'file bytes past the size of request 1'],
+    ['a file request with a relative path', [{ t: 'req', id: 1, op: 'file', call: 'rm', path: 'rel', recursive: true, force: true, dir: false }], 'bad path'],
+  ])('a server that sends %s is dropped by the runner, and nothing is written', async (_name, frames, reason) => {
+    const pair = await socketPair();
+    const { runRunnerSession } = await import('@/lib/agent-side/runner');
+    const writes: string[] = [];
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: { ...LOCAL_AGENT_SIDE.files, write: async (file) => { writes.push(file); }, rm: async (file) => { writes.push(file); } },
+    };
+    const done = runRunnerSession(pair.runnerEnd, { log: runnerLog, side });
+    for (const frame of frames) pair.serverEnd.write(encodeFrame(frame));
+    await done;
+    expect(runnerLogs.at(-1)).toEqual(['runner-protocol-error', { reason }]);
+    expect(writes).toEqual([]);
+  });
+
+  it('a write waits for all its bytes, then runs once with them', async () => {
+    const pair = await socketPair();
+    const { runRunnerSession } = await import('@/lib/agent-side/runner');
+    const writes: Array<[string, Buffer]> = [];
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: { ...LOCAL_AGENT_SIDE.files, write: async (file, data) => { writes.push([file, Buffer.from(data)]); } },
+    };
+    void runRunnerSession(pair.runnerEnd, { log: runnerLog, side });
+    pair.serverEnd.write(encodeFrame({ t: 'req', id: 1, op: 'file', call: 'write', path: '/x/f', size: 3 }));
+    pair.serverEnd.write(encodeFrame({ t: 'win', id: 1, b64: Buffer.from('ab').toString('base64') }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(writes).toEqual([]);
+    pair.serverEnd.write(encodeFrame({ t: 'win', id: 1, b64: Buffer.from('c').toString('base64') }));
+    await waitFor(() => writes.length === 1);
+    expect(writes).toEqual([['/x/f', Buffer.from('abc')]]);
+  });
 });
 
 /** Two connected sockets over an abstract unix socket. */
@@ -255,10 +297,21 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
     const { server } = await serve();
     await expect(exec(server, { file: 'true', args: [] })).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
     await expect(server.side.signal({ pid: 4242, signal: 'SIGTERM' })).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
-    for (const call of Object.values(server.side.files)) {
-      await expect((call as () => Promise<unknown>)()).rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
-    }
-    expect(Object.keys(server.side.files)).toHaveLength(10);
+    const files = server.side.files;
+    const calls: Array<[string, () => Promise<unknown>]> = [
+      ['read', () => files.read('/tmp/s5c2')],
+      ['write', () => files.write('/tmp/s5c2', 'x')],
+      ['stat', () => files.stat('/tmp/s5c2')],
+      ['list', () => files.list('/tmp')],
+      ['rm', () => files.rm('/tmp/s5c2')],
+      ['mkdir', () => files.mkdir('/tmp/s5c2')],
+      ['symlink', () => files.symlink('x', '/tmp/s5c2')],
+      ['rename', () => files.rename('/tmp/s5c2', '/tmp/s5c2b')],
+      ['chmod', () => files.chmod('/tmp/s5c2', 0o600)],
+      ['createConfined', () => files.createConfined('/tmp/s5c2', 'x', { roots: ['/tmp'] })],
+    ];
+    expect(calls.map(([name]) => name).sort()).toEqual(Object.keys(files).sort());
+    for (const [, call] of calls) await expect(call()).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
   });
 

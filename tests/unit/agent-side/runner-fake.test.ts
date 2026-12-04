@@ -2,12 +2,15 @@ import { EventEmitter } from 'events';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP } from '@/lib/agent-side/protocol';
 import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
+import { fileCalls, fileResultOf } from '@/lib/agent-side/file-wire';
+import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 
 // A runner that lies (S5c; design §R3-5): the server treats every byte from the runner as data, checks every frame,
 // and drops the connection on the first one that breaks the protocol. Here a fake runner is an in-memory socket, so a
-// test sends any bytes it likes. Paths in file-call answers (`..`, an absolute path, a symlink) come with the file
-// calls (S5c-2); for exec, a path in the output is only text.
+// test sends any bytes it likes. For exec, a path in the output is only text; a file call's answer is checked against
+// its call's grammar (S5c-2), so a name that leaves the folder (`..`, an absolute path) or a followed stat that ends on
+// a link is a lie.
 
 class FakeSocket extends EventEmitter implements IRunnerSocket {
   readonly sent: Record<string, unknown>[] = [];
@@ -373,4 +376,144 @@ describe('fuzz: random frames and bytes never escape the protocol check (exec an
       if ('stdout' in (settled as object)) expect(((settled as { stdout: Buffer }).stdout).length).toBeLessThanOrEqual(16);
     }
   }, 60_000);
+});
+
+// Probe 26: a list name that climbs to a file of the server user's. Built from parts, so no literal path names it.
+const CLIMB = ['..', '..', '.purplemux', 'config.json'].join('/');
+
+describe('a fake runner: file-call answers (S5c-2, §R3-5)', () => {
+  it.each([
+    ['a list name `..`', [{ name: '..', kind: 'dir' }], 'bad list name ".."'],
+    ['a list name that is an absolute path', [{ name: '/etc/passwd', kind: 'file' }], 'bad list name "/etc/passwd"'],
+    ['a list name with a slash', [{ name: 'a/b', kind: 'file' }], 'bad list name "a/b"'],
+    ['a list name that climbs out (probe 26)', [{ name: CLIMB, kind: 'file' }], `bad list name ${JSON.stringify(CLIMB)}`],
+    ['a list name with NUL', [{ name: 'a\0b', kind: 'file' }], 'bad list name "a\\u0000b"'],
+    ['a list name over 255', [{ name: 'x'.repeat(256), kind: 'file' }], `bad list name ${JSON.stringify('x'.repeat(256)).slice(0, 80)}`],
+    ['a list name twice', [{ name: 'a', kind: 'file' }, { name: 'a', kind: 'dir' }], 'a list name twice'],
+    ['a list kind out of the set', [{ name: 'a', kind: 'socket' }], 'bad list kind'],
+    ['a list entry with an extra key', [{ name: 'a', kind: 'symlink', target: '/etc' }], 'bad list entry'],
+    ['a list that is no array', { a: 'file' }, 'bad list answer'],
+  ])('%s', async (_name, value, reason) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.list('/home/agent/ws'));
+    socket.feed({ t: 'res', id: 1, ok: true, value });
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe(reason);
+    expect(socket.destroyed).toBe(true);
+  });
+
+  it.each([
+    ['a followed stat that ends on a link', true, { kind: 'symlink', size: 1, mode: 0o777, mtimeMs: 1 }, 'a followed stat answered a link'],
+    ['a stat kind out of the set', false, { kind: 'fifo', size: 1, mode: 0o644, mtimeMs: 1 }, 'bad stat kind'],
+    ['a stat mode past 0o7777', true, { kind: 'file', size: 1, mode: 0o100644, mtimeMs: 1 }, 'bad stat mode'],
+    ['a negative stat size', true, { kind: 'file', size: -1, mode: 0o644, mtimeMs: 1 }, 'bad stat size'],
+    ['a stat mtimeMs that is no number', true, { kind: 'file', size: 1, mode: 0o644, mtimeMs: '1' }, 'bad stat mtimeMs'],
+    ['a stat with a link target', false, { kind: 'symlink', size: 1, mode: 0o777, mtimeMs: 1, target: '/etc' }, 'bad stat answer'],
+  ])('%s', async (_name, follow, value, reason) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.stat('/home/agent/ws/a', { follow }));
+    socket.feed({ t: 'res', id: 1, ok: true, value });
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe(reason);
+  });
+
+  it('a stat that does not follow may answer a link; a list may name one', async () => {
+    const { socket, connection, logs } = connect();
+    const stat = connection.file(fileCalls.stat('/home/agent/ws/a', { follow: false }));
+    const list = connection.file(fileCalls.list('/home/agent/ws'));
+    socket.feed({ t: 'res', id: 1, ok: true, value: { kind: 'symlink', size: 4, mode: 0o777, mtimeMs: 1.5 } });
+    socket.feed({ t: 'res', id: 2, ok: true, value: [{ name: 'l', kind: 'symlink' }, { name: '.hidden', kind: 'file' }] });
+    expect(await stat).toEqual({ kind: 'symlink', size: 4, mode: 0o777, mtimeMs: 1.5 });
+    expect(await list).toEqual([{ name: 'l', kind: 'symlink' }, { name: '.hidden', kind: 'file' }]);
+    expect(dropReason(logs)).toBeUndefined();
+  });
+
+  it.each([
+    ['output for a write call', () => fileCalls.write('/home/agent/f', 'x'), [{ t: 'out', id: 1, fd: 1, b64: 'aGk=' }], 'output for a write call'],
+    ['a value for an rm call', () => fileCalls.rm('/home/agent/f'), [{ t: 'res', id: 1, ok: true, value: true }], 'a value for a rm call'],
+    ['a stat answer with no value', () => fileCalls.stat('/home/agent/f'), [{ t: 'res', id: 1, ok: true }], 'a stat answer with no value'],
+    ['a read past its bound', () => fileCalls.read('/home/agent/f', { maxBytes: 4 }),
+      [{ t: 'out', id: 1, fd: 1, b64: Buffer.alloc(13).toString('base64') }], 'output past maxBuffer for request 1'],
+    ['stderr for a read', () => fileCalls.read('/home/agent/f'), [{ t: 'out', id: 1, fd: 2, b64: 'aGk=' }], 'stderr for a file call 1'],
+  ])('%s', async (_name, make, frames, reason) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(make());
+    for (const frame of frames) socket.feed(frame);
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe(reason);
+  });
+
+  it('the answer check alone refuses bytes for a call that is not a read (the second layer)', () => {
+    const none = { hasValue: false, value: undefined };
+    expect(() => fileResultOf(fileCalls.write('/a', 'x').request, { ...none, bytes: Buffer.from('x') })).toThrow('output for a write call');
+    expect(() => fileResultOf(fileCalls.stat('/a').request, { hasValue: true, value: { kind: 'file', size: 0, mode: 0, mtimeMs: 0 }, bytes: Buffer.from('x') }))
+      .toThrow('output for a stat call');
+    expect(fileResultOf(fileCalls.read('/a').request, { ...none, bytes: Buffer.from('x') })).toBe('x');
+  });
+
+  it('a value for an exec request is a lie', async () => {
+    const { socket, connection, logs } = connect();
+    const call = execOne(connection);
+    socket.feed({ t: 'res', id: 1, ok: true, value: [] });
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe('a value for exec request 1');
+  });
+
+  it('a read at its bound decodes as text; a write sends its bytes as win chunks after the request', async () => {
+    const { socket, connection } = connect();
+    const read = connection.file(fileCalls.read('/home/agent/f', { maxBytes: 4 }));
+    socket.feed({ t: 'out', id: 1, fd: 1, b64: Buffer.from('héllo!').toString('base64') });
+    socket.feed({ t: 'res', id: 1, ok: true });
+    expect(await read).toBe('héllo!');
+    const data = Buffer.alloc(3 * MAX_CHUNK_BYTES + 1, 7);
+    const write = connection.file(fileCalls.write('/home/agent/big', data, { atomic: true }));
+    const sent = socket.sent.filter((m) => m.id === 2);
+    expect(sent[0]).toEqual({ t: 'req', id: 2, op: 'file', call: 'write', path: '/home/agent/big', size: data.length, atomic: true });
+    expect(sent.slice(1).map((m) => m.t)).toEqual(['win', 'win', 'win', 'win']);
+    expect(Buffer.concat(sent.slice(1).map((m) => Buffer.from(m.b64 as string, 'base64')))).toEqual(data);
+    socket.feed({ t: 'res', id: 2, ok: true });
+    expect(await write).toBeUndefined();
+  });
+
+  it.each([
+    ['ENOENT', 'ENOENT'],
+    ['EEXIST', 'EEXIST'],
+    ['the confinement refusal', PATH_CONFINEMENT_CODE],
+    ['the read bound', 'agent-file-too-large'],
+  ])('an error keeps its code: %s', async (_name, code) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.read('/home/agent/f'));
+    socket.feed({ t: 'res', id: 1, ok: false, err: { message: 'no', code } });
+    await expect(call).rejects.toMatchObject({ code, message: 'no' });
+    expect(dropReason(logs)).toBeUndefined();
+  });
+
+  it.each([
+    ['a relative path', () => fileCalls.rm('home/agent/f')],
+    ['a path with `..`', () => fileCalls.read('/home/agent/../../etc/shadow')],
+    ['a path that is not normal', () => fileCalls.list('/home//agent')],
+    ['a path with NUL', () => fileCalls.stat('/home/agent/f\0')],
+    ['a rename target with `..`', () => fileCalls.rename('/home/agent/a', '/home/agent/../b')],
+    ['atomic and exclusive', () => fileCalls.write('/home/agent/f', 'x', { atomic: true, exclusive: true })],
+    ['a mode past 0o7777', () => fileCalls.chmod('/home/agent/f', 0o10000)],
+    ['a confinement root that is relative', () => fileCalls.createConfined('/home/agent/f', 'x', { roots: ['agent'] })],
+  ])('the server refuses %s itself (EINVAL), and nothing goes out', async (_name, make) => {
+    const { socket, connection } = connect();
+    await expect(connection.file(make())).rejects.toMatchObject({ code: 'EINVAL' });
+    expect(socket.sent).toEqual([]);
+    expect(connection.isOpen).toBe(true);
+  });
+
+  it('a write over 64 MiB is refused before it goes out', async () => {
+    const { socket, connection } = connect();
+    const call = connection.file({ request: { op: 'file', call: 'write', path: '/home/agent/f', size: 64 * 1024 * 1024 + 1 }, data: Buffer.alloc(0) });
+    await expect(call).rejects.toMatchObject({ code: 'EINVAL' });
+    expect(socket.sent).toEqual([]);
+  });
+
+  it('a file call with no answer rejects ETIMEDOUT at its deadline', async () => {
+    const { connection } = connect({ fileAnswerMs: 20 });
+    await expect(connection.file(fileCalls.list('/home/agent'))).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+    expect(connection.isOpen).toBe(true);
+  });
 });
