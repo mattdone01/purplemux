@@ -819,6 +819,26 @@ describe('GhActionsReader: the pool share and the rate read (FC1 review r1)', ()
     expect(reader.view(R).repos[0].activeRunsUnread).toBe(0);
   });
 
+  it('an active run whose read jobs show one active, read before its last update, does not keep the pool\'s jobs not known', async () => {
+    // Its jobs were read while it was queued, and it runs now. The read job is still queued or running, so the pool is
+    // known busy: the job counts, and the job's new state waits for the next job read.
+    const run: IFakeRun = {
+      id: 7, created: NOW - 10 * MIN, updated: NOW - 10 * MIN, status: 'queued', attempt: 1,
+      jobs: [{ labels: ['v2-ci-ec2'], status: 'queued', started: null, completed: null }],
+    };
+    const { gh } = fakeGh({ 'o/r': [run] });
+    let now = NOW;
+    const reader = new GhActionsReader({ gh, now: () => now });
+    await reader.refresh(R, R);
+    Object.assign(run, { status: 'in_progress', updated: NOW + MIN, jobs: [{ ...run.jobs[0], status: 'in_progress', started: NOW + MIN }] });
+    now += 2 * MIN;
+    // Only the three lists fit in the hour: the jobs are not read again.
+    reader.restoreBudget(spent(CALL_CAP - 3, now - MIN));
+    await reader.refresh(R, R);
+    expect(reader.stateOf('o/r')!.runs.get(7)!.status).toBe('in_progress');
+    expect(reader.view(R)).toMatchObject({ unreadRuns: 1, repos: [{ activeRunsUnread: 0 }] });
+  });
+
   it('an active run whose read jobs show none active counts in activeRunsUnread, and its jobs are read first', async () => {
     // Five runs start at once in the pool repo, after an older run; the pool pass reads three jobs a cycle.
     const old = done(1, NOW - 2 * HOUR, 'v2-ci-ec2');
