@@ -3,6 +3,7 @@ import { useTheme } from 'next-themes';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import { DiffView, DiffModeEnum, getLang } from '@git-diff-view/react';
 import { parseMultiFileDiff, getDisplayName, buildFileDiffString, type IGitDiffFile } from '@/lib/parse-git-diff';
+import { fileContentView, type IFileContentAnswer, type IFileContentView } from '@/lib/file-content-view';
 import useConfigStore from '@/hooks/use-config-store';
 import useIsMobile from '@/hooks/use-is-mobile';
 
@@ -114,11 +115,6 @@ interface IFileDiffCardProps {
   diffFontSize: number;
 }
 
-interface IFileContent {
-  oldContent: string;
-  newContent: string;
-}
-
 const FileDiffCard = ({
   file,
   displayName,
@@ -135,8 +131,9 @@ const FileDiffCard = ({
   const renderable = !file.isBinary && file.hunks.length > 0;
   const lang = getLang(displayName);
 
-  const [content, setContent] = useState<IFileContent | null>(null);
+  const [view, setView] = useState<IFileContentView | null>(null);
   const [fetched, setFetched] = useState(false);
+  const content = view?.content ?? null;
 
   const oldPath = file.isNew || file.oldName === '/dev/null' ? '' : file.oldName;
   const newPath = file.isDeleted || file.newName === '/dev/null' ? '' : file.newName;
@@ -151,14 +148,17 @@ const FileDiffCard = ({
     if (newPath) params.set('newPath', newPath);
 
     fetch(`/api/layout/file-content?${params.toString()}`, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { oldContent: string; newContent: string; truncated: boolean; binary: boolean } | null) => {
+      .then(async (res) => {
+        const outcome = res.ok
+          ? { kind: 'answer' as const, answer: (await res.json()) as IFileContentAnswer }
+          : { kind: 'http' as const, status: res.status };
         setFetched(true);
-        if (!data || data.truncated || data.binary) return;
-        setContent({ oldContent: data.oldContent, newContent: data.newContent });
+        setView(fileContentView(outcome, oldRef, newRef));
       })
       .catch((err) => {
-        if ((err as Error).name !== 'AbortError') setFetched(true);
+        if ((err as Error).name === 'AbortError') return;
+        setFetched(true);
+        setView(fileContentView({ kind: 'network' }, oldRef, newRef));
       });
 
     return () => controller.abort();
@@ -200,6 +200,20 @@ const FileDiffCard = ({
           {file.deletions > 0 && <span className="text-ui-red">-{file.deletions}</span>}
         </span>
       </button>
+      {!isCollapsed && view?.note && (
+        <div role="status" data-testid="file-content-note" className="flex items-center gap-2 border-b border-border px-3 py-1 text-[11px] text-muted-foreground">
+          <span className="min-w-0 break-words">{view.note}</span>
+          {view.retry && (
+            <button
+              type="button"
+              onClick={() => { setView(null); setFetched(false); }}
+              className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-foreground hover:bg-accent"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
       {!isCollapsed && (
         data ? (
           <DiffView

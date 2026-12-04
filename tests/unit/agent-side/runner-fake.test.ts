@@ -581,6 +581,40 @@ describe('a fake runner: file-call answers (S5c-2, §R3-5)', () => {
       .toThrow('a list answer for a realpath call');
   });
 
+  it.each([
+    ['no value', undefined, 'a readlink answer with no value'],
+    ['empty', '', 'bad readlink answer'],
+    ['a text with NUL', 'a\0b', 'bad readlink answer'],
+    ['a text past MAX_LINK_TARGET', 'a'.repeat(4097), 'bad readlink answer'],
+    ['a stat-shaped answer', { kind: 'symlink', size: 1, mode: 0o777, mtimeMs: 1 }, 'bad readlink answer'],
+    ['a number', 7, 'bad readlink answer'],
+  ])('a readlink answer that is %s is a lie (S5b2-2d part 7c-3)', async (_name, value, reason) => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.readlink('/home/agent/ws/link'));
+    socket.feed(value === undefined ? { t: 'res', id: 1, ok: true } : { t: 'res', id: 1, ok: true, value });
+    await expect(call).rejects.toMatchObject({ code: 'ERUNNERLOST' });
+    expect(dropReason(logs)).toBe(reason);
+  });
+
+  it('a readlink answers the link text as stored (relative, with ..); bytes or a list for it are lies; its errno passes through', async () => {
+    const { socket, connection, logs } = connect();
+    const call = connection.file(fileCalls.readlink('/home/agent/ws/link'));
+    expect(socket.sent.find((m) => m.id === 1)).toEqual({ t: 'req', id: 1, op: 'file', call: 'readlink', path: '/home/agent/ws/link' });
+    socket.feed({ t: 'res', id: 1, ok: true, value: '../shared/real.md' });
+    expect(await call).toBe('../shared/real.md');
+    for (const code of ['ENOENT', 'EACCES', 'EINVAL', 'ENOTDIR']) {
+      const failed = connection.file(fileCalls.readlink('/home/agent/ws/x'));
+      const id = (socket.sent.at(-1) as { id: number }).id;
+      socket.feed({ t: 'res', id, ok: false, err: { code, message: `${code}: readlink` } });
+      await expect(failed).rejects.toMatchObject({ code });
+    }
+    expect(dropReason(logs)).toBeUndefined();
+    const none = { hasValue: true, value: 'x' };
+    expect(() => fileResultOf(fileCalls.readlink('/a').request, { ...none, bytes: Buffer.from('x') })).toThrow('output for a readlink call');
+    expect(() => fileResultOf(fileCalls.readlink('/a').request, { ...none, bytes: Buffer.alloc(0), list: { count: 0, entries: [] } }))
+      .toThrow('a list answer for a readlink call');
+  });
+
   it('a stat that does not follow may answer a link; a list may name one', async () => {
     const { socket, connection, logs } = connect();
     const stat = connection.file(fileCalls.stat('/home/agent/ws/a', { follow: false }));

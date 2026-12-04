@@ -1,9 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
-import { lstat, readlink } from 'fs/promises';
-import { dirname, relative, resolve, sep } from 'path';
-import { readFileConfined, realpathInside } from '@/lib/confine';
+import { dirname, resolve, sep } from 'path';
+import { agentSide } from '@/lib/agent-side';
+import { AGENT_FILE_REPLACED, type IAgentExecError } from '@/lib/agent-side/types';
+import { confinementReason, isPathConfinementError, type TConfineRefusal } from '@/lib/confine';
+import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
+import { failureCode } from '@/lib/transcript-source';
 import { getSessionCwd, hasSession } from '@/lib/tmux';
 import { createLogger } from '@/lib/logger';
 
@@ -11,17 +14,29 @@ const execFile = promisify(execFileCb);
 const log = createLogger('file-content');
 
 const CMD_TIMEOUT = 10_000;
-const MAX_BYTES = 1_000_000;
+export const FILE_CONTENT_MAX_BYTES = 1_000_000;
+const MAX_BYTES = FILE_CONTENT_MAX_BYTES;
 const WORKTREE = 'WORKTREE';
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9_\-/.^~]{0,200}$/;
 
+/**
+ * One side of the diff. `unavailable` is the reason the side's whole file is not shown (S5d: unread is never an empty
+ * file; a file over the limit is a failure, never a cut text); its content is then ''.
+ */
 interface ISideResult {
   content: string;
   truncated: boolean;
   binary: boolean;
+  unavailable: string | null;
 }
 
-const EMPTY_SIDE: ISideResult = { content: '', truncated: false, binary: false };
+const EMPTY_SIDE: ISideResult = { content: '', truncated: false, binary: false, unavailable: null };
+const failed = (unavailable: string): ISideResult => ({ ...EMPTY_SIDE, unavailable });
+const tooLarge = (size: number | null): ISideResult => ({
+  ...EMPTY_SIDE,
+  truncated: true,
+  unavailable: size === null ? `over the ${MAX_BYTES}-byte limit` : `${size} bytes, over the ${MAX_BYTES}-byte limit`,
+});
 
 const sanitizeRepoPath = (p: string | undefined | string[]): string | null => {
   if (!p || Array.isArray(p)) return null;
@@ -51,9 +66,27 @@ const sanitizeRef = (r: string | string[] | undefined, fallback: string): string
 };
 
 const fromBuffer = (buf: Buffer): ISideResult => {
-  if (buf.length > MAX_BYTES) return { content: '', truncated: true, binary: false };
-  if (buf.includes(0)) return { content: '', truncated: false, binary: true };
-  return { content: buf.toString('utf8'), truncated: false, binary: false };
+  if (buf.length > MAX_BYTES) return tooLarge(buf.length);
+  if (buf.includes(0)) return { ...EMPTY_SIDE, binary: true };
+  return { ...EMPTY_SIDE, content: buf.toString('utf8') };
+};
+
+/** git's words when the path is not in the ref (LC_ALL=C): `does not exist in 'REF'`, `exists on disk, but not in 'REF'`. */
+const NOT_IN_REF = /\b(does not exist in|exists on disk, but not in) '/;
+
+const firstLine = (text: string): string => text.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 200) ?? '';
+
+/** Why `git show` gave no file. The diff names the path in the ref, so a path that is not there now is a change, not ''. */
+export const gitShowFailure = (ref: string, error: unknown): ISideResult => {
+  const err = error as IAgentExecError;
+  if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return tooLarge(null);
+  if (err.code === 'ETIMEDOUT' || err.killed) return failed(`git show did not end in ${CMD_TIMEOUT / 1000} s`);
+  const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf-8') : String(err.stderr ?? '');
+  if (typeof err.code === 'number') {
+    if (NOT_IN_REF.test(stderr)) return failed(`not in ${ref} now: the history changed after the diff was read`);
+    return failed(`git show failed: ${firstLine(stderr) || `exit ${err.code}`}`);
+  }
+  return failed(`git show could not run (${failureCode(error)})`);
 };
 
 const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<ISideResult> => {
@@ -61,31 +94,76 @@ const readFromRef = async (cwd: string, ref: string, relPath: string): Promise<I
     const { stdout } = await execFile(
       'git',
       ['-C', cwd, 'show', `${ref}:${relPath}`],
-      { timeout: CMD_TIMEOUT, maxBuffer: MAX_BYTES + 1024, encoding: 'buffer' },
+      { timeout: CMD_TIMEOUT, maxBuffer: MAX_BYTES + 1024, encoding: 'buffer', env: { LC_ALL: 'C' } },
     );
-    return fromBuffer(stdout as unknown as Buffer);
-  } catch {
-    return EMPTY_SIDE;
+    return fromBuffer(stdout);
+  } catch (error) {
+    return gitShowFailure(ref, error);
   }
 };
 
+/** The words for a refusal of the read rule, by its reason; any other reason reads as the rule's own refusal. */
+const REFUSAL_WORDS: Partial<Record<TConfineRefusal, string>> = {
+  'not-a-file': 'not a regular file',
+  'symlink-escape': 'a link that leads out of the session folder',
+  'outside-root': 'outside the session folder, or in a folder no read may reach',
+};
+
+/** Why a worktree file was not read: never '' for a file that is there (S5d). */
+export const worktreeFailure = (error: unknown): ISideResult => {
+  if (isAbsentPath(error)) return failed('not there now: the worktree changed after the diff was read');
+  if (isPathConfinementError(error)) {
+    const reason = confinementReason(error);
+    const words = reason !== null && Object.hasOwn(REFUSAL_WORDS, reason) ? REFUSAL_WORDS[reason] : undefined;
+    return failed(`refused: ${words ?? 'outside the read rule of the session folder'}`);
+  }
+  const code = failureCode(error);
+  if (code === AGENT_FILE_REPLACED) return failed('replaced while it was read');
+  return failed(`cannot be read (${code})`);
+};
+
+const isInsideOrSame = (root: string, target: string): boolean =>
+  target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
+
 /**
- * The worktree side: the file under the session's cwd, real paths checked, so a link cannot lead out (S10). A link in
- * the last part is shown as its text, which is what git stores for it (review r1 F6); its folder must still be inside
- * the cwd on real paths. Any other file is opened through `readFileConfined`.
+ * A link in the last part, shown as its text, which is what git stores for it (review r1 F6). Its folder must be inside
+ * the session's cwd on real paths, as the agents' user resolves them.
+ */
+const readLinkText = async (cwd: string, resolved: string): Promise<ISideResult> => {
+  const files = agentSide().files;
+  const [realCwd, realDir] = await Promise.all([files.realpath(cwd), files.realpath(dirname(resolved))]);
+  if (!isInsideOrSame(realCwd, realDir)) return failed('refused: the link\'s folder leads out of the session folder');
+  return fromBuffer(Buffer.from(await files.readlink(resolved), 'utf-8'));
+};
+
+/**
+ * A file's whole text through the agent side, under a read rule rooted at the session's cwd (`agentFileSource` with
+ * `within`): the opened file's real path must be strictly inside the cwd's, a link in the last part is refused, and the
+ * server's state is never read. One size call, then at most two 512 KiB tails, all from one pinned file.
+ */
+const readFileText = async (cwd: string, resolved: string): Promise<ISideResult> => {
+  const source = agentFileSource(resolved, { within: cwd });
+  const size = await source.size();
+  if (size > MAX_BYTES) return tooLarge(size);
+  const { data, size: now } = await source.range(0, MAX_BYTES + 1);
+  if (now > MAX_BYTES || data.length > MAX_BYTES) return tooLarge(now);
+  // A file that shrank under the read gives fewer bytes than its size: that is no whole file.
+  if (data.length < now) return failed('changed while it was read');
+  return fromBuffer(data);
+};
+
+/**
+ * The worktree side: the file under the session's cwd, read by the agents' user through the agent side (S5b2-2d part
+ * 7c-3), so a link cannot lead out (S10). A file that is there and cannot be read gives its reason, never ''.
  */
 const readFromWorktree = async (cwd: string, relPath: string): Promise<ISideResult> => {
+  const resolved = resolve(cwd, relPath);
+  if (!isInsideOrSame(cwd, resolved)) return failed('refused: outside the session folder');
   try {
-    const resolved = resolve(cwd, relPath);
-    if (resolved !== cwd && !resolved.startsWith(cwd + sep)) return EMPTY_SIDE;
-    const info = await lstat(resolved);
-    if (info.isSymbolicLink()) {
-      if (!(await realpathInside(cwd, dirname(resolved)))) return EMPTY_SIDE;
-      return fromBuffer(Buffer.from(await readlink(resolved), 'utf-8'));
-    }
-    return fromBuffer(await readFileConfined(cwd, relative(cwd, resolved)));
-  } catch {
-    return EMPTY_SIDE;
+    const info = await agentSide().files.stat(resolved, { follow: false });
+    return info.kind === 'symlink' ? await readLinkText(cwd, resolved) : await readFileText(cwd, resolved);
+  } catch (error) {
+    return worktreeFailure(error);
   }
 };
 
@@ -124,12 +202,16 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
     const truncated = oldSide.truncated || newSide.truncated;
     const binary = oldSide.binary || newSide.binary;
+    const unavailable = { old: oldSide.unavailable, new: newSide.unavailable };
+    // Both sides or neither: a diff with one whole file and one missing would show the missing side as empty.
+    const shown = !truncated && !binary && unavailable.old === null && unavailable.new === null;
 
     return res.status(200).json({
-      oldContent: truncated || binary ? '' : oldSide.content,
-      newContent: truncated || binary ? '' : newSide.content,
+      oldContent: shown ? oldSide.content : '',
+      newContent: shown ? newSide.content : '',
       truncated,
       binary,
+      unavailable,
     });
   } catch (err) {
     log.error(`file-content failed: ${err instanceof Error ? err.message : err}`);

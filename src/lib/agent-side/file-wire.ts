@@ -44,6 +44,7 @@ export const fileCalls = {
     checked({ request: { op: 'file', call: 'stat', path: file, follow: options.follow ?? true } }),
   list: (dir: string): IFileCallWire => checked({ request: { op: 'file', call: 'list', path: dir } }),
   realpath: (file: string): IFileCallWire => checked({ request: { op: 'file', call: 'realpath', path: file } }),
+  readlink: (file: string): IFileCallWire => checked({ request: { op: 'file', call: 'readlink', path: file } }),
   rm: (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): IFileCallWire => checked({
     request: { op: 'file', call: 'rm', path: target, recursive: options.recursive ?? false, force: options.force ?? false, dir: options.dir ?? false },
   }),
@@ -74,6 +75,8 @@ export const runFileCall = async (files: IAgentFiles, request: IFileWire, data: 
       return files.list(request.path);
     case 'realpath':
       return files.realpath(request.path);
+    case 'readlink':
+      return files.readlink(request.path);
     case 'rm':
       return files.rm(request.path, { recursive: request.recursive, force: request.force, dir: request.dir });
     case 'mkdir':
@@ -124,6 +127,14 @@ const checkRealPath = (value: unknown): string => {
   return value;
 };
 
+/** A readlink answer: the link's text, never empty, with no NUL, at most MAX_LINK_TARGET long (the symlink call's bound). */
+const checkLinkText = (value: unknown): string => {
+  if (typeof value !== 'string' || value === '' || value.includes('\0') || value.length > MAX_LINK_TARGET) {
+    throw new ProtocolError('bad readlink answer');
+  }
+  return value;
+};
+
 /**
  * One entry of a list answer. A name that leaves the folder (`..`, a path, an absolute path) is a lie, never a file to
  * open (probe 26). Two names may be the same text: names that are not UTF-8 decode alike, on both sides (review r1 (1)).
@@ -158,6 +169,10 @@ export const fileResultOf = (
   if (request.call === 'realpath') {
     if (!answer.hasValue) throw new ProtocolError('a realpath answer with no value');
     return checkRealPath(answer.value);
+  }
+  if (request.call === 'readlink') {
+    if (!answer.hasValue) throw new ProtocolError('a readlink answer with no value');
+    return checkLinkText(answer.value);
   }
   if (answer.hasValue) throw new ProtocolError(`a value for a ${request.call} call`);
   if (request.call === 'list') {

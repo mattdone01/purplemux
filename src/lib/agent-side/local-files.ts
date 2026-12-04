@@ -325,6 +325,10 @@ export const LOCAL_AGENT_FILES: IAgentFiles = {
     fileCalls.realpath(file);
     return fs.realpath(assertAgentPath(file));
   },
+  readlink: async (file) => {
+    fileCalls.readlink(file);
+    return fs.readlink(assertAgentPath(file));
+  },
   createConfined,
   tail,
 };

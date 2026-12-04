@@ -263,6 +263,12 @@ export interface IAgentFiles {
    * path must exist; ENOENT, EACCES, ELOOP and ENOTDIR reject with their code.
    */
   realpath(file: string): Promise<string>;
+  /**
+   * The text of the link `file` (readlink), as stored: not resolved, and never followed (S5b2-2d part 7c-3, the diff
+   * view, which shows a link as git stores it). A path that is not a link rejects EINVAL; ENOENT, EACCES and ENOTDIR
+   * reject with their code.
+   */
+  readlink(file: string): Promise<string>;
   /** `dir`: remove an empty directory only (rmdir). `force`: a missing path is not an error. */
   rm(target: string, options?: { recursive?: boolean; force?: boolean; dir?: boolean }): Promise<void>;
   mkdir(dir: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
