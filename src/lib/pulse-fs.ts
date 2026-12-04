@@ -18,7 +18,7 @@ import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 // threads, and a read it runs on a hung mount holds one of them until it ends, whatever the server gave up on (#204 r1
 // (1)). So every call goes through a process-wide limiter, a slot freed only when the call is over on the agent side:
 // when it settles, or, for a runner call the server gave up on, when the runner answers it late or the connection ends
-// (`held`). At most 2 in flight under the `fuse.sshfs` mounts, with a breaker per mount (after a timeout no new read is
+// (`held`). The bound holds per connection: a runner that dials again after a drop keeps its blocked threads (#204 r2). At most 2 in flight under the `fuse.sshfs` mounts, with a breaker per mount (after a timeout no new read is
 // issued there until one probe `stat` of the mount returns; the probe needs a slot too), and at most 4 anywhere else.
 
 export const PULSE_FS_MAX_IN_FLIGHT = 2;

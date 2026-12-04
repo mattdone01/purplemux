@@ -52,7 +52,9 @@ export interface IAgentExecError extends Error {
   /**
    * Set on a call the server gave up on at its answer deadline (a runner's ETIMEDOUT): the runner still runs it, and
    * holds one of its threads for it, until this settles, on the runner's late answer or at the end of the connection.
-   * A caller that bounds its own calls in flight keeps the call's slot until then (#204 r1 (1)).
+   * A caller that bounds its own calls in flight keeps the call's slot until then (#204 r1 (1)). The bound is per
+   * connection: the end of the connection settles it, but a runner that dials again keeps the threads that are still
+   * blocked (#204 r2).
    */
   held?: Promise<void>;
 }

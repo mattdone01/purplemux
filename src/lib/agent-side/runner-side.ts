@@ -724,7 +724,9 @@ export class RunnerConnection {
     this.watchStates.clear();
     this.lateUnwatches.clear();
     this.tailsHeld.clear();
-    // The runner holds nothing more for this server: every call it was still running is over for its callers.
+    // Every call the runner was still running is over for its callers on this connection. The runner may still hold a
+    // thread for one (a read on a hung mount); a runner that dials again keeps those threads, so a caller's bound on
+    // held calls is per connection (#204 r2).
     for (const end of this.tombstoneEnds.values()) end();
     this.tombstoneEnds.clear();
     for (const listener of this.closeListeners) listener();
