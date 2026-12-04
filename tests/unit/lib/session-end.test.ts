@@ -10,6 +10,7 @@ const tabs = [
 describe('sessionEndStep', () => {
   it.each([
     ['the shown tab: the pane moves to the next one', 'tab-a', 'pt-a', { closeTabId: 'tab-a', showTabId: 'tab-web' }],
+    ['a shown tab with one on each side: the next one', 'tab-web', 'pt-web', { closeTabId: 'tab-web', showTabId: 'tab-c' }],
     ['the shown last tab: the pane moves to the one before', 'tab-c', 'pt-c', { closeTabId: 'tab-c', showTabId: 'tab-web' }],
     ['a terminal behind a browser tab: the browser tab stays', 'tab-web', 'pt-a', { closeTabId: 'tab-a', showTabId: null }],
     ['a terminal while no tab shows', null, 'pt-a', { closeTabId: 'tab-a', showTabId: null }],
