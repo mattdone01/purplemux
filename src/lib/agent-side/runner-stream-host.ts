@@ -35,6 +35,11 @@ interface IHosted {
 
 export class RunnerStreamHost {
   private readonly streams = new Map<number, IHosted>();
+  /**
+   * The highest stream id opened. The server never reuses an id, so a frame for a lower id that is not open is for a
+   * stream that ended while the frame was on its way (credit that crossed the exit): it is ignored. A higher one is a lie.
+   */
+  private highest = 0;
 
   constructor(
     private readonly side: IAgentSide,
@@ -53,6 +58,8 @@ export class RunnerStreamHost {
 
   open(message: TOpenWire): void {
     if (this.streams.has(message.s)) throw new ProtocolError(`stream ${message.s} is already open`);
+    if (message.s <= this.highest) throw new ProtocolError(`stream ${message.s} is not a new id`);
+    this.highest = message.s;
     if (this.streams.size >= MAX_STREAMS) throw new ProtocolError(`more than ${MAX_STREAMS} streams`);
     const hosted: IHosted = {
       kind: message.kind, credit: STREAM_CREDIT_STEP, pending: [], paused: false, released: false, exit: null, done: false,
@@ -87,6 +94,7 @@ export class RunnerStreamHost {
 
   frame(message: TStreamWire): void {
     const hosted = this.streams.get(message.s);
+    if (!hosted && message.s <= this.highest) return;
     if (!hosted) throw new ProtocolError(`stream ${message.s} is not open`);
     switch (message.t) {
       case 'credit':

@@ -142,8 +142,8 @@ describe('the runner holds a stream to its credit', () => {
     expect(ptys[0].calls).toContain('destroy');
     for (const listener of ptys[0].exits) listener({ exitCode: 0 });
     expect(sent.filter((m) => m.t === 'exit')).toEqual([{ t: 'exit', s: 1, code: -1, signal: null }]);
-    host.open(PTY);
     host.open(PROC);
+    host.open({ ...PTY, s: 3 });
     host.closeAll();
     expect(ptys[1].calls).toContain('destroy');
     expect(procCalls).toContain('signal SIGKILL');
@@ -154,7 +154,13 @@ describe('the runner holds a stream to its credit', () => {
 describe('the runner refuses what the server may not send', () => {
   it.each([
     ['a second open of one id', (h: RunnerStreamHost) => { h.open(PTY); h.open(PTY); }, /already open/],
-    ['a frame for a stream that is not open', (h: RunnerStreamHost) => h.frame({ t: 'credit', s: 9, n: STREAM_CREDIT_STEP }), /not open/],
+    ['a frame for a stream that was never opened', (h: RunnerStreamHost) => h.frame({ t: 'credit', s: 9, n: STREAM_CREDIT_STEP }), /not open/],
+    ['an open that reuses an ended id', (h: RunnerStreamHost) => {
+      h.open(PTY);
+      h.frame({ t: 'close', s: 1 });
+      h.open(PTY);
+    }, /not a new id/],
+    ['an open with an id below the highest', (h: RunnerStreamHost) => { h.open({ ...PTY, s: 5 }); h.open({ ...PTY, s: 4 }); }, /not a new id/],
     ['credit past two steps', (h: RunnerStreamHost) => {
       h.open(PTY);
       h.frame({ t: 'credit', s: 1, n: STREAM_CREDIT_STEP });
@@ -174,6 +180,16 @@ describe('the runner refuses what the server may not send', () => {
     const { host } = harness();
     for (let s = 1; s <= MAX_STREAMS; s += 1) host.open({ ...PTY, s });
     expect(() => host.open({ ...PTY, s: MAX_STREAMS + 1 })).toThrow(/more than 256 streams/);
+  });
+
+  it('credit or a close that crossed the exit on the wire is ignored, not a lie', () => {
+    const { host, sent, ptys } = harness();
+    host.open(PTY);
+    for (const listener of ptys[0].exits) listener({ exitCode: 0 });
+    expect(sent.at(-1)).toEqual({ t: 'exit', s: 1, code: 0, signal: null });
+    expect(() => host.frame({ t: 'credit', s: 1, n: STREAM_CREDIT_STEP })).not.toThrow();
+    expect(() => host.frame({ t: 'close', s: 1 })).not.toThrow();
+    expect(sent.filter((m) => m.t === 'exit')).toHaveLength(1);
   });
 
   it('release drops what waits and stops the bytes of a process', () => {

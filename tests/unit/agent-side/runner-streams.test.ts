@@ -128,6 +128,7 @@ describe.skipIf(process.platform !== 'linux')('a process through the runner', ()
     expect(state.exit).toBeNull();
     child.resume();
     await waitFor(() => state.exit !== null, 10_000);
+    expect(state.errors).toEqual([]);
     const out = Buffer.concat(state.out);
     expect(out.length).toBe(total);
     expect(out.every((byte) => byte === 0x61)).toBe(true);
