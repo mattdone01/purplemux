@@ -1,17 +1,31 @@
 import { readFileSync } from 'fs';
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
+import { AGENT_FILE_TOO_LARGE, AGENT_READ_MAX_BYTES, type IAgentStat } from '@/lib/agent-side/types';
+import { isPathConfinementError } from '@/lib/confine';
+import { agentFileSource, isAbsentPath } from '@/lib/path-validation';
+import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 
-// The pulse's filesystem calls (ADR-0034 §9, story 12 architect CONCERN C1). Node's async fs runs
-// on a libuv threadpool of 4 workers shared by the whole server (tab status, session parsing,
-// static files). A read on an sshfs mount that hangs keeps its worker blocked in the kernel even
-// after the caller's deadline abandons the promise, so unbounded pulse reads on the `_output` mount
-// could pin every worker while host-b is unreachable. Paths under a `fuse.sshfs` mount therefore
-// go through one process-wide limiter (at most 2 in flight, a slot freed only when the call
-// returns) and a breaker per mount (after a timeout no new read is issued there until one probe
-// `stat` of the mount returns). Local paths are called directly.
+// The pulse's filesystem calls (ADR-0034 §9, story 12 architect CONCERN C1). The files are the agents' (their project
+// folders), so the agent side reads them (S5b2-2d part 7c-1); only the host's mount table is the server's own read.
+//
+// In a single-user install the agent side is this process. Node's async fs runs on a libuv threadpool of 4 workers
+// shared by the whole server (tab status, session parsing, static files). A read on an sshfs mount that hangs keeps its
+// worker blocked in the kernel even after the caller's deadline abandons the promise, so unbounded pulse reads on the
+// `_output` mount could pin every worker while host-b is unreachable. With an agent user the calls share the runner's
+// connection with the terminals and the timelines, and one past its queue is refused. So every call goes through a
+// process-wide limiter, a slot freed only when the call returns: at most 2 in flight under the `fuse.sshfs` mounts, with
+// a breaker per mount (after a timeout no new read is issued there until one probe `stat` of the mount returns), and at
+// most 4 anywhere else.
 
 export const PULSE_FS_MAX_IN_FLIGHT = 2;
+/** The most calls in flight off the guarded mounts: what Node's threadpool ran at one time before the limit. */
+export const PULSE_FS_LOCAL_MAX_IN_FLIGHT = 4;
+/**
+ * A call off the guarded mounts that is still queued after this is never issued. It is the deadline of a source's read
+ * (PULSE_READ_DEADLINE_MS): no caller waits for it any more, so a slow side never gathers the calls of past refreshes.
+ */
+export const PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS = 10_000;
 /** An issued call slower than this, timed from when it left the queue, opens its mount's breaker. */
 export const PULSE_FS_CALL_TIMEOUT_MS = 5_000;
 /** A call still queued after this is never issued and fails "busy"; a wait in the queue never opens the breaker. */
@@ -22,7 +36,7 @@ export const PULSE_FS_QUEUE_TIMEOUT_MS = 5_000;
  */
 export const PULSE_FS_MOUNTS_TTL_MS = 60_000;
 
-/** The mount could not serve the read now; never absence (`orAbsent` rethrows it). */
+/** The read could not be served now; never absence (`orAbsent` rethrows it). */
 export class PulseFsUnavailableError extends Error {}
 
 /** A mount the breaker holds open: the sources that read it are "not measured: <mount> not answering since <time>". */
@@ -43,20 +57,55 @@ export class MountBusyError extends PulseFsUnavailableError {
   readonly mount: string;
 
   constructor(mount: string) {
-    super(`${mount} busy: no read slot free in ${Math.round(state.queueTimeoutMs / 100) / 10} s`);
+    super(`${mount} busy: no read slot free in ${seconds(state.queueTimeoutMs)} s`);
     this.name = 'MountBusyError';
     this.mount = mount;
   }
 }
+
+/** Every slot off the guarded mounts stayed busy for the whole queue timeout: the call was never issued. */
+export class LocalBusyError extends PulseFsUnavailableError {
+  constructor() {
+    super(`project files busy: no read slot free in ${seconds(state.localQueueTimeoutMs)} s`);
+    this.name = 'LocalBusyError';
+  }
+}
+
+/**
+ * A path that is there, or may be, and could not be read: its reason is the failure's code, never absence. The source
+ * that read it is not measured, and names it (S5d: unreadable is never absent; no partial figure, as S5b2-2c ruled).
+ */
+export class PulseReadError extends Error {
+  readonly code: string;
+
+  constructor(readonly target: string, cause: unknown) {
+    // A refusal names its reason (a link out of the rule, a FIFO in place of a file), not the one code all refusals share.
+    const code = isPathConfinementError(cause) ? `refused: ${cause.reason}` : failureCode(cause);
+    super(`${target} cannot be read (${code})`, { cause });
+    this.name = 'PulseReadError';
+    this.code = code;
+  }
+}
+
+const seconds = (ms: number): number => Math.round(ms / 100) / 10;
 
 interface IBreaker {
   openSince: number | null;
   probing: boolean;
 }
 
-interface IPulseFsState {
+/** One limiter: its slots, and who waits for one, in order. */
+interface ILane {
+  readonly max: number;
   inFlight: number;
-  waiters: Array<() => void>;
+  waiters: Set<() => void>;
+}
+
+interface IPulseFsState {
+  /** The calls under the guarded mounts. */
+  guarded: ILane;
+  /** Every other call. */
+  local: ILane;
   breakers: Map<string, IBreaker>;
   mounts: string[] | null;
   mountsReadAt: number;
@@ -64,17 +113,24 @@ interface IPulseFsState {
   now: () => number;
   callTimeoutMs: number;
   queueTimeoutMs: number;
-  /** Calls issued on guarded mounts, per mount, since the last reset: the measure of what the pulse costs a mount. */
+  localQueueTimeoutMs: number;
+  /** Calls issued since the last reset, per guarded mount and under PULSE_FS_LOCAL: the measure of what the pulse costs. */
   issued: Map<string, number>;
 }
+
+/** The key of the calls off the guarded mounts in `pulseFsIssued`. */
+export const PULSE_FS_LOCAL = 'local';
 
 const readProcMounts = (): string => readFileSync('/proc/mounts', 'utf8');
 
 const g = globalThis as unknown as { __ptPulseFs?: IPulseFsState };
 if (!g.__ptPulseFs) {
   g.__ptPulseFs = {
-    inFlight: 0, waiters: [], breakers: new Map(), mounts: null, mountsReadAt: 0, readMounts: readProcMounts, now: Date.now,
-    callTimeoutMs: PULSE_FS_CALL_TIMEOUT_MS, queueTimeoutMs: PULSE_FS_QUEUE_TIMEOUT_MS, issued: new Map(),
+    guarded: { max: PULSE_FS_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
+    local: { max: PULSE_FS_LOCAL_MAX_IN_FLIGHT, inFlight: 0, waiters: new Set() },
+    breakers: new Map(), mounts: null, mountsReadAt: 0, readMounts: readProcMounts, now: Date.now,
+    callTimeoutMs: PULSE_FS_CALL_TIMEOUT_MS, queueTimeoutMs: PULSE_FS_QUEUE_TIMEOUT_MS,
+    localQueueTimeoutMs: PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS, issued: new Map(),
   };
 }
 const state = g.__ptPulseFs;
@@ -127,50 +183,65 @@ const notAnswering = (mount: string): MountNotAnsweringError => {
   return new MountNotAnsweringError(mount, breaker.openSince);
 };
 
-/** A slot within the call timeout, or a timeout: a call that never got a slot is never issued. */
-const acquire = (): Promise<void> => new Promise((resolve, reject) => {
-  if (state.inFlight < PULSE_FS_MAX_IN_FLIGHT) {
-    state.inFlight += 1;
+/** A slot of `lane` within `queueTimeoutMs`, or a rejection: a call that never got a slot is never issued. */
+const acquire = (lane: ILane, queueTimeoutMs: number): Promise<void> => new Promise((resolve, reject) => {
+  if (lane.inFlight < lane.max) {
+    lane.inFlight += 1;
     resolve();
     return;
   }
-  let waiting = true;
   const grant = () => {
-    if (!waiting) return;
-    waiting = false;
     clearTimeout(timer);
-    state.inFlight += 1;
+    lane.inFlight += 1;
     resolve();
   };
   const timer = setTimeout(() => {
-    waiting = false;
-    state.waiters = state.waiters.filter((waiter) => waiter !== grant);
+    lane.waiters.delete(grant);
     reject(new Error(QUEUED));
-  }, state.queueTimeoutMs);
+  }, queueTimeoutMs);
   timer.unref?.();
-  state.waiters.push(grant);
+  lane.waiters.add(grant);
 });
 
-const release = (): void => {
-  state.inFlight -= 1;
-  state.waiters.shift()?.();
+const release = (lane: ILane): void => {
+  lane.inFlight -= 1;
+  const [next] = lane.waiters;
+  if (!next) return;
+  lane.waiters.delete(next);
+  next();
+};
+
+/** Issue `call` in a slot that `acquire` gave. The slot is held until the call itself settles, however long that takes. */
+const start = <T>(lane: ILane, key: string, call: () => Promise<T>): Promise<T> => {
+  state.issued.set(key, (state.issued.get(key) ?? 0) + 1);
+  const pending = call();
+  const free = () => release(lane);
+  void pending.then(free, free);
+  return pending;
+};
+
+/** Run one call off the guarded mounts. Its caller's deadline bounds the wait (PULSE_READ_DEADLINE_MS). */
+const issueLocal = async <T>(call: () => Promise<T>): Promise<T> => {
+  try {
+    await acquire(state.local, state.localQueueTimeoutMs);
+  } catch {
+    throw new LocalBusyError();
+  }
+  return start(state.local, PULSE_FS_LOCAL, call);
 };
 
 /**
- * Run one fs call under the limiter. The slot is held until the call itself settles, however long
- * after the caller stopped waiting; past the timeout the caller gets an error and the mount's
- * breaker opens.
+ * Run one call on a guarded mount. Past the call timeout the caller gets an error and the mount's breaker opens; the
+ * slot stays held until the call settles.
  */
 const issue = async <T>(mount: string, call: () => Promise<T>): Promise<T> => {
   try {
-    await acquire();
+    await acquire(state.guarded, state.queueTimeoutMs);
   } catch {
     // Only the queue waited: the mount may be slow but healthy (a cold start), so it is busy, not "not answering" (F2).
     throw new MountBusyError(mount);
   }
-  state.issued.set(mount, (state.issued.get(mount) ?? 0) + 1);
-  const pending = call();
-  void pending.then(release, release);
+  const pending = start(state.guarded, mount, call);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(timeoutError()), state.callTimeoutMs);
@@ -190,16 +261,16 @@ const issue = async <T>(mount: string, call: () => Promise<T>): Promise<T> => {
 const probe = (mount: string, breaker: IBreaker): void => {
   if (breaker.probing) return;
   breaker.probing = true;
-  issue(mount, () => fs.stat(mount)).then(() => {
+  issue(mount, () => agentSide().files.stat(mount)).then(() => {
     breaker.openSince = null;
   }, () => undefined).finally(() => {
     breaker.probing = false;
   });
 };
 
-const guarded = async <T>(target: string, call: () => Promise<T>): Promise<T> => {
+const limited = async <T>(target: string, call: () => Promise<T>): Promise<T> => {
   const mount = mountOf(target);
-  if (!mount) return call();
+  if (!mount) return issueLocal(call);
   const breaker = breakerOf(mount);
   if (breaker.openSince !== null) {
     probe(mount, breaker);
@@ -208,33 +279,64 @@ const guarded = async <T>(target: string, call: () => Promise<T>): Promise<T> =>
   return issue(mount, call);
 };
 
-/** A fallback for an absent path (ENOENT and the like), never for a mount that does not answer: that is not absence. */
+/** `call` through the limiter. A failure is an absent path (its own error), an unavailable side, or a PulseReadError. */
+const guarded = async <T>(target: string, call: () => Promise<T>): Promise<T> => {
+  try {
+    return await limited(target, call);
+  } catch (err) {
+    if (err instanceof PulseFsUnavailableError || isAbsentPath(err)) throw err;
+    throw new PulseReadError(target, err);
+  }
+};
+
+/** A fallback for an absent path (ENOENT, ENOTDIR). Any other failure is rethrown: a path that cannot be read is not absent. */
 export const orAbsent = <T>(fallback: T) => (err: unknown): T => {
-  if (err instanceof PulseFsUnavailableError) throw err;
+  if (!isAbsentPath(err)) throw err;
   return fallback;
 };
 
-export const pulseFs = {
-  stat: (target: string) => guarded(target, () => fs.stat(target)),
-  readdir: (target: string) => guarded(target, () => fs.readdir(target)),
-  readdirTypes: (target: string) => guarded(target, () => fs.readdir(target, { withFileTypes: true })),
-  readFile: (target: string) => guarded(target, () => fs.readFile(target, 'utf8')),
-  /** The last `bytes` of a file: open, stat and read under one slot, the handle always closed. */
-  tail: (target: string, bytes: number) => guarded(target, async () => {
-    const handle = await fs.open(target, 'r');
-    try {
-      const { size } = await handle.stat();
-      const length = Math.min(size, bytes);
-      const buffer = Buffer.alloc(length);
-      await handle.read(buffer, 0, length, size - length);
-      return buffer.toString('utf8');
-    } finally {
-      await handle.close();
-    }
-  }),
+/** The most bytes `text` reads: the agent side's own bound on a whole read. */
+export const PULSE_TEXT_MAX_BYTES = AGENT_READ_MAX_BYTES;
+
+/**
+ * `read` over the source of the file `target` names, under the agent-file rule (never the server's state), in one slot.
+ * The agent side's tail refuses a link in the last part, and the pulse follows one, as it always did: a read that is
+ * refused before it pinned a file asks for the real path once and reads that file under its own rule.
+ */
+const withSource = async <T>(target: string, read: (source: ITranscriptSource) => Promise<T>): Promise<T> => {
+  const source = agentFileSource(target);
+  try {
+    return await guarded(target, () => read(source));
+  } catch (err) {
+    if (!(err instanceof PulseReadError) || !isPathConfinementError(err.cause) || source.pin !== null) throw err;
+    const real = await guarded(target, () => agentSide().files.realpath(path.resolve(target)));
+    if (real === path.resolve(target)) throw err;
+    return guarded(target, () => read(agentFileSource(real)));
+  }
 };
 
-/** Calls issued on each guarded mount since the last reset (for measurement). */
+const tooLarge = (target: string, size: number): Error =>
+  Object.assign(new Error(`${target} is ${size} bytes, over ${PULSE_TEXT_MAX_BYTES}`), { code: AGENT_FILE_TOO_LARGE });
+
+export const pulseFs = {
+  /** Links followed. The mtime is in whole ms, as a tail gives it, so the two compare. */
+  stat: (target: string): Promise<IAgentStat> => guarded(target, async () => {
+    const stat = await agentSide().files.stat(path.resolve(target));
+    return { ...stat, mtimeMs: Math.floor(stat.mtimeMs) };
+  }),
+  list: (target: string) => guarded(target, () => agentSide().files.list(path.resolve(target))),
+  /** The whole file as text, read in tails of one pinned file; past PULSE_TEXT_MAX_BYTES it fails. */
+  readFile: (target: string): Promise<string> => withSource(target, async (source) => {
+    const size = await source.size();
+    if (size > PULSE_TEXT_MAX_BYTES) throw tooLarge(target, size);
+    return (await source.range(0)).data.toString('utf8');
+  }),
+  /** The last `bytes` of a file (at most AGENT_TAIL_MAX_BYTES), as text. */
+  tail: (target: string, bytes: number): Promise<string> =>
+    withSource(target, async (source) => (await source.tail('end', bytes)).data.toString('utf8')),
+};
+
+/** Calls issued since the last reset, per guarded mount and under PULSE_FS_LOCAL (for measurement). */
 export const pulseFsIssued = (): ReadonlyMap<string, number> => state.issued;
 export const resetPulseFsIssued = (): void => state.issued.clear();
 
@@ -243,7 +345,7 @@ export const resetPulseFsIssued = (): void => state.issued.clear();
  * real 60 s period against `now`; and short timeouts.
  */
 export const configurePulseFsForTests = (options: {
-  mounts?: string[]; readMounts?: () => string; now?: () => number; callTimeoutMs?: number; queueTimeoutMs?: number;
+  mounts?: string[]; readMounts?: () => string; now?: () => number; callTimeoutMs?: number; queueTimeoutMs?: number; localQueueTimeoutMs?: number;
 }): void => {
   state.readMounts = options.readMounts ?? readProcMounts;
   state.now = options.now ?? Date.now;
@@ -251,11 +353,13 @@ export const configurePulseFsForTests = (options: {
   state.mountsReadAt = options.mounts ? Number.POSITIVE_INFINITY : 0;
   state.callTimeoutMs = options.callTimeoutMs ?? PULSE_FS_CALL_TIMEOUT_MS;
   state.queueTimeoutMs = options.queueTimeoutMs ?? options.callTimeoutMs ?? PULSE_FS_QUEUE_TIMEOUT_MS;
+  state.localQueueTimeoutMs = options.localQueueTimeoutMs ?? PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS;
   state.breakers.clear();
   state.issued.clear();
 };
 
-export const pulseFsInFlight = (): number => state.inFlight;
+export const pulseFsInFlight = (): number => state.guarded.inFlight;
+export const pulseFsLocalInFlight = (): number => state.local.inFlight;
 
 export const resetPulseFsForTests = (): void => {
   state.mounts = null;
@@ -264,6 +368,7 @@ export const resetPulseFsForTests = (): void => {
   state.now = Date.now;
   state.callTimeoutMs = PULSE_FS_CALL_TIMEOUT_MS;
   state.queueTimeoutMs = PULSE_FS_QUEUE_TIMEOUT_MS;
+  state.localQueueTimeoutMs = PULSE_FS_LOCAL_QUEUE_TIMEOUT_MS;
   state.breakers.clear();
   state.issued.clear();
 };

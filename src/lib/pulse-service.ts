@@ -4,6 +4,7 @@ import { createLogger } from '@/lib/logger';
 import { PULSE_LOOKBACK_MS, derivePulse, needsYouText, pulsePriority, pulseWip } from '@/lib/pulse';
 import type { IPulseWipInput, IPulseWipLedger, IPulseWipMcItem, IPulseWipTab } from '@/lib/pulse';
 import { PulseFsUnavailableError, pulseFs } from '@/lib/pulse-fs';
+import { isAbsentPath } from '@/lib/path-validation';
 import { readEpicInfo, resolvePulseScope } from '@/lib/pulse-scope';
 import type { IPulseEpicInfo, IPulseEpicLease, IPulseScope, IPulseTargets, IPulseWorkspaceRef } from '@/lib/pulse-scope';
 import { readCommits, readEpicCommits, readGates, readLanded, readReviews } from '@/lib/pulse-sources';
@@ -196,6 +197,10 @@ export const computePulse = async (
   });
 };
 
+/** Whether `dir` holds a `.v2` folder. One that cannot be read may be there: its readers then fail with the reason. */
+export const v2Present = async (dir: string): Promise<boolean> =>
+  pulseFs.stat(`${dir}/.v2`).then((stat) => stat.kind === 'dir', (err: unknown) => !isAbsentPath(err));
+
 const realDeps = (): IPulseDeps => ({
   workspaces: async () => (await (await import('@/lib/workspace-store')).getWorkspaces()).workspaces
     .map((workspace) => ({ id: workspace.id, name: workspace.name, directories: workspace.directories ?? [] })),
@@ -203,7 +208,7 @@ const realDeps = (): IPulseDeps => ({
     .filter((lease) => lease.kind === 'epic' && lease.holder.workspaceId)
     .map((lease) => ({ slug: lease.resource, workspaceId: lease.holder.workspaceId! })),
   epicInfo: readEpicInfo,
-  hasV2: async (dir) => pulseFs.stat(`${dir}/.v2`).then((stat) => stat.isDirectory(), () => false),
+  hasV2: v2Present,
   ledger: async (workspaceId, since) => (await import('@/lib/ledger-store')).getLedgerStore().pulseSnapshot(workspaceId, since),
   openItems: async (workspaceId) => (await import('@/lib/mission-control-store')).getMissionControlStore().openItemTitles(workspaceId),
   answerTimes: async (workspaceId, since) => (await import('@/lib/mission-control-store')).getMissionControlStore().answerTimes(workspaceId, since),

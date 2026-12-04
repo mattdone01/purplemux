@@ -10,7 +10,7 @@ vi.mock('@/lib/logger', () => {
   return { createLogger: () => logger };
 });
 
-const { PULSE_READ_DEADLINE_MS, computePulse, readPulse, resetPulseForTests, waitingForOwner } = await import('@/lib/pulse-service');
+const { PULSE_READ_DEADLINE_MS, computePulse, readPulse, resetPulseForTests, v2Present, waitingForOwner } = await import('@/lib/pulse-service');
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 3, 6, 30, 0);
@@ -85,6 +85,29 @@ describe('pulse service', () => {
     expect(pulse.wip).toMatchObject({ count: null, basis: 'none' });
     expect(pulse.stall.state).toBe('not-measured');
     expect(pulse.priority.text).toBe('constraint unknown (finder unreadable) · needs you: unknown (Mission Control unreadable)');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('an unread folder shows as a read failure with its reason, not as no gates and no reviews (7c-1)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-service-'));
+    const v2 = path.join(dir, '.v2');
+    fs.mkdirSync(path.join(v2, 'gate-logs'), { recursive: true });
+    fs.chmodSync(v2, 0o000);
+    try {
+      // The fallback scope: the workspace's own directory, with its `.v2`, which cannot be read.
+      expect(await v2Present(dir)).toBe(true);
+      expect(await v2Present(path.join(dir, 'none'))).toBe(false);
+      const pulse = await computePulse('ws-a', NOW, deps({
+        workspaces: async () => [{ id: 'ws-a', name: 'alpha', directories: [dir] }], hasV2: v2Present,
+      }));
+      for (const id of ['gates', 'reviews', 'landed'] as const) {
+        expect(pulse.sources.find((s) => s.id === id)).toMatchObject({
+          state: 'unknown', count: null, reason: expect.stringMatching(new RegExp(`^${id} unreadable: ${dir}/\\.v2/\\S+ cannot be read \\(EACCES\\)$`)),
+        });
+      }
+    } finally {
+      fs.chmodSync(v2, 0o755);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a finder answer older than 120 s makes the pulse say stale since its time', async () => {

@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { PULSE_FS_LOCAL, pulseFsIssued, resetPulseFsForTests } from '@/lib/pulse-fs';
 import type { IPulseTargets } from '@/lib/pulse-scope';
 import {
   VERDICT_CACHE_MAX,
@@ -42,6 +43,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+  resetPulseFsForTests();
+  clearVerdictCacheForTests();
 });
 
 describe('parsers', () => {
@@ -177,6 +180,47 @@ describe('readers', () => {
     const at = new Date(NOW - HOUR).toISOString().replace(/\.\d+Z$/, 'Z');
     write('.v2/landings.log', `2020-01-01T00:00:00Z\tLANDED\tkit\tx\n${at}\tLANDED\tE3\ty\n`);
     expect((await readLanded(targets({ v2Dirs: [root] }), SINCE)).events).toEqual([{ at: Date.parse(at) }]);
+  });
+
+  // S5b2-2d part 7c-1: before, any failure read as absent, so an unreadable folder showed no gates and no reviews.
+  it.skipIf(process.getuid?.() === 0)('a folder or a log that cannot be read fails its source, naming it; it is never read as none', async () => {
+    const gates = path.join(root, '_output/epic/evidence/gates');
+    write('_output/epic/evidence/gates/01-r1.log', 'EXIT=0\nVERDICT=VALID\n');
+    const log = write('_output/epic/evidence/gates/02-r1.log', 'EXIT=0\nVERDICT=VALID\n');
+    write('.v2/receipts/kit/abc.md', 'r', NOW - HOUR);
+    write('.v2/landings.log', `${new Date(NOW - HOUR).toISOString()}\tLANDED\tkit\tx\n`);
+    const scope = targets({ libraryGateDirs: [gates], v2Dirs: [root] });
+    fs.chmodSync(log, 0o000);
+    try {
+      await expect(readGates(scope, SINCE)).rejects.toMatchObject({ name: 'PulseReadError', message: `${log} cannot be read (EACCES)` });
+    } finally {
+      fs.chmodSync(log, 0o644);
+    }
+    for (const [dir, read] of [['.v2/receipts/kit', readReviews], ['.v2', readLanded]] as const) {
+      fs.chmodSync(path.join(root, dir), 0o000);
+      try {
+        await expect(read(scope, SINCE)).rejects.toMatchObject({ name: 'PulseReadError', code: 'EACCES' });
+      } finally {
+        fs.chmodSync(path.join(root, dir), 0o755);
+      }
+    }
+    expect((await readGates(scope, SINCE)).events).toHaveLength(2);
+  });
+
+  it('agent-side calls of one refresh: each unfinished log costs a stat and a tail, a finished one nothing', async () => {
+    const gates = path.join(root, '_output/epic/evidence/gates');
+    for (let i = 0; i < 5; i++) write(`_output/epic/evidence/gates/0${i}-r1.log`, 'EXIT=0\nVERDICT=VALID\n');
+    write('_output/epic/evidence/gates/09-r1.log', 'START=x\nrunning\n');
+    const scope = targets({ libraryGateDirs: [gates] });
+    const calls = async () => {
+      resetPulseFsForTests();
+      await readGates(scope, SINCE);
+      return pulseFsIssued().get(PULSE_FS_LOCAL);
+    };
+    // The folder's stat and listing, then a stat and a tail of each of the 6 logs.
+    expect(await calls()).toBe(2 + 6 * 2);
+    // The 5 finished logs are cached; the running one is stat'ed again, and its unchanged size and mtime skip the tail.
+    expect(await calls()).toBe(2 + 1);
   });
 
   it('the verdict cache is an LRU bounded at 20,000 entries (round 2, F12)', async () => {
