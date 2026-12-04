@@ -4,7 +4,9 @@ import type { ITranscriptSource } from '@/lib/transcript-source';
 import { codexProvider } from '@/lib/providers/codex';
 import { getSessionPanePid, hasSession } from '@/lib/tmux';
 import {
-  holdCodexActiveGeneration,
+  CODEX_PROCESS_UNREAD,
+  isCurrentCodexRuntime,
+  settleCodexActiveProof,
   verifyCodexActiveRuntime,
 } from '@/lib/providers/codex/launch-lifecycle';
 import type { ITab } from '@/types/terminal';
@@ -546,22 +548,23 @@ export const getCodexModelStatus = async (
     };
   }
   const activeLaunch = launchRuntime?.active;
-  if (activeLaunch?.phase === 'held') {
+  // A generation held for an unread proof is proven again below (later_codex_unread_proof); any other hold stays.
+  if (activeLaunch && !isCurrentCodexRuntime(activeLaunch)) {
     return { expected, ...emptyObservation('unavailable'), status: 'unknown', reason: 'launch-held' };
   }
   if (!expected.model && !expected.effort) {
     return { expected, ...emptyObservation('unavailable'), status: 'unpinned', reason: null };
   }
 
-  const verifiedActive = activeLaunch ? await verifyCodexActiveRuntime(tab) : null;
-  if (activeLaunch && !verifiedActive?.ok) {
-    await holdCodexActiveGeneration(
-      activeLaunch.workspaceId,
-      activeLaunch.tabId,
-      activeLaunch.generation,
-      verifiedActive?.reason ?? 'runtime-unavailable',
-    ).catch(() => {});
-    return { expected, ...emptyObservation('unavailable'), status: 'unknown', reason: 'launch-held' };
+  if (activeLaunch) {
+    // An unread proof holds nothing and is runtime-unavailable; a wrong process holds; a good proof clears an unread hold.
+    const proof = await verifyCodexActiveRuntime(tab);
+    const settled = await settleCodexActiveProof(activeLaunch.workspaceId, activeLaunch.tabId, activeLaunch, proof)
+      .catch(() => ({ ok: false as const, reason: 'launch-runtime-unavailable' }));
+    if (!settled.ok) {
+      const reason: TCodexModelStatusReason = settled.reason === CODEX_PROCESS_UNREAD ? 'runtime-unavailable' : 'launch-held';
+      return { expected, ...emptyObservation('unavailable'), status: 'unknown', reason };
+    }
   }
   const runtimeAlive = activeLaunch ? true : options.runtimeAlive ?? await isCodexRuntimeAlive(tab);
   if (!runtimeAlive) {

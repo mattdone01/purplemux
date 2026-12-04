@@ -160,6 +160,18 @@ describe.skipIf(!isLinux)('the pgrep fallback when the kernel exposes no childre
     expect(await getProcessArgv(process.pid)).toBeNull();
   });
 
+  it('later_codex_unread_proof: the argv of a process that is gone is empty, never unread; a running one is its argv', async () => {
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const local = (await import('@/lib/agent-side/local')).LOCAL_AGENT_SIDE;
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: true, argv: null }) });
+    const { getProcessArgv } = await import('@/lib/process-utils');
+    expect(await getProcessArgv(4242)).toEqual([]);
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: false, argv: ['codex', 'resume'] }) });
+    expect(await getProcessArgv(4242)).toEqual(['codex', 'resume']);
+    setAgentSide({ ...local, proc: async (request) => ({ pid: request.pid, gone: false, argv: null }) });
+    expect(await getProcessArgv(4242)).toBeNull();
+  });
+
   it('getDescendantPids (tmux) uses pgrep for the frontier', async () => {
     const execFile = mockNoChildrenFiles('');
     await useFreshLocalSide();

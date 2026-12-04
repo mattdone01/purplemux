@@ -12,6 +12,8 @@ import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
+  CODEX_HOOK_DEADLINE_MS,
+  CODEX_PROCESS_UNREAD,
   withReplayedCodexHookGeneration,
   withValidatedCodexHookGeneration,
   withValidatedLegacyCodexHook,
@@ -129,6 +131,8 @@ const handleClaudeHook = ({ body, replayedAt, occurredAt }: IHookDelivery): IHoo
 };
 
 const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
+  // One deadline for the whole live request, the rollout read and the process proof included (later_codex_unread_proof).
+  const deadline = performance.now() + CODEX_HOOK_DEADLINE_MS;
   const payload = bodyRecord(body);
   const tmuxSession = queryString(query, 'tmuxSession');
   if (!tmuxSession) {
@@ -205,11 +209,18 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     return NO_CONTENT;
   }
   const guarded = generation
-    ? await withValidatedCodexHookGeneration(tmuxSession, generation, applyHook)
+    ? await withValidatedCodexHookGeneration(tmuxSession, generation, applyHook, deadline)
     : await withValidatedLegacyCodexHook(tmuxSession, {
         sessionId: translation.meta?.sessionId ?? null,
         jsonlPath: translation.meta?.jsonlPath,
       }, applyHook);
+  // The proof could not be read in time: nothing is applied or held. The script spools the hook on the 503, and the next
+  // drain applies it through the replay gate. A final refusal would lose it, and a lost Stop loses the turn end.
+  if (!guarded.ok && guarded.reason === CODEX_PROCESS_UNREAD) {
+    const cause = 'cause' in guarded ? guarded.cause : undefined;
+    log.warn({ tmuxSession, event: payload.hook_event_name, cause }, 'codex hook not applied: its process proof could not be read');
+    return { status: 503, error: 'codex process proof unread' };
+  }
   if (!guarded.ok || !guarded.value.applied) {
     log.debug({
       tmuxSession,

@@ -7,7 +7,7 @@ import { collectAllTabs, readLayoutFile, resolveLayoutFile } from '@/lib/layout-
 import { createLogger } from '@/lib/logger';
 import { withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import { getProviderByPanelType } from '@/lib/providers/registry';
-import { CODEX_PROCESS_UNREAD, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
+import { CODEX_PROCESS_UNREAD, isCurrentCodexRuntime, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
@@ -181,7 +181,8 @@ const isSubstantiveStandup = (standup: IWorkspaceStandup): boolean =>
 const runtimeGenerationFor = (tab: ITab): string | null => {
   if (tab.panelType !== 'codex-cli') return null;
   const runtime = tab.codexLaunchRuntime;
-  if (runtime?.pending || runtime?.active?.phase !== 'active') return null;
+  // A generation held only for an unread proof is still the tab's: it is not shown as not live (later_codex_unread_proof).
+  if (runtime?.pending || !isCurrentCodexRuntime(runtime?.active)) return null;
   return runtime.active.generation;
 };
 
