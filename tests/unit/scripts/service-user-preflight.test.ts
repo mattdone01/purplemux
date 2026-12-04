@@ -379,6 +379,22 @@ describe('frame', () => {
     expect(r.line('PF2')).toMatch(/^PF2 PASS/);
   });
 
+  it('refuses a command whose RPATH or RUNPATH directory another user can change, with no library found there', () => {
+    const h = baseHost();
+    h.file('/usr/bin/systemctl', '', { mode: '0755', elf: { needed: ['libc.so.6'], rpath: ['/opt/rp'], runpath: ['$ORIGIN/../lib/rn'] } });
+    h.file('/usr/lib/libc.so.6', '', { mode: '0755' });
+    h.dir('/opt/rp', { mode: '0775', gid: 1500 });
+    h.dir('/usr/lib/rn', { mode: '0755', uid: AGENT });
+    const r = run(h, '--only', 'PF1');
+    expect(r.line('PF1')).toBe(
+      'PF1 REFUSE could not measure: expected every read answers; measured will not run /usr/bin/systemctl: /opt/rp, a ' +
+        'library directory of /usr/bin/systemctl: /opt/rp (0775 0:1500) gives group write (and 1 more below)',
+    );
+    expect(r.details('PF1')).toEqual([
+      '  PF1 /usr/lib/rn, a library directory of /usr/bin/systemctl: /usr/lib/rn (0755 1000:0) is owned by uid 1000, not root',
+    ]);
+  });
+
   it('stops with exit 2 when the agent user is unknown or is root', () => {
     const h = baseHost();
     h.cmd('getent passwd mdone', '', 2);
@@ -796,7 +812,7 @@ describe('PF1: the root Docker daemon, from its files only', () => {
   it('passes state M: the store is read from its files, docker.socket is masked, and no docker client runs', () => {
     const r = pf1(stateM());
     expect(r.line('PF1')).toMatch(
-      /^PF1 PASS docker: expected .*; measured docker.service inactive; docker.socket masked; 1 container\(s\) read from disk under \/srv\/docker\/engine \(\/etc\/docker\/daemon.json data-root\) \(the files dockerd wrote; no docker client runs\); 0 finding\(s\)$/,
+      /^PF1 PASS docker: expected .*; measured docker.service inactive; docker.socket masked; 0 API endpoint\(s\) named in 0 command line\(s\), 1 config file\(s\) and docker.socket; 1 container\(s\) read from disk under \/srv\/docker\/engine \(\/etc\/docker\/daemon.json data-root\) \(the files dockerd wrote; no docker client runs\); 0 finding\(s\)$/,
     );
   });
 
@@ -855,7 +871,7 @@ describe('PF1: the root Docker daemon, from its files only', () => {
     h.file('/etc/purplemux/root-containers.allow', `web ${IMAGE.slice(7)}\n`);
     const r = pf1(h);
     expect(r.line('PF1')).toMatch(
-      /; measured docker.service active; 2 container\(s\) read from disk under .* \(the files dockerd last wrote; the daemon runs; no docker client runs\); 0 finding\(s\)$/,
+      /; measured docker.service active; 0 API endpoint\(s\) named in 0 command line\(s\), 1 config file\(s\) and docker.socket; 2 container\(s\) read from disk under .* \(the files dockerd last wrote; the daemon runs; no docker client runs\); 0 finding\(s\)$/,
     );
   });
 
@@ -963,6 +979,78 @@ describe('PF1: the root Docker daemon, from its files only', () => {
       `  PF1 ${ROOT}/containers/${ID_B}: config.v2.json is missing`,
       `  PF1 ${ROOT}/containers/${c}: hostconfig.json has no Privileged, PidMode, IpcMode, UTSMode, UsernsMode, CapAdd, Devices field`,
       `  PF1 ${ROOT}/containers/stray: not a container directory`,
+    ]);
+  });
+
+  it('refuses an API endpoint other than fd:// or unix://<path> in each place one can be named', () => {
+    const h = active(stateM());
+    h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock\n');
+    h.file('/lib/systemd/system/docker.socket', '[Socket]\nListenStream=/run/docker.sock\nSocketMode=0660\n');
+    h.file('/etc/docker/daemon.json', `{"data-root": "${ROOT}", "hosts": ["unix:///var/run/docker.sock", "unix://"]}\n`);
+    h.proc(3001, 'Name:\tdockerd\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nCapEff:\t000001ffffffffff\n');
+    h.file('/proc/3001/cmdline', '/usr/bin/dockerd\0-H\0fd://\0');
+    expect(pf1(h).details('PF1')).toEqual([]);
+
+    // The same host with a TCP endpoint in each of the four places.
+    h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd -H fd:// --host=tcp://127.0.0.1:2375\n');
+    h.file('/proc/3001/cmdline', '/usr/bin/dockerd\0-Htcp://127.0.0.1:2378\0');
+    h.file('/etc/docker/daemon.json', `{"data-root": "${ROOT}", "hosts": ["tcp://0.0.0.0:2377", "unix://relative.sock"]}\n`);
+    h.file('/etc/systemd/system/docker.socket.d/tcp.conf', '[Socket]\nListenStream=2376\n');
+    const why = 'only fd:// and unix://<path> pass, because any local user who reaches another endpoint is root';
+    expect(pf1(h).details('PF1')).toEqual([
+      `  PF1 docker.service ExecStart: the daemon serves its API at tcp://127.0.0.1:2375: ${why}`,
+      `  PF1 /proc/3001/cmdline: the daemon serves its API at tcp://127.0.0.1:2378: ${why}`,
+      `  PF1 /etc/docker/daemon.json hosts: the daemon serves its API at tcp://0.0.0.0:2377: ${why}`,
+      `  PF1 /etc/docker/daemon.json hosts: the daemon serves its API at unix://relative.sock: ${why}`,
+      `  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`,
+    ]);
+
+    // An empty ListenStream= in a drop-in clears the unit file's port; a hosts field that is not a list refuses.
+    h.file('/lib/systemd/system/docker.socket', '[Socket]\nListenStream=2376\n');
+    h.file('/etc/systemd/system/docker.socket.d/tcp.conf', '[Socket]\nListenStream=\nListenStream=/run/docker.sock\n');
+    expect(pf1(h).details('PF1')).not.toContain(`  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`);
+    h.file('/etc/systemd/system/docker.socket.d/tcp.conf', '[Socket]\nListenStream=/run/docker.sock\n');
+    expect(pf1(h).details('PF1')).toContain(`  PF1 docker.socket ListenStream: the daemon serves its API at 2376: ${why}`);
+    h.file('/etc/docker/daemon.json', '{"hosts": "tcp://0.0.0.0:2377"}\n');
+    expect(pf1(h).line('PF1')).toBe('PF1 REFUSE could not measure: expected every read answers; measured /etc/docker/daemon.json hosts is not a list of text');
+  });
+
+  it('reads the config file that ExecStart names with --config-file, and not daemon.json', () => {
+    const h = stateM();
+    h.file('/lib/systemd/system/docker.service', '[Service]\nExecStart=/usr/bin/dockerd --config-file=/etc/docker/alt.json\n');
+    h.file('/etc/docker/alt.json', '{"data-root": "/srv/dock3", "hosts": ["tcp://127.0.0.1:2375"]}\n');
+    h.dir('/srv/dock3/containers', { mode: '0710' });
+    const r = pf1(h);
+    expect(r.line('PF1')).toContain('0 container(s) read from disk under /srv/dock3 (/etc/docker/alt.json data-root)');
+    expect(r.line('PF1')).not.toContain('/srv/docker/engine');
+    expect(r.details('PF1')).toEqual([
+      '  PF1 /etc/docker/alt.json hosts: the daemon serves its API at tcp://127.0.0.1:2375: only fd:// and unix://<path> ' +
+        'pass, because any local user who reaches another endpoint is root',
+    ]);
+  });
+
+  it('refuses a plugin under a data root; the empty folders dockerd makes there pass', () => {
+    const h = stateM();
+    h.dir(`${ROOT}/plugins/tmp`, { mode: '0700' });
+    h.dir(`${ROOT}/plugins/storage/blobs/tmp`, { mode: '0700' });
+    expect(pf1(h).details('PF1')).toEqual([]);
+    h.dir(`${ROOT}/plugins/${ID_B}`, { mode: '0700' });
+    h.file(`${ROOT}/plugins/storage/blobs/sha256-x`, '', { mode: '0600' });
+    expect(pf1(h).details('PF1')).toEqual([
+      `  PF1 ${ROOT}/plugins/${ID_B}: a Docker plugin, which this checker does not judge`,
+      `  PF1 ${ROOT}/plugins/storage/blobs/sha256-x: a file under the plugin folders, so a plugin was installed`,
+    ]);
+  });
+
+  it('counts a mount source behind a directory the agent cannot search as reachable once protected_hardlinks is 0', () => {
+    const h = stateM();
+    h.dir('/srv/locked', { mode: '0700' });
+    h.dir('/srv/locked/data');
+    stored(h, ID_B, { name: 'web', binds: ['/srv/locked/data:/data:ro'] });
+    expect(pf1(h).details('PF1')).toEqual([]);
+    h.file('/proc/sys/fs/protected_hardlinks', '0\n');
+    expect(pf1(h).details('PF1')).toEqual([
+      `  PF1 ${label}: mount /srv/locked/data -> /data (ro): the agent can reach and run files from it on a mount without nosuid (a setuid file there runs as root)`,
     ]);
   });
 
@@ -1078,11 +1166,12 @@ describe('PF2: unix sockets', () => {
     ]);
   });
 
-  it('refuses every abstract socket while the reviewed list is empty', () => {
+  it('refuses every abstract socket: there is no reviewed list for them', () => {
     const h = sockets(baseHost(), [unixLine({ inode: 23, path: '@/tmp/.X11-unix/X0' })]);
     expect(pf2(h).details('PF2')).toEqual([
-      '  PF2 @/tmp/.X11-unix/X0: an abstract socket that is not reviewed (any process can connect)',
+      '  PF2 @/tmp/.X11-unix/X0: an abstract socket: any process in its network namespace can connect',
     ]);
+    expect(fs.readFileSync(SCRIPT, 'utf8')).not.toContain('ABSTRACT_REVIEWED');
   });
 
   it('counts a named datagram socket in either state column as one that receives', () => {
