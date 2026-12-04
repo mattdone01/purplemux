@@ -587,29 +587,58 @@ export interface IOwnerAnswerWrite {
   key: string;
   /** null: unset the key. */
   value: string | null;
+  /** The key's value when the item opened (null: unset): the write is a compare-and-set against it. */
+  expected: string | null;
   answerId: string;
   itemId: string;
+}
+
+export interface IOwnerAnswerWriteResult {
+  /** True when this call wrote a version. */
+  changed: boolean;
+  /** The key's version after the call (null: unset). */
+  version: number | null;
+  /** This answer's own write was already done (a settle lost to a restart): nothing written now. */
+  earlier: boolean;
+  /** Set when the key moved off `expected` and this answer did not move it: nothing was written. */
+  stale: { current: string | null } | null;
 }
 
 /**
  * mc-receipts R7: the server writes a grantable key on the owner's Mission Control answer. The answer is the
  * authority, so no caller's writer check runs; instead the key must be on the role-grant allow-list, and the value
  * passes the checks a caller's write of that key passes. The setter is `{ admin: false, role: 'owner-answer',
- * answerId }`, with one audit row per change. Setting the value the key holds, or unsetting an unset key, changes
- * nothing (`changed: false`): a replay of one answer writes the key once.
+ * answerId }`, with one audit row per change.
+ *
+ * R7 r1 F1: a compare-and-set inside the fleet config lock. When the last change of the key is this answer's own and
+ * the key holds the target, the write was done before (`earlier`). Otherwise, when the key does not hold `expected`
+ * (its value when the item opened), nothing is written (`stale`). So a replay writes once, and a grant never moves a
+ * role that changed after the owner read the item.
  */
 export const writeByOwnerAnswer = async (
   input: IOwnerAnswerWrite,
   now: () => number = () => Date.now(),
-): Promise<{ changed: boolean; version: number | null }> => {
+): Promise<IOwnerAnswerWriteResult> => {
   const refusal = roleGrantRefusal(input.key, input.value);
   if (refusal) throw new FleetConfigError('config-invalid', refusal);
   const key = checkKey(input.key);
   const value = input.value === null ? null : checkValue(input.value);
   const setter: IFleetConfigSetter = { workspaceId: null, tabId: null, admin: false, role: OWNER_ANSWER_ROLE, answerId: input.answerId };
   const reason = `owner answer ${input.answerId} on Mission Control item ${input.itemId}`.slice(0, REASON_MAX);
+  let earlier = false;
+  let stale: { current: string | null } | null = null;
   const { state, change } = await mutateFleetConfig((s) => {
-    if (value === null) return valueOf(s, key) ? unsetValue(s, { key, reason }, setter, now()) : { state: s, change: null };
+    const current = valueOf(s, key)?.value ?? null;
+    const last = [...s.history].reverse().find((c) => c.key === key);
+    if (current === value && last?.by.role === OWNER_ANSWER_ROLE && last.by.answerId === input.answerId) {
+      earlier = true;
+      return { state: s, change: null };
+    }
+    if (current !== input.expected) {
+      stale = { current };
+      return { state: s, change: null };
+    }
+    if (value === null) return current === null ? { state: s, change: null } : unsetValue(s, { key, reason }, setter, now());
     checkOwnerGateValue(key, value);
     return setValue(s, { key, value, reason }, setter, now());
   });
@@ -625,7 +654,7 @@ export const writeByOwnerAnswer = async (
       itemId: input.itemId,
     });
   }
-  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null };
+  return { changed: change !== null, version: change ? change.version : valueOf(state, key)?.version ?? null, earlier, stale };
 };
 
 /** `?key=` answers one value (404 when unset); `?history=1` the change log, optionally for one key. */

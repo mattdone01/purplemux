@@ -639,6 +639,8 @@ export interface IMissionRoleGrantRecord {
   key: string;
   /** null: the grant unsets the key. */
   value: string | null;
+  /** The key's value when the item opened (null: unset). The write is a compare-and-set against it (R7 r1 F1). */
+  valueAtOpen: string | null;
   /** The SHA-256 of the question the item opened with. */
   questionSha256: string;
   /** The SHA-256 of the item's question now: a difference means the stored question was edited. */
@@ -656,7 +658,7 @@ export interface IMissionRoleGrantRecord {
 }
 
 /** The record a role-grant item opens with: written in the item's transaction. */
-export type TMissionRoleGrantInput = Pick<IMissionRoleGrantRecord, 'openerTabId' | 'key' | 'value'>;
+export type TMissionRoleGrantInput = Pick<IMissionRoleGrantRecord, 'openerTabId' | 'key' | 'value' | 'valueAtOpen'>;
 
 /** How a role grant ended, and the item's resolution when the item is still answered (null: leave the item). */
 export interface IMissionRoleGrantOutcome {
@@ -675,6 +677,7 @@ interface IRoleGrantRow {
   opener_tab_id: string;
   key: string;
   value: string | null;
+  value_at_open: string | null;
   question_sha256: string;
   state: TRoleGrantState;
   answer_id: string | null;
@@ -1266,11 +1269,14 @@ export class MissionControlStore {
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS mission_role_grants (
         item_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, opener_tab_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
-        question_sha256 TEXT NOT NULL, state TEXT NOT NULL, answer_id TEXT, reason_code TEXT, answer_actor TEXT, version INTEGER,
+        value_at_open TEXT, question_sha256 TEXT NOT NULL, state TEXT NOT NULL, answer_id TEXT, reason_code TEXT, answer_actor TEXT, version INTEGER,
         created_at INTEGER NOT NULL, decided_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS mission_role_grants_state_idx ON mission_role_grants(state);
     `);
+    // A table made before `value_at_open` (R7 r1) gains it; a column add is all a side table ever needs.
+    const columns = (this.database.prepare('PRAGMA table_info(mission_role_grants)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!columns.includes('value_at_open')) this.database.exec('ALTER TABLE mission_role_grants ADD COLUMN value_at_open TEXT');
   };
 
   /**
@@ -2302,6 +2308,7 @@ export class MissionControlStore {
       openerTabId: row.opener_tab_id,
       key: row.key,
       value: row.value,
+      valueAtOpen: row.value_at_open,
       questionSha256: row.question_sha256,
       questionSha256Now: item ? questionSha256(item.question_json) : null,
       state: row.state,
@@ -2357,6 +2364,41 @@ export class MissionControlStore {
         payload: this.eventPayloadWithRouting({ itemId: row.id, resolution: outcome.resolution, actor: 'system:role-grant' },
           'resolved', row.candidate_reason, parseJson<TMissionHumanReview>(row.human_review_json)),
       }, now);
+      return true;
+    });
+    try {
+      return transaction();
+    } catch (error) {
+      if (isMissionControlError(error)) throw error;
+      if (isSqliteFailure(error)) throw new MissionControlError(503, 'storage-unavailable', 'Mission Control storage unavailable');
+      throw error;
+    }
+  };
+
+  /**
+   * The 24 h expiry of a role grant with no answer (R7 r1 F1): cancel the open item with the server event
+   * `system:role-grant:expire:<itemId>` and close the record `expired`, in one transaction. False when the item is no
+   * longer open or unanswered, or the record is not open: an answer or a cancel came first.
+   */
+  expireRoleGrant = (itemId: string, resolution: string, now = Date.now()): boolean => {
+    const transaction = this.database.transaction((): boolean => {
+      const record = this.database.prepare('SELECT state FROM mission_role_grants WHERE item_id = ?').get(itemId) as { state: string } | undefined;
+      const row = this.itemRow(itemId);
+      if (!record || record.state !== 'open' || !row || !['open', 'candidate'].includes(row.state) || row.answer_id) return false;
+      const revision = row.revision + 1;
+      this.database.prepare(`UPDATE attention_items SET revision=?, state='cancelled', resolution=?, updated_at=? WHERE id=?`)
+        .run(revision, resolution, now, row.id);
+      this.insertServerEvent({
+        id: `${ROLE_GRANT_EVENT_PREFIX}expire:${row.id}`,
+        workspaceId: row.workspace_id,
+        runId: row.run_id,
+        entityId: row.id,
+        revision,
+        type: 'attention.cancelled',
+        payload: this.eventPayloadWithRouting({ itemId: row.id, reason: resolution }, 'cancelled', row.candidate_reason,
+          parseJson<TMissionHumanReview>(row.human_review_json)),
+      }, now);
+      this.database.prepare(`UPDATE mission_role_grants SET state='expired', decided_at=? WHERE item_id=? AND state='open'`).run(now, row.id);
       return true;
     });
     try {
@@ -2623,6 +2665,7 @@ export class MissionControlStore {
       : event.payload.itemId;
     if (!itemId) throw new MissionControlError(404, 'not-found', `answer ${answerEvent ? event.payload.answerId : ''} not found`);
     const itemRow = this.itemRow(itemId);
+    if (itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)) this.requireRoleGrantTabEvent(event, itemRow);
 
     if (event.type === 'attention.opened') {
       if (event.expectedRevision !== 0) invalidMissionRequest('attention.opened requires revision 0');
@@ -2680,9 +2723,9 @@ export class MissionControlStore {
       if (roleGrant) {
         // The hash of the exact stored question: an edit of the item's question after this shows at the settle step.
         this.database.prepare(`INSERT INTO mission_role_grants
-          (item_id,workspace_id,opener_tab_id,key,value,question_sha256,state,answer_id,reason_code,answer_actor,version,created_at,decided_at)
-          VALUES (?,?,?,?,?,?,'open',NULL,NULL,NULL,NULL,?,NULL)`)
-          .run(itemId, event.workspaceId, roleGrant.openerTabId, roleGrant.key, roleGrant.value, questionSha256(toJson(question)), now);
+          (item_id,workspace_id,opener_tab_id,key,value,value_at_open,question_sha256,state,answer_id,reason_code,answer_actor,version,created_at,decided_at)
+          VALUES (?,?,?,?,?,?,?,'open',NULL,NULL,NULL,NULL,?,NULL)`)
+          .run(itemId, event.workspaceId, roleGrant.openerTabId, roleGrant.key, roleGrant.value, roleGrant.valueAtOpen, questionSha256(toJson(question)), now);
       }
       this.confirmBootstrap(run.id, now);
       const opened = this.insertEvent(event, itemId, 1, now, requestHash,
@@ -2821,7 +2864,26 @@ export class MissionControlStore {
    * The target of a follow-up, checked against the edge cases of ADR-0037 amendment D2; a refusal throws and writes
    * nothing. The new item must reach the owner: a candidate is not yet a question to the owner.
    */
+  /**
+   * After the owner's answer the server owns a role grant's closure (R7 r1 F2): no event of a tab resolves the item,
+   * acknowledges, pins or unpins its answer, at any state; a cancel is a withdrawal only before the answer. (A tab never
+   * opens or revises one: the validator reserves the id.)
+   */
+  private requireRoleGrantTabEvent = (event: TMissionProducerEvent, itemRow: IItemRow | undefined): void => {
+    if (event.type === 'attention.resolved' || event.type === 'answer.acknowledged' || event.type === 'answer.pinned' || event.type === 'answer.unpinned') {
+      throw new MissionControlError(403, 'forbidden', `${event.type} on role grant ${itemRow?.id ?? ''} refused: only the server settles a role grant `
+        + 'and closes its answer; nothing was written');
+    }
+    if (event.type === 'attention.cancelled' && itemRow?.answer_id) {
+      throw new MissionControlError(409, 'conflict', `attention.cancelled on role grant ${itemRow.id} refused: the owner answered it (answer `
+        + `${itemRow.answer_id}), so the server settles it; a cancel withdraws a grant only before the answer`);
+    }
+  };
+
   private requireFollowUp = (input: IMissionFollowUpInput): IItemRow => {
+    if (input.followsUp.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      invalidMissionRequest(`followsUp names role grant ${input.followsUp}: only the server settles a role grant, so no item follows one up`);
+    }
     if (input.followsUp === input.itemId) {
       invalidMissionRequest(`followsUp names the item itself (${input.itemId}); it must name an earlier, answered item`);
     }

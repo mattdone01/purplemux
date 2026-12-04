@@ -13,14 +13,17 @@ import { SESSION_SUBJECT } from '@/lib/session-subject';
 export const GRANTABLE_KEYS = [OWNER_CHAT_KEY] as const;
 export type TGrantableKey = (typeof GRANTABLE_KEYS)[number];
 
+/** An open grant with no answer expires 24 h after it opened (R7 r1 F1): a squatted grant cannot hold the key. */
+export const ROLE_GRANT_TTL_MS = 24 * 60 * 60_000;
+
 export const YES = 'yes';
 export const NO = 'no';
 
 /** The setter role the fleet config stores beside the answer id; the CLI prints `owner-answer:<answerId>`. */
 export const OWNER_ANSWER_ROLE = 'owner-answer';
 
-/** The record's states. `open` until a Yes writes (`granted`), a check refuses (`refused`), a No, or a cancel. */
-export const ROLE_GRANT_STATES = ['open', 'granted', 'refused', 'declined', 'withdrawn'] as const;
+/** The record's states. `open` until a Yes writes (`granted`), a check refuses (`refused`), a No, a cancel, or 24 h. */
+export const ROLE_GRANT_STATES = ['open', 'granted', 'refused', 'declined', 'withdrawn', 'expired'] as const;
 export type TRoleGrantState = (typeof ROLE_GRANT_STATES)[number];
 
 export interface IRoleGrantPayload {
@@ -117,6 +120,7 @@ export const buildRoleGrantQuestion = (draft: IRoleGrantDraft): Record<string, u
       '',
       ...(draft.next === null ? ['- Yes unsets the key: nobody holds the role after it'] : [`- Yes makes ${draft.next} the holder`]),
       `- Opened by \`${draft.openerWorkspaceId}/${draft.openerTabId}\``,
+      ...(draft.value === `${draft.openerWorkspaceId}/${draft.openerTabId}` ? ['- This tab asks for the role for itself.'] : []),
       '',
       'Yes writes the key exactly as quoted. No, text alone or a cancel writes nothing. A Yes that did not come from your own web or phone session writes nothing.',
     ].join('\n'),
@@ -139,7 +143,9 @@ export const actorWords = (actor: string): string => {
 };
 
 /** The record's refusal codes: recorded and audited, never shown. */
-export const ROLE_GRANT_REFUSAL_CODES = ['not-owner-session', 'payload-edited', 'value-invalid', 'write-refused'] as const;
+export const ROLE_GRANT_REFUSAL_CODES = [
+  'not-owner-session', 'payload-edited', 'value-invalid', 'write-refused', 'role-changed', 'item-closed',
+] as const;
 export type TRoleGrantRefusalCode = (typeof ROLE_GRANT_REFUSAL_CODES)[number];
 
 /** The item's resolution when the server refuses the answer. */
@@ -149,11 +155,26 @@ export const notOwnerSessionReason = (actor: string): string => `the answer came
 
 export const EDITED_REASON = 'the question or its record changed after the item opened, so the quoted key and value are not the ones on record';
 
-/** The item's resolution after the write: what changed, and the read-back as `role show` prints it. */
-export const grantedResolution = (payload: IRoleGrantPayload, version: number | null, readBack: string): string => {
+/** The role moved after the item opened, or the opener may no longer ask for it (G1 at settle; R7 r1 F1). */
+export const roleChangedReason = (now: string): string => `the role changed since this item opened (now ${now})`;
+
+/** The item was closed before the server settled the answer (R7 r1 F2, defence in depth). */
+export const ITEM_CLOSED_REASON = 'item closed before the settle';
+
+/** The resolution of an open grant at 24 h with no answer. */
+export const EXPIRED_RESOLUTION = 'expired; nothing was written';
+
+/**
+ * The item's resolution after the write: what changed, the setter, and the read-back as `role show` prints it.
+ * `earlier`: this answer's own write was found already done (a step lost to a restart), so this step wrote nothing.
+ */
+export const grantedResolution = (
+  payload: IRoleGrantPayload, answerId: string, version: number | null, readBack: string, earlier = false,
+): string => {
   const what = payload.value === null ? `${payload.key} unset` : `${payload.key} set to ${payload.value}`;
-  const changed = version === null ? 'it already held this, so nothing changed' : `version ${version}`;
-  return `${what} by your answer (${changed}). Read back: ${readBack}`;
+  const how = earlier ? 'granted (this answer\'s write, completed after a restart)' : 'by your answer';
+  const at = version === null ? '' : `, version ${version}`;
+  return `${what} ${how}, setter ${OWNER_ANSWER_ROLE}:${answerId}${at}. Read back: ${readBack}`;
 };
 
 export const DECLINED_RESOLUTION = 'No: nothing was written.';

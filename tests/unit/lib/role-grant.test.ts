@@ -89,8 +89,11 @@ describe('the read-back', () => {
       .toBe('owner-chat: nobody (owner-chat-unset: x) — source s');
   });
 
-  it('the resolution names the change and the version, or that nothing changed', () => {
-    expect(grantedResolution({ key: OWNER_CHAT, value: 'ws-oc/tab-oc' }, 3, 'L')).toBe('mission.opener.owner-chat set to ws-oc/tab-oc by your answer (version 3). Read back: L');
-    expect(grantedResolution({ key: OWNER_CHAT, value: null }, null, 'L')).toBe('mission.opener.owner-chat unset by your answer (it already held this, so nothing changed). Read back: L');
+  it('the resolution names the change, the setter and the version; a write found done after a restart says so', () => {
+    expect(grantedResolution({ key: OWNER_CHAT, value: 'ws-oc/tab-oc' }, 'ans-1', 3, 'L'))
+      .toBe('mission.opener.owner-chat set to ws-oc/tab-oc by your answer, setter owner-answer:ans-1, version 3. Read back: L');
+    expect(grantedResolution({ key: OWNER_CHAT, value: null }, 'ans-1', null, 'L')).toBe('mission.opener.owner-chat unset by your answer, setter owner-answer:ans-1. Read back: L');
+    expect(grantedResolution({ key: OWNER_CHAT, value: 'ws-oc/tab-oc' }, 'ans-1', 2, 'L', true))
+      .toBe("mission.opener.owner-chat set to ws-oc/tab-oc granted (this answer's write, completed after a restart), setter owner-answer:ans-1, version 2. Read back: L");
   });
 });

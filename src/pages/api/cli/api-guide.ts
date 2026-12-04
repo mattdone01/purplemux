@@ -1180,15 +1180,26 @@ POST /api/cli/roles/grants   (CLI: role grant owner-chat (--value WS/TAB | --uns
   role-grant-invalid (exit 2); 409 role-grant-refused (exit 3): the key already holds the value, nothing to
   unset, a grant for the key is still open, the fleet config cannot be read, or no open run is bound to the
   orchestrator. No tab or token opens or revises a role-grant- item, or uses a system:role-grant: event id.
+  The server owns the item's closure: a tab's attention.resolved, answer.acknowledged, answer.pinned or
+  answer.unpinned on a role-grant- item is refused at any state (403 forbidden), and so is a followsUp that
+  names one (400); a tab's attention.cancelled withdraws the grant before the answer and is refused after it
+  (409 conflict). The record keeps the key's value at open. An open grant with no answer expires at 24 h:
+  the item is cancelled "expired; nothing was written", and the key may be asked for again.
   On the owner's answer the server settles the grant once (the answer route, a cancel, and the 60 s pass):
   - an answer whose actor is not the owner's own web or phone session (an agent, the admin token, a curator,
-    the auto-answer rule), a question or record edited after the item opened, or a key or value that fails
-    the check: the item resolves "refused: <reason>; nothing was written";
+    the auto-answer rule), a question or record edited after the item opened, a key or value that fails
+    the check, or an item that is no longer answered: the item resolves "refused: <reason>; nothing was
+    written" (a closed item keeps its own resolution);
   - No, or text alone: the item resolves and nothing is written; a cancel with no answer withdraws it;
-  - Yes: the server writes the key as itself (config history and config get: setBy { "admin": false,
+  - Yes: the opener rule above runs again against the role as it is now, then the server writes the key as
+    itself, inside the fleet config lock, only if the key still holds its value at open (compare-and-set).
+    A changed key or a failed opener rule resolves "refused: the role changed since this item opened (now
+    <holder>); nothing was written". The write: config history and config get: setBy { "admin": false,
     "role": "owner-answer", "answerId" }, shown owner-answer:<answerId>; one fleet-config-set or -unset audit
-    row), then resolves the item with the change and the role show line read back. A replay writes nothing
-    twice. The resolve acknowledges the item's own answer and writes no other item.
+    row. The item resolves with the change, the setter owner-answer:<answerId>, the version and the role show
+    line read back. A replay writes nothing twice: a settle that finds this answer's own write done (after a
+    restart) resolves "granted (this answer's write, completed after a restart)". The resolve acknowledges
+    the item's own answer and writes no other item.
 
 ## Typed worker events (ADR-0043)
 

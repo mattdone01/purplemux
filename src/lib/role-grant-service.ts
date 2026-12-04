@@ -1,5 +1,5 @@
 import type { ICaller } from '@/lib/caller';
-import type { IOwnerAnswerWrite } from '@/lib/fleet-config-http';
+import type { IOwnerAnswerWrite, IOwnerAnswerWriteResult } from '@/lib/fleet-config-http';
 import { FleetConfigError } from '@/lib/fleet-config-store';
 import { createLogger } from '@/lib/logger';
 import type {
@@ -7,11 +7,13 @@ import type {
 } from '@/lib/mission-control-store';
 import { ROLE_GRANT_EVENT_PREFIX } from '@/lib/mission-control-validation';
 import {
-  DECLINED_RESOLUTION, EDITED_REASON, NO, NO_YES_RESOLUTION, YES, buildRoleGrantQuestion, contextCarriesPayload, grantedResolution,
-  isHumanSessionActor, notOwnerSessionReason, refusedResolution, roleGrantItemId, roleGrantRefusal, type IRoleGrantPayload,
-  type TRoleGrantRefusalCode, type TRoleGrantState,
+  DECLINED_RESOLUTION, EDITED_REASON, EXPIRED_RESOLUTION, ITEM_CLOSED_REASON, NO, NO_YES_RESOLUTION, ROLE_GRANT_TTL_MS, YES,
+  buildRoleGrantQuestion, contextCarriesPayload, grantedResolution, isHumanSessionActor, notOwnerSessionReason, refusedResolution,
+  roleChangedReason, roleGrantItemId, roleGrantRefusal, type IRoleGrantPayload, type TRoleGrantRefusalCode, type TRoleGrantState,
 } from '@/lib/role-grant';
-import { describeHolder, holderAddressWords, liveWords, resolveRole, roleShowLine, type IRoleHolderDeps } from '@/lib/role-holders';
+import {
+  describeHolder, holderAddressWords, liveWords, resolveRole, roleShowLine, type IRoleHolderDeps, type TRoleResolution,
+} from '@/lib/role-holders';
 
 // The runtime of a role grant (mc-receipts R7). A launch-verified tab opens the item; the owner answers it in the
 // owner's own web or phone session; on that Yes the server writes the fleet key as itself (setter
@@ -37,13 +39,14 @@ const refused = (message: string) => new RoleGrantError('role-grant-refused', 40
 
 export interface IRoleGrantDeps {
   now: () => number;
-  store: () => Pick<MissionControlStore, 'roleGrant' | 'openRoleGrants' | 'attentionItem' | 'answerById' | 'settleRoleGrant' | 'listOpenRunBindings'>;
+  store: () => Pick<MissionControlStore,
+    'roleGrant' | 'openRoleGrants' | 'attentionItem' | 'answerById' | 'settleRoleGrant' | 'expireRoleGrant' | 'listOpenRunBindings'>;
   roles: IRoleHolderDeps;
   orchestratorTabId: (workspaceId: string) => Promise<string | null>;
   apply: (workspaceId: string, events: unknown[], opener: IMissionItemOpener | null,
     options: { serverPrefix: string; roleGrants: ReadonlyMap<string, TMissionRoleGrantInput> }) => Promise<unknown>;
   /** The fleet config write on the owner's answer (`writeByOwnerAnswer`). */
-  write: (input: IOwnerAnswerWrite) => Promise<{ changed: boolean; version: number | null }>;
+  write: (input: IOwnerAnswerWrite) => Promise<IOwnerAnswerWriteResult>;
   audit: (entry: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -74,6 +77,18 @@ const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
 };
 
 /**
+ * G1's owner-chat route: while the role is held by a tab that is live, or whose liveness is not known, only that tab
+ * may ask for a grant. Null when `workspaceId/tabId` may; else the holder as the refusal names it.
+ */
+const holderRefusal = (role: TRoleResolution, workspaceId: string, tabId: string): string | null =>
+  (role.status === 'held' && role.holder.live !== false && (role.holder.workspaceId !== workspaceId || role.holder.tabId !== tabId)
+    ? `${holderAddressWords(role.holder)}, ${liveWords(role.holder.live)}` : null);
+
+/** The role as a refusal names it: the holder with its liveness, or nobody. */
+const roleNowWords = (role: TRoleResolution): string =>
+  (role.status === 'held' ? `${holderAddressWords(role.holder)}, ${liveWords(role.holder.live)}` : `nobody holds it (${role.reason})`);
+
+/**
  * `role grant` opens one item. The opener must be a launch-verified tab, never the admin token (which sets the key
  * itself). G1's owner-chat route: while the role is held by a tab that is live, or whose liveness is not known, only
  * that tab opens a grant. The bootstrap: while nobody holds the role, or its holder is not live, any launch-verified
@@ -96,14 +111,18 @@ export const openRoleGrant = async (deps: IRoleGrantDeps, caller: ICaller, input
     if (role.status === 'unheld' && role.reason === 'source-unreadable') {
       throw refused(`who holds owner-chat could not be read (${role.detail}); nothing was opened`);
     }
-    if (role.status === 'held' && role.holder.live !== false && (role.holder.workspaceId !== workspaceId || role.holder.tabId !== tabId)) {
-      throw forbidden(`owner-chat is held by ${holderAddressWords(role.holder)}, ${liveWords(role.holder.live)}; only that tab opens a role grant `
-        + `while it holds the role, and this caller is ${workspaceId}/${tabId}`);
+    const held = holderRefusal(role, workspaceId, tabId);
+    if (held) {
+      throw forbidden(`owner-chat is held by ${held}; only that tab opens a role grant while it holds the role, and this caller is ${workspaceId}/${tabId}`);
     }
     const stored = await deps.roles.ownerChatValue();
     if (payload.value === null && stored === null) throw refused(`${payload.key} is not set, so there is nothing to unset`);
     if (payload.value !== null && stored === payload.value) throw refused(`${payload.key} already holds ${payload.value}`);
     const store = deps.store();
+    // A grant past its 24 h is expired here, not left to block the key until the next pass.
+    for (const record of store.openRoleGrants()) {
+      if (record.key === payload.key && deps.now() - record.createdAt >= ROLE_GRANT_TTL_MS) store.expireRoleGrant(record.itemId, EXPIRED_RESOLUTION, deps.now());
+    }
     const open = store.openRoleGrants().find((record) => record.key === payload.key);
     if (open) throw refused(`role grant ${open.itemId} for ${payload.key} is still open: wait for the owner's answer, or cancel the item`);
     const orchestratorTabId = await deps.orchestratorTabId(workspaceId);
@@ -137,7 +156,7 @@ export const openRoleGrant = async (deps: IRoleGrantDeps, caller: ICaller, input
         },
       },
     };
-    const record: TMissionRoleGrantInput = { openerTabId: tabId, key: payload.key, value: payload.value };
+    const record: TMissionRoleGrantInput = { openerTabId: tabId, key: payload.key, value: payload.value, valueAtOpen: stored };
     // No opener: the item is the server's, as a standing-order proposal is.
     await deps.apply(workspaceId, [event], null, { serverPrefix: ROLE_GRANT_EVENT_PREFIX, roleGrants: new Map([[eventId, record]]) });
     await deps.audit({ event: 'role-grant-opened', itemId, workspaceId, tabId, key: payload.key, value: payload.value });
@@ -154,27 +173,35 @@ const nextHolderWords = async (roles: IRoleHolderDeps, value: string): Promise<s
 
 export type TRoleGrantOutcome = Exclude<TRoleGrantState, 'open'> | 'none';
 
+/** One audit row per closed record; the record holds the outcome, so a lost row is never a lost decision. */
+const audit = async (deps: IRoleGrantDeps, record: IMissionRoleGrantRecord,
+  outcome: Pick<IMissionRoleGrantOutcome, 'answerId' | 'answerActor' | 'reasonCode' | 'version'> & { state: Exclude<TRoleGrantState, 'open'> }): Promise<void> => {
+  try {
+    await deps.audit({
+      event: `role-grant-${outcome.state}`, itemId: record.itemId, workspaceId: record.workspaceId, tabId: record.openerTabId, key: record.key,
+      value: record.value, valueAtOpen: record.valueAtOpen, answerId: outcome.answerId, answerActor: outcome.answerActor,
+      reasonCode: outcome.reasonCode, version: outcome.version,
+    });
+  } catch (err) {
+    log.warn({ itemId: record.itemId }, `role-grant audit row failed (${err instanceof Error ? err.message : String(err)})`);
+  }
+};
+
 /** Close the record once; only the step that closed it writes the audit row. */
 const close = async (deps: IRoleGrantDeps, record: IMissionRoleGrantRecord, outcome: Omit<IMissionRoleGrantOutcome, 'decidedAt'>,
   now: number): Promise<TRoleGrantOutcome> => {
   if (!deps.store().settleRoleGrant(record.itemId, { ...outcome, decidedAt: now })) return 'none';
-  try {
-    await deps.audit({
-      event: `role-grant-${outcome.state}`, itemId: record.itemId, workspaceId: record.workspaceId, tabId: record.openerTabId, key: record.key,
-      value: record.value, answerId: outcome.answerId, answerActor: outcome.answerActor, reasonCode: outcome.reasonCode, version: outcome.version,
-    });
-  } catch (err) {
-    // The record holds the outcome: a lost audit row is never a lost decision.
-    log.warn({ itemId: record.itemId }, `role-grant audit row failed (${err instanceof Error ? err.message : String(err)})`);
-  }
+  await audit(deps, record, outcome);
   return outcome.state;
 };
 
 /**
- * Settle one open grant. Checks, in order: the answer came from the owner's own session (`user`), the stored question
- * is the one the item opened with and quotes the record's payload, and the key and value still pass. Then a Yes writes
- * the key and resolves the item with the read-back; anything else writes nothing. A transient failure throws and leaves
- * the record open for the next pass.
+ * Settle one open grant. With no answer: a closed item withdraws it, and an open item expires at 24 h. With an answer,
+ * the checks run in order: the answer came from the owner's own session (`user`); the stored question is the one the
+ * item opened with and quotes the record's payload; the key and value still pass; the item is still answered (the
+ * server owns its closure, R7 r1 F2); the answer is the single Yes; G1 holds for the opener against the role as it is
+ * now (R7 r1 F1). Then the write is a compare-and-set against the value at open, inside the fleet config lock. Any
+ * failed check writes nothing. A transient failure throws and leaves the record open for the next pass.
  */
 export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<TRoleGrantOutcome> => withLock(async () => {
   const store = deps.store();
@@ -184,8 +211,12 @@ export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<T
   if (!item) return 'none';
   const now = deps.now();
   if (!item.answerId) {
-    if (item.state !== 'cancelled' && item.state !== 'resolved') return 'none';
-    return close(deps, record, { state: 'withdrawn', answerId: null, answerActor: null, reasonCode: null, version: null, resolution: null }, now);
+    if (item.state === 'cancelled' || item.state === 'resolved') {
+      return close(deps, record, { state: 'withdrawn', answerId: null, answerActor: null, reasonCode: null, version: null, resolution: null }, now);
+    }
+    if (now - record.createdAt < ROLE_GRANT_TTL_MS || !store.expireRoleGrant(itemId, EXPIRED_RESOLUTION, now)) return 'none';
+    await audit(deps, record, { state: 'expired', answerId: null, answerActor: null, reasonCode: null, version: null });
+    return 'expired';
   }
   const answer = store.answerById(item.answerId);
   if (!answer) return 'none';
@@ -197,20 +228,30 @@ export const settleRoleGrant = (deps: IRoleGrantDeps, itemId: string): Promise<T
   if (record.questionSha256Now !== record.questionSha256 || !contextCarriesPayload(item.context, payload)) return refuse('payload-edited', EDITED_REASON);
   const badValue = roleGrantRefusal(record.key, record.value);
   if (badValue) return refuse('value-invalid', badValue);
+  if (item.state !== 'answered') return refuse('item-closed', ITEM_CLOSED_REASON);
   if (answer.optionIds.length !== 1 || answer.optionIds[0] !== YES) {
     const resolution = answer.optionIds.includes(NO) ? DECLINED_RESOLUTION : NO_YES_RESOLUTION;
     return close(deps, record, { ...base, state: 'declined', reasonCode: null, resolution }, now);
   }
-  let written: { changed: boolean; version: number | null };
+  // G1 at settle: while the key still holds its value at open, the opener must still be allowed to ask for the role.
+  // Once the key moved, the compare-and-set below decides (this answer's own earlier write, or a refusal).
+  const roleNow = await resolveRole(deps.roles, 'owner-chat');
+  if ((await deps.roles.ownerChatValue()) === record.valueAtOpen && holderRefusal(roleNow, record.workspaceId, record.openerTabId)) {
+    return refuse('role-changed', roleChangedReason(roleNowWords(roleNow)));
+  }
+  let written: IOwnerAnswerWriteResult;
   try {
-    written = await deps.write({ key: record.key, value: record.value, answerId: answer.id, itemId });
+    written = await deps.write({ key: record.key, value: record.value, expected: record.valueAtOpen, answerId: answer.id, itemId });
   } catch (err) {
     if (err instanceof FleetConfigError && err.code === 'config-invalid') return refuse('write-refused', err.message);
     throw err;
   }
-  const version = written.changed ? written.version : null;
+  if (written.stale) return refuse('role-changed', roleChangedReason(roleNowWords(await resolveRole(deps.roles, 'owner-chat'))));
+  const version = written.changed || written.earlier ? written.version : null;
   const readBack = roleShowLine(await resolveRole(deps.roles, 'owner-chat'));
-  return close(deps, record, { ...base, version, state: 'granted', reasonCode: null, resolution: grantedResolution(payload, version, readBack) }, now);
+  return close(deps, record, {
+    ...base, version, state: 'granted', reasonCode: null, resolution: grantedResolution(payload, answer.id, version, readBack, written.earlier),
+  }, now);
 });
 
 /** The 60 s pass in the ADR-0031 §6 tick: every open grant, so a restart after the owner's answer cannot lose a Yes. */

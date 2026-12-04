@@ -221,6 +221,14 @@ export const parseMissionEventBatch = (
     throw new MissionControlError(400, 'invalid-request', 'event ID uses a reserved namespace');
   }
   for (const event of events) {
+    // mc-receipts R7 r1 F2: the server settles a role grant; no request resolves one or follows one up. The store
+    // refuses the answer's ack, pin and unpin, and a cancel after the answer, where it can see the answer.
+    if (options.serverPrefix !== ROLE_GRANT_EVENT_PREFIX && event.type === 'attention.resolved' && event.payload.itemId.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      throw new MissionControlError(403, 'forbidden', `attention.resolved on role grant ${event.payload.itemId} refused: only the server settles a role grant`);
+    }
+    if (event.type === 'attention.opened' && typeof event.payload.followsUp === 'string' && event.payload.followsUp.startsWith(ROLE_GRANT_ITEM_PREFIX)) {
+      throw new MissionControlError(400, 'invalid-request', `followsUp names role grant ${event.payload.followsUp}: only the server settles a role grant, so no item follows one up`);
+    }
     if (event.type !== 'attention.opened' && event.type !== 'attention.updated') continue;
     // ADR-0037 amendment D2 rule 1: a link is written once, when the item opens; and an item cannot follow itself up.
     if (event.type === 'attention.updated' && Object.hasOwn(event.payload, 'followsUp')) {

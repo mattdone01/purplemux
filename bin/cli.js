@@ -4954,9 +4954,13 @@ Commands:
                                            mission.opener.owner-chat (mc-receipts R7). The server opens a confirm item
                                            that quotes the exact key and value; only the owner's Yes in the owner's web or
                                            phone session writes it, as the server (config history: owner-answer:ID),
-                                           and the item resolves with the role show line. While a live tab holds the
-                                           role, only that tab opens a grant; while nobody holds it, any launch tab
-                                           does. Exit 2 role-grant-invalid (key not grantable, value not ws-.../tab-...);
+                                           and the item resolves with the setter and the role show line. While a tab
+                                           holds the role and is live (or its liveness is not known), only that tab
+                                           opens a grant; while nobody holds it, any launch tab does. The Yes writes
+                                           only if the key still holds its value at open and the opener rule still
+                                           passes; else nothing is written. An unanswered grant expires at 24 h. After
+                                           the answer, no tab resolves, acks, pins, follows up or cancels the item.
+                                           Exit 2 role-grant-invalid (key not grantable, value not ws-.../tab-...);
                                            3 forbidden (admin token, not a launch tab, not the holder) or
                                            role-grant-refused (already holds it, nothing to unset, a grant is open,
                                            no run bound to your orchestrator)

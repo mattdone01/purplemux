@@ -66,6 +66,7 @@ const DESK = launch('ws-desk', 'tab-desk');
 
 let store: MissionControlStore;
 const liveTabs = new Set<string>();
+const unknownTabs = new Set<string>();
 
 class Harness {
   now = T0;
@@ -77,7 +78,7 @@ class Harness {
     orchestration: async () => ({ exists: true, tabId: null }),
     workspaceName: async (ws) => ({ 'ws-desk': 'Invented Desk', 'ws-oc': 'Invented Owner Chat' } as Record<string, string>)[ws] ?? null,
     tabName: async (_ws, tab) => ({ 'tab-desk': 'Desk', 'tab-oc': 'Owner' } as Record<string, string>)[tab] ?? null,
-    tabState: async (ws, tab) => (liveTabs.has(`${ws}/${tab}`) ? 'live' : 'closed'),
+    tabState: async (ws, tab) => (liveTabs.has(`${ws}/${tab}`) ? 'live' : unknownTabs.has(`${ws}/${tab}`) ? 'unknown' : 'closed'),
   };
 
   deps(): IRoleGrantDeps {
@@ -115,12 +116,16 @@ const answer = (itemId: string, optionIds: string[], actor: string = OWNER, text
 };
 
 const fleetValue = async () => valueOf(await readFleetConfig(), OWNER_CHAT_KEY);
+/** Another writer moves the key (an invented earlier answer): a compare-and-set against what the key holds now. */
+const seed = async (value: string | null, answerId = 'ans-seed') =>
+  writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value, expected: (await fleetValue())?.value ?? null, answerId, itemId: 'item-seed' });
 const raw = () => new Database(path.join(live.home, 'mission.sqlite'));
 
 beforeEach(async () => {
   vi.clearAllMocks();
   hook.settled = [];
   liveTabs.clear();
+  unknownTabs.clear();
   live.identities.clear();
   live.home = await fsp.mkdtemp(path.join(os.tmpdir(), 'pmux-role-grant-'));
   store = new MissionControlStore(path.join(live.home, 'mission.sqlite'));
@@ -178,7 +183,7 @@ describe('the role-grant item', () => {
         recommendation: 'yes', blockingScope: 'none', canContinue: true },
     } as TMissionProducerEvent);
     expect(() => store.applyEvents([event('role-grant-x')])).toThrow('opens only with its role-grant record');
-    expect(() => store.applyEvents([event('plain-x')], new Map(), { roleGrants: new Map([['e-plain-x', { openerTabId: 'tab-desk', key: OWNER_CHAT_KEY, value: null }]]) }))
+    expect(() => store.applyEvents([event('plain-x')], new Map(), { roleGrants: new Map([['e-plain-x', { openerTabId: 'tab-desk', key: OWNER_CHAT_KEY, value: null, valueAtOpen: null }]]) }))
       .toThrow('opens only with its role-grant record');
   });
 });
@@ -198,7 +203,7 @@ describe('who opens a role grant', () => {
   it('the bootstrap: nobody holds the role, so any launch-verified tab opens; a holder that is not live does not stop it', async () => {
     startRun('ws-desk');
     const h = new Harness();
-    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-old/tab-old', answerId: 'ans-seed', itemId: 'item-seed' });
+    await seed('ws-old/tab-old');
     const opened = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
     expect(opened.current).toBe('owner-chat: ws-old/tab-old, not live — source fleet-config:mission.opener.owner-chat');
   });
@@ -207,7 +212,7 @@ describe('who opens a role grant', () => {
     startRun('ws-desk');
     startRun('ws-oc');
     liveTabs.add('ws-oc/tab-oc');
-    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', answerId: 'ans-seed', itemId: 'item-seed' });
+    await seed('ws-oc/tab-oc');
     const h = new Harness();
     expect(await errorOf(openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-desk/tab-desk' }))).toEqual(expect.objectContaining({
       code: 'forbidden',
@@ -239,7 +244,7 @@ describe('who opens a role grant', () => {
     const first = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
     expect(await errorOf(openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-other/tab-other' })))
       .toMatchObject({ code: 'role-grant-refused', message: expect.stringContaining(`role grant ${first.itemId} for mission.opener.owner-chat is still open`) });
-    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', answerId: 'ans-seed', itemId: 'item-seed' });
+    await seed('ws-oc/tab-oc');
     store.applyEvents([{
       schemaVersion: 1, workspaceId: 'ws-desk', runId: 'run-ws-desk', producerAt: 2, eventId: 'e-cancel', expectedRevision: 1, bindingGeneration: 1,
       type: 'attention.cancelled', payload: { itemId: first.itemId, reason: 'Invented withdrawal.' },
@@ -266,7 +271,7 @@ describe('the owner\'s Yes', () => {
     expect(role).toMatchObject({ status: 'held', holder: { workspaceId: 'ws-oc', tabId: 'tab-oc', live: true } });
     const item = store.attentionItem(itemId)!;
     expect(item.state).toBe('resolved');
-    expect(item.resolution).toBe('mission.opener.owner-chat set to ws-oc/tab-oc by your answer (version 1). Read back: '
+    expect(item.resolution).toBe(`mission.opener.owner-chat set to ws-oc/tab-oc by your answer, setter owner-answer:${answered.answer.id}, version 1. Read back: `
       + 'owner-chat: ws-oc/tab-oc (Invented Owner Chat / Owner), live — source fleet-config:mission.opener.owner-chat');
     expect(store.roleGrant(itemId)).toMatchObject({ state: 'granted', answerId: answered.answer.id, answerActor: OWNER, version: 1, reasonCode: null });
     expect(h.audit.at(-1)).toMatchObject({ event: 'role-grant-granted', itemId, answerId: answered.answer.id, version: 1 });
@@ -312,16 +317,18 @@ describe('the owner\'s Yes', () => {
     const h = new Harness();
     const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
     const answered = answer(itemId, ['yes']);
-    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', answerId: answered.answer.id, itemId });
+    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc', expected: null, answerId: answered.answer.id, itemId });
     expect(await runRoleGrantPass(h.deps())).toEqual([{ itemId, outcome: 'granted' }]);
     expect((await fleetValue())?.version).toBe(1);
-    expect(store.attentionItem(itemId)!.resolution).toMatch(/^mission\.opener\.owner-chat set to ws-oc\/tab-oc by your answer \(it already held this, so nothing changed\)\. Read back: owner-chat: ws-oc\/tab-oc/);
+    expect(store.attentionItem(itemId)!.resolution).toBe(`mission.opener.owner-chat set to ws-oc/tab-oc granted (this answer's write, completed after a restart), `
+      + `setter owner-answer:${answered.answer.id}, version 1. Read back: owner-chat: ws-oc/tab-oc (Invented Owner Chat / Owner), not live — source fleet-config:mission.opener.owner-chat`);
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'granted', version: 1 });
   });
 
   it('unset uses the same route with value null: the key is removed, the setter recorded, and the role is unheld', async () => {
     startRun('ws-desk');
     const h = new Harness();
-    await writeByOwnerAnswer({ key: OWNER_CHAT_KEY, value: 'ws-old/tab-old', answerId: 'ans-seed', itemId: 'item-seed' });
+    await seed('ws-old/tab-old');
     const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: null });
     const answered = answer(itemId, ['yes']);
     expect(await settleRoleGrant(h.deps(), itemId)).toBe('granted');
@@ -329,7 +336,7 @@ describe('the owner\'s Yes', () => {
     expect((await readFleetConfig()).history.at(-1)).toMatchObject({
       key: OWNER_CHAT_KEY, oldValue: 'ws-old/tab-old', newValue: null, version: 2, by: { admin: false, role: 'owner-answer', answerId: answered.answer.id },
     });
-    expect(store.attentionItem(itemId)!.resolution).toBe('mission.opener.owner-chat unset by your answer (version 2). Read back: '
+    expect(store.attentionItem(itemId)!.resolution).toBe(`mission.opener.owner-chat unset by your answer, setter owner-answer:${answered.answer.id}, version 2. Read back: `
       + 'owner-chat: nobody (owner-chat-unset: the fleet key mission.opener.owner-chat is not set) — source fleet-config:mission.opener.owner-chat');
   });
 
@@ -469,5 +476,184 @@ describe('the pinned owner item and the schema', () => {
     expect(await settleRoleGrant(h.deps(), itemId)).toBe('granted');
     await runRoleGrantPass(h.deps());
     expect(snapshot()).toEqual(before);
+  });
+});
+
+// ─── review r1 ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const tabEvent = (eventId: string, body: Record<string, unknown>): TMissionProducerEvent => ({
+  schemaVersion: 1, workspaceId: 'ws-desk', runId: 'run-ws-desk', producerAt: 5, eventId, bindingGeneration: 1, expectedRevision: 2, ...body,
+} as unknown as TMissionProducerEvent);
+const asOrchestrator = (eventId: string) => new Map([[eventId, live.identities.get('tab-orch-ws-desk')!]]);
+
+describe('F1: the role as it is at the settle', () => {
+  it('P1 regression: the role moved to a live holder after the item opened, so the Yes is refused and the key keeps its value', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-desk/tab-desk' });
+    liveTabs.add('ws-oc/tab-oc');
+    await seed('ws-oc/tab-oc');
+    answer(itemId, ['yes']);
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('refused');
+    expect(await fleetValue()).toMatchObject({ value: 'ws-oc/tab-oc', version: 1 });
+    expect(store.attentionItem(itemId)).toMatchObject({
+      state: 'resolved',
+      resolution: 'refused: the role changed since this item opened (now ws-oc/tab-oc (Invented Owner Chat / Owner), live); nothing was written',
+    });
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'refused', reasonCode: 'role-changed', valueAtOpen: null });
+  });
+
+  it('the key moved to another value and back to nobody: a different value from the one at open is refused too', async () => {
+    startRun('ws-desk');
+    await seed('ws-old/tab-old');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    expect(store.roleGrant(itemId)!.valueAtOpen).toBe('ws-old/tab-old');
+    await seed(null, 'ans-other');
+    answer(itemId, ['yes']);
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('refused');
+    expect(await fleetValue()).toBeNull();
+    expect(store.attentionItem(itemId)!.resolution).toBe('refused: the role changed since this item opened (now nobody holds it (owner-chat-unset)); nothing was written');
+  });
+
+  it('G1 at the settle: the holder was not live at open (the bootstrap) and is live at the Yes, so the opener may no longer ask', async () => {
+    startRun('ws-desk');
+    await seed('ws-old/tab-old');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    liveTabs.add('ws-old/tab-old');
+    answer(itemId, ['yes']);
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('refused');
+    expect(h.writes).toBe(0);
+    expect(await fleetValue()).toMatchObject({ value: 'ws-old/tab-old' });
+    expect(store.attentionItem(itemId)!.resolution).toBe('refused: the role changed since this item opened (now ws-old/tab-old, live); nothing was written');
+  });
+
+  it('an open grant with no answer expires at 24 h: the pass cancels it, writes nothing, and the key may be asked for again', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    const openedAt = store.roleGrant(itemId)!.createdAt;
+    h.now = openedAt + 24 * 3_600_000 - 1;
+    expect(await runRoleGrantPass(h.deps())).toEqual([]);
+    h.now = openedAt + 24 * 3_600_000;
+    expect(await runRoleGrantPass(h.deps())).toEqual([{ itemId, outcome: 'expired' }]);
+    expect(store.attentionItem(itemId)).toMatchObject({ state: 'cancelled', resolution: 'expired; nothing was written' });
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'expired' });
+    expect(h.audit.at(-1)).toMatchObject({ event: 'role-grant-expired', itemId });
+    expect(await fleetValue()).toBeNull();
+    const again = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    expect(again.itemId).not.toBe(itemId);
+  });
+
+  it('an open grant past 24 h does not block a new one before the pass runs; an answered grant never expires', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const stale = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    h.now = store.roleGrant(stale.itemId)!.createdAt + 25 * 3_600_000;
+    const fresh = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    expect(store.roleGrant(stale.itemId)!.state).toBe('expired');
+    answer(fresh.itemId, ['yes']);
+    h.now += 48 * 3_600_000;
+    expect(await runRoleGrantPass(h.deps())).toEqual([{ itemId: fresh.itemId, outcome: 'granted' }]);
+  });
+});
+
+describe('F2: after the answer the server owns the closure', () => {
+  const answered = async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const { itemId } = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    const a = answer(itemId, ['yes']);
+    return { h, itemId, answerId: a.answer.id };
+  };
+
+  it('P2 regression: a cancel after the answer is refused, and the settle still writes and resolves with the server\'s text', async () => {
+    const { h, itemId } = await answered();
+    expect(() => store.applyEvents([tabEvent('e-late-cancel', { type: 'attention.cancelled', payload: { itemId, reason: 'withdrawn, nothing written' } })],
+      asOrchestrator('e-late-cancel'))).toThrow('the owner answered it');
+    expect(store.attentionItem(itemId)!.state).toBe('answered');
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('granted');
+    expect(store.attentionItem(itemId)!.resolution).toMatch(/^mission\.opener\.owner-chat set to ws-oc\/tab-oc by your answer/);
+  });
+
+  it('a tab\'s resolve, ack, pin and unpin are refused at any state, in the store and (resolve) in the validator', async () => {
+    const { itemId, answerId } = await answered();
+    for (const [eventId, body] of [
+      ['e-res', { type: 'attention.resolved', payload: { itemId, resolution: 'Invented: done by the tab.' } }],
+      ['e-ack', { type: 'answer.acknowledged', payload: { answerId, receipt: 'Invented receipt.' } }],
+      ['e-pin', { type: 'answer.pinned', payload: { answerId, until: T0 + 86_400_000, tool: 'invented', reason: 'invented' } }],
+      ['e-unpin', { type: 'answer.unpinned', payload: { answerId } }],
+    ] as const) {
+      expect(() => store.applyEvents([tabEvent(eventId, body)], asOrchestrator(eventId))).toThrow('only the server settles a role grant');
+    }
+    expect(() => parseMissionEventBatch([tabEvent('e-res-2', { type: 'attention.resolved', payload: { itemId, resolution: 'Invented.' } })]))
+      .toThrow('only the server settles a role grant');
+    const db = raw();
+    expect(db.prepare('SELECT state FROM deliveries WHERE answer_id = ?').all(answerId)).not.toEqual([{ state: 'acknowledged' }]);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM mission_answer_marks WHERE answer_id = ?').get(answerId)).toEqual({ n: 0 });
+    db.close();
+    expect(store.attentionItem(itemId)!.state).toBe('answered');
+  });
+
+  it('no item follows a role grant up, in the validator and in the store', async () => {
+    const { itemId } = await answered();
+    const follow = tabEvent('e-follow', {
+      type: 'attention.opened', expectedRevision: 0,
+      payload: { itemId: 'invented-follow', followsUp: itemId, kind: 'question', title: 'Invented', context: 'Invented.', storyIds: [],
+        options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], recommendation: 'yes', blockingScope: 'none', canContinue: true,
+        humanReview: { humanNeed: 'decision', humanReason: 'Invented.', handling: 'Invented.', reviewerTabId: 'tab-orch-ws-desk' } },
+    });
+    expect(() => parseMissionEventBatch([follow])).toThrow(`followsUp names role grant ${itemId}`);
+    expect(() => store.applyEvents([follow], new Map([['e-follow', { resolvedIdentity: live.identities.get('tab-orch-ws-desk')!, configuredOrchestratorTabId: 'tab-orch-ws-desk' }]])))
+      .toThrow(`followsUp names role grant ${itemId}`);
+    expect(store.attentionItem('invented-follow')).toBeNull();
+  });
+
+  it('defence in depth: an item closed before the settle (by a server path) writes no key', async () => {
+    const { h, itemId } = await answered();
+    const db = raw();
+    db.prepare(`UPDATE attention_items SET state = 'cancelled', resolution = 'Invented close.' WHERE id = ?`).run(itemId);
+    db.close();
+    expect(await settleRoleGrant(h.deps(), itemId)).toBe('refused');
+    expect(h.writes).toBe(0);
+    expect(await fleetValue()).toBeNull();
+    expect(store.roleGrant(itemId)).toMatchObject({ state: 'refused', reasonCode: 'item-closed' });
+    expect(store.attentionItem(itemId)!.resolution).toBe('Invented close.');
+  });
+});
+
+describe('F4: writeByOwnerAnswer keeps its own allow-list', () => {
+  it.each([
+    [{ key: 'mission.owner-gate.mode', value: 'block' }, 'key must be one of mission.opener.owner-chat, got "mission.owner-gate.mode"'],
+    [{ key: OWNER_CHAT_KEY, value: 'Owner Chat' }, 'mission.opener.owner-chat must be <workspaceId>/<tabId> (ws-.../tab-...), got "Owner Chat"'],
+  ])('refuses %j and writes nothing', async (input, message) => {
+    await expect(writeByOwnerAnswer({ ...input, expected: null, answerId: 'ans-x', itemId: 'item-x' }))
+      .rejects.toMatchObject({ code: 'config-invalid', message });
+    expect((await readFleetConfig()).history).toEqual([]);
+  });
+});
+
+describe('F5 and F6', () => {
+  it('a holder whose liveness is not known still holds: only it opens a grant', async () => {
+    startRun('ws-desk');
+    unknownTabs.add('ws-oc/tab-oc');
+    await seed('ws-oc/tab-oc');
+    expect(await errorOf(openRoleGrant(new Harness().deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-desk/tab-desk' }))).toMatchObject({
+      code: 'forbidden',
+      message: 'owner-chat is held by ws-oc/tab-oc (Invented Owner Chat / Owner), liveness unknown; only that tab opens a role grant while it holds the role, and this caller is ws-desk/tab-desk',
+    });
+  });
+
+  it('the item says plainly when the tab asks for the role for itself', async () => {
+    startRun('ws-desk');
+    const h = new Harness();
+    const own = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-desk/tab-desk' });
+    expect(store.attentionItem(own.itemId)!.context).toContain('\n- This tab asks for the role for itself.\n');
+    store.applyEvents([tabEvent('e-wd', { type: 'attention.cancelled', expectedRevision: 1, payload: { itemId: own.itemId, reason: 'Invented.' } })], asOrchestrator('e-wd'));
+    await settleRoleGrant(h.deps(), own.itemId);
+    h.now += 1000;
+    const other = await openRoleGrant(h.deps(), DESK, { key: OWNER_CHAT_KEY, value: 'ws-oc/tab-oc' });
+    expect(store.attentionItem(other.itemId)!.context).not.toContain('asks for the role for itself');
   });
 });
