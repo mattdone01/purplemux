@@ -14,7 +14,7 @@ import type {
 } from '@/types/fleet-cost';
 import type { TPoolHostRead } from '@/types/pool';
 import type { TGhResult } from '@/lib/gh-api';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // The fleet & cost view's server side (MC-2): one read of the pool and the GitHub jobs every 2 minutes, kept in
 // memory; the agent tabs and the AI spend are read when the view is asked for (both are in-memory reads already).
@@ -224,7 +224,7 @@ export class FleetCostService {
   }
 }
 
-const GH_CACHE_FILE = path.join(serverStateDir(), 'fleet-cost-gh.json');
+const GH_CACHE_FILE = path.join(serverHome(), '.purplemux', 'fleet-cost-gh.json');
 
 const realAgentTabs = async (): Promise<IAgentTabFact[]> => {
   const [{ getWorkspaces }, { collectAllTabs, readLayoutFile, resolveLayoutFile }, { isAgentPanelType, providerIdForPanelType }, { getStatusManager }] = await Promise.all([

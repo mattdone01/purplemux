@@ -31,11 +31,11 @@ import { claudeProvider } from '@/lib/providers/claude';
 import { defaultTabNameForPanelType, resolveTabNameForPanelTypeChange } from '@/lib/tab-name';
 import type { IReapResult } from '@/lib/tab-reaper';
 import { segment } from '@/lib/confine';
-import { agentStateDir, serverStateDir } from '@/lib/homes';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('layout');
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 
 const g = globalThis as unknown as {
   __ptLayoutLock?: Promise<void>;
@@ -97,9 +97,9 @@ export const generateTabId = (): string => `tab-${nanoid(6)}`;
 export const resolveLayoutDir = (wsId: string): string =>
   path.join(BASE_DIR, 'workspaces', segment(wsId));
 
-/** The workspace's folder in the agent home: the prompts, `claude-home`, `grok-home` and `seats` the agents read. */
+/** The workspace's folder in the agent home: `claude-prompt.md`, `claude-home`, `grok-home` and `seats`. */
 export const agentWorkspaceDir = (wsId: string): string =>
-  path.join(agentStateDir(), 'workspaces', segment(wsId));
+  path.join(agentHome(), '.purplemux', 'workspaces', segment(wsId));
 
 export const resolveLayoutFile = (wsId: string): string =>
   path.join(resolveLayoutDir(wsId), 'layout.json');

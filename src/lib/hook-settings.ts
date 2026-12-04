@@ -12,13 +12,13 @@ import {
 } from '@/lib/hook-scripts';
 import { ensureGrokHookFiles } from '@/lib/providers/grok/hook-config';
 import { GROK_HOOK_SCRIPT_PATH as GROK_HOOK_SCRIPT } from '@/lib/providers/grok/paths';
-import { agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('hooks');
 const codexLog = createLogger('codex-hook');
 const grokLog = createLogger('grok-hook');
 
-const BASE_DIR = agentStateDir();
+const BASE_DIR = path.join(agentHome(), '.purplemux');
 const HOOKS_FILE = path.join(BASE_DIR, 'hooks.json');
 const PORT_FILE = path.join(BASE_DIR, 'port');
 const HOOK_SCRIPT = path.join(BASE_DIR, 'status-hook.sh');

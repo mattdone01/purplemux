@@ -3,11 +3,11 @@ import fsp from 'fs/promises';
 import path from 'path';
 import http from 'http';
 import { createLogger } from '@/lib/logger';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('lock');
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const LOCK_FILE = path.join(BASE_DIR, 'pmux.lock');
 
 interface ILockData {

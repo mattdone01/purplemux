@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 export interface IOrchestratorPresenceState {
   version: 1;
@@ -11,7 +11,7 @@ const g = globalThis as unknown as { __ptOrchestratorPresenceStateLock?: Promise
 if (!g.__ptOrchestratorPresenceStateLock) g.__ptOrchestratorPresenceStateLock = Promise.resolve();
 
 export const orchestratorPresenceStateFile = (): string =>
-  path.join(serverStateDir(), 'orchestrator-presence.json');
+  path.join(serverHome(), '.purplemux', 'orchestrator-presence.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release!: () => void;

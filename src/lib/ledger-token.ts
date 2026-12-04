@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { ILedgerTokenIssued } from '@/types/ledger';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 /**
  * Producer tokens (ADR-0033 §Transport): the single scope `ledger:emit` on one workspace. They live
@@ -24,7 +24,7 @@ interface ILedgerTokenFile {
 }
 
 /** `ledger-tokens.json`: a server secret (S5e, the lead's addition), never the CLI's `ledger-tokens/<ws>/` in the agent home. */
-export const ledgerTokensFile = (): string => path.join(serverStateDir(), 'ledger-tokens.json');
+export const ledgerTokensFile = (): string => path.join(serverHome(), '.purplemux', 'ledger-tokens.json');
 
 const g = globalThis as unknown as { __ptLedgerTokens?: ILedgerTokenFile };
 

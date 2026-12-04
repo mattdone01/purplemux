@@ -5,9 +5,9 @@ import { getMissionControlStore } from '@/lib/mission-control-store';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import type { IPortfolioAction, IPortfolioImpact, IPortfolioMilestone, IPortfolioReport, IPortfolioResolution, IPortfolioSelection } from '@/types/portfolio';
 import type { IWatch } from '@/types/watch';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
-const DB_PATH = path.join(serverStateDir(), 'mission-control.sqlite');
+const DB_PATH = path.join(serverHome(), '.purplemux', 'mission-control.sqlite');
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const impactId = (workspaceId: string, runId: string, sourceKey: string): string =>
   `pb-${hash([workspaceId, runId, sourceKey]).slice(0, 32)}`;

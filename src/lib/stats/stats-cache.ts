@@ -13,10 +13,10 @@ import type {
   IStatsCacheLongestSession,
   ITokenBreakdown,
 } from '@/types/stats';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const CACHE_VERSION = 3;
-const CACHE_DIR = path.join(serverStateDir(), 'stats');
+const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats');
 const CACHE_PATH = path.join(CACHE_DIR, 'cache.json');
 const CONCURRENCY_LIMIT = 10;
 

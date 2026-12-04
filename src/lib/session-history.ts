@@ -3,12 +3,12 @@ import { toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import type { ISessionHistoryEntry, ISessionHistoryData } from '@/types/session-history';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('session-history');
 
 const MAX_ENTRIES = 200;
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const SESSION_HISTORY_FILE = path.join(BASE_DIR, 'session-history.json');
 
 const g = globalThis as unknown as {

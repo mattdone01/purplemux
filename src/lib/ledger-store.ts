@@ -36,10 +36,10 @@ import type {
   TLedgerItemType,
   TLedgerWaitsBy,
 } from '@/types/ledger';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const SCHEMA_VERSION = 1;
-const defaultDbPath = (): string => path.join(serverStateDir(), 'ledger.sqlite');
+const defaultDbPath = (): string => path.join(serverHome(), '.purplemux', 'ledger.sqlite');
 /** The producer name the server's own events carry. */
 export const SERVER_PRODUCER = LEDGER_SERVER_PRODUCER;
 

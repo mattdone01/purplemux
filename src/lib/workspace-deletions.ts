@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // The record of deleted workspaces (G3, review r1 #2). `tab orphans --reap` closes a session only when its workspace
 // was deleted by a recorded delete: a workspace the store merely does not list may be a store that failed to read,
@@ -27,7 +27,7 @@ export interface IWorkspaceDeletion {
 /** Records kept, newest last: a reap needs the deletes of the sessions still running, not every delete ever made. */
 export const WORKSPACE_DELETIONS_MAX = 1_000;
 
-export const workspaceDeletionsFile = (): string => path.join(serverStateDir(), 'workspace-deletions.json');
+export const workspaceDeletionsFile = (): string => path.join(serverHome(), '.purplemux', 'workspace-deletions.json');
 
 const isDeletion = (v: unknown): v is IWorkspaceDeletion => {
   if (!v || typeof v !== 'object') return false;

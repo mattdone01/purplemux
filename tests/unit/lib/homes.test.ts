@@ -1,7 +1,7 @@
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentHomeError, agentHome, agentStateDir, homeInPasswd, resolveAgentHome, serverHome, serverStateDir } from '@/lib/homes';
+import { AgentHomeError, agentHome, homeInPasswd, resolveAgentHome, serverHome, serverStateDir } from '@/lib/homes';
 import { serverStateDir as confineServerStateDir } from '@/lib/confine';
 
 const PASSWD = [
@@ -63,7 +63,6 @@ describe('serverHome and agentHome', () => {
     expect(serverHome()).toBe('/tmp/one-home');
     expect(agentHome()).toBe('/tmp/one-home');
     expect(serverStateDir()).toBe(path.join('/tmp/one-home', '.purplemux'));
-    expect(agentStateDir()).toBe(path.join('/tmp/one-home', '.purplemux'));
   });
 
   it('follow os.homedir() at each call', () => {
@@ -72,7 +71,7 @@ describe('serverHome and agentHome', () => {
     expect(serverStateDir()).toBe('/tmp/a/.purplemux');
     home.mockReturnValue('/tmp/b');
     expect(serverStateDir()).toBe('/tmp/b/.purplemux');
-    expect(agentStateDir()).toBe('/tmp/b/.purplemux');
+    expect(agentHome()).toBe('/tmp/b');
   });
 
   it('split under PMUX_AGENT_USER: the agent home comes from /etc/passwd', () => {
@@ -80,7 +79,6 @@ describe('serverHome and agentHome', () => {
     vi.stubEnv('PMUX_AGENT_USER', 'root');
     expect(serverHome()).toBe('/var/lib/purplemux-test');
     expect(agentHome()).toBe('/root');
-    expect(agentStateDir()).toBe('/root/.purplemux');
     expect(serverStateDir()).toBe('/var/lib/purplemux-test/.purplemux');
     vi.stubEnv('PMUX_AGENT_USER', ' 0 ');
     expect(agentHome()).toBe('/root');
@@ -91,7 +89,7 @@ describe('serverHome and agentHome', () => {
     vi.stubEnv('PMUX_AGENT_USER', 'root');
     expect(() => agentHome()).toThrow(AgentHomeError);
     vi.stubEnv('PMUX_AGENT_USER', 'no-such-user-s5e');
-    expect(() => agentStateDir()).toThrow(/no-such-user-s5e/);
+    expect(() => agentHome()).toThrow(/no-such-user-s5e/);
   });
 
   it('confine keeps serverStateDir as the same function', () => {

@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 /**
  * Durable Mission Control attachments (ADR-0051 §5): the type check and the file store. The type comes from the
@@ -90,7 +90,7 @@ export const checkMissionAttachment = (rawName: string | undefined, data: Buffer
 /** Whether a stored mime is served inline (an image the browser shows); every other type downloads. */
 export const isInlineMime = (mime: string): boolean => Object.values(ALLOWED).some((type) => type.inline && type.mime === mime);
 
-export const defaultAttachmentRoot = (): string => path.join(serverStateDir(), 'mission-attachments');
+export const defaultAttachmentRoot = (): string => path.join(serverHome(), '.purplemux', 'mission-attachments');
 
 const monthDir = (at: number): string => {
   const date = new Date(at);

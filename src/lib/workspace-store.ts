@@ -37,7 +37,7 @@ import { revokeWorkspaceTabTokens } from '@/lib/tab-token';
 import { normalizeOrchestration, OrchestrationError, requireOrchestrationRevision, type TOrchestrationPatch } from '@/lib/orchestration-contract';
 import { withOrchestrationMappingWrite, withOrchestrationMappingRead } from '@/lib/orchestration-mapping-lock';
 import type { IWorkspace, IWorkspaceGroup, IWorkspacesData, ILayoutData } from '@/types/terminal';
-import { agentHome, serverStateDir } from '@/lib/homes';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('workspace');
 
@@ -67,7 +67,7 @@ const nextWorkspaceName = (workspaces: IWorkspace[]): string => {
   return `${WORKSPACE_PREFIX}${max + 1}`;
 };
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const WORKSPACES_FILE = path.join(BASE_DIR, 'workspaces.json');
 const LEGACY_LAYOUT_FILE = path.join(BASE_DIR, 'layout.json');
 const LEGACY_TABS_FILE = path.join(BASE_DIR, 'tabs.json');

@@ -9,9 +9,9 @@ import { getShellPath } from '@/lib/preflight';
 import { getConfig, type TNoteSummaryProvider } from '@/lib/config-store';
 import { collectJsonlFiles } from './stats-cache';
 import type { IDailyReportDay } from '@/types/stats';
-import { agentHome, serverStateDir } from '@/lib/homes';
+import { agentHome, serverHome } from '@/lib/homes';
 
-const CACHE_DIR = path.join(serverStateDir(), 'stats', 'daily-reports');
+const CACHE_DIR = path.join(serverHome(), '.purplemux', 'stats', 'daily-reports');
 const CODEX_SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
 
 // --- Cache read/write ---

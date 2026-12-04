@@ -19,7 +19,7 @@ import {
   type IStandingOrderFile,
   utcSecond,
 } from '@/lib/standing-orders';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // The files (ADR-0041): `~/.purplemux/standing-orders.md` for the fleet and
 // `~/.purplemux/workspaces/<ws>/standing-orders.md` per workspace. Ids are unique across all of them,
@@ -44,7 +44,7 @@ const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   }
 };
 
-const baseDir = (): string => serverStateDir();
+const baseDir = (): string => path.join(serverHome(), '.purplemux');
 
 export const orderFilePath = (owner: string): string => (owner === FLEET
   ? path.join(baseDir(), 'standing-orders.md')

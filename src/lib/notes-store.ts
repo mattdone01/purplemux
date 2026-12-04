@@ -10,7 +10,7 @@ import type {
   INote, INoteAdmission, INoteParty, INotePointerStamp, INoteStamps, INoteTarget, INotesState, INoteView, TNoteErrorCode, TNoteReceivedVia,
   TNoteRole, TNoteViewState,
 } from '@/types/note';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // Notes with acknowledgement (ADR-0013). Pure state transitions first, then the
 // one file store. Routing and delivery live in notes-service.ts.
@@ -339,7 +339,7 @@ export const noteDelivery = (state: TNoteViewState): TDeliveryState => {
 const g = globalThis as unknown as { __ptNotesLock?: Promise<void> };
 if (!g.__ptNotesLock) g.__ptNotesLock = Promise.resolve();
 
-export const notesFile = (): string => path.join(serverStateDir(), 'notes.json');
+export const notesFile = (): string => path.join(serverHome(), '.purplemux', 'notes.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

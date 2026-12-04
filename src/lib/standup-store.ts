@@ -4,11 +4,11 @@ import { resolveLayoutDir } from '@/lib/layout-store';
 import { MAX_STANDUP_HISTORY, parseStandupReport } from '@/lib/standup';
 import { createLogger } from '@/lib/logger';
 import type { IWorkspaceStandup } from '@/types/status';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('standup-store');
 
-const WORKSPACES_DIR = path.join(serverStateDir(), 'workspaces');
+const WORKSPACES_DIR = path.join(serverHome(), '.purplemux', 'workspaces');
 
 interface IStandupFile {
   standups: IWorkspaceStandup[];

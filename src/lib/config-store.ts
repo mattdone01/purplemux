@@ -6,7 +6,7 @@ import { createLogger } from '@/lib/logger';
 import type { TNetworkAccess } from '@/lib/network-access';
 import type { TEditorPreset } from '@/lib/editor-url';
 import type { TToastPosition } from '@/lib/toast-position';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 export type TAgentProvider = 'claude' | 'codex';
 export type TGitAskProvider = TAgentProvider;
@@ -60,7 +60,7 @@ export interface IConfigData {
   updatedAt: string;
 }
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const CONFIG_FILE = path.join(BASE_DIR, 'config.json');
 
 const g = globalThis as unknown as {

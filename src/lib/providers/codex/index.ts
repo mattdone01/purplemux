@@ -16,12 +16,12 @@ import {
 } from '@/lib/providers/codex/session-detection';
 import type { IAgentLaunchCommandOptions, IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
 import type { IAgentState, ITab } from '@/types/terminal';
-import { agentHome, agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('codex-provider');
 
 export const CODEX_PROVIDER_ID = 'codex';
-const PURPLEMUX_DIR = agentStateDir();
+const PURPLEMUX_DIR = path.join(agentHome(), '.purplemux');
 export const CODEX_LAUNCHER_SCRIPT = path.join(PURPLEMUX_DIR, 'codex-launcher.js');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

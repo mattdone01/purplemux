@@ -11,7 +11,7 @@ import {
   startSessionSocketRecheck,
   stopSessionSocketRecheck,
 } from '@/lib/auth-socket-registry';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('auth');
 
@@ -145,7 +145,7 @@ interface IEventRow {
 }
 
 /** Read when the store opens, not at import: HOME may be set after this module loads. */
-const defaultDbPath = (): string => path.join(serverStateDir(), 'auth.sqlite');
+const defaultDbPath = (): string => path.join(serverHome(), '.purplemux', 'auth.sqlite');
 
 const clip = (value: string | null | undefined): string | null =>
   value ? value.slice(0, MAX_TEXT) : null;

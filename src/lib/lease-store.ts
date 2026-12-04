@@ -17,7 +17,7 @@ import type {
   TLeaseErrorCode,
   TLeaseReleaseReason,
 } from '@/types/lease';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('lease-store');
 
@@ -238,7 +238,7 @@ const g = globalThis as unknown as {
 if (!g.__ptLeaseLock) g.__ptLeaseLock = Promise.resolve();
 if (!g.__ptLeaseListeners) g.__ptLeaseListeners = { acquired: new Set(), released: new Set() };
 
-export const leasesFile = (): string => path.join(serverStateDir(), 'leases.json');
+export const leasesFile = (): string => path.join(serverHome(), '.purplemux', 'leases.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

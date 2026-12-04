@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 interface IQuickPrompt {
   id: string;
@@ -21,7 +21,7 @@ interface IQuickPromptsData {
   order: string[];
 }
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const FILE_PATH = path.join(BASE_DIR, 'quick-prompts.json');
 
 const BUILTIN_PROMPTS: IQuickPrompt[] = [

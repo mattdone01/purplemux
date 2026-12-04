@@ -3,9 +3,9 @@ import fs from 'fs/promises';
 import path from 'path';
 import { countCodexJsonlFiles } from '@/lib/stats/jsonl-parser-codex';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
-const CACHE_PATH = path.join(serverStateDir(), 'stats', 'cache.json');
+const CACHE_PATH = path.join(serverHome(), '.purplemux', 'stats', 'cache.json');
 
 const countJsonlFiles = async (): Promise<number> => {
   let count = 0;

@@ -9,9 +9,9 @@ import { describe, expect, it } from 'vitest';
 
 const ROOT = path.resolve(__dirname, '../../..');
 
-const SERVER = ['serverStateDir'];
-const AGENT = ['agentStateDir'];
-const AGENT_HOME = ['agentHome'];
+const SERVER = ['serverHome'];
+const AGENT = ['agentHome'];
+const BOTH = ['agentHome', 'serverHome'];
 
 /** Each file, and the names it imports from '@/lib/homes'. */
 const HOMES_BY_FILE: Record<string, string[]> = {
@@ -63,7 +63,7 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/host-metrics.ts': SERVER,
   'src/pages/api/stats/cache-status.ts': SERVER,
   'src/pages/api/stats/uptime.ts': SERVER,
-  'src/lib/job-file-policy.ts': ['serverHome'],
+  'src/lib/job-file-policy.ts': SERVER,
   // Agent home: hooks, port, spools, prompts, claude-home, uploads, tab env files, the agents' CLI homes.
   'src/lib/local-tab-env.ts': AGENT,
   'src/lib/hook-settings.ts': AGENT,
@@ -73,32 +73,32 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/uploads-store.ts': AGENT,
   'src/lib/grok-home.ts': AGENT,
   'src/lib/handoff-path.ts': AGENT,
-  'src/lib/tab-role.ts': ['agentHome', 'agentStateDir'],
-  'src/lib/providers/grok/paths.ts': ['agentHome', 'agentStateDir'],
-  'src/lib/providers/codex/index.ts': ['agentHome', 'agentStateDir'],
-  'src/lib/codex-session-list.ts': AGENT_HOME,
-  'src/lib/session-resolver.ts': AGENT_HOME,
-  'src/lib/providers/claude/session-detection.ts': AGENT_HOME,
-  'src/lib/providers/claude/preflight.ts': AGENT_HOME,
-  'src/lib/providers/codex/session-detection.ts': AGENT_HOME,
-  'src/lib/providers/codex/hook-config.ts': AGENT_HOME,
-  'src/lib/stats/history-parser.ts': AGENT_HOME,
-  'src/lib/stats/facets-parser.ts': AGENT_HOME,
-  'src/lib/stats/jsonl-parser-codex.ts': AGENT_HOME,
-  'src/lib/stats/stats-cache-parser.ts': AGENT_HOME,
-  'src/lib/claude-usage-poller.ts': AGENT_HOME,
-  'src/lib/aws-sso-cache.ts': AGENT_HOME,
-  'src/pages/api/status/statusline.ts': AGENT_HOME,
-  'src/pages/api/workspace/index.ts': AGENT_HOME,
-  'src/pages/index.tsx': AGENT_HOME,
+  'src/lib/tab-role.ts': AGENT,
+  'src/lib/providers/grok/paths.ts': AGENT,
+  'src/lib/providers/codex/index.ts': AGENT,
+  'src/lib/codex-session-list.ts': AGENT,
+  'src/lib/session-resolver.ts': AGENT,
+  'src/lib/providers/claude/session-detection.ts': AGENT,
+  'src/lib/providers/claude/preflight.ts': AGENT,
+  'src/lib/providers/codex/session-detection.ts': AGENT,
+  'src/lib/providers/codex/hook-config.ts': AGENT,
+  'src/lib/stats/history-parser.ts': AGENT,
+  'src/lib/stats/facets-parser.ts': AGENT,
+  'src/lib/stats/jsonl-parser-codex.ts': AGENT,
+  'src/lib/stats/stats-cache-parser.ts': AGENT,
+  'src/lib/claude-usage-poller.ts': AGENT,
+  'src/lib/aws-sso-cache.ts': AGENT,
+  'src/pages/api/status/statusline.ts': AGENT,
+  'src/pages/api/workspace/index.ts': AGENT,
+  'src/pages/index.tsx': AGENT,
   // Both: the line comment in each file's row of S5e-inventory.md names which path is which.
-  'src/lib/layout-store.ts': ['agentStateDir', 'serverStateDir'],
-  'src/lib/path-validation.ts': ['agentHome', 'agentStateDir', 'serverStateDir'],
-  'src/lib/curator-sources.ts': ['agentStateDir', 'serverStateDir'],
-  'src/lib/spend/spend-index.ts': ['agentStateDir', 'serverStateDir'],
-  'src/lib/stats/daily-report-builder.ts': ['agentHome', 'serverStateDir'],
-  'src/lib/workspace-home.ts': ['agentHome', 'agentStateDir', 'serverStateDir'],
-  'src/lib/workspace-store.ts': ['agentHome', 'serverStateDir'],
+  'src/lib/layout-store.ts': BOTH,
+  'src/lib/path-validation.ts': BOTH,
+  'src/lib/curator-sources.ts': BOTH,
+  'src/lib/spend/spend-index.ts': BOTH,
+  'src/lib/stats/daily-report-builder.ts': BOTH,
+  'src/lib/workspace-home.ts': BOTH,
+  'src/lib/workspace-store.ts': BOTH,
 };
 
 /** Where `os.homedir()` may still stand in code (comment lines aside), and how often. */
@@ -141,6 +141,18 @@ describe('every path in a home names its home (S5e)', () => {
     const actual = Object.fromEntries(Object.keys(HOMES_BY_FILE).map((rel) => [rel, homesImport(read(rel))]));
     const expected = Object.fromEntries(Object.entries(HOMES_BY_FILE).map(([rel, names]) => [rel, [...names].sort()]));
     expect(actual).toEqual(expected);
+  });
+
+  it('a path joined from a home starts with a literal part, so the build tracer cannot match project folders', () => {
+    // Next cannot see through serverHome() or agentHome(): `path.join(serverHome(), dir)` becomes the pattern
+    // `<anything>/<dir>`, and a `stats` or `tabs` there copied src/ folders into .next/standalone (S5e).
+    const loose: string[] = [];
+    for (const rel of sourceFiles()) {
+      for (const match of read(rel).matchAll(/\.join\(\s*(serverHome|agentHome)\(\)\s*(,\s*([^\s)][^,)]*))?\)?/g)) {
+        if (!match[3] || !/^['"`]/.test(match[3])) loose.push(`${rel}: ${match[0]}`);
+      }
+    }
+    expect(loose).toEqual([]);
   });
 
   it('no module outside the inventory imports a home, except the re-export in confine.ts', () => {

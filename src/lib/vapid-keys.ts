@@ -3,11 +3,11 @@ import path from 'path';
 import * as _webpush from 'web-push';
 const webpush = (_webpush as unknown as { default?: typeof _webpush }).default ?? _webpush;
 import { createLogger } from '@/lib/logger';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('vapid');
 
-const BASE_DIR = serverStateDir();
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const VAPID_FILE = path.join(BASE_DIR, 'vapid-keys.json');
 
 interface IVAPIDKeys {

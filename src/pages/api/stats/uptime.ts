@@ -6,11 +6,11 @@ import { parseTimestampsByDay } from '@/lib/stats/jsonl-parser';
 import { parseCodexTimestampsByDay } from '@/lib/stats/jsonl-parser-codex';
 import { getCached, setCached } from '@/lib/stats/cache';
 import type { IUptimeResponse, IStreak, IStreakDay } from '@/types/stats';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const SLOT_MS = 60 * 1000;
 const ACTIVITY_GAP_MS = 15 * 60 * 1000;
-const CACHE_DIR = pathModule.join(serverStateDir(), 'stats');
+const CACHE_DIR = pathModule.join(serverHome(), '.purplemux', 'stats');
 const CACHE_PATH = pathModule.join(CACHE_DIR, 'uptime-cache.json');
 const DISK_CACHE_VERSION = 2;
 

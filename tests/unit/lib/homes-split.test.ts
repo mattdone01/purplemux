@@ -8,7 +8,6 @@ vi.mock('@/lib/homes', () => ({
   serverHome: () => '/srv-home',
   agentHome: () => '/agent-home',
   serverStateDir: () => '/srv-home/.purplemux',
-  agentStateDir: () => '/agent-home/.purplemux',
 }));
 
 const S = '/srv-home/.purplemux';
@@ -31,6 +30,7 @@ describe('the server home holds the secrets and the stores', () => {
     ['curator/', async () => (await import('@/lib/curator-store')).curatorDir(), `${S}/curator`],
     ['mission-control.sqlite (curator read)', async () => (await import('@/lib/curator-sources')).missionControlFile(), `${S}/mission-control.sqlite`],
     ['a workspace layout', async () => (await import('@/lib/layout-store')).resolveLayoutFile('ws-a1'), `${S}/workspaces/ws-a1/layout.json`],
+    ['codex-prompt.md (the server reads it and passes its text as an argument)', async () => (await import('@/lib/providers/codex/prompt')).getCodexPromptPath('ws-a1'), `${S}/workspaces/ws-a1/codex-prompt.md`],
     ['the spec queue', async () => (await import('@/lib/spec-queue')).specQueuePath('ws-a1'), `${S}/workspaces/ws-a1/spec-queue.md`],
     ['the S10 state folder', async () => (await import('@/lib/confine')).serverStateDir(), S],
   ])('%s', async (_name, get, expected) => {
@@ -48,7 +48,6 @@ describe('the agent home holds what the agents read and write', () => {
     ['the hook spool', async () => (await import('@/lib/hook-spool')).HOOK_SPOOL_DIR, `${A}/hook-spool`],
     ['the evaluator evidence', async () => (await import('@/lib/tab-role')).evaluatorEvidenceRoot(), `${A}/evaluator`],
     ['claude-prompt.md', async () => (await import('@/lib/claude-prompt')).getClaudePromptPath('ws-a1'), `${A}/workspaces/ws-a1/claude-prompt.md`],
-    ['codex-prompt.md', async () => (await import('@/lib/providers/codex/prompt')).getCodexPromptPath('ws-a1'), `${A}/workspaces/ws-a1/codex-prompt.md`],
     ['the seats folder', async () => (await import('@/lib/handoff-path')).seatsDir('ws-a1'), `${A}/workspaces/ws-a1/seats`],
     ['the transcripts the curator reads', async () => (await import('@/lib/curator-sources')).workspacesRoot(), `${A}/workspaces`],
     ['the codex sessions', async () => (await import('@/lib/path-validation')).CODEX_SESSIONS_DIR, '/agent-home/.codex/sessions'],

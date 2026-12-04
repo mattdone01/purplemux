@@ -10,6 +10,9 @@ import path from 'path';
 // With `PMUX_AGENT_USER` unset (a single-user install) both are `os.homedir()`, as before. Set, the server runs as its
 // own user, so `os.homedir()` is the server's home, and the agent home is the home of PMUX_AGENT_USER in /etc/passwd.
 // Each module names the home it means; no module calls `os.homedir()` itself (tests/unit/lib/homes-sites.test.ts).
+// A module joins its path from the home with a literal first part, `path.join(serverHome(), '.purplemux', ...)`, as it
+// did from `os.homedir()`. Next's build tracer cannot see through the call, so a join such as `<unknown>/stats`
+// would match project folders and copy them into .next/standalone; `<unknown>/.purplemux/stats` matches nothing.
 
 const AGENT_USER_ENV = 'PMUX_AGENT_USER';
 
@@ -72,6 +75,3 @@ export const agentHome = (): string => {
 
 /** The server's state: secrets and stores. A path a request gives for the server to read never lies in it. */
 export const serverStateDir = (): string => path.join(serverHome(), '.purplemux');
-
-/** The agents' share of the purplemux files: hooks, port, spools, prompts, claude-home, uploads, tab env files. */
-export const agentStateDir = (): string => path.join(agentHome(), '.purplemux');

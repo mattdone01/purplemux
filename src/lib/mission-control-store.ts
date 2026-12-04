@@ -101,9 +101,9 @@ import {
   FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, ROLE_GRANT_EVENT_PREFIX, ROLE_GRANT_ITEM_PREFIX,
   SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
 } from '@/lib/mission-control-validation';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
-const DEFAULT_DB_PATH = path.join(serverStateDir(), 'mission-control.sqlite');
+const DEFAULT_DB_PATH = path.join(serverHome(), '.purplemux', 'mission-control.sqlite');
 const SCHEMA_VERSION = 4;
 const DAY_MS = 86_400_000;
 const ANSWER_CLASS_WINDOW_DAYS = 7;

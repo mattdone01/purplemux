@@ -1,14 +1,14 @@
 import fs from 'fs/promises';
 import path from 'path';
 import type { IEventScope, IEventScopesState } from '@/types/worker-event';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // The one file of worker event scopes (ADR-0043 §1), under one process-wide lock.
 
 const g = globalThis as unknown as { __ptEventScopesLock?: Promise<void> };
 if (!g.__ptEventScopesLock) g.__ptEventScopesLock = Promise.resolve();
 
-export const eventScopesFile = (): string => path.join(serverStateDir(), 'event-scopes.json');
+export const eventScopesFile = (): string => path.join(serverHome(), '.purplemux', 'event-scopes.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

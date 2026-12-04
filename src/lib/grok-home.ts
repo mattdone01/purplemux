@@ -3,11 +3,11 @@ import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { GROK_HOME, GROK_HOOKS_DIRNAME, GROK_SESSIONS_DIRNAME } from '@/lib/providers/grok/paths';
 import { segment } from '@/lib/confine';
-import { agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('grok-home');
 
-const WORKSPACES_DIR = path.join(agentStateDir(), 'workspaces');
+const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 
 /**
  * Grok Build keys its session store by working directory

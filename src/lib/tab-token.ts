@@ -5,7 +5,7 @@ import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { emitTabClosed, onTabClosed, readLiveTabs, type ILiveTab } from '@/lib/tab-lifecycle';
 import type { TTabTokenOrigin } from '@/types/identity';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('tab-token');
 
@@ -57,7 +57,7 @@ const g = globalThis as unknown as {
 };
 if (!g.__ptTabTokenLock) g.__ptTabTokenLock = Promise.resolve();
 
-const tokensFile = (): string => path.join(serverStateDir(), 'tab-tokens.json');
+const tokensFile = (): string => path.join(serverHome(), '.purplemux', 'tab-tokens.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

@@ -4,7 +4,7 @@ import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { SERVICE_NAME_RE } from '@/lib/service-name';
 import { noteServiceUse } from '@/lib/token-scope-config';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 /**
  * Service tokens: one named, read-mostly credential per timer or tool that runs outside a tab.
@@ -107,7 +107,7 @@ export class ServiceTokenError extends Error {
 
 const g = globalThis as unknown as { __ptServiceTokens?: TServiceTokens };
 
-const tokensFile = (): string => path.join(serverStateDir(), 'service-tokens.json');
+const tokensFile = (): string => path.join(serverHome(), '.purplemux', 'service-tokens.json');
 
 const isRecord = (value: unknown): value is IServiceTokenRecord => {
   if (!value || typeof value !== 'object') return false;

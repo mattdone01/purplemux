@@ -1,7 +1,7 @@
 import path from 'path';
-import { agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
-const BASE_DIR = agentStateDir();
+const BASE_DIR = path.join(agentHome(), '.purplemux');
 export const STATUSLINE_SCRIPT_PATH = path.join(BASE_DIR, 'statusline.sh');
 export const RATE_LIMITS_FILE = path.join(BASE_DIR, 'rate-limits.json');
 

@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('status');
 
@@ -25,7 +25,7 @@ export interface ITurnErrorHold {
   owed: 'resume' | 'notice';
 }
 
-export const turnErrorHoldsFile = (): string => path.join(serverStateDir(), 'turn-error-holds.json');
+export const turnErrorHoldsFile = (): string => path.join(serverHome(), '.purplemux', 'turn-error-holds.json');
 
 export class TurnErrorHoldStore {
   private writing: Promise<void> = Promise.resolve();

@@ -7,7 +7,7 @@ import { LEASE_NAME } from '@/lib/lease-policy';
 import { LEDGER_ITEM_TYPES } from '@/lib/ledger';
 import type { IWatch, IWatchesState, TWatchErrorCode, TWatchKind, TWatchUntil } from '@/types/watch';
 import type { TCallerIdentity } from '@/types/identity';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // Harness watches (ADR-0015): tab-owned, one-shot subscriptions the server
 // evaluates. Pure validation first, then the one host file (one file makes the
@@ -280,7 +280,7 @@ export const isDue = (w: IWatch, now: number): boolean => {
 const g = globalThis as unknown as { __ptWatchLock?: Promise<void> };
 if (!g.__ptWatchLock) g.__ptWatchLock = Promise.resolve();
 
-export const watchesFile = (): string => path.join(serverStateDir(), 'watches.json');
+export const watchesFile = (): string => path.join(serverHome(), '.purplemux', 'watches.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

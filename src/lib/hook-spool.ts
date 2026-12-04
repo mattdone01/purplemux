@@ -4,11 +4,11 @@ import { createLogger } from '@/lib/logger';
 import { HOOK_SPOOL_DIRNAME } from '@/lib/hook-scripts';
 import { HOOK_FLOORS_FILENAME } from '@/lib/hook-floors';
 import type { IHookDelivery } from '@/lib/hook-dispatch';
-import { agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('hook-spool');
 
-export const HOOK_SPOOL_DIR = path.join(agentStateDir(), HOOK_SPOOL_DIRNAME);
+export const HOOK_SPOOL_DIR = path.join(agentHome(), '.purplemux', HOOK_SPOOL_DIRNAME);
 export const HOOK_SPOOL_BAD_DIRNAME = 'bad';
 export const HOOK_SPOOL_MAX_FILES = 10_000;
 /**

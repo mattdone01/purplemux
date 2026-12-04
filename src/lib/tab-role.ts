@@ -5,7 +5,7 @@ import { promisify } from 'util';
 import { writeScriptAtomic } from '@/lib/hook-scripts';
 import { readServerPort } from '@/lib/server-port';
 import type { TPanelType, TTabRole } from '@/types/terminal';
-import { agentHome, agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 // ADR-0040: the evaluator drives one preview origin and reads state; it cannot
 // change the repository. The tool configuration, not prompt text, enforces that:
@@ -56,7 +56,7 @@ export const CHROME_DEVTOOLS_MCP_PACKAGE = 'chrome-devtools-mcp@1.12.0';
 
 export const CHROME_DEVTOOLS_MCP_SERVER = 'chrome-devtools';
 
-const binDir = () => path.join(agentStateDir(), 'bin');
+const binDir = () => path.join(agentHome(), '.purplemux', 'bin');
 
 export const evaluatorSqlPath = (): string => path.join(binDir(), 'evaluator-sql');
 
@@ -65,7 +65,7 @@ export const evaluatorChromeMcpPath = (): string => path.join(binDir(), 'evaluat
 export const headlessChromePath = (): string => path.join(agentHome(), '.local', 'bin', 'headless-chrome');
 
 /** Screenshots land in `<root>/<tabId>/`, outside every repository and worktree. */
-export const evaluatorEvidenceRoot = (): string => path.join(agentStateDir(), 'evaluator');
+export const evaluatorEvidenceRoot = (): string => path.join(agentHome(), '.purplemux', 'evaluator');
 
 export const EVALUATOR_SQL_SCRIPT = `#!/bin/sh
 # evaluator-sql "<sql>": one read-only SQL statement for an evaluator tab (ADR-0040, generated).

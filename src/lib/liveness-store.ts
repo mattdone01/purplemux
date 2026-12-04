@@ -4,11 +4,11 @@ import { resolveLayoutDir } from '@/lib/layout-store';
 import { createLogger } from '@/lib/logger';
 import { isValidRemoteHostName } from '@/lib/remote-host';
 import type { IBackgroundJob, ILivenessProbe } from '@/types/liveness';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 const log = createLogger('liveness-store');
 
-const WORKSPACES_DIR = path.join(serverStateDir(), 'workspaces');
+const WORKSPACES_DIR = path.join(serverHome(), '.purplemux', 'workspaces');
 
 export interface ILivenessFile {
   probes: ILivenessProbe[];

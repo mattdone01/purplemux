@@ -5,7 +5,7 @@ import { describeRemoteFailure, runSshBuffer, shQuote } from '@/lib/remote-host'
 import { sessionHostOf } from '@/lib/session-host';
 import { onTabClosed } from '@/lib/tab-lifecycle';
 import { segment } from '@/lib/confine';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 /**
  * A local copy of a remote tab's Claude transcript (ADR-0022, slice b). Every
@@ -28,7 +28,7 @@ const MIRROR_READ_TIMEOUT_MS = 10_000;
 const WORKSPACE_SESSION = /^pt-(ws-.*?)-(pane-.*?)-(tab-.+)$/;
 const SESSION_ID = /^[0-9A-Za-z-]{8,64}$/;
 
-export const remoteTranscriptRoot = (): string => path.join(serverStateDir(), 'remote-transcripts');
+export const remoteTranscriptRoot = (): string => path.join(serverHome(), '.purplemux', 'remote-transcripts');
 
 /**
  * A Claude transcript the hook may name: `<abs>/projects/<project>/<sessionId>.jsonl`,

@@ -8,7 +8,7 @@ import type {
   IFleetConfigValue,
   TFleetConfigErrorCode,
 } from '@/types/fleet-config';
-import { serverStateDir } from '@/lib/homes';
+import { serverHome } from '@/lib/homes';
 
 // Fleet config (ADR-0019): versioned string values that tools read at call time,
 // so a change needs no message to anyone. Pure transitions first, then the one
@@ -130,7 +130,7 @@ export const unsetValue = (
 const g = globalThis as unknown as { __ptFleetConfigLock?: Promise<void> };
 if (!g.__ptFleetConfigLock) g.__ptFleetConfigLock = Promise.resolve();
 
-export const fleetConfigFile = (): string => path.join(serverStateDir(), 'fleet-config.json');
+export const fleetConfigFile = (): string => path.join(serverHome(), '.purplemux', 'fleet-config.json');
 
 const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   let release: () => void;

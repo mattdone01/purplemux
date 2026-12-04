@@ -10,16 +10,16 @@ import { GROK_COST_TICKS_PER_USD } from '@/lib/session-parser-grok';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import { GLOBAL_WORKSPACE_KEY, SPEND_SLOT_MS, spendFloor, utcDay } from '@/lib/spend/spend-model';
 import type { ISpendIndexStatus, ISpendUsage } from '@/types/spend';
-import { agentStateDir, serverStateDir } from '@/lib/homes';
+import { agentHome, serverHome } from '@/lib/homes';
 
 const log = createLogger('spend-index');
 
 // A bump must carry gone entries forward (ADR-0030 §4 Retention): a refused version rebuilds the
 // index from the disk, which has lost the transcripts behind them.
 const INDEX_VERSION = 1;
-const STATS_DIR = path.join(serverStateDir(), 'stats');
+const STATS_DIR = path.join(serverHome(), '.purplemux', 'stats');
 const INDEX_FILE = path.join(STATS_DIR, 'spend-index.json');
-const WORKSPACES_DIR = path.join(agentStateDir(), 'workspaces');
+const WORKSPACES_DIR = path.join(agentHome(), '.purplemux', 'workspaces');
 
 export const SPEND_INDEX_DEFAULTS = Object.freeze({
   startDelayMs: 120_000,

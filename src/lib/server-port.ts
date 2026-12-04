@@ -1,6 +1,6 @@
 import { readFileSync } from 'fs';
 import path from 'path';
-import { agentStateDir } from '@/lib/homes';
+import { agentHome } from '@/lib/homes';
 
 const DEFAULT_SERVER_PORT = 8022;
 
@@ -8,7 +8,7 @@ const DEFAULT_SERVER_PORT = 8022;
 export const readServerPort = (): number => {
   if (process.env.PORT && /^\d{1,5}$/.test(process.env.PORT)) return Number(process.env.PORT);
   try {
-    const port = readFileSync(path.join(agentStateDir(), 'port'), 'utf-8').trim();
+    const port = readFileSync(path.join(agentHome(), '.purplemux', 'port'), 'utf-8').trim();
     if (/^\d{1,5}$/.test(port)) return Number(port);
   } catch {
     // no port file: the default below
