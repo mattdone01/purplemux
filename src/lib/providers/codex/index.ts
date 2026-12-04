@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { isValidCodexEffort } from '@/lib/agent-effort';
 import { isValidModelName } from '@/lib/claude-command-shared';
@@ -17,11 +16,12 @@ import {
 } from '@/lib/providers/codex/session-detection';
 import type { IAgentLaunchCommandOptions, IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
 import type { IAgentState, ITab } from '@/types/terminal';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('codex-provider');
 
 export const CODEX_PROVIDER_ID = 'codex';
-const PURPLEMUX_DIR = path.join(os.homedir(), '.purplemux');
+const PURPLEMUX_DIR = path.join(agentHome(), '.purplemux');
 export const CODEX_LAUNCHER_SCRIPT = path.join(PURPLEMUX_DIR, 'codex-launcher.js');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -63,7 +63,7 @@ const parsePaneTitle = (_paneTitle: string | null): string | null => null;
 
 const checkCodexLogin = async (): Promise<boolean> => {
   try {
-    await fs.access(path.join(os.homedir(), '.codex', 'auth.json'));
+    await fs.access(path.join(agentHome(), '.codex', 'auth.json'));
     return true;
   } catch {
     return false;

@@ -1,9 +1,9 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import type { IGrant, IGrantRefusal, IGrantsState, TGrantCapability, TGrantEndReason, TGrantErrorCode } from '@/types/grant';
+import { serverHome } from '@/lib/homes';
 
 // Portfolio drive grants (ADR-0014, story 11). A human, through the web session
 // plus the purplemux password, lets ONE verified tab drive other workspaces for
@@ -174,9 +174,9 @@ if (!g.__ptOwnerGrantsLock) g.__ptOwnerGrantsLock = Promise.resolve();
 const CACHE_KEY = { drive: '__ptGrants', owner: '__ptOwnerGrants' } as const;
 const LOCK_KEY = { drive: '__ptGrantsLock', owner: '__ptOwnerGrantsLock' } as const;
 
-export const grantsFile = (): string => path.join(os.homedir(), '.purplemux', 'grants.json');
+export const grantsFile = (): string => path.join(serverHome(), '.purplemux', 'grants.json');
 
-export const ownerGrantsFile = (): string => path.join(os.homedir(), '.purplemux', 'owner-grants.json');
+export const ownerGrantsFile = (): string => path.join(serverHome(), '.purplemux', 'owner-grants.json');
 
 export const grantStoreFile = (store: TGrantStore): string => (store === 'owner' ? ownerGrantsFile() : grantsFile());
 

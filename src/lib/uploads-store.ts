@@ -1,10 +1,10 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { randomBytes } from 'crypto';
 import { confine, isSafeSegment, openConfined } from '@/lib/confine';
+import { agentHome } from '@/lib/homes';
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(agentHome(), '.purplemux');
 const UPLOADS_DIR = path.join(BASE_DIR, 'uploads');
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;

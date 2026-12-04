@@ -1,6 +1,5 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
 import { createLogger } from '@/lib/logger';
 import { STATUSLINE_SCRIPT_PATH, STATUSLINE_SCRIPT_CONTENT } from '@/lib/statusline-script';
 import {
@@ -13,12 +12,13 @@ import {
 } from '@/lib/hook-scripts';
 import { ensureGrokHookFiles } from '@/lib/providers/grok/hook-config';
 import { GROK_HOOK_SCRIPT_PATH as GROK_HOOK_SCRIPT } from '@/lib/providers/grok/paths';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('hooks');
 const codexLog = createLogger('codex-hook');
 const grokLog = createLogger('grok-hook');
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(agentHome(), '.purplemux');
 const HOOKS_FILE = path.join(BASE_DIR, 'hooks.json');
 const PORT_FILE = path.join(BASE_DIR, 'port');
 const HOOK_SCRIPT = path.join(BASE_DIR, 'status-hook.sh');

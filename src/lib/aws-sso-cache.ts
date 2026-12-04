@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
+import { agentHome } from '@/lib/homes';
 
 // The proof of an owner's AWS sign-in (ADR-0041): the AWS CLI's own SSO token cache, read as files.
 // No `aws` process is ever started and no AWS endpoint is called: DEC-261 forbids an agent run
@@ -80,8 +80,8 @@ export const tokenState = (json: unknown, now: number): TSsoTokenState => {
 };
 
 // Both paths stay literal under the home directory: a computed root makes the Next build trace the whole project.
-export const awsConfigFile = (): string => path.join(os.homedir(), '.aws', 'config');
-const ssoCacheFile = (cacheKey: string): string => path.join(os.homedir(), '.aws', 'sso', 'cache', `${cacheKey}.json`);
+export const awsConfigFile = (): string => path.join(agentHome(), '.aws', 'config');
+const ssoCacheFile = (cacheKey: string): string => path.join(agentHome(), '.aws', 'sso', 'cache', `${cacheKey}.json`);
 
 const readConfig = async (): Promise<string> => {
   try {

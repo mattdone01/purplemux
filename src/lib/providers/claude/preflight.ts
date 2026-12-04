@@ -1,16 +1,16 @@
 import { execFile as execFileCb } from '@/lib/child-process';
 import { access } from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { getShellPath } from '@/lib/preflight';
 import { parseSemanticVersion } from '@/lib/process-utils';
 import type { IAgentPreflight } from '@/lib/providers/types';
+import { agentHome } from '@/lib/homes';
 
 const execFile = promisify(execFileCb);
 const CMD_TIMEOUT = 5000;
 
-const CLAUDE_KNOWN_DIRS = [path.join(os.homedir(), '.local', 'bin')];
+const CLAUDE_KNOWN_DIRS = [path.join(agentHome(), '.local', 'bin')];
 
 const findClaudeBinary = async (): Promise<string | null> => {
   for (const dir of CLAUDE_KNOWN_DIRS) {
@@ -26,7 +26,7 @@ const findClaudeBinary = async (): Promise<string | null> => {
 
 const checkClaudeLogin = async (): Promise<boolean> => {
   try {
-    await access(path.join(os.homedir(), '.claude'));
+    await access(path.join(agentHome(), '.claude'));
     return true;
   } catch {
     return false;

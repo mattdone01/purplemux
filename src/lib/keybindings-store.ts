@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import os from 'os';
+import { serverHome } from '@/lib/homes';
 
 export type TKeybindingOverride = string | null;
 
@@ -8,7 +8,7 @@ export interface IKeybindingsFile {
   overrides: Record<string, TKeybindingOverride>;
 }
 
-const BASE_DIR = path.join(os.homedir(), '.purplemux');
+const BASE_DIR = path.join(serverHome(), '.purplemux');
 const FILE_PATH = path.join(BASE_DIR, 'keybindings.json');
 
 const EMPTY: IKeybindingsFile = { overrides: {} };

@@ -1,7 +1,6 @@
 import fs from 'fs/promises';
 import { createReadStream, type Stats } from 'fs';
 import path from 'path';
-import os from 'os';
 import readline from 'readline';
 import { createLogger } from '@/lib/logger';
 import { isWithinPeriod } from './period-filter';
@@ -9,10 +8,11 @@ import { calculateOpenAICost } from '@/lib/openai-tokens';
 import { shortenCwd } from './daily-report-builder';
 import type { IProjectStats, ISessionStats, TPeriod } from '@/types/stats';
 import type { ISessionStats as ITimelineSessionStats } from '@/types/timeline';
+import { agentHome } from '@/lib/homes';
 
 const log = createLogger('codex-stats-parser');
 
-const SESSIONS_ROOT = path.join(os.homedir(), '.codex', 'sessions');
+const SESSIONS_ROOT = path.join(agentHome(), '.codex', 'sessions');
 const TAIL_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 30_000;
 const CONCURRENCY_LIMIT = 10;

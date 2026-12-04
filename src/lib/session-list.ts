@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
+import { agentHome } from '@/lib/homes';
 import readline from 'readline';
 import { toClaudeProjectName } from '@/lib/providers/claude/session-detection';
 import { claudeHomeForSession } from '@/lib/workspace-home';
@@ -11,11 +12,7 @@ import type { ISessionMeta } from '@/types/timeline';
 
 const log = createLogger('session-list');
 
-const GLOBAL_PROJECTS_DIR = path.join(
-  process.env.HOME || process.env.USERPROFILE || '/',
-  '.claude',
-  'projects',
-);
+const GLOBAL_PROJECTS_DIR = path.join(agentHome(), '.claude', 'projects');
 const MAX_CONCURRENCY = 10;
 const MAX_FIRST_MESSAGE_LENGTH = 200;
 

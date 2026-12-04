@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InboxDispatcher, registerInboxPreflight, type IInboxDispatcherDeps } from '@/lib/inbox-dispatcher';
 import { enqueueInState, INBOX_MAX_REFUSALS } from '@/lib/inbox-store';
-import type { IInboxState } from '@/types/inbox';
+import type { IInboxItem, IInboxState } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab, TPanelType } from '@/types/terminal';
 import type { TCliState } from '@/types/timeline';
@@ -480,6 +480,40 @@ describe('per-kind paste-time preflight (story 12, consult ruling A′)', () => 
       unregister();
     }
     expect(stateAtSettle).toBe('delivered');
+  });
+
+  it('types the line the preflight rendered again at paste time in place of the queued one (R2c)', async () => {
+    const { dispatcher, deliver, add, item } = withMission();
+    const now = '[purplemux mission invented-id] the count read at paste time';
+    const unregister = registerInboxPreflight('mission', async () => ({ ok: true, line: now }));
+    try {
+      add('m1');
+      expect(item('i-m1').line).not.toBe(now);
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][1]).toBe(now);
+    expect(item('i-m1').state).toBe('delivered');
+  });
+
+  it('records the re-rendered line in the tab event log, never the stale queued one (R2c r1)', async () => {
+    const logged: IInboxItem[] = [];
+    const { world, dispatcher } = setup({}, { recordDelivered: (delivered) => { logged.push(delivered); } });
+    const queued = enqueueInState(world.state, {
+      kind: 'mission', targetWorkspaceId: 'ws-1', targetTabId: 'tab-w', dedupeKey: 'm1', fields: MISSION,
+    }, world.clock, () => 'i-m1');
+    world.state = queued.state;
+    const now = '[purplemux mission invented-id] the count read at paste time';
+    const unregister = registerInboxPreflight('mission', async () => ({ ok: true, line: now }));
+    try {
+      await dispatcher.tick();
+    } finally {
+      unregister();
+    }
+    expect(logged.map((entry) => [entry.id, entry.line])).toEqual([['i-m1', now]]);
+    expect(queued.item.line).not.toBe(now);
   });
 
   it('drops only the refused item, with the owner\'s reason, and delivers the next one', async () => {

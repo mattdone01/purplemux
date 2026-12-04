@@ -1,8 +1,8 @@
 import fs from 'fs/promises';
-import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { remoteTabEnvFile } from '@/lib/remote-kit';
+import { agentHome } from '@/lib/homes';
 
 // A local pane's credentials reach it the way a remote pane's do (S2 hardening): through a one-time 0600 file that
 // the pane's loader sources and deletes, never through argv. So no token shows in the launch command, in
@@ -14,7 +14,7 @@ export const PANE_SECRET_KEYS: readonly string[] = ['PMUX_TOKEN', 'PMUX_TAB_TOKE
 /** A file the loader never read (its pane did not start) is removed after this long. */
 export const LOCAL_TAB_ENV_MAX_AGE_MS = 10 * 60_000;
 
-export const localTabEnvDir = (): string => path.join(os.homedir(), '.purplemux', 'tabs');
+export const localTabEnvDir = (): string => path.join(agentHome(), '.purplemux', 'tabs');
 
 /** Split a pane's variables into the launch command's and the one-time file's. */
 export const splitPaneEnv = (env: Record<string, string>): { argv: Record<string, string>; secret: Record<string, string> } => {

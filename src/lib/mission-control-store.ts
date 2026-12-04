@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
 import type {
@@ -102,8 +101,9 @@ import {
   FOLLOW_UP_EVENT_PREFIX, NEEDS_DECISION_EVENT_PREFIX, needsDecisionLinePrefix, ROLE_GRANT_EVENT_PREFIX, ROLE_GRANT_ITEM_PREFIX,
   SO_PROPOSAL_EVENT_PREFIX, SO_PROPOSAL_ITEM_PREFIX,
 } from '@/lib/mission-control-validation';
+import { serverHome } from '@/lib/homes';
 
-const DEFAULT_DB_PATH = path.join(os.homedir(), '.purplemux', 'mission-control.sqlite');
+const DEFAULT_DB_PATH = path.join(serverHome(), '.purplemux', 'mission-control.sqlite');
 const SCHEMA_VERSION = 4;
 const DAY_MS = 86_400_000;
 const ANSWER_CLASS_WINDOW_DAYS = 7;
@@ -2052,6 +2052,14 @@ export class MissionControlStore {
    */
   retakeReceiptStep = (key: string, waitingOutcome: string, at: number): boolean =>
     this.database.prepare(`UPDATE mission_receipt_steps SET outcome='pending', at=? WHERE key=? AND outcome=?`).run(at, key, waitingOutcome).changes === 1;
+
+  /**
+   * Record what became of a step's queued line at paste time (R2c: `dropped:count-zero`): only from one of `from` (the
+   * line's own `queued:<inbox id>`, or `uncertain` after a restart), so a step is rewritten once and never re-acted.
+   */
+  replaceReceiptStepOutcome = (key: string, from: readonly string[], outcome: string, reason: string | null = null): boolean =>
+    from.length > 0 && this.database.prepare(`UPDATE mission_receipt_steps SET outcome=?, reason=? WHERE key=? AND outcome IN (${from.map(() => '?').join(',')})`)
+      .run(outcome, reason, key, ...from).changes === 1;
 
   /** The workspaces whose step `w:<ws>:<step>` waits with `outcome` (R2b r1 #1: a delete line waits for owner-chat). */
   waitingWorkspaceSteps = (step: string, outcome: string): string[] =>
