@@ -1470,12 +1470,15 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       }
       if (newInfo.unread !== undefined) {
         // The session's transcript could not be read at this poll (#197 r1 (2), r2 (3)): a client keeps the one it
-        // follows when it is this session's; any other client is told. The watch looks again at each poll.
+        // follows when it is this session's; any other client is told, once: a client that already shows read-failed
+        // and follows no transcript gets nothing new. The watch looks again at each poll.
         for (const c of wsConns) {
           if (c.currentJsonlPath) {
             if (newInfo.sessionId && provider.sessionIdFromJsonlPath(c.currentJsonlPath) === newInfo.sessionId) continue;
             unsubscribeFromFile(c.ws, c.currentJsonlPath);
             c.currentJsonlPath = null;
+          } else if (showsReadFailed.has(c.ws)) {
+            continue;
           }
           sendJson(c.ws, readFailedMessage(newInfo.unread));
         }
@@ -1491,6 +1494,12 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
           } else {
             continue;
           }
+        }
+        // The lookup read and found no transcript yet: a client still told read-failed (its own connect's lookup, or an
+        // earlier poll) gets the empty init of this session, as a connect that read gives (#197 r2 ruling 2).
+        if (showsReadFailed.has(c.ws)) {
+          sendEmptyInit(c.ws, newInfo.sessionId ?? '');
+          continue;
         }
         if (pendingJsonlWatchers.has(sessionName)) continue;
         sendJson(c.ws, {
