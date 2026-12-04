@@ -73,6 +73,11 @@ describe('the runner thread budgets', () => {
     }
   });
 
+  it('a table with every row at its floor: each row is its floor at every pool, never NaN', () => {
+    const table = { files: 1, tails: 1 } as unknown as typeof RUNNER_THREAD_BUDGETS;
+    for (const size of [1, 2, 3, 4, 5, 128]) expect(scaleThreadRows(size, table)).toEqual({ files: 1, tails: 1 });
+  });
+
   it('the old proportional form broke the reserve on a four-class table at a pool of 6; this one holds it', () => {
     const table = { files: 32, tails: 16, procs: 64, finds: 4 } as unknown as typeof RUNNER_THREAD_BUDGETS;
     expect(scaleThreadRows(6, table)).toEqual({ files: 1, tails: 1, procs: 1, finds: 1 });

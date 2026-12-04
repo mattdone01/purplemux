@@ -94,7 +94,10 @@ export class MountTable {
     return longestMount(this.list().filter(accept).map((mount) => mount.point), target);
   }
 
-  /** The next list() reads the table again, whatever its age (a fixed list stays). */
+  /**
+   * The next list() reads the table again, whatever its age (a fixed list stays). Calls in a row cost one read: the
+   * read that follows sets the age again. The lanes call it once per trip (runner-fs-lanes.ts markStuck).
+   */
   invalidate(): void {
     if (this.readAt !== Number.POSITIVE_INFINITY) this.readAt = Number.NEGATIVE_INFINITY;
   }

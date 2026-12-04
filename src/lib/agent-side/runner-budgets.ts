@@ -85,7 +85,8 @@ export const scaleThreadRows = (size: number, table: TRunnerThreadBudgets = RUNN
   const room = Math.max(0, size - RUNNER_POOL_HEADROOM - floors);
   const over = need - RUNNER_POOL_HEADROOM - floors;
   const scaled = {} as TRunnerThreadBudgets;
-  for (const [name, row] of rows) scaled[name] = RUNNER_CLASS_FLOOR + Math.floor(((row - RUNNER_CLASS_FLOOR) * room) / over);
+  // Every row at its floor leaves nothing to split (and 0 / 0 is NaN): each row is its floor.
+  for (const [name, row] of rows) scaled[name] = over === 0 ? RUNNER_CLASS_FLOOR : RUNNER_CLASS_FLOOR + Math.floor(((row - RUNNER_CLASS_FLOOR) * room) / over);
   return scaled;
 };
 

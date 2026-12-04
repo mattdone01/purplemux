@@ -184,7 +184,10 @@ export class FsLanes {
     lane.since = this.now();
     this.log('runner-mount-not-answering', { mount: lane.mount, since: isoSeconds(lane.since), stuckMs: this.stuckMs });
     // A mount that came up after the last read is keyed to its parent until the table is read again: read it at the next
-    // call, so a call there gets its own lane (#219 r1 (5)).
+    // call, so a call there gets its own lane (#219 r1 (5)). The bound: only a lane's first stuck call gets here (`since`
+    // is null), and the lane trips again only after it heals and a new call runs past the stuck bound. So it is one
+    // read of the kernel's table per trip, at most one per lane per stuckMs (5 s), and the table is /proc, which never
+    // hangs.
     this.table.invalidate();
     // The calls that wait for this mount would only wait out their queue bound: they are refused now.
     this.drain();
