@@ -13,13 +13,32 @@ import type { IAgentFiles, IAgentWatchHandlers, IAgentWatchRequest } from '@/lib
 
 type TTailRequest = Parameters<IAgentFiles['tail']>[1];
 
+interface IHold {
+  when: (request: unknown) => boolean;
+  taken: boolean;
+  onTaken: () => void;
+  /** The code the held tail then rejects with, or null: it reads. */
+  released: Promise<string | null>;
+}
+
 const fx = vi.hoisted(() => ({
   home: '',
   host: null as string | null,
   /** The code the tails that `failWhen` names reject with, while it is set. */
   fault: null as string | null,
   failWhen: (_request: unknown): boolean => true,
+  /** The next tail that this names waits until the test releases it. */
+  hold: null as IHold | null,
+  /** The tails of no pin (a client's check, the server's probe) that settled. */
+  unpinnedSettled: 0,
+  /** Paths the server's own existsSync does not see: only the agent side reads them. */
+  hidden: new Set<string>(),
 }));
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const existsSync = (file: import('fs').PathLike) => !fx.hidden.has(String(file)) && actual.existsSync(file);
+  return { ...actual, default: { ...actual, existsSync }, existsSync };
+});
 vi.mock('os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('os')>();
   return { ...actual, default: { ...actual, homedir: () => fx.home }, homedir: () => fx.home };
@@ -67,13 +86,31 @@ interface IArmed {
 
 let armed: IArmed[] = [];
 
-/** The local side, except that a tail `fx.failWhen` names rejects with `fx.fault` while it is set; a watch arms at once. */
+const readError = (code: string) => Object.assign(new Error(`${code}: the read failed`), { code });
+
+/**
+ * The local side, except that a tail `fx.failWhen` names rejects with `fx.fault` while it is set, and the tail that
+ * `fx.hold` names waits for its release; a watch arms at once.
+ */
 const useFaultySide = () => {
   armed = [];
+  fx.unpinnedSettled = 0;
   const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
-  files.tail = (file: string, request: TTailRequest) => (fx.fault && fx.failWhen(request)
-    ? Promise.reject(Object.assign(new Error(`${fx.fault}: the read failed`), { code: fx.fault }))
-    : LOCAL_AGENT_FILES.tail(file, request));
+  files.tail = async (file: string, request: TTailRequest) => {
+    const hold = fx.hold;
+    if (hold && !hold.taken && hold.when(request)) {
+      hold.taken = true;
+      hold.onTaken();
+      const code = await hold.released;
+      if (code) throw readError(code);
+    }
+    if (fx.fault && fx.failWhen(request)) throw readError(fx.fault);
+    try {
+      return await LOCAL_AGENT_FILES.tail(file, request);
+    } finally {
+      if (!pinnedRead(request)) fx.unpinnedSettled += 1;
+    }
+  };
   setAgentSide({
     ...LOCAL_AGENT_SIDE,
     files,
@@ -113,6 +150,31 @@ const sizeProbe = (request: unknown) => (request as TTailRequest).maxBytes === 0
 /** A tail of the file a check pinned: every read after the client's check, never the check itself. */
 const pinnedRead = (request: unknown) => (request as TTailRequest).expect !== undefined;
 
+/** Holds the next tail that `when` names: `taken` settles when it waits; `release` lets it read, or fail with a code. */
+const holdNext = (when: (request: unknown) => boolean) => {
+  let release: (code: string | null) => void = () => {};
+  let onTaken: () => void = () => {};
+  const taken = new Promise<void>((resolve) => { onTaken = resolve; });
+  const released = new Promise<string | null>((resolve) => { release = resolve; });
+  fx.hold = { when, taken: false, onTaken: () => onTaken(), released };
+  return { taken, release: (code: string | null) => { fx.hold = null; release(code); } };
+};
+
+/** A client that subscribes while a watch's first read waits has run its check and the server's probe: it now waits. */
+const untilChecked = async (ws: FakeSocket, from: number) => {
+  await vi.waitFor(() => expect(inits(ws).length > 0 || fx.unpinnedSettled - from >= 2).toBe(true));
+  await new Promise((resolve) => setImmediate(resolve));
+};
+
+const openWatches = (file: string) => fileWatches(file).filter((a) => !a.closed);
+const hasEntry = (ws: FakeSocket, text: string) => inits(ws).some((m) => JSON.stringify(m).includes(text));
+const appendReaches = async (ws: FakeSocket, file: string, text: string) => {
+  await fs.appendFile(file, line(`u-${text.length}`, text));
+  const [watch] = openWatches(file);
+  watch.handlers.onChange();
+  await vi.waitFor(() => expect(appends(ws).some((m) => JSON.stringify(m).includes(text))).toBe(true), { timeout: 3000 });
+};
+
 const newFile = async (content = line('u1', 'first')) => {
   n += 1;
   const project = path.join(fx.home, '.claude', 'projects', `-repo-${n}`);
@@ -145,6 +207,8 @@ const subscribe = (ws: FakeSocket, file: string) => ws.emit('message', Buffer.fr
 afterEach(() => {
   fx.fault = null;
   fx.failWhen = () => true;
+  fx.hold = null;
+  fx.hidden.clear();
   fx.host = null;
   setAgentSide(null);
   vi.restoreAllMocks();
@@ -222,6 +286,145 @@ describe('the subscribe read', () => {
     expect(appends(second)).toEqual([]);
     first.close();
     second.close();
+  });
+});
+
+describe('clients that join a watch while its first read runs (#179 r1 (1))', () => {
+  it("the reviewer's probe: B subscribes while A's first read runs and A's read fails; B is served by a live watch", async () => {
+    useFaultySide();
+    const file = await newFile();
+    const a = await connect();
+    const b = await connect();
+    const hold = holdNext(pinnedRead);
+    subscribe(a, file);
+    await hold.taken;
+    const from = fx.unpinnedSettled;
+    subscribe(b, file);
+    await untilChecked(b, from);
+    hold.release('ERUNNERLOST');
+    await vi.waitFor(() => expect(errors(a)).toEqual([readFailed('ERUNNERLOST')]));
+    await vi.waitFor(() => expect(hasEntry(b, '"first"')).toBe(true));
+    expect(inits(b)).toHaveLength(1);
+    expect(errors(b)).toEqual([]);
+    // B is held by a registered watch that is armed on the file, so the file's growth reaches it
+    expect(registeredWatchers().has(file)).toBe(true);
+    expect(openWatches(file)).toHaveLength(1);
+    await appendReaches(b, file, 'after the failed read');
+    a.close();
+    b.close();
+  });
+
+  it('a socket the watch does not hold (a failed subscribe, a client that waits to join) closes and removes nothing', async () => {
+    useFaultySide();
+    const file = await newFile();
+    // C's subscribe failed: C names the file, and the watch holds no C
+    const c = await connect();
+    fx.failWhen = pinnedRead;
+    fx.fault = 'EIO';
+    subscribe(c, file);
+    await vi.waitFor(() => expect(errors(c)).toEqual([readFailed('EIO')]));
+    fx.fault = null;
+    const a = await connect();
+    const w = await connect();
+    const hold = holdNext(pinnedRead);
+    subscribe(a, file);
+    await hold.taken;
+    const watch = registeredWatchers().get(file) as { source: { fork: () => unknown } };
+    const fork = vi.spyOn(watch.source, 'fork');
+    const from = fx.unpinnedSettled;
+    subscribe(w, file);
+    await untilChecked(w, from);
+    c.close();
+    w.close();
+    expect(registeredWatchers().get(file)).toBe(watch);
+    hold.release(null);
+    await vi.waitFor(() => expect(hasEntry(a, '"first"')).toBe(true));
+    expect(registeredWatchers().get(file)).toBe(watch);
+    await appendReaches(a, file, 'a still reads');
+    // the client that closed while it waited read nothing
+    expect(fork).not.toHaveBeenCalled();
+    expect(errors(a)).toEqual([]);
+    a.close();
+  });
+
+  it('a first client that closes while its read runs joins nothing: the watch is removed, none stays armed', async () => {
+    useFaultySide();
+    const file = await newFile();
+    const a = await connect();
+    const hold = holdNext(pinnedRead);
+    subscribe(a, file);
+    await hold.taken;
+    a.close();
+    hold.release(null);
+    await vi.waitFor(() => expect(registeredWatchers().has(file)).toBe(false));
+    expect(openWatches(file)).toEqual([]);
+  });
+
+  it('a client whose watch every other client left while it read joins again: it is served by a new, live watch', async () => {
+    useFaultySide();
+    const file = await newFile();
+    const a = await connect();
+    subscribe(a, file);
+    await vi.waitFor(() => expect(inits(a)).toHaveLength(1));
+    const b = await connect();
+    const hold = holdNext(pinnedRead);
+    subscribe(b, file);
+    await hold.taken;
+    const old = registeredWatchers().get(file);
+    a.close();
+    expect(registeredWatchers().has(file)).toBe(false);
+    hold.release(null);
+    await vi.waitFor(() => expect(hasEntry(b, '"first"')).toBe(true));
+    expect(inits(b)).toHaveLength(1);
+    expect(errors(b)).toEqual([]);
+    expect(registeredWatchers().get(file)).toBeDefined();
+    expect(registeredWatchers().get(file)).not.toBe(old);
+    await appendReaches(b, file, 'the new watch reads');
+    b.close();
+  });
+});
+
+describe('whether the transcript exists is read through the agent side (#179 r1 (2))', () => {
+  const runningOn = (file: string) => {
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'running', sessionId: sid(), jsonlPath: file, pid: 7, startedAt: null, cwd: `/srv/probe-${n}` });
+  };
+
+  it('a transcript the server cannot see but the agent side reads is served, never an empty init', async () => {
+    useFaultySide();
+    const file = await newFile();
+    fx.hidden.add(file);
+    const ws = await connect();
+    subscribe(ws, file);
+    await vi.waitFor(() => expect(inits(ws)).toHaveLength(1));
+    expect(hasEntry(ws, '"first"')).toBe(true);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
+  it("the server's own watch: an agent side that cannot read is read-failed, never an empty init", async () => {
+    useFaultySide();
+    const file = await newFile();
+    fx.hidden.add(file);
+    fx.fault = 'ERUNNERDOWN';
+    runningOn(file);
+    const ws = await connect(false);
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]), { timeout: 3000 });
+    expect(inits(ws)).toEqual([]);
+    expect(registeredWatchers().has(file)).toBe(false);
+    ws.close();
+  });
+
+  it("the server's own watch: a file not written yet is an empty init, never read-failed or forbidden-path", async () => {
+    useFaultySide();
+    const file = await newFile();
+    await fs.rm(file);
+    runningOn(file);
+    const ws = await connect(false);
+    await vi.waitFor(() => expect(inits(ws)).toEqual([expect.objectContaining({ entries: [], totalEntries: 0, jsonlPath: file })]), { timeout: 3000 });
+    expect(errors(ws)).toEqual([]);
+    ws.close();
   });
 });
 

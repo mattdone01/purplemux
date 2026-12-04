@@ -49,7 +49,7 @@ import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntr
 import path from 'path';
 import { isAllowedJsonlPathReal, transcriptSource } from './path-validation';
 import { READ_FAILED } from './timeline-read-failure';
-import type { ITranscriptSource } from './transcript-source';
+import { isAbsentRead, type ITranscriptSource } from './transcript-source';
 import type { IAgentFilePin } from '@/lib/agent-side/types';
 import { createLogger } from '@/lib/logger';
 
@@ -127,6 +127,12 @@ interface IFileWatcher {
    * the next change runs the re-read first, never an incremental read from the old offset.
    */
   reinitPending: boolean;
+  /**
+   * Settles when the first client's first read of the watch settled: the watch then holds that client, or is gone
+   * (#179 r1 (1)). A client that joins waits for it, so it never joins a watch that its first read then removes.
+   */
+  firstRead: Promise<void>;
+  settleFirstRead: () => void;
 }
 
 const FORBIDDEN_PATH: TTimelineServerMessage = { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' };
@@ -597,16 +603,49 @@ const subscribeToFile = async (
   provider: IAgentProvider,
   pin?: IAgentFilePin | null,
 ): Promise<string | undefined> => {
-  // A client's file that did not exist at its check (pin null) is served as not written yet, never read unchecked.
-  if (pin === null || !existsSync(jsonlPath)) {
+  const sendNotWrittenYet = () => {
     sendJson(ws, { type: 'timeline:init', entries: [], sessionId: sessionId ?? '', totalEntries: 0, startByteOffset: 0, hasMore: false, jsonlPath });
     return undefined;
+  };
+  // A client's file that did not exist at its check (pin null) is served as not written yet, never read unchecked.
+  if (pin === null) return sendNotWrittenYet();
+  // Whether the path names a file now, read through the agent side (#179 r1 (2)): an absent file is not written yet;
+  // a read that failed is read-failed, never an empty init.
+  const probe = transcriptSource(jsonlPath);
+  try {
+    await probe.tail(0, 0);
+  } catch (err) {
+    if (isAbsentRead(probe, err)) return sendNotWrittenYet();
+    sendJson(ws, probe.failure ? readFailedMessage(probe.failure) : FORBIDDEN_PATH);
+    return undefined;
   }
+  return joinFileWatch(ws, jsonlPath, sessionId, sessionName, provider, pin);
+};
 
+/**
+ * The client joins the transcript's watch, or creates it. A watch whose first read fails is removed (later_timeline_
+ * empty_on_error), so a client joins only after the first client's first read settled (#179 r1 (1)). A client whose
+ * watch is gone, after that wait or after its own read (every client left), joins again: it creates the watch or joins
+ * one created since. Each pass that joins again follows the removal of the watch it joined, so the passes end.
+ */
+const joinFileWatch = async (
+  ws: WebSocket,
+  jsonlPath: string,
+  sessionId: string | undefined,
+  sessionName: string,
+  provider: IAgentProvider,
+  pin: IAgentFilePin | undefined,
+): Promise<string | undefined> => {
+  const joinAgain = () => joinFileWatch(ws, jsonlPath, sessionId, sessionName, provider, pin);
   let fw = fileWatchers.get(jsonlPath);
   const isNewWatcher = !fw;
 
-  if (!fw) {
+  if (fw) {
+    await fw.firstRead;
+    // A socket that closed while it waited joins nothing and reads nothing.
+    if (ws.readyState !== WebSocket.OPEN) return undefined;
+    if (fileWatchers.get(jsonlPath) !== fw) return joinAgain();
+  } else {
     if (fileWatchers.size >= MAX_WATCHERS) {
       sendJson(ws, { type: 'timeline:error', code: 'max-watchers', message: 'Too many active watchers' });
       return;
@@ -614,6 +653,8 @@ const subscribeToFile = async (
     const isCodex = provider.id === CODEX_PROVIDER_ID || isCodexJsonlPath(jsonlPath);
     const isGrok = provider.id === GROK_PROVIDER_ID || isGrokJsonlPath(jsonlPath);
     const source = transcriptSource(jsonlPath, pin ?? null);
+    let settleFirstRead: () => void = () => {};
+    const firstRead = new Promise<void>((resolve) => { settleFirstRead = resolve; });
     fw = {
       watcher: null,
       jsonlPath,
@@ -634,12 +675,34 @@ const subscribeToFile = async (
       source,
       clientPinned: Boolean(pin),
       reinitPending: false,
+      firstRead,
+      settleFirstRead,
     };
     fileWatchers.set(jsonlPath, fw);
   }
 
+  try {
+    return await readAndJoin(ws, fw, isNewWatcher, joinAgain, sessionId, sessionName, pin);
+  } finally {
+    // The clients that wait to join go on: the watch now holds this client, or is gone.
+    if (isNewWatcher) fw.settleFirstRead();
+  }
+};
+
+/** The client's first read of the watch [fw], then its init; a failed read, a refusal or a closed socket joins nothing. */
+const readAndJoin = async (
+  ws: WebSocket,
+  fw: IFileWatcher,
+  isNewWatcher: boolean,
+  joinAgain: () => Promise<string | undefined>,
+  sessionId: string | undefined,
+  sessionName: string,
+  pin: IAgentFilePin | undefined,
+): Promise<string | undefined> => {
+  const { jsonlPath } = fw;
   const refuse = (message: TTimelineServerMessage = FORBIDDEN_PATH) => {
-    if (isNewWatcher) removeFileWatcher(jsonlPath);
+    // A new watch that this client could not read is removed: only this watch, never one registered since.
+    if (isNewWatcher && fileWatchers.get(jsonlPath) === fw) removeFileWatcher(jsonlPath);
     sendJson(ws, message);
     return undefined;
   };
@@ -663,6 +726,10 @@ const subscribeToFile = async (
   if (reader.refused) return refuse();
   // An unknown read (later_timeline_empty_on_error): read-failed, never an empty init; the client is not added.
   if (reader.failure) return refuse(readFailedMessage(reader.failure));
+  // The socket closed while it read: it joins nothing, and a new watch with no client is removed.
+  if (ws.readyState !== WebSocket.OPEN) return refuse();
+  // The watch is gone (every client left while this one read): join again.
+  if (fileWatchers.get(jsonlPath) !== fw) return joinAgain();
   fw.connections.add(ws);
 
   if (result.errorCount > 0) {
@@ -698,7 +765,8 @@ const subscribeToFile = async (
 const unsubscribeFromFile = (ws: WebSocket, jsonlPath: string) => {
   const fw = fileWatchers.get(jsonlPath);
   if (!fw) return;
-  fw.connections.delete(ws);
+  // A socket the watch does not hold (its subscribe failed, or it still waits to join) removes nothing (#179 r1 (1)).
+  if (!fw.connections.delete(ws)) return;
   fw.initOffsets.delete(ws);
   if (fw.connections.size === 0) {
     removeFileWatcher(jsonlPath);
