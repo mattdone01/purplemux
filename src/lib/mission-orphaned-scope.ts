@@ -14,9 +14,12 @@ export interface IOrphanedScopeDeps {
   fleetTotals: () => Promise<TOrphanedTotals>;
 }
 
-/** True when the caller is the tab that holds owner-chat now: a tab token of that tab in that workspace. */
+/**
+ * True when the caller is the tab that holds owner-chat now: the launch-bound tab token of that tab in that workspace.
+ * A hook-taken token is the caller's word, not proof, as for the other fleet-wide reads (cli-utils.ts, tabs/index.ts).
+ */
 export const holdsOwnerChat = (scope: TCliScope, holder: TRoleResolution): boolean =>
-  scope.type === 'workspace' && holder.status === 'held'
+  scope.type === 'workspace' && scope.tabVerified === true && holder.status === 'held'
   && holder.holder.tabId === scope.tabId && holder.holder.workspaceId === scope.workspaceId;
 
 /**
@@ -42,5 +45,10 @@ export const servedOrphanedTotals = async (
     return workspace;
   }
   if (!holdsOwnerChat(scope, holder)) return workspace;
-  return { ...(await deps.fleetTotals()), orphanedScope: 'fleet' };
+  // A fleet read that fails serves the workspace's totals, as a role read that fails does, never a 500 (R8c r1 N2).
+  try {
+    return { ...(await deps.fleetTotals()), orphanedScope: 'fleet' };
+  } catch {
+    return workspace;
+  }
 };

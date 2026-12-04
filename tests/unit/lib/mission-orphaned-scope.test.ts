@@ -29,6 +29,7 @@ describe('the orphaned totals of the CLI snapshot (R8c)', () => {
   it.each<[string, TCliScope]>([
     ['another tab in the holder\'s workspace', { type: 'workspace', workspaceId: 'ws-owner', tabId: 'tab-other', tabVerified: true }],
     ['the same tab id in another workspace', { type: 'workspace', workspaceId: 'ws-elsewhere', tabId: 'tab-chat', tabVerified: true }],
+    ['the holder\'s tab with a hook-taken token (not launch-bound)', { type: 'workspace', workspaceId: 'ws-owner', tabId: 'tab-chat', tabIdentity: 'hook' }],
     ['the holder\'s workspace token (no tab)', { type: 'workspace', workspaceId: 'ws-owner' }],
     ['the admin token', { type: 'admin' }],
     ['a service token', { type: 'service', name: 'owner-page', workspaces: [] } as TCliScope],
@@ -48,6 +49,12 @@ describe('the orphaned totals of the CLI snapshot (R8c)', () => {
     }
   });
 
+  it('a fleet read that fails serves the workspace\'s totals, never an error (r1 N2)', async () => {
+    const d = { ownerChat: vi.fn(async () => held('ws-owner', 'tab-chat')), fleetTotals: vi.fn(async () => { throw new Error('database is locked'); }) };
+    expect(await servedOrphanedTotals(holderTab, OWN, d)).toEqual({ ...OWN, orphanedScope: 'workspace' });
+    expect(d.fleetTotals).toHaveBeenCalledTimes(1);
+  });
+
   it('a snapshot with no totals (an older store) serves zeros, never undefined', async () => {
     expect(await servedOrphanedTotals({ type: 'admin' }, {}, deps(unheld))).toEqual({ orphanedTotal: 0, orphanedByWorkspace: [], orphanedScope: 'workspace' });
   });
@@ -57,5 +64,6 @@ describe('the orphaned totals of the CLI snapshot (R8c)', () => {
     expect(holdsOwnerChat(holderTab, held('ws-owner', 'tab-x'))).toBe(false);
     expect(holdsOwnerChat(holderTab, held('ws-x', 'tab-chat'))).toBe(false);
     expect(holdsOwnerChat(holderTab, unheld)).toBe(false);
+    expect(holdsOwnerChat({ type: 'workspace', workspaceId: 'ws-owner', tabId: 'tab-chat', tabIdentity: 'hook' }, held('ws-owner', 'tab-chat'))).toBe(false);
   });
 });
