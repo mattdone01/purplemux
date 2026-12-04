@@ -24,13 +24,15 @@ import {
   receiptNextTurnAt,
   receiptPinLine,
   receiptStampRows,
+  isRuleAnswer,
   receiptTextLines,
   yourAnswers,
   yourAnswersSections,
 } from '@/components/features/mission-control/receipt-faces-model';
 import { RecentSection } from '@/components/features/mission-control/mission-control-needs-you';
 import { MissionItemView } from '@/components/features/mission-control/mission-thread';
-import { receiptLabel } from '@/lib/mission-receipts';
+import { MISSION_AUTO_ANSWER_ACTOR } from '@/lib/attention-class';
+import { receiptLabel, tabText } from '@/lib/mission-receipts';
 import type { IReceiptLabelContext, TReceiptTone } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
 import type {
@@ -270,6 +272,49 @@ describe('"Your answers" (design §5, web)', () => {
     expect(render(<YourAnswersSection snapshot={snapshotOf([])} />)).toBe('');
     expect(render(<YourAnswersSection snapshot={{ ...snapshotOf(rows), items: snapshotOf(rows).items.map((entry) => ({ ...entry, state: 'resolved' as const })) }} />)).toBe('');
   });
+});
+
+// R3 review r1, B1 (as R4 r1 finding 1): a rule's answer keeps its marker beside the receipt, so a late rule answer
+// never reads as the owner's own answer stuck.
+describe('a rule answer keeps "Answered by rule" beside its receipt', () => {
+  const autoAnswer = { rule: 'attention.auto-answer.bookkeeping-minutes', ruleVersion: 2, appliedOptionId: 'yes', at: NOW - 10 * MIN, note: 'n' };
+  const late = receipt({ state: 'late', answeredAt: NOW - 10 * MIN });
+  const ruleRow = (html: string, id: string, attribute: string): string =>
+    html.match(new RegExp(`<li[^>]*${attribute}="${id}"[\\s\\S]*?</li>`))?.[0] ?? '';
+
+  it('the rule is the item\'s autoAnswer, or the answer\'s actor', () => {
+    expect(isRuleAnswer({ autoAnswer }, null)).toBe(true);
+    expect(isRuleAnswer({ autoAnswer: null }, { actor: MISSION_AUTO_ANSWER_ACTOR })).toBe(true);
+    expect(isRuleAnswer({ autoAnswer: null }, { actor: 'owner' })).toBe(false);
+    expect(isRuleAnswer({ autoAnswer: null }, null)).toBe(false);
+  });
+
+  it('on the Your-answers row: the late chip and the marker; the owner\'s own row has no marker', () => {
+    const snapshot = snapshotOf([['rule', late], ['mine', late]]);
+    snapshot.items = snapshot.items.map((entry) => (entry.id === 'rule' ? { ...entry, autoAnswer } : entry));
+    const html = render(<YourAnswersSection snapshot={snapshot} />);
+    const rule = text(ruleRow(html, 'rule', 'data-your-answer'));
+    expect(rule).toContain('Not received after 10 min');
+    expect(rule).toContain('Answered by rule');
+    expect(text(ruleRow(html, 'mine', 'data-your-answer'))).not.toContain('Answered by rule');
+  });
+
+  it('on the Recent row: an answer whose actor is the rule carries the marker beside its chip', () => {
+    const snapshot = snapshotOf([['rule', late], ['mine', late]]);
+    snapshot.answers = snapshot.answers.map((entry) => (entry.itemId === 'rule' ? { ...entry, actor: MISSION_AUTO_ANSWER_ACTOR } : entry));
+    const html = render(<RecentSection snapshot={snapshot} />);
+    const rule = text(ruleRow(html, 'rule', 'data-recent-item'));
+    expect(rule).toContain('Not received after 10 min');
+    expect(rule).toContain('Answered by rule');
+    expect(text(ruleRow(html, 'mine', 'data-recent-item'))).not.toContain('Answered by rule');
+  });
+});
+
+// R3 review r1, B3: the stamp rows name a tab with the shared module's words, never a copy.
+it('the stamp rows name the tab with the shared tabText', () => {
+  const served = receipt({ state: 'received', receivedAt: NOW - MIN, receivedVia: 'read', receivedBy: orch });
+  expect(receiptStampRows(served).received.endsWith(`read by ${tabText(orch)}`)).toBe(true);
+  expect(tabText(null)).toBe('a tab not recorded');
 });
 
 describe('Recent rows carry the state chip', () => {

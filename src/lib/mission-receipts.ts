@@ -109,7 +109,7 @@ export const receiptTime = (at: number, now: number): string =>
   (AEDT_DAY.format(at) === AEDT_DAY.format(now) ? aedtClock(at) : aedtTime(at));
 
 /** Who read or acknowledged: a tab, the admin token, or (an ack before this epic) a tab not recorded. */
-const tabText = (tab: IMissionReceiptTab | null): string => {
+export const tabText = (tab: IMissionReceiptTab | null): string => {
   if (tab === null) return 'a tab not recorded';
   if (tab.tabId === null) return tab.identity === 'admin' ? 'the admin token' : 'a tab not recorded';
   return tab.tabName ? `${tab.tabName} (${tab.tabId})` : tab.tabId;

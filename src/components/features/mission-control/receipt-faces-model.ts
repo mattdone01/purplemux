@@ -1,4 +1,5 @@
 import { aedtTime } from '@/components/features/mission-control/board-model';
+import { MISSION_AUTO_ANSWER_ACTOR } from '@/lib/attention-class';
 import {
   RECEIPT_LATE_MS,
   RECEIPT_OVERDUE_MS,
@@ -7,6 +8,7 @@ import {
   pinEndedAt,
   receiptLabel,
   receiptStateAt,
+  tabText,
 } from '@/lib/mission-receipts';
 import type { IReceiptLabel, IReceiptLabelContext } from '@/lib/mission-receipts';
 import type { IBoardReceipts } from '@/types/constraint';
@@ -38,12 +40,6 @@ const CLOSED_AS: Readonly<Record<string, string>> = {
   'workspace-deleted': 'closed: workspace deleted',
 };
 
-const tabWords = (tab: IMissionAnswerReceipt['receivedBy']): string => {
-  if (tab === null) return 'a tab not recorded';
-  if (tab.tabId === null) return tab.identity === 'admin' ? 'the admin token' : 'a tab not recorded';
-  return tab.tabName ? `${tab.tabName} (${tab.tabId})` : tab.tabId;
-};
-
 export interface IReceiptStampRows {
   answered: string;
   received: string;
@@ -56,7 +52,7 @@ export const receiptStampRows = (receipt: IMissionAnswerReceipt): IReceiptStampR
   const closed = receipt.closedAs === null ? 'closed' : own(CLOSED_AS, receipt.closedAs) ?? 'closed, how not in the label map';
   return {
     answered: aedtTime(receipt.answeredAt),
-    received: receipt.receivedAt === null ? STAMP_ABSENT : `${aedtTime(receipt.receivedAt)} · ${how} by ${tabWords(receipt.receivedBy)}`,
+    received: receipt.receivedAt === null ? STAMP_ABSENT : `${aedtTime(receipt.receivedAt)} · ${how} by ${tabText(receipt.receivedBy)}`,
     done: receipt.resolvedAt === null ? STAMP_ABSENT : `${aedtTime(receipt.resolvedAt)} · ${closed}`,
   };
 };
@@ -131,6 +127,13 @@ export interface IYourAnswersSections {
   /** A live pin: the pin that ends first leads. */
   pinned: IYourAnswer[];
 }
+
+/**
+ * A rule answered the item, not the owner: the item carries its rule's answer, or the answer's actor is the rule. The
+ * marker stays beside the receipt, as on the answer card (R3 review r1, B1).
+ */
+export const isRuleAnswer = (item: Pick<IMissionAttentionItem, 'autoAnswer'>, answer: Pick<IMissionAnswer, 'actor'> | null): boolean =>
+  item.autoAnswer !== null || answer?.actor === MISSION_AUTO_ANSWER_ACTOR;
 
 const answeredAtOf = (entry: IYourAnswer): number => entry.receipt?.answeredAt ?? entry.answer?.createdAt ?? entry.item.updatedAt;
 

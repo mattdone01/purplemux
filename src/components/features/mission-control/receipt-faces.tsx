@@ -7,10 +7,12 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { answerCardUrl } from '@/components/features/mission-control/board-model';
 import { cutCountText, historyPageUrl, itemPageUrl } from '@/components/features/mission-control/answers-model';
+import { AnsweredByRuleBadge } from '@/components/features/mission-control/mission-control-answer-card';
 import {
   STAMP_ABSENT,
   boardAnswersLine,
   deleteClosesText,
+  isRuleAnswer,
   nextReceiptTurnAt,
   receiptPinLine,
   receiptStampRows,
@@ -133,7 +135,10 @@ const YourAnswerRow = ({ entry, workspaceName, now }: { entry: IYourAnswer; work
           <span>{workspaceName}</span>
         </div>
         <p className="mt-1 break-words text-sm font-medium">{entry.item.title}</p>
-        <ReceiptChip label={label} className="mt-1.5" />
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          <ReceiptChip label={label} />
+          {isRuleAnswer(entry.item, entry.answer) && <AnsweredByRuleBadge />}
+        </div>
       </Link>
     </li>
   );

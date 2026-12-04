@@ -12,10 +12,14 @@ import {
 } from '@/components/features/mission-control/answers-model';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import MissionControlAnswerCard, { FollowedByNote, MissionControlAutoAnswerCard } from '@/components/features/mission-control/mission-control-answer-card';
+import MissionControlAnswerCard, {
+  AnsweredByRuleBadge,
+  FollowedByNote,
+  MissionControlAutoAnswerCard,
+} from '@/components/features/mission-control/mission-control-answer-card';
 import { AnswersByClassStrip } from '@/components/features/mission-control/attention-class-view';
 import { ReceiptChip, YourAnswersSection, useReceiptNow } from '@/components/features/mission-control/receipt-faces';
-import { yourAnswerLabel } from '@/components/features/mission-control/receipt-faces-model';
+import { isRuleAnswer, yourAnswerLabel } from '@/components/features/mission-control/receipt-faces-model';
 import { ATTENTION_CLASS_KEYS, ATTENTION_CLASS_LABELS, attentionClassKey } from '@/lib/attention-class';
 import type { TAttentionClassKey } from '@/lib/attention-class';
 import { createMissionDraft, isMissionHumanInboxItem } from '@/components/features/mission-control/mission-control-utils';
@@ -175,6 +179,7 @@ export const RecentSection = ({ snapshot }: { snapshot: IMissionSnapshot }) => {
                       now,
                     )} />
                   )}
+                  {isRuleAnswer(item, answerOf(item)) && <AnsweredByRuleBadge />}
                   <span>{name(item.workspaceId)}</span>
                   <span>{aedtTime(item.updatedAt)}</span>
                   {(item.thread?.comments ?? 0) > 0 && <span className="inline-flex items-center gap-1"><MessageSquare className="h-3 w-3" />{item.thread?.comments}</span>}
