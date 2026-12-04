@@ -7,7 +7,7 @@ import {
   openBackgroundTasks,
   readBackgroundLedger,
 } from '@/lib/providers/claude/background-ledger';
-import type { ITranscriptSource } from '@/lib/transcript-source';
+import { failureCode, type ITranscriptSource } from '@/lib/transcript-source';
 import type { ICurrentAction } from '@/types/status';
 import type { TToolName } from '@/types/timeline';
 
@@ -222,8 +222,9 @@ const withBackgroundWork = async (
       ? await latestBackgroundActivityAt(jsonlPath, ledger, now, options.tasksSince)
       : null;
     return { ...snapshot, openBackgroundTasks: open.length, openBackgroundTaskKinds, backgroundActivityAt };
-  } catch {
-    return snapshot;
+  } catch (err) {
+    // The count is unknown: never "nothing open". The reason goes with it, so the caller can log it once.
+    return { ...snapshot, openBackgroundTasks: null, backgroundUnreadReason: failureCode(err) };
   }
 };
 

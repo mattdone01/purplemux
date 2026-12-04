@@ -60,7 +60,7 @@ export const reportOnAdmits = (reportOn: readonly TTurnMarkerName[] | null | und
 
 export type TTurnEnd =
   | { kind: 'turn-marker'; lines: string[] }
-  | { kind: 'waiting'; openBackgroundTasks: number; liveRegisteredJobs: number; armedWatches: number }
+  | { kind: 'waiting'; openBackgroundTasks: number | null; liveRegisteredJobs: number; armedWatches: number }
   | { kind: 'ready-for-review'; transcript: boolean };
 
 export interface ITurnEndInput {
@@ -68,7 +68,8 @@ export interface ITurnEndInput {
   tail: string | null | undefined;
   /** False when no transcript could be read at all (no parser, no path, read error). */
   transcript: boolean;
-  openBackgroundTasks: number;
+  /** The provider's own open tasks; null when it counts them and could not read them now. */
+  openBackgroundTasks: number | null;
   liveRegisteredJobs: number;
   /** `purplemux watch` records the tab owns: each one wakes it through the inbox (ADR-0015). */
   armedWatches: number;
@@ -182,13 +183,15 @@ export const lastTurnLine = (tail: string | null | undefined): { line: string; c
  * A marker wins: the worker said what it is. Without one, open background work
  * (the provider's own tasks, a registered `tab bg` job, or an armed `purplemux
  * watch`) means the harness wakes the worker later, so the stop is WAITING.
+ * A count that could not be read is WAITING too: the stop is never done on an
+ * unknown count, and the stall rules still read a WAITING tab that goes quiet.
  * Otherwise the stop is `ready-for-review` with no end line: the watchdog sends
  * no immediate nudge for it, only the delayed idle nudge (L49).
  */
 export const classifyTurnEnd = (input: ITurnEndInput): TTurnEnd => {
   const lines = extractTurnMarker(input.tail);
   if (lines) return { kind: 'turn-marker', lines };
-  if (input.openBackgroundTasks > 0 || input.liveRegisteredJobs > 0 || input.armedWatches > 0) {
+  if (input.openBackgroundTasks === null || input.openBackgroundTasks > 0 || input.liveRegisteredJobs > 0 || input.armedWatches > 0) {
     return {
       kind: 'waiting',
       openBackgroundTasks: input.openBackgroundTasks,

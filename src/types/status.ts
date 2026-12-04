@@ -124,8 +124,15 @@ export interface ITurnEndRecord {
   seq?: number;
   /** The marker line(s) of a `turn-marker` stop. */
   marker?: string[];
-  /** null on a `ready-for-review` stop whose background ledger could not be read. */
+  /**
+   * The provider's open background tasks at the stop. null when the count is unknown: a `waiting` stop whose ledger could
+   * not be read (re-read on the poll), a `ready-for-review` stop with no read, or a provider that counts none.
+   */
   openBackgroundTasks?: number | null;
+  /**
+   * A `ready-for-review` stop that was `waiting` on a count that stayed unknown for 15 min: its idle nudge says so.
+   */
+  backgroundUnread?: boolean;
   liveRegisteredJobs?: number;
   /** `purplemux watch` records the tab owned at the stop (a `waiting` or `ready-for-review` stop). */
   armedWatches?: number;
