@@ -1,5 +1,5 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { createLogger } from '@/lib/logger';
 import { listGrokHomes } from '@/lib/grok-home';
 import { grokHooksDir } from '@/lib/providers/grok/paths';
@@ -83,18 +83,12 @@ export const writeGrokHookFile = async (home: string, scriptPath: string): Promi
   const target = path.join(dir, GROK_HOOK_FILE_NAME);
   const content = `${JSON.stringify(buildGrokHookConfig(scriptPath), null, 2)}\n`;
 
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const existing = await fs.readFile(target, 'utf-8').catch(() => null);
+  const files = agentSide().files;
+  await files.mkdir(dir, { recursive: true, mode: 0o700 });
+  const existing = await files.read(target).catch(() => null);
   if (existing === content) return false;
 
-  const tmp = path.join(dir, `.${GROK_HOOK_FILE_NAME}.${process.pid}.tmp`);
-  try {
-    await fs.writeFile(tmp, content, { mode: 0o600 });
-    await fs.rename(tmp, target);
-  } catch (err) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
+  await files.write(target, content, { mode: 0o600, atomic: true });
   return true;
 };
 

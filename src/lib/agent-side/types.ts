@@ -91,9 +91,56 @@ export interface IAgentPty {
   destroy(): void;
 }
 
+export type TAgentFileKind = 'file' | 'dir' | 'symlink' | 'other';
+
+export interface IAgentStat {
+  kind: TAgentFileKind;
+  size: number;
+  /** The permission bits (`mode & 0o7777`). */
+  mode: number;
+  mtimeMs: number;
+}
+
+export interface IAgentDirEntry {
+  name: string;
+  kind: TAgentFileKind;
+}
+
+export interface IAgentWriteOptions {
+  /** The mode of a new file. An atomic write sets it on the file it puts in place. */
+  mode?: number;
+  /** Write a temporary beside the file, then rename it over: a reader sees the old file or the new one, never a part. */
+  atomic?: boolean;
+  /** Create only: refuse (EEXIST) a file that exists. Not with `atomic`. */
+  exclusive?: boolean;
+}
+
+/**
+ * The files in the agents' home (design §2.3). Every path is absolute; a call rejects with the errno error fs gives
+ * (`code` ENOENT, EEXIST, ...), so a caller's checks of `code` keep their meaning on both sides. The caller keeps its own
+ * path checks (S10's `segment` and `confine`); the side adds only the absolute-path rule.
+ */
+export interface IAgentFiles {
+  /** A text file's content (UTF-8). */
+  read(file: string): Promise<string>;
+  write(file: string, data: string | Buffer, options?: IAgentWriteOptions): Promise<void>;
+  /** Follows a link unless `follow` is false (lstat). */
+  stat(file: string, options?: { follow?: boolean }): Promise<IAgentStat>;
+  /** The names in a directory, each with its own kind (a link is a link). */
+  list(dir: string): Promise<IAgentDirEntry[]>;
+  /** `dir`: remove an empty directory only (rmdir). `force`: a missing path is not an error. */
+  rm(target: string, options?: { recursive?: boolean; force?: boolean; dir?: boolean }): Promise<void>;
+  mkdir(dir: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
+  /** Makes `link` point at `target`; the target is stored as given. */
+  symlink(target: string, link: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  chmod(target: string, mode: number): Promise<void>;
+}
+
 export interface IAgentSide {
   readonly kind: 'local' | 'runner';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
+  readonly files: IAgentFiles;
 }

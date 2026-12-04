@@ -1,3 +1,4 @@
+import { agentSide } from '@/lib/agent-side';
 import { execFile } from '@/lib/child-process';
 import fs from 'fs/promises';
 import os from 'os';
@@ -163,7 +164,7 @@ const serverPathPrefix = async (): Promise<string | null> => {
 };
 
 export const ensureEvaluatorTools = async (): Promise<void> => {
-  await fs.mkdir(binDir(), { recursive: true });
+  await agentSide().files.mkdir(binDir(), { recursive: true });
   await writeScriptAtomic(evaluatorSqlPath(), EVALUATOR_SQL_SCRIPT, 0o755);
   await writeScriptAtomic(evaluatorMcpFilterPath(), EVALUATOR_MCP_FILTER_SCRIPT, 0o644);
   const launcher = evaluatorChromeMcpScript({ node: process.execPath, pathPrefix: await serverPathPrefix() });

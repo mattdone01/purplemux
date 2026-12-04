@@ -1,5 +1,5 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { HOOK_SCRIPT_FILES, writeScriptAtomic } from '@/lib/hook-scripts';
 
 /**
@@ -18,7 +18,7 @@ export interface IInstalledHookScript {
 
 /** Write every hook script into `dir` (`~/.purplemux` on a live install). */
 export const installHookScripts = async (dir: string): Promise<IInstalledHookScript[]> => {
-  await fs.mkdir(dir, { recursive: true });
+  await agentSide().files.mkdir(dir, { recursive: true });
   const installed: IInstalledHookScript[] = [];
   for (const file of HOOK_SCRIPT_FILES) {
     const target = path.join(dir, file.name);

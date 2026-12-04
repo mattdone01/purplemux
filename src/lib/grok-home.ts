@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
 import path from 'path';
 import os from 'os';
 import { createLogger } from '@/lib/logger';
@@ -57,8 +57,7 @@ const SHARED_ENTRIES = [
 export const grokSharedEntries = (): readonly string[] => SHARED_ENTRIES;
 export const grokPrivateDirs = (): readonly string[] => PRIVATE_DIRS;
 
-const exists = async (target: string): Promise<boolean> =>
-  fs.access(target).then(() => true).catch(() => false);
+const exists = (target: string): Promise<boolean> => agentSide().files.stat(target).then(() => true, () => false);
 
 /**
  * Points one shared entry at its counterpart in the real `~/.grok`.
@@ -74,18 +73,19 @@ const linkSharedEntry = async (home: string, wsId: string, entry: string): Promi
   if (!(await exists(source))) return;
 
   const link = path.join(home, entry);
-  const current = await fs.lstat(link).catch(() => null);
-  if (current && !current.isSymbolicLink()) {
+  const files = agentSide().files;
+  const current = await files.stat(link, { follow: false }).catch(() => null);
+  if (current && current.kind !== 'symlink') {
     log.warn(
-      `${entry} in ${wsId}'s grok home is a real ${current.isDirectory() ? 'directory' : 'file'}; `
+      `${entry} in ${wsId}'s grok home is a real ${current.kind === 'dir' ? 'directory' : 'file'}; `
       + `leaving it in place instead of linking it to ${source}`,
     );
     return;
   }
 
   try {
-    if (current) await fs.rm(link, { force: true });
-    await fs.symlink(source, link);
+    if (current) await files.rm(link, { force: true });
+    await files.symlink(source, link);
   } catch (err) {
     log.warn(`could not link ${entry} into ${wsId}'s grok home: ${err instanceof Error ? err.message : err}`);
   }
@@ -98,8 +98,9 @@ const linkSharedEntry = async (home: string, wsId: string, entry: string): Promi
  */
 export const ensureWorkspaceGrokHome = async (wsId: string): Promise<string> => {
   const home = workspaceGrokHomeDir(wsId);
-  await fs.mkdir(home, { recursive: true, mode: 0o700 });
-  await Promise.all(PRIVATE_DIRS.map((dir) => fs.mkdir(path.join(home, dir), { recursive: true, mode: 0o700 })));
+  const files = agentSide().files;
+  await files.mkdir(home, { recursive: true, mode: 0o700 });
+  await Promise.all(PRIVATE_DIRS.map((dir) => files.mkdir(path.join(home, dir), { recursive: true, mode: 0o700 })));
   await Promise.all(SHARED_ENTRIES.map((entry) => linkSharedEntry(home, wsId, entry)));
 
   return home;
@@ -109,13 +110,13 @@ export const ensureWorkspaceGrokHome = async (wsId: string): Promise<string> => 
 export const listWorkspaceGrokHomes = async (): Promise<string[]> => {
   let entries;
   try {
-    entries = await fs.readdir(WORKSPACES_DIR, { withFileTypes: true });
+    entries = await agentSide().files.list(WORKSPACES_DIR);
   } catch {
     return [];
   }
   const homes = await Promise.all(
     entries
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.kind === 'dir')
       .map(async (entry) => {
         const home = path.join(WORKSPACES_DIR, entry.name, 'grok-home');
         return (await exists(home)) ? home : null;
@@ -142,5 +143,5 @@ export const workspaceIdForGrokHome = (home: string): string | null => {
 };
 
 export const removeWorkspaceGrokHome = async (wsId: string): Promise<void> => {
-  await fs.rm(workspaceGrokHomeDir(wsId), { recursive: true, force: true });
+  await agentSide().files.rm(workspaceGrokHomeDir(wsId), { recursive: true, force: true });
 };

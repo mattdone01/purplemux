@@ -1,4 +1,5 @@
-import fs from 'fs/promises';
+import { agentSide } from '@/lib/agent-side';
+import type { IAgentDirEntry } from '@/lib/agent-side/types';
 import os from 'os';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
@@ -157,16 +158,16 @@ interface ISpoolListing {
 const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException)?.code === 'ENOENT';
 
 const listSpool = async (dir: string): Promise<ISpoolListing> => {
-  let dirents: import('fs').Dirent[];
+  let dirents: IAgentDirEntry[];
   try {
-    dirents = await fs.readdir(dir, { withFileTypes: true });
+    dirents = await agentSide().files.list(dir);
   } catch (err) {
     if (isMissing(err)) return { entries: [], unnamed: [], temporaries: [] };
     throw err;
   }
   const listing: ISpoolListing = { entries: [], unnamed: [], temporaries: [] };
   for (const dirent of dirents) {
-    if (!dirent.isFile()) continue;
+    if (dirent.kind !== 'file') continue;
     // The server's own floors file (ADR-0020) is neither an event nor a temporary.
     if (dirent.name === HOOK_FLOORS_FILENAME) continue;
     // Other dot files are temporaries, still being written or orphaned.
@@ -184,8 +185,8 @@ const listSpool = async (dir: string): Promise<ISpoolListing> => {
 
 const quarantine = async (dir: string, name: string, reason: string): Promise<void> => {
   const badDir = path.join(dir, HOOK_SPOOL_BAD_DIRNAME);
-  await fs.mkdir(badDir, { recursive: true, mode: 0o700 });
-  await fs.rename(path.join(dir, name), path.join(badDir, name));
+  await agentSide().files.mkdir(badDir, { recursive: true, mode: 0o700 });
+  await agentSide().files.rename(path.join(dir, name), path.join(badDir, name));
   log.warn({ file: name, reason }, `spooled hook event moved to ${HOOK_SPOOL_BAD_DIRNAME}/: ${reason}`);
 };
 
@@ -195,9 +196,9 @@ const pruneOlderThan = async (dir: string, names: string[], now: number, maxAgeM
   for (const name of names) {
     const target = path.join(dir, name);
     try {
-      const stat = await fs.lstat(target);
+      const stat = await agentSide().files.stat(target, { follow: false });
       if (now - stat.mtimeMs <= maxAgeMs) continue;
-      await fs.rm(target, { recursive: true, force: true });
+      await agentSide().files.rm(target, { recursive: true, force: true });
       pruned += 1;
     } catch (err) {
       if (!isMissing(err)) throw err;
@@ -210,7 +211,7 @@ const pruneBad = async (dir: string, now: number): Promise<number> => {
   const badDir = path.join(dir, HOOK_SPOOL_BAD_DIRNAME);
   let names: string[];
   try {
-    names = await fs.readdir(badDir);
+    names = (await agentSide().files.list(badDir)).map((entry) => entry.name);
   } catch (err) {
     if (isMissing(err)) return 0;
     throw err;
@@ -250,7 +251,7 @@ const replayBounded = async (run: () => Promise<unknown>, timeoutMs: number, fil
       const afterMs = Date.now() - startedAt;
       // The move to bad/ ends first, so the removal never races it.
       await quarantined.catch(() => {});
-      const removed = await fs.rm(badPath).then(() => true, () => false);
+      const removed = await agentSide().files.rm(badPath).then(() => true, () => false);
       log.warn({ file, afterMs, removedFromBad: removed }, `abandoned replay of ${file} applied at +${afterMs} ms; ${removed ? `its file is removed from ${HOOK_SPOOL_BAD_DIRNAME}/` : `its file was not in ${HOOK_SPOOL_BAD_DIRNAME}/`}`);
     }, (err: unknown) => {
       const afterMs = Date.now() - startedAt;
@@ -321,7 +322,7 @@ export const drainHookSpool = async (
   const keptNames = new Set(kept.map((entry) => entry.name));
   const dropped = entries.filter((entry) => !keptNames.has(entry.name));
   if (dropped.length > 0) {
-    for (const entry of dropped) await fs.rm(path.join(dir, entry.name), { force: true });
+    for (const entry of dropped) await agentSide().files.rm(path.join(dir, entry.name), { force: true });
     result.dropped = dropped.length;
     log.warn(
       { dropped: dropped.length, expired: entries.length - fresh.length, oldestAt: dropped[0].at, maxFiles, maxAgeMs },
@@ -337,7 +338,7 @@ export const drainHookSpool = async (
     const file = path.join(dir, entry.name);
     let text: string;
     try {
-      text = await fs.readFile(file, 'utf-8');
+      text = await agentSide().files.read(file);
     } catch (err) {
       // Another drain (a second process on the same home) took it first.
       if (isMissing(err)) continue;
@@ -350,19 +351,19 @@ export const drainHookSpool = async (
       continue;
     }
     if (entry.remote && now - (spooled.pulledAt ?? spooled.at) > maxAgeMs) {
-      await fs.rm(file, { force: true });
+      await agentSide().files.rm(file, { force: true });
       result.dropped += 1;
       log.warn({ file: entry.name, at: spooled.at, pulledAt: spooled.pulledAt, maxAgeMs }, 'hook spool: dropped a remote event pulled longer ago than the replay window, unreplayed');
       continue;
     }
     if (spooled.why !== null && REFUSED_ON_AUTH.test(spooled.why)) {
-      await fs.rm(file, { force: true });
+      await agentSide().files.rm(file, { force: true });
       result.refused += 1;
       refusedSessions.add(spooled.session);
       continue;
     }
     if (spooled.bodyDropped) {
-      await fs.rm(file, { force: true });
+      await agentSide().files.rm(file, { force: true });
       result.metadataOnly += 1;
       droppedBodyLength += spooled.bodyLength ?? 0;
       continue;
@@ -407,7 +408,7 @@ export const drainHookSpool = async (
       deferredSessions.add(spooled.session);
       continue;
     }
-    await fs.rm(file, { force: true });
+    await agentSide().files.rm(file, { force: true });
     result.applied += 1;
   }
   if (result.refused > 0) {

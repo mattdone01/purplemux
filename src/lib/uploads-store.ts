@@ -1,7 +1,7 @@
-import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { randomBytes } from 'crypto';
+import { agentSide } from '@/lib/agent-side';
 import { confine, isSafeSegment, openConfined } from '@/lib/confine';
 
 const BASE_DIR = path.join(os.homedir(), '.purplemux');
@@ -106,11 +106,11 @@ const saveImage = async ({ data, mime, originalName, wsId, tabId }: ISaveImageOp
   }
 
   const dir = path.join(UPLOADS_DIR, sanitizeId(wsId), sanitizeId(tabId));
-  await fs.mkdir(dir, { recursive: true });
+  await agentSide().files.mkdir(dir, { recursive: true });
 
   const filename = buildFilename(originalName, mime);
   const fullPath = path.join(dir, filename);
-  await fs.writeFile(fullPath, data, { mode: 0o600 });
+  await agentSide().files.write(fullPath, data, { mode: 0o600 });
 
   return { path: fullPath, filename };
 };
@@ -132,11 +132,11 @@ const saveFile = async ({ data, originalName, wsId, tabId }: ISaveFileOptions): 
   }
 
   const dir = path.join(UPLOADS_DIR, sanitizeId(wsId), sanitizeId(tabId));
-  await fs.mkdir(dir, { recursive: true });
+  await agentSide().files.mkdir(dir, { recursive: true });
 
   const filename = buildGenericFilename(originalName);
   const fullPath = path.join(dir, filename);
-  await fs.writeFile(fullPath, data, { mode: 0o600 });
+  await agentSide().files.write(fullPath, data, { mode: 0o600 });
 
   return { path: fullPath, filename };
 };
@@ -148,8 +148,8 @@ interface ICleanupResult {
 
 const removeFileSafe = async (filePath: string): Promise<number> => {
   try {
-    const stat = await fs.stat(filePath);
-    await fs.unlink(filePath);
+    const stat = await agentSide().files.stat(filePath);
+    await agentSide().files.rm(filePath);
     return stat.size;
   } catch {
     return 0;
@@ -158,9 +158,9 @@ const removeFileSafe = async (filePath: string): Promise<number> => {
 
 const removeEmptyDirs = async (dir: string): Promise<void> => {
   try {
-    const entries = await fs.readdir(dir);
+    const entries = await agentSide().files.list(dir);
     if (entries.length === 0 && dir !== UPLOADS_DIR) {
-      await fs.rmdir(dir);
+      await agentSide().files.rm(dir, { dir: true });
     }
   } catch {
     /* ignore */
@@ -172,9 +172,11 @@ const walkUploads = async (
 ): Promise<ICleanupResult> => {
   const result: ICleanupResult = { deleted: 0, freedBytes: 0 };
 
+  const agentFiles = agentSide().files;
+  const names = async (dir: string): Promise<string[]> => (await agentFiles.list(dir)).map((entry) => entry.name);
   let wsDirs: string[];
   try {
-    wsDirs = await fs.readdir(UPLOADS_DIR);
+    wsDirs = await names(UPLOADS_DIR);
   } catch {
     return result;
   }
@@ -183,7 +185,7 @@ const walkUploads = async (
     const wsPath = path.join(UPLOADS_DIR, ws);
     let tabDirs: string[];
     try {
-      tabDirs = await fs.readdir(wsPath);
+      tabDirs = await names(wsPath);
     } catch {
       continue;
     }
@@ -191,15 +193,15 @@ const walkUploads = async (
       const tabPath = path.join(wsPath, tab);
       let files: string[];
       try {
-        files = await fs.readdir(tabPath);
+        files = await names(tabPath);
       } catch {
         continue;
       }
       for (const file of files) {
         const filePath = path.join(tabPath, file);
         try {
-          const stat = await fs.stat(filePath);
-          if (!stat.isFile()) continue;
+          const stat = await agentFiles.stat(filePath);
+          if (stat.kind !== 'file') continue;
           const removed = await visit(filePath, stat.mtimeMs, stat.size);
           if (removed) {
             result.deleted += 1;
