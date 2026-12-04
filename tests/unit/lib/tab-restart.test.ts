@@ -160,7 +160,9 @@ describe('restartTab (ADR-0028)', () => {
     mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-tab-restart-'));
     tmux.killSession.mockResolvedValue(REAP);
     tmux.hasSession.mockResolvedValue(false);
-    tmux.hasSessionOrUnreachable.mockResolvedValue(true);
+    // The pre-kill read ignores its answer; the revive after the reap finds the session gone and creates it.
+    tmux.hasSessionOrUnreachable.mockResolvedValue(false);
+    tmux.sessionPresence.mockResolvedValue('absent');
     launcher.launchAgentInTab.mockImplementation(async (_target: unknown, options: { resumeSessionId: string | null }) => ({
       kind: 'command', resumed: options.resumeSessionId !== null,
     }));
@@ -493,6 +495,35 @@ describe('restartTab (ADR-0028)', () => {
     expect(events).toEqual([]);
   });
 
+  // S5d r1 gate: a local session whose agent side does not answer is unknown, never gone.
+  const agentSideSilent = async () => new (await import('@/lib/remote-host')).RemoteHostError('unknown', 'the agent side did not answer; pt-x may still run on this host');
+
+  it('a local tab whose agent side does not answer before the kill kills nothing: 503 (S5d r1 gate)', async () => {
+    tmux.hasSessionOrUnreachable.mockRejectedValue(await agentSideSilent());
+    await writeLayout([claudeTab()]);
+    const events = await lifecycleEvents();
+    const { restartTab } = await import('@/lib/tab-restart');
+
+    const result = await restartTab(input());
+
+    expect(result).toEqual({ status: 503, body: { error: 'the agent side did not answer; pt-x may still run on this host', code: 'remote-host-unreachable', host: 'unknown' } });
+    expect(tmux.killSession).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('a local session whose presence is unknown after the reap is not confirmed, and nothing is revived or launched', async () => {
+    tmux.sessionPresence.mockResolvedValue('unknown');
+    await writeLayout([claudeTab()]);
+    const { restartTab } = await import('@/lib/tab-restart');
+
+    const result = await restartTab(input());
+
+    expect(result.body).toMatchObject({ code: 'restart-not-confirmed', reaped: { killed: 1, survivors: 0 } });
+    expect(tmux.killSession).toHaveBeenCalledTimes(1);
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(launcher.launchAgentInTab).not.toHaveBeenCalled();
+  });
+
   it('a remote reap that leaves the session is not confirmed', async () => {
     tmux.killSession.mockResolvedValue({ ...REAP, reaper: 'remote', sessionGone: false });
     await writeLayout([claudeTab({ host: 'host-b' })]);
@@ -538,7 +569,7 @@ describe('restartTab (ADR-0028)', () => {
   });
 
   it('a session still present after the reap answers 500 restart-not-confirmed', async () => {
-    tmux.hasSession.mockResolvedValue(true);
+    tmux.sessionPresence.mockResolvedValue('present');
     await writeLayout([claudeTab()]);
     const { restartTab } = await import('@/lib/tab-restart');
     expect((await restartTab(input())).body).toMatchObject({ code: 'restart-not-confirmed' });
