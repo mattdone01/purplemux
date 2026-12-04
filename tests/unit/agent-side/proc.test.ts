@@ -269,6 +269,8 @@ describe('proc: the record', () => {
     ])('%s: unknown (null), never the other thread\'s list', async (_name, failure) => {
       const fake = fakeIo({ 42: { tasks: { 42: '50', 43: failure } } });
       expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      // One pass: the listing and the second look that finds the thread still there; no pass again.
+      expect(tasksRead(fake.reads)).toBe(2);
     });
 
     it('a thread that exits while it is read: its child moved to a thread read before, so the pass starts again', async () => {
@@ -304,7 +306,9 @@ describe('proc: the record', () => {
     it('the process ends between the failed read and the second look: unknown (null)', async () => {
       const procs: Record<number, IFake> = {};
       procs[42] = { tasks: { 42: '50', 43: () => { delete procs[42]; return errno('ENOENT'); } } };
-      expect((await fakeIo(procs).proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      const fake = fakeIo(procs);
+      expect((await fake.proc({ pid: 42, fields: ['children'] })).children).toBeNull();
+      expect(tasksRead(fake.reads)).toBe(2);
     });
 
     it('every thread read: the union in one pass, one listing', async () => {
