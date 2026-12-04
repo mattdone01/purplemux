@@ -233,7 +233,7 @@ export const isAllowedJsonlPathReal = async (filePath: unknown): Promise<boolean
 };
 
 /** The folders no agent-file read may reach (the server's state; with an agent user, the server's home), and the exception. */
-const agentReadLimits = (): Pick<IAgentReadRule, 'denied' | 'allowed'> => {
+export const agentReadLimits = (): Pick<IAgentReadRule, 'denied' | 'allowed'> => {
   const user = agentUser();
   return { denied: [serverStateDir(), ...(user ? [serverHome()] : [])], allowed: user ? [] : [transcriptDirs().workspaces] };
 };

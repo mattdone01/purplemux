@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultReaperDeps, hasTabId, reapTabForClose, reapTabProcesses, REAP_GRACE_MS, terminateProcesses, type ITabReaperDeps } from '@/lib/tab-reaper';
 import { getDescendantPids, getTmuxServerPid, killSession } from '@/lib/tmux';
@@ -570,7 +572,7 @@ describe.runIf(process.platform === 'linux')('reapTabProcesses (real processes, 
   });
 
   const tabId = () => `tab-reap${Math.random().toString(36).slice(2, 10)}`;
-  const pidsFile = () => `/tmp/pmux-reap-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const pidsFile = () => path.join(os.tmpdir(), `pmux-reap-${process.pid}-${Math.random().toString(36).slice(2)}`);
 
   /** A "pane": a detached bash (own process group) with the tab marker, starting the given jobs. */
   const pane = async (id: string | null, script: string): Promise<{ panePid: number; pids: Record<string, number> }> => {

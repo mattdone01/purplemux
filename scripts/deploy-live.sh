@@ -320,6 +320,9 @@ has_pool_line() {
   [[ -f "$1" ]] && [[ "$(grep -F 'UV_THREADPOOL_SIZE' "$1" | tail -n 1)" == "$POOL_LINE" ]]
 }
 
+# Whether the loaded unit starts the server with the pool or more (#227 r2 (3): a later drop-in of 128 is not refused).
+pool_loaded() { [[ "$LOADED_POOL" =~ ^[0-9]+$ ]] && ((LOADED_POOL >= POOL_SIZE)); }
+
 # The loaded unit, as systemd starts the server (#227 r1 (1)): a file can hold the line while the unit systemd loaded does
 # not (a hand edit, a failed reload). Sets LOADED_POOL (the last UV_THREADPOOL_SIZE value in its Environment, '' for
 # none: systemd prints the assignments in order, space-separated, an entry with a space quoted) and NEED_RELOAD (yes or
@@ -505,11 +508,14 @@ else
       "a drop-in with a [Service] section"
     POOL_CHANGE=1
     S_DROPIN="to add $POOL_LINE"
-  elif [[ "$LOADED_POOL" == "$POOL_SIZE" && "$NEED_RELOAD" == no ]]; then
+  elif pool_loaded && [[ "$NEED_RELOAD" == yes ]]; then
+    # Other edits wait for a reload; they are not this deploy's to load (#227 r2 (1)).
+    S_DROPIN="has $POOL_LINE (loaded: UV_THREADPOOL_SIZE=$LOADED_POOL); NeedDaemonReload=yes left as it is: no reload"
+  elif pool_loaded; then
     S_DROPIN="has $POOL_LINE"
   else
     POOL_CHANGE=2
-    S_DROPIN="to reload (the drop-in has $POOL_LINE; the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>}, NeedDaemonReload=$NEED_RELOAD)"
+    S_DROPIN="to reload (the drop-in has $POOL_LINE; the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>})"
   fi
 fi
 
@@ -1109,11 +1115,14 @@ fi
 
 # The pool line goes in after the hook scripts are installed, so a refusal here is exit 1, as the header defines.
 if ((POOL_CHANGE == 1)); then
-  { mkdir -p "$(dirname "$POOL_SAVE")" && cp -p "$DROPIN" "$POOL_SAVE"; } \
-    || refuse 1 DROPIN-POOL-SAVE "could not copy $DROPIN to $POOL_SAVE" "a saved copy before the drop-in changes; nothing changed"
-  if ! write_file_atomic "$POOL_DROPIN" "$DROPIN" 2>/dev/null; then
+  if ! os_error="$({ mkdir -p "$(dirname "$POOL_SAVE")" && cp -p "$DROPIN" "$POOL_SAVE"; } 2>&1)"; then
+    refuse 1 DROPIN-POOL-SAVE "could not copy $DROPIN to $POOL_SAVE: $(tail -n 1 <<<"$os_error")" \
+      "a saved copy before the drop-in changes; nothing changed"
+  fi
+  if ! os_error="$(write_file_atomic "$POOL_DROPIN" "$DROPIN" 2>&1)"; then
     rm -f "$DROPIN.tmp.$$"
-    refuse 1 DROPIN-POOL-WRITE "could not write $DROPIN" "the drop-in written in one rename; it is unchanged and nothing restarted"
+    refuse 1 DROPIN-POOL-WRITE "could not write $DROPIN: $(tail -n 1 <<<"$os_error")" \
+      "the drop-in written in one rename; it is unchanged and nothing restarted"
   fi
   diff -u "$POOL_SAVE" "$DROPIN"
 fi
@@ -1132,7 +1141,7 @@ if ((POOL_CHANGE)); then
       "a reload before any restart; nothing restarted"
   fi
   read_loaded_unit || LOADED_POOL="<unreadable>"
-  [[ "$LOADED_POOL" == "$POOL_SIZE" ]] || refuse 1 DROPIN-POOL-NOT-LOADED \
+  pool_loaded || refuse 1 DROPIN-POOL-NOT-LOADED \
     "after the reload the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>}; $DROPIN holds $POOL_LINE" \
     "$POOL_LINE in the loaded unit (a later drop-in or the unit may set another value); nothing restarted"
   if ((POOL_CHANGE == 1)); then

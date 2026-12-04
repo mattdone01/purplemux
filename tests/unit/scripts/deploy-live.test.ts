@@ -1793,6 +1793,8 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
         const { status, out } = h.run([h.commit('second')]);
         expect(status, out).toBe(1);
         expect(out).toContain('REFUSED DROPIN-POOL-WRITE');
+        expect(out).toContain(`measured: could not write ${h.dropIn}: `);
+        expect(out).toMatch(/measured: could not write .*Permission denied/);
       } finally {
         fs.chmodSync(dir, 0o755);
       }
@@ -1801,6 +1803,23 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect((h.log('systemctl').match(/daemon-reload/g) ?? []).length).toBe(reloadsBefore);
       expect(restarts(h)).toBe(restartsBefore);
       expect(link(path.join(h.releases, 'current'))).toBe(path.join(h.releases, first.slice(0, 12)));
+    });
+
+    it('a failed save names its OS error in the measured line and changes nothing', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const old = withoutPool();
+      const saveDir = path.dirname(save());
+      fs.mkdirSync(saveDir, { recursive: true });
+      fs.chmodSync(saveDir, 0o555);
+      try {
+        const { status, out } = h.run([h.commit('second')]);
+        expect(status, out).toBe(1);
+        expect(out).toContain('REFUSED DROPIN-POOL-SAVE');
+        expect(out).toMatch(/measured: could not copy .* to .*: .*Permission denied/);
+      } finally {
+        fs.chmodSync(saveDir, 0o755);
+      }
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(old);
     });
 
     it('a failed reload whose restore fails too says what is on disk and how to restore it, and restarts nothing', () => {
@@ -1837,22 +1856,42 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(h.log('systemctl')).toMatch(/--user daemon-reload[\s\S]*--user restart purplemux\.service/);
     });
 
-    it('the loaded unit has the value but NeedDaemonReload=yes: reload only; with a dry run, nothing reloaded', () => {
+    it('the pool is loaded and NeedDaemonReload=yes: no reload, other waiting edits left alone, and DROPIN says so', () => {
       expect(h.run([h.sha()]).status).toBe(0);
       const withLine = fs.readFileSync(h.dropIn, 'utf-8');
       fs.writeFileSync(path.join(h.state, 'loaded-dropin'), `${withLine}# an older copy\n`);
       const reloads = () => (h.log('systemctl').match(/daemon-reload/g) ?? []).length;
       const before = reloads();
-      const dry = h.run([h.commit('second'), '--dry-run']);
-      expect(dry.status, dry.out).toBe(0);
-      expect(reloads()).toBe(before);
-      expect(field(dry.out, 'DROPIN')).toBe(
-        `dry run: would reload (the drop-in has ${POOL}; the loaded unit has UV_THREADPOOL_SIZE=64, NeedDaemonReload=yes); nothing reloaded`,
-      );
-      const { status, out } = h.run([h.commit('third')]);
+      const { status, out } = h.run([h.commit('second')]);
       expect(status, out).toBe(0);
-      expect(reloads()).toBe(before + 1);
-      expect(field(out, 'DROPIN')).toBe(`reloaded: the loaded unit now has ${POOL}`);
+      expect(reloads()).toBe(before);
+      expect(field(out, 'DROPIN')).toBe(
+        `has ${POOL} (loaded: UV_THREADPOOL_SIZE=64); NeedDaemonReload=yes left as it is: no reload`,
+      );
+    });
+
+    it('a loaded value above the pool (a later drop-in of 128) is the pool loaded: no reload, no refusal', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      fs.writeFileSync(path.join(h.state, 'loaded-env'), 'UV_THREADPOOL_SIZE=64 UV_THREADPOOL_SIZE=128');
+      const reloads = () => (h.log('systemctl').match(/daemon-reload/g) ?? []).length;
+      const before = reloads();
+      const { status, out } = h.run([h.commit('second')]);
+      expect(status, out).toBe(0);
+      expect(reloads()).toBe(before);
+      expect(field(out, 'DROPIN')).toBe(`has ${POOL}`);
+    });
+
+    it('the line in the drop-in, no reload waiting, and a lower loaded value (an override): reload, then NOT-LOADED, exit 1, no restart', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const withLine = fs.readFileSync(h.dropIn, 'utf-8');
+      const restartsBefore = restarts(h);
+      fs.writeFileSync(path.join(h.state, 'loaded-env'), 'UV_THREADPOOL_SIZE=64 UV_THREADPOOL_SIZE=8');
+      const { status, out } = h.run([h.commit('second')]);
+      expect(status, out).toBe(1);
+      expect(out).toContain('REFUSED DROPIN-POOL-NOT-LOADED');
+      expect(out).toContain('after the reload the loaded unit has UV_THREADPOOL_SIZE=8');
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(withLine);
+      expect(restarts(h)).toBe(restartsBefore);
     });
 
     it('a loaded unit that still has another value after the reload refuses before any restart', () => {

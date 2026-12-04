@@ -87,8 +87,10 @@ describe('the diff panel: the card token', () => {
     expect(declaredAs(bumps[0])).toBe('fetchDiff');
     const guard = enclosing(bumps[0], ts.isIfStatement) as ts.IfStatement | undefined;
     expect(guard?.expression.getText(panel)).toBe('opts.explicit');
-    const setDiff = callsOf('setDiff');
+    // The diff that was read (later_diff_denied_folders adds two calls that clear it on a failure or a refusal).
+    const setDiff = callsOf('setDiff').filter((call) => call.arguments[0]?.getText(panel) === "data.diff ?? ''");
     expect(setDiff).toHaveLength(1);
+    expect(callsOf('setDiff').filter((call) => call.arguments[0]?.getText(panel) !== "''")).toHaveLength(1);
     expect(setDiff[0].getStart(panel)).toBeLessThan(bumps[0].getStart(panel));
     expect(enclosing(setDiff[0], ts.isIfStatement)?.getText(panel)).toContain('setCardToken');
   });

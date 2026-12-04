@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeMountField, longestMount, MountTable, parseMounts } from '@/lib/mount-table';
+import { decodeMountField, LISTS_ENTRY_TYPES, longestMount, MountTable, parseMounts, sharedMountTable } from '@/lib/mount-table';
 
 // Which mount a path is on (later_runner_hung_fs, lead rulings 3 and 4): one owner for the pulse's breaker and the
 // runner's lanes. The table is the kernel's text; a field with a space, a tab, a newline or a backslash is escaped.
@@ -122,5 +122,48 @@ describe('the MountTable', () => {
     table.configure({ read: () => (reads += 1, TABLE) });
     expect(table.mountOf('/mnt/far/z')).toBe('/mnt/far');
     expect(reads).toBe(1);
+  });
+});
+
+describe('the type of the mount that holds a path (later_list_dirent_fanout)', () => {
+  it('names the type of the longest mount that holds it, and its line', () => {
+    const table = new MountTable({ ttlMs: 10, read: () => TABLE });
+    expect(table.typeOf('/mnt/far/a/b')).toBe('fuse.sshfs');
+    expect(table.typeOf('/home/x')).toBe('ext4');
+    expect(table.mountAt('/mnt/far/a')).toEqual({ point: '/mnt/far', type: 'fuse.sshfs' });
+  });
+
+  it('a point mounted twice is the mount on top: the last line of the table', () => {
+    const table = new MountTable({ ttlMs: 10, read: () => '/dev/a / ext4 rw 0 0\ntmpfs /mnt/x tmpfs rw 0 0\nfar:/d /mnt/x fuse.sshfs rw 0 0\n' });
+    expect(table.typeOf('/mnt/x/y')).toBe('fuse.sshfs');
+  });
+
+  it('is null when no mount holds the path', () => {
+    const table = new MountTable({ ttlMs: 10, read: () => 'far:/d /mnt/far fuse.sshfs rw 0 0\n' });
+    expect(table.typeOf('/home/x')).toBeNull();
+    expect(table.mountAt('/home/x')).toBeNull();
+  });
+
+  it('is null while the table cannot be read, though the last list stays; a read that works names it again', () => {
+    let now = 0;
+    let broken = false;
+    const table = new MountTable({ ttlMs: 10, now: () => now, read: () => { if (broken) throw Object.assign(new Error('x'), { code: 'EACCES' }); return TABLE; } });
+    expect(table.typeOf('/home/x')).toBe('ext4');
+    broken = true;
+    now = 20;
+    expect(table.typeOf('/home/x')).toBeNull();
+    expect(table.mountOf('/home/x')).toBe('/');
+    broken = false;
+    now = 40;
+    expect(table.typeOf('/home/x')).toBe('ext4');
+  });
+
+  it('the types that name every entry in a listing are local file systems only', () => {
+    for (const type of ['ext4', 'xfs', 'btrfs', 'tmpfs']) expect(LISTS_ENTRY_TYPES.has(type)).toBe(true);
+    for (const type of ['fuse.sshfs', 'fuse', 'nfs', 'nfs4', 'cifs', 'smb3', '9p', 'sshfs']) expect(LISTS_ENTRY_TYPES.has(type)).toBe(false);
+  });
+
+  it('the shared table is one table for the process', () => {
+    expect(sharedMountTable()).toBe(sharedMountTable());
   });
 });
