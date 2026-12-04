@@ -39,14 +39,18 @@ describe('notifyCopyRefused', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each(REASONS)('%s: one copySelectionMismatch toast, a log of positions and counts, no clipboard call', (reason) => {
+  it.each(REASONS)('%s: one copySelectionMismatch toast, a log of positions and counts, no clipboard call', async (reason) => {
     const write = vi.fn();
     const writeText = vi.fn();
+    // A secure window with ClipboardItem: the project's clipboard helpers would reach the stubbed navigator.
+    vi.stubGlobal('window', { isSecureContext: true });
+    vi.stubGlobal('ClipboardItem', class {});
     vi.stubGlobal('navigator', { clipboard: { write, writeText } });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { value, shown } = notice();
 
     notifyCopyRefused(refusal(reason), value);
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(shown).toEqual([{ message: 't:copySelectionMismatch', id: 'terminal-copy' }]);
     expect(warn).toHaveBeenCalledTimes(1);
