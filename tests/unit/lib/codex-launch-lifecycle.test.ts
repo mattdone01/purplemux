@@ -1,4 +1,8 @@
+import fsp from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { agentSide } from '@/lib/agent-side';
 import type { ITab } from '@/types/terminal';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
@@ -120,6 +124,37 @@ describe('Codex managed launch lifecycle', () => {
       status: 'unknown',
       reason: 'awaiting-first-turn',
     });
+  });
+
+  it('sets the resume boundary at the rollout size through the agent side; a stat it cannot make leaves no boundary', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pmux-codex-boundary-'));
+    try {
+      const jsonlPath = path.join(dir, `rollout-${SESSION_ID}.jsonl`);
+      await fsp.writeFile(jsonlPath, '{"type":"session_meta"}\n0123456789\n');
+      mocks.findSession.mockResolvedValue({ sessionId: SESSION_ID, jsonlPath });
+      const files = agentSide().files;
+      const stat = vi.spyOn(files, 'stat');
+      await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID });
+      expect(stat).toHaveBeenCalledWith(jsonlPath);
+      expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary)
+        .toEqual({ sessionId: SESSION_ID, jsonlPath, byteOffset: (await fsp.stat(jsonlPath)).size });
+
+      // A path that is no file has no boundary.
+      mocks.findSession.mockResolvedValue({ sessionId: SESSION_ID, jsonlPath: dir });
+      mocks.tab = makeTab();
+      await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID });
+      expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary).toBeNull();
+      mocks.findSession.mockResolvedValue({ sessionId: SESSION_ID, jsonlPath });
+
+      // Unknown: no boundary, so the model observation of the resumed launch is unknown, never an old turn's model.
+      stat.mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+      mocks.tab = makeTab();
+      await beginCodexLaunch('ws-test', 'tab-t', { resumeSessionId: SESSION_ID });
+      expect(mocks.tab!.codexLaunchRuntime?.pending?.observationBoundary).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('persists an immutable prepared intent before resolving launcher arguments', async () => {
