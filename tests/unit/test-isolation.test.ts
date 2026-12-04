@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { findLeakedLogLines, HOME_ROOT_ENV, REAL_HOME_ENV, REAL_TMUX_TMPDIR_ENV, snapshotLogSizes, verifyNoLeaks } from '../setup/isolated-home';
+import { findLeakedLogLines, HOME_ROOT_ENV, REAL_HOME_ENV, REAL_TMUX_TMPDIR_ENV, RUN_TMPDIR_ENV, snapshotLogSizes, verifyNoLeaks } from '../setup/isolated-home';
 
 const tmp = (prefix: string) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
@@ -27,7 +27,7 @@ describe('test process isolation from the live ~/.purplemux', () => {
   });
 
   it('runs every test with a scratch TMUX_TMPDIR, and names the real one for the acceptance e2e', () => {
-    expect(process.env.TMUX_TMPDIR).toMatch(/pmux-test-tmux-/);
+    expect(process.env.TMUX_TMPDIR!.startsWith(process.env[RUN_TMPDIR_ENV]! + path.sep)).toBe(true);  // later_test_tmp_leak
     expect(process.env[REAL_TMUX_TMPDIR_ENV]).toBeTruthy();
     expect(process.env[REAL_TMUX_TMPDIR_ENV]).not.toBe(process.env.TMUX_TMPDIR);
   });
