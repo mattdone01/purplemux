@@ -14,6 +14,7 @@ const status = vi.hoisted(() => ({
   codexLaunchLifecycle: vi.fn(() => null),
   recordSkippedReplay: vi.fn(),
   agentSessionIdForTmuxSession: vi.fn((): string | null => null),
+  jsonlPathForTmuxSession: vi.fn((): string | null => null),
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => status }));
 vi.mock('@/lib/providers/codex/launch-lifecycle', () => {
@@ -188,6 +189,41 @@ describe('a codex hook binds its transcript', () => {
     await Promise.all(hooks);
     const prompts = (status.applyAgentHookMeta.mock.calls as unknown as Array<[string, string, { lastUserMessage: string }]>).map(([, , meta]) => meta.lastUserMessage);
     expect(prompts).toEqual(['first', 'second', 'third']);
+  });
+
+  it('a link out that a slow check bound is unbound by the next hook that sees it is outside (#198 r3)', async () => {
+    write(path.join(outside, `rollout-${SID}.jsonl`));
+    fs.symlinkSync(outside, path.join(dir, 'linked'));
+    const linked = path.join(dir, 'linked', `rollout-${SID}.jsonl`);
+    let slow = true;
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      files: Object.assign(Object.create(LOCAL_AGENT_FILES), {
+        realpath: async (file: string) => {
+          if (slow) await new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_PLACE_TIMEOUT_MS + 100));
+          return LOCAL_AGENT_FILES.realpath(file);
+        },
+      }),
+    });
+    let bound: string | null = null;
+    status.jsonlPathForTmuxSession.mockImplementation(() => bound);
+    status.applyAgentHookMeta.mockImplementation(((_provider: string, _session: string, meta: { jsonlPath?: string | null }) => {
+      if (meta.jsonlPath !== undefined) bound = meta.jsonlPath;
+      return { tabId: 'tab-a', cliState: 'busy' };
+    }) as never);
+    const hook = () => dispatchHook({
+      query: { provider: 'codex', tmuxSession: 'pt-ws-a-pane-b-tab-a', generation: 'g1' },
+      body: { hook_event_name: 'UserPromptSubmit', session_id: SID, transcript_path: linked, prompt: 'go' },
+    });
+    await hook();
+    expect(bound).toBe(linked);  // the slow check was unread: the path stays bound, judged at each read
+    slow = false;
+    await hook();
+    expect(bound).toBeNull();
+    // A link out that is not the tab's path changes nothing: the tab's own path stays.
+    bound = path.join(dir, `rollout-${SID}.jsonl`);
+    await hook();
+    expect(bound).toBe(path.join(dir, `rollout-${SID}.jsonl`));
   });
 
   it('a path the agent side cannot read stays bound: unknown is never "no transcript"', async () => {

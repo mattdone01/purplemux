@@ -132,7 +132,8 @@ const handleClaudeHook = ({ body, replayedAt, occurredAt }: IHookDelivery): IHoo
 
 /**
  * A Codex hook's metadata with its transcript judged on real paths by the agent side (S10 review r1 F7, S5b2-2d). One
- * outside ~/.codex/sessions is dropped. One the agent side could not resolve stays: its words are inside, and each read
+ * outside ~/.codex/sessions is dropped; when the tab holds that same path (an earlier check that ended unread bound it,
+ * #198 r3), the tab's path is cleared. One the agent side could not resolve stays: its words are inside, and each read
  * of it is judged again on the opened file, so it shows read-failed. Dropped, the tab would show no transcript.
  */
 const withJudgedCodexTranscript = async (tmuxSession: string, meta: IAgentHookMetaPatch): Promise<IAgentHookMetaPatch> => {
@@ -144,7 +145,8 @@ const withJudgedCodexTranscript = async (tmuxSession: string, meta: IAgentHookMe
     return meta;
   }
   log.warn({ tmuxSession, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
-  return { ...meta, jsonlPath: undefined };
+  const held = getStatusManager().jsonlPathForTmuxSession(tmuxSession) === meta.jsonlPath;
+  return { ...meta, jsonlPath: held ? null : undefined };
 };
 
 const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
