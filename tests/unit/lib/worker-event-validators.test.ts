@@ -14,6 +14,7 @@ import {
   fsEvidenceReader,
   lastGateRun,
   patchIdCommandFrom,
+  patchIdValidator,
   resolveEvidence,
   validateWorkerEvent,
   type IEventValidator,
@@ -611,6 +612,17 @@ describe('the evidence paths are resolved through the agent side (S5b2-2d part 7
         check: 'range', measured: expect.stringContaining('git -C /w rev-parse --verify gave no exit code (EAGAIN)'), unavailable: true,
       })]);
     });
+  });
+
+  it('a patch-id command with no exit code is unavailable; one whose program is gone stays a refusal', async () => {
+    const event = { type: 'landed', payload: { base: 'b', head: 'h', key: 'k' } } as unknown as TWorkerEvent;
+    const patchIdCommand = { argv: () => ['/opt/patch-id'] };
+    const check = (failure: string) => patchIdValidator.check(event, { repo: '/w' } as never, {
+      reader: { ...fsEvidenceReader, realpath: async (p: string) => p, run: async () => ({ code: null, stdout: '', stderr: 'x', failure }) },
+      roots: ['/w'], patchIdCommand,
+    });
+    await expect(check('ETIMEDOUT')).rejects.toMatchObject({ name: 'CommandNotRunError', code: 'ETIMEDOUT' });
+    await expect(check('ENOENT')).resolves.toEqual([expect.objectContaining({ check: 'patch-id', measured: '/opt/patch-id exited abnormally: x' })]);
   });
 
   it('asks the agent side with a normalized path, and only an absent path is null', async () => {

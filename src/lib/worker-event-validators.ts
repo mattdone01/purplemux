@@ -331,7 +331,7 @@ export const patchIdValidator: IEventValidator = {
     }
     if (program === null) return [unavailable(`${PATCH_ID_ENV} names ${argv[0]}, which does not exist`)];
     if (within(program, [evidence.repo])) return [unavailable(`${PATCH_ID_ENV} names ${argv[0]}, which resolves inside the sender's repo ${evidence.repo}`)];
-    const result = await ctx.reader.run(argv, evidence.repo);
+    const result = ranCommand(argv, await ctx.reader.run(argv, evidence.repo));
     if (result.code !== 0) {
       return [fail('patch-id', `${argv.join(' ')} exited ${result.code ?? 'abnormally'}: ${detail(result.stderr)}`, `exit 0 and key ${key}`)];
     }
