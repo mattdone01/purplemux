@@ -44,8 +44,10 @@ const seed = (store: MissionControlStore): void => {
 
 const post = async (sub: string, body: Record<string, unknown>) => {
   const { default: handler } = await import('@/pages/api/mission-control/items/[itemId]/answers');
-  const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h')
-    .sign(new TextEncoder().encode(authSessionSecret() ?? ''));
+  const { getAuthSessionStore } = await import('@/lib/auth-session-store');
+  const { jti } = getAuthSessionStore().create({ remoteAddr: null, userAgent: null, device: 'unknown' });
+  const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setJti(jti).setIssuedAt()
+    .setExpirationTime('1h').sign(new TextEncoder().encode(authSessionSecret() ?? ''));
   const cookie = `session-token=${token}`;
   const state = { status: 0, body: undefined as unknown };
   const res = {

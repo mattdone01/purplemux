@@ -12,5 +12,10 @@
   "resetPassword": "Redefinir senha",
   "resetPasswordHelp": "Exclua o arquivo abaixo e {action} para definir uma nova senha na tela de configuracao inicial.",
   "restartServer": "reinicie o servidor",
-  "restartApp": "feche e reinicie o aplicativo"
+  "restartApp": "feche e reinicie o aplicativo",
+  "refusedLocalSource": "O login com senha a partir desta máquina está desativado. Faça login de outro dispositivo da sua rede ou defina \"loginRefuseLocal\": false em ~/.purplemux/config.json.",
+  "refusedSource": "O login com senha não é aceito a partir deste endereço.",
+  "addressUnknown": "O servidor não conseguiu confirmar seu endereço, então o login com senha foi recusado. Abra o purplemux no endereço de sempre.",
+  "rateLimited": "Tentativas de login demais. Tente novamente mais tarde.",
+  "loginFailed": "Falha no login. Tente novamente."
 }

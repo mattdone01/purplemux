@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { needsSetup, updateConfig, generateSecret, hashPassword } from '@/lib/config-store';
 import { updateAccessFromConfig } from '@/lib/access-filter';
-import { verifyRequestSession } from '@/lib/auth';
+import { sessionKeyChanged, verifyRequestSession } from '@/lib/auth';
 import { isAuthInitMode, setAuthCredentials } from '@/lib/auth-secret-holder';
 
 let setupLock: Promise<void> = Promise.resolve();
@@ -60,6 +60,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       }
 
       setAuthCredentials({ passwordHash: hashedPassword, secret: authSecret });
+      // A sign-in made with the init password ends with it: the first password starts a new key and new sessions.
+      sessionKeyChanged('setup', authSecret);
 
       return res.status(200).json({ ok: true });
     } finally {

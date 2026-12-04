@@ -46,10 +46,12 @@ const seed = (store: MissionControlStore): void => {
   store.applyEvents([opened], new Map([[opened.eventId, { resolvedIdentity: binding, configuredOrchestratorTabId: binding.tabId }]]));
 };
 
-const post = async (sub: string, body: Record<string, unknown>) => {
+const post = async (sub: string, body: Record<string, unknown>, extraHeaders: Record<string, string> = {}) => {
   const { default: handler } = await import('@/pages/api/mission-control/items/[itemId]/answers');
-  const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h')
-    .sign(new TextEncoder().encode(authSessionSecret() ?? ''));
+  const { getAuthSessionStore } = await import('@/lib/auth-session-store');
+  const { jti } = getAuthSessionStore().create({ remoteAddr: null, userAgent: null, device: 'unknown' });
+  const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setJti(jti).setIssuedAt()
+    .setExpirationTime('1h').sign(new TextEncoder().encode(authSessionSecret() ?? ''));
   const cookie = `session-token=${token}`;
   const state = { status: 0, body: undefined as unknown };
   const res = {
@@ -60,11 +62,12 @@ const post = async (sub: string, body: Record<string, unknown>) => {
   await handler({
     method: 'POST',
     query: { itemId: 'item-a' },
-    headers: { cookie, origin: 'http://localhost:8022', host: 'localhost:8022' },
+    headers: { cookie, origin: 'http://localhost:8022', host: 'localhost:8022', ...extraHeaders },
     socket: {},
     body,
   } as unknown as NextApiRequest, res);
-  return state as { status: number; body: { code?: string; error?: string } };
+  const sessionId = getAuthSessionStore().session(jti)!.sessionId;
+  return { ...(state as { status: number; body: { code?: string; error?: string; answer?: { id: string } } }), jti, sessionId };
 };
 
 const answer = (submissionId: string) => ({ submissionId, expectedRevision: 1, optionIds: ['raise'], text: '', actionCompleted: false });
@@ -104,6 +107,39 @@ describe('POST /api/mission-control/items/{id}/answers: the system actor is serv
     expect(snapshot.answers.map((entry) => entry.actor)).toEqual(['owner']);
     expect(snapshot.answersByClass).toEqual([expect.objectContaining({ class: 'bookkeeping', by: 'human', count: 1 })]);
     expect(snapshot.items[0].autoAnswer).toBeNull();
+  });
+});
+
+describe('each answer records the session and the client it came from', () => {
+  it('writes the session id (never the jti), the attested address, the agent and the device in the answer transaction; a replay adds nothing', async () => {
+    const { CLIENT_HEADER, signClientHeader } = await import('@/lib/client-header');
+    const headers = { [CLIENT_HEADER]: signClientHeader('100.64.0.7'), 'user-agent': 'Dart/3.5 (dart:io)' };
+    const r = await post('owner', answer('h-1'), headers);
+    expect(r.status).toBe(201);
+    const answerId = r.body.answer!.id;
+    expect(holder.store!.answerAuth(answerId)).toMatchObject({
+      answerId, actorKind: 'human', sessionId: r.sessionId, remoteAddr: '100.64.0.7', userAgent: 'Dart/3.5 (dart:io)', device: 'phone app',
+    });
+    expect(r.sessionId).not.toBe(r.jti);
+    expect(JSON.stringify(holder.store!.answerAuth(answerId))).not.toContain(r.jti);
+    const replay = await post('owner', answer('h-1'), headers);
+    expect(replay.status).toBe(200);
+    expect(holder.store!.answerAuth(answerId)?.sessionId).toBe(r.sessionId);
+  });
+
+  it('records no address for a forged client header', async () => {
+    const r = await post('owner', answer('h-2'), { 'x-pmux-client': '100.64.0.7|forged' });
+    expect(r.status).toBe(201);
+    expect(holder.store!.answerAuth(r.body.answer!.id)).toMatchObject({ sessionId: r.sessionId, remoteAddr: null });
+  });
+
+  it('a rule answer records the system kind and no session', () => {
+    const result = holder.store!.submitSystemAnswer('item-a', 1, { minutes: 1, version: 1 }, Date.now() + 3_600_000);
+    expect(holder.store!.answerAuth(result.answer.id)).toMatchObject({ actorKind: 'system', sessionId: null, remoteAddr: null });
+  });
+
+  it('an answer from before the record has no row', () => {
+    expect(holder.store!.answerAuth('no-such-answer')).toBeNull();
   });
 });
 

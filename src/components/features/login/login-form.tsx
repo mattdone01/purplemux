@@ -9,6 +9,24 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useState } from 'react';
 import isElectron from '@/hooks/use-is-electron';
 
+/** The message key of each refusal code the login route serves; any other answer shows a neutral sentence. */
+const LOGIN_ERROR_KEYS: Record<string, string> = {
+  'bad-password': 'invalidPassword',
+  'rate-limited': 'rateLimited',
+  'local-source': 'refusedLocalSource',
+  'refused-source': 'refusedSource',
+  'address-unknown': 'addressUnknown',
+};
+
+/** The message key for a failed sign-in: from the served code, else from the status. Never the raw code. */
+export const loginErrorKey = (status: number, body: unknown): string => {
+  const code = body && typeof body === 'object' ? (body as { code?: unknown }).code : undefined;
+  if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(LOGIN_ERROR_KEYS, code)) return LOGIN_ERROR_KEYS[code];
+  if (status === 401) return 'invalidPassword';
+  if (status === 429) return 'rateLimited';
+  return 'loginFailed';
+};
+
 interface ILoginFormProps extends React.ComponentProps<'div'> {
   onSuccess?: () => void;
 }
@@ -26,15 +44,22 @@ export const LoginForm = ({ className, onSuccess, ...props }: ILoginFormProps) =
     setIsLoading(true);
     setError('');
 
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    });
+    let res: Response;
+    try {
+      res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+    } catch {
+      setError(t('loginFailed'));
+      setIsLoading(false);
+      return;
+    }
 
     if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      setError(data?.error ?? t('invalidPassword'));
+      const data: unknown = await res.json().catch(() => null);
+      setError(t(loginErrorKey(res.status, data)));
       setIsLoading(false);
     } else if (onSuccess) {
       onSuccess();
@@ -62,7 +87,7 @@ export const LoginForm = ({ className, onSuccess, ...props }: ILoginFormProps) =
               autoFocus
               className="h-12 text-base"
             />
-            {error && <p className="text-destructive text-sm">{error}</p>}
+            {error && <p className="text-destructive text-sm" role="alert">{error}</p>}
           </div>
           <Button type="submit" disabled={isLoading || !password} size="lg" className="h-12 w-full">
             <Lock className="size-4" />

@@ -26,6 +26,10 @@ const { SESSION_COOKIE, verifyRequestSession, verifySessionToken } = await impor
 const { default: login } = await import('@/pages/api/auth/login');
 const { default: setup } = await import('@/pages/api/auth/setup');
 const { default: config } = await import('@/pages/api/config');
+const { CLIENT_HEADER, signClientHeader } = await import('@/lib/client-header');
+// Every request carries the address the outer server attests, from a LAN device (a sign-in from the server's own
+// machine is refused by the login policy).
+const CLIENT = { [CLIENT_HEADER]: signClientHeader('192.0.2.44') };
 
 const CRED_NAMES = ['NEXTAUTH_SECRET', 'AUTH_PASSWORD', 'INIT_PASSWORD'];
 const saved = { ...process.env };
@@ -37,7 +41,8 @@ const call = async (handler: (req: NextApiRequest, res: NextApiResponse) => unkn
     json(b: unknown) { state.body = b; return this; },
     setHeader(name: string, value: string) { if (name === 'Set-Cookie') state.cookie = value; return this; },
   } as unknown as NextApiResponse;
-  await handler({ headers: {}, query: {}, socket: {}, ...req } as unknown as NextApiRequest, res);
+  const headers = { ...CLIENT, ...((req.headers as Record<string, string> | undefined) ?? {}) };
+  await handler({ query: {}, socket: {}, ...req, headers } as unknown as NextApiRequest, res);
   return state;
 };
 
