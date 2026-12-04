@@ -42,7 +42,7 @@ while (($#)); do
     *) echo "usage: busy-restart.sh --from SHA --to SHA [--busy N] [--keep] [--check-only] [--fetch URL]" >&2; exit 2 ;;
   esac
 done
-[[ -n "$FROM" && -n "$TO" && "$BUSY" =~ ^[1-9][0-9]?$ ]] \
+[[ -n "$FROM" && -n "$TO" && "$BUSY" =~ ^[1-8]$ ]] \
   || { echo "usage: busy-restart.sh --from SHA --to SHA [--busy N] [--keep] [--check-only] [--fetch URL]" >&2; exit 2; }
 
 refuse() {
@@ -92,7 +92,7 @@ DROPIN="$SH/.config/systemd/user/purplemux.service.d/50-mission-control.conf"
 UNIT="$SH/.config/systemd/user/purplemux.service"
 CLI_LINK="$SH/.local/bin/purplemux"
 SOCK="$T/tmux-$(id -u)/purple"
-mkdir -p "$PH" "$RELEASES" "$BIN" "$S/ctl" "$S/ledger/spool" "$S/tmp" "$S/acc" "$S/work/a" "$SH/.claude" \
+mkdir -p "$PH" "$RELEASES" "$BIN" "$S/ctl" "$S/ledger/spool" "$S/tmp" "$S/acc" "$S/work/a" "$S/work/b" "$SH/.claude" \
   "$(dirname "$DROPIN")" "$(dirname "$CLI_LINK")"
 
 SERVER_UP=0
@@ -225,30 +225,39 @@ step "a human session and a workspace"
 password="proof-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 api -o /dev/null -H 'Content-Type: application/json' -d "{\"authPassword\":\"$password\"}" "http://127.0.0.1:$PORT/api/auth/setup" || exit 1
 api -o /dev/null -c "$S/cookies" -H 'Content-Type: application/json' -d "{\"password\":\"$password\"}" "http://127.0.0.1:$PORT/api/auth/login" || exit 1
-WS="$(api -X POST -b "$S/cookies" -H "Origin: http://127.0.0.1:$PORT" -H 'Content-Type: application/json' \
-  -d "{\"directory\":\"$S/work/a\",\"name\":\"proof\"}" "http://127.0.0.1:$PORT/api/workspace" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).id||"")}catch{}})')"
-[[ -n "$WS" ]] || { echo "FAIL workspace"; exit 1; }
-check WORKSPACE "$WS"
+# Two workspaces: a workspace holds at most 8 agent tabs (the fleet's WIP cap), and the fleet is 5 + BUSY.
+workspace() {
+  api -X POST -b "$S/cookies" -H "Origin: http://127.0.0.1:$PORT" -H 'Content-Type: application/json' \
+    -d "{\"directory\":\"$S/work/$1\",\"name\":\"proof-$1\"}" "http://127.0.0.1:$PORT/api/workspace" \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).id||"")}catch{}})'
+}
+WS="$(workspace a)"
+WS_B="$(workspace b)"
+[[ -n "$WS" && -n "$WS_B" ]] || { echo "FAIL workspace"; exit 1; }
+check WORKSPACES "$WS $WS_B"
 
-# tab NAME ROLE [create flags...] -> its tab id; the stub reads its role from ctl/<tab>.role.
-declare -A TABS=()
+# tab WS NAME ROLE [create flags...] -> its tab id; the stub reads its role from ctl/<tab>.role.
+declare -A TABS=() TAB_WS=()
 tab() {
-  local name="$1" role="$2" id
-  shift 2
-  id="$(cli tab create -w "$WS" -n "$name" -t claude-code "$@" 2>>"$S/ledger/cli.err" \
+  local ws="$1" name="$2" role="$3" id
+  shift 3
+  id="$(cli tab create -w "$ws" -n "$name" -t claude-code "$@" 2>>"$S/ledger/cli.err" \
     | grep -o 'tab-[A-Za-z0-9_-]*' | head -n 1)"
   [[ -n "$id" ]] || { echo "FAIL tab create $name: $(tail -n 2 "$S/ledger/cli.err")"; exit 1; }
   echo "$role" >"$S/ctl/$id.role"
   TABS[$name]="$id"
+  TAB_WS[$name]="$ws"
   echo "$name $id $role" >>"$S/ledger/tabs.txt"
 }
 step "the fleet: an orchestrator, $BUSY busy tabs, a cut tab, a waiting tab, an idle tab"
-tab orch recorder
-tab cut cut --reports-to "${TABS[orch]}"
+tab "$WS" orch recorder
+tab "$WS" cut cut --reports-to "${TABS[orch]}"
 echo "${TABS[cut]}" >"$S/ctl/cut-tab"
-tab waiting waiting
-for i in $(seq 1 "$BUSY"); do tab "busy-$i" busy; done
-tab idle recorder
+tab "$WS" waiting waiting
+tab "$WS" idle recorder
+for i in $(seq 1 "$BUSY"); do
+  if ((i <= BUSY / 2)); then tab "$WS" "busy-$i" busy; else tab "$WS_B" "busy-$i" busy; fi
+done
 
 # The fleet as the deploy sees it (GET /api/cli/tabs, the scratch server's own token on stdin, never printed): every
 # busy tab and the cut tab mid-turn, the waiting tab WAITING.
@@ -267,7 +276,7 @@ echo "FLEET mid-turn/waiting: $mid (want $want mid-turn, 1 waiting)"
 
 step "queue two messages to each busy tab"
 for i in $(seq 1 "$BUSY"); do
-  for k in 1 2; do cli tab send -w "$WS" "${TABS[busy-$i]}" "proof-msg busy-$i $k" >>"$S/ledger/send.log" 2>&1; done
+  for k in 1 2; do cli tab send -w "${TAB_WS[busy-$i]}" "${TABS[busy-$i]}" "proof-msg busy-$i $k" >>"$S/ledger/send.log" 2>&1; done
 done
 
 # Every file the hooks spool, kept as it appears (the new server deletes it when it applies it).
