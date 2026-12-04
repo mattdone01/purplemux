@@ -68,6 +68,7 @@ import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
 import { createLogger } from './src/lib/logger';
 import { awaitServiceUserAgentSide, startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
+import { fillTranscriptRootReals } from './src/lib/path-validation';
 import pkg from './package.json';
 
 const log = createLogger('server');
@@ -408,6 +409,9 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   // Service-user mode: no step below runs before a runner sent its hello; none comes within 30 s, the boot refuses and
   // exits 3 (S5f). Single-user mode: returns at once.
   await awaitServiceUserAgentSide(runnerLog);
+  // The real paths of the agent transcript roots, through the agent side, before the session scan and the hook spool's
+  // drain read a transcript path by them (S5b2-2d part 7c-2). Each waits at most 1 s; a failure leaves the words only.
+  await fillTranscriptRootReals();
 
   await Promise.all([initConfigStore(), initShellPath()]);
 

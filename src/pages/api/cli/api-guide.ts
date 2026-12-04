@@ -608,10 +608,17 @@ DELETE /api/cli/tabs/<tabId>?workspaceId=WS[&keepProcesses=1]
   whose environment holds exactly PMUX_TAB_ID=<tabId> — which survives &, disown, nohup and
   setsid. SIGTERM, up to 3 s, then SIGKILL. keepProcesses=1 signals only the pane's process group.
   Response: { "ok": boolean, "reaper": "linux" | "unavailable", "envMarker": "present" | "absent" | "unknown",
-              "killed": [{ "pid", "comm", "args" }], "survivors": [...], "unknown": [...] } — ok false means
+              "killed": [{ "pid", "comm", "args" }], "survivors": [...], "unknown": [...],
+              "unread"?: "protected-set" | "targets" } — ok false means
   the layout kept the tab; the CLI then exits 1 (close-not-confirmed) instead of printing ok. unknown
   lists processes that were signalled and then could not be read: not known to be gone, never counted
-  killed. Every kill is audited in ~/.purplemux/audit/coordination.jsonl.
+  killed. unread: a list the reap needed could not be read. "protected-set": the server's own
+  processes (its descendants, its ancestors or the tmux server), so the reaper signalled nothing, while
+  the pane's process group and its session were still closed; "targets": the pane's descendants or the
+  marker scan, so a process the reap did not list was not signalled. Neither is "all gone": the close
+  still answers ok (CLI exit 0) with a "reap:" line that names what is left; a tab with a turn or a
+  launch in progress is kept, a restart is not confirmed, and "purplemux tab orphans --reap" can reap
+  what is left. Every kill is audited in ~/.purplemux/audit/coordination.jsonl.
 
 POST /api/cli/tabs/<tabId>/restart?workspaceId=WS
   Body: { "clear"?: boolean, "interrupt"?: boolean }   (ADR-0028; own workspace only)
@@ -673,10 +680,13 @@ POST /api/cli/tabs/orphans   Body: { "reap": true, "host"?: "local" | H }
   local reap reads the tree again before it signals); a process a live pane holds
   ("held-by-session"); one younger than 60 s ("too-young"); an unowned-tab process while any
   workspace's layout file is missing ("layout-missing"); a protected pid ("protected"); one whose
-  start time changed ("identity-changed"). Each
+  start time changed ("identity-changed"); every target when the server's own processes could not be
+  listed again before the signal ("protected-set-unread"). Each
   signalled process (SIGTERM, 3 s, SIGKILL) appends one "tab-orphan-reap" line to
   ~/.purplemux/audit/coordination.jsonl. Other sessions and unmarked agents are listed, never signalled.
-  Response: { "hosts": [{ "host", "status": "ok" | "unreachable" | "unavailable" (no /proc), "error"?,
+  A local scan that could not list the server's own processes reports the host "unread", with the
+  reason in "error": no process on it can be told from the server's own, so none is listed or reaped.
+  Response: { "hosts": [{ "host", "status": "ok" | "unreachable" | "unavailable" (no /proc) | "unread", "error"?,
               "tree"?: { "complete": true } | { "complete": false, "reason" },
               "orphans": [{ "kind", "pid"?, "ppid"?, "comm"?, "ageS", "cwd"?, "tabId"?, "session"? }],
               "reaped"?: [{ "pid", "comm", "tabId", "kind", "outcome": "killed" | "survivor" | "refused" | "unknown"

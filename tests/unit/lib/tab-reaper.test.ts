@@ -97,6 +97,76 @@ describe('the default reaper deps read through the agent side (S5b2-2b)', () => 
   });
 });
 
+// #212 r1 (3): the ancestor half of the protected set and the tmux server's pid. An unread link, or an unread tmux pid,
+// makes the whole set unknown; a link that is gone ends the chain.
+describe('the protected pids of the default deps (later_reap_protected_set, #212 r1 (3))', () => {
+  afterEach(() => setAgentSide(null));
+  const SERVER = process.pid;
+  /** A parent chain SERVER -> 900 -> 800 -> 1, where `at` answers for one link instead. */
+  const chain = (at?: { pid: number; answer: 'unread' | 'gone' | 'refused' }) => {
+    const parents: Record<number, number> = { [SERVER]: 900, 900: 800, 800: 1 };
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => {
+        if (at?.pid === request.pid && at.answer === 'refused') throw Object.assign(new Error('no runner'), { code: 'ERUNNERDOWN' });
+        if (at?.pid === request.pid && at.answer === 'unread') return { pid: request.pid, gone: false, ppid: null } as never;
+        if (at?.pid === request.pid && at.answer === 'gone') return { pid: request.pid, gone: true, ppid: null } as never;
+        return { pid: request.pid, gone: false, ppid: parents[request.pid] ?? null } as never;
+      },
+    });
+  };
+  const deps = (tmux: () => Promise<number | null | 'unknown'>) => defaultReaperDeps({ descendants: async () => [], tmuxServerPid: tmux });
+
+  it('every link read: the ancestors up to init and the tmux server', async () => {
+    chain();
+    expect(await deps(async () => 4242).protectedPids()).toEqual([900, 800, 4242]);
+  });
+
+  it('no tmux server (tmux\'s own word): the ancestors only', async () => {
+    chain();
+    expect(await deps(async () => null).protectedPids()).toEqual([900, 800]);
+  });
+
+  it.each(['unread', 'refused'] as const)('a link before init that is %s: the set is unknown (null), never cut short', async (answer) => {
+    chain({ pid: 900, answer });
+    expect(await deps(async () => 4242).protectedPids()).toBeNull();
+  });
+
+  it('the server\'s own link unread: unknown too', async () => {
+    chain({ pid: SERVER, answer: 'unread' });
+    expect(await deps(async () => 4242).protectedPids()).toBeNull();
+  });
+
+  it('a link that is gone ends the chain: nothing above it is the server\'s', async () => {
+    chain({ pid: 900, answer: 'gone' });
+    expect(await deps(async () => 4242).protectedPids()).toEqual([900, 4242]);
+  });
+
+  it.each([
+    ['answers unknown', async () => 'unknown' as const],
+    ['rejects', async () => { throw new Error('tmux did not answer'); }],
+  ])('a tmux server pid that %s: the set is unknown (null)', async (_how, tmux) => {
+    chain();
+    expect(await deps(tmux).protectedPids()).toBeNull();
+  });
+
+  it('an unknown protected set: a reap signals nothing, and says why', async () => {
+    chain({ pid: 900, answer: 'unread' });
+    const sent: IAgentSignalRequest[] = [];
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      proc: async (request) => ({ pid: request.pid, gone: false, ppid: request.pid === SERVER ? 900 : null }) as never,
+      procFind: async () => [{ pid: 4343, startTime: 's' }] as never,
+      signal: async (request) => { sent.push(request); },
+    });
+    const real = deps(async () => null);
+    const result = await reapTabProcesses({ ...real, procAvailable: async () => true, descendants: async () => [4343], serverDescendants: async () => [] },
+      { tabId: 'tab-t', panePid: 4343 });
+    expect(sent).toEqual([]);
+    expect(result).toMatchObject({ unread: 'protected-set', killed: [], survivors: [], unknown: [] });
+  });
+});
+
 describe('reapTabProcesses (fake /proc)', () => {
   const fake = (opts: {
     procs: Record<number, { environ?: string[]; uid?: number; pgid?: number; ignoresTerm?: boolean; stopped?: boolean }>;
@@ -226,6 +296,62 @@ describe('reapTabProcesses (fake /proc)', () => {
     const { deps, signals } = fake({ procs: { 11: {} }, descendants: [11], proc: false });
     expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 })).toEqual({ reaper: 'unavailable', envMarker: 'unknown', killed: [], survivors: [], unknown: [] });
     expect(signals).toEqual([]);
+  });
+
+  // later_reap_protected_set: a listing that failed is never an empty one.
+  describe('a listing that failed (later_reap_protected_set)', () => {
+    const marked = { 10: { environ: ['PMUX_TAB_ID=tab-t'] }, 11: {}, 20: { environ: ['PMUX_TAB_ID=tab-t'] } };
+
+    it('the server\'s own processes not listed: nothing is signalled, and the result says why', async () => {
+      const { deps, signals, alive } = fake({ procs: marked, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(signals).toEqual([]);
+      expect([...alive].sort()).toEqual([10, 11, 20]);
+      expect(result).toMatchObject({ reaper: 'linux', unread: 'protected-set', killed: [], survivors: [], unknown: [] });
+    });
+
+    it('the server\'s own processes not listed with keepProcesses: nothing is signalled either', async () => {
+      const { deps, signals } = fake({ procs: { 10: {}, 11: { pgid: 10 } }, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10, keepProcesses: true })).toMatchObject({ unread: 'protected-set', killed: [] });
+      expect(signals).toEqual([]);
+    });
+
+    it('the pane\'s processes not listed: the marked ones are reaped, and the result is never "all gone"', async () => {
+      const { deps, signals } = fake({ procs: marked });
+      deps.descendants = async () => null;
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(result).toMatchObject({ unread: 'targets', killed: [{ pid: 20 }], survivors: [] });
+      expect(signals).not.toContain('SIGTERM:11');
+    });
+
+    it.each([1, 2])('the marker scan not made (call %i): the pane\'s processes are reaped, and the result is never "all gone"', async (failing) => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      const find = deps.procFind;
+      let calls = 0;
+      deps.procFind = async (request) => {
+        calls += 1;
+        if (calls === failing) throw new Error('the side cannot list');
+        return find(request);
+      };
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(result.unread).toBe('targets');
+      expect(result.killed.map((p) => p.pid)).toContain(11);
+    });
+
+    it('every list read: no unread field', async () => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      expect(await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 })).not.toHaveProperty('unread');
+    });
+
+    it('a close whose reap signalled nothing because a listing failed still writes its audit line, with why', async () => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      deps.serverDescendants = async () => null;
+      const audit = vi.fn(async () => {});
+      await reapTabForClose(deps, audit, { tabId: 'tab-t', session: 's-t', sessionAlive: true, panePid: 10 });
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-reap', unread: 'protected-set', killed: [] }));
+    });
   });
 
   it('lists a process that survives even SIGKILL as a survivor', async () => {

@@ -1,6 +1,7 @@
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
+import { noteRootReal } from '@/lib/transcript-root-reals';
 
 /** The codes of a path that can have no real path: nothing there to resolve, a loop, or a name too long. Any other is unread. */
 const NO_REAL_PATH: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG']);
@@ -23,14 +24,20 @@ export const codexTranscriptPlace = async (file: string, deadline?: number): Pro
   if (file.includes('\0')) return 'outside';
   const bound = deadline === undefined ? TRANSCRIPT_PLACE_TIMEOUT_MS : Math.max(0, deadline - performance.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
   const late = new Promise<TTranscriptPlace>((resolve) => { timer = setTimeout(() => resolve('unread'), bound); });
-  return Promise.race([resolvePlace(file), late]).finally(() => clearTimeout(timer));
+  return Promise.race([resolvePlace(file, () => ended), late]).finally(() => {
+    ended = true;
+    clearTimeout(timer);
+  });
 };
 
-const resolvePlace = async (file: string): Promise<TTranscriptPlace> => {
+const resolvePlace = async (file: string, ended: () => boolean): Promise<TTranscriptPlace> => {
   const { files } = agentSide();
   try {
     const root = await files.realpath(CODEX_SESSIONS_DIR);
+    // path-validation's words check reads it (S5b2-2d part 7c-2); an answer after the race ended is not stored (#210 r1 (6))
+    if (!ended()) noteRootReal(CODEX_SESSIONS_DIR, root);
     const tail: string[] = [];
     let current = path.resolve(file);
     for (;;) {

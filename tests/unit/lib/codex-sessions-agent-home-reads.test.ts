@@ -391,6 +391,188 @@ describe('the codex session watch (watchSessionsDir) over an unreadable store', 
     watcher.stop();
   });
 
+  const hook = async (sessionId: string) => {
+    const { codexHookEvents } = await import('@/lib/providers/codex/hook-events');
+    codexHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId, jsonlPath: rollout(sessionId), pid: null, startedAt: null, cwd: CWD });
+  };
+
+  // later_watch_end_report: a hook never takes the end away; only a later end detection or a later session does.
+  it('an end that a hook met during its detection is reported at the next poll', async () => {
+    const { watcher, seen } = await watchRunning({ tmuxSession: 'pt-x' });
+    const release = await holdDetection();
+    proc.children = [];
+    vi.advanceTimersToNextTimer();
+    await settle();
+    await hook(NEW);
+    release();
+    await settle();
+    expect(seen).toEqual(['running', NEW]);
+    await poll(() => expect(seen).toEqual(['running', NEW, 'not-running']));
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual(['running', NEW, 'not-running']);
+    watcher.stop();
+  });
+
+  it('an end that a late hook follows is reported again at the next poll', async () => {
+    const { watcher, seen } = await watchRunning({ tmuxSession: 'pt-x' });
+    proc.children = [];
+    await poll(() => expect(seen).toEqual(['running', 'not-running']));
+    await hook(NEW);
+    expect(seen).toEqual(['running', 'not-running', NEW]);
+    await poll(() => expect(seen).toEqual(['running', 'not-running', NEW, 'not-running']));
+    watcher.stop();
+  });
+
+  it('the end of a codex that the client was told starts is reported, though no hook came (#214 r2 (1))', async () => {
+    await fs.mkdir(sessionsRoot(), { recursive: true });
+    const { watchSessionsDir } = await detection();
+    const seen: string[] = [];
+    const baseline = { status: 'not-running' as const, sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info.status); }, { skipInitial: true, tmuxSession: 'pt-x', baseline, callerShowsRunning: true });
+    await poll(() => expect(seen).toEqual(['not-running']));
+    watcher.stop();
+  });
+
+  it('the end of the session that the caller shows is reported, though the watch never saw that codex', async () => {
+    await fs.mkdir(sessionsRoot(), { recursive: true });
+    const { watchSessionsDir } = await detection();
+    const seen: string[] = [];
+    const baseline = { status: 'running' as const, sessionId: OLD, jsonlPath: rollout(OLD), pid: 200, startedAt: null, cwd: CWD };
+    const watcher = watchSessionsDir(100, (info) => { seen.push(info.status); }, { skipInitial: true, tmuxSession: 'pt-x', baseline });
+    await poll(() => expect(seen).toEqual(['not-running']));
+    vi.advanceTimersToNextTimer();
+    await settle();
+    expect(seen).toEqual(['not-running']);
+    watcher.stop();
+  });
+
+  describe('a codex resumed with one session, that a hook later names another (/new)', () => {
+    const resumed = async () => {
+      vi.setSystemTime(NOW);
+      await writeRollout(OLD, '2026-05-02T01:00:00.000Z');
+      await writeRollout(NEW, '2026-05-02T02:00:00.000Z');
+      proc.children = [200];
+      proc.args.set(200, `codex resume ${OLD}`);
+      return detection();
+    };
+
+    it("keeps the hook's session at each later poll: the arguments name the older one", async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW]);
+      watcher.stop();
+    });
+
+    it("keeps the hook's session over a first detection that answers after it", async () => {
+      const { watchSessionsDir } = await resumed();
+      const { readChildPids } = await import('@/lib/process-utils');
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      vi.mocked(readChildPids).mockImplementationOnce(async () => { await held; return [200]; });
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId); }, { tmuxSession: 'pt-x' });
+      await vi.waitFor(() => expect(readChildPids).toHaveBeenCalled());
+      await hook(NEW);
+      release();
+      await settle();
+      vi.advanceTimersToNextTimer();
+      await settle();
+      expect(seen).toEqual([NEW]);
+      watcher.stop();
+    });
+
+    it("an unknown detection after the hook never lets the arguments' session back, nor detects at every poll (#214 r1 (1))", async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      proc.unlisted.add(100);
+      vi.advanceTimersToNextTimer(); await settle();
+      proc.unlisted.delete(100);
+      const { readChildPids } = await import('@/lib/process-utils');
+      // The next poll that reads finds the codex: its process is all the news.
+      vi.advanceTimersToNextTimer(); await settle();
+      vi.mocked(readChildPids).mockClear();
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW]);
+      expect(readChildPids).not.toHaveBeenCalled();
+      watcher.stop();
+    });
+
+    it("a hook with no session after a named hook never lets the arguments' session back (#214 r2 (2))", async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      vi.advanceTimersToNextTimer(); await settle();
+      const { codexHookEvents } = await import('@/lib/providers/codex/hook-events');
+      codexHookEvents.emit('session-info', 'pt-x', { status: 'running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: CWD });
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW, 'running']);
+      watcher.stop();
+    });
+
+    it('every answer unknown after the hook: the watch keeps the hook session, then one end', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      proc.unlisted.add(100);
+      for (let i = 0; i < 5; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW]);
+      proc.unlisted.delete(100);
+      proc.children = [];
+      for (let i = 0; i < 3; i += 1) { vi.advanceTimersToNextTimer(); await settle(); }
+      expect(seen).toEqual([NEW, 'not-running']);
+      watcher.stop();
+    });
+
+    it('names the arguments\' session for a codex that already runs at the poll that finds the hook\'s codex gone', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      vi.advanceTimersToNextTimer();
+      await settle();
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual([NEW, OLD]));
+      watcher.stop();
+    });
+
+    it('names the arguments\' session again after an end that the watch saw with no process of its own', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      proc.children = [];
+      await poll(() => expect(seen).toEqual([NEW, 'not-running']));
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual([NEW, 'not-running', OLD]));
+      watcher.stop();
+    });
+
+    it('names the arguments\' session again for the next codex, once the hook\'s codex has ended', async () => {
+      const { watchSessionsDir } = await resumed();
+      const seen: (string | null)[] = [];
+      const watcher = watchSessionsDir(100, (info) => { seen.push(info.sessionId ?? info.status); }, { skipInitial: true, tmuxSession: 'pt-x' });
+      await hook(NEW);
+      vi.advanceTimersToNextTimer();
+      await settle();
+      proc.children = [];
+      await poll(() => expect(seen).toEqual([NEW, 'not-running']));
+      proc.children = [201];
+      proc.args.set(201, `codex resume ${OLD}`);
+      await poll(() => expect(seen).toEqual([NEW, 'not-running', OLD]));
+      watcher.stop();
+    });
+  });
+
   it('reports no end for a pane where it knew no codex: the saved session of a stopped tab stays', async () => {
     const stat = await failOn('stat', (file) => file === codexDir());
     const { watchSessionsDir } = await detection();

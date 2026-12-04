@@ -170,6 +170,8 @@ const TRANSCRIPT_READERS = [
   'src/lib/uploads-store.ts',
   'src/pages/api/uploads/[...path].ts',
   'src/pages/api/layout/file-content.ts',
+  // S5b2-2d part 7c-2
+  'src/lib/fleet-status-snapshot.ts',
 ];
 
 /** The part that moves the server's own reads of the agents' files to the agent side: it must be empty before service-user mode. */
@@ -194,16 +196,12 @@ type TReadEntry = readonly [whose: TReadClass, what: string, ...sites: string[]]
  * always be followed to its source (a transcript in a tab's record, a cwd from tmux), so each site is read and classed.
  */
 const FS_READS: Record<string, readonly TReadEntry[]> = {
-  'src/lib/address-lookup.ts': [
-    ['S5b2-2d', 'the messaging socket of a Claude session, which the agent\'s own process makes; its hook names the path (hook-dispatch.ts). A stat that fails reads as socket-missing',
-      'stat(socketPath)'],
-  ],
   'src/lib/agent-side/load-local.ts': [['server', 'the app\'s own bundle of the local side', 'existsSync(bundled)']],
   'src/lib/agent-side/local-files.ts': [
     ['agent-side', 'LOCAL_AGENT_FILES, the local side of IAgentFiles',
       'lstat(assertAgentPath(file))', 'lstat(file)', 'open(file)', 'readdir(assertAgentPath(dir))', 'readlink(assertAgentPath(file))',
       'realpath(assertAgentPath(file))',
-      'realpath(file)', 'realpath(p)', 'realpath(path.dirname(file))', 'realpath(rule.root)', 'stat(assertAgentPath(file))'],
+      'realpath(file)', 'realpath(p) ×2', 'realpath(path.dirname(file))', 'stat(assertAgentPath(file))'],
   ],
   'src/lib/agent-side/local-proc.ts': [
     ['agent-side', '/proc/<pid>/ (agentSide().proc and procFind)',
@@ -240,7 +238,6 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/fleet-cost/fleet-cost-service.ts': [
     ['server', 'fleet-cost-gh.json and fleet-cost-gh-budget.json', 'readFile(GH_BUDGET_FILE)', 'readFile(GH_CACHE_FILE)'],
   ],
-  'src/lib/fleet-status-snapshot.ts': [['S5b2-2d', 'the mtime of a tab\'s transcript (the path in the tab\'s record)', 'stat(file)']],
   'src/lib/flow-store.ts': [['server', 'workspaces/<ws>/flow.json', 'open(resolveFlowPath(wsId))', 'stat(filePath)']],
   'src/lib/github-board/service.ts': [['server', 'its cache under .purplemux', 'readFile(this.deps.cacheFile())']],
   'src/lib/grant-http.ts': [['server', 'workspaces/<ws>/layout.json', 'readFile(resolveLayoutFile(id))']],
@@ -431,9 +428,9 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
   'src/lib/liveness-manager.ts': [['S5b2-2d', 'an agent job\'s stderr and exit-code files', 'openJobFile(file)']],
   'src/lib/lock.ts': [['server', '/proc/<pid> of the lock\'s holder, a server', 'LOCAL_PROC as a value']],
   'src/lib/path-validation.ts': [
-    ['server', 'a remote transcript\'s copy, the server\'s own', 'LOCAL_AGENT_FILES as a value'],
-    ['S5b2-2d', 'a transcript a request names, its rule\'s folders, and the codex and grok sessions folders',
-      'readRuleJudge(rule)', 'realOfDeepest(resolved)', 'realOrSelf(root)'],
+    ['server', 'a remote transcript\'s copy, the server\'s own: its source, and its judge in isAllowedJsonlPathReal (#210 r1 (1))',
+      'LOCAL_AGENT_FILES as a value ×2'],
+    ['server', 'the remote transcript copies folder, the server\'s own (underRemoteCopies)', 'realOrSelf(remote)'],
   ],
   'src/lib/seat-host-io.ts': [['S5b2-2d', 'a seat\'s handoff file and its folder', 'openChecked(file)', 'realOfDeepest(folder)']],
   'src/lib/workspace-store.ts': [
@@ -454,7 +451,6 @@ const DERIVED_NOT_HELPERS: Record<string, string> = {
   generateDailyReport: 'a date, in a file name under stats/daily-reports/',
   readCachedReport: 'a date, in a file name under stats/daily-reports/',
   handoffRefusal: `its read is ${AGENT_HOME_PART} itself, whoever calls it (handoff-path.ts realOf)`,
-  isAllowedJsonlPathReal: `its reads are ${AGENT_HOME_PART} itself, whoever calls it (path-validation.ts)`,
   readTailReal: `its read is ${AGENT_HOME_PART} itself, whoever calls it (liveness-manager.ts)`,
 };
 
@@ -1116,11 +1112,8 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
   // The boot refusal belongs to the cut-over (S8); until then the empty set is a deploy gate.
   it(`the ${AGENT_HOME_PART} set: each module with the sites that are left; it must be {} before service-user mode`, () => {
     expect(agentHomePart()).toEqual({
-      'src/lib/address-lookup.ts': 1,
-      'src/lib/fleet-status-snapshot.ts': 1,
       'src/lib/handoff-path.ts': 1,
       'src/lib/liveness-manager.ts': 1,
-      'src/lib/path-validation.ts': 3,
       'src/lib/seat-host-io.ts': 2,
       'src/pages/api/cli/tabs/[tabId]/bg.ts': 1,
     });

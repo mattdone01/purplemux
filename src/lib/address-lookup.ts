@@ -1,8 +1,8 @@
-import fs from 'fs/promises';
 import type { ICaller } from '@/lib/caller';
 import { FOREIGN_MUTATION_HINT } from '@/lib/cli-error';
 import { createLogger } from '@/lib/logger';
 import { addressOf, clearAddress, socketPid, type IAddressEntry } from '@/lib/messaging-directory';
+import { agentStat } from '@/lib/path-validation';
 import type { IAllowGateState } from '@/lib/tab-allowlist';
 import type { TCliScope } from '@/lib/workspace-token';
 import type { ITab } from '@/types/terminal';
@@ -31,7 +31,7 @@ export interface IAddressLookupDeps {
   /** ADR-0046: the selected Scrum Master's own audited admission to a foreign workspace. */
   scrumMasterMayMutate: (scope: TCliScope, workspaceId: string) => Promise<boolean>;
   liveStatus: (tabId: string) => { agentSessionId: string | null; cliState: TCliState | null } | null;
-  /** Read only: `stat`. */
+  /** Read only: a `stat` through the agent side. */
   socketExists: (socketPath: string) => Promise<boolean>;
   /** Read only: `kill(pid, 0)`. */
   pidAlive: (pid: number) => boolean;
@@ -210,7 +210,9 @@ export const defaultAddressLookupDeps = async (): Promise<IAddressLookupDeps> =>
       const entry = getStatusManager().getAllForClient()[tabId];
       return entry ? { agentSessionId: entry.agentSessionId ?? null, cliState: entry.cliState ?? null } : null;
     },
-    socketExists: async (socketPath) => fs.stat(socketPath).then(() => true, () => false),
+    // S5b2-2d part 7c-2: the agent's own process makes the socket, so the agent side stats it. A stat it could not make
+    // reads as socket-missing, as before: the caller then sends through the queue.
+    socketExists: async (socketPath) => agentStat(socketPath).then((stat) => stat !== null, () => false),
     pidAlive,
     audit: appendCoordinationAudit,
     allowGateOf: async (tabId) => {

@@ -326,3 +326,32 @@ describe('rotation coverage in the fleet view (vel-D5 AC6)', () => {
     expect((await buildFleetView(deps, NOW)).rotation).toBeUndefined();
   });
 });
+
+describe('S5b2-2d part 7c-2: a tab transcript\'s mtime comes through its source', () => {
+  it('asks the agent side by a read of no bytes, under the transcript rule; an absent or refused one rejects', async () => {
+    const os = await import('os');
+    const path = await import('path');
+    const { setAgentSide } = await import('@/lib/agent-side');
+    const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
+    const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
+    const { transcriptMtime } = await import('@/lib/fleet-status-snapshot');
+    const seen = path.join(os.homedir(), '.claude', 'projects', 'p', 'only-the-agent-sees-it.jsonl');
+    const asked: Array<{ file: string; maxBytes: number; root: string }> = [];
+    const tail = async (file: string, request: { maxBytes: number; rule: { root: string } }) => {
+      asked.push({ file, maxBytes: request.maxBytes, root: request.rule.root });
+      if (file !== seen) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return { data: Buffer.alloc(0), offset: 0, end: 0, size: 9, mtimeMs: 1_790_000_000_000, pin: { dev: '1', ino: '2', birth: '0' } };
+    };
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: Object.assign(Object.create(LOCAL_AGENT_FILES), { tail }) });
+    try {
+      expect(await transcriptMtime(seen)).toBe(1_790_000_000_000);
+      expect(asked).toEqual([{ file: seen, maxBytes: 0, root: path.join(os.homedir(), '.claude', 'projects') }]);
+      await expect(transcriptMtime(path.join(path.dirname(seen), 'gone.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+      // A path with no transcript rule is never stat-ed by the server: it is refused.
+      await expect(transcriptMtime('/etc/passwd')).rejects.toThrow();
+      expect(asked).toHaveLength(2);
+    } finally {
+      setAgentSide(null);
+    }
+  });
+});

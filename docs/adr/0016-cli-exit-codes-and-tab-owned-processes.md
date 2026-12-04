@@ -94,6 +94,20 @@ The tab-owned process set is (a) every descendant of the pane pid and (b) every 
 
 As implemented (story 16, `src/lib/tab-reaper.ts`): `killSession(name, { tabId })` reaps BEFORE `kill-session`, while children whose parent is alive are still visible, from every tab close path (the CLI/UI close, pane close, workspace delete). The environ scan reads only processes of the server's uid, in parallel batches (a busy host has thousands), never the server's own pid; the pane shell itself goes with the session. `--keep-processes` signals only the pane's process group, as before. The marker outlives the session, so a tab whose session already ended (its shell exited, and the UI closes the tab itself) is still reaped by the marker scan. Never signalled, whatever environment they carry: pid 0 and 1, the server, its ancestors and the tmux server; and the server drops any `PMUX_TAB_ID` / `PMUX_TAB_TOKEN` / `PMUX_WORKSPACE_ID` from its own environment at boot, so a server started from inside a tab does not hand that tab's identity to what it spawns. A pid is signalled only while its start time still matches the scan (a reused pid is left alone). A stopped job gets SIGCONT after SIGTERM; after SIGKILL one rescan kills anything a target forked meanwhile, and a process is a survivor only if it is still there 1 s later. A zombie counts as dead. `comm` and `args` carry no control characters, so each process is one CLI line. The result names `envMarker: present | absent` (absent: a tab created before per-tab identity, whose pane descendants are still reaped). Each reap is one `tab-reap` line in `~/.purplemux/audit/coordination.jsonl` with the killed and surviving pids, `comm` and `args` (≤ 200 characters).
 
+Amendment, 4 Dec 2026 (later_reap_protected_set): a list that the reap needs and cannot read is never an empty list. The
+descendant walk (`getDescendantPids`) answers null when one list of children cannot be read. If the server's own
+descendants cannot be listed, the protected set is unknown: the reap signals nothing, and the result says
+`unread: protected-set`. If the pane's descendants or the marker scan cannot be read, the reap signals what it listed, and
+the result says `unread: targets`. Either way the audit line and the server log say why, and `tab orphans --reap` can reap
+what is left. The close of an idle tab still completes: the pane's process group and its session are closed, the route
+answers `ok: true` with `unread`, and the CLI exits 0 and prints a `reap:` line that names what is left. A tab with a turn
+or a launch in progress is kept (the pending-work check refuses the close, as for a survivor or an `unknown` target), and
+a restart is not confirmed: it answers 500 `restart-not-confirmed` with `reaped.unread`. The protected set is unknown also
+when a link of the server's ancestors, or the tmux server's pid, cannot be read (only tmux's own word is no server:
+"no server running on <path>", or "error connecting to <path> (No such file or directory)", read by the one local tmux
+reader; a server that ended during the call is asked again, as every local tmux read does). The orphan sweep obeys the same rule: a local scan reports the host `unread`, a local reap refuses every target
+`protected-set-unread`, and a session it closed with an unread reap is `unknown`, with `unread` in its audit line.
+
 ## Consequences
 - A caller branches on the exit code alone. Exit 4 is the one to never retry. `session-not-running` is exit 4 although a person can restart the session under the same tab id (`restartTabSession`, `crossCheckLayout`): no caller retry brings it back, so the CLI hint says a person must restart the tab.
 - Every new CLI route must return a `code` on each error and register it in the table in `bin/cli.js`. A code absent from the table exits 1, which a caller investigates rather than retries.

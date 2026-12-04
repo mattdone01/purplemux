@@ -190,6 +190,13 @@ describe('status manager automated prompt call paths', () => {
       manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: elsewhere });
       expect(watchers.get('worker')?.jsonlPath).toBe(thirdPath);
       expect(codexRateLimits.cacheFromJsonl).not.toHaveBeenCalledWith(elsewhere);
+
+      // #198 r3: the dispatcher asks which path the tab holds, and a null clears it.
+      expect(manager.jsonlPathForTmuxSession('tmux-worker')).toBe(thirdPath);
+      expect(manager.jsonlPathForTmuxSession('tmux-nobody')).toBeNull();
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { jsonlPath: null });
+      expect(manager.jsonlPathForTmuxSession('tmux-worker')).toBeNull();
+      expect(watchers.has('worker')).toBe(false);
     } finally {
       await manager.shutdown();
       await removeTempHome(dir);
