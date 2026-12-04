@@ -755,7 +755,16 @@ export interface IMissionSnapshot {
    * line; absent from an older server.
    */
   orphanedByWorkspace?: IMissionOrphanedWorkspaceCount[];
+  /**
+   * mc-receipts R8c, the CLI snapshot only: which answers `orphanedTotal` and `orphanedByWorkspace` count. `fleet`:
+   * every orphaned answer in the store, served to the tab that holds owner-chat; `workspace`: the named workspace's
+   * own, served to every other caller (a live workspace has none). Absent from the owner's GET /api/mission-control,
+   * whose totals are always the fleet's.
+   */
+  orphanedScope?: TMissionOrphanedScope;
 }
+
+export type TMissionOrphanedScope = 'fleet' | 'workspace';
 
 /** mc-receipts R8: one deleted workspace's orphaned answers. */
 export interface IMissionOrphanedWorkspaceCount {
