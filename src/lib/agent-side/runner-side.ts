@@ -472,6 +472,10 @@ const errorOf = (wire: IWireError, output: { stdout?: string | Buffer; stderr?: 
 const fileErrorOf = (wire: IWireError): Error =>
   Object.assign(new Error(wire.message), wire.code === undefined || wire.code === null ? {} : { code: wire.code });
 
+/** A tail through the runner has no wire call yet: it rejects, and the caller reads the transcript as unreadable. */
+const tailNotYet = (): Promise<never> =>
+  Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent tail reads through the runner are not served yet'));
+
 /** The agent side in service-user mode: every call goes to the live runner, or rejects when there is none. */
 export class RunnerAgentSide implements IAgentSide {
   readonly kind = 'runner' as const;
@@ -493,6 +497,7 @@ export class RunnerAgentSide implements IAgentSide {
     rename: (from, to) => this.file(() => fileCalls.rename(from, to)) as Promise<void>,
     chmod: (target, mode) => this.file(() => fileCalls.chmod(target, mode)) as Promise<void>,
     createConfined: (file, data, rule) => this.file(() => fileCalls.createConfined(file, data, rule)) as Promise<void>,
+    tail: tailNotYet,
   };
 
   /** Builds the call (the shared grammar refuses EINVAL, as the local side does), then sends it to the live runner. */

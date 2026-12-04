@@ -310,8 +310,11 @@ describe.skipIf(process.platform !== 'linux')('one runner, takeover, and a lost 
       ['chmod', () => files.chmod('/tmp/s5c2', 0o600)],
       ['createConfined', () => files.createConfined('/tmp/s5c2', 'x', { roots: ['/tmp'] })],
     ];
-    expect(calls.map(([name]) => name).sort()).toEqual(Object.keys(files).sort());
+    expect([...calls.map(([name]) => name), 'tail'].sort()).toEqual(Object.keys(files).sort());
     for (const [, call] of calls) await expect(call()).rejects.toMatchObject({ code: 'ERUNNERDOWN' });
+    // A tail has no wire call yet: it rejects as unsupported, with a runner or without one.
+    await expect(files.tail('/tmp/s5c2', { offset: 0, maxBytes: 1, rule: { root: '/tmp' } }))
+      .rejects.toMatchObject({ code: 'ERUNNERUNSUPPORTED' });
     // A terminal and a process with no runner: tests/unit/agent-side/runner-streams.test.ts.
     // A watch through the runner comes in a later part: until then its ready rejects, and no handler runs (#141).
     const onChange = vi.fn();

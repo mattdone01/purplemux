@@ -10,6 +10,7 @@ import {
 } from '@/lib/session-parser';
 import { hashEntryId } from '@/lib/entry-identity';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from './transcript-source-helper';
 
 const SESSION_ID = '11111111-2222-3333-4444-555555555555';
 
@@ -48,7 +49,7 @@ describe('Claude entry identity', () => {
   it('uses the record uuid as the id when a record yields a single entry', async () => {
     const file = await writeSession([userLine('uuid-user-1', 'hello')]);
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
 
     expect(entries).toHaveLength(1);
     expect(entries[0].id).toBe('uuid-user-1');
@@ -58,7 +59,7 @@ describe('Claude entry identity', () => {
   it('suffixes the id with the ordinal when one record yields several entries', async () => {
     const file = await writeSession([assistantLine('uuid-a-1', multiEntryContent(1))]);
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
 
     expect(entries.map((e) => e.id)).toEqual(['uuid-a-1#0', 'uuid-a-1#1', 'uuid-a-1#2']);
     expect(entries.map((e) => e.seq)).toEqual([0, 1, 2]);
@@ -73,7 +74,7 @@ describe('Claude entry identity', () => {
     });
     const file = await writeSession([line]);
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
 
     expect(entries[0].id).toBe(hashEntryId(SESSION_ID, 0, 0));
     expect(entries[0].id).toHaveLength(21);
@@ -87,8 +88,8 @@ describe('Claude entry identity', () => {
       assistantLine('a2', multiEntryContent(2)),
     ]);
 
-    const first = await parseSessionFile(file);
-    const second = await parseSessionFile(file);
+    const first = await parseSessionFile(sourceOf(file));
+    const second = await parseSessionFile(sourceOf(file));
 
     expect(identity(second.entries)).toEqual(identity(first.entries));
     expect(new Set(first.entries.map((e) => e.id)).size).toBe(first.entries.length);
@@ -101,7 +102,7 @@ describe('Claude entry identity', () => {
         : assistantLine(`a${i}`, multiEntryContent(i)))),
     );
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
     const seqs = entries.map((e) => e.seq ?? -1);
 
     expect(seqs[0]).toBe(0);
@@ -115,8 +116,8 @@ describe('Claude entry identity', () => {
       Array.from({ length: 10 }, (_, i) => userLine(`u${i}`, `message ${i}`)),
     );
 
-    const full = await parseSessionFile(file);
-    const tail = await readTailEntries(file, 4);
+    const full = await parseSessionFile(sourceOf(file));
+    const tail = await readTailEntries(sourceOf(file), 4);
 
     expect(identity(tail.entries)).toEqual(identity(full.entries.slice(-4)));
   });
@@ -126,11 +127,11 @@ describe('Claude entry identity', () => {
       Array.from({ length: 20 }, (_, i) => userLine(`u${i}`, `message ${i}`)),
     );
 
-    const full = await parseSessionFile(file);
+    const full = await parseSessionFile(sourceOf(file));
     const pages: ITimelineEntry[][] = [];
-    let before = (await readTailEntries(file, 5)).startByteOffset;
+    let before = (await readTailEntries(sourceOf(file), 5)).startByteOffset;
     while (before > 0) {
-      const page = await readEntriesBefore(file, before, 5);
+      const page = await readEntriesBefore(sourceOf(file), before, 5);
       if (page.entries.length === 0) break;
       pages.unshift(page.entries);
       before = page.startByteOffset;
@@ -154,8 +155,8 @@ describe('Claude entry identity', () => {
     const headSize = (await fs.stat(file)).size;
     await fs.appendFile(file, `${tail.join('\n')}\n`, 'utf-8');
 
-    const full = await parseSessionFile(file);
-    const incremental = await parseIncremental(file, headSize);
+    const full = await parseSessionFile(sourceOf(file));
+    const incremental = await parseIncremental(sourceOf(file), headSize);
 
     expect(identity(incremental.newEntries)).toEqual(identity(full.entries.slice(head.length + 2)));
   });
@@ -167,13 +168,13 @@ describe('Claude entry identity', () => {
     const split = Math.floor(partial.length / 2);
     await fs.appendFile(file, partial.slice(0, split), 'utf-8');
 
-    const firstPass = await parseIncremental(file, (await fs.stat(file)).size - split);
+    const firstPass = await parseIncremental(sourceOf(file), (await fs.stat(file)).size - split);
     expect(firstPass.newEntries).toHaveLength(0);
     expect(firstPass.pendingBuffer.toString('utf-8')).toBe(partial.slice(0, split));
 
     await fs.appendFile(file, `${partial.slice(split)}\n`, 'utf-8');
-    const secondPass = await parseIncremental(file, firstPass.newOffset, firstPass.pendingBuffer);
-    const full = await parseSessionFile(file);
+    const secondPass = await parseIncremental(sourceOf(file), firstPass.newOffset, firstPass.pendingBuffer);
+    const full = await parseSessionFile(sourceOf(file));
 
     expect(identity(secondPass.newEntries)).toEqual(identity(full.entries.slice(1)));
   });
@@ -226,7 +227,7 @@ describe('Claude entry identity', () => {
       attachment,
     ]);
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
 
     expect(entries.length).toBeGreaterThan(6);
     for (const entry of entries) {
@@ -259,7 +260,7 @@ describe('Claude entry identity', () => {
       userLine('u1', 'done'),
     ]);
 
-    const { entries } = await parseSessionFile(file);
+    const { entries } = await parseSessionFile(sourceOf(file));
     const group = entries.find((e) => e.type === 'agent-group');
 
     expect(group).toBeDefined();

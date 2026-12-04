@@ -23,6 +23,7 @@ const files: IAgentFiles = {
   rename: rejects,
   chmod: rejects,
   createConfined: rejects,
+  tail: rejects,
 };
 
 /** A watch that never arms: its ready rejects ENOAGENTSIDE, and no handler runs. */

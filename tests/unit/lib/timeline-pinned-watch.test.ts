@@ -89,6 +89,41 @@ describe('a client transcript watch reads only the pinned file (S10 review r2 C)
     await vi.waitFor(() => expect(errors(ws)).toContain('forbidden-path'), { timeout: 3000 });
   });
 
+  it('a file put in place of the checked one by a rename ends the watch (AGENT_FILE_REPLACED)', async () => {
+    const { ws, file } = await subscribe();
+    await fs.writeFile(`${file}.new`, line('r1', SECRET));
+    await fs.rename(`${file}.new`, file);
+    await vi.waitFor(() => expect(errors(ws)).toContain('forbidden-path'), { timeout: 3000 });
+    expect(JSON.stringify(ws.sent)).not.toContain(SECRET);
+  });
+
+  it('the checked file truncated and written again under the same inode is read again from the start (S5b2-2a)', async () => {
+    const { ws, file } = await subscribe();
+    const { ino } = await fs.stat(file);
+    const inits = () => ws.sent.filter((m) => m.type === 'timeline:init');
+    const before = inits().length;
+    const sentBefore = ws.sent.length;
+    // longer than before, so only the rewrite check (not the size) can see it
+    await fs.writeFile(file, line('w1', 'rewritten one') + line('w2', 'rewritten two'));
+    expect((await fs.stat(file)).ino).toBe(ino);
+    // the client's view after the last init: that init's entries and the appends after it
+    const view = () => {
+      const after = ws.sent.slice(sentBefore);
+      const last = after.map((m) => m.type).lastIndexOf('timeline:init');
+      return last < 0 ? '' : JSON.stringify(after.slice(last));
+    };
+    await vi.waitFor(() => {
+      expect(inits().length).toBeGreaterThan(before);
+      expect(view()).toContain('rewritten two');
+    }, { timeout: 3000 });
+    expect(view()).toContain('rewritten one');
+    expect(view()).not.toContain('checked file');
+    // no append before the re-init carries a part of the new file read from the old offset
+    const firstReinit = ws.sent.findIndex((m, i) => i >= sentBefore && m.type === 'timeline:init');
+    expect(ws.sent.slice(sentBefore, firstReinit).filter((m) => m.type === 'timeline:append')).toEqual([]);
+    expect(errors(ws)).toEqual([]);
+  });
+
   it('the file growing in place is served as before', async () => {
     const { ws, file } = await subscribe();
     await fs.appendFile(file, line('u2', 'checked file grows'));

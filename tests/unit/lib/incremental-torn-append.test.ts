@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseIncremental, parseJsonlContent } from '@/lib/session-parser';
 import { createCodexParser } from '@/lib/session-parser-codex';
 import type { ITimelineEntry } from '@/types/timeline';
+import { sourceOf } from './transcript-source-helper';
 
 /**
  * F9: an append can tear a multi-byte character in half. The remainder is
@@ -74,10 +75,10 @@ describe('a torn multi-byte append', () => {
     const cut = midCharacterByte(full, Buffer.byteLength(`${first}\n`, 'utf-8'));
 
     const file = await writeBytes('claude-torn.jsonl', full.subarray(0, cut));
-    const opening = await parseIncremental(file, 0);
+    const opening = await parseIncremental(sourceOf(file), 0);
 
     await fs.appendFile(file, full.subarray(cut));
-    const closing = await parseIncremental(file, opening.newOffset, opening.pendingBuffer);
+    const closing = await parseIncremental(sourceOf(file), opening.newOffset, opening.pendingBuffer);
 
     const entries = [...opening.newEntries, ...closing.newEntries];
     const whole = parseJsonlContent(full.toString('utf-8'), 0);
@@ -98,13 +99,13 @@ describe('a torn multi-byte append', () => {
 
     const file = await writeBytes(`rollout-2026-08-16T00-00-00-${SESSION_ID}.jsonl`, full.subarray(0, cut));
 
-    const streaming = createCodexParser(file);
+    const streaming = createCodexParser(sourceOf(file));
     const opening = await streaming.parseIncremental();
     await fs.appendFile(file, full.subarray(cut));
     const closing = await streaming.parseIncremental();
     const entries = [...opening.newEntries, ...closing.newEntries];
 
-    const wholeFile = createCodexParser(file);
+    const wholeFile = createCodexParser(sourceOf(file));
     const whole = await wholeFile.parseAll();
 
     expect(identity(entries)).toEqual(identity(whole.entries));
@@ -124,7 +125,7 @@ describe('a torn multi-byte append', () => {
     let pending = undefined as Buffer | undefined;
     const entries: ITimelineEntry[] = [];
     const result = async () => {
-      const page = await parseIncremental(file, offset, pending);
+      const page = await parseIncremental(sourceOf(file), offset, pending);
       offset = page.newOffset;
       pending = page.pendingBuffer;
       entries.push(...page.newEntries);
@@ -164,18 +165,18 @@ describe('a complete record with no trailing newline still emits on the append t
     const file = path.join(dir, 'claude-early.jsonl');
     await fs.writeFile(file, `${first}\n`, 'utf-8');
 
-    const opening = await parseIncremental(file, 0);
+    const opening = await parseIncremental(sourceOf(file), 0);
     expect(opening.newEntries).toHaveLength(1);
 
     await fs.appendFile(file, second, 'utf-8');
-    const early = await parseIncremental(file, opening.newOffset, opening.pendingBuffer);
+    const early = await parseIncremental(sourceOf(file), opening.newOffset, opening.pendingBuffer);
 
     expect(early.newEntries).toHaveLength(1);
     expect(textOf(early.newEntries)).toEqual(['unterminated 中文']);
     expect(early.pendingBuffer).toHaveLength(0);
 
     await fs.appendFile(file, '\n', 'utf-8');
-    const afterNewline = await parseIncremental(file, early.newOffset, early.pendingBuffer);
+    const afterNewline = await parseIncremental(sourceOf(file), early.newOffset, early.pendingBuffer);
     expect(afterNewline.newEntries).toHaveLength(0);
   });
 
@@ -183,7 +184,7 @@ describe('a complete record with no trailing newline still emits on the append t
     const file = path.join(dir, `rollout-2026-08-16T00-00-00-${SESSION_ID}.jsonl`);
     await fs.writeFile(file, `${codexMeta()}\n`, 'utf-8');
 
-    const streaming = createCodexParser(file);
+    const streaming = createCodexParser(sourceOf(file));
     await streaming.parseIncremental();
 
     await fs.appendFile(file, codexUser(1, 'unterminated 中文'), 'utf-8');
@@ -201,12 +202,12 @@ describe('a complete record with no trailing newline still emits on the append t
     const record = claudeRecord(0, 'still writing');
     await fs.writeFile(file, record.slice(0, record.length - 5), 'utf-8');
 
-    const held = await parseIncremental(file, 0);
+    const held = await parseIncremental(sourceOf(file), 0);
     expect(held.newEntries).toHaveLength(0);
     expect(held.pendingBuffer.length).toBeGreaterThan(0);
 
     await fs.appendFile(file, `${record.slice(record.length - 5)}\n`, 'utf-8');
-    const released = await parseIncremental(file, held.newOffset, held.pendingBuffer);
+    const released = await parseIncremental(sourceOf(file), held.newOffset, held.pendingBuffer);
     expect(released.newEntries).toHaveLength(1);
   });
 });

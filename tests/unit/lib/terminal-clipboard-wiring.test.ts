@@ -276,6 +276,17 @@ describe('copy verifies the selection: the server text must be the text shown be
     expect(ctx.events).toEqual(['arm', 'refused:char']);
   });
 
+  it('a no-break space reaches the clipboard as the ASCII space the user saw (S11c-blanks)', async () => {
+    // The drag covers columns 0-4, "hi<U+00A0>#;": pasted as is, bash would take "hi<U+00A0>#" as one word and run
+    // the text after the "#" that the screen shows as a comment.
+    const ctx = setup({ selection: async () => 'hi\u00A0#;' });
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hi\u00A0#; echo RAN']);
+    drag(ctx);
+    const [item] = clipboard.write.mock.calls[0][0] as FakeClipboardItem[];
+    expect(await (await item.items['text/plain']).text()).toBe('hi #;');
+    await vi.waitFor(() => expect(ctx.events).toEqual(['arm', 'copied']));
+  });
+
   it('a drag over concealed text copies nothing, with one refusal', async () => {
     // The drag covers columns 0-4, "hello"; "el" is concealed, so the user saw "h  lo".
     const ctx = setup({ selection: async () => 'hello' });

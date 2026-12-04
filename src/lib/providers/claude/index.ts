@@ -16,6 +16,7 @@ import { readClaudeRuntimeSnapshot } from '@/lib/providers/claude/runtime-snapsh
 import { readClaudeSessionHistoryStats } from '@/lib/providers/claude/session-history-stats';
 import type { IAgentProvider } from '@/lib/providers/types';
 import type { ITab, IAgentState } from '@/types/terminal';
+import { transcriptSource } from '@/lib/path-validation';
 
 export const CLAUDE_PROVIDER_ID = 'claude';
 
@@ -99,7 +100,7 @@ export const claudeProvider: IAgentProvider = {
 
   parsePaneTitle,
   sessionIdFromJsonlPath,
-  readRuntimeSnapshot: readClaudeRuntimeSnapshot,
+  readRuntimeSnapshot: (jsonlPath, options) => readClaudeRuntimeSnapshot(transcriptSource(jsonlPath), options),
   readSessionHistoryStats: readClaudeSessionHistoryStats,
   preflight: runClaudePreflight,
   writeWorkspacePrompt: writeClaudePromptFile,

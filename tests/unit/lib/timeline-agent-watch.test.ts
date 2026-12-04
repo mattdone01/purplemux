@@ -309,3 +309,69 @@ describe('a session that starts during connect (r4, probe B)', () => {
     ws.close();
   });
 });
+
+describe('the rewrite check beside other readers of the watched file (#147 review r1)', () => {
+  const inits = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:init');
+  const appends = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:append');
+
+  it('(1) a client that joins while appends wait does not hide a same-inode rewrite from the watch', async () => {
+    useFakeSide();
+    const { ws: first, file } = await subscribe();
+    await vi.waitFor(() => expect(fileWatches(file)).toHaveLength(1));
+    // appends wait: the file grows, and no change event has reached the watch yet
+    await fs.appendFile(file, line('u2', 'waiting append'));
+    // a second client joins now: its init reads the file to its end
+    const second = new FakeSocket();
+    await handleTimelineConnection(second as never, { url: `/api/timeline?session=pt-ws-a-pane-b-tab-j${n}&panelType=claude-code` } as never);
+    second.emit('message', Buffer.from(JSON.stringify({ type: 'timeline:subscribe', jsonlPath: file })));
+    await vi.waitFor(() => expect(inits(second).some((m) => JSON.stringify(m).includes('waiting append'))).toBe(true));
+    // the file is truncated and written again under the same inode, longer than every offset read so far
+    const { ino } = await fs.stat(file);
+    const regrown = Array.from({ length: 20 }, (_, i) => line(`B-${i}`, `rewritten ${i}`)).join('');
+    await fs.writeFile(file, regrown);
+    expect((await fs.stat(file)).ino).toBe(ino);
+    const before = inits(first).length;
+    fileWatches(file)[0].handlers.onChange();
+    await vi.waitFor(() => expect(inits(first).length).toBeGreaterThan(before), { timeout: 3000 });
+    const last = JSON.stringify(inits(first).at(-1));
+    expect(last).toContain('"B-0"');
+    expect(last).toContain('"B-19"');
+    // no client gets a part of the new file read from an old offset
+    for (const ws of [first, second]) {
+      expect(appends(ws).filter((m) => JSON.stringify(m).includes('rewritten'))).toEqual([]);
+    }
+    first.close();
+    second.close();
+  });
+
+  it('(5) the server watch follows a file put in place by a rename: it is sent again, and the watch is armed again', async () => {
+    useFakeSide();
+    n += 1;
+    const sessionId = sid();
+    const project = path.join(fx.home, '.claude', 'projects', `-srv-moved-${n}`);
+    const file = path.join(project, `${sessionId}.jsonl`);
+    await fs.mkdir(project, { recursive: true });
+    await fs.writeFile(file, line('u1', 'old file'));
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'running', sessionId, jsonlPath: file, pid: 7, startedAt: null, cwd: `/srv/moved-${n}` });
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    const ws = await connect(`pt-ws-a-pane-b-tab-m${n}`);
+    await vi.waitFor(() => expect(inits(ws).some((m) => JSON.stringify(m).includes('old file'))).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(fileWatches(file)).toHaveLength(1));
+    // a new file is put in place of the watched one (the old inode keeps the old watch)
+    await fs.writeFile(`${file}.new`, line('n1', 'new file'));
+    await fs.rename(`${file}.new`, file);
+    fileWatches(file)[0].handlers.onChange();
+    await vi.waitFor(() => expect(inits(ws).some((m) => JSON.stringify(m).includes('new file'))).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(fileWatches(file)).toHaveLength(2), { timeout: 3000 });
+    expect(fileWatches(file)[0].closed).toBe(true);
+    expect(fileWatches(file)[1].request).toEqual({ path: file, kind: 'file' });
+    // the new watch serves the new file's growth
+    await fs.appendFile(file, line('n2', 'new file grows'));
+    fileWatches(file)[1].handlers.onChange();
+    await vi.waitFor(() => expect(appends(ws).some((m) => JSON.stringify(m).includes('new file grows'))).toBe(true), { timeout: 3000 });
+    expect(ws.sent.filter((m) => m.type === 'timeline:error')).toEqual([]);
+    ws.close();
+  });
+});

@@ -62,7 +62,7 @@ export const resolveAgentHome = (user: string, server: string, passwd: string, r
 };
 
 /** The real path of `p`, or `p` itself when it does not exist yet. */
-const realOrSelf = (p: string): string => {
+export const realOrSelf = (p: string): string => {
   try {
     return fs.realpathSync(/* turbopackIgnore: true */ p);
   } catch {

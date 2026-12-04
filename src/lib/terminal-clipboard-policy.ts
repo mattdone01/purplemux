@@ -88,10 +88,14 @@ export const writeProgramClipboardPrompt = (on: boolean, storage: IStorageLike |
 };
 
 /**
- * Characters that would not show in the sheet, or would reorder what it shows: C0 and C1 controls
- * other than newline and tab, the soft hyphen, and the zero-width and direction characters.
+ * Characters that would not show in the sheet, would reorder what it shows, or would show as a space that
+ * is not one: C0 and C1 controls other than newline and tab; every Default_Ignorable code point (the soft
+ * hyphen, the zero-width, direction and tag characters, the fillers, the variation selectors); every
+ * White_Space character other than space, tab and newline (U+00A0, U+3000, the line and paragraph separators
+ * U+2028 and U+2029), and the braille blank U+2800: each draws as a blank, and a shell splits no word at it
+ * (S11c-blanks).
  */
-const HIDDEN_CHAR = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+const HIDDEN_CHAR = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2800\p{Default_Ignorable_Code_Point}]|(?![\u0020\t\n])\p{White_Space}/gu;
 
 /**
  * The text as the sheet shows it: each hidden character becomes `⟨U+XXXX⟩`, so the sheet shows

@@ -25,7 +25,8 @@ import { orderFilePath } from '@/lib/standing-orders-store';
 import { workspaceHomeDir } from '@/lib/workspace-home';
 import { agentUid, jobFileRefusal, openJobFile } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
-import { isAllowedJsonlPathReal, withVerifiedTranscript } from '@/lib/path-validation';
+import { isAllowedJsonlPathReal, transcriptSource } from '@/lib/path-validation';
+import { AGENT_FILE_REPLACED } from '@/lib/agent-side/types';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
 import { readTranscriptFirstLine } from '@/lib/providers/codex/session-meta-line';
 import { parseSessionsQuery } from '@/pages/api/timeline/sessions-v2';
@@ -465,23 +466,35 @@ describe('workspace transcripts: the fixed grammar on real paths (S10 review r1 
   });
 });
 
-describe('withVerifiedTranscript reads the checked file through its descriptor (S10 review r2 D)', () => {
-  it('a folder swapped for a link inside the read still reads the checked bytes', async () => {
+describe('a transcript source reads only the checked file (S10 review r2 D; S5b2-2a)', () => {
+  it('a folder swapped for a link between two reads refuses the second read, and sends none of its bytes', async () => {
     const project = path.join(os.homedir(), '.claude', 'projects', '-d-repo');
     const file = write(path.join(project, '0f9e2c4a-dddd-2222-3333-444455556666.jsonl'), 'checked bytes\n');
     const outside = path.join(scratch, 'd-outside');
     write(path.join(outside, path.basename(file)), SECRET);
-    const [ioPath, bytes] = await withVerifiedTranscript(file, async (io) => {
-      fs.renameSync(project, `${project}-old`);
-      fs.symlinkSync(outside, project);
-      return [io, fs.readFileSync(io, 'utf-8')] as const;
-    });
-    expect(ioPath).toMatch(/^\/proc\/self\/fd\/\d+$/);
-    expect(bytes).toBe('checked bytes\n');
-    // the request's path itself now names the other file
-    expect(fs.readFileSync(file, 'utf-8')).toBe(SECRET);
-    fs.unlinkSync(project);
-    fs.renameSync(`${project}-old`, project);
+    const source = transcriptSource(file);
+    expect((await source.range(0)).data.toString('utf-8')).toBe('checked bytes\n');
+    fs.renameSync(project, `${project}-old`);
+    fs.symlinkSync(outside, project);
+    try {
+      await expect(source.tail(0, 64)).rejects.toMatchObject({ name: 'PathConfinementError' });
+      expect(source.refused).toBe(true);
+      // the request's path itself now names the other file
+      expect(fs.readFileSync(file, 'utf-8')).toBe(SECRET);
+    } finally {
+      fs.unlinkSync(project);
+      fs.renameSync(`${project}-old`, project);
+    }
+  });
+
+  it('a file put in place of the checked one, inside the root, is another file: refused before a byte is read', async () => {
+    const file = write(path.join(os.homedir(), '.claude', 'projects', '-e-repo', 's.jsonl'), 'checked bytes\n');
+    const source = transcriptSource(file);
+    await source.tail(0, 0);
+    fs.renameSync(file, `${file}.old`);
+    write(file, SECRET);
+    await expect(source.tail(0, 64)).rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+    expect(source.refused).toBe(true);
   });
 });
 

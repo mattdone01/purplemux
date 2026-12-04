@@ -1,10 +1,10 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { parseGrokContent } from '@/lib/session-parser-grok';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import type { IAgentRuntimeSnapshot, IAgentSessionHistoryStats } from '@/lib/providers/types';
 import type { ICurrentAction } from '@/types/status';
 import { TURN_TAIL_CHARS } from '@/lib/turn-end';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import type { ITimelineEntry } from '@/types/timeline';
 
 const MAX_SNIPPET_LENGTH = 200;
@@ -41,10 +41,11 @@ export const emptyGrokSnapshot = (): IAgentRuntimeSnapshot => ({
  * the lines before it and the whole transcript is parsed. The result is cached
  * on mtime, which keeps a poll on an idle session free.
  */
-const readEntries = async (jsonlPath: string): Promise<ITimelineEntry[]> => {
+const readEntries = async (source: ITranscriptSource): Promise<ITimelineEntry[]> => {
+  const jsonlPath = source.path;
   let mtimeMs: number;
   try {
-    mtimeMs = (await fs.stat(jsonlPath)).mtimeMs;
+    mtimeMs = (await source.tail(0, 0)).mtimeMs;
   } catch {
     return [];
   }
@@ -54,7 +55,7 @@ const readEntries = async (jsonlPath: string): Promise<ITimelineEntry[]> => {
 
   let content: string;
   try {
-    content = await fs.readFile(jsonlPath, 'utf-8');
+    content = (await source.range(0)).data.toString('utf-8');
   } catch {
     return [];
   }
@@ -122,8 +123,8 @@ export const summarizeGrokEntries = (
   };
 };
 
-export const readGrokRuntimeSnapshot = async (jsonlPath: string): Promise<IAgentRuntimeSnapshot> =>
-  summarizeGrokEntries(await readEntries(jsonlPath), Date.now());
+export const readGrokRuntimeSnapshot = async (source: ITranscriptSource): Promise<IAgentRuntimeSnapshot> =>
+  summarizeGrokEntries(await readEntries(source), Date.now());
 
 const EMPTY_STATS: IAgentSessionHistoryStats = {
   toolUsage: {},
@@ -138,9 +139,9 @@ const EMPTY_STATS: IAgentSessionHistoryStats = {
 const PATH_IN_SUMMARY = /(?:^|\s)((?:\/|\.{0,2}\/)?[\w.@/-]+\.[\w]+)(?=\s|$|\))/;
 
 export const readGrokSessionHistoryStats = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
 ): Promise<IAgentSessionHistoryStats> => {
-  const entries = await readEntries(jsonlPath);
+  const entries = await readEntries(source);
   if (entries.length === 0) return EMPTY_STATS;
 
   const toolUsage: Record<string, number> = {};

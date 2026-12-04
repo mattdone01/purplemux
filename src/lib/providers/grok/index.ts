@@ -14,6 +14,7 @@ import { isValidGrokSessionId } from '@/lib/providers/grok/session-store';
 import { GROK_PROVIDER_ID } from '@/lib/session-parser-grok';
 import type { IAgentLaunchCommandOptions, IAgentPreflight, IAgentProvider } from '@/lib/providers/types';
 import type { IAgentState, ITab } from '@/types/terminal';
+import { transcriptSource } from '@/lib/path-validation';
 
 export { GROK_PROVIDER_ID };
 
@@ -127,7 +128,7 @@ export const grokProvider: IAgentProvider = {
   /** grok's TUI does not write a pane title. */
   parsePaneTitle: () => null,
   sessionIdFromJsonlPath: grokSessionIdFromJsonlPath,
-  readRuntimeSnapshot: (jsonlPath) => readGrokRuntimeSnapshot(jsonlPath),
-  readSessionHistoryStats: (jsonlPath) => readGrokSessionHistoryStats(jsonlPath),
+  readRuntimeSnapshot: (jsonlPath) => readGrokRuntimeSnapshot(transcriptSource(jsonlPath)),
+  readSessionHistoryStats: (jsonlPath) => readGrokSessionHistoryStats(transcriptSource(jsonlPath)),
   preflight: grokAgentPreflight,
 };

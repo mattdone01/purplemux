@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import { INTERRUPT_PREFIX, summarizeToolCall } from '@/lib/session-parser';
 import type { IAgentRuntimeSnapshot, IRuntimeSnapshotOptions, ITurnError } from '@/lib/providers/types';
 import { classifyTurnErrorText } from '@/lib/providers/turn-error-class';
@@ -8,6 +7,7 @@ import {
   openBackgroundTasks,
   readBackgroundLedger,
 } from '@/lib/providers/claude/background-ledger';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import type { ICurrentAction } from '@/types/status';
 import type { TToolName } from '@/types/timeline';
 
@@ -242,10 +242,12 @@ const fromCache = (cached: IJsonlIdleCache, idle: boolean, stale: boolean): IAge
 });
 
 const readTailSnapshot = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   options: { force?: boolean },
 ): Promise<IAgentRuntimeSnapshot> => {
-  const stat = await fs.stat(jsonlPath);
+  const jsonlPath = source.path;
+  // A tail of no bytes is the stat: it sees the same file the reads below see (the source's pin, S5b2-2a).
+  const stat = await source.tail(0, 0);
   if (stat.size === 0) return { ...emptySnapshot(), idle: true };
 
   const cached = jsonlIdleCache.get(jsonlPath);
@@ -257,14 +259,12 @@ const readTailSnapshot = async (
     return fromCache(cached, false, false);
   }
 
-  const handle = await fs.open(jsonlPath, 'r');
-  try {
+  {
     const elapsed = Date.now() - stat.mtimeMs;
     const readLines = async (size: number): Promise<string[]> => {
       const readSize = Math.min(stat.size, size);
-      const buffer = Buffer.alloc(readSize);
-      await handle.read(buffer, 0, readSize, stat.size - readSize);
-      return buffer.toString('utf-8').split('\n').filter((l) => l.trim());
+      const { data } = await source.tail(stat.size - readSize, readSize);
+      return data.toString('utf-8').split('\n').filter((l) => l.trim());
     };
 
     const lines = await readLines(JSONL_TAIL_SIZE);
@@ -300,22 +300,20 @@ const readTailSnapshot = async (
     };
     jsonlIdleCache.set(jsonlPath, entry);
     return fromCache(entry, scan.idle, scan.stale);
-  } finally {
-    await handle.close();
   }
 };
 
 export const readClaudeRuntimeSnapshot = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   options: IRuntimeSnapshotOptions = {},
 ): Promise<IAgentRuntimeSnapshot> => {
   let snapshot: IAgentRuntimeSnapshot;
   try {
-    snapshot = { ...await readTailSnapshot(jsonlPath, options), transcriptRead: true };
+    snapshot = { ...await readTailSnapshot(source, options), transcriptRead: true };
   } catch {
     return { ...emptySnapshot(), transcriptRead: false };
   }
-  return options.withBackground ? withBackgroundWork(jsonlPath, snapshot, options) : snapshot;
+  return options.withBackground ? withBackgroundWork(source.path, snapshot, options) : snapshot;
 };
 
 export const __testing = {
