@@ -402,6 +402,11 @@ export interface ITimelineErrorMessage {
   type: 'timeline:error';
   code: string;
   message: string;
+  /**
+   * With code 'read-failed' (later_timeline_empty_on_error): the code of the transcript read that failed, such as
+   * ERUNNERDOWN or ETIMEDOUT. The client shows it only through the label map (timeline-read-failure.ts).
+   */
+  readCode?: string;
 }
 
 export interface ITimelineResumeStartedMessage {

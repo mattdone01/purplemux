@@ -12,6 +12,7 @@
   "notRunningHint2": "即可查看時間軸。",
   "loadMore": "載入更早的訊息",
   "loadOlderFailed": "無法讀取較早的訊息。",
+  "timelineReadFailed": "無法讀取時間軸。",
   "readFailureRunner": "代理執行器未連線。",
   "readFailureTimeout": "讀取耗時過長。",
   "readFailureAccess": "目前的權限無法讀取對話紀錄。",

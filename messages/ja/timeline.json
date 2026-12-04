@@ -12,6 +12,7 @@
   "notRunningHint2": "Claude Codeを起動するとタイムラインが表示されます。",
   "loadMore": "以前のメッセージを読み込む",
   "loadOlderFailed": "以前のメッセージを読み込めませんでした。",
+  "timelineReadFailed": "タイムラインを読み込めませんでした。",
   "readFailureRunner": "エージェントランナーが接続されていません。",
   "readFailureTimeout": "読み込みに時間がかかりすぎました。",
   "readFailureAccess": "現在のアクセス権ではトランスクリプトを読み込めません。",

@@ -12,6 +12,7 @@
   "notRunningHint2": "terminalde Claude Code'u başlatın.",
   "loadMore": "Önceki mesajları yükle",
   "loadOlderFailed": "Önceki mesajlar okunamadı.",
+  "timelineReadFailed": "Zaman çizelgesi okunamadı.",
   "readFailureRunner": "Ajan çalıştırıcısı bağlı değil.",
   "readFailureTimeout": "Okuma çok uzun sürdü.",
   "readFailureAccess": "Döküm mevcut erişimle okunamıyor.",

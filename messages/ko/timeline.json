@@ -12,6 +12,7 @@
   "notRunningHint2": "실행하면 타임라인이 표시됩니다.",
   "loadMore": "이전 내용 더보기",
   "loadOlderFailed": "이전 메시지를 읽을 수 없습니다.",
+  "timelineReadFailed": "타임라인을 읽을 수 없습니다.",
   "readFailureRunner": "에이전트 러너가 연결되어 있지 않습니다.",
   "readFailureTimeout": "읽기 시간이 너무 오래 걸렸습니다.",
   "readFailureAccess": "현재 권한으로는 기록을 읽을 수 없습니다.",

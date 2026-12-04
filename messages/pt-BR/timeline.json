@@ -12,6 +12,7 @@
   "notRunningHint2": "terminal atual para ver a linha do tempo.",
   "loadMore": "Carregar mensagens anteriores",
   "loadOlderFailed": "Não foi possível ler as mensagens anteriores.",
+  "timelineReadFailed": "Não foi possível ler a linha do tempo.",
   "readFailureRunner": "O runner do agente não está conectado.",
   "readFailureTimeout": "A leitura demorou demais.",
   "readFailureAccess": "Não é possível ler a transcrição com o acesso atual.",
