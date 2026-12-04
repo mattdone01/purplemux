@@ -252,7 +252,6 @@ const SERVER_WHOLE_READS: Record<string, TReads> = {
   'src/lib/lock.ts': [2, 'pmux.lock'],
   'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
   'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
-  'src/lib/mission-owner-gate.ts': [1, 'a party record under the configured records root (confined, O_NOFOLLOW)'],
   'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
   'src/lib/notes-store.ts': [1, 'the notes store'],
   'src/lib/orchestrator-presence-store.ts': [1, 'its JSON under .purplemux'],
@@ -328,6 +327,15 @@ const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, par
   // session-stats/ files, counted here with them):
   'src/lib/session-stats.ts': [6, 'the transcript folders (its orphan cleanup), and session-stats/ (the server\'s)', AGENT_HOME_PART],
   'src/pages/api/stats/cache-status.ts': [4, 'the transcript folders (a file count), and stats/cache.json (the server\'s)', AGENT_HOME_PART],
+  // r2 (1), found by the derived names:
+  'src/lib/status-manager.ts': [3, 'a tab\'s persisted and cwd-derived transcript paths, by access (and a remote tab\'s copy, the server\'s)', AGENT_HOME_PART],
+  'src/pages/api/timeline/sessions-v2.ts': [1, 'a claude transcript\'s stat (its last activity)', AGENT_HOME_PART],
+  'src/lib/providers/grok/preflight.ts': [1, '~/.grok/bin and auth.json, by access', AGENT_HOME_PART],
+  'src/lib/providers/codex/launch-lifecycle.ts': [1, 'a codex transcript\'s stat (the resume boundary)', AGENT_HOME_PART],
+  'src/pages/api/cli/tabs/index.ts': [1, 'the stat of a cwd the request names, for a local tab', AGENT_HOME_PART],
+  // r2 (3): a party record is written by an agent (the /party skill writes it under mission.opener.records-root); the
+  // server never writes one, so its read (lstat, realpath, the O_NOFOLLOW readFile) moves with the agent reads.
+  'src/lib/mission-owner-gate.ts': [3, 'a party record under mission.opener.records-root: lstat, realpath, readFile', AGENT_HOME_PART],
 };
 
 /**
@@ -338,6 +346,11 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, string> = {
   'src/lib/layout-store.ts': 'it reads workspaces/<ws>/layout.json; agentWorkspaceDir only names a path',
   'src/lib/providers/codex/index.ts': 'it reads workspaces/<ws>/codex-prompt.md; the agent home only through agentSide()',
   'src/lib/spend/spend-index.ts': 'it reads stats/ (its index); transcripts through their source',
+  'src/lib/curator-service.ts': 'it reads curator/eval/ (the server\'s); transcripts through curator-sources',
+  'src/lib/tab-orphans-service.ts': 'it reads workspaces/<ws>/layout.json',
+  'src/lib/tab-token.ts': 'it reads tab-tokens.json under the server home',
+  'src/lib/tmux.ts': 'it reads the app\'s own tmux.conf and bin/ files',
+  'src/pages/api/stats/uptime.ts': 'it reads its stats/ cache; transcripts through the stats parsers',
   'src/lib/stats/stats-cache.ts': 'it reads stats/cache.json; transcripts and their folders through the agent side',
   'src/lib/stats/daily-report-builder.ts': 'it reads stats/daily-reports/ and its child\'s output; transcripts through their source',
   'src/lib/tab-role.ts': 'it checks the server\'s own node folder (process.execPath) for npx',
@@ -346,18 +359,79 @@ const AGENT_HOME_NAMED_SERVER_READS: Record<string, string> = {
 };
 
 /**
- * The exported names that give a path in the agents' home: `agentHome` itself, and the folders and files other modules
- * build on it (workspace-home, grok-home, layout-store, statusline-script). A module that imports one names the agent home.
+ * The names a module imports that give a path in the agents' home (r2 (1)), derived, not listed by hand: `agentHome`,
+ * and to a fixed point over every module's top-level declarations, each const or function whose own text uses an
+ * agent-home name (imported, by any binding form, or a declaration of the same module), such as
+ * `GROK_HOME = path.join(agentHome(), '.grok')` and then `GROK_AUTH_PATH = path.join(GROK_HOME, ...)`. A name a module
+ * exports joins the set. A computed import or a re-export under another name is not followed; the hand floor below
+ * names the ones the reviews named, so a regression in the derivation fails the floor test.
  */
-const AGENT_HOME_NAMES: ReadonlySet<string> = new Set([
+const AGENT_HOME_FLOOR = [
   'agentHome', 'listClaudeProjectsDirs', 'listWorkspaceClaudeHomes', 'listWorkspaceClaudeHomesOrFail', 'listWorkspaceGrokHomes',
-  'workspaceHomeDir', 'agentWorkspaceDir', 'RATE_LIMITS_FILE', 'STATUSLINE_SCRIPT_PATH',
-]);
+  'workspaceHomeDir', 'agentWorkspaceDir', 'RATE_LIMITS_FILE', 'STATUSLINE_SCRIPT_PATH', 'CODEX_SESSIONS_DIR', 'GROK_HOME',
+  'GROK_AUTH_PATH', 'GROK_BIN_DIR', 'GROK_HOOK_SCRIPT_PATH', 'HOOK_SPOOL_DIR', 'localTabEnvDir', 'awsConfigFile',
+  'evaluatorEvidenceRoot', 'workspacesRoot', 'headlessChromePath',
+];
 
-/** Whether `sf` imports a name of AGENT_HOME_NAMES from a local module, by any binding form. */
-const namesAgentHome = (sf: ts.SourceFile): boolean => {
-  const b: IBindings = bindings(sf, { label: 'homes', isModule: (spec) => spec.startsWith('@/') || spec.startsWith('.'), inner: new Set() });
-  return memberUses(sf, b, AGENT_HOME_NAMES).some((use) => !/ a (computed homes member|homes value)/.test(use));
+const isLocalSpec = (spec: string): boolean => spec.startsWith('@/') || spec.startsWith('.');
+
+/** The top-level declarations of `sf`: each const or function name, with the node its value is. */
+const topDeclarations = (sf: ts.SourceFile): Array<{ name: string; node: ts.Node; exported: boolean }> =>
+  sf.statements.flatMap((statement) => {
+    const exported = !!ts.getModifiers(statement as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (ts.isFunctionDeclaration(statement) && statement.name) return [{ name: statement.name.text, node: statement, exported }];
+    if (!ts.isVariableStatement(statement)) return [];
+    return statement.declarationList.declarations.flatMap((d) =>
+      (ts.isIdentifier(d.name) && d.initializer ? [{ name: d.name.text, node: d.initializer as ts.Node, exported }] : []));
+  });
+
+/** Whether `node` uses a name of `imported` (through `b`'s import bindings) or of `local` (this module's own). */
+const usesName = (sf: ts.SourceFile, node: ts.Node, b: IBindings, imported: ReadonlySet<string>, local: ReadonlySet<string>): boolean => {
+  let found = false;
+  const visit = (n: ts.Node) => {
+    if (found) return;
+    if (ts.isIdentifier(n)) {
+      const member = b.named.get(n.text);
+      if ((member !== undefined && imported.has(member)) || local.has(n.text)) found = true;
+    }
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && b.namespaces.has(n.expression.text) && imported.has(n.name.text)) found = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return found && sf !== undefined;
+};
+
+/** The agent-home names, derived over `files` to a fixed point (see AGENT_HOME_FLOOR). */
+const deriveAgentHomeNames = (files: Iterable<ts.SourceFile>): Set<string> => {
+  const names = new Set(['agentHome']);
+  const parsed = [...files].map((sf) => ({
+    sf, b: bindings(sf, { label: 'homes', isModule: isLocalSpec, inner: new Set() }), decls: topDeclarations(sf),
+  }));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const { sf, b, decls } of parsed) {
+      const local = new Set<string>();
+      for (let more = true; more;) {
+        more = false;
+        for (const decl of decls) {
+          if (local.has(decl.name) || !usesName(sf, decl.node, b, names, local)) continue;
+          local.add(decl.name);
+          more = true;
+          if (decl.exported && !names.has(decl.name)) {
+            names.add(decl.name);
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+  return names;
+};
+
+/** Whether `sf` imports a name of `names` from a local module, by any binding form. */
+const namesAgentHome = (sf: ts.SourceFile, names: ReadonlySet<string>): boolean => {
+  const b: IBindings = bindings(sf, { label: 'homes', isModule: isLocalSpec, inner: new Set() });
+  return memberUses(sf, b, names).some((use) => !/ a (computed homes member|homes value)/.test(use));
 };
 
 /** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
@@ -410,7 +484,9 @@ interface IScan {
   wholeReads: Map<string, string[]>;
   /** Every fs read of each module (ANY_READ_CALLS): whole-file, tail, facts and folders. */
   anyReads: Map<string, string[]>;
-  /** The modules that name `agentHome`. */
+  /** The derived agent-home names (deriveAgentHomeNames). */
+  agentHomeNames: Set<string>;
+  /** The modules that import one. */
   agentHomeNamers: Set<string>;
   modules: Map<string, string[]>;
   /** The modules that bind a source read (`sourceReads`). */
@@ -458,9 +534,10 @@ const scanTree = (): IScan => {
     if (sourceReads(sf).length) readers.add(rel(file));
     const any = memberUses(sf, fsb, ANY_READ_CALLS);
     if (any.length) anyReads.set(rel(file), any);
-    if (namesAgentHome(sf)) agentHomeNamers.add(rel(file));
   }
-  return { files, reexporters, writes, tailReads, wholeReads, anyReads, agentHomeNamers, modules, readers };
+  const agentHomeNames = deriveAgentHomeNames(files.values());
+  for (const [file, sf] of files) if (namesAgentHome(sf, agentHomeNames)) agentHomeNamers.add(rel(file));
+  return { files, reexporters, writes, tailReads, wholeReads, anyReads, agentHomeNames, agentHomeNamers, modules, readers };
 };
 
 let scan: IScan;
@@ -564,7 +641,7 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
   it('a module that names the agent home and reads with fs is pending, the agent side, or says why it reads the server\'s', () => {
     const listed = new Set([
       ...Object.keys(AGENT_HOME_READS_PENDING), ...Object.keys(AGENT_HOME_NAMED_SERVER_READS), ...Object.keys(AGENT_SIDE_IMPL),
-      ...Object.keys(AGENT_SIDE_WHOLE_READS), ...Object.keys(AGENT_SIDE_READS),
+      ...Object.keys(AGENT_SIDE_WHOLE_READS), ...Object.keys(AGENT_SIDE_READS), ...Object.keys(AGENT_READERS_WITH_METADATA),
     ]);
     const unlisted = [...scan.agentHomeNamers].filter((file) => scan.anyReads.has(file) && !listed.has(file));
     expect(unlisted.map((file) => scan.anyReads.get(file))).toEqual([]);
@@ -580,8 +657,23 @@ describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', ()
     expect(fsTailReads(sf)).toHaveLength(2);
   });
 
+  it('the derived agent-home names hold every name the reviews named (the floor)', () => {
+    expect(AGENT_HOME_FLOOR.filter((name) => !scan.agentHomeNames.has(name))).toEqual([]);
+  });
+
+  it('the derivation follows a name through consts, functions, aliases and namespaces, and stops at the server home', () => {
+    const sf = (name: string, code: string) => ts.createSourceFile(name, code, ts.ScriptTarget.Latest, true);
+    const names = deriveAgentHomeNames([
+      sf('a.ts', "import { agentHome as h } from '@/lib/homes'; const BASE = path.join(h(), 'x'); export const A = path.join(BASE, 'a');"
+        + " export function aDir() { return BASE; } export const S = path.join(serverHome(), 'y');"),
+      sf('b.ts', "import * as a from './a'; export const B = path.join(a.A, 'b'); export const C = 'c';"),
+      sf('c.ts', "import { B } from '@/lib/b'; export const D = () => [B];"),
+    ]);
+    expect([...names].sort()).toEqual(['A', 'B', 'D', 'aDir', 'agentHome']);
+  });
+
   it('the guard sees a module that names the agent home by any binding form', () => {
-    const named = (code: string) => namesAgentHome(ts.createSourceFile('h.ts', code, ts.ScriptTarget.Latest, true));
+    const named = (code: string) => namesAgentHome(ts.createSourceFile('h.ts', code, ts.ScriptTarget.Latest, true), new Set(AGENT_HOME_FLOOR));
     expect(named("import { agentHome } from '@/lib/homes'; const d = agentHome();")).toBe(true);
     expect(named("import * as homes from '@/lib/homes'; const d = homes.agentHome();")).toBe(true);
     expect(named("import { agentHome as h } from '../homes'; h();")).toBe(true);
