@@ -51,15 +51,16 @@ and on each running dockerd's /proc/<pid>/cmdline, `hosts` in each config file, 
 docker.socket. Only fd:// and unix://<path> pass. A plugin under <data-root>/plugins refuses.
 
 Read roots: /etc, /proc (each process's status, fd and ns links, exe, root, mountinfo and net/unix, tcp and tcp6
-tables), /run, /var/lib, /var/spool/cron/crontabs/root, /boot/grub, /root (the authorized_keys files and the shell
-start files), the admin user's home (its authorized_keys files), the Docker data roots, the unit, sysctl.d,
-modprobe.d and polkit folders under /usr/local/lib, /usr/local/share, /usr/lib, /usr/share and /lib, the library
-directories of the loader route, the directories of each command binary and of the interpreter's files, and each
-path a check names (a mount source, a socket path, a path that root acts on), with each directory on the way:
-lstat, readlink and ACL reads there, and a file read only where a check reads a file. PF6 and PF9 walk / and (PF6)
-each local file system: lstat, readlink and ACL reads, and (PF9) the security.capability attribute of each
-executable file; the walk opens no file and enters no mount point from above. A sha256 is read of a TCP
-listener's executable (PF2), a polkit rule file with a yes (PF8) and the previewer's path list (PF11).
+tables; kernel/core_pattern, kernel/modprobe and kernel/hotplug under /proc/sys), /run, /var/lib,
+/var/spool/cron/crontabs/root, /boot/grub, /root (the authorized_keys files and the shell start files), the admin
+user's home (its authorized_keys files), the Docker data roots, the unit, sysctl.d, modprobe.d and polkit folders
+under /usr/local/lib, /usr/local/share, /usr/lib, /usr/share and /lib, the library directories of the loader route,
+the directories of each command binary and of the interpreter's files, and each path a check names (a mount source,
+a socket path, a path that root acts on), with each directory on the way: lstat, readlink and ACL reads there, and a
+file read only where a check reads a file. PF6 and PF9 walk / and (PF6) each local file system: lstat, readlink and
+ACL reads, and (PF9) the security.capability attribute of each executable file; the walk opens no file and enters no
+mount point from above. A sha256 is read of a TCP listener's executable at its host path (PF2), a polkit rules file
+with a yes anywhere outside a comment (PF8) and the previewer's path list (PF11).
 A read never opens a device, a FIFO or a socket: it opens the path with O_PATH, checks the type with fstat, and
 reopens /proc/self/fd/N read-only only for a regular file. Links are resolved by lstat and readlink, not by the
 kernel, and no read enters a path at or under an autofs mount point (from mountinfo): such a path refuses.
@@ -2367,11 +2368,32 @@ def _path_finding(ctx: Ctx, sock: UnixSocket, holders: List[Proc]) -> Optional[s
     return None
 
 
-def _exe(ctx: Ctx, proc: Proc) -> Tuple[str, Optional[str]]:
-    path = ctx.host.readlink(f'/proc/{proc.pid}/exe') or ''
+class Exe(NamedTuple):
+    host_path: Optional[str]  # the executable as a path on the host; None when it is not one
+    label: str  # as the report prints it
+    sha256: Optional[str]
+
+
+def _exe(ctx: Ctx, proc: Proc) -> Exe:
+    """The executable of [proc] at its host path, and its sha256 (review r2, ruling 4). /proc gives the path as the
+    process sees it, so a process with another mount namespace or root is mapped through its mounts, as a socket
+    path is. A deleted file, or a path that no host mount shows, is not read."""
+    host = ctx.host
+    path = host.readlink(f'/proc/{proc.pid}/exe') or ''
     if not path.startswith('/') or path.endswith(' (deleted)'):
-        return path or '?', None
-    return path, ctx.host.sha256(path)
+        return Exe(None, path or '?', None)
+    mapped: Optional[str] = path
+    own_view = _namespace(host, proc.pid, 'mnt') != _namespace(host, '1', 'mnt') or \
+        host.readlink(f'/proc/{proc.pid}/root') != '/'
+    if own_view:
+        try:
+            mapped = host_path(ctx, proc.pid, path)
+        except HostError:
+            mapped = None
+    if mapped is None:
+        return Exe(None, f'{path}, which no host mount shows', None)
+    label = path if mapped == path else f'{path} at {mapped} on the host'
+    return Exe(mapped, label, host.sha256(mapped))
 
 
 def _tcp_finding(ctx: Ctx, listener: TcpListener, holders: List[Proc]) -> Optional[str]:
@@ -2384,9 +2406,10 @@ def _tcp_finding(ctx: Ctx, listener: TcpListener, holders: List[Proc]) -> Option
     for proc in holders:
         if _only_agent(ctx, proc):
             continue
-        path, digest = _exe(ctx, proc)
-        if digest is None or (path, digest, _uids(proc)) not in TCP_REVIEWED.get(listener.port, ()):
-            unpinned.append(f'{proc.pid} {proc.name} (uid {_uids(proc)}; {path}; sha256 {digest or "not read"})')
+        exe = _exe(ctx, proc)
+        if exe.sha256 is None or (exe.host_path, exe.sha256, _uids(proc)) not in TCP_REVIEWED.get(listener.port, ()):
+            digest = exe.sha256 or 'not read'
+            unpinned.append(f'{proc.pid} {proc.name} (uid {_uids(proc)}; {exe.label}; sha256 {digest})')
     if not unpinned:
         return None
     return f'held by {", ".join(unpinned)}: not a reviewed port and program'
@@ -2487,6 +2510,10 @@ UDEV_PROGRAM = re.compile(r'\b(?:RUN(?:\{[a-z]+\})?|PROGRAM|IMPORT\{program\})\s
 APT_HOOK = re.compile(r'([A-Za-z:]*(?:Pre-Invoke|Post-Invoke(?:-Success)?|Pre-Install-Pkgs))'
                       r'\s*(\{(?:[^{}]|\{[^{}]*\})*\}|"[^"]*")', re.IGNORECASE)
 REVIEW_TREE = '/var/lib/purplemux-review'
+#: The programs the running kernel starts as root, as set now (review r2, ruling 5): a core dump pipe, the module
+#: loader and the uevent helper. A sysctl file sets them only at boot. core_pattern is required: every kernel has it.
+LIVE_HELPERS = (('/proc/sys/kernel/core_pattern', True), ('/proc/sys/kernel/modprobe', False),
+                ('/proc/sys/kernel/hotplug', False))
 _ENV_LINE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\s*=')
 
 
@@ -2511,7 +2538,8 @@ def command_paths(text: str) -> List[str]:
     found = []
     for word in words:
         for token in word.split():
-            token = _unassigned(token.strip('"\';(),').lstrip('0123456789<>&|'))
+            # A pipe after an assignment (`kernel.core_pattern=|/x`) runs /x (review r2, ruling 5).
+            token = _unassigned(token.strip('"\';(),').lstrip('0123456789<>&|')).lstrip('|')
             for part in [token] + ([_unassigned(p) for p in token.split(':')] if ':' in token else []):
                 cut = min((part.index(c) for c in '%$' if c in part), default=-1)
                 if cut >= 0:
@@ -2538,6 +2566,19 @@ def token_paths(ctx: Ctx, files: Iterable[str]) -> List[Tuple[str, str]]:
             if not line or line.startswith(('#', ';', '//')) and not line.startswith(('#include', '@include')):
                 continue
             out += [(path, f'{_line_key(line)} in {file}') for path in command_paths(line)]
+    return out
+
+
+def live_helper_paths(ctx: Ctx) -> List[Tuple[str, str]]:
+    """Every absolute path in the live value of each kernel helper."""
+    out = []
+    for file, required in LIVE_HELPERS:
+        text = ctx.host.read(file)
+        if text is None:
+            if required:
+                raise HostError(f'{file} is not there')
+            continue
+        out += [(path, f'the live value of {file}') for path in command_paths(text.strip())]
     return out
 
 
@@ -2617,27 +2658,62 @@ def user_kind(ctx: Ctx, user: str) -> str:
 class ServiceUser(NamedTuple):
     kind: str  # 'root', 'agent', 'other' or 'dynamic'
     start_only: bool  # PermissionsStartOnly=yes: only ExecStart runs as the user
+    #: The settings that give the unit more than its user holds (review r2, ruling 2).
+    grants: Tuple[str, ...] = ()
+
+
+#: Settings that are lists: an empty value clears what came before.
+UNIT_GRANT_LISTS = ('AmbientCapabilities', 'SupplementaryGroups')
+#: Settings that hand the unit credentials that root reads: any value grants.
+UNIT_GRANT_CREDENTIALS = ('LoadCredential', 'LoadCredentialEncrypted', 'SetCredential', 'SetCredentialEncrypted',
+                          'ImportCredential')
+
+
+def _agent_primary(ctx: Ctx) -> Optional[int]:
+    agent = ctx.me()
+    return next((g for g in agent.gids if 'primary' in agent.sources.get(g, ())), None)
+
+
+def _group_grants(ctx: Ctx, group: str) -> bool:
+    """Whether a unit's `Group=` gives more than the agent's own primary group. A name that does not resolve counts."""
+    if not group:
+        return False
+    names = {name: gid for gid, name in ctx.me().group_names.items()}
+    gid = int(group) if group.isdigit() else names.get(group)
+    return gid is None or gid != _agent_primary(ctx)
 
 
 def service_user(ctx: Ctx, lines: Iterable[Tuple[str, str]]) -> ServiceUser:
     """The user of a service from its loaded unit file, then its drop-ins in order: the last `User=` wins (an empty
-    one resets it)."""
-    user, dynamic, start_only = '', False, False
+    one resets it). The settings that give the unit more are read the same way: capabilities, supplementary groups and
+    a group other than the agent's own (the last `Group=` wins), and credentials."""
+    user, group, dynamic, start_only = '', '', False, False
+    lists = {key: False for key in UNIT_GRANT_LISTS}
+    credentials: Set[str] = set()
     for key, value in lines:
         if key == 'User':
             user = value
+        elif key == 'Group':
+            group = value
         elif key == 'DynamicUser':
             dynamic = _yes(value)
         elif key == 'PermissionsStartOnly':
             start_only = _yes(value)
-    return ServiceUser('dynamic' if dynamic else user_kind(ctx, user), start_only)
+        elif key in lists:
+            lists[key] = bool(value.strip())
+        elif key in UNIT_GRANT_CREDENTIALS and value.strip():
+            credentials.add(key)
+    grants = [key for key, set_now in lists.items() if set_now] + sorted(credentials)
+    if _group_grants(ctx, group):
+        grants.append('Group')
+    return ServiceUser('dynamic' if dynamic else user_kind(ctx, user), start_only, tuple(grants))
 
 
 def _skipped_exec(user: ServiceUser, key: str, prefix: str) -> bool:
-    """An Exec line that runs as the agent itself or as a dynamic user (finding 9): its paths give the agent nothing.
-    A `+` or `!` prefix runs it with full privileges, and PermissionsStartOnly=yes runs every Exec line but ExecStart
-    as root."""
-    if not key.startswith('Exec') or user.kind not in ('agent', 'dynamic'):
+    """An Exec line that runs as the agent itself or as a dynamic user (finding 9), and gets nothing more than that
+    user holds (review r2, ruling 2): its paths give the agent nothing. A `+` or `!` prefix runs it with full
+    privileges, and PermissionsStartOnly=yes runs every Exec line but ExecStart as root."""
+    if not key.startswith('Exec') or user.kind not in ('agent', 'dynamic') or user.grants:
         return False
     if '+' in prefix or '!' in prefix:
         return False
@@ -2765,7 +2841,7 @@ def check_pf5(ctx: Ctx) -> Result:
     units = unit_paths(ctx)
     cron, cron_skipped = cron_paths(ctx)
     targets += units.paths + cron + udev_paths(ctx) + ld_so_paths(ctx) + apt_hook_paths(ctx)
-    targets += token_paths(ctx, token_files(ctx))
+    targets += token_paths(ctx, token_files(ctx)) + live_helper_paths(ctx)
     targets += [(p, REVIEW_TREE) for p in tree(ctx, REVIEW_TREE)]
     details = []
     checked: Set[str] = set()
@@ -2971,8 +3047,8 @@ class Pf6Object(NamedTuple):
     path: str
     st: Stat
     acl: Optional[Acl]
-    #: For each engine (the full gid set first, then the set without each gid): can the agent reach the object, by
-    #: searching every directory on the way?
+    #: For each engine (the full gid set first, then the set without each gid, then the set with none of them): can
+    #: the agent reach the object, by searching every directory on the way?
     reach: Tuple[bool, ...]
 
 
@@ -3011,38 +3087,66 @@ def _pf6_access(engine: PathTrust, item: Pf6Object, reach: bool) -> Set[str]:
     return out
 
 
+class GidTally:
+    """What each gid adds, and what the gids add only together (review r2, ruling 3): log reads are counted, every
+    other access is listed."""
+
+    def __init__(self, agent: Agent):
+        self.gids = list(agent.gids)
+        self.together = len(self.gids) + 1  # a key no gid can take: gids are listed from 1
+        self.names = {g: f'gid {g} ({agent.group_names.get(g, "?")}; {"+".join(sorted(agent.sources.get(g, ())))})'
+                      for g in self.gids}
+        self.names[self.together] = f'gids together ({",".join(str(g) for g in self.gids)})'
+        self.logs = {key: 0 for key in self.names}
+        self.more: Dict[int, List[str]] = {key: [] for key in self.names}
+
+    def add(self, key: int, item: Pf6Object, gained: Set[str]) -> None:
+        if not gained:
+            return
+        if gained == {'read'} and any(_within(item.path, base) for base in LOG_ROOTS):
+            self.logs[key] += 1
+        else:
+            self.more[key].append(f'{item.path} ({item.st.kind}, {mode_text(item.st)}): {"+".join(sorted(gained))}')
+
+    def judge(self, engines: List[PathTrust], item: Pf6Object, full: Set[str]) -> None:
+        """Each gid's gain (full access minus access without it), then what only the set without any gid loses."""
+        alone: Set[str] = set()
+        for index, g in enumerate(self.gids, start=1):
+            gained = full - _pf6_access(engines[index], item, item.reach[index])
+            alone |= gained
+            self.add(g, item, gained)
+        last = len(engines) - 1
+        self.add(self.together, item, full - _pf6_access(engines[last], item, item.reach[last]) - alone)
+
+    def lines(self) -> Tuple[List[str], List[str]]:
+        notes, details = [], []
+        for key, name in self.names.items():
+            notes.append(f'{name}: {self.logs[key]} log read(s); {len(self.more[key])} other')
+            details += [f'{name}: {line}' for line in self.more[key][:PF6_MAX_LINES]]
+            if len(self.more[key]) > PF6_MAX_LINES:
+                details.append(f'{name}: and {len(self.more[key]) - PF6_MAX_LINES} more')
+        return notes, details
+
+
 def check_pf6(ctx: Ctx) -> Result:
-    expected = ('each gid of the agent (primary, member, gshadow or live) opens nothing beyond log reads, on / and '
-                'each local file system')
+    expected = ('each gid of the agent (primary, member, gshadow or live), and its gids together, open nothing beyond '
+                'log reads, on / and each local file system')
     agent = ctx.me()
     gids = list(agent.gids)
     engines = [ctx.trust] + [PathTrust(ctx.host, agent._replace(gids=tuple(x for x in agent.gids if x != g)), ctx.trust)
                              for g in gids]
-    logs = {g: 0 for g in gids}
-    more: Dict[int, List[str]] = {g: [] for g in gids}
+    # Last, the set with none of the gids: access that two gids each give alone goes only when both go.
+    engines.append(PathTrust(ctx.host, agent._replace(gids=()), ctx.trust))
+    tally = GidTally(agent)
     count = 0
     for item in pf6_objects(ctx, engines):
         if item.st.uid == agent.uid:
             continue  # the agent's own: a gid adds nothing to the owner's class
         full = _pf6_access(ctx.trust, item, item.reach[0])
         count += 1 if item.reach[0] else 0
-        if not full:
-            continue
-        for index, g in enumerate(gids, start=1):
-            gained = full - _pf6_access(engines[index], item, item.reach[index])
-            if not gained:
-                continue
-            if gained == {'read'} and any(_within(item.path, base) for base in LOG_ROOTS):
-                logs[g] += 1
-            else:
-                more[g].append(f'{item.path} ({item.st.kind}, {mode_text(item.st)}): {"+".join(sorted(gained))}')
-    notes, details = [], []
-    for g in gids:
-        name = f'gid {g} ({agent.group_names.get(g, "?")}; {"+".join(sorted(agent.sources.get(g, ())))})'
-        notes.append(f'{name}: {logs[g]} log read(s); {len(more[g])} other')
-        details += [f'{name}: {line}' for line in more[g][:PF6_MAX_LINES]]
-        if len(more[g]) > PF6_MAX_LINES:
-            details.append(f'{name}: and {len(more[g]) - PF6_MAX_LINES} more')
+        if full:
+            tally.judge(engines, item, full)
+    notes, details = tally.lines()
     _, other = _pf6_bases(ctx)
     skipped = ', '.join(f'{n} {t}' for t, n in sorted(other.items())) or 'none'
     measured = (f'{len(gids)} gid(s); {count} object(s) the agent reaches; {len(details)} beyond a log read; mounts '
@@ -3170,6 +3274,77 @@ def sudoers_group_findings(ctx: Ctx) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+_SUDO_DEFAULTS = re.compile(r'^Defaults(?:([:@>!])\s*([^\s,]+(?:\s*,\s*[^\s,]+)*))?\s+(.+)$')
+_SUDO_PARAM = re.compile(r'^(!*)\s*([A-Za-z_]+)\s*(\+=|-=|=)?\s*(.*)$')
+_SUDO_USER_GROUP = re.compile(r'^%(?:#(\d+)|:?(.+))$')
+
+
+def _sudo_params(text: str) -> List[str]:
+    """The parameters of a Defaults line, split at each comma outside double quotes."""
+    out, quoted, current = [], False, ''
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        if char == ',' and not quoted:
+            out.append(current.strip())
+            current = ''
+        else:
+            current += char
+    return [param for param in out + [current.strip()] if param]
+
+
+def _defaults_apply(ctx: Ctx, kind: Optional[str], names: str) -> bool:
+    """Whether a Defaults line can apply to the agent's sudo: a global, host, runas or command one does; a user one
+    does when its list names the agent, its uid, a group it holds, ALL, an alias, a netgroup or a negation."""
+    if kind != ':':
+        return True
+    agent = ctx.me()
+    held = {agent.group_names[g] for g in agent.gids if g in agent.group_names}
+    for item in (name.strip() for name in names.split(',')):
+        group = _SUDO_USER_GROUP.match(item)
+        if item.startswith(('!', '+')) or item in ('ALL', agent.name, f'#{agent.uid}'):
+            return True
+        if re.match(r'^[A-Z][A-Z0-9_]*$', item):
+            return True  # a User_Alias: it can name the agent
+        if group and (int(group.group(1)) in agent.gids if group.group(1) else group.group(2) in held):
+            return True
+    return False
+
+
+def _keeps_environment(param: str) -> bool:
+    """A Defaults parameter that keeps or sets the caller's environment for the command: `!env_reset`, `setenv`, a
+    value added to `env_keep` or `env_check`, or an `env_file` or `restricted_env_file`."""
+    match = _SUDO_PARAM.match(param)
+    if not match:
+        return False
+    negated, name, op, value = len(match.group(1)) % 2 == 1, match.group(2), match.group(3), match.group(4)
+    value = value.strip().strip('"').strip()
+    if name == 'env_reset':
+        return negated
+    if name == 'setenv':
+        return not negated
+    if name in ('env_keep', 'env_check'):
+        return op in ('=', '+=') and bool(value)
+    if name in ('env_file', 'restricted_env_file'):
+        return op == '=' and bool(value)
+    return False
+
+
+def sudo_defaults_findings(ctx: Ctx) -> List[str]:
+    """Each Defaults parameter, global or for the agent, that keeps or sets the caller's environment beyond the stock
+    set (review r2, ruling 6): a kept variable reaches the deploy helper as root."""
+    out = []
+    for file, lines in sudoers_files(ctx):
+        for line in lines:
+            match = _SUDO_DEFAULTS.match(line)
+            if not match or not _defaults_apply(ctx, match.group(1), match.group(2) or ''):
+                continue
+            scope = f'Defaults{match.group(1) or ""}{match.group(2) or ""}'
+            out += [f'{file}: {scope} {param}: sudo keeps or sets the caller\'s environment'
+                    for param in _sudo_params(match.group(3)) if _keeps_environment(param)]
+    return list(dict.fromkeys(out))
+
+
 def nsswitch_sudoers(ctx: Ctx) -> str:
     """The sources of the `sudoers:` line of nsswitch.conf; `files` when there is no such line."""
     for raw in (ctx.host.read(NSSWITCH) or '').splitlines():
@@ -3198,7 +3373,8 @@ def check_pf7(ctx: Ctx) -> Result:
     user = agent.name
     expected = (f'{user}\'s password locked (L) and the admin user\'s set; sudo reads only files; the sudo and sudo-i '
                 'auth stacks ask for a password; no sudo rule but the deploy helper\'s, whose command only root can '
-                'change; no sudoers group that the agent holds; no sudo timestamp record')
+                'change; no sudoers group that the agent holds; no sudo Defaults that keeps or sets the caller\'s '
+                'environment; no sudo timestamp record')
     details, status = _password_findings(ctx)
     sources = nsswitch_sudoers(ctx)
     rules: List[str] = []
@@ -3212,7 +3388,7 @@ def check_pf7(ctx: Ctx) -> Result:
                 details += [f'the deploy helper {path}: {why}' for path in command_paths(rule.split(':', 1)[1])
                             for why in [ctx.trust.control(path)] if why]
     details += pam_findings(ctx, 'sudo') + pam_findings(ctx, 'sudo-i')
-    details += sudoers_group_findings(ctx)
+    details += sudoers_group_findings(ctx) + sudo_defaults_findings(ctx)
     for pattern in SUDO_TIMESTAMPS:
         path = pattern.format(uid=agent.uid, user=user)
         if ctx.trust.resolve(path)[0] is not None:
@@ -3246,7 +3422,6 @@ _JS_IDENTITY = re.compile(r'["\']unix-(user|group|netgroup):([^"\']+)["\']')
 class PolkitRule(NamedTuple):
     file: str
     kind: str  # addRule or addAdminRule
-    yes: bool  # its body holds a yes: polkit.Result.YES, or "yes" in any case
     identities: List[Tuple[str, str]]
 
 
@@ -3302,18 +3477,22 @@ def _js_body(text: str, start: int) -> str:
     return text[start:at]
 
 
-def polkit_rules(ctx: Ctx) -> List[PolkitRule]:
-    out = []
+def polkit_rules(ctx: Ctx) -> Tuple[List[PolkitRule], List[str]]:
+    """The rules of every rules file, and each file that holds a yes (polkit.Result.YES, or `yes` in any case)
+    anywhere outside a comment: a named function or a variable outside the addRule call can return it (review r2,
+    ruling 1)."""
+    rules, yes_files = [], []
     for base in POLKIT_RULE_DIRS:
         for name in ctx.host.listdir(base) or []:
             if not name.endswith('.rules'):
                 continue
             file = posixpath.join(base, name)
             text = strip_js_comments(ctx.host.read(file) or '')
+            if _JS_YES.search(text):
+                yes_files.append(file)
             for call in _JS_CALL.finditer(text):
-                body = _js_body(text, call.end())
-                out.append(PolkitRule(file, call.group(1), bool(_JS_YES.search(body)), _JS_IDENTITY.findall(body)))
-    return out
+                rules.append(PolkitRule(file, call.group(1), _JS_IDENTITY.findall(_js_body(text, call.end()))))
+    return rules, yes_files
 
 
 def _identity_applies(identity: str, user: str, groups: Set[str]) -> bool:
@@ -3325,14 +3504,15 @@ def _identity_applies(identity: str, user: str, groups: Set[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, identity) for name in names)
 
 
-def rule_findings(ctx: Ctx, rules: List[PolkitRule], user: str, groups: Set[str]) -> List[str]:
-    """A rule body with a yes refuses unless its file is reviewed by sha256; an admin rule that names the agent or
-    one of its groups refuses (review r1, ruling 4)."""
+def rule_findings(ctx: Ctx, rules: List[PolkitRule], yes_files: List[str], user: str, groups: Set[str]) -> List[str]:
+    """A rules file with a yes anywhere outside a comment refuses unless it is reviewed by sha256 (review r2, ruling
+    1); an admin rule that names the agent or one of its groups refuses (review r1, ruling 4)."""
     out = []
-    for file in sorted({r.file for r in rules if r.kind == 'addRule' and r.yes}):
+    for file in sorted(set(yes_files)):
         digest = ctx.host.sha256(file)
         if RULES_REVIEWED.get(file) != digest:
-            out.append(f'{file}: a rule body holds a yes, and the file (sha256 {digest}) is not reviewed')
+            out.append(f'{file}: the file holds a yes outside a comment, and the file (sha256 {digest}) is not '
+                       'reviewed')
     for rule in rules:
         if rule.kind == 'addAdminRule':
             named = [f'unix-{kind}:{name}' for kind, name in rule.identities
@@ -3407,13 +3587,13 @@ def _agent_group_names(ctx: Ctx) -> Set[str]:
 
 
 def check_pf8(ctx: Ctx) -> Result:
-    expected = ('no polkit rule body holds a yes unless its file is reviewed by sha256; no admin rule or '
+    expected = ('no polkit rules file holds a yes outside a comment unless it is reviewed by sha256; no admin rule or '
                 'local-authority yes names the agent or its groups; every action whose default is yes is reviewed with '
                 'its three defaults; the polkit-1 auth stack asks for a password; the agent cannot change a rule or an '
                 'action')
     user, groups = ctx.agent.name, _agent_group_names(ctx)
-    rules = polkit_rules(ctx)
-    details = rule_findings(ctx, rules, user, groups)
+    rules, yes_files = polkit_rules(ctx)
+    details = rule_findings(ctx, rules, yes_files, user, groups)
     details += pkla_yes(ctx, user, groups)
     actions, unreviewed = polkit_yes_actions(ctx)
     details += unreviewed + pam_findings(ctx, 'polkit-1') + polkit_files_unsafe(ctx)
@@ -3764,7 +3944,7 @@ def check_pf11(ctx: Ctx) -> Result:
     details = _previewer_identity(ctx, user, fields)
     details += [f'{user} is in group {g} ({ctx.agent.group_names.get(g, "?")})' for g in sorted(gids - {primary})]
     details += [f'a sudo rule: {rule}' for rule in sudo_rules(ctx, user)]
-    details += rule_findings(ctx, polkit_rules(ctx), user, names) + pkla_yes(ctx, user, names)
+    details += rule_findings(ctx, *polkit_rules(ctx), user, names) + pkla_yes(ctx, user, names)
     listed, problem = _root_list(ctx, PREVIEWER_PATHS)
     if problem:
         details.append(f'{problem}: the paths {user} runs cannot be checked')

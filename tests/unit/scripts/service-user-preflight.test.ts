@@ -125,6 +125,7 @@ function baseHost(): FakeHost {
   h.proc(2001, 'Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000 1500 1600\nCapEff:\t0000000000000000\n');
   h.file('/proc/self/mountinfo', '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n');
   h.file('/proc/sys/fs/protected_hardlinks', '1\n');
+  h.file('/proc/sys/kernel/core_pattern', 'core\n');
   h.file('/proc/1/net/unix', UNIX_HEADER);
   h.file('/proc/1/net/tcp', TCP_HEADER);
   h.file('/etc/hostname', 'host\n');
@@ -720,6 +721,47 @@ describe('PF5: paths that root acts on', () => {
     expect(pf5(typed).details('PF5')).toEqual([
       '  PF5 /home/mdone/pre (ExecStartPre in /etc/systemd/system/service.d/all.conf): /home/mdone (0750 1000:1000) is owned by the agent',
     ]);
+  });
+
+  it('skips the Exec lines of an agent or dynamic unit only when the unit grants nothing more (r2, ruling 2)', () => {
+    const h = baseHost();
+    h.file('/etc/systemd/system/job.timer', '[Timer]\nOnCalendar=hourly\n');
+    const unit = (name: string, extra: string): void => {
+      h.file(`/etc/systemd/system/${name}.service`, `[Service]\nUser=mdone\n${extra}ExecStart=/home/mdone/${name}\n`);
+    };
+    unit('job', 'AmbientCapabilities=CAP_NET_ADMIN\n');
+    unit('groups', 'SupplementaryGroups=adm\n');
+    unit('group', 'Group=adm\n');
+    unit('own', 'Group=mdone\n');
+    unit('cred', 'LoadCredential=key:/etc/secret\n');
+    unit('setcred', 'SetCredential=token:x\n');
+    unit('reset', 'AmbientCapabilities=CAP_NET_ADMIN\nAmbientCapabilities=\n');
+    unit('nosuch', 'Group=nosuch\n');
+    h.file('/etc/systemd/system/dyn.service', '[Service]\nDynamicUser=yes\nGroup=9999\nExecStart=/home/mdone/dyn\n');
+    const owned = (name: string): string =>
+      `  PF5 /home/mdone/${name} (ExecStart in /etc/systemd/system/${name}.service): /home/mdone (0750 1000:1000) is owned by the agent`;
+    const r = pf5(h);
+    expect(r.details('PF5')).toEqual(['cred', 'dyn', 'group', 'groups', 'job', 'nosuch', 'setcred'].map(owned));
+    expect(r.line('PF5')).toContain('skipped as the agent\'s own or a dynamic user: 2 unit Exec line(s), 0 cron line(s)');
+  });
+
+  it('reads the program of a core dump pipe in a sysctl file and live, and the live module loader (r2, ruling 5)', () => {
+    const h = baseHost();
+    h.file('/etc/sysctl.d/60-core.conf', 'kernel.core_pattern=|/home/mdone/crash\n');
+    h.file('/proc/sys/kernel/core_pattern', '|/opt/crash/handler %p %s\n');
+    h.dir('/opt/crash', { mode: '0775', gid: 1500 });
+    h.file('/proc/sys/kernel/modprobe', '/home/mdone/modprobe\n');
+    expect(pf5(h).details('PF5')).toEqual([
+      '  PF5 /home/mdone/crash (kernel.core_pattern in /etc/sysctl.d/60-core.conf): /home/mdone (0750 1000:1000) is owned by the agent',
+      '  PF5 /opt/crash/handler (the live value of /proc/sys/kernel/core_pattern): /opt/crash/handler is absent, and /opt/crash ' +
+        '(0775 0:1500) gives the agent write, so the agent can create it',
+      '  PF5 /home/mdone/modprobe (the live value of /proc/sys/kernel/modprobe): /home/mdone (0750 1000:1000) is owned by the agent',
+    ]);
+    const none = baseHost();
+    delete none.paths['/proc/sys/kernel/core_pattern'];
+    expect(pf5(none).line('PF5')).toBe(
+      'PF5 REFUSE could not measure: expected every read answers; measured /proc/sys/kernel/core_pattern is not there',
+    );
   });
 
   it('lists a path unit and an environment file on agent paths', () => {
@@ -1659,16 +1701,45 @@ describe('PF2: sockets and TCP listeners, in each network namespace', () => {
     expect(r.line('PF2')).toContain('0 unix socket(s) that accept; 5 TCP listener(s); 4 finding(s)');
   });
 
-  it('reads the TCP listeners of each other network namespace too: a host route reaches a container address', () => {
+  it('reads the TCP listeners of each other network namespace too, and hashes each program at its host path (r2, ruling 4)', () => {
     const h = container(baseHost(), []);
     h.link('/proc/4001/exe', '/usr/bin/worker');
-    h.file('/usr/bin/worker', 'w', { mode: '0755' });
-    h.hold(4001, 71);
-    h.file('/proc/4001/net/tcp', TCP_HEADER + tcpLine('00000000:0050', 71));
+    // The host has its own /usr/bin/worker: the container's program is the file in its overlay.
+    h.file('/usr/bin/worker', 'host w', { mode: '0755' });
+    h.file('/var/lib/docker/overlay2/abc/merged/usr/bin/worker', 'w', { mode: '0755' });
+    h.proc(4002, ROOT_PROC('dataapp'), { net: CONTAINER_NET, mnt: CONTAINER_MNT });
+    h.file('/proc/4002/mountinfo', h.paths['/proc/4001/mountinfo'].content!);
+    h.link('/proc/4002/exe', '/data/app');
+    // A holder whose mounts can no longer be read: its program is not read, and the listener refuses.
+    h.proc(4003, ROOT_PROC('gone'), { net: CONTAINER_NET, mnt: CONTAINER_MNT });
+    h.link('/proc/4003/exe', '/usr/bin/worker');
+    h.hold(4001, 71).hold(4002, 72).hold(4003, 73);
+    h.file('/proc/4001/net/tcp', TCP_HEADER + tcpLine('00000000:0050', 71) + tcpLine('00000000:0051', 72) + tcpLine('00000000:0052', 73));
     const sha = crypto.createHash('sha256').update('w').digest('hex');
+    const mapped = '/var/lib/docker/overlay2/abc/merged/usr/bin/worker';
     expect(pf2(h).details('PF2')).toEqual([
-      `  PF2 tcp 0.0.0.0:80 in ${CONTAINER_NET}: held by 4001 worker (uid 0; /usr/bin/worker; sha256 ${sha}): not a reviewed port and program`,
+      `  PF2 tcp 0.0.0.0:80 in ${CONTAINER_NET}: held by 4001 worker (uid 0; /usr/bin/worker at ${mapped} on the host; sha256 ${sha}): ` +
+        'not a reviewed port and program',
+      `  PF2 tcp 0.0.0.0:81 in ${CONTAINER_NET}: held by 4002 dataapp (uid 0; /data/app, which no host mount shows; sha256 not read): ` +
+        'not a reviewed port and program',
+      `  PF2 tcp 0.0.0.0:82 in ${CONTAINER_NET}: held by 4003 gone (uid 0; /usr/bin/worker, which no host mount shows; sha256 not read): ` +
+        'not a reviewed port and program',
     ]);
+    // The pin holds the host path.
+    expect(runPatched(h, [`preflight.TCP_REVIEWED[80] = (('${mapped}', '${sha}', '0'),)`], 'PF2')).toHaveLength(2);
+
+    // In the host's mount namespace, a process in a chroot names its program from its own root.
+    const jail = baseHost().proc(78, ROOT_PROC('jailed'), { root: '/srv/jail' });
+    jail.file('/proc/78/mountinfo', '30 22 8:1 /srv/jail / rw - ext4 /dev/sda1 rw\n');
+    jail.link('/proc/78/exe', '/usr/bin/j');
+    jail.file('/srv/jail/usr/bin/j', 'jailed', { mode: '0755' });
+    jail.hold(78, 74);
+    jail.file('/proc/1/net/tcp', TCP_HEADER + tcpLine('00000000:0050', 74));
+    expect(pf2(jail).details('PF2')).toEqual([
+      `  PF2 tcp 0.0.0.0:80: held by 78 jailed (uid 0; /usr/bin/j at /srv/jail/usr/bin/j on the host; sha256 ${crypto.createHash('sha256').update('jailed').digest('hex')}): ` +
+        'not a reviewed port and program',
+    ]);
+    expect(runPatched(h, [`preflight.TCP_REVIEWED[80] = (('/usr/bin/worker', '${sha}', '0'),)`], 'PF2')).toHaveLength(3);
   });
 
   it('passes a TCP listener whose port, program (path and sha256) and uids are reviewed, and refuses any other', () => {
@@ -2040,6 +2111,7 @@ describe('PF6: what each gid of the agent opens', () => {
       '  PF6 (info) gid 1000 (mdone; live+primary): 0 log read(s); 0 other',
       '  PF6 (info) gid 1500 (ops; live+member): 0 log read(s); 0 other',
       '  PF6 (info) gid 1600 (?; live): 0 log read(s); 0 other',
+      '  PF6 (info) gids together (4,1000,1500,1600): 0 log read(s); 0 other',
     ]);
     expect(r.details('PF6')).toEqual([]);
   });
@@ -2058,6 +2130,7 @@ describe('PF6: what each gid of the agent opens', () => {
       '  PF6 (info) gid 1000 (mdone; live+primary): 0 log read(s); 0 other',
       '  PF6 (info) gid 1500 (ops; live+member): 0 log read(s); 1 other',
       '  PF6 (info) gid 1600 (?; live): 0 log read(s); 3 other',
+      '  PF6 (info) gids together (4,1000,1500,1600): 0 log read(s); 0 other',
     ]);
     expect(r.details('PF6')).toEqual([
       '  PF6 gid 4 (adm; live): /var/log/app.log (file, 0660 0:4): read+write',
@@ -2067,6 +2140,17 @@ describe('PF6: what each gid of the agent opens', () => {
       '  PF6 gid 1600 (?; live): /dev/kvm (char, 0660 0:1600): read+write',
     ]);
     expect(r.out).not.toContain('/etc/shared.conf');
+  });
+
+  it('judges the gids together too: access that two gids each give alone counts (r2, ruling 3)', () => {
+    const h = fullHost();
+    const acl = (group: number, bits: number): Array<[string, number, number]> =>
+      [['user_obj', 0, 6], ['group_obj', 0, 6], ['group', group, bits], ['mask', 0, 6], ['other', 0, 0]];
+    h.file('/srv/both.conf', '', { mode: '0660', gid: 1500, acl: acl(1600, 6) });
+    h.file('/var/log/both.log', '', { mode: '0640', gid: 4, acl: [['user_obj', 0, 6], ['group_obj', 0, 4], ['group', 1500, 4], ['mask', 0, 4], ['other', 0, 0]] });
+    const r = run(h, '--only', 'PF6');
+    expect(r.details('PF6')).toEqual(['  PF6 gids together (4,1000,1500,1600): /srv/both.conf (file, 0660 0:1500): read+write']);
+    expect(r.notes('PF6')).toContain('  PF6 (info) gids together (4,1000,1500,1600): 1 log read(s); 1 other');
   });
 
   it('checks every gid, not only the live ones: a primary, a member and a gshadow gid each count', () => {
@@ -2249,6 +2333,43 @@ describe('PF7: password and sudo', () => {
     ]);
   });
 
+  it('refuses a sudo Defaults entry, global or for the agent, that keeps or sets the environment (r2, ruling 6)', () => {
+    const h = fullHost();
+    h.file(
+      '/etc/sudoers.d/40-env',
+      [
+        'Defaults env_reset, mail_badpass',
+        'Defaults:mdone env_keep += "PYTHONPATH LD_LIBRARY_PATH"',
+        'Defaults:svc env_keep += "X"',
+        'Defaults:%staff setenv',
+        'Defaults:%ops setenv',
+        'Defaults env_file=/etc/sudo.env',
+        'Defaults>root env_check += "LANG,LC_ALL"',
+        'Defaults:!svc env_keep += "Y"',
+        'Defaults env_keep -= "HOME", !setenv, env_keep = ""',
+        'Defaults !env_reset',
+        'Defaults !!env_reset',
+        'Defaults:OPS env_keep = "A"',
+        'Defaults:%#1600, svc restricted_env_file=/etc/r.env',
+        '',
+      ].join('\n'),
+      { mode: '0440' },
+    );
+    const env = (scope: string, param: string): string => `  PF7 /etc/sudoers.d/40-env: ${scope} ${param}: sudo keeps or sets the caller's environment`;
+    expect(run(h, '--only', 'PF7').details('PF7')).toEqual([
+      '  PF7 /etc/sudoers.d/40-env names %ops, a group the agent holds (gid 1500; live+member)',
+      '  PF7 /etc/sudoers.d/40-env names %#1600, a group the agent holds (gid 1600; live)',
+      env('Defaults:mdone', 'env_keep += "PYTHONPATH LD_LIBRARY_PATH"'),
+      env('Defaults:%ops', 'setenv'),
+      env('Defaults', 'env_file=/etc/sudo.env'),
+      env('Defaults>root', 'env_check += "LANG,LC_ALL"'),
+      env('Defaults:!svc', 'env_keep += "Y"'),
+      env('Defaults', '!env_reset'),
+      env('Defaults:OPS', 'env_keep = "A"'),
+      env('Defaults:%#1600, svc', 'restricted_env_file=/etc/r.env'),
+    ]);
+  });
+
   it('passes no sudo rule at all, and refuses a sudo answer it cannot read', () => {
     const none = fullHost();
     none.cmd('sudo -l -U mdone', 'User mdone is not allowed to run sudo on host.\n');
@@ -2280,7 +2401,19 @@ describe('PF8: polkit', () => {
     expect(r.line('PF8')).toContain('measured 4 rule(s)');
   });
 
-  it('reads a yes after a comment marker or an escaped quote in a string; a parenthesis in a string does not join rules', () => {
+  it('refuses a yes anywhere outside a comment: a named function or a variable outside the addRule call (r2, ruling 1)', () => {
+    const h = fullHost();
+    const named = 'function allow(action, subject) {\n  return polkit.Result.YES;\n}\npolkit.addRule(allow);\n';
+    const variable = 'var ok = polkit.Result.YES;\npolkit.addRule(function(action, subject) { if (subject.user == "mdone") return ok; });\n';
+    h.file('/etc/polkit-1/rules.d/30-named.rules', named);
+    h.file('/etc/polkit-1/rules.d/31-var.rules', variable);
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      `  PF8 /etc/polkit-1/rules.d/30-named.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(named)}) is not reviewed`,
+      `  PF8 /etc/polkit-1/rules.d/31-var.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(variable)}) is not reviewed`,
+    ]);
+  });
+
+  it('reads a yes after a comment marker or an escaped quote in a string; a parenthesis in a string does not end a rule', () => {
     const h = fullHost();
     const url = 'polkit.addRule(function(a, s) { var u = "http://x"; return polkit.Result.YES; });\n';
     const esc = 'polkit.addRule(function(a, s) { var t = "q\\" // "; return polkit.Result.YES; });\n';
@@ -2289,12 +2422,13 @@ describe('PF8: polkit', () => {
     h.file(
       '/etc/polkit-1/rules.d/43-paren.rules',
       'polkit.addRule(function(a, s) { var t = "("; return polkit.Result.NO; });\n' +
-        'polkit.addAdminRule(function(a, s) { var note = "yes"; return ["unix-group:wheel"]; });\n',
+        'polkit.addAdminRule(function(a, s) { var t = ")"; return ["unix-user:mdone"]; });\n',
     );
     h.file('/etc/polkit-1/localauthority/50-local.d/x.pkla', '[x]\nIdentity=unix-user:mdone\nAction=*\nResultActive=Yes\n');
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      `  PF8 /etc/polkit-1/rules.d/41-url.rules: a rule body holds a yes, and the file (sha256 ${sha(url)}) is not reviewed`,
-      `  PF8 /etc/polkit-1/rules.d/42-esc.rules: a rule body holds a yes, and the file (sha256 ${sha(esc)}) is not reviewed`,
+      `  PF8 /etc/polkit-1/rules.d/41-url.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(url)}) is not reviewed`,
+      `  PF8 /etc/polkit-1/rules.d/42-esc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(esc)}) is not reviewed`,
+      '  PF8 /etc/polkit-1/rules.d/43-paren.rules: an admin rule names unix-user:mdone',
       '  PF8 /etc/polkit-1/localauthority/50-local.d/x.pkla [x]: ResultActive=yes for unix-user:mdone',
     ]);
 
@@ -2305,7 +2439,7 @@ describe('PF8: polkit', () => {
     );
   });
 
-  it('refuses any rule body with a yes, in each of the four folders, whoever it names, unless its file is reviewed by sha256', () => {
+  it('refuses any rules file with a yes outside a comment, in each of the four folders, unless it is reviewed by sha256', () => {
     const h = fullHost();
     const ops = 'polkit.addRule(function(action, subject) {\n  if (subject.isInGroup("ops") && action.id.indexOf(")") == 0) {\n    return polkit.Result.YES;\n  }\n});\n';
     const other = 'polkit.addRule(function(action, subject) { if (subject.user == "svc") return "Yes"; });\n';
@@ -2314,9 +2448,9 @@ describe('PF8: polkit', () => {
     h.file('/usr/local/share/polkit-1/rules.d/75-x.rules', 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n');
     h.file('/usr/share/polkit-1/rules.d/80-off.rules', '/* polkit.addRule(function(a, s) { return polkit.Result.YES; }); */\n');
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      `  PF8 /etc/polkit-1/rules.d/60-ops.rules: a rule body holds a yes, and the file (sha256 ${sha(ops)}) is not reviewed`,
-      `  PF8 /run/polkit-1/rules.d/70-svc.rules: a rule body holds a yes, and the file (sha256 ${sha(other)}) is not reviewed`,
-      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: a rule body holds a yes, and the file (sha256 ' +
+      `  PF8 /etc/polkit-1/rules.d/60-ops.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(ops)}) is not reviewed`,
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(other)}) is not reviewed`,
+      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: the file holds a yes outside a comment, and the file (sha256 ' +
         `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
     ]);
     const reviewed = [
@@ -2324,8 +2458,8 @@ describe('PF8: polkit', () => {
       `preflight.RULES_REVIEWED['/run/polkit-1/rules.d/70-svc.rules'] = '${sha('changed')}'`,
     ];
     expect(runPatched(h, reviewed, 'PF8')).toEqual([
-      `  PF8 /run/polkit-1/rules.d/70-svc.rules: a rule body holds a yes, and the file (sha256 ${sha(other)}) is not reviewed`,
-      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: a rule body holds a yes, and the file (sha256 ' +
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(other)}) is not reviewed`,
+      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: the file holds a yes outside a comment, and the file (sha256 ' +
         `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
     ]);
   });
