@@ -7,6 +7,7 @@ import { LedgerStore } from '@/lib/ledger-store';
 import type { ITurnEndRow } from '@/lib/turn-end-row';
 import type { ITabStatusEntry } from '@/types/status';
 import type { ITab } from '@/types/terminal';
+import { removeTempHome } from './temp-home';
 
 // F6, folding in F10 steps 1 and 2, through the status manager, after the party ruling SIMPLIFY (2026-11-10): no stop
 // is held, and ONE precedence order decides between the row and E, the end line the stop applies (cases A1-A12).
@@ -118,7 +119,7 @@ describe('the typed turn end through the status manager (F6; F10 steps 1-2)', ()
   });
 
   afterEach(async () => {
-    await fs.rm(mockHome.value, { recursive: true, force: true });
+    await removeTempHome(mockHome.value);
   });
 
   const applied = async (nudgesFn: () => string[], manager: { updateTabFromHook: (s: string, e: string) => void }) => {

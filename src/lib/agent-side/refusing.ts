@@ -41,6 +41,8 @@ export const REFUSING_AGENT_SIDE: IAgentSide = {
   pty: throws,
   watch: refusedWatch,
   files,
+  proc: rejects,
+  procFind: rejects,
 };
 
 /**

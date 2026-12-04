@@ -354,6 +354,31 @@ describe('Mission Control dashboard', () => {
     expect(html).not.toContain('<details open');
   });
 
+  it('shows an agent whose liveness is unknown (alive null) as unknown, never offline (#157 r1)', () => {
+    const data = snapshot();
+    const base = data.workspaces[0].agents[0];
+    data.workspaces[0].agents = [
+      { ...base, tabId: 'tab-u', name: 'agent-unread', cliState: null, alive: null },
+      { ...base, tabId: 'tab-o', name: 'agent-gone', cliState: null, alive: false },
+    ];
+    const html = renderToStaticMarkup(
+      <MissionControlDashboard
+        snapshot={data}
+        drafts={{}}
+        refreshing={false}
+        bootstrapPending={false}
+        bootstrapError={null}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onBootstrap={() => {}}
+      />,
+    );
+    // The chip's own icon: its class, then the svg's body up to the name, with no other element between.
+    const chip = (name: string) => html.match(new RegExp(`<svg[^>]*class="([^"]*)"[^>]*>(?:(?!<svg).)*?</svg><span class="truncate">${name}</span><span class="text-muted-foreground">([a-z]+)</span>`));
+    expect(chip('agent-unread')?.slice(1)).toEqual([expect.stringContaining('text-ui-amber'), 'unknown']);
+    expect(chip('agent-gone')?.slice(1)).toEqual([expect.stringContaining('text-ui-gray'), 'offline']);
+  });
+
   it('shows a cut answered list as "N of M" with a link to History, and N alone when nothing is cut (ADR-0051 §1)', () => {
     const dashboard = (data: IMissionSnapshot) => renderToStaticMarkup(
       <MissionControlDashboard snapshot={data} drafts={{}} refreshing={false} bootstrapPending={false} bootstrapError={null}

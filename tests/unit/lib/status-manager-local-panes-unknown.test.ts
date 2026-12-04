@@ -1,0 +1,220 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ITabStatusEntry } from '@/types/status';
+import type { ITab } from '@/types/terminal';
+
+// The S5d r1 gate (the later list's localPanes line): when this host's pane list is unknown, a local tab keeps the
+// pane state the last scan showed. Its agent is "cannot tell", never "gone": no forced idle, no inactive, no resolve.
+
+const SESSION = 'pt-ws-1-pane-a-tab-l';
+const state = vi.hoisted(() => ({ command: 'claude', tab: null as ITab | null, pane: true, unknown: false }));
+const tmux = vi.hoisted(() => ({ getListeningPorts: vi.fn(async () => [3000]), getChildPids: vi.fn(async () => [] as number[]) }));
+
+vi.mock('@/lib/logger', () => {
+  const logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => logger };
+  return { createLogger: () => logger };
+});
+vi.mock('@/lib/workspace-store', () => ({
+  getWorkspaces: vi.fn(async () => ({ workspaces: [{ id: 'ws-1', name: 'w', directories: ['/tmp'] }] })),
+  getWorkspaceByIdCached: vi.fn(async () => undefined),
+  getWorkspacesCached: vi.fn(async () => ({ workspaces: [] })),
+}));
+vi.mock('@/lib/layout-store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/layout-store')>()),
+  resolveLayoutFile: () => '/nonexistent/layout.json',
+  readLayoutFile: vi.fn(async () => ({ root: {} })),
+  collectAllTabs: () => (state.tab ? [state.tab] : []),
+  updateTabCliStatus: vi.fn(async () => {}),
+  updateTabAgentSummary: vi.fn(async () => {}),
+}));
+vi.mock('@/lib/liveness-manager', () => ({
+  getLivenessManager: () => ({ tick: vi.fn(async () => {}), removeTab: vi.fn(), statusForTab: vi.fn(async () => ({ probes: [], backgroundJobs: [] })) }),
+}));
+vi.mock('@/lib/lease-sweeper', () => ({ getLeaseSweeper: () => ({ sweep: vi.fn(async () => []) }), setLeaseAgentStateSource: vi.fn() }));
+vi.mock('@/lib/tmux', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tmux')>()),
+  getAllPanesInfo: vi.fn(async () => Object.assign(
+    state.pane && !state.unknown
+      ? new Map([[SESSION, { pid: 4242, command: state.command, path: '/home/user/repo', windowActivity: 0 }]])
+      : new Map(),
+    { answeredRemoteHosts: new Set<string>(), ...(state.unknown ? { localUnknown: true } : {}) },
+  )),
+  getListeningPorts: tmux.getListeningPorts,
+  getChildPids: tmux.getChildPids,
+  getPaneTitle: vi.fn(async () => ''),
+  getSessionCwd: vi.fn(async () => null),
+}));
+vi.mock('@/lib/process-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/process-utils')>()),
+  getChildPids: tmux.getChildPids,
+}));
+vi.mock('@/lib/notification-dispatcher', () => ({
+  createStatusSocketChannel: vi.fn(() => ({})),
+  createWebPushChannel: vi.fn(() => ({})),
+  getNotificationDispatcher: () => ({ dispatch: vi.fn(async () => {}), register: vi.fn() }),
+}));
+vi.mock('@/lib/fcm-channel', () => ({ registerFcmChannel: vi.fn() }));
+vi.mock('@/lib/session-host', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/session-host')>()),
+  sessionHostOf: async () => null,
+}));
+
+await Promise.all([import('@/lib/providers'), import('@/lib/status-manager')]);
+
+type TManager = {
+  tabs: Map<string, ITabStatusEntry>;
+  resolveUnknown: (id: string) => Promise<void>;
+  scanAllTabs: () => Promise<void>;
+  unreadLocalDeferred: Set<string>;
+};
+
+const T0 = new Date('2026-12-04T12:00:00Z').getTime();
+
+describe('a local tab while this host\'s pane list is unknown (S5d r1 gate)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    state.command = 'claude'; state.pane = true; state.unknown = false; state.tab = null;
+  });
+
+  const setup = async (panelType: 'claude-code' | 'terminal', cliState: ITabStatusEntry['cliState']) => {
+    state.tab = { id: 'tab-l', name: 'l', order: 0, sessionName: SESSION, panelType };
+    const { StatusManager } = await import('@/lib/status-manager');
+    const manager = new StatusManager(undefined, vi.fn(async () => true), vi.fn(async () => {}));
+    manager.registerTab('tab-l', {
+      cliState, workspaceId: 'ws-1', tabName: 'l', tmuxSession: SESSION, panelType,
+      lastEvent: { name: 'prompt-submit', at: T0 - 30 * 60_000, seq: 1 }, eventSeq: 1,
+    });
+    const entry = (manager as unknown as TManager).tabs.get('tab-l')!;
+    entry.paneTitle = 'claude|/home/user/repo';
+    entry.currentProcess = 'claude';
+    return { manager, entry, internal: manager as unknown as TManager };
+  };
+
+  it('a busy tab keeps busy, its pane title and its process; the 10 min force never fires', async () => {
+    state.unknown = true;
+    const { manager, entry } = await setup('claude-code', 'busy');
+    await manager.poll();
+    expect(entry.cliState).toBe('busy');
+    expect(entry.paneTitle).toBe('claude|/home/user/repo');
+    expect(entry.currentProcess).toBe('claude');
+  });
+
+  it('a ready-for-review tab is not made inactive', async () => {
+    state.unknown = true;
+    const { manager, entry } = await setup('claude-code', 'ready-for-review');
+    vi.setSystemTime(T0 + 60_000);
+    await manager.poll();
+    expect(entry.cliState).toBe('ready-for-review');
+  });
+
+  it('a known list without the session is real absence: the busy tab is forced idle, as before', async () => {
+    state.pane = false;
+    const { manager, entry } = await setup('claude-code', 'busy');
+    await manager.poll();
+    expect(entry.cliState).toBe('idle');
+    expect(entry.currentProcess).toBeUndefined();
+  });
+
+  it('resolveUnknown keeps the tab unknown while the list is unknown, and resolves it once the pane reads', async () => {
+    state.unknown = true;
+    state.command = 'bash';
+    const { entry, internal } = await setup('claude-code', 'unknown');
+    await internal.resolveUnknown('tab-l');
+    expect(entry.cliState).toBe('unknown');
+    state.unknown = false;
+    await internal.resolveUnknown('tab-l');
+    expect(entry.cliState).not.toBe('unknown');
+  });
+
+  it('a tab left unknown on an unread list is resolved by the poll once the list reads (#157 r1)', async () => {
+    state.unknown = true;
+    state.command = 'bash';
+    const { manager, entry, internal } = await setup('claude-code', 'unknown');
+    // The boot scan's own resolve (a scan before the runner's first hello) defers the tab.
+    await internal.resolveUnknown('tab-l');
+    expect(entry.cliState).toBe('unknown');
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(true);
+    // A poll on a list still unknown leaves it.
+    await manager.poll();
+    expect(entry.cliState).toBe('unknown');
+    state.unknown = false;
+    await manager.poll();
+    await vi.waitFor(() => expect(entry.cliState).not.toBe('unknown'));
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(false);
+  });
+
+  it('the poll resolves no local unknown tab it did not defer (a kept hold stays the poll\'s rule, as before)', async () => {
+    state.command = 'bash';
+    const { manager, entry, internal } = await setup('claude-code', 'unknown');
+    const resolve = vi.spyOn(internal, 'resolveUnknown');
+    await manager.poll();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(entry.cliState).toBe('unknown');
+  });
+
+  it('a tab removed from the layout leaves no deferred mark', async () => {
+    state.unknown = true;
+    state.command = 'bash';
+    const { manager, internal } = await setup('claude-code', 'unknown');
+    await internal.resolveUnknown('tab-l');
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(true);
+    state.tab = null;
+    await manager.poll();
+    expect(internal.tabs.has('tab-l')).toBe(false);
+    expect(internal.unreadLocalDeferred.has('tab-l')).toBe(false);
+  });
+
+  it('a busy tab reads no local pane title while the list is unknown (#157 r1)', async () => {
+    const { getPaneTitle } = await import('@/lib/tmux');
+    state.unknown = true;
+    const { manager, entry } = await setup('claude-code', 'busy');
+    vi.mocked(getPaneTitle).mockClear();
+    await manager.poll();
+    expect(getPaneTitle).not.toHaveBeenCalled();
+    expect(entry.cliState).toBe('busy');
+    state.unknown = false;
+    await manager.poll();
+    expect(getPaneTitle).toHaveBeenCalledWith(SESSION);
+  });
+
+  it('a terminal tab keeps its status, ports and process; no port scan runs', async () => {
+    state.command = 'vim';
+    const { manager, entry } = await setup('terminal', 'idle');
+    await manager.poll();
+    expect(entry.terminalStatus).toBe('server');
+    expect(entry.listeningPorts).toEqual([3000]);
+    state.unknown = true;
+    tmux.getListeningPorts.mockClear();
+    await manager.poll();
+    expect(entry.terminalStatus).toBe('server');
+    expect(entry.listeningPorts).toEqual([3000]);
+    expect(entry.currentProcess).toBe('vim');
+    expect(tmux.getListeningPorts).not.toHaveBeenCalled();
+  });
+
+  it('the full rescan keeps the pane state the last scan showed', async () => {
+    state.command = 'vim';
+    const { manager, internal } = await setup('terminal', 'idle');
+    await manager.poll();
+    state.unknown = true;
+    await internal.scanAllTabs();
+    const entry = internal.tabs.get('tab-l')!;
+    expect(entry).toMatchObject({ terminalStatus: 'server', listeningPorts: [3000], currentProcess: 'vim', paneTitle: 'vim|/home/user/repo' });
+  });
+
+  it('the full rescan of a known list without the session clears the pane state, as before', async () => {
+    state.command = 'vim';
+    const { manager, internal } = await setup('terminal', 'idle');
+    await manager.poll();
+    state.pane = false;
+    await internal.scanAllTabs();
+    const entry = internal.tabs.get('tab-l')!;
+    expect(entry.currentProcess).toBeUndefined();
+    expect(entry.paneTitle).toBeUndefined();
+  });
+});

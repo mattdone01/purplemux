@@ -1,0 +1,292 @@
+import fs from 'fs/promises';
+import {
+  AGENT_PROC_ARGV_BYTES,
+  AGENT_PROC_ENV_VALUE_BYTES,
+  AGENT_PROC_ENV_VALUES,
+  AGENT_PROC_ENVIRON_BYTES,
+  AGENT_PROC_FIND_MAX,
+  AGENT_PROC_MAX_CHILDREN,
+  assertAgentProc,
+  assertAgentProcFind,
+  unreadableProc,
+} from '@/lib/agent-side/proc';
+import type {
+  IAgentProc,
+  IAgentProcFindRequest,
+  IAgentProcMatch,
+  IAgentProcRequest,
+  TAgentProcEnvName,
+  TAgentProcField,
+} from '@/lib/agent-side/types';
+
+// The local side's process reads (S5b2-2b): the only module of the server that reads /proc/<pid> of a process that is
+// not its own (tests/unit/lib/agent-proc-sites.test.ts). In service-user mode the runner runs this code as the agents'
+// user. A request gets exactly the fields it names; the environ is filtered here, and its raw bytes never leave.
+
+/** The file calls the reads use: the real ones, or a fake /proc in tests. */
+export interface ILocalProcIo {
+  platform: NodeJS.Platform;
+  /** The side's own effective uid: `procFind` returns only processes it owns. */
+  euid: () => number;
+  /** The side's own pid: `procFind` never returns it. */
+  selfPid: number;
+  readFile: (file: string) => Promise<Buffer>;
+  /** At most `max` bytes from the start of `file`, and whether the file holds more. */
+  readHead: (file: string, max: number) => Promise<{ data: Buffer; more: boolean }>;
+  readlink: (file: string) => Promise<string>;
+  readdir: (dir: string) => Promise<string[]>;
+  /** The owner uid of `file`. */
+  ownerUid: (file: string) => Promise<number>;
+}
+
+/** The reads `readHeadFrom` makes on an open file: a FileHandle, or a fake in tests. */
+export interface IHeadReader {
+  read: (buffer: Buffer, offset: number, length: number, position: null) => Promise<{ bytesRead: number }>;
+}
+
+/** One read asks for at most this many bytes: a 4 MiB environ cap never allocates 4 MiB up front. */
+export const HEAD_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * At most `max` bytes from the reader's position, and whether it holds more: chunks of HEAD_CHUNK_BYTES until max + 1
+ * bytes or the end, so the memory a read takes follows the file's size, not the cap.
+ */
+export const readHeadFrom = async (reader: IHeadReader, max: number): Promise<{ data: Buffer; more: boolean }> => {
+  const chunks: Buffer[] = [];
+  let filled = 0;
+  while (filled <= max) {
+    const want = Math.min(HEAD_CHUNK_BYTES, max + 1 - filled);
+    const chunk = Buffer.alloc(want);
+    const { bytesRead } = await reader.read(chunk, 0, want, null);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    filled += bytesRead;
+  }
+  const data = Buffer.concat(chunks, filled);
+  return { data: data.subarray(0, Math.min(filled, max)), more: filled > max };
+};
+
+const readHead = async (file: string, max: number): Promise<{ data: Buffer; more: boolean }> => {
+  const handle = await fs.open(file, 'r');
+  try {
+    return await readHeadFrom(handle, max);
+  } finally {
+    await handle.close();
+  }
+};
+
+export const NODE_PROC_IO: ILocalProcIo = {
+  platform: process.platform,
+  euid: () => process.geteuid?.() ?? -1,
+  selfPid: process.pid,
+  readFile: (file) => fs.readFile(file),
+  readHead,
+  readlink: (file) => fs.readlink(file),
+  readdir: (dir) => fs.readdir(dir),
+  ownerUid: async (file) => (await fs.stat(file)).uid,
+};
+
+const enosys = (): NodeJS.ErrnoException =>
+  Object.assign(new Error('ENOSYS: agent-side proc reads need Linux'), { code: 'ENOSYS' });
+
+const e2big = (): NodeJS.ErrnoException =>
+  Object.assign(new Error(`E2BIG: agent-side procFind found more than ${AGENT_PROC_FIND_MAX} processes`), { code: 'E2BIG' });
+
+/** The error of a pid that names no process. */
+const isGoneError = (error: unknown): boolean => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ESRCH';
+};
+
+interface IStat {
+  state: string;
+  ppid: number;
+  pgid: number;
+  startTime: string;
+}
+
+/** The fields of /proc/<pid>/stat after the comm in parentheses (which may itself hold spaces and parentheses). */
+export const parseProcStat = (raw: string): IStat | null => {
+  const close = raw.lastIndexOf(')');
+  if (close === -1) return null;
+  const fields = raw.slice(close + 2).split(' ');
+  const [state, ppid, pgid] = [fields[0], Number(fields[1]), Number(fields[2])];
+  const startTime = fields[19];
+  if (!state || !Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid) || !startTime || !/^\d+$/.test(startTime)) return null;
+  return { state, ppid, pgid, startTime };
+};
+
+const NUL = 0;
+const EQUALS = 0x3d;
+
+/** The NUL-separated entries of an environ or a cmdline, as views of `raw` (no copy, no decode). */
+const entriesOf = (raw: Buffer): Buffer[] => {
+  const entries: Buffer[] = [];
+  let start = 0;
+  for (let at = raw.indexOf(NUL); at !== -1; at = raw.indexOf(NUL, start)) {
+    entries.push(raw.subarray(start, at));
+    start = at + 1;
+  }
+  if (start < raw.length) entries.push(raw.subarray(start));
+  return entries;
+};
+
+/**
+ * The values of `names` in `raw`, an environ: an entry counts only when the bytes before its FIRST `=` equal a name
+ * exactly. Values in environ order, at most AGENT_PROC_ENV_VALUES per name; a value over AGENT_PROC_ENV_VALUE_BYTES is
+ * dropped. No other entry is decoded.
+ */
+export const filterEnviron = (raw: Buffer, names: readonly TAgentProcEnvName[]): Partial<Record<TAgentProcEnvName, string[]>> => {
+  const wanted = names.map((name) => ({ name, bytes: Buffer.from(name, 'latin1') }));
+  const result: Partial<Record<TAgentProcEnvName, string[]>> = {};
+  for (const { name } of wanted) result[name] = [];
+  for (const entry of entriesOf(raw)) {
+    const equals = entry.indexOf(EQUALS);
+    if (equals === -1) continue;
+    const key = entry.subarray(0, equals);
+    const match = wanted.find(({ bytes }) => bytes.equals(key));
+    if (!match) continue;
+    const values = result[match.name]!;
+    const value = entry.subarray(equals + 1);
+    if (values.length < AGENT_PROC_ENV_VALUES && value.length <= AGENT_PROC_ENV_VALUE_BYTES) values.push(value.toString('utf-8'));
+  }
+  return result;
+};
+
+/** Whether `raw`, an environ, holds the entry `<name>=<value>` byte for byte. */
+export const environHasEntry = (raw: Buffer, name: string, value: string): boolean => {
+  const wanted = Buffer.from(`${name}=${value}`, 'utf-8');
+  return entriesOf(raw).some((entry) => entry.equals(wanted));
+};
+
+/** `procFind` reads in parallel batches: a busy host has thousands of processes. */
+const FIND_BATCH = 64;
+
+/** The local reads, on `io`. */
+export const localProcOn = (io: ILocalProcIo) => {
+  const statOf = async (base: string): Promise<IStat | 'gone' | null> => {
+    try {
+      return parseProcStat((await io.readFile(`${base}/stat`)).toString('utf-8'));
+    } catch (error) {
+      return isGoneError(error) ? 'gone' : null;
+    }
+  };
+
+  const orNull = async <T>(read: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await read();
+    } catch {
+      return null;
+    }
+  };
+
+  const childrenOf = async (base: string): Promise<number[] | null> => {
+    const tasks = await orNull(() => io.readdir(`${base}/task`));
+    if (!tasks) return null;
+    const found = new Set<number>();
+    let readable = false;
+    for (const tid of tasks) {
+      if (!/^\d+$/.test(tid)) continue;
+      const raw = await orNull(() => io.readFile(`${base}/task/${tid}/children`));
+      if (!raw) continue;
+      readable = true;
+      for (const part of raw.toString('utf-8').trim().split(/\s+/)) {
+        const child = Number(part);
+        if (part && Number.isSafeInteger(child)) found.add(child);
+      }
+      if (found.size > AGENT_PROC_MAX_CHILDREN) return null;
+    }
+    // No children list read: the kernel has none (CONFIG_PROC_CHILDREN off), or the process ended; the caller falls back.
+    return readable ? [...found].sort((a, b) => a - b) : null;
+  };
+
+  const argvOf = async (base: string): Promise<string[] | null> => {
+    const head = await orNull(() => io.readHead(`${base}/cmdline`, AGENT_PROC_ARGV_BYTES));
+    if (!head) return null;
+    return entriesOf(head.data).filter((part) => part.length > 0).map((part) => part.toString('utf-8'));
+  };
+
+  const envOf = async (base: string, names: readonly TAgentProcEnvName[]): Promise<IAgentProc['env']> => {
+    const head = await orNull(() => io.readHead(`${base}/environ`, AGENT_PROC_ENVIRON_BYTES));
+    if (!head || head.more) return null;
+    return filterEnviron(head.data, names);
+  };
+
+  const gone = (request: IAgentProcRequest): IAgentProc => ({ ...unreadableProc(request), gone: true });
+
+  const proc = async (request: IAgentProcRequest): Promise<IAgentProc> => {
+    assertAgentProc(request);
+    if (io.platform !== 'linux') throw enosys();
+    const base = `/proc/${String(request.pid)}`;
+    const first = await statOf(base);
+    if (first === 'gone') return gone(request);
+    // Without a start time no other field can be tied to the pid.
+    if (first === null) return unreadableProc(request);
+    if (request.expectStart !== undefined && first.startTime !== request.expectStart) return gone(request);
+    const record: IAgentProc = { pid: request.pid, gone: false };
+    const set = (field: TAgentProcField, value: unknown) => { (record as unknown as Record<string, unknown>)[field] = value; };
+    let readsMore = false;
+    for (const field of request.fields) {
+      if (field === 'state' || field === 'ppid' || field === 'pgid' || field === 'startTime') {
+        set(field, first[field]);
+        continue;
+      }
+      readsMore = true;
+      if (field === 'comm') set(field, (await orNull(() => io.readFile(`${base}/comm`)))?.toString('utf-8').replace(/\n$/, '') ?? null);
+      else if (field === 'argv') set(field, await argvOf(base));
+      else if (field === 'cwd') set(field, await orNull(() => io.readlink(`${base}/cwd`)));
+      else if (field === 'children') set(field, await childrenOf(base));
+      else set(field, await envOf(base, request.env ?? []));
+    }
+    if (!readsMore) return record;
+    // The same process from the first read to the last: a pid reused during the reads reads as gone.
+    const last = await statOf(base);
+    if (last === 'gone' || (last !== null && last.startTime !== first.startTime)) return gone(request);
+    return last === null ? unreadableProc(request) : record;
+  };
+
+  const procFind = async (request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> => {
+    assertAgentProcFind(request);
+    if (io.platform !== 'linux') throw enosys();
+    const euid = io.euid();
+    const pids = (await io.readdir('/proc'))
+      .filter((name) => /^\d+$/.test(name))
+      .map(Number)
+      .filter((pid) => Number.isSafeInteger(pid) && pid > 1 && pid !== io.selfPid)
+      .sort((a, b) => a - b);
+    const marker = request.env;
+    const matchOf = async (pid: number): Promise<IAgentProcMatch | null> => {
+      const base = `/proc/${String(pid)}`;
+      // The owner filter stays explicit: never left to EACCES, which a root side or a ptrace capability would pass.
+      // It runs first, so another user's process (most of a busy host) costs one stat of its directory and no stat
+      // read (#155 review r2 (3)).
+      const ownsIt = async () => (await orNull(() => io.ownerUid(base))) === euid;
+      if (!(await ownsIt())) return null;
+      const first = await statOf(base);
+      if (first === 'gone' || first === null) return null;
+      // Again between the two stat reads: a pid reused between the first owner check and the first stat read is
+      // another process, and its owner is tied to the start time only here.
+      if (!(await ownsIt())) return null;
+      if (marker) {
+        const head = await orNull(() => io.readHead(`${base}/environ`, AGENT_PROC_ENVIRON_BYTES));
+        if (!head || head.more || !environHasEntry(head.data, marker.name, marker.value)) return null;
+      }
+      const last = await statOf(base);
+      if (last === 'gone' || last === null || last.startTime !== first.startTime) return null;
+      return { pid, startTime: first.startTime };
+    };
+    const found: IAgentProcMatch[] = [];
+    for (let i = 0; i < pids.length; i += FIND_BATCH) {
+      for (const match of await Promise.all(pids.slice(i, i + FIND_BATCH).map(matchOf))) {
+        if (!match) continue;
+        if (found.length >= AGENT_PROC_FIND_MAX) throw e2big();
+        found.push(match);
+      }
+    }
+    return found;
+  };
+
+  return { proc, procFind };
+};
+
+export const LOCAL_PROC = localProcOn(NODE_PROC_IO);
