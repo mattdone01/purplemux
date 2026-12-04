@@ -89,13 +89,16 @@ describe('the attach environment (S8a-4)', () => {
     setAgentSide(runnerSide({ hasSession: async () => {} }, 'runner', ptys).side);
     await connect();
     expect(ptys).toHaveLength(1);
-    expect(ptys[0]).toMatchObject({ file: 'tmux', envBase: 'shell', env: {} });
+    expect(ptys[0]).toMatchObject({ file: 'tmux', envBase: 'shell' });
+    // toEqual, not toMatchObject: an object pattern matches any object that holds more keys.
+    expect(ptys[0].env).toEqual({});
   });
 
   it('on the local side, the attach keeps the server\'s TMUX_TMPDIR, as before', async () => {
     const ptys: IAgentPtyRequest[] = [];
     setAgentSide(runnerSide({ hasSession: async () => {} }, 'local', ptys).side);
     await connect();
-    expect(ptys[0]).toMatchObject({ envBase: 'shell', env: { TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR } });
+    expect(ptys[0]).toMatchObject({ envBase: 'shell' });
+    expect(ptys[0].env).toEqual({ TMUX_TMPDIR: PRISTINE_ENV.TMUX_TMPDIR });
   });
 });
