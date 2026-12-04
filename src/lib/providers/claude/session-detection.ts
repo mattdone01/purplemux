@@ -261,9 +261,10 @@ export const watchSessionsDir = (
   // Sessions dirs can appear after the watch starts (the first claude run
   // creates ~/.claude/sessions, a repointed workspace recreates its
   // claude-home), so watches are reconciled periodically instead of being
-  // established once. A dir that gains its watch late may already contain the
-  // session file, hence the re-detect after adding.
-  const syncWatchers = async (initial = false) => {
+  // established once. A dir that gains its watch may already contain the
+  // session file (written before the watch armed), hence the re-detect after
+  // adding, the first sync's too (r2 B).
+  const syncWatchers = async () => {
     if (stopped) return;
     const dirs = (await candidateClaudeHomes()).map((home) => path.join(home, 'sessions'));
     const wanted = new Set(dirs);
@@ -294,10 +295,10 @@ export const watchSessionsDir = (
     }
     const added = (await Promise.all(arming)).some(Boolean);
 
-    if (added && !initial && !stopped) handleSessionDirChange();
+    if (added && !stopped) handleSessionDirChange();
   };
 
-  void syncWatchers(true);
+  void syncWatchers();
   syncTimer = setInterval(() => void syncWatchers(), WATCH_SYNC_INTERVAL);
   pidPollTimer = setInterval(pollPid, PID_POLL_INTERVAL);
 

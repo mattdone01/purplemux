@@ -101,6 +101,16 @@ const memberOf = (node: ts.Expression, b: IBindings): string | null => {
   return null;
 };
 
+const isInlineFunction = (node: ts.Node | undefined): node is ts.ArrowFunction | ts.FunctionExpression =>
+  !!node && (ts.isArrowFunction(node) || ts.isFunctionExpression(node));
+
+/** The inline callback of `<value>.then(callback)` at `node`, or null. */
+const thenCallback = (node: ts.Node, b: IBindings): ts.ArrowFunction | ts.FunctionExpression | null => {
+  if (!ts.isCallExpression(node) || !isMemberAccess(node.expression) || memberName(node.expression) !== 'then') return null;
+  if (!isValue(node.expression.expression, b)) return null;
+  return isInlineFunction(node.arguments[0]) ? node.arguments[0] : null;
+};
+
 const bindName = (b: IBindings, member: string, local: string): boolean => {
   if (b.spec.inner.has(member)) {
     if (b.namespaces.has(local)) return false;
@@ -115,20 +125,23 @@ const bindName = (b: IBindings, member: string, local: string): boolean => {
 /** The bindings of the values that `spec` tracks in `sf`, to a fixed point (an alias of an alias). */
 export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
   const b: IBindings = { spec, namespaces: new Set(), named: new Map(), modules: [] };
+  /** `name` holds a value: a name, or a destructure of its members. */
+  const bindValue = (name: ts.BindingName): boolean => {
+    let changed = false;
+    if (ts.isIdentifier(name)) {
+      if (!b.namespaces.has(name.text)) { b.namespaces.add(name.text); changed = true; }
+    } else if (ts.isObjectBindingPattern(name)) {
+      for (const el of name.elements) {
+        const member = el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
+          ? el.propertyName.text : (ts.isIdentifier(el.name) ? el.name.text : '');
+        if (ts.isIdentifier(el.name) && member) changed = bindName(b, member, el.name.text) || changed;
+      }
+    }
+    return changed;
+  };
   const declare = (name: ts.BindingName, init: ts.Expression): boolean => {
     let changed = false;
-    if (isValue(init, b)) {
-      if (ts.isIdentifier(name)) {
-        if (!b.namespaces.has(name.text)) { b.namespaces.add(name.text); changed = true; }
-      } else if (ts.isObjectBindingPattern(name)) {
-        for (const el of name.elements) {
-          const member = el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
-            ? el.propertyName.text : (ts.isIdentifier(el.name) ? el.name.text : '');
-          if (ts.isIdentifier(el.name) && member) changed = bindName(b, member, el.name.text) || changed;
-        }
-      }
-      return changed;
-    }
+    if (isValue(init, b)) return bindValue(name);
     const member = memberOf(init, b);
     if (member !== null && ts.isIdentifier(name)) changed = bindName(b, member, name.text) || changed;
     return changed;
@@ -151,6 +164,9 @@ export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
       }
       if (round === 0 && ts.isCallExpression(node) && isLoad(node, spec.isModule)) b.modules.push(literalText(node.arguments[0]) as string);
       if (ts.isVariableDeclaration(node) && node.initializer) changed = declare(node.name, node.initializer) || changed;
+      // `import('fs').then((m) => m.watch(...))`: the callback's parameter holds the value (r2 A3).
+      const callback = thenCallback(node, b);
+      if (callback?.parameters[0]) changed = bindValue(callback.parameters[0].name) || changed;
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
         changed = declare(node.left, node.right) || changed;
       }
@@ -230,7 +246,9 @@ export const memberUses = (
     if (isMemberAccess(node) && isValue(node.expression, b)) {
       const member = memberName(node);
       if (member === null) at(node, `a computed ${label} member`);
-      else if (members.has(member)) {
+      else if (member === 'then' && calleeCall(node) && !isInlineFunction(calleeCall(node)?.arguments[0])) {
+        at(node, `a ${label} value passed on through then`);
+      } else if (members.has(member)) {
         const suffix = judge(node, member);
         if (suffix !== null) at(node, `${member}${suffix}`);
       }
@@ -322,60 +340,129 @@ export const reexportsFs = (sf: ts.SourceFile, b: IFsBindings): boolean => {
 // ---- process ----
 
 const PROCESS_MODULES = new Set(['process', 'node:process']);
-const GLOBAL_HOLDERS = new Set(['globalThis', 'global']);
 
-const bindingNames = (name: ts.BindingName): string[] => {
-  if (ts.isIdentifier(name)) return [name.text];
-  return name.elements.flatMap((el) => (ts.isOmittedExpression(el) ? [] : bindingNames(el.name)));
+/** The node in `name` that binds `text`: a VariableDeclaration, a BindingElement or a Parameter; null when none. */
+const binderIn = (name: ts.BindingName, text: string): ts.Node | null => {
+  if (ts.isIdentifier(name)) return name.text === text ? name.parent : null;
+  for (const el of name.elements) {
+    const found = ts.isOmittedExpression(el) ? null : binderIn(el.name, text);
+    if (found) return found;
+  }
+  return null;
 };
 
-const statementDeclares = (statement: ts.Statement, name: string): boolean => {
+const statementBinder = (statement: ts.Statement, name: string): ts.Node | null => {
   if (ts.isVariableStatement(statement)) {
-    return statement.declarationList.declarations.some((decl) => bindingNames(decl.name).includes(name));
+    for (const decl of statement.declarationList.declarations) {
+      const found = binderIn(decl.name, name);
+      if (found) return found;
+    }
+    return null;
   }
   if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement))
-    && statement.name?.text === name) return true;
+    && statement.name?.text === name) return statement;
   if (ts.isImportDeclaration(statement)) {
     const clause = statement.importClause;
     const named = clause?.namedBindings;
-    return clause?.name?.text === name || (!!named && ts.isNamespaceImport(named) && named.name.text === name)
+    const binds = clause?.name?.text === name || (!!named && ts.isNamespaceImport(named) && named.name.text === name)
       || (!!named && ts.isNamedImports(named) && named.elements.some((el) => el.name.text === name));
+    return binds ? statement : null;
   }
-  return false;
+  return null;
 };
 
-/** Whether `scope` declares `name` itself: a parameter, a `for` or `catch` binding, or a statement of its block. */
-const scopeDeclares = (scope: ts.Node, name: string): boolean => {
-  if (ts.isFunctionLike(scope)) return scope.parameters.some((param) => bindingNames(param.name).includes(name));
+/** The node by which `scope` itself binds `name`: a parameter, a `for` or `catch` binding, or a statement of its block. */
+const scopeBinder = (scope: ts.Node, name: string): ts.Node | null => {
+  if (ts.isFunctionLike(scope)) {
+    for (const param of scope.parameters) {
+      const found = binderIn(param.name, name);
+      if (found) return found;
+    }
+    return null;
+  }
   if ((ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope))
     && scope.initializer && ts.isVariableDeclarationList(scope.initializer)) {
-    return scope.initializer.declarations.some((decl) => bindingNames(decl.name).includes(name));
+    for (const decl of scope.initializer.declarations) {
+      const found = binderIn(decl.name, name);
+      if (found) return found;
+    }
+    return null;
   }
-  if (ts.isCatchClause(scope) && scope.variableDeclaration) return bindingNames(scope.variableDeclaration.name).includes(name);
+  if (ts.isCatchClause(scope) && scope.variableDeclaration) return binderIn(scope.variableDeclaration.name, name);
   if (ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isModuleBlock(scope) || ts.isCaseClause(scope) || ts.isDefaultClause(scope)) {
-    return scope.statements.some((statement) => statementDeclares(statement, name));
+    for (const statement of scope.statements) {
+      const found = statementBinder(statement, name);
+      if (found) return found;
+    }
   }
-  return false;
+  return null;
 };
 
-/** Whether the identifier `node` names a global: no enclosing scope declares a local of its name (a prop, a param). */
-const isGlobal = (node: ts.Identifier): boolean => {
-  for (let scope = node.parent; scope; scope = scope.parent) if (scopeDeclares(scope, node.text)) return false;
-  return true;
+/** The binder the scope walk resolves the identifier `node` to, or null for a global (no enclosing scope binds it). */
+const binderOf = (node: ts.Identifier): ts.Node | null => {
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    const found = scopeBinder(scope, node.text);
+    if (found) return found;
+  }
+  return null;
 };
 
-/** `process` as a global, or `globalThis.process` / `global['process']`. */
+/** The global holders: `globalThis.process` and `global['process']` are process. */
+const GLOBAL_HOLDERS = new Set(['globalThis', 'global']);
+
+/** Whether the identifier `node` is the global of its name: a reference that no enclosing scope binds. */
+const isGlobalName = (node: ts.Identifier): boolean => !isDeclarationName(node) && !inTypePosition(node) && binderOf(node) === null;
+
+/** Whether `binder` is part of a `const` declaration. */
+const isConst = (binder: ts.Node): boolean => {
+  let current: ts.Node = binder;
+  while (ts.isBindingElement(current) || ts.isObjectBindingPattern(current) || ts.isArrayBindingPattern(current)
+    || ts.isVariableDeclaration(current)) current = current.parent;
+  return ts.isVariableDeclarationList(current) && (current.flags & ts.NodeFlags.Const) !== 0;
+};
+
+/** The `const` declaration (or the element of a `const` destructure) the identifier `node` resolves to, or null. */
+const constBinder = (node: ts.Identifier): ts.VariableDeclaration | ts.BindingElement | null => {
+  const binder = binderOf(node);
+  return binder && (ts.isVariableDeclaration(binder) || ts.isBindingElement(binder)) && isConst(binder) ? binder : null;
+};
+
+/** The member a `const` destructure element takes (`pid` in `{ pid: me }`), with its pattern's value; else null. */
+const destructured = (binder: ts.BindingElement): { member: string; from: ts.Expression } | null => {
+  const key = binder.propertyName ?? binder.name;
+  const pattern = binder.parent;
+  if (binder.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteral(key)) || !ts.isObjectBindingPattern(pattern)
+    || !ts.isVariableDeclaration(pattern.parent) || !pattern.parent.initializer) return null;
+  return { member: key.text, from: pattern.parent.initializer };
+};
+
+/** `globalThis` or `global` itself, or a `const` that the scope walk resolves to one (`const g = globalThis as X`). */
+const isHolder = (node: ts.Expression, depth = 0): boolean => {
+  const value = strip(node);
+  if (!ts.isIdentifier(value) || depth > 8) return false;
+  if (GLOBAL_HOLDERS.has(value.text) && isGlobalName(value)) return true;
+  const binder = constBinder(value);
+  return !!binder && ts.isVariableDeclaration(binder) && !!binder.initializer && isHolder(binder.initializer, depth + 1);
+};
+
+/**
+ * `process` as the global (a local of the name, such as a prop or a parameter, is not), `<holder>.process`, or a
+ * `const` that destructures `process` from a holder (`const { process: p } = globalThis`) (r2 A2).
+ */
 const isProcessRoot = (node: ts.Expression): boolean => {
-  if (ts.isIdentifier(node)) {
-    return node.text === 'process' && !isDeclarationName(node) && !inTypePosition(node) && isGlobal(node);
-  }
-  if (!isMemberAccess(node) || memberName(node) !== 'process') return false;
-  const holder = strip(node.expression);
-  return ts.isIdentifier(holder) && GLOBAL_HOLDERS.has(holder.text);
+  if (isMemberAccess(node)) return memberName(node) === 'process' && isHolder(node.expression);
+  if (!ts.isIdentifier(node)) return false;
+  if (node.text === 'process' && isGlobalName(node)) return true;
+  const binder = isDeclarationName(node) ? null : constBinder(node);
+  const taken = binder && ts.isBindingElement(binder) ? destructured(binder) : null;
+  return !!taken && taken.member === 'process' && isHolder(taken.from);
 };
 
 const PROCESS_SPEC: IValueSpec = {
-  label: 'process', isModule: (specifier) => PROCESS_MODULES.has(specifier), inner: new Set(['default']), isRoot: isProcessRoot,
+  label: 'process',
+  isModule: (specifier) => PROCESS_MODULES.has(specifier),
+  inner: new Set(['default']),
+  isRoot: isProcessRoot,
 };
 
 /** The process bindings of `sf`. */
@@ -384,13 +471,28 @@ export const processBindings = (sf: ts.SourceFile): IBindings => bindings(sf, PR
 const isZero = (node: ts.Expression | undefined): boolean => !!node && ts.isNumericLiteral(strip(node)) && (strip(node) as ts.NumericLiteral).text === '0';
 
 /**
+ * Whether `node` is the server's own pid (r2 A1): `<process>.pid` itself, or a name the scope walk resolves to a
+ * `const` that holds it (`const { pid } = process`, `const me = process.pid`). A name match elsewhere in the file is not.
+ */
+const isOwnPid = (node: ts.Expression, b: IBindings, depth = 0): boolean => {
+  const value = strip(node);
+  if (isMemberAccess(value)) return memberName(value) === 'pid' && isValue(value.expression, b);
+  if (!ts.isIdentifier(value) || depth > 8) return false;
+  const binder = constBinder(value);
+  if (!binder) return false;
+  if (ts.isVariableDeclaration(binder)) return !!binder.initializer && isOwnPid(binder.initializer, b, depth + 1);
+  const taken = destructured(binder);
+  return !!taken && taken.member === 'pid' && isValue(taken.from, b);
+};
+
+/**
  * Each `kill` of a process value that sends a real signal to another process in `sf` (S5b2). Allowed: a liveness probe
  * (`kill(pid, 0)`) and a signal to the server's own process (`kill(process.pid, ...)`, a re-raised signal).
  */
 export const processKills = (sf: ts.SourceFile, b: IBindings = processBindings(sf)): string[] =>
   memberUses(sf, b, new Set(['kill']), (use) => {
     const call = calleeCall(use);
-    if (call && (isZero(call.arguments[1]) || (call.arguments[0] && memberOf(call.arguments[0], b) === 'pid'))) return null;
+    if (call && (isZero(call.arguments[1]) || (call.arguments[0] && isOwnPid(call.arguments[0], b)))) return null;
     return ' with a signal';
   });
 

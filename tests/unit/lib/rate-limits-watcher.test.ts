@@ -55,6 +55,36 @@ describe('createRateLimitsWatcher on the agent side', () => {
     expect(armed[0].closed).toBe(true);
   });
 
+  it('reads the file once when armed, so a write between the start read and arming is seen (r2 B)', async () => {
+    let arm = () => {};
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      watch: () => ({ ready: new Promise<void>((resolve) => { arm = resolve; }), close: () => {} }),
+    });
+    const onChange = vi.fn();
+    const watcher = createRateLimitsWatcher(onChange);
+    watcher.start();
+    await vi.advanceTimersByTimeAsync(50);
+    await fs.writeFile(file, JSON.stringify({ ts: 9 }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(onChange).not.toHaveBeenCalled();
+    arm();
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ts: 9 }));
+    watcher.stop();
+  });
+
+  it('a refused watch does not read on its refusal', async () => {
+    fakeSide(true);
+    const onChange = vi.fn();
+    const watcher = createRateLimitsWatcher(onChange);
+    watcher.start();
+    await vi.advanceTimersByTimeAsync(50);
+    await fs.writeFile(file, JSON.stringify({ ts: 11 }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
   it('a lost watch closes and re-arms after 5 s', async () => {
     const armed = fakeSide();
     const watcher = createRateLimitsWatcher(() => {});

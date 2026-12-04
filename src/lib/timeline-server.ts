@@ -433,9 +433,9 @@ const processFileChange = async (fw: IFileWatcher) => {
 };
 
 // S5b2: the transcript watch goes through the agent side (a runner holds it in service-user mode). An event is
-// content-free; processFileChange reads the new bytes. A retry starts only while this watcher is still registered, and
-// a re-armed watch reads the file once it is armed: a write in the gap sends no event (S5 Q2, fire once after a re-arm).
-const startFileWatch = (fw: IFileWatcher, rearm = false) => {
+// content-free; processFileChange reads the new bytes. A retry starts only while this watcher is still registered. Each
+// arm, the first and a re-arm, reads the file once when it is armed: a write before arming sends no event (r2 B).
+const startFileWatch = (fw: IFileWatcher) => {
   const handle = agentSide().watch({ path: fw.jsonlPath, kind: 'file' }, {
     onChange: () => {
       if (fw.debounceTimer) clearTimeout(fw.debounceTimer);
@@ -447,7 +447,7 @@ const startFileWatch = (fw: IFileWatcher, rearm = false) => {
       if (fw.retryCount < MAX_WATCHER_RETRIES) {
         fw.retryCount++;
         setTimeout(() => {
-          if (fileWatchers.get(fw.jsonlPath) === fw && fw.watcher === null) startFileWatch(fw, true);
+          if (fileWatchers.get(fw.jsonlPath) === fw && fw.watcher === null) startFileWatch(fw);
         }, 1000);
       } else {
         broadcastToWatcher(fw.jsonlPath, {
@@ -460,7 +460,7 @@ const startFileWatch = (fw: IFileWatcher, rearm = false) => {
   });
   fw.watcher = handle;
   handle.ready.then(() => {
-    if (rearm && fw.watcher === handle && fileWatchers.get(fw.jsonlPath) === fw) void processFileChange(fw);
+    if (fw.watcher === handle && fileWatchers.get(fw.jsonlPath) === fw) void processFileChange(fw);
   }, (err: NodeJS.ErrnoException) => {
     if (fw.watcher === handle) fw.watcher = null;
     // A missing file is the old quiet case; any other refusal (a path the side will not watch) is worth a line.

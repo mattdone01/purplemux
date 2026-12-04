@@ -85,6 +85,11 @@ const connect = async (session: string) => {
 };
 
 const subscribe = async () => {
+  // The tab's own session watcher stays still: these tests drive the transcript watch alone (its first sync re-detects,
+  // r2 B, and with no running session that would move the connection off the file).
+  const provider = getProviderByPanelType('claude-code');
+  if (!provider) throw new Error('no claude provider');
+  vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
   n += 1;
   const project = path.join(fx.home, '.claude', 'projects', `-repo-${n}`);
   const file = path.join(project, `${sid()}.jsonl`);
@@ -140,13 +145,14 @@ describe('the transcript watch on the agent side', () => {
     ws.close();
   });
 
-  it('the first arm reads nothing by itself: only a re-arm fires once', async () => {
+  it('the first arm reads once too: a write before arming is served with no event (r2 B)', async () => {
     useFakeSide(true);
     const { ws, file } = await subscribe();
     await fs.appendFile(file, line('u2', 'before the arm'));
-    fileWatches(file)[0].arm();
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     expect(ws.sent.some((m) => m.type === 'timeline:append')).toBe(false);
+    fileWatches(file)[0].arm();
+    await vi.waitFor(() => expect(ws.sent.some((m) => m.type === 'timeline:append')).toBe(true), { timeout: 3000 });
     ws.close();
   });
 

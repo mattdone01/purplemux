@@ -55,7 +55,10 @@ export const createRateLimitsWatcher = (onChange: TRateLimitsCallback) => {
       },
     });
     watcher = handle;
-    handle.ready.catch(() => {
+    // Read once when armed: a write before arming sends no event (r2 B).
+    handle.ready.then(() => {
+      if (watcher === handle) void readAndNotify();
+    }, () => {
       if (watcher === handle) retry('not available yet');
     });
   };

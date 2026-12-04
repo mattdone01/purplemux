@@ -240,6 +240,40 @@ describe('status manager automated prompt call paths', () => {
     }
   });
 
+  it('S5b2 r2 B: the transcript watch reads once when armed, so a write before arming is seen', async () => {
+    const { LOCAL_AGENT_SIDE, setAgentSide } = await import('@/lib/agent-side');
+    const sessions = path.join(os.homedir(), '.codex', 'sessions');
+    await fs.mkdir(sessions, { recursive: true });
+    const dir = await fs.mkdtemp(path.join(sessions, 'purplemux-status-arm-read-'));
+    const jsonlPath = path.join(dir, 'first.jsonl');
+    await fs.writeFile(jsonlPath, '');
+    let arm = () => {};
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      watch: () => ({ ready: new Promise<void>((resolve) => { arm = resolve; }), close: () => {} }),
+    });
+    const { getProviderByPanelType } = await import('@/lib/providers');
+    const provider = getProviderByPanelType('codex-cli');
+    if (!provider) throw new Error('no codex provider');
+    const read = vi.spyOn(provider, 'readRuntimeSnapshot');
+    const { StatusManager } = await import('@/lib/status-manager');
+    const manager = new StatusManager(undefined, codexRateLimits.cacheFromJsonl, layoutStore.updateTabAgentState, ...memoryLedgerTables());
+    manager.registerTab('worker', { ...entry('worker'), cliState: 'busy' });
+    try {
+      manager.applyAgentHookMeta('codex', 'tmux-worker', { sessionId: 'session-a', jsonlPath });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(read).not.toHaveBeenCalled();
+      arm();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(jsonlPath));
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.shutdown();
+      setAgentSide(null);
+      read.mockRestore();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('serializes overlapping liveness outcomes and retains both nudge records', async () => {
     const releaseFirst = deferred<void>();
     const paste = vi.fn(async (_session: string, message: string) => {

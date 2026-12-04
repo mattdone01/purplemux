@@ -4949,10 +4949,9 @@ export class StatusManager {
     this.jsonlWatchers.set(tabId, { watcher, jsonlPath, debounceTimer: null });
     watcher.ready.then(() => {
       if (!isThis()) return;
-      const entry = this.tabs.get(tabId);
-      if (entry?.agentProviderId === CODEX_PROVIDER_ID || entry?.panelType === 'codex-cli') {
-        this.cacheCodexRateLimits(jsonlPath).catch(() => {});
-      }
+      // Read once when armed, as a change event (it also caches Codex rate limits): a write before arming sends no
+      // event (r2 B).
+      this.onJsonlFileChange(tabId, jsonlPath).catch(() => {});
     }, () => {
       if (isThis()) this.stopJsonlWatch(tabId);
     });

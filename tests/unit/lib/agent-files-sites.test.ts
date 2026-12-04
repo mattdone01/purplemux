@@ -255,6 +255,10 @@ describe('the scanner', () => {
     ['fs as a shorthand property', "import fs from 'fs'; use({ fs });"],
     ['promises as an argument', "import fs from 'fs'; use(fs.promises);"],
     ['require as an argument', "use(require('fs'));"],
+    // review r2 (A3): a then callback of a load
+    ['a write in import().then', "import('fs/promises').then((m) => m.writeFile(a, b));"],
+    ['a destructured write in import().then', "import('fs').then(({ rmSync }) => rmSync(a));"],
+    ['import().then with a named callback', "import('fs').then(useFs);"],
   ])('sees %s', (_why, code) => {
     expect(writesIn(code).length).toBeGreaterThan(0);
   });

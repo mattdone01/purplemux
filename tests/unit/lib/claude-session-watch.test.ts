@@ -73,6 +73,26 @@ describe('Claude watchSessionsDir on the agent side', () => {
     expect(armed.every((a) => a.closed)).toBe(true);
   });
 
+  it('the first sync re-detects once its watches are armed, so a session written before arming is seen (r2 B)', async () => {
+    const armed = fakeSide();
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    watcher.stop();
+  });
+
+  it('a first sync whose watches are all refused does not re-detect', async () => {
+    const armed = fakeSide(() => true);
+    const onChange = vi.fn();
+    const watcher = watchSessionsDir(4242, onChange, { skipInitial: true });
+    await vi.waitFor(() => expect(armed).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(onChange).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
   it('a refused watch is re-armed at the next sync, which then re-detects', async () => {
     let refuseWorkspace = true;
     const armed = fakeSide((r) => refuseWorkspace && r.path === sessionsOf(workspaceHome));
