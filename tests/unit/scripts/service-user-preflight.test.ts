@@ -144,6 +144,14 @@ const TCP_HEADER =
 const KEY_BLOB = Buffer.from('a test key blob').toString('base64');
 const KEY_SHA = crypto.createHash('sha256').update(Buffer.from(KEY_BLOB, 'base64')).digest('base64').replace(/=+$/, '');
 const HELPER_RULE = '    (root) NOPASSWD: /usr/local/sbin/purplemux-deploy\n';
+const DEFAULT_RULES =
+  '// root only\npolkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.AUTH_ADMIN_KEEP; }\n});\n' +
+  'polkit.addAdminRule(function(action, subject) { return ["unix-group:sudo"]; });\n';
+const md5 = (text: string): string => crypto.createHash('md5').update(text).digest('hex');
+/** dpkg's status file: polkitd ships no conffile; sudo ships /etc/sudoers as one. */
+const DPKG_STATUS =
+  'Package: polkitd\nStatus: install ok installed\nArchitecture: amd64\nDescription: the polkit daemon\n\n' +
+  `Package: sudo\nStatus: install ok installed\nConffiles:\n /etc/sudoers ${md5('sudoers')}\n`;
 
 /** A host where every check holds: the base, plus what PF3, PF4 and PF6 to PF11 read. */
 function fullHost(): FakeHost {
@@ -173,13 +181,12 @@ function fullHost(): FakeHost {
   h.cmd('id -G previewer', '990\n');
   h.cmd('sudo -l -U previewer', 'User previewer is not allowed to run sudo on host.\n');
   h.file('/usr/share/polkit-1/actions/org.example.policy', POLICY('org.example.manage', 'auth_admin', 'auth_admin', 'auth_admin_keep'));
-  h.file(
-    '/usr/share/polkit-1/rules.d/50-default.rules',
-    '// root only\npolkit.addRule(function(action, subject) {\n  if (subject.user == "root") { return polkit.Result.AUTH_ADMIN_KEEP; }\n});\n' +
-      'polkit.addAdminRule(function(action, subject) { return ["unix-group:sudo"]; });\n',
-  );
+  h.file('/usr/share/polkit-1/rules.d/50-default.rules', DEFAULT_RULES);
   h.file('/var/lib/dpkg/info/passwd.list', '/.\n/usr/bin/passwd\n/bin/su\n');
-  h.file('/var/lib/dpkg/info/sudo.list', '/usr/bin/sudo\n');
+  h.file('/var/lib/dpkg/info/sudo.list', '/usr/bin/sudo\n/etc/sudoers\n');
+  h.file('/var/lib/dpkg/info/polkitd.list', '/usr/share/polkit-1\n/usr/share/polkit-1/rules.d\n/usr/share/polkit-1/rules.d/50-default.rules\n');
+  h.file('/var/lib/dpkg/info/polkitd.md5sums', `${md5(DEFAULT_RULES)}  usr/share/polkit-1/rules.d/50-default.rules\n`);
+  h.file('/var/lib/dpkg/status', DPKG_STATUS);
   h.file('/var/lib/dpkg/diversions', '');
   h.dir('/root', { mode: '0700' });
   h.file('/root/.ssh/authorized_keys', `ssh-ed25519 ${KEY_BLOB} owner@device\n`, { mode: '0600' });
@@ -277,6 +284,11 @@ function run(h: FakeHost, ...args: string[]): Run {
 /** Runs the checker with [setup] (Python statements on the module `preflight`) applied first: the reviewed lists
  * ship empty, and only a test fills one. Returns the finding lines of [check]. */
 function runPatched(h: FakeHost, setup: string[], check: string, ...args: string[]): string[] {
+  return runPatchedOut(h, setup, check, ...args).split('\n').filter((l) => l.startsWith(`  ${check} `));
+}
+
+/** As runPatched, but the whole output. */
+function runPatchedOut(h: FakeHost, setup: string[], check: string, ...args: string[]): string {
   seq += 1;
   const manifest = path.join(tmp, `host-${seq}.json`);
   fs.writeFileSync(manifest, JSON.stringify({ paths: h.paths, commands: h.commands, self: h.self }));
@@ -286,7 +298,7 @@ function runPatched(h: FakeHost, setup: string[], check: string, ...args: string
     encoding: 'utf8',
     env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' },
   });
-  return done.stdout.split('\n').filter((l) => l.startsWith(`  ${check} `));
+  return done.stdout;
 }
 
 describe('frame', () => {
@@ -2383,34 +2395,39 @@ describe('PF7: password and sudo', () => {
 
 describe('PF8: polkit', () => {
   const sha = (text: string): string => crypto.createHash('sha256').update(text).digest('hex');
+  const UNOWNED = (text: string): string => `no package owns the file, and the file (sha256 ${sha(text)}) is not reviewed`;
 
   it('passes rules with no yes, an admin rule for another group and an action that asks for a password', () => {
     const r = run(fullHost(), '--only', 'PF8');
-    expect(r.line('PF8')).toMatch(/^PF8 PASS polkit: .*; measured 2 rule\(s\); 1 action\(s\); 0 unreviewed yes default\(s\)$/);
+    expect(r.line('PF8')).toMatch(
+      /^PF8 PASS polkit: .*; measured 2 rule\(s\) in 1 file\(s\), 1 with the sum its package recorded and 0 reviewed by sha256; a yes outside a comment in no file; 1 action\(s\); 0 unreviewed yes default\(s\)$/,
+    );
   });
 
   it('ends a rule at its own parenthesis, and reads no yes in a comment', () => {
     const h = fullHost();
-    h.file(
-      '/etc/polkit-1/rules.d/40-no.rules',
+    const no =
       'polkit.addRule(function(action, subject) {\n  if (subject.user == "mdone" && action.id.indexOf("(") == 0) { return polkit.Result.NO; }\n});\n' +
-        '// return polkit.Result.YES;\npolkit.addRule(function(action, subject) {\n  /* "yes" */ return polkit.Result.AUTH_ADMIN;\n});\n',
-    );
+      '// return polkit.Result.YES;\npolkit.addRule(function(action, subject) {\n  /* "yes" */ return polkit.Result.AUTH_ADMIN;\n});\n';
+    h.file('/etc/polkit-1/rules.d/40-no.rules', no);
     const r = run(h, '--only', 'PF8');
-    expect(r.details('PF8')).toEqual([]);
-    expect(r.line('PF8')).toContain('measured 4 rule(s)');
+    expect(r.details('PF8')).toEqual([`  PF8 /etc/polkit-1/rules.d/40-no.rules: no package owns the file, and the file (sha256 ${sha(no)}) is not reviewed`]);
+    expect(r.line('PF8')).toContain('measured 4 rule(s) in 2 file(s), 1 with the sum its package recorded and 0 reviewed by sha256; a yes outside a comment in no file;');
+    expect(runPatched(h, [`preflight.RULES_REVIEWED['/etc/polkit-1/rules.d/40-no.rules'] = '${sha(no)}'`], 'PF8')).toEqual([]);
   });
 
-  it('refuses a yes anywhere outside a comment: a named function or a variable outside the addRule call (r2, ruling 1)', () => {
+  it('names a yes anywhere outside a comment as a second signal: a named function or a variable outside the addRule call (r2, ruling 1)', () => {
     const h = fullHost();
     const named = 'function allow(action, subject) {\n  return polkit.Result.YES;\n}\npolkit.addRule(allow);\n';
     const variable = 'var ok = polkit.Result.YES;\npolkit.addRule(function(action, subject) { if (subject.user == "mdone") return ok; });\n';
     h.file('/etc/polkit-1/rules.d/30-named.rules', named);
     h.file('/etc/polkit-1/rules.d/31-var.rules', variable);
-    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      `  PF8 /etc/polkit-1/rules.d/30-named.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(named)}) is not reviewed`,
-      `  PF8 /etc/polkit-1/rules.d/31-var.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(variable)}) is not reviewed`,
+    const r = run(h, '--only', 'PF8');
+    expect(r.details('PF8')).toEqual([
+      `  PF8 /etc/polkit-1/rules.d/30-named.rules: ${UNOWNED(named)}; it holds a yes outside a comment`,
+      `  PF8 /etc/polkit-1/rules.d/31-var.rules: ${UNOWNED(variable)}; it holds a yes outside a comment`,
     ]);
+    expect(r.line('PF8')).toContain('a yes outside a comment in /etc/polkit-1/rules.d/30-named.rules, /etc/polkit-1/rules.d/31-var.rules;');
   });
 
   it('reads a yes after a comment marker or an escaped quote in a string; a parenthesis in a string does not end a rule', () => {
@@ -2419,15 +2436,15 @@ describe('PF8: polkit', () => {
     const esc = 'polkit.addRule(function(a, s) { var t = "q\\" // "; return polkit.Result.YES; });\n';
     h.file('/etc/polkit-1/rules.d/41-url.rules', url);
     h.file('/etc/polkit-1/rules.d/42-esc.rules', esc);
-    h.file(
-      '/etc/polkit-1/rules.d/43-paren.rules',
+    const paren =
       'polkit.addRule(function(a, s) { var t = "("; return polkit.Result.NO; });\n' +
-        'polkit.addAdminRule(function(a, s) { var t = ")"; return ["unix-user:mdone"]; });\n',
-    );
+      'polkit.addAdminRule(function(a, s) { var t = ")"; return ["unix-user:mdone"]; });\n';
+    h.file('/etc/polkit-1/rules.d/43-paren.rules', paren);
     h.file('/etc/polkit-1/localauthority/50-local.d/x.pkla', '[x]\nIdentity=unix-user:mdone\nAction=*\nResultActive=Yes\n');
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      `  PF8 /etc/polkit-1/rules.d/41-url.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(url)}) is not reviewed`,
-      `  PF8 /etc/polkit-1/rules.d/42-esc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(esc)}) is not reviewed`,
+      `  PF8 /etc/polkit-1/rules.d/41-url.rules: ${UNOWNED(url)}; it holds a yes outside a comment`,
+      `  PF8 /etc/polkit-1/rules.d/42-esc.rules: ${UNOWNED(esc)}; it holds a yes outside a comment`,
+      `  PF8 /etc/polkit-1/rules.d/43-paren.rules: ${UNOWNED(paren)}`,
       '  PF8 /etc/polkit-1/rules.d/43-paren.rules: an admin rule names unix-user:mdone',
       '  PF8 /etc/polkit-1/localauthority/50-local.d/x.pkla [x]: ResultActive=yes for unix-user:mdone',
     ]);
@@ -2439,40 +2456,148 @@ describe('PF8: polkit', () => {
     );
   });
 
-  it('refuses any rules file with a yes outside a comment, in each of the four folders, unless it is reviewed by sha256', () => {
+  it('refuses any rules file that no package owns, in each of the four folders, unless it is reviewed by sha256', () => {
     const h = fullHost();
     const ops = 'polkit.addRule(function(action, subject) {\n  if (subject.isInGroup("ops") && action.id.indexOf(")") == 0) {\n    return polkit.Result.YES;\n  }\n});\n';
     const other = 'polkit.addRule(function(action, subject) { if (subject.user == "svc") return "Yes"; });\n';
     h.file('/etc/polkit-1/rules.d/60-ops.rules', ops);
     h.file('/run/polkit-1/rules.d/70-svc.rules', other);
-    h.file('/usr/local/share/polkit-1/rules.d/75-x.rules', 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n');
-    h.file('/usr/share/polkit-1/rules.d/80-off.rules', '/* polkit.addRule(function(a, s) { return polkit.Result.YES; }); */\n');
+    const off = '/* polkit.addRule(function(a, s) { return polkit.Result.YES; }); */\n';
+    const x = 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n';
+    h.file('/usr/local/share/polkit-1/rules.d/75-x.rules', x);
+    h.file('/usr/share/polkit-1/rules.d/80-off.rules', off);
+    const yes = '; it holds a yes outside a comment';
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
-      `  PF8 /etc/polkit-1/rules.d/60-ops.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(ops)}) is not reviewed`,
-      `  PF8 /run/polkit-1/rules.d/70-svc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(other)}) is not reviewed`,
-      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: the file holds a yes outside a comment, and the file (sha256 ' +
-        `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
+      `  PF8 /etc/polkit-1/rules.d/60-ops.rules: ${UNOWNED(ops)}${yes}`,
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: ${UNOWNED(other)}${yes}`,
+      `  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: ${UNOWNED(x)}${yes}`,
+      `  PF8 /usr/share/polkit-1/rules.d/80-off.rules: ${UNOWNED(off)}`,
     ]);
     const reviewed = [
       `preflight.RULES_REVIEWED['/etc/polkit-1/rules.d/60-ops.rules'] = '${sha(ops)}'`,
       `preflight.RULES_REVIEWED['/run/polkit-1/rules.d/70-svc.rules'] = '${sha('changed')}'`,
+      `preflight.RULES_REVIEWED['/usr/share/polkit-1/rules.d/80-off.rules'] = '${sha(off)}'`,
     ];
     expect(runPatched(h, reviewed, 'PF8')).toEqual([
-      `  PF8 /run/polkit-1/rules.d/70-svc.rules: the file holds a yes outside a comment, and the file (sha256 ${sha(other)}) is not reviewed`,
-      '  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: the file holds a yes outside a comment, and the file (sha256 ' +
-        `${sha('polkit.addRule(function(a, s) { return polkit.Result.YES; });\n')}) is not reviewed`,
+      `  PF8 /run/polkit-1/rules.d/70-svc.rules: ${UNOWNED(other)}${yes}`,
+      `  PF8 /usr/local/share/polkit-1/rules.d/75-x.rules: ${UNOWNED(x)}${yes}`,
     ]);
+  });
+
+  it('passes a package rules file only with the md5 its package recorded: one byte changed refuses (r2, PF8 ruling (c))', () => {
+    const stock = 'polkit.addRule(function(a, s) { if (s.isInGroup("sudo")) return polkit.Result.YES; });\n';
+    const edited = stock.replace('sudo', 'sudp');
+    const own = (text: string): FakeHost => {
+      const h = fullHost();
+      h.file('/usr/share/polkit-1/rules.d/49-stock.rules', text);
+      h.file('/var/lib/dpkg/info/polkitd.list', '/usr/share/polkit-1/rules.d/50-default.rules\n/usr/share/polkit-1/rules.d/49-stock.rules\n');
+      h.file(
+        '/var/lib/dpkg/info/polkitd.md5sums',
+        `${md5(DEFAULT_RULES)}  usr/share/polkit-1/rules.d/50-default.rules\n${md5(stock)}  usr/share/polkit-1/rules.d/49-stock.rules\n`,
+      );
+      return h;
+    };
+    const r = run(own(stock), '--only', 'PF8');
+    expect(r.details('PF8')).toEqual([]);
+    expect(r.line('PF8')).toContain(
+      'measured 3 rule(s) in 2 file(s), 2 with the sum its package recorded and 0 reviewed by sha256; a yes outside a comment in /usr/share/polkit-1/rules.d/49-stock.rules;',
+    );
+    const changed = own(edited);
+    const modified =
+      `  PF8 /usr/share/polkit-1/rules.d/49-stock.rules: modified package file: md5 ${md5(edited)} is not the sum that package polkitd ` +
+      'recorded; it holds a yes outside a comment';
+    expect(run(changed, '--only', 'PF8').details('PF8')).toEqual([modified]);
+    // A review entry never clears a package file: only the package's own sum does.
+    expect(runPatched(changed, [`preflight.RULES_REVIEWED['/usr/share/polkit-1/rules.d/49-stock.rules'] = '${sha(edited)}'`], 'PF8')).toEqual([modified]);
+  });
+
+  it('counts only the sums of the packages that list the file, in name:arch files too; a line that is not a sum is none (r2, PF8 ruling (c))', () => {
+    const text = 'polkit.addRule(function(a, s) { return polkit.Result.AUTH_ADMIN; });\n';
+    const h = fullHost();
+    const rules = (name: string): string => `/usr/share/polkit-1/rules.d/${name}.rules`;
+    for (const name of ['60-a', '61-b', '62-c', '63-d', '64-e', '65-f']) h.file(rules(name), text);
+    h.file(rules('65-f'), `${text}// changed\n`);
+    h.file('/var/lib/dpkg/info/polkitd.list', `${rules('50-default')}\n${rules('60-a')}\n${rules('63-d')}\n${rules('64-e')}\n${rules('65-f')}\n`);
+    h.file('/var/lib/dpkg/info/polkitd.md5sums', `${md5(DEFAULT_RULES)}  usr/share/polkit-1/rules.d/50-default.rules\nnot-a-sum  usr/share/polkit-1/rules.d/63-d.rules\n`);
+    // "other" lists none of these files: its sums do not count.
+    h.file('/var/lib/dpkg/info/other.md5sums', `${md5(text)}  usr/share/polkit-1/rules.d/60-a.rules\n${md5(text)}  usr/share/polkit-1/rules.d/61-b.rules\n`);
+    h.file('/var/lib/dpkg/info/libfoo:amd64.list', `${rules('62-c')}\n${rules('64-e')}\n${rules('65-f')}\n`);
+    h.file(
+      '/var/lib/dpkg/info/libfoo:amd64.md5sums',
+      `${md5(text)}  /usr/share/polkit-1/rules.d/62-c.rules\n${md5(text)}  usr/share/polkit-1/rules.d/64-e.rules\n${md5(text)}  usr/share/polkit-1/rules.d/65-f.rules\n`,
+    );
+    const r = run(h, '--only', 'PF8');
+    expect(r.details('PF8')).toEqual([
+      `  PF8 ${rules('60-a')}: package polkitd lists the file and records no sum for it`,
+      `  PF8 ${rules('61-b')}: ${UNOWNED(text)}`,
+      `  PF8 ${rules('63-d')}: package polkitd lists the file and records no sum for it`,
+      `  PF8 ${rules('65-f')}: modified package file: md5 ${md5(`${text}// changed\n`)} is not the sum that package libfoo:amd64, polkitd recorded`,
+    ]);
+    expect(r.line('PF8')).toContain('in 7 file(s), 3 with the sum its package recorded and 0 reviewed by sha256;');
+  });
+
+  it('refuses a rules file that no package owns whatever its text, a yes built with no yes token too, until it is reviewed (r2, PF8 ruling (c))', () => {
+    const h = fullHost();
+    const ask = 'polkit.addRule(function(a, s) { return polkit.Result.AUTH_ADMIN; });\n';
+    const built = 'polkit.addRule(function(a, s) { if (s.user == "mdone") return Object.keys(polkit.Result)[1].toLowerCase(); });\n';
+    const escaped = 'polkit.addRule(function(a, s) { if (s.user == "mdone") return "\\x79es"; });\n';
+    const files: [string, string][] = [['10-ask', ask], ['11-built', built], ['12-escaped', escaped]];
+    for (const [name, text] of files) h.file(`/etc/polkit-1/rules.d/${name}.rules`, text);
+    h.dir('/etc/polkit-1/rules.d/13-dir.rules');
+    const notRead = '  PF8 /etc/polkit-1/rules.d/13-dir.rules: no package owns the file, and the file (sha256 not read) is not reviewed';
+    expect(run(h, '--only', 'PF8').details('PF8')).toEqual([...files.map(([name, text]) => `  PF8 /etc/polkit-1/rules.d/${name}.rules: ${UNOWNED(text)}`), notRead]);
+    const reviewed = files.map(([name, text]) => `preflight.RULES_REVIEWED['/etc/polkit-1/rules.d/${name}.rules'] = '${sha(text)}'`);
+    const out = runPatchedOut(h, reviewed, 'PF8').split('\n');
+    expect(out.filter((l) => l.startsWith('  PF8 '))).toEqual([notRead]);
+    expect(out.find((l) => l.startsWith('PF8 '))).toContain('in 5 file(s), 1 with the sum its package recorded and 3 reviewed by sha256; a yes outside a comment in no file;');
+  });
+
+  it('judges a conffile under /etc by the conffile sum in dpkg status, of a package that lists it (r2, PF8 ruling (c))', () => {
+    const text = 'polkit.addRule(function(a, s) { return polkit.Result.AUTH_ADMIN_KEEP; });\n';
+    const rules = (name: string): string => `/etc/polkit-1/rules.d/${name}.rules`;
+    const host = (sum: string): FakeHost => {
+      const h = fullHost();
+      for (const name of ['50-local', '51-desc', '52-other', '53-arch', '54-new']) h.file(rules(name), text);
+      h.file('/var/lib/dpkg/info/polkitd.list', `${rules('50-local')}\n${rules('51-desc')}\n${rules('52-other')}\n${rules('54-new')}\n/usr/share/polkit-1/rules.d/50-default.rules\n`);
+      h.file('/var/lib/dpkg/info/libpk:amd64.list', `${rules('53-arch')}\n`);
+      h.file(
+        '/var/lib/dpkg/status',
+        // A continuation line of the description is not a conffile; a conffile of another package does not count.
+        `Package: polkitd\nStatus: install ok installed\nConffiles:\n ${rules('50-local')} ${sum}\n ${rules('54-new')} newconffile\n` +
+          ` /etc/polkit-1/old.conf ${md5('x')} obsolete\nDescription: the polkit daemon\n ${rules('51-desc')} ${md5(text)}\n\n` +
+          `Package: other\nConffiles:\n ${rules('52-other')} ${md5(text)}\n\n` +
+          `Package: libpk\nArchitecture: amd64\nConffiles:\n ${rules('53-arch')} ${md5(text)}\n`,
+      );
+      return h;
+    };
+    const noSum = (name: string): string => `  PF8 ${rules(name)}: package polkitd lists the file and records no sum for it`;
+    const r = run(host(md5(text)), '--only', 'PF8');
+    expect(r.details('PF8')).toEqual([noSum('51-desc'), noSum('52-other'), noSum('54-new')]);
+    expect(r.line('PF8')).toContain('in 6 file(s), 3 with the sum its package recorded and 0 reviewed by sha256;');
+    expect(run(host(md5('edited')), '--only', 'PF8').details('PF8')).toEqual([
+      `  PF8 ${rules('50-local')}: modified package file: md5 ${md5(text)} is not the sum that package polkitd recorded`,
+      noSum('51-desc'), noSum('52-other'), noSum('54-new'),
+    ]);
+
+    const noStatus = fullHost();
+    delete noStatus.paths['/var/lib/dpkg/status'];
+    expect(run(noStatus, '--only', 'PF8').line('PF8')).toBe('PF8 REFUSE could not measure: expected every read answers; measured /var/lib/dpkg/status is not there');
+    const noDpkg = fullHost();
+    for (const p of Object.keys(noDpkg.paths)) if (p.startsWith('/var/lib/dpkg')) delete noDpkg.paths[p];
+    expect(run(noDpkg, '--only', 'PF8').line('PF8')).toBe('PF8 REFUSE could not measure: expected every read answers; measured /var/lib/dpkg/info is not there');
   });
 
   it('refuses an admin rule or a local-authority yes that can name the agent: by name, group, pattern or netgroup', () => {
     const h = fullHost();
-    h.file('/etc/polkit-1/rules.d/20-admin.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-group:ops", "unix-user:root"]; });\n');
+    const admin = 'polkit.addAdminRule(function(action, subject) { return ["unix-group:ops", "unix-user:root"]; });\n';
+    h.file('/etc/polkit-1/rules.d/20-admin.rules', admin);
     h.file(
       '/var/lib/polkit-1/localauthority/50-local.d/x.pkla',
       '[mine]\nIdentity=unix-user:md*\nAction=*\nResultAny=yes\n[net]\nIdentity=unix-netgroup:staff\nAction=*\nResultActive=yes\n' +
         '[other]\nIdentity=unix-user:svc;unix-group:sudo\nAction=*\nResultAny=yes\n[no]\nIdentity=unix-group:ops\nAction=*\nResultAny=auth_admin\n',
     );
     expect(run(h, '--only', 'PF8').details('PF8')).toEqual([
+      `  PF8 /etc/polkit-1/rules.d/20-admin.rules: ${UNOWNED(admin)}`,
       '  PF8 /etc/polkit-1/rules.d/20-admin.rules: an admin rule names unix-group:ops',
       '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [mine]: ResultAny=yes for unix-user:md*',
       '  PF8 /var/lib/polkit-1/localauthority/50-local.d/x.pkla [net]: ResultActive=yes for unix-netgroup:staff',
@@ -2655,7 +2780,8 @@ describe('PF11: the previewer user', () => {
     const h = fullHost();
     h.cmd('id -G previewer', '990 1500\n');
     h.cmd('sudo -l -U previewer', 'User previewer may run the following commands on host:\n    (root) /usr/bin/true\n');
-    h.file('/etc/polkit-1/rules.d/10-prev.rules', 'polkit.addAdminRule(function(action, subject) { return ["unix-user:prev*"]; });\n');
+    const prev = 'polkit.addAdminRule(function(action, subject) { return ["unix-user:prev*"]; });\n';
+    h.file('/etc/polkit-1/rules.d/10-prev.rules', prev);
     h.file('/var/lib/polkit-1/localauthority/50-local.d/p.pkla', '[p]\nIdentity=unix-user:previewer\nAction=*\nResultAny=yes\n');
     h.file('/etc/purplemux/previewer.paths', '/usr/bin/node\n/opt/model\n');
     h.dir('/opt/model/bin', { mode: '0775', gid: 1600 });
@@ -2666,6 +2792,7 @@ describe('PF11: the previewer user', () => {
     expect(r.details('PF11')).toEqual([
       '  PF11 previewer is in group 1500 (ops)',
       '  PF11 a sudo rule: (root) /usr/bin/true',
+      `  PF11 /etc/polkit-1/rules.d/10-prev.rules: no package owns the file, and the file (sha256 ${sha(prev)}) is not reviewed`,
       '  PF11 /etc/polkit-1/rules.d/10-prev.rules: an admin rule names unix-user:prev*',
       '  PF11 /var/lib/polkit-1/localauthority/50-local.d/p.pkla [p]: ResultAny=yes for unix-user:previewer',
       owned('/home/mdone/bin'),

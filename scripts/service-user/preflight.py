@@ -59,8 +59,9 @@ the directories of each command binary and of the interpreter's files, and each 
 a socket path, a path that root acts on), with each directory on the way: lstat, readlink and ACL reads there, and a
 file read only where a check reads a file. PF6 and PF9 walk / and (PF6) each local file system: lstat, readlink and
 ACL reads, and (PF9) the security.capability attribute of each executable file; the walk opens no file and enters no
-mount point from above. A sha256 is read of a TCP listener's executable at its host path (PF2), a polkit rules file
-with a yes anywhere outside a comment (PF8) and the previewer's path list (PF11).
+mount point from above. A sha256 is read of a TCP listener's executable at its host path (PF2), each polkit rules file
+that no package owns (PF8) and the previewer's path list (PF11); an md5 of each polkit rules file that a package owns,
+against the sum in dpkg's md5sums file or, for a conffile, in /var/lib/dpkg/status (PF8).
 A read never opens a device, a FIFO or a socket: it opens the path with O_PATH, checks the type with fstat, and
 reopens /proc/self/fd/N read-only only for a regular file. Links are resolved by lstat and readlink, not by the
 kernel, and no read enters a path at or under an autofs mount point (from mountinfo): such a path refuses.
@@ -3408,8 +3409,9 @@ POLKIT_RULE_DIRS = ('/etc/polkit-1/rules.d', '/run/polkit-1/rules.d', '/usr/loca
                     '/usr/share/polkit-1/rules.d')
 POLKIT_PKLA_DIRS = ('/etc/polkit-1/localauthority', '/var/lib/polkit-1/localauthority')
 POLKIT_ACTIONS = '/usr/share/polkit-1/actions'
-#: Rule files whose body has a yes, added after a review of a host report: path -> sha256. Empty: every such rule
-#: refuses. A changed file has another sha256, so it refuses again.
+#: Rules files that no package owns, added after a review of a host report: path -> sha256. Empty: every such file
+#: refuses, whatever its text (review r2, PF8 ruling (c)). A changed file has another sha256, so it refuses again. A
+#: file that a package owns is judged by the sum its package recorded, never by this list.
 RULES_REVIEWED: Dict[str, str] = {}
 #: Actions with a `yes` default, added after a review of a host report: id -> (allow_any, allow_inactive,
 #: allow_active) as reviewed (review r1, ruling 10). Empty: every such action refuses.
@@ -3423,6 +3425,14 @@ class PolkitRule(NamedTuple):
     file: str
     kind: str  # addRule or addAdminRule
     identities: List[Tuple[str, str]]
+
+
+class Polkit(NamedTuple):
+    rules: List[PolkitRule]
+    #: Every rules file polkitd reads.
+    files: List[str]
+    #: Each file with a yes (polkit.Result.YES, or `yes` in any case) anywhere outside a comment: a second signal only.
+    yes_files: Set[str]
 
 
 def _comment_end(text: str, at: int) -> int:
@@ -3477,22 +3487,22 @@ def _js_body(text: str, start: int) -> str:
     return text[start:at]
 
 
-def polkit_rules(ctx: Ctx) -> Tuple[List[PolkitRule], List[str]]:
-    """The rules of every rules file, and each file that holds a yes (polkit.Result.YES, or `yes` in any case)
-    anywhere outside a comment: a named function or a variable outside the addRule call can return it (review r2,
-    ruling 1)."""
-    rules, yes_files = [], []
+def polkit_rules(ctx: Ctx) -> Polkit:
+    """The rules of every rules file, every file, and each file that holds a yes anywhere outside a comment (a named
+    function or a variable outside the addRule call can return it, review r2, ruling 1)."""
+    rules, files, yes_files = [], [], set()
     for base in POLKIT_RULE_DIRS:
         for name in ctx.host.listdir(base) or []:
             if not name.endswith('.rules'):
                 continue
             file = posixpath.join(base, name)
+            files.append(file)
             text = strip_js_comments(ctx.host.read(file) or '')
             if _JS_YES.search(text):
-                yes_files.append(file)
+                yes_files.add(file)
             for call in _JS_CALL.finditer(text):
                 rules.append(PolkitRule(file, call.group(1), _JS_IDENTITY.findall(_js_body(text, call.end()))))
-    return rules, yes_files
+    return Polkit(rules, files, yes_files)
 
 
 def _identity_applies(identity: str, user: str, groups: Set[str]) -> bool:
@@ -3504,16 +3514,49 @@ def _identity_applies(identity: str, user: str, groups: Set[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, identity) for name in names)
 
 
-def rule_findings(ctx: Ctx, rules: List[PolkitRule], yes_files: List[str], user: str, groups: Set[str]) -> List[str]:
-    """A rules file with a yes anywhere outside a comment refuses unless it is reviewed by sha256 (review r2, ruling
-    1); an admin rule that names the agent or one of its groups refuses (review r1, ruling 4)."""
-    out = []
-    for file in sorted(set(yes_files)):
-        digest = ctx.host.sha256(file)
-        if RULES_REVIEWED.get(file) != digest:
-            out.append(f'{file}: the file holds a yes outside a comment, and the file (sha256 {digest}) is not '
-                       'reviewed')
-    for rule in rules:
+def rules_file_problem(ctx: Ctx, file: str) -> Tuple[str, Optional[str]]:
+    """How a rules file passes ('package' or 'reviewed'), or why it refuses (review r2, PF8 ruling (c)). A rule can
+    build a yes with no yes token, so no reading of the text can clear a file. A file that a package owns passes only
+    with the md5 that the package recorded, so a package update needs no review and an edit always refuses. Every
+    other file needs its sha256 in RULES_REVIEWED, whatever its text."""
+    owners, sums = recorded_sums(ctx, file)
+    if owners:
+        named = ', '.join(owners)
+        if not sums:
+            return 'refused', f'package {named} lists the file and records no sum for it'
+        data = ctx.host.read_bytes(file)
+        digest = None if data is None else hashlib.md5(data).hexdigest()
+        if digest in sums:
+            return 'package', None
+        return 'refused', (f'modified package file: md5 {digest or "not read"} is not the sum that package {named} '
+                           'recorded')
+    digest = ctx.host.sha256(file)
+    if digest is not None and RULES_REVIEWED.get(file) == digest:
+        return 'reviewed', None
+    return 'refused', f'no package owns the file, and the file (sha256 {digest or "not read"}) is not reviewed'
+
+
+def rules_file_findings(ctx: Ctx, polkit: Polkit) -> Tuple[List[str], str]:
+    """A finding for each rules file that is neither a package file with its recorded sum nor reviewed, and the
+    measured text: how each file passed, and the files with a yes outside a comment (the second signal)."""
+    out, passed = [], {'package': 0, 'reviewed': 0}
+    for file in sorted(polkit.files):
+        how, why = rules_file_problem(ctx, file)
+        if why is None:
+            passed[how] += 1
+        else:
+            out.append(f'{file}: {why}{"; it holds a yes outside a comment" if file in polkit.yes_files else ""}')
+    yes = ', '.join(sorted(polkit.yes_files)) or 'no file'
+    measured = (f'{len(polkit.rules)} rule(s) in {len(polkit.files)} file(s), {passed["package"]} with the sum '
+                f'its package recorded and {passed["reviewed"]} reviewed by sha256; a yes outside a comment in {yes}')
+    return out, measured
+
+
+def rule_findings(ctx: Ctx, polkit: Polkit, user: str, groups: Set[str]) -> List[str]:
+    """Each rules file that does not pass (rules_file_problem), and each admin rule that names the agent or one of
+    its groups (review r1, ruling 4)."""
+    out = rules_file_findings(ctx, polkit)[0]
+    for rule in polkit.rules:
         if rule.kind == 'addAdminRule':
             named = [f'unix-{kind}:{name}' for kind, name in rule.identities
                      if _identity_applies(f'unix-{kind}:{name}', user, groups)]
@@ -3587,17 +3630,18 @@ def _agent_group_names(ctx: Ctx) -> Set[str]:
 
 
 def check_pf8(ctx: Ctx) -> Result:
-    expected = ('no polkit rules file holds a yes outside a comment unless it is reviewed by sha256; no admin rule or '
-                'local-authority yes names the agent or its groups; every action whose default is yes is reviewed with '
-                'its three defaults; the polkit-1 auth stack asks for a password; the agent cannot change a rule or an '
-                'action')
+    expected = ('each polkit rules file is a package file with the md5 its package recorded, or is reviewed by '
+                'sha256; no admin rule or local-authority yes names the agent or its groups; every action whose '
+                'default is yes is reviewed with its three defaults; the polkit-1 auth stack asks for a password; the '
+                'agent cannot change a rule or an action')
     user, groups = ctx.agent.name, _agent_group_names(ctx)
-    rules, yes_files = polkit_rules(ctx)
-    details = rule_findings(ctx, rules, yes_files, user, groups)
+    polkit = polkit_rules(ctx)
+    details = rule_findings(ctx, polkit, user, groups)
     details += pkla_yes(ctx, user, groups)
     actions, unreviewed = polkit_yes_actions(ctx)
     details += unreviewed + pam_findings(ctx, 'polkit-1') + polkit_files_unsafe(ctx)
-    measured = f'{len(rules)} rule(s); {actions} action(s); {len(unreviewed)} unreviewed yes default(s)'
+    measured = (f'{rules_file_findings(ctx, polkit)[1]}; {actions} action(s); {len(unreviewed)} unreviewed yes '
+                'default(s)')
     return Result('PF8', 'REFUSE' if details else 'PASS', 'polkit', expected, measured, tuple(details))
 
 
@@ -3607,6 +3651,7 @@ def check_pf8(ctx: Ctx) -> Result:
 
 DPKG_INFO = '/var/lib/dpkg/info'
 DPKG_DIVERSIONS = '/var/lib/dpkg/diversions'
+DPKG_STATUS = '/var/lib/dpkg/status'
 #: Since the /usr merge a package can list a file under either name.
 USR_ALIASES = (('/usr/bin/', '/bin/'), ('/usr/sbin/', '/sbin/'), ('/usr/lib/', '/lib/'), ('/usr/lib64/', '/lib64/'),
                ('/usr/lib32/', '/lib32/'), ('/usr/libx32/', '/libx32/'))
@@ -3622,16 +3667,26 @@ SSHD_CONFIGS = ('/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d')
 DEFAULT_KEY_FILES = ('.ssh/authorized_keys', '.ssh/authorized_keys2')
 
 
+def dpkg_lists(ctx: Ctx) -> Dict[str, Set[str]]:
+    """Every path a package lists (dpkg's *.list files), with the packages that list it: each file's stem, `name` or
+    `name:arch`. Read once for each host."""
+    if 'dpkg_lists' not in ctx.host.memo:
+        names = ctx.host.listdir(DPKG_INFO)
+        if names is None:
+            raise HostError(f'{DPKG_INFO} is not there')
+        lists: Dict[str, Set[str]] = {}
+        for name in names:
+            if name.endswith('.list'):
+                for line in (ctx.host.read(posixpath.join(DPKG_INFO, name)) or '').splitlines():
+                    if line.startswith('/'):
+                        lists.setdefault(line, set()).add(name[:-len('.list')])
+        ctx.host.memo['dpkg_lists'] = lists
+    return ctx.host.memo['dpkg_lists']
+
+
 def dpkg_owned(ctx: Ctx) -> Set[str]:
     """Every path a package lists (dpkg's *.list files), and every diversion target."""
-    names = ctx.host.listdir(DPKG_INFO)
-    if names is None:
-        raise HostError(f'{DPKG_INFO} is not there')
-    owned: Set[str] = set()
-    for name in names:
-        if name.endswith('.list'):
-            owned.update(line for line in (ctx.host.read(posixpath.join(DPKG_INFO, name)) or '').splitlines()
-                         if line.startswith('/'))
+    owned = set(dpkg_lists(ctx))
     lines = (ctx.host.read(DPKG_DIVERSIONS) or '').splitlines()
     owned.update(lines[1::3])
     return owned
@@ -3646,6 +3701,57 @@ def package_owns(path: str, owned: Set[str]) -> bool:
         if path.startswith(short) and usr + path[len(short):] in owned:
             return True
     return False
+
+
+_MD5 = re.compile(r'^[0-9a-f]{32}$')
+
+
+def dpkg_md5sums(ctx: Ctx, package: str) -> Dict[str, str]:
+    """The sums in a package's md5sums file (`<md5>  <path without the leading slash>`): path -> md5."""
+    sums = {}
+    for line in (ctx.host.read(posixpath.join(DPKG_INFO, f'{package}.md5sums')) or '').splitlines():
+        words = line.split(maxsplit=1)
+        if len(words) == 2 and _MD5.match(words[0]):
+            sums['/' + words[1].lstrip('/')] = words[0]
+    return sums
+
+
+def dpkg_conffiles(ctx: Ctx) -> Dict[str, Dict[str, str]]:
+    """The conffile sums in dpkg's status file: package name -> path -> md5. A package's conffiles are not in its
+    md5sums file. Read once for each host."""
+    if 'dpkg_conffiles' not in ctx.host.memo:
+        text = ctx.host.read(DPKG_STATUS)
+        if text is None:
+            raise HostError(f'{DPKG_STATUS} is not there')
+        found: Dict[str, Dict[str, str]] = {}
+        for stanza in re.split(r'\n[ \t]*\n', text):
+            package, conffiles, in_conffiles = '', {}, False
+            for line in stanza.splitlines():
+                if line[:1] in (' ', '\t'):
+                    words = line.split()
+                    if in_conffiles and len(words) >= 2 and words[0].startswith('/') and _MD5.match(words[1]):
+                        conffiles[words[0]] = words[1]
+                    continue
+                key, _, value = line.partition(':')
+                in_conffiles = key == 'Conffiles'
+                if key == 'Package':
+                    package = value.strip()
+            found.setdefault(package, {}).update(conffiles)
+        ctx.host.memo['dpkg_conffiles'] = found
+    return ctx.host.memo['dpkg_conffiles']
+
+
+def recorded_sums(ctx: Ctx, path: str) -> Tuple[List[str], Set[str]]:
+    """The packages that list [path], and every md5 that they record for it: in their md5sums files, and as a
+    conffile in dpkg's status (by the package name, without its architecture). A sum that another package records
+    does not count. The polkit folders are outside the /usr merge, so a path there has one name."""
+    owners = sorted(dpkg_lists(ctx).get(path, ()))
+    sums: Set[str] = set()
+    for package in owners:
+        for table in (dpkg_md5sums(ctx, package), dpkg_conffiles(ctx).get(package.split(':')[0], {})):
+            if path in table:
+                sums.add(table[path])
+    return owners, sums
 
 
 def capability_text(data: bytes) -> str:
@@ -3944,7 +4050,7 @@ def check_pf11(ctx: Ctx) -> Result:
     details = _previewer_identity(ctx, user, fields)
     details += [f'{user} is in group {g} ({ctx.agent.group_names.get(g, "?")})' for g in sorted(gids - {primary})]
     details += [f'a sudo rule: {rule}' for rule in sudo_rules(ctx, user)]
-    details += rule_findings(ctx, *polkit_rules(ctx), user, names) + pkla_yes(ctx, user, names)
+    details += rule_findings(ctx, polkit_rules(ctx), user, names) + pkla_yes(ctx, user, names)
     listed, problem = _root_list(ctx, PREVIEWER_PATHS)
     if problem:
         details.append(f'{problem}: the paths {user} runs cannot be checked')
