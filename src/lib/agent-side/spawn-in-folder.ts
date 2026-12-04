@@ -49,8 +49,9 @@ const SCRIPT = [
   '  */*)',
   '    if [ ! -e "$1" ]; then __pmux_whyof "$1"; __pmux_fail "$__pmux_why"; elif [ -d "$1" ] || [ ! -x "$1" ]; then __pmux_fail EACCES; fi ;;',
   // The PATH search, as the spawn's: a runnable file ends it; a match that is not one, or a folder that is not
-  // searchable, makes the end EACCES; a link that does not resolve makes it ELOOP when no EACCES came; else ENOENT. An
-  // empty entry is the folder, as for the spawn: the `:` added at the end keeps a last empty entry, which sh drops.
+  // searchable, makes the end EACCES; a link that does not resolve makes it ELOOP when no EACCES came; else the last
+  // entry's reason, ENOENT or ENOTDIR. An empty entry is the folder, as for the spawn: the `:` added at the end keeps a
+  // last empty entry, which sh drops.
   '  *)',
   '    (IFS=:; set -f; __pmux_r=1; __pmux_path="$PATH:"',
   '      for __pmux_d in $__pmux_path; do',
@@ -60,11 +61,16 @@ const SCRIPT = [
   '          __pmux_r=3',
   '        else',
   '          __pmux_whyof "$__pmux_f"',
-  '          case $__pmux_why in EACCES) __pmux_r=3 ;; ELOOP) if [ "$__pmux_r" != 3 ]; then __pmux_r=4; fi ;; esac',
+  '          case $__pmux_why in',
+  '            EACCES) __pmux_r=3 ;;',
+  '            ELOOP) if [ "$__pmux_r" != 3 ]; then __pmux_r=4; fi ;;',
+  '            ENOTDIR) case $__pmux_r in 1|5) __pmux_r=5 ;; esac ;;',
+  '            *) case $__pmux_r in 1|5) __pmux_r=1 ;; esac ;;',
+  '          esac',
   '        fi',
   '      done',
   '      exit "$__pmux_r")',
-  '    case $? in 0) ;; 3) __pmux_fail EACCES ;; 4) __pmux_fail ELOOP ;; *) __pmux_fail ENOENT ;; esac ;;',
+  '    case $? in 0) ;; 3) __pmux_fail EACCES ;; 4) __pmux_fail ELOOP ;; 5) __pmux_fail ENOTDIR ;; *) __pmux_fail ENOENT ;; esac ;;',
   'esac',
   'if [ -n "$__pmux_hp" ]; then export PWD="$__pmux_p"; else unset PWD; fi',
   'if [ -n "$__pmux_ho" ]; then export OLDPWD="$__pmux_o"; else unset OLDPWD; fi',

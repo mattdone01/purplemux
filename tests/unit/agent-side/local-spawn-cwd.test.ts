@@ -137,6 +137,8 @@ const PARITY: Array<[string, TFailing]> = [
   ['a name whose PATH match is not executable', () => ['prog', dir, { PATH: nonExecDir }]],
   ['a name whose PATH match is a folder', () => ['prog', dir, { PATH: folderDir }]],
   ['a name under a PATH folder with no permission', () => ['prog', dir, { PATH: shut }]],
+  ['a name not found, with a file as the last PATH entry', () => ['prog', dir, { PATH: `${path.join(scratch, 'nowhere')}:${file}` }]],
+  ['a name not found, with a file before a missing last PATH entry', () => ['prog', dir, { PATH: `${file}:${path.join(scratch, 'nowhere')}` }]],
   ['a name whose PATH match is not executable, then a link that does not resolve', () => ['prog', dir, { PATH: `${nonExecDir}:${danglingDir}` }]],
   ['a name whose PATH match is a link that does not resolve, then one not executable', () => ['prog', dir, { PATH: `${danglingDir}:${nonExecDir}` }]],
 ];
@@ -145,10 +147,11 @@ const PARITY: Array<[string, TFailing]> = [
  * A link that does not resolve: the sh cannot tell a dangling link (ENOENT to the kernel) from a loop (ELOOP), and gives
  * ELOOP for both. A caller then reads "could not run", never "absent" (named in the PR).
  */
-const DANGLING: Array<[string, TFailing]> = [
-  ['a folder', () => ['/bin/true', dangling]],
-  ['a program', () => [dangling, dir]],
-  ['a name on PATH', () => ['prog', dir, { PATH: danglingDir }]],
+const DANGLING: Array<[string, TFailing, string]> = [
+  ['a folder', () => ['/bin/true', dangling], 'ENOENT'],
+  ['a program', () => [dangling, dir], 'ENOENT'],
+  ['a name on PATH', () => ['prog', dir, { PATH: danglingDir }], 'ENOENT'],
+  ['a name on PATH, before a file as the last entry', () => ['prog', dir, { PATH: `${danglingDir}:${file}` }], 'ENOTDIR'],
 ];
 
 describe.each(SIDES)('%s with a working folder', (_name, run) => {
@@ -223,9 +226,9 @@ describe.each(SIDES)('%s with a working folder', (_name, run) => {
     expect(errorFields(err)).toEqual(expected);
   });
 
-  it.each(DANGLING)('a link that does not resolve, as %s: ELOOP where a direct spawn gives ENOENT', async (_case, parts) => {
+  it.each(DANGLING)('a link that does not resolve, as %s: ELOOP where a direct spawn gives %s', async (_case, parts, nodeCode) => {
     const [fileName, cwd, env] = parts();
-    expect(await nodeSpawnError(fileName, ['a'], cwd, env)).toMatchObject({ code: 'ENOENT' });
+    expect(await nodeSpawnError(fileName, ['a'], cwd, env)).toMatchObject({ code: nodeCode });
     const err = await failureOf(run(execRequest({ file: fileName, args: ['a'], cwd, env })));
     expect(errorFields(err)).toMatchObject({ code: 'ELOOP', message: 'spawn ELOOP', syscall: 'spawn' });
   });
