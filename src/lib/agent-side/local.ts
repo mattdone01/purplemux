@@ -21,6 +21,9 @@ import type {
 // loads child_process or node-pty (tests/unit/lib/child-process-sites.test.ts). Every child gets `childEnv(...)`: the
 // side's own environment with the request's changes, without a credential (S2; agent-side/env.ts).
 
+const timedOutError = (timeoutMs: number, signal: NodeJS.Signals): IAgentExecError =>
+  Object.assign(new Error(`Command timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT', killed: true, signal }) as IAgentExecError;
+
 const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {
     const encoding = request.encoding === 'buffer' ? 'buffer' : 'utf-8';
@@ -39,6 +42,12 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
           reject(Object.assign(error, { stdout, stderr }) as IAgentExecError);
           return;
         }
+        // The timeout's SIGTERM went out, and the child exited 0 on it, as a tmux client does. Node calls that a success.
+        // A call that reached its timeout is never an answer: it fails here as it does in execBounded.
+        if (child.killed) {
+          reject(Object.assign(timedOutError(request.timeoutMs, 'SIGTERM'), { stdout, stderr, exitedZeroAfterTimeout: true }));
+          return;
+        }
         resolve({ stdout, stderr });
       },
     );
@@ -46,15 +55,12 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
     child.stdin?.end(request.input ?? '');
   });
 
-const timedOutError = (timeoutMs: number, signal: NodeJS.Signals): IAgentExecError =>
-  Object.assign(new Error(`Command timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT', killed: true, signal }) as IAgentExecError;
-
 /**
  * The runner's exec (review r1 F1). The child leads its own process group (spawn `detached`; execFile does not pass that
  * option on). At the timeout the group gets SIGTERM; a group still there `graceMs` later gets SIGKILL, the pipes are
  * dropped, and the call rejects ETIMEDOUT at once. So a child that ignores SIGTERM, or a grandchild that holds a pipe,
  * cannot keep the call open. Output past maxBuffer ends the group too, as execFile does for its child. The server's own
- * exec stays `exec` above: single-user mode keeps today's behaviour.
+ * exec is `exec` above: it signals its child only, and waits for it.
  */
 export const execBounded = (request: IAgentExecRequest, graceMs: number): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {

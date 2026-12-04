@@ -1,6 +1,7 @@
 import { execFile as execFileCb } from '@/lib/child-process';
 import os from 'os';
 import { promisify } from 'util';
+import type { IAgentExecError } from '@/lib/agent-side/types';
 import type { IRuntimePreflightResult } from '@/types/preflight';
 import { defaultShell as resolveDefaultShell, LOGIN_SHELL_BASE_PATH, LOGIN_SHELL_PICK } from '@/lib/shell-env';
 import { serviceUserMode } from '@/lib/service-user-mode';
@@ -22,6 +23,16 @@ const defaultShell = () => os.userInfo().shell || resolveDefaultShell();
 const PROBE_ENV = { DISABLE_AUTO_UPDATE: 'true', ZSH_TMUX_AUTOSTARTED: 'true' };
 
 /**
+ * The PATH of a probe that exited 0 after its timeout: an interactive bash ignores the timeout's SIGTERM, then prints
+ * the whole PATH and exits 0 (#202 r1 (2)). Only this probe takes a late answer; null when the probe gave none.
+ */
+const lateShellPath = (err: unknown): string | null => {
+  const e = err as IAgentExecError | null;
+  const path = e?.exitedZeroAfterTimeout === true ? String(e.stdout ?? '').trim() : '';
+  return path === '' ? null : path;
+};
+
+/**
  * Service-user mode (later_S8a4_notes item 2): the probe runs on the agent side as the agents' user, so it runs that
  * user's login shell (the side's $SHELL, else its passwd entry), never the server's own shell, and a failed probe gives
  * the PATH floor, never the server's PATH.
@@ -34,8 +45,8 @@ const resolveAgentUserShellPath = async (): Promise<string> => {
       env: PROBE_ENV,
     });
     return stdout.toString().trim();
-  } catch {
-    return LOGIN_SHELL_BASE_PATH;
+  } catch (err) {
+    return lateShellPath(err) ?? LOGIN_SHELL_BASE_PATH;
   }
 };
 
@@ -49,8 +60,8 @@ const resolveShellPathAsync = async (): Promise<string> => {
       env: { SHELL: shell, ...PROBE_ENV },
     });
     return stdout.toString().trim();
-  } catch {
-    return PRISTINE_ENV.PATH || '';
+  } catch (err) {
+    return lateShellPath(err) ?? (PRISTINE_ENV.PATH || '');
   }
 };
 

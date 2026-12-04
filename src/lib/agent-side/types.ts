@@ -50,6 +50,11 @@ export interface IAgentExecError extends Error {
   stdout?: string | Buffer;
   stderr?: string | Buffer;
   /**
+   * The child exited 0 after the timeout's SIGTERM, so stdout is whole. The call still timed out and is no answer, except
+   * to a caller that accepts a late answer (the login-shell PATH probe, #202 r1 (2)).
+   */
+  exitedZeroAfterTimeout?: boolean;
+  /**
    * Set on a call the server gave up on at its answer deadline (a runner's ETIMEDOUT): the runner still runs it, and
    * holds one of its threads for it, until this settles, on the runner's late answer or at the end of the connection.
    * A caller that bounds its own calls in flight keeps the call's slot until then (#204 r1 (1)). The bound is per

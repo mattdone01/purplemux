@@ -45,6 +45,7 @@ import type {
 import type { IInboxItem } from '@/types/inbox';
 import type { IWorkspaceStandup } from '@/types/status';
 import type { ITab } from '@/types/terminal';
+import { unanswered } from '@/lib/unanswered-side';
 
 const log = createLogger('mission-control-runtime');
 
@@ -276,7 +277,7 @@ const inspectTab = async (workspaceId: string, tabId: string): Promise<ILiveTab 
   } else {
     const panes = await getAllPanesInfo();
     // This host's pane list is unknown (S5d r1 gate): cannot tell, never "not live".
-    if (paneUnread(panes, found.tab)) return { unknown: 'this host\'s pane list is unknown (the agent side did not answer)' };
+    if (paneUnread(panes, found.tab)) return { unknown: `this host's pane list is unknown (${unanswered()})` };
     const pane = panes.get(found.tab.sessionName);
     if (!pane?.pid) return null;
     if (!processMatchesPanelType(found.tab.panelType, pane.command)) return null;
