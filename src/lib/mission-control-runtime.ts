@@ -58,6 +58,7 @@ const REBIND_RETRY_MS = 5_000;
 
 export type IMissionControlRuntimeStore = Pick<MissionControlStore,
   | 'snapshot'
+  | 'orphanedTotals'
   | 'reconcileDiscovery'
   | 'listDueDeliveries'
   | 'claimDelivery'
@@ -636,6 +637,12 @@ export class MissionControlRuntime {
     return options ? this.deps.getStore().snapshot(views, workspaceId, options) : this.deps.getStore().snapshot(views, workspaceId);
   }
 
+  /** Every orphaned answer in the store, under the same receiver view as the snapshot (mc-receipts R8c). */
+  async orphanedTotals(): Promise<Pick<IMissionSnapshot, 'orphanedTotal' | 'orphanedByWorkspace'>> {
+    const receivers = await (this.deps.receivers?.() ?? Promise.resolve(null));
+    return this.deps.getStore().orphanedTotals(this.deps.now(), receivers);
+  }
+
   async bootstrap(input: { bootstrapId: string; reconcile: boolean }): Promise<IMissionBootstrap> {
     const store = this.deps.getStore();
     const boundarySeq = store.snapshot().cursor;
@@ -1029,6 +1036,10 @@ export const rebindMissionRunsToOrchestrator = (
 
 export const getMissionSnapshot = (workspaceId?: string): Promise<IMissionSnapshot> =>
   getMissionControlRuntime().snapshot(workspaceId);
+
+/** The fleet's orphaned answers (mc-receipts R8c): served to the owner-chat holder's CLI snapshot only. */
+export const getMissionOrphanedTotals = (): Promise<Pick<IMissionSnapshot, 'orphanedTotal' | 'orphanedByWorkspace'>> =>
+  getMissionControlRuntime().orphanedTotals();
 
 /** The most closed items the owner's snapshot carries (ADR-0051 §1); older ones are read through history. */
 export const OWNER_SNAPSHOT_CLOSED_LIMIT = 20;

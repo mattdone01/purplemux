@@ -127,6 +127,22 @@ describe.each([
     expect(logs.lines.filter((line) => /bad\/ held/.test(line.msg))).toHaveLength(1);
   });
 
+  it('a reset removes the aside folders a stopped reset left (r4)', async () => {
+    await setUp();
+    const leftSpool = path.join(path.dirname(spool), '.hook-spool.overflow');
+    const leftBad = path.join(spool, '.bad.overflow');
+    for (const left of [leftSpool, leftBad]) {
+      fs.mkdirSync(path.join(left, 'deep'), { recursive: true });
+      fs.writeFileSync(path.join(left, 'deep', event(1)), spooled(1));
+    }
+    overflow(path.join(spool, HOOK_SPOOL_BAD_DIRNAME));
+    await drainHookSpool(vi.fn(async () => {}), { dir: spool });
+    expect(fs.existsSync(leftBad)).toBe(false);
+    overflow(spool);
+    await drainHookSpool(vi.fn(async () => {}), { dir: spool });
+    expect(fs.readdirSync(path.dirname(spool))).toEqual(['hook-spool']);
+  });
+
   it('a spool with no floors file resets the same way', async () => {
     await setUp();
     overflow(spool);

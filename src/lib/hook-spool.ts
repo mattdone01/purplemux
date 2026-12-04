@@ -1,7 +1,6 @@
 import { agentSide } from '@/lib/agent-side';
 import { listTooLargeCount } from '@/lib/agent-side/file-grammar';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry } from '@/lib/agent-side/types';
-import { randomBytes } from 'crypto';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { HOOK_SPOOL_DIRNAME } from '@/lib/hook-scripts';
@@ -211,14 +210,17 @@ const pruneOlderThan = async (dir: string, names: string[], now: number, maxAgeM
 
 /**
  * A folder past the list bound (S5c-2 review r2 (1)): no list can read it, so the drain would never shrink it. Every
- * event in a folder that large is stale. The folder is renamed aside and made again at once (0700, as `quarantine`
- * makes bad/), so a hook that writes meanwhile finds it; each file of `keep` moves back (the spool keeps the server's
- * floors file, r3 (2)); then one recursive rm, with no list, removes the old folder. Returns how many entries went, as
- * the refused list counted them, with one log line.
+ * event in a folder that large is stale. The folder is renamed aside, to one fixed name, and made again at once (0700,
+ * as `quarantine` makes bad/), so a hook write after that lands in the new folder; a hook's temporary file made before
+ * the rename goes with the old folder and is lost. Each file of `keep` moves back (the spool keeps the server's floors
+ * file, r3 (2)); then one recursive rm, with no list, removes the old folder. A stop before that rm ends leaves the
+ * aside folder; the next reset removes it first (r4). Returns how many entries went, as the refused list counted them,
+ * with one log line.
  */
 const resetOverflowed = async (folder: string, count: number, keep: readonly string[] = []): Promise<number> => {
   const { files } = agentSide();
-  const aside = path.join(path.dirname(folder), `.${path.basename(folder)}.overflow-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const aside = path.join(path.dirname(folder), `.${path.basename(folder)}.overflow`);
+  await files.rm(aside, { recursive: true, force: true });
   await files.rename(folder, aside);
   await files.mkdir(folder, { recursive: true, mode: 0o700 });
   for (const name of keep) {
