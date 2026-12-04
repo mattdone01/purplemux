@@ -5,7 +5,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { REMOTE_PROC_HELPERS, REMOTE_PROVIDER_SCRIPT, REMOTE_REAP_SCRIPT, parseRemoteProviderObservation, parseRemoteReap } from '@/lib/remote-host';
+import {
+  REMOTE_ORPHAN_SCAN_SCRIPT, REMOTE_PROC_HELPERS, REMOTE_PROVIDER_SCRIPT, REMOTE_REAP_SCRIPT, parseRemoteOrphanScan,
+  parseRemoteProviderObservation, parseRemoteReap,
+} from '@/lib/remote-host';
 
 // later_remote_children_partial: the remote scripts read a process's children with one helper, kids_read, the shell twin
 // of childrenOf (#218): a thread whose children file cannot be opened while its thread dir is there is unknown, never
@@ -214,6 +217,16 @@ describe.skipIf(!linux || !hasTmux)('a children list the walk cannot read, in th
     expect(reap).toMatchObject({ unread: 'targets', sessionGone: true });
     // The marked sleep is found by the marker scan, not by the walk.
     expect(reap.killed.map((p) => p.comm)).toContain('sleep');
+  });
+
+  it('the orphan scan: a children list it cannot read is a tree that was not read', async () => {
+    await startPane();
+    const url = 'http://origin-test:1';
+    expect(parseRemoteOrphanScan(await runSh(unreadable(REMOTE_ORPHAN_SCAN_SCRIPT), [sock, url]))).toMatchObject({
+      tree: { complete: false, reason: 'process table unreadable' },
+    });
+    // Control: the same tree read for real is complete.
+    expect(parseRemoteOrphanScan(await runSh(REMOTE_ORPHAN_SCAN_SCRIPT, [sock, url]))).toMatchObject({ tree: { complete: true } });
   });
 
   it('the provider walk: a children list it cannot read is unknown, never absent', async () => {
