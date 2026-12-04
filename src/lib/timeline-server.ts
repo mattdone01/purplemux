@@ -8,6 +8,7 @@ import type { IAgentWatch } from '@/lib/agent-side/types';
 import { type ISessionWatcher } from '@/lib/providers/types';
 import { readTailEntries, parseIncremental, parseJsonlContent } from './session-parser';
 import { CodexParser, codexSessionIdFromJsonlPath, createCodexParser, parseCodexContent, readTailCodexEntries } from './session-parser-codex';
+import { CLAUDE_PROVIDER_ID } from '@/lib/providers/claude';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
 import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
@@ -856,8 +857,12 @@ const watchForJsonlFile = (
     }
   };
 
-  /** The read works and there is no transcript yet: a read-failed still on screen gives way to the empty init. */
+  /**
+   * The read works and there is no transcript yet: a read-failed still on screen gives way to the empty init. Only for
+   * Claude: this wait looks in the Claude folder, so its "absent" says nothing about a Codex or Grok transcript.
+   */
   const reportAbsent = () => {
+    if (provider.id !== CLAUDE_PROVIDER_ID) return;
     for (const c of getSessionConnections(sessionName)) {
       if (!c.currentJsonlPath && showsReadFailed.has(c.ws)) sendEmptyInit(c.ws, sessionId);
     }

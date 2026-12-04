@@ -112,6 +112,23 @@ describe('codexTranscriptPlace', () => {
     expect(await boundPath(long)).toBeUndefined();
   });
 
+  it('a real path that does not come in a second is unread, and the hook stays bound', async () => {
+    const file = write(path.join(dir, 'a.jsonl'));
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: Object.assign(Object.create(LOCAL_AGENT_FILES), { realpath: () => new Promise(() => {}) }) });
+    vi.useFakeTimers();
+    try {
+      let place: string | undefined;
+      void codexTranscriptPlace(file).then((answer) => { place = answer; });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(place).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(place).toBe('unread');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await boundPath(file)).toBe(file);
+  });
+
   it('asks the agent side, never the server\'s own fs', async () => {
     const asked: string[] = [];
     setAgentSide({

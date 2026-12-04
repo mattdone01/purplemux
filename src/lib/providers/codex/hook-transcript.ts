@@ -5,13 +5,24 @@ import { CODEX_SESSIONS_DIR } from '@/lib/path-validation';
 /** The codes of a path that can have no real path: nothing there to resolve, a loop, or a name too long. Any other is unread. */
 const NO_REAL_PATH: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG']);
 
+type TTranscriptPlace = 'inside' | 'outside' | 'unread';
+
+/** How long a live hook's check may hold the tab's lock. One call over the runner can take 30 s, and holds add up. */
+export const TRANSCRIPT_PLACE_TIMEOUT_MS = 1_000;
+
 /**
  * Where the transcript a Codex hook names lies, on real paths the agent side resolves (S5b2-2d; S10 review r1 F7):
  * `inside` ~/.codex/sessions, `outside` it (a link out of it included), or `unread` when the agent side could not
- * resolve it. A file not written yet is judged through its deepest existing folder.
+ * resolve it in time. A file not written yet is judged through its deepest existing folder.
  */
-export const codexTranscriptPlace = async (file: string): Promise<'inside' | 'outside' | 'unread'> => {
+export const codexTranscriptPlace = async (file: string): Promise<TTranscriptPlace> => {
   if (file.includes('\0')) return 'outside';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<TTranscriptPlace>((resolve) => { timer = setTimeout(() => resolve('unread'), TRANSCRIPT_PLACE_TIMEOUT_MS); });
+  return Promise.race([resolvePlace(file), late]).finally(() => clearTimeout(timer));
+};
+
+const resolvePlace = async (file: string): Promise<TTranscriptPlace> => {
   const { files } = agentSide();
   try {
     const root = await files.realpath(CODEX_SESSIONS_DIR);

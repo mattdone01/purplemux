@@ -55,7 +55,7 @@ vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => ({ notifyLastUs
 
 fx.home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'pmux-timeline-checks-'));
 
-const { setAgentSide } = await import('@/lib/agent-side');
+const { agentSide, setAgentSide } = await import('@/lib/agent-side');
 const { LOCAL_AGENT_SIDE } = await import('@/lib/agent-side/local');
 const { LOCAL_AGENT_FILES } = await import('@/lib/agent-side/local-files');
 const { getProviderByPanelType } = await import('@/lib/providers');
@@ -428,6 +428,48 @@ describe('a session named at connect', () => {
     expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
     expect(inits(ws)).toEqual([]);
     ws.close();
+  });
+});
+
+describe('a codex or grok tab, whose transcript is not in the Claude folder that the wait looks in', () => {
+  /** A client of the provider, whose session store cannot be listed. */
+  const connectTo = async (panelType: 'codex-cli' | 'grok-cli', status: 'running' | 'not-running') => {
+    const provider = getProviderByPanelType(panelType);
+    if (!provider) throw new Error(`no ${panelType} provider`);
+    const running = status === 'running';
+    vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(false);
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({
+      status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
+    });
+    vi.spyOn(provider, 'buildResumeCommand').mockResolvedValue('resume');
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async () => { throw Object.assign(new Error('down'), { code: 'ERUNNERDOWN' }); };
+    setAgentSide({ ...agentSide(), files });
+    const ws = new FakeSocket();
+    await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=${panelType}` } as never);
+    return ws;
+  };
+
+  /** The wait's checks of the Claude folder all answer absent, and none takes the error off the screen. */
+  const expectErrorStays = async (ws: FakeSocket) => {
+    await vi.waitFor(() => expect(watchOf(path.basename(project))).toBeDefined());
+    watchOf(path.basename(project))?.handlers.onChange();
+    await settle();
+    expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]);
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  };
+
+  it('a running codex with no path and a store that cannot be listed: read-failed stays', async () => {
+    await expectErrorStays(await connectTo('codex-cli', 'running'));
+  });
+
+  it('a grok resume with a store that cannot be listed: read-failed stays', async () => {
+    const ws = await connectTo('grok-cli', 'not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    await resume(ws);
+    await expectErrorStays(ws);
   });
 });
 
