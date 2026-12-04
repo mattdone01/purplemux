@@ -677,7 +677,11 @@ describe('a codex or grok connect starts from the session that a hook named (lat
       ws.sent = [];
       report!({ status: 'running', sessionId: A, jsonlPath: null, pid: 7, startedAt: null, cwd: null });
       await settle();
-      expect(ws.sent).toEqual([]);
+      expect(ws.sent.filter((m) => m.type === 'timeline:session-changed')).toEqual([]);
+      // Still followed: the client stays on the watch of A's rollout.
+      const rollout = path.join(fx.home, '.codex', 'sessions', '2026', '12', '04', `rollout-2026-12-04T06-00-00-${A}.jsonl`);
+      const fileWatchers = (globalThis as unknown as { __pmuxTimelineFileWatchers: Map<string, { connections: Set<unknown> }> }).__pmuxTimelineFileWatchers;
+      expect(fileWatchers.get(rollout)?.connections.has(ws)).toBe(true);
       ws.close();
     });
 
