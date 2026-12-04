@@ -187,7 +187,9 @@ to an exit code through one table:
                                                  and per target tab in 10 min)
      3  refused (token scoping)                  no-token, service-token-exists             inside a tab, or with
                                                                                             --token-file; --replace
-     2  usage error (token scoping)              service-token-invalid                      fix the command
+     2  usage error (token scoping)              service-token-invalid,                     fix the command
+                                                 token-file-mode (a --token-file with a     (chmod 600)
+                                                 group or other bit; not read)
      7  not found (token scoping)                service-token-not-found                    —
      3  refused by state (note point)            note-point-spent (one pointer line per     no: the note
                                                  note per route, ever)                      re-routes first
