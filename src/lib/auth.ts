@@ -1,9 +1,10 @@
 import { SignJWT, jwtVerify } from 'jose';
+import { authSessionSecret } from '@/lib/auth-secret-holder';
 
 export const SESSION_COOKIE = 'session-token';
 export const MAX_AGE = 7 * 86400;
 
-const getSecret = () => new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
+const getSecret = () => new TextEncoder().encode(authSessionSecret() ?? undefined);
 
 export const signSessionToken = async () =>
   new SignJWT({ sub: 'user' })

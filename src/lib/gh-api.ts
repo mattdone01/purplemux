@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import type { TWatchFailure } from '@/types/watch';
 
 // One `gh api` read, run with `-i` so the answer carries its HTTP status and its rate-limit headers

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import { MissionControlStore } from '@/lib/mission-control-store';
 import type { TMissionProducerEvent } from '@/types/mission-control';
+import { setAuthCredentials, authSessionSecret } from '@/lib/auth-secret-holder';
 
 // Story 23 AC 2: the human answer route hands a fresh answer to the curator's keep-or-strike hook after the answer is
 // stored; a replayed submission is not handed over again.
@@ -44,7 +45,7 @@ const seed = (store: MissionControlStore): void => {
 const post = async (sub: string, body: Record<string, unknown>) => {
   const { default: handler } = await import('@/pages/api/mission-control/items/[itemId]/answers');
   const token = await new SignJWT({ sub }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h')
-    .sign(new TextEncoder().encode(process.env.NEXTAUTH_SECRET));
+    .sign(new TextEncoder().encode(authSessionSecret() ?? ''));
   const cookie = `session-token=${token}`;
   const state = { status: 0, body: undefined as unknown };
   const res = {
@@ -63,7 +64,7 @@ const post = async (sub: string, body: Record<string, unknown>) => {
 };
 
 beforeEach(() => {
-  process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
+  setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'mission-control-test-secret-at-least-32-bytes' });
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'purplemux-answer-hook-route-'));
   holder.store = new MissionControlStore(path.join(directory, 'mission.sqlite'));
   seed(holder.store);

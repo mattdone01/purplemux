@@ -9,9 +9,14 @@ for (const key of TAB_IDENTITY_ENV_KEYS) delete process.env[key];
 
 const cached = process.env.__PMUX_PRISTINE_ENV;
 
+// The snapshot keeps no credential either (S2 hardening): it is copied into this process's environment below, and an
+// environment is inherited. The names are `CREDENTIAL_ENV_NAMES` (child-env.ts), listed here so this module, which
+// loads first, imports nothing.
+const CREDENTIAL_KEYS = ['NEXTAUTH_SECRET', 'AUTH_PASSWORD', 'INIT_PASSWORD', 'PMUX_TOKEN'] as const;
+
 const withoutTabIdentity = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const copy = { ...env };
-  for (const key of TAB_IDENTITY_ENV_KEYS) delete copy[key];
+  for (const key of [...TAB_IDENTITY_ENV_KEYS, ...CREDENTIAL_KEYS]) delete copy[key];
   return copy;
 };
 

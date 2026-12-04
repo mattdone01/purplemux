@@ -45,7 +45,8 @@ const paneEnvironment = async (): Promise<Record<string, string>> => {
   const newSession = tmuxCalls.args.find((a) => a.includes('new-session'));
   if (!newSession) throw new Error('createSession never called tmux new-session');
   const shellCmd = newSession[newSession.length - 1];
-  const probe = shellCmd.replace(/'[^']*' -l$/, '/usr/bin/env');
+  // With a one-time env file the loader sources it, removes it and execs the shell: the probe runs env there instead.
+  const probe = shellCmd.includes('exec "$2" -l') ? shellCmd.replace('exec "$2" -l', 'exec /usr/bin/env') : shellCmd.replace(/'[^']*' -l$/, '/usr/bin/env');
   expect(probe).not.toBe(shellCmd);
   const { execFileSync } = await vi.importActual<typeof import('child_process')>('child_process');
   const output = execFileSync('/bin/sh', ['-c', probe], { encoding: 'utf8', env: {} as NodeJS.ProcessEnv });
@@ -85,6 +86,23 @@ describe('a tab created after this change carries its identity', () => {
     expect(env.PMUX_TAB_TOKEN).toMatch(/^[0-9a-f]{64}$/);
     expect(resolveTabToken(env.PMUX_TAB_TOKEN)).toMatchObject({ tabId: 'tab-t1', record: { workspaceId: 'ws-a', sessionName: SESSION } });
     expect(env.PMUX_TOKEN).toBe(getWorkspaceToken('ws-a'));
+    // S2 hardening: the tokens came from the one-time file, which the loader removed; the command names only the file.
+    const launch = tmuxCalls.args.find((a) => a.includes('new-session'))!.at(-1)!;
+    for (const text of ['PMUX_TAB_TOKEN=', 'PMUX_TOKEN=', env.PMUX_TAB_TOKEN, env.PMUX_TOKEN]) expect(launch).not.toContain(text);
+    expect(launch).toContain("PMUX_TAB_ID='tab-t1'");
+    expect(launch).toContain(path.join(mockHome.value, '.purplemux', 'tabs'));
+    expect(await fs.readdir(path.join(mockHome.value, '.purplemux', 'tabs'))).toEqual([]);
+  });
+
+  it('a failed tmux create removes the one-time file it wrote', async () => {
+    const { createSession } = await import('@/lib/tmux');
+    const cp = await import('child_process');
+    const spy = vi.spyOn(cp, 'execFile').mockImplementationOnce(((...args: unknown[]) => {
+      (args.at(-1) as (err: Error) => void)(new Error('invented tmux failure'));
+    }) as unknown as typeof cp.execFile);
+    await expect(createSession(SESSION, 80, 24, undefined, { workspaceId: 'ws-a', tabId: 'tab-t1' })).rejects.toThrow('invented tmux failure');
+    expect(await fs.readdir(path.join(mockHome.value, '.purplemux', 'tabs'))).toEqual([]);
+    spy.mockRestore();
   });
 
   it('hands the tab cwd to the claude home, which pre-trusts it inside the workspace (story 05, D14)', async () => {
