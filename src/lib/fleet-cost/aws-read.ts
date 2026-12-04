@@ -12,7 +12,7 @@ export type TAwsResult = { ok: true; stdout: string } | { ok: false; stderr: str
 export type TAwsRunner = (args: string[]) => Promise<TAwsResult>;
 
 export const runAws: TAwsRunner = (args) => new Promise((resolve) => {
-  execFile('aws', args, { timeout: AWS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, AWS_PAGER: '' } }, (err, stdout, stderr) => {
+  execFile('aws', args, { timeout: AWS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, env: { AWS_PAGER: '' } }, (err, stdout, stderr) => {
     if (!err) return resolve({ ok: true, stdout: String(stdout) });
     const e = err as NodeJS.ErrnoException & { killed?: boolean };
     resolve({ ok: false, stderr: String(stderr || err.message), missing: e.code === 'ENOENT', timedOut: Boolean(e.killed) });

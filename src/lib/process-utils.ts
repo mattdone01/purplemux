@@ -5,9 +5,12 @@ import { isLinux } from '@/lib/platform';
 
 const execFile = promisify(execFileCb);
 
+/** The bound of one ps, pgrep or lsof call that names none of its own (S5a r1 F3). */
+export const PROCESS_READ_TIMEOUT_MS = 5_000;
+
 export const isProcessRunning = (pid: number): Promise<boolean> =>
   new Promise((resolve) => {
-    execFileCb('ps', ['-p', String(pid)], (err) => {
+    execFileCb('ps', ['-p', String(pid)], { timeout: PROCESS_READ_TIMEOUT_MS }, (err) => {
       resolve(!err);
     });
   });
@@ -60,7 +63,7 @@ export const getChildPids = async (parentPid: number): Promise<number[]> => {
     if (children) return children;
   }
   try {
-    const { stdout } = await execFile('pgrep', ['-P', String(parentPid)]);
+    const { stdout } = await execFile('pgrep', ['-P', String(parentPid)], { timeout: PROCESS_READ_TIMEOUT_MS });
     return stdout.trim().split('\n').map((s) => parseInt(s, 10)).filter((n) => !Number.isNaN(n));
   } catch {
     return [];
@@ -76,7 +79,7 @@ export const getProcessCwd = async (pid: number): Promise<string | null> => {
     }
   }
   try {
-    const { stdout } = await execFile('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']);
+    const { stdout } = await execFile('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { timeout: PROCESS_READ_TIMEOUT_MS });
     const line = stdout.split('\n').find((l) => l.startsWith('n/'));
     return line ? line.slice(1) : null;
   } catch {
@@ -94,7 +97,7 @@ export const getProcessArgs = async (
   try {
     const { stdout } = await execFile(
       'ps', ['-p', String(pid), '-o', 'args='],
-      options?.timeoutMs ? { timeout: options.timeoutMs } : {},
+      { timeout: options?.timeoutMs || PROCESS_READ_TIMEOUT_MS },
     );
     return stdout.trim();
   } catch {
@@ -122,7 +125,7 @@ export const getProcessStartTimeMs = async (
   try {
     const { stdout } = await execFile(
       'ps', ['-p', String(pid), '-o', 'lstart='],
-      options?.timeoutMs ? { timeout: options.timeoutMs } : {},
+      { timeout: options?.timeoutMs || PROCESS_READ_TIMEOUT_MS },
     );
     const parsed = Date.parse(stdout.trim().replace(/\s+/g, ' '));
     return Number.isFinite(parsed) ? parsed : null;

@@ -1,19 +1,36 @@
 // The agent side (S5, design §2.3): everything the server does as the agents' Unix user. With PMUX_AGENT_USER unset it
 // is the local side, the same calls the server made before; in service-user mode a runner process does them (S5c).
 
-/** A child's environment, before `childEnv` drops the credentials. */
-export type TAgentEnv = Readonly<Record<string, string | undefined>>;
+/**
+ * Changes to the environment a child starts from (S5a r1 F3): a string sets the name, null removes it. A caller never
+ * passes a whole environment: in service-user mode the runner's own environment is the agents', not the server's.
+ */
+export type TAgentEnv = Readonly<Record<string, string | null>>;
+
+/**
+ * The environment the changes apply to, on the agent side:
+ * - 'own' (the default): the side's own environment (the local side: this process's; the runner: its own);
+ * - 'shell': the side's login-shell subset of it (`buildShellEnv`: HOME, USER, PATH, LANG, ..., TERM forced);
+ * - `{ only }`: just the named entries of the side's own environment.
+ * `childEnv` then drops the credentials, as it always did.
+ */
+export type TAgentEnvBase = 'own' | 'shell' | { readonly only: readonly string[] };
+
+/** A `cwd` that names the agent side's own home (S5 brief, 09:03Z): never the server's home. */
+export const AGENT_HOME_CWD = '~';
 
 /** One command run to its end: argv, never a shell line (a caller that wants a shell passes `sh -c` itself). */
 export interface IAgentExecRequest {
   file: string;
   args: readonly string[];
+  /** An absolute path, or AGENT_HOME_CWD. Absent: the side's own working directory. */
   cwd?: string;
-  /** The child's environment before `childEnv` drops the credentials; this process's own when absent. */
+  envBase?: TAgentEnvBase;
   env?: TAgentEnv;
   /** Written to stdin, which is then closed. Without it stdin is closed at once. */
   input?: string | Buffer;
-  timeoutMs?: number;
+  /** Past it the child is killed and the call rejects. Every caller names one (S5a r1 F3). */
+  timeoutMs: number;
   /** The most bytes of stdout or stderr; past it the child is killed and the call rejects. Every caller names one. */
   maxBuffer: number;
   /** 'buffer' returns stdout and stderr as bytes. Default 'utf-8'. */
@@ -38,7 +55,9 @@ export interface IAgentExecError extends Error {
 export interface IAgentProcessRequest {
   file: string;
   args: readonly string[];
+  /** An absolute path, or AGENT_HOME_CWD. Absent: the side's own working directory. */
   cwd?: string;
+  envBase?: TAgentEnvBase;
   env?: TAgentEnv;
   /** Its own process group: `signal` then reaches the group. */
   detached?: boolean;
@@ -68,7 +87,9 @@ export interface IAgentPtyRequest {
   args: readonly string[];
   cols: number;
   rows: number;
-  cwd: string;
+  /** An absolute path. Absent: the agent side's own home. */
+  cwd?: string;
+  envBase?: TAgentEnvBase;
   env?: TAgentEnv;
   /** TERM for the terminal. Default 'xterm-256color'. */
   name?: string;
@@ -92,9 +113,23 @@ export interface IAgentPty {
   destroy(): void;
 }
 
+/**
+ * A signal to a process of the agents' user (S5b2's callers: the pane process-group kill, the tab reaper). As the
+ * server's own user such a kill gets EPERM, so the agent side sends it.
+ */
+export interface IAgentSignalRequest {
+  /** A process id above 1: never 0, -1 or init. */
+  pid: number;
+  signal: NodeJS.Signals;
+  /** The whole process group whose leader is `pid`. */
+  group?: boolean;
+}
+
 export interface IAgentSide {
   readonly kind: 'local' | 'runner';
   exec(request: IAgentExecRequest): Promise<IAgentExecResult>;
   process(request: IAgentProcessRequest): IAgentProcess;
   pty(request: IAgentPtyRequest): IAgentPty;
+  /** Rejects with the errno error (ESRCH, EPERM) as `process.kill` throws it; EINVAL for a pid it refuses. */
+  signal(request: IAgentSignalRequest): Promise<void>;
 }

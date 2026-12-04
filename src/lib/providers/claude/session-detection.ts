@@ -97,7 +97,7 @@ const findJsonlPath = async (projectDir: string, sessionId: string): Promise<str
 
 const isClaudeInstalled = async (): Promise<boolean> => {
   try {
-    await execFile('claude', ['--version'], { timeout: 5000, env: { ...process.env, PATH: await getShellPath() } });
+    await execFile('claude', ['--version'], { timeout: 5000, env: { PATH: await getShellPath() } });
     return true;
   } catch {
     for (const p of CLAUDE_KNOWN_PATHS) {

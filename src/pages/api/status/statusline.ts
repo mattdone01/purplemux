@@ -90,6 +90,11 @@ const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<str
 
 /** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
 const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
+/**
+ * statusline.sh stops waiting for this route after 2 s (`curl --max-time 2`), so a command past 5 s answers nobody; the
+ * bound only ends it (S5a r1 F3). Its partial output is still the answer, as for any signal.
+ */
+const STATUS_LINE_TIMEOUT_MS = 5_000;
 
 /**
  * The user's statusLine command's stdout, also when it exits non-zero or a signal ends it (S5a r1 F2): its partial
@@ -97,7 +102,7 @@ const STATUS_LINE_MAX_BUFFER = 1024 * 1024;
  */
 export const runUserCommand = async (cmd: string, input: string): Promise<string> => {
   try {
-    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input, maxBuffer: STATUS_LINE_MAX_BUFFER });
+    const { stdout } = await agentSide().exec({ file: 'sh', args: ['-c', cmd], input, timeoutMs: STATUS_LINE_TIMEOUT_MS, maxBuffer: STATUS_LINE_MAX_BUFFER });
     return String(stdout);
   } catch (err) {
     const failed = err as IAgentExecError;

@@ -374,11 +374,12 @@ const gitConfigEnv = (): Record<string, string> => Object.fromEntries([
   ...GIT_CONFIG_OVERRIDES.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]]),
 ]);
 
-/** No token, no caller environment: PATH, HOME, NODE_ENV, a locale and the git config overrides only. */
-export const commandEnv = (): NodeJS.ProcessEnv => ({
-  NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/', LANG: 'C.UTF-8',
-  GIT_TERMINAL_PROMPT: '0', ...gitConfigEnv(),
-});
+/**
+ * No token, no caller environment: the agent side's own PATH, HOME and NODE_ENV, then a locale and the git config
+ * overrides only.
+ */
+export const COMMAND_ENV_BASE = { only: ['NODE_ENV', 'PATH', 'HOME'] } as const;
+export const commandEnvChanges = (): Record<string, string> => ({ LANG: 'C.UTF-8', GIT_TERMINAL_PROMPT: '0', ...gitConfigEnv() });
 
 const runCommand = (argv: string[], cwd: string): Promise<ICommandResult> =>
   new Promise((resolve) => {
@@ -386,7 +387,7 @@ const runCommand = (argv: string[], cwd: string): Promise<ICommandResult> =>
       resolve({ code: null, stdout: '', stderr: 'empty command' });
       return;
     }
-    execFile(argv[0], argv.slice(1), { cwd, env: commandEnv(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_OUTPUT_MAX, encoding: 'utf8' },
+    execFile(argv[0], argv.slice(1), { cwd, envBase: COMMAND_ENV_BASE, env: commandEnvChanges(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_OUTPUT_MAX, encoding: 'utf8' },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : null) : 0;
         resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err && code === null ? err.message : '') });

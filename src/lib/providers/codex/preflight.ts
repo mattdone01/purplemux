@@ -17,7 +17,7 @@ const g = globalThis as unknown as {
 
 const probe = async (): Promise<ICodexStatus> => {
   const resolvedPath = await getShellPath();
-  const env = { ...process.env, PATH: resolvedPath };
+  const env = { PATH: resolvedPath };
   let installed = false;
   let version: string | null = null;
   let binaryPath: string | null = null;

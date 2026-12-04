@@ -1,6 +1,7 @@
 import * as cp from 'child_process';
 import * as pty from 'node-pty';
 import { childEnv } from '@/lib/child-env';
+import { agentCwdOf, agentEnvOf, agentHomeCwd, sendAgentSignal } from '@/lib/agent-side/env';
 import type {
   IAgentExecError,
   IAgentExecRequest,
@@ -10,11 +11,12 @@ import type {
   IAgentPty,
   IAgentPtyRequest,
   IAgentSide,
+  IAgentSignalRequest,
 } from '@/lib/agent-side/types';
 
 // The local agent side: the server's own process runs the command, as before S5. This is the only server module that
 // loads child_process or node-pty (tests/unit/lib/child-process-sites.test.ts). Every child gets `childEnv(...)`: the
-// given environment, or this process's, without a credential (S2).
+// side's own environment with the request's changes, without a credential (S2; agent-side/env.ts).
 
 const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {
@@ -23,8 +25,8 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
       request.file,
       [...request.args],
       {
-        cwd: request.cwd,
-        env: childEnv(request.env ?? process.env),
+        cwd: agentCwdOf(request.cwd),
+        env: childEnv(agentEnvOf(request.envBase, request.env)),
         timeout: request.timeoutMs,
         maxBuffer: request.maxBuffer,
         encoding,
@@ -43,8 +45,8 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
 
 const processOf = (request: IAgentProcessRequest): IAgentProcess => {
   const child = cp.spawn(request.file, [...request.args], {
-    cwd: request.cwd,
-    env: childEnv(request.env ?? process.env),
+    cwd: agentCwdOf(request.cwd),
+    env: childEnv(agentEnvOf(request.envBase, request.env)),
     detached: request.detached ?? false,
     stdio: [request.stdin ?? 'pipe', 'pipe', 'pipe'],
   });
@@ -92,8 +94,8 @@ const ptyOf = (request: IAgentPtyRequest): IAgentPty => {
     name: request.name ?? 'xterm-256color',
     cols: request.cols,
     rows: request.rows,
-    cwd: request.cwd,
-    env: childEnv(request.env ?? process.env),
+    cwd: request.cwd ?? agentHomeCwd(),
+    env: childEnv(agentEnvOf(request.envBase, request.env)),
   });
   return {
     get pid() {
@@ -114,9 +116,14 @@ const ptyOf = (request: IAgentPtyRequest): IAgentPty => {
   };
 };
 
+const signal = async (request: IAgentSignalRequest): Promise<void> => {
+  sendAgentSignal(request);
+};
+
 export const LOCAL_AGENT_SIDE: IAgentSide = {
   kind: 'local',
   exec,
   process: processOf,
   pty: ptyOf,
+  signal,
 };
