@@ -2504,7 +2504,7 @@ describe('PF8: polkit', () => {
     for (const [text, yes] of [[edited, ''], [planted, '; it holds a yes outside a comment']]) {
       const h = fullHost();
       h.file(STOCK, text);
-      // A forged dpkg record: the md5 of the changed file, as an agent that held sudo before the install can write it.
+      // A forged dpkg record: the md5 of the changed file, written where dpkg keeps it (root can write it).
       h.file('/var/lib/dpkg/info/polkitd.md5sums', `${md5(text)}  usr/share/polkit-1/rules.d/50-default.rules\n`);
       h.file('/var/lib/dpkg/status', `Package: polkitd\nStatus: install ok installed\nConffiles:\n ${STOCK} ${md5(text)}\n`);
       const changed = `  PF8 ${STOCK}: ${CHANGED(text)}${yes}`;

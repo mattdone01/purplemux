@@ -65,8 +65,7 @@ file that the link resolves to (as text: it never runs the CLI), and the links o
 A sha256 is read of a TCP listener's executable at its host path (PF2), each polkit rules file that is not a stock file
 of the release (PF8) and the previewer's path list (PF11); an md5 of each stock polkit rules file, against the pin of
 the release that this program carries (PF8: taken from the archive's packages, never from dpkg's records, which
-someone who held root before the install can rewrite). The release is read from /etc/os-release (or
-/usr/lib/os-release).
+root can rewrite). The release is read from /etc/os-release (or /usr/lib/os-release).
 A read never opens a device, a FIFO or a socket: it opens the path with O_PATH, checks the type with fstat, and
 reopens /proc/self/fd/N read-only only for a regular file. Links are resolved by lstat and readlink, not by the
 kernel, and no read enters a path at or under an autofs mount point (from mountinfo): such a path refuses.
@@ -3445,10 +3444,10 @@ OS_RELEASE = ('/etc/os-release', '/usr/lib/os-release')
 #: The stock polkit rules files of each Ubuntu release, by VERSION_CODENAME: path -> the md5 of what polkitd reads
 #: there (for a link that the package ships, its target) in each package version of the release, -updates and
 #: -security pockets. Taken from the archive's .deb files, verified from the signed InRelease down, never from a
-#: host's dpkg records: an agent that held sudo before the install can forge those (S8a-2 r3), so a forged record
-#: no longer clears a planted rule. A later package version that changes a file refuses until the pin is taken
-#: again. A release with no pin refuses. The limit of S1-design §R3-2 stands: root access planted elsewhere is not
-#: closed by this; only a reinstall from install media is the full answer.
+#: host's dpkg records: root can rewrite those (S8a-2 r3), so a rewritten record no longer clears a planted rule. A
+#: later package version that changes a file refuses until the pin is taken again. A release with no pin refuses.
+#: The limit of S1-design §R3-2 stands: root access planted elsewhere is not closed by this; only a reinstall from
+#: install media is the full answer.
 _STOCK_DIR = '/usr/share/polkit-1/rules.d'
 POLKIT_STOCK: Dict[str, Dict[str, Tuple[str, ...]]] = {
     'resolute': {
