@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { encodeFrame, FrameReader, MAX_WATCHES, ProtocolError, type IWatchWire } from '@/lib/agent-side/protocol';
+import { encodeFrame, FrameReader, MAX_WATCHES, ProtocolError, type IWatchWire, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import {
@@ -66,7 +66,7 @@ const fakeRunner = (side: RunnerAgentSide = new RunnerAgentSide(), timings: Part
   connection.onReady(() => side.attach(connection));
   connection.onClose(() => side.detach(connection));
   cleanups.push(() => connection.close('test end'));
-  socket.feed({ t: 'hello', v: 1 });
+  socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
   return { side, socket, connection, logs };
 };
 

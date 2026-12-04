@@ -6,6 +6,7 @@ import { AgentHomeError, agentHome, agentUser, homeInPasswd, isInsideOrSame, res
 import { deniedJobRoots, agentUid } from '@/lib/job-file-policy';
 import { serviceUserMode } from '@/lib/service-user-mode';
 import { serverStateDir as confineServerStateDir } from '@/lib/confine';
+import { readRuleError } from '@/lib/agent-side/tail-grammar';
 
 const PASSWD = [
   'root:x:0:0:root:/root:/bin/bash',
@@ -108,6 +109,14 @@ describe('serverHome and agentHome', () => {
     expect(serverHome()).toBe('/tmp/one-home');
     expect(agentHome()).toBe('/tmp/one-home');
     expect(serverStateDir()).toBe(path.join('/tmp/one-home', '.purplemux'));
+  });
+
+  it('is normalized, so a read rule that names it passes the tail grammar (S5c-4)', () => {
+    vi.stubEnv('PMUX_AGENT_USER', '');
+    vi.spyOn(os, 'homedir').mockReturnValue('/tmp/one-home/./');
+    expect(serverHome()).toBe('/tmp/one-home');
+    expect(readRuleError({ root: serverStateDir(), denied: [serverHome()], allowed: [agentHome()] })).toBeNull();
+    expect(readRuleError({ root: '/tmp/one-home', denied: ['/tmp/one-home/./'] })).toBe('bad rule denied');
   });
 
   it('follow os.homedir() at each call', () => {
