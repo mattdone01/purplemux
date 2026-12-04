@@ -7,6 +7,17 @@ import path from 'path';
 // never waits on a mount that hangs. The path is taken as named (path.resolve, no realpath): a realpath would ask the
 // mount, and a link from one mount into another is named by the mount it is named under.
 
+/**
+ * The file system types whose listing names the type of every entry and that cannot hang: local disks and memory. A
+ * listing elsewhere may name none (sshfs, from its cache: measured), and Node's readdir with types then starts one lstat
+ * per entry at once (later_list_dirent_fanout). On these, an entry with no type (xfs made without ftype) costs a local
+ * lstat that ends.
+ */
+export const LISTS_ENTRY_TYPES: ReadonlySet<string> = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'tmpfs', 'zfs', 'f2fs', 'overlay']);
+
+/** The shared table's TTL: as the lanes' and the pulse's. */
+export const SHARED_MOUNTS_TTL_MS = 60_000;
+
 /** One line of the mount table: where it is mounted, and its type (`ext4`, `fuse.sshfs`, ...). */
 export interface IMount {
   point: string;
@@ -91,7 +102,23 @@ export class MountTable {
 
   /** The mount that holds `target` (the longest match), among the mounts `accept` takes; null when none does. */
   mountOf(target: string, accept: (mount: IMount) => boolean = () => true): string | null {
-    return longestMount(this.list().filter(accept).map((mount) => mount.point), target);
+    return this.mountAt(target, accept)?.point ?? null;
+  }
+
+  /** The mount line that holds `target` (the longest match), among the mounts `accept` takes; null when none does. */
+  mountAt(target: string, accept: (mount: IMount) => boolean = () => true): IMount | null {
+    const mounts = this.list().filter(accept);
+    const point = longestMount(mounts.map((mount) => mount.point), target);
+    return point === null ? null : (mounts.findLast((mount) => mount.point === point) ?? null);
+  }
+
+  /**
+   * The type of the mount that holds `target`, or null when the table cannot be read now (the last list it had may be
+   * old) or no mount holds it.
+   */
+  typeOf(target: string): string | null {
+    const mount = this.mountAt(target);
+    return this.failure === null ? (mount?.type ?? null) : null;
   }
 
   /**
@@ -116,3 +143,8 @@ export class MountTable {
     this.failure = null;
   }
 }
+
+let shared: MountTable | null = null;
+
+/** The process's own table, for a caller with no table of its own: the local side's list when no lane names the mount. */
+export const sharedMountTable = (): MountTable => (shared ??= new MountTable({ ttlMs: SHARED_MOUNTS_TTL_MS }));
