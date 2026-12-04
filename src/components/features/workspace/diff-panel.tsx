@@ -12,6 +12,7 @@ import useIsMobile from '@/hooks/use-is-mobile';
 import useConfigStore, { type TGitAskProvider } from '@/hooks/use-config-store';
 import DiffHistoryView from '@/components/features/workspace/diff-history-view';
 import DiffFileList from '@/components/features/workspace/diff-file-list';
+import { diffAnswerView, type TDiffAnswerView } from '@/lib/diff-scope-view';
 import type { IDiffSettings, TDiffTab, TDiffViewMode } from '@/types/terminal';
 
 interface IDiffPanelProps {
@@ -107,6 +108,8 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
   const [stash, setStash] = useState(0);
   const [headCommit, setHeadCommit] = useState<IHeadCommit | null>(null);
   const [repoRoot, setRepoRoot] = useState('');
+  // later_diff_denied_folders: a read failure, the server's refusal, or a diff with files withheld (diffAnswerView).
+  const [answer, setAnswer] = useState<TDiffAnswerView>({ kind: 'read', withheld: false });
   const viewMode: TDiffViewMode = settings?.viewMode ?? 'split';
   const activeTab: TDiffTab = settings?.activeTab ?? 'changes';
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
@@ -125,8 +128,16 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
       const params = new URLSearchParams({ session: sessionName });
       if (opts.remoteFetch) params.set('fetch', 'true');
       const res = await fetch(`/api/layout/diff?${params}`);
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = res.ok ? await res.json() : null;
+      const view = diffAnswerView(res.ok, data);
+      setAnswer(view);
+      if (view.kind !== 'read') {
+        // Never the old diff under a failure or a refusal.
+        setDiff('');
+        currentHashRef.current = '';
+        if (view.kind === 'refused') setIsGitRepo(true);
+        return;
+      }
       setIsGitRepo(data.isGitRepo);
       if (data.isGitRepo) {
         setDiff(data.diff ?? '');
@@ -142,6 +153,10 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
         currentHashRef.current = data.hash ?? '';
         if (data.fetched) lastFetchAtRef.current = Date.now();
       }
+    } catch {
+      setAnswer({ kind: 'read-failed' });
+      setDiff('');
+      currentHashRef.current = '';
     } finally {
       setLoading(false);
     }
@@ -506,7 +521,23 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
         {activeTab === 'history' ? (
           <DiffHistoryView sessionName={sessionName} refreshToken={historyRefreshToken} viewMode={viewMode} />
         ) : (
+          answer.kind === 'read-failed' ? (
+            <div className="flex h-full items-center justify-center">
+              <div className="flex flex-col items-center gap-3 text-muted-foreground">
+                <span className="text-sm">{t('diffReadFailed')}</span>
+                <Button variant="outline" size="sm" onClick={() => fetchDiff()}>{t('fileRetry')}</Button>
+              </div>
+            </div>
+          ) : answer.kind === 'refused' ? (
+            <div className="flex h-full items-center justify-center px-6">
+              <div className="flex flex-col items-center gap-3 text-center text-muted-foreground">
+                <GitBranch className="h-10 w-10 opacity-20" />
+                <span className="text-sm">{t(answer.key)}</span>
+              </div>
+            </div>
+          ) : (
           <>
+            {answer.withheld && <div className="px-3 pt-2 text-[11px] text-muted-foreground">{t('diffWithheld')}</div>}
             {!diff && (
               <div className="flex h-full items-center justify-center">
                 <div className="flex flex-col items-center gap-3 text-muted-foreground">
@@ -517,6 +548,7 @@ const DiffPanel = ({ sessionName, onSendToAgent, onClose, settings, onSettingsCh
             )}
             {diff && <DiffFileList diff={diff} viewMode={viewMode} sessionName={sessionName} onRefreshDiff={refreshLocalDiff} refreshToken={cardToken} />}
           </>
+          )
         )}
       </div>
     </div>

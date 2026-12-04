@@ -232,6 +232,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   ],
   'src/lib/curator-store.ts': [['server', 'curator/', 'readFile(file)']],
   'src/lib/deploy-announce.ts': [['server', 'deploy-announcements.json', 'readFile(file)']],
+  'src/lib/diff-scope-read.ts': [['server', 'the read rule\'s own folders (the server\'s state and home, the workspaces folder)', 'realpath(named)']],
   'src/lib/event-scope-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
   'src/lib/fcm-auth.ts': [['given', 'the push service account file', 'readFileSync(filePath)']],
   'src/lib/fleet-config-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],

@@ -58,5 +58,10 @@
   "fileLoadStatus": "El servidor respondió {status}.",
   "fileLoadNetwork": "No se pudo contactar con el servidor.",
   "fileRetry": "Reintentar",
-  "fileRefreshDiff": "Actualizar diff"
+  "fileRefreshDiff": "Actualizar diff",
+  "diffRefusedOutside": "Git indica un árbol de trabajo que no contiene la carpeta de la sesión, así que esta vista no lo lee.",
+  "diffRefusedDeniedRepo": "Este repositorio está en una carpeta que esta vista no lee: la carpeta de estado propia de purplemux, o la carpeta personal del servidor cuando los agentes se ejecutan con su propio usuario.",
+  "diffRefusedUnknown": "Esta vista no lee este repositorio.",
+  "diffWithheld": "No se muestran los archivos de carpetas que esta vista no lee: la carpeta de estado propia de purplemux y la carpeta personal del servidor cuando los agentes se ejecutan con su propio usuario.",
+  "diffReadFailed": "No se pudo leer el diff."
 }
