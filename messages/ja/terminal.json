@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok セッションが開始されていません",
-  "grokStartSession": "Grok を開始"
+  "grokStartSession": "Grok を開始",
+  "programClipboardTitle": "ペインのプログラムがテキストのコピーを求めています",
+  "programClipboardDescription": "{chars} 文字、{lines} 行。「コピー」を押すまで何もコピーされません。",
+  "programClipboardCopy": "コピー",
+  "programClipboardCancel": "キャンセル",
+  "programClipboardBlocked": "ペインのプログラムがテキストのコピーを求めましたが、ブロックしました。毎回確認するには、設定 › ターミナル › プログラムからのクリップボード要求 をオンにしてください。",
+  "programClipboardTooLarge": "プログラムが 64 KB を超えるテキストのコピーを求めたため、ブロックしました。",
+  "programClipboardFailed": "クリップボードにコピーできませんでした"
 }

@@ -1026,6 +1026,22 @@ export const exitCopyMode = async (sessionName: string): Promise<void> => {
   await runTmux(sessionName, ['copy-mode', '-q', '-t', sessionName]).catch(() => {});
 };
 
+/** Every paste-buffer name on the tmux server that runs the session. */
+export const listPasteBuffers = async (sessionName: string): Promise<string[]> => {
+  const { stdout } = await runTmux(sessionName, ['list-buffers', '-F', '#{buffer_name}']);
+  return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+};
+
+/** One paste buffer's text, unchanged (`save-buffer` to stdout writes it raw). */
+export const readPasteBuffer = async (sessionName: string, bufferName: string): Promise<string> => {
+  const { stdout } = await runTmux(sessionName, ['save-buffer', '-b', bufferName, '-']);
+  return stdout;
+};
+
+export const deletePasteBuffer = async (sessionName: string, bufferName: string): Promise<void> => {
+  await runTmux(sessionName, ['delete-buffer', '-b', bufferName]);
+};
+
 /**
  * Send a bare Escape. Both agent CLIs read it as "stop this turn, keep the
  * session", which is what makes a mid-turn correction possible without an

@@ -22,6 +22,7 @@ import Head from "next/head";
 import { NextIntlClientProvider } from "next-intl";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster } from "sonner";
+import ProgramClipboardDialog from "@/components/features/workspace/program-clipboard-dialog";
 import useTerminalTheme from "@/hooks/use-terminal-theme";
 import useAgentStatus from "@/hooks/use-agent-status";
 import useNativeNotification from "@/hooks/use-native-notification";
@@ -223,6 +224,7 @@ export default function App({ Component, pageProps }: TAppPropsWithLayout) {
           <CustomCSSSync />
           <AgentStatusProvider />
           <ThemedToaster />
+          <ProgramClipboardDialog />
         </main>
       </ThemeProvider>
     </NextIntlClientProvider>

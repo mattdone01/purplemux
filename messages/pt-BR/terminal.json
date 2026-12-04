@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok session is not running",
-  "grokStartSession": "Start Grok"
+  "grokStartSession": "Start Grok",
+  "programClipboardTitle": "Um programa em um painel quer copiar texto",
+  "programClipboardDescription": "{chars} caracteres, {lines} linhas. Nada é copiado até você pressionar Copiar.",
+  "programClipboardCopy": "Copiar",
+  "programClipboardCancel": "Cancelar",
+  "programClipboardBlocked": "Um programa em um painel pediu para copiar texto. Bloqueado. Para ser perguntado sempre, ative Configurações › Terminal › Pedidos de área de transferência de programas.",
+  "programClipboardTooLarge": "Um programa pediu para copiar mais de 64 KB de texto. Bloqueado.",
+  "programClipboardFailed": "Não foi possível copiar para a área de transferência"
 }

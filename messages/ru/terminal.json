@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok session is not running",
-  "grokStartSession": "Start Grok"
+  "grokStartSession": "Start Grok",
+  "programClipboardTitle": "Программа в панели хочет скопировать текст",
+  "programClipboardDescription": "Символов: {chars}, строк: {lines}. Ничего не копируется, пока вы не нажмёте «Копировать».",
+  "programClipboardCopy": "Копировать",
+  "programClipboardCancel": "Отмена",
+  "programClipboardBlocked": "Программа в панели запросила копирование текста. Заблокировано. Чтобы получать запрос каждый раз, включите Настройки › Терминал › Запросы программ к буферу обмена.",
+  "programClipboardTooLarge": "Программа запросила копирование более 64 КБ текста. Заблокировано.",
+  "programClipboardFailed": "Не удалось скопировать в буфер обмена"
 }

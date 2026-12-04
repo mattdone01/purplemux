@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok session is not running",
-  "grokStartSession": "Start Grok"
+  "grokStartSession": "Start Grok",
+  "programClipboardTitle": "Bir bölmedeki program metin kopyalamak istiyor",
+  "programClipboardDescription": "{chars} karakter, {lines} satır. Kopyala'ya basmadan hiçbir şey kopyalanmaz.",
+  "programClipboardCopy": "Kopyala",
+  "programClipboardCancel": "İptal",
+  "programClipboardBlocked": "Bir bölmedeki program metin kopyalamak istedi. Engellendi. Her seferinde sorulması için Ayarlar › Terminal › Programlardan pano istekleri seçeneğini açın.",
+  "programClipboardTooLarge": "Bir program 64 KB'tan fazla metin kopyalamak istedi. Engellendi.",
+  "programClipboardFailed": "Panoya kopyalanamadı"
 }

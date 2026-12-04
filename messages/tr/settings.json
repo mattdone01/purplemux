@@ -53,7 +53,9 @@
       "auto": "Otomatik",
       "always": "Her zaman",
       "never": "Asla"
-    }
+    },
+    "programClipboard": "Programlardan pano istekleri",
+    "programClipboardDescription": "Bir bölmedeki program metin kopyalamayı isteyebilir (OSC 52). Kapalı: reddedilir. Açık: metnin tamamını görür ve bir düğmeyle kopyalarsınız. Yalnızca bu tarayıcıda."
   },
   "editor": {
     "preset": "Editör",

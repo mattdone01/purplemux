@@ -165,5 +165,12 @@
   "grokLaunchFailed": "Failed to start Grok.",
   "grokNotInstalled": "Install Grok CLI: npm i -g @openai/codex or brew install --cask codex",
   "grokInactiveMessage": "Grok session is not running",
-  "grokStartSession": "Start Grok"
+  "grokStartSession": "Start Grok",
+  "programClipboardTitle": "窗格中的程式要求複製文字",
+  "programClipboardDescription": "{chars} 個字元，{lines} 行。只有按下「複製」才會複製。",
+  "programClipboardCopy": "複製",
+  "programClipboardCancel": "取消",
+  "programClipboardBlocked": "窗格中的程式要求複製文字，已封鎖。若要每次詢問，請在 設定 › 終端機 › 程式的剪貼簿要求 中開啟。",
+  "programClipboardTooLarge": "程式要求複製超過 64 KB 的文字，已封鎖。",
+  "programClipboardFailed": "無法複製到剪貼簿"
 }
