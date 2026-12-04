@@ -7,10 +7,12 @@ devices, for at most 20 seconds.
 
 Root runs it with the system interpreter and no site packages:
 
-    /usr/bin/python3 -I -S log_read.py plan    install|undo [--extra board-collect-v2] --agent-group <group>
-    /usr/bin/python3 -I -S log_read.py apply   install|undo [--extra ...] --agent-group <group> [--root DIR]
+    /usr/bin/python3 -I -S log_read.py plan    install [--extra board-collect-v2] --agent-group <group>
+    /usr/bin/python3 -I -S log_read.py apply   install [--extra ...] --agent-group <group> --root DIR
+    /usr/bin/python3 -I -S log_read.py plan    undo
+    /usr/bin/python3 -I -S log_read.py apply   undo --root DIR
     /usr/bin/python3 -I -S log_read.py plan    reset <name>
-    /usr/bin/python3 -I -S log_read.py apply   reset <name> [--root DIR]
+    /usr/bin/python3 -I -S log_read.py apply   reset <name> --root DIR
     /usr/bin/python3 -I -S log_read.py render  --agent-group <group> --out DIR [--extra ...]
 
 The agent user (no root) runs the probes:
@@ -26,9 +28,17 @@ The probes:
 - `probe`: each listed name returns its header line and the lines of its read; the bytes the probe sends never come
   back (the read ignores its input); the socket directory holds no socket but the listed ones; an unlisted name has
   no socket. Exit 0 when every check holds, 1 otherwise.
-- `flood <name>`: connects again and again (each connection closed at once) until a connect is refused. The socket's
-  trigger limit (20 reads in 60 s) must refuse a connect by attempt 21. After it, the socket unit is failed and its
-  name reads nothing until root runs `apply reset <name>`. Exit 0 when the limit held, 1 otherwise.
+- `flood <name>`: reads `name` again and again, one read at a time, until one is refused. The socket's trigger limit
+  (20 reads in 60 s) must refuse a read between read 16 and read 21: other reads in the same 60 s count too. The 21
+  reads must fit in 60 s, so flood a fast name (`kernel`). After it, the socket unit is failed and its name reads
+  nothing until root runs `apply reset <name>`. The probe cannot tell the trigger limit from another refusal by
+  itself: it prints the read to confirm it, `systemctl show -p Result pmux-log-<name>.socket` (`trigger-limit-hit`).
+  Exit 0 when a refusal came in the window, 1 otherwise.
+
+Undo covers every name of the list, installed or not, and skips a unit whose file is gone, so it runs again safely. It
+removes only unit files that this tool wrote (their first line). Acceptance checks of the first live install: each
+probe passes; a flood refuses in its window with `Result=trigger-limit-hit`; after `apply reset <name>` the name reads
+again at once (the reset clears the limit's count).
 """
 
 from __future__ import annotations
@@ -55,15 +65,16 @@ MAX_CONNECTIONS = 2
 TRIGGER_INTERVAL_S = 60
 TRIGGER_BURST = 20
 RUNTIME_MAX_S = 20
-NAME_RE = re.compile(r'^[a-z][a-z0-9-]{0,31}$')
-GROUP_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+GROUP_RE = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
 
 
 class Read(NamedTuple):
-    """One named read: the fixed argv, and whether it is installed by default."""
+    """One named read: the fixed argv, whether it is installed by default, and whether a working read always has a
+    line besides the header (the probe requires one then)."""
 
     argv: Tuple[str, ...]
     default: bool
+    always_lines: bool = False
 
 
 JOURNALCTL = '/usr/bin/journalctl'
@@ -71,7 +82,7 @@ COMMON = ('--no-pager', '-o', 'short-iso')
 
 #: The reads that replace the log rights of the `adm` group. Each is a fixed argv; the reviewed list.
 READS: Dict[str, Read] = {
-    'kernel': Read((JOURNALCTL, '-k', '-b', *COMMON, '-n', '500'), True),
+    'kernel': Read((JOURNALCTL, '-k', '-b', *COMMON, '-n', '500'), True, always_lines=True),
     'oom': Read(
         (JOURNALCTL, '-k', '--since', '-24h', '-g', 'Out of memory|oom-kill|oom_reaper', *COMMON, '-n', '200'), True
     ),
@@ -99,8 +110,10 @@ def selected(extra: Sequence[str]) -> List[str]:
 
 
 def unit_quote(arg: str) -> str:
-    """One argument in a unit's command line: quoted when it holds a space, `%` doubled (no specifier expands)."""
-    if '"' in arg or '\\' in arg or '\n' in arg:
+    """One argument in a unit's command line: quoted when it holds a space or `|`, `%` doubled (no specifier
+    expands). A character systemd would read as anything but text (`$`, a quote, `\\`, `;`, a tab or a newline)
+    refuses."""
+    if any(char in arg for char in '"\'\\$;\t\n'):
         raise Refusal(f'argument {arg!r} holds a character this file does not quote')
     arg = arg.replace('%', '%%')
     return f'"{arg}"' if (' ' in arg or '|' in arg or not arg) else arg
@@ -160,7 +173,7 @@ def service_unit(name: str) -> str:
 
 def units(names: Sequence[str], group: str) -> Dict[str, str]:
     """Unit file name -> text, for each name: its socket and its per-connection service template."""
-    if not GROUP_RE.match(group):
+    if not GROUP_RE.fullmatch(group):
         raise Refusal(f'agent group {group!r} is not a group name')
     out: Dict[str, str] = {}
     for name in names:
@@ -171,12 +184,18 @@ def units(names: Sequence[str], group: str) -> Dict[str, str]:
 
 class Step(NamedTuple):
     """One step: write a file, remove a file, remove an empty directory, or run a command. `reach` says what it
-    changes."""
+    changes. A run step with `unit` set runs only while that unit file is there (undo runs again safely)."""
 
     kind: str  # write | remove | rmdir | run
     target: str
     text: str
     reach: str
+    unit: str = ''
+
+
+def unit_header(unit: str) -> str:
+    """The first line of every unit file this tool writes: undo removes only a file that starts with it."""
+    return f'# {unit}: '
 
 
 def install_plan(names: Sequence[str], group: str) -> List[Step]:
@@ -197,24 +216,34 @@ def install_plan(names: Sequence[str], group: str) -> List[Step]:
     return steps
 
 
-def undo_plan(names: Sequence[str]) -> List[Step]:
-    steps = [
-        Step(
-            'run',
-            f'{SYSTEMCTL} disable --now {PREFIX}{name}.socket',
-            '',
-            f'{SOCK_DIR}/{name}.sock stops and is removed (RemoveOnStop); a read in progress ends at its time limit',
-        )
-        for name in names
-    ]
-    for name in names:
-        for unit in (f'{PREFIX}{name}.socket', f'{PREFIX}{name}@.service'):
-            steps.append(Step('remove', f'/{UNIT_DIR}/{unit}', '', 'the unit file goes'))
-    steps.append(Step('run', f'{SYSTEMCTL} daemon-reload', '', 'systemd forgets the removed units'))
-    for name in names:
+def undo_plan() -> List[Step]:
+    """Every name of the list, installed or not: a name installed with --extra is never left listening."""
+    steps: List[Step] = []
+    for name in READS:
+        socket_file = f'/{UNIT_DIR}/{PREFIX}{name}.socket'
         steps.append(
-            Step('run', f'{SYSTEMCTL} reset-failed {PREFIX}{name}.socket', '', 'a failed state left by a flood goes')
+            Step(
+                'run',
+                f'{SYSTEMCTL} reset-failed {PREFIX}{name}.socket',
+                '',
+                'a failed state left by a flood goes (skipped when the unit file is absent)',
+                socket_file,
+            )
         )
+        steps.append(
+            Step(
+                'run',
+                f'{SYSTEMCTL} disable --now {PREFIX}{name}.socket',
+                '',
+                f'{SOCK_DIR}/{name}.sock stops and is removed (RemoveOnStop); a read in progress ends at its time '
+                'limit (skipped when the unit file is absent)',
+                socket_file,
+            )
+        )
+    for name in READS:
+        for unit in (f'{PREFIX}{name}.socket', f'{PREFIX}{name}@.service'):
+            steps.append(Step('remove', f'/{UNIT_DIR}/{unit}', '', 'the unit file goes, if this tool wrote it'))
+    steps.append(Step('run', f'{SYSTEMCTL} daemon-reload', '', 'systemd forgets the removed units'))
     steps.append(Step('rmdir', SOCK_DIR, '', 'the socket directory goes when it is empty; else it stays, named'))
     return steps
 
@@ -236,37 +265,63 @@ def print_plan(steps: Sequence[Step]) -> None:
 
 class Applier:
     """Runs a plan. With root `/` it acts on the host (root only); with any other root it writes under that root and
-    logs each command to <root>/commands.log in place of running it."""
+    logs each command to <root>/commands.log in place of running it. Every file step is checked before any step runs:
+    a unit file with other text, or one this tool did not write, refuses with nothing changed."""
 
     def __init__(self, root: str) -> None:
         self.root = os.path.abspath(root)
-        self.live = self.root == '/'
+        if not os.path.isdir(self.root):
+            raise Refusal(f'root {self.root} is not a directory')
+        # `//` and any other spelling of the host's root is the host's root.
+        self.live = os.path.samefile(self.root, '/')
         if self.live and os.geteuid() != 0:
             raise Refusal('apply --root / acts on this host and must run as root')
-        if not self.live and not os.path.isdir(self.root):
-            raise Refusal(f'scratch root {self.root} is not a directory')
 
     def path(self, target: str) -> str:
         return target if self.live else os.path.join(self.root, target.lstrip('/'))
 
-    def write(self, target: str, text: str) -> str:
-        path = self.path(target)
+    def current(self, target: str) -> Optional[str]:
         try:
-            with open(path, encoding='utf-8') as handle:
-                if handle.read() == text:
-                    return 'same text, kept'
-            raise Refusal(f'{target} exists with other text: read it, then remove it or run undo')
+            with open(self.path(target), encoding='utf-8') as handle:
+                return handle.read()
         except FileNotFoundError:
-            pass
+            return None
+
+    def check(self, steps: Sequence[Step]) -> None:
+        for step in steps:
+            if step.kind not in ('write', 'remove'):
+                continue
+            text = self.current(step.target)
+            if text is None:
+                continue
+            if step.kind == 'write' and text != step.text:
+                raise Refusal(f'{step.target} exists with other text: read it, then remove it or run undo')
+            unit = os.path.basename(step.target)
+            if step.kind == 'remove' and not text.startswith(unit_header(unit)):
+                raise Refusal(f'{step.target} was not written by this tool (no "{unit_header(unit)}" first line)')
+
+    def write(self, target: str, text: str) -> str:
+        if self.current(target) == text:
+            return 'same text, kept'
+        path = self.path(target)
         os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-        temp = f'{path}.new-{os.getpid()}'
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        temp = f'{path}.new-{secrets.token_hex(8)}'
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, text.encode('utf-8'))
+            data = text.encode('utf-8')
+            while data:
+                data = data[os.write(fd, data) :]
             os.fchmod(fd, 0o644)
-        finally:
+            os.fsync(fd)
             os.close(fd)
-        os.rename(temp, path)
+            fd = -1
+            os.rename(temp, path)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            if os.path.lexists(temp):
+                os.unlink(temp)
+            raise
         return 'written'
 
     def remove(self, target: str) -> str:
@@ -287,21 +342,31 @@ class Applier:
                 return f'kept: not empty ({", ".join(sorted(os.listdir(self.path(target))))})'
             raise
 
-    def run(self, command: str) -> str:
-        argv = command.split(' ')
+    def run(self, step: Step) -> str:
+        if step.unit and not os.path.lexists(self.path(step.unit)):
+            return 'skipped: the unit file is absent'
         if not self.live:
             with open(os.path.join(self.root, 'commands.log'), 'a', encoding='utf-8') as log:
-                log.write(command + '\n')
+                log.write(step.target + '\n')
             return 'logged'
-        done = subprocess.run(
-            argv, env=CLEAN_ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S
-        )
+        try:
+            done = subprocess.run(
+                step.target.split(' '),
+                env=CLEAN_ENV,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            raise Refusal(f'{step.target}: no end within {COMMAND_TIMEOUT_S} s') from None
         if done.returncode != 0:
             said = (done.stderr or done.stdout).strip()
-            raise Refusal(f'{command}: exit {done.returncode}: {said[:300]}')
+            raise Refusal(f'{step.target}: exit {done.returncode}: {said[:300]}')
         return 'ok'
 
     def apply(self, steps: Sequence[Step]) -> None:
+        self.check(steps)
         for number, step in enumerate(steps, 1):
             if step.kind == 'write':
                 result = self.write(step.target, step.text)
@@ -310,7 +375,7 @@ class Applier:
             elif step.kind == 'rmdir':
                 result = self.rmdir(step.target)
             else:
-                result = self.run(step.target)
+                result = self.run(step)
             print(f'{number:2d}. {step.kind:6s} {step.target}: {result}')
 
 
@@ -354,6 +419,9 @@ def probe(names: Sequence[str], sock_dir: str, timeout: float) -> int:
         if not lines or lines[0] != f'# pmux-log {name}':
             print(f'FAIL {name}: expected the header "# pmux-log {name}" first; got {lines[:1]!r}')
             failures += 1
+        elif READS[name].always_lines and len(lines) < 2:
+            print(f'FAIL {name}: only the header: this read always has lines, so the read itself did not work')
+            failures += 1
         elif marker in out.decode('utf-8', 'replace'):
             print(f'FAIL {name}: the bytes sent came back: the read takes input')
             failures += 1
@@ -371,13 +439,7 @@ def probe(names: Sequence[str], sock_dir: str, timeout: float) -> int:
         print(f'FAIL {sock_dir}: sockets differ: missing={missing} extra={extra}')
         failures += 1
     else:
-        print(f'ok   {sock_dir}: only the listed sockets ({len(expected)})')
-    unlisted = f'unlisted-{secrets.token_hex(4)}'
-    if os.path.lexists(os.path.join(sock_dir, f'{unlisted}.sock')):
-        print(f'FAIL {unlisted}: an unlisted name has a socket')
-        failures += 1
-    else:
-        print(f'ok   {unlisted}: an unlisted name has no socket')
+        print(f'ok   {sock_dir}: only the listed sockets ({len(expected)}); an unlisted name has no socket')
     print(f'RESULT {"PASS" if failures == 0 else "FAIL"} names={len(names)} failures={failures}')
     return 0 if failures == 0 else 1
 
@@ -407,6 +469,7 @@ def flood(name: str, sock_dir: str, timeout: float) -> int:
         verdict = 'ok  ' if held else 'FAIL'
         print(f'{verdict} {name}: read {attempt} refused ({reason}); the limit refuses read {limit} at the latest')
         print(f'RESULT {"PASS" if held else "FAIL"} refused_at={attempt}; then root runs: log_read.py apply reset {name}')
+        print(f'confirm: systemctl show -p Result {PREFIX}{name}.socket (expect Result=trigger-limit-hit)')
         return 0 if held else 1
     print(f'FAIL {name}: {limit + FLOOD_SLACK - 1} reads, none refused: the trigger limit did not hold')
     print('RESULT FAIL refused_at=none')
@@ -466,9 +529,11 @@ def plan_of(args: argparse.Namespace) -> List[Step]:
         return reset_plan(args.name)
     if args.name:
         raise Refusal(f'{args.action} takes no name; use --extra for a name that is not installed by default')
-    names = selected(args.extra)
     if args.action == 'undo':
-        return undo_plan(names)
+        if args.extra or args.agent_group:
+            raise Refusal('undo covers every name and takes no --extra or --agent-group')
+        return undo_plan()
+    names = selected(args.extra)
     if not args.agent_group:
         raise Refusal('install needs --agent-group: the group that may connect')
     try:

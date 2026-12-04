@@ -29,8 +29,12 @@ function tmp(): string {
   return dir;
 }
 
-function py(args: string[]): Run {
-  const done = spawnSync(PYTHON, ['-I', '-S', SCRIPT, ...args], { encoding: 'utf8' });
+function py(args: string[], umask?: string): Run {
+  const done = umask
+    ? spawnSync('/bin/sh', ['-c', `umask ${umask} && exec "$0" "$@"`, PYTHON, '-I', '-S', SCRIPT, ...args], {
+        encoding: 'utf8',
+      })
+    : spawnSync(PYTHON, ['-I', '-S', SCRIPT, ...args], { encoding: 'utf8' });
   return { code: done.status ?? -1, out: done.stdout, err: done.stderr };
 }
 
@@ -49,6 +53,7 @@ function pyAsync(args: string[]): Promise<Run> {
 interface FakeOptions {
   echo?: boolean;
   header?: boolean;
+  body?: boolean;
   burst?: number;
 }
 
@@ -69,7 +74,7 @@ function fakeUnit(dir: string, name: string, options: FakeOptions = {}): Promise
     conn.on('data', (chunk) => (input += chunk));
     conn.on('error', () => undefined);
     if (options.header !== false) conn.write(`# pmux-log ${name}\n`);
-    conn.write(`2026-12-04T10:00:00+0000 host kernel: line one of ${name}\n`);
+    if (options.body !== false) conn.write(`2026-12-04T10:00:00+0000 host kernel: line one of ${name}\n`);
     setTimeout(() => {
       if (options.echo) conn.write(input);
       conn.end();
@@ -125,6 +130,7 @@ describe('the units', () => {
       'SocketUser=root',
       `SocketGroup=${GROUP}`,
       'SocketMode=0660',
+      'DirectoryMode=0755',
       'RemoveOnStop=yes',
       'Accept=yes',
       'MaxConnections=2',
@@ -140,10 +146,13 @@ describe('the units', () => {
     const service = lines(render()[`pmux-log-${name}@.service`]);
     for (const line of [
       'DynamicUser=yes',
+      'Type=exec',
       'SupplementaryGroups=systemd-journal',
       `ExecStartPre=/usr/bin/echo "# pmux-log ${name}"`,
       'StandardInput=null',
       'StandardOutput=socket',
+      'StandardError=journal',
+      'PrivateTmp=yes',
       'RuntimeMaxSec=20',
       'ProtectSystem=strict',
       'ProtectHome=yes',
@@ -179,11 +188,28 @@ describe('the units', () => {
     );
   });
 
-  it('refuses an agent group that is not a group name', () => {
-    const run = py(['render', '--agent-group', 'root;x', '--out', tmp()]);
+  it.each(['root;x', 'agents\n', 'Agents'])('refuses an agent group that is not a group name: %j', (group) => {
+    const run = py(['render', '--agent-group', group, '--out', tmp()]);
     expect(run.code).toBe(2);
-    expect(run.err).toContain("agent group 'root;x' is not a group name");
+    expect(run.err).toContain('is not a group name');
   });
+
+  it.each(['$HOME', "it's", 'a\\b', 'a;b', 'a\tb', 'a"b', 'a\nb'])(
+    'refuses an argv word that systemd would read as more than text: %j',
+    (word) => {
+      const code = [
+        'import sys',
+        `sys.path.insert(0, ${JSON.stringify(path.dirname(SCRIPT))})`,
+        'import log_read',
+        'try:',
+        `    log_read.unit_quote(${JSON.stringify(word)})`,
+        'except log_read.Refusal as refusal:',
+        '    print("REFUSED", refusal)',
+      ].join('\n');
+      const done = spawnSync(PYTHON, ['-I', '-S', '-c', code], { encoding: 'utf8' });
+      expect(done.stdout, done.stderr).toContain('REFUSED');
+    },
+  );
 
   const analyze = ['/usr/bin/systemd-analyze', '/bin/systemd-analyze'].find((p) => fs.existsSync(p));
   it.skipIf(!analyze)('systemd-analyze verify finds nothing to say about any rendered unit', () => {
@@ -220,9 +246,9 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(py(['plan', 'install', 'kernel', '--agent-group', GROUP]).err).toContain('install takes no name');
   });
 
-  it('install writes the unit files at 0644, then reloads and starts each socket', () => {
+  it('install writes the unit files at 0644 under any umask, then reloads and starts each socket', () => {
     const root = tmp();
-    const run = py(['apply', 'install', '--agent-group', GROUP, '--root', root]);
+    const run = py(['apply', 'install', '--agent-group', GROUP, '--root', root], '077');
     expect(run.code, run.err).toBe(0);
     const dir = path.join(root, 'etc/systemd/system');
     for (const name of DEFAULT_NAMES) {
@@ -230,7 +256,9 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
         expect((fs.statSync(path.join(dir, unit)).mode & 0o777).toString(8)).toBe('644');
       }
     }
-    expect(fs.readdirSync(dir)).toHaveLength(6);
+    expect(fs.readdirSync(dir).sort()).toEqual(
+      DEFAULT_NAMES.flatMap((name) => [`pmux-log-${name}.socket`, `pmux-log-${name}@.service`]).sort(),
+    );
     expect(applied(root)).toEqual([
       '/usr/bin/systemctl daemon-reload',
       ...DEFAULT_NAMES.map((name) => `/usr/bin/systemctl enable --now pmux-log-${name}.socket`),
@@ -245,17 +273,19 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(again.out).toContain('pmux-log-kernel.socket: same text, kept');
 
     const other = tmp();
-    const unit = path.join(other, 'etc/systemd/system/pmux-log-oom@.service');
+    const unit = path.join(other, 'etc/systemd/system/pmux-log-docker@.service');
     fs.mkdirSync(path.dirname(unit), { recursive: true });
     fs.writeFileSync(unit, '[Service]\nExecStart=/bin/cat /var/log/auth.log\n');
     const refused = py(['apply', 'install', '--agent-group', GROUP, '--root', other]);
     expect(refused.code).toBe(2);
-    expect(refused.err).toContain('pmux-log-oom@.service exists with other text');
+    expect(refused.err).toContain('pmux-log-docker@.service exists with other text');
     expect(fs.readFileSync(unit, 'utf8')).toContain('auth.log');
+    // Checked before any step: the files that come before it in the plan are not written either.
+    expect(fs.readdirSync(path.dirname(unit))).toEqual(['pmux-log-docker@.service']);
     expect(applied(other)).toEqual([]);
   });
 
-  it('undo stops each socket, removes the files, reloads, clears a failed state and removes the empty directory', () => {
+  it('undo clears and stops each installed socket, removes the files, reloads and removes the empty directory', () => {
     const root = tmp();
     expect(py(['apply', 'install', '--agent-group', GROUP, '--root', root]).code).toBe(0);
     fs.mkdirSync(path.join(root, 'run/pmux-log'), { recursive: true });
@@ -265,10 +295,41 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(fs.readdirSync(path.join(root, 'etc/systemd/system'))).toEqual([]);
     expect(fs.existsSync(path.join(root, 'run/pmux-log'))).toBe(false);
     expect(applied(root)).toEqual([
-      ...DEFAULT_NAMES.map((name) => `/usr/bin/systemctl disable --now pmux-log-${name}.socket`),
+      ...DEFAULT_NAMES.flatMap((name) => [
+        `/usr/bin/systemctl reset-failed pmux-log-${name}.socket`,
+        `/usr/bin/systemctl disable --now pmux-log-${name}.socket`,
+      ]),
       '/usr/bin/systemctl daemon-reload',
-      ...DEFAULT_NAMES.map((name) => `/usr/bin/systemctl reset-failed pmux-log-${name}.socket`),
     ]);
+    expect(run.out).toContain('reset-failed pmux-log-board-collect-v2.socket: skipped: the unit file is absent');
+  });
+
+  it('undo also removes a name installed with --extra, and runs again with nothing left to do', () => {
+    const root = tmp();
+    expect(py(['apply', 'install', '--agent-group', GROUP, '--extra', 'board-collect-v2', '--root', root]).code).toBe(0);
+    fs.rmSync(path.join(root, 'commands.log'));
+    expect(py(['apply', 'undo', '--root', root]).code).toBe(0);
+    expect(applied(root)).toContain('/usr/bin/systemctl disable --now pmux-log-board-collect-v2.socket');
+    expect(fs.readdirSync(path.join(root, 'etc/systemd/system'))).toEqual([]);
+
+    fs.rmSync(path.join(root, 'commands.log'));
+    const again = py(['apply', 'undo', '--root', root]);
+    expect(again.code, again.err).toBe(0);
+    expect(applied(root)).toEqual(['/usr/bin/systemctl daemon-reload']);
+    expect(py(['plan', 'undo', '--extra', 'board-collect-v2']).err).toContain('undo covers every name');
+  });
+
+  it('undo refuses, with nothing changed, a unit file this tool did not write', () => {
+    const root = tmp();
+    expect(py(['apply', 'install', '--agent-group', GROUP, '--root', root]).code).toBe(0);
+    fs.rmSync(path.join(root, 'commands.log'));
+    const unit = path.join(root, 'etc/systemd/system/pmux-log-oom@.service');
+    fs.writeFileSync(unit, '[Service]\nExecStart=/usr/bin/true\n');
+    const run = py(['apply', 'undo', '--root', root]);
+    expect(run.code).toBe(2);
+    expect(run.err).toContain('pmux-log-oom@.service was not written by this tool');
+    expect(fs.readdirSync(path.dirname(unit))).toHaveLength(6);
+    expect(applied(root)).toEqual([]);
   });
 
   it('undo keeps a socket directory that is not empty, and names what is in it', () => {
@@ -291,10 +352,19 @@ describe('install, undo and reset (a scratch root; the commands are logged, neve
     expect(py(['plan', 'reset']).err).toContain('reset takes one name and nothing else');
   });
 
-  it.skipIf(process.getuid?.() === 0)('apply on this host refuses unless it runs as root', () => {
-    const run = py(['apply', 'install', '--agent-group', GROUP, '--root', '/']);
+  it.skipIf(process.getuid?.() === 0).each(['/', '//', '/etc/..'])(
+    'apply on this host (--root %s) refuses unless it runs as root',
+    (root) => {
+      const run = py(['apply', 'install', '--agent-group', GROUP, '--root', root]);
+      expect(run.code).toBe(2);
+      expect(run.err).toContain('apply --root / acts on this host and must run as root');
+    },
+  );
+
+  it('apply refuses a root that is not a directory', () => {
+    const run = py(['apply', 'reset', 'oom', '--root', path.join(tmp(), 'absent')]);
     expect(run.code).toBe(2);
-    expect(run.err).toContain('apply --root / acts on this host and must run as root');
+    expect(run.err).toContain('is not a directory');
   });
 });
 
@@ -304,7 +374,7 @@ describe('the probes (fake socket units in this process)', () => {
     const run = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
     expect(run.code, run.out + run.err).toBe(0);
     for (const name of DEFAULT_NAMES) expect(run.out).toContain(`ok   ${name}: 2 lines; input ignored`);
-    expect(run.out).toMatch(/ok {3}unlisted-[0-9a-f]{8}: an unlisted name has no socket/);
+    expect(run.out).toContain('only the listed sockets (3); an unlisted name has no socket');
     expect(run.out).toContain('RESULT PASS names=3 failures=0');
   });
 
@@ -325,17 +395,36 @@ describe('the probes (fake socket units in this process)', () => {
     expect(run.out).toContain("sockets differ: missing=['docker.sock'] extra=['auth.sock']");
   });
 
+  it('fails kernel when its read returns only the header (the read itself did not work)', async () => {
+    const dir = await fakeHost(DEFAULT_NAMES, { body: false });
+    const run = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
+    expect(run.code).toBe(1);
+    expect(run.out).toContain('FAIL kernel: only the header');
+    expect(run.out).toContain('ok   oom: 1 lines; input ignored');
+  });
+
   it('a flood meets the trigger limit at read 21, and after the reset step the name reads again', async () => {
     const dir = await fakeHost(['kernel'], { burst: 20 });
     const flood = await pyAsync(['flood', 'kernel', '--sock-dir', dir, '--timeout', '5']);
     expect(flood.code, flood.out).toBe(0);
     expect(flood.out).toContain('RESULT PASS refused_at=21');
+    expect(flood.out).toContain('confirm: systemctl show -p Result pmux-log-kernel.socket');
     expect(fs.existsSync(path.join(dir, 'kernel.sock'))).toBe(false);
 
     // The reset step (`apply reset kernel`: reset-failed, then start) makes the socket listen again.
     await fakeUnit(dir, 'kernel', { burst: 20 });
     const read = await pyAsync(['probe', '--sock-dir', dir, '--timeout', '5']);
     expect(read.out).toContain('ok   kernel: 2 lines; input ignored');
+  });
+
+  it.each([
+    [15, 'PASS refused_at=16'],
+    [14, 'FAIL refused_at=15'],
+  ])('a flood whose window held %i earlier reads: %s', async (burst, result) => {
+    const dir = await fakeHost(['kernel'], { burst });
+    const run = await pyAsync(['flood', 'kernel', '--sock-dir', dir, '--timeout', '5']);
+    expect(run.out).toContain(`RESULT ${result}`);
+    expect(run.code).toBe(result.startsWith('PASS') ? 0 : 1);
   });
 
   it('fails a flood that no limit stops, and a refusal too early to be the trigger limit', async () => {
