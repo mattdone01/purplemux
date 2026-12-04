@@ -118,4 +118,29 @@ describe('service tokens', () => {
     expect(list.map((t) => t.name)).toEqual(['timer-a', 'timer-b']);
     expect(list.every((t) => !('hash' in t))).toBe(true);
   });
+
+  it('records an unknown or revoked service token at a CLI route as token-rejected (S4 audit), and a live one not', async () => {
+    const st = await load();
+    const { resetAuthSessionStoreForTests, getAuthSessionStore } = await import('@/lib/auth-session-store');
+    const db = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-svc-audit-')), 'auth.sqlite');
+    resetAuthSessionStoreForTests(db);
+    try {
+      const { resolveCliScope } = await import('@/lib/workspace-token');
+      const { token } = st.issueServiceToken({ name: 'timer-a', routes: ['tabs'], createdBy: 'admin' });
+      const ask = (value: string) => resolveCliScope({
+        method: 'GET', url: '/api/cli/tabs?workspaceId=ws-a', headers: { 'x-pmux-token': value }, socket: { remoteAddress: '127.0.0.1' },
+      } as unknown as Parameters<typeof resolveCliScope>[0]);
+      const rejected = () => getAuthSessionStore().recentEvents(50).filter((e) => e.kind === 'token-rejected');
+      expect(ask(token)).toEqual({ type: 'service', name: 'timer-a' });
+      expect(rejected()).toEqual([]);
+      expect(ask(`pmsv_timer-b_${'0'.repeat(64)}`)).toBeNull();
+      st.revokeServiceToken('timer-a', 'admin');
+      expect(ask(token)).toBeNull();
+      // One row per kind and client each minute; its count holds the repeats.
+      expect(rejected().map((e) => ({ detail: e.detail, count: e.count }))).toEqual([{ detail: '/api/cli/tabs', count: 2 }]);
+    } finally {
+      resetAuthSessionStoreForTests();
+      fs.rmSync(path.dirname(db), { recursive: true, force: true });
+    }
+  });
 });

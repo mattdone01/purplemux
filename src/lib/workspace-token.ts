@@ -111,7 +111,11 @@ export const resolveCliScope = (req: NextApiRequest, opts: { response?: NextApiR
 
   if (looksLikeServiceToken(value)) {
     const service = resolveServiceToken(value);
-    if (!service) return null;
+    if (!service) {
+      // An unknown or revoked service token is a rejected token, as an unknown tab token is (S4 audit).
+      getAuthSessionStore().record('token-rejected', { client: sessionClientOfRequest(req), detail: req.url?.split('?')[0] ?? null });
+      return null;
+    }
     const decision = serviceRouteDecision(service, req.method, req.url);
     logServiceCall(service, decision);
     if (!decision.allowed) return refuse(response, serviceRefusalText(service, decision.measured));
