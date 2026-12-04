@@ -606,6 +606,16 @@ describe('api-guide', () => {
 
     reply = json(403, { error: 'Agent mutations are confined to the caller workspace.', code: 'forbidden' });
     expect((await cli(['api-guide'])).stderr).not.toContain('relaunch');
+
+    // A refusal that names what it measured: the token was read, so a relaunch is not the answer.
+    reply = (_req, res) => {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'X-Pmux-Refusal': 'service fleet-use: GET /api/cli/api-guide is not one of its routes' });
+      res.end(JSON.stringify({ error: 'Forbidden', code: 'forbidden' }));
+    };
+    const measured = await cli(['api-guide']);
+    expect(measured.code).toBe(3);
+    expect(measured.stderr).toContain('refusal: service fleet-use');
+    expect(measured.stderr).not.toContain('relaunch');
   });
 });
 

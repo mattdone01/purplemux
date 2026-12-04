@@ -421,9 +421,9 @@ const failFromResponse = (resp, body) => {
   const message = typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
   // A refusal that names its fallback (ADR-0050: "use `purplemux tab send`; it queues") prints it on its own line.
   if (typeof body.hint === 'string' && body.hint) process.stderr.write(`hint: ${body.hint}\n`);
-  else if (resp.status === 403 && body.error === 'Forbidden' && (TAB_TOKEN || ENV_TOKEN)) {
+  else if (resp.status === 403 && body.error === 'Forbidden' && !refusal && (TAB_TOKEN || ENV_TOKEN)) {
     // A bare refusal: the server resolved no scope from the token this tab carries. After a workspace token
-    // rotation, only a relaunch gives the tab a new token.
+    // rotation, only a relaunch gives the tab a new token. A refusal that names what it measured is not that case.
     process.stderr.write("hint: the server does not accept this tab's token; if the workspace token was rotated, relaunch the tab to get a new one\n");
   }
   return fail(code, code ? message : `${message} (HTTP ${resp.status})`, body);
