@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getSessionPanePid, hasSession } from '@/lib/tmux';
+import { getSessionPanePid, sessionPresence } from '@/lib/tmux';
+import { sessionHostOf } from '@/lib/session-host';
 import { readChildPids } from '@/lib/process-utils';
 import { listProviders } from '@/lib/providers';
 import { READ_FAILED } from '@/lib/timeline-read-failure';
@@ -21,13 +22,16 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
   const checkedAt = Date.now();
 
-  const exists = await hasSession(session);
-  if (!exists) {
+  const presence = await sessionPresence(session);
+  if (presence === 'unknown') return res.status(503).json(UNKNOWN);
+  if (presence === 'absent') {
     return res.status(200).json({ running: false, checkedAt, sessionId: null });
   }
 
   const panePid = await getSessionPanePid(session);
   if (!panePid) {
+    // A session on another host has no pid here by design. A session of this host that is there has one: not read.
+    if (!await sessionHostOf(session)) return res.status(503).json(UNKNOWN);
     return res.status(200).json({ running: false, checkedAt, sessionId: null });
   }
 

@@ -23,6 +23,7 @@ import {
   TMUX_UNANSWERED_REASON,
   TAB_RESTARTING_CODE,
 } from '@/lib/terminal-protocol';
+import { forgetPendingRestartOfSession } from '@/lib/waiting-agent-restarts';
 import { shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
 
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000];
@@ -333,6 +334,8 @@ const useTerminalWebSocket = ({
       };
 
       ws.onclose = (event: CloseEvent) => {
+        // The tab restarts, from this page or from anywhere else. A request that was refused closes nothing (#195 r2 (1)).
+        if (event.code === TAB_RESTARTING_CODE) forgetPendingRestartOfSession(sessionName);
         if (connectIdRef.current !== connectId) return;
         clearTimers();
         selectionRequests.clear();
@@ -412,11 +415,12 @@ const useTerminalWebSocket = ({
     doConnect(sessionNameRef.current, connectIdRef.current);
   }, [doConnect]);
 
-  const sendStdin = useCallback((data: string) => {
+  /** False when the socket is not open: nothing was sent. */
+  const sendStdin = useCallback((data: string): boolean => {
     const ws = wsRef.current;
-    if (ws?.readyState === WebSocket.OPEN) {
-      ws.send(encodeStdin(data));
-    }
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(encodeStdin(data));
+    return true;
   }, []);
 
   const sendWebStdin = useCallback((data: string) => {
