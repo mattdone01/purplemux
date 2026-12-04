@@ -239,6 +239,7 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'event-stale': EXIT.CONFLICT,
   'event-no-recipient': EXIT.NOT_READY,
   'event-check-unavailable': EXIT.CONFLICT,
+  'turn-end-check-unavailable': EXIT.CONFLICT,
   'pool-invalid': EXIT.USAGE,
   'pool-full': EXIT.CONFLICT,
   'pool-unreadable': EXIT.CONFLICT,
@@ -5154,8 +5155,8 @@ Commands:
                                            gateLog, target? (default main); blocked-on adds reason, clearInput. Exit 2
                                            event-invalid; 3
                                            event-refused (the failed checks), event-out-of-scope, event-stale,
-                                           event-check-unavailable (a remote tab, or no PMUX_EVENT_PATCH_ID_CMD on the
-                                           server); 5 event-no-recipient
+                                           event-check-unavailable (a remote tab, no PMUX_EVENT_PATCH_ID_CMD on the
+                                           server, or evidence it could not read); 5 event-no-recipient
   event scope set --tab TAB --epic SLUG [--story KEY] [--depends-on A,B] [--attempt N] [--seat builder|reviewer|consult]
                                            The workspace's verified coordinator declares what TAB may announce: its
                                            served epic (held in this workspace) and the story's dependency epics

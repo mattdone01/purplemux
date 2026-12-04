@@ -1,7 +1,8 @@
 import { execFile } from '@/lib/child-process';
+import { isAgentSideDown } from '@/lib/agent-side/refusing';
 import { isPathConfinementError } from '@/lib/confine';
-import fs from 'fs/promises';
-import { agentFileSource } from '@/lib/path-validation';
+import { agentFileSource, agentRealpath, agentStat } from '@/lib/path-validation';
+import { failureCode } from '@/lib/transcript-source';
 import path from 'path';
 import type { ICheckFailure, ILandedPayload, IReviewReadyPayload, TWorkerEvent, TWorkerEventType } from '@/types/worker-event';
 
@@ -18,9 +19,9 @@ export interface ICommandResult {
 export type TEntryKind = 'file' | 'dir' | 'other';
 
 export interface IEvidenceReader {
-  /** The resolved real path, or null when nothing is there. */
+  /** The resolved real path, or null when nothing is there. Rejects when the path cannot be read: never null for that. */
   realpath: (p: string) => Promise<string | null>;
-  /** What is at the path (symlinks followed), or null when nothing is there. */
+  /** What is at the path (symlinks followed), or null when nothing is there. Rejects when the path cannot be read. */
   kind: (p: string) => Promise<TEntryKind | null>;
   /** A regular file's text, or its size when it is larger than `maxBytes`. */
   readText: (p: string, maxBytes: number) => Promise<{ text: string } | { tooLarge: number }>;
@@ -28,7 +29,7 @@ export interface IEvidenceReader {
   revParse: (repo: string, rev: string) => Promise<string | null>;
   /** `git merge-base --is-ancestor <ancestor> <descendant>` in `repo`. */
   isAncestor: (repo: string, ancestor: string, descendant: string) => Promise<boolean>;
-  /** One command, no shell, in `cwd`. */
+  /** One command, no shell, in `cwd`. Rejects when no agent side could take it (as revParse and isAncestor do). */
   run: (argv: string[], cwd: string) => Promise<ICommandResult>;
 }
 
@@ -36,6 +37,8 @@ export interface IValidationContext {
   reader: IEvidenceReader;
   /** The real paths every evidence path must lie under: the sender workspace's directories. */
   roots: string[];
+  /** The directories that should be roots and could not be resolved, each with its reason (`evidenceRoots`). */
+  unreadRoots?: string[];
   /** The server-configured command that prints the key of base..head (ADR-0043 §3), or why there is none. */
   patchIdCommand: TPatchIdCommand;
 }
@@ -72,6 +75,36 @@ const detail = (raw: string): string => {
 const fail = (check: string, measured: string, expected: string): ICheckFailure => ({ check, measured, expected });
 
 /**
+ * A check whose read failed (S5b2-2d part 7a): the failure names the read's code, never an absent file. When no agent
+ * side could take the read, the check could not run here at all.
+ */
+const unread = (check: string, measured: string, expected: string, error: unknown): ICheckFailure =>
+  ({ ...fail(check, measured, expected), ...(isAgentSideDown(error) ? { unavailable: true as const } : {}) });
+
+/** A path in none of the known roots. While a root is unread, whether the path lies in it is unknown: no refusal. */
+const outsideRoots = (check: string, measured: string, expected: string, ctx: IValidationContext): ICheckFailure =>
+  (ctx.unreadRoots?.length
+    ? { ...fail(check, `${measured}; these roots cannot be read: ${ctx.unreadRoots.join(', ')}`, expected), unavailable: true }
+    : fail(check, measured, expected));
+
+/** The real paths of the directories evidence may lie in: an absent one holds nothing, an unreadable one is named. */
+export const evidenceRoots = async (
+  reader: Pick<IEvidenceReader, 'realpath'>, dirs: readonly string[],
+): Promise<Required<Pick<IValidationContext, 'roots' | 'unreadRoots'>>> => {
+  const reads = await Promise.all(dirs.map(async (dir) => {
+    try {
+      return { real: await reader.realpath(dir), why: null };
+    } catch (error) {
+      return { real: null, why: `${dir} (${failureCode(error)})` };
+    }
+  }));
+  return {
+    roots: [...new Set(reads.flatMap(({ real }) => (real === null ? [] : [real])))],
+    unreadRoots: reads.flatMap(({ why }) => (why === null ? [] : [why])),
+  };
+};
+
+/**
  * A name inside a resolved directory. Not `path.join`: Next routes import this module, and
  * Turbopack cannot scope a path joined from an argument, so it would trace the whole project into
  * `.next/standalone` (the 46101d53 failure, refused by scripts/post-build.js).
@@ -97,21 +130,31 @@ export const resolveEvidence = async (
   }
   if (event.type === 'landed') wanted.push(['gateLog', event.payload.gateLog, 'file']);
   if (!ctx.roots.length) {
-    return { evidence: null, failures: [fail('evidence-paths', 'the sender workspace has no directories', 'at least one workspace directory to hold the evidence')] };
+    return { evidence: null, failures: [outsideRoots('evidence-paths',
+      ctx.unreadRoots?.length ? 'no workspace directory resolves' : 'the sender workspace has no directories',
+      'at least one workspace directory to hold the evidence', ctx)] };
   }
   const failures: ICheckFailure[] = [];
   const evidence: Partial<IResolvedEvidence> = {};
   for (const [field, given, kind] of wanted) {
-    const real = await ctx.reader.realpath(given);
-    if (real === null) {
-      failures.push(fail('evidence-paths', `${field}=${given} does not exist`, `an existing ${kind === 'dir' ? 'directory' : 'file'}`));
+    const expected = `an existing ${kind === 'dir' ? 'directory' : 'file'}`;
+    let real: string | null;
+    let found: TEntryKind | null = null;
+    try {
+      real = await ctx.reader.realpath(given);
+      if (real !== null && within(real, ctx.roots)) found = await ctx.reader.kind(real);
+    } catch (error) {
+      failures.push(unread('evidence-paths', `${field}=${given} cannot be read (${failureCode(error)})`, expected, error));
       continue;
     }
-    if (!within(real, ctx.roots)) {
-      failures.push(fail('evidence-paths', `${field}=${given} resolves to ${real}`, `a path under ${ctx.roots.join(', ')}`));
+    if (real !== null && !within(real, ctx.roots)) {
+      failures.push(outsideRoots('evidence-paths', `${field}=${given} resolves to ${real}`, `a path under ${ctx.roots.join(', ')}`, ctx));
       continue;
     }
-    const found = await ctx.reader.kind(real);
+    if (real === null || found === null) {
+      failures.push(fail('evidence-paths', `${field}=${given} does not exist`, expected));
+      continue;
+    }
     if (found !== kind) {
       failures.push(fail('evidence-paths', `${field}=${given} is ${found === 'dir' ? 'a directory' : found === 'file' ? 'a regular file' : 'not a regular file or directory'}`,
         kind === 'dir' ? 'a directory' : 'a regular file'));
@@ -250,7 +293,12 @@ export const patchIdValidator: IEventValidator = {
     const command = ctx.patchIdCommand;
     if ('unavailable' in command) return [unavailable(command.unavailable)];
     const argv = command.argv(base, head);
-    const program = await ctx.reader.realpath(argv[0]);
+    let program: string | null;
+    try {
+      program = await ctx.reader.realpath(argv[0]);
+    } catch (error) {
+      return [unavailable(`${PATCH_ID_ENV} names ${argv[0]}, which cannot be read (${failureCode(error)})`)];
+    }
     if (program === null) return [unavailable(`${PATCH_ID_ENV} names ${argv[0]}, which does not exist`)];
     if (within(program, [evidence.repo])) return [unavailable(`${PATCH_ID_ENV} names ${argv[0]}, which resolves inside the sender's repo ${evidence.repo}`)];
     const result = await ctx.reader.run(argv, evidence.repo);
@@ -278,7 +326,7 @@ export const reviewFolderValidator: IEventValidator = {
     }
     const idFile = await ctx.reader.realpath(inside(dir, 'patch-id.txt'));
     if (idFile === null || !within(idFile, ctx.roots)) {
-      return [fail('review-folder', `${dir}/patch-id.txt resolves outside the evidence roots`, `a path under ${ctx.roots.join(', ')}`)];
+      return [outsideRoots('review-folder', `${dir}/patch-id.txt resolves outside the evidence roots`, `a path under ${ctx.roots.join(', ')}`, ctx)];
     }
     const read = await ctx.reader.readText(idFile, EVIDENCE_TEXT_MAX_BYTES);
     if ('tooLarge' in read) return [fail('review-folder', `patch-id.txt is ${read.tooLarge} bytes`, `at most ${EVIDENCE_TEXT_MAX_BYTES} bytes`)];
@@ -336,7 +384,7 @@ export const validateWorkerEvent = async (
     try {
       found = await validator.check(event, resolved.evidence, ctx);
     } catch (err) {
-      found = [fail(validator.id, `the check could not run: ${detail(err instanceof Error ? err.message : String(err))}`, 'a check that runs')];
+      found = [unread(validator.id, `the check could not run: ${detail(err instanceof Error ? err.message : String(err))}`, 'a check that runs', err)];
     }
     if (found.length) failures.push(...found);
     else passed.push(validator.id);
@@ -383,24 +431,30 @@ export const COMMAND_ENV_BASE = { only: ['NODE_ENV', 'PATH', 'HOME'] } as const;
 export const commandEnvChanges = (): Record<string, string> => ({ LANG: 'C.UTF-8', GIT_TERMINAL_PROMPT: '0', ...gitConfigEnv() });
 
 const runCommand = (argv: string[], cwd: string): Promise<ICommandResult> =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     if (!argv.length) {
       resolve({ code: null, stdout: '', stderr: 'empty command' });
       return;
     }
     execFile(argv[0], argv.slice(1), { cwd, envBase: COMMAND_ENV_BASE, env: commandEnvChanges(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: COMMAND_OUTPUT_MAX, encoding: 'utf8' },
       (err, stdout, stderr) => {
+        // No agent side ran the command: that says nothing about the repo, so it is no answer (an absent ref, no work tree).
+        if (isAgentSideDown(err)) {
+          reject(err);
+          return;
+        }
         const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : null) : 0;
         resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err && code === null ? err.message : '') });
       });
   });
 
 export const fsEvidenceReader: IEvidenceReader = {
-  realpath: (p) => fs.realpath(p).catch(() => null),
+  // The agents' user resolves its own evidence (S5b2-2d part 7a): an absent path is null, any other failure rejects.
+  realpath: agentRealpath,
   kind: async (p) => {
-    const stat = await fs.stat(p).catch(() => null);
+    const stat = await agentStat(p);
     if (!stat) return null;
-    return stat.isFile() ? 'file' : stat.isDirectory() ? 'dir' : 'other';
+    return stat.kind === 'file' || stat.kind === 'dir' ? stat.kind : 'other';
   },
   /**
    * The worker writes its evidence, so the agent side reads it (S5b2-2c): bounded tails of exactly the resolved path,

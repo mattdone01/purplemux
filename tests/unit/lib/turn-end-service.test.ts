@@ -3,10 +3,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import type { ICaller } from '@/lib/caller';
 import { LedgerStore } from '@/lib/ledger-store';
 import { TurnEndService, type ITurnEndTab } from '@/lib/turn-end-service';
-import { fsEvidenceReader } from '@/lib/worker-event-validators';
+import { fsEvidenceReader, type IEvidenceReader } from '@/lib/worker-event-validators';
 import type { IEventScope } from '@/types/worker-event';
 
 // `purplemux done` (F6, F10 step 2; design check (2) ruling (5), (8)): checked at write time with range, gate-verdict
@@ -30,14 +31,15 @@ describe('TurnEndService.done', () => {
   let store: LedgerStore;
   let tab: ITurnEndTab | null;
   let scope: IEventScope | null;
+  let reader: IEvidenceReader;
 
   const service = () => new TurnEndService({
     now: () => T0,
     table: () => store.turnEnds,
     tab: () => tab,
     scopeOf: async () => scope,
-    roots: async () => [fs.realpathSync(dir)],
-    reader: fsEvidenceReader,
+    evidenceDirs: async () => [dir],
+    reader,
   });
 
   const gateLog = (lines: string[]) => {
@@ -57,6 +59,7 @@ describe('TurnEndService.done', () => {
     tree = git(repo, 'rev-parse', 'HEAD^{tree}');
     store = new LedgerStore(':memory:');
     store.turnEnds.bumpTurn(S, T0);
+    reader = fsEvidenceReader;
     tab = { workspaceId: 'ws-1', panelType: 'claude-code', host: undefined, agentSessionId: S };
     scope = { workspaceId: 'ws-1', tabId: 'tab-w', epic: 'e', story: 'F6', dependsOn: [], attempt: 2, declaredBy: { workspaceId: 'ws-1', tabId: 'tab-o' }, declaredAt: T0 };
   });
@@ -125,6 +128,36 @@ describe('TurnEndService.done', () => {
       fs.rmSync(outside, { force: true });
     }
     await expect(service().done(caller(), { verdict: 'DONE', gateLog: valid(), cwd: dir })).rejects.toMatchObject({ message: expect.stringContaining('not inside a git work tree') });
+  });
+
+  it('evidence that could not be checked is turn-end-check-unavailable with the cause, and writes no row (part 7a)', async () => {
+    const log = valid();
+    const side = agentSide();
+    setAgentSide(REFUSING_AGENT_SIDE);
+    try {
+      await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo })).rejects.toMatchObject({
+        code: 'turn-end-check-unavailable', message: 'the agent side did not answer (ENOAGENTSIDE): the evidence was not checked',
+      });
+    } finally {
+      setAgentSide(side);
+    }
+    const failsAt = (file: string, code: string): IEvidenceReader => ({
+      ...fsEvidenceReader,
+      realpath: async (p) => {
+        if (p === file) throw Object.assign(new Error(code), { code });
+        return fsEvidenceReader.realpath(p);
+      },
+    });
+    reader = failsAt(dir, 'EACCES');
+    await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo })).rejects.toMatchObject({
+      code: 'turn-end-check-unavailable', message: expect.stringContaining(`these roots cannot be read: ${dir} (EACCES)`),
+    });
+    // The worker's own file it cannot read is a refusal, and says so.
+    reader = failsAt(log, 'EACCES');
+    await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo })).rejects.toMatchObject({
+      code: 'turn-end-refused', message: expect.stringContaining(`gateLog=${log} cannot be read (EACCES)`),
+    });
+    expect(store.turnEnds.unconsumed(S, 1)).toBeNull();
   });
 
   it('a second done in the same turn replaces the first; after its stop used it, the turn is closed', async () => {

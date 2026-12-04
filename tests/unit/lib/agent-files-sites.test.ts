@@ -162,6 +162,9 @@ const TRANSCRIPT_READERS = [
   'src/lib/claude-usage-poller.ts',
   'src/pages/api/status/statusline.ts',
   'src/lib/aws-sso-cache.ts',
+  'src/lib/worker-event-validators.ts',
+  'src/lib/uploads-store.ts',
+  'src/pages/api/uploads/[...path].ts',
 ];
 
 /**
@@ -229,7 +232,6 @@ const AGENT_READERS_WITH_METADATA: Record<string, [sites: number, what: string, 
   // #179 r1 (2): the subscribe asks the agent side whether a transcript exists. Left: the expected transcript and its
   // project folder while a session starts, and the resume path. A remote tab's copy is the server's.
   'src/lib/timeline-server.ts': [7, 'existsSync of a transcript path or its project folder', 6, ['copy.jsonlPath']],
-  'src/lib/worker-event-validators.ts': [2, 'realpath and stat of the evidence a worker names', 2, []],
 };
 
 /**
@@ -238,7 +240,6 @@ const AGENT_READERS_WITH_METADATA: Record<string, [sites: number, what: string, 
  */
 const AGENT_HOME_HELPER_READS: Record<string, [calls: number, what: string]> = {
   'src/lib/status-manager.ts': [1, 'realpathInsideSync: a codex hook\'s transcript under ~/.codex/sessions'],
-  'src/lib/uploads-store.ts': [1, 'openConfined: the upload an image GET names, under ~/.purplemux/uploads'],
 };
 
 /**
@@ -711,7 +712,7 @@ const fsReadCalls = (sf: ts.SourceFile, fsb: IBindings): Set<ts.CallExpression> 
 };
 
 /** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
-const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
+const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'uploadSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
 
 /**
  * The source reads `sf` reaches in the source modules (transcript-source, path-validation): a name it binds (an import,

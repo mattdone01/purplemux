@@ -29,7 +29,9 @@ terminal control.
 3. **Validation** (`src/lib/worker-event-validators.ts`). Each check is an `IEventValidator` over an injected
    `IEvidenceReader`. First, `evidence-paths`: each path resolves (symlinks followed) under the sender workspace's
    `directories` or `PMUX_EVENT_EVIDENCE_ROOTS`, and is of the right kind; nothing outside is read. Files are opened
-   with `O_NOFOLLOW | O_NONBLOCK` on the resolved path and checked with `fstat`. Then all of:
+   with `O_NOFOLLOW | O_NONBLOCK` on the resolved path and checked with `fstat`. The agent side resolves and reads them.
+   Only a path that is not there "does not exist": one that cannot be read is a failure with its code. When no agent
+   side answers, or a root itself cannot be read, the event is `event-check-unavailable`, not refused. Then all of:
    - `range` (every type): `refs/heads/<branch>` is `head`; `base` is an ancestor of `head`. For `landed` only,
      when the branch is gone (origin deletes a branch when its PR merges) or has moved on, `head` may instead be an
      ancestor of `refs/heads/<target>` or `refs/remotes/origin/<target>`. `review-ready` and `blocked-on` keep the

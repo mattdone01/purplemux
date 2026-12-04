@@ -7,8 +7,8 @@ import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
 import { checkServerMessage } from '@/lib/agent-side/protocol';
 import { readRuleError } from '@/lib/agent-side/tail-grammar';
 import { tailRequestOf } from '@/lib/agent-side/tail-wire';
-import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
-import { agentDirEntries, agentFileReadRule, agentFileSource, agentStat, claudeSubagentSource } from '@/lib/path-validation';
+import { AGENT_FILE_REPLACED, AGENT_TAIL_MAX_BYTES, type IAgentReadRule } from '@/lib/agent-side/types';
+import { agentDirEntries, agentFileReadRule, agentFileSource, agentStat, claudeSubagentSource, uploadSource } from '@/lib/path-validation';
 import {
   isAbsentRead, readTranscript, settleTranscriptReads, transcriptText, TranscriptsUnreadableError,
 } from '@/lib/transcript-source';
@@ -181,6 +181,36 @@ describe('agentFileReadRule and the tail grammar (S5c-4)', () => {
         }
       }
     } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('an upload\'s rule: with an agent user, its root in the agent home and nothing of the server\'s home (S5b2-2d part 7a)', async () => {
+    const realReadFileSync = fsSync.readFileSync;
+    const agent = path.join(dir, 'agent');
+    vi.spyOn(fsSync, 'readFileSync').mockImplementation(((file: fsSync.PathOrFileDescriptor, ...rest: unknown[]) =>
+      (file === '/etc/passwd'
+        ? `pmuxagent:x:4242:4242::${agent}:/bin/sh\n`
+        : (realReadFileSync as (...a: unknown[]) => unknown)(file, ...rest))) as typeof fsSync.readFileSync);
+    const root = path.join(agent, '.purplemux', 'uploads');
+    const file = path.join(root, 'ws', 'tab', 'a.png');
+    const rules: IAgentReadRule[] = [];
+    const side = agentSide();
+    setAgentSide({ ...side, files: { ...side.files, tail: (_file, { rule }) => {
+      rules.push(rule);
+      return Promise.reject(new Error('seen'));
+    } } });
+    try {
+      vi.stubEnv('PMUX_AGENT_USER', 'pmuxagent');
+      process.env.HOME = path.join(dir, 'home');
+      await expect(uploadSource(root, file).size()).rejects.toThrow('seen');
+      const server = path.join(dir, 'home');
+      expect(rules).toEqual([{ root, home: agent, denied: [path.join(server, '.purplemux'), server], allowed: [] }]);
+      const wire = tailRequestOf(file, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule: rules[0] });
+      expect(checkServerMessage({ t: 'req', id: 1, ...wire })).toEqual({ t: 'req', id: 1, ...wire });
+    } finally {
+      setAgentSide(side);
       vi.unstubAllEnvs();
       vi.restoreAllMocks();
     }
