@@ -14,6 +14,7 @@ const tmux = vi.hoisted(() => ({
   hasSession: vi.fn(async (_name: string) => false),
   hasSessionOrUnreachable: vi.fn(async (_name: string) => false),
   assertRemoteHostsAnswer: vi.fn(async (_names: readonly string[]) => {}),
+  assertLocalSessionsKnown: vi.fn(async (_names: readonly string[]) => {}),
   observeSessionStrict: vi.fn(async () => ({ state: 'absent', reason: 'tmux said so' })),
   killSession: vi.fn(async (..._args: unknown[]) => null),
   resolveExistingDir: vi.fn(async (cwd?: string) => cwd ?? '/home'),

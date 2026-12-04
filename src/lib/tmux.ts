@@ -522,7 +522,14 @@ export const killSessionOnHost = async (host: string | null, name: string, opts:
 export const killSession = async (name: string, opts: IKillSessionOptions = {}): Promise<IReapResult | null> => {
   const host = await sessionHostOf(name);
   if (host) return killRemoteSession(host, name, opts);
-  const alive = await hasSession(name);
+  // An unknown presence throws (RemoteHostError): the close is refused and the tab kept, never read as gone.
+  let alive: boolean;
+  try {
+    alive = await hasSessionOrUnreachable(name);
+  } catch (err) {
+    if (err instanceof RemoteHostError) throw new RemoteHostError(err.host, `${err.message}; nothing was closed`, true);
+    throw err;
+  }
   if (!alive && !opts.tabId) return null;
 
   log.debug(`killSession start: ${name} (session ${alive ? 'alive' : 'gone'})`);
@@ -556,7 +563,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 5; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGTERM): ${name}`);
       return reap;
     }
@@ -580,7 +587,7 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
 
   for (let i = 0; i < 3; i++) {
-    if (!(await hasSession(name))) {
+    if (!(await hasSessionOrUnreachable(name))) {
       log.debug(`killSession done (SIGKILL): ${name}`);
       return reap;
     }
@@ -609,6 +616,11 @@ export const resolveExistingDir = async (preferred?: string): Promise<string> =>
   }
 };
 
+/**
+ * false: the session is absent, or its presence is unknown (an agent side or a host that did not answer). It is "not
+ * usable now", never proof of absence: a site that creates, revives, reaps or confirms a reap reads `sessionPresence` or
+ * `hasSessionOrUnreachable` (S5d r1 gate; tests/unit/lib/has-session-sites.test.ts lists the plain readers).
+ */
 export const hasSession = async (name: string): Promise<boolean> => {
   try {
     await runTmux(name, ['has-session', '-t', name]);
@@ -657,7 +669,8 @@ export const sessionPresence = async (name: string): Promise<TSessionPresence> =
 export const hasSessionOrUnreachable = async (name: string): Promise<boolean> => {
   const presence = await sessionPresence(name);
   if (presence === 'unknown') {
-    const host = (await sessionHostOf(name)) ?? 'unknown';
+    const host = await sessionHostOf(name);
+    if (!host) throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host`);
     throw new RemoteHostError(host, `remote host ${host} did not answer over ssh; ${name} may still run there`);
   }
   return presence === 'present';
@@ -826,6 +839,19 @@ export const assertRemoteHostsAnswer = async (sessionNames: readonly string[]): 
   }
 };
 
+/**
+ * Every local session in `sessionNames` has a known presence (#152 r1 (4)): one unknown refuses the whole close before
+ * any kill, as `assertRemoteHostsAnswer` does for a remote host. Remote sessions are that function's.
+ */
+export const assertLocalSessionsKnown = async (sessionNames: readonly string[]): Promise<void> => {
+  for (const name of sessionNames) {
+    if (await sessionHostOf(name)) continue;
+    if ((await sessionPresence(name)) === 'unknown') {
+      throw new RemoteHostError('unknown', `the agent side did not answer; ${name} may still run on this host; nothing was closed`, true);
+    }
+  }
+};
+
 // tmux auto-cleans dead sessions when remain-on-exit is not set, no extra handling needed
 export const cleanDeadSessions = async (): Promise<void> => {};
 
@@ -981,7 +1007,12 @@ const parsePanes = (stdout: string, host?: string): Map<string, IPaneInfo> => {
   return result;
 };
 
-const localPanes = async (): Promise<Map<string, IPaneInfo>> => {
+/**
+ * This host's panes; null when the list is unknown (S5d r1 gate): no agent side took the call, or, through the runner,
+ * a failure that is not tmux's own word that there is no server (a timeout, a full runner connection). The local side
+ * keeps its answer: an empty map on any failure.
+ */
+const localPanes = async (): Promise<Map<string, IPaneInfo> | null> => {
   try {
     const { stdout } = await execFile(
       'tmux',
@@ -989,7 +1020,9 @@ const localPanes = async (): Promise<Map<string, IPaneInfo>> => {
       { timeout: CMD_TIMEOUT },
     );
     return parsePanes(stdout);
-  } catch {
+  } catch (err) {
+    if (isAgentSideDown(err)) return null;
+    if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? new Map() : null;
     return new Map();
   }
 };
@@ -1063,18 +1096,31 @@ const remotePanes = async (host: string): Promise<IRemoteScan> => {
  */
 export interface IPaneMap extends Map<string, IPaneInfo> {
   answeredRemoteHosts?: ReadonlySet<string>;
+  /** This host's pane list is unknown (S5d r1 gate): a local session missing from the map is unknown, not gone. */
+  localUnknown?: boolean;
 }
+
+/**
+ * Whether this scan could not read the session's pane: no pane, and its host (this one, or a remote one) did not
+ * answer. A caller keeps the last known pane state for it, and never reads it as gone. Every reader of
+ * `getAllPanesInfo` asks it (tests/unit/lib/pane-scan-sites.test.ts).
+ */
+export const paneUnread = (panes: IPaneMap, tab: { sessionName: string; host?: string | null }): boolean => {
+  if (panes.has(tab.sessionName)) return false;
+  return tab.host ? !panes.answeredRemoteHosts?.has(tab.host) : panes.localUnknown === true;
+};
 
 export const getAllPanesInfo = async (): Promise<IPaneMap> => {
   // Only hosts that own a tab are asked: a registered host with none costs nothing.
   const hosts = await remoteHostsInUse().catch(() => knownRemoteHosts());
-  const [local, ...remote] = await Promise.all([localPanes(), ...hosts.map(remotePanes)]);
+  const [listed, ...remote] = await Promise.all([localPanes(), ...hosts.map(remotePanes)]);
+  const local = listed ?? new Map<string, IPaneInfo>();
   const answered = new Set<string>();
   remote.forEach((scan, i) => {
     if (scan.answered) answered.add(hosts[i]);
     for (const [session, info] of scan.panes) if (!local.has(session)) local.set(session, info);
   });
-  return Object.assign(local, { answeredRemoteHosts: answered });
+  return Object.assign(local, { answeredRemoteHosts: answered, ...(listed === null ? { localUnknown: true } : {}) });
 };
 
 export const SAFE_SHELLS = new Set(['bash', 'zsh', 'fish', 'sh', 'dash']);

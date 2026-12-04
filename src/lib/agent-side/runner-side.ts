@@ -620,6 +620,9 @@ export class RunnerAgentSide implements IAgentSide {
   private readonly firstLive = new Promise<void>((resolve) => {
     this.resolveLive = resolve;
   });
+  private readonly attachListeners = new Set<() => void>();
+
+  constructor(private readonly log: TRunnerLog = () => {}) {}
 
   /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
   readonly files: IAgentFiles = {
@@ -651,11 +654,32 @@ export class RunnerAgentSide implements IAgentSide {
   /** The watches, armed on each runner in turn (S5 Q2 ruling (a)). */
   private readonly watches = new RunnerWatchRegistry();
 
-  /** The connection that serves the calls from now on; every watch is armed on it. */
+  /**
+   * The connection that serves the calls from now on; every watch is armed on it. Then each attach listener hears it
+   * (once per hello, a reconnect too), after the connection is set up.
+   */
   attach(connection: RunnerConnection): void {
     this.connection = connection;
     this.resolveLive();
     this.watches.attach(connection);
+    for (const listener of [...this.attachListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        // A listener that throws stops neither the attach nor the others.
+        this.log('runner-attach-listener-failed', { message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+
+  /**
+   * Calls `listener` each time a runner attaches after its hello (a reconnect calls it again). A runner already
+   * attached when the caller subscribes is not announced: the caller reads `live` first. Returns the unsubscribe.
+   */
+  onAttach(listener: () => void): () => void {
+    const own = () => listener();
+    this.attachListeners.add(own);
+    return () => { this.attachListeners.delete(own); };
   }
 
   /** Resolves at the first attach, that is after the first runner's hello: the boot waits on it (S5f). */

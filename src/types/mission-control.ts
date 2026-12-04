@@ -574,7 +574,8 @@ export interface IMissionAgentObservation {
   providerId: string;
   sessionId: string | null;
   cliState: TCliState | null;
-  alive: boolean;
+  /** null: a local pane this scan could not read (S5d), so the agent's liveness is unknown, never "offline". */
+  alive: boolean | null;
   lastActivityAt: number | null;
 }
 

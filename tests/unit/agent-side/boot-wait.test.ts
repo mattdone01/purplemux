@@ -209,6 +209,28 @@ describe('awaitServiceUserAgentSide', () => {
     expect(agentSide().isLive()).toBe(true);
   });
 
+  it('the first hello resolves the wait before any attach listener runs; a throwing listener does not hold the boot (#154 r1 note 2)', async () => {
+    const file = socketPath();
+    const server = startOn(file)!;
+    await server.listening;
+    const side = server.side as unknown as { resolveLive: () => void };
+    const resolveLive = vi.spyOn(side, 'resolveLive');
+    const seen: number[] = [];
+    server.side.onAttach(() => {
+      seen.push(resolveLive.mock.calls.length);
+      throw new Error('listener fault');
+    });
+    server.side.onAttach(() => seen.push(resolveLive.mock.calls.length));
+    const r = refusal();
+    const waiting = awaitServiceUserAgentSide(log, r.options(file));
+    await runner(file);
+    await waiting;
+    expect(seen).toEqual([1, 1]);
+    expect(lineOf('agent-side-boot-ready')).toBeDefined();
+    expect(lineOf('runner-attach-listener-failed')).toMatchObject({ message: 'listener fault' });
+    expect(r.exits).toEqual([]);
+  });
+
   it('a runner already live before the wait: ready at once', async () => {
     const file = socketPath();
     const server = startOn(file)!;
