@@ -186,7 +186,13 @@ const statTranscript = async (jsonlPath: string): Promise<{ size: number; mtimeM
 
 const claudeSources = async (scopes: ISessionScope[]): Promise<TSourceSlot[]> => {
   const perScope = await Promise.all(scopes.map(async (scope) => {
-    const transcripts = await listClaudeTranscripts(scope.workspaceId);
+    let transcripts: Awaited<ReturnType<typeof listClaudeTranscripts>>;
+    try {
+      transcripts = await listClaudeTranscripts(scope.workspaceId);
+    } catch {
+      // The scope's transcripts could not be listed (S5b2-2d): one unreadable source, and the other scopes still answer.
+      return [UNREADABLE];
+    }
     return Promise.all(transcripts.map(async ({ sessionId, jsonlPath }): Promise<TSourceSlot> => {
       if (!isAllowedJsonlPath(jsonlPath)) return null;
       const stat = await statTranscript(jsonlPath);

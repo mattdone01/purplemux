@@ -79,6 +79,9 @@ interface IPrivate {
   tabs: Map<string, ITabStatusEntry>;
   readTabMetadata(paneInfo: unknown, provider: IAgentProvider, tab?: ITab): Promise<{ lastAssistantSnippet: string | null; jsonlPath: string | null }>;
   resolveAndWatchJsonl(tabId: string, tmuxSession: string): Promise<void>;
+  scanAll(): Promise<void>;
+  poll(): Promise<void>;
+  shutdown(): Promise<void>;
 }
 
 const manager = async (): Promise<IPrivate> => {
@@ -140,9 +143,18 @@ describe('readTabMetadata: the persisted transcript', () => {
     await writeFile(projectTranscript(), '{}\n');
     await refuseTail(projectTranscript());
     const { fake, snapshot, detect } = provider(projectTranscript());
-    expect(await (await manager()).readTabMetadata(pane, fake, tab)).toMatchObject({ jsonlPath: null, lastAssistantSnippet: null });
+    expect(await (await manager()).readTabMetadata(pane, fake, tab)).toEqual({ jsonlPath: null, lastAssistantSnippet: null, currentAction: null, unreadable: true });
     expect(snapshot).not.toHaveBeenCalled();
     expect(detect).not.toHaveBeenCalled();
+  });
+
+  it('a detect that is unknown is unreadable; one that finds no session is not', async () => {
+    const { fake, detect } = provider(null);
+    const none = { sessionId: null as unknown as string, jsonlPath: null as unknown as string, pid: 1, startedAt: null, cwd: null };
+    detect.mockResolvedValueOnce({ status: 'unknown', ...none }).mockResolvedValueOnce({ status: 'not-running', ...none });
+    const m = await manager();
+    expect(await m.readTabMetadata(pane, fake, tab)).toMatchObject({ unreadable: true });
+    expect(await m.readTabMetadata(pane, fake, tab)).not.toHaveProperty('unreadable');
   });
 
   it('a remote tab\'s copy is read when it is there, and gives nothing when it is absent', async () => {
@@ -153,6 +165,69 @@ describe('readTabMetadata: the persisted transcript', () => {
     expect(snapshot).not.toHaveBeenCalled();
     await writeFile(copy, '{}\n');
     expect(await (await manager()).readTabMetadata(remotePane, fake, tab)).toMatchObject({ jsonlPath: copy });
+    const files = (await import('@/lib/agent-side/local-files')).LOCAL_AGENT_FILES;
+    vi.spyOn(files, 'tail').mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+    expect(await (await manager()).readTabMetadata(remotePane, fake, tab)).toMatchObject({ jsonlPath: null, unreadable: true });
+  });
+});
+
+describe('a scan and a poll keep the entry of a transcript the side cannot read (#188 r1 (6))', () => {
+  const OTHER = '7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+  const ACTION = { toolName: 'Bash', summary: 'ls' };
+  /** The entry's session came from a detect: the layout names none, or `bound`. */
+  const setUp = async (panelType: ITab['panelType'] = 'claude-code', bound?: string) => {
+    state.tab = { id: 'tab-a', sessionName: TMUX, name: 'agent', order: 0, panelType: 'claude-code', cliState: 'idle' } as unknown as ITab;
+    const m = await manager();
+    // The agent runs: a pane with none clears the entry for another reason.
+    const { getProviderByPanelType } = await import('@/lib/providers');
+    const claude = getProviderByPanelType('claude-code')!;
+    vi.spyOn(claude, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(claude, 'readSessionId').mockReturnValue(bound ?? null);
+    const { getWorkspaces } = await import('@/lib/workspace-store');
+    vi.mocked(getWorkspaces).mockResolvedValue({ workspaces: [{ id: 'ws-1', name: 'w', directories: [] }] } as never);
+    const { getAllPanesInfo } = await import('@/lib/tmux');
+    vi.mocked(getAllPanesInfo).mockResolvedValue(new Map([[TMUX, { pid: 4242, command: 'claude', path: CWD }]]) as never);
+    m.tabs.set('tab-a', {
+      cliState: 'idle', workspaceId: 'ws-1', tabName: 'agent', tmuxSession: TMUX, panelType,
+      agentSessionId: SESSION, jsonlPath: projectTranscript(), lastAssistantMessage: 'the last words', currentAction: ACTION,
+    } as unknown as ITabStatusEntry);
+    return m;
+  };
+  const kept = { agentSessionId: SESSION, lastAssistantMessage: 'the last words', currentAction: ACTION };
+  const metadata = (over: Record<string, unknown> = {}) => ({ lastAssistantSnippet: null, currentAction: null, jsonlPath: null, ...over });
+
+  it('a scan keeps the old fields when the transcript is unreadable, and takes the absence when it is absent', async () => {
+    const m = await setUp();
+    const read = vi.spyOn(m, 'readTabMetadata').mockResolvedValue(metadata({ unreadable: true }));
+    await m.scanAll();
+    expect(m.tabs.get('tab-a')).toMatchObject({ ...kept, jsonlPath: projectTranscript() });
+    read.mockResolvedValue(metadata());
+    await m.scanAll();
+    expect(m.tabs.get('tab-a')).toMatchObject({ agentSessionId: null, jsonlPath: null, lastAssistantMessage: null, currentAction: null });
+    await m.shutdown();
+  });
+
+  it.each([
+    ['of another panel type', 'codex-cli', undefined, null],
+    ['of another session than the layout binds', 'claude-code', OTHER, OTHER],
+  ] as const)('a scan does not keep the fields %s', async (_name, panelType, bound, sessionId) => {
+    const m = await setUp(panelType, bound);
+    vi.spyOn(m, 'readTabMetadata').mockResolvedValue(metadata({ unreadable: true }));
+    await m.scanAll();
+    expect(m.tabs.get('tab-a')).toMatchObject({ agentSessionId: sessionId, jsonlPath: null, lastAssistantMessage: null });
+    await m.shutdown();
+  });
+
+  it('a poll keeps the session and the transcript when it is unreadable', async () => {
+    const m = await setUp();
+    const read = vi.spyOn(m, 'readTabMetadata').mockResolvedValue(metadata({ unreadable: true }));
+    await m.poll();
+    expect(read).toHaveBeenCalled();
+    expect(m.tabs.get('tab-a')).toMatchObject({ agentSessionId: SESSION, jsonlPath: projectTranscript() });
+    read.mockResolvedValue(metadata());
+    await m.poll();
+    expect(m.tabs.get('tab-a')).toMatchObject({ agentSessionId: null });
+    await m.shutdown();
   });
 });
 

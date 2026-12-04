@@ -6,12 +6,13 @@ import type { IAgentWatch } from '@/lib/agent-side/types';
 import type { ISessionInfo } from '@/types/timeline';
 import type { ISessionWatcher } from '@/lib/providers/types';
 import { getShellPath } from '@/lib/preflight';
-import { listWorkspaceClaudeHomes } from '@/lib/workspace-home';
+import { listWorkspaceClaudeHomesOrFail } from '@/lib/workspace-home';
 import {
   getChildPids,
   getProcessArgs,
   getProcessCwd,
   isProcessRunning,
+  processState,
 } from '@/lib/process-utils';
 import { agentHome } from '@/lib/homes';
 import { agentDirEntries, agentFileSource, agentStat, transcriptPresence } from '@/lib/path-validation';
@@ -30,10 +31,15 @@ const WATCH_SYNC_INTERVAL = 60_000;
 // pane launched unscoped writes into ~/.claude. Session pid files name their
 // process, so scanning every home and matching on pid cannot attribute a
 // session to the wrong pane.
-const candidateClaudeHomes = async (): Promise<string[]> => [
-  CLAUDE_DIR,
-  ...(await listWorkspaceClaudeHomes()),
-];
+// S5b2-2d: `complete` is false when the agent side could not list the workspace homes. ~/.claude is still scanned, and
+// a pane with no session found there is unknown, never not running (#188 r1 (2)).
+const candidateClaudeHomes = async (): Promise<{ homes: string[]; complete: boolean }> => {
+  try {
+    return { homes: [CLAUDE_DIR, ...(await listWorkspaceClaudeHomesOrFail())], complete: true };
+  } catch {
+    return { homes: [CLAUDE_DIR], complete: false };
+  }
+};
 
 interface IPidFileData {
   pid: number;
@@ -172,12 +178,13 @@ const findSessionInHome = async (
     if (!childPidSet.has(data.pid)) continue;
 
     const processArgs = await getProcessArgs(data.pid);
-    // No args read: the process is unknown, so its pid file stays (S5b2-2d). Only args that name no claude mark it stale.
-    if (processArgs === null) {
+    // No args read: only a process known to be gone leaves a stale pid file. Otherwise the process is unknown, and its
+    // pid file stays (S5b2-2d, #188 r1 (5)).
+    if (processArgs === null && await processState(data.pid) !== 'gone') {
       unreadable = true;
       continue;
     }
-    if (!processArgs.includes('claude')) {
+    if (!processArgs?.includes('claude')) {
       await agentSide().files.rm(path.join(sessionsDir, file)).catch(() => {});
       continue;
     }
@@ -237,8 +244,8 @@ export const detectActiveSession = async (panePid: number, preloadedChildPids?: 
   const allPids = [...directChildPids, ...grandchildPids];
   const childPidSet = new Set(allPids);
 
-  const homes = await candidateClaudeHomes();
-  let unreadable = false;
+  const { homes, complete } = await candidateClaudeHomes();
+  let unreadable = !complete;
   for (const home of homes) {
     const info = await findSessionInHome(home, childPidSet);
     if (info === UNREADABLE) unreadable = true;
@@ -325,11 +332,13 @@ export const watchSessionsDir = (
     if (stopped) return;
     const first = firstSync;
     firstSync = false;
-    const dirs = (await candidateClaudeHomes()).map((home) => path.join(home, 'sessions'));
+    const { homes, complete } = await candidateClaudeHomes();
+    const dirs = homes.map((home) => path.join(home, 'sessions'));
     const wanted = new Set(dirs);
 
     for (const [dir, watcher] of watchers) {
-      if (wanted.has(dir) && await dirExists(dir)) continue;
+      // A listing that failed names no workspace home: each one keeps its watch until a listing says it is gone.
+      if ((wanted.has(dir) || !complete) && await dirExists(dir)) continue;
       watcher.close();
       watchers.delete(dir);
     }

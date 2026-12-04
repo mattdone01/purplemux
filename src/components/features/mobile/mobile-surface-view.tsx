@@ -47,6 +47,8 @@ import {
   type IAgentCheckResponse,
   type TAgentPanelType,
 } from '@/lib/agent-check';
+import { checkBeforeAgentSwitch } from '@/lib/agent-switch-check';
+import { isReadFailedBody, READ_FAILURE_LABEL_KEYS } from '@/lib/timeline-read-failure';
 import { reloadForReconnectRecovery } from '@/lib/ws-reload-recovery';
 
 
@@ -122,6 +124,7 @@ const MobileSurfaceView = ({
 }: IMobileSurfaceViewProps) => {
   const t = useTranslations('mobile');
   const tt = useTranslations('terminal');
+  const tl = useTranslations('timeline');
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
   const isClaudeCode = panelType === 'claude-code';
   const isCodex = panelType === 'codex-cli';
@@ -194,6 +197,8 @@ const MobileSurfaceView = ({
   const [agentModePrompt, setAgentModePrompt] = useState<IAgentModePrompt | null>(null);
 
   const handleAgentCheckResult = useCallback((tabId: string, data: IAgentCheckResponse) => {
+    // A check the server could not finish names no state (S5b2-2d): the prompt stays as it is.
+    if (isReadFailedBody(data)) return;
     if (data.running !== true || !isAgentPanelType(data.providerPanelType)) {
       setAgentModePrompt((prev) => (prev?.tabId === tabId ? null : prev));
       return;
@@ -719,9 +724,24 @@ const MobileSurfaceView = ({
     };
   }, [activeTabId, activeTab?.sessionName, agentProcess, panelType, agentModePrompt?.tabId, handleAgentCheckResult]);
 
-  const handleSwitchToAgentMode = useCallback(async () => {
-    const prompt = agentModePrompt;
-    if (!activeTabId || !prompt || prompt.tabId !== activeTabId) return;
+  const switchToAgentModeRef = useRef<(prompt: IAgentModePrompt) => Promise<void>>(async () => {});
+  const switchToAgentMode = useCallback(async (prompt: IAgentModePrompt) => {
+    if (!activeTabId || prompt.tabId !== activeTabId) return;
+    // S5b2-2d (#188 r1 (1)): the switch restarts the agent, so it asks once more what runs in the pane. A check that
+    // could not read the session refuses the restart: the prompt stays, and the reason comes with Retry.
+    if (status === 'connected') {
+      const sessionName = activeTab?.sessionName;
+      if (!sessionName) return;
+      const check = await checkBeforeAgentSwitch(sessionName);
+      if (activeTabIdRef.current !== prompt.tabId) return;
+      if (check.kind === 'refused') {
+        toast.error(tt('agentSwitchReadFailed'), {
+          description: tl(READ_FAILURE_LABEL_KEYS[check.reason]),
+          action: { label: tt('retryAction'), onClick: () => void switchToAgentModeRef.current(prompt) },
+        });
+        return;
+      }
+    }
     setAgentModePrompt(null);
     onUpdateTabPanelType(paneId, activeTabId, prompt.panelType);
     if (status !== 'connected') return;
@@ -749,7 +769,15 @@ const MobileSurfaceView = ({
     useTabStore.getState().setSessionView(activeTabId, 'check');
     sendStdin('\x03');
     setTimeout(() => sendStdin('\x03'), 300);
-  }, [activeTabId, agentModePrompt, buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, sendStdin, status, tt]);
+  }, [activeTabId, activeTab?.sessionName, buildClaudeCommand, continueCodexBrowserLaunch, ensureAgentInstalled, onUpdateTabPanelType, paneId, prepareCodexLaunch, sendStdin, status, tt, tl]);
+
+  useEffect(() => {
+    switchToAgentModeRef.current = switchToAgentMode;
+  }, [switchToAgentMode]);
+
+  const handleSwitchToAgentMode = useCallback(() => {
+    if (agentModePrompt) void switchToAgentMode(agentModePrompt);
+  }, [agentModePrompt, switchToAgentMode]);
 
   const handleSendToAgent = useCallback(async (text: string, provider: TGitAskProvider) => {
     if (!activeTabId) return;

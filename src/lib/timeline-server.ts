@@ -1405,6 +1405,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
         sendEmptyInit(ws, recheckInfo.sessionId, true);
         watchForJsonlFile(sessionName, recheckInfo.sessionId, recheckInfo.cwd, provider);
       }
+    } else if (recheckInfo.status === 'unknown') {
+      sendJson(ws, readFailedMessage('unreadable'));
     } else {
       sendEmptyInit(ws, '', true);
     }

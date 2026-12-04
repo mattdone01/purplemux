@@ -457,6 +457,18 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     ws.close();
   });
 
+  it('a starting agent whose recheck is unknown is read-failed, never an empty init (#188 r1 (4))', async () => {
+    const provider = getProviderByPanelType('claude-code');
+    if (!provider) throw new Error('no claude provider');
+    const none = { sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
+    vi.spyOn(provider, 'isAgentRunning').mockResolvedValue(true);
+    vi.spyOn(provider, 'detectActiveSession').mockResolvedValueOnce({ status: 'not-running', ...none }).mockResolvedValue({ status: 'unknown', ...none });
+    const ws = await connect(false);
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('unreadable')]), { timeout: 3000 });
+    expect(inits(ws)).toEqual([]);
+    ws.close();
+  });
+
   it("the server's own watch: a file not written yet is an empty init, never read-failed or forbidden-path", async () => {
     useFaultySide();
     const file = await newFile();

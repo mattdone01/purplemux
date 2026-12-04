@@ -15,6 +15,7 @@ const proc = vi.hoisted(() => ({
   children: [] as number[],
   args: new Map<number, string | null>(),
   cwd: null as string | null,
+  state: 'running' as 'running' | 'gone' | 'unknown',
 }));
 
 vi.mock('@/lib/logger', () => {
@@ -31,6 +32,7 @@ vi.mock('@/lib/process-utils', async (importOriginal) => ({
   getProcessArgs: vi.fn(async (pid: number) => (proc.args.has(pid) ? proc.args.get(pid) : null)),
   getProcessCwd: vi.fn(async () => proc.cwd),
   isProcessRunning: vi.fn(async () => true),
+  processState: vi.fn(async () => proc.state),
 }));
 // `claude --version` never answers here: the install check falls to the known paths.
 vi.mock('@/lib/child-process', async (importOriginal) => ({
@@ -84,6 +86,7 @@ beforeEach(async () => {
   proc.children = [];
   proc.args.clear();
   proc.cwd = null;
+  proc.state = 'running';
   vi.resetModules();
 });
 
@@ -150,13 +153,37 @@ describe('the claude session detection (providers/claude/session-detection)', ()
     expect((await detect()).status).toBe('unknown');
   });
 
-  it('a pid file whose process args cannot be read stays, and the session is unknown (no removal on a null read)', async () => {
+  it.each(['running', 'unknown'] as const)('a pid file whose process args cannot be read stays while the process is %s, and the session is unknown', async (state) => {
     await runningSession();
     proc.args.set(101, null);
+    proc.state = state;
     const rm = vi.spyOn(await sideFiles(), 'rm');
     expect((await detect()).status).toBe('unknown');
     expect(rm).not.toHaveBeenCalled();
     expect(await exists(pidFile())).toBe(true);
+  });
+
+  it('a pid file with no args to read whose process is known to be gone is stale: removed, and not running (#188 r1 (5))', async () => {
+    await runningSession();
+    proc.args.set(101, null);
+    proc.state = 'gone';
+    expect((await detect()).status).toBe('not-running');
+    expect(await exists(pidFile())).toBe(false);
+  });
+
+  it('workspace homes the side cannot list, or one it cannot stat: ~/.claude is still scanned, else unknown (#188 r1 (2))', async () => {
+    const workspaces = path.join(mockHome.value, '.purplemux', 'workspaces');
+    const wsHome = path.join(workspaces, 'ws-1', 'claude-home');
+    await fs.mkdir(wsHome, { recursive: true });
+    await runningSession();
+    const list = await failOn('list', (dir) => dir === workspaces);
+    expect(await detect()).toMatchObject({ status: 'running', sessionId: SESSION });
+    await fs.rm(pidFile());
+    expect((await detect()).status).toBe('unknown');
+    list.mockRestore();
+    expect((await detect()).status).toBe('not-running');
+    await failOn('stat', (file) => file === wsHome);
+    expect((await detect()).status).toBe('unknown');
   });
 
   it('a pid file whose process is no claude is stale: removed through the agent side, and the pane is not running', async () => {
@@ -223,6 +250,34 @@ describe('the sessions-folder watches (watchSessionsDir)', () => {
       await fs.rm(sessionsDir(), { recursive: true });
       await vi.advanceTimersByTimeAsync(60_000);
       await vi.waitFor(() => expect(closed).toEqual([sessionsDir()]));
+      watcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('the workspace homes\' watches (#188 r1 (2))', () => {
+  it('a listing of the workspace homes that fails keeps their watches; a home that is gone loses its watch', async () => {
+    const wsHome = path.join(mockHome.value, '.purplemux', 'workspaces', 'ws-1', 'claude-home');
+    const wsSessions = path.join(wsHome, 'sessions');
+    await fs.mkdir(sessionsDir(), { recursive: true });
+    await fs.mkdir(wsSessions, { recursive: true });
+    const side = (await import('@/lib/agent-side')).agentSide();
+    const closed: string[] = [];
+    const watch = vi.spyOn(side, 'watch').mockImplementation((request) => ({ ready: Promise.resolve(), close: () => { closed.push(request.path); } }));
+    vi.useFakeTimers();
+    try {
+      const { watchSessionsDir } = await import('@/lib/providers/claude/session-detection');
+      const watcher = watchSessionsDir(100, () => {}, { skipInitial: true, baseline: { status: 'not-running', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null } });
+      await vi.waitFor(() => expect(watch.mock.calls.map(([request]) => request.path)).toEqual([sessionsDir(), wsSessions]));
+      const refusedHome = await failOn('stat', (file) => file === wsHome);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(closed).toEqual([]);
+      refusedHome.mockRestore();
+      await fs.rm(wsHome, { recursive: true });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(closed).toEqual([wsSessions]));
       watcher.stop();
     } finally {
       vi.useRealTimers();

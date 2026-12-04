@@ -2,6 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { getSessionPanePid, hasSession } from '@/lib/tmux';
 import { getChildPids } from '@/lib/process-utils';
 import { listProviders } from '@/lib/providers';
+import { READ_FAILED } from '@/lib/timeline-read-failure';
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method !== 'GET') {
@@ -31,6 +32,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     if (!await provider.isAgentRunning(panePid, childPids)) continue;
 
     const info = await provider.detectActiveSession(panePid, childPids);
+    // S5b2-2d: the agent runs, but its session store could not be read. The session is unknown, never none: a client
+    // that read none would restart the agent over a running session (#188 r1 (1)).
+    if (info.status === 'unknown') return res.status(503).json({ error: READ_FAILED, code: 'unreadable' });
     return res.status(200).json({
       running: true,
       checkedAt,

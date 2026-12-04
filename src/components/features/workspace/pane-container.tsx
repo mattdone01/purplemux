@@ -59,6 +59,8 @@ import {
   type IAgentCheckResponse,
   type TAgentPanelType,
 } from '@/lib/agent-check';
+import { checkBeforeAgentSwitch } from '@/lib/agent-switch-check';
+import { isReadFailedBody, READ_FAILURE_LABEL_KEYS } from '@/lib/timeline-read-failure';
 
 
 interface ITermActions {
@@ -116,6 +118,7 @@ const EMPTY_TABS: ITab[] = [];
 
 const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const t = useTranslations('terminal');
+  const tl = useTranslations('timeline');
 
   const pane = useLayoutStore((s) => (s.layout ? findPane(s.layout.root, paneId) : null));
   const tabs = pane?.tabs ?? EMPTY_TABS;
@@ -318,6 +321,8 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
   const [agentModePrompt, setAgentModePrompt] = useState<IAgentModePrompt | null>(null);
 
   const handleAgentCheckResult = useCallback((tabId: string, data: IAgentCheckResponse) => {
+    // A check the server could not finish names no state (S5b2-2d): the prompt stays as it is.
+    if (isReadFailedBody(data)) return;
     if (data.running !== true || !isAgentPanelType(data.providerPanelType)) {
       setAgentModePrompt((prev) => (prev?.tabId === tabId ? null : prev));
       return;
@@ -1066,9 +1071,24 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     return () => window.removeEventListener('purplemux-start-agent', handleStartAgentRequest);
   }, [activeTabId, ensureAgentInstalled, handleNewClaudeSession, handleNewCodexSession, handleNewGrokSession, handleSwitchPanelType, paneId]);
 
-  const handleSwitchToAgentMode = useCallback(async () => {
-    const prompt = agentModePrompt;
-    if (!activeTabId || !prompt || prompt.tabId !== activeTabId) return;
+  const switchToAgentModeRef = useRef<(prompt: IAgentModePrompt) => Promise<void>>(async () => {});
+  const switchToAgentMode = useCallback(async (prompt: IAgentModePrompt) => {
+    if (!activeTabId || prompt.tabId !== activeTabId) return;
+    // S5b2-2d (#188 r1 (1)): the switch restarts the agent, so it asks once more what runs in the pane. A check that
+    // could not read the session refuses the restart: the prompt stays, and the reason comes with Retry.
+    if (status === 'connected') {
+      const sessionName = activeTab?.sessionName;
+      if (!sessionName) return;
+      const check = await checkBeforeAgentSwitch(sessionName);
+      if (activeTabIdRef.current !== prompt.tabId) return;
+      if (check.kind === 'refused') {
+        toast.error(t('agentSwitchReadFailed'), {
+          description: tl(READ_FAILURE_LABEL_KEYS[check.reason]),
+          action: { label: t('retryAction'), onClick: () => void switchToAgentModeRef.current(prompt) },
+        });
+        return;
+      }
+    }
     setAgentModePrompt(null);
     handleSwitchPanelType(prompt.panelType);
     if (status !== 'connected') return;
@@ -1097,7 +1117,15 @@ const PaneContainer = memo(({ paneId, paneNumber }: IPaneContainerProps) => {
     useTabStore.getState().setSessionView(activeTabId, 'check');
     sendStdin('\x03');
     setTimeout(() => sendStdin('\x03'), 300);
-  }, [activeTabId, agentModePrompt, status, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, sendStdin, t, buildClaudeCommand, continueCodexBrowserLaunch]);
+  }, [activeTabId, activeTab?.sessionName, status, ensureAgentInstalled, handleSwitchPanelType, prepareCodexLaunch, sendStdin, t, tl, buildClaudeCommand, continueCodexBrowserLaunch]);
+
+  useEffect(() => {
+    switchToAgentModeRef.current = switchToAgentMode;
+  }, [switchToAgentMode]);
+
+  const handleSwitchToAgentMode = useCallback(() => {
+    if (agentModePrompt) void switchToAgentMode(agentModePrompt);
+  }, [agentModePrompt, switchToAgentMode]);
 
   useEffect(() => {
     if (!pendingLegacyRestartRef.current || agentProcess === true) return;

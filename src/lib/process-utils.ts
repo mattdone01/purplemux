@@ -8,6 +8,18 @@ const execFile = promisify(execFileCb);
 /** The bound of one ps, pgrep or lsof call that names none of its own (S5a r1 F3). */
 export const PROCESS_READ_TIMEOUT_MS = 5_000;
 
+/**
+ * Whether `pid` runs, with a third answer (S5b2-2d): `ps` exits 1 for a pid that is not there, and any other failure (a
+ * timeout, no `ps`) leaves it unknown. Only `gone` proves that a process ended.
+ */
+export const processState = (pid: number): Promise<'running' | 'gone' | 'unknown'> =>
+  new Promise((resolve) => {
+    execFileCb('ps', ['-p', String(pid)], { timeout: PROCESS_READ_TIMEOUT_MS }, (err) => {
+      if (!err) resolve('running');
+      else resolve(err.code === 1 && !err.killed ? 'gone' : 'unknown');
+    });
+  });
+
 export const isProcessRunning = (pid: number): Promise<boolean> =>
   new Promise((resolve) => {
     execFileCb('ps', ['-p', String(pid)], { timeout: PROCESS_READ_TIMEOUT_MS }, (err) => {
