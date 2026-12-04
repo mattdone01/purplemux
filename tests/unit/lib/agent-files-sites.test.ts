@@ -3,7 +3,8 @@ import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
-  agentSideFiles, bindings, fsBindings, fsTailReads, fsUsesOutside, fsWholeReads, fsWrites, FS_MODULES, reexportsFs, type TIsFs,
+  agentSideFiles, bindings, fsBindings, fsTailReads, fsUsesOutside, fsWholeReads, fsWrites, FS_MODULES, memberUses, reexportsFs,
+  TAIL_READ_CALLS, WHOLE_READ_CALLS, type IBindings, type TIsFs,
 } from './member-scan';
 
 // S5b1 (review r1 F2): every fs write in the WHOLE src tree is accounted for. Service-user mode moves each write to the
@@ -217,13 +218,164 @@ const AGENT_READERS_WITH_METADATA: Record<string, string> = {
   'src/lib/worker-event-validators.ts': 'realpath and stat of the evidence a worker names',
 };
 
+/**
+ * S5b2-2c r1 (1): whole-file fs reads (`readFile`, `readFileSync`, a read stream with no range) that stay with the
+ * server: its own files, its own config, the host's files. As for the tail reads, each entry holds exactly its listed
+ * sites: a new whole-file read anywhere in src fails until it is classified here, on the agent side, or as pending.
+ */
+const SERVER_WHOLE_READS: Record<string, TReads> = {
+  'src/lib/board-goal-store.ts': [1, 'workspaces/<ws>/board-goal.json'],
+  'src/lib/burndown-store.ts': [1, 'workspaces/<ws>/burndown.json'],
+  'src/lib/cli-token.ts': [1, 'cli-token'],
+  'src/lib/config-store.ts': [1, 'config.json'],
+  'src/lib/curator-service.ts': [1, 'curator/eval/'],
+  'src/lib/curator-store.ts': [1, 'curator/'],
+  'src/lib/deploy-announce.ts': [1, 'deploy-announcements.json'],
+  'src/lib/event-scope-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/fcm-auth.ts': [1, 'the push service account file the config names'],
+  'src/lib/fleet-config-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/fleet-cost/fleet-cost-service.ts': [2, 'fleet-cost-gh.json and fleet-cost-gh-budget.json'],
+  'src/lib/github-board/service.ts': [1, 'its cache under .purplemux'],
+  'src/lib/grant-http.ts': [1, 'workspaces/<ws>/layout.json'],
+  'src/lib/grant-store.ts': [1, 'owner-grants.json'],
+  'src/lib/homes.ts': [1, '/etc/passwd'],
+  'src/lib/host-metrics.ts': [1, '/proc/meminfo'],
+  'src/lib/host-signals.ts': [1, 'config.json'],
+  'src/lib/inbox-store.ts': [1, 'the inbox store'],
+  'src/lib/job-file-policy.ts': [1, '/etc/passwd'],
+  'src/lib/keybindings-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/layout-store.ts': [1, 'workspaces/<ws>/layout.json'],
+  'src/lib/lease-store.ts': [2, 'the lease store'],
+  'src/lib/ledger-token.ts': [1, 'ledger-tokens.json'],
+  'src/lib/liveness-store.ts': [2, 'workspaces/<ws>/liveness.json'],
+  'src/lib/load-messages.ts': [1, 'the app\'s own message files'],
+  'src/lib/lock.ts': [2, 'pmux.lock'],
+  'src/lib/message-history-store.ts': [1, 'workspaces/<ws>/message-history.json'],
+  'src/lib/mission-close-files.ts': [1, 'mission-closes/'],
+  'src/lib/mission-owner-gate.ts': [1, 'a party record under the configured records root (confined, O_NOFOLLOW)'],
+  'src/lib/mission-thread-service.ts': [1, 'a mission attachment the server stored'],
+  'src/lib/notes-store.ts': [1, 'the notes store'],
+  'src/lib/orchestrator-presence-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/providers/codex/index.ts': [1, 'workspaces/<ws>/codex-prompt.md'],
+  'src/lib/providers/codex/prompt.ts': [1, 'workspaces/<ws>/codex-prompt.md'],
+  'src/lib/pulse-fs.ts': [2, '/proc/mounts and the pulse reads, server-only (the S5b2-2 brief)'],
+  'src/lib/push-subscriptions.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/quick-prompts-store.ts': [2, 'its JSON under .purplemux'],
+  'src/lib/remote-transcript.ts': [1, 'a remote transcript\'s sidecar, the server\'s copy'],
+  'src/lib/service-token.ts': [1, 'the service tokens file'],
+  'src/lib/session-history.ts': [1, 'session-history.json'],
+  'src/lib/sidebar-items-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/spec-queue.ts': [1, 'workspaces/<ws>/spec-queue.md'],
+  'src/lib/spend/session-tabs-store.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/spend/spend-index.ts': [1, 'stats/ (the spend index)'],
+  'src/lib/standing-orders-store.ts': [2, 'the standing orders and their sequence'],
+  'src/lib/standup-store.ts': [2, 'workspaces/<ws>/standup.json'],
+  'src/lib/stats/daily-report-builder.ts': [3, 'stats/daily-reports/, and the summary child\'s output file'],
+  'src/lib/stats/stats-cache.ts': [1, 'stats/cache.json'],
+  'src/lib/tab-lifecycle.ts': [1, 'workspaces/<ws>/layout.json'],
+  'src/lib/tab-orphans-service.ts': [1, 'workspaces/<ws>/layout.json'],
+  'src/lib/tab-orphans.ts': [1, '/proc/uptime'],
+  'src/lib/tab-token.ts': [1, 'the tab tokens file'],
+  'src/lib/tmux.ts': [3, 'the app\'s own tmux.conf and bin/ files'],
+  'src/lib/turn-error-holds.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/vapid-keys.ts': [1, 'vapid keys'],
+  'src/lib/watch-store.ts': [1, 'the watch store'],
+  'src/lib/workspace-deletions.ts': [1, 'its JSON under .purplemux'],
+  'src/lib/workspace-home.ts': [1, 'workspaces.json (readServerJson)'],
+  'src/lib/workspace-layout-read.ts': [1, 'workspaces/<ws>/layout.json'],
+  'src/lib/workspace-store.ts': [4, 'workspaces.json and the legacy tabs file'],
+  'src/lib/workspace-token.ts': [1, 'workspace-tokens.json'],
+  'src/pages/api/stats/uptime.ts': [1, 'stats/ (its uptime cache)'],
+};
+
+/** The agent side's own whole-file reads: the /proc files behind `proc` and `procFind` (S5b2-2b). */
+const AGENT_SIDE_WHOLE_READS: Record<string, TReads> = {
+  'src/lib/agent-side/local-proc.ts': [1, '/proc/<pid>/stat and status (agentSide().proc)'],
+};
+
+/** The fs calls that read a file's facts or a folder: with the whole-file and tail reads, every fs read. */
+const METADATA_READ_CALLS = new Set([
+  'stat', 'statSync', 'lstat', 'lstatSync', 'fstat', 'fstatSync', 'readdir', 'readdirSync', 'opendir', 'opendirSync',
+  'realpath', 'realpathSync', 'access', 'accessSync', 'exists', 'existsSync', 'readlink', 'readlinkSync', 'statfs', 'statfsSync',
+]);
+const ANY_READ_CALLS: ReadonlySet<string> = new Set([...WHOLE_READ_CALLS, ...TAIL_READ_CALLS, ...METADATA_READ_CALLS]);
+
+/** The part that moves the direct agent-home reads to the agent side: a GATES item, before service-user mode. */
+const AGENT_HOME_PART = 'S5b2-2d';
+
+/**
+ * S5b2-2c r1 (1c): modules that still read the agents' home directly with fs. 2c moved the transcript reads; 2d moves
+ * these. Each entry holds exactly its fs read sites of every kind (whole-file, tail, facts, folder), so a new read in
+ * one fails, as a stale entry does. The list must be empty before service-user mode.
+ */
+const AGENT_HOME_READS_PENDING: Record<string, [sites: number, what: string, part: typeof AGENT_HOME_PART]> = {
+  'src/lib/aws-sso-cache.ts': [2, '~/.aws/config and the SSO token cache', AGENT_HOME_PART],
+  'src/lib/claude-usage-poller.ts': [1, '~/.claude/.credentials.json', AGENT_HOME_PART],
+  'src/lib/providers/claude/session-detection.ts': [6, '~/.claude/sessions/*.json (the pid files)', AGENT_HOME_PART],
+  'src/lib/session-resolver.ts': [4, 'the stat and listing of transcript folders under the agent home', AGENT_HOME_PART],
+  'src/lib/stats/facets-parser.ts': [3, '~/.claude/usage-data/facets/', AGENT_HOME_PART],
+  'src/lib/stats/stats-cache-parser.ts': [1, '~/.claude/stats-cache.json', AGENT_HOME_PART],
+  'src/pages/api/status/statusline.ts': [1, '~/.claude/settings.json and a project\'s .claude settings', AGENT_HOME_PART],
+  // Found by the whole-read accounting beside the seven the review named:
+  'src/lib/rate-limits-cache.ts': [1, '~/.purplemux/rate-limits.json (statusline-script.ts: agentHome)', AGENT_HOME_PART],
+  'src/lib/rate-limits-watcher.ts': [1, '~/.purplemux/rate-limits.json, on each change', AGENT_HOME_PART],
+  'src/lib/server-port.ts': [1, '~/.purplemux/port under the agent home', AGENT_HOME_PART],
+  'src/lib/workspace-trust.ts': [6, 'a workspace checkout\'s .git file and commondir', AGENT_HOME_PART],
+  // Found by the agent-home namers check (facts and folders, no bytes):
+  'src/lib/providers/claude/preflight.ts': [2, 'the claude binary and ~/.claude, by access', AGENT_HOME_PART],
+  'src/lib/providers/codex/session-detection.ts': [5, '~/.codex and its session folders, by stat, readdir and access', AGENT_HOME_PART],
+  // The transcript folders of listClaudeProjectsDirs, listed and stat'ed with fs (and, in session-stats, its own
+  // session-stats/ files, counted here with them):
+  'src/lib/session-stats.ts': [6, 'the transcript folders (its orphan cleanup), and session-stats/ (the server\'s)', AGENT_HOME_PART],
+  'src/pages/api/stats/cache-status.ts': [4, 'the transcript folders (a file count), and stats/cache.json (the server\'s)', AGENT_HOME_PART],
+};
+
+/**
+ * Modules that name `agentHome` and read with fs, but read only the server's files or the host's: each says why. A
+ * module that names the agent home and reads with fs is on this list, on the pending list, or the agent side.
+ */
+const AGENT_HOME_NAMED_SERVER_READS: Record<string, string> = {
+  'src/lib/layout-store.ts': 'it reads workspaces/<ws>/layout.json; agentWorkspaceDir only names a path',
+  'src/lib/providers/codex/index.ts': 'it reads workspaces/<ws>/codex-prompt.md; the agent home only through agentSide()',
+  'src/lib/spend/spend-index.ts': 'it reads stats/ (its index); transcripts through their source',
+  'src/lib/stats/stats-cache.ts': 'it reads stats/cache.json; transcripts and their folders through the agent side',
+  'src/lib/stats/daily-report-builder.ts': 'it reads stats/daily-reports/ and its child\'s output; transcripts through their source',
+  'src/lib/tab-role.ts': 'it checks the server\'s own node folder (process.execPath) for npx',
+  'src/lib/workspace-home.ts': 'it reads workspaces.json (readServerJson); the agent home only through agentSide()',
+  'src/lib/workspace-store.ts': 'it reads workspaces.json and the legacy tabs file; agentHome only names a default directory',
+};
+
+/**
+ * The exported names that give a path in the agents' home: `agentHome` itself, and the folders and files other modules
+ * build on it (workspace-home, grok-home, layout-store, statusline-script). A module that imports one names the agent home.
+ */
+const AGENT_HOME_NAMES: ReadonlySet<string> = new Set([
+  'agentHome', 'listClaudeProjectsDirs', 'listWorkspaceClaudeHomes', 'listWorkspaceClaudeHomesOrFail', 'listWorkspaceGrokHomes',
+  'workspaceHomeDir', 'agentWorkspaceDir', 'RATE_LIMITS_FILE', 'STATUSLINE_SCRIPT_PATH',
+]);
+
+/** Whether `sf` imports a name of AGENT_HOME_NAMES from a local module, by any binding form. */
+const namesAgentHome = (sf: ts.SourceFile): boolean => {
+  const b: IBindings = bindings(sf, { label: 'homes', isModule: (spec) => spec.startsWith('@/') || spec.startsWith('.'), inner: new Set() });
+  return memberUses(sf, b, AGENT_HOME_NAMES).some((use) => !/ a (computed homes member|homes value)/.test(use));
+};
+
 /** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
 const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
 
-/** The names `sf` binds from the source modules (transcript-source, path-validation): imports, requires, import(). */
+/**
+ * The source reads `sf` reaches in the source modules (transcript-source, path-validation): a name it binds (an import,
+ * a require, an import(), a destructure) and a member of a namespace (`import * as pv`, `pv.transcriptSource`; review
+ * r1 (1b)). A computed member of a namespace, or a namespace that leaves a member access, can reach any read: it counts
+ * as one, named so.
+ */
 const sourceReads = (sf: ts.SourceFile): string[] => {
   const b = bindings(sf, { label: 'source', isModule: (spec) => /(^|\/)(transcript-source|path-validation)$/.test(spec), inner: new Set() });
-  return [...new Set(b.named.values())].filter((name) => SOURCE_READS.has(name));
+  const found = new Set([...b.named.values()].filter((name) => SOURCE_READS.has(name)));
+  for (const use of memberUses(sf, b, SOURCE_READS, (_node, member) => (found.add(member), ''))) {
+    if (/ a (computed source member|source value)/.test(use)) found.add('a source namespace');
+  }
+  return [...found].sort();
 };
 
 /** The server entry outside src (review r2 (2)): it loads modules and may write too. */
@@ -256,6 +408,10 @@ interface IScan {
   writes: Map<string, string[]>;
   tailReads: Map<string, string[]>;
   wholeReads: Map<string, string[]>;
+  /** Every fs read of each module (ANY_READ_CALLS): whole-file, tail, facts and folders. */
+  anyReads: Map<string, string[]>;
+  /** The modules that name `agentHome`. */
+  agentHomeNamers: Set<string>;
   modules: Map<string, string[]>;
   /** The modules that bind a source read (`sourceReads`). */
   readers: Set<string>;
@@ -288,6 +444,8 @@ const scanTree = (): IScan => {
   const wholeReads = new Map<string, string[]>();
   const modules = new Map<string, string[]>();
   const readers = new Set<string>();
+  const anyReads = new Map<string, string[]>();
+  const agentHomeNamers = new Set<string>();
   for (const [file, sf] of files) {
     const fsb = fsBindings(sf, isFsFrom(file));
     modules.set(rel(file), fsb.modules);
@@ -298,8 +456,11 @@ const scanTree = (): IScan => {
     const whole = fsWholeReads(sf, fsb);
     if (whole.length) wholeReads.set(rel(file), whole);
     if (sourceReads(sf).length) readers.add(rel(file));
+    const any = memberUses(sf, fsb, ANY_READ_CALLS);
+    if (any.length) anyReads.set(rel(file), any);
+    if (namesAgentHome(sf)) agentHomeNamers.add(rel(file));
   }
-  return { files, reexporters, writes, tailReads, wholeReads, modules, readers };
+  return { files, reexporters, writes, tailReads, wholeReads, anyReads, agentHomeNamers, modules, readers };
 };
 
 let scan: IScan;
@@ -376,6 +537,60 @@ describe('every tail-form fs read in src is accounted for (S5b2-2a)', () => {
   });
 });
 
+describe('every whole-file fs read in src is accounted for (S5b2-2c r1 (1))', () => {
+  const lists = () => [
+    ...Object.keys(SERVER_WHOLE_READS), ...Object.keys(AGENT_SIDE_WHOLE_READS), ...Object.keys(AGENT_HOME_READS_PENDING),
+  ];
+
+  it('each module that reads a whole file is the server (its own files), the agent side, or a pending agent-home read', () => {
+    const listed = new Set(lists());
+    expect([...scan.wholeReads.entries()].filter(([file]) => !listed.has(file)).map(([, found]) => found)).toEqual([]);
+  });
+
+  it('each server and agent-side entry holds exactly its whole-file read sites, and no module is on two lists', () => {
+    const listed = { ...SERVER_WHOLE_READS, ...AGENT_SIDE_WHOLE_READS };
+    const counted = Object.fromEntries(Object.keys(listed).map((file) => [file, scan.wholeReads.get(file)?.length ?? 0]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(listed).map(([file, [sites]]) => [file, sites])));
+    const entries = lists();
+    expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
+  });
+
+  it(`each pending agent-home entry holds exactly its fs read sites of every kind, and names ${AGENT_HOME_PART}`, () => {
+    const counted = Object.fromEntries(Object.keys(AGENT_HOME_READS_PENDING).map((file) => [file, scan.anyReads.get(file)?.length ?? 0]));
+    expect(counted).toEqual(Object.fromEntries(Object.entries(AGENT_HOME_READS_PENDING).map(([file, [sites]]) => [file, sites])));
+    expect(Object.values(AGENT_HOME_READS_PENDING).filter(([sites, , part]) => sites === 0 || part !== AGENT_HOME_PART)).toEqual([]);
+  });
+
+  it('a module that names the agent home and reads with fs is pending, the agent side, or says why it reads the server\'s', () => {
+    const listed = new Set([
+      ...Object.keys(AGENT_HOME_READS_PENDING), ...Object.keys(AGENT_HOME_NAMED_SERVER_READS), ...Object.keys(AGENT_SIDE_IMPL),
+      ...Object.keys(AGENT_SIDE_WHOLE_READS), ...Object.keys(AGENT_SIDE_READS),
+    ]);
+    const unlisted = [...scan.agentHomeNamers].filter((file) => scan.anyReads.has(file) && !listed.has(file));
+    expect(unlisted.map((file) => scan.anyReads.get(file))).toEqual([]);
+    const stale = Object.keys(AGENT_HOME_NAMED_SERVER_READS).filter((file) => !scan.agentHomeNamers.has(file) || !scan.anyReads.has(file));
+    expect(stale).toEqual([]);
+  });
+
+  it('the guard sees each whole-file form: readFile, readFileSync, an unranged read stream; a ranged one is a tail read', () => {
+    const sf = ts.createSourceFile('w.ts', "import * as fs from 'fs'; import { readFileSync as r } from 'node:fs';"
+      + " fs.readFile(a, () => {}); r(b); fs.promises.readFile(c); fs.createReadStream(d); fs.createReadStream(e, { start: 1 });",
+    ts.ScriptTarget.Latest, true);
+    expect(fsWholeReads(sf).map((use) => use.split(' ').slice(1).join(' '))).toEqual(['readFile', 'r (readFileSync)', 'readFile', 'createReadStream']);
+    expect(fsTailReads(sf)).toHaveLength(2);
+  });
+
+  it('the guard sees a module that names the agent home by any binding form', () => {
+    const named = (code: string) => namesAgentHome(ts.createSourceFile('h.ts', code, ts.ScriptTarget.Latest, true));
+    expect(named("import { agentHome } from '@/lib/homes'; const d = agentHome();")).toBe(true);
+    expect(named("import * as homes from '@/lib/homes'; const d = homes.agentHome();")).toBe(true);
+    expect(named("import { agentHome as h } from '../homes'; h();")).toBe(true);
+    expect(named("import { serverHome } from '@/lib/homes'; serverHome();")).toBe(false);
+    expect(named("import { listClaudeProjectsDirs } from '@/lib/workspace-home'; listClaudeProjectsDirs();")).toBe(true);
+    expect(named("import { RATE_LIMITS_FILE as f } from './statusline-script'; read(f);")).toBe(true);
+  });
+});
+
 describe('every transcript reader reads a whole file through its source (S5b2-2c, #147 r1 finding 3)', () => {
   const fileOf = (file: string) => scan.files.get(path.join(ROOT, file)) as ts.SourceFile;
 
@@ -408,6 +623,13 @@ describe('every transcript reader reads a whole file through its source (S5b2-2c
       + ' const own = async () => fs.readFile(CACHE_PATH, "utf-8"); const t = async (p) => fs.readFile(p, "utf-8");',
     ts.ScriptTarget.Latest, true);
     expect(sourceReads(reader)).toEqual(['transcriptSource']);
+    // A namespace import reaches a read by its member (review r1 (1b)); a computed one, or the namespace passed on, counts.
+    const viaNamespace = (code: string) => sourceReads(ts.createSourceFile('n.ts', code, ts.ScriptTarget.Latest, true));
+    expect(viaNamespace("import * as pv from '@/lib/path-validation'; pv.transcriptSource(p);")).toEqual(['transcriptSource']);
+    expect(viaNamespace("import * as ts from '@/lib/transcript-source'; ts.transcriptLines(s);")).toEqual(['transcriptLines']);
+    expect(viaNamespace("import * as pv from '@/lib/path-validation'; pv[name](p);")).toEqual(['a source namespace']);
+    expect(viaNamespace("import * as pv from '@/lib/path-validation'; use(pv);")).toEqual(['a source namespace']);
+    expect(viaNamespace("import * as pv from '@/lib/path-validation'; pv.isAllowedJsonlPath(p);")).toEqual([]);
     expect(fsWholeReads(reader)).toHaveLength(2);
     expect(fsUsesOutside(reader, new Set(['CACHE_PATH']))).toEqual(['r.ts:1 readFile on a path that is not the module\'s own']);
   });

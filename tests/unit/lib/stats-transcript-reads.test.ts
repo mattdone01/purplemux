@@ -176,6 +176,71 @@ describe('the stats cache (stats-cache)', () => {
   });
 });
 
+describe('the workspace homes an aggregate lists (S5b2-2c r1 (2))', () => {
+  const cacheFile = () => path.join(mockHome.value, '.purplemux', 'stats', 'cache.json');
+  const workspaces = () => path.join(mockHome.value, '.purplemux', 'workspaces');
+
+  /** The agent side fails `op` for `target` only, with `code`. */
+  const failOn = async (op: 'list' | 'stat', target: string, code: string) => {
+    const files = await sideFiles();
+    const real = (files[op] as (file: string) => Promise<unknown>).bind(files);
+    return vi.spyOn(files, op).mockImplementation((async (file: string, ...rest: unknown[]) => {
+      if (file === target) throw Object.assign(new Error(code), { code });
+      return (real as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as never);
+  };
+
+  it('a refused workspaces listing rejects the stats cache, which writes nothing', async () => {
+    await writeLines(path.join(projects(), 's-a.jsonl'), [claudeUser('s-a'), claudeAssistant('s-a', 'm1', 7)]);
+    await fs.mkdir(path.join(workspaces(), 'ws-1', 'claude-home'), { recursive: true });
+    await failOn('list', workspaces(), 'EACCES');
+    const { getStatsCache } = await import('@/lib/stats/stats-cache');
+    await expect(getStatsCache()).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(fs.access(cacheFile())).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a refused stat of one workspace home rejects too; an absent folder or home is none', async () => {
+    await fs.mkdir(path.join(workspaces(), 'ws-1', 'claude-home'), { recursive: true });
+    await fs.mkdir(path.join(workspaces(), 'ws-2'), { recursive: true });
+    const { listClaudeProjectsDirs, listWorkspaceClaudeHomes } = await import('@/lib/workspace-home');
+    expect(await listClaudeProjectsDirs()).toEqual([
+      path.join(mockHome.value, '.claude', 'projects'), path.join(workspaces(), 'ws-1', 'claude-home', 'projects'),
+    ]);
+    await failOn('stat', path.join(workspaces(), 'ws-1', 'claude-home'), 'EACCES');
+    await expect(listClaudeProjectsDirs()).rejects.toMatchObject({ code: 'EACCES' });
+    // Session detection keeps its own listing: a home it cannot see is one it does not scan.
+    expect(await listWorkspaceClaudeHomes()).toEqual([]);
+    vi.restoreAllMocks();
+    await fs.rm(workspaces(), { recursive: true });
+    expect(await listClaudeProjectsDirs()).toEqual([path.join(mockHome.value, '.claude', 'projects')]);
+  });
+
+  it('a refused listing removes no session stats: the orphan cleanup stops', async () => {
+    const statsDir = path.join(mockHome.value, '.purplemux', 'session-stats');
+    await fs.mkdir(statsDir, { recursive: true });
+    const kept = path.join(statsDir, '11111111-1111-4111-8111-111111111111.json');
+    await fs.writeFile(kept, '{}');
+    await fs.mkdir(workspaces(), { recursive: true });
+    await failOn('list', workspaces(), 'EACCES');
+    const { cleanupOrphanSessionStats } = await import('@/lib/session-stats');
+    await cleanupOrphanSessionStats();
+    await expect(fs.access(kept)).resolves.toBeUndefined();
+    vi.restoreAllMocks();
+    // A projects folder the listing cannot read (EACCES) stops the cleanup too; an absent one is no transcripts.
+    await fs.mkdir(path.dirname(projects()), { recursive: true });
+    await fs.chmod(path.dirname(projects()), 0o000);
+    try {
+      await cleanupOrphanSessionStats();
+      await expect(fs.access(kept)).resolves.toBeUndefined();
+    } finally {
+      await fs.chmod(path.dirname(projects()), 0o700);
+    }
+    await fs.rm(path.dirname(projects()), { recursive: true });
+    await cleanupOrphanSessionStats();
+    await expect(fs.access(kept)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
 describe('the daily report (daily-report-builder)', () => {
   it('rejects on an unreadable transcript and caches no report', async () => {
     await writeLines(path.join(projects(), 's-a.jsonl'), [claudeUser('s-a')]);

@@ -310,6 +310,32 @@ describe('GET /api/timeline/search', () => {
     }
   });
 
+  it('counts a codex session whose head the side refuses as unreadable in a workspace search, never as global (S5b2-2c r1 (3))', async () => {
+    const file = await writeCodexSession(home, codexConversation());
+    const { agentSide } = await import('@/lib/agent-side');
+    const files = agentSide().files;
+    const real = files.tail.bind(files);
+    // Only the head read (the first 8 KiB, timeline-search's readCodexSessionHead) is refused: the stat and the scan read.
+    const head = vi.spyOn(files, 'tail').mockImplementation(async (target, request) => {
+      if (target === file && request.offset === 0 && request.maxBytes === 8192) {
+        throw Object.assign(new Error('refused'), { code: 'EACCES' });
+      }
+      return real(target, request);
+    });
+    try {
+      const alpha = await search({ q: 'chartreuse', workspaceId: WORKSPACE_A, provider: 'codex' });
+      expect(head).toHaveBeenCalledWith(file, expect.objectContaining({ offset: 0, maxBytes: 8192 }));
+      expect(alpha.unreadable).toBe(1);
+      expect(alpha.hits).toEqual([]);
+      const global = await search({ q: 'chartreuse', workspaceId: 'global', provider: 'codex' });
+      expect(global.unreadable).toBe(1);
+      expect(global.hits).toEqual([]);
+    } finally {
+      head.mockRestore();
+    }
+    expect((await search({ q: 'chartreuse', workspaceId: WORKSPACE_A, provider: 'codex' })).unreadable).toBe(0);
+  });
+
   it('reports no unreadable transcript when every one reads', async () => {
     await writeWorkspaceClaudeSession(home, claudeConversation());
     await writeCodexSession(home, codexConversation());
