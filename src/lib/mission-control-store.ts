@@ -1064,7 +1064,8 @@ export class MissionControlStore {
   readonly thread: MissionThreadStore;
 
   constructor(databasePath = DEFAULT_DB_PATH) {
-    fs.mkdirSync(path.dirname(databasePath), { recursive: true, mode: 0o700 });
+    // An in-memory database has no folder: its dirname is the working directory, which is not the store's to make.
+    if (databasePath !== ':memory:') fs.mkdirSync(path.dirname(databasePath), { recursive: true, mode: 0o700 });
     this.database = new Database(databasePath);
     if (databasePath !== ':memory:') fs.chmodSync(databasePath, 0o600);
     this.database.pragma('journal_mode = WAL');

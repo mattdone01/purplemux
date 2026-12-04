@@ -21,6 +21,11 @@ import {
   encodeSelectionText,
   MSG_SELECTION_ARM,
   MSG_SELECTION_COPY,
+  ATTACH_LOST_REASON,
+  REMOTE_ATTACH_LOST_CODE,
+  REMOTE_ATTACH_LOST_REASON,
+  REMOTE_HOST_UNREACHABLE_REASON,
+  RUNNER_UNAVAILABLE_REASON,
   TAB_RESTARTING_CODE,
   TAB_RESTARTING_REASON,
 } from '@/lib/terminal-protocol';
@@ -50,14 +55,6 @@ const BACKPRESSURE_LOW = 256 * 1024;
 const THROTTLE_WINDOW_MS = 500;
 const THROTTLE_FLUSH_INTERVAL_MS = 250;
 
-/**
- * An attach (ssh, or a local tmux client) ended or could not start while the
- * session may still run (ADR-0022, review r1 B1; ADR-0028 §12). Not 1000: the
- * client reads 1000 as the session's end and closes the tab, which reaps the
- * work. Not 1011: the client reads that as "not found" and restarts the
- * session. Any other code is a disconnect the client retries with backoff.
- */
-export const REMOTE_ATTACH_LOST_CODE = 4001;
 const textDecoder = new TextDecoder();
 
 // The server selects its tmux socket at process start. Keep that server-owned value for the PTY
@@ -179,7 +176,7 @@ const endAttach = async (conn: IActiveConnection, exitCode: number, signal?: num
     return;
   }
   log.warn({ session: conn.sessionName, host: conn.remoteHost, exitCode, signal, presence }, 'attach ended while the session may still run; the client will retry');
-  if (conn.ws.readyState === WebSocket.OPEN) conn.ws.close(REMOTE_ATTACH_LOST_CODE, conn.remoteHost ? 'Remote attach lost' : 'Attach lost');
+  if (conn.ws.readyState === WebSocket.OPEN) conn.ws.close(REMOTE_ATTACH_LOST_CODE, conn.remoteHost ? REMOTE_ATTACH_LOST_REASON : ATTACH_LOST_REASON);
   cleanup(conn);
 };
 
@@ -458,7 +455,7 @@ export const handleConnection = async (ws: WebSocket, request: IncomingMessage, 
     if (presence === 'unknown') {
       // A remote host that did not answer, or (service-user mode) no runner to ask: the session may still run.
       log.warn({ sessionName, host: remoteHost }, remoteHost ? 'remote host did not answer; the client will retry' : 'no runner answered; the client will retry');
-      ws.close(REMOTE_ATTACH_LOST_CODE, remoteHost ? 'Remote host unreachable' : 'Runner unavailable');
+      ws.close(REMOTE_ATTACH_LOST_CODE, remoteHost ? REMOTE_HOST_UNREACHABLE_REASON : RUNNER_UNAVAILABLE_REASON);
       return;
     }
     if (presence === 'absent') {

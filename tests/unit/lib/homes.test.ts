@@ -12,7 +12,7 @@ const PASSWD = [
   'root:x:0:0:root:/root:/bin/bash',
   '# a comment line',
   'short:x:7',
-  'mdone:x:1000:1000:M:/home/mdone:/bin/bash',
+  'pmuxagent:x:1000:1000:M:/home/pmuxagent:/bin/bash',
   'purplemux:x:998:998::/var/lib/purplemux:/usr/sbin/nologin',
   'rel:x:1001:1001::home/rel:/bin/sh',
   'dots:x:1002:1002::/home/../etc:/bin/sh',
@@ -23,8 +23,8 @@ const PASSWD = [
 
 describe('homeInPasswd', () => {
   it('finds a home by name and by uid', () => {
-    expect(homeInPasswd('mdone', PASSWD)).toBe('/home/mdone');
-    expect(homeInPasswd('1000', PASSWD)).toBe('/home/mdone');
+    expect(homeInPasswd('pmuxagent', PASSWD)).toBe('/home/pmuxagent');
+    expect(homeInPasswd('1000', PASSWD)).toBe('/home/pmuxagent');
     expect(homeInPasswd('0', PASSWD)).toBe('/root');
   });
 
@@ -41,7 +41,7 @@ describe('homeInPasswd', () => {
 
 describe('resolveAgentHome', () => {
   it('is the agent user\'s home', () => {
-    expect(resolveAgentHome('mdone', '/var/lib/purplemux', PASSWD)).toBe('/home/mdone');
+    expect(resolveAgentHome('pmuxagent', '/var/lib/purplemux', PASSWD)).toBe('/home/pmuxagent');
   });
 
   it('fails closed when the user has no home here', () => {
@@ -51,7 +51,7 @@ describe('resolveAgentHome', () => {
 
   it('fails closed when the agent home is the server\'s own home, in neutral words', () => {
     expect(() => resolveAgentHome('purplemux', '/var/lib/purplemux', PASSWD)).toThrow(/the agent home must differ from the server home/);
-    expect(() => resolveAgentHome('mdone', '/home/mdone', PASSWD)).toThrow(AgentHomeError);
+    expect(() => resolveAgentHome('pmuxagent', '/home/pmuxagent', PASSWD)).toThrow(AgentHomeError);
   });
 
   it('fails closed when either home is inside the other (S5e r1 F4)', () => {
@@ -84,7 +84,7 @@ describe('one reader of PMUX_AGENT_USER (S5e r1 F6)', () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it('trims the value; a blank value is unset in every reader', async () => {
-    expect(agentUser({ PMUX_AGENT_USER: ' mdone ' })).toBe('mdone');
+    expect(agentUser({ PMUX_AGENT_USER: ' pmuxagent ' })).toBe('pmuxagent');
     for (const blank of ['', '   ']) {
       vi.stubEnv('PMUX_AGENT_USER', blank);
       expect(agentUser()).toBeUndefined();
@@ -138,12 +138,12 @@ describe('serverHome and agentHome', () => {
   it('split under PMUX_AGENT_USER: the agent home comes from /etc/passwd', () => {
     const read = stubPasswd(PASSWD);
     vi.spyOn(os, 'homedir').mockReturnValue('/var/lib/purplemux-test');
-    vi.stubEnv('PMUX_AGENT_USER', 'mdone');
+    vi.stubEnv('PMUX_AGENT_USER', 'pmuxagent');
     expect(serverHome()).toBe('/var/lib/purplemux-test');
-    expect(agentHome()).toBe('/home/mdone');
+    expect(agentHome()).toBe('/home/pmuxagent');
     expect(serverStateDir()).toBe('/var/lib/purplemux-test/.purplemux');
     vi.stubEnv('PMUX_AGENT_USER', ' 1000 ');
-    expect(agentHome()).toBe('/home/mdone');
+    expect(agentHome()).toBe('/home/pmuxagent');
     expect(read).toHaveBeenCalledWith('/etc/passwd', 'utf-8');
   });
 
@@ -161,7 +161,7 @@ describe('serverHome and agentHome', () => {
       throw Object.assign(new Error('denied'), { code: 'EACCES' });
     });
     vi.spyOn(os, 'homedir').mockReturnValue('/var/lib/purplemux-read');
-    vi.stubEnv('PMUX_AGENT_USER', 'mdone');
+    vi.stubEnv('PMUX_AGENT_USER', 'pmuxagent');
     expect(() => agentHome()).toThrow(/EACCES/);
   });
 

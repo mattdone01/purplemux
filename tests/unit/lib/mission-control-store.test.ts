@@ -1305,6 +1305,18 @@ describe('MissionControlStore', () => {
   });
 });
 
+describe('MissionControlStore in memory', () => {
+  it('makes no folder for an in-memory database (its dirname is the working directory)', () => {
+    const mkdir = vi.spyOn(fs, 'mkdirSync');
+    try {
+      new MissionControlStore(':memory:').close();
+      expect(mkdir).not.toHaveBeenCalled();
+    } finally {
+      mkdir.mockRestore();
+    }
+  });
+});
+
 describe('MissionControlStore orchestrator rebind', () => {
   const successor = { tabId: 'tab-successor', providerId: 'claude', sessionId: 'session-successor', runtimeGeneration: null };
   const successorAuthority = { resolvedIdentity: successor, configuredOrchestratorTabId: successor.tabId };
