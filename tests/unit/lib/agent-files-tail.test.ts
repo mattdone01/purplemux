@@ -105,6 +105,7 @@ describe('LocalAgentSide.files.tail: the pin (consult ruling 4)', () => {
   it('the pin is unsigned: a dev or ino at 2^63 or more, which a bigint stat reads negative, pins and reads again (#172 F2)', async () => {
     expect(filePinOf({ dev: BigInt(-1), ino: BigInt(-5), birthtimeNs: BigInt(0) }))
       .toEqual({ dev: '18446744073709551615', ino: '18446744073709551611', birth: '0' });
+    expect(filePinOf({ dev: BigInt(1), ino: BigInt(2), birthtimeNs: BigInt(-2) }).birth).toBe('18446744073709551614');
     expect(filePinOf({ dev: BigInt(2049), ino: BigInt('9223372036854775807'), birthtimeNs: BigInt('1796397180088473554') }))
       .toEqual({ dev: '2049', ino: '9223372036854775807', birth: '1796397180088473554' });
     const file = await put(path.join(root, 'a.jsonl'), 'high inode');

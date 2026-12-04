@@ -586,6 +586,56 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     expect(await outcome(files.tail(file, { ...request, maxBytes: 6 }))).toMatchObject({ data: Buffer.from('sparse').toString('base64') });
   });
 
+  it('tails that hang past two reconnects still count: the third session refuses one more and keeps its connection (#172 F4)', async () => {
+    const hung: Array<() => void> = [];
+    const answered: IAgentTail = { data: Buffer.alloc(0), offset: 0, end: 0, size: 0, mtimeMs: 5, pin: { dev: '1', ino: '2', birth: '0' } };
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: { ...LOCAL_AGENT_SIDE.files, tail: () => new Promise<IAgentTail>((resolve) => hung.push(() => resolve(answered))) },
+    };
+    serverSeq += 1;
+    const socketPath = `\0pmux-s5c4-reconnect-${process.pid}-${serverSeq}`;
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 80_000 + serverSeq, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    const runnerLogs: TLogLine[] = [];
+    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20 });
+    cleanups.push(() => handle.stop());
+    const waitFor = async (check: () => boolean) => {
+      const until = Date.now() + 10_000;
+      while (!check()) {
+        if (Date.now() > until) throw new Error('timed out');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
+    const file = path.join(root, 'h.jsonl');
+    // two sessions: each sends MAX_TAILS tails that hang at the side, then ends with them still running
+    let previous: unknown = null;
+    for (let session = 1; session <= 2; session += 1) {
+      await waitFor(() => server.side.live !== null && server.side.live !== previous);
+      const live = server.side.live!;
+      const hanging = Array.from({ length: MAX_TAILS }, () => outcome(server.side.files.tail(file, request)));
+      await waitFor(() => hung.length === session * MAX_TAILS);
+      live.close('test: the connection ends while the tails run');
+      expect(await Promise.all(hanging)).toEqual(Array(MAX_TAILS).fill({ code: 'ERUNNERLOST' }));
+      previous = live;
+    }
+    await waitFor(() => server.side.live !== null && server.side.live !== previous);
+    const third = server.side.live!;
+    expect(await outcome(server.side.files.tail(file, request))).toEqual({ code: AGENT_TAIL_BUDGET_FULL });
+    expect(runnerLogs.find(([event]) => event === 'runner-tail-refused')?.[1]).toMatchObject({ held: MAX_PROCESS_TAILS });
+    expect(server.side.live).toBe(third);
+    // a hung read ends: its place is free, and the next tail runs
+    hung[0]();
+    const next = outcome(server.side.files.tail(file, request));
+    await waitFor(() => hung.length === 2 * MAX_TAILS + 1);
+    hung.at(-1)!();
+    expect(await next).toMatchObject({ size: 0, pin: answered.pin });
+    expect(server.side.live).toBe(third);
+    for (const release of hung) release();
+  }, 30_000);
+
   it('a transcript source over the runner reads a file of many tails whole', async () => {
     const files = await runnerFiles();
     const file = path.join(root, 'long.jsonl');
