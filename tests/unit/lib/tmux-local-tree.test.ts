@@ -9,7 +9,8 @@ import {
   type IOrphanScanDeps,
   type ITmuxProcessDeps,
 } from '@/lib/tab-orphans';
-import { readLocalTree, tmuxUidOf } from '@/lib/tmux';
+import { readLocalTree } from '@/lib/tmux';
+import { tmuxUidOf } from '@/lib/tmux-socket-dir';
 
 // The orphan sweep's read of this server's tmux: only tmux's own "no server" is an empty tree. Any other failure or
 // a timeout is unreadable, never an empty pane list that would leave every live seat unheld.
