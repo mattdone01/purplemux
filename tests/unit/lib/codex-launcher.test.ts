@@ -46,11 +46,21 @@ interface ILauncherResult {
   tokenSources: Array<string | null>;
 }
 
+/**
+ * How the server answers the receipt: `statuses` in order, the last one again for any later receipt. The fake codex runs
+ * until the receipts are settled: a final answer (not 503), or `settleAfter` 503 answers and then 1.5 s with no other.
+ */
+interface IReceiptAnswers {
+  statuses: number[];
+  settleAfter?: number;
+}
+
 const executeLauncher = async (
   launcherContent: string,
   wrapperArgs: string[],
   response: { status: number; args?: string[] },
   tokenEnv: Record<string, string> = { PMUX_TOKEN: 'workspace-token' },
+  receipts?: IReceiptAnswers,
 ): Promise<ILauncherResult> => {
   const baseDir = path.join(mockHome.value, '.purplemux');
   const binDir = path.join(mockHome.value, 'bin');
@@ -60,11 +70,16 @@ const executeLauncher = async (
   await fs.mkdir(baseDir, { recursive: true });
   await fs.mkdir(binDir, { recursive: true });
   await fs.writeFile(launcherPath, launcherContent, { mode: 0o700 });
+  const settledPath = path.join(mockHome.value, 'receipts-settled');
   await fs.writeFile(
     fakeCodexPath,
-    `#!${process.execPath}\nrequire('fs').writeFileSync(process.env.CODEX_ARGS_CAPTURE, JSON.stringify(process.argv.slice(2)));\n`,
+    `#!${process.execPath}\nconst fs = require('fs');\nfs.writeFileSync(process.env.CODEX_ARGS_CAPTURE, JSON.stringify(process.argv.slice(2)));\n`
+      + (receipts ? `const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(settledPath)})) clearInterval(wait); }, 20);\n` : ''),
     { mode: 0o700 },
   );
+  let receiptCount = 0;
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  const settle = () => { void fs.writeFile(settledPath, ''); };
 
   let requestBody: unknown;
   const requests: Array<{ url: string; body: unknown; workspaceToken: string | null }> = [];
@@ -83,8 +98,13 @@ const executeLauncher = async (
           : null,
       });
       if (req.url === '/api/cli/codex/launch-confirm') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ state: 'confirmed' }));
+        const statuses = receipts?.statuses ?? [200];
+        const status = statuses[Math.min(receiptCount, statuses.length - 1)];
+        receiptCount += 1;
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(status === 200 ? { state: 'confirmed' } : { error: 'Codex launch confirmation rejected', state: status === 503 ? 'unread' : 'held' }));
+        if (receipts && status !== 503) settle();
+        if (receipts && status === 503 && receiptCount === receipts.settleAfter) settleTimer = setTimeout(settle, 1_500);
         return;
       }
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -119,6 +139,7 @@ const executeLauncher = async (
       child.on('exit', resolve);
     });
   } finally {
+    clearTimeout(settleTimer);
     await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
   }
 
@@ -213,6 +234,38 @@ describe('codex launch command', () => {
       childPid: expect.any(Number),
       },
     });
+  });
+
+  describe('the receipt is sent again while the server cannot read the proof (later_codex_unread_proof)', () => {
+    const launch = ['--generation', 'g-1', '--workspace-id', 'ws-pins', '--tab-id', 'tab-pins', '--session-name', 'pt-ws-pins-pane-one-tab-pins'];
+    const receiptsOf = (result: ILauncherResult) => result.requests.filter((r) => r.url === '/api/cli/codex/launch-confirm');
+
+    it('after a 503 it sends the same receipt again, until it is confirmed', async () => {
+      const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
+      const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, launch, { status: 200, args: [] }, undefined, { statuses: [503, 503, 200] });
+      const sent = receiptsOf(result);
+      expect(sent).toHaveLength(3);
+      expect(new Set(sent.map((r) => JSON.stringify(r.body))).size).toBe(1);
+      expect(result.stderr).toBe('');
+      expect(result.exitCode).toBe(0);
+    }, 30_000);
+
+    it('stops at any other answer and says why', async () => {
+      const { CODEX_LAUNCHER_SCRIPT_CONTENT } = await importProvider();
+      const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, launch, { status: 200, args: [] }, undefined, { statuses: [503, 409] });
+      expect(receiptsOf(result)).toHaveLength(2);
+      expect(result.stderr).toContain('failed to confirm Codex launch: HTTP 409');
+    }, 30_000);
+
+    it('stops after 30 receipts, 500 ms apart', async () => {
+      const { CODEX_LAUNCHER_SCRIPT_CONTENT, CODEX_LAUNCH_CONFIRM_ATTEMPTS, CODEX_LAUNCH_CONFIRM_RETRY_MS } = await importProvider();
+      expect([CODEX_LAUNCH_CONFIRM_ATTEMPTS, CODEX_LAUNCH_CONFIRM_RETRY_MS]).toEqual([30, 500]);
+      const from = performance.now();
+      const result = await executeLauncher(CODEX_LAUNCHER_SCRIPT_CONTENT, launch, { status: 200, args: [] }, undefined, { statuses: [503], settleAfter: 30 });
+      expect(receiptsOf(result)).toHaveLength(30);
+      expect(performance.now() - from).toBeGreaterThan(29 * 500);
+      expect(result.stderr).toContain('failed to confirm Codex launch: HTTP 503');
+    }, 60_000);
   });
 
   it('keeps an unpinned launch on the wrapper defaults', async () => {

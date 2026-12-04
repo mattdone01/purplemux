@@ -395,6 +395,18 @@ active generation and the launch the status manager tracks (`codexLaunchLifecycl
 proof and no target lock, and it never holds the generation. A replayed legacy Codex hook (no
 generation) is skipped; a skipped replay is recorded by `recordSkippedReplay` as a stale one.
 
+A live Codex hook has one deadline, `CODEX_HOOK_DEADLINE_MS` (1.5 s from the start of the request),
+for the rollout read, the wait for the tab's lock and the process proof. A proof that cannot be read
+in time (a process, its children or its argv unread, or more than `CODEX_MAX_PROCESS_TREE_NODES`
+(1 024) processes in the pane) holds nothing and changes no state: the route answers 503, the script
+spools the hook, and the next drain applies it through the replay gate. A proof that finds the wrong
+process holds the generation, and it replaces a hold for an unread proof. A generation held for an
+unread proof (from before this change) stays current: a good proof clears that hold, and a replay
+applies on it without a proof. A launch receipt whose proof is unread answers 503 and leaves the
+launch `submitted`; the launcher sends it again every 500 ms, at most 30 times. A model status read
+on an unread proof is `unknown` / `runtime-unavailable` and holds nothing
+(later_codex_unread_proof; ADR-0020 amendment of 4 Dec 2026).
+
 `replayedAt` threads through `handleProviderEvent`, `updateTabFromHook`, `applyAgentHookMeta` and
 `handleToolActivity`:
 

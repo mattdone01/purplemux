@@ -5,6 +5,8 @@ import path from 'path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const lifecycle = vi.hoisted(() => ({
+  CODEX_HOOK_DEADLINE_MS: 1_500,
+  CODEX_PROCESS_UNREAD: 'process-identity-unavailable',
   withReplayedCodexHookGeneration: vi.fn(),
   withValidatedCodexHookGeneration: vi.fn(),
   withValidatedLegacyCodexHook: vi.fn(),
@@ -77,7 +79,7 @@ describe('Codex hook generation gate', () => {
     const { default: handler } = await import('@/pages/api/status/hook');
     await handler(request(), response());
     expect(lifecycle.withValidatedCodexHookGeneration).toHaveBeenCalledWith(
-      'pt-ws-pins-pane-one-tab-pins', 'codex-generation', expect.any(Function),
+      'pt-ws-pins-pane-one-tab-pins', 'codex-generation', expect.any(Function), expect.any(Number),
     );
     expect(lifecycle.withReplayedCodexHookGeneration).not.toHaveBeenCalled();
     expect(status.applyAgentHookMeta).toHaveBeenCalled();
@@ -147,6 +149,36 @@ describe('Codex hook generation gate', () => {
     await handler(request('old-generation'), response());
     expect(status.applyAgentHookMeta).not.toHaveBeenCalled();
     expect(status.handleProviderEvent).not.toHaveBeenCalled();
+  });
+
+  describe('a live proof that could not be read (later_codex_unread_proof)', () => {
+    it('is answered 503, and nothing applies, so the script spools the hook', async () => {
+      lifecycle.withValidatedCodexHookGeneration.mockResolvedValue({ ok: false, reason: 'process-identity-unavailable', cause: 'process-tree-over-limit' });
+      const { dispatchHook } = await import('@/lib/hook-dispatch');
+      const { query, body } = request();
+      expect(await dispatchHook({ query, body })).toEqual({ status: 503, error: 'codex process proof unread' });
+      expect(status.applyAgentHookMeta).not.toHaveBeenCalled();
+      expect(status.handleProviderEvent).not.toHaveBeenCalled();
+    });
+
+    it('the deadline is 1.5 s from the start of the request, and a wrong process is a 204 as before', async () => {
+      lifecycle.withValidatedCodexHookGeneration.mockResolvedValue({ ok: false, reason: 'process-lineage-mismatch' });
+      const { dispatchHook } = await import('@/lib/hook-dispatch');
+      const { query, body } = request();
+      const from = performance.now();
+      expect(await dispatchHook({ query, body })).toEqual({ status: 204 });
+      const deadline = lifecycle.withValidatedCodexHookGeneration.mock.calls[0][3] as number;
+      expect(deadline).toBeGreaterThanOrEqual(from + 1_500);
+      expect(deadline).toBeLessThanOrEqual(performance.now() + 1_500);
+    });
+
+    it('through the route, the 503 reaches the script', async () => {
+      lifecycle.withValidatedCodexHookGeneration.mockResolvedValue({ ok: false, reason: 'process-identity-unavailable' });
+      const { default: handler } = await import('@/pages/api/status/hook');
+      const res = response();
+      await handler(request(), res);
+      expect(res.status).toHaveBeenCalledWith(503);
+    });
   });
 
   it('routes an untagged legacy hook through the strict legacy binding validator', async () => {

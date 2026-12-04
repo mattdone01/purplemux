@@ -103,6 +103,14 @@ const assertValidCodexLaunchOptions = (
   }
 };
 
+/**
+ * The launcher sends its receipt again while the server answers 503 (a process proof it could not read), every 500 ms, at
+ * most 30 times: 15 s, the submitted launch's own timeout (CODEX_LAUNCH_SUBMITTED_TIMEOUT_MS). Any other answer, and a
+ * request that fails, is final (later_codex_unread_proof).
+ */
+export const CODEX_LAUNCH_CONFIRM_ATTEMPTS = 30;
+export const CODEX_LAUNCH_CONFIRM_RETRY_MS = 500;
+
 export const CODEX_LAUNCHER_SCRIPT_CONTENT = `#!/usr/bin/env node
 const fs = require('node:fs');
 const os = require('node:os');
@@ -204,14 +212,19 @@ const confirmLaunch = async (payload) => {
   const port = readTrim(path.join(baseDir, 'port'));
   if (!port) throw new Error('purplemux port file is missing');
   const headers = tokenHeaders();
-  const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-confirm\`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
+  // A 503 is a proof the server could not read: nothing changed, so the receipt goes again. Any other answer is final.
+  for (let attempt = 1; ; attempt += 1) {
+    const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-confirm\`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) return;
     const message = await res.text().catch(() => '');
-    throw new Error(\`failed to confirm Codex launch: HTTP \${res.status} \${message}\`.trim());
+    if (res.status !== 503 || attempt >= ${CODEX_LAUNCH_CONFIRM_ATTEMPTS}) {
+      throw new Error(\`failed to confirm Codex launch: HTTP \${res.status} \${message}\`.trim());
+    }
+    await new Promise((resolve) => setTimeout(resolve, ${CODEX_LAUNCH_CONFIRM_RETRY_MS}));
   }
 };
 
