@@ -392,6 +392,13 @@ describe('review round 1 rulings', () => {
     expect((await refused(reviewReady(), 'event-check-unavailable')).message).toContain('not an absolute path');
   });
 
+  it('an unread workspace directory makes the check unavailable, with its reason, never a refusal of the evidence (part 7a)', async () => {
+    world.evidence.unreadable.set('/w', 'ERUNNERDOWN');
+    const err = await refused(reviewReady(), 'event-check-unavailable');
+    expect(err.message).toContain('these roots cannot be read: /w (ERUNNERDOWN)');
+    expect(world.notes.notes).toEqual([]);
+  });
+
   it('refuses a remote tab, and a tab whose host is unknown, before reading any evidence (R1-4)', async () => {
     world.hosts.set('ws-1/tab-w1', 'host-b-lan');
     expect((await refused(reviewReady(), 'event-check-unavailable')).message)
