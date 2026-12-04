@@ -172,7 +172,6 @@ export const watchSessions = (
   let looking = false;
   // The latest hook whose transcript is still to look up.
   let waiting: { info: ISessionInfo; ask: number } | null = null;
-  const latestWaiting = () => waiting;
   const watchedSession = options?.tmuxSession;
 
   const rememberInfo = (info: ISessionInfo, ask: number) => {
@@ -193,8 +192,8 @@ export const watchSessions = (
     if (looking) return;
     looking = true;
     try {
-      for (let hook = latestWaiting(); hook && !stopped; hook = latestWaiting()) {
-        const { sessionId } = hook.info;
+      while (!stopped && waiting) {
+        const { sessionId } = waiting.info;
         const found: Partial<ISessionInfo> = sessionId
           ? await findGrokSessionByIdOrFail(sessionId).then(
             (ref) => ({ jsonlPath: ref?.jsonlPath ?? null }),
@@ -202,10 +201,10 @@ export const watchSessions = (
           )
           : {};
         // A later hook of the same session gets this answer too; one of another session is looked up next.
-        const latest = latestWaiting();
-        if (latest?.info.sessionId !== sessionId) continue;
+        if (waiting.info.sessionId !== sessionId) continue;
+        const { info, ask } = waiting;
         waiting = null;
-        settleHook({ ...latest.info, ...found }, latest.ask);
+        settleHook({ ...info, ...found }, ask);
       }
     } finally {
       looking = false;
@@ -218,7 +217,6 @@ export const watchSessions = (
     if (stopped || !watchedSession || tmuxSession !== watchedSession) return;
     asked += 1;
     if (info.jsonlPath || !info.sessionId) {
-      waiting = null;
       settleHook(info, asked);
       return;
     }

@@ -272,6 +272,55 @@ describe('the grok session watch', () => {
       await vi.waitFor(() => expect(infos.at(-1)?.sessionId).toBe(NEXT));
       await settle();
       expect(infos.map((info) => info.sessionId)).toEqual([SESSION, NEXT]);
+      expect(infos[1].jsonlPath).toBe(jsonlPath);
+      watcher.stop();
+    },
+  );
+
+  it('a late hook lookup is dropped once a poll has reported the end (#197 r2 (4))', async () => {
+    const { watcher, infos } = await watch();
+    const { list, release } = await holdLists();
+    await emitHook(SESSION, null);
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    proc.children.clear();
+    proc.state = 'gone';
+    vi.advanceTimersToNextTimer();
+    await vi.waitFor(() => expect(infos.at(-1)?.status).toBe('not-running'));
+    const reported = infos.length;
+    release();
+    await settle();
+    expect(infos).toHaveLength(reported);
+    watcher.stop();
+  });
+
+  it.each([['the first detection', false], ['a poll for a session the grok had not yet', true]])(
+    "%s that answers late never puts its session over a hook's (#197 r2 (4))",
+    async (_what, polled) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      runGrok('grok');
+      const { watchSessions } = await import('@/lib/providers/grok/session-detection');
+      const { readChildPids } = await import('@/lib/process-utils');
+      const seen: (string | null)[] = [];
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const holdNext = () => {
+        vi.mocked(readChildPids).mockClear();
+        vi.mocked(readChildPids).mockImplementationOnce(async () => { await held; return [GROK]; });
+      };
+      if (!polled) holdNext();
+      const watcher = watchSessions(PANE, (info) => { seen.push(info.sessionId); }, { tmuxSession: 'pt-x' });
+      if (polled) {
+        await vi.waitFor(() => expect(seen).toEqual([null]));
+        holdNext();
+        vi.advanceTimersToNextTimer();
+      }
+      await vi.waitFor(() => expect(readChildPids).toHaveBeenCalled());
+      await seedSession(unscopedHome());
+      await seedActive(unscopedHome());
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      release();
+      await settle();
+      expect(seen).toEqual(polled ? [null, NEXT] : [NEXT]);
       watcher.stop();
     },
   );
