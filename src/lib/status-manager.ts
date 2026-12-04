@@ -26,9 +26,8 @@ import { capturePaneAtWidth } from '@/lib/capture-at-width';
 import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
-import { realpathInsideSync } from '@/lib/confine';
 import { handoffRoots } from '@/lib/handoff-path';
-import { CODEX_SESSIONS_DIR, transcriptPresence } from '@/lib/path-validation';
+import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
@@ -4621,8 +4620,9 @@ export class StatusManager {
       entry.agentProviderId = providerId;
       changed = true;
     }
-    // S10 review r1 F7: a Codex hook's transcript becomes the tab's only when its real path is under ~/.codex/sessions.
-    if (providerId === CODEX_PROVIDER_ID && typeof meta.jsonlPath === 'string' && !realpathInsideSync(CODEX_SESSIONS_DIR, meta.jsonlPath)) {
+    // S10 review r1 F7: a Codex hook's transcript becomes the tab's only under ~/.codex/sessions. This checks the path's
+    // words; the dispatcher judged its real path through the agent side first (hook-dispatch.ts, S5b2-2d).
+    if (providerId === CODEX_PROVIDER_ID && typeof meta.jsonlPath === 'string' && !isCodexJsonlPath(meta.jsonlPath)) {
       hookLog.warn({ tabId, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
       meta = { ...meta, jsonlPath: undefined };
     }

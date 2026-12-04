@@ -4,11 +4,13 @@ import { translateClaudeHookEvent } from '@/lib/providers/claude/hook-handler';
 import { parseClaudeToolActivity } from '@/lib/providers/claude/tool-activity';
 import { processCodexHookPayload, shouldEmitCodexHookEvent } from '@/lib/providers/codex/hook-handler';
 import { codexHookEvents } from '@/lib/providers/codex/hook-events';
+import { codexTranscriptPlace } from '@/lib/providers/codex/hook-transcript';
 import { isCodexSubagentHook } from '@/lib/providers/codex/subagent-hook';
 import { RolloutUnreadableError } from '@/lib/providers/codex/session-meta-line';
 import { processGrokHookPayload, shouldEmitGrokHookEvent } from '@/lib/providers/grok/hook-handler';
 import { grokHookEvent, parseGrokToolActivity } from '@/lib/providers/grok/hook-payload';
 import { grokHookEvents } from '@/lib/providers/grok/hook-events';
+import type { IAgentHookMetaPatch } from '@/lib/providers/types';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
@@ -130,6 +132,27 @@ const handleClaudeHook = ({ body, replayedAt, occurredAt }: IHookDelivery): IHoo
   return NO_CONTENT;
 };
 
+/**
+ * A Codex hook's metadata with its transcript judged on real paths by the agent side (S10 review r1 F7, S5b2-2d). One
+ * outside ~/.codex/sessions is dropped. One the agent side could not resolve stays: its words are inside, and each read
+ * of it is judged again on the opened file, so it shows read-failed. Dropped, the tab would show no transcript.
+ */
+const withJudgedCodexTranscript = async (
+  tmuxSession: string,
+  meta: IAgentHookMetaPatch,
+  deadline?: number,
+): Promise<IAgentHookMetaPatch> => {
+  if (typeof meta.jsonlPath !== 'string') return meta;
+  const place = await codexTranscriptPlace(meta.jsonlPath, deadline);
+  if (place === 'inside') return meta;
+  if (place === 'unread') {
+    log.warn({ tmuxSession, jsonlPath: meta.jsonlPath }, 'codex hook transcript could not be resolved: bound, judged at each read');
+    return meta;
+  }
+  log.warn({ tmuxSession, jsonlPath: meta.jsonlPath }, 'codex hook transcript is outside ~/.codex/sessions: ignored');
+  return { ...meta, jsonlPath: undefined };
+};
+
 const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
   // One deadline for the whole live request, the rollout read and the process proof included (later_codex_unread_proof).
   const deadline = performance.now() + CODEX_HOOK_DEADLINE_MS;
@@ -178,9 +201,10 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     return NO_CONTENT;
   }
   const { result, translation } = processCodexHookPayload(payload);
-  const applyHook = () => {
-    const applied = translation.meta
-      ? statusManager.applyAgentHookMeta('codex', tmuxSession, translation.meta, replayedAt ?? occurredAt)
+  const judgedMeta = async (until?: number) => translation.meta && await withJudgedCodexTranscript(tmuxSession, translation.meta, until);
+  const applyHook = (meta: IAgentHookMetaPatch | null | undefined) => {
+    const applied = meta
+      ? statusManager.applyAgentHookMeta('codex', tmuxSession, meta, replayedAt ?? occurredAt)
       : null;
     if (!applied) return { applied: null };
     // Codex reports each tool call to no signal engine; the turn counts it for the effect counts (story 15).
@@ -201,19 +225,25 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     // tab's lock and the legacy model check are live conditions (ADR-0020).
     // A legacy hook carries no generation to attribute it by, so it is skipped.
     const eventName = typeof payload.hook_event_name === 'string' ? payload.hook_event_name : 'codex-hook';
+    // Judged before the gate: after its checks a replay's work runs in one turn.
+    const meta = generation ? await judgedMeta() : null;
     const replayed = generation
-      ? await withReplayedCodexHookGeneration(tmuxSession, generation, applyHook,
+      ? await withReplayedCodexHookGeneration(tmuxSession, generation, () => applyHook(meta),
         (tabId) => statusManager.codexLaunchLifecycle(tabId))
       : { ok: false as const, reason: 'legacy-unattributable' };
     if (!replayed.ok) statusManager.recordSkippedReplay(tmuxSession, eventName, replayedAt, replayed.reason);
     return NO_CONTENT;
   }
+  // Judged inside the tab's lock: a slow check there keeps the order in which the tab's hooks arrived (#198 r1 (2)). It
+  // takes what is left of the request's one deadline (later_codex_unread_proof): a check that runs out is unread, which
+  // keeps the transcript bound and judged at each read.
+  const judgeAndApply = async () => applyHook(await judgedMeta(deadline));
   const guarded = generation
-    ? await withValidatedCodexHookGeneration(tmuxSession, generation, applyHook, deadline)
+    ? await withValidatedCodexHookGeneration(tmuxSession, generation, judgeAndApply, deadline)
     : await withValidatedLegacyCodexHook(tmuxSession, {
         sessionId: translation.meta?.sessionId ?? null,
         jsonlPath: translation.meta?.jsonlPath,
-      }, applyHook);
+      }, judgeAndApply);
   // The proof could not be read in time: nothing is applied or held. The script spools the hook on the 503, and the next
   // drain applies it through the replay gate. A final refusal would lose it, and a lost Stop loses the turn end.
   if (!guarded.ok && guarded.reason === CODEX_PROCESS_UNREAD) {

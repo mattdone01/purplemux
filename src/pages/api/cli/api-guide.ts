@@ -182,6 +182,11 @@ to an exit code through one table:
      3  refused by state (events, ADR-0043)      event-refused (each failed check),         after the evidence, scope
                                                  event-out-of-scope,                        or attempt changes
                                                  event-stale, event-check-unavailable
+     2  usage error (done, ADR-0044)             turn-end-invalid                           fix the command
+     3  refused by state (done, ADR-0044)        turn-end-refused (each failed check),      after the evidence changes
+                                                 turn-end-no-turn
+     3  not checked (done, ADR-0044)             turn-end-check-unavailable: no row written yes, bounded, or end the
+                                                                                            turn with the end line
      5  not ready (typed events, ADR-0043)       event-no-recipient                         yes, bounded
      5  not ready (Mission Control events)       target-unknown (the named agent could      yes, bounded: the
                                                  not be read; nothing written)              same events
@@ -1309,7 +1314,8 @@ POST /api/cli/worker-events
   "failures": [{ "check", "measured", "expected" }] (exit 3); 403 event-out-of-scope or forbidden
   (exit 3); 409 event-stale (exit 3): an old attempt, a scope changed during the checks, or an
   event already sent whose note has not expired ("noteId", "noteState"); 409
-  event-check-unavailable (exit 3); 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
+  event-check-unavailable (exit 3), also when the agent side or an evidence root cannot be read, a file
+  read times out, or a command gives no exit code; 409 note-cap (exit 3); 503 event-no-recipient (exit 5): no
   live holder or coordinator, nothing stored.
 
 ## Harness watches (ADR-0015)

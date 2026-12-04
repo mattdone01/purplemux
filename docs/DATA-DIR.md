@@ -609,6 +609,7 @@ Images attached via the chat input bar (drag/drop, paste, paperclip). Saved as `
 - Allowed MIME types: `image/png`, `image/jpeg`, `image/gif`, `image/webp`
 - Max size: 10 MB
 - Files are written with `0600` permissions
+- `GET /api/uploads/...` reads through the agent side: an absent image is 404; one that cannot be read is 503 `read-failed` with its code
 - Auto-cleanup on server start removes anything older than 24 hours
 - Manual cleanup: Settings → System → Attached Images → Clean now (or `POST /api/uploads/cleanup` with `{ "mode": "all" | "expired" }`)
 

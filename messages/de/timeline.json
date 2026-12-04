@@ -50,5 +50,6 @@
   "toolUsageCount": "{count} Tool-Nutzungen",
   "diffShow": "Diff anzeigen",
   "diffHide": "Diff ausblenden",
-  "closeAria": "Schließen"
+  "closeAria": "Schließen",
+  "imageNotLoaded": "Das Bild wurde nicht geladen"
 }

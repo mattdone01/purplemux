@@ -463,6 +463,10 @@ describe('whether the transcript exists is read through the agent side (#179 r1 
     if (!provider) throw new Error('no codex provider');
     vi.spyOn(provider, 'detectActiveSession').mockResolvedValue({ status: 'running', sessionId: sid(), jsonlPath: null, pid: 1, startedAt: null, cwd: null, unread: 'EIO' });
     vi.spyOn(provider, 'watchSessions').mockReturnValue({ stop: () => {} });
+    // The connect looks again (#198), and that lookup is the one it shows: the store still cannot be listed.
+    const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
+    files.list = async () => { throw readError('EIO'); };
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files });
     n += 1;
     const ws = new FakeSocket();
     await handleTimelineConnection(ws as never, { url: `/api/timeline?session=pt-ws-a-pane-b-tab-u${n}&panelType=codex-cli` } as never);

@@ -164,6 +164,9 @@ const TRANSCRIPT_READERS = [
   'src/lib/claude-usage-poller.ts',
   'src/pages/api/status/statusline.ts',
   'src/lib/aws-sso-cache.ts',
+  'src/lib/worker-event-validators.ts',
+  'src/lib/uploads-store.ts',
+  'src/pages/api/uploads/[...path].ts',
 ];
 
 /** The part that moves the server's own reads of the agents' files to the agent side: it must be empty before service-user mode. */
@@ -218,7 +221,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/confine.ts': [
     ['given', 'the S10 confined opens and real paths: each caller gives the root and the file',
       'open(file) ×2', 'readlink(`/proc/self/fd/${handle.fd}`)', 'realpath(current)', 'realpath(file)', 'realpath(path.resolve(root)) ×2',
-      'realpath(target)', 'realpathSync(current)', 'realpathSync(path.resolve(root))', 'stat(real)'],
+      'realpath(target)', 'stat(real)'],
   ],
   'src/lib/coordination-audit.ts': [['server', 'coordination.jsonl', 'stat(file)']],
   'src/lib/curator-service.ts': [['server', 'curator/eval/', 'readFile(path.join(evalDir(), \'match-standing-order.orders.json\'))']],
@@ -319,8 +322,6 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/tab-token.ts': [['server', 'the tab tokens file', 'readFileSync(file)']],
   'src/lib/timeline-server.ts': [
     ['server', 'a remote tab\'s copy of its transcript', 'existsSync(copy.jsonlPath)'],
-    ['S5b2-2d', 'a transcript and its project folder while a session starts, and on the resume path',
-      'existsSync(expectedJsonlPath) ×3', 'existsSync(jsonlPath)', 'existsSync(projectDir) ×2'],
   ],
   'src/lib/tmux.ts': [
     ['server', 'the app\'s own tmux.conf and bin/ files', 'readFile(TMUX_CONFIG_PATH) ×2', 'readFile(path.join(CLI_BIN_DIR, file))'],
@@ -328,7 +329,6 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/turn-error-holds.ts': [['server', 'its JSON under .purplemux', 'readFile(this.file())']],
   'src/lib/vapid-keys.ts': [['server', 'vapid keys', 'readFile(VAPID_FILE)']],
   'src/lib/watch-store.ts': [['server', 'the watch store', 'readFile(file)']],
-  'src/lib/worker-event-validators.ts': [['S5b2-2d', 'the evidence a worker names', 'realpath(p)', 'stat(p)']],
   'src/lib/workspace-deletions.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
   'src/lib/workspace-home.ts': [['server', 'workspaces.json (readServerJson); the agent home only through agentSide()', 'readFile(file)']],
   'src/lib/workspace-layout-read.ts': [['server', 'workspaces/<ws>/layout.json', 'readFile(resolveLayoutFile(workspaceId))']],
@@ -361,7 +361,7 @@ interface IReadHelper {
  */
 const READ_HELPERS: Record<string, Readonly<Record<string, IReadHelper>>> = {
   'src/lib/confine.ts': {
-    realOfDeepest: { paths: [0] }, confineReal: { paths: [0, 1] }, realpathInside: { paths: [0, 1] }, realpathInsideSync: { paths: [0, 1] },
+    realOfDeepest: { paths: [0] }, confineReal: { paths: [0, 1] }, realpathInside: { paths: [0, 1] },
     openChecked: { paths: [0] }, createChecked: { paths: [0] }, openVerified: { paths: [0, 1] }, openConfined: { paths: [0, 1] },
     readFileConfined: { paths: [0, 1] },
   },
@@ -435,12 +435,6 @@ const HELPER_CALLS: Record<string, readonly TReadEntry[]> = {
       'readRuleJudge(rule)', 'realOfDeepest(resolved)', 'realOrSelf(root)'],
   ],
   'src/lib/seat-host-io.ts': [['S5b2-2d', 'a seat\'s handoff file and its folder', 'openChecked(file)', 'realOfDeepest(folder)']],
-  'src/lib/status-manager.ts': [
-    ['S5b2-2d', 'a codex hook\'s transcript under ~/.codex/sessions', 'realpathInsideSync(CODEX_SESSIONS_DIR, meta.jsonlPath)'],
-  ],
-  'src/lib/uploads-store.ts': [
-    ['S5b2-2d', 'the upload an image GET names, under ~/.purplemux/uploads', 'openConfined(UPLOADS_DIR, ...segments)'],
-  ],
   'src/lib/workspace-store.ts': [
     ['server', 'the legacy layout file and workspaces/<ws>/layout.json',
       'readLayoutFile(LEGACY_LAYOUT_FILE)', 'readLayoutFile(layoutFile)', 'writeLayoutFile(layoutFile) ×2'],
@@ -468,7 +462,7 @@ const DERIVED_NOT_HELPERS: Record<string, string> = {
 };
 
 /** Modules that read an agent file's bytes through the agent side and keep an fs metadata call: no other fs read. */
-const AGENT_READERS_WITH_METADATA = ['src/lib/timeline-server.ts', 'src/lib/worker-event-validators.ts'];
+const AGENT_READERS_WITH_METADATA: string[] = [];
 const METADATA_READ = /^(stat|lstat|access|exists|readdir|realpath|readlink)(Sync)?\(/;
 
 /**
@@ -486,6 +480,8 @@ const TRANSCRIPT_READERS_WITH_SERVER_FILES: Record<string, { paths: string[]; wh
     // The codex child's output file is agent-side, in stats/codex-summary.ts (#170 r1 finding 2).
     what: 'stats/daily-reports/ (its cache)',
   },
+  // S5b2-2d part 7b: the expected transcript, its project folder and the resume path are asked of the agent side.
+  'src/lib/timeline-server.ts': { paths: ['copy.jsonlPath'], what: 'remote-transcripts/ (a remote tab\'s copy, the server\'s own)' },
 };
 
 /**
@@ -749,7 +745,7 @@ const helperOf = (call: ts.CallExpression, m: INameModule, helpers: ReadonlyMap<
 
 /**
  * The exported functions that read a path they are given, with the parameters they read: confine.ts
- * `realpathInsideSync(root, target)` reads both. A parameter counts when a path built of it goes to an fs read, or to
+ * `realpathInside(root, target)` reads both. A parameter counts when a path built of it goes to an fs read, or to
  * the read parameter of another such function, to a fixed point over every module.
  */
 const deriveReadHelpers = (modules: readonly IReadModule[]): Map<string, TReadParams> => {
@@ -834,7 +830,7 @@ const fsReadCalls = (sf: ts.SourceFile, fsb: IBindings): Map<ts.CallExpression, 
 };
 
 /** The calls that read an agent's file through the agent side (S5b2-2a, S5b2-2c): a module that binds one is a reader. */
-const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
+const SOURCE_READS = new Set(['transcriptSource', 'transcriptSourceWith', 'agentFileSource', 'uploadSource', 'transcriptLines', 'transcriptText', 'readTranscript']);
 
 /**
  * The source reads `sf` reaches in the source modules (transcript-source, path-validation): a name it binds (an import,
@@ -1130,10 +1126,6 @@ describe('every fs read in src is listed with whose file it reads (S5b2-2d, #194
       'src/lib/path-validation.ts': 3,
       'src/lib/pulse-fs.ts': 6,
       'src/lib/seat-host-io.ts': 2,
-      'src/lib/status-manager.ts': 1,
-      'src/lib/timeline-server.ts': 6,
-      'src/lib/uploads-store.ts': 1,
-      'src/lib/worker-event-validators.ts': 2,
       'src/pages/api/cli/tabs/[tabId]/bg.ts': 1,
       'src/pages/api/layout/file-content.ts': 4,
     });
@@ -1157,7 +1149,9 @@ describe('the second check: the read helpers and the agent-home paths that can b
   });
 
   it(`a call that hands an agent-home path to a read helper is classed ${AGENT_HOME_PART}`, () => {
-    expect([...scan.homeHelperReads.keys()]).not.toEqual([]);
+    // Parts 7a (#196) and 7b (#198) moved the last two such calls (uploads-store.ts, status-manager.ts). A new one fails
+    // here until it is listed; the synthetic cases below show that the derivation finds one.
+    expect([...scan.homeHelperReads.keys()]).toEqual([]);
     const wrong = [...scan.homeHelperReads].flatMap(([file, names]) =>
       names.filter((name) => !sitesOf(file, AGENT_HOME_PART).some((site) => site.startsWith(`${name}(`))).map((name) => `${file} ${name}`));
     expect(wrong).toEqual([]);
