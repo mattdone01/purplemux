@@ -520,6 +520,24 @@ describe('the grok session watch', () => {
       watcher.stop();
     });
 
+    it("names the arguments' session for the next grok when the end's own detection could not be read", async () => {
+      const { watcher, seen } = await resumed();
+      const { processState, readChildPids } = await import('@/lib/process-utils');
+      await emitHook(NEXT, '/srv/next/updates.jsonl');
+      vi.advanceTimersToNextTimer();
+      await settle();
+      vi.mocked(processState).mockResolvedValueOnce('gone');
+      vi.mocked(readChildPids).mockClear();
+      vi.mocked(readChildPids).mockResolvedValueOnce(null);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual([NEXT, 'unknown']));
+      proc.children.set(PANE, [GROK + 1]);
+      proc.args.set(GROK + 1, `grok --resume ${SESSION}`);
+      vi.advanceTimersToNextTimer();
+      await vi.waitFor(() => expect(seen).toEqual([NEXT, 'unknown', SESSION]));
+      watcher.stop();
+    });
+
     it("names the arguments' session again after an end that the watch saw with no process of its own", async () => {
       const { watcher, seen } = await resumed();
       await emitHook(NEXT, '/srv/next/updates.jsonl');
