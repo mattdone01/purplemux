@@ -11,8 +11,9 @@ const log = (event: string, fields: Record<string, unknown>): void => {
 };
 
 // Before the first dial: a runner that would look for tmux in another folder or another /tmp than the live server's
-// refuses (S8a-4: TMUX_TMPDIR, then the live server's own view).
-const view = runnerStartProblem(process.env, process.getuid?.() ?? -1);
+// refuses (S8a-4: TMUX_TMPDIR, a sandbox, then the live server's own view). A listener that is not the agents' server
+// gives a note.
+const view = runnerStartProblem(process.env, process.getuid?.() ?? -1, { note: (note) => log('runner-tmux-view-note', { note }) });
 if (view) {
   log('runner-tmux-view-refused', { ...view });
   process.exit(RUNNER_REFUSED_EXIT);

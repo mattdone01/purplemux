@@ -156,6 +156,21 @@ describe('awaitServiceUserAgentSide', () => {
     expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
   });
 
+  it('a listen that fails after the place check passed: a socket path over the limit, listen EINVAL, refused at once (S8a-4 r2)', async () => {
+    // The folder is a 0755 folder of the server and no file is at the path, so the place check passes; the socket path
+    // limit (108 bytes) then fails the listen itself, which only the server's error listener reports.
+    const file = path.join(scratch, `${'x'.repeat(120)}.sock`);
+    startOn(file);
+    const r = refusal();
+    const started = Date.now();
+    await awaitServiceUserAgentSide(log, r.options());
+    expect(Date.now() - started).toBeLessThan(WAIT_MS);
+    expect(logs.filter(([event]) => event === 'runner-socket-refused')).toEqual([]);
+    expect(lineOf('agent-side-boot-refused')).toMatchObject({ reason: 'listen EINVAL' });
+    expect(r.exits).toEqual([3]);
+    expect(r.atExit()?.side).toBe(REFUSING_AGENT_SIDE);
+  });
+
   it.each(['SIGTERM', 'SIGINT'])('a %s during the wait closes the socket, unlinks its file and exits 0 (r1 item 3a)', async (signal) => {
     const file = socketPath();
     const server = startOn(file)!;

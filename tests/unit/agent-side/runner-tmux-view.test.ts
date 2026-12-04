@@ -1,11 +1,9 @@
 import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
-import net from 'net';
 import os from 'os';
 import path from 'path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
-  HOST_READS,
   RUNNER_REFUSED_EXIT,
   runnerStartProblem,
   runnerTmuxServerProblem,
@@ -15,7 +13,7 @@ import {
 } from '@/lib/agent-side/runner-tmux-view';
 
 // S8a-4 ruling: the runner refuses to start when it would look for tmux in another folder (step 1, TMUX_TMPDIR) or in
-// another /tmp (step 2', review r1 finding 2: the live tmux server's own view) than the live server's.
+// another /tmp (step 2': a sandbox, then the live tmux server's own view) than the live server's.
 
 const ROOT = path.resolve(__dirname, '../../..');
 const TSX = path.join(ROOT, 'node_modules', '.bin', 'tsx');
@@ -76,6 +74,8 @@ describe('the runner start guard (S8a-4)', () => {
 
 const SOCK = '/tmp/tmux-1000/purple';
 const HEADER = 'Num       RefCount Protocol Flags    Type St Inode Path';
+const HOST_MAP = '         0          0 4294967295\n';
+const SANDBOX = "the runner runs in a user namespace, a sandbox of its unit: its /tmp and its network may not be the host's";
 
 /** A /proc/net/unix line; by default a stream socket that listens. */
 const unixLine = (inode: number, file: string, kind: { flags?: string; type?: string; st?: string } = {}): string =>
@@ -90,14 +90,16 @@ interface IProc {
   view?: string;
 }
 
-/** A fixture host: the /proc/net/unix texts in read order (the last one repeats), the runner's view of SOCK, the processes. */
+/** A fixture host: its uid_map, the /proc/net/unix texts in read order (the last one repeats), the runner's view of SOCK, the processes. */
 interface IHost {
+  uidMap: string;
   tables: string[];
   own: string;
   procs: Record<string, IProc>;
 }
 
 const live = (over: Partial<IHost> = {}): IHost => ({
+  uidMap: HOST_MAP,
   tables: [table(unixLine(4242, SOCK))],
   own: '47:345',
   procs: {
@@ -108,6 +110,12 @@ const live = (over: Partial<IHost> = {}): IHost => ({
   },
   ...over,
 });
+
+/** The processes of live() with [changes]. */
+const procsWith = (changes: Record<string, IProc>): Record<string, IProc> => ({ ...live().procs, ...changes });
+
+/** The tmux server of live() with another view of SOCK. */
+const serverView = (view: string): Record<string, IProc> => procsWith({ '3505': { ...live().procs['3505'], view } });
 
 /** The reads of [host]; an E... value is thrown as that fs error. `calls` records each list, read and lstat. */
 const hostReads = (host: IHost): IRunnerHostReads & { calls: string[] } => {
@@ -125,6 +133,7 @@ const hostReads = (host: IHost): IRunnerHostReads & { calls: string[] } => {
     calls,
     read: (file) => {
       calls.push(`read ${file}`);
+      if (file === '/proc/self/uid_map') return value(host.uidMap);
       if (file === '/proc/net/unix') return value(host.tables[Math.min(tableReads++, host.tables.length - 1)]);
       const [proc] = procOf(/^\/proc\/(\d+)\/comm$/, file);
       return proc ? `${proc.comm}\n` : fail('ENOENT');
@@ -150,9 +159,45 @@ const hostReads = (host: IHost): IRunnerHostReads & { calls: string[] } => {
   };
 };
 
-const fdLists = (calls: string[]): string[] => calls.filter((call) => /^list \/proc\/\d+\/fd$/.test(call));
+/** Step 2' on [host]: the problem, the notes it gave, and the reads it made. */
+const check = (host: IHost) => {
+  const reads = hostReads(host);
+  const notes: string[] = [];
+  const problem = runnerTmuxServerProblem(1000, { reads, note: (text) => notes.push(text) });
+  return { problem, notes, calls: reads.calls };
+};
 
-describe('the runner start guard, step 2\': the live tmux server\'s own view (S8a-4 review r1 finding 2)', () => {
+const fdLists = (calls: string[]): string[] => calls.filter((call) => /^list \/proc\/\d+\/fd$/.test(call));
+const lstats = (calls: string[]): string[] => calls.filter((call) => call.startsWith('lstat'));
+
+/** The note of a listener at SOCK with no tmux holder that the runner can read. */
+const notOurs = (inode: number, closed = 0): string =>
+  `a listener at ${SOCK} (socket inode ${inode}) has no tmux holder that this runner can read: not the agents' server` +
+  (closed > 0 ? `; tmux processes closed to this runner: ${closed}` : '');
+
+describe('the runner start guard, step 2\': a sandbox, then the live tmux server\'s own view (S8a-4 r1 finding 2, r2 findings 1 and 3)', () => {
+  it('a runner outside the host\'s user namespace refuses before any other read, with or without a listener in sight', () => {
+    for (const [map, measured] of [
+      ['      1000       1000          1\n', '/proc/self/uid_map: 1000 1000 1'],
+      ['         0       1000          1\n         1     100000      65536\n', '/proc/self/uid_map: 0 1000 1; 1 100000 65536'],
+      ['', '/proc/self/uid_map: empty'],
+    ]) {
+      // PrivateNetwork gives the unit its own /proc/net/unix, with no listener in it (r2 finding 3).
+      for (const tables of [[table(unixLine(4242, SOCK))], [table()]]) {
+        const { problem, notes, calls } = check(live({ uidMap: map, tables }));
+        expect(problem).toEqual({ reason: SANDBOX, measured, expected: '0 0 4294967295 (the host\'s user namespace)' });
+        expect(notes).toEqual([]);
+        expect(calls).toEqual(['read /proc/self/uid_map']);
+      }
+    }
+    expect(check(live({ uidMap: 'EACCES' })).problem).toEqual({
+      reason: 'the runner cannot read /proc/self/uid_map, so it cannot tell whether it runs in a sandbox',
+      measured: 'read /proc/self/uid_map: EACCES',
+      expected: '0 0 4294967295 (the host\'s user namespace)',
+    });
+    expect(check(live({ uidMap: '0 0 4294967295' })).problem).toBeNull();
+  });
+
   it('no live server at the socket passes and reads no file: only a stream socket that listens at the exact path is one', () => {
     for (const lines of [
       [],
@@ -165,121 +210,139 @@ describe('the runner start guard, step 2\': the live tmux server\'s own view (S8
       [unixLine(3, '/tmp/tmux-1001/purple'), unixLine(4, '/tmp/tmux-1000/default'), unixLine(5, `${SOCK} x`)],
       [unixLine(6, `@${SOCK}`), unixLine(7, ''), 'a line that does not parse'],
     ]) {
-      const reads = hostReads(live({ tables: [table(...lines)] }));
-      expect(runnerTmuxServerProblem(1000, reads), lines.join(' | ')).toBeNull();
-      expect(reads.calls.filter((call) => call.startsWith('lstat'))).toEqual([]);
+      const { problem, notes, calls } = check(live({ tables: [table(...lines)] }));
+      expect(problem, lines.join(' | ')).toBeNull();
+      expect(notes).toEqual([]);
+      expect(lstats(calls)).toEqual([]);
     }
   });
 
-  it('the same file in both views passes; the tmux processes are read first, and the scan ends at the holder', () => {
-    const reads = hostReads(live());
-    expect(runnerTmuxServerProblem(1000, reads)).toBeNull();
-    expect(fdLists(reads.calls)).toEqual(['list /proc/3505/fd']);
-    expect(reads.calls.filter((call) => call.startsWith('lstat'))).toEqual([`lstat ${SOCK}`, `lstat /proc/3505/root${SOCK}`]);
-    const other = live().procs;
-    other['3505'] = { comm: 'node', fds: { '9': 'socket:[4242]' }, view: '47:345' };
-    expect(runnerTmuxServerProblem(1000, hostReads(live({ procs: other })))).toBeNull();
+  it('the same file in both views passes with no note; only tmux processes are read, and the scan ends at the holder', () => {
+    const { problem, notes, calls } = check(live({ procs: procsWith({ '3600': { comm: 'tmux: client', fds: { '3': 'socket:[5555]' } } }) }));
+    expect(problem).toBeNull();
+    expect(notes).toEqual([]);
+    expect(fdLists(calls)).toEqual(['list /proc/3505/fd']);
+    expect(lstats(calls)).toEqual([`lstat ${SOCK}`, `lstat /proc/3505/root${SOCK}`]);
   });
 
-  it('another file in the server\'s view refuses: the runner has another /tmp', () => {
-    const procs = live().procs;
-    procs['3505'] = { ...procs['3505'], view: '47:999' };
-    expect(runnerTmuxServerProblem(1000, hostReads(live({ procs })))).toEqual({
-      reason: `the tmux server (pid 3505) sees another file at ${SOCK} than this runner: the runner has another /tmp`,
+  it('a listener with no tmux holder that the runner can read is not the agents\' server: a note, never a refusal (r2 finding 1)', () => {
+    // A line that a socket path with a newline wrote, or another uid's listener in its own mount namespace: no tmux
+    // process of this uid holds it, and the runner's own /tmp has no file there.
+    const forged = check(live({ tables: [table(unixLine(999, SOCK))], own: 'ENOENT' }));
+    expect(forged).toMatchObject({ problem: null, notes: [notOurs(999)] });
+    expect(lstats(forged.calls)).toEqual([]);
+    // The inode of a socket that a process of this uid holds, but not a tmux process (an agent in a sandbox, say).
+    const other = check(live({
+      tables: [table(unixLine(999, SOCK))],
+      procs: procsWith({ '5000': { comm: 'node', fds: { '7': 'socket:[999]' }, view: '48:1' } }),
+    }));
+    expect(other).toMatchObject({ problem: null, notes: [notOurs(999)] });
+    expect(fdLists(other.calls)).not.toContain('list /proc/5000/fd');
+    // tmux processes whose descriptors are closed to the runner; one that exits during the scan is not counted.
+    const shut = check(live({
+      tables: [table(unixLine(999, SOCK))],
+      procs: procsWith({ '3505': { comm: 'tmux: server', fds: 'EACCES' }, '3600': { comm: 'tmux: client', fds: 'ENOENT' } }),
+    }));
+    expect(shut).toMatchObject({ problem: null, notes: [notOurs(999, 1)] });
+    // Beside the live server, a false line changes nothing but its note.
+    expect(check(live({ tables: [table(unixLine(4242, SOCK), unixLine(999, SOCK))] }))).toMatchObject({ problem: null, notes: [notOurs(999)] });
+  });
+
+  it('a found tmux holder that sees another file refuses: another inode, or a file in one view only', () => {
+    expect(check(live({ procs: serverView('47:999') })).problem).toEqual({
+      reason: `the tmux server (pid 3505) sees another file at ${SOCK} than this runner`,
       measured: 'this runner: 47:345; pid 3505: 47:999 (device:inode)',
-      expected: 'the same device and inode',
+      expected: 'the same file in both views',
+    });
+    expect(check(live({ own: 'ENOENT' })).problem?.measured).toBe('this runner: no file; pid 3505: 47:345 (device:inode)');
+    expect(check(live({ procs: serverView('ENOENT') })).problem?.measured).toBe('this runner: 47:345; pid 3505: no file (device:inode)');
+  });
+
+  it('no file in either view passes, with a note: the server\'s socket file is gone', () => {
+    expect(check(live({ own: 'ENOENT', procs: serverView('ENOENT') }))).toMatchObject({
+      problem: null,
+      notes: [`the tmux server (pid 3505, socket inode 4242) has no file at ${SOCK} in either view: its socket file is gone`],
     });
   });
 
-  it('no file at the socket in the runner\'s view refuses', () => {
-    expect(runnerTmuxServerProblem(1000, hostReads(live({ own: 'ENOENT' })))).toEqual({
-      reason: `a tmux server listens at ${SOCK}, but this runner finds no file there: it has another /tmp than the server, or the server's socket file is gone`,
-      measured: `lstat ${SOCK}: ENOENT`,
-      expected: `the live server's socket file at ${SOCK}`,
-    });
-  });
-
-  it('no file in the server\'s own view refuses; a server view closed to the runner refuses with its own cause', () => {
-    const view = (code: string) => {
-      const procs = live().procs;
-      procs['3505'] = { ...procs['3505'], view: code };
-      return runnerTmuxServerProblem(1000, hostReads(live({ procs })));
-    };
-    expect(view('ENOENT')).toEqual({
-      reason: `the tmux server (pid 3505) has no file at ${SOCK} in its own view`,
-      measured: `lstat /proc/3505/root${SOCK}: ENOENT`,
-      expected: `the file this runner sees at ${SOCK} (47:345)`,
-    });
-    expect(view('EACCES')).toEqual({
+  it('a closed view refuses: the found server\'s, or the runner\'s own', () => {
+    expect(check(live({ procs: serverView('EACCES') })).problem).toEqual({
       reason: 'the tmux server\'s view (pid 3505) is closed to this runner',
       measured: `lstat /proc/3505/root${SOCK}: EACCES`,
-      expected: `the file this runner sees at ${SOCK} (47:345)`,
+      expected: `what this runner sees at ${SOCK} (47:345)`,
+    });
+    expect(check(live({ own: 'EACCES' })).problem).toEqual({
+      reason: `this runner cannot read ${SOCK}`,
+      measured: `lstat ${SOCK}: EACCES`,
+      expected: 'the socket file, or no file',
     });
   });
 
-  it('no readable holder refuses (unknown is not a pass); a process that exits during the scan is not counted', () => {
-    const procs = live().procs;
-    procs['3505'] = { comm: 'tmux: server', fds: 'EACCES' };
-    procs['3600'] = { comm: 'tmux: client', fds: 'ENOENT' };
-    expect(runnerTmuxServerProblem(1000, hostReads(live({ procs })))).toEqual({
-      reason: `no process that this runner can read holds the tmux socket at ${SOCK}, so the server's view cannot be compared`,
-      measured: 'socket inode 4242: no readable holder (3 processes closed to this runner)',
-      expected: 'a holder of the same uid with no capability: the tmux server',
-    });
-  });
-
-  it('a refusal is read twice: a server that exits between the reads passes, and one that stays refuses', () => {
-    const gone = hostReads(live({ own: 'ENOENT', tables: [table(unixLine(4242, SOCK)), table()] }));
-    expect(runnerTmuxServerProblem(1000, gone)).toBeNull();
-    const stays = hostReads(live({ own: 'ENOENT' }));
-    expect(runnerTmuxServerProblem(1000, stays)).not.toBeNull();
+  it('a refusal is read twice: a server that exits between the reads passes; the notes are those of the read that decides', () => {
+    const gone = check(live({ own: 'ENOENT', tables: [table(unixLine(4242, SOCK), unixLine(999, SOCK)), table(unixLine(999, SOCK))] }));
+    expect(gone).toMatchObject({ problem: null, notes: [notOurs(999)] });
+    const stays = check(live({ own: 'ENOENT' }));
+    expect(stays.problem).not.toBeNull();
     expect(stays.calls.filter((call) => call === 'read /proc/net/unix')).toHaveLength(2);
-    const once = hostReads(live());
-    runnerTmuxServerProblem(1000, once);
+    const once = check(live({ tables: [table(unixLine(4242, SOCK), unixLine(999, SOCK))] }));
     expect(once.calls.filter((call) => call === 'read /proc/net/unix')).toHaveLength(1);
+    expect(once.notes).toEqual([notOurs(999)]);
   });
 
   it('a /proc/net/unix that cannot be read refuses', () => {
-    expect(runnerTmuxServerProblem(1000, hostReads(live({ tables: ['EACCES'] })))).toEqual({
+    expect(check(live({ tables: ['EACCES'] })).problem).toEqual({
       reason: 'the runner cannot read /proc/net/unix, so it cannot find the live tmux server',
       measured: 'read /proc/net/unix: EACCES',
       expected: 'a readable /proc/net/unix',
     });
   });
 
-  it('two live servers at the socket: each must be the runner\'s file', () => {
-    const two = (view: string) => {
-      const procs = live().procs;
-      procs['7000'] = { comm: 'tmux: server', fds: { '3': 'socket:[4343]' }, view };
-      return runnerTmuxServerProblem(1000, hostReads(live({ procs, tables: [table(unixLine(4242, SOCK), unixLine(4343, SOCK))] })));
-    };
+  it('two live servers at the socket: each found tmux holder must see the runner\'s file', () => {
+    const two = (view: string) => check(live({
+      procs: procsWith({ '7000': { comm: 'tmux: server', fds: { '3': 'socket:[4343]' }, view } }),
+      tables: [table(unixLine(4242, SOCK), unixLine(4343, SOCK))],
+    })).problem;
     expect(two('47:345')).toBeNull();
     expect(two('48:12')?.measured).toBe('this runner: 47:345; pid 7000: 48:12 (device:inode)');
   });
 
-  it.skipIf(process.platform !== 'linux')('on this host\'s /proc: a socket that this process listens on passes; with its file removed, it refuses', async () => {
+  it.skipIf(process.platform !== 'linux')('on this host\'s /proc: a tmux-named process that listens there passes; with its file removed, a note', async () => {
     const file = path.join(scratch, 'purple');
-    const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(file, resolve));
+    const code = `process.title = 'tmux: server'; require('net').createServer().listen(${JSON.stringify(file)}, () => console.log('ready'));`;
+    const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'ignore'] });
     try {
+      await new Promise<void>((resolve, reject) => {
+        child.stdout!.on('data', (chunk: Buffer) => {
+          if (chunk.toString().includes('ready')) resolve();
+        });
+        child.once('exit', (status) => reject(new Error(`the listener exited ${status}`)));
+      });
       const uid = process.getuid?.() ?? -1;
-      expect(runnerTmuxServerProblem(uid, HOST_READS, file)).toBeNull();
+      const notes: string[] = [];
+      expect(runnerTmuxServerProblem(uid, { file, note: (text) => notes.push(text) })).toBeNull();
+      expect(notes).toEqual([]);
       fs.unlinkSync(file);
-      expect(runnerTmuxServerProblem(uid, HOST_READS, file)?.measured).toBe(`lstat ${file}: ENOENT`);
+      expect(runnerTmuxServerProblem(uid, { file, note: (text) => notes.push(text) })).toBeNull();
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toMatch(new RegExp(`^the tmux server \\(pid ${child.pid}, socket inode \\d+\\) has no file at ${file} in either view`));
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      child.kill('SIGTERM');
     }
   });
 
-  it('the entry check: step 1 refuses first and reads nothing; with step 1 passed, step 2\' decides', () => {
+  it('the entry check: step 1 refuses first and reads nothing; with step 1 passed, step 2\' decides and its notes reach the caller', () => {
     const reads = hostReads(live({ own: 'ENOENT' }));
-    expect(runnerStartProblem({ TMUX_TMPDIR: '/var/tmp' }, 1000, reads)?.measured).toBe('TMUX_TMPDIR=/var/tmp');
+    expect(runnerStartProblem({ TMUX_TMPDIR: '/var/tmp' }, 1000, { reads })?.measured).toBe('TMUX_TMPDIR=/var/tmp');
     expect(reads.calls).toEqual([]);
-    expect(runnerStartProblem({ TMUX_TMPDIR: '' }, 1000, reads)?.measured).toBe(`lstat ${SOCK}: ENOENT`);
-    expect(runnerStartProblem({}, 1000, hostReads(live()))).toBeNull();
+    expect(runnerStartProblem({ TMUX_TMPDIR: '' }, 1000, { reads })?.measured).toBe('this runner: no file; pid 3505: 47:345 (device:inode)');
+    expect(runnerStartProblem({}, 1000, { reads: hostReads(live()) })).toBeNull();
+    expect(runnerStartProblem({}, 1000, { reads: hostReads(live({ uidMap: '1000 1000 1' })) })?.reason).toBe(SANDBOX);
+    const notes: string[] = [];
+    expect(runnerStartProblem({}, 1000, { reads: hostReads(live({ tables: [table(unixLine(999, SOCK))] })), note: (text) => notes.push(text) })).toBeNull();
+    expect(notes).toEqual([notOurs(999)]);
   });
 
-  it('the guard checks the socket that the tmux commands use, and the entry runs both steps before its first dial', () => {
+  it('the guard checks the socket that the tmux commands use, and the entry runs both steps, with a note logger, before its first dial', () => {
     expect(tmuxSocketFile(1000)).toBe(SOCK);
     for (const file of ['src/lib/tmux.ts', 'src/lib/terminal-server.ts']) {
       const text = fs.readFileSync(path.join(ROOT, file), 'utf-8');
@@ -287,8 +350,8 @@ describe('the runner start guard, step 2\': the live tmux server\'s own view (S8
       expect(text, file).not.toMatch(/const TMUX_SOCKET\s*=/);
     }
     const entry = fs.readFileSync(path.join(ROOT, 'runner.ts'), 'utf-8');
-    const check = entry.indexOf('const view = runnerStartProblem(process.env, process.getuid?.() ?? -1);');
-    expect(check).toBeGreaterThan(0);
-    expect(check).toBeLessThan(entry.indexOf('startRunner({'));
+    const at = entry.indexOf("const view = runnerStartProblem(process.env, process.getuid?.() ?? -1, { note: (note) => log('runner-tmux-view-note', { note }) });");
+    expect(at).toBeGreaterThan(0);
+    expect(at).toBeLessThan(entry.indexOf('startRunner({'));
   });
 });
