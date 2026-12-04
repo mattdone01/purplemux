@@ -6,6 +6,8 @@ import { LOCAL_PROC } from '@/lib/agent-side/local-proc';
 import { localSignal, localWatch } from '@/lib/agent-side/local-watch';
 import { childEnv } from '@/lib/child-env';
 import { agentCwdOf, agentEnvOf, agentHomeCwd } from '@/lib/agent-side/env';
+import { KILL_GRACE_MS } from '@/lib/agent-side/protocol';
+import { fd3Failure, folderStart, spawnErrorOf, stderrFailure } from '@/lib/agent-side/spawn-in-folder';
 import type {
   IAgentExecError,
   IAgentExecRequest,
@@ -19,25 +21,47 @@ import type {
 
 // The local agent side: the server's own process runs the command, as before S5. This is the only server module that
 // loads child_process or node-pty (tests/unit/lib/child-process-sites.test.ts). Every child gets `childEnv(...)`: the
-// side's own environment with the request's changes, without a credential (S2; agent-side/env.ts).
+// side's own environment with the request's changes, without a credential (S2; agent-side/env.ts). A request with a working
+// folder starts through the sh step of spawn-in-folder.ts, so no folder or program that hangs can hold this thread
+// (later_spawn_cwd_hung); node-pty's fork does not wait for the exec, so the pty starts as before (measured).
 
 const timedOutError = (timeoutMs: number, signal: NodeJS.Signals): IAgentExecError =>
   Object.assign(new Error(`Command timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT', killed: true, signal }) as IAgentExecError;
 
+/**
+ * The server's own exec. At the timeout its child gets SIGTERM, and the call waits for it. A child that no signal can end
+ * (one that waits in the kernel on a mount that does not answer: a FUSE request already sent is waited for
+ * uninterruptibly) never closes, so KILL_GRACE_MS after the timeout the child gets SIGKILL and the call rejects ETIMEDOUT,
+ * as execBounded does (later_spawn_cwd_hung).
+ */
 const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {
     const encoding = request.encoding === 'buffer' ? 'buffer' : 'utf-8';
+    let settled = false;
+    let bound: NodeJS.Timeout | undefined;
+    const env = childEnv(agentEnvOf(request.envBase, request.env));
+    const start = folderStart(request.file, request.args, agentCwdOf(request.cwd), env, 'stderr');
     const child = cp.execFile(
-      request.file,
-      [...request.args],
+      start.file,
+      start.args,
       {
-        cwd: agentCwdOf(request.cwd),
-        env: childEnv(agentEnvOf(request.envBase, request.env)),
+        cwd: start.cwd,
+        env,
         timeout: request.timeoutMs,
         maxBuffer: request.maxBuffer,
         encoding,
       },
       (error: cp.ExecFileException | null, stdout: string | Buffer, stderr: string | Buffer) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bound);
+        const failed = error ? stderrFailure(start, error.code, stderr) : null;
+        if (failed) {
+          // No program ran: the folder or the program is not there. Node's own spawn error, with no output.
+          const empty = encoding === 'buffer' ? Buffer.alloc(0) : '';
+          reject(Object.assign(spawnErrorOf(failed, request.file, request.args), { stdout: empty, stderr: empty }) as IAgentExecError);
+          return;
+        }
         if (error) {
           reject(Object.assign(error, { stdout, stderr }) as IAgentExecError);
           return;
@@ -51,6 +75,15 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
         resolve({ stdout, stderr });
       },
     );
+    bound = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const empty = encoding === 'buffer' ? Buffer.alloc(0) : '';
+      reject(Object.assign(timedOutError(request.timeoutMs, 'SIGKILL'), { stdout: empty, stderr: empty }));
+    }, request.timeoutMs + KILL_GRACE_MS);
     child.stdin?.on('error', () => {});
     child.stdin?.end(request.input ?? '');
   });
@@ -60,7 +93,7 @@ const exec = (request: IAgentExecRequest): Promise<IAgentExecResult> =>
  * option on). At the timeout the group gets SIGTERM; a group still there `graceMs` later gets SIGKILL, the pipes are
  * dropped, and the call rejects ETIMEDOUT at once. So a child that ignores SIGTERM, or a grandchild that holds a pipe,
  * cannot keep the call open. Output past maxBuffer ends the group too, as execFile does for its child. The server's own
- * exec is `exec` above: it signals its child only, and waits for it.
+ * exec is `exec` above: it signals its child only, and waits for it up to KILL_GRACE_MS past the timeout.
  */
 export const execBounded = (request: IAgentExecRequest, graceMs: number): Promise<IAgentExecResult> =>
   new Promise((resolve, reject) => {
@@ -83,12 +116,16 @@ export const execBounded = (request: IAgentExecRequest, graceMs: number): Promis
       if (error) reject(Object.assign(error, output()));
       else resolve(output());
     };
-    const child = cp.spawn(request.file, [...request.args], {
-      cwd: agentCwdOf(request.cwd),
-      env: childEnv(agentEnvOf(request.envBase, request.env)),
+    const env = childEnv(agentEnvOf(request.envBase, request.env));
+    const start = folderStart(request.file, request.args, agentCwdOf(request.cwd), env, 'fd3');
+    const child = cp.spawn(start.file, start.args, {
+      cwd: start.cwd,
+      env,
       detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: start.fd3 ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
     });
+    let reported = '';
+    child.stdio[3]?.on('data', (chunk: Buffer) => { reported += chunk.toString('utf-8'); });
     const group = (signal: NodeJS.Signals): void => {
       try {
         if (child.pid) process.kill(-child.pid, signal);
@@ -130,7 +167,10 @@ export const execBounded = (request: IAgentExecRequest, graceMs: number): Promis
     child.on('error', (error) => finish(error as IAgentExecError));
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
       if (text) for (const index of [0, 1] as const) takeText(index, decoders[index].end());
-      if (timedOutWith) finish(timedOutError(request.timeoutMs, timedOutWith));
+      const failed = fd3Failure(reported);
+      // No program ran: the folder or the program is not there. Node's own spawn error.
+      if (failed) finish(spawnErrorOf(failed, request.file, request.args) as IAgentExecError);
+      else if (timedOutWith) finish(timedOutError(request.timeoutMs, timedOutWith));
       // As execFile: an overflow reports neither `killed` nor `signal`, so no caller reads it as a timeout.
       else if (overflow) finish(overflow);
       else if (code === 0 && signal === null) finish(null);
@@ -155,11 +195,28 @@ export const execBounded = (request: IAgentExecRequest, graceMs: number): Promis
   });
 
 const processOf = (request: IAgentProcessRequest): IAgentProcess => {
-  const child = cp.spawn(request.file, [...request.args], {
-    cwd: agentCwdOf(request.cwd),
-    env: childEnv(agentEnvOf(request.envBase, request.env)),
+  const env = childEnv(agentEnvOf(request.envBase, request.env));
+  const start = folderStart(request.file, request.args, agentCwdOf(request.cwd), env, 'fd3');
+  const child = cp.spawn(start.file, start.args, {
+    cwd: start.cwd,
+    env,
     detached: request.detached ?? false,
-    stdio: [request.stdin ?? 'pipe', 'pipe', 'pipe'],
+    stdio: start.fd3 ? [request.stdin ?? 'pipe', 'pipe', 'pipe', 'pipe'] : [request.stdin ?? 'pipe', 'pipe', 'pipe'],
+  });
+  let reported = '';
+  child.stdio[3]?.on('data', (chunk: Buffer) => { reported += chunk.toString('utf-8'); });
+  const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = [];
+  const errorListeners: Array<(error: Error) => void> = [];
+  child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+    const failed = fd3Failure(reported);
+    if (!failed) {
+      for (const listener of exitListeners) listener(code, signal);
+      return;
+    }
+    // No program ran: as a direct spawn, its error, then a close with the negative errno.
+    const error = spawnErrorOf(failed, request.file, request.args);
+    for (const listener of errorListeners) listener(error);
+    for (const listener of exitListeners) listener(error.errno ?? null, null);
   });
   return {
     get pid() {
@@ -172,9 +229,10 @@ const processOf = (request: IAgentProcessRequest): IAgentProcess => {
       child.stderr?.on('data', listener);
     },
     onExit: (listener) => {
-      child.on('close', listener);
+      exitListeners.push(listener);
     },
     onError: (listener) => {
+      errorListeners.push(listener);
       child.on('error', listener);
       child.stdin?.on('error', listener);
     },
