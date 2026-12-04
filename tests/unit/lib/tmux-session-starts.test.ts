@@ -118,7 +118,9 @@ describe('backfillSessionStarts: one list-panes -a read, and only missing record
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const side = fakeSide([line('pt-race', 4600)], { 4600: '99' }, gate);
     const backfill = backfillSessionStarts();
-    for (let i = 0; i < 50 && side.procReads() === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    // the backfill first writes the boot mark to disk, then lists, then reads: wait for its first read, at most 5 s
+    const until = Date.now() + 5_000;
+    while (side.procReads() === 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(side.procReads()).toBe(1);
     await recordSessionStarts(new Map([['pt-race', '777']]));
     release();
