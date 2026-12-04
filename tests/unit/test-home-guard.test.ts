@@ -53,19 +53,24 @@ describe('the real-home guard in this worker', () => {
 
   it('replays the 15:48Z incident: a store path built from the real home is refused, and the live store is untouched', async () => {
     // As on the 2d-2 work in progress: the test's mock of the path module no longer applies, and the writer joins its
-    // path from the real home. Here the path module itself names the real home; the guard stops the write.
-    const live = probe('rate-limits.json');
+    // path from the real home. Here the server home is an invented folder under the real home, never the home itself:
+    // the guard stops the write, and a guard that failed would make the probe folder, not touch the live store.
+    const home = probe('home');
+    const live = path.join(home, '.purplemux', 'rate-limits.json');
     vi.resetModules();
-    vi.doMock('@/lib/statusline-script', () => ({ RATE_LIMITS_FILE: live }));
+    vi.doMock('@/lib/homes', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/homes')>()), serverHome: () => home }));
     try {
-      const { writeProviderRateLimits } = await import('@/lib/rate-limits-cache');
+      const { RATE_LIMITS_FILE, writeProviderRateLimits } = await import('@/lib/rate-limits-cache');
+      // a mock that no longer applies fails here, before any write
+      expect(RATE_LIMITS_FILE).toBe(live);
       await expect(writeProviderRateLimits('claude', { ts: 1_700_000_000, five_hour: null, seven_day: null })).rejects.toMatchObject({ code: 'EACCES' });
     } finally {
-      vi.doUnmock('@/lib/statusline-script');
+      vi.doUnmock('@/lib/homes');
       vi.resetModules();
     }
     expect(takeHomeGuardViolations().map((v) => v.call)).toEqual(['promises.readFile', 'promises.mkdir']);
     expect(existsOutside(live)).toBe(false);
+    expect(existsOutside(home)).toBe(false);
   });
 
   it('refuses the glob, openAsBlob, mkdtempDisposable and realpath.native routes under the real home', async () => {

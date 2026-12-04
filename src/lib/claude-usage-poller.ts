@@ -2,12 +2,14 @@
 // windows. Model-scoped weekly limits (Fable has its own) live on the OAuth
 // usage endpoint, so we poll it with the token Claude Code already stores and
 // merge the scoped windows into the claude rate-limits entry.
-import fs from 'fs/promises';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
 import { readRateLimitsCache, writeProviderRateLimits } from '@/lib/rate-limits-cache';
 import type { IRateLimitsCache, IRateLimitsData, IScopedRateLimitWindow } from '@/types/status';
 import { agentHome } from '@/lib/homes';
+import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
+import { agentFileSource } from '@/lib/path-validation';
+import { readTranscript, transcriptText, type TTranscriptRead } from '@/lib/transcript-source';
 
 const log = createLogger('claude-usage');
 
@@ -50,13 +52,31 @@ export const extractScopedWindows = (body: IUsageResponse, nowMs: number): IScop
   return out;
 };
 
-export const readOAuthAccessToken = async (): Promise<string | null> => {
+/** What the credentials file gave: a token, none (absent, or no token in it), or unreadable (S5b2-2d). */
+export type TClaudeCredentials =
+  | { kind: 'token'; token: string }
+  | { kind: 'none' }
+  | { kind: 'unreadable'; code: string };
+
+/**
+ * The OAuth token Claude Code stores, read through the agent side under the agent-home rule. An absent file, or one with
+ * no token, is none; a file the side cannot read (a refusal, the side down) is unreadable, never none.
+ */
+export const readClaudeCredentials = async (): Promise<TClaudeCredentials> => {
+  let read: TTranscriptRead<string>;
   try {
-    const raw = await fs.readFile(CREDENTIALS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: string } };
-    return parsed.claudeAiOauth?.accessToken ?? null;
+    read = await readTranscript(agentFileSource(CREDENTIALS_FILE, { home: true, link: true }), transcriptText);
+  } catch (error) {
+    // The agent side is down (readTranscript throws for it): nothing could be read.
+    return { kind: 'unreadable', code: (error as { code?: string } | null)?.code ?? 'unreadable' };
+  }
+  if (read.kind === 'absent') return { kind: 'none' };
+  if (read.kind === 'unreadable') return { kind: 'unreadable', code: read.code };
+  try {
+    const token = (JSON.parse(read.value) as { claudeAiOauth?: { accessToken?: unknown } }).claudeAiOauth?.accessToken;
+    return typeof token === 'string' && token ? { kind: 'token', token } : { kind: 'none' };
   } catch {
-    return null;
+    return { kind: 'none' };
   }
 };
 
@@ -97,8 +117,9 @@ export const mergeScopedIntoCache = async (
 ): Promise<IRateLimitsCache | null> => {
   const cache = await readRateLimitsCache();
   const current = cache.claude;
-  // A fresh ts is what makes the file watcher broadcast the change; the
-  // sidebar would otherwise not see a scoped update until the next statusline.
+  // A fresh ts is what makes the watcher broadcast the change (it hears this
+  // write in process); the sidebar would otherwise not see a scoped update
+  // until the next statusline.
   const nextClaude: IRateLimitsData = {
     ts: nowMs / 1000,
     five_hour: current?.five_hour ?? null,
@@ -111,10 +132,24 @@ export const mergeScopedIntoCache = async (
   return writeProviderRateLimits('claude', nextClaude);
 };
 
+/** Whether the current run of unreadable credentials is logged: the poll logs it once per run, not every round. */
+let credentialsUnreadableLogged = false;
+
 export const pollClaudeUsageOnce = async (): Promise<boolean> => {
-  const token = await readOAuthAccessToken();
-  if (!token) return false;
-  const body = await fetchUsage(token);
+  const credentials = await readClaudeCredentials();
+  if (credentials.kind === 'unreadable') {
+    if (!credentialsUnreadableLogged) {
+      credentialsUnreadableLogged = true;
+      log.warn({ code: credentials.code }, credentials.code === PATH_CONFINEMENT_CODE
+        ? 'claude credentials are outside the agent home (the file, or its folder, links out of it): no usage poll until '
+          + 'they are readable. Keep the file, or the target of its link, inside the agent home.'
+        : 'claude credentials unreadable: no usage poll until they are readable');
+    }
+    return false;
+  }
+  credentialsUnreadableLogged = false;
+  if (credentials.kind === 'none') return false;
+  const body = await fetchUsage(credentials.token);
   if (!body) return false;
   const scoped = extractScopedWindows(body, Date.now());
   const written = await mergeScopedIntoCache(scoped, Date.now());
