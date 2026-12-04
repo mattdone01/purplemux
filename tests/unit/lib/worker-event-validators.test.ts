@@ -51,7 +51,10 @@ describe('evidence-paths (confinement before any read)', () => {
   it('refuses a path that resolves outside the roots, and reads nothing at it', async () => {
     f.files.set('/home/u/.purplemux/notes.json', '{}');
     f.links.set('/w/gate.log', '/home/u/.purplemux/notes.json');
-    const result = await checksOf();
+    const kinds: string[] = [];
+    const base = f.reader();
+    const result = await validateWorkerEvent(reviewReady(), { ...ctx, reader: { ...base, kind: (p) => (kinds.push(p), base.kind(p)) } });
+    expect(kinds).not.toContain('/home/u/.purplemux/notes.json');
     expect(result.passed).toEqual([]);
     expect(result.failures).toEqual([{
       check: 'evidence-paths', measured: 'gateLog=/w/gate.log resolves to /home/u/.purplemux/notes.json', expected: 'a path under /w',
