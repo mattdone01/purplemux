@@ -370,16 +370,29 @@ export interface IRunnerOptions extends IRunnerSessionOptions {
   env?: TRunnerStartEnv;
 }
 
+/** The limits of a runner process, shared by every session it runs: its mount lanes and its tail limit. */
+export interface IRunnerProcessLimits {
+  lanes: FsLanes;
+  tailLimit: number;
+}
+
+/**
+ * The limits for the pool the process started with (under tsx it is up before this runs): a small pool scales every row
+ * down, so a class refuses sooner and the pool is never all held, and the runner logs runner-threadpool-small once.
+ */
+export const runnerProcessLimits = (env: TRunnerStartEnv, log: TRunnerProcessLog): IRunnerProcessLimits => {
+  const threads = runnerThreads(env);
+  if (threads.small) log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
+  return { lanes: new FsLanes({ budgets: threads.budgets, log }), tailLimit: threads.budgets.tails };
+};
+
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const uploadBudget: IRunnerUploadBudget = { held: 0 };
   const tailBudget: IRunnerTailBudget = { held: 0 };
-  // The pool is the one the process started with (under tsx it is up before this runs): a small one scales every row
-  // down, so a class refuses sooner and the pool is never all held.
-  const threads = runnerThreads(options.env ?? process.env);
-  if (threads.small) options.log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
-  const lanes = options.lanes ?? new FsLanes({ budgets: threads.budgets, log: options.log });
-  const tailLimit = options.tailLimit ?? threads.budgets.tails;
+  const limits = runnerProcessLimits(options.env ?? process.env, options.log);
+  const lanes = options.lanes ?? limits.lanes;
+  const tailLimit = options.tailLimit ?? limits.tailLimit;
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;

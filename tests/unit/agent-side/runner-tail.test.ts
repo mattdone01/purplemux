@@ -650,6 +650,49 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     for (const release of hung) release();
   }, 30_000);
 
+  it('a runner started with a pool of 4 serves by the scaled rows (1 file call, 1 tail), not the table (later_runner_hung_fs)', async () => {
+    const hungTails: Array<() => void> = [];
+    const hungStats: Array<() => void> = [];
+    const answered: IAgentTail = { data: Buffer.alloc(0), offset: 0, end: 0, size: 0, mtimeMs: 5, pin: { dev: '1', ino: '2', birth: '0' } };
+    const side: IAgentSide = {
+      ...LOCAL_AGENT_SIDE,
+      files: {
+        ...LOCAL_AGENT_SIDE.files,
+        tail: () => new Promise<IAgentTail>((resolve) => hungTails.push(() => resolve(answered))),
+        stat: () => new Promise((resolve) => hungStats.push(() => resolve({ kind: 'file', size: 0, mtimeMs: 0, mode: 0o644 } as never))),
+      },
+    };
+    serverSeq += 1;
+    const socketPath = `\0pmux-hungfs-small-${process.pid}-${serverSeq}`;
+    const server = startRunnerServer({ path: socketPath, allowedUid: UID, peercred: () => ({ pid: 80_000 + serverSeq, uid: UID, gid: 0 }), log: () => {}, timings: RUNNER_TIMINGS });
+    await server.listening;
+    cleanups.push(() => server.close());
+    const runnerLogs: TLogLine[] = [];
+    const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20, env: {} });
+    cleanups.push(() => handle.stop());
+    await waitFor(() => server.side.live !== null);
+    expect(runnerLogs.filter(([event]) => event === 'runner-threadpool-small')).toEqual([
+      ['runner-threadpool-small', { size: 4, need: 50, budgets: { files: 1, tails: 1 } }],
+    ]);
+    const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
+    const first = outcome(server.side.files.tail(path.join(root, 'a.jsonl'), request));
+    await waitFor(() => hungTails.length === 1);
+    // The tail limit is the scaled row: a second tail is refused at once, by the tail budget.
+    expect(await outcome(server.side.files.tail(path.join(root, 'b.jsonl'), request))).toEqual({ code: AGENT_TAIL_BUDGET_FULL });
+    expect(runnerLogs.find(([event]) => event === 'runner-tail-refused')?.[1]).toMatchObject({ held: 1, max: 1 });
+    // The files row is the scaled row: a second stat waits for the first.
+    const stats = [server.side.files.stat(path.join(root, 'x')), server.side.files.stat(path.join(root, 'y'))];
+    await waitFor(() => hungStats.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(hungStats).toHaveLength(1);
+    hungStats[0]();
+    await waitFor(() => hungStats.length === 2);
+    hungStats[1]();
+    expect(await Promise.all(stats)).toEqual([expect.objectContaining({ kind: 'file' }), expect.objectContaining({ kind: 'file' })]);
+    hungTails[0]();
+    expect(await first).toMatchObject({ size: 0 });
+  }, 30_000);
+
   it('a runner of the old protocol version that redials: its refusal is logged once per pid, then counted (#172 r2)', async () => {
     serverSeq += 1;
     const socketPath = `\0pmux-s5c4-v1-${process.pid}-${serverSeq}`;

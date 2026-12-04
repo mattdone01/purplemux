@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { startRunner } from '@/lib/agent-side/runner';
+import { runnerProcessLimits, startRunner } from '@/lib/agent-side/runner';
 import { MAX_PROCESS_TAILS } from '@/lib/agent-side/protocol';
 import {
   RUNNER_MOUNT_LANE_MAX,
@@ -81,5 +81,15 @@ describe('the runner thread budgets', () => {
       runner.stop();
       expect(logs.filter(([event]) => event === 'runner-threadpool-small')).toEqual(expected);
     }
+  });
+
+  it('the process limits come from the started pool: the lanes\' rows and the tail limit are the scaled rows', () => {
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const small = runnerProcessLimits({ UV_THREADPOOL_SIZE: '16' }, (event, fields) => logs.push([event, fields]));
+    expect({ rows: small.lanes.rows, tailLimit: small.tailLimit }).toEqual({ rows: { files: 9, tails: 4 }, tailLimit: 4 });
+    expect(logs).toHaveLength(1);
+    const full = runnerProcessLimits(RUNNER_POOL_ENV, (event, fields) => logs.push([event, fields]));
+    expect({ rows: full.lanes.rows, tailLimit: full.tailLimit }).toEqual({ rows: { files: 32, tails: 16 }, tailLimit: 16 });
+    expect(logs).toHaveLength(1);
   });
 });

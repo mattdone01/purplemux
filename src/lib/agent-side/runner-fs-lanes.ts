@@ -126,6 +126,11 @@ export class FsLanes {
     });
   }
 
+  /** Each class's most calls in flight, in all mounts: its row. */
+  get rows(): Readonly<Record<TLaneClass, number>> {
+    return { ...this.classMax };
+  }
+
   /** The calls in flight now, per class (tests and the log). */
   inFlight(cls: TLaneClass): number {
     return this.total[cls];
