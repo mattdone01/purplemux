@@ -1,4 +1,4 @@
-import { AGENT_HOME_CWD, agentSide } from '@/lib/agent-side';
+import { AGENT_HOME_CWD, agentSide, isAgentSideDown } from '@/lib/agent-side';
 import { execFile as execFileCb } from '@/lib/child-process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
@@ -520,12 +520,9 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   }
   if (!alive) return reap;
   if (panePid) {
-    try {
-      log.debug(`SIGTERM → process group ${panePid}: ${name}`);
-      process.kill(-panePid, 'SIGTERM');
-    } catch {
-      // process group already gone
-    }
+    // S5b2: the agent side sends the pane's group signal (a runner in service-user mode); a gone group rejects.
+    log.debug(`SIGTERM → process group ${panePid}: ${name}`);
+    await agentSide().signal({ pid: panePid, signal: 'SIGTERM', group: true }).catch(() => {});
   }
 
   try {
@@ -549,12 +546,8 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   // Still alive — escalate to SIGKILL
   log.warn(`session survived SIGTERM, escalating to SIGKILL: ${name}`);
   if (panePid) {
-    try {
-      log.debug(`SIGKILL → process group ${panePid}: ${name}`);
-      process.kill(-panePid, 'SIGKILL');
-    } catch {
-      // already gone
-    }
+    log.debug(`SIGKILL → process group ${panePid}: ${name}`);
+    await agentSide().signal({ pid: panePid, signal: 'SIGKILL', group: true }).catch(() => {});
   }
   try {
     await execFile(
@@ -611,11 +604,24 @@ export type TSessionPresence = 'present' | 'absent' | 'unknown';
  * Whether a session exists, with a third answer for a remote host that did not
  * say (ADR-0022, review r1 B1/B2): only tmux's own "no such session" or "no
  * server" is absence; ssh failing or timing out is `unknown`. A local session
- * keeps `hasSession`'s answer.
+ * keeps `hasSession`'s answer, except that a call no agent side could take (no
+ * runner connected, or its connection ended: S5d) is `unknown`, and that through
+ * the runner only tmux's own word is absence, as on a remote host (S5d r1 F1).
+ * So a terminal retries (4001) and never reads a runner fault as a closed tab.
  */
 export const sessionPresence = async (name: string): Promise<TSessionPresence> => {
   const host = await sessionHostOf(name);
-  if (!host) return (await hasSession(name)) ? 'present' : 'absent';
+  if (!host) {
+    try {
+      await runTmux(name, ['has-session', '-t', name]);
+      return 'present';
+    } catch (err) {
+      if (isAgentSideDown(err)) return 'unknown';
+      // Through the runner, only tmux's own word is absence: a timeout or a full connection (EAGAIN) is not (S5d r1 F1).
+      if (agentSide().kind === 'runner') return isTmuxAbsence(err) ? 'absent' : 'unknown';
+      return 'absent';
+    }
+  }
   try {
     await runSsh(host, remoteTmuxCommand(['has-session', '-t', `=${name}`]), { timeoutMs: CMD_TIMEOUT });
     return 'present';

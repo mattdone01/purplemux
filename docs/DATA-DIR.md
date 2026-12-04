@@ -54,6 +54,8 @@ File permissions are `0600` for anything containing a secret (config, tokens, la
 ├── standing-orders-seq.json # the highest SO-<n> ever handed out, so no id is reused (ADR-0041; 0600)
 ├── inbox.json               # server notices queued or held for tabs (ADR-0012; 0600)
 ├── fleet-config.json        # fleet config keys, versions and history (ADR-0019; 0600)
+├── fleet-cost-gh.json       # the fleet & cost view's GitHub Actions read: runs and jobs of each watched repo, each repo's last complete listing (MC-2; 0600)
+├── fleet-cost-gh-budget.json # that reader's GitHub call budget: the calls of the last hour, the last core rate, a back-off (FC1; 0600; saved before each call)
 ├── deploy-announcements.json # deploy announcements and their recipients, 7 days (ADR-0017; 0600; coordination `deploys` reads the last 24 h)
 ├── tab-tokens.json          # per-tab CLI tokens (0600)
 ├── workspace-tokens.json    # per-workspace CLI tokens (0600)

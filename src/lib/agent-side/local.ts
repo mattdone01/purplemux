@@ -2,8 +2,9 @@ import * as cp from 'child_process';
 import * as pty from 'node-pty';
 import { StringDecoder } from 'string_decoder';
 import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
+import { localSignal, localWatch } from '@/lib/agent-side/local-watch';
 import { childEnv } from '@/lib/child-env';
-import { agentCwdOf, agentEnvOf, agentHomeCwd, sendAgentSignal } from '@/lib/agent-side/env';
+import { agentCwdOf, agentEnvOf, agentHomeCwd } from '@/lib/agent-side/env';
 import type {
   IAgentExecError,
   IAgentExecRequest,
@@ -13,7 +14,6 @@ import type {
   IAgentPty,
   IAgentPtyRequest,
   IAgentSide,
-  IAgentSignalRequest,
 } from '@/lib/agent-side/types';
 
 // The local agent side: the server's own process runs the command, as before S5. This is the only server module that
@@ -190,6 +190,14 @@ const processOf = (request: IAgentProcessRequest): IAgentProcess => {
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
+    pause: () => {
+      child.stdout?.pause();
+      child.stderr?.pause();
+    },
+    resume: () => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    },
   };
 };
 
@@ -220,15 +228,12 @@ const ptyOf = (request: IAgentPtyRequest): IAgentPty => {
   };
 };
 
-const signal = async (request: IAgentSignalRequest): Promise<void> => {
-  sendAgentSignal(request);
-};
-
 export const LOCAL_AGENT_SIDE: IAgentSide = {
   kind: 'local',
   exec,
   process: processOf,
   pty: ptyOf,
-  signal,
   files: LOCAL_AGENT_FILES,
+  watch: localWatch,
+  signal: localSignal,
 };

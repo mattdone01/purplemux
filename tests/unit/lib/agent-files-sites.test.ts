@@ -2,13 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { fsBindings, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './fs-write-scan';
+import { agentSideFiles, fsBindings, fsWrites, FS_MODULES, reexportsFs, type TIsFs } from './member-scan';
 
 // S5b1 (review r1 F2): every fs write in the WHOLE src tree is accounted for. Service-user mode moves each write to the
 // agents' home onto the runner, so a module that writes with fs is either a reviewed server store (the server's own
 // state, which stays with the server) or an agent-side write still to move, listed with the part that moves it. The
 // modules converted in S5b1 write through agentSide().files and load no fs at all. A new fs write anywhere fails here
-// until it is classified. The scanner (`fs-write-scan.ts`) tracks every binding form: import, require, import(),
+// until it is classified. The scanner (`member-scan.ts`, shared with the S5b2 watch and signal guard) tracks every binding form: import, require, import(),
 // destructured and aliased names, computed members, `open` with a write flag, and a local module that re-exports fs.
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -73,7 +73,7 @@ const SERVER_STORE: Record<string, string> = {
   'src/lib/vapid-keys.ts': 'the push keys, a secret',
   'src/lib/watch-store.ts': 'the watch store',
   'src/lib/workspace-deletions.ts': 'its JSON',
-  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory goes through the agent side)',
+  'src/lib/workspace-store.ts': 'workspaces.json and the layout folders (a workspace directory: workspace-directory.ts)',
   'src/lib/workspace-token.ts': 'workspace-tokens.json, a secret',
   'src/pages/api/stats/uptime.ts': 'stats/',
 };
@@ -100,6 +100,7 @@ const AGENT_ONLY = [
   'src/lib/seat-host-io.ts',
   'src/lib/uploads-store.ts',
   'src/lib/workspace-prompt-refresh.ts',
+  'src/lib/workspace-directory.ts',
 ];
 
 /** Converted in S5b1, and keep a server-side read: they load fs, but none of their fs calls writes. */
@@ -199,6 +200,11 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
     expect(scan.modules.has('server.ts')).toBe(true);
   });
 
+  it('a server store makes no agent-side file call: a module is one side or the other (S5b1 r2, S5b2)', () => {
+    const mixed = Object.keys(SERVER_STORE).flatMap((file) => agentSideFiles(scan.files.get(path.join(ROOT, file)) as ts.SourceFile));
+    expect(mixed).toEqual([]);
+  });
+
   it('no module re-exports fs', () => {
     expect([...scan.reexporters].map(rel)).toEqual([]);
   });
@@ -249,6 +255,10 @@ describe('the scanner', () => {
     ['fs as a shorthand property', "import fs from 'fs'; use({ fs });"],
     ['promises as an argument', "import fs from 'fs'; use(fs.promises);"],
     ['require as an argument', "use(require('fs'));"],
+    // review r2 (A3): a then callback of a load
+    ['a write in import().then', "import('fs/promises').then((m) => m.writeFile(a, b));"],
+    ['a destructured write in import().then', "import('fs').then(({ rmSync }) => rmSync(a));"],
+    ['import().then with a named callback', "import('fs').then(useFs);"],
   ])('sees %s', (_why, code) => {
     expect(writesIn(code).length).toBeGreaterThan(0);
   });
@@ -287,5 +297,23 @@ describe('the scanner', () => {
     expect(fsWrites(importer, fsBindings(importer, (spec) => spec === '@/lib/disk'))).toHaveLength(1);
     const plain = ts.createSourceFile('z.ts', "import fs from 'fs'; export const read = () => fs.readFileSync(a);", ts.ScriptTarget.Latest, true);
     expect(reexportsFs(plain, fsBindings(plain))).toBe(false);
+  });
+
+  const sideFilesIn = (code: string) => agentSideFiles(ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true));
+
+  it.each([
+    ['a direct call', "import { agentSide } from '@/lib/agent-side'; await agentSide().files.write(a, b);"],
+    ['an alias of the side', "import { agentSide } from '@/lib/agent-side'; const side = agentSide(); side.files.mkdir(a);"],
+    ['a destructured files', "import { agentSide } from '@/lib/agent-side'; const { files } = agentSide(); files.rm(a);"],
+    ['an aliased import', "import { agentSide as s } from '@/lib/agent-side'; s()['files'].write(a, b);"],
+    ['a namespace import', "import * as side from './agent-side'; side.agentSide().files.write(a, b);"],
+    ['the side as an argument', "import { agentSide } from '@/lib/agent-side'; use(agentSide());"],
+  ])('the one-side rule sees %s', (_why, code) => {
+    expect(sideFilesIn(code).length).toBeGreaterThan(0);
+  });
+
+  it('the one-side rule allows the other agent-side calls', () => {
+    expect(sideFilesIn("import { agentSide } from '@/lib/agent-side'; agentSide().watch(r, h); agentSide().signal(s);")).toEqual([]);
+    expect(sideFilesIn("const files = { write: (x: string) => x }; files.write('a');")).toEqual([]);
   });
 });

@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { FleetViewContent, retryFleet, shownFleetError } from '@/components/features/mission-control/fleet-view';
 import {
-  alertLabel, boxStateLabel, effortLabel, moneyText, providerLabel, roleLabel, tierLabel,
+  alertLabel, boxStateLabel, effortLabel, ghSkipLabel, moneyText, providerLabel, roleLabel, tierLabel,
 } from '@/components/features/mission-control/fleet-model';
 import { boardViewOf } from '@/components/features/mission-control/board-model';
 import type { IFleetCostView, IRunnerPoolView } from '@/types/fleet-cost';
@@ -35,9 +35,9 @@ const view = (overrides: Partial<IFleetCostView> = {}): IFleetCostView => ({
   github: {
     state: 'read', readAt: NOW - 60_000,
     repos: [
-      { repo: 'NomuPay/treasury-management', state: 'read', reason: null, readAt: NOW, runs7d: 2500, runsWithJobs7d: 2500, coverSince: NOW - 8 * 24 * HOUR, publicRepo: false },
-      { repo: 'mattdone01/purplemux', state: 'read', reason: null, readAt: NOW, runs7d: 12, runsWithJobs7d: 12, coverSince: NOW - 8 * 24 * HOUR, publicRepo: true },
-      { repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)', readAt: NOW, runs7d: 0, runsWithJobs7d: 0, coverSince: null, publicRepo: false },
+      { repo: 'NomuPay/treasury-management', state: 'read', reason: null, readAt: NOW, skip: null, skipUntil: null, runs7d: 2500, runsWithJobs7d: 2500, activeRunsUnread: 0, coverSince: NOW - 8 * 24 * HOUR, publicRepo: false },
+      { repo: 'mattdone01/purplemux', state: 'read', reason: null, readAt: NOW, skip: null, skipUntil: null, runs7d: 12, runsWithJobs7d: 12, activeRunsUnread: 0, coverSince: NOW - 8 * 24 * HOUR, publicRepo: true },
+      { repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)', readAt: NOW, skip: null, skipUntil: null, runs7d: 0, runsWithJobs7d: 0, activeRunsUnread: 0, coverSince: null, publicRepo: false },
     ],
     labels: [
       { label: 'ubuntu-latest-8-core', selfHosted: false, inProgress: 2, queued: 1, minutes24h: 300, minutes7d: 2000, freeMinutes7d: 0, usd24h: { usd: 6.6, why: null }, usd7d: { usd: 44, why: null } },
@@ -46,9 +46,11 @@ const view = (overrides: Partial<IFleetCostView> = {}): IFleetCostView => ({
     ],
     poolJobsActive: 3,
     poolJobsWhy: null,
+    poolJobsNotRead: [],
     coverage: {
       since24h: null, since7d: null, unreadRuns: 0,
       excluded: [{ repo: 'mattdone01/purplemux-mobile', state: 'refused', reason: 'not readable by the agent account (HTTP 404)' }],
+      listedThrough: null, paused: null,
     },
     totals: { usd24h: { usd: 6.6, why: null }, usd7d: { usd: 44, why: null } },
     basis: { usdPerMinute: { 'ubuntu-latest-8-core': 0.022 }, poolLabels: ['v2-ci-ec2'], freeOnPublic: ['ubuntu-latest'] },
@@ -131,11 +133,56 @@ describe('fleet view: states', () => {
     expect(html).toContain('Not readable: ec2:DescribeInstances denied for agent-read-dev');
   });
 
+  it('FC1 first deploy: a paused GitHub section says why there are no fresh figures and when the next call runs; no Retry, no zeros', () => {
+    const html = render({ view: view({ github: { state: 'paused', reason: 'no-count', until: NOW + HOUR, readAt: NOW } }) });
+    const plain = /data-fleet-section="github".*?<\/section>/.exec(html.replace(/<!-- -->/g, ''))![0];
+    expect(html).toContain('data-gh-paused="no-count"');
+    expect(plain).toContain('No fresh GitHub figures yet: the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent. The next call is at Wed 2 Dec 11:00 AEDT or later.');
+    expect(plain).not.toContain('Read failed');
+    expect(plain).not.toContain('Retry');
+    expect(plain).not.toContain('Hosted runners:');
+    expect(plain).not.toContain('$0');
+  });
+
+  it('FC1: a paused section names each reason word in words, and a failed save names no time', () => {
+    const paused = (reason: string) => render({ view: view({ github: { state: 'paused', reason: reason as 'cap', until: NOW + HOUR, readAt: NOW } }) })
+      .replace(/<!-- -->/g, '').replace(/&quot;/g, '"');
+    expect(paused('unsaved')).toContain('No fresh GitHub figures yet: the reader could not save its count of GitHub calls. The next call runs when a save of the count works.');
+    expect(paused('back-off')).toContain('GitHub answered "rate limited", so the reader backs off. The next call is at Wed 2 Dec 11:00 AEDT or later.');
+    expect(paused('constructor')).toContain('No fresh GitHub figures yet: a reason not in the label map.');
+    const cut = render({ view: view({ github: { ...view().github, coverage: { ...(view().github as { coverage: object }).coverage, paused: { reason: 'unsaved', until: NOW } } } as IFleetCostView['github'] }) }).replace(/<!-- -->/g, '');
+    expect(cut).toContain('GitHub reads stopped early: the reader could not save its count of GitHub calls. The next call runs when a save of the count works.');
+  });
+
   it('shows a failed GitHub read with its reason and a Retry', () => {
-    const html = render({ view: view({ github: { state: 'failed', reason: 'gh did not answer in time', readAt: NOW } }) });
+    const html = render({ view: view({ github: { state: 'failed', reason: 'gh did not answer in time', readAt: NOW, repos: [] } }) });
     expect(html).toContain('data-not-read="failed"');
     expect(html).toContain('Read failed: gh did not answer in time');
     expect(html).toContain('Retry');
+  });
+
+  it('FC1 review r1, 5: a failed section with repo rows names each repo and why in words and AEDT, never a UTC time', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const [tm, pm] = base.repos;
+    const repos = [
+      { ...tm, state: 'refused' as const, reason: 'not readable by the agent account (HTTP 404)', readAt: NOW },
+      { ...pm, state: 'failed' as const, reason: 'rate limited: no GitHub call until 2026-12-02T00:00:00Z', readAt: null, skip: 'back-off' as const, skipUntil: NOW + HOUR },
+    ];
+    const served = 'NomuPay/treasury-management: not readable by the agent account (HTTP 404); mattdone01/purplemux: rate limited: no GitHub call until 2026-12-02T00:00:00Z';
+    const html = render({ view: view({ github: { state: 'failed', reason: served, readAt: NOW, repos } }) }).replace(/<!-- -->/g, '').replace(/&quot;/g, '"');
+    expect(html).toContain(
+      'Read failed: NomuPay/treasury-management: not readable by the agent account (HTTP 404); mattdone01/purplemux: GitHub answered "rate limited", so the reader backs off; the next call is at Wed 2 Dec 11:00 AEDT or later',
+    );
+    expect(html).not.toMatch(/\d{4}-\d\d-\d\dT/);
+    expect(html).toContain('Retry');
+  });
+
+  it('FC1 review r1, 4: a paused section\'s header says "checked", not "read": no call was made', () => {
+    const header = (github: IFleetCostView['github']) => /data-fleet-section="github".*?data-read-at[^>]*>(.*?)<\/span>/
+      .exec(render({ view: view({ github }) }).replace(/<!-- -->/g, ''))![1];
+    expect(header({ state: 'paused', reason: 'cap', until: NOW + HOUR, readAt: NOW - 60_000 })).toBe('checked Wed 2 Dec 09:59 AEDT (1m ago)');
+    expect(header(view().github)).toBe('read Wed 2 Dec 09:59 AEDT (1m ago)');
   });
 });
 
@@ -207,11 +254,74 @@ describe('fleet view: data', () => {
     expect(html).toContain('Jobs of 7 runs not read yet: the minutes and $ are a lower bound.');
   });
 
+  it('FC1: a cycle the budget cut: the paused line, "at least" from a repo not listed, and the row says since when and why', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const listed = NOW - 20 * 60_000;
+    const repos = base.repos.map((repo) => (repo.repo === 'NomuPay/treasury-management' ? { ...repo, skip: 'cap' as const, readAt: listed } : repo));
+    const html = render({ view: view({ github: { ...base, repos, coverage: { ...base.coverage, listedThrough: listed, paused: { reason: 'cap', until: NOW + 40 * 60_000 } } } }) });
+    expect(html).toContain('Hosted runners: at least ~$6.60 in 24 h · at least ~$44.00 in 7 days');
+    expect(html).toContain('GitHub reads stopped early: the reader used its own hourly cap of GitHub calls. The next call is at Wed 2 Dec 10:40 AEDT or later.');
+    expect(html).toContain(
+      'Runs created after Wed 2 Dec 09:40 AEDT are not listed yet in every repo: the minutes and $ are a lower bound, and those repos show their running and queued jobs as they were then.',
+    );
+    expect(html).toContain('2500 runs tracked since Tue 24 Nov 10:00 AEDT, jobs read for 2500 · not listed since Wed 2 Dec 09:40 AEDT: the reader used its own hourly cap of GitHub calls');
+    expect(html).not.toContain('data-hosted-unread');
+  });
+
+  it('FC1: a pause with every repo listed in this cycle says only that reads stopped; no pause and no gap say nothing', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const html = render({ view: view({ github: { ...base, coverage: { ...base.coverage, paused: { reason: 'floor', until: NOW + 15 * 60_000 } } } }) });
+    expect(html).toContain("GitHub reads stopped early: the shared GitHub budget is low (under the reader&#x27;s floor). The next call is at Wed 2 Dec 10:15 AEDT or later.");
+    expect(html).not.toContain('data-hosted-listed-through');
+    expect(html).toContain('Hosted runners: ~$6.60 in 24 h · ~$44.00 in 7 days');
+    const plain = render();
+    expect(plain).not.toContain('data-hosted-paused');
+    expect(plain).not.toContain('data-hosted-listed-through');
+  });
+
+  it('FC1: a repo the budget skipped before its first listing reads "not read" with the reason in words, never the token', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const reason = 'rate limited: no GitHub call until 2026-12-02T00:00:00Z';
+    const repos = base.repos.map((repo) => (repo.repo === 'mattdone01/purplemux' ? { ...repo, state: 'failed' as const, reason, readAt: null, skip: 'back-off' as const } : repo));
+    const excluded = [...base.coverage.excluded, { repo: 'mattdone01/purplemux', state: 'failed' as const, reason }];
+    const html = render({ view: view({ github: { ...base, repos, coverage: { ...base.coverage, excluded, paused: { reason: 'back-off', until: NOW + HOUR } } } }) });
+    expect(html).toContain('not read — GitHub answered &quot;rate limited&quot;, so the reader backs off; not in the totals');
+    expect(html).toContain('Partial: excludes mattdone01/purplemux-mobile (not readable), mattdone01/purplemux (not read).');
+    expect(html).not.toContain('back-off');
+    const failed = base.repos.map((repo) => (repo.repo === 'mattdone01/purplemux' ? { ...repo, state: 'failed' as const, reason: 'gh did not answer in time' } : repo));
+    const plain = render({ view: view({ github: { ...base, repos: failed, coverage: { ...base.coverage, excluded: [{ repo: 'mattdone01/purplemux', state: 'failed', reason: 'gh did not answer in time' }] } } }) });
+    expect(plain).toContain('read failed — gh did not answer in time; not in the totals');
+    expect(plain).toContain('Partial: excludes mattdone01/purplemux (read failed).');
+  });
+
   it('r1 F3: says the pool jobs are not known, and why', () => {
     const base = view().github;
     if (base.state !== 'read') throw new Error('fixture');
-    const html = render({ view: view({ github: { ...base, poolJobsActive: null, poolJobsWhy: 'NomuPay/treasury-management not read: gh did not answer in time' } }) });
-    expect(html).toContain('Pool jobs queued or running: not known — NomuPay/treasury-management not read: gh did not answer in time. The idle rule waits for them.');
+    const html = render({ view: view({ github: { ...base, poolJobsActive: null, poolJobsWhy: 'no pool repo is set (cost.gh.pool-repos)' } }) });
+    expect(html).toContain('Pool jobs queued or running: not known — no pool repo is set (cost.gh.pool-repos). The idle rule waits for them.');
+  });
+
+  it('FC1 review r1, 5: the pool jobs not known names each pool repo and why in words and AEDT, never a UTC time', () => {
+    const base = view().github;
+    if (base.state !== 'read') throw new Error('fixture');
+    const [tm, pm, mobile] = base.repos;
+    const notRead = [
+      { ...tm, skip: 'back-off' as const, skipUntil: NOW + HOUR, reason: 'rate limited: no GitHub call until 2026-12-02T00:00:00Z' },
+      { ...pm, activeRunsUnread: 2 },
+      { ...mobile, activeRunsUnread: 1 },
+      { ...pm, repo: 'o/one', activeRunsUnread: 1 },
+    ];
+    const html = render({ view: view({ github: { ...base, poolJobsActive: null, poolJobsNotRead: notRead } }) }).replace(/&quot;/g, '"');
+    expect(html).toContain([
+      'Pool jobs queued or running: not known — NomuPay/treasury-management not read this cycle: GitHub answered "rate limited", so the reader backs off; the next call is at Wed 2 Dec 11:00 AEDT or later',
+      'mattdone01/purplemux: the jobs of 2 runs queued or running are not read yet',
+      'mattdone01/purplemux-mobile not read this cycle: not readable by the agent account (HTTP 404)',
+      'o/one: the jobs of 1 run queued or running are not read yet. The idle rule waits for them.',
+    ].join('; '));
+    expect(html).not.toMatch(/\d{4}-\d\d-\d\dT/);
   });
 
   it('r1 nit: a table cell with no estimate says why', () => {
@@ -259,6 +369,12 @@ describe('fleet labels', () => {
     expect(effortLabel('xhigh')).toBe('xhigh effort');
     expect(alertLabel('nope')).toBe('Alert');
     expect(moneyText({ usd: null, why: 'no price' })).toBe('not available: no price');
+    expect(ghSkipLabel('cap')).toBe('the reader used its own hourly cap of GitHub calls');
+    expect(ghSkipLabel('no-count')).toBe('the reader has no saved count of its GitHub calls (a first start, or a lost or damaged file), so it counts this hour as spent');
+    expect(ghSkipLabel('unsaved')).toBe('the reader could not save its count of GitHub calls');
+    expect(ghSkipLabel('share')).toBe('the repos other than the pool repo used their share of the hourly cap of GitHub calls (the rest is kept for the pool repo)');
+    expect(ghSkipLabel('no-rate')).toBe('the reader could not read the shared GitHub budget');
+    expect(ghSkipLabel('constructor')).toBe('a reason not in the label map');
   });
 
   it('opens the fleet view from ?view=fleet', () => {

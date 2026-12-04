@@ -14,6 +14,7 @@ export default defineConfig({
     // HOME is a temporary root for every test process; the run fails if a test
     // process writes into the real ~/.purplemux/logs (see the setup files).
     globalSetup: ['tests/setup/isolated-home.ts'],
-    setupFiles: ['tests/setup/record-pid.ts'],
+    // local-agent-side.ts installs the local agent side, as agent-side/boot.ts does in single-user mode.
+    setupFiles: ['tests/setup/record-pid.ts', 'tests/setup/local-agent-side.ts'],
   },
 });

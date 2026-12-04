@@ -82,14 +82,49 @@ export interface IGhLabelRow {
   usd7d: IMoney;
 }
 
+/**
+ * Why the GitHub reader made no call (FC1): `floor`, the shared REST budget is under the reader's floor; `cap`, the
+ * reader's own hourly cap is reached; `share`, the repos other than the pool repos used their share of the cap (the
+ * rest is kept for the pool repos); `back-off`, GitHub answered rate-limited; `unsaved`, the count of calls could not
+ * be saved before a call; `no-count`, there was no saved count to trust (a first start, or a lost or damaged file),
+ * so the hour counts as spent; `no-rate`, the shared budget could not be read before the first call of its window.
+ * The face maps it to words.
+ */
+export type TGhSkip = 'floor' | 'cap' | 'share' | 'back-off' | 'unsaved' | 'no-count' | 'no-rate';
+
+/** The GitHub section when no repo has figures yet and the reader made no call: why, and when the next call can run. */
+export interface IGhPaused {
+  state: 'paused';
+  reason: TGhSkip;
+  until: number;
+  readAt: number;
+}
+
+/** The GitHub section when no repo has figures: `reason` for the record, and each repo's row so the face words it. */
+export interface IGhFailed extends IFleetFailure {
+  repos: IGhRepoRow[];
+}
+
 export interface IGhRepoRow {
   repo: string;
+  /** `read`: in the figures. A repo the last cycle did not list is `read` when an earlier listing is complete. */
   state: 'read' | 'refused' | 'failed';
+  /** Null for a repo the last cycle read; else why not. */
   reason: string | null;
+  /** When it was read; for a repo the last cycle did not list, when its last complete listing started. */
   readAt: number | null;
+  /** Why the last cycle did not list this repo; null when it did, or when its read failed or was refused. */
+  skip: TGhSkip | null;
+  /** With `skip`: when the next call can run (for `unsaved` and `no-rate`, the next cycle). Null without a skip. */
+  skipUntil: number | null;
   /** Runs created in the last 7 days that the reader tracks, and of those whose jobs it has read. */
   runs7d: number;
   runsWithJobs7d: number;
+  /**
+   * Runs queued or running whose read jobs show none queued or running (never read, or read for an earlier attempt):
+   * their jobs may be on the pool, so in a pool repo the pool's jobs are not known while this is above 0.
+   */
+  activeRunsUnread: number;
   /** The oldest run creation time tracked without a gap; null before the first read. */
   coverSince: number | null;
   publicRepo: boolean;
@@ -104,6 +139,13 @@ export interface IGhCoverage {
   unreadRuns: number;
   /** Watched repos left out of the figures, with why. */
   excluded: Array<{ repo: string; state: 'refused' | 'failed'; reason: string }>;
+  /**
+   * Runs created after this, in a repo in the figures that the last cycle did not list, are not counted: the figures
+   * are a lower bound. Null when every repo in the figures was listed by the last cycle.
+   */
+  listedThrough: number | null;
+  /** The last cycle stopped before it read everything: why, and when the reader may call again. */
+  paused: { reason: TGhSkip; until: number } | null;
 }
 
 export interface IGhHostedView {
@@ -111,7 +153,10 @@ export interface IGhHostedView {
   labels: IGhLabelRow[];
   /** Pool-label jobs queued or in progress now in the pool repos; null when a pool repo did not read. */
   poolJobsActive: number | null;
+  /** Why poolJobsActive is null when no pool repo is set; null otherwise. */
   poolJobsWhy: string | null;
+  /** The pool repos the last cycle did not read, when poolJobsActive is null for them: the face words each one. */
+  poolJobsNotRead: IGhRepoRow[];
   coverage: IGhCoverage;
   totals: { usd24h: IMoney; usd7d: IMoney };
   basis: { usdPerMinute: Record<string, number>; poolLabels: string[]; freeOnPublic: string[] };
@@ -163,7 +208,7 @@ export interface IFleetCostView {
   generatedAt: number;
   headline: IFleetHeadline;
   pool: TFleetSection<IRunnerPoolView>;
-  github: TFleetSection<IGhHostedView>;
+  github: Exclude<TFleetSection<IGhHostedView>, IFleetFailure> | IGhFailed | IGhPaused;
   agents: TFleetSection<{ hosts: IAgentHostRow[] }>;
   ai: TFleetSection<IAiSpendView>;
   /** When the pool has had boxes up and no pool job active; null when not idle or not measured. */

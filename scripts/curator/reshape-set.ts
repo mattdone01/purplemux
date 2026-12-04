@@ -46,7 +46,9 @@ const main = async (): Promise<void> => {
 };
 
 if (process.argv[1]?.endsWith('reshape-set.ts')) {
-  main().catch((err) => {
+  // The agent side boots, as the server boots it (S5d), only when this runs as a script: a test imports
+  // reshapeCandidate alone.
+  import('@/lib/agent-side/install').then(main).catch((err) => {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   });

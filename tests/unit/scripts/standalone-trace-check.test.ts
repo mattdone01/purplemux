@@ -61,10 +61,17 @@ describe('standalone whole-project trace check', () => {
   });
 
   describe('scripts/post-build.js', () => {
-    const runPostBuild = (standaloneEntries: string[]) => {
+    const runPostBuild = (standaloneEntries: string[], serverBundle = 'module.exports = {};\n') => {
       const root = path.join(tmp, 'root');
       fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
-      for (const f of ['post-build.js', 'standalone-trace-check.cjs']) fs.copyFileSync(path.join(SCRIPTS, f), path.join(root, 'scripts', f));
+      for (const f of ['post-build.js', 'standalone-trace-check.cjs', 'no-spawn-scan.cjs']) fs.copyFileSync(path.join(SCRIPTS, f), path.join(root, 'scripts', f));
+      // The spawn-site scan (S5d) reads the server builds and loads typescript from the project's node_modules.
+      fs.symlinkSync(path.join(SCRIPTS, '..', 'node_modules'), path.join(root, 'node_modules'));
+      fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(root, '.next', 'server'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'dist', 'server.js'), serverBundle);
+      fs.writeFileSync(path.join(root, 'dist', 'agent-local.js'), 'const cp = require("child_process");\n');
+      fs.writeFileSync(path.join(root, '.next', 'server', 'page.js'), 'module.exports = {};\n');
       layOut(path.join(root, '.next', 'standalone'), standaloneEntries);
       return spawnSync(process.execPath, [path.join(root, 'scripts', 'post-build.js')], { encoding: 'utf-8', timeout: 30_000 });
     };
@@ -80,6 +87,14 @@ describe('standalone whole-project trace check', () => {
       const r = runPostBuild(CLEAN);
       expect(r.status, r.stderr).toBe(0);
       expect(r.stderr).not.toContain('REFUSED');
+    });
+
+    it('refuses a server bundle that loads child_process (S5d), before it touches the tree', () => {
+      const r = runPostBuild(CLEAN, 'const cp = require("child_process");\n');
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('REFUSED SPAWN-SITE');
+      expect(r.stderr).toContain('measured: dist/server.js: child_process at 11');
+      expect(r.stdout).not.toContain('public →');
     });
   });
 });

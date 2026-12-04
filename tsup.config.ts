@@ -1,7 +1,9 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['server.ts', 'runner.ts'],
+  // agent-local is the local agent side, loaded by agent-side/load-local.ts at run time and never bundled into server
+  // (S5d consult ruling (A)).
+  entry: { server: 'server.ts', runner: 'runner.ts', 'agent-local': 'src/lib/agent-side/local.ts' },
   format: ['cjs'],
   target: 'node20',
   outDir: 'dist',

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { promisify } from 'util';
 import { clearAuthCredentials, setAuthCredentials } from '@/lib/auth-secret-holder';
 import { CREDENTIAL_ENV_NAMES, childEnv, scrubProcessEnv } from '@/lib/child-env';
-import { LOCAL_AGENT_SIDE } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { execFile, execRequestOf } from '@/lib/child-process';
 
 // S2 hardening: no credential reaches a child process's environment, by name or by value.
