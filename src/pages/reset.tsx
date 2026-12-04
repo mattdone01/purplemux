@@ -5,9 +5,9 @@ import { useTranslations } from 'next-intl';
 import { Check, Circle } from 'lucide-react';
 import Spinner from '@/components/ui/spinner';
 import ResetFailure from '@/components/reset/reset-failure';
-import { readResetFailureReason } from '@/lib/tmux-reset-client';
+import { runTmuxReset, type TResetStepStatus } from '@/lib/tmux-reset-client';
 
-type TStepStatus = 'pending' | 'running' | 'done' | 'error';
+type TStepStatus = TResetStepStatus;
 
 interface IStep {
   label: string;
@@ -26,9 +26,6 @@ const StepIcon = ({ status }: { status: TStepStatus }) => {
       return <Circle className="h-4 w-4 text-muted-foreground/40" />;
   }
 };
-
-const SETTLE_DELAY = 800;
-const REDIRECT_DELAY = 600;
 
 const ResetPage = () => {
   const t = useTranslations('reset');
@@ -50,43 +47,17 @@ const ResetPage = () => {
   useEffect(() => {
     let cancelled = false;
 
-    const run = async () => {
-      // 1단계: 기존 연결 정리 (페이지 이동으로 WS 자연 해제 대기)
-      updateStep(0, 'running');
-      await new Promise((r) => setTimeout(r, SETTLE_DELAY));
-      if (cancelled) return;
-      updateStep(0, 'done');
-
-      // 2단계: tmux 초기화 API 호출
-      updateStep(1, 'running');
-      try {
-        const res = await fetch('/api/tmux/reset', { method: 'POST' });
-        if (!res.ok) {
-          // A 503 says nothing was reset; a 500 may have stopped partway. The served reason tells them apart.
-          const reason = await readResetFailureReason(res);
-          if (cancelled) return;
-          updateStep(1, 'error');
-          setErrorMsg(t('resetFailed'));
-          setErrorDetail(reason);
-          return;
-        }
-      } catch {
-        if (cancelled) return;
-        updateStep(1, 'error');
+    void runTmuxReset({
+      postReset: () => fetch('/api/tmux/reset', { method: 'POST' }),
+      sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+      navigate: (url) => { window.location.href = url; },
+      isCancelled: () => cancelled,
+      updateStep,
+      fail: (reason) => {
         setErrorMsg(t('resetFailed'));
-        return;
-      }
-      if (cancelled) return;
-      updateStep(1, 'done');
-
-      // 3단계: 완료 → 리다이렉트
-      updateStep(2, 'done');
-      await new Promise((r) => setTimeout(r, REDIRECT_DELAY));
-      if (cancelled) return;
-      window.location.href = '/';
-    };
-
-    run();
+        setErrorDetail(reason);
+      },
+    });
     return () => { cancelled = true; };
   }, [t]);
 
