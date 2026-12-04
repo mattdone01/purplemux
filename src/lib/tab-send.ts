@@ -97,7 +97,6 @@ export const parseSendRequest = (
 
   if (submitOnly !== undefined && typeof submitOnly !== 'boolean' || literalPaste !== undefined && typeof literalPaste !== 'boolean') return { ok: false, error: 'bad-request' };
   if (submitOnly && (content !== '' || submit === false) || literalPaste && submit !== false) return { ok: false, error: 'bad-request' };
-  if (enterOnly !== undefined && typeof enterOnly !== 'boolean') return { ok: false, error: 'bad-request' };
   if (enterOnly && (content !== '' || submit === false || submitOnly || literalPaste)) return { ok: false, error: 'bad-request' };
   if (expectedSessionName !== undefined && (typeof expectedSessionName !== 'string' || !expectedSessionName)) return { ok: false, error: 'bad-request' };
   return { ok: true, request: { workspaceId, tabId, content, submit: submit ?? true,
