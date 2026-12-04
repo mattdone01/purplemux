@@ -36,7 +36,10 @@ describe('Codex subagent hooks', () => {
   };
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-codex-subagent-'));
+    // A hook-named transcript is read only under ~/.codex/sessions (S10); HOME is the worker's isolated home.
+    const sessions = path.join(os.homedir(), '.codex', 'sessions');
+    fs.mkdirSync(sessions, { recursive: true });
+    dir = fs.mkdtempSync(path.join(sessions, 'pmux-codex-subagent-'));
     resetSubagentTranscriptCache();
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -88,6 +91,17 @@ describe('Codex subagent hooks', () => {
     expect(await transcriptIsSubagent(missing)).toBe(true);
     const empty = transcript(ROOT, null);
     expect(await transcriptIsSubagent(empty)).toBe(false);
+  });
+
+  it('a transcript outside ~/.codex/sessions is never read, so it is not a subagent (S10)', async () => {
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pmux-codex-outside-'));
+    try {
+      const outside = path.join(outsideDir, `rollout-x-${CHILD}.jsonl`);
+      fs.writeFileSync(outside, `${JSON.stringify(childMeta)}\n`);
+      expect(await transcriptIsSubagent(outside)).toBe(false);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 
   it('a hook without a transcript is the root', async () => {

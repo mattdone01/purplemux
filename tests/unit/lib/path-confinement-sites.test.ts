@@ -251,6 +251,15 @@ describe('codex hook: transcript_path becomes the tab transcript only under ~/.c
     expect(await readTranscriptFirstLine(link)).toBeNull();
     expect(await readTranscriptFirstLine(path.join(sessions, '..', '..', path.relative(os.homedir(), outside)))).toBeNull();
   });
+
+  it('the first-line reader takes a caller-chosen root, and reads nothing outside it', async () => {
+    const root = path.join(scratch, 'own-sessions');
+    const rollout = write(path.join(root, '2026', '12', '04', 'rollout-d.jsonl'), '{"type":"session_meta"}\n');
+    const outside = write(path.join(scratch, 'other', 'rollout-e.jsonl'), `${SECRET}\n`);
+    expect(await readTranscriptFirstLine(rollout, root)).toBe('{"type":"session_meta"}');
+    expect(await readTranscriptFirstLine(outside, root)).toBeNull();
+    expect(await readTranscriptFirstLine(rollout)).toBeNull();
+  });
 });
 
 describe('timeline sessions-v2: the workspace id is one segment', () => {
