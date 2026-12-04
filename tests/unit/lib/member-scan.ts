@@ -21,7 +21,7 @@ export const WRITE_CALLS = new Set([
   'chmod', 'chmodSync', 'lchmod', 'lchmodSync', 'fchmod', 'fchmodSync', 'chown', 'chownSync', 'lchown', 'lchownSync',
   'fchown', 'fchownSync', 'utimes', 'utimesSync', 'lutimes', 'lutimesSync', 'futimes', 'futimesSync',
   'truncate', 'truncateSync', 'ftruncate', 'ftruncateSync', 'copyFile', 'copyFileSync', 'cp', 'cpSync',
-  'createWriteStream',
+  'createWriteStream', 'WriteStream', 'FileWriteStream', 'Utf8Stream', 'mkdtempDisposable', 'mkdtempDisposableSync',
 ]);
 
 /** Calls that write only with a write flag: judged on the flag argument (none: a read). */
@@ -115,6 +115,20 @@ const thenCallback = (node: ts.Node, b: IBindings): ts.ArrowFunction | ts.Functi
   return isInlineFunction(node.arguments[0]) ? node.arguments[0] : null;
 };
 
+/** The elements of `Promise.all([...])` at `node`, or null. */
+const allElements = (node: ts.Expression): readonly ts.Expression[] | null => {
+  const call = strip(node);
+  if (!ts.isCallExpression(call) || call.expression.getText() !== 'Promise.all') return null;
+  const list = call.arguments[0] && strip(call.arguments[0]);
+  return list && ts.isArrayLiteralExpression(list) && !list.elements.some(ts.isSpreadElement) ? list.elements : null;
+};
+
+/** The name or pattern that `[...] = await Promise.all([...])` binds its element `at` to, or null. */
+const boundInAll = (name: ts.BindingName, at: number): ts.BindingName | null => {
+  const element = ts.isArrayBindingPattern(name) ? name.elements[at] : undefined;
+  return element && !ts.isOmittedExpression(element) && !element.dotDotDotToken ? element.name : null;
+};
+
 const bindName = (b: IBindings, member: string, local: string): boolean => {
   if (b.spec.inner.has(member)) {
     if (b.namespaces.has(local)) return false;
@@ -161,6 +175,11 @@ export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
     let changed = false;
     if (isValue(init, b)) return bindValue(name);
     if (spec.holder?.is(init)) return bindHeld(name);
+    // `const [{ readFile }, b] = await Promise.all([import('fs/promises'), ...])` (#194 r1): each name by its place.
+    for (const [at, element] of (allElements(init) ?? []).entries()) {
+      const bound = isValue(element, b) ? boundInAll(name, at) : null;
+      if (bound) changed = bindValue(bound) || changed;
+    }
     const member = memberOf(init, b);
     if (member !== null && ts.isIdentifier(name)) changed = bindName(b, member, name.text) || changed;
     return changed;
@@ -196,7 +215,7 @@ export const bindings = (sf: ts.SourceFile, spec: IValueSpec): IBindings => {
   return b;
 };
 
-const isDeclarationName = (node: ts.Identifier): boolean => {
+export const isDeclarationName = (node: ts.Identifier): boolean => {
   const parent = node.parent;
   return (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isNamespaceImport(parent)
     || (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
@@ -235,6 +254,13 @@ const escapes = (node: ts.Expression): boolean => {
   if (ts.isBinaryExpression(up) && up.operatorToken.kind === ts.SyntaxKind.EqualsToken && up.right === child
     && ts.isIdentifier(up.left)) return false;
   if (ts.isExportSpecifier(up) || ts.isExportAssignment(up) || ts.isTypeOfExpression(up)) return false;
+  if (ts.isArrayLiteralExpression(up)) {
+    // An element of `Promise.all([...])` that the declaration binds by its place stays tracked.
+    let outer: ts.Node = up.parent;
+    while (WRAPPERS(outer) || (ts.isCallExpression(outer) && allElements(outer) === up.elements)) outer = outer.parent;
+    return !(ts.isVariableDeclaration(outer) && outer.initializer && allElements(outer.initializer) === up.elements
+      && boundInAll(outer.name, up.elements.indexOf(child as ts.Expression)) !== null);
+  }
   return true;
 };
 
@@ -329,33 +355,84 @@ export const fsWrites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): stri
 export const fsWatches = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, WATCH_CALLS);
 
 /**
- * The fs calls that read a file in place, from an offset (S5b2-2a): an open (any flag: a read open is the first step of
- * a tail), a read on its descriptor, and a read stream. Only the agent side reads an agent's file so (`files.tail`).
+ * The fs calls that read (S5b2-2d, #194 r1): a file's bytes, its facts, a folder, or a link. `open` is one at any flag.
+ * With the write and watch calls and FS_NEUTRAL they are every member of fs: a test fails on a member that is on none.
  */
-export const TAIL_READ_CALLS = new Set(['open', 'openSync', 'read', 'readSync', 'readv', 'readvSync', 'createReadStream']);
+export const READ_CALLS: ReadonlySet<string> = new Set([
+  'readFile', 'readFileSync', 'createReadStream', 'ReadStream', 'FileReadStream', 'openAsBlob',
+  'open', 'openSync', 'read', 'readSync', 'readv', 'readvSync',
+  'stat', 'statSync', 'lstat', 'lstatSync', 'fstat', 'fstatSync', 'statfs', 'statfsSync', 'access', 'accessSync', 'exists', 'existsSync',
+  'readdir', 'readdirSync', 'opendir', 'opendirSync', 'glob', 'globSync',
+  'realpath', 'realpathSync', 'readlink', 'readlinkSync',
+]);
 
-/** Each tail-form fs read in `sf` (S5b2-2a), as `<file>:<line> <what>`. */
-export const fsTailReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] => memberUses(sf, b, TAIL_READ_CALLS);
+/** The fs members that reach no path: a descriptor's close and sync, the result classes, the constants. */
+export const FS_NEUTRAL: ReadonlySet<string> = new Set([
+  'close', 'closeSync', 'fsync', 'fsyncSync', 'fdatasync', 'fdatasyncSync', 'Stats', 'Dirent', 'Dir', 'constants', 'promises', 'default',
+  '_toUnixTimestamp', 'F_OK', 'R_OK', 'W_OK', 'X_OK',
+]);
 
-/**
- * The fs calls that read a whole file (S5b2-2c, the #147 r1 finding 3 deferral): `readFile`, `readFileSync`, and a
- * read stream with no range. A transcript reader reads a whole file only through its source (`ITranscriptSource`).
- */
-export const WHOLE_READ_CALLS = new Set(['readFile', 'readFileSync', 'createReadStream']);
-
-/** Whether the read stream at `callee` names a range: an options object with `start` or `end`. */
-const rangedStream = (callee: ts.Node): boolean => {
-  const options = calleeCall(callee)?.arguments[1];
-  if (!options || !ts.isObjectLiteralExpression(strip(options))) return false;
-  return (strip(options) as ts.ObjectLiteralExpression).properties.some((property) =>
-    (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
-    && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
-    && (property.name.text === 'start' || property.name.text === 'end'));
+/** The call or `new` whose callee is `use` (through wrappers), or null. */
+const invocationOf = (use: ts.Node): ts.CallExpression | ts.NewExpression | null => {
+  let child: ts.Node = use;
+  let up = use.parent;
+  while (up && WRAPPERS(up)) { child = up; up = up.parent; }
+  return up && (ts.isCallExpression(up) || ts.isNewExpression(up)) && up.expression === child ? up : null;
 };
 
-/** Each whole-file fs read in `sf` (S5b2-2c), as `<file>:<line> <what>`. A read stream with a range is a tail read. */
-export const fsWholeReads = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
-  memberUses(sf, b, WHOLE_READ_CALLS, (use, member) => (member === 'createReadStream' && rangedStream(use) ? null : ''));
+/**
+ * The site at `use`, as a list entry names it: the member and the arguments at `paths`, as source text with no comment
+ * and one space for each break (`stat(path.join(dir, name))`). A member that is not called is `<member> as a value`.
+ */
+export const siteText = (sf: ts.SourceFile, use: ts.Node, member: string, paths: readonly number[] = [0]): string => {
+  const call = invocationOf(use);
+  if (!call) return `${member} as a value`;
+  const args = paths.flatMap((at) => (call.arguments?.[at] ? [call.arguments[at].getText(sf).replace(/\/\*[\s\S]*?\*\/\s*/g, '').replace(/\s+/g, ' ').trim()] : []));
+  return `${member}(${args.join(', ')})`;
+};
+
+/** Each use in `sf` of a member in `members`, as `siteText`; a value that leaves a member access is a site of its own. */
+export const memberSites = (
+  sf: ts.SourceFile, b: IBindings, members: ReadonlySet<string>, text: (use: ts.Node, member: string) => string | null,
+): string[] => {
+  const sites: string[] = [];
+  const uses = memberUses(sf, b, members, (use, member) => {
+    const site = text(use, member);
+    if (site !== null) sites.push(site);
+    return null;
+  });
+  return [...sites, ...uses.map((use) => use.slice(use.indexOf(' ') + 1))];
+};
+
+/** Each fs read in `sf`, as `siteText`. */
+export const fsReadSites = (sf: ts.SourceFile, b: IBindings = fsBindings(sf)): string[] =>
+  memberSites(sf, b, READ_CALLS, (use, member) => siteText(sf, use, member));
+
+const SQLITE_MODULES = new Set(['better-sqlite3', 'node:sqlite', 'sqlite']);
+
+/**
+ * Each sqlite open in `sf`, as `new Database(<path>)`: the sqlite module opens the file, not fs. Any other use of the
+ * module's value (passed on, kept in an object) is a site of its own: it can open a file too.
+ */
+export const sqliteOpens = (sf: ts.SourceFile): string[] => {
+  if (!sf.text.includes('sqlite')) return [];
+  const b = bindings(sf, { label: 'sqlite', isModule: (specifier) => SQLITE_MODULES.has(specifier), inner: new Set(['default']) });
+  if (b.modules.length === 0) return [];
+  const sites: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isNewExpression(node) && (isValue(node.expression, b) || memberOf(node.expression, b) !== null)) {
+      sites.push(siteText(sf, node.expression, 'new Database'));
+      node.arguments?.forEach(visit);
+      return;
+    }
+    if (ts.isIdentifier(node) && (b.namespaces.has(node.text) || b.named.has(node.text)) && !isDeclarationName(node) && !inTypePosition(node)) {
+      sites.push(`${node.text} as a value`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return sites;
+};
 
 /** Every member of fs and fs/promises that does something: all but the inner values and the constants. */
 const ALL_FS_MEMBERS: ReadonlySet<string> = new Set(
