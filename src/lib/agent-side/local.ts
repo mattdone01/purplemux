@@ -89,30 +89,40 @@ export const execBounded = (request: IAgentExecRequest, graceMs: number): Promis
         // ESRCH: the group has already gone.
       }
     };
-    const take = (index: 0 | 1) => (chunk: Buffer): void => {
-      if (overflow) return;
-      let over: boolean;
-      if (text) {
-        const decoded = decoders[index].write(chunk);
-        const room = request.maxBuffer - texts[index].length;
-        texts[index] += decoded.slice(0, room);
-        over = decoded.length > room;
-      } else {
-        const room = request.maxBuffer - sizes[index];
-        bytes[index].push(chunk.subarray(0, room));
-        sizes[index] += Math.min(room, chunk.length);
-        over = chunk.length > room;
+    // As execFile: text counts its bytes against maxBuffer, and the overflow cuts the chunk at that many characters.
+    const takeText = (index: 0 | 1, decoded: string): void => {
+      if (overflow || !decoded) return;
+      const length = Buffer.byteLength(decoded, 'utf-8');
+      sizes[index] += length;
+      if (sizes[index] <= request.maxBuffer) {
+        texts[index] += decoded;
+        return;
       }
-      if (!over) return;
+      texts[index] += decoded.slice(0, request.maxBuffer - (sizes[index] - length));
+      overflowed(index);
+    };
+    const overflowed = (index: 0 | 1): void => {
       overflow = Object.assign(new RangeError(`${index === 0 ? 'stdout' : 'stderr'} maxBuffer length exceeded`), {
         code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
       }) as IAgentExecError;
       group('SIGTERM');
     };
+    const take = (index: 0 | 1) => (chunk: Buffer): void => {
+      if (overflow) return;
+      if (text) {
+        takeText(index, decoders[index].write(chunk));
+        return;
+      }
+      const room = request.maxBuffer - sizes[index];
+      bytes[index].push(chunk.subarray(0, room));
+      sizes[index] += Math.min(room, chunk.length);
+      if (chunk.length > room) overflowed(index);
+    };
     child.stdout?.on('data', take(0));
     child.stderr?.on('data', take(1));
     child.on('error', (error) => finish(error as IAgentExecError));
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (text) for (const index of [0, 1] as const) takeText(index, decoders[index].end());
       if (timedOutWith) finish(timedOutError(request.timeoutMs, timedOutWith));
       else if (overflow) finish(Object.assign(overflow, { killed: true, signal }));
       else if (code === 0 && signal === null) finish(null);

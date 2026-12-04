@@ -123,6 +123,19 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     expect(await waiting).toBe('ERUNNERLOST');
   });
 
+  it('a late answer for a tombstone frees its slot, and the call that waited goes out (review r2 N1)', async () => {
+    const { socket, connection } = connect({ answerGraceMs: 20 });
+    const dead = Array.from({ length: MAX_IN_FLIGHT - 1 }, () => connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 }).catch(() => {}));
+    await Promise.all(dead);
+    void execOne(connection).catch(() => {});
+    void execOne(connection).catch(() => {});
+    const reqs = () => socket.sent.filter((m) => m.t === 'req').length;
+    expect(reqs()).toBe(MAX_IN_FLIGHT);
+    socket.feed({ t: 'res', id: 1, ok: true });
+    expect(reqs()).toBe(MAX_IN_FLIGHT + 1);
+    expect(connection.isOpen).toBe(true);
+  });
+
   it('a call waiting in the queue has its deadline from submit: it leaves the queue, and the connection stays (review r1 F2)', async () => {
     const { socket, connection, logs } = connect({ answerGraceMs: 20 }, false);
     const call = connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 });
