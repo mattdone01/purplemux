@@ -10,18 +10,20 @@ vi.mock('@/lib/logger', () => {
 });
 
 import type { TAlertDraft } from '@/lib/alert-policy';
-import type { IEnqueueRequest } from '@/lib/inbox-store';
+import {
+  deliverInState, dropForTabInState, enqueueInState, holdInState, refuseInState, retryInState, sweepInState, withdrawInState, INBOX_MAX_AGE_MS, INBOX_MAX_REFUSALS, type IEnqueueRequest,
+} from '@/lib/inbox-store';
 import { MissionControlStore, type IMissionCallerTab } from '@/lib/mission-control-store';
 import { closeAtDelete } from '@/lib/mission-deleted-workspaces';
 import {
   ALARM_AFTER_MS, MissionReceiptWatchdog, REPEAT_EVERY_MS, RETYPE_AFTER_MS, isReceiptNotice, phoneFallbackText, planSteps,
   repeatWindow, type IReceiptWatchdogDeps,
 } from '@/lib/mission-receipt-watchdog';
-import type { IMissionReceiverView } from '@/lib/mission-receipts';
+import { receiptLabel, type IMissionReceiverView } from '@/lib/mission-receipts';
 import type { TRoleResolution } from '@/lib/role-holders';
 import type { IWorkspaceDeletion } from '@/lib/workspace-deletions';
 import type { IMissionBinding, IMissionQuestion, TMissionProducerEvent } from '@/types/mission-control';
-import type { IInboxItem } from '@/types/inbox';
+import type { IInboxItem, IInboxState } from '@/types/inbox';
 
 // mc-receipts R2b (design §3, §4, §8; the additions' phone fallback): the receipt watchdog on the real store, with
 // the receivers, the roles, the inbox and the push stood in. Every row is invented: no real item, answer or title.
@@ -135,6 +137,10 @@ interface IHarness {
   switches: { enabled: boolean; phoneFallback: boolean };
   roles: Map<string, TRoleResolution>;
   deletions: IWorkspaceDeletion[];
+  /** The inbox as the real state functions keep it: each line the watchdog queues is an item here. */
+  inbox: IInboxState;
+  /** Set to make the inbox read fail. */
+  inboxUnreadable: boolean;
   deps: IReceiptWatchdogDeps;
 }
 
@@ -153,6 +159,8 @@ const harness = (over: Partial<IReceiptWatchdogDeps> = {}): IHarness => {
     switches: { enabled: true, phoneFallback: true },
     roles: new Map<string, TRoleResolution>([['scrum-master', held('scrum-master', 'ws-sm', 'tab-sm')], ['owner-chat', held('owner-chat', 'ws-oc', 'tab-oc')]]),
     deletions: [] as IWorkspaceDeletion[],
+    inbox: { items: [] } as IInboxState,
+    inboxUnreadable: false,
   } satisfies IHarness;
   let n = 0;
   const deps: IReceiptWatchdogDeps = {
@@ -167,8 +175,14 @@ const harness = (over: Partial<IReceiptWatchdogDeps> = {}): IHarness => {
     role: async (role) => h.roles.get(role) as TRoleResolution,
     enqueue: async (request) => {
       h.lines.push(request);
-      n += 1;
-      return { item: { id: `inbox-${n}` } as IInboxItem, created: true };
+      const result = enqueueInState(h.inbox, request, Date.now(), () => `inbox-${n + 1}`);
+      if (result.created) n += 1;
+      h.inbox = result.state;
+      return { item: result.item, created: result.created };
+    },
+    inboxItems: async () => {
+      if (h.inboxUnreadable) throw new Error('invented read failure');
+      return h.inbox.items;
     },
     push: async (draft) => {
       h.pushes.push(draft);
@@ -802,6 +816,223 @@ describe('the pinned owner item in an implicitly deleted workspace (R2b r2 #1)',
     for (const at of [T0 + MIN, T0 + HOUR, T0 + DAY + MIN]) await passAt(h, at);
     expect(pinnedFields()).toEqual(before);
     expect(h.lines.filter((line) => line.dedupeKey.startsWith('mission:ws-deleted:'))).toEqual([]);
+  });
+});
+
+describe('R2d: a line that ended unsent settles its step', () => {
+  const stepRow = (key: string) => {
+    const raw = new Database(file, { readonly: true });
+    const row = raw.prepare('SELECT outcome, reason FROM mission_receipt_steps WHERE key = ?').get(key) as { outcome: string; reason: string | null } | undefined;
+    raw.close();
+    return row;
+  };
+  /** The tab refuses the line until the inbox holds it after its 30th refusal. */
+  const refuseUntilHeld = (h: IHarness, id: string, at: number): void => {
+    for (let i = 0; i < INBOX_MAX_REFUSALS; i += 1) h.inbox = refuseInState(h.inbox, id, 'agent-busy', at + i);
+  };
+  const itemOf = (h: IHarness, id: string) => h.inbox.items.find((item) => item.id === id);
+
+  it('a reminder line refused 30 times: its step reads held:refusals-30, names the line, and stays held', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a', 'ws-a', 'Invented rollout');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('queued:inbox-1');
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    expect(itemOf(h, 'inbox-1')).toMatchObject({ state: 'held', heldReason: `agent-busy (${INBOX_MAX_REFUSALS} refusals)` });
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(key)).toEqual({ outcome: 'held:refusals-30', reason: 'inbox inbox-1: agent-busy (30 refusals)' });
+    // The served receipt carries the settled step, and it no longer claims the reminder was typed.
+    const served = store.watchAnswers(T0 + RETYPE_AFTER_MS + MIN, await h.deps.receivers()).find((answer) => answer.answerId === answerId);
+    expect(served?.receipt.steps.find((step) => step.step === 'retype')?.outcome).toBe('held:refusals-30');
+    // Settled once: later passes leave it as it is and type no second retype line.
+    await passAt(h, T0 + RETYPE_AFTER_MS + 2 * MIN);
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    expect(h.lines.filter((line) => line.dedupeKey === 'mission:reminder:tab-orch')).toHaveLength(1);
+  });
+
+  it('an owner-chat line still queued at 24 h: the sweep holds it, its step reads held:undelivered-24h, and no second line goes', async () => {
+    const h = harness();
+    await boot(h);
+    seedAnswer('gone-1', 'ws-gone');
+    await passAt(h, T0 + MIN);
+    const key = 'w:ws-gone:orphaned';
+    expect(stepRow(key)?.outcome).toBe('queued:inbox-1');
+    await passAt(h, T0 + MIN + INBOX_MAX_AGE_MS - 1);
+    h.inbox = sweepInState(h.inbox, T0 + MIN + INBOX_MAX_AGE_MS - 1);
+    expect(itemOf(h, 'inbox-1')?.state).toBe('queued');
+    expect(stepRow(key)?.outcome).toBe('queued:inbox-1');
+    h.inbox = sweepInState(h.inbox, T0 + MIN + INBOX_MAX_AGE_MS);
+    expect(itemOf(h, 'inbox-1')).toMatchObject({ state: 'held', heldReason: 'never ready (undelivered after 24 h)' });
+    await passAt(h, T0 + MIN + INBOX_MAX_AGE_MS + MIN);
+    expect(stepRow(key)).toEqual({ outcome: 'held:undelivered-24h', reason: 'inbox inbox-1: never ready (undelivered after 24 h)' });
+    await passAt(h, T0 + 2 * DAY);
+    expect(stepRow(key)?.outcome).toBe('held:undelivered-24h');
+    expect(h.lines.filter((line) => line.dedupeKey === 'mission:orphaned:ws-gone')).toHaveLength(1);
+  });
+
+  it('a person retries the held line: its step reads queued:<id> again, and stays so once the line is typed', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    h.inbox = retryInState(h.inbox, 'inbox-1', T0 + RETYPE_AFTER_MS + 2 * MIN).state;
+    await passAt(h, T0 + RETYPE_AFTER_MS + 3 * MIN);
+    expect(stepRow(key)).toEqual({ outcome: 'queued:inbox-1', reason: null });
+    h.inbox = deliverInState(h.inbox, 'inbox-1', T0 + RETYPE_AFTER_MS + 4 * MIN);
+    await passAt(h, T0 + RETYPE_AFTER_MS + 5 * MIN);
+    expect(stepRow(key)?.outcome).toBe('queued:inbox-1');
+  });
+
+  it('an unreadable inbox changes no step; the next readable pass settles it', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    h.inboxUnreadable = true;
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('queued:inbox-1');
+    h.inboxUnreadable = false;
+    await passAt(h, T0 + RETYPE_AFTER_MS + 2 * MIN);
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+  });
+
+  it('a line the inbox dropped when its tab closed: its step reads dropped:target-tab-closed', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    h.inbox = dropForTabInState(h.inbox, 'ws-a', 'tab-orch', 'target-tab-closed', T0 + RETYPE_AFTER_MS + 1).state;
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)).toEqual({ outcome: 'dropped:target-tab-closed', reason: 'inbox inbox-1: target-tab-closed' });
+  });
+
+  it('a line its paste-time check refused: its step reads rejected:<cause>, from the real check', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    // The answer is picked up before the reminder is typed: the check refuses it, and the inbox drops it as the
+    // dispatcher does (`preflight:<reason>`).
+    act('ws-a', ack(answerId, 'ev-ack-before-paste'));
+    const verdict = await h.watchdog.preflight(itemOf(h, 'inbox-1') as IInboxItem);
+    expect(verdict).toEqual({ ok: false, reason: 'mission-answers-received' });
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', `preflight:${verdict.ok ? '' : verdict.reason}`, T0 + RETYPE_AFTER_MS + 1);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)).toEqual({ outcome: 'rejected:answers-received', reason: 'inbox inbox-1: preflight:mission-answers-received' });
+  });
+
+  it('R2c\'s dropped:count-zero, written at the paste, is never rewritten by the settle', async () => {
+    const h = harness();
+    await boot(h);
+    seedAnswer('gone-1', 'ws-gone');
+    await passAt(h, T0 + MIN);
+    const key = 'w:ws-gone:orphaned';
+    // As the recount does at the paste, then the dispatcher's drop.
+    store.replaceReceiptStepOutcome(key, ['queued:inbox-1'], 'dropped:count-zero', 'recount-at-paste');
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', 'preflight:mission-count-zero', T0 + MIN + 1);
+    await passAt(h, T0 + 2 * MIN);
+    expect(stepRow(key)).toEqual({ outcome: 'dropped:count-zero', reason: 'recount-at-paste' });
+  });
+
+  it('a delivered line and a line still queued leave their steps queued', async () => {
+    const h = harness();
+    await boot(h);
+    const first = seedAnswer('item-a');
+    const second = seedAnswer('item-b', 'ws-b');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    h.inbox = deliverInState(h.inbox, 'inbox-1', T0 + RETYPE_AFTER_MS + 1);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect([stepRow(`a:${first}:retype`)?.outcome, stepRow(`a:${second}:retype`)?.outcome]).toEqual(['queued:inbox-1', 'queued:inbox-2']);
+  });
+
+  it('a line held transport-uncertain may have been typed: its step reads uncertain, and no face says it was not sent (r1, ruling 2)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    // The paste reached the pane and its outcome is not known.
+    h.inbox = holdInState(h.inbox, 'inbox-1', 'transport-uncertain:invented paste error', T0 + RETYPE_AFTER_MS + 1);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)).toEqual({ outcome: 'uncertain', reason: 'inbox inbox-1: transport-uncertain:invented paste error' });
+    const now = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    await passAt(h, now);
+    expect(stepRow(key)?.outcome).toBe('uncertain');
+    const served = store.watchAnswers(now, await h.deps.receivers()).find((answer) => answer.answerId === answerId);
+    const label = receiptLabel(served!.receipt, { workspaceName: null, resolution: null }, now).label;
+    expect(label).not.toMatch(/not sent/);
+    expect(label).toMatch(/^Not received after \d+ min$/);
+    expect(h.lines.filter((line) => line.dedupeKey === 'mission:reminder:tab-orch')).toHaveLength(1);
+  });
+
+  it('a held line a person retries, refused at its paste before the next pass: its step reads the new cause (r1, ruling 3)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    // Retry, then the paste-time check refuses it 5 s later, inside one 15 s tick.
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    act('ws-a', ack(answerId, 'ev-ack-after-retry'));
+    h.inbox = withdrawInState(h.inbox, 'inbox-1', 'preflight:mission-answers-received', retriedAt + 5_000);
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'rejected:answers-received', reason: 'inbox inbox-1: preflight:mission-answers-received' });
+  });
+
+  it('a held line a person retries, held again with another reason before the next pass: its step names the new reason', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    for (let i = 0; i < INBOX_MAX_REFUSALS; i += 1) h.inbox = refuseInState(h.inbox, 'inbox-1', 'composer-busy', retriedAt + i);
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'held:refusals-30', reason: 'inbox inbox-1: composer-busy (30 refusals)' });
+  });
+
+  it('a held line a person retries, typed before the next pass: one pass reads queued:<id> (r1, ruling 4)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    const key = `a:${answerId}:retype`;
+    expect(stepRow(key)?.outcome).toBe('held:refusals-30');
+    const retriedAt = T0 + RETYPE_AFTER_MS + 2 * MIN;
+    h.inbox = retryInState(h.inbox, 'inbox-1', retriedAt).state;
+    h.inbox = deliverInState(h.inbox, 'inbox-1', retriedAt + 1_000);
+    expect(itemOf(h, 'inbox-1')?.state).toBe('delivered');
+    await passAt(h, retriedAt + 15_000);
+    expect(stepRow(key)).toEqual({ outcome: 'queued:inbox-1', reason: null });
+  });
+
+  it('the settle runs while mission.watchdog is off: an off period does not strand a step on a line that ended (r1, nit)', async () => {
+    const h = harness();
+    await boot(h);
+    const answerId = seedAnswer('item-a');
+    await passAt(h, T0 + RETYPE_AFTER_MS);
+    h.switches.enabled = false;
+    refuseUntilHeld(h, 'inbox-1', T0 + RETYPE_AFTER_MS);
+    await passAt(h, T0 + RETYPE_AFTER_MS + MIN);
+    expect(stepRow(`a:${answerId}:retype`)?.outcome).toBe('held:refusals-30');
+    expect(h.lines).toHaveLength(1);
   });
 });
 

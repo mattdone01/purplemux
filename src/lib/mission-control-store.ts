@@ -2078,6 +2078,15 @@ export class MissionControlStore {
     (this.database.prepare(`SELECT workspace_id FROM mission_receipt_steps WHERE answer_id IS NULL AND step = ? AND outcome = ?
       ORDER BY at, key`).all(step, outcome) as Array<{ workspace_id: string }>).map((row) => row.workspace_id);
 
+  /**
+   * R2d: the steps that wait on an inbox line, from `sinceAt`: `queued:<inbox id>`, or `held:<cause>` (whose reason names
+   * the line). The watchdog settles each from the line's inbox state.
+   */
+  lineSteps = (sinceAt: number): Array<{ key: string; outcome: string; reason: string | null }> =>
+    this.database.prepare(`SELECT key, outcome, reason FROM mission_receipt_steps
+      WHERE at >= ? AND (substr(outcome, 1, 7) = 'queued:' OR substr(outcome, 1, 5) = 'held:') ORDER BY at, key`)
+      .all(sinceAt) as Array<{ key: string; outcome: string; reason: string | null }>;
+
   /** The outcome of one step, or null when its key does not exist. */
   receiptStepOutcome = (key: string): string | null =>
     (this.database.prepare('SELECT outcome FROM mission_receipt_steps WHERE key = ?').get(key) as { outcome: string } | undefined)?.outcome ?? null;

@@ -1,4 +1,5 @@
 import { aedtClock, aedtTime } from '@/components/features/mission-control/board-model';
+import type { IInboxItem } from '@/types/inbox';
 import type {
   IMissionAnswerPin,
   IMissionAnswerReceipt,
@@ -234,6 +235,110 @@ export const deletedWorkspacesFold = (
 
 /** A step ran when it typed a line or sent a push: its outcome is `queued:` or `delivered:`. */
 const stepRan = (outcome: string): boolean => outcome.startsWith('queued:') || outcome.startsWith('delivered:');
+
+/**
+ * R2d: the outcome of a step whose line ended without being typed, in the vocabulary of `dropped:count-zero`:
+ * `held:<cause>` (the inbox held it: after 30 refusals, at 24 h, or a paste that cannot be typed again),
+ * `dropped:<cause>` (the inbox dropped it: the tab closed, or the line went stale) or `rejected:<cause>` (its
+ * paste-time check refused it). The step did not run. One hold is not in this set: a `transport-uncertain` hold
+ * follows a paste that may have reached the pane, so its step reads `uncertain` (R2d review r1, ruling 2), the
+ * outcome of a step that may have acted, and no face says it was not sent.
+ */
+export const HELD_STEP_PREFIX = 'held:';
+export const DROPPED_STEP_PREFIX = 'dropped:';
+export const REJECTED_STEP_PREFIX = 'rejected:';
+const UNSENT_PREFIXES = [HELD_STEP_PREFIX, DROPPED_STEP_PREFIX, REJECTED_STEP_PREFIX] as const;
+
+/** The outcome of a step that may have acted: R2c's `pending` found at boot, and a `transport-uncertain` hold. */
+export const UNCERTAIN_STEP_OUTCOME = 'uncertain';
+
+const HELD_PASTE_CAUSES: ReadonlySet<string> = new Set(['stranded-in-composer', 'target-not-agent']);
+// `stale`: a mission line carries no `staleAt` today, so the sweep never drops one as stale. Mapped so that a later
+// mission kind with a `staleAt` reads its own words.
+const DROPPED_CAUSES: ReadonlySet<string> = new Set(['target-tab-closed', 'stale']);
+// `record-not-waiting`: the runtime gives a watchdog line this refusal only when no receipt check is wired
+// (mission-control-runtime preflight), and the server always wires the watchdog's own check. Mapped so that a line
+// refused that way reads its own words.
+const REJECTED_CAUSES: ReadonlySet<string> = new Set(['answers-received', 'receipt-sent', 'answers-done', 'record-not-waiting', 'count-zero']);
+
+/**
+ * The step outcome for an inbox hold reason: the refusal count, the 24 h age, or the paste cause; `held:other` else.
+ * A `transport-uncertain` hold is `uncertain`: that paste may have typed the line.
+ */
+export const heldStepOutcome = (heldReason: string | null): string => {
+  const reason = heldReason ?? '';
+  const token = reason.split(':', 1)[0];
+  if (token === 'transport-uncertain') return UNCERTAIN_STEP_OUTCOME;
+  const refusals = / \((\d+) refusals\)$/.exec(reason);
+  if (refusals) return `${HELD_STEP_PREFIX}refusals-${refusals[1]}`;
+  if (reason.endsWith(' (undelivered after 24 h)')) return `${HELD_STEP_PREFIX}undelivered-24h`;
+  return `${HELD_STEP_PREFIX}${HELD_PASTE_CAUSES.has(token) ? token : 'other'}`;
+};
+
+/**
+ * The step outcome for an inbox drop reason: a paste-time refusal (`preflight:mission-<cause>`) is `rejected:<cause>`;
+ * a closed tab or a stale line is `dropped:<cause>`; any other reason reads `other`.
+ */
+export const droppedStepOutcome = (droppedReason: string | null): string => {
+  const reason = droppedReason ?? '';
+  if (reason.startsWith('preflight:')) {
+    const cause = reason.slice('preflight:'.length).replace(/^mission-/, '');
+    return `${REJECTED_STEP_PREFIX}${REJECTED_CAUSES.has(cause) ? cause : 'other'}`;
+  }
+  return `${DROPPED_STEP_PREFIX}${DROPPED_CAUSES.has(reason) ? reason : 'other'}`;
+};
+
+/** How a line ended without being typed, as its step's outcome; null while it waits or once it was typed. */
+export const endedLineOutcome = (item: Pick<IInboxItem, 'state' | 'heldReason' | 'droppedReason'>): string | null => {
+  if (item.state === 'held') return heldStepOutcome(item.heldReason);
+  if (item.state === 'dropped') return droppedStepOutcome(item.droppedReason);
+  return null;
+};
+
+const UNSENT_WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  [HELD_STEP_PREFIX]: {
+    'undelivered-24h': 'it was not typed within 24 h',
+    'stranded-in-composer': 'it may sit unsent in the tab',
+    'target-not-agent': 'the tab is not an agent',
+    other: 'the inbox held it',
+  },
+  [DROPPED_STEP_PREFIX]: {
+    'target-tab-closed': 'the tab closed before it was typed',
+    stale: 'it was out of date before it was typed',
+    'count-zero': 'nothing was left to report',
+    other: 'the inbox dropped it',
+  },
+  [REJECTED_STEP_PREFIX]: {
+    'answers-received': 'it was no longer due to that tab',
+    'receipt-sent': 'the receipt was sent before it was typed',
+    'answers-done': 'the answers were done before it was typed',
+    'record-not-waiting': 'the answer no longer waited for it',
+    'count-zero': 'nothing was left to report',
+    other: 'it was no longer needed when it was due',
+  },
+};
+
+/**
+ * The words of a step whose line was not sent (held, dropped or rejected); null for any other outcome. An unknown
+ * cause reads as the kind's neutral sentence, never the token.
+ */
+export const unsentStepWords = (outcome: string): string | null => {
+  const prefix = UNSENT_PREFIXES.find((candidate) => outcome.startsWith(candidate));
+  if (!prefix) return null;
+  const cause = outcome.slice(prefix.length);
+  const refusals = prefix === HELD_STEP_PREFIX ? /^refusals-(\d+)$/.exec(cause) : null;
+  if (refusals) return `it was refused ${refusals[1]} times`;
+  const words = UNSENT_WORDS[prefix];
+  return Object.hasOwn(words, cause) ? words[cause] : words.other;
+};
+
+/** The latest step that `match` names whose line was not sent, after the last one that ran; null when none. */
+const unsentAfterLastRun = (receipt: IMissionAnswerReceipt, match: (step: string) => boolean, ranAt: number | null): string | null => {
+  const unsent = receipt.steps.filter((step) => unsentStepWords(step.outcome) !== null && match(step.step) && (ranAt === null || step.at > ranAt))
+    .reduce<IMissionAnswerReceipt['steps'][number] | null>((latest, step) => (latest === null || step.at > latest.at ? step : latest), null);
+  return unsent ? unsentStepWords(unsent.outcome) : null;
+};
+
 const isReminderStep = (step: string): boolean => step === 'retype' || step.startsWith('repeat:') || step.startsWith('event:');
 /** The once-per-workspace line to the owner-chat holder (design §8.2): `w:<ws>:orphaned`, when attached to the answer. */
 const isOrphanedStep = (step: string): boolean => step === 'orphaned' || step.endsWith(':orphaned');
@@ -245,9 +350,11 @@ const lastRanAt = (receipt: IMissionAnswerReceipt, match: (step: string) => bool
 const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
   const reminder = lastRanAt(receipt, isReminderStep);
   const alarm = lastRanAt(receipt, (step) => step === 'alarm');
+  const reminderUnsent = unsentAfterLastRun(receipt, isReminderStep, reminder);
   return [
     `Not received after ${Math.max(0, Math.floor((now - receipt.answeredAt) / MINUTE_MS))} min`,
     ...(reminder === null ? [] : [`reminder typed ${receiptTime(reminder, now)}`]),
+    ...(reminderUnsent === null ? [] : [`a reminder was not sent (${reminderUnsent})`]),
     ...(alarm === null ? [] : [`you were alerted ${receiptTime(alarm, now)}`]),
   ].join(' · ');
 };
@@ -255,7 +362,9 @@ const lateParts = (receipt: IMissionAnswerReceipt, now: number): string => {
 /** Orphaned (design §8.2): the Owner desk's line is claimed only when its step is attached and ran (R4 review r1, finding 2). */
 const orphanedLabel = (receipt: IMissionAnswerReceipt, now: number): string => {
   const told = lastRanAt(receipt, isOrphanedStep);
-  return told === null ? 'Workspace deleted' : `Workspace deleted; the Owner desk was told ${receiptTime(told, now)}`;
+  if (told !== null) return `Workspace deleted; the Owner desk was told ${receiptTime(told, now)}`;
+  const unsent = unsentAfterLastRun(receipt, isOrphanedStep, null);
+  return unsent === null ? 'Workspace deleted' : `Workspace deleted; the line to the Owner desk was not sent (${unsent})`;
 };
 
 /** What the owner's face says beside the answer: one text and one tone. */
