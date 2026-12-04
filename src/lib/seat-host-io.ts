@@ -11,7 +11,8 @@ import { agentRealOfDeepest } from '@/lib/agent-real-path';
 import { AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
 import { PathConfinementError } from '@/lib/confine';
 import { handoffCreateRule, handoffReadRule, handoffRefusal, handoffRoots, isLocalHandoffAllowed } from '@/lib/handoff-path';
-import { agentUid } from '@/lib/job-file-policy';
+import { agentUid, agentUserRefusal } from '@/lib/job-file-policy';
+import { AgentHomeError } from '@/lib/homes';
 import { failureCode } from '@/lib/transcript-source';
 import { couldNotRun } from '@/lib/worker-event-validators';
 import type { ISeatTab } from '@/types/context-lifecycle';
@@ -51,11 +52,17 @@ export const onAgentSide = async <T>(what: string, run: () => Promise<T>): Promi
 
 /**
  * The roots of a seat's handoff (`handoffRoots`), for the rotation. A local seat's are real paths from the agent side:
- * a side that does not answer is `SeatHostUnreachable` (`onAgentSide`), so the rotation waits.
+ * a side that does not answer is `SeatHostUnreachable` (`onAgentSide`), so the rotation waits. A PMUX_AGENT_USER that
+ * names no user is an `AgentHomeError` with its reason before the side is asked (#217 r1 (4)): the seats folder is in
+ * that user's home, so no root can be named.
  */
-export const seatHandoffRoots = (
+export const seatHandoffRoots = async (
   workspaceId: string, cwd: string | null, directories: readonly string[], remote: boolean,
-): Promise<string[]> => onAgentSide(`the handoff roots in ${workspaceId}`, () => handoffRoots(workspaceId, cwd, directories, remote));
+): Promise<string[]> => {
+  const unknownUser = await agentUserRefusal();
+  if (unknownUser !== null) throw new AgentHomeError(unknownUser);
+  return onAgentSide(`the handoff roots in ${workspaceId}`, () => handoffRoots(workspaceId, cwd, directories, remote));
+};
 
 const MAX_BUFFER = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
 
@@ -114,8 +121,9 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   /**
    * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails or this host's
    * agent side does not answer. On this host the agent side reads the file as the agents' user (S5b2-2d part 7c-4), in
-   * one tail of at most AGENT_TAIL_MAX_BYTES from the start: a longer file is `HandoffTooLarge`, as the checker refuses
-   * over 12 KB anyway. The real path must pass the seat's `roots` and the denied folders first (S10 review r1 F1), and
+   * one tail of at most AGENT_TAIL_MAX_BYTES from the start: a file over that size is `HandoffTooLarge`, as the checker
+   * refuses over 12 KB anyway. A file that got shorter during the read is read once more; short again, it is
+   * `HandoffRefused` ("the file changed during the read"), never too large (#217 r1 (3)). The real path must pass the seat's `roots` and the denied folders first (S10 review r1 F1), and
    * the side judges the OPENED descriptor by the same rule (`handoffReadRule`) and never follows a link in the last part,
    * so a link or a swapped folder never brings another file's text into the seat. A PMUX_AGENT_USER that names no user
    * refuses the read before the agent side is asked.
@@ -127,9 +135,14 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
       return onAgentSide(target, async () => {
         const rule = await handoffReadRule(await agentRealOfDeepest(target), roots);
         if (!rule) throw new PathConfinementError('outside-root', roots[0] ?? '');
-        const { data, end, size } = await agentSide().files.tail(target, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
-        if (end < size) throw new HandoffTooLarge(AGENT_TAIL_MAX_BYTES);
-        return decode(data);
+        const readWhole = () => agentSide().files.tail(target, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
+        let read = await readWhole();
+        if (read.size > AGENT_TAIL_MAX_BYTES) throw new HandoffTooLarge(AGENT_TAIL_MAX_BYTES);
+        // A file that got shorter during the read (#217 r1 (3)) is read once more; short again, it is no handoff yet.
+        if (read.end < read.size) read = await readWhole();
+        if (read.size > AGENT_TAIL_MAX_BYTES) throw new HandoffTooLarge(AGENT_TAIL_MAX_BYTES);
+        if (read.end < read.size) throw new HandoffRefused('the file changed during the read');
+        return decode(read.data);
       });
     }
     // A remote file is judged on its normalized path: the server cannot resolve links on the other host.

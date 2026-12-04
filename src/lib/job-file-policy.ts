@@ -67,6 +67,24 @@ export const agentUid = async (agentUser: string | undefined = agentUserOfEnv())
   }
 };
 
+/**
+ * The reason a PMUX_AGENT_USER that names no user on this host refuses every agents' file, or null when it names one or
+ * is not set. Every caller checks it before it asks the agent side anything (#217 r1 (4)).
+ */
+export const agentUserRefusal = async (agentUser: string | undefined = agentUserOfEnv()): Promise<string | null> =>
+  ((await agentUid(agentUser)) === null ? `${AGENT_USER_ENV}=${agentUser} names no user on this host` : null);
+
+/**
+ * The reason of a job file's or a handoff's check that the agent side refused (#217 r1 (5)): a PMUX_AGENT_USER with no
+ * usable home (`AgentHomeError`), or a real path that the agents' user cannot resolve (EACCES, ELOOP, ENOTDIR). The
+ * caller answers it as a refusal with this reason. A check that could not run (`couldNotRun`) is no refusal.
+ */
+export const unresolvedReason = (error: unknown): string => {
+  if (error instanceof Error && error.name === 'AgentHomeError') return error.message;
+  const code = (error as { code?: unknown } | null)?.code;
+  return `the agents' user cannot resolve its real path (${typeof code === 'string' && code !== '' ? code : 'unreadable'})`;
+};
+
 const isInsideOrSame = (root: string, target: string): boolean =>
   target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
@@ -119,7 +137,8 @@ export const jobFileRefusal = async (
 ): Promise<string | null> => {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return 'it must be an absolute path';
   if (file.includes('\0')) return 'it holds a NUL byte';
-  if ((await agentUid(agentUser)) === null) return `${AGENT_USER_ENV}=${agentUser} names no user on this host`;
+  const unknownUser = await agentUserRefusal(agentUser);
+  if (unknownUser !== null) return unknownUser;
   const target = remote ? path.resolve(/* turbopackIgnore: true */ file) : await agentRealOfDeepest(file);
   return deniedReason(target, deniedJobRoots(agentUser));
 };

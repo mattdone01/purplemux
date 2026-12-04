@@ -45,6 +45,7 @@ import type {
 } from '@/lib/agent-side/types';
 import { processOfStream, ptyOfStream, ServerStream, type TStreamKind } from '@/lib/agent-side/runner-streams';
 import { RunnerWatchRegistry } from '@/lib/agent-side/runner-watch';
+import { isServerMade, markServerMade } from '@/lib/agent-side/server-made';
 import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWire, type IListAnswer, type TFileRequest } from '@/lib/agent-side/file-wire';
 import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
 
@@ -85,19 +86,12 @@ export const RUNNER_TIMINGS: IRunnerTimings = {
 /** The most calls that wait for a free slot, past the 64 in flight; one more is refused (EAGAIN). */
 export const MAX_QUEUED = 4096;
 
-/** An error with a `code`, as the callers of exec and signal read it. */
 /**
- * The errors this server makes itself: a deadline, the end of the connection, a full queue. A runner can put any code
- * on the wire, so a watch reads a timeout or a loss only from these (#153 r1 F4).
+ * The errors this server makes itself (`server-made.ts`): a deadline, the end of the connection, a full queue. A runner
+ * can put any code on the wire, so a watch reads a timeout or a loss only from these (#153 r1 F4).
  */
-const localErrors = new WeakSet<object>();
-const localError = (code: string, message: string): IAgentExecError => {
-  const error = codedError(code, message);
-  localErrors.add(error);
-  return error;
-};
-const isLocal = (error: unknown, code: string): boolean =>
-  typeof error === 'object' && error !== null && localErrors.has(error) && (error as IAgentExecError).code === code;
+const localError = (code: string, message: string): IAgentExecError => markServerMade(codedError(code, message));
+const isLocal = (error: unknown, code: string): boolean => isServerMade(error) && (error as IAgentExecError).code === code;
 /** The local errors of a call that never went out: a full queue, a deadline in the queue, a closed connection. */
 const unsentErrors = new WeakSet<object>();
 const unsentError = (code: string, message: string): IAgentExecError => {
@@ -412,7 +406,7 @@ export class RunnerConnection {
     };
     const frame = { t: 'req', op: 'unwatch', w };
     this.submit(frame, { kind: 'unwatch', w, limit: 0, encoding: 'buffer' }, this.timings.fileAnswerMs).then(answered, (error: unknown) => {
-      if (!localErrors.has(error as object)) {
+      if (!isServerMade(error)) {
         answered();
         return;
       }

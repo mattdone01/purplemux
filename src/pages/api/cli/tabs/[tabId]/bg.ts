@@ -2,7 +2,8 @@ import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authorizeWorkspace, authorizeWorkspaceInput, findTab } from '@/lib/cli-utils';
 import { getLivenessManager } from '@/lib/liveness-manager';
-import { jobFileRefusal } from '@/lib/job-file-policy';
+import { jobFileRefusal, unresolvedReason } from '@/lib/job-file-policy';
+import { couldNotRun } from '@/lib/worker-event-validators';
 import type { IBackgroundJob } from '@/types/liveness';
 import { TAB_NOT_FOUND_BODY } from '@/lib/cli-error';
 import { failureCode } from '@/lib/transcript-source';
@@ -71,8 +72,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       try {
         refusal = await jobFileRefusal(file, undefined, host !== null);
       } catch (err) {
-        // The agent side gave no real path: the check is not made, so the job is not registered.
-        return res.status(503).json({ error: 'read-failed', code: failureCode(err), [name]: file });
+        // The agent side gave no real path. A side that could not run makes no check: 503, and the job is not registered.
+        // A path the agents' user cannot resolve (EACCES, ELOOP, ENOTDIR) is a refusal with its own reason (#217 r1 (5)).
+        if (couldNotRun(err)) return res.status(503).json({ error: 'read-failed', code: failureCode(err), [name]: file });
+        refusal = unresolvedReason(err);
       }
       if (refusal) {
         return res.status(400).json({ error: `${name} is not allowed: ${refusal}; got ${JSON.stringify(file)}`, code: 'path-not-allowed' });

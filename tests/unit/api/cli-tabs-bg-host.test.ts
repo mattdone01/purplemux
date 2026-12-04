@@ -137,6 +137,32 @@ describe('tab bg add: stderrFile and exitCodeFile are never in the server state 
       expect(liveness.registerJob).not.toHaveBeenCalled();
     });
 
+    it('#217 r1 (5): a refusal that is no could-not-run (EACCES, ELOOP, ENOTDIR) is a 400 with its own reason, never 503', async () => {
+      const file = path.join(scratch, 'job.err');
+      const failing = (code: string) =>
+        setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, realpath: async () => { throw Object.assign(new Error(code), { code }); } } });
+      try {
+        for (const code of ['EACCES', 'ELOOP', 'ENOTDIR']) {
+          failing(code);
+          const out = await add({ stderrFile: file });
+          expect(out.statusCode, code).toBe(400);
+          expect(out.body, code).toEqual({
+            error: `stderrFile is not allowed: the agents' user cannot resolve its real path (${code}); got ${JSON.stringify(file)}`,
+            code: 'path-not-allowed',
+          });
+        }
+        for (const code of ['ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN']) {
+          failing(code);
+          const out = await add({ stderrFile: file });
+          expect(out.statusCode, code).toBe(503);
+          expect(out.body, code).toMatchObject({ error: 'read-failed', code });
+        }
+      } finally {
+        setAgentSide(LOCAL_AGENT_SIDE);
+      }
+      expect(liveness.registerJob).not.toHaveBeenCalled();
+    });
+
     it('a remote job\'s files are judged on their normalized text, with no call to this host\'s agent side', async () => {
       setAgentSide(null);
       const remote = async (body: Record<string, unknown>) => {

@@ -3,6 +3,7 @@
 // registrations are how the watchdog tells them apart.
 import path from 'path';
 import { agentSide, readAgentProc } from '@/lib/agent-side';
+import { isServerMade } from '@/lib/agent-side/server-made';
 import { execFile } from '@/lib/child-process';
 import { createLogger } from '@/lib/logger';
 import { agentUid, jobFileReadRule } from '@/lib/job-file-policy';
@@ -109,6 +110,11 @@ interface IJobRuntime {
   /** When the probe behind `remote` started: its file bytes were read no earlier. */
   remoteReadAt: number;
   unreachableAlerted: boolean;
+  /**
+   * A local job's ticks in a row whose file reads could not run (#217 r1 (2)): the job waits, and past
+   * REMOTE_JOB_UNREACHABLE_BOUND it is reported once, as a remote job whose host does not answer.
+   */
+  unreadTicks: number;
 }
 
 interface IHostRuntime {
@@ -118,7 +124,10 @@ interface IHostRuntime {
   probing: boolean;
 }
 
-const freshJobRuntime = (): IJobRuntime => ({ deadSince: null, remote: 'pending', remoteReadAt: 0, unreachableAlerted: false });
+const freshJobRuntime = (): IJobRuntime => ({ deadSince: null, remote: 'pending', remoteReadAt: 0, unreachableAlerted: false, unreadTicks: 0 });
+
+/** The `host` of a local job's `bg-host-unreachable`: its reads go through this host's agent side. */
+export const LOCAL_AGENT_SIDE_HOST = "this host's agent side";
 
 const freshRuntime = (): IProbeRuntime => ({
   lastRunAt: null,
@@ -416,6 +425,7 @@ export class LivenessManager {
       if (state === 'unknown') continue;
       if (state === 'alive') {
         runtime.deadSince = null;
+        runtime.unreadTicks = 0;
         continue;
       }
 
@@ -427,7 +437,7 @@ export class LivenessManager {
         try {
           return { raw: await this.deps.readTail(file, maxBytes) };
         } catch (error) {
-          log.warn({ tabId: job.tabId, pid: job.pid, file, error }, 'background job file could not be read; the job waits a tick');
+          this.unreadTick(job, runtime, file, error, emit);
           return null;
         }
       };
@@ -442,7 +452,11 @@ export class LivenessManager {
         if (exitCode === null) {
           const now = this.deps.now();
           runtime.deadSince ??= now;
-          if (now - runtime.deadSince < BACKGROUND_EXIT_FILE_GRACE_MS) continue;
+          if (now - runtime.deadSince < BACKGROUND_EXIT_FILE_GRACE_MS) {
+            // Every read this tick needed ran: a run of ticks that could not read ends.
+            runtime.unreadTicks = 0;
+            continue;
+          }
           // A remote job's bytes are a probe's: only a probe begun after the grace started may end it.
           if (remote && runtime.remoteReadAt <= runtime.deadSince) continue;
         }
@@ -469,6 +483,29 @@ export class LivenessManager {
         emit({ kind: 'bg-exited-unknown', job, stderrTail });
       }
     }
+  }
+
+  /**
+   * One more tick in a row whose local file read could not run (#217 r1 (2)). The first tick of a run logs one warning;
+   * at REMOTE_JOB_UNREACHABLE_BOUND ticks the job is reported once (`bg-host-unreachable`): its state is unknown, as for
+   * a remote job whose host does not answer, and it is not known to have exited. A tick whose reads ran, or a live job,
+   * ends the run.
+   */
+  private unreadTick(
+    job: IBackgroundJob, runtime: IJobRuntime, file: string, error: unknown, emit: (event: TLivenessEvent) => void,
+  ): void {
+    runtime.unreadTicks += 1;
+    if (runtime.unreadTicks === 1) {
+      log.warn({ tabId: job.tabId, pid: job.pid, file, error }, 'background job file could not be read; the job waits until a read runs');
+    }
+    if (runtime.unreadTicks < REMOTE_JOB_UNREACHABLE_BOUND || runtime.unreachableAlerted) return;
+    runtime.unreachableAlerted = true;
+    const code = (error as { code?: unknown } | null)?.code;
+    const message = error instanceof Error ? error.message : String(error);
+    emit({
+      kind: 'bg-host-unreachable', job, host: LOCAL_AGENT_SIDE_HOST, failures: runtime.unreadTicks,
+      error: typeof code === 'string' && code !== '' ? `${code}: ${message}` : message,
+    });
   }
 
   private async checkProbes(emit: (event: TLivenessEvent) => void): Promise<void> {
@@ -597,7 +634,10 @@ export const readTailReal = async (file: string, maxBytes: number): Promise<stri
     const { data } = await agentSide().files.tail(target, { offset: 'end', maxBytes, rule: await jobFileReadRule() });
     return data.toString('utf-8');
   } catch (err) {
-    if (couldNotRun(err)) throw err;
+    // An EAGAIN that the side answers for this one file (an O_NONBLOCK open of a leased file) is the file's answer, as
+    // before 7c-4: null. Only an EAGAIN that this server makes (a full runner queue) is a read that could not run (#217 r1 (2)).
+    const sideAnswered = (err as { code?: unknown } | null)?.code === 'EAGAIN' && !isServerMade(err);
+    if (couldNotRun(err) && !sideAnswered) throw err;
     return null;
   }
 };

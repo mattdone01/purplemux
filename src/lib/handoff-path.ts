@@ -3,7 +3,7 @@ import { agentRealOfDeepest } from '@/lib/agent-real-path';
 import { realOfDeepest, segment, serverStateDir } from '@/lib/confine';
 import type { IAgentConfinedRule, IAgentReadRule } from '@/lib/agent-side/types';
 import { deniedJobFolders, deniedPathReason } from '@/lib/job-file-policy';
-import { agentHome } from '@/lib/homes';
+import { agentHome, agentUser } from '@/lib/homes';
 
 /**
  * A seat's handoff file (ADR-0036, `tab create --handoff <path>`): the server reads it back into the seat's own
@@ -59,20 +59,33 @@ export const handoffRoots = async (
   return [...new Set([...cwdRoot, ...dirs])].concat(seatsDir(workspaceId));
 };
 
-/** The real seats folder (the last root) when it lies in the server state: the one place there a handoff may be. */
-const exemptSeats = async (realRoots: readonly string[]): Promise<string | undefined> => {
-  const seats = realRoots.at(-1);
-  return seats !== undefined && isStrictlyInside(await realServerState(), seats) ? seats : undefined;
+/**
+ * The real seats folder that the denied server state does not refuse: the one place there a handoff may be (#217 r1
+ * (1)). Only in single-user mode, where the seats folder is `~/.purplemux/workspaces/<ws>/seats` of the server's own
+ * home; in service-user mode it is in the agents' home, outside the server state, so nothing is exempt. The seats
+ * folder (the last root) must lie in the server state by name, and the agents' user must resolve it to the server's
+ * real state plus the same relative path. An agent that makes the seats folder, or a folder above it, a link to another
+ * place in the state (its logs) gets no exemption, so a read or a write there is refused.
+ */
+const exemptSeats = async (roots: readonly string[], realRoots: readonly string[]): Promise<string | undefined> => {
+  const named = roots.at(-1);
+  const real = realRoots.at(-1);
+  if (agentUser() !== undefined || named === undefined || real === undefined) return undefined;
+  const state = path.resolve(/* turbopackIgnore: true */ serverStateDir());
+  const seats = normalFolder(named);
+  if (!isStrictlyInside(state, seats)) return undefined;
+  const expected = path.join(/* turbopackIgnore: true */ await realServerState(), path.relative(state, seats));
+  return real === expected ? real : undefined;
 };
 
 /** Why the real path is not a local handoff, or null: strictly inside a real root, and in no denied folder. */
-const refusalAmong = async (realTarget: string, realRoots: readonly string[]): Promise<string | null> => {
+const refusalAmong = async (realTarget: string, roots: readonly string[], realRoots: readonly string[]): Promise<string | null> => {
   if (!realRoots.some((root) => isStrictlyInside(root, realTarget))) return 'it is in none of the seat\'s roots';
-  return deniedPathReason(realTarget, undefined, await exemptSeats(realRoots));
+  return deniedPathReason(realTarget, undefined, await exemptSeats(roots, realRoots));
 };
 
 const localRefusal = async (realTarget: string, roots: readonly string[]): Promise<string | null> =>
-  refusalAmong(realTarget, await Promise.all(roots.map(realOf)));
+  refusalAmong(realTarget, roots, await Promise.all(roots.map(realOf)));
 
 /**
  * `localRefusal` as plain data for `agentSide().files.createConfined` (S5b1 review r1 F1): the seat's roots, the denied
@@ -82,7 +95,7 @@ const localRefusal = async (realTarget: string, roots: readonly string[]): Promi
 export const handoffCreateRule = async (roots: readonly string[]): Promise<IAgentConfinedRule> => ({
   roots: roots.map(normalFolder),
   denied: await deniedJobFolders(),
-  exempt: await exemptSeats(await Promise.all(roots.map(realOf))),
+  exempt: await exemptSeats(roots, await Promise.all(roots.map(realOf))),
 });
 
 /**
@@ -93,9 +106,9 @@ export const handoffCreateRule = async (roots: readonly string[]): Promise<IAgen
  */
 export const handoffReadRule = async (realTarget: string, roots: readonly string[]): Promise<IAgentReadRule | null> => {
   const realRoots = await Promise.all(roots.map(realOf));
-  if ((await refusalAmong(realTarget, realRoots)) !== null) return null;
+  if ((await refusalAmong(realTarget, roots, realRoots)) !== null) return null;
   const at = realRoots.findIndex((root) => isStrictlyInside(root, realTarget));
-  const seats = await exemptSeats(realRoots);
+  const seats = await exemptSeats(roots, realRoots);
   return { root: normalFolder(roots[at]), denied: await deniedJobFolders(), ...(seats === undefined ? {} : { allowed: [seats] }) };
 };
 

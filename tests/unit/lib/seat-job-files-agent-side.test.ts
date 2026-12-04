@@ -5,10 +5,11 @@ import { execFileSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setAgentSide, type IAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
-import { PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { readRuleError } from '@/lib/agent-side/tail-grammar';
 import { AGENT_TAIL_MAX_BYTES, type IAgentTailRequest } from '@/lib/agent-side/types';
-import { SeatHostUnreachable } from '@/lib/context-lifecycle';
+import { RunnerAgentSide, RunnerConnection, RUNNER_TIMINGS, MAX_QUEUED } from '@/lib/agent-side/runner-side';
+import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
+import { AgentHomeError } from '@/lib/homes';
 import { handoffCreateRule, handoffReadRule, handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
 import { deniedJobFolders, jobFileReadRule, jobFileRefusal } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
@@ -187,13 +188,31 @@ describe('the job tail on the agent side', () => {
     const file = write(path.join(scratch, 'job.err'), 'x');
     setAgentSide(null);
     await expect(readTailReal(file, 64)).rejects.toMatchObject({ code: 'ENOAGENTSIDE' });
-    for (const code of ['ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT', 'EAGAIN']) {
+    for (const code of ['ERUNNERDOWN', 'ERUNNERLOST', 'ETIMEDOUT']) {
       recordSide({ tail: async () => { throw errno(code); } });
       await expect(readTailReal(file, 64), code).rejects.toMatchObject({ code });
     }
-    for (const code of ['ENOENT', 'EACCES', 'EISDIR']) {
+    // #217 r1 (2): EAGAIN that the side answers (a lease on the agent's own file) is that file's answer, as before.
+    for (const code of ['ENOENT', 'EACCES', 'EISDIR', 'EAGAIN']) {
       recordSide({ tail: async () => { throw errno(code); } });
       expect(await readTailReal(file, 64), code).toBeNull();
+    }
+  });
+
+  it('#217 r1 (2): an EAGAIN that this server makes (the runner queue is full) is a read that could not run', async () => {
+    const file = write(path.join(scratch, 'job.err'), 'x');
+    const socket = { write: () => true, destroy: () => {}, on: () => undefined };
+    // No hello: every call waits in the queue, and the one past MAX_QUEUED is refused here, never sent.
+    const connection = new RunnerConnection(socket, 4242, () => {}, RUNNER_TIMINGS);
+    const side = new RunnerAgentSide();
+    side.attach(connection);
+    setAgentSide(side);
+    const queued = Array.from({ length: MAX_QUEUED }, () => side.files.tail(file, { offset: 0, maxBytes: 1, rule: { root: '/' } }).catch(() => null));
+    try {
+      await expect(readTailReal(file, 64)).rejects.toMatchObject({ code: 'EAGAIN' });
+    } finally {
+      connection.close('test end');
+      await Promise.all(queued);
     }
   });
 
@@ -218,8 +237,7 @@ describe('the job tail on the agent side', () => {
     expect(await readTailReal(inHome, 64)).toBeNull();
   });
 
-  it('T7: no rule key for an owner: the protocol stays at 4, and a rule with an owner is refused', () => {
-    expect(PROTOCOL_VERSION).toBe(4);
+  it('T7: no rule key for an owner: a rule with an owner is refused (this part adds no protocol op or key)', () => {
     expect(readRuleError({ root: '/', owner: 1000 })).toMatch(/^rule: /);
     expect(readRuleError({ root: '/', denied: ['/proc'] })).toBeNull();
   });
@@ -262,6 +280,38 @@ describe('the handoff read and write on the agent side', () => {
     expect((await io.readFile(null, exact, [scratch])).length).toBe(AGENT_TAIL_MAX_BYTES);
     const over = write(path.join(scratch, 'over.md'), Buffer.alloc(12 * 1024 + 1, 0x61));
     expect((await io.readFile(null, over, [scratch])).length).toBe(12 * 1024 + 1);
+  });
+
+  it('#217 r1 (3): a handoff that gets shorter during the read is read once more; short twice, it changed during the read', async () => {
+    const io = createSeatHostIo(noSsh);
+    const file = write(path.join(scratch, 'h.md'), 'abcdef');
+    const short = { data: Buffer.from('ab'), offset: 0, end: 2, size: 6, mtimeMs: 1, pin: { dev: '1', ino: '2', birth: '0' } };
+    let reads = 0;
+    recordSide({ tail: async (target, request) => { reads += 1; return reads === 1 ? short : LOCAL_AGENT_SIDE.files.tail(target, request); } });
+    expect(await io.readFile(null, file, [scratch])).toBe('abcdef');
+    expect(reads).toBe(2);
+    reads = 0;
+    recordSide({ tail: async () => { reads += 1; return short; } });
+    const changed = await io.readFile(null, file, [scratch]).catch((err: unknown) => err);
+    expect(changed).toBeInstanceOf(HandoffRefused);
+    expect(changed).not.toBeInstanceOf(HandoffTooLarge);
+    expect((changed as Error).message).toBe('the file changed during the read');
+    expect(reads).toBe(2);
+    // A size over the cap is too large at once: no second read.
+    reads = 0;
+    const big = { ...short, data: Buffer.alloc(AGENT_TAIL_MAX_BYTES, 0x61), end: AGENT_TAIL_MAX_BYTES, size: AGENT_TAIL_MAX_BYTES + 1 };
+    recordSide({ tail: async () => { reads += 1; return big; } });
+    await expect(io.readFile(null, file, [scratch])).rejects.toBeInstanceOf(HandoffTooLarge);
+    expect(reads).toBe(1);
+  });
+
+  it('#217 r1 (4): a PMUX_AGENT_USER that names no user refuses the roots step with its reason, before any side call', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'no-such-user-7c4');
+    const calls = recordSide();
+    const refused = await seatHandoffRoots('ws-h', scratch, [scratch], false).catch((err: unknown) => err);
+    expect(refused).toBeInstanceOf(AgentHomeError);
+    expect((refused as Error).message).toBe('PMUX_AGENT_USER=no-such-user-7c4 names no user on this host');
+    expect(calls).toEqual([]);
   });
 
   it('T11: a final link and a folder swapped after the check read nothing', async () => {
@@ -324,5 +374,64 @@ describe('the handoff read and write on the agent side', () => {
     await expect(io.writeFile(null, path.join(repo, 'real', 'h.md'), 'x', roots)).rejects.toThrow(/path refused/);
     expect(fs.existsSync(path.join(realState, 'new'))).toBe(false);
     expect(fs.existsSync(path.join(realState, 'h.md'))).toBe(false);
+  });
+});
+
+describe('#217 r1 (1): the seats folder is exempt only where the server state names it and resolves it', () => {
+  it('single-user mode: a seats folder that an agent links to the state\'s logs is no exemption: creation and read refused, no write', async () => {
+    const { realState, repo } = serverFixture();
+    fs.mkdirSync(path.join(realState, 'workspaces', 'ws-l'), { recursive: true });
+    fs.symlinkSync(path.join(realState, 'logs'), path.join(realState, 'workspaces', 'ws-l', 'seats'));
+    const roots = await handoffRoots('ws-l', null, [repo]);
+    const io = createSeatHostIo(noSsh);
+    const log = path.join(seatsDir('ws-l'), 'purplemux.log');
+    expect(await handoffRefusal(log, roots, false)).toMatch(/which a file a seat names may not be in/);
+    expect(await handoffReadRule(path.join(realState, 'logs', 'purplemux.log'), roots)).toBeNull();
+    expect((await handoffCreateRule(roots)).exempt).toBeUndefined();
+    await expect(io.readFile(null, log, roots)).rejects.toThrow(/path refused/);
+    await expect(io.writeFile(null, log, 'x', roots)).rejects.toThrow(/path refused/);
+    await expect(io.writeFile(null, path.join(seatsDir('ws-l'), 'new.md'), 'x', roots)).rejects.toThrow(/path refused/);
+    unchanged(realState);
+  });
+
+  it('single-user mode: a workspaces folder linked to another state folder gives no exemption there either', async () => {
+    const { realState, repo } = serverFixture();
+    fs.mkdirSync(path.join(realState, 'workspaces'), { recursive: true });
+    // workspaces/ws-n -> the state root: the seats folder resolves to <state>/seats, not <state>/workspaces/ws-n/seats
+    fs.symlinkSync(realState, path.join(realState, 'workspaces', 'ws-n'));
+    fs.mkdirSync(path.join(realState, 'seats'));
+    write(path.join(realState, 'seats', 'other.md'), SECRET);
+    const roots = await handoffRoots('ws-n', null, [repo]);
+    expect((await handoffCreateRule(roots)).exempt).toBeUndefined();
+    await expect(createSeatHostIo(noSsh).readFile(null, path.join(seatsDir('ws-n'), 'other.md'), roots)).rejects.toThrow(/path refused/);
+  });
+
+  it('single-user mode: the seats folder that the state names and resolves stays the one exemption', async () => {
+    const { realState, repo } = serverFixture();
+    const roots = await handoffRoots('ws-k', null, [repo]);
+    const realSeats = path.join(realState, 'workspaces', 'ws-k', 'seats');
+    expect((await handoffCreateRule(roots)).exempt).toBe(realSeats);
+    await createSeatHostIo(noSsh).writeFile(null, path.join(seatsDir('ws-k'), 'kit', 'h.md'), 'h', roots);
+    expect(await createSeatHostIo(noSsh).readFile(null, path.join(seatsDir('ws-k'), 'kit', 'h.md'), roots)).toBe('h');
+  });
+
+  it('service-user mode: never an exemption, also for a seats folder in the server state, and through an agent link to its logs', async () => {
+    const { state, realState, repo } = serverFixture();
+    const seats = path.join(state, 'workspaces', 'ws-s', 'seats');
+    const handoff = write(path.join(realState, 'workspaces', 'ws-s', 'seats', 'kit', 'handoff.md'), 'h');
+    const linked = path.join(scratch, 'agent-seats');
+    fs.symlinkSync(path.join(realState, 'logs'), linked);
+    vi.stubEnv('PMUX_AGENT_USER', String(process.getuid?.() ?? 0));
+    // Built by hand: in service-user mode handoffRoots names the agents' own home, which this test does not touch.
+    const roots = [repo, seats];
+    expect((await handoffCreateRule(roots)).exempt).toBeUndefined();
+    expect(await handoffReadRule(handoff, roots)).toBeNull();
+    const io = createSeatHostIo(noSsh);
+    await expect(io.readFile(null, path.join(seats, 'kit', 'handoff.md'), roots)).rejects.toThrow(/path refused/);
+    const linkedRoots = [repo, linked];
+    expect(await handoffRefusal(path.join(linked, 'purplemux.log'), linkedRoots, false)).toMatch(/which a file a seat names may not be in/);
+    await expect(io.readFile(null, path.join(linked, 'purplemux.log'), linkedRoots)).rejects.toThrow(/path refused/);
+    await expect(io.writeFile(null, path.join(linked, 'new.md'), 'x', linkedRoots)).rejects.toThrow(/path refused/);
+    unchanged(realState);
   });
 });
