@@ -51,12 +51,16 @@ const pinError = (pin: unknown): string | null => {
 };
 
 /**
- * Whether two pins name one file: the same dev and ino, and the same birth time when both pins hold one. A '0' birth
- * (no birth time at that stat: see filePinOf) on either side leaves the check at dev and ino, so a process whose stat
- * loses the birth time midway reads on as before, never as another file (#172 r2 R2-1).
+ * Whether the file now (`current`) is the file an earlier pin (`earlier`) named: the same dev and ino, and, when the
+ * earlier pin holds a birth time, the same birth time. The check is one-sided (#172 r3 (b)):
+ * - an earlier '0' birth (no birth time at that stat: see filePinOf) leaves the check at dev and ino;
+ * - an earlier real birth against a current '0' is another file. A one-shot write gives birth == ctime, so a
+ *   replacement read at once pins '0' (39 in 40 writes on ext4): a lenient check would pass it as the same file.
+ * The cost: where statx is refused midway (libuv's fallback turns on for the whole process), a pin taken before the
+ * switch now fails closed as replaced, once; the reader then pins again, with birth '0'.
  */
-export const samePin = (a: IAgentFilePin, b: IAgentFilePin): boolean =>
-  a.dev === b.dev && a.ino === b.ino && (a.birth === '0' || b.birth === '0' || a.birth === b.birth);
+export const samePin = (earlier: IAgentFilePin, current: IAgentFilePin): boolean =>
+  earlier.dev === current.dev && earlier.ino === current.ino && (earlier.birth === '0' || earlier.birth === current.birth);
 
 const isOffset = (value: unknown): boolean => value === 'end' || (Number.isSafeInteger(value) && (value as number) >= 0);
 const isMaxBytes = (value: unknown): boolean =>

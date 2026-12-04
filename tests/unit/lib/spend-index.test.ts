@@ -203,7 +203,7 @@ describe('spend index', () => {
     expect(tokens(index.spendIndexUsage())).toBe(LINE_TOKENS + 80);
   });
 
-  it('an entry written before the pin keeps the ino check once, and its next read stores the pin', async () => {
+  it('an entry written before the pin keeps the ino check once, and the pass stores the pin of an unchanged file (#172 r3 (c))', async () => {
     const file = path.join(wsProjects('ws-a'), 's-main.jsonl');
     await write(file, [assistant({ id: 'm1' })]);
     let index = await load();
@@ -214,6 +214,10 @@ describe('spend index', () => {
     resetGlobals();
     index = await load();
     expect((await index.runSpendIndexPass()).filesParsed).toBe(0);
+    // unchanged, so not read: the pass stores the file's pin all the same
+    const pinned = JSON.parse(await fs.readFile(indexFile(), 'utf-8')).files[file];
+    expect(pinned.pin).toMatchObject({ ino: String((await fs.stat(file)).ino) });
+    expect(pinned.offset).toBe(saved.files[file].offset);
     await fs.appendFile(file, `${assistant({ id: 'm2' })}\n`);
     expect((await index.runSpendIndexPass()).filesParsed).toBe(1);
     expect(tokens(index.spendIndexUsage())).toBe(2 * LINE_TOKENS);

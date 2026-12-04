@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { filePinOf } from '@/lib/agent-side/local-files';
 import {
   AGENT_TAIL_BUDGET_FULL, checkServerMessage, encodeFrame, FILE_ERROR_CODES, FrameReader, isWireErrorCode, MAX_CHUNK_BYTES,
   MAX_PROCESS_TAILS, MAX_TAILS, ProtocolError, PROTOCOL_VERSION,
@@ -28,6 +29,15 @@ import { withBigintStat } from '../lib/bigint-stat-stub';
 // MAX_TAILS tails at the runner; one more waits in the server's queue.
 
 const cleanups: Array<() => unknown> = [];
+
+/** Waits, at most 10 s, until `check` holds. */
+const waitFor = async (check: () => boolean): Promise<void> => {
+  const until = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+};
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -544,7 +554,8 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     await fsp.writeFile(path.join(dir, 'outside.jsonl'), 'secret');
     await fsp.symlink(path.join(dir, 'outside.jsonl'), path.join(root, 'link.jsonl'));
     const st = await fsp.stat(file, { bigint: true });
-    const pin = { dev: st.dev.toString(), ino: st.ino.toString(), birth: st.birthtimeNs.toString() };
+    // the pin the side gives (filePinOf): a file written in the tick of its birth pins birth '0'
+    const pin = filePinOf(st);
     const rule = { root };
     const cases: Array<[string, IAgentTailRequest]> = [
       [file, { offset: 0, maxBytes: 100, rule }],
@@ -601,13 +612,6 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     const runnerLogs: TLogLine[] = [];
     const handle = startRunner({ socketPath, log: (event, fields) => runnerLogs.push([event, fields]), side, retryMs: 20 });
     cleanups.push(() => handle.stop());
-    const waitFor = async (check: () => boolean) => {
-      const until = Date.now() + 10_000;
-      while (!check()) {
-        if (Date.now() > until) throw new Error('timed out');
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    };
     const request: IAgentTailRequest = { offset: 0, maxBytes: 0, rule: { root } };
     const file = path.join(root, 'h.jsonl');
     // two sessions: each sends MAX_TAILS tails that hang at the side, then ends with them still running
@@ -664,8 +668,25 @@ describe.skipIf(process.platform !== 'linux')('agent tails through a real runner
     expect(lines('runner-dropped').map(([, f]) => f.pid)).toEqual([91_000, 91_001]);
     expect(lines('runner-accepted')).toHaveLength(2);
     expect(server.versionRefusals()).toEqual(new Map([[91_000, 4], [91_001, 2]]));
-    // a runner of this version on a pid with no refusal is accepted and logged as before
     expect(server.side.live).toBeNull();
+    // a runner of this version on a refused pid (pid reuse, or the same process upgraded): at ready, the pid leaves the
+    // count and its accept line is logged (#172 r3 (d))
+    pid = 91_000;
+    const client = net.createConnection(socketPath, () => client.write(encodeFrame({ t: 'hello', v: PROTOCOL_VERSION })));
+    client.on('data', () => {});
+    client.on('error', () => {});
+    cleanups.push(() => client.destroy());
+    await waitFor(() => server.side.live !== null);
+    expect(server.versionRefusals()).toEqual(new Map([[91_001, 2]]));
+    expect(lines('runner-accepted').at(-1)).toEqual(['runner-accepted', {
+      pid: 91_000, uid: UID, note: 'ready after earlier version refusals of this pid',
+    }]);
+    expect(lines('runner-accepted')).toHaveLength(3);
+    // a later v1 hello from that pid is logged once again
+    client.destroy();
+    await waitFor(() => server.side.live === null);
+    await dialV1();
+    expect(lines('runner-dropped').map(([, f]) => f.pid)).toEqual([91_000, 91_001, 91_000]);
   });
 
   it(`the count keeps at most ${MAX_VERSION_REFUSED_PIDS} pids: the oldest is forgotten`, async () => {

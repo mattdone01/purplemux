@@ -101,9 +101,10 @@ interface IFileStat {
 }
 
 /**
- * Whether `entry` was read from the file `stat` names: samePin (dev, ino, and the birth time where both have one), so a
- * file put in place of another under the same inode is read again from 0, whatever its size (#172 r2). An entry written
- * before the pin keeps the ino check once; its next read stores the pin.
+ * Whether `entry` was read from the file `stat` names: samePin (dev, ino, and the birth time where the entry has one), so
+ * a file put in place of another under the same inode is read again from 0, whatever its size (#172 r2). An entry
+ * written before the pin keeps the ino check once: the pass stores the pin, at its next read or, for an unchanged
+ * file, at once (#172 r3 (c)).
  */
 const sameFile = (entry: { ino: number; pin?: IAgentFilePin }, stat: IFileStat): boolean =>
   entry.pin ? samePin(entry.pin, stat.pin) : entry.ino === stat.ino;
@@ -569,6 +570,15 @@ const runPass = async (): Promise<IPassResult> => {
   live.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
 
   const pending = live.filter(({ ref, stat }) => !unchanged(index.files[ref.path], stat));
+  // An entry from before the pin whose file is unchanged takes the pin now, so its next check holds the birth time; it
+  // never waits for a change of the file to get one (#172 r3 (c)).
+  for (const { ref, stat } of live) {
+    const entry = index.files[ref.path];
+    if (entry && !entry.pin && unchanged(entry, stat)) {
+      entry.pin = stat.pin;
+      state.dirty = true;
+    }
+  }
   state.progress = { filesIndexed: live.length - pending.length, filesTotal: live.length };
   let parsed = 0;
   for (const { ref, stat, source } of pending) {

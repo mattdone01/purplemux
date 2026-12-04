@@ -129,11 +129,12 @@ describe('LocalAgentSide.files.tail: the pin (consult ruling 4)', () => {
     expect(filePinOf({ dev: ns(1), ino: ns(2), birthtimeNs: ns(0), ctimeNs: ns(0) }).birth).toBe('0');
   });
 
-  it('samePin: dev and ino always; the birth time only when both pins hold one', () => {
+  it('samePin: dev and ino always; the birth time when the earlier pin holds one (#172 r3 (b): one-sided)', () => {
     const pin = { dev: '1', ino: '2', birth: '300' };
     expect(samePin(pin, { ...pin })).toBe(true);
     expect(samePin(pin, { ...pin, birth: '301' })).toBe(false);
-    expect(samePin(pin, { ...pin, birth: '0' })).toBe(true);
+    // an earlier real birth and a current '0': a replacement read in the tick of its birth, so another file
+    expect(samePin(pin, { ...pin, birth: '0' })).toBe(false);
     expect(samePin({ ...pin, birth: '0' }, pin)).toBe(true);
     expect(samePin({ ...pin, birth: '0' }, { ...pin, birth: '0' })).toBe(true);
     expect(samePin(pin, { ...pin, ino: '3' })).toBe(false);
@@ -181,13 +182,17 @@ describe('LocalAgentSide.files.tail: the pin (consult ruling 4)', () => {
     });
   });
 
-  it('a mixed pin: one taken with a birth time and a stat that has none now read on; a real differing birth is refused', async () => {
+  it('a mixed pin: one taken with a birth time against a stat that has none now is refused (#172 r3 (b)); an earlier \'0\' reads on; a real differing birth is refused', async () => {
     const file = await put(path.join(root, 'a.jsonl'), 'mixed');
     const real = await withBigintStat((st) => ({ ctimeNs: st.birthtimeNs + ns(1_000) }), () => files.tail(file, { offset: 0, maxBytes: 0, rule: rule() }));
     expect(real.pin.birth).not.toBe('0');
-    // the fallback switches on midway: this stat gives the ctime as the birth
+    // the fallback switches on midway: this stat gives the ctime as the birth. The earlier pin fails closed (the cost of
+    // the one-sided check), and a pin taken now reads on
     await withBigintStat((st) => ({ birthtimeNs: st.ctimeNs }), async () => {
-      expect((await files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: real.pin })).data.toString()).toBe('mixed');
+      await expect(files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: real.pin }))
+        .rejects.toMatchObject({ code: AGENT_FILE_REPLACED });
+      const again = await files.tail(file, { offset: 0, maxBytes: 0, rule: rule() });
+      expect((await files.tail(file, { offset: 0, maxBytes: 5, rule: rule(), expect: again.pin })).data.toString()).toBe('mixed');
     });
     // a pin taken with a birth of '0' reads a file that has one now
     await withBigintStat((st) => ({ ctimeNs: st.birthtimeNs + ns(1_000) }), async () => {

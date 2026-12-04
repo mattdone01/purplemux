@@ -104,13 +104,21 @@ export const startRunnerServer = (options: IRunnerServerOptions): IRunnerServer 
       refuse(socket, `a runner is connected (pid ${current.pid})`, cred);
       return;
     }
-    // A pid already refused for its version is the same process, so the same version: its accept is not logged again.
+    // A pid already refused for its version is most likely the same process, so the same version: its accept is not
+    // logged now. If the runner reaches ready, the accept is logged then and the pid leaves the count.
     if (!versionRefused.has(cred.pid)) log('runner-accepted', { pid: cred.pid, uid: cred.uid });
     if (lastPid !== null && lastPid !== cred.pid) log('runner-change', { oldPid: lastPid, newPid: cred.pid });
     lastPid = cred.pid;
     const connection = new RunnerConnection(socket, cred.pid, connectionLog(cred.pid), options.timings ?? RUNNER_TIMINGS);
     current = connection;
-    connection.onReady(() => side.attach(connection));
+    connection.onReady(() => {
+      // A ready runner speaks this version: a pid refused before is another process now (pid reuse) or the same one
+      // upgraded. Its count ends, and the accept line the refusal held back is logged here (#172 r3 (d)).
+      if (versionRefused.delete(cred.pid)) {
+        log('runner-accepted', { pid: cred.pid, uid: cred.uid, note: 'ready after earlier version refusals of this pid' });
+      }
+      side.attach(connection);
+    });
     connection.onClose(() => {
       side.detach(connection);
       if (current === connection) current = null;
