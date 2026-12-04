@@ -204,9 +204,10 @@ const reapSessions = async (
       const reap = await killSessionOnHost(host === LOCAL_HOST ? null : host, session, tabId ? { tabId } : {});
       const killed = reap?.killed.map((p) => p.pid) ?? [];
       const survivors = reap?.survivors.map((p) => p.pid) ?? [];
-      // A target the side cannot read at the end is neither killed nor a known survivor (#155 review r1 (3)), and a reap
-      // whose list could not be read killed not known all (#212 r1 (2)): neither is a closed session.
-      const unknown = (reap?.unknown.length ?? 0) > 0 || !!reap?.unread;
+      // A target the side cannot read at the end is neither killed nor a known survivor (#155 review r1 (3)), a reap
+      // whose list could not be read killed not known all (#212 r1 (2)), and a remote session tmux would not name gone is
+      // not known closed (#220 r2): none is a closed session.
+      const unknown = (reap?.unknown.length ?? 0) > 0 || !!reap?.unread || !!reap?.sessionUnknown;
       outcome = {
         ...base, outcome: survivors.length > 0 ? 'survivor' : unknown ? 'unknown' : 'closed', killed, survivors,
         ...(reap?.unread ? { unread: reap.unread } : {}),

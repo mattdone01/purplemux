@@ -890,8 +890,6 @@ export const remoteDirExists = async (host: string, dir: string): Promise<boolea
 
 export interface IRemoteReapResult extends IReapResult {
   sessionGone: boolean;
-  /** The last has-session failed with words that are not tmux's "no server" or "can't find session": not known gone. */
-  sessionUnknown?: true;
 }
 
 

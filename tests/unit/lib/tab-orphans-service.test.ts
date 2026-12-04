@@ -321,6 +321,20 @@ describe('--reap closes a session whose workspace no longer exists (G3, fault d)
     });
   });
 
+  // #220 r2: the remote reap's last has-session failed with words that are not "no server" or "can't find session".
+  it('a session the reap cannot name gone is unknown, never closed, and the shell it held is not reported gone', async () => {
+    tmux.killSessionOnHost.mockResolvedValueOnce({
+      reaper: 'remote', envMarker: 'present', killed: [], survivors: [], unknown: [], sessionGone: false, sessionUnknown: true,
+    } as never);
+    const { sweepOrphans } = await import('@/lib/tab-orphans-service');
+    const { hosts } = await sweepOrphans({ host: 'host-a', mayReap: () => true });
+    expect(hosts[0].reapedSessions?.[0]).toEqual({
+      session: DEAD, workspaceId: 'ws-lxdAlh', tabId: 'tab-emuZG_', outcome: 'unknown', killed: [], survivors: [],
+    });
+    expect(hosts[0].reaped?.find((r) => r.pid === 401)?.outcome).not.toBe('session-closed');
+    expect(audit.appendCoordinationAudit).toHaveBeenCalledWith(expect.objectContaining({ event: 'tab-orphan-session-reap', outcome: 'unknown' }));
+  });
+
   it('on this server\'s host the close names no remote host', async () => {
     const orphans = await import('@/lib/tab-orphans');
     vi.mocked(orphans.collectLocalOrphanFacts).mockResolvedValueOnce(state.facts as IOrphanHostFacts);
