@@ -27,6 +27,7 @@ vi.mock('@/lib/workspace-token', () => ({ resolveCliScope: () => state.scope }))
 vi.mock('@/lib/caller', () => ({ resolveCaller: async () => {
   const scope = state.scope;
   if (!scope) return null;
+  if (scope.type === 'service') return null;
   if (scope.type === 'admin') return { scope, workspaceId: null, tabId: null, tabName: null, verified: false, identity: 'none', admin: true };
   return { scope, workspaceId: scope.workspaceId, tabId: scope.tabId ?? null, tabName: scope.tabId ?? null,
     verified: scope.tabVerified === true, identity: scope.tabVerified ? 'launch' : 'session', admin: false };

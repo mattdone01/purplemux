@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { isDeployerTab } from '@/lib/token-scope-config';
 import { addTabToPane, isAgentPanelType } from '@/lib/layout-store';
 import { readWorkspaceLayout } from '@/lib/workspace-layout-read';
 import { collectPanes } from '@/lib/layout-tree';
@@ -149,10 +150,13 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
 
     // An unscoped list must not become a directory of every other epic's
     // workers: a workspace-scoped caller sees only what it may read.
+    // The deployer role (`deploy.deployer`, token scoping) lists every workspace's tabs, as a deploy drain needs.
     const allWorkspaceIds = (await getWorkspaces()).workspaces.map((w) => w.id);
+    const fleetList = !wsId && cliScope.type === 'workspace' && cliScope.tabVerified === true && !!cliScope.tabId
+      && await isDeployerTab(cliScope.workspaceId, cliScope.tabId);
     const visibleIds = wsId
       ? [wsId]
-      : (await Promise.all(
+      : fleetList ? allWorkspaceIds : (await Promise.all(
           allWorkspaceIds.map(async (id) => ((await canAccessWorkspace(cliScope, id)) ? id : null)),
         )).filter((id): id is string => id !== null);
     const workspaceIds = visibleIds;

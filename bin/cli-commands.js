@@ -28,6 +28,7 @@ const CLI_COMMANDS = new Set([
   'curator',
   'inbox',
   'note',
+  'service-token',
   'role',
   'done',
   'event',

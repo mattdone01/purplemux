@@ -94,6 +94,19 @@ describe('POST /api/cli/tab-identity', () => {
     expect(tabIdentityOf('ws-a', 'tab-old')).toBe('none'); // until the tab presents it
   });
 
+  it('is off in service-user mode (409): no token is minted, and the tab gets one at its next launch', async () => {
+    vi.stubEnv('PMUX_AGENT_USER', 'agent');
+    try {
+      const r = await post(await wsToken('ws-a'), { session: 'pt-ws-a-pane-1-tab-old' });
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'tab-identity-unsupported', error: expect.stringContaining('service-user mode') });
+      const { tabIdentityOf } = await import('@/lib/tab-token');
+      expect(tabIdentityOf('ws-a', 'tab-old')).toBe('none');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses a tab that has its launch identity (409) and never returns that token', async () => {
     const { ensureTabToken } = await import('@/lib/tab-token');
     const launch = await ensureTabToken({ workspaceId: 'ws-a', tabId: 'tab-new' }, 'pt-ws-a-pane-1-tab-new');

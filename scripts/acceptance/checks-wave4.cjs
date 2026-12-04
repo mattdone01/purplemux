@@ -375,9 +375,10 @@ const identity = async (inst, { check, nonce, sleep, tab, brief, parseJson, port
     `claude ${idOf(claude)}, terminal ${idOf(term)}`,
     'launch, launch',
   );
-  // The pane's own workspace token ($PMUX_TOKEN), as the SessionStart hook presents it.
+  // The workspace token, as an old tab's SessionStart hook presents it (a new pane holds its tab token instead).
+  const wsToken = inst.workspaceToken(wsA);
   const ask = (session) => inst.inTab(wsA, term.tabId,
-    `curl -s -X POST -H "x-pmux-token: $PMUX_TOKEN" -H 'content-type: application/json' -d '{"session":"${session}"}' http://localhost:${port}/api/cli/tab-identity`);
+    `curl -s -X POST -H "x-pmux-token: ${wsToken}" -H 'content-type: application/json' -d '{"session":"${session}"}' http://localhost:${port}/api/cli/tab-identity`);
   const launchTab = claude && term ? parseJson((await ask(claude.sessionName)).out) : null;
   const terminalTab = claude && term ? parseJson((await ask(term.sessionName)).out) : null;
   const cliToken = fs.readFileSync(path.join(inst.state.home, '.purplemux', 'cli-token'), 'utf8').trim();

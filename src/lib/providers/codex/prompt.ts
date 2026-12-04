@@ -23,8 +23,8 @@ Use \`purplemux workspaces\` if you need the workspace name or directories.
 ## purplemux CLI
 
 The \`purplemux\` CLI lets you inspect and control other tabs in this workspace.
-It reads port and token from \`~/.purplemux/{port,cli-token}\` automatically,
-so no environment setup is needed.
+It reads the port from \`~/.purplemux/port\` and this tab's own token from
+\`PMUX_TAB_TOKEN\`, so no environment setup is needed.
 
 ### Commands
 

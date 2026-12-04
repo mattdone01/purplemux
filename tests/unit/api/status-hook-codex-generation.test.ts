@@ -19,7 +19,7 @@ const status = vi.hoisted(() => ({
 }));
 vi.mock('@/lib/providers/codex/launch-lifecycle', () => lifecycle);
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => status }));
-vi.mock('@/lib/cli-token', () => ({ verifyCliToken: vi.fn(() => true) }));
+vi.mock('@/lib/cli-token', () => ({ verifyCliToken: vi.fn(() => true), verifyTokenValue: vi.fn(() => true) }));
 vi.mock('@/lib/access-filter', () => ({ isRequestAllowed: vi.fn(() => true) }));
 
 // The first load of this module graph costs about 1 s alone and passed the 5 s test budget on a loaded gate

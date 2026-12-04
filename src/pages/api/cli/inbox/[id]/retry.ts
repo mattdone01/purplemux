@@ -21,7 +21,9 @@ class SelectionChanged extends Error {}
  * with a reason, audited (ADR-0047, owner order).
  */
 const mayRetry = async (scope: TScope, item: IInboxItem): Promise<boolean> => {
-  if (scope.type === 'admin' || scope.workspaceId === item.targetWorkspaceId) return true;
+  if (scope.type === 'admin') return true;
+  if (scope.type === 'service') return false;
+  if (scope.workspaceId === item.targetWorkspaceId) return true;
   return item.kind === 'note' && noticeSenderWorkspace(await readNotesState(), item.id) === scope.workspaceId;
 };
 

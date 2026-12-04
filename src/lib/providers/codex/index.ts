@@ -170,15 +170,23 @@ const parseArgs = (argv) => {
   return result;
 };
 
+// The pane's own token only: the tab's token, else its workspace token (token scoping). The launcher runs in an agent
+// pane, so it never reads the host token file; a pane with neither token stops here and asks for a relaunch.
+const tokenHeaders = () => {
+  const envToken = process.env.PMUX_TAB_TOKEN || process.env.PMUX_TOKEN;
+  if (!envToken) {
+    throw new Error('this pane has no PMUX_TAB_TOKEN or PMUX_TOKEN: close the tab and open it again from purplemux');
+  }
+  return { 'content-type': 'application/json', 'x-pmux-token': envToken };
+};
+
 const fetchArgs = async (payload) => {
   if (typeof fetch !== 'function') {
     throw new Error('Node.js 20+ is required to launch Codex from purplemux');
   }
   const port = readTrim(path.join(baseDir, 'port'));
   if (!port) throw new Error('purplemux port file is missing');
-  const token = process.env.PMUX_TOKEN || readTrim(path.join(baseDir, 'cli-token'));
-  const headers = { 'content-type': 'application/json' };
-  if (token) headers['x-pmux-token'] = token;
+  const headers = tokenHeaders();
   const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-args\`, {
     method: 'POST',
     headers,
@@ -199,9 +207,7 @@ const confirmLaunch = async (payload) => {
   if (!payload.generation) return;
   const port = readTrim(path.join(baseDir, 'port'));
   if (!port) throw new Error('purplemux port file is missing');
-  const token = process.env.PMUX_TOKEN || readTrim(path.join(baseDir, 'cli-token'));
-  const headers = { 'content-type': 'application/json' };
-  if (token) headers['x-pmux-token'] = token;
+  const headers = tokenHeaders();
   const res = await fetch(\`http://127.0.0.1:\${port}/api/cli/codex/launch-confirm\`, {
     method: 'POST',
     headers,
