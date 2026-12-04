@@ -4,10 +4,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // with the arguments a local call would use; no remote pid or path reaches local code.
 
 interface ICall { cmd: string; args: string[]; input?: string }
+type TReply = { stdout?: string; stderr?: string; code?: number | string };
 
 const calls = vi.hoisted(() => ({ list: [] as ICall[] }));
 const replies = vi.hoisted(() => ({
-  fn: (_cmd: string, _args: string[]): { stdout?: string; stderr?: string; code?: number } => ({ stdout: '' }),
+  // A reply may be a promise: a probe that settles later than one started after it (#187 r1 (1)).
+  fn: (_cmd: string, _args: string[]): TReply | Promise<TReply> => ({ stdout: '' }),
 }));
 const hostOf = vi.hoisted(() => ({ map: new Map<string, string>() }));
 
@@ -18,8 +20,7 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (cmd: string, args: string[], _opts: unknown, cb: TCallback) => {
     const call: ICall = { cmd, args };
     calls.list.push(call);
-    const reply = replies.fn(cmd, args);
-    queueMicrotask(() => {
+    void Promise.resolve(replies.fn(cmd, args)).then((reply) => {
       if (reply.code !== undefined) {
         cb(Object.assign(new Error('failed'), { code: reply.code, stdout: reply.stdout ?? '', stderr: reply.stderr ?? '' }), reply.stdout ?? '', reply.stderr ?? '');
       } else {
@@ -176,6 +177,98 @@ describe('tmux calls for a remote tab go over ssh (ADR-0022)', () => {
       expect(await sessionPresence(REMOTE, opted)).toBe('unknown');
       expect(await sessionPresence(OTHER, opted)).toBe('present');
       expect(calls.list.filter((call) => call.cmd === 'ssh').map((call) => call.args[call.args.indexOf('--') + 1])).toEqual(['host-b', 'host-c']);
+    });
+
+    it('a read that does not opt in starts the window too: an opted read of another session then makes no ssh call (#187 r1 (4))', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      replies.fn = hostGone;
+      expect(await sessionPresence(REMOTE)).toBe('unknown');
+      expect(await sessionPresence(TABS[0], opted)).toBe('unknown');
+      expect(sshCalls()).toBe(1);
+    });
+
+    it('an unknown that settles after a later probe got tmux\'s answer opens no window (#187 r1 (1), the review\'s R1)', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      let settleOld!: (reply: TReply) => void;
+      replies.fn = () => new Promise<TReply>((resolve) => { settleOld = resolve; });
+      const old = sessionPresence(REMOTE);
+      await vi.waitFor(() => expect(sshCalls()).toBe(1));
+      replies.fn = () => ({ stdout: '' });
+      expect(await sessionPresence(TABS[0])).toBe('present');
+      settleOld(hostGone());
+      expect(await old).toBe('unknown');
+      // The host answered after the old probe started: its late unknown is older news, so the next read asks.
+      expect(await sessionPresence(TABS[1], opted)).toBe('present');
+      expect(sshCalls()).toBe(3);
+    });
+
+    it('a tmux answer that settles after a later probe\'s unknown leaves that window open', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      let settleOld!: (reply: TReply) => void;
+      replies.fn = () => new Promise<TReply>((resolve) => { settleOld = resolve; });
+      const old = sessionPresence(REMOTE);
+      await vi.waitFor(() => expect(sshCalls()).toBe(1));
+      replies.fn = hostGone;
+      expect(await sessionPresence(TABS[0])).toBe('unknown');
+      settleOld({ stdout: '' });
+      expect(await old).toBe('present');
+      // The host went away after the old probe started: the newer unknown stands.
+      expect(await sessionPresence(TABS[1], opted)).toBe('unknown');
+      expect(sshCalls()).toBe(2);
+    });
+
+    it('a clock that steps back ends the window: the next opted read asks (#187 r1 (2), the review\'s R2)', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      const now = vi.spyOn(Date, 'now').mockReturnValue(5_000_000_000);
+      try {
+        replies.fn = hostGone;
+        expect(await sessionPresence(REMOTE, opted)).toBe('unknown');
+        now.mockReturnValue(5_000_000_000 - 3_600_000 + 60_000);
+        replies.fn = () => ({ stdout: '' });
+        expect(await sessionPresence(TABS[0], opted)).toBe('present');
+        expect(sshCalls()).toBe(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('a wait on a running probe is bounded by its budget plus a grace, and gives unknown (#187 r1 (5))', async () => {
+      const { sessionPresence, REMOTE_PRESENCE_WAIT_GRACE_MS } = await import('@/lib/tmux');
+      vi.useFakeTimers();
+      try {
+        replies.fn = () => new Promise<TReply>(() => {});
+        void sessionPresence(REMOTE);
+        await vi.waitFor(() => expect(sshCalls()).toBe(1));
+        const settled = vi.fn();
+        void sessionPresence(TABS[0], opted).then(settled);
+        // The probe's budget at the default host timeout is CMD_TIMEOUT, 5 s.
+        await vi.advanceTimersByTimeAsync(5_000 + REMOTE_PRESENCE_WAIT_GRACE_MS - 1);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toHaveBeenCalledWith('unknown');
+        expect(sshCalls()).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('a wait whose probe settles first clears its bound', async () => {
+      const { sessionPresence } = await import('@/lib/tmux');
+      vi.useFakeTimers();
+      try {
+        let settle!: (reply: TReply) => void;
+        replies.fn = () => new Promise<TReply>((resolve) => { settle = resolve; });
+        const first = sessionPresence(REMOTE);
+        await vi.waitFor(() => expect(sshCalls()).toBe(1));
+        const waiter = sessionPresence(TABS[0], opted);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(1);
+        settle(hostGone());
+        expect(await Promise.all([first, waiter])).toEqual(['unknown', 'unknown']);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('a local session ignores the option: no ssh, tmux on this host', async () => {

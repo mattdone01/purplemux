@@ -54,6 +54,7 @@ import {
   shQuote,
   runSsh,
 } from '@/lib/remote-host';
+import { remoteBudget, remoteTimeoutMs } from '@/lib/remote-timeouts';
 import {
   REMOTE_KIT_BROKEN_EXIT,
   REMOTE_CWD_FALLBACK_NOTE,
@@ -685,9 +686,16 @@ export interface ISessionPresenceOptions {
  */
 export const REMOTE_PRESENCE_UNKNOWN_MS = 10_000;
 
+/** A read that waits for a running probe of its host waits at most the probe's own budget plus this (#187 r1 (5)). */
+export const REMOTE_PRESENCE_WAIT_GRACE_MS = 1_000;
+
 interface IRemotePresenceState {
-  /** Until when the host's last probe answer, `unknown`, is reused. 0: its last answer was tmux's own. */
-  unknownUntil: number;
+  /** The number of the newest probe of the host started; each probe takes the next. */
+  started: number;
+  /** The newest probe (by its start) that tmux answered, present or absent; 0: none. */
+  answered: number;
+  /** The probe whose `unknown` opened the window, and when (Date.now) it opened; null: no window. */
+  unknown: { probe: number; at: number } | null;
   /** The probe of the host now running; it settles after this state holds its answer. */
   running: Promise<TSessionPresence> | null;
 }
@@ -696,28 +704,63 @@ const gPresence = globalThis as unknown as { __ptRemotePresence?: Map<string, IR
 if (!gPresence.__ptRemotePresence) gPresence.__ptRemotePresence = new Map();
 const remotePresenceStates = gPresence.__ptRemotePresence;
 
-const hostUnknownNow = (state: IRemotePresenceState): boolean => state.unknownUntil > Date.now();
+/**
+ * Whether the host's window is open now. A clock that stepped back before the window opened ends it (#187 r1 (2)):
+ * the window is open only from its start, for REMOTE_PRESENCE_UNKNOWN_MS.
+ */
+const hostUnknownNow = (state: IRemotePresenceState): boolean => {
+  if (state.unknown === null) return false;
+  const elapsed = Date.now() - state.unknown.at;
+  return elapsed >= 0 && elapsed < REMOTE_PRESENCE_UNKNOWN_MS;
+};
 
 /**
- * One remote presence probe. Every probe records its answer for the host: `unknown` starts the reuse window, tmux's
- * own answer (present or absent) ends it. Only a read that opts in takes a reused `unknown`; the reads that create,
- * revive, reap or refuse a send always probe. Only `unknown` is reused, never present or absent: those are per session.
+ * Records probe `probe`'s answer for its host. Answers can settle out of order (a probe of a gone host settles at its
+ * timeout, after a later probe got tmux's answer), so each one counts only against the probes that started before it
+ * (#187 r1 (1)): an `unknown` opens the window only when no probe started after it was answered by tmux, and tmux's
+ * answer ends the window only when its probe started after the probe that opened it.
+ */
+const recordPresence = (state: IRemotePresenceState, probe: number, presence: TSessionPresence): void => {
+  if (presence === 'unknown') {
+    if (probe > state.answered && (state.unknown === null || probe >= state.unknown.probe)) state.unknown = { probe, at: Date.now() };
+    return;
+  }
+  state.answered = Math.max(state.answered, probe);
+  if (state.unknown !== null && probe > state.unknown.probe) state.unknown = null;
+};
+
+/** The running probe's answer, or `unknown` once the bound passes (#187 r1 (5)). The timer never holds the process. */
+const waitBounded = (running: Promise<TSessionPresence>, boundMs: number): Promise<TSessionPresence | 'timeout'> => {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), boundMs);
+    timer.unref?.();
+  });
+  return Promise.race([running, bound]).finally(() => clearTimeout(timer));
+};
+
+/**
+ * One remote presence probe. Every probe records its answer for the host (recordPresence). Only a read that opts in
+ * takes a reused `unknown`; the reads that create, revive, reap or refuse a send always probe. Only `unknown` is
+ * reused, never present or absent: those are per session.
  */
 const remoteSessionPresence = async (host: string, name: string, reuseHostUnknown: boolean): Promise<TSessionPresence> => {
   let state = remotePresenceStates.get(host);
   if (!state) {
-    state = { unknownUntil: 0, running: null };
+    state = { started: 0, answered: 0, unknown: null, running: null };
     remotePresenceStates.set(host, state);
   }
   if (reuseHostUnknown) {
     if (hostUnknownNow(state)) return 'unknown';
-    // One round of waiting at most: the running probe's answer is in the state when it settles.
+    // One round of waiting at most, bounded by the probe's own budget: its answer is in the state when it settles.
     if (state.running) {
-      await state.running;
-      if (hostUnknownNow(state)) return 'unknown';
+      const bound = remoteBudget(CMD_TIMEOUT, await remoteTimeoutMs(host)).timeoutMs + REMOTE_PRESENCE_WAIT_GRACE_MS;
+      if ((await waitBounded(state.running, bound)) === 'timeout' || hostUnknownNow(state)) return 'unknown';
     }
   }
   const held = state;
+  held.started += 1;
+  const probe = held.started;
   const running = (async (): Promise<TSessionPresence> => {
     let presence: TSessionPresence;
     try {
@@ -726,7 +769,7 @@ const remoteSessionPresence = async (host: string, name: string, reuseHostUnknow
     } catch (err) {
       presence = isTmuxAbsence(err) ? 'absent' : 'unknown';
     }
-    held.unknownUntil = presence === 'unknown' ? Date.now() + REMOTE_PRESENCE_UNKNOWN_MS : 0;
+    recordPresence(held, probe, presence);
     return presence;
   })();
   held.running = running;
