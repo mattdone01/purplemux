@@ -11,7 +11,13 @@ import type {
 import useTimelineWebSocket from '@/hooks/use-timeline-websocket';
 import { prependEntries, upsertEntry } from '@/lib/timeline-merge';
 import { canLoadOlder } from '@/lib/timeline-paging';
-import { readLoadOlderAnswer, type TLoadOlderAnswer, type TReadFailureReason } from '@/lib/timeline-read-failure';
+import {
+  readLoadOlderAnswer,
+  timelineReadFailure,
+  type ITimelineErrorPayload,
+  type TLoadOlderAnswer,
+  type TReadFailureReason,
+} from '@/lib/timeline-read-failure';
 
 interface IResumeCallbacks {
   onResumeStarted?: (payload: { sessionId: string; jsonlPath: string | null }) => void;
@@ -55,6 +61,11 @@ interface IUseTimelineReturn {
   wsStatus: TTimelineConnectionStatus;
   isLoading: boolean;
   error: string | null;
+  /**
+   * The live read of the transcript failed (later_timeline_empty_on_error): the reason to show with Retry. The entries
+   * held stay. The next init clears it.
+   */
+  readFailure: TReadFailureReason | null;
   loadMore: () => Promise<TReadFailureReason | null>;
   hasMore: boolean;
   retrySession: () => void;
@@ -78,6 +89,7 @@ const useTimeline = ({
   const [agentInstalled, setAgentInstalled] = useState(true);
   const [wsInitReceived, setWsInitReceived] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [readFailure, setReadFailure] = useState<TReadFailureReason | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionSummary, setSessionSummary] = useState<string | undefined>();
@@ -107,6 +119,7 @@ const useTimeline = ({
     setAgentInstalled(true);
     setEntries([]);
     setError(null);
+    setReadFailure(null);
     setHasMore(false);
     setSessionId(null);
     setSessionSummary(undefined);
@@ -155,6 +168,7 @@ const useTimeline = ({
       setAgentProcess(false);
     }
     setError(null);
+    setReadFailure(null);
   }, []);
 
   const handleAppend = useCallback((newEntries: ITimelineEntry[]) => {
@@ -348,9 +362,14 @@ const useTimeline = ({
     }
   }, [hasMore]);
 
-  const handleError = useCallback((err: { code: string; message: string }) => {
+  const handleError = useCallback((err: ITimelineErrorPayload) => {
     if (err.code === 'not-installed') {
       setAgentInstalled(false);
+      return;
+    }
+    const failure = timelineReadFailure(err);
+    if (failure) {
+      setReadFailure(failure);
       return;
     }
     console.warn(`[timeline] WebSocket error: ${err.code} — ${err.message}`);
@@ -407,6 +426,7 @@ const useTimeline = ({
 
   const retrySession = useCallback(() => {
     setError(null);
+    setReadFailure(null);
     reconnect();
   }, [reconnect]);
 
@@ -456,6 +476,7 @@ const useTimeline = ({
     wsStatus,
     isLoading,
     error,
+    readFailure,
     loadMore,
     hasMore,
     retrySession,

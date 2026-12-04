@@ -13,7 +13,7 @@ import {
   MAX_FRAME_DEPTH,
   MAX_LIST_CHUNK,
   ProtocolError,
-  isWireErrorCode,
+  isWireErrorCode, PROTOCOL_VERSION,
 } from '@/lib/agent-side/protocol';
 import { AGENT_LIST_MAX_ENTRIES, AGENT_UNKNOWN_CODE } from '@/lib/agent-side/types';
 
@@ -29,11 +29,11 @@ const rawFrame = (text: string): Buffer => Buffer.concat([head(Buffer.byteLength
 
 describe('frames', () => {
   it('round-trips, byte by byte and several frames in one chunk', () => {
-    const frames = [{ t: 'hb' }, { t: 'hello', v: 1 }, { t: 'res', id: 7, ok: true }].map(encodeFrame);
+    const frames = [{ t: 'hb' }, { t: 'hello', v: PROTOCOL_VERSION }, { t: 'res', id: 7, ok: true }].map(encodeFrame);
     const reader = new FrameReader();
     const out: unknown[] = [];
     for (const byte of Buffer.concat(frames)) out.push(...reader.push(Buffer.from([byte])));
-    expect(out).toEqual([{ t: 'hb' }, { t: 'hello', v: 1 }, { t: 'res', id: 7, ok: true }]);
+    expect(out).toEqual([{ t: 'hb' }, { t: 'hello', v: PROTOCOL_VERSION }, { t: 'res', id: 7, ok: true }]);
     expect(new FrameReader().push(Buffer.concat(frames))).toHaveLength(3);
   });
 
@@ -153,7 +153,7 @@ describe('the server\'s frames, as the runner checks them', () => {
 
 describe('the runner\'s frames, as the server checks them', () => {
   it('takes a hello, a heartbeat, a chunk of output, and both answers', () => {
-    expect(checkRunnerMessage({ t: 'hello', v: 1 })).toEqual({ t: 'hello', v: 1 });
+    expect(checkRunnerMessage({ t: 'hello', v: PROTOCOL_VERSION })).toEqual({ t: 'hello', v: PROTOCOL_VERSION });
     expect(checkRunnerMessage({ t: 'out', id: 3, fd: 2, b64: 'aGk=' })).toEqual({ t: 'out', id: 3, fd: 2, bytes: Buffer.from('hi') });
     expect(checkRunnerMessage({ t: 'res', id: 3, ok: true })).toEqual({ t: 'res', id: 3, ok: true });
     expect(checkRunnerMessage({ t: 'res', id: 3, ok: false, err: { message: 'm', code: 'ENOENT', signal: 'SIGTERM', killed: true } }))
@@ -168,8 +168,10 @@ describe('the runner\'s frames, as the server checks them', () => {
   });
 
   it.each([
-    ['a hello of another version', { t: 'hello', v: 2 }],
-    ['a hello that claims an identity', { t: 'hello', v: 1, uid: 1000, pid: 1 }],
+    ['a hello of another version', { t: 'hello', v: PROTOCOL_VERSION + 1 }],
+    // a runner from before the tail op (#172 F5): the server refuses it at the hello, not at its first tail
+    ['a hello of version 1', { t: 'hello', v: 1 }],
+    ['a hello that claims an identity', { t: 'hello', v: PROTOCOL_VERSION, uid: 1000, pid: 1 }],
     ['output on fd 3', { t: 'out', id: 3, fd: 3, b64: 'aGk=' }],
     ['output that is not base64', { t: 'out', id: 3, fd: 1, b64: 'a-b_' }],
     ['an answer with an extra key', { t: 'res', id: 3, ok: true, data: 'x' }],

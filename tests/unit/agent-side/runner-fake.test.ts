@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP } from '@/lib/agent-side/protocol';
+import { checkRunnerMessage, encodeFrame, FrameReader, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_STREAMS, STREAM_CREDIT_STEP, PROTOCOL_VERSION } from '@/lib/agent-side/protocol';
 import { PTY_LOST_EXIT_CODE } from '@/lib/agent-side/runner-streams';
 import { fileCalls, fileResultOf } from '@/lib/agent-side/file-wire';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
@@ -46,7 +46,7 @@ const connect = (timings: Partial<IRunnerTimings> = {}, hello = true) => {
   const logs: TLogLine[] = [];
   const connection = new RunnerConnection(socket, 4242, (event, fields) => logs.push([event, fields]), { ...RUNNER_TIMINGS, ...timings });
   open.push(connection);
-  if (hello) socket.feed({ t: 'hello', v: 1 });
+  if (hello) socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
   return { socket, connection, logs };
 };
 
@@ -59,7 +59,7 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
   it.each([
     ['output for an id that is not open', { t: 'out', id: 99, fd: 1, b64: 'aGk=' }, 'id 99 is not an open request'],
     ['an answer for an id that is not open', { t: 'res', id: 99, ok: true }, 'id 99 is not an open request'],
-    ['a second hello', { t: 'hello', v: 1 }, 'a second hello'],
+    ['a second hello', { t: 'hello', v: PROTOCOL_VERSION }, 'a second hello'],
     ['an answer with an extra key', { t: 'res', id: 1, ok: true, path: '/etc/shadow' }, 'unknown key path'],
     ['an error code that is a path', { t: 'res', id: 1, ok: false, err: { message: 'm', code: '../../etc' } }, 'bad err.code'],
     ['a chunk over 64 KiB', { t: 'out', id: 1, fd: 1, b64: Buffer.alloc(MAX_CHUNK_BYTES + 1).toString('base64') }, 'chunk of 65537 bytes'],
@@ -196,7 +196,7 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     const { socket, connection, logs } = connect({ answerGraceMs: 20 }, false);
     const call = connection.exec({ file: 'x', args: [], timeoutMs: 10, maxBuffer: 16 });
     await expect(call).rejects.toMatchObject({ code: 'ETIMEDOUT' });
-    socket.feed({ t: 'hello', v: 1 });
+    socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
     expect(socket.sent.filter((m) => m.t === 'req')).toHaveLength(0);
     expect(connection.isOpen).toBe(true);
     expect(dropReason(logs)).toBeUndefined();
@@ -229,7 +229,7 @@ describe('a fake runner: every lie drops the connection, and the open call rejec
     await calls.at(-1);
     expect(settled[MAX_QUEUED]).toBe('EAGAIN');
     expect(settled.filter(Boolean)).toEqual(['EAGAIN']);
-    socket.feed({ t: 'hello', v: 1 });
+    socket.feed({ t: 'hello', v: PROTOCOL_VERSION });
     expect(socket.sent.filter((m) => m.t === 'req')).toHaveLength(MAX_IN_FLIGHT);
     socket.feed({ t: 'res', id: 1, ok: true });
     expect(socket.sent.filter((m) => m.t === 'req')).toHaveLength(MAX_IN_FLIGHT + 1);
@@ -388,7 +388,7 @@ const TEMPLATES: Record<string, unknown>[] = [
   { t: 'res', id: 1, ok: true },
   { t: 'res', id: 1, ok: false, err: { message: 'm', code: 2, signal: null, killed: false } },
   { t: 'hb' },
-  { t: 'hello', v: 1 },
+  { t: 'hello', v: PROTOCOL_VERSION },
   { t: 'opened', s: 1, pid: 4242 },
   { t: 'data', s: 1, fd: 1, b64: 'aGk=' },
   { t: 'exit', s: 1, code: 0, signal: null },
