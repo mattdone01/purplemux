@@ -172,5 +172,6 @@
   "programClipboardCancel": "Cancelar",
   "programClipboardBlocked": "Um programa em um painel pediu para copiar texto. Bloqueado. Para ser perguntado sempre, ative Configurações › Terminal › Pedidos de área de transferência de programas.",
   "programClipboardTooLarge": "Um programa pediu para copiar mais de {max, number} caracteres. Bloqueado.",
-  "programClipboardFailed": "Não foi possível copiar para a área de transferência"
+  "programClipboardFailed": "Não foi possível copiar para a área de transferência",
+  "copySelectionMismatch": "Não copiado: o texto copiado não correspondia à seleção na tela."
 }
