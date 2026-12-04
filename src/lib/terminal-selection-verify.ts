@@ -1,4 +1,9 @@
-import { isHiddenCell, type ICellRender, type ICellStyleLike } from '@/lib/terminal-cell-visibility';
+import {
+  holdsInvisibleCodePoint,
+  isHiddenCell,
+  type ICellRender,
+  type ICellStyleLike,
+} from '@/lib/terminal-cell-visibility';
 
 /**
  * Copy verifies the selection: the text that a drag copies must be the text the user saw.
@@ -25,8 +30,8 @@ import { isHiddenCell, type ICellRender, type ICellStyleLike } from '@/lib/termi
  *     the end cell.
  *
  * What the user saw is also what was visible: a non-blank character on a concealed cell, or on a cell
- * drawn in its own background colour, refuses the copy (src/lib/terminal-cell-visibility.ts). Near-equal
- * colours are not judged.
+ * drawn in its own background colour, refuses the copy, and so does a cell that holds a code point that
+ * draws nothing, outside an emoji (src/lib/terminal-cell-visibility.ts). Near-equal colours are not judged.
  *
  * Row ends stay R6: xterm.js's wrap flag (IBufferLine.isWrapped) misses rows that tmux wraps in copy
  * mode after a scroll, in a split pane and before a wide character that does not fit, so it cannot
@@ -160,11 +165,12 @@ export const verifySelectionText = (
       continue;
     }
     const cell = cellAt(screen, row, col);
+    // Before the width-0 skip: xterm.js gives a zero-width code point at a row start a cell of width 0.
+    if (holdsInvisibleCodePoint(cell.chars) || (cell.hidden && !isBlank(cell))) return fail('hidden-text');
     if (cell.width === 0) {
       col += 1;
       continue;
     }
-    if (cell.hidden && !isBlank(cell)) return fail('hidden-text');
     const text = cell.chars === '' ? ' ' : cell.chars; // R3
     if (!reply.startsWith(text, i)) return fail('char');
     i += text.length;

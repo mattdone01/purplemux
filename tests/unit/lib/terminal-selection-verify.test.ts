@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Terminal } from '@xterm/xterm';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import {
   cellAtPointer,
   checkedSelectionText,
@@ -314,5 +315,53 @@ describe('copy verifies that the selection is visible (a real xterm.js terminal,
       ok: false,
       reason: 'text-left-out',
     });
+  });
+});
+
+describe('copy refuses code points that draw nothing (a real xterm.js terminal with the Unicode 11 widths purplemux loads)', () => {
+  const RENDER = { theme: { foreground: '#e0e0e0', background: '#101010' }, drawBoldTextInBrightColors: true };
+
+  /** The first row written with [data], dragged from column 0 to column [end], with [reply] as the server's text. */
+  const check = async (data: string, end: number, reply: string = data) => {
+    const terminal = new Terminal({ cols: 40, rows: 3, allowProposedApi: true });
+    terminal.loadAddon(new Unicode11Addon());
+    terminal.unicode.activeVersion = '11';
+    await new Promise<void>((resolve) => terminal.write(data, resolve));
+    const screen = snapshotScreen(terminal.buffer.active, terminal.cols, terminal.rows, RENDER);
+    terminal.dispose();
+    return verifySelectionText(screen, at(0, 0), at(end, 0), reply);
+  };
+
+  it('refuses a zero-width space and a tag character inside a visible cell', async () => {
+    expect(await check('zz\u200B\u{E0021}yy', 4)).toMatchObject({ ok: false, reason: 'hidden-text', at: at(1, 0) });
+  });
+
+  it('refuses a bidirectional control (RLO)', async () => {
+    expect(await check('a\u202Eb', 2)).toMatchObject({ ok: false, reason: 'hidden-text', at: at(0, 0) });
+  });
+
+  it('refuses a zero-width space at the row start, which xterm.js keeps in a cell of width 0', async () => {
+    // At the drag's start, R2 steps over a width-0 cell, so the reply's zero-width space fails the character match.
+    expect(await check('\u200Bab', 3)).toMatchObject({ ok: false, reason: 'char' });
+    // Reached inside a drag, the cell is judged before the width-0 step: hidden text.
+    const screen: IScreenSnapshot = {
+      cols: 2,
+      rows: [
+        [{ chars: 'a', width: 1 }, { chars: 'b', width: 1 }],
+        [{ chars: '\u200B', width: 0 }, { chars: 'c', width: 1 }],
+      ],
+    };
+    expect(verifySelectionText(screen, at(0, 0), at(2, 1), 'abc')).toMatchObject({
+      ok: false,
+      reason: 'hidden-text',
+      at: at(0, 1),
+    });
+  });
+
+  it('copies an emoji with VS16, a ZWJ sequence and a combining accent', async () => {
+    expect(await check('\u2764\uFE0Fx', 2)).toEqual({ ok: true });
+    expect(await check('\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x', 7)).toEqual({ ok: true });
+    expect(await check('\u{1F3F3}\uFE0F\u200D\u{1F308}x', 4)).toEqual({ ok: true });
+    expect(await check('e\u0301x', 2)).toEqual({ ok: true });
   });
 });

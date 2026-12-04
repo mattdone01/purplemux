@@ -45,27 +45,33 @@ const ROWS = 6;
 const BOX = { left: 0, top: 0, width: 200, height: 120 };
 
 /**
- * An xterm.js buffer that shows [rows] (ASCII only), at viewport 0, in default colours. A cell whose
- * column is in [concealed] is concealed (SGR 8); a cell whose column is in [boldRedOnRed] is bold, palette red on
- * palette red.
+ * An xterm.js buffer that shows [rows] (ASCII only), at viewport 0, in default colours, except the columns in
+ * [styles]: 'concealed' (SGR 8), 'boldRedOnRed' (bold, palette red on palette red) or 'rgb101010' (true colour
+ * #101010 on the default background).
  */
+type TCellStyle = 'concealed' | 'boldRedOnRed' | 'rgb101010';
 const P16 = 0x1000000;
-const bufferOf = (rows: string[], concealed: number[] = [], boldRedOnRed: number[] = []) => ({
+const RGB = 0x3000000;
+const bufferOf = (rows: string[], styles: Record<number, TCellStyle> = {}) => ({
   viewportY: 0,
   getLine: (y: number) => {
     const text = rows[y] ?? '';
     return {
-      getCell: (x: number) => ({
-        getChars: () => text[x] ?? '',
-        getWidth: () => 1,
-        isInvisible: () => (concealed.includes(x) ? 1 : 0),
-        isInverse: () => 0,
-        isBold: () => (boldRedOnRed.includes(x) ? 1 : 0),
-        getFgColorMode: () => (boldRedOnRed.includes(x) ? P16 : 0),
-        getFgColor: () => (boldRedOnRed.includes(x) ? 1 : -1),
-        getBgColorMode: () => (boldRedOnRed.includes(x) ? P16 : 0),
-        getBgColor: () => (boldRedOnRed.includes(x) ? 1 : -1),
-      }),
+      getCell: (x: number) => {
+        const style = styles[x];
+        const red = style === 'boldRedOnRed';
+        return {
+          getChars: () => text[x] ?? '',
+          getWidth: () => 1,
+          isInvisible: () => (style === 'concealed' ? 1 : 0),
+          isInverse: () => 0,
+          isBold: () => (red ? 1 : 0),
+          getFgColorMode: () => (red ? P16 : style === 'rgb101010' ? RGB : 0),
+          getFgColor: () => (red ? 1 : style === 'rgb101010' ? 0x101010 : -1),
+          getBgColorMode: () => (red ? P16 : 0),
+          getBgColor: () => (red ? 1 : -1),
+        };
+      },
     };
   },
 });
@@ -272,7 +278,7 @@ describe('copy verifies the selection: the server text must be the text shown be
   it('a drag over concealed text copies nothing, with one refusal', async () => {
     // The drag covers columns 0-4, "hello"; "el" is concealed, so the user saw "h  lo".
     const ctx = setup({ selection: async () => 'hello' });
-    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [1, 2]);
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'concealed', 2: 'concealed' });
     drag(ctx);
     await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
     expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
@@ -280,7 +286,7 @@ describe('copy verifies the selection: the server text must be the text shown be
 
   it('reads the bold-colour option as xterm.js does: unset means bold red on red is drawn bright, and copies', async () => {
     const ctx = setup({ selection: async () => 'hello' });
-    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [], [1, 2]);
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'boldRedOnRed', 2: 'boldRedOnRed' });
     drag(ctx);
     await vi.waitFor(() => expect(ctx.events).toEqual(['arm', 'copied']));
   });
@@ -288,10 +294,24 @@ describe('copy verifies the selection: the server text must be the text shown be
   it('with the bold-colour option off, bold red on red is drawn red on red: nothing is copied, one refusal', async () => {
     const ctx = setup({ selection: async () => 'hello' });
     (ctx.terminal.options as { drawBoldTextInBrightColors?: boolean }).drawBoldTextInBrightColors = false;
-    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], [], [1, 2]);
+    (ctx.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'boldRedOnRed', 2: 'boldRedOnRed' });
     drag(ctx);
     await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
     expect(ctx.events).toEqual(['arm', 'refused:hidden-text']);
+  });
+
+  it("judges colours with the terminal's own theme: #101010 text hides on a #101010 background only", async () => {
+    const hidden = setup({ selection: async () => 'hello' });
+    (hidden.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
+    drag(hidden);
+    await expect(clipboard.write.mock.results[0].value).rejects.toThrow();
+    expect(hidden.events).toEqual(['arm', 'refused:hidden-text']);
+
+    const shown = setup({ selection: async () => 'hello' });
+    (shown.terminal.options as { theme?: object }).theme = { foreground: '#e0e0e0', background: '#202020' };
+    (shown.terminal.buffer as { active: unknown }).active = bufferOf(['hello world foo bar'], { 1: 'rgb101010' });
+    drag(shown);
+    await vi.waitFor(() => expect(shown.events).toEqual(['arm', 'copied']));
   });
 
   it('with no rendered screen to measure, nothing is copied', () => {

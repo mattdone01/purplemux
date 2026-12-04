@@ -15,7 +15,12 @@ import type { ITheme } from '@xterm/xterm';
  * Colours are compared exactly, as #rrggbb. Near-equal colours are not judged here. Dim (half opacity over the
  * background) keeps equal colours equal and different colours different, so it needs no rule. A theme with
  * minimumContrastRatio above 1 would draw same-colour text visibly; purplemux sets none, and such a cell is then
- * refused on the safe side.
+ * refused on the safe side. The snapshot reads the cells under tmux's selection highlight: 31;41 cells are refused only
+ * where the screen shows them un-highlighted; SGR 8 holds under the highlight.
+ *
+ * A visible cell can also hold code points that draw nothing (a zero-width space, a Unicode tag character, a
+ * bidirectional control): xterm.js keeps a zero-width code point in the cell before it. Such a cell is hidden text
+ * too, except for the three that build an emoji (ZWJ, VS15, VS16) in a cell whose first code point is pictographic.
  */
 
 /** The cell style fields of an xterm.js IBufferCell. The flags are numbers: 0 is off. */
@@ -112,4 +117,17 @@ export const isHiddenCell = (cell: ICellStyleLike, render: ICellRender): boolean
   if (cell.isInvisible()) return true;
   const { fg, bg } = resolveCellColors(cell, render);
   return fg === bg;
+};
+
+const DEFAULT_IGNORABLE = /^\p{Default_Ignorable_Code_Point}$/u;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
+/** ZWJ, VS15 and VS16: the default-ignorable code points that join or style an emoji. */
+const EMOJI_JOINERS = new Set(['\u200D', '\uFE0E', '\uFE0F']);
+
+/** True when the cell's text holds a code point that draws nothing (Default_Ignorable_Code_Point), outside an emoji. */
+export const holdsInvisibleCodePoint = (chars: string): boolean => {
+  const points = [...chars];
+  const emoji = points.length > 0 && PICTOGRAPHIC.test(points[0]);
+  // A joiner is never pictographic itself, so in an emoji cell it always follows the base.
+  return points.some((point) => DEFAULT_IGNORABLE.test(point) && !(emoji && EMOJI_JOINERS.has(point)));
 };

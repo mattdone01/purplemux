@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   COLOR_MODE,
+  holdsInvisibleCodePoint,
   isHiddenCell,
   resolveCellColors,
   type ICellRender,
@@ -64,6 +65,9 @@ describe('resolveCellColors', () => {
     );
     // The bright rule is for the foreground only.
     expect(resolveCellColors(cell({ bold: true, bg: P16(1) }), RENDER).bg).toBe('#aa0000');
+    // It moves only entries 0-7: a bright entry stays itself, and a true colour is never moved.
+    expect(resolveCellColors(cell({ bold: true, fg: P16(9) }), RENDER).fg).toBe('#ff5555');
+    expect(isHiddenCell(cell({ bold: true, fg: RGB(0), bg: RGB(0) }), RENDER)).toBe(true);
   });
 
   it('reads 16-255 from the xterm palette, or from the theme when it names them', () => {
@@ -123,5 +127,36 @@ describe('isHiddenCell', () => {
     expect(
       isHiddenCell(cell({ bold: true, fg: P16(1), bg: P16(1) }), { ...RENDER, drawBoldTextInBrightColors: false }),
     ).toBe(true);
+  });
+});
+
+describe('holdsInvisibleCodePoint', () => {
+  it('is false for text that draws every code point', () => {
+    expect(holdsInvisibleCodePoint('')).toBe(false);
+    expect(holdsInvisibleCodePoint('a')).toBe(false);
+    expect(holdsInvisibleCodePoint('e\u0301')).toBe(false);
+    expect(holdsInvisibleCodePoint('\u2764\uFE0F')).toBe(false);
+    expect(holdsInvisibleCodePoint('\u{1F468}\u200D')).toBe(false);
+    expect(holdsInvisibleCodePoint('\u{1F3F3}\uFE0F\u200D')).toBe(false);
+    expect(holdsInvisibleCodePoint('\u2764\uFE0E')).toBe(false);
+  });
+
+  it('is true for a code point that draws nothing', () => {
+    expect(holdsInvisibleCodePoint('z\u200B')).toBe(true);
+    expect(holdsInvisibleCodePoint('z\u{E0021}')).toBe(true);
+    expect(holdsInvisibleCodePoint('a\u202E')).toBe(true);
+    expect(holdsInvisibleCodePoint('\u200B')).toBe(true);
+    expect(holdsInvisibleCodePoint('a\u00AD')).toBe(true);
+  });
+
+  it('allows ZWJ, VS15 and VS16 only after a pictographic first code point', () => {
+    expect(holdsInvisibleCodePoint('a\u200D')).toBe(true);
+    expect(holdsInvisibleCodePoint('a\uFE0F')).toBe(true);
+    expect(holdsInvisibleCodePoint('\u200D')).toBe(true);
+    // A keycap's base is a digit, not a pictograph: refused (the ruled exception names a pictographic base).
+    expect(holdsInvisibleCodePoint('1\uFE0F\u20E3')).toBe(true);
+    // Other default-ignorables stay refused after a pictograph.
+    expect(holdsInvisibleCodePoint('\u2764\u200B')).toBe(true);
+    expect(holdsInvisibleCodePoint('\u{1F3F4}\u{E0067}\u{E007F}')).toBe(true);
   });
 });
