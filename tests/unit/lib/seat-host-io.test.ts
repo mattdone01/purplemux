@@ -4,6 +4,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { buildCheckpoint, GIT_FACTS_SCRIPT, sha256 } from '@/lib/rotation-checkpoint';
+import { serverStateDir } from '@/lib/confine';
+import { handoffRoots, seatsDir } from '@/lib/handoff-path';
 import { checkpointCopyPath, createSeatHostIo, HandoffTooLarge, resolveSeatPlace, type ISeatHostIoDeps } from '@/lib/seat-host-io';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { ITab } from '@/types/terminal';
@@ -174,11 +176,28 @@ describe('seat host io', () => {
       await expect(io.readFile(null, path.join(root, 'seats', 'handoff.md'), [root])).rejects.toThrow(/path refused/);
     });
 
+    it('with the home folder as a root, the server state is never read or written outside the seats folder', async () => {
+      const io = createSeatHostIo(deps);
+      const home = os.homedir();
+      expect(home).not.toBe(process.env.PMUX_TEST_REAL_HOME);
+      const state = serverStateDir();
+      await fs.mkdir(state, { recursive: true });
+      await fs.writeFile(path.join(state, 'state-file'), 'server-only\n');
+      const roots = handoffRoots('ws-h', home, [home]);
+      await expect(io.readFile(null, path.join(state, 'state-file'), roots)).rejects.toThrow(/path refused/);
+      await expect(io.writeFile(null, path.join(state, 'state-file'), 'x', roots)).rejects.toThrow(/path refused/);
+      expect(await fs.readFile(path.join(state, 'state-file'), 'utf-8')).toBe('server-only\n');
+      await io.writeFile(null, path.join(seatsDir('ws-h'), 'kit', 'h.md'), 'ok', roots);
+      expect(await io.readFile(null, path.join(seatsDir('ws-h'), 'kit', 'h.md'), roots)).toBe('ok');
+    });
+
     it('a local write lands only in a root; a remote read and write are judged on the normalized path', async () => {
       const io = createSeatHostIo(deps);
       const root = path.join(dir, 'repo');
       await fs.mkdir(root, { recursive: true });
       await expect(io.writeFile(null, path.join(dir, 'outside', 'x.md'), 'x', [root])).rejects.toThrow(/path refused/);
+      // refused before any folder is made
+      await expect(fs.stat(path.join(dir, 'outside'))).rejects.toMatchObject({ code: 'ENOENT' });
       await fs.symlink(path.join(dir), path.join(root, 'up'));
       await expect(io.writeFile(null, path.join(root, 'up', 'x.md'), 'x', [root])).rejects.toThrow(/path refused/);
       await io.writeFile(null, path.join(root, 'seats', 'h.md'), 'ok', [root]);

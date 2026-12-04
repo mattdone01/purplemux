@@ -6,8 +6,8 @@ import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { describeRemoteFailure, isSshFailure, runSsh, runSshBuffer, shQuote } from '@/lib/remote-host';
 import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoint';
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
-import { openVerified, PathConfinementError, realpathInside } from '@/lib/confine';
-import { handoffRefusal } from '@/lib/handoff-path';
+import { openChecked, PathConfinementError, realOfDeepest } from '@/lib/confine';
+import { handoffRefusal, isLocalHandoffAllowed } from '@/lib/handoff-path';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -85,12 +85,13 @@ const unreachable = (host: string, err: unknown): SeatHostUnreachable =>
 export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   /**
    * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. On this host
-   * the file is opened through `openVerified` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
-   * be a regular file inside a root, so a link or a swapped folder never brings another file's text into the seat.
+   * the file is opened through `openChecked` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
+   * be a regular file that `isLocalHandoffAllowed`, so a link or a swapped folder never brings another file's text into
+   * the seat.
    */
   const readFile = async (host: string | null, file: string, roots: readonly string[]): Promise<string> => {
     if (!host) {
-      const { handle } = await openVerified(roots, file);
+      const { handle } = await openChecked(file, (realPath) => isLocalHandoffAllowed(realPath, roots), roots[0] ?? '');
       try {
         return decode(await handle.readFile());
       } finally {
@@ -114,15 +115,18 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
   };
 
   /**
-   * Written whole or not at all: a temporary file beside it, then a rename. On this host the folder must be inside one
-   * of the seat's `roots` on real paths (S10 review r1 F1); the rename replaces a link in the last part, never follows it.
+   * Written whole or not at all: a temporary file beside it, then a rename. On this host the file must pass
+   * `isLocalHandoffAllowed` on real paths before the folder is made and again after (S10 review r1 F1); the rename
+   * replaces a link in the last part, never follows it.
    */
   const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
-      await fs.mkdir(path.dirname(file), { recursive: true });
       const folder = path.dirname(file);
-      const inside = await Promise.all(roots.map((root) => realpathInside(root, folder)));
-      if (!inside.some(Boolean)) throw new PathConfinementError('symlink-escape', roots[0] ?? '');
+      const allowed = async (): Promise<boolean> =>
+        isLocalHandoffAllowed(path.join(/* turbopackIgnore: true */ await realOfDeepest(folder, path.parse(folder).root), path.basename(file)), roots);
+      if (!path.isAbsolute(file) || !(await allowed())) throw new PathConfinementError('outside-root', roots[0] ?? '');
+      await fs.mkdir(folder, { recursive: true });
+      if (!(await allowed())) throw new PathConfinementError('symlink-escape', roots[0] ?? '');
       const temporary = `${file}.tmp.${process.pid}`;
       await fs.writeFile(temporary, content, { mode: 0o600 });
       await fs.rename(temporary, file);

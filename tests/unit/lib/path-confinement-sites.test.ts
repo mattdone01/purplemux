@@ -481,6 +481,31 @@ describe('the seat handoff stays in the seat roots (S10 review r1 F1)', () => {
     expect(checkSeatOptions(`${repo}/h\0.md`, undefined)).toMatchObject({ ok: false });
   });
 
+  it('a workspace directory on the home folder never opens the server state, only this workspace\'s seats folder', async () => {
+    const home = os.homedir();
+    expect(home).not.toBe(process.env.PMUX_TEST_REAL_HOME);
+    const state = serverStateDir();
+    write(path.join(state, 'state-file'), SECRET);
+    const roots = handoffRoots('ws-h', home, [home]);
+    expect(await handoffRefusal(path.join(home, 'notes', 'handoff.md'), roots, false)).toBeNull();
+    expect(await handoffRefusal(path.join(seatsDir('ws-h'), 'kit', 'handoff.md'), roots, false)).toBeNull();
+    for (const form of [
+      path.join(state, 'state-file'),
+      path.join(state, 'cli-token'),
+      path.join(state, 'workspaces', 'ws-h', 'layout.json'),
+      path.join(seatsDir('ws-other'), 'kit', 'handoff.md'),
+      seatsDir('ws-h'),
+      state,
+    ]) {
+      expect(await handoffRefusal(form, roots, false), form).toMatch(/not in the server's state/);
+    }
+    // a link from the cwd into the server state is judged on its real path
+    const repo = path.join(scratch, 'repo-to-state');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.symlinkSync(state, path.join(repo, 'state'));
+    expect(await handoffRefusal(path.join(repo, 'state', 'state-file'), handoffRoots('ws-h', repo, [home]), false)).not.toBeNull();
+  });
+
   it('a remote handoff is judged on its normalized path', async () => {
     const roots = handoffRoots('ws-h', '/srv/wt', []);
     expect(await handoffRefusal('/srv/wt/.v2/seats/kit/handoff.md', roots, true)).toBeNull();

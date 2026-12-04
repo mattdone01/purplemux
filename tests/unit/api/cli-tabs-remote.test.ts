@@ -102,12 +102,18 @@ describe('POST /api/cli/tabs with a host (ADR-0022)', () => {
     }));
   });
 
-  it('vel-D5: a remote claude-code tab with a handoff is a seat; its path names the remote host\'s file', async () => {
+  it('S10: a remote handoff outside the workspace directories is refused on its normalized path', async () => {
     const state = await call('POST', { workspaceId: 'ws-a', host: 'host-b', panelType: 'claude-code', handoff: '/srv/wt/.v2/seats/kit/handoff.md' });
+    expect(state.statusCode).toBe(400);
+    expect(state.body).toMatchObject({ code: 'path-not-allowed' });
+  });
+
+  it('vel-D5: a remote claude-code tab with a handoff is a seat; its path names the remote host\'s file', async () => {
+    const state = await call('POST', { workspaceId: 'ws-a', host: 'host-b', panelType: 'claude-code', handoff: '/home/user/code/acme/.v2/seats/kit/handoff.md' });
     expect(state.statusCode, JSON.stringify(state.body)).toBe(201);
-    expect(state.body).toMatchObject({ host: 'host-b', handoffPath: '/srv/wt/.v2/seats/kit/handoff.md' });
-    expect(layout.addTabToPane.mock.calls[0][6]).toMatchObject({ host: 'host-b', handoffPath: '/srv/wt/.v2/seats/kit/handoff.md' });
-    expect(registerTab).toHaveBeenCalledWith('tab-new', expect.objectContaining({ host: 'host-b', handoffPath: '/srv/wt/.v2/seats/kit/handoff.md' }));
+    expect(state.body).toMatchObject({ host: 'host-b', handoffPath: '/home/user/code/acme/.v2/seats/kit/handoff.md' });
+    expect(layout.addTabToPane.mock.calls[0][6]).toMatchObject({ host: 'host-b', handoffPath: '/home/user/code/acme/.v2/seats/kit/handoff.md' });
+    expect(registerTab).toHaveBeenCalledWith('tab-new', expect.objectContaining({ host: 'host-b', handoffPath: '/home/user/code/acme/.v2/seats/kit/handoff.md' }));
     expect(registerSeat).toHaveBeenCalledWith('tab-new');
   });
 
