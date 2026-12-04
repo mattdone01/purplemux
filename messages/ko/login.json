@@ -12,5 +12,10 @@
   "resetPassword": "비밀번호 초기화",
   "resetPasswordHelp": "아래 파일을 삭제하고 {action}하면 온보딩 화면에서 새 비밀번호를 설정할 수 있습니다.",
   "restartServer": "서버를 재시작",
-  "restartApp": "앱을 종료 후 재시작"
+  "restartApp": "앱을 종료 후 재시작",
+  "refusedLocalSource": "이 컴퓨터에서의 비밀번호 로그인은 꺼져 있습니다. 네트워크의 다른 기기에서 로그인하거나 ~/.purplemux/config.json에 \"loginRefuseLocal\": false를 설정하세요.",
+  "refusedSource": "이 주소에서는 비밀번호 로그인을 받지 않습니다.",
+  "addressUnknown": "서버가 주소를 확인하지 못해 비밀번호 로그인을 거부했습니다. purplemux를 평소 주소로 여세요.",
+  "rateLimited": "로그인 시도가 너무 많습니다. 나중에 다시 시도하세요.",
+  "loginFailed": "로그인하지 못했습니다. 다시 시도하세요."
 }

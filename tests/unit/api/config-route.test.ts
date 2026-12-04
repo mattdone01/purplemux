@@ -25,9 +25,12 @@ describe('GET /api/config', () => {
 });
 
 describe('clientSafeConfig (the page props and GET /api/config share it)', () => {
-  it('drops the password hash, the secret and the host-signal command', async () => {
+  it('drops the password hash, the secret, the host-signal command and the sign-in source keys', async () => {
     const { clientSafeConfig } = await vi.importActual<typeof import('@/lib/config-store')>('@/lib/config-store');
-    const { safe, hasAuthPassword } = clientSafeConfig({ authPassword: 'scrypt:x', authSecret: 's', hostSignalCommand: 'cmd --token abc', locale: 'en', updatedAt: 't' });
+    const { safe, hasAuthPassword } = clientSafeConfig({
+      authPassword: 'scrypt:x', authSecret: 's', hostSignalCommand: 'cmd --token abc', locale: 'en', updatedAt: 't',
+      loginRefusedSources: ['192.0.2.155'], loginRefuseLocal: false,
+    });
     expect(hasAuthPassword).toBe(true);
     expect(safe).toEqual({ locale: 'en', updatedAt: 't' });
     expect(clientSafeConfig({ updatedAt: 't' }).hasAuthPassword).toBe(false);

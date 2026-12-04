@@ -12,5 +12,10 @@
   "resetPassword": "Reset password",
   "resetPasswordHelp": "Delete the file below and {action} to set a new password in the onboarding screen.",
   "restartServer": "restart the server",
-  "restartApp": "quit and restart the app"
+  "restartApp": "quit and restart the app",
+  "refusedLocalSource": "Password sign-in from this machine is turned off. Sign in from another device on your network, or set \"loginRefuseLocal\": false in ~/.purplemux/config.json.",
+  "refusedSource": "Password sign-in is not accepted from this address.",
+  "addressUnknown": "This server could not confirm your address, so password sign-in is refused. Open purplemux at its usual address.",
+  "rateLimited": "Too many sign-in attempts. Try again later.",
+  "loginFailed": "Sign-in failed. Try again."
 }

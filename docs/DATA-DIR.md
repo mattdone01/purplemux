@@ -57,6 +57,7 @@ File permissions are `0600` for anything containing a secret (config, tokens, la
 ├── deploy-announcements.json # deploy announcements and their recipients, 7 days (ADR-0017; 0600; coordination `deploys` reads the last 24 h)
 ├── tab-tokens.json          # per-tab CLI tokens (0600)
 ├── workspace-tokens.json    # per-workspace CLI tokens (0600)
+├── auth.sqlite              # web and phone sign-ins and the sign-in event log (0600; WAL)
 ├── mission-control.sqlite   # Mission Control and portfolio database: runs, items, answers, deliveries, events (0600; WAL)
 ├── ledger.sqlite            # work-item ledger: events, items, wait intervals, rollups, tab events and turns, experiments (ADR-0033; 0600; WAL)
 ├── curator/                 # the local curator (ADR-0038; 0700): state.json (kodit anchor, per-version shadow clocks, task states),
@@ -112,6 +113,8 @@ App-wide settings. `authPassword` is scrypt-hashed (`scrypt:{salt}:{hash}`); del
 | `dangerouslySkipPermissions` | Pass `--dangerously-skip-permissions` to Claude |
 | `editorUrl` / `editorPreset` | External editor (e.g. code-server, VS Code) |
 | `networkAccess` | `localhost` / `network` — server bind scope |
+| `loginRefusedSources` | Addresses and CIDR ranges (IPv4 or IPv6) of other hosts a password sign-in is refused from (this host's own sources are refused without it). Set in the file only; `/api/config` never writes it or serves it. Unset = no other host refused. When set, a sign-in with no attested address is refused too |
+| `loginRefuseLocal` | `false` turns off the refusal of a password sign-in from this host itself: loopback, every address of its interfaces, and the subnets of its bridge interfaces (`docker*`, `br-*`, `veth*`, `lxdbr*`, `virbr*`), read at each sign-in. Set in the file only. Unset = on. Off while the server listens on loopback alone. The server writes the state once at start: `login local refusal: on`, or `off (loopback-bind)` / `off (config)`. The login page shows the reason of a refusal and both ways to sign in |
 | `systemResourcesEnabled` | CPU/memory stats display toggle |
 | `updatedAt` | ISO timestamp |
 
@@ -340,10 +343,51 @@ rolled back onto the file still opens it and ignores them:
 - `mission_answer_suggestions` — an owner message the curator read as an answer (ADR-0042): `item_id` and `entry_id`
   (primary key), `workspace_id`, `span` (the curator's quote, null when withheld), `at`. Served on the item as
   `suggestedAnswers`; never an answer, and the item's revision does not move.
+- `mission_answer_auth` — who gave each answer: `answer_id` (primary key), `actor_kind` (`human` / `system`), `session_id`
+  (the non-secret id of the session row in `auth.sqlite`), `remote_addr`, `user_agent`, `device`, `at`. Written in the
+  answer's transaction; a rule's answer has `system` and no `session_id`. An answer older than the table has no row.
 - the `portfolio_*` tables, added by `portfolio-store.ts`, which opens the same file (selection, impacts, events, watch
   uses, watch history unknown, actions, wakes, escalations, milestones).
 
 Not regeneratable: deleting the file loses every run, attention item, answer history and portfolio selection.
+
+### `auth.sqlite` — `src/lib/auth-session-store.ts`
+
+Every web and phone sign-in (better-sqlite3, WAL, 0600). Only the server opens it.
+
+- `auth_sessions` — one row per session token: `jti` (primary key, 128-bit hex; it never leaves this file),
+  `session_id` (a separate random id: the one the device list, its links and `mission_answer_auth` use), `root_jti` (the sign-in that started
+  the renewal chain), `parent_jti` / `child_jti`, `created_at`, `login_at`, `iat_s` / `exp_s` (the token's times),
+  `expires_at`, `last_seen_at` (written at most once a minute), `revoked_at`, `revoke_reason`
+  (`logout` / `owner` / `rotation` / `renewed` / `expired`), `user_agent`, `remote_addr`, `device` (a label from the
+  user agent: `phone app`, `web: Chrome on macOS`, …).
+- `auth_events` — `login-ok`, `login-failed`, `login-refused`, `logout`, `renew`, `revoke`, `bad-signature`,
+  `unknown-jti`, `revoked-session`, `token-rejected`, `client-header-dropped`, `key-changed`, each with `at`, `last_at`, `count`, the
+  `session_id`, the address, the user agent and a detail. A refusal a client can repeat (a failed or refused sign-in, a token
+  refusal) is one row a minute per kind, address and reason: a repeat adds to `count` and moves `last_at`. The device list shows the last 50, newest first.
+  A `key-changed` row has the cause (`password-change`, `setup`, `rotation`, or `start`: the key at start differs from
+  the last one recorded) and `fingerprint`, the first 12 hex characters of SHA-256 over `purplemux-key-fp:` and the
+  key. The key is never stored here, and the log line (`session key changed cause=…`) has no fingerprint. Only a
+  signed-in web session reads the fingerprint (Settings, "Session key": the current one and the last 10 changes).
+
+A session token (`{sub, jti, iat, exp}`) passes only while its `jti` has a row that is neither revoked nor expired. Past
+half its life, the proxy issues a child token; the parent stays valid for 60 s, so requests in flight do not fail. A
+logout or a revoke from the Settings "Signed-in devices" list ends the whole chain at once, and closes its open
+WebSockets with code 1008; a new password (`PATCH /api/config`, first setup) ends every session. A check once a minute
+closes the sockets of a sign-in that ended any other way (expiry). The install socket (`/api/install`) needs no session
+before the first password exists; after that it needs one and closes with its sign-in like the others. Each event also writes one log line with the kind and
+the first 8 characters of the `session_id` only.
+
+A password sign-in from this host itself is refused (see `loginRefuseLocal`), and so is one from `loginRefusedSources`;
+each refusal is a `login-refused` event. Failed sign-ins are limited per address: every loopback address is one client,
+and an IPv6 client is its /64.
+
+The client address comes from the `x-pmux-client` header that the outer server sets on each request to the in-process
+Next server. The header carries an HMAC made with a key that lives only in process memory and changes at each start;
+the Next side ignores a header that does not verify and logs `client-header-dropped`.
+
+Rows of sessions that ended over 90 days ago and events over 365 days old are deleted every 6 hours. Deleting the file
+signs every device out.
 
 ### `ledger.sqlite` — `src/lib/ledger-store.ts`
 

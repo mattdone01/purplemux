@@ -12,6 +12,7 @@ import type { INotesState } from '@/types/note';
 import type { IWatch, IWatchesState } from '@/types/watch';
 import type { ICaller } from '@/lib/caller';
 import type { IPortfolioReport } from '@/types/portfolio';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 const synthetic = vi.hoisted(() => ({
   notes: { notes: [] } as INotesState,
@@ -163,7 +164,7 @@ describe('interactive synthetic portfolio API and UI journey', () => {
   });
 
   it('reports by coordinator API, assigns from human board, applies by owner API, clears on proof, and updates the board', async () => {
-    process.env.NEXTAUTH_SECRET = 'portfolio-interactive-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'portfolio-interactive-test-secret-at-least-32-bytes' });
     store = new PortfolioStore(':memory:');
     (globalThis as { __ptPortfolioStore?: PortfolioStore }).__ptPortfolioStore = store;
     const inbox = { id: 'i-local', state: 'queued', deliveredAt: null as number | null,

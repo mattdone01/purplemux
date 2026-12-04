@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';

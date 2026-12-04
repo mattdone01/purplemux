@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  verifySessionToken,
-  signSessionToken,
-  buildCookieHeader,
-  SESSION_COOKIE,
-  MAX_AGE,
-} from '@/lib/auth';
+import { verifySessionToken, renewSessionToken, buildCookieHeader, SESSION_COOKIE } from '@/lib/auth';
+import { getAuthSessionStore } from '@/lib/auth-session-store';
 import { verifyTokenValue } from '@/lib/cli-token';
+import { sessionClientFrom } from '@/lib/session-client';
 
 export const proxy = async (request: NextRequest) => {
+  const { forged, ...client } = sessionClientFrom((name) => request.headers.get(name));
+  if (forged) getAuthSessionStore().record('client-header-dropped', { client, detail: request.nextUrl.pathname });
+
   const cliToken = request.headers.get('x-pmux-token');
   const machineLaunch = /^\/api\/(?:codex\/launch-(?:command|args|submit|confirm)|claude\/launch-command)$/.test(request.nextUrl.pathname);
   // Browser-only writes: a CLI token never makes them. `/api/config` holds the sign-in password (token scoping).
@@ -19,8 +18,12 @@ export const proxy = async (request: NextRequest) => {
   }
 
   const token = request.cookies.get(SESSION_COOKIE)?.value;
-  const payload = token ? await verifySessionToken(token) : null;
+  const payload = token ? await verifySessionToken(token, client) : null;
   if (!payload) {
+    if (cliToken && !uiMutation) {
+      getAuthSessionStore().record('token-rejected', { client, detail: request.nextUrl.pathname });
+    }
+    // No Set-Cookie here: the phone app signs in again by itself after a 401 that does not clear its cookie.
     if (request.nextUrl.pathname.startsWith('/api/')) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -28,15 +31,11 @@ export const proxy = async (request: NextRequest) => {
   }
 
   const response = NextResponse.next();
-
-  const exp = typeof payload.exp === 'number' ? payload.exp : 0;
-  const remaining = exp - Math.floor(Date.now() / 1000);
-  if (remaining > 0 && remaining < MAX_AGE / 2) {
+  const fresh = typeof payload.jti === 'string' ? await renewSessionToken({ ...payload, jti: payload.jti }, client) : null;
+  if (fresh) {
     const secure = request.nextUrl.protocol === 'https:';
-    const fresh = await signSessionToken();
     response.headers.set('Set-Cookie', buildCookieHeader(fresh, secure));
   }
-
   return response;
 };
 

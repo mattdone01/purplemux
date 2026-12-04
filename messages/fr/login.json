@@ -12,5 +12,10 @@
   "resetPassword": "Réinitialiser le mot de passe",
   "resetPasswordHelp": "Supprimez le fichier ci-dessous et {action} pour définir un nouveau mot de passe sur l'écran d'accueil.",
   "restartServer": "redémarrez le serveur",
-  "restartApp": "quittez et redémarrez l'application"
+  "restartApp": "quittez et redémarrez l'application",
+  "refusedLocalSource": "La connexion par mot de passe depuis cette machine est désactivée. Connectez-vous depuis un autre appareil de votre réseau, ou définissez \"loginRefuseLocal\": false dans ~/.purplemux/config.json.",
+  "refusedSource": "La connexion par mot de passe n’est pas acceptée depuis cette adresse.",
+  "addressUnknown": "Le serveur n’a pas pu confirmer votre adresse ; la connexion par mot de passe est donc refusée. Ouvrez purplemux à son adresse habituelle.",
+  "rateLimited": "Trop de tentatives de connexion. Réessayez plus tard.",
+  "loginFailed": "La connexion a échoué. Réessayez."
 }

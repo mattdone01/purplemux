@@ -1,4 +1,4 @@
-import { execFile as execFileCb } from 'child_process';
+import { execFile as execFileCb } from '@/lib/child-process';
 import path from 'path';
 import { promisify } from 'util';
 import { orAbsent, pulseFs } from '@/lib/pulse-fs';

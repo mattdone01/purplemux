@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from '@/lib/child-process';
 import type { IFleetCostConfig } from '@/lib/fleet-cost/config';
 import type { IFleetFailure, IFleetRefusal, IRunnerBox } from '@/types/fleet-cost';
 

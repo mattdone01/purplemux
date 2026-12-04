@@ -5,6 +5,7 @@ import { signSessionToken } from '@/lib/auth';
 import { NoteError } from '@/lib/notes-store';
 import type { ILeaseHolder } from '@/types/lease';
 import { drainLeaseLocks, makeHome, readAudit, resetLeaseGlobals } from '../lib/lease-test-home';
+import { setAuthCredentials } from '@/lib/auth-secret-holder';
 
 // ADR-0029 §6-§10: the three human coordination routes. Cookie plus this server's Origin; a CLI
 // token, no cookie or another Origin is refused; none of them types into a tab. Leases and the
@@ -95,7 +96,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   resetLeaseGlobals();
   for (const key of ['__ptInboxLock', ...TOKEN_GLOBALS]) delete (globalThis as Record<string, unknown>)[key];
-  process.env.NEXTAUTH_SECRET = 'mission-control-test-secret-at-least-32-bytes';
+  setAuthCredentials({ passwordHash: 'unused-in-this-test', secret: 'mission-control-test-secret-at-least-32-bytes' });
   mockHome.value = await makeHome();
   notes.humanTarget.mockImplementation(async (to: { toWorkspace?: unknown; toEpic?: unknown }) => {
     if (to.toEpic === 'unowned') throw new NoteError('note-target-missing', 'nobody live holds epic:unowned');

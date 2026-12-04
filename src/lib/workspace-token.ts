@@ -4,6 +4,8 @@ import path from 'path';
 import os from 'os';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { verifyTokenValue } from '@/lib/cli-token';
+import { getAuthSessionStore } from '@/lib/auth-session-store';
+import { sessionClientOfRequest } from '@/lib/session-client';
 import { notePresented, resolveTabToken, tokenOrigin } from '@/lib/tab-token';
 import { logServiceCall, looksLikeServiceToken, resolveServiceToken, serviceRefusalText, serviceRouteDecision } from '@/lib/service-token';
 import { TOKEN_SOURCE_HEADER, noteTokenFileUse, tokenFileRefusalText } from '@/lib/token-scope-config';
@@ -124,7 +126,10 @@ export const resolveCliScope = (req: NextApiRequest, opts: { response?: NextApiR
   }
 
   const tab = resolveTabToken(value);
-  if (!tab) return null;
+  if (!tab) {
+    getAuthSessionStore().record('token-rejected', { client: sessionClientOfRequest(req), detail: req.url?.split('?')[0] ?? null });
+    return null;
+  }
   // Only a token the server bound at session creation is proof; a hook-time token names the tab (story 36).
   // Scope resolution never records presentation before a completed successful route.
   const scheduled = Symbol.for('purplemux.cli-presentation-scheduled');
