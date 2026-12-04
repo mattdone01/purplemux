@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
 import type {
+  IMissionDeleteCloses,
   IMissionAnswer,
   IMissionAnswerPin,
   IMissionAnswerReceipt,
@@ -1616,6 +1617,32 @@ export class MissionControlStore {
         counts.set(row.workspace_id, entry);
       }
       return [...counts.values()];
+    })();
+
+  /**
+   * What a delete of the workspace closes (mc-receipts design §8.2): its open and in-review questions, and its answered
+   * items, each answer with whether an agent received it. The web delete dialog names them; it never blocks the delete.
+   */
+  deleteCloses = (workspaceId: string, now = Date.now()): IMissionDeleteCloses =>
+    this.database.transaction((): IMissionDeleteCloses => {
+      const items = this.database.prepare(`SELECT id, state, answer_id, question_json FROM attention_items
+        WHERE workspace_id = ? AND state IN ('open','candidate','answered') ORDER BY created_at, id`)
+        .all(workspaceId) as Array<{ id: string; state: string; answer_id: string | null; question_json: string }>;
+      const answered = items.filter((item) => item.state === 'answered' && item.answer_id !== null);
+      const answerRows = answered.length === 0 ? [] : this.database.prepare(`SELECT * FROM answers WHERE workspace_id = ?
+        AND id IN (${answered.map(() => '?').join(',')}) ORDER BY created_at, rowid`)
+        .all(workspaceId, ...answered.map((item) => item.answer_id)) as IAnswerRow[];
+      const receipts = this.receiptsOf(answerRows, now, { workspaceId });
+      const titles = new Map(items.map((item) => [item.id, questionTitle(item.question_json)]));
+      return {
+        workspaceId,
+        questions: items.filter((item) => item.state !== 'answered').map((item) => ({ itemId: item.id, title: titles.get(item.id) ?? '' })),
+        answers: answerRows.map((row) => ({
+          itemId: row.item_id,
+          title: titles.get(row.item_id) ?? '',
+          noReceipt: receipts.get(row.id)?.receivedAt === null,
+        })),
+      };
     })();
 
   /** Record one comment on an existing item of any state (ADR-0051 §4). */

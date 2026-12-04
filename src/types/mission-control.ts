@@ -316,6 +316,21 @@ export interface IMissionItemDetail {
   readAt: number | null;
 }
 
+/** One item a workspace delete closes (mc-receipts design §8.2). */
+export interface IMissionDeleteClosesItem {
+  itemId: string;
+  title: string;
+}
+
+/** `GET /api/mission-control/delete-closes`: what a delete of the workspace closes; the dialog names it, never blocks. */
+export interface IMissionDeleteCloses {
+  workspaceId: string;
+  /** Open and in-review questions, oldest first. */
+  questions: IMissionDeleteClosesItem[];
+  /** Answered items not yet done, oldest answer first; `noReceipt` when no agent received the answer. */
+  answers: Array<IMissionDeleteClosesItem & { noReceipt: boolean }>;
+}
+
 export type TMissionHistoryState = 'closed' | 'all' | 'open' | 'answered' | 'resolved' | 'cancelled';
 
 export interface IMissionHistoryQuery {

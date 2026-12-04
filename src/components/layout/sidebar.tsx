@@ -50,6 +50,7 @@ const CheatSheetDialog = dynamic(
 );
 import { useSelectWorkspace } from '@/hooks/use-sidebar-actions';
 import useSidebarItems from '@/hooks/use-sidebar-items';
+import { DeleteClosesNotice } from '@/components/features/mission-control/receipt-faces';
 import useWorkspaceLayouts from '@/hooks/use-workspace-layouts';
 import useWebviewStore from '@/hooks/use-webview-store';
 import IconRenderer from '@/components/features/settings/icon-renderer';
@@ -814,6 +815,8 @@ const Sidebar = () => {
               {t('deleteWorkspaceConfirm', { name: deleteTarget?.name ?? '' })}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {/* What the delete closes in Mission Control (mc-receipts design §8.2); it informs and never blocks. */}
+          {deleteTarget && <DeleteClosesNotice workspaceId={deleteTarget.id} />}
           <AlertDialogFooter>
             <AlertDialogCancel>{tc('cancel')}</AlertDialogCancel>
             <AlertDialogAction

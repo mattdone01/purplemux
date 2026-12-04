@@ -6,6 +6,7 @@ import { AlertCircle, ArrowLeft, FileText, Paperclip, RefreshCw, Send, X } from 
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import QuestionMarkdown from '@/components/features/mission-control/question-markdown';
+import { ReceiptClock, ReceiptStampPanel } from '@/components/features/mission-control/receipt-faces';
 import { aedtTime } from '@/components/features/mission-control/board-model';
 import {
   ATTACHMENT_ACCEPT,
@@ -334,16 +335,23 @@ export const MissionItemView = ({
         <Section title="Answer">
           {answers.length === 0 ? (
             <p className="text-sm text-muted-foreground" data-no-answer>Not answered{item.state === 'cancelled' ? '; the agent cancelled the question' : ''}.</p>
-          ) : answers.map((answer) => (
-            <div key={answer.id} className="space-y-2 rounded-lg border p-3" data-answer={answer.id}>
-              <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
-                <span>{answer.actor.startsWith('system:') ? 'The bookkeeping rule' : 'You'}</span>
-                <time dateTime={new Date(answer.createdAt).toISOString()}>{aedtTime(answer.createdAt)}</time>
-              </div>
-              <p className="whitespace-pre-wrap break-words text-sm">{answerWords(item, answer)}</p>
-              <AttachmentList attachments={answer.attachments} />
-            </div>
-          ))}
+          ) : (
+            <ReceiptClock receipts={answers.flatMap((answer) => answer.receipt ?? [])}>
+              {(now) => answers.map((answer) => (
+                <div key={answer.id} className="space-y-2 rounded-lg border p-3" data-answer={answer.id}>
+                  <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+                    <span>{answer.actor.startsWith('system:') ? 'The bookkeeping rule' : 'You'}</span>
+                    <time dateTime={new Date(answer.createdAt).toISOString()}>{aedtTime(answer.createdAt)}</time>
+                  </div>
+                  <p className="whitespace-pre-wrap break-words text-sm">{answerWords(item, answer)}</p>
+                  <AttachmentList attachments={answer.attachments} />
+                  {/* Only the item's current answer is closed by the item's close; an earlier one reads its own stamps. */}
+                  <ReceiptStampPanel answerId={answer.id} receipt={answer.receipt}
+                    context={{ workspaceName, resolution: answer.id === item.answerId ? item.resolution : null }} now={now} />
+                </div>
+              ))}
+            </ReceiptClock>
+          )}
           {item.resolution && <p className="text-sm text-muted-foreground">Resolution: {item.resolution}</p>}
         </Section>
       )}
