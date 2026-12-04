@@ -104,6 +104,8 @@ const inits = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:ini
 const appends = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:append');
 const errors = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'timeline:error');
 const fileWatches = (file: string) => armed.filter((a) => a.request.path === file && a.request.kind === 'file');
+/** The server's registry of transcript watches, by path (timeline-server.ts keeps it on globalThis). */
+const registeredWatchers = () => (globalThis as unknown as { __pmuxTimelineFileWatchers: Map<string, unknown> }).__pmuxTimelineFileWatchers;
 const readFailed = (code: string) => ({ type: 'timeline:error', code: 'read-failed', readCode: code, message: 'The transcript could not be read' });
 
 /** A tail of no bytes, the size probe that every tail reader (readTailEntries, a parser's parseTail) starts with. */
@@ -187,13 +189,16 @@ describe('the subscribe read', () => {
     await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ERUNNERLOST')]));
     expect(inits(ws)).toEqual([]);
     expect(fileWatches(file)).toEqual([]);
+    // the watch that could not read is not kept: a client that comes next starts a new one, armed on the file
+    expect(registeredWatchers().has(file)).toBe(false);
     fx.fault = null;
-    ws.sent = [];
-    subscribe(ws, file);
-    await vi.waitFor(() => expect(inits(ws).some((m) => JSON.stringify(m).includes('"first"'))).toBe(true));
+    const next = await connect();
+    subscribe(next, file);
+    await vi.waitFor(() => expect(inits(next).some((m) => JSON.stringify(m).includes('"first"'))).toBe(true));
     expect(fileWatches(file)).toHaveLength(1);
-    expect(errors(ws)).toEqual([]);
+    expect(errors(next)).toEqual([]);
     ws.close();
+    next.close();
   });
 
   it('a client that joins a running watch and cannot read gets read-failed; the watch and its first client go on', async () => {
