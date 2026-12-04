@@ -17,6 +17,11 @@ const fx = vi.hoisted(() => ({
   fault: {} as Record<string, string | undefined>,
   /** A tail waits for this while it is set. */
   gate: null as Promise<void> | null,
+  /** A tail of `target` waits for `held`, and rejects with the code it gives, if any. */
+  hold: null as { target: string; held: Promise<string | undefined> } | null,
+  holding: 0,
+  /** The answer of the next stat alone, while it is set. */
+  statOnce: null as Promise<never> | null,
 }));
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
@@ -98,7 +103,7 @@ const claude = () => {
 };
 
 /** The pane's session, as the connect's detect names it: running with no transcript, or not running. */
-const connect = async (status: 'running' | 'not-running', hint = '') => {
+const connect = async (status: 'running' | 'not-running', hint = '', onSocket: (ws: FakeSocket) => void = () => {}) => {
   vi.spyOn(claude(), 'watchSessions').mockReturnValue({ stop: () => {} });
   vi.spyOn(claude(), 'isAgentRunning').mockResolvedValue(false);
   const running = status === 'running';
@@ -106,14 +111,36 @@ const connect = async (status: 'running' | 'not-running', hint = '') => {
     status, sessionId: running ? sessionId : null, jsonlPath: null, pid: running ? 7 : null, startedAt: null, cwd: running ? `/srv/checks-${n}` : null,
   });
   const ws = new FakeSocket();
+  onSocket(ws);
   await handleTimelineConnection(ws as never, { url: `/api/timeline?session=${session}&panelType=claude-code${hint}` } as never);
   return ws;
 };
 
+const message = async (ws: FakeSocket, body: Record<string, unknown>) => {
+  const [handler] = ws.listeners('message') as Array<(raw: Buffer) => Promise<void>>;
+  await handler(Buffer.from(JSON.stringify(body)));
+};
+
 const resume = async (ws: FakeSocket) => {
   ws.sent = [];
-  const [handler] = ws.listeners('message') as Array<(raw: Buffer) => Promise<void>>;
-  await handler(Buffer.from(JSON.stringify({ type: 'timeline:resume', sessionId, tmuxSession: session })));
+  await message(ws, { type: 'timeline:resume', sessionId, tmuxSession: session });
+};
+
+/** Holds each tail of `target` alone until the returned call, then rejects it with `code` or lets it go on. */
+const hold = (target: string) => {
+  let release = (_code?: string) => {};
+  const held = new Promise<string | undefined>((resolve) => { release = resolve; });
+  fx.hold = { target, held };
+  return (code?: string) => release(code);
+};
+
+/** Another transcript of the same project, which the client subscribes to by itself. */
+const subscribeToOther = async (ws: FakeSocket) => {
+  const other = path.join(project, '0f9e2c4a-1111-4222-8333-999999999999.jsonl');
+  await fs.mkdir(project, { recursive: true });
+  await fs.writeFile(other, line('the client chose this'));
+  await message(ws, { type: 'timeline:subscribe', jsonlPath: other });
+  expect(served(ws, 'the client chose this')).toHaveLength(1);
 };
 
 beforeEach(() => {
@@ -127,8 +154,17 @@ beforeEach(() => {
   file = path.join(project, `${sessionId}.jsonl`);
   fsSync.mkdirSync(path.dirname(path.dirname(project)), { recursive: true });
   const files: IAgentFiles = Object.create(LOCAL_AGENT_FILES);
-  files.tail = async (target, request) => { await fx.gate; await failing('tail'); return LOCAL_AGENT_FILES.tail(target, request); };
-  files.stat = async (target, options) => { await failing('stat'); return LOCAL_AGENT_FILES.stat(target, options); };
+  files.tail = async (target, request) => {
+    await fx.gate;
+    if (fx.hold?.target === target) {
+      fx.holding += 1;
+      const code = await fx.hold.held;
+      if (code) throw Object.assign(new Error(code), { code });
+    }
+    await failing('tail');
+    return LOCAL_AGENT_FILES.tail(target, request);
+  };
+  files.stat = async (target, options) => { const once = fx.statOnce; fx.statOnce = null; await once; await failing('stat'); return LOCAL_AGENT_FILES.stat(target, options); };
   files.mkdir = async (dir, options) => { made.push(dir); await failing('mkdir'); return LOCAL_AGENT_FILES.mkdir(dir, options); };
   setAgentSide({
     ...LOCAL_AGENT_SIDE,
@@ -144,6 +180,9 @@ afterEach(() => {
   fx.cwd = null;
   fx.fault = {};
   fx.gate = null;
+  fx.statOnce = null;
+  fx.hold = null;
+  fx.holding = 0;
   setAgentSide(null);
   vi.restoreAllMocks();
 });
@@ -243,6 +282,61 @@ describe('the wait for a starting session\'s transcript asks the agent side', ()
     ws.close();
   });
 
+  it('a read-failed gives way to the empty init when the read works again and there is still no file', async () => {
+    await fs.mkdir(project, { recursive: true });
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(file))).toBeDefined());
+    await settle();
+    const before = inits(ws).length;
+    const watch = watchOf(path.basename(file)) as IArmed;
+    watch.handlers.onChange();
+    await settle();
+    expect(inits(ws)).toHaveLength(before);
+    fx.fault.tail = 'ERUNNERDOWN';
+    watch.handlers.onChange();
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ERUNNERDOWN')]));
+    fx.fault = {};
+    watch.handlers.onChange();
+    await vi.waitFor(() => expect(inits(ws)).toHaveLength(before + 1));
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'timeline:init', entries: [], sessionId });
+    watch.handlers.onChange();
+    await settle();
+    expect(inits(ws)).toHaveLength(before + 1);
+    ws.close();
+  });
+
+  it('a read-failed gives way to the empty init when the project folder can be checked again and is not there', async () => {
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(project))).toBeDefined());
+    await settle();
+    const parent = watchOf(path.basename(project)) as IArmed;
+    fx.fault.stat = 'ETIMEDOUT';
+    parent.handlers.onChange();
+    await vi.waitFor(() => expect(errors(ws)).toEqual([readFailed('ETIMEDOUT')]));
+    fx.fault = {};
+    parent.handlers.onChange();
+    await vi.waitFor(() => expect(ws.sent.at(-1)).toMatchObject({ type: 'timeline:init', entries: [], sessionId }));
+    expect(parent.closed).toBe(false);
+    ws.close();
+  });
+
+  it('a folder check that fails after its client left does not end the next client\'s wait', async () => {
+    let fail = () => {};
+    const first = new Promise<never>((_resolve, reject) => { fail = () => reject(Object.assign(new Error('late'), { code: 'EIO' })); });
+    first.catch(() => {});
+    fx.statOnce = first;
+    const left = await connect('running');
+    await vi.waitFor(() => expect(fx.statOnce).toBeNull());
+    left.close();
+    const ws = await connect('running');
+    await vi.waitFor(() => expect(watchOf(path.basename(project))).toBeDefined());
+    fail();
+    await settle();
+    expect(pending().has(session)).toBe(true);
+    expect(errors(ws)).toEqual([]);
+    ws.close();
+  });
+
   it('a client that leaves while a check of a written file runs: the check that ends later binds nothing', async () => {
     await fs.mkdir(project, { recursive: true });
     await fs.writeFile(file, line('too late'));
@@ -291,6 +385,36 @@ describe('a session named at connect', () => {
     ws.close();
   });
 
+  it.each([['fails', 'ERUNNERDOWN'], ['finds no file', undefined]])('a check that %s after the client left sends nothing and watches nothing', async (_what, code) => {
+    fx.cwd = `/srv/checks-${n}`;
+    const release = hold(file);
+    let socket: FakeSocket | undefined;
+    const connected = connect('not-running', hint(), (ws) => { socket = ws; });
+    await vi.waitFor(() => expect(fx.holding).toBe(1));
+    const ws = socket as FakeSocket;
+    ws.emit('close');
+    const before = ws.sent.length;
+    release(code);
+    await connected;
+    expect(ws.sent).toHaveLength(before);
+    expect(vi.mocked(claude().watchSessions)).not.toHaveBeenCalled();
+  });
+
+  it.each([['fails', 'ERUNNERDOWN'], ['finds no file', undefined]])('a check that %s sends nothing over a transcript the client subscribed to meanwhile', async (_what, code) => {
+    fx.cwd = `/srv/checks-${n}`;
+    const release = hold(file);
+    let socket: FakeSocket | undefined;
+    const connected = connect('not-running', hint(), (ws) => { socket = ws; });
+    await vi.waitFor(() => expect(fx.holding).toBe(1));
+    const ws = socket as FakeSocket;
+    await subscribeToOther(ws);
+    const before = ws.sent.length;
+    release(code);
+    await connected;
+    expect(ws.sent.slice(before)).toEqual([]);
+    ws.close();
+  });
+
   it.each(['grok-cli', 'codex-cli'])('a %s session store that cannot be listed is read-failed, never an empty init', async (panelType) => {
     const provider = getProviderByPanelType(panelType);
     if (!provider) throw new Error(`no ${panelType} provider`);
@@ -319,9 +443,50 @@ describe('a resume', () => {
     ws.close();
   });
 
+  it.each([['fails', 'ERUNNERDOWN'], ['finds no file', undefined]])('a check that %s after the client left sends nothing and starts no wait', async (_what, code) => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    const release = hold(file);
+    const resumed = resume(ws);
+    await vi.waitFor(() => expect(fx.holding).toBe(1));
+    ws.emit('close');
+    release(code);
+    await resumed;
+    await settle();
+    expect(ws.sent).toEqual([]);
+    expect(pending().has(session)).toBe(false);
+    expect(armed).toEqual([]);
+  });
+
+  it('a client that leaves before the wait starts leaves no wait behind', async () => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    const send = ws.send.bind(ws);
+    ws.send = (data) => { send(data); if (JSON.parse(data).type === 'timeline:init') ws.emit('close'); };
+    await resume(ws);
+    await settle();
+    expect(pending().has(session)).toBe(false);
+    expect(armed).toEqual([]);
+  });
+
+  it.each([['fails', 'ERUNNERDOWN'], ['finds no file', undefined]])('a check that %s sends no error and no empty init over a transcript the client subscribed to meanwhile', async (_what, code) => {
+    const ws = await connect('not-running');
+    fx.cwd = `/srv/checks-${n}`;
+    const release = hold(file);
+    const resumed = resume(ws);
+    await vi.waitFor(() => expect(fx.holding).toBe(1));
+    await subscribeToOther(ws);
+    const before = ws.sent.length;
+    release(code);
+    await resumed;
+    expect(ws.sent.slice(before).map((m) => m.type)).toEqual(['timeline:resume-started']);
+    ws.close();
+  });
+
   it('a transcript that cannot be checked is read-failed after resume-started, never an empty init', async () => {
     const ws = await connect('not-running');
     fx.cwd = `/srv/checks-${n}`;
+    await fs.mkdir(project, { recursive: true });
     fx.fault.tail = 'ERUNNERDOWN';
     await resume(ws);
     expect(ws.sent.slice(0, 2)).toEqual([{ type: 'timeline:resume-started', sessionId, jsonlPath: null }, readFailed('ERUNNERDOWN')]);

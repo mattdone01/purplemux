@@ -219,9 +219,14 @@ const pendingJsonlWatchers = gTimeline.__pmuxTimelinePendingJsonlWatchers;
 const canSend = (ws: WebSocket): boolean =>
   ws.readyState === WebSocket.OPEN && ws.bufferedAmount < BACKPRESSURE_LIMIT;
 
+/** The clients whose screen shows read-failed: the last init or read-failed they were sent was a read-failed. */
+const showsReadFailed = new WeakSet<WebSocket>();
+
 const sendJson = (ws: WebSocket, msg: TTimelineServerMessage) => {
   if (canSend(ws)) {
     ws.send(JSON.stringify(msg));
+    if (msg.type === 'timeline:init') showsReadFailed.delete(ws);
+    else if (msg.type === 'timeline:error' && msg.code === READ_FAILED) showsReadFailed.add(ws);
   }
 };
 
@@ -851,6 +856,13 @@ const watchForJsonlFile = (
     }
   };
 
+  /** The read works and there is no transcript yet: a read-failed still on screen gives way to the empty init. */
+  const reportAbsent = () => {
+    for (const c of getSessionConnections(sessionName)) {
+      if (!c.currentJsonlPath && showsReadFailed.has(c.ws)) sendEmptyInit(c.ws, sessionId);
+    }
+  };
+
   const onJsonlFound = async () => {
     finish();
     await updateTabAgentSessionId(sessionName, provider, sessionId).catch(() => {});
@@ -875,7 +887,8 @@ const watchForJsonlFile = (
     const probe = await probeTranscript(expectedJsonlPath);
     if (stopped) return;
     if (probe.kind === 'present') await onJsonlFound();
-    else if (probe.kind === 'failed') {
+    else if (probe.kind === 'absent') reportAbsent();
+    else {
       reportFailure(probe.message);
       // A refused path never becomes readable by an event of its folder.
       if (probe.message === FORBIDDEN_PATH) finish();
@@ -896,9 +909,10 @@ const watchForJsonlFile = (
   const onProjectDir = async () => {
     if (stopped || parentWatcher === null) return;
     const folder = await probeFolder(projectDir);
-    if (stopped || parentWatcher === null || folder.kind === 'absent') return;
-    if (folder.kind === 'failed') {
-      reportFailure(folder.message);
+    if (stopped || parentWatcher === null) return;
+    if (folder.kind !== 'present') {
+      if (folder.kind === 'failed') reportFailure(folder.message);
+      else reportAbsent();
       return;
     }
     parentWatcher.close();
@@ -1076,6 +1090,7 @@ export const handleResumeMessage = async (
     else await submitResume();
 
     const transcript = await resolveJsonlPath(tmuxSession, sessionId, conn.provider);
+    if (conn.cleaned) return;
     const jsonlPath = transcript.kind === 'present' ? transcript.jsonlPath : null;
 
     sendJson(ws, {
@@ -1091,10 +1106,13 @@ export const handleResumeMessage = async (
       conn.currentJsonlPath = jsonlPath;
       await subscribeAndUpdateSummary(ws, jsonlPath, sessionId, conn.sessionName, conn.provider);
     } else {
-      if (transcript.kind === 'failed') sendJson(ws, transcript.message);
-      else sendEmptyInit(ws, sessionId);
+      // A path set while the check ran is on screen: no error and no empty init goes over it (#198 r1 (3)).
+      if (!conn.currentJsonlPath) {
+        if (transcript.kind === 'failed') sendJson(ws, transcript.message);
+        else sendEmptyInit(ws, sessionId);
+      }
       const cwd = await getSessionCwd(tmuxSession);
-      if (cwd) {
+      if (cwd && !conn.cleaned) {
         watchForJsonlFile(conn.sessionName, sessionId, cwd, conn.provider);
       }
     }
@@ -1340,7 +1358,10 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
       await updateTabAgentSessionId(conn.sessionName, provider, sessionInfo.sessionId).catch(() => {});
     }
     const transcript = await resolveJsonlPath(sessionName, effectiveSessionId, provider);
-    if (transcript.kind === 'present') {
+    if (conn.cleaned) return;
+    if (conn.currentJsonlPath) {
+      // The client subscribed while the check ran: its transcript stays on screen (#198 r1 (3)).
+    } else if (transcript.kind === 'present') {
       conn.currentJsonlPath = transcript.jsonlPath;
       await subscribeAndUpdateSummary(ws, transcript.jsonlPath, effectiveSessionId, conn.sessionName, provider);
     } else if (transcript.kind === 'failed') {

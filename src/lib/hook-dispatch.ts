@@ -176,8 +176,8 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     return NO_CONTENT;
   }
   const { result, translation } = processCodexHookPayload(payload);
-  const meta = translation.meta && await withJudgedCodexTranscript(tmuxSession, translation.meta);
-  const applyHook = () => {
+  const judgedMeta = async () => translation.meta && await withJudgedCodexTranscript(tmuxSession, translation.meta);
+  const applyHook = (meta: IAgentHookMetaPatch | null | undefined) => {
     const applied = meta
       ? statusManager.applyAgentHookMeta('codex', tmuxSession, meta, replayedAt ?? occurredAt)
       : null;
@@ -200,19 +200,23 @@ const handleCodexHook = async ({ query, body, replayedAt, occurredAt }: IHookDel
     // tab's lock and the legacy model check are live conditions (ADR-0020).
     // A legacy hook carries no generation to attribute it by, so it is skipped.
     const eventName = typeof payload.hook_event_name === 'string' ? payload.hook_event_name : 'codex-hook';
+    // Judged before the gate: after its checks a replay's work runs in one turn.
+    const meta = generation ? await judgedMeta() : null;
     const replayed = generation
-      ? await withReplayedCodexHookGeneration(tmuxSession, generation, applyHook,
+      ? await withReplayedCodexHookGeneration(tmuxSession, generation, () => applyHook(meta),
         (tabId) => statusManager.codexLaunchLifecycle(tabId))
       : { ok: false as const, reason: 'legacy-unattributable' };
     if (!replayed.ok) statusManager.recordSkippedReplay(tmuxSession, eventName, replayedAt, replayed.reason);
     return NO_CONTENT;
   }
+  // Judged inside the tab's lock: a slow check there keeps the order in which the tab's hooks arrived (#198 r1 (2)).
+  const judgeAndApply = async () => applyHook(await judgedMeta());
   const guarded = generation
-    ? await withValidatedCodexHookGeneration(tmuxSession, generation, applyHook)
+    ? await withValidatedCodexHookGeneration(tmuxSession, generation, judgeAndApply)
     : await withValidatedLegacyCodexHook(tmuxSession, {
         sessionId: translation.meta?.sessionId ?? null,
         jsonlPath: translation.meta?.jsonlPath,
-      }, applyHook);
+      }, judgeAndApply);
   if (!guarded.ok || !guarded.value.applied) {
     log.debug({
       tmuxSession,

@@ -17,8 +17,20 @@ const status = vi.hoisted(() => ({
 }));
 vi.mock('@/lib/status-manager', () => ({ getStatusManager: () => status }));
 vi.mock('@/lib/providers/codex/launch-lifecycle', () => {
-  const run = async (_session: string, _generation: unknown, work: () => unknown) => ({ ok: true, value: await work() });
-  return { withReplayedCodexHookGeneration: run, withValidatedCodexHookGeneration: run, withValidatedLegacyCodexHook: run };
+  // The gates' contract: a live hook's work runs in the tab's lock, one at a time in the order the hooks reached it;
+  // a replay takes no lock, and its work is synchronous.
+  let lock: Promise<unknown> = Promise.resolve();
+  const locked = async (_session: string, _hook: unknown, work: () => unknown) => {
+    const turn = lock.then(work);
+    lock = turn.catch(() => {});
+    return { ok: true, value: await turn };
+  };
+  const replayed = async (_session: string, _generation: unknown, work: () => unknown) => {
+    const value = work();
+    if (value instanceof Promise) throw new Error('a replay must be applied in one turn');
+    return { ok: true, value };
+  };
+  return { withReplayedCodexHookGeneration: replayed, withValidatedCodexHookGeneration: locked, withValidatedLegacyCodexHook: locked };
 });
 
 const { setAgentSide } = await import('@/lib/agent-side');
@@ -85,12 +97,20 @@ describe('codexTranscriptPlace', () => {
     }
   });
 
-  it.each([['ENOENT', 'outside'], ['ENOTDIR', 'outside'], ['ELOOP', 'outside'], ['ERUNNERDOWN', 'unread'], ['ETIMEDOUT', 'unread'], ['EACCES', 'unread']])(
+  it.each([['ENOENT', 'outside'], ['ENOTDIR', 'outside'], ['ELOOP', 'outside'], ['ENAMETOOLONG', 'outside'], ['ERUNNERDOWN', 'unread'], ['ETIMEDOUT', 'unread'], ['EACCES', 'unread']])(
     'a root whose real path fails with %s is %s', async (code, place) => {
       failRealpath(code);
       expect(await codexTranscriptPlace(path.join(dir, 'a.jsonl'))).toBe(place);
     },
   );
+
+  it('a NUL byte or a name too long to exist is outside, and the hook does not bind it', async () => {
+    const long = path.join(dir, `${'n'.repeat(300)}.jsonl`);
+    for (const file of [path.join(dir, 'a\0.jsonl'), long]) expect(await codexTranscriptPlace(file)).toBe('outside');
+    expect(await boundPath(path.join(dir, 'a\0.jsonl'))).toBeUndefined();
+    status.applyAgentHookMeta.mockClear();
+    expect(await boundPath(long)).toBeUndefined();
+  });
 
   it('asks the agent side, never the server\'s own fs', async () => {
     const asked: string[] = [];
@@ -114,6 +134,33 @@ describe('a codex hook binds its transcript', () => {
     write(path.join(outside, `rollout-${SID}.jsonl`));
     fs.symlinkSync(outside, path.join(dir, 'linked'));
     expect(await boundPath(path.join(dir, 'linked', `rollout-${SID}.jsonl`), replayedAt)).toBeUndefined();
+  });
+
+  it.each(['g1', ''])('hooks are applied in the order they arrived, also when the first check is slow (generation=%j)', async (generation) => {
+    const slow = write(path.join(dir, 'slow.jsonl'));
+    const quick = write(path.join(dir, 'quick.jsonl'));
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    setAgentSide({
+      ...LOCAL_AGENT_SIDE,
+      files: Object.assign(Object.create(LOCAL_AGENT_FILES), {
+        realpath: async (file: string) => { if (file === slow) await gate; return LOCAL_AGENT_FILES.realpath(file); },
+      }),
+    });
+    const hooks: Array<Promise<unknown>> = [];
+    for (const [transcript, prompt] of [[slow, 'first'], [quick, 'second'], [quick, 'third']]) {
+      hooks.push(dispatchHook({
+        query: { provider: 'codex', tmuxSession: 'pt-ws-a-pane-b-tab-a', generation },
+        body: { hook_event_name: 'UserPromptSubmit', session_id: SID, transcript_path: transcript, prompt },
+      }));
+      // Each one reaches the lock before the next arrives: the read that tells a subagent's hook comes before it.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    expect(status.applyAgentHookMeta).not.toHaveBeenCalled();
+    open();
+    await Promise.all(hooks);
+    const prompts = (status.applyAgentHookMeta.mock.calls as unknown as Array<[string, string, { lastUserMessage: string }]>).map(([, , meta]) => meta.lastUserMessage);
+    expect(prompts).toEqual(['first', 'second', 'third']);
   });
 
   it('a path the agent side cannot read stays bound: unknown is never "no transcript"', async () => {
