@@ -115,7 +115,10 @@ describe('GET /api/uploads/[...path] reads through the agent side', () => {
     ['became shorter', () => fs.truncateSync(FILE, 10)],
     ['was replaced', () => { fs.renameSync(FILE, `${FILE}.old`); fs.writeFileSync(FILE, BIG); }],
     ['was removed', () => fs.rmSync(FILE)],
-  ])('a file that %s during the transfer breaks it: never a short image that ends well', async (_what, change) => {
+    // Written in place: the same inode, so the pin holds (#196 r1 (4)).
+    ['was overwritten with other bytes of the same size', () => { fs.writeFileSync(FILE, Buffer.alloc(BIG.length, 'z')); fs.utimesSync(FILE, 1, 1); }],
+    ['grew, with its old mtime', () => { const { atime, mtime } = fs.statSync(FILE); fs.appendFileSync(FILE, 'more'); fs.utimesSync(FILE, atime, mtime); }],
+  ])('a file that %s during the transfer breaks it: never a short or a mixed image that ends well', async (_what, change) => {
     let calls = 0;
     installTail(async (file, request) => {
       calls += 1;

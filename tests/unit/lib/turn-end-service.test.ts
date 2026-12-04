@@ -160,6 +160,63 @@ describe('TurnEndService.done', () => {
     expect(store.turnEnds.unconsumed(S, 1)).toBeNull();
   });
 
+  it.skipIf(process.getuid?.() === 0)('a gate log with no read permission is refused with its code, never a bare error (#196 r1 (1))', async () => {
+    const log = valid();
+    fs.chmodSync(log, 0o000);
+    try {
+      await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo })).rejects.toMatchObject({
+        code: 'turn-end-refused', message: expect.stringMatching(/^gate-verdict: measured the check could not run: .*EACCES.*\ngate-tree: measured the check could not run: .*EACCES/),
+      });
+    } finally {
+      fs.chmodSync(log, 0o600);
+    }
+    expect(store.turnEnds.unconsumed(S, 1)).toBeNull();
+  });
+
+  it('a gate log that fails only at the last read is refused the same way, and an agent side that goes is unavailable', async () => {
+    const log = valid();
+    for (const [code, refused] of [['EACCES', 'turn-end-refused'], ['ERUNNERLOST', 'turn-end-check-unavailable']]) {
+      let reads = 0;
+      reader = {
+        ...fsEvidenceReader,
+        readText: async (p, max) => {
+          reads += 1;
+          if (reads === 3) throw Object.assign(new Error(code), { code });
+          return fsEvidenceReader.readText(p, max);
+        },
+      };
+      await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo })).rejects.toMatchObject({
+        code: refused, message: `gate-verdict: measured the check could not run: ${code}; expected a check that runs`,
+      });
+      expect(reads).toBe(3);
+    }
+    expect(store.turnEnds.unconsumed(S, 1)).toBeNull();
+  });
+
+  it.each(['EAGAIN', 'ETIMEDOUT'])('a git command with no exit code (%s) is unavailable at each step, never a refusal (#196 r1 (2))', async (code) => {
+    const log = valid();
+    const side = agentSide();
+    try {
+      // The work tree, the branch, the tip, then the first read of the range check.
+      for (const failing of [1, 2, 3, 4]) {
+        let commands = 0;
+        setAgentSide({
+          ...side,
+          exec: (request) => {
+            commands += 1;
+            return commands === failing ? Promise.reject(Object.assign(new Error(code), { code, stdout: '', stderr: '' })) : side.exec(request);
+          },
+        });
+        await expect(service().done(caller(), { verdict: 'DONE', gateLog: log, cwd: repo }), `command ${failing}`).rejects.toMatchObject({
+          code: 'turn-end-check-unavailable', message: expect.stringContaining(`gave no exit code (${code})`),
+        });
+      }
+    } finally {
+      setAgentSide(side);
+    }
+    expect(store.turnEnds.unconsumed(S, 1)).toBeNull();
+  });
+
   it('a second done in the same turn replaces the first; after its stop used it, the turn is closed', async () => {
     await service().done(caller(), { verdict: 'CHECKPOINTED', cwd: repo });
     await service().done(caller(), { verdict: 'BLOCKED', reason: 'red', cwd: repo });

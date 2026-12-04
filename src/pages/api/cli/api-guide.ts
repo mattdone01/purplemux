@@ -182,7 +182,11 @@ to an exit code through one table:
      3  refused by state (events, ADR-0043)      event-refused (each failed check),         after the evidence, scope
                                                  event-out-of-scope,                        or attempt changes
                                                  event-stale, event-check-unavailable
-     3  refused by state (done, ADR-0044)        turn-end-check-unavailable                 after the cause it names ends
+     2  usage error (done, ADR-0044)             turn-end-invalid                           fix the command
+     3  refused by state (done, ADR-0044)        turn-end-refused (each failed check),      after the evidence changes
+                                                 turn-end-no-turn
+     3  not checked (done, ADR-0044)             turn-end-check-unavailable: no row written yes, bounded, or end the
+                                                                                            turn with the end line
      5  not ready (typed events, ADR-0043)       event-no-recipient                         yes, bounded
      3  refused by state (note point, G7)        note-point-too-soon (one pointer per note  after 10 min
                                                  and per target tab in 10 min)

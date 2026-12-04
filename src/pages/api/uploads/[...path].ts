@@ -16,14 +16,17 @@ export const config = {
 };
 
 /**
- * The upload's bytes up to the size the first tail saw, which is the Content-Length sent. A file that became shorter or
- * was replaced ends the stream with an error, so the client sees a broken transfer, never a short image as a whole one.
+ * The upload's bytes up to the size the first tail saw, which is the Content-Length sent. Each later tail must see the
+ * file the first one saw: the pin refuses another file, and a size or an mtime that differs is a file written in place
+ * (#196 r1 (4)). Either ends the stream with an error, so the client sees a broken transfer, never a short or a mixed
+ * image as a whole one. A write that keeps the size within the mtime's own step is not seen.
  */
 async function* uploadBytes(source: ITranscriptSource, first: IAgentTail): AsyncGenerator<Buffer> {
   if (first.data.length > 0) yield first.data;
   let end = first.end;
   while (end < first.size) {
     const more = await source.tail(end, Math.min(AGENT_TAIL_MAX_BYTES, first.size - end));
+    if (more.size !== first.size || more.mtimeMs !== first.mtimeMs) throw new Error(`the upload changed at ${end} of ${first.size} bytes`);
     if (more.data.length === 0) throw new Error(`the upload ended at ${end} of ${first.size} bytes`);
     yield more.data;
     end = more.end;

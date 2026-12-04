@@ -29,8 +29,10 @@ takes those two steps.
    these. The repo is the git top level of the caller's cwd, and `head` defaults to its branch tip. A builder seat's
    DONE and READY-TO-MERGE need `--gate-log`. A reviewer or consult seat may give one, and it is checked when given.
    `--reason` is cleaned to one line of at most 500 characters; a reason with a marker word is refused. BLOCKED and
-   NEEDS-DECISION need a reason. Evidence the server could not check (the agent side did not answer, or a root cannot
-   be read) is `turn-end-check-unavailable` (exit 3), never `turn-end-refused`. A remote tab cannot write a row: the server cannot read its evidence.
+   NEEDS-DECISION need a reason. Evidence the server could not check (the agent side did not answer, a git command
+   gave no exit code, or a root cannot be read) is `turn-end-check-unavailable` (exit 3), never `turn-end-refused`. A
+   check whose read fails for the evidence's own sake (a gate log with no read permission) is `turn-end-refused` and
+   names the read's code. A remote tab cannot write a row: the server cannot read its evidence.
 4. **The seat.** `event scope set … --seat builder|reviewer|consult`. With no seat declared, a scope that names a
    story is a builder.
 5. **At the stop: no stop is held.** The route decides within 1 s (past that, the classifier), applies the stop and

@@ -14,6 +14,8 @@ export interface ICommandResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** With no exit code, why: the spawn error's code (ENOENT, EAGAIN), ETIMEDOUT, or the signal. */
+  failure?: string;
 }
 
 export type TEntryKind = 'file' | 'dir' | 'other';
@@ -25,7 +27,7 @@ export interface IEvidenceReader {
   kind: (p: string) => Promise<TEntryKind | null>;
   /** A regular file's text, or its size when it is larger than `maxBytes`. */
   readText: (p: string, maxBytes: number) => Promise<{ text: string } | { tooLarge: number }>;
-  /** `git rev-parse --verify --quiet <rev>` in `repo`: the object id, or null. */
+  /** `git rev-parse --verify --quiet <rev>` in `repo`: the object id, or null. Rejects when git gave no exit code. */
   revParse: (repo: string, rev: string) => Promise<string | null>;
   /** `git merge-base --is-ancestor <ancestor> <descendant>` in `repo`. */
   isAncestor: (repo: string, ancestor: string, descendant: string) => Promise<boolean>;
@@ -33,12 +35,14 @@ export interface IEvidenceReader {
   run: (argv: string[], cwd: string) => Promise<ICommandResult>;
 }
 
+export interface IUnreadRoot { dir: string; code: string }
+
 export interface IValidationContext {
   reader: IEvidenceReader;
   /** The real paths every evidence path must lie under: the sender workspace's directories. */
   roots: string[];
-  /** The directories that should be roots and could not be resolved, each with its reason (`evidenceRoots`). */
-  unreadRoots?: string[];
+  /** The directories that should be roots and could not be resolved, each with the failure's code (`evidenceRoots`). */
+  unreadRoots?: IUnreadRoot[];
   /** The server-configured command that prints the key of base..head (ADR-0043 §3), or why there is none. */
   patchIdCommand: TPatchIdCommand;
 }
@@ -79,12 +83,35 @@ const fail = (check: string, measured: string, expected: string): ICheckFailure 
  * side could take the read, the check could not run here at all.
  */
 const unread = (check: string, measured: string, expected: string, error: unknown): ICheckFailure =>
-  ({ ...fail(check, measured, expected), ...(isAgentSideDown(error) ? { unavailable: true as const } : {}) });
+  ({ ...fail(check, measured, expected), ...(couldNotRun(error) ? { unavailable: true as const } : {}) });
+
+/**
+ * A command that ended with no exit code (a timeout, no free process, a signal): it says nothing about the repo, so it
+ * is no absent ref and no missing work tree (#196 r1 (2)).
+ */
+export class CommandNotRunError extends Error {
+  constructor(argv: readonly string[], readonly code: string) {
+    super(`${argv.slice(0, 5).join(' ')} gave no exit code (${code})`);
+    this.name = 'CommandNotRunError';
+  }
+}
+
+export const isCommandNotRun = (error: unknown): error is CommandNotRunError =>
+  error instanceof Error && error.name === 'CommandNotRunError';
+
+/** Whether the failure is the server's own: the check could not run, and the evidence was not judged. */
+export const couldNotRun = (error: unknown): boolean => isAgentSideDown(error) || isCommandNotRun(error);
+
+/** A command's result, which it has only with an exit code or when its program or folder is absent (ENOENT). */
+export const ranCommand = (argv: readonly string[], result: ICommandResult): ICommandResult => {
+  if (result.code === null && result.failure !== undefined && result.failure !== 'ENOENT') throw new CommandNotRunError(argv, result.failure);
+  return result;
+};
 
 /** A path in none of the known roots. While a root is unread, whether the path lies in it is unknown: no refusal. */
 const outsideRoots = (check: string, measured: string, expected: string, ctx: IValidationContext): ICheckFailure =>
   (ctx.unreadRoots?.length
-    ? { ...fail(check, `${measured}; these roots cannot be read: ${ctx.unreadRoots.join(', ')}`, expected), unavailable: true }
+    ? { ...fail(check, `${measured}; these roots cannot be read: ${ctx.unreadRoots.map(({ dir, code }) => `${dir} (${code})`).join(', ')}`, expected), unavailable: true }
     : fail(check, measured, expected));
 
 /** The real paths of the directories evidence may lie in: an absent one holds nothing, an unreadable one is named. */
@@ -93,14 +120,14 @@ export const evidenceRoots = async (
 ): Promise<Required<Pick<IValidationContext, 'roots' | 'unreadRoots'>>> => {
   const reads = await Promise.all(dirs.map(async (dir) => {
     try {
-      return { real: await reader.realpath(dir), why: null };
+      return { real: await reader.realpath(dir), unread: null };
     } catch (error) {
-      return { real: null, why: `${dir} (${failureCode(error)})` };
+      return { real: null, unread: { dir, code: failureCode(error) } };
     }
   }));
   return {
     roots: [...new Set(reads.flatMap(({ real }) => (real === null ? [] : [real])))],
-    unreadRoots: reads.flatMap(({ why }) => (why === null ? [] : [why])),
+    unreadRoots: reads.flatMap(({ unread: root }) => (root === null ? [] : [root])),
   };
 };
 
@@ -144,7 +171,10 @@ export const resolveEvidence = async (
       real = await ctx.reader.realpath(given);
       if (real !== null && within(real, ctx.roots)) found = await ctx.reader.kind(real);
     } catch (error) {
-      failures.push(unread('evidence-paths', `${field}=${given} cannot be read (${failureCode(error)})`, expected, error));
+      const measured = `${field}=${given} cannot be read (${failureCode(error)})`;
+      // Evidence in a root that cannot be read is not judged: the root's failure is the server's to mend (#196 r1 (5)).
+      const inUnread = ctx.unreadRoots?.some(({ dir }) => within(path.normalize(given), [path.normalize(dir)]));
+      failures.push(inUnread ? outsideRoots('evidence-paths', measured, expected, ctx) : unread('evidence-paths', measured, expected, error));
       continue;
     }
     if (real !== null && !within(real, ctx.roots)) {
@@ -366,6 +396,19 @@ export const DEFAULT_VALIDATORS: readonly IEventValidator[] = [
   rangeValidator, gateVerdictValidator, gateTreeValidator, patchIdValidator, reviewFolderValidator, receiptValidator,
 ];
 
+/** The failure of the check `id` when it threw `err`: it names the error. */
+export const checkThrew = (id: string, err: unknown): ICheckFailure =>
+  unread(id, `the check could not run: ${detail(err instanceof Error ? err.message : String(err))}`, 'a check that runs', err);
+
+/** The failures `check` finds; one that throws is a failure too, never a pass. */
+export const runCheck = async (id: string, check: () => Promise<ICheckFailure[]>): Promise<ICheckFailure[]> => {
+  try {
+    return await check();
+  } catch (err) {
+    return [checkThrew(id, err)];
+  }
+};
+
 /**
  * Confinement first; then every validator of the event's type. All of them run, so one refusal
  * names every failure. A validator that throws is a failure of that check, never a pass.
@@ -380,12 +423,7 @@ export const validateWorkerEvent = async (
   const passed = ['evidence-paths'];
   const failures: ICheckFailure[] = [];
   for (const validator of validators.filter((v) => v.types.includes(event.type) && (v.applies?.(event) ?? true))) {
-    let found: ICheckFailure[];
-    try {
-      found = await validator.check(event, resolved.evidence, ctx);
-    } catch (err) {
-      found = [unread(validator.id, `the check could not run: ${detail(err instanceof Error ? err.message : String(err))}`, 'a check that runs', err)];
-    }
+    const found = await runCheck(validator.id, () => validator.check(event, resolved.evidence as IResolvedEvidence, ctx));
     if (found.length) failures.push(...found);
     else passed.push(validator.id);
   }
@@ -443,8 +481,13 @@ const runCommand = (argv: string[], cwd: string): Promise<ICommandResult> =>
           reject(err);
           return;
         }
-        const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : null) : 0;
-        resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err && code === null ? err.message : '') });
+        const failed = err as { code?: unknown; killed?: boolean; signal?: string | null } | null;
+        const code = failed ? (typeof failed.code === 'number' ? failed.code : null) : 0;
+        resolve({
+          code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err && code === null ? err.message : ''),
+          ...(failed && code === null
+            ? { failure: typeof failed.code === 'string' ? failed.code : failed.killed ? 'ETIMEDOUT' : failed.signal ?? 'error' } : {}),
+        });
       });
   });
 
@@ -474,12 +517,15 @@ export const fsEvidenceReader: IEvidenceReader = {
     }
   },
   revParse: async (repo, rev) => {
-    const result = await runCommand(['git', '-C', repo, 'rev-parse', '--verify', '--quiet', rev], repo);
+    const argv = ['git', '-C', repo, 'rev-parse', '--verify', '--quiet', rev];
+    const result = ranCommand(argv, await runCommand(argv, repo));
     const id = result.stdout.trim();
     return result.code === 0 && id ? id : null;
   },
-  isAncestor: async (repo, ancestor, descendant) =>
-    (await runCommand(['git', '-C', repo, 'merge-base', '--is-ancestor', ancestor, descendant], repo)).code === 0,
+  isAncestor: async (repo, ancestor, descendant) => {
+    const argv = ['git', '-C', repo, 'merge-base', '--is-ancestor', ancestor, descendant];
+    return ranCommand(argv, await runCommand(argv, repo)).code === 0;
+  },
   run: runCommand,
 };
 

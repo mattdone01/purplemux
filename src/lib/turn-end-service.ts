@@ -1,17 +1,22 @@
 import path from 'path';
-import { isAgentSideDown } from '@/lib/agent-side/refusing';
 import type { ICaller } from '@/lib/caller';
 import { brandCodedError } from '@/lib/coded-error';
 import { failureCode } from '@/lib/transcript-source';
 import { TURN_VERDICTS, cleanReason, seatRoleOf, type ITurnEndRow, type TSeatRole, type TTurnVerdict } from '@/lib/turn-end-row';
 import type { TurnEndsTable } from '@/lib/turn-ends-store';
 import {
+  checkThrew,
+  couldNotRun,
   gateTreeValidator,
   gateVerdictValidator,
   evidenceRoots,
+  GATE_LOG_MAX_BYTES,
+  isCommandNotRun,
   lastGateRun,
+  ranCommand,
   rangeValidator,
   resolveEvidence,
+  runCheck,
   type IEvidenceReader,
   type IResolvedEvidence,
   type IValidationContext,
@@ -138,13 +143,14 @@ export class TurnEndService {
     return value;
   }
 
-  /** `check`, where an agent side that is down is a check that could not run: never a refusal of the evidence. */
+  /** `check`, where an agent side that is down, or a command with no exit code, is a check that could not run: never a refusal. */
   private async checkOrUnavailable(...args: Parameters<TurnEndService['check']>) {
     try {
       return await this.check(...args);
     } catch (err) {
-      if (!isAgentSideDown(err)) throw err;
-      throw new TurnEndError('turn-end-check-unavailable', `the agent side did not answer (${failureCode(err)}): the evidence was not checked`);
+      if (!couldNotRun(err)) throw err;
+      const why = isCommandNotRun(err) ? err.message : `the agent side did not answer (${failureCode(err)})`;
+      throw new TurnEndError('turn-end-check-unavailable', `${why}: the evidence was not checked`);
     }
   }
 
@@ -155,10 +161,11 @@ export class TurnEndService {
   private async check(workspaceId: string, cwd: unknown, head: string | null, gateLog: string | null) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw invalid(`cwd: measured ${JSON.stringify(cwd)}; expected the caller's absolute working directory`);
     const { reader } = this.deps;
-    const top = await reader.run(['git', 'rev-parse', '--show-toplevel'], cwd);
+    const git = async (argv: string[], at: string) => ranCommand(argv, await reader.run(argv, at));
+    const top = await git(['git', 'rev-parse', '--show-toplevel'], cwd);
     const repo = top.code === 0 ? top.stdout.trim() : '';
     if (!repo) throw new TurnEndError('turn-end-refused', `repo: measured ${cwd} is not inside a git work tree; expected the story worktree`);
-    const branchRun = await reader.run(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], repo);
+    const branchRun = await git(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], repo);
     const branch = branchRun.code === 0 ? branchRun.stdout.trim() : '';
     if (!branch) throw new TurnEndError('turn-end-refused', `branch: measured a detached HEAD in ${repo}; expected a named branch`);
     const tip = await reader.revParse(repo, `refs/heads/${branch}`);
@@ -174,11 +181,14 @@ export class TurnEndService {
     if (!resolved.evidence) throw refusal(resolved.failures);
     const evidence: IResolvedEvidence = resolved.evidence;
     const validators = gateLog ? [rangeValidator, gateVerdictValidator, gateTreeValidator] : [rangeValidator];
-    const failures = (await Promise.all(validators.map((validator) => validator.check(event, evidence, ctx)))).flat();
+    // As for a typed event, a check whose read fails is a failure that names the read (#196 r1 (1)), never a bare 500.
+    const failures = (await Promise.all(validators.map((validator) => runCheck(validator.id, () => validator.check(event, evidence, ctx))))).flat();
     if (failures.length) throw refusal(failures);
     let gateVerdict: string | null = null;
     if (gateLog) {
-      const read = await reader.readText(evidence.gateLog!, 32 * 1024 * 1024);
+      const read = await reader.readText(evidence.gateLog!, GATE_LOG_MAX_BYTES).catch((err: unknown) => {
+        throw refusal([checkThrew('gate-verdict', err)]);
+      });
       gateVerdict = 'text' in read ? lastGateRun(read.text).verdict : null;
     }
     return { head: wanted, gateLog: evidence.gateLog ?? null, gateVerdict };

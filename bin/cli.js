@@ -239,6 +239,9 @@ const CODE_EXIT = Object.freeze(Object.assign(Object.create(null), {
   'event-stale': EXIT.CONFLICT,
   'event-no-recipient': EXIT.NOT_READY,
   'event-check-unavailable': EXIT.CONFLICT,
+  'turn-end-invalid': EXIT.USAGE,
+  'turn-end-refused': EXIT.CONFLICT,
+  'turn-end-no-turn': EXIT.CONFLICT,
   'turn-end-check-unavailable': EXIT.CONFLICT,
   'pool-invalid': EXIT.USAGE,
   'pool-full': EXIT.CONFLICT,
@@ -297,6 +300,9 @@ const CODE_HINT = Object.freeze(Object.assign(Object.create(null), {
   'pool-ask-cancelled': 'this ask token was cancelled by `pool release --ask` — the late ask takes nothing; ask again with a fresh token',
   'pool-ask-mismatch': 'the lease was not taken by this ask token — nothing was released; release only the lease your own ask took',
   'message-queue-full': '20 messages already wait for this tab — wait for them to be delivered (purplemux inbox show ID), or replace one with --supersede KEY',
+  'turn-end-refused': 'nothing was recorded — run done again only after what the message measured changes',
+  'turn-end-no-turn': 'nothing was recorded — this session has no open turn; end the turn with your end line',
+  'turn-end-check-unavailable': 'nothing was recorded — retry, bounded, or end the turn with your end line',
   'allow-list-refused': "the target tab takes only its allow-list (see its tab status); nothing was typed — do not resend: send a listed line, or raise it with the tab's owner",
 }));
 
@@ -5165,7 +5171,10 @@ Commands:
   done --verdict DONE|BLOCKED|NEEDS-DECISION|READY-TO-MERGE|CHECKPOINTED [--reason TEXT] [--story KEY]
        [--head SHA] [--gate-log ABS]       The typed end of this turn (F6), before its last line. A builder's DONE and
                                            READY-TO-MERGE need --gate-log (checked: VALID, its tree is head's). No stop
-                                           is held; an end line of higher rank wins over the row. Exit 2 names each defect
+                                           is held; an end line of higher rank wins over the row. Exit 2 names each defect;
+                                           exit 3 turn-end-refused names each failed check; exit 3
+                                           turn-end-check-unavailable: the server could not check, nothing was
+                                           recorded: retry, bounded, or end the turn with your end line
   config get KEY [--json]                  Print a fleet config value bare (e.g. gate.slots); exit 7 when unset.
                                            --json: with its version, for --expect-version
   config list [--json]                     Every fleet config value with its version, time and setter

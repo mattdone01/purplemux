@@ -19,6 +19,7 @@ import {
   type IEventValidator,
   type IValidationContext,
 } from '@/lib/worker-event-validators';
+import type { TWorkerEvent } from '@/types/worker-event';
 import { BASE, FakeEvidence, HEAD, KEY, PATCH_ID_ENV_VALUE, PATCH_ID_PROGRAM, REPO, TREE, landedPayload, range, reviewReadyPayload } from './worker-event-fakes';
 
 // ADR-0043 §3: each evidence check against a fake file system and git; then the real reader once.
@@ -113,7 +114,7 @@ describe('evidence-paths (confinement before any read)', () => {
   it('a path outside the known roots is unavailable, not refused, while a root is unread', async () => {
     f.dirs.add('/x');
     f.files.set('/x/gate.log', 'START=1\n');
-    const unreadRoots = ['/y (EACCES)'];
+    const unreadRoots = [{ dir: '/y', code: 'EACCES' }];
     const outside = (await validateWorkerEvent(reviewReady({ gateLog: '/x/gate.log' }), { ...ctx, unreadRoots })).failures;
     expect(outside).toEqual([{
       check: 'evidence-paths', measured: 'gateLog=/x/gate.log resolves to /x/gate.log; these roots cannot be read: /y (EACCES)',
@@ -122,6 +123,20 @@ describe('evidence-paths (confinement before any read)', () => {
     expect((await validateWorkerEvent(reviewReady(), { ...ctx, roots: [], unreadRoots })).failures).toEqual([
       expect.objectContaining({ measured: 'no workspace directory resolves; these roots cannot be read: /y (EACCES)', unavailable: true }),
     ]);
+    // Evidence in the unread root itself (#196 r1 (5)): its own read fails for the root's reason, so it is not judged.
+    f.unreadable.set('/y/gate.log', 'EACCES');
+    expect((await validateWorkerEvent(reviewReady({ gateLog: '/y/gate.log' }), { ...ctx, unreadRoots })).failures).toEqual([{
+      check: 'evidence-paths', measured: 'gateLog=/y/gate.log cannot be read (EACCES); these roots cannot be read: /y (EACCES)',
+      expected: 'an existing file', unavailable: true,
+    }]);
+    // A file the worker made unreadable in a root that resolved is the worker's, whatever another root does.
+    f.unreadable.set('/w/closed.log', 'EACCES');
+    f.unreadable.set('/yy/gate.log', 'EACCES');
+    for (const gateLog of ['/w/closed.log', '/yy/gate.log']) {
+      expect((await validateWorkerEvent(reviewReady({ gateLog }), { ...ctx, unreadRoots })).failures).toEqual([
+        { check: 'evidence-paths', measured: `gateLog=${gateLog} cannot be read (EACCES)`, expected: 'an existing file' },
+      ]);
+    }
     // Evidence inside a root that resolved is not touched by another root's failure.
     expect((await validateWorkerEvent(reviewReady(), { ...ctx, unreadRoots })).failures).toEqual([]);
   });
@@ -131,7 +146,7 @@ describe('evidence-paths (confinement before any read)', () => {
     f.dirs.add('/z');
     f.unreadable.set('/y', 'EACCES');
     await expect(evidenceRoots(f.reader(), ['/w', '/absent', '/y', '/link-w', '/z']))
-      .resolves.toEqual({ roots: ['/w', '/z'], unreadRoots: ['/y (EACCES)'] });
+      .resolves.toEqual({ roots: ['/w', '/z'], unreadRoots: [{ dir: '/y', code: 'EACCES' }] });
   });
 
   it('hands the validators the resolved real paths', async () => {
@@ -366,7 +381,7 @@ describe('review-folder: the five files, reviewing this key', () => {
   it('a patch-id.txt outside the known roots is unavailable while a root is unread', async () => {
     f.files.set('/etc/key', KEY);
     f.links.set('/w/review/x-r1/patch-id.txt', '/etc/key');
-    expect((await validateWorkerEvent(reviewReady(), { ...ctx, unreadRoots: ['/y (EACCES)'] })).failures).toEqual([
+    expect((await validateWorkerEvent(reviewReady(), { ...ctx, unreadRoots: [{ dir: '/y', code: 'EACCES' }] })).failures).toEqual([
       expect.objectContaining({ check: 'review-folder', unavailable: true, measured: expect.stringContaining('/y (EACCES)') }),
     ]);
   });
@@ -564,6 +579,37 @@ describe('the evidence paths are resolved through the agent side (S5b2-2d part 7
       await expect(fsEvidenceReader.run(['git', 'status'], here)).rejects.toMatchObject(down);
       await expect(fsEvidenceReader.revParse(here, 'HEAD')).rejects.toMatchObject(down);
       await expect(fsEvidenceReader.isAncestor(here, 'a', 'b')).rejects.toMatchObject(down);
+    });
+  });
+
+  it.each<[why: string, error: Record<string, unknown>, code: string]>([
+    ['no free process', { code: 'EAGAIN' }, 'EAGAIN'],
+    ['a timeout with its code', { code: 'ETIMEDOUT' }, 'ETIMEDOUT'],
+    ['a timeout that killed it', { code: null, killed: true, signal: 'SIGTERM' }, 'ETIMEDOUT'],
+    ['a signal', { code: null, killed: false, signal: 'SIGKILL' }, 'SIGKILL'],
+  ])('a git read with no exit code (%s) rejects: no absent ref, no "not an ancestor" (#196 r1 (2))', async (_why, error, code) => {
+    const here = os.tmpdir();
+    const exec = () => Promise.reject(Object.assign(new Error('no exit'), { stdout: '', stderr: '', ...error }));
+    await withSide((side) => ({ ...side, exec }), async () => {
+      await expect(fsEvidenceReader.revParse(here, 'HEAD')).rejects.toMatchObject({ name: 'CommandNotRunError', code });
+      await expect(fsEvidenceReader.isAncestor(here, 'a', 'b')).rejects.toMatchObject({ name: 'CommandNotRunError', code });
+      await expect(fsEvidenceReader.run(['git', 'status'], here)).resolves.toMatchObject({ code: null, failure: code });
+    });
+  });
+
+  it('a program or a folder that is absent (ENOENT) stays an answer: an absent ref', async () => {
+    await expect(fsEvidenceReader.revParse(path.join(os.tmpdir(), 'no-such-folder'), 'HEAD')).resolves.toBeNull();
+  });
+
+  it('a check whose git read gave no exit code is unavailable, and names the command', async () => {
+    const event = { type: 'blocked-on', payload: { repo: '/w', branch: 'b', head: 'h', base: 'h', attempt: 1 } } as unknown as TWorkerEvent;
+    const reader = { ...fsEvidenceReader, realpath: async (p: string) => p, kind: async () => 'dir' as const };
+    const exec = () => Promise.reject(Object.assign(new Error('EAGAIN'), { code: 'EAGAIN', stdout: '', stderr: '' }));
+    await withSide((side) => ({ ...side, exec }), async () => {
+      const { failures } = await validateWorkerEvent(event, { reader, roots: ['/w'], patchIdCommand: { unavailable: 'x' } });
+      expect(failures).toEqual([expect.objectContaining({
+        check: 'range', measured: expect.stringContaining('git -C /w rev-parse --verify gave no exit code (EAGAIN)'), unavailable: true,
+      })]);
     });
   });
 
