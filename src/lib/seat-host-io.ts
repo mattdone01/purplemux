@@ -6,6 +6,8 @@ import { HandoffRefused, SeatHostUnreachable } from '@/lib/context-lifecycle';
 import { describeRemoteFailure, isSshFailure, runSsh, runSshBuffer, shQuote } from '@/lib/remote-host';
 import { GIT_FACTS_SCRIPT, parseGitFacts, sha256 } from '@/lib/rotation-checkpoint';
 import { HANDOFF_MAX_BYTES } from '@/lib/handoff-check';
+import { openVerified, PathConfinementError, realpathInside } from '@/lib/confine';
+import { handoffRefusal } from '@/lib/handoff-path';
 import type { ISeatTab } from '@/types/context-lifecycle';
 import type { IGitFacts, IRotationCheckpoint } from '@/types/rotation-checkpoint';
 import type { ITab } from '@/types/terminal';
@@ -81,9 +83,22 @@ const unreachable = (host: string, err: unknown): SeatHostUnreachable =>
   new SeatHostUnreachable(`remote host ${host} did not answer over ssh (${describeRemoteFailure(err)})`);
 
 export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
-  /** The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. */
-  const readFile = async (host: string | null, file: string): Promise<string> => {
-    if (!host) return decode(await fs.readFile(file));
+  /**
+   * The file as UTF-8 text; throws when it is missing or not UTF-8, `SeatHostUnreachable` when ssh fails. On this host
+   * the file is opened through `openVerified` against the seat's `roots` (S10 review r1 F1): the OPENED descriptor must
+   * be a regular file inside a root, so a link or a swapped folder never brings another file's text into the seat.
+   */
+  const readFile = async (host: string | null, file: string, roots: readonly string[]): Promise<string> => {
+    if (!host) {
+      const { handle } = await openVerified(roots, file);
+      try {
+        return decode(await handle.readFile());
+      } finally {
+        await handle.close();
+      }
+    }
+    // A remote file is judged on its normalized path: the server cannot resolve links on the other host.
+    if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
     let bytes: Buffer;
     try {
       // One byte past the cap tells a file that is too long from one that fits, and never fills the buffer.
@@ -98,15 +113,22 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
     return decode(bytes);
   };
 
-  /** Written whole or not at all: a temporary file beside it, then a rename. */
-  const writeFile = async (host: string | null, file: string, content: string): Promise<void> => {
+  /**
+   * Written whole or not at all: a temporary file beside it, then a rename. On this host the folder must be inside one
+   * of the seat's `roots` on real paths (S10 review r1 F1); the rename replaces a link in the last part, never follows it.
+   */
+  const writeFile = async (host: string | null, file: string, content: string, roots: readonly string[]): Promise<void> => {
     if (!host) {
       await fs.mkdir(path.dirname(file), { recursive: true });
+      const folder = path.dirname(file);
+      const inside = await Promise.all(roots.map((root) => realpathInside(root, folder)));
+      if (!inside.some(Boolean)) throw new PathConfinementError('symlink-escape', roots[0] ?? '');
       const temporary = `${file}.tmp.${process.pid}`;
       await fs.writeFile(temporary, content, { mode: 0o600 });
       await fs.rename(temporary, file);
       return;
     }
+    if (await handoffRefusal(file, roots, true)) throw new PathConfinementError('outside-root', roots[0] ?? '');
     const target = shQuote(file);
     try {
       await deps.runSsh(host, `umask 077; mkdir -p -- "$(dirname -- ${target})" && cat > ${target}.tmp.$$ && mv -f -- ${target}.tmp.$$ ${target}`,
@@ -133,18 +155,20 @@ export const createSeatHostIo = (deps: ISeatHostIoDeps = realDeps) => {
    * The checkpoint as a plain file beside the handoff and, with `restoreHandoff`, the handoff written back when it is
    * missing or differs from the checkpoint's. Answers whether the handoff was written.
    */
-  const placeCheckpoint = async (host: string | null, checkpoint: IRotationCheckpoint, restoreHandoff: boolean): Promise<{ restored: boolean }> => {
-    await writeFile(host, checkpointCopyPath(checkpoint.handoffPath), `${JSON.stringify(checkpoint, null, 2)}\n`);
+  const placeCheckpoint = async (
+    host: string | null, checkpoint: IRotationCheckpoint, restoreHandoff: boolean, roots: readonly string[],
+  ): Promise<{ restored: boolean }> => {
+    await writeFile(host, checkpointCopyPath(checkpoint.handoffPath), `${JSON.stringify(checkpoint, null, 2)}\n`, roots);
     if (!restoreHandoff) return { restored: false };
     let current: string | null;
     try {
-      current = await readFile(host, checkpoint.handoffPath);
+      current = await readFile(host, checkpoint.handoffPath, roots);
     } catch (err) {
       if (err instanceof SeatHostUnreachable) throw err;
       current = null;
     }
     if (current !== null && sha256(current) === checkpoint.handoffDigest) return { restored: false };
-    await writeFile(host, checkpoint.handoffPath, checkpoint.handoffText);
+    await writeFile(host, checkpoint.handoffPath, checkpoint.handoffText, roots);
     return { restored: true };
   };
 

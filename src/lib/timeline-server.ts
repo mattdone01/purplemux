@@ -16,7 +16,7 @@ import { workspaceIdForGrokHome } from '@/lib/grok-home';
 import { GrokParser, createGrokParser, readTailGrokEntries } from './session-parser-grok';
 import { isCodexJsonlPath, isGrokJsonlPath } from './path-validation';
 import { isSafeSegment } from './confine';
-import { open as fsOpen } from 'fs/promises';
+import { open as fsOpen, stat as fsStat } from 'fs/promises';
 import { createReadStream } from 'fs';
 import { createInterface } from 'readline';
 import { getSessionPanePid, checkTerminalProcess, sendKeys, getSessionCwd, getPaneTitle } from './tmux';
@@ -49,7 +49,7 @@ import { extractSessionIdFromJsonlPath, readSessionStats } from './session-stats
 import { readCodexTimelineSessionStats } from './stats/jsonl-parser-codex';
 import type { TTimelineServerMessage, IChunkReadResult, IInitMeta, ITimelineEntry, ISessionStats } from '@/types/timeline';
 import path from 'path';
-import { isAllowedJsonlPathReal } from './path-validation';
+import { isAllowedJsonlPathReal, openTranscript } from './path-validation';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('timeline');
@@ -111,7 +111,41 @@ interface IFileWatcher {
   streamParser: CodexParser | GrokParser | null;
   isCodex: boolean;
   isGrok: boolean;
+  /**
+   * S10: the dev and ino of the transcript a client named, read from the verified descriptor at subscribe. Every read
+   * first checks that the path still names that file, so a folder swapped for a link after the check is not followed.
+   */
+  pin?: IFilePin | null;
 }
+
+interface IFilePin {
+  dev: number;
+  ino: number;
+}
+
+/** Whether `jsonlPath` still names the pinned file; true when there is no pin (a server-internal watch). */
+const stillPinned = async (jsonlPath: string, pin: IFilePin | null | undefined): Promise<boolean> => {
+  if (!pin) return true;
+  const st = await fsStat(jsonlPath).catch(() => null);
+  return st === null || (st.dev === pin.dev && st.ino === pin.ino);
+};
+
+type TTranscriptCheck = { ok: true; pin: IFilePin | null } | { ok: false };
+
+/**
+ * S10: the check of a transcript a client named, made on the OPENED descriptor (`openTranscript`); its dev and ino
+ * become the watcher's pin. A file not written yet passes on its path (`isAllowedJsonlPathReal`) with no pin.
+ */
+const checkClientTranscript = async (jsonlPath: unknown): Promise<TTranscriptCheck> => {
+  try {
+    const { handle, stat } = await openTranscript(jsonlPath);
+    await handle.close();
+    return { ok: true, pin: { dev: stat.dev, ino: stat.ino } };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && (await isAllowedJsonlPathReal(jsonlPath))) return { ok: true, pin: null };
+    return { ok: false };
+  }
+};
 
 interface IJsonlWatcher {
   stop: () => void;
@@ -252,6 +286,12 @@ const readInitEntries = async (
 };
 
 const processFileChange = async (fw: IFileWatcher) => {
+  if (!(await stillPinned(fw.jsonlPath, fw.pin))) {
+    log.warn({ jsonlPath: fw.jsonlPath }, 'a watched transcript no longer names the file checked at subscribe: watch stopped');
+    for (const ws of fw.connections) sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+    removeFileWatcher(fw.jsonlPath);
+    return;
+  }
   if (fw.processing) {
     fw.pendingChange = true;
     return;
@@ -430,6 +470,7 @@ const subscribeToFile = async (
   sessionId: string | undefined,
   sessionName: string,
   provider: IAgentProvider,
+  pin?: IFilePin | null,
 ): Promise<string | undefined> => {
   if (!existsSync(jsonlPath)) {
     sendJson(ws, { type: 'timeline:init', entries: [], sessionId: sessionId ?? '', totalEntries: 0, startByteOffset: 0, hasMore: false, jsonlPath });
@@ -467,6 +508,14 @@ const subscribeToFile = async (
     fileWatchers.set(jsonlPath, fw);
   }
 
+  if (pin) {
+    if (!fw.pin) fw.pin = pin;
+    if (fw.pin.dev !== pin.dev || fw.pin.ino !== pin.ino || !(await stillPinned(jsonlPath, fw.pin))) {
+      if (isNewWatcher) removeFileWatcher(jsonlPath);
+      sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
+      return undefined;
+    }
+  }
   fw.connections.add(ws);
 
   const result = await readInitEntries(fw, isNewWatcher, MAX_INIT_ENTRIES);
@@ -847,13 +896,14 @@ const handleRemoteTimelineConnection = async (ws: WebSocket, sessionName: string
     try {
       const msg = JSON.parse(raw.toString()) as { type?: string; jsonlPath?: string; sessionId?: string; tmuxSession?: string };
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
-        if (!(await isAllowedJsonlPathReal(msg.jsonlPath))) {
+        const checked = await checkClientTranscript(msg.jsonlPath);
+        if (!checked.ok) {
           sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
           return;
         }
         if (conn.currentJsonlPath) unsubscribeFromFile(ws, conn.currentJsonlPath);
         conn.currentJsonlPath = msg.jsonlPath;
-        await subscribeToFile(ws, msg.jsonlPath, undefined, conn.sessionName, conn.provider);
+        await subscribeToFile(ws, msg.jsonlPath, undefined, conn.sessionName, conn.provider, checked.pin);
       } else if (msg.type === 'timeline:unsubscribe' && conn.currentJsonlPath) {
         unsubscribeFromFile(ws, conn.currentJsonlPath);
         conn.currentJsonlPath = null;
@@ -972,7 +1022,8 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'timeline:subscribe' && msg.jsonlPath) {
-        if (!(await isAllowedJsonlPathReal(msg.jsonlPath))) {
+        const checked = await checkClientTranscript(msg.jsonlPath);
+        if (!checked.ok) {
           sendJson(ws, { type: 'timeline:error', code: 'forbidden-path', message: 'Not allowed path' });
           return;
         }
@@ -980,7 +1031,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
           unsubscribeFromFile(ws, conn.currentJsonlPath);
         }
         conn.currentJsonlPath = msg.jsonlPath;
-        await subscribeToFile(ws, msg.jsonlPath, undefined, conn.sessionName, conn.provider);
+        await subscribeToFile(ws, msg.jsonlPath, undefined, conn.sessionName, conn.provider, checked.pin);
       } else if (msg.type === 'timeline:unsubscribe') {
         if (conn.currentJsonlPath) {
           unsubscribeFromFile(ws, conn.currentJsonlPath);

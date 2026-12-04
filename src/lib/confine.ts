@@ -3,7 +3,8 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 
-export type TConfineRefusal = 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape';
+export type TConfineRefusal =
+  | 'not-a-string' | 'empty' | 'nul' | 'absolute' | 'dot-segment' | 'outside-root' | 'symlink-escape' | 'not-a-file';
 
 const CODE = 'path-outside-root';
 
@@ -81,7 +82,7 @@ const realOrSelf = async (target: string): Promise<string> => {
 };
 
 /** The real path of the deepest part of `target` that exists, with the rest appended. */
-const realOfDeepest = async (target: string, stop: string): Promise<string> => {
+export const realOfDeepest = async (target: string, stop: string): Promise<string> => {
   const tail: string[] = [];
   let current = target;
   for (;;) {
@@ -128,31 +129,112 @@ export const realpathInside = async (root: string, target: string): Promise<bool
   return isInside(realRoot, realTarget);
 };
 
+/**
+ * `realpathInside` for a synchronous caller (a hook's metadata applied in one turn of the status manager). The deepest
+ * existing part is resolved; an unreadable root or a part that cannot be read is never inside.
+ */
+export const realpathInsideSync = (root: string, target: unknown): boolean => {
+  if (typeof target !== 'string' || target.includes('\0') || !path.isAbsolute(target)) return false;
+  try {
+    const realRoot = fs.realpathSync(path.resolve(/* turbopackIgnore: true */ root));
+    const tail: string[] = [];
+    let current = path.resolve(/* turbopackIgnore: true */ target);
+    for (;;) {
+      try {
+        const real = fs.realpathSync(current);
+        return isInside(realRoot, tail.length ? path.join(/* turbopackIgnore: true */ real, ...tail.reverse()) : real);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(current) === current) return false;
+        tail.push(path.basename(current));
+        current = path.dirname(current);
+      }
+    }
+  } catch {
+    return false;
+  }
+};
+
 /** The server's own state: tokens, keys, stores. A path a request gives for the server to read never lies in it. */
 export const serverStateDir = (): string => path.join(os.homedir(), '.purplemux');
 
-/**
- * Whether the server may read `file` for a request that named it anywhere on the host (a job's stderr or exit file,
- * which lives in a scratch folder, /tmp or a repository): an absolute path, no NUL, and on real paths never the
- * server's state directory or below it (S10). Today the server's home is the agents' home, so the state directory is
- * the root this refuses; it is checked again where the file is opened.
- */
-export const outsideServerState = async (file: unknown): Promise<boolean> =>
-  typeof file === 'string' && path.isAbsolute(file) && !file.includes('\0')
-  && !(await realpathInside(serverStateDir(), file));
+/** A file opened for a request, and what the check saw on the opened descriptor. */
+export interface IVerifiedFile {
+  handle: fsp.FileHandle;
+  /** The real path of the opened descriptor. */
+  realPath: string;
+  stat: fs.Stats;
+}
 
 /**
- * Opens a file that a request named, read-only: `confineReal`, then `O_NOFOLLOW`, so a symlink put in place of the
- * last component between the check and the open is refused (ELOOP) rather than followed.
+ * The real path of an opened descriptor. On Linux it is the descriptor's own link in /proc, so a directory swapped for
+ * a link between a check and the open cannot change it. Without /proc it is the real path of `file`, accepted only
+ * when that path names the same inode (dev and ino) as the descriptor.
+ */
+const descriptorRealPath = async (handle: fsp.FileHandle, file: string, stat: fs.Stats): Promise<string | null> => {
+  try {
+    return await fsp.readlink(`/proc/self/fd/${handle.fd}`);
+  } catch {
+    try {
+      const real = await fsp.realpath(file);
+      const named = await fsp.stat(real);
+      return named.dev === stat.dev && named.ino === stat.ino ? real : null;
+    } catch {
+      return null;
+    }
+  }
+};
+
+/**
+ * Opens a file a request named, then judges the OPENED descriptor, never the path alone (S10 review r1 F3): the open
+ * does not follow a link in the last component (`O_NOFOLLOW`) and does not wait on a FIFO (`O_NONBLOCK`); the
+ * descriptor must be a regular file; its real path must pass `accept`. A refusal closes the descriptor and throws a
+ * PathConfinementError; a missing file throws the open's own error (ENOENT).
+ */
+export const openChecked = async (
+  file: unknown,
+  accept: (realPath: string, stat: fs.Stats) => boolean | Promise<boolean>,
+  root = '',
+): Promise<IVerifiedFile> => {
+  if (typeof file !== 'string') throw new PathConfinementError('not-a-string', root);
+  if (file.includes('\0')) throw new PathConfinementError('nul', root);
+  if (!path.isAbsolute(file)) throw new PathConfinementError('outside-root', root);
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', root);
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new PathConfinementError('not-a-file', root);
+    const realPath = await descriptorRealPath(handle, file, stat);
+    if (realPath === null || !(await accept(realPath, stat))) throw new PathConfinementError('symlink-escape', root);
+    return { handle, realPath, stat };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+};
+
+/** The real path of each root that exists; a root that cannot be resolved holds nothing. */
+const realRoots = async (roots: readonly string[]): Promise<string[]> =>
+  (await Promise.all(roots.map((root) => fsp.realpath(path.resolve(/* turbopackIgnore: true */ root)).catch(() => null))))
+    .filter((root): root is string => root !== null);
+
+/** `openChecked` with the rule every root-confined site uses: the descriptor's real path is strictly inside a root. */
+export const openVerified = async (roots: readonly string[], file: unknown): Promise<IVerifiedFile> => {
+  const real = await realRoots(roots);
+  return openChecked(file, (realPath) => real.some((root) => realPath !== root && isInside(root, realPath)), roots[0] ?? '');
+};
+
+/**
+ * Opens a file that a request named, read-only: `confineReal`, then `openVerified`, so a link or a swapped directory
+ * between the check and the open is refused rather than followed.
  */
 export const openConfined = async (root: string, ...parts: unknown[]): Promise<fsp.FileHandle> => {
   const target = await confineReal(root, ...parts);
-  try {
-    return await fsp.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') throw new PathConfinementError('symlink-escape', path.resolve(/* turbopackIgnore: true */ root));
-    throw error;
-  }
+  return (await openVerified([root], target)).handle;
 };
 
 export const readFileConfined = async (root: string, ...parts: unknown[]): Promise<Buffer> => {

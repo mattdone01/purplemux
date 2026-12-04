@@ -531,10 +531,12 @@ export const readGrokEntriesBefore = async (
   jsonlPath: string,
   beforeSeq: number,
   maxEntries: number,
+  /** The path the bytes are read through (a verified descriptor's, S10); `jsonlPath` still names the session. */
+  ioPath = jsonlPath,
 ): Promise<IChunkReadResult> => {
   let bytes: Buffer;
   try {
-    bytes = await fs.readFile(jsonlPath);
+    bytes = await fs.readFile(ioPath);
   } catch {
     return emptyChunk();
   }

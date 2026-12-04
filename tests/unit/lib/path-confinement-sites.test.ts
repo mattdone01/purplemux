@@ -11,7 +11,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const tmux = vi.hoisted(() => ({ hasSession: vi.fn(async () => true), getSessionCwd: vi.fn(async () => '') }));
 vi.mock('@/lib/tmux', async (importOriginal) => ({ ...(await importOriginal<object>()), ...tmux }));
 
-import { outsideServerState, realpathInside, serverStateDir } from '@/lib/confine';
+import { execFileSync } from 'child_process';
+import { isPathConfinementError, openVerified, realpathInside, realpathInsideSync, segment, serverStateDir } from '@/lib/confine';
+import { checkSeatOptions } from '@/lib/context-lifecycle';
+import { workspaceGrokHomeDir } from '@/lib/grok-home';
+import { handoffRefusal, handoffRoots, seatsDir } from '@/lib/handoff-path';
+import { resolveLayoutDir } from '@/lib/layout-store';
+import { mirrorPathFor, sidecarPath } from '@/lib/remote-transcript';
+import { statsFilePath } from '@/lib/session-stats';
+import { specQueuePath } from '@/lib/spec-queue';
+import { orderFilePath } from '@/lib/standing-orders-store';
+import { workspaceHomeDir } from '@/lib/workspace-home';
+import { agentUid, jobFileRefusal, openJobFile } from '@/lib/job-file-policy';
 import { readTailReal } from '@/lib/liveness-manager';
 import { isAllowedJsonlPathReal } from '@/lib/path-validation';
 import { processCodexHookPayload } from '@/lib/providers/codex/hook-handler';
@@ -72,25 +83,101 @@ describe('realpathInside: the root check on real paths', () => {
   });
 });
 
-describe('outsideServerState: a file a request names anywhere, never the server state', () => {
-  it('a scratch file and a missing one pass; a file in the state directory, by path or by a link to it, does not', async () => {
-    const state = serverStateDir();
-    write(path.join(state, 'cli-token'), SECRET);
-    expect(state).toBe(path.join(os.homedir(), '.purplemux'));
-    expect(await outsideServerState(write(path.join(scratch, 'job.err'), 'boom'))).toBe(true);
-    expect(await outsideServerState(path.join(scratch, 'job.exit'))).toBe(true);
-    expect(await outsideServerState(path.join(state, 'cli-token'))).toBe(false);
-    expect(await outsideServerState(path.join(scratch, '..', '..', path.relative('/', state), 'cli-token'))).toBe(false);
-    fs.symlinkSync(path.join(state, 'cli-token'), path.join(scratch, 'token.err'));
-    expect(await outsideServerState(path.join(scratch, 'token.err'))).toBe(false);
-    fs.symlinkSync(state, path.join(scratch, 'state'));
-    expect(await outsideServerState(path.join(scratch, 'state', 'job.err'))).toBe(false);
+describe('job files: anywhere but the denied folders, judged on real paths and on the opened descriptor', () => {
+  const state = () => serverStateDir();
+
+  it('a scratch file and a missing one pass; the state folder, the kernel files and the tmux folder do not', async () => {
+    write(path.join(state(), 'cli-token'), SECRET);
+    expect(await jobFileRefusal(write(path.join(scratch, 'job.err'), 'boom'), '')).toBeNull();
+    expect(await jobFileRefusal(path.join(scratch, 'job.exit'), '')).toBeNull();
+    for (const denied of [
+      path.join(state(), 'cli-token'),
+      path.join(state(), 'logs', 'purplemux.log'),
+      '/proc/self/environ',
+      '/sys/kernel/notes',
+      '/dev/null',
+      '/run/credentials/x.service/token',
+      path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${os.userInfo().uid}`, 'default'),
+      path.join(scratch, '..', '..', path.relative('/', state()), 'config.json'),
+    ]) {
+      expect(await jobFileRefusal(denied, ''), denied).toMatch(/a job file may not be in/);
+    }
   });
 
-  it('a relative path, NUL and a non-string are refused', async () => {
-    expect(await outsideServerState('job.err')).toBe(false);
-    expect(await outsideServerState(path.join(scratch, 'a\0b'))).toBe(false);
-    expect(await outsideServerState(42)).toBe(false);
+  it('a link into a denied folder is refused, as a file or as a folder; so are a relative path and NUL', async () => {
+    write(path.join(state(), 'cli-token'), SECRET);
+    fs.symlinkSync(path.join(state(), 'cli-token'), path.join(scratch, 'token.err'));
+    fs.symlinkSync(state(), path.join(scratch, 'state'));
+    fs.symlinkSync('/proc/self', path.join(scratch, 'self'));
+    expect(await jobFileRefusal(path.join(scratch, 'token.err'), '')).toMatch(/may not be in/);
+    expect(await jobFileRefusal(path.join(scratch, 'state', 'job.err'), '')).toMatch(/may not be in/);
+    expect(await jobFileRefusal(path.join(scratch, 'self', 'environ'), '')).toMatch(/may not be in/);
+    expect(await jobFileRefusal('job.err', '')).toMatch(/absolute/);
+    expect(await jobFileRefusal(path.join(scratch, 'a\0b'), '')).toMatch(/NUL/);
+    expect(await jobFileRefusal(42, '')).toMatch(/absolute/);
+  });
+
+  it('with an agent user the whole home is denied, and an agent user that names no one refuses every file', async () => {
+    const inHome = write(path.join(os.homedir(), 'scratch', `${path.basename(scratch)}.err`), 'x');
+    expect(await jobFileRefusal(inHome, '')).toBeNull();
+    expect(await jobFileRefusal(inHome, String(process.getuid?.() ?? 0))).toMatch(/may not be in/);
+    expect(await jobFileRefusal(path.join(scratch, 'job.err'), 'no-such-user-s10')).toMatch(/names no user/);
+    expect(await agentUid('no-such-user-s10')).toBeNull();
+    expect(await agentUid('root')).toBe(0);
+    expect(await agentUid('')).toBeUndefined();
+  });
+
+  it('the read opens a regular file only: a FIFO is refused without waiting on it', async () => {
+    const fifo = path.join(scratch, 'job.fifo');
+    execFileSync('mkfifo', [fifo]);
+    expect(await openJobFile(fifo, '')).toBeNull();
+    expect(await openJobFile(path.join(scratch, 'missing.err'), '')).toBeNull();
+  });
+
+  it('a folder swapped for a link into the state folder after the registration is refused at the read', async () => {
+    write(path.join(state(), 'job.err'), SECRET);
+    const jobs = path.join(scratch, 'jobs');
+    const file = write(path.join(jobs, 'job.err'), 'boom');
+    expect(await jobFileRefusal(file, '')).toBeNull();
+    fs.renameSync(jobs, path.join(scratch, 'jobs-old'));
+    fs.symlinkSync(state(), jobs);
+    expect(await jobFileRefusal(file, '')).toMatch(/may not be in/);
+    expect(await openJobFile(file, '')).toBeNull();
+  });
+
+  it('with an agent user, the file must belong to the agent and never to the server', async () => {
+    const file = write(path.join(scratch, 'job.err'), 'x');
+    const own = process.getuid?.() ?? 0;
+    expect(await openJobFile(file, String(own))).toBeNull();
+    expect(await openJobFile(file, String(own + 4242))).toBeNull();
+    const opened = await openJobFile(file, '');
+    expect(opened?.stat.isFile()).toBe(true);
+    await opened?.handle.close();
+  });
+});
+
+describe('openVerified: the check is made on the opened descriptor', () => {
+  it('a folder swapped for a link after a path check is refused at the open, though the path names the root', async () => {
+    const root = path.join(scratch, 'root');
+    const outside = write(path.join(scratch, 'outside', 'secret.jsonl'), SECRET);
+    write(path.join(root, 'dir', 'secret.jsonl'), 'inside');
+    const inside = await openVerified([root], path.join(root, 'dir', 'secret.jsonl'));
+    expect((await inside.handle.readFile()).toString()).toBe('inside');
+    await inside.handle.close();
+    // The open follows a folder link (O_NOFOLLOW guards only the last part); the descriptor's real path is outside.
+    fs.renameSync(path.join(root, 'dir'), path.join(root, 'dir-old'));
+    fs.symlinkSync(path.dirname(outside), path.join(root, 'dir'));
+    await expect(openVerified([root], path.join(root, 'dir', 'secret.jsonl'))).rejects.toMatchObject({ reason: 'symlink-escape' });
+  });
+
+  it('a link in the last part, a folder, a relative path and NUL are refused', async () => {
+    const root = path.join(scratch, 'root');
+    const file = write(path.join(root, 'a.jsonl'), 'x');
+    fs.symlinkSync(file, path.join(root, 'link.jsonl'));
+    await expect(openVerified([root], path.join(root, 'link.jsonl'))).rejects.toMatchObject({ reason: 'symlink-escape' });
+    await expect(openVerified([root], root)).rejects.toMatchObject({ reason: 'not-a-file' });
+    await expect(openVerified([root], 'a.jsonl')).rejects.toMatchObject({ reason: 'outside-root' });
+    await expect(openVerified([root], path.join(root, 'a\0.jsonl'))).rejects.toMatchObject({ reason: 'nul' });
   });
 });
 
@@ -189,7 +276,7 @@ describe('GET /api/layout/file-content (the worktree side): the file stays under
     return state as { status: number; body: { newContent?: string } };
   };
 
-  it('reads a file in the cwd, and not a committed link that leads out of it, as a file or a folder', async () => {
+  it('reads a file in the cwd; a committed link shows its text (what git stores), and a folder link out shows nothing', async () => {
     const cwd = path.join(scratch, 'repo');
     write(path.join(cwd, 'src', 'a.ts'), 'export const a = 1;\n');
     const secret = write(path.join(scratch, 'outside', 'id_rsa'), SECRET);
@@ -197,11 +284,13 @@ describe('GET /api/layout/file-content (the worktree side): the file stays under
     fs.symlinkSync(path.dirname(secret), path.join(cwd, 'out'));
     tmux.getSessionCwd.mockResolvedValue(cwd);
     expect((await call({ newPath: 'src/a.ts' })).body.newContent).toBe('export const a = 1;\n');
-    for (const newPath of ['key', 'out/id_rsa']) {
-      const r = await call({ newPath });
-      expect(r.status).toBe(200);
-      expect(r.body.newContent).toBe('');
-    }
+    const link = await call({ newPath: 'key' });
+    expect(link.status).toBe(200);
+    expect(link.body.newContent).toBe(secret);
+    expect(JSON.stringify(link.body)).not.toContain(SECRET);
+    const throughFolder = await call({ newPath: 'out/id_rsa' });
+    expect(throughFolder.status).toBe(200);
+    expect(throughFolder.body.newContent).toBe('');
   });
 
   it.each([['a parent segment', '../outside/id_rsa'], ['an absolute path', '/etc/passwd'], ['NUL', 'src/a.ts\0']])(
@@ -289,5 +378,147 @@ describe('GET /api/timeline/entries: jsonlPath is a transcript on real paths', (
 
   it('an array value is a bad request, not a crash', async () => {
     expect((await call([path.join(projects, 'a.jsonl'), 'b'])).status).toBe(400);
+  });
+});
+
+describe('path builders with a static root: an id is one name (S10 review r1 F5)', () => {
+  // The encoded form is what a route hands the builder after decoding, as in tests/unit/api/path-confinement-routes.
+  const BAD = ['..', 'a/../..', '/abs', 'a\0b', decodeURIComponent('%2e%2e'), '', '.'];
+  const BUILDERS: Array<[string, (id: string) => string]> = [
+    ['resolveLayoutDir', (id) => resolveLayoutDir(id)],
+    ['workspaceHomeDir', (id) => workspaceHomeDir(id)],
+    ['workspaceGrokHomeDir', (id) => workspaceGrokHomeDir(id)],
+    ['specQueuePath', (id) => specQueuePath(id)],
+    ['orderFilePath', (id) => orderFilePath(id)],
+    ['seatsDir', (id) => seatsDir(id)],
+    ['mirrorPathFor (tab id)', (id) => mirrorPathFor(id, '6f1c2d3e-0000-4000-8000-000000000001')],
+    ['sidecarPath', (id) => sidecarPath(id)],
+  ];
+
+  it.each(BUILDERS.flatMap(([name, build]) => BAD.map((bad) => [name, build, bad] as const)))(
+    '%s refuses %j',
+    (_name, build, bad) => {
+      let thrown: unknown;
+      try {
+        build(bad);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(isPathConfinementError(thrown)).toBe(true);
+    },
+  );
+
+  it('a file-name builder with a suffix keeps a parent-looking id a name inside its root, and refuses a separator', () => {
+    const root = path.join(os.homedir(), '.purplemux', 'session-stats');
+    expect(statsFilePath('..')).toBe(path.join(root, '...json'));
+    for (const bad of ['a/../..', '/abs', 'a\0b']) expect(() => statsFilePath(bad)).toThrow(/path refused/);
+    expect(() => mirrorPathFor('tab-a', '../x')).toThrow(/path refused/);
+  });
+
+  it('segment: a name passes; a separator, a dot name, NUL, empty and a non-string do not', () => {
+    expect(segment('ws-abc_1')).toBe('ws-abc_1');
+    expect(segment('%2e%2e')).toBe('%2e%2e');
+    for (const bad of ['..', '.', 'a/b', 'a\\b', '/abs', 'a\0b', '', 42, null]) {
+      expect(() => segment(bad), String(bad)).toThrow(/path refused/);
+    }
+  });
+});
+
+describe('workspace transcripts: the fixed grammar on real paths (S10 review r1 F4)', () => {
+  const workspaces = path.join(os.homedir(), '.purplemux', 'workspaces');
+
+  it('a claude or grok transcript in the grammar passes', async () => {
+    const claude = write(path.join(workspaces, 'ws-g', 'claude-home', 'projects', '-repo', 's1.jsonl'), '{}\n');
+    const grok = write(path.join(workspaces, 'ws-g', 'grok-home', 'sessions', '%2Frepo', 's1', 'updates.jsonl'), '{}\n');
+    expect(await isAllowedJsonlPathReal(claude)).toBe(true);
+    expect(await isAllowedJsonlPathReal(grok)).toBe(true);
+  });
+
+  it('a deeper or shallower path, another folder name, and a linked claude-home or projects folder are refused', async () => {
+    const outside = path.join(scratch, 'projects');
+    write(path.join(outside, '-repo', 's1.jsonl'), SECRET);
+    for (const file of [
+      path.join(workspaces, 'ws-g', 'claude-home', 'projects', '-repo', 's1', 'subagents', 'a.jsonl'),
+      path.join(workspaces, 'ws-g', 'claude-home', 'projects', 's1.jsonl'),
+      path.join(workspaces, 'ws-g', 'other', 'claude-home', 'projects', '-repo', 's1.jsonl'),
+      path.join(workspaces, 'ws-g', 'claude-home', 'sessions', '-repo', 's1.jsonl'),
+    ]) {
+      write(file, '{}\n');
+      expect(await isAllowedJsonlPathReal(file), file).toBe(false);
+    }
+    fs.mkdirSync(path.join(workspaces, 'ws-l', 'claude-home'), { recursive: true });
+    fs.symlinkSync(outside, path.join(workspaces, 'ws-l', 'claude-home', 'projects'));
+    expect(await isAllowedJsonlPathReal(path.join(workspaces, 'ws-l', 'claude-home', 'projects', '-repo', 's1.jsonl'))).toBe(false);
+    fs.symlinkSync(path.join(scratch), path.join(workspaces, 'ws-m'));
+    write(path.join(scratch, 'claude-home', 'projects', '-r', 's.jsonl'), SECRET);
+    expect(await isAllowedJsonlPathReal(path.join(workspaces, 'ws-m', 'claude-home', 'projects', '-r', 's.jsonl'))).toBe(false);
+  });
+});
+
+describe('the seat handoff stays in the seat roots (S10 review r1 F1)', () => {
+  it('a file in the cwd, a workspace directory or the seats folder passes; the five escape forms do not', async () => {
+    const repo = path.join(scratch, 'repo');
+    const other = path.join(scratch, 'other-dir');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(other, { recursive: true });
+    write(path.join(scratch, 'outside', 'secret.md'), SECRET);
+    fs.symlinkSync(path.join(scratch, 'outside'), path.join(repo, 'link'));
+    const roots = handoffRoots('ws-h', repo, [repo, other]);
+    expect(roots).toEqual([repo, other, seatsDir('ws-h')]);
+    expect(await handoffRefusal(path.join(repo, '.v2', 'seats', 'kit', 'handoff.md'), roots, false)).toBeNull();
+    expect(await handoffRefusal(path.join(other, 'handoff.md'), roots, false)).toBeNull();
+    expect(await handoffRefusal(path.join(seatsDir('ws-h'), 'kit', 'handoff.md'), roots, false)).toBeNull();
+    // checkSeatOptions normalizes the path first, so a parent segment, decoded or not, reaches the check resolved
+    for (const form of [
+      path.normalize(`${repo}/../outside/secret.md`),
+      path.normalize(`${repo}/${decodeURIComponent('%2e%2e')}/outside/secret.md`),
+      '/etc/passwd',
+      path.join(repo, 'link', 'secret.md'),
+      repo,
+    ]) {
+      expect(await handoffRefusal(form, roots, false), form).toMatch(/handoff must be inside/);
+    }
+    expect(checkSeatOptions(`${repo}/h\0.md`, undefined)).toMatchObject({ ok: false });
+  });
+
+  it('a remote handoff is judged on its normalized path', async () => {
+    const roots = handoffRoots('ws-h', '/srv/wt', []);
+    expect(await handoffRefusal('/srv/wt/.v2/seats/kit/handoff.md', roots, true)).toBeNull();
+    expect(await handoffRefusal('/srv/other/handoff.md', roots, true)).toMatch(/handoff must be inside/);
+  });
+});
+
+describe('realpathInsideSync (the codex hook metadata check, S10 review r1 F7)', () => {
+  it('matches realpathInside on a file, a missing file, a link out and NUL', async () => {
+    const root = path.join(scratch, 'root');
+    const file = write(path.join(root, 'a.jsonl'), 'x');
+    fs.symlinkSync(write(path.join(scratch, 'out', 'b.jsonl'), SECRET), path.join(root, 'link.jsonl'));
+    for (const target of [file, path.join(root, 'new', 'c.jsonl'), path.join(root, 'link.jsonl'), path.join(scratch, 'out', 'b.jsonl')]) {
+      expect(realpathInsideSync(root, target), target).toBe(await realpathInside(root, target));
+    }
+    expect(realpathInsideSync(root, path.join(root, 'a\0.jsonl'))).toBe(false);
+    expect(realpathInsideSync(root, 42)).toBe(false);
+  });
+});
+
+describe('a route that takes a workspace id refuses one that is not a name (S10 review r1 F5)', () => {
+  it.each(['..', '../ws-a', 'ws-a/..', '/abs'])('message-history %j is a 400 and nothing is written', async (wsId) => {
+    const { default: handler } = await import('@/pages/api/message-history');
+    for (const req of [
+      { method: 'GET', query: { wsId }, body: {} },
+      { method: 'POST', query: {}, body: { wsId, message: 'hello' } },
+      { method: 'DELETE', query: {}, body: { wsId, id: 'x' } },
+    ]) {
+      const state = { status: 0, body: undefined as unknown };
+      const res = {
+        status(code: number) { state.status = code; return res; },
+        json(payload: unknown) { state.body = payload; return res; },
+        setHeader() { return res; },
+      } as unknown as NextApiResponse;
+      await handler(req as unknown as NextApiRequest, res);
+      expect(state.status, `${req.method} ${wsId}`).toBe(400);
+      expect(state.body).toEqual({ error: 'wsId must be one workspace id' });
+    }
+    expect(fs.existsSync(path.join(os.homedir(), '.purplemux', 'message-history.json'))).toBe(false);
   });
 });

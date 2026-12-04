@@ -43,7 +43,7 @@ describe('seat host io', () => {
   it('a remote handoff is read over ssh with the path quoted, a BOM kept', async () => {
     deps.runSshBuffer.mockResolvedValue(Buffer.from(`\ufeff${TEXT}`));
     const io = createSeatHostIo(deps);
-    expect(await io.readFile('host-b', "/srv/it's/handoff.md")).toBe(`\ufeff${TEXT}`);
+    expect(await io.readFile('host-b', "/srv/it's/handoff.md", ['/srv'])).toBe(`\ufeff${TEXT}`);
     expect(deps.runSshBuffer.mock.calls[0][0]).toBe('host-b');
     expect(deps.runSshBuffer.mock.calls[0][1]).toBe("head -c 1048577 -- '/srv/it'\\''s/handoff.md'");
   });
@@ -51,27 +51,27 @@ describe('seat host io', () => {
   it('review r1 F4: a file over the cap, or a full buffer, is the checker\'s size refusal, never a wait', async () => {
     const io = createSeatHostIo(deps);
     deps.runSshBuffer.mockResolvedValueOnce(Buffer.alloc(1024 * 1024 + 1, 0x61));
-    const long = await io.readFile('host-b', '/srv/h.md').catch((err) => err);
+    const long = await io.readFile('host-b', '/srv/h.md', ['/srv']).catch((err) => err);
     expect(long).toBeInstanceOf(HandoffTooLarge);
     expect(long).toBeInstanceOf(HandoffRefused);
     expect(long).not.toBeInstanceOf(SeatHostUnreachable);
     expect(long.message).toBe('size over 1048576 bytes (expected at most 12288, 12 KB)');
     deps.runSshBuffer.mockRejectedValueOnce(Object.assign(new RangeError('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }));
-    await expect(io.readFile('host-b', '/srv/h.md')).rejects.toBeInstanceOf(HandoffTooLarge);
+    await expect(io.readFile('host-b', '/srv/h.md', ['/srv'])).rejects.toBeInstanceOf(HandoffTooLarge);
     deps.runSshBuffer.mockResolvedValueOnce(Buffer.alloc(1024 * 1024, 0x61));
-    expect((await io.readFile('host-b', '/srv/h.md')).length).toBe(1024 * 1024);
+    expect((await io.readFile('host-b', '/srv/h.md', ['/srv'])).length).toBe(1024 * 1024);
   });
 
   it('ssh failing is SeatHostUnreachable; a file missing on the host is a plain refusal; bad UTF-8 is a refusal', async () => {
     const io = createSeatHostIo(deps);
     deps.runSshBuffer.mockRejectedValueOnce(sshFailure());
-    await expect(io.readFile('host-b', '/srv/h.md')).rejects.toBeInstanceOf(SeatHostUnreachable);
+    await expect(io.readFile('host-b', '/srv/h.md', ['/srv'])).rejects.toBeInstanceOf(SeatHostUnreachable);
     deps.runSshBuffer.mockRejectedValueOnce(remoteExit(1, 'cat: /srv/h.md: No such file or directory'));
-    const missing = await io.readFile('host-b', '/srv/h.md').catch((err) => err);
+    const missing = await io.readFile('host-b', '/srv/h.md', ['/srv']).catch((err) => err);
     expect(missing).not.toBeInstanceOf(SeatHostUnreachable);
     expect(String(missing)).toContain('/srv/h.md cannot be read on host-b (exit 1: cat: /srv/h.md: No such file or directory)');
     deps.runSshBuffer.mockResolvedValueOnce(Buffer.from([0xff, 0xfe]));
-    await expect(io.readFile('host-b', '/srv/h.md')).rejects.toThrow();
+    await expect(io.readFile('host-b', '/srv/h.md', ['/srv'])).rejects.toThrow();
   });
 
   it('git facts run the one script: locally with sh, remotely on stdin with quoted arguments', async () => {
@@ -124,14 +124,14 @@ describe('seat host io', () => {
     const io = createSeatHostIo(deps);
     const file = path.join(dir, 'seats', 'kit', 'handoff.md');
     const cp = checkpoint(file);
-    expect(await io.placeCheckpoint(null, cp, false)).toEqual({ restored: false });
+    expect(await io.placeCheckpoint(null, cp, false, [dir])).toEqual({ restored: false });
     expect(JSON.parse(await fs.readFile(checkpointCopyPath(file), 'utf-8'))).toEqual(cp);
     await expect(fs.stat(file)).rejects.toThrow();
-    expect(await io.placeCheckpoint(null, cp, true)).toEqual({ restored: true });
+    expect(await io.placeCheckpoint(null, cp, true, [dir])).toEqual({ restored: true });
     expect(await fs.readFile(file, 'utf-8')).toBe(TEXT);
-    expect(await io.placeCheckpoint(null, cp, true)).toEqual({ restored: false });
+    expect(await io.placeCheckpoint(null, cp, true, [dir])).toEqual({ restored: false });
     await fs.writeFile(file, 'edited\n');
-    expect(await io.placeCheckpoint(null, cp, true)).toEqual({ restored: true });
+    expect(await io.placeCheckpoint(null, cp, true, [dir])).toEqual({ restored: true });
     expect(sha256(await fs.readFile(file, 'utf-8'))).toBe(cp.handoffDigest);
   });
 
@@ -140,17 +140,53 @@ describe('seat host io', () => {
     const cp = checkpoint('/srv/wt/handoff.md');
     deps.runSsh.mockResolvedValue({ stdout: '', stderr: '' });
     deps.runSshBuffer.mockResolvedValue(Buffer.from(TEXT));
-    expect(await io.placeCheckpoint('host-b', cp, true)).toEqual({ restored: false });
+    expect(await io.placeCheckpoint('host-b', cp, true, ['/srv/wt'])).toEqual({ restored: false });
     const [host, command, opts] = deps.runSsh.mock.calls[0];
     expect(host).toBe('host-b');
     expect(command).toBe("umask 077; mkdir -p -- \"$(dirname -- '/srv/wt/handoff.md.checkpoint.json')\" && cat > '/srv/wt/handoff.md.checkpoint.json'.tmp.$$ && mv -f -- '/srv/wt/handoff.md.checkpoint.json'.tmp.$$ '/srv/wt/handoff.md.checkpoint.json'");
     expect(JSON.parse(opts.input)).toEqual(cp);
     deps.runSshBuffer.mockRejectedValueOnce(remoteExit(1, 'No such file'));
-    expect(await io.placeCheckpoint('host-b', cp, true)).toEqual({ restored: true });
+    expect(await io.placeCheckpoint('host-b', cp, true, ['/srv/wt'])).toEqual({ restored: true });
     expect(deps.runSsh.mock.calls.at(-1)?.[2].input).toBe(TEXT);
     deps.runSsh.mockRejectedValueOnce(sshFailure());
-    await expect(io.placeCheckpoint('host-b', cp, true)).rejects.toBeInstanceOf(SeatHostUnreachable);
+    await expect(io.placeCheckpoint('host-b', cp, true, ['/srv/wt'])).rejects.toBeInstanceOf(SeatHostUnreachable);
     deps.runSshBuffer.mockRejectedValueOnce(sshFailure());
-    await expect(io.placeCheckpoint('host-b', cp, true)).rejects.toBeInstanceOf(SeatHostUnreachable);
+    await expect(io.placeCheckpoint('host-b', cp, true, ['/srv/wt'])).rejects.toBeInstanceOf(SeatHostUnreachable);
+  });
+
+  describe('the handoff stays in the seat roots (S10 review r1 F1)', () => {
+    it('a local read opens the file only inside a root, and never through a link out or a swapped folder', async () => {
+      const io = createSeatHostIo(deps);
+      const root = path.join(dir, 'repo');
+      const outside = path.join(dir, 'outside');
+      await fs.mkdir(path.join(root, 'seats'), { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(root, 'seats', 'handoff.md'), TEXT);
+      await fs.writeFile(path.join(outside, 'secret.md'), 'outside-the-root\n');
+      expect(await io.readFile(null, path.join(root, 'seats', 'handoff.md'), [root])).toBe(TEXT);
+      await expect(io.readFile(null, path.join(outside, 'secret.md'), [root])).rejects.toThrow(/path refused/);
+      await fs.symlink(path.join(outside, 'secret.md'), path.join(root, 'link.md'));
+      await expect(io.readFile(null, path.join(root, 'link.md'), [root])).rejects.toThrow(/path refused/);
+      // the seats folder swapped for a link to the outside folder after any check made on the path
+      await fs.rename(path.join(root, 'seats'), path.join(root, 'seats-old'));
+      await fs.symlink(outside, path.join(root, 'seats'));
+      await fs.writeFile(path.join(outside, 'handoff.md'), 'outside-the-root\n');
+      await expect(io.readFile(null, path.join(root, 'seats', 'handoff.md'), [root])).rejects.toThrow(/path refused/);
+    });
+
+    it('a local write lands only in a root; a remote read and write are judged on the normalized path', async () => {
+      const io = createSeatHostIo(deps);
+      const root = path.join(dir, 'repo');
+      await fs.mkdir(root, { recursive: true });
+      await expect(io.writeFile(null, path.join(dir, 'outside', 'x.md'), 'x', [root])).rejects.toThrow(/path refused/);
+      await fs.symlink(path.join(dir), path.join(root, 'up'));
+      await expect(io.writeFile(null, path.join(root, 'up', 'x.md'), 'x', [root])).rejects.toThrow(/path refused/);
+      await io.writeFile(null, path.join(root, 'seats', 'h.md'), 'ok', [root]);
+      expect(await fs.readFile(path.join(root, 'seats', 'h.md'), 'utf-8')).toBe('ok');
+      await expect(io.readFile('host-b', '/etc/passwd', ['/srv/wt'])).rejects.toThrow(/path refused/);
+      await expect(io.writeFile('host-b', '/srv/other/h.md', 'x', ['/srv/wt'])).rejects.toThrow(/path refused/);
+      expect(deps.runSshBuffer).not.toHaveBeenCalled();
+      expect(deps.runSsh).not.toHaveBeenCalled();
+    });
   });
 });

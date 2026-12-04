@@ -1172,16 +1172,17 @@ const readCodexRange = async (
   fromByte: number,
   toByte: number,
   displayFromByte = fromByte,
+  ioPath = filePath,
 ): Promise<IChunkReadResult> => {
   const empty = emptyChunk();
   try {
-    const stat = await fs.stat(filePath);
+    const stat = await fs.stat(ioPath);
     const fileSize = stat.size;
     const from = Math.max(0, Math.min(fromByte, fileSize));
     const to = Math.max(from, Math.min(toByte, fileSize));
     if (to <= from) return { ...empty, fileSize };
 
-    const { content, validFrom } = await readExactChunk(filePath, from, to);
+    const { content, validFrom } = await readExactChunk(ioPath, from, to);
     const state = createState();
     const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(filePath));
     const displayEntries = result.entries.filter((_, idx) => {
@@ -1377,11 +1378,13 @@ export const readCodexEntriesBefore = async (
   beforeByte: number,
   maxEntries: number,
   untilByte?: number,
+  /** The path the bytes are read through (a verified descriptor's, S10); `filePath` still names the session. */
+  ioPath = filePath,
 ): Promise<IChunkReadResult> => {
   const empty = emptyChunk();
   try {
     if (beforeByte <= 0) return empty;
-    const stat = await fs.stat(filePath);
+    const stat = await fs.stat(ioPath);
     const fileSize = stat.size;
     const currentStart = Math.max(0, Math.min(beforeByte, fileSize));
     const rangeEnd = Math.max(currentStart, Math.min(untilByte ?? fileSize, fileSize));
@@ -1389,7 +1392,7 @@ export const readCodexEntriesBefore = async (
     let chunkSize = CHUNK_SIZE;
     while (true) {
       const from = Math.max(0, currentStart - chunkSize);
-      const { content, validFrom } = await readChunk(filePath, from, currentStart);
+      const { content, validFrom } = await readChunk(ioPath, from, currentStart);
       if (content) {
         const state = createState();
         const result = parseContentWithOffsets(content, validFrom, state, codexSessionIdFromJsonlPath(filePath));
@@ -1401,11 +1404,11 @@ export const readCodexEntriesBefore = async (
             parseStartByteOffset,
             maxEntries,
           );
-          return readCodexRange(filePath, parseStartByteOffset, rangeEnd, previousPage.startByteOffset);
+          return readCodexRange(filePath, parseStartByteOffset, rangeEnd, previousPage.startByteOffset, ioPath);
         }
       }
       if (from === 0) {
-        return readCodexRange(filePath, 0, rangeEnd);
+        return readCodexRange(filePath, 0, rangeEnd, 0, ioPath);
       }
       chunkSize *= 2;
     }

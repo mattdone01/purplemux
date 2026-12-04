@@ -2,10 +2,9 @@
 // background job is dead looks identical to an idle healthy one — these
 // registrations are how the watchdog tells them apart.
 import { execFile } from 'child_process';
-import { constants as fsConstants, readFileSync } from 'fs';
-import fs from 'fs/promises';
+import { readFileSync } from 'fs';
 import { createLogger } from '@/lib/logger';
-import { outsideServerState } from '@/lib/confine';
+import { openJobFile } from '@/lib/job-file-policy';
 import {
   readAllLiveness,
   upsertProbe,
@@ -571,17 +570,17 @@ export const isPidAliveReal = (pid: number, procState: (pid: number) => string |
   return state !== 'Z' && state !== 'X';
 };
 
-/** The tail of a job's stderr or exit-code file (exported for the S10 tests). */
+/** The tail of a job's stderr or exit-code file (exported for the S10 tests), judged on the opened descriptor. */
 export const readTailReal = async (file: string, maxBytes: number): Promise<string | null> => {
   try {
-    // S10: a caller named this file; it is never the server's state, judged on real paths, and the open does not
-    // follow a link put in place of the file after the check.
-    if (!(await outsideServerState(file))) return null;
-    const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    // S10: a caller named this file. `openJobFile` refuses the denied folders and, with an agent user, a file the agent
+    // does not own; it judges the OPENED descriptor, so a link or a swapped folder after the registration is refused.
+    const opened = await openJobFile(file);
+    if (!opened) return null;
+    const { handle, stat } = opened;
     try {
-      const { size } = await handle.stat();
-      const start = Math.max(0, size - maxBytes);
-      const length = size - start;
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = stat.size - start;
       if (length === 0) return '';
       const buf = Buffer.alloc(length);
       await handle.read(buf, 0, length, start);

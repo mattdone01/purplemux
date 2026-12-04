@@ -15,7 +15,7 @@ const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 const isValidSessionId = (id: string): boolean => SESSION_ID_RE.test(id);
 
-const statsFilePath = (sessionId: string): string =>
+export const statsFilePath = (sessionId: string): string =>
   path.join(SESSION_STATS_DIR, segment(`${sessionId}.json`));
 
 export const extractSessionIdFromJsonlPath = (jsonlPath: string): string | null => {

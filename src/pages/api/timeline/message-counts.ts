@@ -1,8 +1,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { createReadStream } from 'fs';
-import { stat } from 'fs/promises';
 import { createInterface } from 'readline';
-import { isAllowedJsonlPathReal } from '@/lib/path-validation';
+import { isPathConfinementError } from '@/lib/confine';
+import { isAllowedJsonlPathReal, withVerifiedTranscript } from '@/lib/path-validation';
 
 interface IRawEntry {
   type?: string;
@@ -206,17 +206,19 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   }
 
   try {
-    const st = await stat(jsonlPath);
-    const mtime = Math.floor(st.mtimeMs);
-    const size = st.size;
-
-    const cached = cacheGet(jsonlPath, mtime, size);
-    if (cached) return res.status(200).json(cached);
-
-    const counts = await countMessages(jsonlPath);
-    cacheSet(jsonlPath, counts, mtime, size);
+    // S10: stat and count through the verified descriptor, never the request's path.
+    const counts = await withVerifiedTranscript(jsonlPath, async (ioPath, st) => {
+      const mtime = Math.floor(st.mtimeMs);
+      const size = st.size;
+      const cached = cacheGet(jsonlPath, mtime, size);
+      if (cached) return cached;
+      const fresh = await countMessages(ioPath);
+      cacheSet(jsonlPath, fresh, mtime, size);
+      return fresh;
+    });
     return res.status(200).json(counts);
-  } catch {
+  } catch (err) {
+    if (isPathConfinementError(err)) return res.status(403).json({ error: 'Path not allowed' });
     return res.status(200).json({ userCount: 0, assistantCount: 0, toolCount: 0, toolBreakdown: {} });
   }
 };

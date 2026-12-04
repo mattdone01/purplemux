@@ -2,7 +2,7 @@ import path from 'path';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { authorizeWorkspace, authorizeWorkspaceInput, findTab } from '@/lib/cli-utils';
 import { getLivenessManager } from '@/lib/liveness-manager';
-import { outsideServerState, serverStateDir } from '@/lib/confine';
+import { jobFileRefusal } from '@/lib/job-file-policy';
 import type { IBackgroundJob } from '@/types/liveness';
 import { TAB_NOT_FOUND_BODY } from '@/lib/cli-error';
 
@@ -41,11 +41,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       if (file !== undefined && !path.isAbsolute(file)) {
         return res.status(400).json({ error: `${name} must be an absolute path` });
       }
-      if (file !== undefined && !(await outsideServerState(file))) {
-        return res.status(400).json({
-          error: `${name} must not be in the server's state directory (${serverStateDir()}); got ${file}`,
-          code: 'path-not-allowed',
-        });
+      const refusal = file === undefined ? null : await jobFileRefusal(file);
+      if (refusal) {
+        return res.status(400).json({ error: `${name} is not allowed: ${refusal}; got ${JSON.stringify(file)}`, code: 'path-not-allowed' });
       }
     }
 

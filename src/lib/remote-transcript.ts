@@ -68,7 +68,7 @@ const tabIdOf = (session: string): string | null => session.match(WORKSPACE_SESS
 export const mirrorPathFor = (tabId: string, sessionId: string): string =>
   path.join(remoteTranscriptRoot(), segment(tabId), segment(`${sessionId}.jsonl`));
 
-const sidecarPath = (tabId: string): string => path.join(remoteTranscriptRoot(), segment(tabId), 'mirror.json');
+export const sidecarPath = (tabId: string): string => path.join(remoteTranscriptRoot(), segment(tabId), 'mirror.json');
 
 /** One sync or bind per session at a time: two appends must never interleave. */
 const serialize = <T>(session: string, work: () => Promise<T>): Promise<T> => {
