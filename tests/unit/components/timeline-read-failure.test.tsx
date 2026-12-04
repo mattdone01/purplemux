@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { TimelineReadFailedBanner, TimelineReadFailedState } from '@/components/features/timeline/timeline-read-failure';
-import { READ_FAILED, timelineReadFailure } from '@/lib/timeline-read-failure';
+import { READ_FAILED, liveReadFailureFace, timelineReadFailure } from '@/lib/timeline-read-failure';
 
 // later_timeline_empty_on_error, PR2 (the client): a live read that failed (`timeline:error` with code 'read-failed'
 // and the read's code) shows the sentence, the reason from the label map and Retry. With no entries held it takes the
@@ -49,6 +49,20 @@ describe('timelineReadFailure: the reason of a live timeline error', () => {
   });
 });
 
+describe('liveReadFailureFace: where a live read failure shows', () => {
+  it('no failure, nothing; no entries held, the state in place of the timeline, whatever the connection', () => {
+    expect(liveReadFailureFace(null, false, false)).toEqual({ kind: 'none' });
+    expect(liveReadFailureFace(null, true, false)).toEqual({ kind: 'none' });
+    expect(liveReadFailureFace('runner', false, false)).toEqual({ kind: 'state', reason: 'runner' });
+    expect(liveReadFailureFace('unknown', false, true)).toEqual({ kind: 'state', reason: 'unknown' });
+  });
+
+  it('entries held: they stay, with the banner, except while a connection banner shows', () => {
+    expect(liveReadFailureFace('timeout', true, false)).toEqual({ kind: 'banner', reason: 'timeout' });
+    expect(liveReadFailureFace('timeout', true, true)).toEqual({ kind: 'none' });
+  });
+});
+
 describe('the read-failed faces', () => {
   it('the state (no entries held) shows the sentence, the reason and a Retry button', () => {
     const html = renderToStaticMarkup(createElement(TimelineReadFailedState, props));
@@ -86,15 +100,21 @@ describe('the client wiring (source pins)', () => {
     expect(slice(hook, '  return {\n    entries,', '};')).toContain('readFailure,');
   });
 
-  it('the view: no entries, the state before the skeleton; entries, the banner unless the connection banners show', () => {
+  it('the view shows the failure only through liveReadFailureFace: the state before the skeleton, the banner over the entries', () => {
     const view = read('src/components/features/timeline/timeline-view.tsx');
-    const state = view.indexOf('if (readFailure && !hasDisplayItems) {');
+    expect(view).toContain("const liveFailure = liveReadFailureFace(readFailure, hasDisplayItems, wsStatus === 'reconnecting' || wsStatus === 'disconnected');");
+    const state = view.indexOf("if (liveFailure.kind === 'state') {\n    return (\n      <TimelineReadFailedState");
     expect(state).toBeGreaterThan(0);
     expect(view.indexOf('if (isLoading) {')).toBeGreaterThan(state);
     expect(view.indexOf("if (isLoading && wsStatus === 'disconnected') {")).toBeLessThan(state);
-    expect(view).toContain('{readFailure && !isReconnecting && !isDisconnected && (');
-    // the face names the reason through the label map, never the code
-    expect(view.match(/reason=\{t\(READ_FAILURE_LABEL_KEYS\[readFailure\]\)\}/g)).toHaveLength(2);
+    expect(view).toContain("{liveFailure.kind === 'banner' && (\n        <TimelineReadFailedBanner");
+    // each face names the reason through the label map, never the code, and offers Retry
+    for (const face of ['<TimelineReadFailedState', '<TimelineReadFailedBanner']) {
+      const at = view.indexOf(face);
+      const props = view.slice(at, view.indexOf('/>', at));
+      expect(props, face).toContain('reason={t(READ_FAILURE_LABEL_KEYS[liveFailure.reason])}');
+      expect(props, face).toContain('onRetry={onRetry}');
+    }
     expect(view).not.toContain('readCode');
   });
 

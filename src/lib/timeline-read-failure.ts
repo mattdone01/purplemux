@@ -46,6 +46,24 @@ export interface ITimelineErrorPayload {
 export const timelineReadFailure = (error: ITimelineErrorPayload): TReadFailureReason | null =>
   error.code === READ_FAILED ? readFailureReason(error.readCode) : null;
 
+/** How the timeline shows a live read failure: in place of the timeline, as a banner over the entries held, or not. */
+export type TLiveReadFailureFace =
+  | { kind: 'none' }
+  | { kind: 'state'; reason: TReadFailureReason }
+  | { kind: 'banner'; reason: TReadFailureReason };
+
+/**
+ * With no entries held, the failure takes the place of the skeleton and of the empty timeline. With entries held they
+ * stay and a banner names the failure, except while the connection banners show (their Retry reads again too).
+ */
+export const liveReadFailureFace = (
+  failure: TReadFailureReason | null, hasEntries: boolean, connectionLost: boolean,
+): TLiveReadFailureFace => {
+  if (failure === null) return { kind: 'none' };
+  if (!hasEntries) return { kind: 'state', reason: failure };
+  return connectionLost ? { kind: 'none' } : { kind: 'banner', reason: failure };
+};
+
 /** The timeline.json key of each reason: the words under the failure sentence. */
 export const READ_FAILURE_LABEL_KEYS: Readonly<Record<TReadFailureReason, string>> = {
   runner: 'readFailureRunner',

@@ -39,7 +39,7 @@ import ContextCompactedItem from '@/components/features/timeline/context-compact
 import ErrorNoticeItem from '@/components/features/timeline/error-notice-item';
 import LoadOlderFailure from '@/components/features/timeline/load-older-failure';
 import { TimelineReadFailedBanner, TimelineReadFailedState } from '@/components/features/timeline/timeline-read-failure';
-import { READ_FAILURE_LABEL_KEYS, type TReadFailureReason } from '@/lib/timeline-read-failure';
+import { READ_FAILURE_LABEL_KEYS, liveReadFailureFace, type TReadFailureReason } from '@/lib/timeline-read-failure';
 import { loadOlderFace, nextFailedLoad, standingLoadFailure, type IFailedLoad } from '@/lib/timeline-load-older';
 import { reloadForReconnectRecovery, shouldPromptMobileReloadRecovery } from '@/lib/ws-reload-recovery';
 
@@ -872,6 +872,8 @@ const TimelineView = ({
     return () => observer.disconnect();
   }, [scrollRef, triggerLoadMore]);
 
+  const liveFailure = liveReadFailureFace(readFailure, hasDisplayItems, wsStatus === 'reconnecting' || wsStatus === 'disconnected');
+
   if (isLoading && wsStatus === 'disconnected') {
     return (
       <ErrorState
@@ -883,11 +885,11 @@ const TimelineView = ({
   }
 
   // A failed read with no entries held: the reason and Retry, never a skeleton that waits for an init that will not come.
-  if (readFailure && !hasDisplayItems) {
+  if (liveFailure.kind === 'state') {
     return (
       <TimelineReadFailedState
         message={t('timelineReadFailed')}
-        reason={t(READ_FAILURE_LABEL_KEYS[readFailure])}
+        reason={t(READ_FAILURE_LABEL_KEYS[liveFailure.reason])}
         retryLabel={tc('retry')}
         onRetry={onRetry}
       />
@@ -994,10 +996,10 @@ const TimelineView = ({
       </div>
       {isReconnecting && <ReconnectBanner />}
       {isDisconnected && <DisconnectedBanner onRetry={onRetry} />}
-      {readFailure && !isReconnecting && !isDisconnected && (
+      {liveFailure.kind === 'banner' && (
         <TimelineReadFailedBanner
           message={t('timelineReadFailed')}
-          reason={t(READ_FAILURE_LABEL_KEYS[readFailure])}
+          reason={t(READ_FAILURE_LABEL_KEYS[liveFailure.reason])}
           retryLabel={tc('retry')}
           onRetry={onRetry}
         />
