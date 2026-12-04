@@ -1039,8 +1039,9 @@ POST /api/cli/inbox/<id>/retry   { "reason"? }
   "inbox-retry" with its role and selection (ADR-0047, owner order). Re-queues a held item once,
   with a fresh refusal budget. 404 { "code":
   "inbox-not-found" } (CLI exit 7) for an unknown id AND for any other workspace's item;
-  409 { "code": "inbox-not-held" } (CLI exit 3) when the item is not held, or when a newer
-  notice with its key is already queued for that tab.
+  409 { "code": "inbox-not-held" } (CLI exit 3) when the item is not held, when a newer
+  notice with its key is already queued for that tab, or when the notice was claimed for typing and
+  its outcome is not recorded yet (recorded within about 2 minutes).
 
 ## Notes (ADR-0013)
 

@@ -386,7 +386,7 @@ export const retryInState = (state: IInboxState, id: string, now: number): { sta
   if (item.state !== 'held') throw new InboxError('inbox-not-held', `inbox item ${id} is ${item.state}, not held`);
   if (isClaimedMessage(item)) throw new InboxError('inbox-not-held', `message ${id} was claimed for typing; it is never typed again`);
   if (isClaimedNotice(item) && awaitsDelivery(item, now)) {
-    throw new InboxError('inbox-not-held', `notice ${id} is being typed now; retry it if it ends held`);
+    throw new InboxError('inbox-not-held', `notice ${id} was claimed for typing; its outcome is recorded within about 2 minutes`);
   }
   const newer = state.items.find((i) => i.id !== id && i.state === 'queued' && i.dedupeKey === item.dedupeKey
     && i.targetWorkspaceId === item.targetWorkspaceId && i.targetTabId === item.targetTabId);

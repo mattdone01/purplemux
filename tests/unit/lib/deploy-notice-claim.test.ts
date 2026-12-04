@@ -220,7 +220,7 @@ describe('deploy withdraw --no-restart against a notice in its typing (later_not
       });
       await w.dispatcher().tick();
 
-      expect(refusal, route).toMatchObject({ code: 'inbox-not-held', message: expect.stringContaining('is being typed') });
+      expect(refusal, route).toMatchObject({ code: 'inbox-not-held', message: expect.stringContaining('was claimed for typing') });
       expect(answer, route).toEqual({ id: a.id, withdrawn: 0, told: 1 });
       expect(w.noticeOf('tab-a'), route).toMatchObject({ state: 'delivered', droppedReason: null });
       expect(w.typed, route).toHaveLength(1);

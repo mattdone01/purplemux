@@ -675,7 +675,7 @@ describe('inbox store — a notice claimed for its typing (later_notice_claim)',
     const inFlight = claimNoticeInState(state, budget.item.id, 'held', T0 + 40).state;
     for (const retry of [retryInState, retryHumanInState]) {
       expect(() => retry(inFlight, budget.item.id, T0 + 41)).toThrow(expect.objectContaining({
-        code: 'inbox-not-held', message: `notice ${budget.item.id} is being typed now; retry it if it ends held`,
+        code: 'inbox-not-held', message: `notice ${budget.item.id} was claimed for typing; its outcome is recorded within about 2 minutes`,
       }));
       // The same hold with no claim is retried as before.
       expect(retry(state, budget.item.id, T0 + 41).item.state).toBe('queued');
