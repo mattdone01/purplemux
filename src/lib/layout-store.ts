@@ -195,10 +195,12 @@ export const removeLayoutFile = async (wsId: string): Promise<void> =>
   withLock(async () => {
     const previous = hasKnownTabs(wsId) ? null : await readLayoutFile(resolveLayoutFile(wsId));
     await fs.rm(resolveLayoutDir(wsId), { recursive: true, force: true });
-    await removeAgentWorkspaceFiles(wsId);
     clearLayoutCache(wsId);
     observeWorkspaceRemoved(wsId, previous ? collectAllTabs(previous.root) : null);
     broadcastSync({ type: 'layout', workspaceId: wsId });
+    // After the bookkeeping: a refused removal in the agent home (EACCES under the flag) leaves files, never the store.
+    await removeAgentWorkspaceFiles(wsId).catch((err: unknown) =>
+      log.warn({ wsId, code: (err as NodeJS.ErrnoException).code }, 'workspace files in the agent home were not removed'));
   });
 
 export const clearLayoutCache = (wsId: string): void => {

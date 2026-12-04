@@ -50,4 +50,19 @@ describe('removeLayoutFile under two homes', () => {
     expect(fs.existsSync(path.dirname(path.dirname(seat)))).toBe(false);
     expect(fs.existsSync(other)).toBe(true);
   });
+
+  it('a refused removal in the agent home still leaves the store done: the sync goes out (r2 N1)', async () => {
+    const { removeLayoutFile } = await import('@/lib/layout-store');
+    const { broadcastSync } = await import('@/lib/sync-server');
+    write(path.join(homes.server, '.purplemux', 'workspaces', 'ws-r', 'layout.json'));
+    const real = fs.promises.rm;
+    const rm = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+      if (String(target).startsWith(homes.agent)) throw Object.assign(new Error('refused'), { code: 'EACCES' });
+      return real(target, options);
+    });
+    vi.mocked(broadcastSync).mockClear();
+    await expect(removeLayoutFile('ws-r')).resolves.toBeUndefined();
+    expect(broadcastSync).toHaveBeenCalledWith({ type: 'layout', workspaceId: 'ws-r' });
+    rm.mockRestore();
+  });
 });
