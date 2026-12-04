@@ -322,6 +322,46 @@ export class RemoteHostError extends Error {
 }
 
 /**
+ * Shell helpers every remote process script shares (later_remote_children_partial), POSIX sh with builtins only per read.
+ * `no_server TEXT`: tmux's own words that no server runs on the socket (as the local TMUX_ABSENCE reads them): "no server
+ * running on", or "error connecting to … (No such file or directory)". Every other tmux failure is not those words.
+ * `kids_read BASE` sets `k` to the children of the process at BASE (`/proc/<pid>`), the union of every thread's
+ * `children` file, the twin of the local childrenOf (#218), and returns 1 when they are not known: a file that will not
+ * open while its thread dir is still there, or a kernel with no children files. A thread dir that is gone exited during
+ * the pass, and the kernel gave its children to a sibling that may already be read: the pass starts again, at most 3
+ * times. A gone process has no children. `kid_line FILE` opens one file into `r`; 1 when it will not open (`command exec`:
+ * a failed redirection on a bare `exec` ends a POSIX shell). A children
+ * file is a snapshot: a child forked after its thread was read is not in the list.
+ */
+export const REMOTE_PROC_HELPERS = `no_server() {
+  printf '%s\\n' "$1" | grep -Eq '^[[:space:]]*(no server running on |error connecting to .*\\(No such file or directory\\))'
+}
+kid_line() {
+  { command exec 3< "$1"; } 2>/dev/null || return 1
+  r=; read -r r <&3; exec 3<&-
+  return 0
+}
+kids_read() {
+  kp=0
+  while [ $kp -lt 3 ]; do
+    kp=$((kp + 1)); k=; kr=read
+    for f in "$1"/task/*/children; do
+      if [ "$f" = "$1/task/*/children" ]; then
+        [ -e "$1" ] && return 1
+        return 0
+      fi
+      if kid_line "$f"; then k="$k $r"; continue; fi
+      [ -d "\${f%/children}" ] && return 1
+      [ -e "$1" ] || { k=; return 0; }
+      kr=again; break
+    done
+    [ $kr = read ] && return 0
+  done
+  return 1
+}
+`;
+
+/**
  * The close step on the remote host (ADR-0016 rules, ADR-0022 §9), as one
  * `sh -s -- SOCKET SESSION TAB KEEP` run. The tab-owned set is the pane's
  * descendants plus every process of the user whose environment holds exactly
@@ -329,19 +369,31 @@ export class RemoteHostError extends Error {
  * pid 1. SIGTERM (+ SIGCONT), up to 3 s of grace, SIGKILL, one rescan for late
  * forks. `KEEP=1` signals the pane's process group only.
  *
- * Output, one line each: `marker\t<present|absent|unknown>`, then
- * `killed\t<pid>\t<comm>\t<args>` or `survivor\t…`, then `session\t<gone|present>`.
+ * Output, one line each: `marker\t<present|absent|unknown>`, then `unread\t<protected-set|targets>` when a list could
+ * not be read, then `killed\t<pid>\t<comm>\t<args>` or `survivor\t…`, then `session\t<gone|present>`
+ * (later_remote_children_partial, as the local reap of #212). The tmux server's pid is read with `no_server`: any other
+ * tmux failure leaves the server unknown, so no process is signalled (`protected-set`); the pane's group and its session
+ * are still closed. A pane descendant whose children cannot be read (`kids_read`) is `targets`: the rest are reaped,
+ * and the reap is never all gone.
  */
 export const REMOTE_REAP_SCRIPT = `sock=$1; session=$2; tab=$3; keep=$4; origin=$5
-[ -n "$tab" ] && [ -n "$origin" ] && rm -f "$HOME/.purplemux-remote/$origin/tabs/$tab.env"
-srv=$(tmux -L "$sock" display-message -p '#{pid}' 2>/dev/null)
+${REMOTE_PROC_HELPERS}[ -n "$tab" ] && [ -n "$origin" ] && rm -f "$HOME/.purplemux-remote/$origin/tabs/$tab.env"
+unread=
+srv=
+out=$(tmux -L "$sock" display-message -p '#{pid}' 2>&1)
+if [ $? -eq 0 ]; then
+  case "$out" in ''|*[!0-9]*) unread=protected-set ;; *) srv=$out ;; esac
+elif ! no_server "$out"; then
+  unread=protected-set
+fi
 pane=$(tmux -L "$sock" display-message -p -t "=$session:" '#{pane_pid}' 2>/dev/null)
 marker=unknown
 if [ -n "$pane" ] && [ -n "$tab" ] && [ -r "/proc/$pane/environ" ]; then
   if grep -qzxF "PMUX_TAB_ID=$tab" "/proc/$pane/environ" 2>/dev/null; then marker=present; else marker=absent; fi
 fi
 descendants() {
-  for c in $(cat /proc/"$1"/task/*/children 2>/dev/null); do echo "$c"; descendants "$c"; done
+  kids_read /proc/"$1" || { echo UNREAD; return 0; }
+  for c in $k; do echo "$c"; descendants "$c"; done
 }
 marked() {
   [ -n "$tab" ] || return 0
@@ -357,8 +409,9 @@ alive() {
   [ -n "$st" ] && [ "$st" != Z ] && [ "$st" != X ]
 }
 targets=""
-if [ "$keep" != 1 ]; then
+if [ "$keep" != 1 ] && [ "$unread" != protected-set ]; then
   for p in $( [ -n "$pane" ] && descendants "$pane"; marked ); do
+    [ "$p" = UNREAD ] && { unread=targets; continue; }
     eligible "$p" || continue
     case " $targets " in *" $p "*) continue ;; esac
     targets="$targets $p"
@@ -385,7 +438,7 @@ while [ -n "$left" ] && [ $i -lt 30 ]; do
   i=$((i + 1))
 done
 for p in $left; do kill -KILL "$p" 2>/dev/null; done
-if [ "$keep" != 1 ]; then
+if [ "$keep" != 1 ] && [ "$unread" != protected-set ]; then
   for p in $(marked); do
     eligible "$p" || continue
     case " $targets " in *" $p "*) continue ;; esac
@@ -397,6 +450,7 @@ if [ "$keep" != 1 ]; then
 fi
 [ -n "$targets" ] && sleep 0.3
 printf 'marker\\t%s\\n' "$marker"
+[ -n "$unread" ] && printf 'unread\\t%s\\n' "$unread"
 printf '%s' "$descs" | while IFS= read -r line; do
   [ -n "$line" ] || continue
   p=\${line%%\t*}
@@ -423,7 +477,7 @@ export const ORPHAN_TREE_BOUND = 8192;
  * cannot be read, or the walk's bound is a tree that was not read. A seat's agent then looks unheld, so nothing on
  * the host may be reaped.
  */
-const ORPHAN_SCRIPT_HELPERS = `statf() {
+const ORPHAN_SCRIPT_HELPERS = `${REMOTE_PROC_HELPERS}statf() {
   s_line=
   { read -r s_line < "/proc/$1/stat"; } 2>/dev/null || return 1
   [ -n "$s_line" ] || return 1
@@ -431,21 +485,6 @@ const ORPHAN_SCRIPT_HELPERS = `statf() {
   set -- $s_rest
   s_state=$1; s_ppid=$2; s_start=\${20}
   [ -n "$s_start" ]
-}
-kids() {
-  k=
-  for f in /proc/"$1"/task/*/children; do
-    if [ ! -r "$f" ]; then
-      [ -e /proc/"$1" ] && return 1
-      continue
-    fi
-    r=; { read -r r < "$f"; } 2>/dev/null
-    k="$k $r"
-  done
-  return 0
-}
-no_server() {
-  printf '%s\\n' "$1" | grep -Eq '^[[:space:]]*(no server running on |error connecting to .*\\(No such file or directory\\))'
 }
 tmux_failed() {
   tree_bad="tmux failed: $(printf '%s' "$1" | tr '\\t\\n' '  ' | cut -c1-200)"
@@ -506,7 +545,7 @@ if [ -n "$srv" ] && [ -z "$tree_bad" ]; then
       q=\${item%%:*}; lab=\${item#*:}
       case "$panes" in *" $q:"*) lab=\${panes#*" $q:"}; lab=\${lab%% *} ;; esac
       [ "$q" = "$srv" ] || held_of="$held_of$q:$lab "
-      kids "$q" || { tree_bad='process table unreadable'; break; }
+      kids_read /proc/"$q" || { tree_bad='process table unreadable'; break; }
       for c in $k; do
         count=$((count + 1))
         [ $count -gt ${ORPHAN_TREE_BOUND} ] && { tree_bad='process inventory bound exceeded'; break; }
@@ -689,10 +728,11 @@ printf 'end\\n'
  * descendant the walk lists but cannot read (hidepid, another uid) is `unknown` too: it may be the agent.
  */
 export const REMOTE_PROVIDER_SCRIPT = `sock=$1; session=$2; want=$3
-out=$(tmux -L "$sock" list-panes -t "=$session:" -F '#{session_name}\t#{pane_id}\t#{pane_pid}' 2>&1)
+${REMOTE_PROC_HELPERS}out=$(tmux -L "$sock" list-panes -t "=$session:" -F '#{session_name}\t#{pane_id}\t#{pane_pid}' 2>&1)
 rc=$?
 if [ $rc -ne 0 ]; then
-  case "$out" in *"can't find"*|*"no server running"*|*"No such file or directory"*) printf 'absent\tsession gone\n' ;; *) printf 'unknown\ttmux failed\n' ;; esac
+  if no_server "$out"; then printf 'absent\tsession gone\n'; exit 0; fi
+  case "$out" in *"can't find"*) printf 'absent\tsession gone\n' ;; *) printf 'unknown\ttmux failed\n' ;; esac
   exit 0
 fi
 [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] || { printf 'unknown\tsession identity ambiguous\n'; exit 0; }
@@ -721,7 +761,8 @@ frontier=$root; seen=0
 while [ -n "$frontier" ]; do
   next=""
   for p in $frontier; do
-    for c in $(cat /proc/"$p"/task/*/children 2>/dev/null); do
+    kids_read /proc/"$p" || { printf 'unknown\tprocess table unreadable\n'; exit 0; }
+    for c in $k; do
       seen=$((seen + 1))
       [ $seen -gt 512 ] && { printf 'unknown\tprocess inventory bound exceeded\n'; exit 0; }
       next="$next $c"
@@ -829,6 +870,7 @@ export const parseRemoteReap = (stdout: string): IRemoteReapResult => {
       const proc = toProcess(rest);
       if (proc) (kind === 'killed' ? result.killed : result.survivors).push(proc);
     } else if (kind === 'session') result.sessionGone = rest[0] === 'gone';
+    else if (kind === 'unread' && (rest[0] === 'targets' || rest[0] === 'protected-set')) result.unread = rest[0];
   }
   return result;
 };
