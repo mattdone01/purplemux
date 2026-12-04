@@ -1,4 +1,4 @@
-import { assertFileRequest, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
+import { assertFileRequest, isAgentPath, MAX_FILE_BYTES, MAX_LINK_TARGET, type TFileCall } from '@/lib/agent-side/file-grammar';
 import { ProtocolError, type IFileWire } from '@/lib/agent-side/protocol';
 import {
   AGENT_READ_MAX_BYTES,
@@ -43,6 +43,7 @@ export const fileCalls = {
   stat: (file: string, options: { follow?: boolean } = {}): IFileCallWire =>
     checked({ request: { op: 'file', call: 'stat', path: file, follow: options.follow ?? true } }),
   list: (dir: string): IFileCallWire => checked({ request: { op: 'file', call: 'list', path: dir } }),
+  realpath: (file: string): IFileCallWire => checked({ request: { op: 'file', call: 'realpath', path: file } }),
   rm: (target: string, options: { recursive?: boolean; force?: boolean; dir?: boolean } = {}): IFileCallWire => checked({
     request: { op: 'file', call: 'rm', path: target, recursive: options.recursive ?? false, force: options.force ?? false, dir: options.dir ?? false },
   }),
@@ -71,6 +72,8 @@ export const runFileCall = async (files: IAgentFiles, request: IFileWire, data: 
       return files.stat(request.path, { follow: request.follow });
     case 'list':
       return files.list(request.path);
+    case 'realpath':
+      return files.realpath(request.path);
     case 'rm':
       return files.rm(request.path, { recursive: request.recursive, force: request.force, dir: request.dir });
     case 'mkdir':
@@ -115,6 +118,12 @@ const checkStat = (value: unknown, follow: boolean): IAgentStat => {
   return { kind: kind as TAgentFileKind, size: size as number, mode: mode as number, mtimeMs };
 };
 
+/** A realpath answer: one absolute, normalized path with no `..` part, at most MAX_LINK_TARGET long. */
+const checkRealPath = (value: unknown): string => {
+  if (!isAgentPath(value) || value.length > MAX_LINK_TARGET) throw new ProtocolError('bad realpath answer');
+  return value;
+};
+
 /**
  * One entry of a list answer. A name that leaves the folder (`..`, a path, an absolute path) is a lie, never a file to
  * open (probe 26). Two names may be the same text: names that are not UTF-8 decode alike, on both sides (review r1 (1)).
@@ -145,6 +154,10 @@ export const fileResultOf = (
   if (request.call === 'stat') {
     if (!answer.hasValue) throw new ProtocolError('a stat answer with no value');
     return checkStat(answer.value, request.follow !== false);
+  }
+  if (request.call === 'realpath') {
+    if (!answer.hasValue) throw new ProtocolError('a realpath answer with no value');
+    return checkRealPath(answer.value);
   }
   if (answer.hasValue) throw new ProtocolError(`a value for a ${request.call} call`);
   if (request.call === 'list') {
