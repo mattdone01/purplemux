@@ -1,0 +1,489 @@
+import { execFileSync } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { agentSide, REFUSING_AGENT_SIDE, setAgentSide } from '@/lib/agent-side';
+import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
+import { AGENT_FILE_REPLACED, type IAgentExecRequest, type IAgentExecResult, type IAgentTail } from '@/lib/agent-side/types';
+import { FILE_CONTENT_MAX_BYTES, type IFileContentUnavailable } from '@/lib/file-content-view';
+import { serverStateDir } from '@/lib/homes';
+
+// S5b2-2d part 7c-3: the diff view's whole files. The worktree side is read by the agents' user through the agent side,
+// under a read rule rooted at the repo top (#209 r1 (5)); a file that is there and cannot be read gives its reason key,
+// never an empty file and never a sentence; a file over the limit is a failure with its size, never a cut text.
+
+const session = vi.hoisted(() => ({ cwd: '' }));
+vi.mock('@/lib/tmux', () => ({
+  hasSession: async () => true,
+  getSessionCwd: async () => session.cwd,
+}));
+
+// The agents' home apart from the server's (service-user mode): null keeps the real one.
+const homes = vi.hoisted(() => ({ agent: null as string | null }));
+vi.mock('@/lib/homes', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/homes')>();
+  return { ...actual, agentHome: () => homes.agent ?? actual.agentHome() };
+});
+
+const { default: handler, gitShowFailure, worktreeFailure } = await import('@/pages/api/layout/file-content');
+
+interface IAnswer {
+  oldContent: string;
+  newContent: string;
+  truncated: boolean;
+  binary: boolean;
+  unavailable: { old: IFileContentUnavailable | null; new: IFileContentUnavailable | null };
+  error?: string;
+  code?: string;
+}
+
+const call = async (query: Record<string, string>, method = 'GET'): Promise<{ status: number; body: IAnswer }> => {
+  const state = { status: 0, body: undefined as unknown };
+  const res = {
+    status(code: number) { state.status = code; return this; },
+    json(body: unknown) { state.body = body; return this; },
+    setHeader() { return this; },
+  };
+  await handler({ method, query: { session: 's', ...query } } as unknown as NextApiRequest, res as unknown as NextApiResponse);
+  return { status: state.status, body: state.body as IAnswer };
+};
+
+const git = (...args: string[]) => execFileSync('git', ['-C', session.cwd, ...args], { stdio: 'pipe' });
+const gitIn = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' });
+const initRepo = (dir: string) => {
+  gitIn(dir, 'init', '-q');
+  gitIn(dir, 'config', 'user.email', 'test@example.invalid');
+  gitIn(dir, 'config', 'user.name', 'test');
+};
+
+/** The local agent side, with one exec answer changed: `answer` gives a result, an error to reject with, or null. */
+const withExec = (answer: (request: IAgentExecRequest) => IAgentExecResult | Error | null) => {
+  const execs: IAgentExecRequest[] = [];
+  setAgentSide({
+    ...LOCAL_AGENT_SIDE,
+    exec: async (request) => {
+      execs.push(request);
+      const given = answer(request);
+      if (given instanceof Error) throw given;
+      return given ?? LOCAL_AGENT_SIDE.exec(request);
+    },
+  });
+  return execs;
+};
+const isRevParse = (request: IAgentExecRequest) => request.args.includes('rev-parse');
+const asRoot = process.getuid?.() === 0;
+let root: string;
+let before: ReturnType<typeof agentSide>;
+
+beforeEach(() => {
+  before = agentSide();
+  setAgentSide(LOCAL_AGENT_SIDE);
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'file-content-')));
+  session.cwd = path.join(root, 'repo');
+  fs.mkdirSync(session.cwd);
+  initRepo(session.cwd);
+  fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'old\n');
+  git('add', 'a.txt');
+  git('commit', '-q', '-m', 'one');
+  fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'new\n');
+});
+
+afterEach(() => {
+  homes.agent = null;
+  setAgentSide(before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+const NONE = { old: null, new: null };
+
+describe('GET /api/layout/file-content', () => {
+  it('reads both whole files: HEAD through git, the worktree through the agent side', async () => {
+    expect(await call({ oldPath: 'a.txt', newPath: 'a.txt' })).toEqual({
+      status: 200,
+      body: { oldContent: 'old\n', newContent: 'new\n', truncated: false, binary: false, unavailable: NONE },
+    });
+  });
+
+  it.skipIf(asRoot)('a worktree file that cannot be read gives its reason key and code, never an empty file', async () => {
+    fs.chmodSync(path.join(session.cwd, 'a.txt'), 0o000);
+    try {
+      const { body } = await call({ oldPath: 'a.txt', newPath: 'a.txt' });
+      expect(body).toEqual({
+        oldContent: '', newContent: '', truncated: false, binary: false,
+        unavailable: { old: null, new: { reason: 'read-failed', code: 'EACCES' } },
+      });
+    } finally {
+      fs.chmodSync(path.join(session.cwd, 'a.txt'), 0o644);
+    }
+  });
+
+  it('a file absent from the worktree now is named, not shown empty', async () => {
+    fs.rmSync(path.join(session.cwd, 'a.txt'));
+    expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body.unavailable).toEqual({ old: null, new: { reason: 'gone' } });
+  });
+
+  it('a link in the last part shows its text, as git stores it; the agent side reads the link', async () => {
+    fs.symlinkSync('../elsewhere/target.md', path.join(session.cwd, 'l.md'));
+    const readlink = vi.spyOn(LOCAL_AGENT_SIDE.files, 'readlink');
+    try {
+      const { body } = await call({ newPath: 'l.md' });
+      expect(body).toMatchObject({ newContent: '../elsewhere/target.md', unavailable: NONE });
+      expect(readlink).toHaveBeenCalledWith(path.join(session.cwd, 'l.md'));
+    } finally {
+      readlink.mockRestore();
+    }
+  });
+
+  it('a link whose folder leads out of the repo is refused', async () => {
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside);
+    fs.symlinkSync('/etc/hostname', path.join(outside, 'l'));
+    fs.symlinkSync(outside, path.join(session.cwd, 'sub'));
+    expect((await call({ newPath: 'sub/l' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-link-out' } } });
+  });
+
+  it('a file reached through a folder link out of the repo is refused; its bytes are never sent', async () => {
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
+    fs.symlinkSync(outside, path.join(session.cwd, 'sub'));
+    const { body } = await call({ newPath: 'sub/secret.txt' });
+    expect(body.newContent).toBe('');
+    expect(body.unavailable.new?.reason).toMatch(/^refused-/);
+  });
+
+  it('a FIFO in place of the file is refused at once, never a read that hangs', async () => {
+    execFileSync('mkfifo', [path.join(session.cwd, 'pipe')]);
+    const started = Date.now();
+    expect((await call({ newPath: 'pipe' })).body.unavailable.new).toEqual({ reason: 'refused-not-file' });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('a worktree file over the limit is a failure with its size, never a cut text', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES + 1, 0x61));
+    expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body).toEqual({
+      oldContent: '', newContent: '', truncated: true, binary: false,
+      unavailable: { old: null, new: { reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 1 } },
+    });
+    fs.truncateSync(path.join(session.cwd, 'a.txt'), FILE_CONTENT_MAX_BYTES);
+    expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ truncated: false, unavailable: NONE });
+  });
+
+  it('a worktree file over the limit costs one tail: the first states its size, and nothing more is read', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES + 1, 0x61));
+    const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+    try {
+      expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ truncated: true });
+      expect(tail).toHaveBeenCalledTimes(1);
+    } finally {
+      tail.mockRestore();
+    }
+  });
+
+  it.each([
+    ['another size', (r: IAgentTail) => ({ ...r, size: r.size + 1 })],
+    ['another mtime', (r: IAgentTail) => ({ ...r, mtimeMs: r.mtimeMs + 1000 })],
+    ['no bytes', (r: IAgentTail) => ({ ...r, data: Buffer.alloc(0), end: r.offset })],
+  ])('a later part with %s is not one version of the file: named, never a mixed or cut text', async (_name, change) => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES, 0x61));
+    let n = 0;
+    setAgentSide({ ...LOCAL_AGENT_SIDE, files: { ...LOCAL_AGENT_SIDE.files, tail: async (file, request) => {
+      const result = await LOCAL_AGENT_SIDE.files.tail(file, request);
+      return (n += 1) === 2 ? change(result) : result;
+    } } });
+    expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ newContent: '', truncated: false, unavailable: { new: { reason: 'changed' } } });
+    expect(n).toBe(2);
+  });
+
+  it('a HEAD blob over the limit is refused with its size from git cat-file -s; git show never runs (#209 r1 (3))', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'big.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES + 2048, 0x61));
+    git('add', 'big.txt');
+    git('commit', '-q', '-m', 'big');
+    const execs = withExec(() => null);
+    expect((await call({ oldPath: 'big.txt' })).body).toEqual({
+      oldContent: '', newContent: '', truncated: true, binary: false,
+      unavailable: { old: { reason: 'too-large', size: FILE_CONTENT_MAX_BYTES + 2048 }, new: null },
+    });
+    expect(execs.map((request) => request.args.slice(2, 4))).toEqual([['cat-file', '-s']]);
+  });
+
+  it('a HEAD blob at the limit is shown: cat-file -s, then git show', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'edge.txt'), Buffer.alloc(FILE_CONTENT_MAX_BYTES, 0x61));
+    git('add', 'edge.txt');
+    git('commit', '-q', '-m', 'edge');
+    const execs = withExec(() => null);
+    const { body } = await call({ oldPath: 'edge.txt', newPath: 'edge.txt' });
+    expect(body).toMatchObject({ truncated: false, unavailable: NONE });
+    expect(body.oldContent).toHaveLength(FILE_CONTENT_MAX_BYTES);
+    expect(execs.filter((request) => !isRevParse(request)).map((request) => request.args[2])).toEqual(['cat-file', 'show']);
+  });
+
+  it('a cat-file answer that is not a size is git\'s failure, never a guess', async () => {
+    withExec((request) => (request.args.includes('cat-file') ? { stdout: 'many\n', stderr: '' } : null));
+    expect((await call({ oldPath: 'a.txt' })).body.unavailable.old).toEqual({ reason: 'git-failed' });
+  });
+
+  it('a ref that moved between cat-file and git show is still bounded by the buffer: too large, no size', async () => {
+    withExec((request) => (request.args.includes('show') ? Object.assign(new Error('max'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }) : null));
+    expect((await call({ oldPath: 'a.txt' })).body.unavailable.old).toEqual({ reason: 'too-large' });
+  });
+
+  it('a path not in the ref now, or a ref git does not know, is named by key; the other side is not shown alone', async () => {
+    expect((await call({ oldPath: 'gone.txt', newPath: 'a.txt' })).body).toEqual({
+      oldContent: '', newContent: '', truncated: false, binary: false, unavailable: { old: { reason: 'not-in-ref' }, new: null },
+    });
+    expect((await call({ oldPath: 'a.txt', oldRef: 'no-such-ref' })).body.unavailable.old).toEqual({ reason: 'git-failed' });
+  });
+
+  it('an agent side that is down gives its code on both sides, never git\'s or the cwd\'s words', async () => {
+    setAgentSide(REFUSING_AGENT_SIDE);
+    const { body } = await call({ oldPath: 'a.txt', newPath: 'a.txt' });
+    expect(body.unavailable.old).toMatchObject({ reason: 'read-failed', code: expect.stringMatching(/^E[A-Z]+$/) });
+    expect(body.unavailable.new).toMatchObject({ reason: 'read-failed', code: expect.stringMatching(/^E[A-Z]+$/) });
+  });
+
+  it('binary content is flagged, and no side is shown', async () => {
+    fs.writeFileSync(path.join(session.cwd, 'a.txt'), Buffer.from([0x61, 0x00, 0x62]));
+    expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body).toEqual({
+      oldContent: '', newContent: '', truncated: false, binary: true, unavailable: NONE,
+    });
+  });
+});
+
+describe('a refused or failed request names its code beside its error text (#209 r1 (1))', () => {
+  it.each([
+    ['no session', { session: '' }, 400, 'bad-request', 'session parameter required'],
+    ['a bad ref', { oldRef: '-x', oldPath: 'a.txt' }, 400, 'bad-request', 'Invalid ref'],
+    ['no path', {}, 400, 'bad-request', 'oldPath or newPath required'],
+    ['a path out of the repo', { newPath: '../x' }, 400, 'bad-request', 'oldPath or newPath required'],
+  ])('%s', async (_name, query, status, code, error) => {
+    expect(await call(query as Record<string, string>)).toEqual({ status, body: { error, code } });
+  });
+
+  it('a method other than GET', async () => {
+    expect(await call({ newPath: 'a.txt' }, 'POST')).toEqual({ status: 405, body: { error: 'Method not allowed', code: 'bad-request' } });
+  });
+
+  it('a session with no cwd', async () => {
+    session.cwd = '';
+    expect(await call({ newPath: 'a.txt' })).toEqual({ status: 500, body: { error: 'Failed to get CWD', code: 'no-cwd' } });
+  });
+});
+
+describe('the session cwd as a link (#209 r1 (4))', () => {
+  it('a regular file and a link file read through a cwd that is a link to the repo', async () => {
+    fs.symlinkSync('a.txt', path.join(session.cwd, 'l.txt'));
+    const link = path.join(root, 'repo-link');
+    fs.symlinkSync(session.cwd, link);
+    session.cwd = link;
+    expect((await call({ oldPath: 'a.txt', newPath: 'a.txt' })).body).toMatchObject({ oldContent: 'old\n', newContent: 'new\n', unavailable: NONE });
+    expect((await call({ newPath: 'l.txt' })).body).toMatchObject({ newContent: 'a.txt', unavailable: NONE });
+  });
+});
+
+describe('the worktree root is the repo top (#209 r1 (5), the lead\'s option (b))', () => {
+  it('a cwd in repo/sub reads repo/other: the diff names paths from the top, and both sides read there', async () => {
+    const repo = session.cwd;
+    fs.mkdirSync(path.join(repo, 'sub'));
+    fs.mkdirSync(path.join(repo, 'other'));
+    fs.writeFileSync(path.join(repo, 'other', 'x.txt'), 'x old\n');
+    git('add', 'other/x.txt');
+    git('commit', '-q', '-m', 'x');
+    fs.writeFileSync(path.join(repo, 'other', 'x.txt'), 'x new\n');
+    session.cwd = path.join(repo, 'sub');
+    expect((await call({ oldPath: 'other/x.txt', newPath: 'other/x.txt' })).body).toEqual({
+      oldContent: 'x old\n', newContent: 'x new\n', truncated: false, binary: false, unavailable: NONE,
+    });
+  });
+
+  describe('(1) a top that cannot be read leaves the side unavailable; the cwd is never read in its place', () => {
+    it('a cwd in no repo: git\'s refusal', async () => {
+      session.cwd = path.join(root, 'plain');
+      fs.mkdirSync(session.cwd);
+      fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'plain\n');
+      const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+      try {
+        expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'git-failed' } } });
+        expect(tail).not.toHaveBeenCalled();
+      } finally {
+        tail.mockRestore();
+      }
+    });
+
+    it('a rev-parse that does not run: a read failure with its code', async () => {
+      withExec((request) => (isRevParse(request) ? Object.assign(new Error('down'), { code: 'ERUNNERDOWN' }) : null));
+      expect((await call({ newPath: 'a.txt' })).body.unavailable.new).toEqual({ reason: 'read-failed', code: 'ERUNNERDOWN' });
+    });
+
+    it('a rev-parse that times out: a read failure named as a timeout', async () => {
+      withExec((request) => (isRevParse(request) ? Object.assign(new Error('slow'), { code: 'ETIMEDOUT', killed: true }) : null));
+      expect((await call({ newPath: 'a.txt' })).body.unavailable.new).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+    });
+
+    it.each([
+      ['a relative path', 'repo\n'],
+      ['an empty answer', '\n'],
+      ['a path that is not normal', '/tmp/../etc\n'],
+      ['two lines', '/a\n/b\n'],
+    ])('a top that is %s is not an answer', async (_name, stdout) => {
+      withExec((request) => (isRevParse(request) ? { stdout, stderr: '' } : null));
+      const stat = vi.spyOn(LOCAL_AGENT_SIDE.files, 'stat');
+      try {
+        expect((await call({ newPath: 'a.txt' })).body.unavailable.new).toEqual({ reason: 'git-failed' });
+        expect(stat).not.toHaveBeenCalled();
+      } finally {
+        stat.mockRestore();
+      }
+    });
+
+    it('the top is read once per request, for both worktree sides', async () => {
+      const execs = withExec(() => null);
+      await call({ oldPath: 'a.txt', oldRef: 'WORKTREE', newPath: 'a.txt' });
+      expect(execs.filter(isRevParse)).toHaveLength(1);
+    });
+
+    it('a request with no worktree side does not ask for the top', async () => {
+      const execs = withExec(() => null);
+      await call({ oldPath: 'a.txt', newRef: 'HEAD', newPath: 'a.txt' });
+      expect(execs.filter(isRevParse)).toHaveLength(0);
+    });
+  });
+
+  describe('with HOME moved into a test folder', () => {
+    let home: string | undefined;
+    beforeEach(() => {
+      home = process.env.HOME;
+    });
+    afterEach(() => {
+      process.env.HOME = home;
+    });
+
+    it('(2) the denied folders still apply under the wider root: the server\'s state in the repo is refused', async () => {
+      // Service-user mode: the server's home holds its state, and the agents' home is elsewhere, so the top is not wide.
+      const top = path.join(root, 'srv');
+      process.env.HOME = top;
+      homes.agent = path.join(root, 'agents');
+      fs.mkdirSync(homes.agent);
+      fs.mkdirSync(serverStateDir(), { recursive: true });
+      fs.writeFileSync(path.join(serverStateDir(), 'file-content-test'), 'token');
+      fs.writeFileSync(path.join(top, 'other.txt'), 'in the top\n');
+      initRepo(top);
+      session.cwd = path.join(top, 'work');
+      fs.mkdirSync(session.cwd);
+      // The root is the top: a file outside the cwd is read.
+      expect((await call({ newPath: 'other.txt' })).body).toMatchObject({ newContent: 'in the top\n', unavailable: NONE });
+      const { body } = await call({ newPath: '.purplemux/file-content-test' });
+      // The rule names a real path in a denied folder as it names one outside the root.
+      expect(body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-link-out' } } });
+    });
+
+    it('(3) Q2: a top above the agents\' home is wide: the home under it is not read', async () => {
+      const top = path.join(root, 'top');
+      process.env.HOME = path.join(top, 'h');
+      fs.mkdirSync(process.env.HOME, { recursive: true });
+      fs.writeFileSync(path.join(process.env.HOME, 'secret.txt'), 'secret\n');
+      initRepo(top);
+      session.cwd = path.join(top, 'proj');
+      fs.mkdirSync(session.cwd);
+      fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'in cwd\n');
+      expect((await call({ newPath: 'h/secret.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-wide-repo' } } });
+      expect((await call({ newPath: 'proj/a.txt' })).body).toMatchObject({ newContent: 'in cwd\n', unavailable: NONE });
+    });
+
+    it('(3) HOME as the repo top, and the cwd a link into it: the root is the cwd\'s real path', async () => {
+      const top = path.join(root, 'h');
+      fs.mkdirSync(path.join(top, 'proj'), { recursive: true });
+      fs.mkdirSync(path.join(top, 'other'));
+      process.env.HOME = top;
+      initRepo(top);
+      fs.writeFileSync(path.join(top, 'proj', 'a.txt'), 'in cwd\n');
+      fs.writeFileSync(path.join(top, 'other', 'b.txt'), 'outside cwd\n');
+      session.cwd = path.join(root, 'proj-link');
+      fs.symlinkSync(path.join(top, 'proj'), session.cwd);
+      expect((await call({ newPath: 'proj/a.txt' })).body).toMatchObject({ newContent: 'in cwd\n', unavailable: NONE });
+      expect((await call({ newPath: 'other/b.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-wide-repo' } } });
+    });
+
+    it('(3) a top that is the agents\' home keeps the cwd as the root, and says so for a file outside it', async () => {
+      const top = path.join(root, 'h');
+      fs.mkdirSync(top);
+      process.env.HOME = top;
+      initRepo(top);
+      session.cwd = path.join(top, 'proj');
+      fs.mkdirSync(session.cwd);
+      fs.mkdirSync(path.join(top, 'other'));
+      fs.writeFileSync(path.join(session.cwd, 'a.txt'), 'in cwd\n');
+      fs.writeFileSync(path.join(top, 'other', 'b.txt'), 'outside cwd\n');
+      expect((await call({ newPath: 'proj/a.txt' })).body).toMatchObject({ newContent: 'in cwd\n', unavailable: NONE });
+      expect((await call({ newPath: 'other/b.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-wide-repo' } } });
+    });
+
+    it('(3) a home named through a link is still the home: git prints the real path', async () => {
+      const real = path.join(root, 'h-real');
+      fs.mkdirSync(real);
+      initRepo(real);
+      process.env.HOME = path.join(root, 'h-link');
+      fs.symlinkSync(real, process.env.HOME);
+      session.cwd = path.join(real, 'proj');
+      fs.mkdirSync(session.cwd);
+      fs.mkdirSync(path.join(real, 'other'));
+      fs.writeFileSync(path.join(real, 'other', 'b.txt'), 'outside cwd\n');
+      expect((await call({ newPath: 'other/b.txt' })).body.unavailable.new).toEqual({ reason: 'refused-wide-repo' });
+    });
+  });
+
+  it('Q1: a top that does not hold the cwd (core.worktree set elsewhere) leaves the side unavailable', async () => {
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, 'a.txt'), 'elsewhere\n');
+    git('config', 'core.worktree', elsewhere);
+    const tail = vi.spyOn(LOCAL_AGENT_SIDE.files, 'tail');
+    try {
+      expect((await call({ newPath: 'a.txt' })).body).toMatchObject({ newContent: '', unavailable: { new: { reason: 'refused-outside' } } });
+      expect(tail).not.toHaveBeenCalled();
+    } finally {
+      tail.mockRestore();
+    }
+  });
+
+  it('(3) a top of / keeps the cwd as the root, and says so for a file outside it', async () => {
+    withExec((request) => (isRevParse(request) ? { stdout: '/\n', stderr: '' } : null));
+    const inCwd = path.relative('/', path.join(session.cwd, 'a.txt'));
+    expect((await call({ newPath: inCwd })).body).toMatchObject({ newContent: 'new\n', unavailable: NONE });
+    expect((await call({ newPath: path.relative('/', path.join(root, 'x.txt')) })).body.unavailable.new).toEqual({ reason: 'refused-wide-repo' });
+  });
+});
+
+describe('the reasons', () => {
+  it('a worktree read: absent, each refusal (a runner\'s too), a replaced file, any other code', () => {
+    const refusal = (message: string) => Object.assign(new Error(message), { code: 'path-outside-root' });
+    expect(worktreeFailure(Object.assign(new Error('x'), { code: 'ENOTDIR' })).unavailable).toEqual({ reason: 'gone' });
+    expect(worktreeFailure(refusal('path refused: not-a-file')).unavailable).toEqual({ reason: 'refused-not-file' });
+    expect(worktreeFailure(refusal('path refused: symlink-escape')).unavailable).toEqual({ reason: 'refused-link-out' });
+    expect(worktreeFailure(refusal('path refused: outside-root')).unavailable).toEqual({ reason: 'refused-outside' });
+    expect(worktreeFailure(refusal('path refused: nul')).unavailable).toEqual({ reason: 'refused-outside' });
+    expect(worktreeFailure(refusal('refused')).unavailable).toEqual({ reason: 'refused-outside' });
+    expect(worktreeFailure(Object.assign(new Error('x'), { code: AGENT_FILE_REPLACED })).unavailable).toEqual({ reason: 'changed' });
+    expect(worktreeFailure(Object.assign(new Error('x'), { code: 'ETIMEDOUT' })).unavailable).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+    expect(worktreeFailure(new Error('no code')).unavailable).toEqual({ reason: 'read-failed', code: 'unreadable' });
+  });
+
+  it('git: over the buffer, a timeout, not in the ref, another exit, and a command that could not run', () => {
+    expect(gitShowFailure({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' })).toMatchObject({ truncated: true, unavailable: { reason: 'too-large' } });
+    expect(gitShowFailure({ code: 'ETIMEDOUT', killed: true }).unavailable).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+    expect(gitShowFailure({ code: null, killed: true }).unavailable).toEqual({ reason: 'read-failed', code: 'ETIMEDOUT' });
+    expect(gitShowFailure({ code: 128, stderr: Buffer.from("fatal: path 'x' exists on disk, but not in 'main'\n") }).unavailable)
+      .toEqual({ reason: 'not-in-ref' });
+    expect(gitShowFailure({ code: 128, stderr: "fatal: path 'x' does not exist in 'HEAD'\n" }).unavailable).toEqual({ reason: 'not-in-ref' });
+    expect(gitShowFailure({ code: 128, stderr: Buffer.from('\nfatal: bad object\n') }).unavailable).toEqual({ reason: 'git-failed' });
+    expect(gitShowFailure({ code: 1, stderr: '' }).unavailable).toEqual({ reason: 'git-failed' });
+    expect(gitShowFailure(Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' })).unavailable).toEqual({ reason: 'read-failed', code: 'ENOENT' });
+  });
+
+  it('no reason carries a sentence or git\'s words: every key is one of the view\'s', () => {
+    const body = JSON.stringify(gitShowFailure({ code: 128, stderr: 'fatal: secret words\n' }));
+    expect(body).not.toContain('secret words');
+  });
+});

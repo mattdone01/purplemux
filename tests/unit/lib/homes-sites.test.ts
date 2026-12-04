@@ -85,6 +85,8 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/providers/claude/preflight.ts': AGENT,
   'src/lib/providers/codex/session-detection.ts': AGENT,
   'src/lib/providers/codex/hook-config.ts': AGENT,
+  // The diff view's whole file: a repo top that is the agents' home keeps the session cwd as the read root (#209 r1 (5)).
+  'src/pages/api/layout/file-content.ts': AGENT,
   'src/lib/stats/history-parser.ts': AGENT,
   'src/lib/stats/facets-parser.ts': AGENT,
   'src/lib/stats/jsonl-parser-codex.ts': AGENT,

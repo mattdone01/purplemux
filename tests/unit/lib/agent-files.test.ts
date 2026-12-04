@@ -135,6 +135,21 @@ describe('LocalAgentSide.files: stat and list', () => {
   });
 });
 
+describe('LocalAgentSide.files.readlink (S5b2-2d part 7c-3)', () => {
+  it('answers the link text as stored, never resolved; a path that is not a link is EINVAL; a missing one ENOENT', async () => {
+    await fs.symlink('../elsewhere/real.md', path.join(dir, 'l'));
+    expect(await files.readlink(path.join(dir, 'l'))).toBe('../elsewhere/real.md');
+    await fs.writeFile(path.join(dir, 'f'), 'x');
+    await expect(files.readlink(path.join(dir, 'f'))).rejects.toMatchObject({ code: 'EINVAL' });
+    await expect(files.readlink(path.join(dir, 'missing'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses a path that is not an agent path before any fs call', async () => {
+    await expect(files.readlink('relative/l')).rejects.toThrow(/agent-side path/);
+    await expect(files.readlink(`${dir}/../l`)).rejects.toThrow(/agent-side path/);
+  });
+});
+
 describe('LocalAgentSide.files: rm, mkdir, symlink, rename, chmod', () => {
   it('rm removes a file, refuses a missing one unless force, and removes a tree only when recursive', async () => {
     const file = path.join(dir, 'f');
