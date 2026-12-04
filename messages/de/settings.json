@@ -150,7 +150,8 @@
     "keyCauseSetup": "Ersteinrichtung",
     "keyCauseRotation": "Schlüssel rotiert",
     "keyCauseStart": "neuer Schlüssel beim Start erkannt",
-    "keyCauseOther": "andere Änderung"
+    "keyCauseOther": "andere Änderung",
+    "eventWorkspaceTokenRotated": "Workspace-Token erneuert"
   },
   "notification": {
     "enable": "Benachrichtigungen aktivieren",

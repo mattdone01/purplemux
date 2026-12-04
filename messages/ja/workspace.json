@@ -11,5 +11,12 @@
   "deleteFailed": "削除できません",
   "renameFailed": "名前変更に失敗しました",
   "reorderFailed": "並び替えに失敗しました",
-  "validateFailed": "検証できません"
+  "validateFailed": "検証できません",
+  "tokenTitle": "ワークスペーストークン",
+  "tokenDescription": "このワークスペースのタブが purplemux CLI に使うトークンです。",
+  "tokenRotate": "トークンを再発行",
+  "tokenRotateConfirmTitle": "ワークスペーストークンを再発行しますか？",
+  "tokenRotateConfirm": "「{name}」のトークンを再発行しますか？独自の起動時タブトークンを持つタブは引き続き動作します。古いワークスペーストークンだけを持つタブ、または Claude の開始フックからタブトークンを得たタブは、再起動するまで拒否されます。",
+  "tokenRotated": "「{name}」のトークンを再発行しました。",
+  "tokenRotateFailed": "トークンを再発行できませんでした。"
 }
