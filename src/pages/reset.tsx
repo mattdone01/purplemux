@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { Check, Circle } from 'lucide-react';
 import Spinner from '@/components/ui/spinner';
+import ResetFailure from '@/components/reset/reset-failure';
+import { readResetFailureReason } from '@/lib/tmux-reset-client';
 
 type TStepStatus = 'pending' | 'running' | 'done' | 'error';
 
@@ -39,6 +41,7 @@ const ResetPage = () => {
 
   const [steps, setSteps] = useState<IStep[]>(initialSteps);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
 
   const updateStep = (index: number, status: TStepStatus) => {
     setSteps((prev) => prev.map((s, i) => (i === index ? { ...s, status } : s)));
@@ -58,7 +61,15 @@ const ResetPage = () => {
       updateStep(1, 'running');
       try {
         const res = await fetch('/api/tmux/reset', { method: 'POST' });
-        if (!res.ok) throw new Error(t('apiError'));
+        if (!res.ok) {
+          // A 503 says nothing was reset; a 500 may have stopped partway. The served reason tells them apart.
+          const reason = await readResetFailureReason(res);
+          if (cancelled) return;
+          updateStep(1, 'error');
+          setErrorMsg(t('resetFailed'));
+          setErrorDetail(reason);
+          return;
+        }
       } catch {
         if (cancelled) return;
         updateStep(1, 'error');
@@ -97,9 +108,7 @@ const ResetPage = () => {
               </div>
             ))}
           </div>
-          {errorMsg && (
-            <p className="text-sm text-negative text-center">{errorMsg}</p>
-          )}
+          {errorMsg && <ResetFailure message={errorMsg} detail={errorDetail} />}
         </div>
       </div>
     </>
