@@ -1,5 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getMissionSnapshot } from '@/lib/mission-control-runtime';
+import { getMissionOrphanedTotals, getMissionSnapshot } from '@/lib/mission-control-runtime';
+import { servedOrphanedTotals } from '@/lib/mission-orphaned-scope';
+import { defaultRoleHolderDeps, resolveRole } from '@/lib/role-holders';
 import { getWorkspaceById } from '@/lib/workspace-store';
 import { canAccessWorkspace } from '@/lib/cli-utils';
 import { resolveCliScope } from '@/lib/workspace-token';
@@ -27,8 +29,14 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     // service token reads no host path, no sign-in field and no token (token scoping).
     const service = scope.type === 'service';
     const files = getMissionControlStore().thread.attachmentsOfAnswers(snapshot.answers.map((answer) => answer.id));
+    // R8c: the owner-chat holder reads the fleet's orphaned answers; every other caller, the workspace's own.
+    const orphaned = await servedOrphanedTotals(scope, snapshot, {
+      ownerChat: async () => resolveRole(await defaultRoleHolderDeps(), 'owner-chat'),
+      fleetTotals: () => getMissionOrphanedTotals(),
+    });
     const body = {
       ...snapshot,
+      ...orphaned,
       answers: snapshot.answers.map((answer) => ({
         ...answer,
         attachments: (files.get(answer.id) ?? []).map((stored) => attachmentView(stored, !service)),

@@ -2040,6 +2040,15 @@ export class MissionControlStore {
       }));
     })();
 
+  /**
+   * The orphaned answers of the whole store under the receiver view (mc-receipts R8c): the fleet totals the owner-chat
+   * holder reads from its CLI snapshot. The same answers and the same count as the owner's snapshot totals.
+   */
+  orphanedTotals = (now: number, view: IMissionReceiverView | null): Pick<IMissionSnapshot, 'orphanedTotal' | 'orphanedByWorkspace'> => {
+    const orphanedByWorkspace = orphanedByWorkspaceOf(this.watchAnswers(now, view));
+    return { orphanedTotal: orphanedByWorkspace.reduce((sum, entry) => sum + entry.count, 0), orphanedByWorkspace };
+  };
+
   /** Every step key: a key that exists is never acted again. */
   receiptStepKeys = (): Set<string> =>
     new Set((this.database.prepare('SELECT key FROM mission_receipt_steps').all() as Array<{ key: string }>).map((row) => row.key));

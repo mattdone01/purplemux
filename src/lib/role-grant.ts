@@ -19,7 +19,7 @@ export type TGrantableKey = (typeof GRANTABLE_KEYS)[number];
 export const GRANTABLE_ROLES: Record<TGrantableKey, { role: TRole; allows: string }> = {
   [OWNER_CHAT_KEY]: {
     role: 'owner-chat',
-    allows: 'opens Mission Control items for you in block mode of the owner gate (rule 5), takes notes sent to the owner-chat role, and closes the answered items of deleted workspaces',
+    allows: 'opens Mission Control items for you in block mode of the owner gate (rule 5), takes notes sent to the owner-chat role, reads how many answered items the deleted workspaces hold, and closes them',
   },
   [DEPLOYER_KEY]: {
     role: 'deployer',
