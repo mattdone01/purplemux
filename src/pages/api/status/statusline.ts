@@ -1,5 +1,4 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import fs from 'fs/promises';
 import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import type { IAgentExecError } from '@/lib/agent-side/types';
@@ -9,10 +8,13 @@ import { writeSessionStats, readSessionStats } from '@/lib/session-stats';
 import { broadcastSessionStats } from '@/lib/timeline-server';
 import { createLogger } from '@/lib/logger';
 import { getStatusManager } from '@/lib/status-manager';
-import { realpathInside } from '@/lib/confine';
+import { isPathConfinementError, PATH_CONFINEMENT_CODE } from '@/lib/confine';
 import { getWorkspaces } from '@/lib/workspace-store';
 import type { ISessionStats } from '@/types/timeline';
-import { agentHome } from '@/lib/homes';
+import { agentHome, isInsideOrSame } from '@/lib/homes';
+import { agentFileSource, agentStat, type IAgentFileReadOptions } from '@/lib/path-validation';
+import { failureCode, isAbsentRead, transcriptText } from '@/lib/transcript-source';
+import { isAgentSideDown } from '@/lib/agent-side';
 
 const log = createLogger('statusline');
 
@@ -46,46 +48,137 @@ interface IClaudeStatusInput {
   exceeds_200k_tokens?: boolean;
 }
 
+/** A settings file the agent side could not read: the command it names is unknown, so none runs (S5b2-2d). */
+export class StatusLineSettingsUnreadableError extends Error {
+  constructor(readonly file: string, readonly code: string) {
+    super(`statusline settings unreadable: ${file} (${code})`);
+    this.name = 'StatusLineSettingsUnreadableError';
+  }
+}
+
 /**
- * The project directory the payload names, when it is a registered workspace's directory or inside one, on real
- * paths (S10). Its `.claude/settings*.json` names a command this route runs, so a directory outside every workspace
- * (`/tmp/x`) is never read: the statusline falls back to the user's own settings.
+ * One settings file's read: its text, absent, refused by its rule (`refused`: placed outside the rule's folder, or a
+ * link out of the agent home), or unreadable with its code.
  */
-export const workspaceProjectDir = async (
+type TSettingsRead =
+  | { kind: 'read'; value: string }
+  | { kind: 'absent' }
+  | { kind: 'refused' }
+  | { kind: 'unreadable'; code: string };
+
+/**
+ * One settings file, read through the agent side (S5b2-2d). A file that is not there, or anything but a file in its
+ * place, is absent. A final link may point anywhere inside the agent home (a dotfile manager's link); a link out of it,
+ * or into the server's state, is refused, as is a file outside the rule's folder. The decision reads only the error's
+ * code and a stat, never the refusal's reason, which the runner protocol does not carry.
+ */
+const readSettings = async (file: string, options: IAgentFileReadOptions): Promise<TSettingsRead> => {
+  const source = agentFileSource(file, { ...options, link: true });
+  try {
+    return { kind: 'read', value: await transcriptText(source) };
+  } catch (error) {
+    if (!isAgentSideDown(error) && isAbsentRead(source, error)) return { kind: 'absent' };
+    if (!isPathConfinementError(error)) return { kind: 'unreadable', code: failureCode(error) };
+  }
+  // A refusal: a folder (or anything but a file) in the file's place is absent, as the read skipped it before.
+  try {
+    const stat = await agentStat(file);
+    return stat === null || stat.kind !== 'file' ? { kind: 'absent' } : { kind: 'refused' };
+  } catch (error) {
+    return { kind: 'unreadable', code: failureCode(error) };
+  }
+};
+
+/**
+ * The last unreadable code logged per settings file (S5b2-2d): the route runs on each status tick of every tab, so a
+ * file is logged once per code, and its entry clears only when that file reads cleanly.
+ */
+const loggedUnreadable = new Map<string, string>();
+
+const settingsRead = (file: string) => { loggedUnreadable.delete(file); };
+
+/** Logs an unreadable settings file once per code, and throws: a later file never names the command in its place. */
+const settingsUnreadable = (file: string, code: string, linkedOut: boolean): never => {
+  if (loggedUnreadable.get(file) !== code) {
+    loggedUnreadable.set(file, code);
+    if (linkedOut) {
+      log.warn({ file, code }, 'statusline settings file is outside the agent home (it, or its folder, links out of it): '
+        + 'no user command runs. Keep the file, or the target of its link, inside the agent home.');
+    } else {
+      log.warn({ file, code }, 'statusline settings unreadable: no user command runs');
+    }
+  }
+  throw new StatusLineSettingsUnreadableError(file, code);
+};
+
+/** The command one settings text names, or null when it names none or does not parse. */
+const commandIn = (raw: string): string | null => {
+  try {
+    const cmd = JSON.parse(raw)?.statusLine?.command;
+    return typeof cmd === 'string' && cmd.trim() ? cmd : null;
+  } catch {
+    return null;
+  }
+};
+
+const PROJECT_SETTINGS = ['settings.local.json', 'settings.json'] as const;
+
+/**
+ * The command a project's `.claude/settings*.json` names. Its files are read only inside a registered workspace
+ * directory, on real paths (S10): each is read through the agent side with a workspace directory as its rule's root,
+ * so the agent side judges the opened file (S5b2-2d), never the server. A file placed outside every directory is not
+ * read and the project names no command; a file the side cannot read rejects (StatusLineSettingsUnreadableError).
+ */
+export const readProjectStatusLineCommand = async (
   projectDir: unknown,
   directories: () => Promise<readonly string[]>,
 ): Promise<string | null> => {
   if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
-  for (const directory of await directories()) {
-    if (await realpathInside(directory, projectDir)) return projectDir;
+  const resolved = path.resolve(projectDir);
+  // The directory that holds the project by name is tried first: it is the one that usually admits it.
+  const ordered = [...await directories()].sort((a, b) =>
+    Number(isInsideOrSame(path.resolve(b), resolved)) - Number(isInsideOrSame(path.resolve(a), resolved)));
+  for (const name of PROJECT_SETTINGS) {
+    const file = path.join(resolved, '.claude', name);
+    let placed = false;
+    for (const directory of ordered) {
+      const read = await readSettings(file, { within: directory });
+      // Refused by a directory that does not hold the project by name: another may hold its real path (a link to it).
+      if (read.kind === 'refused' && !isInsideOrSame(path.resolve(directory), resolved)) continue;
+      placed = true;
+      // Refused where the project sits by name: a link out of the directory or of the agent home, never read.
+      if (read.kind === 'refused') settingsUnreadable(file, PATH_CONFINEMENT_CODE, true);
+      if (read.kind === 'unreadable') settingsUnreadable(file, read.code, false);
+      settingsRead(file);
+      const cmd = read.kind === 'read' ? commandIn(read.value) : null;
+      if (cmd) return cmd;
+      break;
+    }
+    if (!placed) {
+      log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
+      return null;
+    }
   }
-  log.warn({ projectDir }, 'statusline project_dir is outside every workspace directory: its settings are not read');
   return null;
 };
 
 const workspaceDirectories = async (): Promise<string[]> =>
   (await getWorkspaces()).workspaces.flatMap((workspace) => workspace.directories ?? []);
 
-const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
-  const projectDir = await workspaceProjectDir(input.workspace?.project_dir, workspaceDirectories);
-  const candidates: string[] = [];
-  if (projectDir) {
-    candidates.push(path.join(projectDir, '.claude', 'settings.local.json'));
-    candidates.push(path.join(projectDir, '.claude', 'settings.json'));
-  }
-  candidates.push(path.join(agentHome(), '.claude', 'settings.json'));
-
-  for (const file of candidates) {
-    try {
-      const raw = await fs.readFile(file, 'utf-8');
-      const parsed = JSON.parse(raw);
-      const cmd = parsed?.statusLine?.command;
-      if (typeof cmd === 'string' && cmd.trim()) return cmd;
-    } catch {
-      // missing or invalid; try next
-    }
-  }
-  return null;
+/**
+ * The statusLine command in force: the project's local settings, its settings, then the user's own (S5b2-2d: read
+ * through the agent side). A file that cannot be read stops the search with a StatusLineSettingsUnreadableError.
+ */
+export const readUserStatusLineCommand = async (input: IClaudeStatusInput): Promise<string | null> => {
+  const fromProject = await readProjectStatusLineCommand(input.workspace?.project_dir, workspaceDirectories);
+  if (fromProject) return fromProject;
+  const userSettings = path.join(agentHome(), '.claude', 'settings.json');
+  const read = await readSettings(userSettings, { home: true });
+  // The user's file sits exactly where its rule places it: a refusal is a link out of the agent home.
+  if (read.kind === 'refused') return settingsUnreadable(userSettings, PATH_CONFINEMENT_CODE, true);
+  if (read.kind === 'unreadable') return settingsUnreadable(userSettings, read.code, false);
+  settingsRead(userSettings);
+  return read.kind === 'read' ? commandIn(read.value) : null;
 };
 
 /** A status line is one line of text: 1 MiB bounds a command that floods its stdout (S5a r1 F1). */
@@ -128,7 +221,7 @@ const writeRateLimitsIfPresent = async (input: IClaudeStatusInput): Promise<void
   try {
     await writeProviderRateLimits('claude', data);
   } catch (err) {
-    log.debug({ err }, 'failed to write rate-limits.json');
+    log.debug({ err }, 'failed to write the rate-limit cache');
   }
 };
 
@@ -229,7 +322,8 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
       return res.status(200).send(out);
     }
   } catch (err) {
-    log.debug({ err }, 'user statusLine failed');
+    // An unreadable settings file was logged where it was read, once per file and code.
+    if (!(err instanceof StatusLineSettingsUnreadableError)) log.debug({ err }, 'user statusLine failed');
   }
 
   return res.status(204).end();
