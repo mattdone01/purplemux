@@ -99,6 +99,11 @@ PMUX_HOME="$HOME/.purplemux"
 RELEASES="$PMUX_HOME/releases"
 BACKUPS="$PMUX_HOME/backups"
 FIRST_INSTALL_SAVE="$RELEASES/first-install-rollback"
+# The server's threadpool (later_local_hung_fs; src/lib/agent-side/thread-budgets.ts SERVER_THREADPOOL_SIZE): under tsx
+# the pool is up before server.ts's first import, so only the unit's environment sizes it.
+POOL_LINE='Environment=UV_THREADPOOL_SIZE=64'
+# The drop-in as it was before a later deploy added POOL_LINE: the copy that restores it by hand.
+POOL_SAVE="$RELEASES/pool-dropin-save/drop-in.conf"
 CURRENT="$RELEASES/current"
 PREVIOUS="$RELEASES/previous"
 REPO="${DEPLOY_REPO:-$HOME/code/purplemux}"
@@ -139,6 +144,7 @@ S_ACCEPTANCE="-"
 S_ANNOUNCED="-"
 S_HOOKS="-"
 S_AUTH="-"
+S_DROPIN="-"
 
 purplemux_cli() {
   if [[ -n "${DEPLOY_PURPLEMUX:-}" ]]; then
@@ -242,6 +248,7 @@ finish() {
   echo "ANNOUNCED=$S_ANNOUNCED"
   echo "HOOKS=$S_HOOKS"
   echo "AUTH=$S_AUTH"
+  echo "DROPIN=$S_DROPIN"
   ((INTERRUPTED)) && echo "INTERRUPTED=deferred until the swap window closed"
   echo "VERDICT=$verdict"
   rm -rf "$WORK"
@@ -284,6 +291,22 @@ swap_link() {
 
 write_file_atomic() {
   cat >"$2.tmp.$$" <<<"$1" && mv -f "$2.tmp.$$" "$2"
+}
+
+# A drop-in text with POOL_LINE as the last line of its [Service] section, where it overrides an earlier value; every
+# other UV_THREADPOOL_SIZE line goes. A text with no [Service] section fails (exit 1) and prints nothing.
+with_pool_line() {
+  grep -qxF '[Service]' <<<"$1" || return 1
+  awk -v line="$POOL_LINE" '
+    /^Environment=UV_THREADPOOL_SIZE=/ { next }
+    /^\[/ { if (in_service && !done) { print line; done = 1 } in_service = ($0 == "[Service]") }
+    { print }
+    END { if (in_service && !done) print line }' <<<"$1"
+}
+
+# Whether the drop-in FILE sets the pool: its last line that names UV_THREADPOOL_SIZE is POOL_LINE.
+has_pool_line() {
+  [[ -f "$1" ]] && [[ "$(grep -F 'UV_THREADPOOL_SIZE' "$1" | tail -n 1)" == "$POOL_LINE" ]]
 }
 
 # ---- preflight: every refusal here leaves the live service untouched ----
@@ -340,6 +363,26 @@ else
   running="$(dropin_workdir "$DROPIN")"
   [[ "$running" == "$CURRENT" ]] || refuse 2 DROPIN-DRIFT "$DROPIN WorkingDirectory=${running:-<none>}" \
     "WorkingDirectory=$CURRENT (a release install); restore the drop-in by hand before any deploy or rollback"
+fi
+
+# The pool line (later_local_hung_fs, ruling (c) amended): a first install writes it with the drop-in; a later deploy
+# whose drop-in lacks it adds it before the swap (save, atomic write, daemon-reload; a failure refuses before any
+# restart). A rollback keeps it: it only enlarges the pool of the release it goes back to.
+POOL_CHANGE=0
+POOL_DROPIN=""
+if ((FIRST_INSTALL)); then
+  NEW_DROPIN="$(with_pool_line "$NEW_DROPIN")" || refuse 2 DROPIN-POOL "the rewritten drop-in has no [Service] section" \
+    "a drop-in with a [Service] section"
+  S_DROPIN="first install: written with $POOL_LINE"
+elif has_pool_line "$DROPIN"; then
+  S_DROPIN="has $POOL_LINE"
+elif ((ROLLBACK)); then
+  S_DROPIN="unchanged (rollback; no $POOL_LINE)"
+else
+  POOL_DROPIN="$(with_pool_line "$(cat "$DROPIN")")" || refuse 2 DROPIN-POOL "$DROPIN has no [Service] section" \
+    "a drop-in with a [Service] section"
+  POOL_CHANGE=1
+  S_DROPIN="to add $POOL_LINE"
 fi
 
 # ---- rollback on demand ----
@@ -680,6 +723,10 @@ if ((DRY_RUN)); then
     S_QUIET="unknown ($LIST_ERROR)"
   fi
   S_BACKUP="skipped (dry run)"
+  if ((POOL_CHANGE)); then
+    diff -u "$DROPIN" <(printf '%s\n' "$POOL_DROPIN")
+    S_DROPIN="dry run: would add $POOL_LINE to $DROPIN (save first to $POOL_SAVE); nothing written"
+  fi
   # The step a deploy runs before the restart, rendered into a scratch directory instead.
   if install_hooks "$WORK/hooks-preview"; then
     S_HOOKS="dry run: the release rendered $HOOKS_RESULT into a scratch directory; $PMUX_HOME untouched"
@@ -913,6 +960,22 @@ if ((ROLLBACK)); then
   ((healthy)) && finish 0 "rolled-back"
   print_journal
   finish 4 "rollback-unhealthy"
+fi
+
+if ((POOL_CHANGE)); then
+  { mkdir -p "$(dirname "$POOL_SAVE")" && cp -p "$DROPIN" "$POOL_SAVE"; } \
+    || refuse 2 DROPIN-POOL-SAVE "could not copy $DROPIN to $POOL_SAVE" "a saved copy before the drop-in changes; nothing changed"
+  if ! write_file_atomic "$POOL_DROPIN" "$DROPIN"; then
+    rm -f "$DROPIN.tmp.$$"
+    refuse 2 DROPIN-POOL-WRITE "could not write $DROPIN" "the drop-in written in one rename; it is unchanged and nothing restarted"
+  fi
+  diff -u "$POOL_SAVE" "$DROPIN"
+  if ! "$SYSTEMCTL" --user daemon-reload; then
+    cp -p "$POOL_SAVE" "$DROPIN.tmp.$$" && mv -f "$DROPIN.tmp.$$" "$DROPIN"
+    refuse 2 DROPIN-POOL-RELOAD "systemctl --user daemon-reload exited non-zero after $POOL_LINE was added" \
+      "a reload before any restart; the saved drop-in is back and nothing restarted"
+  fi
+  S_DROPIN="added $POOL_LINE (saved copy: $POOL_SAVE)"
 fi
 
 if ((FIRST_INSTALL)); then

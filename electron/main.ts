@@ -173,6 +173,8 @@ const buildServerLaunchAgentPlist = (): string => {
       <string>1</string>
       <key>NODE_ENV</key>
       <string>production</string>
+      <key>UV_THREADPOOL_SIZE</key>
+      <string>64</string>
       <key>__PMUX_APP_DIR</key>
       <string>${escapePlistValue(appPath)}</string>
       <key>__PMUX_APP_DIR_UNPACKED</key>

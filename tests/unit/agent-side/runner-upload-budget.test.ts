@@ -8,7 +8,7 @@ import {
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 // The unit's pool, so the tail and write budgets are the table's, not scaled to this test process's pool.
-import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 import { startRunnerServer } from '@/lib/agent-side/runner-server';
 import { MAX_QUEUED, RunnerConnection, RUNNER_TIMINGS, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import type { IAgentSide } from '@/lib/agent-side/types';

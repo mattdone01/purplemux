@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS } from '@/lib/agent-side/runner-side';
 

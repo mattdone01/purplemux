@@ -8,7 +8,7 @@ import type { TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
 
 /**
  * The names of this process's own sizing that a child never takes from it: the threadpool that the runner's unit and the
- * bin set (runner-budgets.ts). A node child would start every thread of it at its first pool call (#219 r1 (4)). A
+ * bin set (thread-budgets.ts). A node child would start every thread of it at its first pool call (#219 r1 (4)). A
  * request's own changes can still set one.
  */
 export const SIDE_ONLY_ENV = ['UV_THREADPOOL_SIZE'] as const;

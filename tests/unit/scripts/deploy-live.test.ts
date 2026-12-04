@@ -1505,4 +1505,116 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     expect(status).toBe(2);
     expect(out).toContain('usage: deploy-live.sh');
   });
+
+  describe('the server threadpool line in the drop-in (later_local_hung_fs, ruling (c) amended)', () => {
+    const POOL = 'Environment=UV_THREADPOOL_SIZE=64';
+    const save = () => path.join(h.releases, 'pool-dropin-save', 'drop-in.conf');
+    /** A later install's drop-in as the live one is today: release paths and no pool line. */
+    const withoutPool = () => {
+      const current = path.join(h.releases, 'current');
+      const text = `[Service]\nWorkingDirectory=${current}\nExecStart=\nExecStart=${current}/node_modules/.bin/tsx server.ts\n`;
+      fs.writeFileSync(h.dropIn, text);
+      return text;
+    };
+
+    it('a first install writes the line in its drop-in, as the last line of [Service]', () => {
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(0);
+      const lines = fs.readFileSync(h.dropIn, 'utf-8').trimEnd().split('\n');
+      expect(lines.at(-1)).toBe(POOL);
+      expect(lines.filter((line) => line.includes('UV_THREADPOOL_SIZE'))).toEqual([POOL]);
+      expect(field(out, 'DROPIN')).toBe(`first install: written with ${POOL}`);
+    });
+
+    it('line present: a later install leaves the drop-in as it is, with no extra reload', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const before = fs.readFileSync(h.dropIn, 'utf-8');
+      const reloads = (h.log('systemctl').match(/daemon-reload/g) ?? []).length;
+      const { status, out } = h.run([h.commit('second')]);
+      expect(status, out).toBe(0);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(before);
+      expect(field(out, 'DROPIN')).toBe(`has ${POOL}`);
+      expect((h.log('systemctl').match(/daemon-reload/g) ?? []).length).toBe(reloads);
+      expect(fs.existsSync(save())).toBe(false);
+    });
+
+    it('line absent: a later install saves the drop-in, adds the line, reloads, then restarts', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const old = withoutPool();
+      fs.writeFileSync(path.join(h.state, 'systemctl.log'), '');
+      const { status, out } = h.run([h.commit('second')]);
+      expect(status, out).toBe(0);
+      expect(fs.readFileSync(save(), 'utf-8')).toBe(old);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(`${old}${POOL}\n`);
+      expect(field(out, 'DROPIN')).toBe(`added ${POOL} (saved copy: ${save()})`);
+      expect(out).toContain(`+${POOL}`);
+      // The reload comes before the one restart, and the DROPIN-DRIFT check still held.
+      expect(h.log('systemctl')).toMatch(/--user daemon-reload[\s\S]*--user restart purplemux\.service/);
+      expect(restarts(h)).toBe(1);
+    });
+
+    it('an earlier value is replaced, and a later section keeps its lines', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const current = path.join(h.releases, 'current');
+      fs.writeFileSync(h.dropIn, `[Service]\nEnvironment=UV_THREADPOOL_SIZE=8\nWorkingDirectory=${current}\nExecStart=\nExecStart=${current}/node_modules/.bin/tsx server.ts\n\n[Unit]\nDescription=x\n`);
+      expect(h.run([h.commit('second')]).status).toBe(0);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(
+        `[Service]\nWorkingDirectory=${current}\nExecStart=\nExecStart=${current}/node_modules/.bin/tsx server.ts\n\n${POOL}\n[Unit]\nDescription=x\n`,
+      );
+    });
+
+    it('a failed daemon-reload after the line puts the saved drop-in back and refuses before any restart or swap', () => {
+      const first = h.sha();
+      expect(h.run([first]).status).toBe(0);
+      const old = withoutPool();
+      const restartsBefore = restarts(h);
+      fs.writeFileSync(path.join(h.state, 'reload-fail'), '');
+      const { status, out } = h.run([h.commit('second')]);
+      expect(status, out).toBe(2);
+      expect(out).toContain('REFUSED DROPIN-POOL-RELOAD');
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(old);
+      expect(restarts(h)).toBe(restartsBefore);
+      expect(link(path.join(h.releases, 'current'))).toBe(path.join(h.releases, first.slice(0, 12)));
+    });
+
+    it('a dry run prints the change and writes nothing', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      const old = withoutPool();
+      const { status, out } = h.run([h.commit('second'), '--dry-run']);
+      expect(status, out).toBe(0);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(old);
+      expect(fs.existsSync(save())).toBe(false);
+      expect(out).toContain(`+${POOL}`);
+      expect(field(out, 'DROPIN')).toBe(`dry run: would add ${POOL} to ${h.dropIn} (save first to ${save()}); nothing written`);
+    });
+
+    it('a rollback keeps the line: on demand, and after a later install that fails health', () => {
+      const first = h.sha();
+      expect(h.run([first]).status).toBe(0);
+      withoutPool();
+      expect(h.run([h.commit('second')]).status).toBe(0);
+      const withLine = fs.readFileSync(h.dropIn, 'utf-8');
+      const back = h.run(['--rollback']);
+      expect(back.status, back.out).toBe(0);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(withLine);
+      expect(field(back.out, 'DROPIN')).toBe(`has ${POOL}`);
+
+      withoutPool();
+      h.setHttp('api/health', 503, 'down', restarts(h) + 1);
+      const failed = h.run([h.commit('third')]);
+      expect(failed.status, failed.out).toBe(4);
+      expect(field(failed.out, 'VERDICT')).toBe('rolled-back');
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toContain(POOL);
+    });
+
+    it('--rollback with no line leaves the drop-in as it is', () => {
+      expect(h.run([h.sha()]).status).toBe(0);
+      expect(h.run([h.commit('second')]).status).toBe(0);
+      const old = withoutPool();
+      const { status, out } = h.run(['--rollback']);
+      expect(status, out).toBe(0);
+      expect(fs.readFileSync(h.dropIn, 'utf-8')).toBe(old);
+      expect(field(out, 'DROPIN')).toBe(`unchanged (rollback; no ${POOL})`);
+    });
+  });
 });

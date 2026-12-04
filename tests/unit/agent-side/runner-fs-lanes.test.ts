@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_AGENT_FILES } from '@/lib/agent-side/local-files';
-import { RUNNER_MOUNT_LANE_MAX, RUNNER_THREAD_BUDGETS } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_MOUNT_LANE_MAX, RUNNER_THREAD_BUDGETS } from '@/lib/agent-side/thread-budgets';
 import {
   FsLanes,
   isLaneRefusal,

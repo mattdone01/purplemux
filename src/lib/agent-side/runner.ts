@@ -33,7 +33,7 @@ import { runFileCall } from '@/lib/agent-side/file-wire';
 import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
-import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/thread-budgets';
 import { FsLanes, lanedSide } from '@/lib/agent-side/runner-fs-lanes';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 import { realOrSelf } from '@/lib/homes';
@@ -70,7 +70,7 @@ export interface IRunnerSessionOptions {
    * thread after its session ends, so startRunner gives every session the same one. A session with none has its own.
    */
   lanes?: FsLanes;
-  /** The most tails in flight in this process: the tails row of runner-budgets.ts, scaled to the pool it started with. */
+  /** The most tails in flight in this process: the tails row of thread-budgets.ts, scaled to the pool it started with. */
   tailLimit?: number;
   /**
    * This runner's own home (default `os.homedir()`: the runner runs as the agents' user): the only `linkHome` a tail

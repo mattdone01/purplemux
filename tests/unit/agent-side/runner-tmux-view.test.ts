@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   RUNNER_REFUSED_EXIT,

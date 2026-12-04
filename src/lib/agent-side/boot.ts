@@ -1,9 +1,12 @@
 import { setAgentSide } from '@/lib/agent-side';
 import { loadLocalAgentSide } from '@/lib/agent-side/load-local';
+import { FsLanes, lanedSide, type TLanesLog } from '@/lib/agent-side/runner-fs-lanes';
 import { startServiceUserRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import type { TRunnerLog } from '@/lib/agent-side/runner-side';
 import type { IAgentSide } from '@/lib/agent-side/types';
+import { serverThreads } from '@/lib/agent-side/thread-budgets';
 import { agentUser } from '@/lib/homes';
+import { createLogger } from '@/lib/logger';
 
 // Puts the agent side in place (S5d consult ruling (A)). agent-side/install.ts runs bootAgentSide at import, and
 // server.ts imports that module second, after pristine-env, so the side is there before any module runs a command.
@@ -11,14 +14,38 @@ import { agentUser } from '@/lib/homes';
 
 type TEnv = Readonly<Record<string, string | undefined>>;
 
+/** The lanes' lines in the server's log: a mount that stops or starts to answer, and a pool under the need. */
+const serverLanesLog: TLanesLog = (event, fields) => {
+  const logger = createLogger('agent-side');
+  if (event === 'server-mount-answering') logger.info(fields, event);
+  else logger.warn(fields, event);
+};
+
 /**
- * Single-user mode (PMUX_AGENT_USER unset, today's behaviour): the local side, loaded at run time. Service-user mode:
- * nothing here; the server never loads the local side, and every call refuses (ENOAGENTSIDE) until
+ * The server's lanes in single-user mode (later_local_hung_fs), from the pool the server started with. The local side
+ * runs in the server's own process, so its file calls take the server's threads: the lanes bound them by mount and by
+ * class, as in the runner, and the `server` row stays for the server's own pool work. A pool under the need scales the
+ * rows down, and the server logs `server-threadpool-small` once.
+ */
+export const serverProcessLanes = (env: TEnv, log: TLanesLog = serverLanesLog): FsLanes => {
+  const threads = serverThreads(env);
+  if (threads.small) log('server-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
+  return new FsLanes({ budgets: threads.budgets, log, process: 'server' });
+};
+
+/**
+ * Single-user mode (PMUX_AGENT_USER unset, today's behaviour): the local side, loaded at run time, with its files and
+ * its watch in the server's lanes (lanedSide; its exec, processes, terminals and signals do not use the pool).
+ * Service-user mode: nothing here; the server never loads the local side, and every call refuses (ENOAGENTSIDE) until
  * startServiceUserAgentSide puts the runner side in place.
  */
-export const bootAgentSide = (env: TEnv = process.env, load: () => IAgentSide = loadLocalAgentSide): IAgentSide | null => {
+export const bootAgentSide = (
+  env: TEnv = process.env,
+  load: () => IAgentSide = loadLocalAgentSide,
+  lanes: (env: TEnv) => FsLanes = (at) => serverProcessLanes(at),
+): IAgentSide | null => {
   if (agentUser(env)) return null;
-  const side = load();
+  const side = lanedSide(load(), lanes(env));
   setAgentSide(side);
   return side;
 };

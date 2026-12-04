@@ -3,7 +3,10 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSide, setAgentSide } from '@/lib/agent-side';
-import { bootAgentSide, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
+import { bootAgentSide, serverProcessLanes, startServiceUserAgentSide, stopServiceUserAgentSide } from '@/lib/agent-side/boot';
+import { FsLanes } from '@/lib/agent-side/runner-fs-lanes';
+import { SERVER_POOL_ENV, SERVER_THREAD_BUDGETS, serverThreads } from '@/lib/agent-side/thread-budgets';
+import { MountTable } from '@/lib/mount-table';
 import { LOCAL_ENTRY, loadLocalAgentSide, localEntryOf } from '@/lib/agent-side/load-local';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { isAgentSideDown, REFUSING_AGENT_SIDE } from '@/lib/agent-side/refusing';
@@ -23,10 +26,36 @@ afterEach(async () => {
 });
 
 describe('bootAgentSide', () => {
-  it('single-user mode: loads the local side and puts it in place', () => {
+  it('single-user mode: loads the local side and puts it in place, its files and watch in the server\'s lanes (later_local_hung_fs)', async () => {
     setAgentSide(null);
-    expect(bootAgentSide(SINGLE, () => fakeSide)).toBe(fakeSide);
-    expect(agentSide()).toBe(fakeSide);
+    const stat = vi.fn(async () => ({ size: 1 }));
+    const exec = vi.fn();
+    const local = { kind: 'local', files: { stat }, exec, watch: vi.fn() } as unknown as IAgentSide;
+    const runs: string[] = [];
+    const lanes = new FsLanes({ budgets: { files: 1, tails: 1 } });
+    const run = lanes.run.bind(lanes);
+    vi.spyOn(lanes, 'run').mockImplementation(((cls: 'files' | 'tails', target: string, call: () => Promise<unknown>) => {
+      runs.push(`${cls} ${target}`);
+      return run(cls, target, call);
+    }) as never);
+    let laneEnv: unknown = null;
+    const side = bootAgentSide(SINGLE, () => local, (env) => { laneEnv = env; return lanes; });
+    expect(laneEnv).toBe(SINGLE);
+    expect(agentSide()).toBe(side);
+    expect(side).not.toBe(local);
+    expect(side?.kind).toBe('local');
+    // A file call goes through its lane; exec is the local side's own (no lane).
+    await side?.files.stat('/srv/x');
+    expect(runs).toEqual(['files /srv/x']);
+    expect(stat).toHaveBeenCalledWith('/srv/x', undefined);
+    expect(side?.exec).toBe(exec);
+  });
+
+  it('single-user mode by default: the server\'s own lanes, from the pool it started with', () => {
+    setAgentSide(null);
+    const side = bootAgentSide({ ...SINGLE, ...SERVER_POOL_ENV }, () => fakeSide);
+    expect(side?.kind).toBe('local');
+    expect(Object.getPrototypeOf(side)).toBe(fakeSide);
   });
 
   it('service-user mode: never loads the local side, and the refusing side stays', () => {
@@ -125,5 +154,56 @@ describe('loadLocalAgentSide', () => {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, LOCAL_ENTRY), "exports.LOCAL_AGENT_SIDE = { kind: 'runner' };\n");
     expect(() => loadLocalAgentSide(dir)).toThrow(/holds no local agent side/);
+  });
+});
+
+describe('serverProcessLanes', () => {
+  it('a server started with its pool of 64: no small-pool line, and the files row holds 32 calls in all mounts', async () => {
+    const lines: Array<[string, Record<string, unknown>]> = [];
+    const lanes = serverProcessLanes(SERVER_POOL_ENV, (event, fields) => lines.push([event, fields]));
+    expect(lines).toEqual([]);
+    // 9 mounts of 4 slots hold 36 calls, but the files row holds 32: the 33rd waits.
+    const table = new MountTable({ ttlMs: 60_000, read: () => Array.from({ length: 9 }, (_, n) => `d /m${n} ext4 rw 0 0`).join('\n') });
+    const counted = new FsLanes({ budgets: serverThreads(SERVER_POOL_ENV).budgets, table, process: 'server' });
+    const holds: Array<() => void> = [];
+    const calls = Array.from({ length: 33 }, (_, n) => counted.run('files', `/m${n % 9}/f`, () => new Promise<void>((resolve) => holds.push(resolve))));
+    await Promise.resolve();
+    expect(holds).toHaveLength(SERVER_THREAD_BUDGETS.files);
+    let settled = 0;
+    void Promise.allSettled(calls).then(() => { settled = 1; });
+    while (settled === 0) {
+      holds.splice(0).forEach((release) => release());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(lanes).toBeInstanceOf(FsLanes);
+  });
+
+  it('a server started with no key (libuv\'s pool of 4): the lanes get 1 file call and 1 tail, and the line is logged once', async () => {
+    const lines: Array<[string, Record<string, unknown>]> = [];
+    const lanes = serverProcessLanes({}, (event, fields) => lines.push([event, fields]));
+    expect(lines).toEqual([['server-threadpool-small', { size: 4, need: 64, budgets: { files: 1, tails: 1, server: 1 } }]]);
+    let release: () => void = () => {};
+    const first = lanes.run('files', '/a', () => new Promise<void>((resolve) => { release = resolve; }));
+    let second = false;
+    const next = lanes.run('files', '/b', async () => { second = true; });
+    await Promise.resolve();
+    expect(second).toBe(false);
+    release();
+    await Promise.all([first, next]);
+    expect(second).toBe(true);
+  });
+
+  it('a mount that stops answering logs server-mount-not-answering, never a runner line', async () => {
+    vi.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const lanes = serverProcessLanes(SERVER_POOL_ENV, (event) => lines.push(event));
+      void lanes.run('files', '/', () => new Promise(() => {})).catch(() => {});
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(lines).toContain('server-mount-not-answering');
+      expect(lines.some((line) => line.startsWith('runner-'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
