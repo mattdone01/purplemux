@@ -747,23 +747,27 @@ const watchForJsonlFile = (
   } else {
     const projectsDir = path.dirname(projectDir);
     const projectDirName = path.basename(projectDir);
+    const onProjectDir = () => {
+      if (stopped || !parentWatcher || !existsSync(projectDir)) return;
+      parentWatcher.close();
+      parentWatcher = null;
+      if (existsSync(expectedJsonlPath)) {
+        onJsonlFound();
+      } else {
+        watchProjectDir();
+        if (!stopped && existsSync(expectedJsonlPath)) {
+          onJsonlFound();
+        }
+      }
+    };
     const watchProjectsDir = () => {
       if (stopped) return;
       parentWatcher = watch(projectsDir, (_event, filename) => {
-        if (stopped) return;
-        if (filename === projectDirName && existsSync(projectDir)) {
-          if (parentWatcher) { parentWatcher.close(); parentWatcher = null; }
-          if (existsSync(expectedJsonlPath)) {
-            onJsonlFound();
-          } else {
-            watchProjectDir();
-            if (!stopped && existsSync(expectedJsonlPath)) {
-              onJsonlFound();
-            }
-          }
-        }
+        if (filename === projectDirName) onProjectDir();
       });
       parentWatcher.on('error', () => {});
+      // S5b1 r2 (4): the folder may appear between the mkdir and the watch; check again once armed, as the other branch does.
+      onProjectDir();
     };
     // The agent side makes the folder; the watch starts when it exists (a stop before then starts none).
     void agentSide().files.mkdir(projectsDir, { recursive: true }).then(watchProjectsDir).catch(() => {});

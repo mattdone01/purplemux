@@ -72,6 +72,13 @@ describe('POST /api/workspace mkdir', () => {
     vi.mocked(createWorkspace).mockResolvedValue(workspace);
   });
 
+  it('resolves a directory the user typed with a double slash (S5b1 r2 (3))', async () => {
+    const state = await post({ directory: '/home/mdone//proj', mkdir: true });
+
+    expect(state.statusCode).toBe(200);
+    expect(createWorkspace).toHaveBeenCalledWith('/home/mdone/proj', undefined, undefined, { mkdir: true });
+  });
+
   it('opts the create in when mkdir is true', async () => {
     const state = await post({ directory: '/home/user/fresh', mkdir: true });
 

@@ -581,7 +581,8 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
 export const resolveExistingDir = async (preferred?: string): Promise<string> => {
   const fallback = PRISTINE_ENV.HOME || '/';
   if (!preferred) return fallback;
-  let candidate = preferred;
+  // S5b1 r2 (3): a saved tab cwd is user text ('/a//b'); the agent side takes only a normalized path.
+  let candidate = path.resolve(preferred);
   while (true) {
     try {
       const stat = await agentSide().files.stat(candidate);

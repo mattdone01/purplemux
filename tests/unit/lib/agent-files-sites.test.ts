@@ -112,6 +112,9 @@ const CONVERTED_WITH_READS = [
   'src/lib/timeline-server.ts',
 ];
 
+/** The server entry outside src (review r2 (2)): it loads modules and may write too. */
+const ENTRIES = ['server.ts'].map((file) => path.join(ROOT, file));
+
 const sourcesUnder = (dir: string): string[] =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
@@ -143,7 +146,7 @@ interface IScan {
 /** The whole tree, parsed once (review r1 F6): the re-exporters to a fixed point, then each file's writes. */
 const scanTree = (): IScan => {
   const files = new Map<string, ts.SourceFile>();
-  for (const file of sourcesUnder(SRC)) {
+  for (const file of [...sourcesUnder(SRC), ...ENTRIES]) {
     const kind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     files.set(file, ts.createSourceFile(rel(file), fs.readFileSync(file, 'utf-8'), ts.ScriptTarget.Latest, true, kind));
   }
@@ -192,6 +195,10 @@ describe('every fs write in src is accounted for (S5b1 review r1 F2)', () => {
     expect(entries.filter((file, index) => entries.indexOf(file) !== index)).toEqual([]);
   });
 
+  it('scans the server entry too (review r2 (2))', () => {
+    expect(scan.modules.has('server.ts')).toBe(true);
+  });
+
   it('no module re-exports fs', () => {
     expect([...scan.reexporters].map(rel)).toEqual([]);
   });
@@ -233,6 +240,15 @@ describe('the scanner', () => {
     ['openSync with O_CREAT', "import fs from 'fs'; fs.openSync(a, fs.constants.O_WRONLY | fs.constants.O_CREAT);"],
     ['open with an unknown flag', "import fs from 'fs'; fs.openSync(a, flags);"],
     ['a write stream', "import { createWriteStream } from 'fs'; createWriteStream(a);"],
+    // review r2 (1): an fs value that leaves a member access
+    ['fs inside an object', "import fs from 'fs'; const store = { disk: fs }; store.disk.writeFileSync(a, b);"],
+    ['fs as an argument', "import fs from 'fs/promises'; const put = (d: typeof fs) => d.writeFile(a, b); put(fs);"],
+    ['fs inside an array', "import fs from 'fs'; const [d] = [fs]; d.rmSync(a);"],
+    ['fs returned', "import fs from 'fs'; const disk = () => fs; disk().unlinkSync(a);"],
+    ['fs assigned to a property', "import fs from 'fs'; holder.disk = fs;"],
+    ['fs as a shorthand property', "import fs from 'fs'; use({ fs });"],
+    ['promises as an argument', "import fs from 'fs'; use(fs.promises);"],
+    ['require as an argument', "use(require('fs'));"],
   ])('sees %s', (_why, code) => {
     expect(writesIn(code).length).toBeGreaterThan(0);
   });
@@ -251,6 +267,7 @@ describe('the scanner', () => {
     expect(writesIn("import fs from 'fs/promises'; fs.readFile(a); fs.stat(a); fs.readlink(a); fs.open(a); fs.open(a, 'r');")).toEqual([]);
     expect(writesIn("import fs from 'fs'; fs.openSync(a, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);")).toEqual([]);
     expect(writesIn("import path from 'path'; const writeFile = (x) => x; writeFile(a);")).toEqual([]);
+    expect(writesIn("import fs from 'fs'; const p = fs; const { readFileSync } = fs; type T = typeof fs; p.statSync(a);")).toEqual([]);
   });
 
   it('sees a local module that re-exports fs, and the writes of a module that imports it', () => {
