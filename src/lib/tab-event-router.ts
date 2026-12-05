@@ -48,6 +48,11 @@ export interface ITabEventRoute {
   whenReady?: () => boolean;
   /** A `turn-marker`'s end lines: a coordinator's window lets a BLOCKED or NEEDS-DECISION verdict through (F6). */
   markerLines?: readonly string[];
+  /**
+   * #232 r1 (1), held-input: an async check of the target's screen, run inside the dispatch lock with `whenReady` (and
+   * no settle window). The event is logged only when it is typed: a target that is not ready leaves no undelivered row.
+   */
+  readyCheck?: () => Promise<boolean>;
 }
 
 export interface ITabEventRouteResult {
@@ -56,6 +61,8 @@ export interface ITabEventRouteResult {
   /** Null when the log could not be written (the event was then delivered, never held). */
   seq: number | null;
   duplicate: boolean;
+  /** A `readyCheck` event whose target was not ready: nothing was typed or logged. */
+  notReady?: true;
 }
 
 export interface ITabEventRouterDeps {
@@ -66,7 +73,8 @@ export interface ITabEventRouterDeps {
    * Type the message into the tab. `whenReady` is re-checked inside the tab's dispatch lock, just before
    * the paste, so a tab that started a turn since the check is never typed into.
    */
-  deliver: (workspaceId: string, tabId: string, message: string, whenReady?: () => boolean) => Promise<boolean>;
+  /** True: typed. `not-ready`: a `readyCheck` (or its `whenReady`) refused inside the lock; false: any other failure. */
+  deliver: (workspaceId: string, tabId: string, message: string, whenReady?: () => boolean, readyCheck?: () => Promise<boolean>) => Promise<boolean | 'not-ready'>;
   /** The tab sits at its prompt: idle, or waiting on its own background work, and not halted. */
   atPrompt: (tabId: string) => boolean;
   newDigestId?: () => string;
@@ -184,7 +192,7 @@ export class TabEventRouter {
     if (!whenReady) this.lastPaste.set(key, this.deps.now());
     let delivered = false;
     try {
-      delivered = await this.deps.deliver(workspaceId, tabId, message, whenReady);
+      delivered = (await this.deps.deliver(workspaceId, tabId, message, whenReady)) === true;
       return delivered;
     } finally {
       if (delivered || !whenReady) this.lastPaste.set(key, this.deps.now());
@@ -215,6 +223,7 @@ export class TabEventRouter {
   }
 
   async route(event: ITabEventRoute): Promise<ITabEventRouteResult> {
+    if (event.readyCheck) return this.routeWhenReady(event, event.readyCheck);
     const now = this.deps.now();
     const table = this.tableOrNull();
     if (!table) return this.deliverUnlogged(event);
@@ -261,6 +270,32 @@ export class TabEventRouter {
     // A tab at its prompt with a digest due gets it now; `delivered` says this event went out in it.
     const delivered = cls === 'digest' && await this.flush(event.workspaceId, event.tabId);
     return { class: cls, delivered, seq, duplicate };
+  }
+
+  /**
+   * #232 r1 (1): an urgent event typed only when its target is ready, checked inside the dispatch lock (no settle
+   * window: its readiness is its own). Logged only when typed, so nothing undelivered is left for a later release to type.
+   * A seat that holds its urgent events (mid-rotation) is not ready.
+   */
+  private async routeWhenReady(event: ITabEventRoute, readyCheck: () => Promise<boolean>): Promise<ITabEventRouteResult> {
+    const notReady: ITabEventRouteResult = { class: 'urgent', delivered: false, seq: null, duplicate: false, notReady: true };
+    if (this.deps.holdUrgent?.(event.tabId)) return notReady;
+    const outcome = await this.deps.deliver(event.workspaceId, event.tabId, event.text, event.whenReady, readyCheck);
+    if (outcome === 'not-ready') return notReady;
+    if (outcome !== true) return { class: 'urgent', delivered: false, seq: null, duplicate: false };
+    const now = this.deps.now();
+    this.lastPaste.set(`${event.workspaceId}/${event.tabId}`, now);
+    const table = this.tableOrNull();
+    if (!table) return { class: 'urgent', delivered: true, seq: null, duplicate: false };
+    try {
+      const { whenReady: _whenReady, readyCheck: _readyCheck, ...row } = event;
+      const seq = table.append({ ...row, class: 'urgent', at: now });
+      this.markDelivered(table, [seq], null);
+      return { class: 'urgent', delivered: true, seq, duplicate: false };
+    } catch (err) {
+      log.warn(`held-input event for ${event.tabId} typed but not written: ${err instanceof Error ? err.message : err}`);
+      return { class: 'urgent', delivered: true, seq: null, duplicate: false };
+    }
   }
 
   /**

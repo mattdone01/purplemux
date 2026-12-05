@@ -21,6 +21,12 @@ export interface IAutomatedPromptRequest {
    * passes the tab's at-prompt check, so a turn started since the caller looked is never typed into.
    */
   whenReady?: () => boolean;
+  /**
+   * #232 r1 (1): an async check of the target's screen, run inside the dispatch lock after `whenReady`; false, or a
+   * throw, types nothing (`not-ready`). `whenReady` is checked again after it, just before the paste, so a person who
+   * types or a prompt that opens while the screen is read stops the paste.
+   */
+  readyCheck?: () => Promise<boolean>;
 }
 
 export type TAutomatedPromptResult =
@@ -107,7 +113,7 @@ export class AutomatedPromptDispatcher {
 
   private async submit(
     target: ITab,
-    { message, whenReady }: IAutomatedPromptRequest,
+    { message, whenReady, readyCheck }: IAutomatedPromptRequest,
     checkPolicy: (options?: IAgentDispatchPolicyOptions) => Promise<IPolicyResult>,
   ): Promise<TAutomatedPromptResult> {
     try {
@@ -126,6 +132,10 @@ export class AutomatedPromptDispatcher {
     }
     if (!policy.ok) return { delivered: false, reason: 'model-policy', policy };
     if (whenReady && !whenReady()) return { delivered: false, reason: 'not-ready' };
+    if (readyCheck) {
+      const screenReady = await readyCheck().catch(() => false);
+      if (!screenReady || (whenReady && !whenReady())) return { delivered: false, reason: 'not-ready' };
+    }
 
     try {
       await this.deps.paste(target.sessionName, message);

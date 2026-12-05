@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InboxDispatcher, registerInboxPreflight, type IInboxDispatcherDeps } from '@/lib/inbox-dispatcher';
-import { CLAIM_STALE_MS, enqueueInState, INBOX_MAX_REFUSALS, lineMayShow, withdrawInState } from '@/lib/inbox-store';
+import { awaitsDelivery, CLAIM_STALE_MS, enqueueInState, INBOX_MAX_REFUSALS, lineMayShow, withdrawInState } from '@/lib/inbox-store';
 import type { IInboxItem, IInboxState } from '@/types/inbox';
 import type { IClientTabStatusEntry } from '@/types/status';
 import type { ITab, TPanelType } from '@/types/terminal';
@@ -597,138 +597,132 @@ describe('per-kind paste-time preflight (story 12, consult ruling A′)', () => 
   });
 });
 
-// G2 fault a: a prompt that holds the composer past N minutes raises one alarm, not one per retry.
-describe('a composer held by a prompt (G2 fault a)', () => {
+// G2 fault a, prompt stalls: each delivery attempt's reading of a held screen goes to the held-input watch, which tells
+// the seat's lead once past T1 (5 min), not once per retry. These run the inbox and a real watch on one fake clock.
+describe('a composer held by a prompt (G2 fault a, through the held-input watch)', () => {
   const FEEDBACK_PANE = 'output\n\n  Feedback draft ready\n  1 to review · 2 to send · 0 to dismiss\n';
 
   const held = async () => {
-    const { ComposerHoldTracker } = await import('@/lib/composer-hold-alarm');
+    const { HeldInputWatch } = await import('@/lib/held-input-watch');
     const ctx = setup({ pane: FEEDBACK_PANE });
-    const alarms: unknown[] = [];
+    const lines: string[] = [];
+    const watch = new HeldInputWatch({
+      now: () => ctx.world.clock,
+      leadOf: async () => ({ workspaceId: 'ws-1', tabId: 'tab-orch', tabName: 'orch' }),
+      scrumMaster: async () => null,
+      route: async (_to, text) => { lines.push(text); return 'typed' as const; },
+      push: async () => {},
+      stranded: async (seat) => ctx.world.state.items
+        .filter((i) => i.targetTabId === seat.tabId && awaitsDelivery(i, ctx.world.clock)).length,
+    }, { bootAt: T0 - 60 * 60_000 });
     const dispatcher = new InboxDispatcher({
       ...(ctx.dispatcher as unknown as { deps: IInboxDispatcherDeps }).deps,
-      composerHold: new ComposerHoldTracker({ now: () => ctx.world.clock }),
-      alarmComposerHeld: async (alarm) => { alarms.push(alarm); },
+      observeComposer: (seat, reading) => watch.observeComposer(seat, reading),
     });
-    return { ...ctx, dispatcher, alarms };
-  };
-
-  it('fires once past 5 minutes with the prompt text and the stranded count, through every retry', async () => {
-    const { world, dispatcher, enqueue, enqueueWatch, alarms, deliver } = await held();
-    enqueue('k1');
-    enqueueWatch('k2');
-    for (let second = 0; second <= 30 * 60; second += 20) {
-      world.clock = T0 + second * 1000;
-      await dispatcher.tick();
-    }
-    expect(deliver).not.toHaveBeenCalled();
-    expect(alarms).toEqual([{
-      workspaceId: 'ws-1', tabId: 'tab-w', tabName: 'w', stranded: 2, reason: 'composer-not-empty',
-      prompt: '1 to review · 2 to send · 0 to dismiss', heldForMs: expect.any(Number),
-    }]);
-    expect((alarms[0] as { heldForMs: number }).heldForMs).toBeGreaterThanOrEqual(5 * 60_000);
-  });
-
-  it('a delivery ends the hold: a later hold raises its own alarm', async () => {
-    const { world, dispatcher, enqueue, alarms } = await held();
-    enqueue('k1');
-    const run = async (from: number, minutes: number) => {
+    /** Inbox ticks every 20 s from `from` for `minutes`; the watch ticks with each. */
+    const run = async (from: number, minutes: number, each?: (second: number) => void) => {
       for (let second = 0; second <= minutes * 60; second += 20) {
-        world.clock = from + second * 1000;
+        ctx.world.clock = from + second * 1000;
+        each?.(second);
         await dispatcher.tick();
+        await watch.tick();
       }
     };
+    return { ...ctx, dispatcher, lines, run };
+  };
+
+  it('tells the lead once past 5 minutes, with the prompt text and the stranded count, through every retry', async () => {
+    const { enqueue, enqueueWatch, lines, deliver, run } = await held();
+    enqueue('k1');
+    enqueueWatch('k2');
+    await run(T0, 30);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('[purplemux held-input] ws-1/tab-w has waited 5 min at a screen that is not an empty composer: "1 to review · 2 to send · 0 to dismiss".');
+    expect(lines[0]).toContain('2 lines wait behind it.');
+  });
+
+  it('a delivery ends the hold: a later hold is told again', async () => {
+    const { world, enqueue, lines, run } = await held();
+    enqueue('k1');
     await run(T0, 10);
-    expect(alarms).toHaveLength(1);
+    expect(lines).toHaveLength(1);
     world.pane = EMPTY_CLAUDE;
     await run(T0 + 11 * 60_000, 30);
     world.pane = FEEDBACK_PANE;
     enqueue('k3', 'r-k3abcd');
     await run(T0 + 50 * 60_000, 10);
-    expect(alarms).toHaveLength(2);
+    expect(lines).toHaveLength(2);
   });
 
   // Review r1, item 7: a permission prompt and a needs-input state strand lines as an option list does.
   it.each([
-    ['a permission prompt', { permission: true }, 'native-prompt-active'],
-    ['a question that waits for input', { cliState: 'needs-input' }, 'composer-not-ready:needs-input'],
-  ] as const)('%s is a hold: one alarm past 5 minutes, with the line on screen', async (_label, state, reason) => {
-    const { world, dispatcher, enqueue, alarms, calls } = await held();
+    ['a permission prompt', { permission: true }, 'a permission prompt'],
+    ['a question that waits for input', { cliState: 'needs-input' }, 'a question that waits for input'],
+  ] as const)('%s is a hold: one line past 5 minutes, with the line on screen', async (_label, state, words) => {
+    const { world, enqueue, lines, calls, run } = await held();
     Object.assign(world, state);
     world.pane = 'output\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n';
     enqueue('k1');
-    for (let second = 0; second <= 30 * 60; second += 20) {
-      world.clock = T0 + second * 1000;
-      await dispatcher.tick();
-    }
-    expect(alarms).toEqual([expect.objectContaining({ reason, prompt: '2. No', stranded: 1 })]);
+    await run(T0, 30);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`at ${words}: "2. No".`);
+    expect(lines[0]).toContain('1 line waits behind it.');
     // The pane is read for the prompt text, since these states refuse before the screen check.
     expect(calls).toContain('capture');
   });
 
   // Review r2, item 3: a permission prompt that clears is read again at once, so two short prompts a backoff apart are
   // two holds, never one 5-minute hold.
-  it('two short permission prompts 5 minutes apart raise no alarm; the cleared prompt is retried early', async () => {
-    const { world, dispatcher, enqueue, alarms, item } = await held();
+  it('two short permission prompts 5 minutes apart send nothing; the cleared prompt is retried early', async () => {
+    const { world, dispatcher, enqueue, lines, item, run } = await held();
     world.pane = EMPTY_CLAUDE;
     enqueue('k1');
     world.permission = true;
-    await dispatcher.tick();
+    await run(T0, 0);
     expect(item('i-k1')).toMatchObject({ lastRefusal: 'native-prompt-active' });
     // The item has backed off to the longest step (as after earlier refusals): its next turn is 5 minutes away.
     world.state = { items: world.state.items.map((i) => (i.id === 'i-k1' ? { ...i, attempts: 4, notBefore: T0 + 5 * 60_000 } : i)) };
     // The prompt is answered 20 s later; the agent goes on working.
     world.permission = false;
     world.cliState = 'busy';
-    world.clock = T0 + 20_000;
-    await dispatcher.tick();
+    await run(T0 + 20_000, 0);
     expect(item('i-k1')).toMatchObject({ lastRefusal: 'composer-not-ready:busy', lastAttemptAt: T0 + 20_000 });
     // Later ticks before the backoff do not wake it again.
     world.clock = T0 + 40_000;
     await dispatcher.tick();
     expect(item('i-k1').lastAttemptAt).toBe(T0 + 20_000);
-    // A second short prompt at 5 minutes: a new hold, so no alarm; it too clears early.
+    // A second short prompt at 5 minutes: a new hold, so nothing is sent; it too clears early.
     world.permission = true;
     world.state = { items: world.state.items.map((i) => (i.id === 'i-k1' ? { ...i, notBefore: T0 + 5 * 60_000 } : i)) };
-    world.clock = T0 + 5 * 60_000;
-    await dispatcher.tick();
+    await run(T0 + 5 * 60_000, 0);
     world.permission = false;
-    world.clock = T0 + 5 * 60_000 + 20_000;
-    await dispatcher.tick();
-    expect(alarms).toEqual([]);
+    await run(T0 + 5 * 60_000 + 20_000, 0);
+    expect(lines).toEqual([]);
   });
 
-  it('one permission prompt held past 5 minutes still alarms once', async () => {
-    const { world, dispatcher, enqueue, alarms } = await held();
+  it('one permission prompt held past 5 minutes is told once', async () => {
+    const { world, enqueue, lines, run } = await held();
     world.permission = true;
     enqueue('k1');
-    for (let second = 0; second <= 12 * 60; second += 20) {
-      world.clock = T0 + second * 1000;
-      await dispatcher.tick();
-    }
-    expect(alarms).toEqual([expect.objectContaining({ reason: 'native-prompt-active' })]);
+    await run(T0, 12);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('at a permission prompt');
   });
 
   it('a needs-input state does not end a hold that an option list started', async () => {
-    const { world, dispatcher, enqueue, alarms } = await held();
+    const { world, enqueue, lines, run } = await held();
     enqueue('k1');
-    for (let second = 0; second <= 12 * 60; second += 20) {
-      world.clock = T0 + second * 1000;
-      world.cliState = second < 120 ? 'idle' : 'needs-input';
-      await dispatcher.tick();
-    }
-    expect(alarms).toHaveLength(1);
+    await run(T0, 12, (second) => { world.cliState = second < 120 ? 'idle' : 'needs-input'; });
+    expect(lines).toHaveLength(1);
   });
 
-  it('an agent that is only busy raises nothing', async () => {
-    const { world, dispatcher, enqueue, alarms } = await held();
+  it('an agent that is only busy sends nothing', async () => {
+    const { world, enqueue, lines, run } = await held();
     world.cliState = 'busy';
     enqueue('k1');
-    for (let second = 0; second <= 30 * 60; second += 20) {
-      world.clock = T0 + second * 1000;
-      await dispatcher.tick();
-    }
-    expect(alarms).toEqual([]);
+    await run(T0, 30);
+    expect(lines).toEqual([]);
   });
 });
 

@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { REMOTE_HOOK_SCRIPT_CONTENT, REMOTE_HOOK_URL_FILE } from '@/lib/hook-scripts';
-import { parseSpooledHook, spooledHookQuery } from '@/lib/hook-spool';
+import { hookAuthFingerprint, parseSpooledHook, spooledHookQuery } from '@/lib/hook-spool';
 import { commandStubPath } from './command-stub-path';
 
 // ADR-0022 slice (b): the remote tab's Claude hook, run with a fake curl and tmux. It posts the raw
@@ -81,6 +81,15 @@ describe('remote Claude hook script (ADR-0022)', () => {
     expect(hook?.body).toEqual({ session_id: '0f9e' });
     expect(spooledHookQuery(hook!.query)).toMatchObject({ remote: 'claude', event: 'prompt-submit', session: SESSION });
     expect((fs.statSync(spoolDir()).mode & 0o777)).toBe(0o700);
+  });
+
+  it('a refusal on its token spools the token\'s fingerprint, never the token (later_drain_preboot_auth)', () => {
+    run('stop', '{"session_id":"0f9e"}', { out: '403 0.000200', exit: 0 });
+    const files = spooled();
+    expect(files).toHaveLength(1);
+    const text = fs.readFileSync(path.join(spoolDir(), files[0]), 'utf-8');
+    expect(parseSpooledHook(text)).toMatchObject({ why: '0:403', fp: hookAuthFingerprint('tab-secret') });
+    expect(text).not.toContain('tab-secret');
   });
 
   it('records why it spooled, as the local hook does (PMUX-STUCK-BUSY)', () => {
