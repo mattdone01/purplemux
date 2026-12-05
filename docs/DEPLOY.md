@@ -47,9 +47,9 @@ A tab is mid-turn for the quiet wait when it is busy and its last event is not `
 | Exit | Meaning | Live service |
 |---|---|---|
 | 0 | deployed, rolled back on demand, or dry run | new release (or unchanged on dry run) |
-| 1 | lease probe or acquire failed, announce failed, backup failed, hook pre-install failed, tmux sessions unreadable | unchanged (the hook scripts may already be the release's; they work with the old server) |
-| 2 | refused: usage, ref, disk, build, acceptance, hook installer missing or dry-run render failed, own tab unknown, drop-in drift or rewrite, half-finished first install, rollback target missing or unbuilt | unchanged |
-| 3 | quiet timeout, deploy lease held, another deploy running | unchanged |
+| 1 | lease probe or acquire failed, announce failed, backup failed, hook pre-install failed, tmux sessions unreadable, the mount table unreadable at the check before the swap (`MOUNTS-UNREADABLE`) | unchanged (the hook scripts may already be the release's; they work with the old server) |
+| 2 | refused: usage, ref, disk, build, acceptance, hook installer missing or dry-run render failed, own tab unknown, drop-in drift or rewrite, half-finished first install, rollback target missing or unbuilt, the mount table unreadable in the preflight (`MOUNTS-UNREADABLE`) | unchanged |
+| 3 | quiet timeout, deploy lease held, another deploy running, a FUSE mount that does not answer or a FUSE connection with no mount and a request waiting (`MOUNT-NOT-ANSWERING`, below) | unchanged (after the hook pre-install, the hook scripts may already be the release's; they work with the old server) |
 | 4 | restart, `daemon-reload` or health gate failed; the previous release was restored (`VERDICT=rolled-back`); the automatic rollback failed too (`VERDICT=rollback-failed`, read `ROLLBACK_HEALTH=` and the journal); or an on-demand rollback failed its gate (`VERDICT=rollback-unhealthy`) | previous release, or check by hand on `rollback-failed` / `rollback-unhealthy` |
 
 **Credential (token scoping).** When the fleet key `deploy.deployer` names the tab that runs the script
@@ -59,7 +59,7 @@ unscoped tab list run as the deployer. The owner grants the role by one role-gra
 Otherwise the script reads `~/.purplemux/cli-token`, the old path, which the server counts per route. With neither the
 script refuses before any build (`AUTH-MISSING`, exit 2). A token reaches curl on stdin, never on its command line.
 
-The last lines are one summary block: `RELEASE=`, `PREVIOUS=`, `SESSIONS=kept/before`, `HEALTH=`, `ROLLBACK_HEALTH=` (after a rollback), `QUIET=`, `LEASE=`, `BACKUP=`, `ACCEPTANCE=`, `ANNOUNCED=<delivered>/<recipients>` (`-` without `--announce`; `unavailable (…)` against a server that predates it), `HOOKS=` (`pre-installed 4 scripts (N changed) from …`, `dry run: the release rendered …`, or `skipped (…)` on a rollback to a release without the installer), `AUTH=` (`deployer (<ws>/<tab>)` or `admin-file`), `INTERRUPTED=` (when a signal arrived in the swap window), `VERDICT=`.
+The last lines are one summary block: `RELEASE=`, `PREVIOUS=`, `SESSIONS=kept/before`, `HEALTH=`, `ROLLBACK_HEALTH=` (after a rollback), `QUIET=`, `LEASE=`, `BACKUP=`, `ACCEPTANCE=`, `ANNOUNCED=<delivered>/<recipients>` (`-` without `--announce`; `unavailable (…)` against a server that predates it), `HOOKS=` (`pre-installed 4 scripts (N changed) from …`, `dry run: the release rendered …`, or `skipped (…)` on a rollback to a release without the installer), `AUTH=` (`deployer (<ws>/<tab>)` or `admin-file`), `DROPIN=` (the pool line), `MOUNTS=` (`no FUSE mount`, `all N FUSE mount(s) answered`, `not answering in N s: …`, with `dry run: ` before it on a dry run, and a FUSE connection whose `waiting` count cannot be read named in parentheses), `INTERRUPTED=` (when a signal arrived in the swap window), `VERDICT=`.
 
 ## Acceptance gate
 
@@ -133,6 +133,34 @@ Check the spool after a deploy: `ls ~/.purplemux/hook-spool/` is empty once the 
 polled; `hook-spool/bad/` holds any file that could not be replayed, and the `hook-spool` log group
 names each one.
 
+## Hung FUSE mounts
+
+A thread stuck in a FUSE call does not end at `process.exit` or SIGKILL, and keeps the server's port bound until the
+mount answers. A restart while a mount hangs gives a server that cannot listen, and a rollback whose restart fails the
+same way. So before a restart or a rollback the script checks every FUSE mount (`fuse`, `fuseblk`, `fuse.*`; not
+`fusectl`) in `/proc/self/mountinfo`: one `stat` of a name under the mount that never existed, all at once, bounded by
+3 s. Any answer counts, ENOENT included. A probe that does not answer is left running (SIGKILL cannot end it), in `/`,
+holding none of the script's files; it ends when the mount answers. A FUSE connection in `/sys/fs/fuse/connections` that
+no mount names (the folder is the device number, major<<20|minor; any mount type counts) counts the same when its
+`waiting` count is above 0 at every read across the same 3 s (a lazy unmount by hand leaves one; a busy healthy
+connection reads above 0 now and then). Such a connection may belong to another mount namespace of this user: check
+before an abort. A `waiting` count that cannot be read is named in `MOUNTS=` and not judged.
+
+- The check runs in the preflight (so a deploy does not build first) and again at the top of the swap, before the pool
+  drop-in, the links and the restart: `REFUSED MOUNT-NOT-ANSWERING`, exit 3, naming each mount with its probe pid and
+  its FUSE connection. After the hook pre-install the hook scripts may already be the release's; the server is as it was.
+- The remedy, in order: make the mount answer; or stop the sshfs that serves it (for example its user unit) and start it
+  again after the restart; as a last resort, abort its FUSE connection (`echo 1 > /sys/fs/fuse/connections/<connection>/abort`,
+  the connection the refusal names: major<<20|minor of the mount's major:minor, the minor alone for a `fuse` mount), which
+  ends every waiting request and affects every session that uses the mount.
+  A lazy unmount does not free a stuck thread: it only takes the mount out of the table.
+- A mount that stops answering between the check and the restart (about 1 s) is not caught. A failed restart's rollback
+  never refuses; it names such a mount on stderr (`MOUNT=… not answering: the likely cause of a failed restart`).
+- `--dry-run` runs the check and reports it in `MOUNTS=`. An unreadable mount table refuses (`MOUNTS-UNREADABLE`):
+  exit 2 in the preflight, exit 1 at the swap.
+- Seams: `DEPLOY_MOUNTINFO` (default `$DEPLOY_PROC_ROOT/self/mountinfo`), `DEPLOY_FUSE_CONNECTIONS`
+  (`/sys/fs/fuse/connections`), `DEPLOY_STAT` (`stat`), `DEPLOY_MOUNT_PROBE_S` (3).
+
 ## Health gate
 
 Within 90 s after the restart, all of these must hold:
@@ -169,4 +197,4 @@ Each successful deploy keeps `current` and `previous` and removes other release 
 
 ## Testing
 
-`tests/unit/scripts/deploy-live.test.ts` runs the script against fake `systemctl`, `pnpm`, `curl`, `tmux`, `purplemux`, `journalctl`, acceptance and hook-installer binaries (`DEPLOY_*` overrides), a temporary `HOME` and a real git repository. It never reaches the live service.
+`tests/unit/scripts/deploy-live.test.ts` runs the script against fake `systemctl`, `pnpm`, `curl`, `tmux`, `purplemux`, `journalctl`, `stat`, acceptance and hook-installer binaries (`DEPLOY_*` overrides), a temporary `HOME` and a real git repository. It never reaches the live service.

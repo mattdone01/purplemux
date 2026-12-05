@@ -30,10 +30,12 @@
 # Exit codes:
 #   0  deployed, rolled back on demand, or dry run finished
 #   1  unexpected error (lease probe or acquire failed, announce failed, backup failed, the drop-in's pool line
-#      could not be saved, written, reloaded or loaded)
+#      could not be saved, written, reloaded or loaded, the mount table unreadable at the check before the swap)
 #   2  refused before the live service was touched (usage, ref, disk, build,
 #      acceptance failed or missing, own tab unknown, no credential, drop-in drift, loaded unit unreadable)
-#   3  refused by state: quiet timeout, deploy lease held, another deploy running
+#   3  refused by state: quiet timeout, deploy lease held, another deploy running, a FUSE mount that does not answer a
+#      stat or a FUSE connection with no mount and a request waiting (MOUNT-NOT-ANSWERING: a thread stuck on it would keep
+#      the server's port bound past the restart)
 #   4  restart or health gate failed and the previous release was restored
 #      (VERDICT=rolled-back), or the rollback failed too (rollback-failed /
 #      rollback-unhealthy)
@@ -50,6 +52,8 @@
 # Acceptance: DEPLOY_ACCEPTANCE (default <release>/scripts/acceptance/run.sh),
 # DEPLOY_BASH_GUARD (a bash-guard.py the gate also exercises; optional).
 # Hook scripts: DEPLOY_HOOK_INSTALL (default <release>/scripts/install-hook-scripts.sh).
+# The mount check (later_restart_hung_mount): DEPLOY_MOUNTINFO (default $DEPLOY_PROC_ROOT/self/mountinfo),
+# DEPLOY_FUSE_CONNECTIONS (/sys/fs/fuse/connections), DEPLOY_STAT (stat), DEPLOY_MOUNT_PROBE_S (3, the probe's bound).
 
 set -u
 set -o pipefail
@@ -118,6 +122,12 @@ MIN_FREE_GIB="${DEPLOY_MIN_FREE_GIB:-5}"
 HELPERS="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/deploy-live-helpers.cjs"
 OWN_TAB="${PMUX_TAB_ID:-}"
 PROC_ROOT="${DEPLOY_PROC_ROOT:-/proc}"
+MOUNTINFO_FILE="${DEPLOY_MOUNTINFO:-$PROC_ROOT/self/mountinfo}"
+FUSE_CONNECTIONS="${DEPLOY_FUSE_CONNECTIONS:-/sys/fs/fuse/connections}"
+STAT_BIN="${DEPLOY_STAT:-stat}"
+MOUNT_PROBE_S="${DEPLOY_MOUNT_PROBE_S:-3}"
+[[ "$MOUNT_PROBE_S" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "DEPLOY_MOUNT_PROBE_S=$MOUNT_PROBE_S is not a number of seconds" >&2; exit 2; }
+MOUNT_PROBE_US="$(awk -v s="$MOUNT_PROBE_S" 'BEGIN { printf "%d", s * 1000000 }')"
 
 WORK="$(mktemp -d)"
 exec {SUMMARY_FD}>&1
@@ -146,6 +156,7 @@ S_ANNOUNCED="-"
 S_HOOKS="-"
 S_AUTH="-"
 S_DROPIN="-"
+S_MOUNTS="-"
 
 purplemux_cli() {
   if [[ -n "${DEPLOY_PURPLEMUX:-}" ]]; then
@@ -250,6 +261,7 @@ finish() {
   echo "HOOKS=$S_HOOKS"
   echo "AUTH=$S_AUTH"
   echo "DROPIN=$S_DROPIN"
+  echo "MOUNTS=$S_MOUNTS"
   ((INTERRUPTED)) && echo "INTERRUPTED=deferred until the swap window closed"
   echo "VERDICT=$verdict"
   rm -rf "$WORK"
@@ -323,6 +335,152 @@ read_loaded_unit() {
   LOADED_POOL="$(sed -n 's/^Environment=//p' <<<"$shown" | grep -oE '(^|[[:space:]"])UV_THREADPOOL_SIZE=[0-9]+' | tail -n 1 | sed 's/.*=//')"
   NEED_RELOAD="$(sed -n 's/^NeedDaemonReload=//p' <<<"$shown")"
   [[ "$NEED_RELOAD" == yes || "$NEED_RELOAD" == no ]]
+}
+
+# The clock in microseconds (bash 5 EPOCHREALTIME, the separator dropped whatever the locale).
+now_us() { echo "${EPOCHREALTIME//[!0-9]/}"; }
+
+# probe_mounts (later_restart_hung_mount): one stat per FUSE mount in MOUNTINFO_FILE, all at once, of a name under its
+# point that never existed, so neither the kernel's entry cache nor sshfs's own cache can answer for the far end. Any
+# exit (0, ENOENT, EACCES) within MOUNT_PROBE_S is an answer. The script polls the probes' done files to one deadline,
+# bounded by a count of polls too (EPOCHREALTIME is the wall clock), and never waits past it (no `timeout`: it waits on a
+# child that SIGKILL cannot end); a probe still running then is left, and ends when the mount answers or its connection
+# ends. Each probe runs with / as its working folder and gets the path as an argument, never through a shell; it closes
+# the script's own files first, so a probe left running holds neither the caller's pipe nor the deploy lock.
+# Each FUSE connection in FUSE_CONNECTIONS (a folder named major<<20|minor) that no mount line of any type names (a
+# connection whose mount was lazily unmounted, or one of another mount namespace) is judged by its `waiting` count across
+# the same bound: a request still waiting there keeps a thread stuck as a hung mount does (#231 r1), and only a count
+# above 0 at every read refuses (#231 r2). A count that cannot be read is named in S_MOUNTS and not judged.
+# Sets S_MOUNTS, and MOUNT_STUCK (one entry per mount or connection that does not answer). Returns 0 when every FUSE
+# mount answered (or there is none) and no detached connection waits, 1 when one does not, 2 when the mount table
+# cannot be read.
+probe_mounts() {
+  local -a points=() conns=() subshells=() detached=() dcounts=()
+  local point conn i deadline pending pid polls max_polls dir name count notes="" answered active
+  local -A has_mount=()
+  MOUNT_STUCK=()
+  if ! helper fuse-mounts "$MOUNTINFO_FILE" >"$WORK/fuse-mounts" 2>"$WORK/fuse-mounts.err" \
+    || ! helper mount-connections "$MOUNTINFO_FILE" >"$WORK/mount-connections" 2>>"$WORK/fuse-mounts.err"; then
+    S_MOUNTS="unreadable ($MOUNTINFO_FILE: $(tr '\n' ' ' <"$WORK/fuse-mounts.err"))"
+    return 2
+  fi
+  while IFS= read -r -d '' point && IFS= read -r -d '' conn; do
+    points+=("$point")
+    conns+=("$conn")
+  done <"$WORK/fuse-mounts"
+  while read -r conn; do [[ -n "$conn" ]] && has_mount[$conn]=1; done <"$WORK/mount-connections"
+  # The detached connections: a fusectl folder that no mount line names, of any type. Each is judged by its `waiting`
+  # count, read now, at every poll and at the bound: only a count above 0 at every read refuses (#231 r2: a busy healthy
+  # connection reads above 0 now and then).
+  for dir in "$FUSE_CONNECTIONS"/*; do
+    name="${dir##*/}"
+    [[ "$name" =~ ^[0-9]+$ ]] || continue
+    [[ -n "${has_mount[$name]:-}" ]] && continue
+    if ! count="$(cat "$dir/waiting" 2>/dev/null)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+      notes+="${notes:+; }FUSE connection $name with no mount here: waiting unreadable, not judged"
+      continue
+    fi
+    if ((count > 0)); then
+      detached+=("$name")
+      dcounts+=("$count")
+    fi
+  done
+  answered="no FUSE mount"
+  local probes="$WORK/mount-probes.$BASHPID.$RANDOM"
+  mkdir -p "$probes"
+  for i in "${!points[@]}"; do
+    (
+      # A probe left running must hold none of the script's files: the summary's copy of stdout and the deploy lock.
+      exec 9>&- {SUMMARY_FD}>&-
+      cd / || exit 1
+      "$STAT_BIN" -- "${points[i]}/.pmux-mount-probe-$$-$RANDOM$RANDOM" &
+      echo "$!" >"$probes/$i.pid"
+      wait "$!"
+      : >"$probes/$i.done"
+    ) </dev/null >/dev/null 2>&1 &
+    subshells+=("$!")
+  done
+  deadline=$(($(now_us) + MOUNT_PROBE_US))
+  polls=0
+  max_polls=$((MOUNT_PROBE_US / 50000 + 2))
+  # read_detached: reads each detached connection still above 0; a read of 0 (or no read) clears it.
+  read_detached() {
+    for i in "${!detached[@]}"; do
+      [[ "${dcounts[i]}" == 0 ]] && continue
+      if ! count="$(cat "$FUSE_CONNECTIONS/${detached[i]}/waiting" 2>/dev/null)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+        count=0
+      fi
+      dcounts[i]="$count"
+    done
+  }
+  while :; do
+    pending=0
+    for i in "${!points[@]}"; do [[ -e "$probes/$i.done" ]] || pending=1; done
+    read_detached
+    active=0
+    for i in "${!detached[@]}"; do [[ "${dcounts[i]}" != 0 ]] && active=1; done
+    polls=$((polls + 1))
+    if ((!pending && !active)) || (($(now_us) >= deadline || polls > max_polls)); then break; fi
+    sleep 0.05
+  done
+  # The read at the bound.
+  read_detached
+  for i in "${!points[@]}"; do
+    if [[ -e "$probes/$i.done" ]]; then
+      wait "${subshells[i]}" 2>/dev/null
+    else
+      pid="$(cat "$probes/$i.pid" 2>/dev/null)"
+      MOUNT_STUCK+=("${points[i]} (probe pid ${pid:-${subshells[i]}} left; FUSE connection ${conns[i]:-unknown})")
+      disown "${subshells[i]}" 2>/dev/null
+    fi
+  done
+  ((${#points[@]} > 0)) && answered="all ${#points[@]} FUSE mount(s) answered"
+  for i in "${!detached[@]}"; do
+    [[ "${dcounts[i]}" == 0 ]] && continue
+    MOUNT_STUCK+=("FUSE connection ${detached[i]} with no mount here: waiting above 0 for ${MOUNT_PROBE_S} s (it may belong to another mount namespace of this user)")
+  done
+  if ((${#MOUNT_STUCK[@]} == 0)); then
+    S_MOUNTS="$answered${notes:+ ($notes)}"
+    return 0
+  fi
+  local joined="" entry
+  for entry in "${MOUNT_STUCK[@]}"; do joined+="${joined:+; }$entry"; done
+  S_MOUNTS="not answering in ${MOUNT_PROBE_S} s: $joined${notes:+ ($notes)}"
+  return 1
+}
+
+# The remedy of a refusal (#231 r1, the lead's amended order). A lazy unmount is no remedy: it takes the mount out of the
+# table and leaves the stuck request, and its thread, as they were.
+mount_remedy() {
+  local again="deploy again"
+  ((ROLLBACK)) && again="roll back again"
+  echo "every FUSE mount answers a stat, and no FUSE connection without a mount has a request waiting: a thread stuck" \
+    "on one keeps the server's port bound past a restart, so the new server cannot listen and the rollback's restart" \
+    "fails the same way. First make the mount answer; or stop the sshfs that serves it (for example its user unit) and" \
+    "start it again after the restart; as a last resort, abort its FUSE connection, echo 1 > $FUSE_CONNECTIONS/<connection>/abort" \
+    "with the connection named above, which ends every waiting request and affects every session that uses the mount" \
+    "(a connection with no mount here may serve another mount namespace of this user: check before an abort)." \
+    "A lazy unmount does not free a stuck thread. Then $again. A mount that stops answering between this check and the" \
+    "restart (about 1 s) is not caught: the rollback then names it."
+}
+
+# mount_check UNREADABLE_EXIT: refuses with exit 3 when a FUSE mount or a detached connection does not answer, and with
+# UNREADABLE_EXIT when the mount table cannot be read (2 in the preflight, 1 at the binding check, as the header defines).
+mount_check() {
+  probe_mounts
+  case $? in
+    0) return 0 ;;
+    2) refuse "$1" MOUNTS-UNREADABLE "$S_MOUNTS" "the kernel's mount table, read before any change; nothing changed" ;;
+    *) refuse 3 MOUNT-NOT-ANSWERING "${S_MOUNTS#not answering in }" "$(mount_remedy)" ;;
+  esac
+}
+
+# mount_cause: after a failed restart or health gate, names a FUSE mount or connection that does not answer as the likely
+# cause. It never refuses: a rollback must restore.
+mount_cause() {
+  probe_mounts && return 0
+  local stuck
+  for stuck in "${MOUNT_STUCK[@]}"; do echo "MOUNT=$stuck not answering: the likely cause of a failed restart" >&2; done
 }
 
 # ---- preflight: every refusal here leaves the live service untouched ----
@@ -418,6 +576,16 @@ else
     POOL_CHANGE=2
     S_DROPIN="to reload (the drop-in has $POOL_LINE; the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>})"
   fi
+fi
+
+# The mount check, early (later_restart_hung_mount), so a deploy does not build and gate for minutes before it refuses.
+# The check that binds is the one before the first change (swap, restart, health gate). A dry run reports it.
+if ((DRY_RUN)); then
+  probe_mounts
+  [[ $? == 2 ]] && refuse 2 MOUNTS-UNREADABLE "$S_MOUNTS" "the kernel's mount table; nothing changed"
+  S_MOUNTS="dry run: $S_MOUNTS"
+else
+  mount_check 2
 fi
 
 # ---- rollback on demand ----
@@ -867,6 +1035,12 @@ fi
 
 # ---- swap, restart, health gate ----
 
+# The binding mount check (later_restart_hung_mount): the latest read before the pool drop-in, the links and the restart,
+# for a deploy and for a rollback on demand, so the race to the restart is the smallest. The release's hook scripts may
+# already be installed here (they work with the old server, as after any exit 1 after the pre-install); the server, its
+# links and its drop-in are as they were. An unreadable table is exit 1 here, as the header defines.
+mount_check 1
+
 # Session names; "no server" is an empty list, any other failure is an error.
 list_sessions() {
   if "$TMUX_BIN" -L purple list-sessions -F '#{session_name}' 2>"$WORK/tmux.err" | sort -u >"$1"; then
@@ -995,6 +1169,7 @@ if ((ROLLBACK)); then
   fi
   S_HEALTH="$HEALTH_RESULT"
   ((healthy)) && finish 0 "rolled-back"
+  mount_cause
   print_journal
   finish 4 "rollback-unhealthy"
 fi
@@ -1071,6 +1246,7 @@ fi
 
 if ((!deployed)); then
   S_HEALTH="$HEALTH_RESULT"
+  mount_cause
   deploy_sessions="$S_SESSIONS"
   rolled=1
   if ((FIRST_INSTALL)); then

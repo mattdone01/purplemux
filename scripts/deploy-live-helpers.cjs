@@ -116,6 +116,43 @@ const announceProgress = (status) => {
   return { delivered, settled, total: recipients.length };
 };
 
+/** Whether a mount's type is FUSE: `fuse`, `fuseblk` or `fuse.<subtype>`; `fusectl` is the control file system. */
+const isFuseType = (type) => type === 'fuse' || type === 'fuseblk' || type.startsWith('fuse.');
+
+/**
+ * The name of a device's FUSE connection folder in /sys/fs/fuse/connections: the device number, major<<20|minor, of a
+ * mountinfo major:minor field, or '' for a field that is not one.
+ */
+const connectionOf = (field) => {
+  const m = /^(\d+):(\d+)$/.exec(field ?? '');
+  return m ? String(Number(m[1]) * 1048576 + Number(m[2])) : '';
+};
+
+const decodeMountField = (field) => field.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+
+/**
+ * The FUSE mounts of a `/proc/<pid>/mountinfo` text (later_restart_hung_mount), each point once, with the name of its
+ * connection folder (connectionOf). For a point mounted twice, the last line is the one a path reaches. The point is
+ * decoded as src/lib/mount-table.ts decodes a mount field: the kernel escapes a space, a tab, a newline and a backslash as
+ * three octal digits.
+ */
+const fuseMounts = (text) => {
+  const found = new Map();
+  for (const line of text.split('\n')) {
+    const fields = line.split(' ');
+    const dash = fields.indexOf('-', 6);
+    if (dash < 0 || !fields[4]) continue;
+    const point = decodeMountField(fields[4]);
+    // A later line over the point hides the earlier one, whatever its type: a FUSE one replaces it, another type removes it.
+    if (isFuseType(fields[dash + 1] ?? '')) found.set(point, connectionOf(fields[2]));
+    else found.delete(point);
+  }
+  return [...found].map(([point, connection]) => ({ point, connection }));
+};
+
+/** The connection names of every mount in a mountinfo text, of any type (virtiofs too): the connections that have a mount. */
+const mountConnections = (text) => [...new Set(text.split('\n').map((line) => connectionOf(line.split(' ')[2])).filter((name) => name !== ''))];
+
 /** Whether a roles answer (GET /api/cli/roles?role=deployer) names this tab as the held deployer (token scoping). */
 const isDeployer = (body, workspaceId, tabId) => {
   const roles = body && Array.isArray(body.roles) ? body.roles : [];
@@ -187,6 +224,15 @@ const commands = {
       console.log(0);
     }
   },
+  // fuse-mounts MOUNTINFO_FILE -> each FUSE mount: its point and its connection's name, each ended by a NUL (a point can
+  // hold a newline)
+  'fuse-mounts': ([file]) => {
+    for (const { point, connection } of fuseMounts(fs.readFileSync(file, 'utf-8'))) process.stdout.write(`${point}\0${connection}\0`);
+  },
+  // mount-connections MOUNTINFO_FILE -> the connection name of every mount, one per line
+  'mount-connections': ([file]) => {
+    for (const name of mountConnections(fs.readFileSync(file, 'utf-8'))) console.log(name);
+  },
   // backup SRC DST BETTER_SQLITE3_MODULE
   backup: ([src, dst, modulePath]) => backupSqlite(src, dst, modulePath),
 };
@@ -206,4 +252,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress, isDeployer };
+module.exports = { listShape, agentTabs, midTurnTabs, waitingTabs, pickWorkspaceToken, backupSqlite, announceProgress, isDeployer, fuseMounts, mountConnections };
