@@ -13,7 +13,7 @@ import { SERVER_THREADPOOL_SIZE } from '@/lib/agent-side/thread-budgets';
 const ROOT = path.resolve(__dirname, '../..');
 
 /** A start shape of the server: tsx on server.ts, or a load of the built dist/server.js. */
-const STARTS_SERVER = /\btsx(?: watch)? server\.ts\b|['"]dist['"], ['"]server\.js['"]|dist\/server\.js/;
+const STARTS_SERVER = /\btsx['"]?(?: watch)? server\.ts\b|['"]dist['"], ['"]server\.js['"]|dist\/server\.js/;
 
 const KEY = `UV_THREADPOOL_SIZE=${SERVER_THREADPOOL_SIZE}`;
 
@@ -52,15 +52,20 @@ const STARTS: Record<string, { how: string; passes: (text: string) => boolean }>
   'scripts/acceptance/busy-restart/fake-systemctl.sh': {
     how: "busy-restart's stand-in for systemctl: a start passes the loaded unit's Environment= values to the server, as "
       + 'systemd does, so the key is the one deploy-live.sh writes into the scratch drop-in',
-    passes: (text) => text.includes("loaded_env() { sed -n 's/^Environment=//p' \"$LOADED\"")
-      && text.includes('for kv in $(loaded_env); do'),
+    passes: (text) => [
+      'unit_text() { cat "$PROOF_UNIT" "$PROOF_DROPIN"', // the load reads the drop-in, where deploy-live.sh writes the key
+      "loaded_env() { sed -n 's/^Environment=//p' \"$LOADED\"",
+      'for kv in $(loaded_env); do [[ "$kv" =~ ^[A-Z_][A-Z0-9_]*= && ! "$kv" =~ ^(HOME|PATH|PORT|TMUX_TMPDIR|TMPDIR)= ]]',
+      '"${extra[@]}" "$dir/node_modules/.bin/tsx" server.ts',
+    ].every((piece) => text.includes(piece)),
   },
 };
 
 /** The files that name the entry and start no server. */
 const NAMES_ONLY: Record<string, string> = {
   'scripts/acceptance/busy-restart.sh': "writes the scratch unit and drop-in text; deploy-live.sh adds the key, and the "
-    + 'fake systemctl starts the server',
+    + 'fake systemctl starts the server. The FROM start runs the pre-deploy unit, which has no key by design, so '
+    + 'deploy-live.sh takes its add path',
   'scripts/no-spawn-scan.cjs': 'scans the built dist/server.js as text',
   'scripts/standalone-trace-check.cjs': 'a comment on the standalone trace',
   'tests/unit/build/no-spawn.test.ts': 'writes and reads a fake dist/server.js',
