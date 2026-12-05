@@ -133,6 +133,8 @@ PROOF_PORT='$PORT'
 PROOF_NODE_DIR='$(dirname "$NODE")'
 PROOF_REAL_CURL='$REAL_CURL'
 PROOF_USER='$(id -un)'
+PROOF_UNIT='$UNIT'
+PROOF_DROPIN='$DROPIN'
 EOF
 install -m 755 "$KIT/fake-systemctl.sh" "$BIN/systemctl"
 install -m 755 "$KIT/curl-tap.sh" "$BIN/curl"
@@ -195,6 +197,7 @@ TO="$(git -C "$REPO" rev-parse --verify --quiet "$TO^{commit}")" || refuse TO "n
 check FROM "$FROM"
 check TO "$TO"
 FROM_DIR="$RELEASES/${FROM:0:12}"
+scratch_env_early=(env -i PATH="$BIN:/usr/bin:/bin" HOME="$SH")
 step "build the FROM release ${FROM:0:12} (pnpm store $STORE)"
 git -C "$REPO" worktree add -q --detach "$FROM_DIR" "$FROM" || exit 1
 if ! (cd "$FROM_DIR" && env -u NODE_ENV npm_config_store_dir="$STORE" pnpm install --frozen-lockfile --prefer-offline \
@@ -207,6 +210,8 @@ ln -sfn "$FROM_DIR" "$RELEASES/current"
 printf '[Service]\nWorkingDirectory=%s\nExecStart=\nExecStart=%s/node_modules/.bin/tsx server.ts\n' "$RELEASES/current" "$RELEASES/current" >"$DROPIN"
 printf '[Service]\nWorkingDirectory=%s\nExecStart=%s/node_modules/.bin/tsx server.ts\n' "$RELEASES/current" "$RELEASES/current" >"$UNIT"
 ln -sfn "$RELEASES/current/bin/purplemux.js" "$CLI_LINK"
+# The unit as systemd would have loaded it before the deploy.
+"${scratch_env_early[@]}" "$BIN/systemctl" --user daemon-reload
 # A deploy that checks out TO's own script, as the live deploy runs the primary checkout's.
 git -C "$REPO" worktree add -q --detach "$S/deployer" "$TO" || exit 1
 

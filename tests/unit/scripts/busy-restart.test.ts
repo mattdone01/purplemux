@@ -61,6 +61,7 @@ const run = (args: string[], extra: Record<string, string> = {}) =>
       PROOF_STORE_DIR: store,
       PROOF_FSTYPE_OF: path.join(bin, 'fstype-ext4'),
       PROOF_MIN_FREE_GIB: '0',
+      NODE_ENV: 'test',
       ...extra,
     },
   });

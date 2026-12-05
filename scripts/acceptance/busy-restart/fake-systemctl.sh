@@ -4,8 +4,11 @@
 # as the live unit starts it (`node_modules/.bin/tsx server.ts`, NODE_ENV=production) in the scratch environment, in a
 # process group of its own. It never calls the real systemctl.
 #   start | stop | restart   the scratch server; a stop sends SIGTERM to the group, SIGKILL after 90 s, as systemd's default
+#   daemon-reload            loads the scratch unit file and drop-in, as systemd reads them (<scratch>/ledger/unit.loaded)
 #   show -p MainPID --value  the running server's pid, or 0
-#   daemon-reload, anything else   nothing
+#   show -p Environment -p NeedDaemonReload   the loaded unit's Environment, and whether a file changed since the load
+#   anything else            nothing
+# A start passes the loaded Environment's variables (UV_THREADPOOL_SIZE) to the server, as systemd does.
 # A restart marks the stop gap (<scratch>/ctl/gap) and waits, at most 10 s, for the cut tab's stop to be sent in it.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -14,6 +17,10 @@ source "$HERE/../proof.env"
 S="$PROOF_SCRATCH"
 [[ "$HOME" == "$S/home" ]] || { echo "busy-restart fake systemctl: HOME=$HOME is not the scratch home" >&2; exit 97; }
 PIDFILE="$S/ledger/server.pid"
+LOADED="$S/ledger/unit.loaded"
+unit_text() { cat "$PROOF_UNIT" "$PROOF_DROPIN" 2>/dev/null; }
+# The loaded Environment= values, joined as systemctl show prints them; HOME, PATH and PORT stay the scratch's own.
+loaded_env() { sed -n 's/^Environment=//p' "$LOADED" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 log() { echo "$(date +%s%3N) $*" >>"$S/ledger/systemctl.log"; }
 [[ "${1:-}" == --user ]] && shift
 cmd="${1:-}"
@@ -42,10 +49,12 @@ start_server() {
   [[ -n "$dir" && -x "$dir/node_modules/.bin/tsx" ]] || { log "no built release at current"; return 1; }
   (
     cd "$dir" || exit 1
+    extra=()
+    for kv in $(loaded_env); do [[ "$kv" =~ ^[A-Z_][A-Z0-9_]*= && ! "$kv" =~ ^(HOME|PATH|PORT|TMUX_TMPDIR|TMPDIR)= ]] && extra+=("$kv"); done
     exec setsid env -i \
       PATH="$S/bin:$PROOF_NODE_DIR:/usr/local/bin:/usr/bin:/bin" HOME="$S/home" TMUX_TMPDIR="$PROOF_TMUX_DIR" \
       TMPDIR="$S/tmp" PORT="$PROOF_PORT" HOST=localhost NODE_ENV=production LANG=C.UTF-8 TERM=xterm-256color \
-      USER="$PROOF_USER" SHELL=/bin/bash "$dir/node_modules/.bin/tsx" server.ts
+      USER="$PROOF_USER" SHELL=/bin/bash "${extra[@]}" "$dir/node_modules/.bin/tsx" server.ts
   ) >>"$S/ledger/server.log" 2>&1 </dev/null 9>&- &
   pid=$!
   echo "$pid" >"$PIDFILE"
@@ -62,7 +71,15 @@ case "$cmd" in
     stop_server
     start_server
     ;;
-  show) running_pid || echo 0 ;;
+  daemon-reload) unit_text >"$LOADED" ;;
+  show)
+    if [[ " $* " == *" MainPID "* ]]; then
+      running_pid || echo 0
+    else
+      echo "Environment=$(loaded_env)"
+      if [[ "$(unit_text)" == "$(cat "$LOADED" 2>/dev/null)" ]]; then echo NeedDaemonReload=no; else echo NeedDaemonReload=yes; fi
+    fi
+    ;;
   *) ;;
 esac
 exit 0
