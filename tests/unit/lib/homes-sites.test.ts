@@ -40,6 +40,7 @@ const HOMES_BY_FILE: Record<string, string[]> = {
   'src/lib/standing-orders-store.ts': SERVER,
   'src/lib/logger.ts': SERVER,
   'src/lib/coordination-audit.ts': SERVER,
+  'src/lib/tab-start-bound.ts': SERVER,
   'src/lib/tab-token.ts': SERVER,
   'src/lib/workspace-token.ts': SERVER,
   'src/lib/service-token.ts': SERVER,

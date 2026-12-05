@@ -73,6 +73,7 @@ const SERVER_STORE: Record<string, string> = {
   'src/lib/standup-store.ts': 'workspaces/<ws>/standups',
   'src/lib/stats/daily-report-builder.ts': 'stats/ (its cache)',
   'src/lib/stats/stats-cache.ts': 'stats/',
+  'src/lib/tab-start-bound.ts': 'session-starts.json (the session start records)',
   'src/lib/tab-token.ts': 'tab-tokens.json, a secret',
   'src/lib/turn-error-holds.ts': 'its JSON',
   'src/lib/vapid-keys.ts': 'the push keys, a secret',
@@ -322,6 +323,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
   'src/lib/tab-orphans.ts': [['server', '/proc/uptime', 'readFile(file)']],
   'src/lib/tab-reaper.ts': [['server', 'the server\'s own /proc entry: whether this host has one', 'access(\'/proc/self/environ\')']],
   'src/lib/tab-role.ts': [['server', 'npx in the server\'s own node folder (process.execPath)', 'access(path.join(dir, \'npx\'))']],
+  'src/lib/tab-start-bound.ts': [['server', 'session-starts.json (the session start records)', 'readFileSync(startsFile())']],
   'src/lib/tab-token.ts': [['server', 'the tab tokens file', 'readFileSync(file)']],
   'src/lib/timeline-server.ts': [
     ['server', 'a remote tab\'s copy of its transcript', 'existsSync(copy.jsonlPath)'],

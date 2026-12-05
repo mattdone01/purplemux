@@ -1,6 +1,7 @@
 import os from 'os';
 import path from 'path';
 import { fileRequestError, isAgentPath, MAX_FILE_BYTES, type TFileCall } from '@/lib/agent-side/file-grammar';
+import { procFindRequestError, procRequestError } from '@/lib/agent-side/proc';
 import { isAgentSignal } from '@/lib/agent-side/signal';
 import { tailRequestError } from '@/lib/agent-side/tail-grammar';
 import {
@@ -8,7 +9,9 @@ import {
   AGENT_UNKNOWN_CODE,
 } from '@/lib/agent-side/types';
 import { PATH_CONFINEMENT_CODE } from '@/lib/confine';
-import type { IAgentFilePin, IAgentReadRule, IAgentSignalRequest, TAgentEnv, TAgentEnvBase } from '@/lib/agent-side/types';
+import type {
+  IAgentFilePin, IAgentReadRule, IAgentSignalRequest, TAgentEnv, TAgentEnvBase, TAgentProcEnvName, TAgentProcField,
+} from '@/lib/agent-side/types';
 
 // The runner protocol (service-user mode, S5c; design §R2-D1 "Runner protocol limits (F10)"). The server and the
 // runner exchange frames over one unix socket: a 4-byte big-endian length, then that many bytes of one JSON object.
@@ -94,11 +97,29 @@ export const MAX_PROCESS_TAILS = 2 * MAX_TAILS;
 /** The code of the runner's refusal of a tail past MAX_PROCESS_TAILS: that tail only, never the connection. */
 export const AGENT_TAIL_BUDGET_FULL = 'agent-tail-budget-full';
 /**
+ * The most `proc` reads one connection holds at the runner at one time (later_runner_proc): sent and not yet answered,
+ * one the server gave up on at its deadline included. The server holds a further read in its queue; a runner that is
+ * sent one more drops the connection.
+ */
+export const MAX_PROCS = 32;
+/** The most `procFind` scans one connection holds at the runner at one time, as MAX_PROCS. */
+export const MAX_FINDS = 2;
+/** A `proc` read is answered within this. A read of a process in D state can hang on its memory lock; it then stays held. */
+export const PROC_ANSWER_MS = 5_000;
+/** A `procFind` scan is answered within this: a busy host has thousands of processes. */
+export const FIND_ANSWER_MS = 15_000;
+/**
+ * The code of the runner's refusal of a `proc` or `procFind` past its process budget (thread-budgets.ts): that call
+ * only, never the connection.
+ */
+export const AGENT_PROC_BUDGET_FULL = 'agent-proc-budget-full';
+/**
  * The protocol version in the hello. 2: the tail op (S5c-4), with the birth time in its pin. 3: the file call `realpath`
  * (S5b2-2d part 5). 4: the read rule's `linkHome` (S5b2-2d): a runner of 3 would read a rule with it as one without, so
- * the server refuses it at the hello. 5: the file call `readlink` (S5b2-2d part 7c-3).
+ * the server refuses it at the hello. 5: the file call `readlink` (S5b2-2d part 7c-3). 6: the `proc` and `procFind` ops
+ * (later_runner_proc).
  */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 /** The longest error message a runner may send; the runner cuts a longer one. */
 export const MAX_ERROR_MESSAGE = 8 * 1024;
 
@@ -377,8 +398,36 @@ export interface ITailWire {
   expect?: IAgentFilePin;
 }
 
+/**
+ * One read of an agent process's /proc fields (later_runner_proc; IAgentSide.proc). The answer is `res` ok with the
+ * record (proc-wire.ts), or an error (EINVAL, ENOSYS, AGENT_PROC_BUDGET_FULL).
+ */
+export interface IProcWire {
+  t: 'req';
+  id: number;
+  op: 'proc';
+  pid: number;
+  fields: TAgentProcField[];
+  env?: TAgentProcEnvName[];
+  expectStart?: string;
+}
+
+/**
+ * One scan of the agents' processes (IAgentSide.procFind). The answer is `res` ok with `{ matches, unread }`, or an
+ * error (E2BIG).
+ */
+export interface IProcFindWire {
+  t: 'req';
+  id: number;
+  op: 'procFind';
+  env?: { name: 'PMUX_TAB_ID'; value: string };
+  /** With `env` only: the start time an unread process must reach to count (IAgentProcFindRequest.startedAfter). */
+  startedAfter?: string;
+}
+
 export type TServerMessage =
-  | { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | IWatchWire | IUnwatchWire | ITailWire | TOpenWire | TStreamWire;
+  | { t: 'hb' } | IExecWire | ISignalWire | IFileWire | IFileChunkWire | IWatchWire | IUnwatchWire | ITailWire | IProcWire
+  | IProcFindWire | TOpenWire | TStreamWire;
 
 const checkEnvBase = (value: unknown): TAgentEnvBase => {
   if (value === 'own' || value === 'shell') return value;
@@ -511,6 +560,12 @@ export const checkServerMessage = (message: Record<string, unknown>): TServerMes
     if (reason) throw new ProtocolError(reason);
     return message as unknown as ITailWire;
   }
+  if (message.op === 'proc' || message.op === 'procFind') {
+    const { t: _t, id: _id, ...fields } = message;
+    const reason = message.op === 'proc' ? procRequestError(fields) : procFindRequestError(fields);
+    if (reason) throw new ProtocolError(reason);
+    return message as unknown as IProcWire | IProcFindWire;
+  }
   if (message.op === 'watch') {
     exactKeys(message, ['t', 'id', 'op', 'w', 'path', 'kind'], ['name']);
     if (!isId(message.w)) throw new ProtocolError('bad watch id');
@@ -574,7 +629,7 @@ const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
  */
 export const FILE_ERROR_CODES: ReadonlySet<string> = new Set([
   AGENT_FILE_TOO_LARGE, AGENT_LIST_TOO_LARGE, PATH_CONFINEMENT_CODE, AGENT_NOT_REGULAR, AGENT_UPLOAD_BUDGET_FULL, AGENT_FILE_REPLACED,
-  AGENT_TAIL_BUDGET_FULL,
+  AGENT_TAIL_BUDGET_FULL, AGENT_PROC_BUDGET_FULL,
 ]);
 
 /**

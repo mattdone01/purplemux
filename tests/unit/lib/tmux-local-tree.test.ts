@@ -115,7 +115,7 @@ describe('liveTmuxProcesses (fake /proc)', () => {
   const argvRead: number[] = [];
   const deps: ITmuxProcessDeps = {
     // The side's scan: its own euid (1000) only.
-    procFind: async () => Object.entries(procs).filter(([, p]) => p.uid === 1000).map(([pid]) => ({ pid: Number(pid), startTime: '1' })),
+    procFind: async () => ({ matches: Object.entries(procs).filter(([, p]) => p.uid === 1000).map(([pid]) => ({ pid: Number(pid), startTime: '1' })), unread: 0 }),
     comm: async (pid) => procs[pid]?.comm ?? null,
     argv: async (pid) => { argvRead.push(pid); return procs[pid]?.argv ?? null; },
   };
@@ -127,6 +127,11 @@ describe('liveTmuxProcesses (fake /proc)', () => {
 
   it('a process table that cannot be listed is null, never "none"', async () => {
     expect(await liveTmuxProcesses({ ...deps, procFind: async () => { throw new Error('no /proc'); } }, 'purple', null)).toBeNull();
+  });
+
+  it('#223 r1 (2): a scan that could not read a process is null too: a tmux it left out may name the socket', async () => {
+    const scan = await deps.procFind({});
+    expect(await liveTmuxProcesses({ ...deps, procFind: async () => ({ ...scan, unread: 1 }) }, 'purple', null)).toBeNull();
   });
 });
 
