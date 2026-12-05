@@ -134,7 +134,7 @@ describe('the wake-class table (AC 1)', () => {
       'ready-for-review', 'turn-ended', 'idle-no-end-line', 'long-wait', 'stuck', 'probe-failed', 'mission', 'resume', 'message', 'watch',
       'deploy', 'note', 'red-main', 'rotate', 'turn-marker', 'bg-completed', 'bg-failed', 'bg-exited-unknown', 'bg-died',
       'bg-host-unreachable', 'heartbeat', 'flag', 'alarm', 'tab-send', 'standing-order', 'curator-candidate',
-      'note-acked', 'note-pointer-spent', 'orphan-sweep', 'orphan-suspect']);
+      'note-acked', 'note-pointer-spent', 'orphan-sweep', 'orphan-suspect', 'held-input']);
     expect(new Set(Object.keys(WAKE_CLASS_TABLE))).toEqual(pinned);
     // PMUX-NOTE-DELIVERY: an ack is recorded, never typed; a pointer line that may sit in a composer wakes its sender.
     expect(classifyWake('note-acked')).toBe('log');
@@ -143,6 +143,7 @@ describe('the wake-class table (AC 1)', () => {
     expect(classifyWake('message')).toBe('urgent');
     // F6 change 2: the standup due line is deleted, so its kind is no longer in the table.
     expect(Object.prototype.hasOwnProperty.call(WAKE_CLASS_TABLE, 'standup-due')).toBe(false);
+    expect(classifyWake('held-input')).toBe('urgent');
     expect(classifyWake('something-new')).toBe('urgent');
     expect(classifyWake('toString')).toBe('urgent');
     expect(classifyWake('__proto__')).toBe('urgent');

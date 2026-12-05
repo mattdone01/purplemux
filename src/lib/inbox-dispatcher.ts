@@ -1,9 +1,9 @@
 import { isAgentPanelType } from '@/lib/agent-panel-types';
 import { AGENT_UNREAD, checkComposerReady, readComposerScreen } from '@/lib/composer-readiness';
-import { HELD_SCREEN_REASONS, promptTextOf, type ComposerHoldTracker, type IComposerHoldAlarm, type TComposerHoldReading } from '@/lib/composer-hold-alarm';
+import { HELD_SCREEN_REASONS, promptTextOf } from '@/lib/composer-hold-alarm';
+import { heldWhatOf, type IHeldSeat, type THeldReading } from '@/lib/held-input-watch';
 import { type CoordinatorWindow, WINDOW_DEFERRAL, WINDOW_EXEMPT_INBOX_KINDS, getCoordinatorWindow } from '@/lib/coordinator-window';
 import {
-  awaitsDelivery,
   claimNoticeInState,
   deferInState,
   deliverInState,
@@ -91,10 +91,11 @@ export interface IInboxDispatcherDeps {
   pressEnter?: (sessionName: string) => Promise<void>;
   /** The fleet switch `tab-send.queue` (ADR-0050); off, every queued message is refused `queue-off`. Absent: on. */
   messageQueueEnabled?: () => Promise<boolean>;
-  /** G2 fault a: how long each tab's deliveries have read a held screen. Absent: no alarm. */
-  composerHold?: ComposerHoldTracker;
-  /** G2 fault a: raise the one alarm of a hold (the tab's orchestrator, else the owner push route). Best effort. */
-  alarmComposerHeld?: (alarm: IComposerHoldAlarm) => Promise<unknown>;
+  /**
+   * G2 fault a, prompt stalls: each delivery attempt's reading of the target's screen, to the held-input watch, which
+   * times the hold and tells the seat's lead and then the Scrum Master (held-input-watch.ts). Absent: not reported.
+   */
+  observeComposer?: (seat: IHeldSeat, reading: THeldReading) => void;
   /**
    * G2 (review r1, item 5): the target's allow-list, judged again on a queued message just before its claim, with the
    * list and the mode in force then. Absent: nothing is judged here.
@@ -254,39 +255,30 @@ export class InboxDispatcher {
     }
     else if (attempt.outcome !== 'refused' && attempt.outcome !== 'withdrawn' && attempt.outcome !== 'deferred') log.info({ id: item.id, tabId: item.targetTabId, ...attempt }, `inbox ${attempt.outcome}`);
     if (attempt.outcome === 'rejected' && attempt.tellSender) await this.tellSender(item, attempt.tellSender);
-    await this.observeHold(item, attempt);
+    this.observeHold(item, attempt);
   }
 
   /**
-   * G2 fault a: a held refusal ({@link HELD_SCREEN_REASONS}) counts toward the tab's hold; a delivery, a window deferral
-   * (the screen read ready) or an agent that moved on (any other `composer-not-ready:*`) ends it; any other outcome read
-   * no screen and changes nothing. A hold with no held reading for 2N is stale and starts again.
+   * G2 fault a: a held refusal ({@link HELD_SCREEN_REASONS}) is a held reading of the tab's screen; a delivery, a window
+   * deferral (the screen read ready) or an agent that moved on (any other `composer-not-ready:*`) is a reading that ends
+   * it; any other outcome read no screen and reports nothing. The held-input watch keeps the time.
    */
-  private async observeHold(item: IInboxItem, attempt: TAttempt): Promise<void> {
-    const tracker = this.deps.composerHold;
-    if (!tracker) return;
-    let reading: TComposerHoldReading | null = null;
+  private observeHold(item: IInboxItem, attempt: TAttempt): void {
+    const observe = this.deps.observeComposer;
+    if (!observe) return;
+    let reading: THeldReading | null = null;
     if (attempt.outcome === 'refused' && HELD_SCREEN_REASONS.has(attempt.reason)) {
-      reading = { heldScreen: true, reason: attempt.reason, prompt: attempt.prompt ?? null };
+      const prompt = attempt.prompt ?? null;
+      reading = { held: true, what: heldWhatOf(attempt.reason, prompt), prompt };
     } else if (attempt.outcome === 'delivered' || attempt.outcome === 'deferred'
       || (attempt.outcome === 'refused' && attempt.reason.startsWith(STATE_REFUSAL))) {
-      reading = { heldScreen: false };
+      reading = { held: false };
     }
     if (!reading) return;
-    const firing = tracker.observe(item.targetWorkspaceId, item.targetTabId, reading);
-    if (!firing) return;
     try {
-      const now = this.deps.now();
-      const stranded = await this.deps.mutate((state) => ({
-        state,
-        value: state.items.filter((i) => i.targetWorkspaceId === item.targetWorkspaceId && i.targetTabId === item.targetTabId && awaitsDelivery(i, now)).length,
-      }));
-      const tab = await this.deps.findTab(item.targetWorkspaceId, item.targetTabId).catch(() => null);
-      await this.deps.alarmComposerHeld?.({
-        ...firing, workspaceId: item.targetWorkspaceId, tabId: item.targetTabId, tabName: tab?.name || null, stranded,
-      });
+      observe({ workspaceId: item.targetWorkspaceId, tabId: item.targetTabId, tabName: null }, reading);
     } catch (err) {
-      log.warn(`composer-held alarm for ${item.targetTabId} failed: ${err instanceof Error ? err.message : err}`);
+      log.warn(`held-input reading for ${item.targetTabId} not recorded: ${err instanceof Error ? err.message : err}`);
     }
   }
 
@@ -615,7 +607,6 @@ const g = globalThis as unknown as { __ptInboxRuntime?: IInboxRuntime };
 
 /** The server's dispatcher dependencies (exported for the wiring test). */
 export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
-  const { ComposerHoldTracker, defaultComposerHoldRouteDeps, raiseComposerHoldAlarm } = await import('@/lib/composer-hold-alarm');
   const { defaultAllowGateDeps, gateSend, senderOfCaller } = await import('@/lib/tab-allowlist');
   const [{ readLayoutFile, resolveLayoutFile, collectAllTabs }, { hasSession, isContentPendingInComposer, pressEnter }, { getStatusManager }, { capturePaneAtWidth }, { withAgentDispatchLock }, { deliverPrompt }, { getLedgerStore }, { appendDelivered }, { messageQueueOn }] = await Promise.all([
     import('@/lib/layout-store'),
@@ -662,8 +653,7 @@ export const defaultInboxDeps = async (): Promise<IInboxDispatcherDeps> => {
     window: getCoordinatorWindow,
     pressEnter,
     messageQueueEnabled: messageQueueOn,
-    composerHold: new ComposerHoldTracker({ now: () => Date.now() }),
-    alarmComposerHeld: (alarm) => raiseComposerHoldAlarm(alarm, defaultComposerHoldRouteDeps()),
+    observeComposer: (seat, reading) => getStatusManager().observeHeldComposer(seat, reading),
     tellSender: ({ workspaceId, tabId, text }) => getStatusManager().routeTabEvent({ workspaceId, tabId, kind: 'message-refused', text, class: 'urgent' }),
     allowGate: async (item) => {
       const deps = defaultAllowGateDeps();
@@ -724,7 +714,11 @@ export const startInbox = async (options: IStartInboxOptions = {}): Promise<void
   }
   try {
     const held = await dispatcher.holdClaimed();
-    if (held.length) log.info({ held: held.map((i) => i.id) }, 'inbox boot pass: items claimed before the stop are held');
+    if (held.length) {
+      log.info({ held: held.map((i) => i.id) }, 'inbox boot pass: items claimed before the stop are held');
+      // Prompt stalls (B2): a held composer of such a tab is told with these lines named; nothing is typed again.
+      (await import('@/lib/status-manager')).getStatusManager().noteUncertainDeliveries(held);
+    }
   } catch (err) {
     log.warn(`inbox boot pass for claimed items skipped: ${err instanceof Error ? err.message : err}`);
   }

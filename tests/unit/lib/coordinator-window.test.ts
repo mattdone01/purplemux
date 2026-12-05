@@ -36,6 +36,7 @@ describe('isWindowExempt (ruling Q1)', () => {
     ['standing-order', undefined, true],
     ['mission', undefined, true],
     ['resume', undefined, true],
+    ['held-input', undefined, true],
     ['note', undefined, false],
     ['watch', undefined, false],
     ['alarm', undefined, false],
@@ -429,6 +430,27 @@ describe('the digest router under a coordinator window (ruling, changes 1, 4; ad
     await r.tick();
     expect(typed).toHaveLength(3);
     expect(typed[2].message).toContain('DONE: second');
+  });
+
+  // Prompt stalls (lead ruling 1): a needs-input nudge still waits for the window; a held-input line does not, even to a
+  // coordinator that is busy, and it does not move the window.
+  it('a held-input line reaches a coordinator inside a shut window; a needs-input nudge is still held', async () => {
+    const r = router();
+    await r.route(nudge('DONE: first'));
+    expect(typed).toHaveLength(1);
+    now = T0 + 2 * MIN;
+    atPrompt = false;
+    const needsInput: ITabEventRoute = { workspaceId: WS, tabId: C, kind: 'needs-input', class: 'urgent', text: '[orchestrator-watchdog] worker tab-w1 NEEDS INPUT.', sourceTabId: 'tab-w1' };
+    expect(await r.route(needsInput)).toMatchObject({ class: 'digest', delivered: false });
+    const held: ITabEventRoute = { workspaceId: WS, tabId: C, kind: 'held-input', class: 'urgent', text: '[purplemux held-input] w1 (ws/tab-w1) has waited 5 min', sourceTabId: 'tab-w1' };
+    expect(await r.route(held)).toMatchObject({ class: 'urgent', delivered: true });
+    expect(typed.map((t) => t.message)).toEqual([expect.stringMatching(/^DIGEST 1 since/), held.text]);
+    // The window still opens 10 min after the first digest: the held-input line did not move it.
+    now = T0 + 10 * MIN;
+    atPrompt = true;
+    await r.tick();
+    expect(typed).toHaveLength(3);
+    expect(typed[2].message).toContain('NEEDS INPUT');
   });
 
   it('has no 20-event bypass for a coordinator: 25 held events wait for the window', async () => {

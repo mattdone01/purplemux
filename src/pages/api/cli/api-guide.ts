@@ -1017,23 +1017,34 @@ with an empty composer and no prompt or option list on screen. A refusal backs o
 probed again every 5 min, and sooner when its tab ends a turn, until 24 h after it was queued. It
 stays first in its tab's queue, so notices behind it arrive in order. Closing the target tab drops
 its queued and held items. Delivered, dropped and held items are kept 7 days.
-A composer held by a prompt (G2): a hold STARTS at the first delivery attempt refused with one of these
-reasons: interactive-prompt-active (an option list), composer-not-empty (a prompt or text in place of an
-empty composer), native-prompt-active (a permission prompt) or composer-not-ready:needs-input (a question
-that waits for input, e.g. AskUserQuestion). Each later attempt refused with one of them continues the hold.
-When the hold reaches 5 minutes, the inbox raises ONE alarm for it: an urgent "[purplemux alarm] the composer
-of <tab> is held by <an option list | a prompt or text in place of an empty composer | a permission prompt |
-a question that waits for input> for N min: "<the last line on screen>"; <n> lines stranded behind it …" line
-to the workspace's enabled orchestrator, or a push to the owner's devices when there is none, when the held
-tab is the orchestrator, or when the line cannot be routed. A hold ENDS at a delivery, a window deferral, or
-an attempt refused with any other composer-not-ready:<state> (busy, compacting, startup-prompt: the agent
-moved on). A line refused native-prompt-active is tried again on the next tick after the permission request
-clears, ready or not, so that attempt ends the hold; a needs-input refusal is tried again when the tab is
-ready. Two short prompts a backoff apart are two holds. A hold whose last held attempt is more than 10
-minutes old (twice N; the inbox backs a line off by up to 5 minutes) ends as well, so a hold whose lines
-were withdrawn or expired never alarms late. Every other outcome leaves the hold as it is. The next hold
-alarms again. purplemux never answers or dismisses the prompt. Text typed in the composer (a person's draft) is never copied into the alarm: it reads "(text typed
-in the composer; not copied)".
+A seat held at a dialog or by its composer (prompt stalls; G2 before it). A hold is read three ways: from the tab's
+state on each status poll (needs-input); from each inbox delivery attempt refused with interactive-prompt-active
+(an option list), composer-not-empty, native-prompt-active (a permission prompt) or composer-not-ready:needs-input;
+and from a scan that reads the pane of an agent tab that is not busy (idle or ready-for-review) at most every 5
+minutes, one pane read per such tab. When a hold reaches 5 minutes, ONE urgent "held-input" line goes to the seat's
+lead (its live reports-to tab, else the workspace's enabled orchestrator): "[purplemux held-input] <tab> has waited N
+min at <a question that waits for input | an option list | text typed in its composer | a permission prompt | a
+screen that is not an empty composer>: "<the last line on screen>". … Read it with: purplemux tab result -w WS TAB,
+then answer it in that tab or with tab send. purplemux does not answer, dismiss or send anything in it." It skips the
+coordinator window and does not move it. It is typed only into a target whose state is idle or ready-for-review, or a
+busy Claude tab (Claude queues text typed while it works), with no permission prompt; inside the target's dispatch lock
+its screen must read an empty composer with no option list or typed text, and its state is checked again just before
+the paste. The screen read never resizes the pane. A target that is not ready is typed nothing and logged nothing, and
+is tried again after 30 s, 2 min, then every 5 min. A target gets at most one such line a tick, and none within 5
+minutes of its last one: several seats due for it share one line ("N seats are held."), which names five, each with its
+own tab result command, and counts the rest with one tab list command per workspace. A lead never ready for 10 minutes counts
+as not told. 20 minutes after the lead line (10 when it was not typed or never ready), ONE line goes to the selected
+Scrum Master (the saved selection, when it names the workspace and its tab is a live agent tab, not halted by a usage
+limit); a Scrum Master line that is not ready or not typed is tried again, backing off the same way. With no Scrum
+Master, or none told within 30 minutes of the first try, a push goes to the owner's devices, once; the second says the
+Scrum Master could not be told. A seat with no lead (its own orchestrator) sends its one line past the lead at 5
+minutes. A hold ENDS when the state leaves needs-input and no held screen was read in the last 10 minutes: an empty
+composer, a delivery, a window deferral or an attempt refused with another composer-not-ready:<state> ends a held
+screen at once, and a busy state ends it too. The next hold counts again. A hold of a tab that existed when the server
+started, read in the first 5 minutes after the start, is told as held across the restart, with the ids of the inbox
+lines its boot pass held (typed before the stop; they may or may not have been sent). purplemux never answers,
+dismisses or sends anything in the held tab, after a restart too. Text typed in the composer (a person's draft) is
+never copied into a line or a log: it reads "(text typed in the composer; not copied)".
 
 GET /api/cli/inbox?workspaceId=WS[&all=1]   (CLI: inbox list -w WS [--all] [--counts])
   Read scope. Queued and held items targeting WS's tabs; all=1 adds delivered and dropped. counts covers

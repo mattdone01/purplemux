@@ -36,13 +36,16 @@ export const WINDOWED_INBOX_KINDS: readonly TInboxKind[] = ['note', 'watch', 'de
  * `rotate` (ADR-0036 needs its own readiness check), `standing-order`, `mission` and `resume`. A kind skips only if its
  * daily count does not grow with the fleet and it comes from the owner or from the seat's own lifecycle. Everything
  * else waits up to 10 minutes, a red-main block alarm and the owner's GO note included.
+ *
+ * `held-input` skips it too (prompt stalls, lead ruling 1, which amends Q1 on Q1's own terms): one line per held
+ * episode, only past T1, so its count follows real stalls, not the number of seats (pinned in held-input-watch.test.ts).
  */
 export const isWindowExempt = (kind: string, markerLines?: readonly string[]): boolean => {
   if (kind === 'turn-marker') {
     const marker = lastTurnMarker(markerLines);
     return marker === 'BLOCKED' || marker === 'NEEDS-DECISION';
   }
-  return kind === 'rotate' || kind === 'standing-order' || kind === 'mission' || kind === 'resume';
+  return kind === 'rotate' || kind === 'standing-order' || kind === 'mission' || kind === 'resume' || kind === 'held-input';
 };
 
 export interface ICoordinatorWindowDeps {

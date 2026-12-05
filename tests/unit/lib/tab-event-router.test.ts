@@ -25,8 +25,9 @@ let atPrompt: boolean;
 let digestN: number;
 const typed: Array<{ tabId: string; message: string }> = [];
 
-const deliver = vi.fn(async (_ws: string, tabId: string, message: string, whenReady?: () => boolean) => {
-  if (whenReady && !whenReady()) return false;
+const deliver = vi.fn(async (_ws: string, tabId: string, message: string, whenReady?: () => boolean, readyCheck?: () => Promise<boolean>): Promise<boolean | 'not-ready'> => {
+  if (whenReady && !whenReady()) return readyCheck ? 'not-ready' : false;
+  if (readyCheck && !(await readyCheck())) return 'not-ready';
   typed.push({ tabId, message });
   return true;
 });
@@ -117,6 +118,43 @@ describe('urgent events (AC 2)', () => {
     expect(store.tabEvents.list(WS, { since: 0, limit: 5 }).map((row) => [row.kind, row.class, row.deliveredAt])).toEqual([
       ['rotate', 'urgent', null], ['rotate', 'urgent', T0],
     ]);
+  });
+});
+
+// #232 r1 (1): a held-input line carries its own screen check into the dispatch lock. It is logged only when typed, so a
+// target that is not ready leaves no undelivered row behind (a row a later release would type blind).
+describe('an urgent event checked against the target\'s screen (held-input)', () => {
+  const held = (extra: Partial<ITabEventRoute> = {}): ITabEventRoute => ({
+    workspaceId: WS, tabId: TAB, kind: 'held-input', class: 'urgent', text: '[purplemux held-input] w (ws-a/tab-w) has waited 5 min', ...extra,
+  });
+
+  it('not ready: nothing typed, nothing logged, and the result says not ready', async () => {
+    const result = await router().route(held({ whenReady: () => true, readyCheck: async () => false }));
+    expect(result).toEqual({ class: 'urgent', delivered: false, seq: null, duplicate: false, notReady: true });
+    expect(typed).toEqual([]);
+    expect(store.tabEvents.list(WS, { since: 0, limit: 5 })).toEqual([]);
+  });
+
+  it('ready: typed once and logged delivered, with its source', async () => {
+    const result = await router().route(held({ sourceTabId: 'tab-w', whenReady: () => true, readyCheck: async () => true }));
+    expect(result).toMatchObject({ class: 'urgent', delivered: true, duplicate: false });
+    expect(typed).toHaveLength(1);
+    expect(store.tabEvents.list(WS, { since: 0, limit: 5 }).map((r) => [r.kind, r.class, r.deliveredAt, r.sourceTabId])).toEqual([['held-input', 'urgent', T0, 'tab-w']]);
+  });
+
+  it('is not held back by the settle window of a digest just delivered: its readiness is its own', async () => {
+    const r = router();
+    await r.route(checkpoint(1));
+    expect(typed).toHaveLength(1);
+    now = T0 + 1_000;
+    expect(await r.route(held({ whenReady: () => true, readyCheck: async () => true }))).toMatchObject({ delivered: true });
+  });
+
+  it('a seat that holds its urgent events (mid-rotation) is not ready: nothing typed or logged', async () => {
+    const r = new TabEventRouter({ table: () => store.tabEvents, now: () => now, deliver, atPrompt: () => true, holdUrgent: () => true });
+    expect(await r.route(held({ whenReady: () => true, readyCheck: async () => true }))).toMatchObject({ delivered: false, notReady: true });
+    expect(typed).toEqual([]);
+    expect(store.tabEvents.list(WS, { since: 0, limit: 5 })).toEqual([]);
   });
 });
 

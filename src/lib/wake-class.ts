@@ -9,7 +9,7 @@ import type { TWakeClass } from '@/types/tab-events';
 
 /** Kinds that are not watchdog nudges or inbox notices. */
 export type TWakeOtherKind = 'tab-send' | 'flag' | 'alarm' | 'red-main' | 'rotate' | 'standing-order' | 'curator-candidate'
-  | 'note-acked' | 'note-pointer-spent';
+  | 'note-acked' | 'note-pointer-spent' | 'held-input';
 export type TWakeKind = TOrchestrationNudgeKind | TInboxKind | TWakeOtherKind;
 
 export interface IWakeDetail {
@@ -168,6 +168,8 @@ export const WAKE_CLASS_TABLE: Readonly<Record<TWakeKind, TRule>> = {
   'note-acked': 'log',
   // A pointer line that may sit in a recipient's composer: its sender must know now.
   'note-pointer-spent': 'urgent',
+  // A seat held at a dialog or by its composer past T1, or past T2 to the Scrum Master (held-input-watch.ts).
+  'held-input': 'urgent',
 };
 
 /** The kind's class; a kind the table does not hold is urgent. */
