@@ -152,6 +152,8 @@ describe('busy-restart report.cjs', () => {
     fs.mkdirSync(path.join(l, 'spool'), { recursive: true });
     fs.mkdirSync(path.join(s, 'ctl'), { recursive: true });
     fs.mkdirSync(path.join(s, 'home', '.purplemux', 'hook-spool'), { recursive: true });
+    // The drain's own floor file sits in the spool folder; it is no event left.
+    fs.writeFileSync(path.join(s, 'home', '.purplemux', 'hook-spool', '.floors.json'), '{}');
     const tabs = [['busy-1', 'tab-b1', 'busy'], ['busy-2', 'tab-b2', 'busy'], ['cut', 'tab-c', 'cut'], ['orch', 'tab-o', 'recorder'], ['waiting', 'tab-w', 'waiting']];
     fs.writeFileSync(path.join(l, 'tabs.txt'), tabs.map((t) => t.join(' ')).join('\n') + '\n');
     fs.writeFileSync(path.join(l, 'deploy.out'), 'VERDICT=deployed\nQUIET=forced after timeout (3 mid-turn, 1 WAITING)\nSESSIONS=5/5\nHEALTH=pass\n');
@@ -192,6 +194,7 @@ describe('busy-restart report.cjs', () => {
   it('counts each post-tool event once, by where it went, and passes a clean run with both desk cases held', () => {
     const r = report(ledger({ forwards: 1, wakes: 1 }));
     expect(r.stdout).toContain('RESULT PASS  post-tool events by sequence: 4 sent: 2 delivered live, 1 spooled and replayed, 1 cut at the stop, 0 answered 401/403 and so never replayed, 0 timed out after the connect (outcome unknown, not spooled by design), 0 lost otherwise, 0 both live and spooled');
+    expect(r.stdout).toContain('RESULT PASS  spool drained: 1 files spooled in the gap; 0 left, 0 in bad/');
     expect(r.stdout).toContain('RESULT PASS  queued messages: 4/4 typed exactly once');
     expect(r.stdout).toContain('RESULT PASS  cut turn end forwarded: the cut tab\'s DONE stop was cut by the tap 1x (curl exit 52, never sent); its end line reached the orchestrator 1x (want 1)');
     expect(r.stdout).toContain('RESULT PASS  waiting tab woken');

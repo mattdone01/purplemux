@@ -86,8 +86,12 @@ const taps = lines(L('tap.log')).map((line) => {
 }).filter(Boolean);
 const delivered = (t) => t.rc === 0 && /^2\d\d\b/.test(t.out);
 const cut = (t) => t.rc === 52 || t.rc === 56;
-// A 401 or 403 is spooled (why 0:401, 0:403), and the drain never replays it (hook-scripts.ts): it is lost.
+// A 401 or 403 is spooled (why 0:401, 0:403). A drain before later_drain_preboot_auth never replays it: it is lost. A drain
+// with it replays an older server's refusal when the token is valid now, and says so; then the event counts as replayed.
 const refused = (t) => t.rc === 0 && /^40[13]\b/.test(t.out);
+const drainText = read(L('server.log')).replace(/\x1b\[[0-9;]*m/g, '');
+const drainRefused = [...drainText.matchAll(/hook spool drain: .*?(\d+) refused/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+const drainReplaysRefused = /refused on a token this server accepts, replayed/.test(drainText) && drainRefused === 0;
 // curl 28 after the connect (a time_connect above 0): the request reached the server, so the hook does not spool it, and
 // whether the server applied it is unknown (ADR-0020). It is counted on its own, never as lost or as delivered.
 const timedOut = (t) => t.rc === 28 && Number((t.out.split(' ')[1] ?? '0')) > 0;
@@ -100,7 +104,7 @@ for (const t of tabs) {
     if (m) emitted.push({ tab: t.id, seq: Number(m[1]) });
   }
 }
-const counts = { live: 0, replayed: 0, cut: 0, refused: 0, unknown: 0, lost: 0, twice: 0 };
+const counts = { live: 0, replayed: 0, replayedAfter403: 0, cut: 0, refused: 0, unknown: 0, lost: 0, twice: 0 };
 const lostList = [];
 const refusedList = [];
 for (const e of emitted) {
@@ -110,6 +114,7 @@ for (const e of emitted) {
   const live = sent.some(delivered);
   if (live && inSpool > 0) counts.twice += 1;
   if (live) counts.live += 1;
+  else if (sent.some(refused) && inSpool > 0 && drainReplaysRefused) { counts.replayed += 1; counts.replayedAfter403 += 1; }
   else if (sent.some(refused)) { counts.refused += 1; refusedList.push(`${nameOf[e.tab]}#${e.seq} at ${sent.find(refused).at}`); }
   else if (inSpool > 0) counts.replayed += 1;
   else if (sent.some(cut)) counts.cut += 1;
@@ -117,7 +122,8 @@ for (const e of emitted) {
   else { counts.lost += 1; lostList.push(`${nameOf[e.tab]}#${e.seq}`); }
 }
 result(counts.twice === 0 && counts.lost === 0 && counts.refused === 0 ? 'PASS' : 'FAIL', 'post-tool events by sequence',
-  `${emitted.length} sent: ${counts.live} delivered live, ${counts.replayed} spooled and replayed, ${counts.cut} cut at the stop, `
+  `${emitted.length} sent: ${counts.live} delivered live, ${counts.replayed} spooled and replayed`
+  + `${counts.replayedAfter403 ? ` (${counts.replayedAfter403} of them answered 403 by the old server, replayed by the new one)` : ''}, ${counts.cut} cut at the stop, `
   + `${counts.refused} answered 401/403 and so never replayed${refusedList.length ? ` (${refusedList.slice(0, 8).join(', ')})` : ''}, `
   + `${counts.unknown} timed out after the connect (outcome unknown, not spooled by design), `
   + `${counts.lost} lost otherwise${lostList.length ? ` (${lostList.slice(0, 8).join(', ')})` : ''}, ${counts.twice} both live and spooled`);
@@ -127,7 +133,8 @@ result('INFO', 'work-state events', `${stateTaps.filter(delivered).length} deliv
 
 // ---- the spool drained ----
 const home = path.join(scratch, 'home', '.purplemux', 'hook-spool');
-const left = fs.existsSync(home) ? fs.readdirSync(home).filter((f) => f.endsWith('.json')) : [];
+// The spool's own files are dot files (`.floors.json`, a temporary): an event file is not.
+const left = fs.existsSync(home) ? fs.readdirSync(home).filter((f) => f.endsWith('.json') && !f.startsWith('.')) : [];
 const bad = fs.existsSync(path.join(home, 'bad')) ? fs.readdirSync(path.join(home, 'bad')) : [];
 const drainLines = lines(L('server.log')).filter((line) => /hook spool|spooled hook|replay/i.test(line)).slice(-6);
 result(left.length === 0 && bad.length === 0 ? 'PASS' : 'FAIL', 'spool drained',
