@@ -954,11 +954,12 @@ describe('drainHookSpool (ADR-0020)', () => {
     await write(now - 2_000, '0:404');
     await write(now - 1_000);
 
-    expect(await drain(apply, { now })).toMatchObject({ applied: 2, refused: 2, bad: 0, dropped: 0 });
+    // the boot after the events: each refusal is skipped for its missing fingerprint, and the log names the kind
+    expect(await drain(apply, { now, bootAt: now + 60_000 })).toMatchObject({ applied: 2, refused: 2, bad: 0, dropped: 0 });
     expect(seen.map((d) => d.replayedAt)).toEqual([now - 2_000, now - 1_000]);
     expect(await fs.readdir(spoolDir())).toEqual([]);
     const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 2 event(s) the hook route refused'));
-    expect(line?.fields).toEqual({ refused: 2, sessions: ['pt-s'] });
+    expect(line?.fields).toEqual({ refused: 2, kinds: { 'after-boot': 0, 'no-fp': 2, 'not-valid-now': 0 }, sessions: ['pt-s'] });
   });
 
   // later_drain_preboot_auth (C's release pair): deploy-live installs the new scripts before the stop (ADR-0020 §5), and
@@ -971,10 +972,13 @@ describe('drainHookSpool (ADR-0020)', () => {
       const { hookAuthFingerprint } = await import('@/lib/hook-spool');
       return (s: string, fp: string) => s === session && fp === hookAuthFingerprint(token);
     };
-    const write = async (at: number, why: string, fp?: string) => {
+    const write = async (at: number, why: string, fp?: string, extra: { query?: string; bodyDropped?: boolean } = {}) => {
       await fs.mkdir(spoolDir(), { recursive: true });
-      await fs.writeFile(path.join(spoolDir(), `${at}-${6000 + (at % 1000)}-0a0b0c0e.json`),
-        `${JSON.stringify({ v: 1, at, session: 'pt-s', query: 'kind=stop&session=pt-s', why, ...(fp ? { fp } : {}), body: {} })}\n`);
+      const { query = 'kind=stop&session=pt-s', bodyDropped } = extra;
+      await fs.writeFile(path.join(spoolDir(), `${at}-${6000 + (at % 1000)}-0a0b0c0e.json`), `${JSON.stringify({
+        v: 1, at, session: 'pt-s', query, why, ...(fp ? { fp } : {}), ...(bodyDropped ? { bodyDropped: true, bodyLength: 300_000 } : {}),
+        body: bodyDropped ? null : {},
+      })}\n`);
     };
 
     it.each(['0:403', '0:401'])('%s before this server\'s boot, with a token valid for its session now: replayed', async (why) => {
@@ -1002,6 +1006,41 @@ describe('drainHookSpool (ADR-0020)', () => {
       expect(await drain(apply, { bootAt: BOOT, validNow })).toMatchObject({ applied: 0, refused: 1, refusedReplayed: 0 });
       expect(seen).toEqual([]);
       expect(await fs.readdir(spoolDir())).toEqual([]);
+    });
+
+    // #235 r1 (1), the reviewer's probe: the file names pt-s, whose token the fingerprint is, but the query names pt-x,
+    // the session the event would apply to. The fingerprint must be valid for that session, so the event is not replayed.
+    it('a fingerprint valid for the file\'s session, on an event that applies to another session: not replayed', async () => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const { seen, apply } = collect();
+      await write(BOOT - 500, '0:403', hookAuthFingerprint(TOKEN), { query: 'kind=stop&session=pt-x' });
+      expect(await drain(apply, { bootAt: BOOT, validNow: await validFor('pt-s', TOKEN)() }))
+        .toMatchObject({ applied: 0, refused: 1, refusedReplayed: 0 });
+      expect(seen).toEqual([]);
+      const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 1 event(s) the hook route refused'));
+      expect(line?.fields).toMatchObject({ kinds: { 'after-boot': 0, 'no-fp': 0, 'not-valid-now': 1 } });
+    });
+
+    // #235 r1 (2): refusedReplayed counts an event that was applied; run 5's evidence reads it.
+    it('a refusal an older server made whose body was dropped is not counted as replayed', async () => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const { seen, apply } = collect();
+      await write(BOOT - 500, '0:403', hookAuthFingerprint(TOKEN), { bodyDropped: true });
+      expect(await drain(apply, { bootAt: BOOT, validNow: await validFor('pt-s', TOKEN)() }))
+        .toMatchObject({ applied: 0, refused: 0, refusedReplayed: 0, metadataOnly: 1 });
+      expect(seen).toEqual([]);
+      expect(logs.lines.some((l) => l.msg.includes('an older server refused'))).toBe(false);
+    });
+
+    it('the skip log counts each kind: after the boot, no fingerprint, not valid now', async () => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const { apply } = collect();
+      await write(BOOT + 100, '0:403', hookAuthFingerprint(TOKEN));
+      await write(BOOT - 900, '0:401');
+      await write(BOOT - 700, '0:403', hookAuthFingerprint('d'.repeat(64)));
+      expect(await drain(apply, { bootAt: BOOT, validNow: await validFor('pt-s', TOKEN)() })).toMatchObject({ refused: 3, refusedReplayed: 0 });
+      const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 3 event(s) the hook route refused'));
+      expect(line?.fields).toEqual({ refused: 3, kinds: { 'after-boot': 1, 'no-fp': 1, 'not-valid-now': 1 }, sessions: ['pt-s'] });
     });
 
     it('by default, the token store of this server decides: the session\'s tab token replays; the host token and another tab\'s do not', async () => {

@@ -221,11 +221,15 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
   it.each([
     ['a 403 with the tab token', { out: '403 0.000200', exit: 0 }, { PMUX_TAB_TOKEN: 'b'.repeat(64) }, 'b'.repeat(64), '0:403'],
     ['a 401 with the tab token', { out: '401 0.000200', exit: 0 }, { PMUX_TAB_TOKEN: 'b'.repeat(64) }, 'b'.repeat(64), '0:401'],
-    ['a 403 with the host token (no tab token set)', { out: '403 0.000200', exit: 0 }, {}, 'tok', '0:403'],
   ] as Array<[string, ICurlBehaviour, Record<string, string>, string, string]>)('%s spools the token\'s fingerprint, never the token', (_label, curl, env, token, why) => {
     run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', curl, env);
     expect(readOnly()).toMatchObject({ why, fp: hookAuthFingerprint(token) });
     expect(fs.readFileSync(path.join(spool, spoolFiles()[0]), 'utf-8')).not.toContain(token);
+  });
+
+  it('a 403 with the host token file (no tab token set) spools no fingerprint: the drain never replays it (#235 r1 (4))', () => {
+    run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', { out: '403 0.000200', exit: 0 });
+    expect(readOnly()).toMatchObject({ why: '0:403', fp: null });
   });
 
   it.each([

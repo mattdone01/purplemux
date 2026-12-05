@@ -90,6 +90,21 @@ describe('pulling remote hook spools (ADR-0022)', () => {
     expect(taken?.why).toBe('28:000');
   });
 
+  // #235 r1 (4): a remote host's clock is not trusted for the drain's boot test, so a pulled copy carries no `fp`, and
+  // a remote event refused on its token is never replayed (later_drain_preboot_auth).
+  it('drops the token fingerprint from the copy it takes: a remote refusal never replays', async () => {
+    const withFp = Buffer.from(JSON.stringify({
+      v: 1, at: 1791660000123, session: R, query: `remote=claude&event=stop&session=${R}`, why: '0:403', fp: 'a'.repeat(32), body: { session_id: 'x' },
+    })).toString('base64');
+    remote.lines = [`file\t1791660000123-4242-0a1b2c3d.json\t${withFp}`];
+    const { pullRemoteHookSpools } = await import('@/lib/remote-spool');
+    await pullRemoteHookSpools(dir);
+    const text = await fs.readFile(path.join(dir, '1791660000123-r4242-0a1b2c3d.json'), 'utf-8');
+    const { parseSpooledHook } = await import('@/lib/hook-spool');
+    expect(parseSpooledHook(text)).toMatchObject({ why: '0:403', fp: null });
+    expect(text).not.toContain('"fp"');
+  });
+
   it('audits and logs an oversize file the host moved aside', async () => {
     remote.lines = ['oversize\t1791660000123-4242-0a1b2c3d.json\t13000000'];
     const { pullRemoteHookSpools } = await import('@/lib/remote-spool');

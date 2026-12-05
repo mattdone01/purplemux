@@ -9,6 +9,7 @@ import { HOOK_FLOORS_FILENAME } from '@/lib/hook-floors';
 import type { IHookDelivery } from '@/lib/hook-dispatch';
 import { agentHome } from '@/lib/homes';
 import { tabTokensOfSession } from '@/lib/tab-token';
+import { localHookSession } from '@/lib/hook-session';
 
 const log = createLogger('hook-spool');
 
@@ -76,7 +77,7 @@ export interface ISpooledHook {
 
 const SPOOL_WHY = /^[a-z0-9:-]{1,32}$/;
 const SPOOL_FP = /^[0-9a-f]{32}$/;
-/** A spool reason that says the hook route answered and refused the token: replayed only by `refusedByAnOlderServer`. */
+/** A spool reason that says the hook route answered and refused the token: replayed only by `refusedOutcome`. */
 const REFUSED_ON_AUTH = /^0:40[13]$/;
 
 /** The fingerprint a hook writes for the token it sent: the first 32 hex characters of SHA-256 over the prefix and it. */
@@ -90,19 +91,28 @@ const fingerprintValidNow = (session: string, fp: string): boolean =>
 /** When this server process started: an event refused before it was refused by an older server. */
 const SERVER_BOOT_AT = Date.now() - Math.round(process.uptime() * 1000);
 
+/** What the drain does with an event the hook route refused on its token: replay it, or why not. */
+export type TRefusedOutcome = 'replay' | 'after-boot' | 'no-fp' | 'not-valid-now';
+
 /**
  * An event the hook route refused on its token is replayed only when an older server refused it (later_drain_preboot_auth):
- * it was spooled before this server's boot, and the token it carried is valid for its session on this server now (its
- * fingerprint is one of the session's tab tokens). That is a release pair whose hook route scoped the tab token
- * differently: deploy-live installs the new scripts before the stop (ADR-0020 §5), and the old server refused the new
- * scripts' tab token. Every other refusal stays unreplayed: one this server made, a token for another session, an
- * unknown token, the host token, or an entry with no fingerprint.
+ * it was spooled before this server's boot, and the token it carried is valid now for the session the event applies to
+ * (its fingerprint is one of that session's tab tokens). That is a release pair whose hook route scoped the tab token
+ * differently: deploy-live installs the new scripts before the stop (ADR-0020 decision 5), and the old server refused the
+ * new scripts' tab token. The session the event applies to is the one its query and body name, as the route reads them
+ * (`localHookSession`), and it must be the file's (#235 r1 (1)). Every other refusal stays unreplayed: one this server
+ * made, a token for another session, an unknown token, the host token, or an entry with no fingerprint.
  */
-export const refusedByAnOlderServer = (
-  spooled: Pick<ISpooledHook, 'at' | 'session' | 'fp'>,
+export const refusedOutcome = (
+  spooled: Pick<ISpooledHook, 'at' | 'session' | 'fp' | 'query' | 'body'>,
   bootAt: number,
   validNow: (session: string, fp: string) => boolean,
-): boolean => spooled.at < bootAt && spooled.fp !== null && validNow(spooled.session, spooled.fp);
+): TRefusedOutcome => {
+  if (spooled.at >= bootAt) return 'after-boot';
+  if (spooled.fp === null) return 'no-fp';
+  if (localHookSession(spooledHookQuery(spooled.query), spooled.body) !== spooled.session) return 'not-valid-now';
+  return validNow(spooled.session, spooled.fp) ? 'replay' : 'not-valid-now';
+};
 const KNOWN_CURL_EXITS = new Set(['3', '5', '6', '7', '28', '35', '52', '56', '60', '127']);
 
 /**
@@ -137,8 +147,9 @@ export interface IHookSpoolDrainResult {
    */
   refused: number;
   /**
-   * Refused on its token by an older server, before this server's boot, with a token valid for its session now
-   * (`refusedByAnOlderServer`): replayed, and counted in `applied` too when it applies.
+   * Refused on its token by an older server, before this server's boot, with a token valid now for the session it
+   * applies to (`refusedOutcome`), and applied: counted here and in `applied`. One dropped on the way (its body, a
+   * timeout) is not counted (#235 r1 (2)).
    */
   refusedReplayed: number;
   prunedBad: number;
@@ -408,6 +419,7 @@ export const drainHookSpool = async (
     applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, refusedReplayed: 0, prunedBad: 0, prunedTmp: 0,
   };
   const refusedSessions = new Set<string>();
+  const refusedKinds: Record<Exclude<TRefusedOutcome, 'replay'>, number> = { 'after-boot': 0, 'no-fp': 0, 'not-valid-now': 0 };
   const refusedReplayedSessions = new Set<string>();
   const deferredSessions = new Set<string>();
 
@@ -491,16 +503,18 @@ export const drainHookSpool = async (
       log.warn({ file: entry.name, at: spooled.at, pulledAt: spooled.pulledAt, maxAgeMs }, 'hook spool: dropped a remote event pulled longer ago than the replay window, unreplayed');
       continue;
     }
+    // An older server refused a token this server accepts: the event goes on to its replay, and counts only if applied.
+    let refusedByOlder = false;
     if (spooled.why !== null && REFUSED_ON_AUTH.test(spooled.why)) {
-      if (!refusedByAnOlderServer(spooled, bootAt, validNow)) {
+      const outcome = refusedOutcome(spooled, bootAt, validNow);
+      if (outcome !== 'replay') {
         await agentSide().files.rm(file, { force: true });
         result.refused += 1;
+        refusedKinds[outcome] += 1;
         refusedSessions.add(spooled.session);
         continue;
       }
-      // An older server refused the token this server accepts: the event goes on to its replay.
-      result.refusedReplayed += 1;
-      refusedReplayedSessions.add(spooled.session);
+      refusedByOlder = true;
     }
     if (spooled.bodyDropped) {
       await agentSide().files.rm(file, { force: true });
@@ -548,9 +562,13 @@ export const drainHookSpool = async (
     }
     await agentSide().files.rm(file, { force: true });
     result.applied += 1;
+    if (refusedByOlder) {
+      result.refusedReplayed += 1;
+      refusedReplayedSessions.add(spooled.session);
+    }
   }
   if (result.refused > 0) {
-    log.warn({ refused: result.refused, sessions: [...refusedSessions].slice(0, 20) },
+    log.warn({ refused: result.refused, kinds: refusedKinds, sessions: [...refusedSessions].slice(0, 20) },
       `hook spool: ${result.refused} event(s) the hook route refused on their token (401/403), not replayed`);
   }
   if (result.refusedReplayed > 0) {

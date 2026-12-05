@@ -16,7 +16,7 @@ Every agent state change reaches the server as a hook POST (`status-hook.sh`, `c
    - a `poll`, and Codex `PreToolUse` (one per tool call, no state).
 
    A body over 256 KiB (a Write's content, a long Bash output) is spooled as metadata only: `body: null`, `bodyDropped: true`, `bodyLength`. There is no retry: one round trip, then the file.
-2. **The file contract** (one JSON object): `v` (`1`); `at`, when the hook fired, epoch ms, taken before the POST (`date +%s%N` cut to ms, never `%3N`, which uutils prints as raw nanoseconds; whole seconds where `%N` is absent); `session`; `query`, the route query string (`kind=tool&session=…`, `provider=codex&tmuxSession=…&generation=…`, empty for a Claude work-state event); `body`, the exact POST body embedded as JSON (`null` when empty or dropped); optional `bodyDropped` and `bodyLength`; optional `why` (decision 4); and optional `fp`, written only when the hook route refused the POST on its token (`why` `0:401` or `0:403`): the first 32 hex characters of SHA-256 over `purplemux-hook-fp:` and the token the hook sent, never the token itself (later_drain_preboot_auth, decision 5).
+2. **The file contract** (one JSON object): `v` (`1`); `at`, when the hook fired, epoch ms, taken before the POST (`date +%s%N` cut to ms, never `%3N`, which uutils prints as raw nanoseconds; whole seconds where `%N` is absent); `session`; `query`, the route query string (`kind=tool&session=…`, `provider=codex&tmuxSession=…&generation=…`, empty for a Claude work-state event); `body`, the exact POST body embedded as JSON (`null` when empty or dropped); optional `bodyDropped` and `bodyLength`; optional `why` (decision 4); and optional `fp`, written only when the hook route refused the POST (`why` `0:401` or `0:403`) and the hook sent the tab's own token (`PMUX_TAB_TOKEN`; never for the host token file): the first 32 hex characters of SHA-256 over `purplemux-hook-fp:` and that token, never the token itself (later_drain_preboot_auth, decision 5).
 3. **Replay through the route's own code, after the server listens.** The route's handler is `dispatchHook({ query, body, replayedAt? })` (`src/lib/hook-dispatch.ts`); the route calls it without `replayedAt`, the drain with the file's `at` (never later than now). Drains:
    - `startBootHookSpoolDrains`, called once the server listens and has written its port file, never awaited: one drain at once and one 5 s later (a hook that saw no port file may rename its file after the first drain listed the spool). A large spool never holds up startup or the deploy's health gate; the drain yields to the event loop every 50 files;
    - at the start of every poll, started and never awaited: the liveness reconcile, the stuck checks and the idle nudges go on while a drain runs (amended 28 Sep, ppc-43: an awaited drain held every poll for 7 minutes). One drain runs at a time; a poll during a drain starts no second one. So a poll can decide on a tab before that tab's queued replays apply: its synthetic `session-start` is a live event that raises the floor to now and makes those replays history only (the newer observation wins), and the window is bounded by the per-event limit below.
@@ -95,10 +95,15 @@ Every agent state change reaches the server as a hook POST (`status-hook.sh`, `c
    differently: the pre-install above puts the new scripts in place while the old server still runs, and the old server
    refuses the new scripts' tab token. Measured on Release C's pair (sec-S3, run 4): 4 events in 0.5 s, and a Stop there
    leaves its tab busy. So the drain replays a refused event when both hold: it was spooled before this server's boot (an
-   older server refused it), and its `fp` is the fingerprint of a token this server accepts for its session now (one of
-   the session's tab tokens). Every other refused event stays unreplayed: one refused after this server's boot, a token
-   for another session, an unknown token, the host token file, or an entry with no `fp` (an older script, or a host with
-   neither `sha256sum` nor `shasum`). The drain logs each kind with its count.
+   older server refused it), and its `fp` is the fingerprint of a token this server accepts now for the session the
+   event applies to (one of that session's tab tokens). That session is the one the event's query and body name, as the
+   route reads them, and it must be the file's `session`. Every other refused event stays unreplayed: one refused after
+   this server's boot, a token for another session, an unknown token, the host token file, or an entry with no `fp` (an
+   older script, or a host with neither `sha256sum` nor `shasum`). The drain logs the skipped ones by kind (after the
+   boot, no `fp`, not valid now), and counts a replayed one only when it is applied, so a dropped body or a timeout is
+   not counted. A remote host's clock is not trusted for the boot test: the pull copies no `fp`, so a remote event
+   refused on its token is never replayed. A `0:403` also comes from the access filter (a request from an address it
+   does not allow): it is the same reason to the drain, and the same rule holds.
 
 ## Consequences
 - A restart through `deploy-live.sh` into a release with this ADR loses no hook event from a purplemux tab that fired while no server answered. Two cases are still lost: an event whose POST the exiting server cut (curl 52/56), and an event spooled around a rollback into an older release (set aside, not replayed). In both cases the tab is rebuilt from the process and the transcript, as before.
