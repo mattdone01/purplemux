@@ -86,6 +86,8 @@ const taps = lines(L('tap.log')).map((line) => {
 }).filter(Boolean);
 const delivered = (t) => t.rc === 0 && /^2\d\d\b/.test(t.out);
 const cut = (t) => t.rc === 52 || t.rc === 56;
+// A 401 or 403 is spooled (why 0:401, 0:403), and the drain never replays it (hook-scripts.ts): it is lost.
+const refused = (t) => t.rc === 0 && /^40[13]\b/.test(t.out);
 const spoolFiles = fs.readdirSync(L('spool')).filter((f) => f.endsWith('.json'));
 const spooled = spoolFiles.map((f) => read(path.join(L('spool'), f)));
 const emitted = [];
@@ -95,8 +97,9 @@ for (const t of tabs) {
     if (m) emitted.push({ tab: t.id, seq: Number(m[1]) });
   }
 }
-const counts = { live: 0, replayed: 0, cut: 0, lost: 0, twice: 0 };
+const counts = { live: 0, replayed: 0, cut: 0, refused: 0, lost: 0, twice: 0 };
 const lostList = [];
+const refusedList = [];
 for (const e of emitted) {
   const mark = `pmux-seq ${e.tab} ${e.seq}`;
   const sent = taps.filter((t) => t.mark === mark);
@@ -104,12 +107,15 @@ for (const e of emitted) {
   const live = sent.some(delivered);
   if (live && inSpool > 0) counts.twice += 1;
   if (live) counts.live += 1;
+  else if (sent.some(refused)) { counts.refused += 1; refusedList.push(`${nameOf[e.tab]}#${e.seq} at ${sent.find(refused).at}`); }
   else if (inSpool > 0) counts.replayed += 1;
   else if (sent.some(cut)) counts.cut += 1;
   else { counts.lost += 1; lostList.push(`${nameOf[e.tab]}#${e.seq}`); }
 }
-result(counts.twice === 0 && counts.lost === 0 ? 'PASS' : 'FAIL', 'post-tool events by sequence',
-  `${emitted.length} sent: ${counts.live} delivered live, ${counts.replayed} spooled and replayed, ${counts.cut} cut at the stop, ${counts.lost} lost otherwise${lostList.length ? ` (${lostList.slice(0, 8).join(', ')})` : ''}, ${counts.twice} both live and spooled`);
+result(counts.twice === 0 && counts.lost === 0 && counts.refused === 0 ? 'PASS' : 'FAIL', 'post-tool events by sequence',
+  `${emitted.length} sent: ${counts.live} delivered live, ${counts.replayed} spooled and replayed, ${counts.cut} cut at the stop, `
+  + `${counts.refused} answered 401/403 and so never replayed${refusedList.length ? ` (${refusedList.slice(0, 8).join(', ')})` : ''}, `
+  + `${counts.lost} lost otherwise${lostList.length ? ` (${lostList.slice(0, 8).join(', ')})` : ''}, ${counts.twice} both live and spooled`);
 const stateTaps = taps.filter((t) => !t.mark.startsWith('pmux-seq'));
 const stateSpooled = spooled.filter((body) => !body.includes('pmux-seq')).length;
 result('INFO', 'work-state events', `${stateTaps.filter(delivered).length} delivered live, ${stateSpooled} spooled, ${stateTaps.filter(cut).length} cut (the tap's one included)`);
@@ -148,7 +154,8 @@ result(forwards === 1 ? 'PASS' : 'LIMIT', 'cut turn end forwarded',
 
 // ---- the desk's case 2: the WAITING tab's job ends after the restart, and the tab is woken ----
 const jobEnded = Number(read(path.join(scratch, 'ctl', 'job-ended')).trim()) || 0;
-const wakes = lines(L(`typed-${byName.waiting?.id}.log`)).filter((line) => Number(line.split(' ')[0]) >= jobEnded);
+// A wake names the job; the inbox's extra Enter after a paste is an empty line, not a second wake.
+const wakes = lines(L(`typed-${byName.waiting?.id}.log`)).filter((line) => Number(line.split(' ')[0]) >= jobEnded && line.includes('proof-job'));
 result(wakes.length === 1 ? 'PASS' : 'LIMIT', 'waiting tab woken',
   `the job ended after the restart; the tab was woken ${wakes.length}x (want 1)${wakes[0] ? `: ${wakes[0].replace(/^\d+ /, '').slice(0, 120)}` : ''}`);
 

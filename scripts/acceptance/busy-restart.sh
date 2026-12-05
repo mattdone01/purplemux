@@ -342,6 +342,14 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 sleep 10
+# The last events (the turn ends, the answers) may spool and drain at a later poll: wait for it before the report.
+for _ in $(seq 1 60); do
+  shopt -s nullglob
+  left=("$PH"/hook-spool/*.json)
+  shopt -u nullglob
+  ((${#left[@]} == 0)) && break
+  sleep 1
+done
 tabs_json >"$S/ledger/tabs-after.json"
 
 kill "$WATCHER" "$SAMPLER" 2>/dev/null

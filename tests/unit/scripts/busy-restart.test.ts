@@ -145,7 +145,7 @@ describe('busy-restart report.cjs', () => {
   });
 
   /** A made-up scratch: two busy tabs, the cut tab, its orchestrator, the waiting tab. */
-  const ledger = (opts: { forwards: number; wakes: number; twice?: boolean; lost?: boolean }) => {
+  const ledger = (opts: { forwards: number; wakes: number; twice?: boolean; lost?: boolean; refused?: boolean }) => {
     const s = path.join(dir, 'scratch');
     const l = path.join(s, 'ledger');
     fs.mkdirSync(path.join(l, 'spool'), { recursive: true });
@@ -161,23 +161,26 @@ describe('busy-restart report.cjs', () => {
     for (const [, id] of tabs) fs.writeFileSync(path.join(l, `stub-${id}.pid`), `${agent.pid}\n`);
     // busy-1: seq 1 live, seq 2 spooled, seq 3 cut; busy-2: seq 1 live (and, for `twice`, spooled too).
     fs.writeFileSync(path.join(l, 'stub-tab-b1.log'), '1 hook post-tool seq 1\n2 hook post-tool seq 2\n3 hook post-tool seq 3\n' + (opts.lost ? '4 hook post-tool seq 4\n' : ''));
-    fs.writeFileSync(path.join(l, 'stub-tab-b2.log'), '1 hook post-tool seq 1\n');
+    fs.writeFileSync(path.join(l, 'stub-tab-b2.log'), '1 hook post-tool seq 1\n' + (opts.refused ? '2 hook post-tool seq 2\n' : ''));
     fs.writeFileSync(path.join(l, 'tap.log'), [
       '10 tab-b1 pmux-seq tab-b1 1 rc=0 out=200 0.001',
       '20 tab-b1 pmux-seq tab-b1 2 rc=7 out=000 0.000',
       '30 tab-b1 pmux-seq tab-b1 3 rc=52 out=000 0.001',
       '40 tab-b2 pmux-seq tab-b2 1 rc=0 out=204 0.001',
       '50 tab-c stop rc=52 out=simulated-cut',
+      ...(opts.refused ? ['60 tab-b2 pmux-seq tab-b2 2 rc=0 out=403 0.001'] : []),
       '',
     ].join('\n'));
     fs.writeFileSync(path.join(l, 'spool', '1-a.json'), JSON.stringify({ body: JSON.stringify({ tool_input: { command: 'pmux-seq tab-b1 2' } }) }));
+    if (opts.refused) fs.writeFileSync(path.join(l, 'spool', '3-c.json'), JSON.stringify({ why: '0:403', body: JSON.stringify({ tool_input: { command: 'pmux-seq tab-b2 2' } }) }));
     if (opts.twice) fs.writeFileSync(path.join(l, 'spool', '2-b.json'), JSON.stringify({ body: JSON.stringify({ tool_input: { command: 'pmux-seq tab-b2 1' } }) }));
     fs.writeFileSync(path.join(s, 'ctl', 'turns-ended'), '100\n');
     fs.writeFileSync(path.join(s, 'ctl', 'job-ended'), '100\n');
     fs.writeFileSync(path.join(l, 'typed-tab-b1.log'), '200 proof-msg busy-1 1\n201 proof-msg busy-1 2\n');
     fs.writeFileSync(path.join(l, 'typed-tab-b2.log'), '200 proof-msg busy-2 1\n201 proof-msg busy-2 2\n');
     fs.writeFileSync(path.join(l, 'typed-tab-o.log'), Array.from({ length: opts.forwards }, (_, i) => `${300 + i} DONE: proof cut turn end tab-c`).join('\n') + '\n');
-    fs.writeFileSync(path.join(l, 'typed-tab-w.log'), Array.from({ length: opts.wakes }, (_, i) => `${300 + i} job proof-job COMPLETED`).join('\n') + '\n');
+    // Each wake is followed by the inbox's extra Enter, an empty line: it is not a second wake.
+    fs.writeFileSync(path.join(l, 'typed-tab-w.log'), Array.from({ length: opts.wakes }, (_, i) => `${300 + i} job proof-job COMPLETED\n${301 + i} `).join('\n') + '\n');
     fs.writeFileSync(path.join(l, 'tabs-after.json'), JSON.stringify({ tabs: [{ tabId: 'tab-b1', cliState: 'idle' }, { tabId: 'tab-b2', cliState: 'idle' }] }));
     fs.writeFileSync(path.join(l, 'inode-peak'), '1234\n');
     fs.writeFileSync(path.join(l, 'inode-end'), '1100\n');
@@ -187,7 +190,7 @@ describe('busy-restart report.cjs', () => {
 
   it('counts each post-tool event once, by where it went, and passes a clean run with both desk cases held', () => {
     const r = report(ledger({ forwards: 1, wakes: 1 }));
-    expect(r.stdout).toContain('RESULT PASS  post-tool events by sequence: 4 sent: 2 delivered live, 1 spooled and replayed, 1 cut at the stop, 0 lost otherwise, 0 both live and spooled');
+    expect(r.stdout).toContain('RESULT PASS  post-tool events by sequence: 4 sent: 2 delivered live, 1 spooled and replayed, 1 cut at the stop, 0 answered 401/403 and so never replayed, 0 lost otherwise, 0 both live and spooled');
     expect(r.stdout).toContain('RESULT PASS  queued messages: 4/4 typed exactly once');
     expect(r.stdout).toContain('RESULT PASS  cut turn end forwarded: the cut tab\'s DONE stop was cut by the tap 1x (curl exit 52, never sent); its end line reached the orchestrator 1x (want 1)');
     expect(r.stdout).toContain('RESULT PASS  waiting tab woken');
@@ -204,6 +207,12 @@ describe('busy-restart report.cjs', () => {
       expect(r.stdout).toMatch(/^VERDICT PASS \(0 failed, 2 known limits\)$/m);
       fs.rmSync(path.join(dir, 'scratch'), { recursive: true });
     }
+  });
+
+  it('an event answered 403 and spooled is lost, not replayed: the drain never replays a 401 or 403', () => {
+    const r = report(ledger({ forwards: 1, wakes: 1, refused: true }));
+    expect(r.stdout).toContain('1 spooled and replayed, 1 cut at the stop, 1 answered 401/403 and so never replayed (busy-2#2 at 60)');
+    expect(r.status).toBe(1);
   });
 
   it('an event both delivered and spooled, or sent and found nowhere, fails the run', () => {

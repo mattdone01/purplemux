@@ -13,7 +13,8 @@
 //              WAITING while the job lives.
 //   recorder   no turn of its own.
 // After its turn every role records each line typed into it (<scratch>/ledger/typed-<tab>.log) and answers it as a
-// short turn of its own: prompt-submit, a reply, stop.
+// short turn of its own: prompt-submit, a reply, stop. While it waits for input it draws Claude's empty composer, a `❯`
+// line between two rules: the inbox types only into a pane whose screen shows one (composer-readiness.ts).
 
 const fs = require('fs');
 const path = require('path');
@@ -84,11 +85,17 @@ let seq = 0;
 const work = () => {
   seq += 1;
   const command = `pmux-seq ${TAB} ${seq}`;
+  show(`⏺ Bash(${command})`);
   toolCall(command);
   hook('post-tool', 'PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: { stdout: '' } }, `seq ${seq}`);
 };
 
 const exists = (name) => fs.existsSync(path.join(CTL, name));
+
+/** What the pane shows: a line of work, or the empty composer with the cursor after its `❯ `, as Claude draws it. */
+const show = (line) => process.stdout.write(`${line}\n`);
+const RULE = '─'.repeat(40);
+const composer = () => process.stdout.write(`\n${RULE}\n❯ \n${RULE}\x1b[1A\x1b[3G`);
 
 const roleOf = async () => {
   for (let i = 0; i < 600; i += 1) {
@@ -104,10 +111,18 @@ const roleOf = async () => {
 /** Each typed line: recorded, then answered as a short turn. */
 const recordTyped = () => {
   const lines = readline.createInterface({ input: process.stdin });
+  composer();
   lines.on('line', (line) => {
     fs.appendFileSync(path.join(LEDGER, `typed-${TAB}.log`), `${stamp()} ${line}\n`);
+    if (line.trim() === '') {
+      composer();
+      return;
+    }
+    show('');
     startTurn(line);
+    show('⏺ Noted.');
     endTurn('Noted.', 'stop answer');
+    composer();
   });
 };
 
