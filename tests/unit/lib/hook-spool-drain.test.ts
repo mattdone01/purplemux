@@ -1004,17 +1004,21 @@ describe('drainHookSpool (ADR-0020)', () => {
       expect(await fs.readdir(spoolDir())).toEqual([]);
     });
 
-    it('by default, the token store of this server decides: the session\'s tab token replays, the host token does not', async () => {
+    it('by default, the token store of this server decides: the session\'s tab token replays; the host token and another tab\'s do not', async () => {
       const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const OTHER = 'e'.repeat(64);
       await fs.mkdir(path.join(state.home, '.purplemux'), { recursive: true });
-      await fs.writeFile(path.join(state.home, '.purplemux', 'tab-tokens.json'),
-        JSON.stringify({ 'tab-s': { token: TOKEN, workspaceId: 'ws-1', sessionName: 'pt-s', createdAt: '2026-12-05T00:00:00.000Z' } }));
+      await fs.writeFile(path.join(state.home, '.purplemux', 'tab-tokens.json'), JSON.stringify({
+        'tab-s': { token: TOKEN, workspaceId: 'ws-1', sessionName: 'pt-s', createdAt: '2026-12-05T00:00:00.000Z' },
+        'tab-o': { token: OTHER, workspaceId: 'ws-1', sessionName: 'pt-other', createdAt: '2026-12-05T00:00:00.000Z' },
+      }));
       delete (globalThis as { __ptTabTokens?: unknown }).__ptTabTokens;
       try {
         const { seen, apply } = collect();
         await write(BOOT - 900, '0:403', hookAuthFingerprint('tok'));
+        await write(BOOT - 700, '0:403', hookAuthFingerprint(OTHER));
         await write(BOOT - 500, '0:403', hookAuthFingerprint(TOKEN));
-        expect(await drain(apply, { bootAt: BOOT })).toMatchObject({ applied: 1, refused: 1, refusedReplayed: 1 });
+        expect(await drain(apply, { bootAt: BOOT })).toMatchObject({ applied: 1, refused: 2, refusedReplayed: 1 });
         expect(seen.map((d) => d.replayedAt)).toEqual([BOOT - 500]);
       } finally {
         delete (globalThis as { __ptTabTokens?: unknown }).__ptTabTokens;
