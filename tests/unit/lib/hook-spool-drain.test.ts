@@ -389,7 +389,7 @@ describe('the status manager replays the hook spool (ADR-0020)', () => {
     // 28 Sep: a drain stuck on its replays held every poll for 7 minutes.
     let releaseDrain!: () => void;
     const drain = vi.fn(() => new Promise<IHookSpoolDrainResult>((resolve) => {
-      releaseDrain = () => resolve({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
+      releaseDrain = () => resolve({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, refusedReplayed: 0, prunedBad: 0, prunedTmp: 0 });
     }));
     manager.setHookSpoolDrain(drain);
     const readLayout = vi.mocked((await import('@/lib/layout-store')).readLayoutFile);
@@ -886,7 +886,10 @@ describe('HookFloorStore (ADR-0020)', () => {
 describe('drainHookSpool (ADR-0020)', () => {
   const drain = async (
     apply: (d: IHookDelivery) => Promise<unknown>,
-    options: { now?: number; maxFiles?: number; maxAgeMs?: number; eventTimeoutMs?: number; remoteEventTimeoutMs?: number } = {},
+    options: {
+      now?: number; maxFiles?: number; maxAgeMs?: number; eventTimeoutMs?: number; remoteEventTimeoutMs?: number;
+      bootAt?: number; validNow?: (session: string, fp: string) => boolean;
+    } = {},
   ) => {
     const { drainHookSpool } = await import('@/lib/hook-spool');
     return drainHookSpool(apply, { dir: spoolDir(), ...options });
@@ -956,6 +959,67 @@ describe('drainHookSpool (ADR-0020)', () => {
     expect(await fs.readdir(spoolDir())).toEqual([]);
     const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 2 event(s) the hook route refused'));
     expect(line?.fields).toEqual({ refused: 2, sessions: ['pt-s'] });
+  });
+
+  // later_drain_preboot_auth (C's release pair): deploy-live installs the new scripts before the stop (ADR-0020 §5), and
+  // the old server refused their tab token on the hook route. Such an event is replayed when it was spooled before this
+  // server's boot and its token is valid for its session now; every other refusal on the token stays unreplayed.
+  describe('a refusal on the token by an older server', () => {
+    const TOKEN = 'c'.repeat(64);
+    const BOOT = Date.now() - 60_000;
+    const validFor = (session: string, token: string) => async () => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      return (s: string, fp: string) => s === session && fp === hookAuthFingerprint(token);
+    };
+    const write = async (at: number, why: string, fp?: string) => {
+      await fs.mkdir(spoolDir(), { recursive: true });
+      await fs.writeFile(path.join(spoolDir(), `${at}-${6000 + (at % 1000)}-0a0b0c0e.json`),
+        `${JSON.stringify({ v: 1, at, session: 'pt-s', query: 'kind=stop&session=pt-s', why, ...(fp ? { fp } : {}), body: {} })}\n`);
+    };
+
+    it.each(['0:403', '0:401'])('%s before this server\'s boot, with a token valid for its session now: replayed', async (why) => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const { seen, apply } = collect();
+      await write(BOOT - 500, why, hookAuthFingerprint(TOKEN));
+      expect(await drain(apply, { bootAt: BOOT, validNow: await validFor('pt-s', TOKEN)() })).toMatchObject({ applied: 1, refused: 0, refusedReplayed: 1 });
+      expect(seen.map((d) => d.replayedAt)).toEqual([BOOT - 500]);
+      expect(await fs.readdir(spoolDir())).toEqual([]);
+      const line = logs.lines.find((l) => l.msg.startsWith('hook spool: 1 event(s) an older server refused'));
+      expect(line?.fields).toEqual({ refusedReplayed: 1, sessions: ['pt-s'], bootAt: BOOT });
+    });
+
+    it.each([
+      ['refused after this server\'s boot (this server refused it)', 0, 'own'],
+      ['a token for another session', -500, 'other-session'],
+      ['a token this server does not hold', -500, 'unknown'],
+      ['no fingerprint (an older script)', -500, 'none'],
+    ] as Array<[string, number, 'own' | 'other-session' | 'unknown' | 'none']>)('%s: not replayed', async (_name, offset, kind) => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      const { seen, apply } = collect();
+      const fp = kind === 'none' ? undefined : hookAuthFingerprint(kind === 'unknown' ? 'd'.repeat(64) : TOKEN);
+      await write(BOOT + offset, '0:403', fp);
+      const validNow = kind === 'other-session' ? await validFor('pt-other', TOKEN)() : await validFor('pt-s', TOKEN)();
+      expect(await drain(apply, { bootAt: BOOT, validNow })).toMatchObject({ applied: 0, refused: 1, refusedReplayed: 0 });
+      expect(seen).toEqual([]);
+      expect(await fs.readdir(spoolDir())).toEqual([]);
+    });
+
+    it('by default, the token store of this server decides: the session\'s tab token replays, the host token does not', async () => {
+      const { hookAuthFingerprint } = await import('@/lib/hook-spool');
+      await fs.mkdir(path.join(state.home, '.purplemux'), { recursive: true });
+      await fs.writeFile(path.join(state.home, '.purplemux', 'tab-tokens.json'),
+        JSON.stringify({ 'tab-s': { token: TOKEN, workspaceId: 'ws-1', sessionName: 'pt-s', createdAt: '2026-12-05T00:00:00.000Z' } }));
+      delete (globalThis as { __ptTabTokens?: unknown }).__ptTabTokens;
+      try {
+        const { seen, apply } = collect();
+        await write(BOOT - 900, '0:403', hookAuthFingerprint('tok'));
+        await write(BOOT - 500, '0:403', hookAuthFingerprint(TOKEN));
+        expect(await drain(apply, { bootAt: BOOT })).toMatchObject({ applied: 1, refused: 1, refusedReplayed: 1 });
+        expect(seen.map((d) => d.replayedAt)).toEqual([BOOT - 500]);
+      } finally {
+        delete (globalThis as { __ptTabTokens?: unknown }).__ptTabTokens;
+      }
+    });
   });
 
   it('spoolReasonClass keeps the count bounded; parseSpooledHook takes only a plain reason', async () => {
@@ -1230,7 +1294,7 @@ describe('drainHookSpool (ADR-0020)', () => {
     const floors = path.join(spoolDir(), '.floors.json');
     await fs.writeFile(floors, '{"w":1}\n');
     await age(floors, 30 * 24 * 60 * MIN);
-    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
+    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, refusedReplayed: 0, prunedBad: 0, prunedTmp: 0 });
     expect(seen).toEqual([]);
     expect(await fs.readdir(spoolDir())).toEqual(['.floors.json']);
   });
@@ -1268,7 +1332,7 @@ describe('drainHookSpool (ADR-0020)', () => {
 
   it('an absent spool directory is an empty spool', async () => {
     const { seen, apply } = collect();
-    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, prunedBad: 0, prunedTmp: 0 });
+    expect(await drain(apply)).toEqual({ applied: 0, bad: 0, timedOut: 0, deferred: 0, dropped: 0, metadataOnly: 0, refused: 0, refusedReplayed: 0, prunedBad: 0, prunedTmp: 0 });
     expect(seen).toEqual([]);
   });
 });

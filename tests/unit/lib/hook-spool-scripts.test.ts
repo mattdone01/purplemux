@@ -14,7 +14,7 @@ import {
 } from '@/lib/hook-scripts';
 import { AGENT_LIST_MAX_ENTRIES } from '@/lib/agent-side/types';
 import { installHookScripts } from '@/lib/hook-scripts-install';
-import { HOOK_SPOOL_MAX_FILES, parseSpooledHook } from '@/lib/hook-spool';
+import { HOOK_SPOOL_MAX_FILES, hookAuthFingerprint, parseSpooledHook } from '@/lib/hook-spool';
 import { commandStubPath } from './command-stub-path';
 
 // ADR-0020: the rendered hook scripts, run with a fake curl on PATH. A POST no
@@ -214,6 +214,27 @@ describe('hook scripts spool an event no server answered (ADR-0020)', () => {
   ])('records why it spooled: %s', (_label, curl: ICurlBehaviour, event: string, why: string) => {
     run(HOOK_SCRIPT_CONTENT, [event], '{}', curl);
     expect(readOnly().why).toBe(why);
+  });
+
+  // later_drain_preboot_auth: a POST the route refused on its token spools the fingerprint of the token it sent, so a
+  // later server can tell an older server's refusal of a token it accepts. The token itself is never written.
+  it.each([
+    ['a 403 with the tab token', { out: '403 0.000200', exit: 0 }, { PMUX_TAB_TOKEN: 'b'.repeat(64) }, 'b'.repeat(64), '0:403'],
+    ['a 401 with the tab token', { out: '401 0.000200', exit: 0 }, { PMUX_TAB_TOKEN: 'b'.repeat(64) }, 'b'.repeat(64), '0:401'],
+    ['a 403 with the host token (no tab token set)', { out: '403 0.000200', exit: 0 }, {}, 'tok', '0:403'],
+  ] as Array<[string, ICurlBehaviour, Record<string, string>, string, string]>)('%s spools the token\'s fingerprint, never the token', (_label, curl, env, token, why) => {
+    run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', curl, env);
+    expect(readOnly()).toMatchObject({ why, fp: hookAuthFingerprint(token) });
+    expect(fs.readFileSync(path.join(spool, spoolFiles()[0]), 'utf-8')).not.toContain(token);
+  });
+
+  it.each([
+    ['a 5xx answer', { out: '503 0.000200', exit: 0 }],
+    ['a 404', { out: '404 0.000200', exit: 0 }],
+    ['a refused connect', REFUSED],
+  ] as Array<[string, ICurlBehaviour]>)('%s spools no fingerprint', (_label, curl) => {
+    run(HOOK_SCRIPT_CONTENT, ['stop'], '{"hook_event_name":"Stop"}', curl, { PMUX_TAB_TOKEN: 'b'.repeat(64) });
+    expect(readOnly().fp).toBeNull();
   });
 
   it('records the skipped precondition: no port, no token, no curl', () => {
