@@ -442,7 +442,7 @@ export interface IAgentProcFindResult {
   unread: number;
 }
 
-/** How a side runs a scan: the runner's own bound, from its finds row (runner-budgets.ts). The server passes none. */
+/** How a side runs a scan: the runner's own bound, from its finds row (thread-budgets.ts). The server passes none. */
 export interface IAgentProcFindOptions {
   /** The most environ reads at one time; default AGENT_PROC_FIND_ENVIRON_AT_ONCE. */
   environAtOnce?: number;

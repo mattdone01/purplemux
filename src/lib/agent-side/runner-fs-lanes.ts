@@ -7,7 +7,7 @@ import {
   type IAgentWatchHandlers,
   type IAgentWatchRequest,
 } from '@/lib/agent-side/types';
-import { RUNNER_MOUNT_LANE_MAX, type TRunnerThreadBudgets } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_MOUNT_LANE_MAX, type TRunnerThreadBudgets } from '@/lib/agent-side/thread-budgets';
 import { MountTable } from '@/lib/mount-table';
 
 // The runner's mount lanes (later_runner_hung_fs). A file call or a tail on a mount that hangs (an sshfs mount whose far
@@ -16,7 +16,7 @@ import { MountTable } from '@/lib/mount-table';
 // of the runner, whoever asked. So every call that runs on the pool goes through a lane, and the state is the process's,
 // shared by every session:
 // - A lane is a mount (mount-table.ts, the path as named) and a class (files or tails). A lane runs at most
-//   RUNNER_MOUNT_LANE_MAX calls at one time, and a class at most its row in runner-budgets.ts, in all mounts.
+//   RUNNER_MOUNT_LANE_MAX calls at one time, and a class at most its row in thread-budgets.ts, in all mounts.
 // - A call that waits for a slot past the queue bound is refused (AGENT_FS_BUSY); it never ran.
 // - A call in flight past the stuck bound marks its mount not answering: every new call there, of either class, is
 //   refused at once (AGENT_FS_NOT_ANSWERING) until each stuck call has ended. The stuck call is the probe: when the mount
@@ -31,7 +31,7 @@ export const RUNNER_LANE_QUEUE_MS = 5_000;
 /** The mount table is read again when older than this: a mount can come up or go while the runner runs. */
 export const RUNNER_MOUNTS_TTL_MS = 60_000;
 
-/** The classes that go through the lanes: their rows are in runner-budgets.ts. */
+/** The classes that go through the lanes: their rows are in thread-budgets.ts. */
 export type TLaneClass = 'files' | 'tails';
 
 const codedError = (code: string, message: string): Error => Object.assign(new Error(message), { code });
@@ -71,6 +71,8 @@ export interface IFsLanesOptions {
   queueMs?: number;
   /** The most calls of a class in flight on one mount; default RUNNER_MOUNT_LANE_MAX (a test of another bound lifts it). */
   laneMax?: number;
+  /** The process the log lines name: `runner` (the default) or `server` (the local side in single-user mode). */
+  process?: 'runner' | 'server';
 }
 
 export class FsLanes {
@@ -84,16 +86,18 @@ export class FsLanes {
   private readonly queueMs: number;
   private readonly classMax: Record<TLaneClass, number>;
   private readonly laneMax: Record<TLaneClass, number>;
+  private readonly processName: 'runner' | 'server';
 
   constructor(options: IFsLanesOptions) {
     this.log = options.log ?? (() => {});
+    this.processName = options.process ?? 'runner';
     this.now = options.now ?? Date.now;
     this.stuckMs = options.stuckMs ?? RUNNER_LANE_STUCK_MS;
     this.queueMs = options.queueMs ?? RUNNER_LANE_QUEUE_MS;
     this.table = options.table ?? new MountTable({
       ttlMs: RUNNER_MOUNTS_TTL_MS,
       // With no table every path is one lane, `/`: the bounds hold, and a hung mount stops the whole lane, not the pool.
-      onError: (code) => this.log('runner-mount-table-unreadable', { code, note: 'every path is one lane until it is read' }),
+      onError: (code) => this.log(`${this.processName}-mount-table-unreadable`, { code, note: 'every path is one lane until it is read' }),
     });
     this.classMax = { files: options.budgets.files, tails: options.budgets.tails };
     const laneMax = options.laneMax ?? RUNNER_MOUNT_LANE_MAX;
@@ -176,7 +180,7 @@ export class FsLanes {
       lane.inFlight[cls] -= 1;
       this.total[cls] -= 1;
       if (lane.stuck.delete(entry) && lane.stuck.size === 0) {
-        this.log('runner-mount-answering', { mount: lane.mount, afterMs: this.now() - (lane.since ?? this.now()) });
+        this.log(`${this.processName}-mount-answering`, { mount: lane.mount, afterMs: this.now() - (lane.since ?? this.now()) });
         lane.since = null;
       }
       this.drain();
@@ -187,7 +191,7 @@ export class FsLanes {
     lane.stuck.add(entry);
     if (lane.since !== null) return;
     lane.since = this.now();
-    this.log('runner-mount-not-answering', { mount: lane.mount, since: isoSeconds(lane.since), stuckMs: this.stuckMs });
+    this.log(`${this.processName}-mount-not-answering`, { mount: lane.mount, since: isoSeconds(lane.since), stuckMs: this.stuckMs });
     // A mount that came up after the last read is keyed to its parent until the table is read again: read it at the next
     // call, so a call there gets its own lane (#219 r1 (5)). The bound: only a lane's first stuck call gets here (`since`
     // is null), and the lane trips again only after it heals and a new call runs past the stuck bound. So it is one

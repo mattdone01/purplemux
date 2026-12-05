@@ -11,7 +11,7 @@ import {
   tmuxSocketFile,
   type IRunnerHostReads,
 } from '@/lib/agent-side/runner-tmux-view';
-import { RUNNER_POOL_ENV, runnerPoolNeed } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV, runnerPoolNeed } from '@/lib/agent-side/thread-budgets';
 
 // S8a-4 ruling: the runner refuses to start when it would look for tmux in another folder (step 1, TMUX_TMPDIR) or in
 // another /tmp (step 2': a sandbox, then the live tmux server's own view) than the live server's.
@@ -91,7 +91,7 @@ describe('the runner start guard (S8a-4)', () => {
       child.kill('SIGTERM');
     }
     expect(lines(err).map(({ time: _time, ...rest }) => rest).slice(0, 2)).toEqual([
-      // under the floor every row is 1 (runner-budgets.ts)
+      // under the floor every row is 1 (thread-budgets.ts)
       { event: 'runner-threadpool-small', size: 4, need: runnerPoolNeed(), budgets: { files: 1, tails: 1, procs: 1, finds: 1 } },
       expect.objectContaining({ event: 'runner-dial-failed', code: 'ENOENT' }),
     ]);

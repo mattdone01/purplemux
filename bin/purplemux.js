@@ -4,6 +4,13 @@
 // Electron의 login shell resolve 로직이 재동작할 필요가 없다.
 process.env.PURPLEMUX_CLI = '1';
 
+// The server's threadpool (src/lib/agent-side/thread-budgets.ts, SERVER_THREADPOOL_SIZE): libuv reads it when the pool
+// first runs, so it is set before the first require, and only for a start of the server (a CLI command keeps the
+// default pool). A value the caller set stays.
+if ((!process.argv[2] || process.argv[2] === 'start') && process.env.UV_THREADPOOL_SIZE === undefined) {
+  process.env.UV_THREADPOOL_SIZE = '64';
+}
+
 if (!process.env.__PMUX_PRISTINE_ENV) {
   process.env.__PMUX_PRISTINE_ENV = JSON.stringify(process.env);
 }

@@ -67,7 +67,7 @@ import { initShellPath } from './src/lib/preflight';
 import { cleanupExpiredUploads } from './src/lib/uploads-store';
 import { cleanupOrphanSessionStats } from './src/lib/session-stats';
 import { createLogger } from './src/lib/logger';
-import { awaitServiceUserAgentSide, startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
+import { awaitServiceUserAgentSide, reportServerThreadpool, startServiceUserAgentSide, stopServiceUserAgentSide } from './src/lib/agent-side/boot';
 import { fillTranscriptRootReals } from './src/lib/path-validation';
 import pkg from './package.json';
 
@@ -406,6 +406,8 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   // Service-user mode: the runner socket listens before the first command; single-user mode: nothing here.
   const runnerLog = (event: string, fields: Record<string, unknown>) => log.info({ ...fields }, event);
   startServiceUserAgentSide(runnerLog);
+  // Single-user mode: a pool under the server's need is named once (later_local_hung_fs); every start passes the key.
+  reportServerThreadpool();
   // Service-user mode: no step below runs before a runner sent its hello; none comes within 30 s, the boot refuses and
   // exits 3 (S5f). Single-user mode: returns at once.
   await awaitServiceUserAgentSide(runnerLog);

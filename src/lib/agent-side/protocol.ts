@@ -109,7 +109,7 @@ export const PROC_ANSWER_MS = 5_000;
 /** A `procFind` scan is answered within this: a busy host has thousands of processes. */
 export const FIND_ANSWER_MS = 15_000;
 /**
- * The code of the runner's refusal of a `proc` or `procFind` past its process budget (runner-budgets.ts): that call
+ * The code of the runner's refusal of a `proc` or `procFind` past its process budget (thread-budgets.ts): that call
  * only, never the connection.
  */
 export const AGENT_PROC_BUDGET_FULL = 'agent-proc-budget-full';

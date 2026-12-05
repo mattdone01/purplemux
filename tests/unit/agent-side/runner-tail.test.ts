@@ -13,7 +13,7 @@ import {
 } from '@/lib/agent-side/protocol';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
 // The unit's pool, so the tail and write budgets are the table's, not scaled to this test process's pool.
-import { RUNNER_POOL_ENV, RUNNER_THREAD_BUDGETS } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV, RUNNER_THREAD_BUDGETS } from '@/lib/agent-side/thread-budgets';
 import { FsLanes } from '@/lib/agent-side/runner-fs-lanes';
 import { MAX_VERSION_REFUSED_PIDS, startRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';

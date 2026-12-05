@@ -11,7 +11,7 @@ import {
 } from '@/lib/agent-side/protocol';
 import type { TProcRequest } from '@/lib/agent-side/proc-wire';
 import { runRunnerSession, startRunner } from '@/lib/agent-side/runner';
-import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 import { startRunnerServer, type IRunnerServer } from '@/lib/agent-side/runner-server';
 import { RUNNER_TIMINGS, RunnerAgentSide, RunnerConnection, type IRunnerSocket, type IRunnerTimings } from '@/lib/agent-side/runner-side';
 import type {
@@ -21,7 +21,7 @@ import type {
 // later_runner_proc: the agent process reads (`proc`) and scans (`procFind`) over the runner protocol (version 6). The
 // server sends one request; the runner reads on its own side and answers the record. Every answer is checked against
 // its request (proc-wire.ts), and a lie drops the runner. A connection holds at most MAX_PROCS reads and MAX_FINDS
-// scans at the runner; the runner process holds at most its rows of the thread budgets (runner-budgets.ts). D3: the
+// scans at the runner; the runner process holds at most its rows of the thread budgets (thread-budgets.ts). D3: the
 // reads of one pid share a held read (runner-proc-flights.ts), so a process in D state holds one slot, not one a proof.
 
 const cleanups: Array<() => unknown> = [];

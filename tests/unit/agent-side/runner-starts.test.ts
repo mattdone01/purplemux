@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { RUNNER_POOL_ENV, RUNNER_THREADPOOL_SIZE } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV, RUNNER_THREADPOOL_SIZE } from '@/lib/agent-side/thread-budgets';
 import { parseUnit } from '../scripts/systemd-unit';
 
 // Every start of a runner gives it its threadpool (later_runner_hung_fs, lead ruling 8 amended): under tsx the pool is
@@ -58,7 +58,7 @@ const STARTS: Record<string, { how: string; passes: (text: string) => boolean }>
 const NAMES_ONLY: Record<string, string> = {
   'tsup.config.ts': 'the build entry list: it builds dist/runner.js and starts nothing',
   'src/lib/agent-side/types.ts': "a comment on the runner's home",
-  'src/lib/agent-side/runner-budgets.ts': 'the comment that points here',
+  'src/lib/agent-side/thread-budgets.ts': 'the comment that points here',
   'tests/unit/build/no-spawn.test.ts': 'reads the entry file as text',
   'tests/unit/lib/agent-env-sites.test.ts': 'reads the entry file as text',
   'tests/unit/agent-side/runner-starts.test.ts': 'this list',

@@ -17,10 +17,14 @@ import {
   runnerThreadBudgets,
   runnerThreads,
   scaleThreadRows,
+  SERVER_POOL_ENV,
+  SERVER_THREAD_BUDGETS,
+  SERVER_THREADPOOL_SIZE,
+  serverThreads,
   startedPoolSize,
-} from '@/lib/agent-side/runner-budgets';
+} from '@/lib/agent-side/thread-budgets';
 
-// The runner's thread budgets (later_runner_hung_fs and later_runner_proc, lead ruling D2): one table, a pool at least
+// The thread budgets (later_runner_hung_fs and later_runner_proc, lead ruling D2; the server's profile: #227): a table, a pool at least
 // their sum and the reserve, and a small pool scales every row down by the rule of the floor and the reserve.
 
 const sumOf = (rows: Readonly<Record<string, number>>): number => Object.values(rows).reduce((sum, row) => sum + row, 0);
@@ -92,6 +96,7 @@ describe('the runner thread budgets', () => {
 describe.each([
   ['the runner\'s table', RUNNER_THREAD_BUDGETS as Readonly<Record<string, number>>],
   ['a two-class table (files 32, tails 16)', { files: 32, tails: 16 } as Readonly<Record<string, number>>],
+  ['the server\'s table (single-user mode, #227)', SERVER_THREAD_BUDGETS as Readonly<Record<string, number>>],
 ])('the rule of the floor and the reserve: %s', (_name, table) => {
   const need = runnerPoolNeed(table);
   const floor = runnerPoolFloor(table);
@@ -213,6 +218,35 @@ describe('the runner start reads its budgets once (runnerThreads, runnerProcessL
       const runner = startRunner({ socketPath, env, retryMs: 60_000, log: (event, fields) => logs.push([event, fields]) });
       runner.stop();
       expect(logs.filter(([event]) => event === 'runner-threadpool-small')).toEqual(expected);
+    }
+  });
+});
+
+// The server's profile (later_local_hung_fs, #227): its own table in single-user mode, under the same floor rule.
+describe('the server thread budgets', () => {
+  it('the table: files 32, tails 16, server 14, headroom 2: a pool of 64', () => {
+    expect(SERVER_THREAD_BUDGETS).toEqual({ files: 32, tails: MAX_PROCESS_TAILS, server: 14 });
+    expect(runnerPoolNeed(SERVER_THREAD_BUDGETS)).toBe(SERVER_THREADPOOL_SIZE);
+    expect(SERVER_THREADPOOL_SIZE).toBe(64);
+    expect(SERVER_POOL_ENV).toEqual({ UV_THREADPOOL_SIZE: '64' });
+    expect(Object.isFrozen(SERVER_POOL_ENV)).toBe(true);
+  });
+
+  it('a server with its key gets the full rows, and is not small', () => {
+    expect(serverThreads(SERVER_POOL_ENV)).toEqual({ size: 64, need: 64, budgets: { ...SERVER_THREAD_BUDGETS }, small: false });
+  });
+
+  it('a server with no key (libuv\'s pool of 4): 1 file call and 1 tail, and 2 threads that no lane can take', () => {
+    const threads = serverThreads({});
+    expect(threads).toEqual({ size: 4, need: 64, budgets: { files: 1, tails: 1, server: 1 }, small: true });
+    expect(threads.size - threads.budgets.files - threads.budgets.tails).toBeGreaterThanOrEqual(RUNNER_POOL_HEADROOM);
+  });
+
+  it('from the server table\'s floor (5) up, the lanes\' rows leave the headroom and at least one thread for the server', () => {
+    expect(runnerPoolFloor(SERVER_THREAD_BUDGETS)).toBe(5);
+    for (let size = runnerPoolFloor(SERVER_THREAD_BUDGETS); size <= 80; size += 1) {
+      const { budgets } = serverThreads({ UV_THREADPOOL_SIZE: String(size) });
+      expect(size - budgets.files - budgets.tails).toBeGreaterThanOrEqual(RUNNER_POOL_HEADROOM + 1);
     }
   });
 });

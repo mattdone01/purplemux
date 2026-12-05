@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { RUNNER_THREADPOOL_SIZE, runnerPoolNeed } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_THREADPOOL_SIZE, runnerPoolNeed } from '@/lib/agent-side/thread-budgets';
 import { parseUnit, unitTimeSpanMs } from './systemd-unit';
 
 // S8a-4 ruling: the runner's user unit ships in the repo, and its key set is exact. Every key that could give the

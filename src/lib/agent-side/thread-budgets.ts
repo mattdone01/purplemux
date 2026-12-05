@@ -1,24 +1,24 @@
 import { AGENT_PROC_FIND_ENVIRON_AT_ONCE } from '@/lib/agent-side/proc';
 import { MAX_FINDS, MAX_PROCESS_TAILS, MAX_PROCS } from '@/lib/agent-side/protocol';
 
-// The runner's thread budgets: the one table of how many threadpool threads each class of call may hold at one time
-// (later_runner_hung_fs and later_runner_proc, lead ruling D2). Node's async fs runs on libuv's threadpool, and a call on
-// a mount that hangs, or a /proc read of a process in D state, holds its thread in the kernel until it answers, whatever
-// the server gave up on. So each class has its own row, and the pool is larger than their sum: a class that is full
-// refuses its own calls and never takes another class's threads.
+// The thread budgets of the two processes that run agent-side file calls: the runner's (service-user mode) and the
+// server's (single-user mode, where the local side runs in the server). Each profile is one table of how many threadpool
+// threads each class of call may hold at one time (later_runner_hung_fs and later_runner_proc, lead ruling D2;
+// later_local_hung_fs, lead ruling (a)). Node's async fs runs on libuv's threadpool, and a call on
+// a mount that hangs holds its thread in the kernel until the mount answers, whatever the server gave up on. So each
+// class has its own row, and the pool is larger than their sum: a class that is full refuses its own calls and never
+// takes another class's threads.
 //
-// The rule of the floor and the reserve (#219 r1 (7), lead i-4Mt8fRlvQv):
-// - the floor: each class keeps at least RUNNER_CLASS_FLOOR thread, at every pool size, so no class refuses every call;
-// - the reserve: RUNNER_POOL_HEADROOM threads that no class takes, for the runner's own pool work;
-// - a pool of at least runnerPoolFloor() (the floors and the reserve) keeps both: the classes together hold at most the
-//   pool past the reserve, at every size;
-// - a smaller pool keeps the floors first, and the reserve is what is left: with the four classes of this table, every
-//   pool of five or less, libuv's default of 4 among them, is held whole by the classes at their floors.
-// Every row added to the table keeps the rule: runner-budgets.test.ts checks it at every pool under the need.
+// The rule of the floor and the reserve (#219 r1 (7), kept for both profiles): each class keeps RUNNER_CLASS_FLOOR
+// thread at every pool size, and RUNNER_POOL_HEADROOM threads stay that no class takes; a pool of at least
+// runnerPoolFloor(table) keeps both. A smaller pool keeps the floors first: the runner's four classes (files, tails,
+// procs, finds) hold the whole of libuv's default pool of 4 at their floors. thread-budgets.test.ts checks the rule at
+// every pool under the need, on each profile.
 //
-// The pool's size comes from the environment the runner starts with. Under tsx (how the unit runs runner.ts) the pool
-// is up before runner.ts's first import, so a value set in code is never read: the unit sets UV_THREADPOOL_SIZE, and so
-// does every other start of a runner (tests/unit/agent-side/runner-starts.test.ts lists them).
+// The pool's size comes from the environment the process starts with. Under tsx (how the units run runner.ts and
+// server.ts) the pool is up before the entry's first import, so a value set in code is never read: each unit sets
+// UV_THREADPOOL_SIZE, and so does every other start (tests/unit/agent-side/runner-starts.test.ts and
+// tests/unit/server-starts.test.ts list them).
 
 /** The pool the unit gives the runner (`Environment=UV_THREADPOOL_SIZE=128`; runner-unit.test.ts pins the line). */
 export const RUNNER_THREADPOOL_SIZE = 128;
@@ -51,14 +51,35 @@ export const RUNNER_THREAD_BUDGETS = {
 export type TRunnerThreadClass = keyof typeof RUNNER_THREAD_BUDGETS;
 export type TRunnerThreadBudgets = Record<TRunnerThreadClass, number>;
 
+/** A profile's rows: each class's most threads in flight in the process. */
+export type TThreadRows = Readonly<Record<string, number>>;
+
+/** The pool the server gets from each of its starts (`Environment=UV_THREADPOOL_SIZE=64` in the live drop-in). */
+export const SERVER_THREADPOOL_SIZE = 64;
+
+/** The environment key that gives the server its pool: every start of the server passes it. */
+export const SERVER_POOL_ENV: Readonly<Record<'UV_THREADPOOL_SIZE', string>> = Object.freeze({ UV_THREADPOOL_SIZE: String(SERVER_THREADPOOL_SIZE) });
+
+/**
+ * The server's rows in single-user mode. `files` and `tails` are the lanes' classes, as in the runner; `server` is the
+ * server's own pool work (its stores, its logs, dns, crypto), which no lane takes. The sum and the headroom is 64.
+ */
+export const SERVER_THREAD_BUDGETS = {
+  /** The local side's file calls (IAgentFiles but tail), in all mounts. */
+  files: 32,
+  /** The local side's tails (MAX_PROCESS_TAILS). */
+  tails: MAX_PROCESS_TAILS,
+  /** The server's own pool work: no lane takes it, so no hung mount can. */
+  server: 14,
+} as const;
+
+export type TServerThreadBudgets = Record<keyof typeof SERVER_THREAD_BUDGETS, number>;
+
 /**
  * The most calls of one class in flight on one mount (runner-fs-lanes.ts). It is a bound inside a row, not a row: a
  * mount that hangs holds at most this many threads of each class that goes through the lanes.
  */
 export const RUNNER_MOUNT_LANE_MAX = 4;
-
-/** A table of rows: the runner's, or another table the tests run the rule on. */
-type TThreadRows<K extends string = string> = Readonly<Record<K, number>>;
 
 /** The pool size the rows need: their sum and the headroom. */
 export const runnerPoolNeed = (budgets: TThreadRows = RUNNER_THREAD_BUDGETS): number =>
@@ -101,18 +122,20 @@ export const runnerPoolFloor = (table: TThreadRows = RUNNER_THREAD_BUDGETS): num
  * floor first, and the room past the headroom and the floors is split by (row - floor), rounded down. So from
  * runnerPoolFloor(table) up the rows never take the headroom, and no row falls as the pool grows.
  */
-export const scaleThreadRows = <K extends string>(size: number, table: TThreadRows<K>): Record<K, number> => {
+export function scaleThreadRows(size: number): TRunnerThreadBudgets;
+export function scaleThreadRows<T extends TThreadRows>(size: number, table: T): Record<keyof T, number>;
+export function scaleThreadRows(size: number, table: TThreadRows = RUNNER_THREAD_BUDGETS): Record<string, number> {
   const need = runnerPoolNeed(table);
   if (size >= need) return { ...table };
-  const rows = Object.entries(table) as Array<[K, number]>;
+  const rows = Object.entries(table);
   const floors = rows.length * RUNNER_CLASS_FLOOR;
   const room = Math.max(0, size - RUNNER_POOL_HEADROOM - floors);
   const over = need - RUNNER_POOL_HEADROOM - floors;
-  const scaled = {} as Record<K, number>;
+  const scaled: Record<string, number> = {};
   // Every row at its floor leaves nothing to split (and 0 / 0 is NaN): each row is its floor.
   for (const [name, row] of rows) scaled[name] = over === 0 ? RUNNER_CLASS_FLOOR : RUNNER_CLASS_FLOOR + Math.floor(((row - RUNNER_CLASS_FLOOR) * room) / over);
   return scaled;
-};
+}
 
 /** The runner's rows for a pool of `size`. */
 export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => scaleThreadRows(size, RUNNER_THREAD_BUDGETS);
@@ -132,16 +155,28 @@ export const findLimitsOf = (row: number): IFindLimits => ({
   environAtOnce: Math.max(1, Math.min(AGENT_PROC_FIND_ENVIRON_AT_ONCE, row)),
 });
 
-/** What a runner process starts with: its pool, its rows, and whether the pool is under what the rows need. */
-export interface IRunnerThreads {
+/** What a process starts with: its pool, its rows, and whether the pool is under what the rows need. */
+export interface IProcessThreads<T> {
   size: number;
   need: number;
-  budgets: TRunnerThreadBudgets;
+  budgets: T;
   small: boolean;
 }
+
+export type IRunnerThreads = IProcessThreads<TRunnerThreadBudgets>;
 
 export const runnerThreads = (env: TRunnerStartEnv): IRunnerThreads => {
   const size = startedPoolSize(env);
   const need = runnerPoolNeed();
   return { size, need, budgets: runnerThreadBudgets(size), small: size < need };
+};
+
+/**
+ * What the server starts with in single-user mode: its pool and its rows. Under a pool of 64 the rows scale down. With
+ * libuv's default pool of 4, the lanes get 1 file call and 1 tail, and 2 threads stay that no hung mount can take.
+ */
+export const serverThreads = (env: TRunnerStartEnv): IProcessThreads<TServerThreadBudgets> => {
+  const size = startedPoolSize(env);
+  const need = runnerPoolNeed(SERVER_THREAD_BUDGETS);
+  return { size, need, budgets: scaleThreadRows(size, SERVER_THREAD_BUDGETS), small: size < need };
 };
