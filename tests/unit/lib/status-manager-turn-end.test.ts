@@ -984,6 +984,88 @@ describe('stop classification (ADR-0018)', () => {
     expect(entry.turnEnd).toMatchObject({ kind: 'waiting', openBackgroundTasks: null });
   });
 
+  describe('a turn end that a restart rebuilt (later_rebuilt_end_line)', () => {
+    const DONE = 'DONE: shipped the release';
+    /** A worker the restart left unknown, whose transcript ends on `text`; `prior` is the stop record the boot read. */
+    const rebuild = async (text: string, opts: { prior?: Record<string, unknown> | null; reportOn?: string[]; manager?: Awaited<ReturnType<typeof managerWithPaste>> } = {}) => {
+      const made = opts.manager ?? await managerWithPaste();
+      const file = await writeLines('claude/rb.jsonl', [{ ...claudeEnd(`Merged.\n\n${text}`), uuid: 'turn-uuid-1' }]);
+      const entry: ITabStatusEntry = {
+        ...worker('claude-code', file), cliState: 'unknown', lastEvent: null, eventSeq: 0, agentSessionId: 'sess-1',
+        ...(opts.reportOn ? { reportOn: opts.reportOn as ITabStatusEntry['reportOn'] } : {}),
+      };
+      made.manager.registerTab('worker', entry);
+      if (opts.prior !== undefined) (made.manager as unknown as { bootTurnEnds: Map<string, unknown> }).bootTurnEnds.set('worker', opts.prior);
+      // A transcript whose last entry is older than the stale window: the turn ended before the restart.
+      const ended = new Date('2026-09-26T05:00:00.000Z');
+      await fs.utimes(file, ended, ended);
+      const tmux = await import('@/lib/tmux');
+      vi.mocked(tmux.getAllPanesInfo).mockResolvedValue(new Map([['tmux-worker', { pid: 999_999_999 }]]) as never);
+      const { getProviderByPanelType } = await import('@/lib/providers/registry');
+      const running = vi.spyOn(getProviderByPanelType('claude-code')!, 'agentRunState').mockResolvedValue('running');
+      const resolve = () => (made.manager as unknown as { resolveUnknown: (id: string) => Promise<void> }).resolveUnknown('worker');
+      try {
+        await resolve();
+        await settle();
+        // A second resolution of the same tab, as a poll that finds it unknown again would run: nothing new.
+        entry.cliState = 'unknown';
+        await resolve();
+        await settle();
+      } finally {
+        running.mockRestore();
+        vi.mocked(tmux.getAllPanesInfo).mockResolvedValue(new Map());
+      }
+      return { ...made, entry, forwards: sentTo(made.paste, 'tmux-root').filter((m) => m.includes(DONE)) };
+    };
+
+    it('forwards the end line once to the orchestrator, keyed by the turn, and records the turn end', async () => {
+      const { entry, forwards } = await rebuild(DONE);
+      expect(forwards).toEqual([`[orchestrator-watchdog] worker worker (w1) ended: ${DONE} — read with: purplemux tab result -w ws-1 worker`]);
+      expect(entry.cliState).toBe('ready-for-review');
+      expect(entry.turnEnd).toMatchObject({ kind: 'turn-marker', marker: [DONE] });
+      expect(entry.lastEvent).toMatchObject({ name: 'stop' });
+    });
+
+    it.each(['BLOCKED: the gate is red', 'READY-TO-MERGE: #12 at abc1234', 'CHECKPOINTED: _output/h.md'])('forwards %s the same way', async (line) => {
+      const made = await managerWithPaste();
+      await rebuild(line, { manager: made });
+      expect(sentTo(made.paste, 'tmux-root').filter((m) => m.includes(line))).toHaveLength(1);
+    });
+
+    it('never forwards a line that a stop already applied before the restart (its record, this session, this line)', async () => {
+      const { entry, forwards } = await rebuild(DONE, { prior: { kind: 'turn-marker', at: 1, seq: 4, marker: [DONE], agentSessionId: 'sess-1' } });
+      expect(forwards).toEqual([]);
+      expect(entry.cliState).toBe('ready-for-review');
+    });
+
+    it('forwards when the record the boot read is another session\'s or another line\'s', async () => {
+      expect((await rebuild(DONE, { prior: { kind: 'turn-marker', at: 1, seq: 4, marker: [DONE], agentSessionId: 'sess-0' } })).forwards).toHaveLength(1);
+      expect((await rebuild(DONE, { prior: { kind: 'turn-marker', at: 1, seq: 4, marker: ['DONE: an older turn'], agentSessionId: 'sess-1' } })).forwards).toHaveLength(1);
+    });
+
+    it('a second restart forwards nothing again: the rebuilt turn end is the record the next boot reads', async () => {
+      const first = await rebuild(DONE);
+      expect(first.forwards).toHaveLength(1);
+      const record = { ...first.entry.turnEnd, agentSessionId: first.entry.agentSessionId ?? null };
+      const second = await rebuild(DONE, { prior: record });
+      expect(second.forwards).toEqual([]);
+    });
+
+    it('a NEEDS-DECISION line stays silent here (its route opens items), and a marker outside reportOn is not forwarded', async () => {
+      const nd = await rebuild('NEEDS-DECISION: merge now? (a) yes (b) no');
+      expect(sentTo(nd.paste, 'tmux-root')).toEqual([]);
+      expect(nd.entry.cliState).toBe('ready-for-review');
+      const filtered = await rebuild(DONE, { reportOn: ['BLOCKED'] });
+      expect(filtered.forwards).toEqual([]);
+    });
+
+    it('a turn end with no end line stays silent, as before', async () => {
+      const plain = await rebuild('All set.');
+      expect(sentTo(plain.paste, 'tmux-root')).toEqual([]);
+      expect(plain.entry.cliState).toBe('ready-for-review');
+    });
+  });
+
   /**
    * Claude's background reads answer `ledger.count`: null is a refused ledger. `reads` counts the reads that asked for
    * the background count (#215 r1).

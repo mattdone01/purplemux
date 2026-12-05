@@ -38,7 +38,7 @@ import { parsePermissionOptions } from '@/lib/permission-prompt';
 import type { IPaneInfo } from '@/lib/tmux';
 import type { ITab, IWorkspace, TPanelType } from '@/types/terminal';
 import type { TCliState, TStartupPrompt } from '@/types/timeline';
-import type { IStartupPromptReading, ITurnErrorEpisode, ICurrentAction, TTerminalStatus, ITabStatusEntry, IClientTabStatusEntry, ISubmitEvidence, IStatusUpdateMessage, IRateLimitsCache, TEventName, ILastEvent, IOrchestrationNudge, TOrchestrationNudgeKind, IWorkspaceStandup, TAlertKind, TAlertProviderId } from '@/types/status';
+import type { IStartupPromptReading, ITurnErrorEpisode, ICurrentAction, TTerminalStatus, ITabStatusEntry, IClientTabStatusEntry, ISubmitEvidence, IStatusUpdateMessage, IRateLimitsCache, TEventName, ILastEvent, IOrchestrationNudge, TOrchestrationNudgeKind, IWorkspaceStandup, TAlertKind, TAlertProviderId, ITurnEndRecord } from '@/types/status';
 import { addStandup, readAllLatestStandups, readLatestStandupEvidence } from '@/lib/standup-store';
 import { readEventScopes } from '@/lib/event-scope-store';
 import { buildNudgeMessage, buildHeartbeatMessage, nudgeKindForTransition, remoteInactiveDetail, MAX_NUDGE_HISTORY, KICKOFF_FALLBACK_DELAY_MS, ORCH_IDLE_HEARTBEAT_MS, ORCH_MAX_HEARTBEATS } from '@/lib/orchestration';
@@ -554,6 +554,13 @@ export class StatusManager {
   /** Tab → when its once-per-busy-stretch `stuck` nudge went out (the fleet panel reads the time, ADR-0023). */
   private stuckNudgedTabs = new Map<string, number>();
   /**
+   * The stop record each tab's layout held at the last boot scan, before applyRestoredStop judged it (it may drop it):
+   * resolveUnknown reads it once to tell a turn end a stop already applied from one no stop applied (later_rebuilt_end_line).
+   */
+  private bootTurnEnds = new Map<string, ITurnEndRecord | null>();
+  /** The turns whose rebuilt end line this process sent: `<tab>/<session>/<last assistant entry>`, so each goes once. */
+  private rebuiltTurnEnds = new Set<string>();
+  /**
    * Tab → when the busy reconcile last READ its pane (PMUX-STUCK-BUSY): at most one read per IDLE_RECONCILE_GAP_MS.
    * Cleared when the tab leaves busy or closes. A remote capture asked for and not yet taken sets nothing.
    */
@@ -1050,6 +1057,7 @@ export class StatusManager {
           lastEvent: syntheticLastEvent,
           eventSeq: 0,
         });
+        this.bootTurnEnds.set(tab.id, tab.watchdogTurnEnd ?? null);
         this.applyRestoredStop(tab, this.tabs.get(tab.id)!);
         this.restoreOrphanHold(tab, this.tabs.get(tab.id)!);
         this.reconcileJsonlWatch(tab.id, this.tabs.get(tab.id)!);
@@ -1138,6 +1146,34 @@ export class StatusManager {
         return;
       }
       if (idle && !stale && lastAssistantSnippet) {
+        // A restart lost the stop of a turn that ended on an end line: its orchestrator was never told. The line goes
+        // to it once, as the stop would have sent it, and the turn end is recorded, so the next boot restores it and
+        // never sends it again. A line a stop already applied (the record the boot read: this session, this line) stays
+        // silent. NEEDS-DECISION keeps its own route (an owner item), so it is not sent from here (later_rebuilt_end_line).
+        const prior = this.bootTurnEnds.get(tabId) ?? null;
+        this.bootTurnEnds.delete(tabId);
+        const lines = turnEnd?.kind === 'turn-marker' ? turnEnd.lines : null;
+        const endLine = lines?.at(-1) ?? null;
+        const appliedByStop = lines !== null && prior?.kind === 'turn-marker'
+          && (prior.agentSessionId ?? null) === (entry.agentSessionId ?? null) && prior.marker?.join('\n') === lines.join('\n');
+        const turnKey = `${tabId}/${entry.agentSessionId ?? ''}/${snapshot.lastAssistantUuid ?? snapshot.lastEntryTs ?? ''}`;
+        const handled = this.rebuiltTurnEnds.has(turnKey);
+        // Sent or applied, the turn is handled: a later resolution of the same tab (its boot record read once) stays silent.
+        if (lines) this.rebuiltTurnEnds.add(turnKey);
+        if (lines && endLine && !endLine.startsWith('NEEDS-DECISION:') && !appliedByStop && !handled) {
+          const at = snapshot.lastEntryTs ?? Date.now();
+          const seq = (entry.eventSeq ?? 0) + 1;
+          entry.eventSeq = seq;
+          entry.lastEvent = { name: 'stop', at, seq };
+          entry.turnEnd = { kind: 'turn-marker', at, seq, marker: lines };
+          const forward = reportOnAdmits(entry.reportOn, lines);
+          log.info({ tabId, marker: endLine, forwarded: forward }, 'restart rebuilt a turn end that no stop applied: its end line is sent once');
+          this.applyCliState(tabId, entry, 'ready-for-review', forward ? { nudge: { kind: 'turn-marker', detail: lines.join('\n') } } : { nudge: null });
+          this.persistToLayout(entry);
+          this.persistTurnEnd(entry);
+          this.broadcastUpdate(tabId, entry);
+          return;
+        }
         this.applyCliState(tabId, entry, 'ready-for-review', { silent: true });
         this.persistToLayout(entry);
         this.broadcastUpdate(tabId, entry);
