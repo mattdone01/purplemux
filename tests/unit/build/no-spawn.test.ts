@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import ts from 'typescript';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { SERVER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 
 // S5d (S1-design §R3-5; consult ruling (A)): the server holds no spawn site and makes no tmux call of its own. Only the
 // local agent side loads child_process or node-pty; the server loads it at run time in single-user mode and never in
@@ -273,9 +274,12 @@ describe('(ii) the build scanner', () => {
 
 const TSX = path.join(ROOT, 'node_modules', '.bin', 'tsx');
 
-/** Runs `code` under tsx from the project root, as `pnpm start` runs server.ts; returns its one JSON line. */
+/**
+ * Runs `code` under tsx from the project root, as `pnpm start` runs server.ts, with the pool key that `pnpm start` passes;
+ * returns its one JSON line.
+ */
 const underTsx = (code: string, env: Record<string, string | undefined>): Record<string, unknown> => {
-  const childEnv: Record<string, string | undefined> = { ...process.env, ...env };
+  const childEnv: Record<string, string | undefined> = { ...process.env, ...SERVER_POOL_ENV, ...env };
   for (const [key, value] of Object.entries(env)) if (value === undefined) delete childEnv[key];
   const r = spawnSync(TSX, ['-e', code], { cwd: ROOT, env: childEnv as NodeJS.ProcessEnv, encoding: 'utf-8', timeout: 60_000 });
   expect(r.status, r.stderr).toBe(0);

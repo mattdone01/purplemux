@@ -185,7 +185,7 @@ up() {
     cd "$candidate" || exit 1
     exec setsid env -i \
       PATH="$scratch/bin:$(dirname "$NODE"):/usr/local/bin:/usr/bin:/bin" \
-      HOME="$home" TMUX_TMPDIR="$tmuxdir" PORT="$port" HOST=localhost NODE_ENV=production \
+      HOME="$home" TMUX_TMPDIR="$tmuxdir" PORT="$port" HOST=localhost NODE_ENV=production UV_THREADPOOL_SIZE=64 \
       LANG="${LANG:-C.UTF-8}" TERM=xterm-256color USER="${USER:-$(id -un)}" SHELL=/bin/bash \
       "$tsx" server.ts
   ) >"$scratch/server.log" 2>&1 </dev/null 9>&- &

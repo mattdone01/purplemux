@@ -28,11 +28,24 @@ export const AGENT_PROC_ENV_VALUES = 16;
 /** The most bytes of one kept value; a longer value is dropped. */
 export const AGENT_PROC_ENV_VALUE_BYTES = 4 * 1024;
 
+/**
+ * The most environ reads one marker `procFind` runs at one time (#223 r1 (1)): each takes the target's memory lock, so a
+ * process in D state holds its pool thread. Its stat reads do not take the lock and run in batches.
+ */
+export const AGENT_PROC_FIND_ENVIRON_AT_ONCE = 2;
+
 /** The most matches one `procFind` returns; more reject E2BIG. */
 export const AGENT_PROC_FIND_MAX = 16_384;
 
 /** The values a `procFind` marker may have: a tab id, never a free text. */
 export const AGENT_PROC_FIND_VALUE = /^[A-Za-z0-9_.-]{1,128}$/;
+
+/**
+ * The most bytes of one `proc` record as JSON (later_runner_proc): a record past it reads as unreadable, on every side,
+ * so a runner's answer stays under the 1 MiB frame. The caps above allow more in the worst case (an argv and three env
+ * names of escaped bytes); a real process stays far below it.
+ */
+export const AGENT_PROC_ANSWER_BYTES = 768 * 1024;
 
 const einval = (message: string): NodeJS.ErrnoException => Object.assign(new Error(`EINVAL: ${message}`), { code: 'EINVAL' });
 
@@ -74,10 +87,63 @@ export const assertAgentProc = (request: IAgentProcRequest): void => {
   }
 };
 
-/** Throws EINVAL unless the find's marker, when given, is PMUX_TAB_ID with a value AGENT_PROC_FIND_VALUE takes. */
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const keysError = (value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): string | null => {
+  for (const key of required) if (!Object.hasOwn(value, key)) return `missing key ${key}`;
+  for (const key of Object.keys(value)) {
+    if (!required.includes(key) && !optional.includes(key)) return `unknown key ${key.slice(0, 40)}`;
+  }
+  return null;
+};
+
+/** The reason of an EINVAL that `check` throws, or null. */
+const refusalOf = (check: () => void): string | null => {
+  try {
+    check();
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : 'bad request';
+  }
+};
+
+/**
+ * Why the fields of a `proc` frame (`op`, `pid`, `fields`, `env`, `expectStart`; no `t`, `id`) break the grammar, or
+ * null: the keys exactly, then `assertAgentProc`, the rule every side applies (later_runner_proc).
+ */
+export const procRequestError = (fields: Record<string, unknown>): string | null => {
+  if (fields.op !== 'proc') return 'bad op';
+  const keyError = keysError(fields, ['op', 'pid', 'fields'], ['env', 'expectStart']);
+  if (keyError) return keyError;
+  const { op: _op, ...request } = fields;
+  return refusalOf(() => assertAgentProc(request as unknown as IAgentProcRequest));
+};
+
+/** Why the fields of a `procFind` frame (`op`, `env`, `startedAfter`; no `t`, `id`) break the grammar, or null. */
+export const procFindRequestError = (fields: Record<string, unknown>): string | null => {
+  if (fields.op !== 'procFind') return 'bad op';
+  const keyError = keysError(fields, ['op'], ['env', 'startedAfter']);
+  if (keyError) return keyError;
+  if (isPlainRecord(fields.env)) {
+    const envError = keysError(fields.env, ['name', 'value'], []);
+    if (envError) return `env: ${envError}`;
+  }
+  const { op: _op, ...request } = fields;
+  return refusalOf(() => assertAgentProcFind(request as IAgentProcFindRequest));
+};
+
+/**
+ * Throws EINVAL unless the find's marker, when given, is PMUX_TAB_ID with a value AGENT_PROC_FIND_VALUE takes, and its
+ * `startedAfter`, when given, is a decimal start time with a marker.
+ */
 export const assertAgentProcFind = (request: IAgentProcFindRequest): void => {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) throw einval('agent-side procFind needs a request');
-  const { env } = request;
+  const { env, startedAfter } = request;
+  if (startedAfter !== undefined) {
+    if (typeof startedAfter !== 'string' || !/^\d{1,20}$/.test(startedAfter)) throw einval(`agent-side procFind refuses the start time ${shown(startedAfter)}`);
+    if (env === undefined) throw einval('agent-side procFind: a start bound needs a marker');
+  }
   if (env === undefined) return;
   if (env === null || typeof env !== 'object' || env.name !== 'PMUX_TAB_ID') {
     throw einval(`agent-side procFind refuses the name ${shown((env as { name?: unknown } | null)?.name)}`);
@@ -93,6 +159,13 @@ export const unreadableProc = (request: IAgentProcRequest): IAgentProc => {
   for (const field of request.fields) (record as unknown as Record<string, null>)[field] = null;
   return record;
 };
+
+/**
+ * The record, or the unreadable record when its JSON is over AGENT_PROC_ANSWER_BYTES (later_runner_proc): the same on
+ * the local side and through the runner, so a record that hits the bound reads as unknown, never as gone.
+ */
+export const boundedProc = (request: IAgentProcRequest, record: IAgentProc): IAgentProc =>
+  (Buffer.byteLength(JSON.stringify(record), 'utf-8') > AGENT_PROC_ANSWER_BYTES ? unreadableProc(request) : record);
 
 /**
  * `side.proc(request)`, where any rejection (the runner does not serve it yet, the runner is down or lost, a timeout)

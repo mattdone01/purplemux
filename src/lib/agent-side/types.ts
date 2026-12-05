@@ -279,14 +279,21 @@ export interface IAgentTail {
  * with the errno error fs gives (`code` ENOENT, EEXIST, ...), so a caller's checks of `code` keep their meaning on both
  * sides. The caller keeps its own path checks (S10's `segment` and `confine`); the side adds the path rule.
  */
+export interface IAgentListOptions {
+  fsType?: string | null;
+}
+
 export interface IAgentFiles {
   /** A text file's content (UTF-8); rejects with `code` `agent-file-too-large` past `maxBytes` (8 MiB by default). */
   read(file: string, options?: { maxBytes?: number }): Promise<string>;
   write(file: string, data: string | Buffer, options?: IAgentWriteOptions): Promise<void>;
   /** Follows a link unless `follow` is false (lstat). */
   stat(file: string, options?: { follow?: boolean }): Promise<IAgentStat>;
-  /** The names in a directory, each with its own kind (a link is a link). */
-  list(dir: string): Promise<IAgentDirEntry[]>;
+  /**
+   * The names in a directory, each with its own kind (a link is a link). `fsType`: the type of the mount that holds it,
+   * as the caller's mount table names it, null when unknown; absent, the side asks its own table. The wire carries none.
+   */
+  list(dir: string, options?: IAgentListOptions): Promise<IAgentDirEntry[]>;
   /**
    * The real path of `file` as the agents' user resolves it: every link followed (S5b2-2d part 5, workspace trust). The
    * path must exist; ENOENT, EACCES, ELOOP and ENOTDIR reject with their code.
@@ -411,12 +418,34 @@ export interface IAgentProc {
 export interface IAgentProcFindRequest {
   /** Only processes whose environ holds exactly `<name>=<value>`; no value leaves the side. */
   env?: { name: 'PMUX_TAB_ID'; value: string };
+  /**
+   * With `env` only: the start time (/proc/<pid>/stat field 22) of the process the marker came from (a tab's pane
+   * shell). An unread process that started before it cannot hold the marker, so the scan does not count it (#223 r1 (2)).
+   */
+  startedAfter?: string;
 }
 
 /** One process `procFind` found, with the start time that names it. */
 export interface IAgentProcMatch {
   pid: number;
   startTime: string;
+}
+
+/**
+ * A scan's answer (#223 r1 (2)): the matches, and how many processes of the side's euid it could not read to the end (a
+ * stat it could not read, an environ it could not read or that is over AGENT_PROC_ENVIRON_BYTES) and that could hold the
+ * marker (local-proc.ts couldHoldMarker), none of them gone. Above 0, a process the scan left out may match: the list
+ * is not every match.
+ */
+export interface IAgentProcFindResult {
+  matches: IAgentProcMatch[];
+  unread: number;
+}
+
+/** How a side runs a scan: the runner's own bound, from its finds row (thread-budgets.ts). The server passes none. */
+export interface IAgentProcFindOptions {
+  /** The most environ reads at one time; default AGENT_PROC_FIND_ENVIRON_AT_ONCE. */
+  environAtOnce?: number;
 }
 
 export interface IAgentSide {
@@ -437,8 +466,8 @@ export interface IAgentSide {
   /** The fields of one process; rejects EINVAL for a request it refuses, ENOSYS off Linux. */
   proc(request: IAgentProcRequest): Promise<IAgentProc>;
   /**
-   * The processes owned by the side's own euid (never the side's own pid, never a pid below 2), in ascending pid order.
-   * Rejects E2BIG past AGENT_PROC_FIND_MAX matches.
+   * The processes owned by the side's own euid (never the side's own pid, never a pid below 2), in ascending pid order,
+   * and the count of them it could not read. Rejects E2BIG past AGENT_PROC_FIND_MAX matches.
    */
-  procFind(request: IAgentProcFindRequest): Promise<IAgentProcMatch[]>;
+  procFind(request: IAgentProcFindRequest, options?: IAgentProcFindOptions): Promise<IAgentProcFindResult>;
 }

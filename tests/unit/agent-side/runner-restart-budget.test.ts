@@ -3,7 +3,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
-import { RUNNER_POOL_ENV } from '@/lib/agent-side/runner-budgets';
+import { RUNNER_POOL_ENV } from '@/lib/agent-side/thread-budgets';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { TERMINAL_UNOPENED_WINDOW_MS } from '@/hooks/use-terminal-websocket';
 import { RUNNER_BOOT_WAIT_MS } from '@/lib/agent-side/boot';
