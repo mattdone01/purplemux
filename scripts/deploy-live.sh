@@ -29,9 +29,10 @@
 #
 # Exit codes:
 #   0  deployed, rolled back on demand, or dry run finished
-#   1  unexpected error (lease probe or acquire failed, announce failed, backup failed)
+#   1  unexpected error (lease probe or acquire failed, announce failed, backup failed, the drop-in's pool line
+#      could not be saved, written, reloaded or loaded)
 #   2  refused before the live service was touched (usage, ref, disk, build,
-#      acceptance failed or missing, own tab unknown, no credential, drop-in drift)
+#      acceptance failed or missing, own tab unknown, no credential, drop-in drift, loaded unit unreadable)
 #   3  refused by state: quiet timeout, deploy lease held, another deploy running
 #   4  restart or health gate failed and the previous release was restored
 #      (VERDICT=rolled-back), or the rollback failed too (rollback-failed /
@@ -99,6 +100,11 @@ PMUX_HOME="$HOME/.purplemux"
 RELEASES="$PMUX_HOME/releases"
 BACKUPS="$PMUX_HOME/backups"
 FIRST_INSTALL_SAVE="$RELEASES/first-install-rollback"
+# The server's threadpool (later_local_hung_fs; src/lib/agent-side/thread-budgets.ts SERVER_THREADPOOL_SIZE): under tsx
+# the pool is up before server.ts's first import, so only the unit's environment sizes it.
+POOL_LINE='Environment=UV_THREADPOOL_SIZE=64'
+# The drop-in as it was before a later deploy added POOL_LINE: the copy that restores it by hand.
+POOL_SAVE="$RELEASES/pool-dropin-save/drop-in.conf"
 CURRENT="$RELEASES/current"
 PREVIOUS="$RELEASES/previous"
 REPO="${DEPLOY_REPO:-$HOME/code/purplemux}"
@@ -139,6 +145,7 @@ S_ACCEPTANCE="-"
 S_ANNOUNCED="-"
 S_HOOKS="-"
 S_AUTH="-"
+S_DROPIN="-"
 
 purplemux_cli() {
   if [[ -n "${DEPLOY_PURPLEMUX:-}" ]]; then
@@ -242,6 +249,7 @@ finish() {
   echo "ANNOUNCED=$S_ANNOUNCED"
   echo "HOOKS=$S_HOOKS"
   echo "AUTH=$S_AUTH"
+  echo "DROPIN=$S_DROPIN"
   ((INTERRUPTED)) && echo "INTERRUPTED=deferred until the swap window closed"
   echo "VERDICT=$verdict"
   rm -rf "$WORK"
@@ -284,6 +292,37 @@ swap_link() {
 
 write_file_atomic() {
   cat >"$2.tmp.$$" <<<"$1" && mv -f "$2.tmp.$$" "$2"
+}
+
+# A drop-in text with POOL_LINE as the last line of its [Service] section, where it overrides an earlier value; every
+# other UV_THREADPOOL_SIZE line goes. A text with no [Service] section fails (exit 1) and prints nothing.
+with_pool_line() {
+  grep -qxF '[Service]' <<<"$1" || return 1
+  awk -v line="$POOL_LINE" '
+    /^Environment=UV_THREADPOOL_SIZE=/ { next }
+    /^\[/ { if (in_service && !done) { print line; done = 1 } in_service = ($0 == "[Service]") }
+    { print }
+    END { if (in_service && !done) print line }' <<<"$1"
+}
+
+# Whether the drop-in FILE sets the pool: its last line that names UV_THREADPOOL_SIZE is POOL_LINE.
+has_pool_line() {
+  [[ -f "$1" ]] && [[ "$(grep -F 'UV_THREADPOOL_SIZE' "$1" | tail -n 1)" == "$POOL_LINE" ]]
+}
+
+# Whether the loaded unit starts the server with the pool or more (#227 r2 (3): a later drop-in of 128 is not refused).
+pool_loaded() { [[ "$LOADED_POOL" =~ ^[0-9]+$ ]] && ((LOADED_POOL >= POOL_SIZE)); }
+
+# The loaded unit, as systemd starts the server (#227 r1 (1)): a file can hold the line while the unit systemd loaded does
+# not (a hand edit, a failed reload). Sets LOADED_POOL (the last UV_THREADPOOL_SIZE value in its Environment, '' for
+# none: systemd prints the assignments in order, space-separated, an entry with a space quoted) and NEED_RELOAD (yes or
+# no). Fails when systemctl does not answer.
+read_loaded_unit() {
+  local shown
+  shown="$("$SYSTEMCTL" --user show -p Environment -p NeedDaemonReload "$SERVICE")" || return 1
+  LOADED_POOL="$(sed -n 's/^Environment=//p' <<<"$shown" | grep -oE '(^|[[:space:]"])UV_THREADPOOL_SIZE=[0-9]+' | tail -n 1 | sed 's/.*=//')"
+  NEED_RELOAD="$(sed -n 's/^NeedDaemonReload=//p' <<<"$shown")"
+  [[ "$NEED_RELOAD" == yes || "$NEED_RELOAD" == no ]]
 }
 
 # ---- preflight: every refusal here leaves the live service untouched ----
@@ -340,6 +379,45 @@ else
   running="$(dropin_workdir "$DROPIN")"
   [[ "$running" == "$CURRENT" ]] || refuse 2 DROPIN-DRIFT "$DROPIN WorkingDirectory=${running:-<none>}" \
     "WorkingDirectory=$CURRENT (a release install); restore the drop-in by hand before any deploy or rollback"
+fi
+
+# The pool line (later_local_hung_fs, ruling (c) amended): a first install writes it with the drop-in; a later deploy
+# whose drop-in lacks it adds it before the swap (save, atomic write, daemon-reload; a failure refuses before any
+# restart). A later deploy whose drop-in holds it, but whose loaded unit does not or needs a reload, only reloads. A
+# rollback keeps it: it only enlarges the pool of the release it goes back to.
+# POOL_CHANGE: 0 none, 1 write and reload, 2 reload only.
+POOL_CHANGE=0
+POOL_DROPIN=""
+POOL_SIZE="${POOL_LINE##*=}"
+LOADED_POOL=""
+NEED_RELOAD=""
+if ((FIRST_INSTALL)); then
+  NEW_DROPIN="$(with_pool_line "$NEW_DROPIN")" || refuse 2 DROPIN-POOL "the rewritten drop-in has no [Service] section" \
+    "a drop-in with a [Service] section"
+  if ((DRY_RUN)); then
+    S_DROPIN="dry run: a first install would write the drop-in with $POOL_LINE; nothing written"
+  else
+    S_DROPIN="first install: written with $POOL_LINE"
+  fi
+elif ((ROLLBACK)); then
+  if has_pool_line "$DROPIN"; then S_DROPIN="has $POOL_LINE"; else S_DROPIN="unchanged (rollback; no $POOL_LINE)"; fi
+else
+  read_loaded_unit || refuse 2 DROPIN-POOL-UNREADABLE "systemctl --user show -p Environment -p NeedDaemonReload $SERVICE gave no answer" \
+    "the loaded unit's environment, which decides whether the pool line needs a write or a reload; nothing changed"
+  if ! has_pool_line "$DROPIN"; then
+    POOL_DROPIN="$(with_pool_line "$(cat "$DROPIN")")" || refuse 2 DROPIN-POOL "$DROPIN has no [Service] section" \
+      "a drop-in with a [Service] section"
+    POOL_CHANGE=1
+    S_DROPIN="to add $POOL_LINE"
+  elif pool_loaded && [[ "$NEED_RELOAD" == yes ]]; then
+    # Other edits wait for a reload; they are not this deploy's to load (#227 r2 (1)).
+    S_DROPIN="has $POOL_LINE (loaded: UV_THREADPOOL_SIZE=$LOADED_POOL); NeedDaemonReload=yes left as it is: no reload"
+  elif pool_loaded; then
+    S_DROPIN="has $POOL_LINE"
+  else
+    POOL_CHANGE=2
+    S_DROPIN="to reload (the drop-in has $POOL_LINE; the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>})"
+  fi
 fi
 
 # ---- rollback on demand ----
@@ -680,6 +758,12 @@ if ((DRY_RUN)); then
     S_QUIET="unknown ($LIST_ERROR)"
   fi
   S_BACKUP="skipped (dry run)"
+  if ((POOL_CHANGE == 1)); then
+    diff -u "$DROPIN" <(printf '%s\n' "$POOL_DROPIN")
+    S_DROPIN="dry run: would add $POOL_LINE to $DROPIN (save first to $POOL_SAVE); nothing written"
+  elif ((POOL_CHANGE == 2)); then
+    S_DROPIN="dry run: would ${S_DROPIN#to }; nothing reloaded"
+  fi
   # The step a deploy runs before the restart, rendered into a scratch directory instead.
   if install_hooks "$WORK/hooks-preview"; then
     S_HOOKS="dry run: the release rendered $HOOKS_RESULT into a scratch directory; $PMUX_HOME untouched"
@@ -913,6 +997,44 @@ if ((ROLLBACK)); then
   ((healthy)) && finish 0 "rolled-back"
   print_journal
   finish 4 "rollback-unhealthy"
+fi
+
+# The pool line goes in after the hook scripts are installed, so a refusal here is exit 1, as the header defines.
+if ((POOL_CHANGE == 1)); then
+  if ! os_error="$({ mkdir -p "$(dirname "$POOL_SAVE")" && cp -p "$DROPIN" "$POOL_SAVE"; } 2>&1)"; then
+    refuse 1 DROPIN-POOL-SAVE "could not copy $DROPIN to $POOL_SAVE: $(tail -n 1 <<<"$os_error")" \
+      "a saved copy before the drop-in changes; nothing changed"
+  fi
+  if ! os_error="$(write_file_atomic "$POOL_DROPIN" "$DROPIN" 2>&1)"; then
+    rm -f "$DROPIN.tmp.$$"
+    refuse 1 DROPIN-POOL-WRITE "could not write $DROPIN: $(tail -n 1 <<<"$os_error")" \
+      "the drop-in written in one rename; it is unchanged and nothing restarted"
+  fi
+  diff -u "$POOL_SAVE" "$DROPIN"
+fi
+if ((POOL_CHANGE)); then
+  if ! "$SYSTEMCTL" --user daemon-reload; then
+    on_disk="$DROPIN is unchanged and holds $POOL_LINE"
+    if ((POOL_CHANGE == 1)); then
+      if cp -p "$POOL_SAVE" "$DROPIN.tmp.$$" 2>/dev/null && mv -f "$DROPIN.tmp.$$" "$DROPIN" 2>/dev/null; then
+        on_disk="the saved drop-in is back in $DROPIN"
+      else
+        rm -f "$DROPIN.tmp.$$" 2>/dev/null
+        on_disk="the restore failed: $DROPIN still holds $POOL_LINE; to restore it by hand: cp -p $POOL_SAVE $DROPIN && systemctl --user daemon-reload"
+      fi
+    fi
+    refuse 1 DROPIN-POOL-RELOAD "systemctl --user daemon-reload exited non-zero; $on_disk" \
+      "a reload before any restart; nothing restarted"
+  fi
+  read_loaded_unit || LOADED_POOL="<unreadable>"
+  pool_loaded || refuse 1 DROPIN-POOL-NOT-LOADED \
+    "after the reload the loaded unit has UV_THREADPOOL_SIZE=${LOADED_POOL:-<unset>}; $DROPIN holds $POOL_LINE" \
+    "$POOL_LINE in the loaded unit (a later drop-in or the unit may set another value); nothing restarted"
+  if ((POOL_CHANGE == 1)); then
+    S_DROPIN="added $POOL_LINE (saved copy: $POOL_SAVE)"
+  else
+    S_DROPIN="reloaded: the loaded unit now has $POOL_LINE"
+  fi
 fi
 
 if ((FIRST_INSTALL)); then

@@ -90,3 +90,13 @@ closed-answer label that every face gives, or null when the face keeps its own s
 lower case) and the phone (purplemux-mobile, a byte-for-byte copy at `test/fixtures/mission_closed_as_labels.json`, as for
 `mission-receipt-states.json`) read the same file. It is
 hand-written: never regenerate it from the code under test.
+
+## `server-shaped/`
+
+`server-shaped.fixture.ts` is a process shaped like the single-user server: it boots its agent side as `server.ts`
+does (`bootAgentSide`, with the local side in its own process and in the server's lanes), on the pool that its start
+environment gives. It reads commands on stdin, one per line (`stat|own|watch|exec <target> <label>`). It writes on
+stdout each answer (`answer <label> <ok|code> <ms>`), each lanes log line (`log <event> <json>`), a heartbeat every
+250 ms (`beat <ms>`), and `ready` after its boot. `own` is a plain read outside the lanes, as the server reads its own
+state files. `tests/unit/agent-side/local-hung-mount.test.ts` runs it beside a mount that hangs. It is not a test file:
+vitest never collects it.

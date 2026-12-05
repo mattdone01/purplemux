@@ -35,7 +35,7 @@
     "src/config/tmux.conf"
   ],
   "scripts": {
-    "dev": "tsx watch server.ts",
+    "dev": "UV_THREADPOOL_SIZE=64 tsx watch server.ts",
     "build": "next build && tsup && node scripts/post-build.js",
     "build:landing": "eleventy",
     "dev:landing": "eleventy --serve",
@@ -45,7 +45,7 @@
     "dev:electron": "ELECTRON_DEV_URL=http://localhost:8022 electron .",
     "pack:electron": "pnpm build:electron && electron-builder --mac",
     "pack:electron:dev": "pnpm build:electron && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac -c.mac.identity=null -c.mac.notarize=false",
-    "start": "NODE_ENV=production tsx server.ts",
+    "start": "NODE_ENV=production UV_THREADPOOL_SIZE=64 tsx server.ts",
     "lint": "eslint",
     "test": "vitest run",
     "test:watch": "vitest",
