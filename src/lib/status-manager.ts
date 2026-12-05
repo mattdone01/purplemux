@@ -23,7 +23,7 @@ import type { IAgentWatch } from '@/lib/agent-side/types';
 import { createClaudeUsagePoller } from '@/lib/claude-usage-poller';
 import { createLogger } from '@/lib/logger';
 import { capturePaneAtWidth } from '@/lib/capture-at-width';
-import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
+import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt, readComposerScreen } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
 import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
@@ -87,6 +87,17 @@ import { clearAddress } from '@/lib/messaging-directory';
 import type { TurnEndsTable } from '@/lib/turn-ends-store';
 import type { ITurnEndTab } from '@/lib/turn-end-service';
 import { classifyWake, lastTurnMarker, type IWakeDetail } from '@/lib/wake-class';
+import {
+  HELD_INPUT_SCAN_MS,
+  HELD_INPUT_SCAN_STATES,
+  HeldInputWatch,
+  defaultHeldInputPush,
+  scanReadingOf,
+  stateReadingOf,
+  type IHeldSeat,
+  type IHeldTarget,
+  type THeldReading,
+} from '@/lib/held-input-watch';
 import { CONTEXT_TICK_MS, ContextLifecycle, ROTATE_AT_CONFIG_KEY, fleetRotateAtFrom, restartRefusalOutcome, type IContextLifecycleDeps, type TRestartOutcome } from '@/lib/context-lifecycle';
 import { DEFAULT_ROTATE_AT_TOKENS } from '@/lib/constraint';
 import { SERVER_PRODUCER } from '@/lib/ledger-store';
@@ -558,6 +569,13 @@ export class StatusManager {
    * Cleared when the tab leaves busy or closes. A remote capture asked for and not yet taken sets nothing.
    */
   private readonly idleReconcileReadAt = new Map<string, number>();
+  /** Prompt stalls: each held tab's episode, its lead line and its Scrum Master line (held-input-watch.ts). */
+  private readonly heldInput: HeldInputWatch;
+  /** Prompt stalls (B1): when the scan last read each tab's pane; at most once per HELD_INPUT_SCAN_MS. */
+  private readonly heldInputScanAt = new Map<string, number>();
+  private heldInputPassRunning = false;
+  /** The agent tabs of the first pass after the boot: only their holds are told as held across the restart. */
+  private heldInputBootTabs: Set<string> | null = null;
   /**
    * Tab → the first idle screen the busy reconcile read, awaiting a second identical read one poll later
    * (PMUX-STUCK-BUSY r2): a working TUI redraws between reads, an idle prompt does not.
@@ -694,7 +712,7 @@ export class StatusManager {
       table: tabEventTable,
       window: getCoordinatorWindow,
       now: () => Date.now(),
-      deliver: (workspaceId, tabId, message, whenReady) => this.deliverAutomatedPrompt(workspaceId, tabId, message, 'tab event', whenReady),
+      deliver: (workspaceId, tabId, message, whenReady, readyCheck) => this.deliverAutomatedPrompt(workspaceId, tabId, message, 'tab event', whenReady, readyCheck),
       atPrompt: (tabId) => this.isAtPrompt(tabId),
       // A seat that owes a rotation, or waits for its first message, takes no digest (ADR-0036, F1, F4).
       holdDigest: (tabId) => this.contextLifecycle.holdsDigest(tabId),
@@ -714,6 +732,34 @@ export class StatusManager {
         });
       },
     });
+    this.heldInput = new HeldInputWatch({
+      now: () => Date.now(),
+      leadOf: (seat) => this.heldInputLead(seat),
+      scrumMaster: (seat) => this.heldInputScrumMaster(seat),
+      route: async (to, text, seats) => {
+        // The state first (no lock, nothing logged); then, inside the target's dispatch lock, its screen and its state
+        // again just before the paste (#232 r1 (1)).
+        if (!this.heldInputStateReady(to.tabId)) return 'not-ready';
+        const [seat] = seats;
+        const result = await this.routeTabEvent({
+          workspaceId: to.workspaceId, tabId: to.tabId, kind: 'held-input', text, class: classifyWake('held-input'),
+          sourceTabId: seats.length === 1 ? seat.tabId : null, sourceTabName: seats.length === 1 ? seat.tabName : null,
+          whenReady: () => this.heldInputStateReady(to.tabId),
+          readyCheck: () => this.heldInputScreenReady(to.tabId),
+        });
+        if (result.delivered) return 'typed';
+        return result.notReady ? 'not-ready' : 'not-typed';
+      },
+      push: defaultHeldInputPush,
+      // Before the first pass (an early inbox reading) every tab is one of the boot's (#232 r2 nit).
+      existedAtBoot: (tabId) => (this.heldInputBootTabs ? this.heldInputBootTabs.has(tabId) : true),
+      stranded: async (seat) => {
+        const [{ readInboxState, awaitsDelivery }] = await Promise.all([import('@/lib/inbox-store')]);
+        const now = Date.now();
+        return (await readInboxState()).items
+          .filter((item) => item.targetWorkspaceId === seat.workspaceId && item.targetTabId === seat.tabId && awaitsDelivery(item, now)).length;
+      },
+    }, { bootAt: Date.now() });
     this.contextLifecycle = new ContextLifecycle(this.contextLifecycleDeps());
     this.turns = new TurnTracker({
       record: (turn) => this.writeTurn(() => tabTurnTable().record(turn)),
@@ -900,7 +946,7 @@ export class StatusManager {
     if (!entry || !this.isIdleAtPrompt(tabId)) return false;
     // A TUI that just started can drop a paste: the same 800 ms settle as a kickoff.
     await new Promise((resolve) => setTimeout(resolve, 800));
-    return this.deliverAutomatedPrompt(entry.workspaceId, tabId, text, 'rotation first message', () => this.isIdleAtPrompt(tabId));
+    return (await this.deliverAutomatedPrompt(entry.workspaceId, tabId, text, 'rotation first message', () => this.isIdleAtPrompt(tabId))) === true;
   }
 
   /** A tab created with `--handoff` opens its seat item at once. */
@@ -1486,6 +1532,8 @@ export class StatusManager {
       await this.runPollBody(() => {
         if (!this.isCurrentPoll(generation)) throw new PollSuperseded();
       });
+      // Prompt stalls: never awaited, so a slow pane read never holds the next poll.
+      void this.heldInputPass(Date.now());
     } catch (err) {
       if (!(err instanceof PollSuperseded)) throw err;
       log.info({ generation }, 'superseded poll stopped before its next write');
@@ -2001,6 +2049,110 @@ export class StatusManager {
   /** A closed tab's held events will never be typed (ADR-0035; review F12). */
   retireTabEvents(workspaceId: string, tabId: string): void {
     this.tabEvents.retire(workspaceId, tabId);
+  }
+
+  /** Prompt stalls: one screen reading of a tab from an inbox delivery attempt (G2), to the held-input watch. */
+  observeHeldComposer(seat: IHeldSeat, reading: THeldReading): void {
+    this.heldInput.observeComposer(seat.tabName ? seat : { ...seat, tabName: this.tabs.get(seat.tabId)?.tabName || null }, reading);
+  }
+
+  /** Prompt stalls (B2): lines the inbox's boot pass held, typed before the stop and maybe not sent, by tab. */
+  noteUncertainDeliveries(items: readonly { id: string; targetTabId: string }[]): void {
+    const byTab = new Map<string, string[]>();
+    for (const item of items) byTab.set(item.targetTabId, [...(byTab.get(item.targetTabId) ?? []), item.id]);
+    for (const [tabId, ids] of byTab) this.heldInput.noteUncertain(tabId, ids);
+  }
+
+  /**
+   * Whether a held-input line may be typed into `tabId`, by its state: idle or ready-for-review, or a busy Claude tab
+   * (Claude queues text typed while it works and reads it after the next tool call, ADR-0050 RS-1). Never a tab that
+   * waits for input or shows a permission prompt. Sync: the dispatcher checks it again just before the paste.
+   */
+  private heldInputStateReady(tabId: string): boolean {
+    const entry = this.tabs.get(tabId);
+    if (!entry || entry.permissionRequest) return false;
+    return entry.cliState === 'idle' || entry.cliState === 'ready-for-review' || (entry.cliState === 'busy' && entry.panelType === 'claude-code');
+  }
+
+  /**
+   * The target's screen, read inside its dispatch lock (#232 r1 (1)): an empty composer, with no option list and no typed
+   * text. An urgent paste types and presses Enter with no screen check, and an Enter at a dialog could choose one of its
+   * options. One pane read at the pane's own size: never resized (#232 r1 (2)). A target gets at most one line a tick
+   * (r1 (3)), so at most one read a tick, shared by every seat in that line.
+   */
+  private async heldInputScreenReady(tabId: string): Promise<boolean> {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    const screen = await capturePaneContent(entry.tmuxSession, { escapes: true }).catch(() => null);
+    return readComposerScreen(entry.panelType, screen).ok;
+  }
+
+  /** The seat's lead for a held-input line: the turn-end escalation target (ADR-0018), with its name. */
+  private async heldInputLead(seat: IHeldSeat): Promise<IHeldTarget | null> {
+    const entry = this.tabs.get(seat.tabId);
+    const ws = entry ? await getWorkspaceByIdCached(seat.workspaceId) : null;
+    const target = entry && ws ? this.escalationTarget(seat.tabId, entry, ws) : null;
+    return target ? { workspaceId: seat.workspaceId, tabId: target, tabName: this.tabs.get(target)?.tabName || null } : null;
+  }
+
+  /**
+   * The selected Scrum Master for a held-input line past the lead (lead ruling 3): the human-saved selection, when it
+   * names the seat's workspace and its tab is a live agent tab, not halted, other than the seat. Null: the owner's push.
+   */
+  private async heldInputScrumMaster(seat: IHeldSeat): Promise<IHeldTarget | null> {
+    const snapshot = (await import('@/lib/scrum-master-access')).currentScrumMasterSelection();
+    if (!snapshot) return null;
+    const { managerWorkspaceId, managerTabId, workspaceIds } = snapshot.selection;
+    // The selection covers the workspaces it names (#232 r1 nit: its own workspace only when it names it too).
+    if (!workspaceIds.includes(seat.workspaceId)) return null;
+    const entry = this.tabs.get(managerTabId);
+    // A halted Scrum Master counts as gone, as a halted lead does (escalationTarget).
+    if (managerTabId === seat.tabId || !entry || entry.workspaceId !== managerWorkspaceId || !isAgentPanelType(entry.panelType)
+      || entry.cliState === 'inactive' || this.isHaltedByUsageLimit(managerTabId)) return null;
+    return { workspaceId: managerWorkspaceId, tabId: managerTabId, tabName: entry.tabName || null };
+  }
+
+  /**
+   * Prompt stalls: each poll gives every agent tab's state to the held-input watch, reads the pane of a tab that is not
+   * busy at most once per HELD_INPUT_SCAN_MS (B1; typed text is never read into a line), then lets the watch send what
+   * is due. Never awaited by the poll; one pass at a time. A remote pane comes from the batched capture, so a remote tab
+   * is read one poll after it is asked for.
+   */
+  private async heldInputPass(now: number): Promise<void> {
+    if (this.heldInputPassRunning) return;
+    this.heldInputPassRunning = true;
+    try {
+      // The tabs of the first pass after the boot, set before any reading of this pass.
+      this.heldInputBootTabs ??= new Set([...this.tabs].filter(([, entry]) => isAgentPanelType(entry.panelType)).map(([tabId]) => tabId));
+      const live = new Set<string>();
+      const due: [string, ITabStatusEntry][] = [];
+      for (const [tabId, entry] of this.tabs) {
+        if (!isAgentPanelType(entry.panelType)) continue;
+        live.add(tabId);
+        this.heldInput.observeState({ workspaceId: entry.workspaceId, tabId, tabName: entry.tabName || null }, stateReadingOf(entry));
+        const last = this.heldInputScanAt.get(tabId);
+        if (HELD_INPUT_SCAN_STATES.has(entry.cliState) && (last === undefined || now - last >= HELD_INPUT_SCAN_MS)) due.push([tabId, entry]);
+      }
+      for (const tabId of [...this.heldInputScanAt.keys()]) if (!live.has(tabId)) this.heldInputScanAt.delete(tabId);
+      this.heldInput.forgetAllBut(live);
+      let reads = 0;
+      for (const [tabId, entry] of due) {
+        const content = entry.host ? this.takeRemoteCapture(entry.host, entry.tmuxSession) : await capturePaneContent(entry.tmuxSession, { escapes: true });
+        if (content === undefined) continue;
+        this.heldInputScanAt.set(tabId, now);
+        reads += 1;
+        // A tab that started working while its pane was read says nothing: a busy tab is not held.
+        if (!HELD_INPUT_SCAN_STATES.has(entry.cliState)) continue;
+        const reading = scanReadingOf(entry.panelType, content);
+        if (reading) this.heldInput.observeComposer({ workspaceId: entry.workspaceId, tabId, tabName: entry.tabName || null }, reading);
+      }
+      if (reads > 0) log.debug({ reads, due: due.length }, 'held-input scan: pane reads this pass');
+      await this.heldInput.tick();
+    } catch (err) {
+      log.warn(`held-input pass failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      this.heldInputPassRunning = false;
+    }
   }
 
   /** Route one event to a tab by its class (ADR-0035): urgent typed now, digest held, log recorded. */
@@ -3017,7 +3169,8 @@ export class StatusManager {
     message: string,
     context: string,
     whenReady?: () => boolean,
-  ): Promise<boolean> {
+    readyCheck?: () => Promise<boolean>,
+  ): Promise<boolean | 'not-ready'> {
     // A usage-limit halt is never typed into, by any automated path (story 26).
     if (this.isHaltedByUsageLimit(targetTabId)) {
       log.info({ targetTabId, context }, 'automated prompt withheld: target halted by a usage limit');
@@ -3028,11 +3181,12 @@ export class StatusManager {
       log.info({ targetTabId, context }, 'automated prompt withheld: a shell is in the foreground and the agent\'s processes are unread');
       return false;
     }
-    const result = await this.automatedPrompts.dispatch({ workspaceId, targetTabId, message, whenReady });
+    const result = await this.automatedPrompts.dispatch({ workspaceId, targetTabId, message, whenReady, readyCheck });
     if (!result.delivered && result.error) {
       log.warn(`${context} delivery failed: ${result.error instanceof Error ? result.error.message : result.error}`);
     }
-    return result.delivered;
+    if (result.delivered) return true;
+    return readyCheck && result.reason === 'not-ready' ? 'not-ready' : false;
   }
 
   /**
