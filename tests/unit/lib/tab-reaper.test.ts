@@ -9,7 +9,7 @@ import { auditFile } from '@/lib/coordination-audit';
 import { setAgentSide } from '@/lib/agent-side';
 import { LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import { filterEnviron } from '@/lib/agent-side/local-proc';
-import type { IAgentProcRequest, IAgentSignalRequest } from '@/lib/agent-side/types';
+import type { IAgentProcFindRequest, IAgentProcRequest, IAgentSignalRequest } from '@/lib/agent-side/types';
 
 const realDeps = () => defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid });
 // In these tests the "pane" is a child of the test process, which plays the
@@ -48,7 +48,7 @@ describe('the default reaper deps read through the agent side (S5b2-2b)', () => 
     setAgentSide({
       ...LOCAL_AGENT_SIDE,
       proc: async (request) => { asked.push(request); return proc(request) as never; },
-      procFind: async () => (procFind ? procFind() : []) as never,
+      procFind: async () => (procFind ? procFind() : { matches: [], unread: 0 }) as never,
     });
     return asked;
   };
@@ -158,7 +158,7 @@ describe('the protected pids of the default deps (later_reap_protected_set, #212
     setAgentSide({
       ...LOCAL_AGENT_SIDE,
       proc: async (request) => ({ pid: request.pid, gone: false, ppid: request.pid === SERVER ? 900 : null }) as never,
-      procFind: async () => [{ pid: 4343, startTime: 's' }] as never,
+      procFind: async () => ({ matches: [{ pid: 4343, startTime: 's' }], unread: 0 }),
       signal: async (request) => { sent.push(request); },
     });
     const real = deps(async () => null);
@@ -176,6 +176,8 @@ describe('reapTabProcesses (fake /proc)', () => {
     proc?: boolean;
     protectedPids?: number[];
     serverDescendants?: number[];
+    /** What the side's scan counts as not read (#223 r1 (2)), per call: the first call gets the first. */
+    unread?: number[];
   }) => {
     const alive = new Set(Object.keys(opts.procs).map(Number));
     const starts = new Map([...alive].map((pid) => [pid, `start-${pid}`]));
@@ -185,10 +187,13 @@ describe('reapTabProcesses (fake /proc)', () => {
     const deps: ITabReaperDeps = {
       procAvailable: async () => opts.proc ?? true,
       // The side's scan: its own euid (1000) only, the exact marker entry, with each start time.
-      procFind: async (request) => [...alive]
-        .filter((pid) => (opts.procs[pid]?.uid ?? 1000) === 1000)
-        .filter((pid) => !request.env || (opts.procs[pid]?.environ ?? []).includes(`${request.env.name}=${request.env.value}`))
-        .map((pid) => ({ pid, startTime: starts.get(pid)! })),
+      procFind: async (request) => ({
+        matches: [...alive]
+          .filter((pid) => (opts.procs[pid]?.uid ?? 1000) === 1000)
+          .filter((pid) => !request.env || (opts.procs[pid]?.environ ?? []).includes(`${request.env.name}=${request.env.value}`))
+          .map((pid) => ({ pid, startTime: starts.get(pid)! })),
+        unread: opts.unread?.shift() ?? 0,
+      }),
       readEnv: async (pid, names) => (alive.has(pid) && opts.procs[pid]?.environ ? filterEnviron(env(...opts.procs[pid].environ!), names) : null),
       describe: async (pid, start) => (alive.has(pid) && starts.get(pid) === start ? { pid, comm: `p${pid}`, args: `cmd ${pid}` } : null),
       descendants: async () => opts.descendants ?? [],
@@ -340,6 +345,34 @@ describe('reapTabProcesses (fake /proc)', () => {
       const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
       expect(result.unread).toBe('targets');
       expect(result.killed.map((p) => p.pid)).toContain(11);
+    });
+
+    it.each([[[1, 0]], [[0, 1]]])('a marker scan that could not read a process (unread %j): what it found is reaped, and the result is never "all gone"', async (unread) => {
+      const { deps, signals } = fake({ procs: marked, descendants: [11], unread: [...unread] });
+      const result = await reapTabProcesses(deps, { tabId: 'tab-t', panePid: 10 });
+      expect(result.unread).toBe('targets');
+      expect(result.killed.map((p) => p.pid)).toEqual(expect.arrayContaining([11, 20]));
+      expect(signals).toContain('SIGTERM:20');
+    });
+
+    // Ruling (F): the pane shell's start is the marker's origin. It is read before any signal, so the late scan, after
+    // the pane shell died, keeps the same bound; with no start (no pane, a stat it cannot read) the scans have none.
+    it.each([
+      ['the pane shell\'s start', 10 as number | null, false, 'start-10'],
+      ['no bound when the pane start cannot be read', 10, true, undefined],
+      ['no bound with no pane', null, false, undefined],
+    ])('the marker scans carry %s as startedAfter', async (_name, panePid, startUnread, bound) => {
+      const { deps } = fake({ procs: marked, descendants: [11] });
+      const real = deps.startTime;
+      if (startUnread) deps.startTime = async (pid) => (pid === 10 ? null : real(pid));
+      const find = deps.procFind;
+      const asked: IAgentProcFindRequest[] = [];
+      deps.procFind = async (request) => {
+        asked.push(request);
+        return find(request);
+      };
+      await reapTabProcesses(deps, { tabId: 'tab-t', panePid });
+      expect(asked).toEqual(Array(2).fill({ env: { name: 'PMUX_TAB_ID', value: 'tab-t' }, ...(bound === undefined ? {} : { startedAfter: bound }) }));
     });
 
     it('every list read: no unread field', async () => {
@@ -510,7 +543,7 @@ describe('reapTabForClose (the close step every path runs)', () => {
     const alive = new Set(marked ? [20] : []);
     return {
       procAvailable: async () => true,
-      procFind: async () => [...alive].map((pid) => ({ pid, startTime: 's' })),
+      procFind: async () => ({ matches: [...alive].map((pid) => ({ pid, startTime: 's' })), unread: 0 }),
       readEnv: async () => ({ PMUX_TAB_ID: ['tab-t'] }),
       describe: async (pid) => ({ pid, comm: 'sleep', args: 'sleep 120' }),
       descendants: async () => [],

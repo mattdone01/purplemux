@@ -193,11 +193,12 @@ describe('serverProcessLanes', () => {
     expect(lanes).toBeInstanceOf(FsLanes);
   });
 
-  it('at pool 32 the booted lanes hold the server rows (files 15, tails 7), not the runner\'s (19, 10), counted in flight', async () => {
+  it('at pool 32 the booted lanes hold the server rows (files 15, tails 7), not the runner\'s (7, 4), counted in flight', async () => {
     const env = { UV_THREADPOOL_SIZE: '32' };
     const rows = serverThreads(env).budgets;
     expect({ files: rows.files, tails: rows.tails }).toEqual({ files: 15, tails: 7 });
-    expect(runnerThreads(env).budgets).toEqual({ files: 19, tails: 10 });
+    // the runner's joined table (later_runner_proc: procs 64 and finds 8 beside files and tails) scales to this at 32
+    expect(runnerThreads(env).budgets).toEqual({ files: 7, tails: 4, procs: 15, finds: 2 });
     // 9 mounts of 4 slots hold 36 calls: only the class row bounds the count.
     const table = new MountTable({ ttlMs: 60_000, read: () => Array.from({ length: 9 }, (_, n) => `d /m${n} ext4 rw 0 0`).join('\n') });
     const lanes = serverProcessLanes(env, () => {}, table);

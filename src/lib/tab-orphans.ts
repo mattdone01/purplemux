@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import { readAgentProc } from '@/lib/agent-side';
-import type { IAgentProcFindRequest, IAgentProcMatch } from '@/lib/agent-side/types';
+import type { IAgentProcFindRequest, IAgentProcFindResult, IAgentProcMatch } from '@/lib/agent-side/types';
 import { agentProviderOf } from '@/lib/process-utils';
 import { parentPid, ProtectedSetUnreadError, readProtectedSet, terminateProcesses, type ITabReaperDeps, type TEnvValues } from '@/lib/tab-reaper';
 
@@ -302,8 +302,11 @@ export const usesTmuxSocket = (argv: readonly string[], name: string, path: stri
 };
 
 export interface ITmuxProcessDeps {
-  /** The agent side's processes (its own euid: the user tmux runs as); rejects when it cannot read them. */
-  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcMatch[]>;
+  /**
+   * The agent side's processes (its own euid: the user tmux runs as) and how many it could not read; rejects when it
+   * cannot read them.
+   */
+  procFind: (request: IAgentProcFindRequest) => Promise<IAgentProcFindResult>;
   comm: (pid: number) => Promise<string | null>;
   /** Read for `comm` tmux processes only. */
   argv: (pid: number) => Promise<string[] | null>;
@@ -311,12 +314,15 @@ export interface ITmuxProcessDeps {
 
 /**
  * The user's tmux processes that still name this socket: a server whose socket file is gone answers "no server"
- * while its panes run. Null when the process table cannot be read. Only tmux processes have their argv read.
+ * while its panes run. Null when the process table cannot be read, or a process of it could not be (#223 r1 (2)): a
+ * tmux the scan left out may still name the socket. Only tmux processes have their argv read.
  */
 export const liveTmuxProcesses = async (deps: ITmuxProcessDeps, name: string, path: string | null): Promise<number[] | null> => {
   let pids: number[];
   try {
-    pids = (await deps.procFind({})).map((match) => match.pid);
+    const scan = await deps.procFind({});
+    if (scan.unread > 0) return null;
+    pids = scan.matches.map((match) => match.pid);
   } catch {
     return null;
   }
@@ -414,10 +420,13 @@ const holdingReader = (deps: IOrphanScanDeps, serverPid: number | null, panes: r
  */
 export const collectLocalOrphanFacts = async (deps: IOrphanScanDeps, scope: ILocalOrphanScope): Promise<IOrphanHostFacts | null> => {
   if (!(await deps.procAvailable())) return null;
-  // The agent side's processes (its own euid). A scan it cannot make is no facts, never an empty host.
+  // The agent side's processes (its own euid). A scan it cannot make is no facts, never an empty host; nor is a scan
+  // that could not read a process of it (#223 r1 (2)).
   let pids: IAgentProcMatch[];
   try {
-    pids = await deps.procFind({});
+    const scan = await deps.procFind({});
+    if (scan.unread > 0) return null;
+    pids = scan.matches;
   } catch {
     return null;
   }

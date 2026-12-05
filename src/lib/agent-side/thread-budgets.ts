@@ -1,4 +1,5 @@
-import { MAX_PROCESS_TAILS } from '@/lib/agent-side/protocol';
+import { AGENT_PROC_FIND_ENVIRON_AT_ONCE } from '@/lib/agent-side/proc';
+import { MAX_FINDS, MAX_PROCESS_TAILS, MAX_PROCS } from '@/lib/agent-side/protocol';
 
 // The thread budgets of the two processes that run agent-side file calls: the runner's (service-user mode) and the
 // server's (single-user mode, where the local side runs in the server). Each profile is one table of how many threadpool
@@ -7,6 +8,12 @@ import { MAX_PROCESS_TAILS } from '@/lib/agent-side/protocol';
 // a mount that hangs holds its thread in the kernel until the mount answers, whatever the server gave up on. So each
 // class has its own row, and the pool is larger than their sum: a class that is full refuses its own calls and never
 // takes another class's threads.
+//
+// The rule of the floor and the reserve (#219 r1 (7), kept for both profiles): each class keeps RUNNER_CLASS_FLOOR
+// thread at every pool size, and RUNNER_POOL_HEADROOM threads stay that no class takes; a pool of at least
+// runnerPoolFloor(table) keeps both. A smaller pool keeps the floors first: the runner's four classes (files, tails,
+// procs, finds) hold the whole of libuv's default pool of 4 at their floors. thread-budgets.test.ts checks the rule at
+// every pool under the need, on each profile.
 //
 // The pool's size comes from the environment the process starts with. Under tsx (how the units run runner.ts and
 // server.ts) the pool is up before the entry's first import, so a value set in code is never read: each unit sets
@@ -22,12 +29,23 @@ export const RUNNER_POOL_ENV: Readonly<Record<'UV_THREADPOOL_SIZE', string>> = O
 /** Threads no class may take: what the runner's own pool work (dns, crypto, zlib) keeps. */
 export const RUNNER_POOL_HEADROOM = 2;
 
-/** The rows: the most calls of each class in flight in the runner process, in all its sessions. */
+/** The rows: the most threads each class holds in the runner process, in all its sessions. */
 export const RUNNER_THREAD_BUDGETS = {
   /** File calls (IAgentFiles but tail), in all mounts: runner-fs-lanes.ts. */
   files: 32,
   /** Tails: the tail budget (MAX_PROCESS_TAILS). */
   tails: MAX_PROCESS_TAILS,
+  /**
+   * `proc` reads (later_runner_proc), one thread each: a read of cmdline or environ takes the target's memory lock, so a
+   * process in D state holds its thread. Two connections' worth of MAX_PROCS, so a new connection runs a full set while
+   * the held reads of the one before it end.
+   */
+  procs: 2 * MAX_PROCS,
+  /**
+   * `procFind` scans: two connections' worth of MAX_FINDS, each holding at most AGENT_PROC_FIND_ENVIRON_AT_ONCE threads
+   * (its environ reads; its stat reads do not hold). findLimitsOf turns the row into scans.
+   */
+  finds: 2 * MAX_FINDS * AGENT_PROC_FIND_ENVIRON_AT_ONCE,
 } as const;
 
 export type TRunnerThreadClass = keyof typeof RUNNER_THREAD_BUDGETS;
@@ -120,7 +138,22 @@ export function scaleThreadRows(size: number, table: TThreadRows = RUNNER_THREAD
 }
 
 /** The runner's rows for a pool of `size`. */
-export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => scaleThreadRows(size);
+export const runnerThreadBudgets = (size: number): TRunnerThreadBudgets => scaleThreadRows(size, RUNNER_THREAD_BUDGETS);
+
+/** What a finds row of threads allows: the scans in flight, and the environ reads each scan runs at once. */
+export interface IFindLimits {
+  finds: number;
+  environAtOnce: number;
+}
+
+/**
+ * The scans and the environ reads at once for a finds row of `row` threads (#223 r1 (1)): together they hold at most
+ * `row` threads, at every row from the floor up, and a row of one still runs one scan, one environ read at a time.
+ */
+export const findLimitsOf = (row: number): IFindLimits => ({
+  finds: Math.max(1, Math.floor(row / AGENT_PROC_FIND_ENVIRON_AT_ONCE)),
+  environAtOnce: Math.max(1, Math.min(AGENT_PROC_FIND_ENVIRON_AT_ONCE, row)),
+});
 
 /** What a process starts with: its pool, its rows, and whether the pool is under what the rows need. */
 export interface IProcessThreads<T> {

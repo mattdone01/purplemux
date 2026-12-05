@@ -51,7 +51,7 @@ const fakeProc = (procs: Record<number, IFakeProc>, opts: { protectedPids?: numb
   const deps: IOrphanScanDeps = {
     procAvailable: async () => true,
     // The side's scan: its own euid (1000) only.
-    procFind: async () => [...alive].filter((pid) => (procs[pid].uid ?? 1000) === 1000).map((pid) => ({ pid, startTime: starts.get(pid)! })),
+    procFind: async () => ({ matches: [...alive].filter((pid) => (procs[pid].uid ?? 1000) === 1000).map((pid) => ({ pid, startTime: starts.get(pid)! })), unread: 0 }),
     readEnv: async (pid, names) => (alive.has(pid) ? filterEnviron(env(...(procs[pid].environ ?? [])), names) : null),
     describe: async (pid, start) => (starts.get(pid) === start ? { pid, comm: procs[pid]?.comm ?? '', args: (procs[pid]?.argv ?? []).join(' ') } : null),
     descendants: async () => [],
@@ -217,6 +217,13 @@ describe('collectLocalOrphanFacts and classifyOrphans (fake /proc)', () => {
     setAgentSide({ ...LOCAL_AGENT_SIDE, proc: refused, procFind: refused });
     const real = defaultOrphanScanDeps(defaultReaperDeps({ descendants: async () => [], tmuxServerPid: async () => null }));
     expect(await collectLocalOrphanFacts({ ...real, procAvailable: async () => true }, scopeOf())).toBeNull();
+  });
+
+  it('#223 r1 (2): a scan that could not read a process of the side is no facts either (null)', async () => {
+    const fake = fakeProc(fleet());
+    const procFind = fake.deps.procFind;
+    fake.deps.procFind = async (request) => ({ ...(await procFind(request)), unread: 1 });
+    expect(await collectLocalOrphanFacts(fake.deps, scopeOf())).toBeNull();
   });
 
   it('S5b2-2b: a pid reused after the scan found it is not a fact of that scan', async () => {

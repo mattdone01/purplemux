@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { execBounded, LOCAL_AGENT_SIDE } from '@/lib/agent-side/local';
 import {
+  AGENT_PROC_BUDGET_FULL,
   AGENT_TAIL_BUDGET_FULL,
   AGENT_UPLOAD_BUDGET_FULL,
   bytesOfBase64,
@@ -18,6 +19,8 @@ import {
   MAX_IN_FLIGHT,
   MAX_UPLOAD_BYTES_IN_FLIGHT,
   MAX_LIST_CHUNK,
+  MAX_FINDS,
+  MAX_PROCS,
   MAX_TAILS,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -25,16 +28,19 @@ import {
   isWireErrorCode,
   type IExecWire,
   type IFileWire,
+  type IProcFindWire,
+  type IProcWire,
   type ISignalWire,
   type ITailWire,
   type IWireError,
 } from '@/lib/agent-side/protocol';
 import { listTooLarge } from '@/lib/agent-side/file-grammar';
 import { runFileCall } from '@/lib/agent-side/file-wire';
+import { agentProcFindRequestOf, agentProcRequestOf } from '@/lib/agent-side/proc-wire';
 import { tailAnswerOf } from '@/lib/agent-side/tail-wire';
 import { RunnerStreamHost } from '@/lib/agent-side/runner-stream-host';
 import { RunnerWatchHost } from '@/lib/agent-side/runner-watch-host';
-import { RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/thread-budgets';
+import { findLimitsOf, RUNNER_THREAD_BUDGETS, runnerThreads, type TRunnerStartEnv } from '@/lib/agent-side/thread-budgets';
 import { FsLanes, lanedSide } from '@/lib/agent-side/runner-fs-lanes';
 import { AGENT_LIST_MAX_ENTRIES, type IAgentDirEntry, type IAgentExecError, type IAgentSide } from '@/lib/agent-side/types';
 
@@ -73,6 +79,18 @@ export interface IRunnerSessionOptions {
   /** The most tails in flight in this process: the tails row of thread-budgets.ts, scaled to the pool it started with. */
   tailLimit?: number;
   /**
+   * The `proc` reads and the `procFind` scans this process runs, across its sessions: a read that hangs on a process
+   * in D state keeps its pool thread after its session ends (later_runner_proc). startRunner gives every session the
+   * same one; a session with none counts alone.
+   */
+  procBudget?: IRunnerProcBudget;
+  /** The most proc reads in flight in this process: the procs row of thread-budgets.ts, scaled to its pool. */
+  procLimit?: number;
+  /** The most proc scans in flight in this process: from the finds row, scaled to its pool (findLimitsOf). */
+  findLimit?: number;
+  /** The most environ reads one scan runs at once: from the finds row (findLimitsOf). */
+  findEnvironAtOnce?: number;
+  /**
    * This runner's own home (default `os.homedir()`: the runner runs as the agents' user): the only `linkHome` a tail
    * rule may name (S5b2-2d). A rule that names another folder is refused, so no server request widens a link read
    * past this home.
@@ -86,6 +104,12 @@ export interface IRunnerUploadBudget {
 
 export interface IRunnerTailBudget {
   held: number;
+}
+
+/** The proc reads and the scans that a runner process runs now. */
+export interface IRunnerProcBudget {
+  procs: number;
+  finds: number;
 }
 
 /** Rejects ETIMEDOUT if `run` has not settled in `ms`: the runner answers every exec (review r1 F1). */
@@ -312,6 +336,37 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
       }
     };
 
+    /** The proc reads and scans this session runs now: the server sends at most MAX_PROCS and MAX_FINDS. */
+    const procs = new Set<number>();
+    const finds = new Set<number>();
+    /** The ones this process runs now, in every session: past its limit, a call is refused, never the connection. */
+    const procBudget = options.procBudget ?? { procs: 0, finds: 0 };
+    const fullFinds = findLimitsOf(RUNNER_THREAD_BUDGETS.finds);
+    const limits = { procs: options.procLimit ?? RUNNER_THREAD_BUDGETS.procs, finds: options.findLimit ?? fullFinds.finds };
+    const environAtOnce = options.findEnvironAtOnce ?? fullFinds.environAtOnce;
+
+    /** A proc read or a scan on this runner's own side, which applies the request's rule and the answer's bound. */
+    const runProc = async (request: IProcWire | IProcFindWire): Promise<void> => {
+      const row = request.op === 'proc' ? 'procs' : 'finds';
+      if (procBudget[row] >= limits[row]) {
+        options.log('runner-proc-refused', { id: request.id, op: request.op, held: procBudget[row], max: limits[row] });
+        const message = `the runner runs ${limits[row]} ${request.op} calls now`;
+        send({ t: 'res', id: request.id, ok: false, err: { message, code: AGENT_PROC_BUDGET_FULL } });
+        return;
+      }
+      procBudget[row] += 1;
+      try {
+        const value = request.op === 'proc'
+          ? await side.proc(agentProcRequestOf(request))
+          : await side.procFind(agentProcFindRequestOf(request), { environAtOnce });
+        send({ t: 'res', id: request.id, ok: true, value });
+      } catch (error) {
+        send({ t: 'res', id: request.id, ok: false, err: wireErrorOf(error) });
+      } finally {
+        procBudget[row] -= 1;
+      }
+    };
+
     const runSignal = async (request: ISignalWire): Promise<void> => {
       try {
         await side.signal({ pid: request.pid, signal: request.signal, group: request.group });
@@ -343,12 +398,19 @@ export const runRunnerSession = (socket: net.Socket, options: IRunnerSessionOpti
           if (open.has(message.id)) throw new ProtocolError(`id ${message.id} is already open`);
           if (open.size >= MAX_IN_FLIGHT) throw new ProtocolError(`more than ${MAX_IN_FLIGHT} requests in flight`);
           if (message.op === 'tail' && tails.size >= MAX_TAILS) throw new ProtocolError(`more than ${MAX_TAILS} tails in flight`);
+          if (message.op === 'proc' && procs.size >= MAX_PROCS) throw new ProtocolError(`more than ${MAX_PROCS} proc reads in flight`);
+          if (message.op === 'procFind' && finds.size >= MAX_FINDS) throw new ProtocolError(`more than ${MAX_FINDS} proc scans in flight`);
           open.add(message.id);
           let run: Promise<void>;
           if (message.op === 'tail') {
             const id = message.id;
             tails.add(id);
             run = runTail(message).finally(() => tails.delete(id));
+          } else if (message.op === 'proc' || message.op === 'procFind') {
+            const id = message.id;
+            const held = message.op === 'proc' ? procs : finds;
+            held.add(id);
+            run = runProc(message).finally(() => held.delete(id));
           } else if (message.op === 'watch') run = watches.watch(message);
           else if (message.op === 'unwatch') run = Promise.resolve(watches.unwatch(message));
           else run = message.op === 'exec' ? runExec(message) : message.op === 'file' ? fileRequest(message) : runSignal(message);
@@ -375,10 +437,13 @@ export interface IRunnerOptions extends IRunnerSessionOptions {
   env?: TRunnerStartEnv;
 }
 
-/** The limits of a runner process, shared by every session it runs: its mount lanes and its tail limit. */
+/** The limits of a runner process, shared by every session it runs: its mount lanes, its tail limit, its proc limits. */
 export interface IRunnerProcessLimits {
   lanes: FsLanes;
   tailLimit: number;
+  procLimit: number;
+  findLimit: number;
+  findEnvironAtOnce: number;
 }
 
 /**
@@ -388,16 +453,27 @@ export interface IRunnerProcessLimits {
 export const runnerProcessLimits = (env: TRunnerStartEnv, log: TRunnerProcessLog): IRunnerProcessLimits => {
   const threads = runnerThreads(env);
   if (threads.small) log('runner-threadpool-small', { size: threads.size, need: threads.need, budgets: threads.budgets });
-  return { lanes: new FsLanes({ budgets: threads.budgets, log }), tailLimit: threads.budgets.tails };
+  const finds = findLimitsOf(threads.budgets.finds);
+  return {
+    lanes: new FsLanes({ budgets: threads.budgets, log }),
+    tailLimit: threads.budgets.tails,
+    procLimit: threads.budgets.procs,
+    findLimit: finds.finds,
+    findEnvironAtOnce: finds.environAtOnce,
+  };
 };
 
 /** Dials the server, runs a session, and dials again after it ends, until `stop`. */
 export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
   const uploadBudget: IRunnerUploadBudget = { held: 0 };
   const tailBudget: IRunnerTailBudget = { held: 0 };
+  const procBudget: IRunnerProcBudget = { procs: 0, finds: 0 };
   const limits = runnerProcessLimits(options.env ?? process.env, options.log);
   const lanes = options.lanes ?? limits.lanes;
   const tailLimit = options.tailLimit ?? limits.tailLimit;
+  const procLimit = options.procLimit ?? limits.procLimit;
+  const findLimit = options.findLimit ?? limits.findLimit;
+  const findEnvironAtOnce = options.findEnvironAtOnce ?? limits.findEnvironAtOnce;
   let stopped = false;
   let current: net.Socket | null = null;
   let retry: NodeJS.Timeout | null = null;
@@ -409,7 +485,7 @@ export const startRunner = (options: IRunnerOptions): { stop: () => void } => {
     socket.once('connect', () => {
       connected = true;
       options.log('runner-connected', { socket: options.socketPath });
-      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit }).then(again);
+      void runRunnerSession(socket, { ...options, uploadBudget, tailBudget, lanes, tailLimit, procBudget, procLimit, findLimit, findEnvironAtOnce }).then(again);
     });
     socket.once('error', (error) => {
       if (!connected) {
