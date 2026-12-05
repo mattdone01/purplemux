@@ -2,17 +2,21 @@ import fs from 'fs/promises';
 import {
   AGENT_PROC_ARGV_BYTES,
   AGENT_PROC_ENV_VALUE_BYTES,
+  AGENT_PROC_FIND_ENVIRON_AT_ONCE,
   AGENT_PROC_ENV_VALUES,
   AGENT_PROC_ENVIRON_BYTES,
   AGENT_PROC_FIND_MAX,
   AGENT_PROC_MAX_CHILDREN,
   assertAgentProc,
   assertAgentProcFind,
+  boundedProc,
   unreadableProc,
 } from '@/lib/agent-side/proc';
 import type {
   IAgentProc,
+  IAgentProcFindOptions,
   IAgentProcFindRequest,
+  IAgentProcFindResult,
   IAgentProcMatch,
   IAgentProcRequest,
   TAgentProcEnvName,
@@ -162,6 +166,69 @@ export const environHasEntry = (raw: Buffer, name: string, value: string): boole
 /** `procFind` reads in parallel batches: a busy host has thousands of processes. */
 const FIND_BATCH = 64;
 
+/**
+ * Runs at most `max` of the calls given to it at one time, the rest in the order they came. A call that ends hands its
+ * slot to the first one that waits, so a call that comes in between never takes it too.
+ */
+export const limiter = (max: number) => {
+  let running = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(call: () => Promise<T>): Promise<T> => {
+    if (running >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    else running += 1;
+    try {
+      return await call();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else running -= 1;
+    }
+  };
+};
+
+/**
+ * What a marker scan learned of one pid it listed (#223 r1 (2), the lead's ruling (F)): another user's process; one of
+ * the side's own that it read, with this marker or without it; or one of the side's own that it could not read to the
+ * end, with the parent and the start time its first stat gave (null when that stat could not be read).
+ */
+type TFindSeen = { kind: 'other' } | { kind: 'marked' } | { kind: 'clean' } | { kind: 'unread'; ppid: number | null; start: string | null };
+
+const OTHER: TFindSeen = { kind: 'other' };
+const MARKED: TFindSeen = { kind: 'marked' };
+const CLEAN: TFindSeen = { kind: 'clean' };
+
+/** The most parents the walk reads; past it the process counts. */
+export const FIND_WALK_MAX = 64;
+
+/**
+ * Whether an unread process could hold the scan's marker (the lead's ruling (F) on #223 r1 (2)), from what the scan
+ * already read, with no new read:
+ * - one that started before `startedAfter` (the pane shell's start) did not inherit the tab's marker: it does not count;
+ * - else the walk up its parents: a parent with the marker, or only unread parents up to pid 1, a parent of another
+ *   user, or a parent the scan did not list (gone, new, the side itself, which sets markers by explicit environment),
+ *   count; the first parent read without the marker did not pass it on, so the process does not count.
+ * It fails closed: an unknown start or parent goes on as unread, and a cycle or more than FIND_WALK_MAX parents counts.
+ */
+export const couldHoldMarker = (
+  pid: number,
+  entry: Extract<TFindSeen, { kind: 'unread' }>,
+  seen: ReadonlyMap<number, TFindSeen>,
+  startedAfter: string | undefined,
+): boolean => {
+  if (startedAfter !== undefined && entry.start !== null && BigInt(entry.start) < BigInt(startedAfter)) return false;
+  const visited = new Set([pid]);
+  let parent = entry.ppid;
+  for (let depth = 0; depth < FIND_WALK_MAX; depth += 1) {
+    if (parent === null || parent <= 1 || visited.has(parent)) return true;
+    visited.add(parent);
+    const above = seen.get(parent);
+    if (above === undefined || above.kind === 'other' || above.kind === 'marked') return true;
+    if (above.kind === 'clean') return false;
+    parent = above.ppid;
+  }
+  return true;
+};
+
 /** How many passes over a process's threads a children read makes when threads exit during it. */
 const CHILDREN_PASSES = 3;
 
@@ -271,10 +338,11 @@ export const localProcOn = (io: ILocalProcIo) => {
     // The same process from the first read to the last: a pid reused during the reads reads as gone.
     const last = await statOf(base);
     if (last === 'gone' || (last !== null && last.startTime !== first.startTime)) return gone(request);
-    return last === null ? unreadableProc(request) : record;
+    // A record past AGENT_PROC_ANSWER_BYTES reads as unreadable, here and through the runner (later_runner_proc).
+    return last === null ? unreadableProc(request) : boundedProc(request, record);
   };
 
-  const procFind = async (request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> => {
+  const procFind = async (request: IAgentProcFindRequest, options: IAgentProcFindOptions = {}): Promise<IAgentProcFindResult> => {
     assertAgentProcFind(request);
     if (io.platform !== 'linux') throw enosys();
     const euid = io.euid();
@@ -284,24 +352,64 @@ export const localProcOn = (io: ILocalProcIo) => {
       .filter((pid) => Number.isSafeInteger(pid) && pid > 1 && pid !== io.selfPid)
       .sort((a, b) => a - b);
     const marker = request.env;
+    // At most this many environ reads at once (#223 r1 (1)): each takes the target's memory lock, so a process in D
+    // state holds its thread. The runner passes the bound its finds row allows; the stat reads run in batches.
+    const environ = limiter(Math.max(1, options.environAtOnce ?? AGENT_PROC_FIND_ENVIRON_AT_ONCE));
+    // What the scan learned of each pid it listed: what the walk up an unread process's parents reads (#223 r1 (2)).
+    const seen = new Map<number, TFindSeen>();
+    /** Processes of this euid that hold the marker and could not be read to the end: they count with no walk. */
+    let unreadMarked = 0;
     const matchOf = async (pid: number): Promise<IAgentProcMatch | null> => {
       const base = `/proc/${String(pid)}`;
       // The owner filter stays explicit: never left to EACCES, which a root side or a ptrace capability would pass.
       // It runs first, so another user's process (most of a busy host) costs one stat of its directory and no stat
       // read (#155 review r2 (3)).
-      const ownsIt = async () => (await orNull(() => io.ownerUid(base))) === euid;
-      if (!(await ownsIt())) return null;
+      const owner = await orNull(() => io.ownerUid(base));
+      if (owner === null) return null;
+      if (owner !== euid) {
+        seen.set(pid, OTHER);
+        return null;
+      }
       const first = await statOf(base);
-      if (first === 'gone' || first === null) return null;
+      if (first === 'gone') return null;
+      if (first === null) {
+        seen.set(pid, { kind: 'unread', ppid: null, start: null });
+        return null;
+      }
       // Again between the two stat reads: a pid reused between the first owner check and the first stat read is
       // another process, and its owner is tied to the start time only here.
-      if (!(await ownsIt())) return null;
+      if ((await orNull(() => io.ownerUid(base))) !== euid) {
+        seen.set(pid, OTHER);
+        return null;
+      }
+      const unread: TFindSeen = { kind: 'unread', ppid: first.ppid, start: first.startTime };
       if (marker) {
-        const head = await orNull(() => io.readHead(`${base}/environ`, AGENT_PROC_ENVIRON_BYTES));
-        if (!head || head.more || !environHasEntry(head.data, marker.name, marker.value)) return null;
+        let head: { data: Buffer; more: boolean };
+        try {
+          head = await environ(() => io.readHead(`${base}/environ`, AGENT_PROC_ENVIRON_BYTES));
+        } catch (error) {
+          // A process that exited is no match; one that would not be read (not dumpable, say) may be one.
+          if (!isGoneError(error)) seen.set(pid, unread);
+          return null;
+        }
+        if (head.more) {
+          seen.set(pid, unread);
+          return null;
+        }
+        if (!environHasEntry(head.data, marker.name, marker.value)) {
+          seen.set(pid, CLEAN);
+          return null;
+        }
+        seen.set(pid, MARKED);
       }
       const last = await statOf(base);
-      if (last === 'gone' || last === null || last.startTime !== first.startTime) return null;
+      if (last === 'gone' || (last !== null && last.startTime !== first.startTime)) return null;
+      if (last === null) {
+        // It holds the marker (or, with no marker, it is one of the side's own) and is not read to the end.
+        if (marker) unreadMarked += 1;
+        else seen.set(pid, unread);
+        return null;
+      }
       return { pid, startTime: first.startTime };
     };
     const found: IAgentProcMatch[] = [];
@@ -312,7 +420,13 @@ export const localProcOn = (io: ILocalProcIo) => {
         found.push(match);
       }
     }
-    return found;
+    let unread = unreadMarked;
+    for (const [pid, entry] of seen) {
+      if (entry.kind !== 'unread') continue;
+      // A scan with no marker reads no environ: each of the side's own processes it could not read counts.
+      if (!marker || couldHoldMarker(pid, entry, seen, request.startedAfter)) unread += 1;
+    }
+    return { matches: found, unread };
   };
 
   return { proc, procFind };

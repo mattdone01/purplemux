@@ -175,6 +175,8 @@ describe('the runner\'s frames, as the server checks them', () => {
     ['a hello of version 2', { t: 'hello', v: 2 }],
     ['a hello of version 3 (no linkHome in a tail rule)', { t: 'hello', v: 3 }],
     ['a hello of version 4 (no readlink file call)', { t: 'hello', v: 4 }],
+    // a runner from before the proc ops (later_runner_proc): its proc reads would all fail, so the hello refuses it
+    ['a hello of version 5 (no proc or procFind op)', { t: 'hello', v: 5 }],
     ['a hello that claims an identity', { t: 'hello', v: PROTOCOL_VERSION, uid: 1000, pid: 1 }],
     ['output on fd 3', { t: 'out', id: 3, fd: 3, b64: 'aGk=' }],
     ['output that is not base64', { t: 'out', id: 3, fd: 1, b64: 'a-b_' }],

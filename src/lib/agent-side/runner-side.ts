@@ -6,14 +6,18 @@ import {
   DEAD_CHECK_MS,
   encodeFrame,
   FILE_ANSWER_MS,
+  FIND_ANSWER_MS,
   FrameReader,
   HEARTBEAT_MS,
   HELLO_WITHIN_MS,
   MAX_CHUNK_BYTES,
   MAX_IN_FLIGHT,
   MAX_UPLOAD_BYTES_IN_FLIGHT,
+  MAX_FINDS,
+  MAX_PROCS,
   MAX_STREAMS,
   MAX_TAILS,
+  PROC_ANSWER_MS,
   ProtocolError,
   SIGNAL_ANSWER_MS,
   runnerCodeOf,
@@ -28,7 +32,7 @@ import type {
   IAgentFiles,
   IAgentProc,
   IAgentProcFindRequest,
-  IAgentProcMatch,
+  IAgentProcFindResult,
   IAgentProcRequest,
   IAgentProcess,
   IAgentProcessRequest,
@@ -48,6 +52,10 @@ import { RunnerWatchRegistry } from '@/lib/agent-side/runner-watch';
 import { isServerMade, markServerMade } from '@/lib/agent-side/server-made';
 import { checkListEntry, fileCalls, fileResultOf, readLimitOf, type IFileCallWire, type IListAnswer, type TFileRequest } from '@/lib/agent-side/file-wire';
 import { tailRequestOf, tailResultOf, type TTailRequest } from '@/lib/agent-side/tail-wire';
+import { ProcFlights } from '@/lib/agent-side/runner-proc-flights';
+import {
+  procFindRequestOf, procFindResultOf, procRequestOf, procResultOf, withoutUnasked, type TProcFindRequest, type TProcRequest,
+} from '@/lib/agent-side/proc-wire';
 
 // The server's end of the runner (service-user mode, S5c; design §R2-D1). A RunnerConnection speaks the protocol on
 // one accepted socket; the RunnerAgentSide is the IAgentSide the server uses, and sends each call to the live
@@ -72,6 +80,10 @@ export interface IRunnerTimings {
   answerGraceMs: number;
   signalAnswerMs: number;
   fileAnswerMs: number;
+  /** A `proc` read's deadline (later_runner_proc). */
+  procAnswerMs: number;
+  /** A `procFind` scan's deadline. */
+  findAnswerMs: number;
 }
 
 export const RUNNER_TIMINGS: IRunnerTimings = {
@@ -81,6 +93,8 @@ export const RUNNER_TIMINGS: IRunnerTimings = {
   answerGraceMs: ANSWER_GRACE_MS,
   signalAnswerMs: SIGNAL_ANSWER_MS,
   fileAnswerMs: FILE_ANSWER_MS,
+  procAnswerMs: PROC_ANSWER_MS,
+  findAnswerMs: FIND_ANSWER_MS,
 };
 
 /** The most calls that wait for a free slot, past the 64 in flight; one more is refused (EAGAIN). */
@@ -186,7 +200,7 @@ const deadStream = (kind: TStreamKind): ServerStream => {
 };
 
 interface IPending {
-  kind: 'exec' | 'signal' | 'file' | 'watch' | 'unwatch' | 'tail';
+  kind: 'exec' | 'signal' | 'file' | 'watch' | 'unwatch' | 'tail' | 'proc' | 'find';
   /** A watch or unwatch call: its watch id. */
   w?: number;
   /** A watch call: told synchronously when its ok answer is read. */
@@ -195,6 +209,8 @@ interface IPending {
   file?: TFileRequest;
   /** A tail: the request its answer is checked against (S5c-4). */
   tail?: TTailRequest;
+  /** A proc read: the request its answer is checked against (later_runner_proc). */
+  proc?: TProcRequest;
   /** A list call's answer so far: its declared count and the entries in (review r1 (2)). */
   list?: IListAnswer;
   /** The call's deadline, from its submit: it covers the wait in the queue and the run. */
@@ -262,6 +278,12 @@ export class RunnerConnection {
    * deadline included, since the runner still reads them. At most MAX_TAILS; a further tail waits in the queue.
    */
   private readonly tailsHeld = new Set<number>();
+  /**
+   * The ids of the proc reads and the scans the runner holds (later_runner_proc), as tailsHeld: at most MAX_PROCS and
+   * MAX_FINDS. A read of a process in D state can hang; it stays held, and a further read waits in the queue.
+   */
+  private readonly procsHeld = new Set<number>();
+  private readonly findsHeld = new Set<number>();
 
   constructor(
     private readonly socket: IRunnerSocket,
@@ -331,9 +353,30 @@ export class RunnerConnection {
     return this.tailsHeld.size;
   }
 
-  /** Whether `queued` may go out now: a free slot, and for a tail a free tail slot too. */
+  /** The proc reads the runner holds now (procsHeld). */
+  get procsInFlight(): number {
+    return this.procsHeld.size;
+  }
+
+  /** The held set of a call's class, with its bound: a tail, a proc read, a scan; null for the other calls. */
+  private heldOf(kind: IPending['kind']): { held: Set<number>; max: number } | null {
+    if (kind === 'tail') return { held: this.tailsHeld, max: MAX_TAILS };
+    if (kind === 'proc') return { held: this.procsHeld, max: MAX_PROCS };
+    if (kind === 'find') return { held: this.findsHeld, max: MAX_FINDS };
+    return null;
+  }
+
+  /** Whether `queued` may go out now: a free slot, and for a tail, a proc read or a scan, a free slot of its class too. */
   private canStart(queued: IQueued): boolean {
-    return this.ready && !this.closed && this.hasSlot && (queued.pending.kind !== 'tail' || this.tailsHeld.size < MAX_TAILS);
+    const held = this.heldOf(queued.pending.kind);
+    return this.ready && !this.closed && this.hasSlot && (held === null || held.held.size < held.max);
+  }
+
+  /** Frees the class slot of the call `id`, at its answer, its late answer or the end of the connection. */
+  private releaseHeld(id: number): void {
+    this.tailsHeld.delete(id);
+    this.procsHeld.delete(id);
+    this.findsHeld.delete(id);
   }
 
   onReady(listener: () => void): void {
@@ -361,6 +404,22 @@ export class RunnerConnection {
     const frame = { t: 'req', ...call.request };
     const data = call.data === undefined || Buffer.isBuffer(call.data) ? call.data : Buffer.from(call.data, 'utf-8');
     return this.submit(frame, { kind: 'file', file: call.request, limit: readLimitOf(call.request), encoding: 'buffer' }, this.timings.fileAnswerMs, data);
+  }
+
+  /**
+   * One read of an agent process's fields on the runner's side (later_runner_proc). The request passed the shared rule
+   * (procRequestOf); the answer is checked against it (proc-wire.ts) before the call resolves.
+   */
+  proc(request: TProcRequest, answerMs: number = this.timings.procAnswerMs): Promise<IAgentProc> {
+    const frame = { t: 'req', ...request };
+    const shape = { kind: 'proc' as const, proc: request, limit: 0, encoding: 'buffer' as const };
+    return this.submit(frame, shape, answerMs) as Promise<IAgentProc>;
+  }
+
+  /** One scan of the agents' processes on the runner's side; the answer is checked (procFindResultOf). */
+  procFind(request: TProcFindRequest): Promise<IAgentProcFindResult> {
+    const frame = { t: 'req', ...request };
+    return this.submit(frame, { kind: 'find', limit: 0, encoding: 'buffer' }, this.timings.findAnswerMs) as Promise<IAgentProcFindResult>;
   }
 
   /**
@@ -530,7 +589,7 @@ export class RunnerConnection {
     this.nextId += 1;
     queued.start?.(id);
     this.pending.set(id, queued.pending);
-    if (queued.pending.kind === 'tail') this.tailsHeld.add(id);
+    this.heldOf(queued.pending.kind)?.held.add(id);
     this.send({ ...queued.frame, id });
     const data = queued.data ?? Buffer.alloc(0);
     if (data.length > 0) {
@@ -644,7 +703,7 @@ export class RunnerConnection {
         this.tombstones.delete(message.id);
         this.tombstoneEnds.get(message.id)?.();
         this.tombstoneEnds.delete(message.id);
-        this.tailsHeld.delete(message.id);
+        this.releaseHeld(message.id);
         this.releaseUpload(message.id);
         // A late unwatch answer: the runner holds the watch no more.
         const w = this.lateUnwatches.get(message.id);
@@ -686,11 +745,13 @@ export class RunnerConnection {
     let result: unknown;
     if (pending.kind === 'file' && message.ok) result = fileResultOf(pending.file!, { ...answer, list: pending.list });
     else if (pending.kind === 'tail' && message.ok) result = tailResultOf(pending.tail!, answer);
+    else if (pending.kind === 'proc' && message.ok) result = procResultOf(pending.proc!, answer.value);
+    else if (pending.kind === 'find' && message.ok) result = procFindResultOf(answer.value);
     else if (message.ok && answer.hasValue) throw new ProtocolError(`a value for ${pending.kind} request ${message.id}`);
     // An error answer carries no bytes for a tail: a refused read sends none (S5b2-2a).
     if (pending.kind === 'tail' && !message.ok && answer.bytes.length > 0) throw new ProtocolError(`bytes for a refused tail ${message.id}`);
     this.pending.delete(message.id);
-    this.tailsHeld.delete(message.id);
+    this.releaseHeld(message.id);
     this.releaseUpload(message.id);
     clearTimeout(pending.timer);
     // A watch is armed from its ok answer on, here and in the registry at once: a frame later in the same read (a chg,
@@ -705,7 +766,7 @@ export class RunnerConnection {
     };
     if (message.ok) {
       pending.resolve(pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : result);
-    } else if (pending.kind === 'file' || pending.kind === 'tail') {
+    } else if (pending.kind === 'file' || pending.kind === 'tail' || pending.kind === 'proc' || pending.kind === 'find') {
       pending.reject(fileErrorOf(message.err));
     } else {
       pending.reject(errorOf(message.err, pending.kind === 'exec' ? { stdout: decode(0), stderr: decode(1) } : {}));
@@ -737,6 +798,8 @@ export class RunnerConnection {
     this.watchStates.clear();
     this.lateUnwatches.clear();
     this.tailsHeld.clear();
+    this.procsHeld.clear();
+    this.findsHeld.clear();
     // Every call the runner was still running is over for its callers on this connection. The runner may still hold a
     // thread for one (a read on a hung mount); a runner that dials again keeps those threads, so a caller's bound on
     // held calls is per connection (#204 r2).
@@ -769,7 +832,15 @@ export class RunnerAgentSide implements IAgentSide {
   });
   private readonly attachListeners = new Set<() => void>();
 
-  constructor(private readonly log: TRunnerLog = () => {}) {}
+  /** The proc reads by pid (D3), each sent to the runner that is live when it goes. */
+  private readonly procFlights: ProcFlights;
+
+  constructor(private readonly log: TRunnerLog = () => {}, procAnswerMs: number = PROC_ANSWER_MS) {
+    this.procFlights = new ProcFlights((wire, answerMs) => {
+      const live = this.live;
+      return live ? live.proc(wire, answerMs) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
+    }, procAnswerMs, { isUnsent });
+  }
 
   /** The agent files, on the runner's side (S5c-2); with no runner each call rejects ERUNNERDOWN. */
   readonly files: IAgentFiles = {
@@ -884,13 +955,36 @@ export class RunnerAgentSide implements IAgentSide {
     return live ? live.pty(request) : ptyOfStream(deadStream('pty'), checkSize, checkSignal);
   }
 
-  /** Process reads through the runner come in a later part: until then each call rejects, and none reads a local /proc. */
-  proc(_request: IAgentProcRequest): Promise<IAgentProc> {
-    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
+  /**
+   * One read of an agent process on the runner's side (later_runner_proc): the shared rule refuses EINVAL as the local
+   * side does, then the read goes through the pid's flights (D3: identical reads share one, a different read waits
+   * behind a held argv or env read), to the live runner. With no runner it rejects ERUNNERDOWN; a caller that reads
+   * through procOrUnreadable gets the unreadable record, never a local /proc read.
+   */
+  proc(request: IAgentProcRequest): Promise<IAgentProc> {
+    let wire: TProcRequest;
+    try {
+      wire = procRequestOf(request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    // The wire asks startTime when the caller expects one (#223 r1 (7)); a caller that did not ask it does not get it.
+    return this.procFlights.read(wire).then((record) => withoutUnasked(request, record));
   }
 
-  procFind(_request: IAgentProcFindRequest): Promise<IAgentProcMatch[]> {
-    return Promise.reject(codedError('ERUNNERUNSUPPORTED', 'agent proc reads through the runner come in a later part'));
+  /**
+   * One scan of the agents' processes on the runner's side: the shared rule first, then the live runner. The runner
+   * bounds the scan's reads by its own rows, so the options are never sent.
+   */
+  procFind(request: IAgentProcFindRequest): Promise<IAgentProcFindResult> {
+    let wire: TProcFindRequest;
+    try {
+      wire = procFindRequestOf(request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const live = this.live;
+    return live ? live.procFind(wire) : Promise.reject(codedError('ERUNNERDOWN', 'no runner is connected'));
   }
 
   /**

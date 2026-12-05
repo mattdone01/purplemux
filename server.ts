@@ -48,7 +48,7 @@ import { drainHookSpoolsWithRemotePull } from './src/lib/remote-spool';
 import { enqueueSystemToast } from './src/lib/sync-server';
 import { getCliToken } from './src/lib/cli-token';
 import { acquireLock, releaseLock, registerLockCleanup } from './src/lib/lock';
-import { scanSessions, applyConfig } from './src/lib/tmux';
+import { scanSessions, applyConfig, backfillSessionStarts } from './src/lib/tmux';
 import { initWorkspaceStore, getWorkspaces, writeAllWorkspacePrompts } from './src/lib/workspace-store';
 import { initTabTokens } from './src/lib/tab-token';
 import { startLocalTabEnvSweep } from './src/lib/local-tab-env';
@@ -525,6 +525,14 @@ export const start = async (opts?: IStartOptions): Promise<IStartResult> => {
   cleanupOrphanSessionStats().catch((err) =>
     log.warn(`session-stats cleanup failed: ${err instanceof Error ? err.message : err}`),
   );
+
+  // A start record for each live session made before this code (#223 r2 (iv)): one tmux read, after the server
+  // listens, never awaited, and only missing records are written.
+  backfillSessionStarts()
+    .then((count) => {
+      if (count > 0) log.info(`session starts: ${count} recorded for live sessions`);
+    })
+    .catch((err) => log.warn(`session start backfill failed: ${err instanceof Error ? err.message : err}`));
 
   const mode = dev ? 'development' : process.env.NODE_ENV;
   const urls = listInterfaceIps(accessSpec, result.port);

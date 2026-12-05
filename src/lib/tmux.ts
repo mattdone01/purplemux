@@ -26,6 +26,11 @@ import { getProcessArgs, readChildPids, type TStrictRuntimeObservation } from '@
 import { PASTE_END, PASTE_START, TYPED_CHUNK_GAP_MS, planTypedInput } from '@/lib/typed-input';
 import { defaultReaperDeps, REAP_UNREAD_LOG, reapTabForClose, type IReapResult } from '@/lib/tab-reaper';
 import { appendCoordinationAudit } from '@/lib/coordination-audit';
+import {
+  earliestStart, markSessionStartsBoot, recordedSessionStart, recordSessionStarts, SESSION_CREATED_SLACK_MS, sessionStartsSince,
+  tabStartBound, ticksOfWallMs, type ISessionLiveStarts,
+} from '@/lib/tab-start-bound';
+import { hostBootMs } from '@/lib/lock';
 import { defaultOrphanScanDeps, liveTmuxProcesses, type IOrphanHostFacts, type IPaneRoot, type TLocalTreeRead } from '@/lib/tab-orphans';
 import {
   REMOTE_SESSION_EXISTS_EXIT,
@@ -478,8 +483,88 @@ export const createSession = async (
     if (presence === 'unknown') throw new SessionCreateUnknownError(name);
   }
   await applyConfig();
+  await recordCreatedSessionStart(name);
   log.debug(`tmux session created: ${name} (cols: ${cols}, rows: ${rows})`);
   return { cwdFallback: false };
+};
+
+/** One pane line of `list-panes`: `<session_name>\t<pane_pid>\t<session_created>`. */
+const PANE_START_FORMAT = '#{session_name}\t#{pane_pid}\t#{session_created}';
+
+interface IPaneStartLine {
+  session: string;
+  pid: number;
+  /** session_created: whole seconds since the epoch. */
+  createdSec: number | null;
+}
+
+const paneStartLines = (stdout: string): IPaneStartLine[] =>
+  stdout.split('\n').flatMap((line) => {
+    const [session, pidText, createdText] = line.split('\t');
+    const pid = Number(pidText);
+    if (!session || !Number.isSafeInteger(pid) || pid <= 1) return [];
+    const createdSec = Number(createdText);
+    return [{ session, pid, createdSec: Number.isSafeInteger(createdSec) && createdSec > 0 ? createdSec : null }];
+  });
+
+/** What the panes of one session tell of its start: the oldest pane start read, and session_created as ticks. */
+const liveStartsOf = async (lines: readonly IPaneStartLine[]): Promise<ISessionLiveStarts> => {
+  const starts = await Promise.all(lines.map(async ({ pid }) => (await readAgentProc({ pid, fields: ['startTime'] })).startTime ?? null));
+  const createdSec = lines.find((line) => line.createdSec !== null)?.createdSec ?? null;
+  return {
+    oldestPane: earliestStart(...starts),
+    created: createdSec === null ? null : ticksOfWallMs(createdSec * 1000, SESSION_CREATED_SLACK_MS),
+  };
+};
+
+/**
+ * The start of a local session that lives: one `list-panes -s` read (every pane of every window, not the active pane
+ * only: a split or a new window starts later), then each pane's start time through the agent side. Nothing is known
+ * when tmux does not answer.
+ */
+export const sessionLiveStarts = async (name: string): Promise<ISessionLiveStarts> => {
+  const read = await askLocalTmux(['list-panes', '-s', '-t', `=${name}`, '-F', PANE_START_FORMAT]);
+  if (typeof read === 'string') return { oldestPane: null, created: null };
+  return liveStartsOf(paneStartLines(read.stdout).filter((line) => line.session === name));
+};
+
+/**
+ * The record of a session just made (#223 r2): its pane shell's start, else session_created as ticks. A record that
+ * cannot be made leaves the bound to the fallbacks (tab-start-bound.ts); the create never fails for it.
+ */
+const recordCreatedSessionStart = async (name: string): Promise<void> => {
+  try {
+    const live = await sessionLiveStarts(name);
+    const start = live.oldestPane ?? live.created;
+    if (start !== null) await recordSessionStarts(new Map([[name, start]]));
+  } catch (err) {
+    log.warn({ session: name, err: err instanceof Error ? err.message : String(err) }, 'session start not recorded');
+  }
+};
+
+/**
+ * The backfill after the boot (#223 r2 (iv)): a record for each local session that lives and has none, for a session
+ * made before this code. One `list-panes -a` read for all sessions; it writes only missing records. The bound of a
+ * long-lived session is the earliest of its oldest pane and session_created: its first pane may have ended.
+ */
+export const backfillSessionStarts = async (): Promise<number> => {
+  // The store's first write in this boot is the bound of a tab time from before the boot (#223 r3 (1)).
+  await markSessionStartsBoot();
+  const read = await askLocalTmux(['list-panes', '-a', '-F', PANE_START_FORMAT]);
+  if (typeof read === 'string') return 0;
+  const bySession = new Map<string, IPaneStartLine[]>();
+  for (const line of paneStartLines(read.stdout)) {
+    if (recordedSessionStart(line.session) !== null) continue;
+    bySession.set(line.session, [...(bySession.get(line.session) ?? []), line]);
+  }
+  const starts = new Map<string, string>();
+  for (const [session, lines] of bySession) {
+    const live = await liveStartsOf(lines);
+    const start = earliestStart(live.oldestPane, live.created);
+    if (start !== null) starts.set(session, start);
+  }
+  if (starts.size > 0) await recordSessionStarts(starts, { onlyMissing: true });
+  return starts.size;
 };
 
 /** A call that reached its timeout: Node's kill (`killed`), or the agent side's own ETIMEDOUT. */
@@ -499,6 +584,11 @@ export class SessionCreateUnknownError extends Error {
 export interface IKillSessionOptions {
   /** The tab the session belongs to: its processes are reaped first (ADR-0016, story 16). */
   tabId?: string;
+  /**
+   * The tab's `createdAt`, else its `lastRestartAt` (tab-start-bound.ts `tabSinceMs`): the start bound of the marker
+   * scan when the session has no record and is gone (#223 r2).
+   */
+  tabSinceMs?: number;
   /** Skip the environment-marker scan and signal only the pane group (today's behaviour). */
   keepProcesses?: boolean;
 }
@@ -594,10 +684,20 @@ export const killSession = async (name: string, opts: IKillSessionOptions = {}):
   const panePid = alive ? await getSessionPanePid(name) : null;
   let reap: IReapResult | null = null;
   if (opts.tabId) {
+    // The marker scan's start bound (#223 r2): the session's record, its panes, else the tab's own start time.
+    const bound = opts.keepProcesses
+      ? null
+      : await tabStartBound(
+        { session: name, alive, ...(opts.tabSinceMs === undefined ? {} : { tabSinceMs: opts.tabSinceMs }) },
+        { recorded: recordedSessionStart, liveStarts: sessionLiveStarts, ticksOf: ticksOfWallMs, bootMs: hostBootMs, since: sessionStartsSince },
+      );
     reap = await reapTabForClose(
       defaultReaperDeps({ descendants: getDescendantPids, tmuxServerPid: getTmuxServerPid }),
       appendCoordinationAudit,
-      { tabId: opts.tabId, session: name, sessionAlive: alive, panePid, keepProcesses: opts.keepProcesses },
+      {
+        tabId: opts.tabId, session: name, sessionAlive: alive, panePid, keepProcesses: opts.keepProcesses,
+        ...(bound ? { startedAfter: bound.startedAfter, startBound: bound.source } : {}),
+      },
     );
     if (reap.unread) log.warn({ tabId: opts.tabId, unread: reap.unread }, REAP_UNREAD_LOG[reap.unread]);
     if (reap.killed.length > 0 || reap.survivors.length > 0 || reap.unknown.length > 0) {

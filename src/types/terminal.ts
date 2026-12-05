@@ -176,6 +176,11 @@ export interface ITab {
   /** When `tab restart` last relaunched the tab under this id (ADR-0028), Unix ms. */
   lastRestartAt?: number;
   /**
+   * When the tab was made, Unix ms, before its first session (#223 r2). The start bound of its reap's marker scan when
+   * its session is gone and has no record (tab-start-bound.ts). A tab made before this field has none.
+   */
+  createdAt?: number;
+  /**
    * The watchdog's record of the last markerless stop (ADR-0018, L49): the poll
    * derives the idle nudge from it, so a server restart keeps a pending nudge
    * and never sends a sent one again.

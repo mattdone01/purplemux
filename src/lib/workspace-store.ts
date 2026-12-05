@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
 import { assertLocalSessionsKnown, listSessions, killSession } from '@/lib/tmux';
+import { tabSinceOption } from '@/lib/tab-start-bound';
 import { createLogger } from '@/lib/logger';
 import { emitTabClosing } from '@/lib/tab-lifecycle';
 import { RemoteHostError } from '@/lib/remote-host';
@@ -560,7 +561,7 @@ export const deleteWorkspace = async (workspaceId: string, options: IDeleteWorks
         // Deliberate: the watchdog must not read this reap as a death (L38).
         emitTabClosing({ workspaceId, tabId: tab.id, sessionName: tab.sessionName, phase: 'closing' });
         try {
-          await killSession(tab.sessionName, { tabId: tab.id });
+          await killSession(tab.sessionName, { tabId: tab.id, ...tabSinceOption(tab) });
         } catch (err) {
           // A remote tab added since the first pass, or a local session unknown since the check: the refusal stops
           // the delete here too. A tab refused before its kill gets its checks back; a reaped one stays closing.
