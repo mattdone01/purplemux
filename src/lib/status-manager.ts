@@ -751,7 +751,8 @@ export class StatusManager {
         return result.notReady ? 'not-ready' : 'not-typed';
       },
       push: defaultHeldInputPush,
-      existedAtBoot: (tabId) => this.heldInputBootTabs?.has(tabId) ?? false,
+      // Before the first pass (an early inbox reading) every tab is one of the boot's (#232 r2 nit).
+      existedAtBoot: (tabId) => (this.heldInputBootTabs ? this.heldInputBootTabs.has(tabId) : true),
       stranded: async (seat) => {
         const [{ readInboxState, awaitsDelivery }] = await Promise.all([import('@/lib/inbox-store')]);
         const now = Date.now();

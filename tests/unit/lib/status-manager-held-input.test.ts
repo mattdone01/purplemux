@@ -66,6 +66,7 @@ interface IInternals {
   heldInputPass: (now: number) => Promise<void>;
   takeRemoteCapture: (host: string, session: string) => string | null | undefined;
   tabs: Map<string, ITabStatusEntry>;
+  heldInput: { openEpisodes: () => number };
 }
 
 const setup = async () => {
@@ -151,7 +152,14 @@ describe('the held-input pass of the status manager', () => {
     manager.registerTab('a', entry('a'));
     panes.screens.set('tmux-a', DRAFT_PANE);
     panes.during.set('tmux-a', () => { internals.tabs.get('a')!.cliState = 'busy'; });
-    for (let m = 0; m <= 12; m += 1) await pass(T0 + m * MIN);
+    await pass(T0);
+    // The read that saw typed text belongs to a tab now working: no episode opens from it (#232 r2: kills M4).
+    expect(internals.heldInput.openEpisodes()).toBe(0);
+    // Back to idle with an empty composer before the next scan: no line ever goes out.
+    panes.during.clear();
+    internals.tabs.get('a')!.cliState = 'idle';
+    panes.screens.set('tmux-a', EMPTY_PANE);
+    for (let m = 1; m <= 12; m += 1) await pass(T0 + m * MIN);
     expect(held()).toEqual([]);
   });
 
@@ -241,7 +249,8 @@ describe('the held-input pass of the status manager', () => {
     manager.registerTab('a', entry('a', { cliState: 'needs-input' }));
     await pass(T0);
     manager.registerTab('b', entry('b', { cliState: 'needs-input' }));
-    for (let m = 1; m <= 6; m += 1) await pass(T0 + m * MIN);
+    // a is due at 5 min; b at 6, inside the lead's 5 min gap, so b's line goes at 10 (#232 r2 (2)).
+    for (let m = 1; m <= 10; m += 1) await pass(T0 + m * MIN);
     const texts = held().map((h) => h.text).join('\n');
     expect(texts).toContain('(ws-1/a) has waited');
     expect(texts).toContain('(ws-1/b) has waited');
@@ -249,6 +258,18 @@ describe('the held-input pass of the status manager', () => {
     const b = texts.split('\n').find((t) => t.includes('(ws-1/b)'))!;
     expect(a).toContain('held when the server started again');
     expect(b).not.toContain('restart');
+  });
+
+  // #232 r2 nit: an inbox reading before the first pass (the boot set not yet known) still tags the hold.
+  it('an inbox reading before the first pass after the boot tags the hold as held across the restart', async () => {
+    const { manager, held, pass } = await setup();
+    manager.registerTab('lead', entry('lead', { cliState: 'busy' }));
+    manager.registerTab('a', entry('a', { tabName: 'delta-seat' }));
+    manager.observeHeldComposer({ workspaceId: 'ws-1', tabId: 'a', tabName: null }, { held: true, what: 'option-list', prompt: '1. Yes' });
+    panes.screens.set('tmux-a', OPTIONS_PANE);
+    for (let m = 0; m <= 5; m += 1) await pass(T0 + m * MIN);
+    expect(held()).toHaveLength(1);
+    expect(held()[0].text).toContain('held when the server started again');
   });
 
   it('a closed tab is forgotten: nothing is sent for it', async () => {

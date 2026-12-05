@@ -170,7 +170,7 @@ describe('a target that is not ready is tried again, never typed into', () => {
     expect(s.typed).toEqual([]);
     await run(T0 + 15 * MIN, 0);
     expect(s.typed.map((x) => x.to)).toEqual(['tab-sm']);
-    expect(s.typed[0].text).toContain('Its lead delta-lead (ws-d/tab-lead) could not be told for 10 min: it was not at an empty composer.');
+    expect(s.typed[0].text).toContain('Its lead delta-lead (ws-d/tab-lead) could not be told for 10 min: it was never ready to take a line (at a dialog, a permission prompt or typed text, or mid-rotation).');
     expect(s.tries.filter((t) => t === 'tab-lead')).toHaveLength(4);
   });
 
@@ -408,9 +408,9 @@ describe('the bound: held-input lines follow real stalls, not the fleet size', (
       await watch.tick();
     }
     const perSeat = new Map<string, number>();
+    // A line may name several seats (one line per target per tick, and a gap per target): count each seat it names.
     for (const { text } of sent) {
-      const tab = /\(ws-d\/(tab-\d+)\)/.exec(text)?.[1] ?? '?';
-      perSeat.set(tab, (perSeat.get(tab) ?? 0) + 1);
+      for (const tab of new Set([...text.matchAll(/\(ws-d\/(tab-\d+)\)/g)].map((m) => m[1]))) perSeat.set(tab, (perSeat.get(tab) ?? 0) + 1);
     }
     expect([...perSeat.keys()].sort()).toEqual(['tab-0', 'tab-1', 'tab-2']);
     expect(Math.max(...perSeat.values())).toBeLessThanOrEqual(2);
@@ -490,7 +490,10 @@ describe('correlated holds: one line per target per tick', () => {
     expect(sent[0].text.startsWith('[purplemux held-input] 60 seats are held. (1) s0 (ws-d/tab-0) has waited 5 min at a question')).toBe(true);
     expect(sent[0].text).toContain('(5) s4 (ws-d/tab-4) has waited 5 min');
     expect(sent[0].text).not.toContain('(6)');
-    expect(sent[0].text).toContain("And 55 more held seats: purplemux tab list -w WS shows each one's state.");
+    expect(sent[0].text).toContain("And 55 more held seats: purplemux tab list -w ws-d shows each one's state.");
+    // No placeholder: each named seat carries its own command (#232 r2 nit).
+    expect(sent[0].text).toContain('(1) s0 (ws-d/tab-0) has waited 5 min at a question that waits for input: "Which file should I keep?". Read it with: purplemux tab result -w ws-d tab-0.');
+    expect(sent[0].text).not.toMatch(/-w WS\b|\bTAB\b/);
     expect(sent[1].text).toContain('Its lead delta-lead (ws-d/tab-lead) was told 20 min ago (typed).');
   });
 
@@ -551,5 +554,50 @@ describe('the boot window (#232 r1 lows)', () => {
     clock.now = T0 + 7 * MIN;
     await watch.tick();
     expect(sent[0].text).toContain('held when the server started again');
+  });
+});
+
+// #232 r2 (2), probe D: a target gets no line within HELD_INPUT_LEAD_MS of its last one; the seats that fall due inside
+// the gap join the next line. 60 seats held one a minute give about 12 lead lines an hour, not 60, and none is lost.
+describe('a minimum gap per target', () => {
+  it('60 seats held one a minute: lead lines at least 5 min apart, about 12 in the hour, and every seat told', async () => {
+    const { clock, sent, watch } = world();
+    const seats = Array.from({ length: 60 }, (_, i): IHeldSeat => ({ workspaceId: 'ws-d', tabId: `tab-${i}`, tabName: `s${i}` }));
+    const leadAt: number[] = [];
+    for (let m = 0; m <= 75; m += 1) {
+      clock.now = T0 + m * MIN;
+      seats.forEach((seat, i) => { if (m >= i) watch.observeState(seat, QUESTION); });
+      const before = sent.length;
+      await watch.tick();
+      for (const line of sent.slice(before)) if (line.to === 'tab-lead') leadAt.push(m);
+    }
+    const inHour = leadAt.filter((m) => m < 65);
+    expect(inHour.length).toBeGreaterThanOrEqual(11);
+    expect(inHour.length).toBeLessThanOrEqual(13);
+    for (let i = 1; i < leadAt.length; i += 1) expect(leadAt[i] - leadAt[i - 1]).toBeGreaterThanOrEqual(5);
+    const told = new Set(sent.filter((s) => s.to === 'tab-lead').flatMap((s) => [...s.text.matchAll(/\(ws-d\/(tab-\d+)\)/g)].map((x) => x[1])));
+    // Each line names at most five; the rest are counted, and every seat is in some line by the time the hour ends.
+    const counted = sent.filter((s) => s.to === 'tab-lead').reduce((n, s) => n + Number(/And (\d+) more/.exec(s.text)?.[1] ?? 0), 0);
+    expect(told.size + counted).toBeGreaterThanOrEqual(60);
+  });
+
+  it('the Scrum Master has the same gap', async () => {
+    const { clock, sent, watch } = world({ lead: null });
+    for (let m = 0; m <= 12; m += 1) {
+      clock.now = T0 + m * MIN;
+      for (let i = 0; i <= Math.min(m, 3); i += 1) watch.observeState({ workspaceId: 'ws-d', tabId: `tab-${i}`, tabName: `s${i}` }, QUESTION);
+      await watch.tick();
+    }
+    // Seat 0 due at 5 min; seats 1-3 fall due at 6-8 min, inside the gap: they go in the 10 min line.
+    expect(sent.map((s) => s.to)).toEqual(['tab-sm', 'tab-sm']);
+    expect(sent[1].text).toContain('3 seats are held.');
+  });
+
+  it('a lead that was not ready sets no gap: its next try is on the backoff alone', async () => {
+    const outcomes: THeldRouteOutcome[] = ['not-ready'];
+    const tried: number[] = [];
+    const { clock, run } = world({ route: async () => { tried.push((clock.now - T0) / MIN); return outcomes.shift() ?? 'typed'; } });
+    await run(T0, 7);
+    expect(tried).toEqual([5, 6]);
   });
 });

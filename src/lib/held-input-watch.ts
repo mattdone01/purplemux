@@ -181,6 +181,8 @@ export class HeldInputWatch {
   private readonly seenComposer = new Set<string>();
   /** Boot-pass ids not yet taken by an episode; cleared when the boot window ends. */
   private readonly uncertain = new Map<string, string[]>();
+  /** #232 r2 (2): when each target was last typed a line; none within HELD_INPUT_LEAD_MS of it. */
+  private readonly lastLineAt = new Map<string, number>();
   private running = false;
 
   constructor(private readonly deps: IHeldInputDeps, private readonly options: { bootAt: number }) {}
@@ -223,7 +225,7 @@ export class HeldInputWatch {
 
   /** Forget every tab not in `live`: a closed tab holds nothing, and its first readings are forgotten with it. */
   forgetAllBut(live: ReadonlySet<string>): void {
-    for (const map of [this.episodes, this.uncertain]) {
+    for (const map of [this.episodes, this.uncertain, this.lastLineAt]) {
       for (const tabId of [...map.keys()]) if (!live.has(tabId)) map.delete(tabId);
     }
     for (const seen of [this.seenState, this.seenComposer]) {
@@ -259,12 +261,18 @@ export class HeldInputWatch {
           log.warn({ tabId: episode.seat.tabId, err: err instanceof Error ? err.message : String(err) }, 'held-input step failed; the next tick tries again');
         }
       }
-      for (const group of leads.values()) await this.sendLead(group, now);
-      for (const group of scrumMasters.values()) await this.sendScrumMaster(group, now);
+      // A target typed a line less than HELD_INPUT_LEAD_MS ago gets none now: its seats stay due and join the next line.
+      for (const group of leads.values()) if (this.gapOver(group.to, now)) await this.sendLead(group, now);
+      for (const group of scrumMasters.values()) if (this.gapOver(group.to, now)) await this.sendScrumMaster(group, now);
       if (pushes.length > 0) await this.sendPush(pushes, now);
     } finally {
       this.running = false;
     }
+  }
+
+  private gapOver(to: IHeldTarget, now: number): boolean {
+    const last = this.lastLineAt.get(to.tabId);
+    return last === undefined || now - last >= HELD_INPUT_LEAD_MS;
   }
 
   private firstAfterBoot(seen: Set<string>, seat: IHeldSeat, reading: THeldReading): boolean {
@@ -346,6 +354,7 @@ export class HeldInputWatch {
 
   private async sendLead(group: IGroup, now: number): Promise<void> {
     const outcome = await this.route(group, await this.text(group.episodes, now, 'lead'));
+    if (outcome === 'typed') this.lastLineAt.set(group.to.tabId, now);
     for (const episode of group.episodes) {
       if (outcome === 'typed' || outcome === 'not-typed') {
         episode.lead = { to: group.to, at: now, typed: outcome === 'typed' };
@@ -360,6 +369,7 @@ export class HeldInputWatch {
 
   private async sendScrumMaster(group: IGroup, now: number): Promise<void> {
     const outcome = await this.route(group, await this.text(group.episodes, now, 'past-lead'));
+    if (outcome === 'typed') this.lastLineAt.set(group.to.tabId, now);
     for (const episode of group.episodes) {
       episode.scrumMaster = group.to;
       if (outcome === 'typed') {
@@ -408,14 +418,20 @@ export class HeldInputWatch {
       ].join(' ');
     }
     const shown = episodes.slice(0, HELD_INPUT_NAMES_MAX);
-    const clauses = await Promise.all(shown.map(async (e) => (await this.facts(e, now, kind, reasons?.get(e), true)).join(' ')));
-    const more = episodes.length - shown.length;
+    // Each named seat carries its own command, and the rest one `tab list` per workspace: no placeholder (#232 r2 nit).
+    const clauses = await Promise.all(shown.map(async (e) => [
+      ...(await this.facts(e, now, kind, reasons?.get(e), true)),
+      `Read it with: purplemux tab result -w ${e.seat.workspaceId} ${e.seat.tabId}.`,
+    ].join(' ')));
+    const rest = episodes.slice(shown.length);
+    const lists = [...new Set(rest.map((e) => e.seat.workspaceId))].map((ws) => `purplemux tab list -w ${ws}`);
     return [
       `[purplemux held-input] ${episodes.length} seats are held.`,
       clauses.map((c, i) => `(${i + 1}) ${c}`).join(' '),
-      ...(more > 0 ? [`And ${more} more held ${more === 1 ? 'seat' : 'seats'}: purplemux tab list -w WS shows each one's state.`] : []),
-      'Read each with: purplemux tab result -w WS TAB, then answer it in that tab or with tab send.',
-      'purplemux does not answer, dismiss or send anything in them.',
+      ...(rest.length > 0
+        ? [`And ${rest.length} more held ${rest.length === 1 ? 'seat' : 'seats'}: ${lists.join(', ')} ${lists.length === 1 ? 'shows' : 'show'} each one's state.`]
+        : []),
+      'Answer each in its tab or with tab send. purplemux does not answer, dismiss or send anything in them.',
     ].join(' ');
   }
 
@@ -439,7 +455,8 @@ export class HeldInputWatch {
       const lead = episode.lead;
       if (lead?.notReadyUntil !== undefined) {
         const tried = Math.round((lead.notReadyUntil - lead.at) / MIN);
-        parts.push(`Its lead ${who(lead.to)} could not be told for ${tried} min: it was not at an empty composer.`);
+        // Not ready: its state or screen (a dialog, a permission prompt, typed text) or a rotation hold (#232 r2 nit).
+        parts.push(`Its lead ${who(lead.to)} could not be told for ${tried} min: it was never ready to take a line (at a dialog, a permission prompt or typed text, or mid-rotation).`);
       } else if (lead) {
         parts.push(`Its lead ${who(lead.to)} was told ${Math.round((now - lead.at) / MIN)} min ago (${lead.typed ? 'typed' : 'not typed'}).`);
       } else if (episode.noLead) {

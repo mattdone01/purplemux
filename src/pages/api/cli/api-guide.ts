@@ -1030,8 +1030,9 @@ coordinator window and does not move it. It is typed only into a target whose st
 busy Claude tab (Claude queues text typed while it works), with no permission prompt; inside the target's dispatch lock
 its screen must read an empty composer with no option list or typed text, and its state is checked again just before
 the paste. The screen read never resizes the pane. A target that is not ready is typed nothing and logged nothing, and
-is tried again after 30 s, 2 min, then every 5 min. A target gets at most one such line a tick: several seats due for
-it share one line ("N seats are held."), which names five and counts the rest. A lead never ready for 10 minutes counts
+is tried again after 30 s, 2 min, then every 5 min. A target gets at most one such line a tick, and none within 5
+minutes of its last one: several seats due for it share one line ("N seats are held."), which names five, each with its
+own tab result command, and counts the rest with one tab list command per workspace. A lead never ready for 10 minutes counts
 as not told. 20 minutes after the lead line (10 when it was not typed or never ready), ONE line goes to the selected
 Scrum Master (the saved selection, when it names the workspace and its tab is a live agent tab, not halted by a usage
 limit); a Scrum Master line that is not ready or not typed is tried again, backing off the same way. With no Scrum
