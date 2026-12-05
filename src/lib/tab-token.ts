@@ -237,6 +237,10 @@ export const tabIdentityOf = (workspaceId: string, tabId: string): 'launch' | 'h
 
 export const getTabTokenRecord = (tabId: string): ITabTokenRecord | null => readTokens()[tabId] ?? null;
 
+/** The tokens this server holds for `sessionName`, in any workspace: the tab tokens the hook route accepts for it now. */
+export const tabTokensOfSession = (sessionName: string): string[] =>
+  Object.values(readTokens()).filter((record) => record.sessionName === sessionName).map((record) => record.token);
+
 /** The tab id whose token was minted for this exact session of this workspace — an orphan's own id at adoption. */
 export const findTabIdBySession = (workspaceId: string, sessionName: string): string | null => {
   for (const [tabId, record] of Object.entries(readTokens())) {

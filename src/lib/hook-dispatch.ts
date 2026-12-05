@@ -1,4 +1,5 @@
 import { getStatusManager } from '@/lib/status-manager';
+import { bodyRecord, localHookHandler, queryString } from '@/lib/hook-session';
 import { createLogger } from '@/lib/logger';
 import { translateClaudeHookEvent } from '@/lib/providers/claude/hook-handler';
 import { parseClaudeToolActivity } from '@/lib/providers/claude/tool-activity';
@@ -46,14 +47,6 @@ export interface IHookOutcome {
 }
 
 const NO_CONTENT: IHookOutcome = { status: 204 };
-
-const queryString = (query: IHookDelivery['query'], key: string): string | null => {
-  const value = query[key];
-  return typeof value === 'string' ? value : null;
-};
-
-const bodyRecord = (body: unknown): Record<string, unknown> =>
-  body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
 
 const handleClaudeToolHook = ({ query, body, replayedAt }: IHookDelivery): IHookOutcome => {
   const session = queryString(query, 'session');
@@ -359,27 +352,5 @@ export const dispatchHook = async (delivery: IHookDelivery): Promise<IHookOutcom
   }
 };
 
-type TLocalHookHandler = 'codex' | 'grok' | 'claude-tool' | 'claude-stop' | 'claude';
-
-/** The handler a local (not remote) delivery goes to: the one routing table that `dispatchHook` and the auth read. */
-export const localHookHandler = (query: IHookDelivery['query']): TLocalHookHandler => {
-  const provider = queryString(query, 'provider') ?? 'claude';
-  if (provider === 'codex' || provider === 'grok') return provider;
-  const kind = queryString(query, 'kind');
-  if (kind === 'tool') return 'claude-tool';
-  if (kind === 'stop') return 'claude-stop';
-  return 'claude';
-};
-
-/**
- * The tmux session a local delivery's handler applies it to, or null when it names none: the query's `tmuxSession`
- * for Codex and Grok, the query's `session` for a Claude tool or stop event, else the body's `session`. The hook
- * route authorizes a tab token against this session, so it is read here, beside the routing, and nowhere else.
- */
-export const localHookSession = (query: IHookDelivery['query'], body: unknown): string | null => {
-  const handler = localHookHandler(query);
-  const value = handler === 'codex' || handler === 'grok' ? queryString(query, 'tmuxSession')
-    : handler === 'claude' ? bodyRecord(body).session
-      : queryString(query, 'session');
-  return typeof value === 'string' && value ? value : null;
-};
+// The routing table and the session it reads live in hook-session.ts, a leaf the spool drain reads too (#235 r1 (1)).
+export { localHookHandler, localHookSession } from '@/lib/hook-session';

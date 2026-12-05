@@ -18,6 +18,12 @@ import { STATUSLINE_SCRIPT_CONTENT } from '@/lib/statusline-script';
 
 export const HOOK_SPOOL_DIRNAME = 'hook-spool';
 
+/**
+ * The prefix of the fingerprint `spool_hook` writes for the token a refused POST sent (later_drain_preboot_auth): the
+ * drain hashes the same text (`hookAuthFingerprint`, hook-spool.ts). Plain text: it goes into a printf format.
+ */
+export const HOOK_AUTH_FP_PREFIX = 'purplemux-hook-fp:';
+
 /** The kit file beside a remote hook that holds this server's callback URL for the host (PMUX-REMOTE-URL). */
 export const REMOTE_HOOK_URL_FILE = 'callback-url';
 /**
@@ -84,7 +90,9 @@ export const HOOK_TMUX_TIMEOUT_SECONDS = 1;
  * - an empty code, and every non-2xx answer: the hook route answers 3xx, 4xx and 5xx only before it applies
  *   anything (a redirect, 405, 400, 403, a missing tmuxSession, a failure), so a replay cannot repeat an event.
  *   The drain does not replay a 401 or 403 (`0:401`, `0:403`): the route refused the token, and a replay would apply
- *   what it refused (token scoping).
+ *   what it refused (token scoping). One exception (later_drain_preboot_auth, ADR-0020 decision 5): an event an older
+ *   server refused before this server's boot, whose `fp` (the tab token's fingerprint, below) is valid now for the
+ *   session the event applies to.
  *
  * Each rule came from a lost tab: 2026-11-09, a remote callback name did not resolve (curl 6, nothing spooled);
  * PMUX-REMOTE-URL r3, a callback URL that ended in `/` answered 308 to `//api/status/hook`; r4, a host with no
@@ -118,6 +126,17 @@ spool_hook() {
   SPOOL_META=""
   SPOOL_WHY=$(printf '%s' "\${3:-}" | tr -cd 'a-z0-9:-' | cut -c1-32)
   [ -n "$SPOOL_WHY" ] && SPOOL_META=",\\"why\\":\\"$SPOOL_WHY\\""
+  # A POST the route refused on the tab's own token: that token's fingerprint, never the token (later_drain_preboot_auth).
+  # The host token file's is never written: the drain never replays it. printf is a shell builtin, so the token never
+  # reaches a command line.
+  case "$SPOOL_WHY" in
+    0:401|0:403)
+      if [ -n "\${PMUX_TAB_TOKEN:-}" ]; then
+        SPOOL_FP=$(printf '${HOOK_AUTH_FP_PREFIX}%s' "\${PMUX_TAB_TOKEN}" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null; } | cut -c1-32)
+        case "$SPOOL_FP" in *[!0-9a-f]*|'') ;; *) [ \${#SPOOL_FP} -eq 32 ] && SPOOL_META="$SPOOL_META,\\"fp\\":\\"$SPOOL_FP\\"" ;; esac
+      fi
+      ;;
+  esac
   if [ \${#SPOOL_BODY} -gt ${HOOK_SPOOL_MAX_BODY} ]; then
     SPOOL_META="$SPOOL_META,\\"bodyDropped\\":true,\\"bodyLength\\":\${#SPOOL_BODY}"
     SPOOL_BODY="null"
