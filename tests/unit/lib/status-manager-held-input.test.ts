@@ -255,4 +255,24 @@ describe('the held-input pass of the status manager', () => {
     expect(paste).toHaveBeenCalledTimes(1);
     expect(panes.target).toHaveBeenCalledWith('tmux-lead', 120, 50, { escapes: true });
   });
+
+  // #232 lead ruling on limit (b): a target's screen is read at most once per poll, shared by every seat that waits on
+  // it, so ten seats waiting on one held Scrum Master cost one read a poll, not ten.
+  it('ten seats waiting on one Scrum Master held at its own dialog: one read of its screen per poll, then one line each', async () => {
+    const { manager, held, pass } = await setup();
+    workspaceStore.getWorkspaceByIdCached.mockResolvedValue({ id: 'ws-1', name: 'ws', directories: ['/tmp'], orchestration: { enabled: false, orchestratorTabId: null } });
+    sm.selection.mockReturnValue({ actor: 'owner', updatedAt: 0, selection: { managerWorkspaceId: 'ws-sm', managerTabId: 'sm', workspaceIds: ['ws-1'] } });
+    manager.registerTab('sm', entry('sm', { workspaceId: 'ws-sm' }));
+    for (let i = 0; i < 10; i += 1) manager.registerTab(`s${i}`, entry(`s${i}`, { cliState: 'needs-input' }));
+    panes.target.mockImplementation(async (session) => (session === 'tmux-sm' ? OPTIONS_PANE : EMPTY_PANE));
+    panes.capture.mockImplementation(async () => null);
+    for (let m = 0; m <= 15; m += 1) await pass(T0 + m * MIN);
+    expect(held()).toEqual([]);
+    // From T1 (5 min) to 15 min: 11 polls, one read of the Scrum Master's screen each.
+    expect(panes.target.mock.calls.filter(([session]) => session === 'tmux-sm')).toHaveLength(11);
+    panes.target.mockImplementation(async () => EMPTY_PANE);
+    await pass(T0 + 16 * MIN);
+    expect(held().map((h) => h.to)).toEqual(Array.from({ length: 10 }, () => 'sm'));
+    expect(panes.target.mock.calls.filter(([session]) => session === 'tmux-sm')).toHaveLength(12);
+  });
 });

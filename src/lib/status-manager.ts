@@ -567,6 +567,11 @@ export class StatusManager {
   private readonly heldInputScanAt = new Map<string, number>();
   private heldInputPassRunning = false;
   /**
+   * #232 (limit b): each target's readiness, read at most once per pass and shared by every seat that waits on it, so
+   * ten seats waiting on one held Scrum Master cost one pane read a poll, not ten. Cleared at each pass.
+   */
+  private readonly heldInputReadyThisPass = new Map<string, Promise<boolean>>();
+  /**
    * Tab → the first idle screen the busy reconcile read, awaiting a second identical read one poll later
    * (PMUX-STUCK-BUSY r2): a working TUI redraws between reads, an idle prompt does not.
    */
@@ -2051,9 +2056,17 @@ export class StatusManager {
    * screen check, and an Enter at a dialog could choose one of its options. So the target must be idle or
    * ready-for-review at an empty composer, or a busy Claude tab at an empty composer: Claude queues text typed while it
    * works and reads it after the next tool call (ADR-0050, RS-1). Never a tab that waits for input, shows a permission
-   * prompt or an option list, or holds typed text. One pane read per try.
+   * prompt or an option list, or holds typed text. One pane read per target per pass, shared by every seat waiting on it.
    */
-  private async heldInputTargetReady(tabId: string): Promise<boolean> {
+  private heldInputTargetReady(tabId: string): Promise<boolean> {
+    const known = this.heldInputReadyThisPass.get(tabId);
+    if (known) return known;
+    const ready = this.readHeldInputTarget(tabId);
+    this.heldInputReadyThisPass.set(tabId, ready);
+    return ready;
+  }
+
+  private async readHeldInputTarget(tabId: string): Promise<boolean> {
     const entry = this.tabs.get(tabId);
     if (!entry || entry.permissionRequest) return false;
     const atPrompt = entry.cliState === 'idle' || entry.cliState === 'ready-for-review';
@@ -2094,6 +2107,7 @@ export class StatusManager {
   private async heldInputPass(now: number): Promise<void> {
     if (this.heldInputPassRunning) return;
     this.heldInputPassRunning = true;
+    this.heldInputReadyThisPass.clear();
     try {
       const live = new Set<string>();
       const due: [string, ITabStatusEntry][] = [];
@@ -2122,6 +2136,7 @@ export class StatusManager {
     } catch (err) {
       log.warn(`held-input pass failed: ${err instanceof Error ? err.message : err}`);
     } finally {
+      this.heldInputReadyThisPass.clear();
       this.heldInputPassRunning = false;
     }
   }
