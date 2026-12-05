@@ -37,7 +37,8 @@ interface IHelpers {
   waitingTabs: (input: IQuietInput) => IWaiting[];
   pickWorkspaceToken: (tabs: ITab[], tokens: Record<string, string>) => { workspaceId: string; token: string } | null;
   backupSqlite: (src: string, dst: string, modulePath: string) => Promise<void>;
-  fuseMounts: (text: string) => Array<{ point: string; minor: string }>;
+  fuseMounts: (text: string) => Array<{ point: string; connection: string }>;
+  mountConnections: (text: string) => string[];
 }
 
 const requireFromTest = createRequire(import.meta.url);
@@ -264,16 +265,29 @@ describe('fuseMounts (later_restart_hung_mount)', () => {
   const MOUNTINFO = MOUNTS.map(([dev, point, type], i) => `${30 + i} 1 ${dev} / ${point} rw,relatime shared:${i} - ${type} src rw`).join('\n');
   const PROC_MOUNTS = MOUNTS.map(([, point, type]) => `src ${point} ${type} rw 0 0`).join('\n');
 
-  it('reads mountinfo as src/lib/mount-table.ts reads mounts: the FUSE points, decoded the same, each once, with the minor', () => {
+  it('reads mountinfo as src/lib/mount-table.ts reads mounts: the FUSE points, decoded the same, each once, with the connection', () => {
     const isFuse = (type: string) => type === 'fuse' || type === 'fuseblk' || type.startsWith('fuse.');
     const fromMountTable = [...new Set(parseMounts(PROC_MOUNTS).filter((m) => isFuse(m.type)).map((m) => m.point))];
     expect(helpers.fuseMounts(MOUNTINFO).map((m) => m.point)).toEqual(fromMountTable);
+    // The connection folder is major<<20|minor: the fuseblk mount on 8:17 is 8388625.
     expect(helpers.fuseMounts(MOUNTINFO)).toEqual([
-      { point: '/mnt/my far', minor: '61' },
-      { point: '/mnt/tab\there', minor: '62' },
-      { point: '/mnt/new\nline', minor: '63' },
-      { point: '/mnt/back\\slash', minor: '17' },
+      { point: '/mnt/my far', connection: '61' },
+      { point: '/mnt/tab\there', connection: '62' },
+      { point: '/mnt/new\nline', connection: '63' },
+      { point: '/mnt/back\\slash', connection: '8388625' },
     ]);
+  });
+
+  it('a point mounted twice is its last line: a FUSE mount over another FUSE mount, and a FUSE mount covered by another type', () => {
+    const stacked = [
+      '30 1 0:61 / /mnt/a rw - fuse.sshfs x rw', '31 1 0:64 / /mnt/a rw - fuse.sshfs y rw',
+      '32 1 0:65 / /mnt/b rw - fuse.sshfs z rw', '33 1 0:30 / /mnt/b rw - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(helpers.fuseMounts(stacked)).toEqual([{ point: '/mnt/a', connection: '64' }]);
+  });
+
+  it('every mount of any type names its connection, so a virtiofs or tmpfs mount is never a detached connection', () => {
+    expect(helpers.mountConnections(MOUNTINFO)).toEqual(['8388609', '61', '62', '63', '8388625', '36', '30']);
   });
 
   it('a table with no FUSE mount gives none; fusectl is the control file system, not a mount to probe', () => {

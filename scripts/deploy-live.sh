@@ -347,70 +347,97 @@ now_us() { echo "${EPOCHREALTIME//[!0-9]/}"; }
 # child that SIGKILL cannot end); a probe still running then is left, and ends when the mount answers or its connection
 # ends. Each probe runs with / as its working folder and gets the path as an argument, never through a shell; it closes
 # the script's own files first, so a probe left running holds neither the caller's pipe nor the deploy lock.
-# Then each FUSE connection in FUSE_CONNECTIONS that no mount in the table names (a connection whose mount was lazily
-# unmounted) is judged by its `waiting` count: a request still waiting there keeps a thread stuck as a hung mount does
-# (#231 r1). A count that cannot be read is named in S_MOUNTS and not judged.
+# Each FUSE connection in FUSE_CONNECTIONS (a folder named major<<20|minor) that no mount line of any type names (a
+# connection whose mount was lazily unmounted, or one of another mount namespace) is judged by its `waiting` count across
+# the same bound: a request still waiting there keeps a thread stuck as a hung mount does (#231 r1), and only a count
+# above 0 at every read refuses (#231 r2). A count that cannot be read is named in S_MOUNTS and not judged.
 # Sets S_MOUNTS, and MOUNT_STUCK (one entry per mount or connection that does not answer). Returns 0 when every FUSE
 # mount answered (or there is none) and no detached connection waits, 1 when one does not, 2 when the mount table
 # cannot be read.
 probe_mounts() {
-  local -a points=() minors=() subshells=()
-  local point minor i deadline waiting pid polls max_polls conn name count notes="" answered
+  local -a points=() conns=() subshells=() detached=() dcounts=()
+  local point conn i deadline pending pid polls max_polls dir name count notes="" answered active
+  local -A has_mount=()
   MOUNT_STUCK=()
-  if ! helper fuse-mounts "$MOUNTINFO_FILE" >"$WORK/fuse-mounts" 2>"$WORK/fuse-mounts.err"; then
+  if ! helper fuse-mounts "$MOUNTINFO_FILE" >"$WORK/fuse-mounts" 2>"$WORK/fuse-mounts.err" \
+    || ! helper mount-connections "$MOUNTINFO_FILE" >"$WORK/mount-connections" 2>>"$WORK/fuse-mounts.err"; then
     S_MOUNTS="unreadable ($MOUNTINFO_FILE: $(tr '\n' ' ' <"$WORK/fuse-mounts.err"))"
     return 2
   fi
-  while IFS= read -r -d '' point && IFS= read -r -d '' minor; do
+  while IFS= read -r -d '' point && IFS= read -r -d '' conn; do
     points+=("$point")
-    minors+=("$minor")
+    conns+=("$conn")
   done <"$WORK/fuse-mounts"
-  answered="no FUSE mount"
-  if ((${#points[@]} > 0)); then
-    local probes="$WORK/mount-probes.$BASHPID.$RANDOM"
-    mkdir -p "$probes"
-    for i in "${!points[@]}"; do
-      (
-        # A probe left running must hold none of the script's files: the summary's copy of stdout and the deploy lock.
-        exec 9>&- {SUMMARY_FD}>&-
-        cd / || exit 1
-        "$STAT_BIN" -- "${points[i]}/.pmux-mount-probe-$$-$RANDOM$RANDOM" &
-        echo "$!" >"$probes/$i.pid"
-        wait "$!"
-        : >"$probes/$i.done"
-      ) </dev/null >/dev/null 2>&1 &
-      subshells+=("$!")
-    done
-    deadline=$(($(now_us) + MOUNT_PROBE_US))
-    polls=0
-    max_polls=$((MOUNT_PROBE_US / 50000 + 2))
-    while :; do
-      waiting=0
-      for i in "${!points[@]}"; do [[ -e "$probes/$i.done" ]] || waiting=1; done
-      polls=$((polls + 1))
-      if ((!waiting || $(now_us) >= deadline || polls > max_polls)); then break; fi
-      sleep 0.05
-    done
-    for i in "${!points[@]}"; do
-      if [[ -e "$probes/$i.done" ]]; then
-        wait "${subshells[i]}" 2>/dev/null
-      else
-        pid="$(cat "$probes/$i.pid" 2>/dev/null)"
-        MOUNT_STUCK+=("${points[i]} (probe pid ${pid:-${subshells[i]}} left; FUSE connection ${minors[i]:-unknown})")
-        disown "${subshells[i]}" 2>/dev/null
-      fi
-    done
-    answered="all ${#points[@]} FUSE mount(s) answered"
-  fi
-  for conn in "$FUSE_CONNECTIONS"/*; do
-    name="${conn##*/}"
+  while read -r conn; do [[ -n "$conn" ]] && has_mount[$conn]=1; done <"$WORK/mount-connections"
+  # The detached connections: a fusectl folder that no mount line names, of any type. Each is judged by its `waiting`
+  # count, read now, at every poll and at the bound: only a count above 0 at every read refuses (#231 r2: a busy healthy
+  # connection reads above 0 now and then).
+  for dir in "$FUSE_CONNECTIONS"/*; do
+    name="${dir##*/}"
     [[ "$name" =~ ^[0-9]+$ ]] || continue
-    [[ " ${minors[*]} " == *" $name "* ]] && continue
-    if ! count="$(cat "$conn/waiting" 2>/dev/null)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
-      notes+="${notes:+; }FUSE connection $name with no mount: waiting unreadable, not judged"
+    [[ -n "${has_mount[$name]:-}" ]] && continue
+    if ! count="$(cat "$dir/waiting" 2>/dev/null)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+      notes+="${notes:+; }FUSE connection $name with no mount here: waiting unreadable, not judged"
       continue
     fi
-    ((count > 0)) && MOUNT_STUCK+=("FUSE connection $name with no mount ($count request(s) waiting)")
+    if ((count > 0)); then
+      detached+=("$name")
+      dcounts+=("$count")
+    fi
+  done
+  answered="no FUSE mount"
+  local probes="$WORK/mount-probes.$BASHPID.$RANDOM"
+  mkdir -p "$probes"
+  for i in "${!points[@]}"; do
+    (
+      # A probe left running must hold none of the script's files: the summary's copy of stdout and the deploy lock.
+      exec 9>&- {SUMMARY_FD}>&-
+      cd / || exit 1
+      "$STAT_BIN" -- "${points[i]}/.pmux-mount-probe-$$-$RANDOM$RANDOM" &
+      echo "$!" >"$probes/$i.pid"
+      wait "$!"
+      : >"$probes/$i.done"
+    ) </dev/null >/dev/null 2>&1 &
+    subshells+=("$!")
+  done
+  deadline=$(($(now_us) + MOUNT_PROBE_US))
+  polls=0
+  max_polls=$((MOUNT_PROBE_US / 50000 + 2))
+  # read_detached: reads each detached connection still above 0; a read of 0 (or no read) clears it.
+  read_detached() {
+    for i in "${!detached[@]}"; do
+      [[ "${dcounts[i]}" == 0 ]] && continue
+      if ! count="$(cat "$FUSE_CONNECTIONS/${detached[i]}/waiting" 2>/dev/null)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+        count=0
+      fi
+      dcounts[i]="$count"
+    done
+  }
+  while :; do
+    pending=0
+    for i in "${!points[@]}"; do [[ -e "$probes/$i.done" ]] || pending=1; done
+    read_detached
+    active=0
+    for i in "${!detached[@]}"; do [[ "${dcounts[i]}" != 0 ]] && active=1; done
+    polls=$((polls + 1))
+    if ((!pending && !active)) || (($(now_us) >= deadline || polls > max_polls)); then break; fi
+    sleep 0.05
+  done
+  # The read at the bound.
+  read_detached
+  for i in "${!points[@]}"; do
+    if [[ -e "$probes/$i.done" ]]; then
+      wait "${subshells[i]}" 2>/dev/null
+    else
+      pid="$(cat "$probes/$i.pid" 2>/dev/null)"
+      MOUNT_STUCK+=("${points[i]} (probe pid ${pid:-${subshells[i]}} left; FUSE connection ${conns[i]:-unknown})")
+      disown "${subshells[i]}" 2>/dev/null
+    fi
+  done
+  ((${#points[@]} > 0)) && answered="all ${#points[@]} FUSE mount(s) answered"
+  for i in "${!detached[@]}"; do
+    [[ "${dcounts[i]}" == 0 ]] && continue
+    MOUNT_STUCK+=("FUSE connection ${detached[i]} with no mount here: waiting above 0 for ${MOUNT_PROBE_S} s (it may belong to another mount namespace of this user)")
   done
   if ((${#MOUNT_STUCK[@]} == 0)); then
     S_MOUNTS="$answered${notes:+ ($notes)}"
@@ -431,7 +458,8 @@ mount_remedy() {
     "on one keeps the server's port bound past a restart, so the new server cannot listen and the rollback's restart" \
     "fails the same way. First make the mount answer; or stop the sshfs that serves it (for example its user unit) and" \
     "start it again after the restart; as a last resort, abort its FUSE connection, echo 1 > $FUSE_CONNECTIONS/<connection>/abort" \
-    "with the connection named above, which ends every waiting request and affects every session that uses the mount." \
+    "with the connection named above, which ends every waiting request and affects every session that uses the mount" \
+    "(a connection with no mount here may serve another mount namespace of this user: check before an abort)." \
     "A lazy unmount does not free a stuck thread. Then $again. A mount that stops answering between this check and the" \
     "restart (about 1 s) is not caught: the rollback then names it."
 }

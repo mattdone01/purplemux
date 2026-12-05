@@ -141,15 +141,18 @@ same way. So before a restart or a rollback the script checks every FUSE mount (
 `fusectl`) in `/proc/self/mountinfo`: one `stat` of a name under the mount that never existed, all at once, bounded by
 3 s. Any answer counts, ENOENT included. A probe that does not answer is left running (SIGKILL cannot end it), in `/`,
 holding none of the script's files; it ends when the mount answers. A FUSE connection in `/sys/fs/fuse/connections` that
-no mount names and that has a request waiting (a lazy unmount by hand) counts the same; a `waiting` count that cannot be
-read is named in `MOUNTS=` and not judged.
+no mount names (the folder is the device number, major<<20|minor; any mount type counts) counts the same when its
+`waiting` count is above 0 at every read across the same 3 s (a lazy unmount by hand leaves one; a busy healthy
+connection reads above 0 now and then). Such a connection may belong to another mount namespace of this user: check
+before an abort. A `waiting` count that cannot be read is named in `MOUNTS=` and not judged.
 
 - The check runs in the preflight (so a deploy does not build first) and again at the top of the swap, before the pool
   drop-in, the links and the restart: `REFUSED MOUNT-NOT-ANSWERING`, exit 3, naming each mount with its probe pid and
   its FUSE connection. After the hook pre-install the hook scripts may already be the release's; the server is as it was.
 - The remedy, in order: make the mount answer; or stop the sshfs that serves it (for example its user unit) and start it
-  again after the restart; as a last resort, abort its FUSE connection (`echo 1 > /sys/fs/fuse/connections/<minor>/abort`,
-  the minor of the mount's major:minor), which ends every waiting request and affects every session that uses the mount.
+  again after the restart; as a last resort, abort its FUSE connection (`echo 1 > /sys/fs/fuse/connections/<connection>/abort`,
+  the connection the refusal names: major<<20|minor of the mount's major:minor, the minor alone for a `fuse` mount), which
+  ends every waiting request and affects every session that uses the mount.
   A lazy unmount does not free a stuck thread: it only takes the mount out of the table.
 - A mount that stops answering between the check and the restart (about 1 s) is not caught. A failed restart's rollback
   never refuses; it names such a mount on stderr (`MOUNT=… not answering: the likely cause of a failed restart`).

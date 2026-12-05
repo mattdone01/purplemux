@@ -153,6 +153,11 @@ if grep -qxF -- "$point" "$FAKE_STATE/stat-hang" 2>/dev/null && ((n >= $(cat "$F
   echo "$$" >> "$FAKE_STATE/stat-hung.pids"
   exec sleep 600
 fi
+# stat-drop: a connection's waiting count drops to 0 once, 0.15 s after the probe starts, then rises again.
+if [[ -f "$FAKE_STATE/stat-drop" ]]; then
+  f="$(cat "$FAKE_STATE/stat-drop")"
+  (sleep 0.15; echo 0 > "$f"; sleep 0.2; echo 2 > "$f") </dev/null >/dev/null 2>&1 &
+fi
 # stat-unlink: the probe answers, and the mount table is gone before the next read (the binding check reads none).
 if [[ -f "$FAKE_STATE/stat-unlink" ]]; then rm -f "$(cat "$FAKE_STATE/stat-unlink")"; fi
 if grep -qxF -- "$point" "$FAKE_STATE/stat-enoent" 2>/dev/null; then echo "stat: cannot statx: No such file or directory" >&2; exit 1; fi
@@ -1164,12 +1169,43 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(Date.now() - start).toBeLessThan(30_000);
     });
 
-    it('a FUSE connection with no mount and a request waiting (a lazy unmount by hand) refuses the same way', () => {
+    it('a FUSE connection with no mount and a request waiting at every read for the bound (a lazy unmount) refuses', () => {
       connection(77, 2);
+      const start = Date.now();
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(3);
-      expect(out).toContain('measured: 1 s: FUSE connection 77 with no mount (2 request(s) waiting)');
+      expect(out).toContain('measured: 1 s: FUSE connection 77 with no mount here: waiting above 0 for 1 s (it may belong to another mount namespace of this user)');
+      expect(out).toContain('may serve another mount namespace of this user: check before an abort');
       expect(h.log('pnpm')).toBe('');
+      // It was read for the whole bound, then refused.
+      expect(Date.now() - start).toBeGreaterThanOrEqual(1_000);
+    });
+
+    it('a detached connection whose count drops to 0 once within the bound is a busy healthy one: no refusal (#231 r2)', () => {
+      mounts(sshfs('/mnt/a', 61));
+      connection(77, 2);
+      h.flag('stat-drop', path.join(h.root, 'fuse-connections', '77', 'waiting'));
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(0);
+      expect(field(out, 'MOUNTS')).toBe('all 1 FUSE mount(s) answered');
+    });
+
+    it('a connection is named by its device number (major<<20|minor): a fuseblk mount and a virtiofs mount have theirs', () => {
+      // fuseblk 8:17 is connection 8388625; a virtiofs mount (any type) 0:70 is connection 70: neither is detached.
+      mounts('42 25 8:17 / /mnt/c rw - fuseblk /dev/sdb1 rw', '43 25 0:70 / /mnt/v rw - virtiofs tag rw');
+      connection(8388625, 4);
+      connection(70, 4);
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(0);
+      expect(field(out, 'MOUNTS')).toBe('all 1 FUSE mount(s) answered');
+    });
+
+    it('a point mounted twice is the last line: its connection is the one named', () => {
+      mounts(sshfs('/mnt/a', 61), sshfs('/mnt/a', 64));
+      hang('/mnt/a');
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(3);
+      expect(out).toMatch(/measured: 1 s: \/mnt\/a \(probe pid \d+ left; FUSE connection 64\)$/m);
     });
 
     it('a connection with no mount and nothing waiting passes; one whose count cannot be read is named and not judged', () => {
@@ -1177,7 +1213,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       connection(78, null);
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(0);
-      expect(field(out, 'MOUNTS')).toBe('no FUSE mount (FUSE connection 78 with no mount: waiting unreadable, not judged)');
+      expect(field(out, 'MOUNTS')).toBe('no FUSE mount (FUSE connection 78 with no mount here: waiting unreadable, not judged)');
     });
 
     it('a connection that has its mount is judged by the probe, not by its count', () => {
@@ -2084,7 +2120,7 @@ describe.skipIf(noStandIn !== null)(`scripts/deploy-live.sh beside a mount that 
     expect(waiting(conn)).toBeGreaterThan(0);
     const detached = h.run([h.sha()], env);
     expect(detached.status, detached.out).toBe(3);
-    expect(detached.out).toMatch(new RegExp(`measured: 1 s: FUSE connection ${conn} with no mount \\(\\d+ request\\(s\\) waiting\\)`));
+    expect(detached.out).toContain(`measured: 1 s: FUSE connection ${conn} with no mount here: waiting above 0 for 1 s`);
     // The last resort the remedy names: the abort ends every waiting request.
     fs.writeFileSync(path.join('/sys/fs/fuse/connections', conn, 'abort'), '1');
     await waitFor(() => waiting(conn) <= 0, 10_000, 'abort');
