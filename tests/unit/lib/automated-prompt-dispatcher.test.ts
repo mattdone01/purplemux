@@ -119,6 +119,43 @@ describe('automated prompt delivery', () => {
     expect(paste).toHaveBeenCalledTimes(1);
   });
 
+  // #232 r1 (1): a held-input line reads the target's screen inside the lock, then checks the state again just before the
+  // paste: a person who types, or a prompt that opens, between the read and the paste stops it.
+  it('runs the screen check inside the lock after the state check, then the state check again before the paste', async () => {
+    const order: string[] = [];
+    const paste = vi.fn(async () => { order.push('paste'); });
+    let locked = false;
+    const dispatcher = new AutomatedPromptDispatcher({
+      findTarget: vi.fn(async () => target),
+      withPolicyLock: (async (ws, t, deliver) => {
+        locked = true;
+        try {
+          return await deliver(async () => ({ ok: true }));
+        } finally {
+          locked = false;
+        }
+      }) as IAutomatedPromptDispatcherDeps['withPolicyLock'],
+      hasSession: vi.fn(async () => true),
+      paste,
+    });
+    let state = 'idle';
+    const whenReady = () => { order.push(`state:${state}`); return state === 'idle'; };
+    const readyCheck = async () => { order.push(`screen:${locked}`); return true; };
+    expect(await dispatcher.dispatch({ ...request('x'), whenReady, readyCheck })).toEqual({ delivered: true });
+    expect(order).toEqual(['state:idle', 'screen:true', 'state:idle', 'paste']);
+    // The target turns busy while its screen is read: nothing is typed.
+    order.length = 0;
+    const turnsBusy = async () => { order.push('screen'); state = 'busy'; return true; };
+    expect(await dispatcher.dispatch({ ...request('x'), whenReady, readyCheck: turnsBusy })).toEqual({ delivered: false, reason: 'not-ready' });
+    expect(order).toEqual(['state:idle', 'screen', 'state:busy']);
+    // A screen that is not ready, or a read that throws, types nothing.
+    state = 'idle';
+    for (const check of [async () => false, async () => { throw new Error('capture failed'); }]) {
+      expect(await dispatcher.dispatch({ ...request('x'), whenReady, readyCheck: check })).toEqual({ delivered: false, reason: 'not-ready' });
+    }
+    expect(paste).toHaveBeenCalledTimes(1);
+  });
+
   describe('the Enter a busy or booting agent swallowed (L37)', () => {
     const verified = (pending: boolean[]) => {
       const order: string[] = [];

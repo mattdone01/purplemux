@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   HELD_INPUT_ESCALATE_MS,
   HELD_INPUT_LEAD_MS,
+  HELD_INPUT_NAMES_MAX,
+  HELD_INPUT_RETRY_MS,
+  HELD_INPUT_SCRUM_MASTER_GIVE_UP_MS,
   HELD_INPUT_SCAN_MS,
   HELD_INPUT_STALE_MS,
   HELD_INPUT_UNDELIVERED_MS,
@@ -134,7 +137,7 @@ describe('a target that is not ready is tried again, never typed into', () => {
   const scripted = (outcomes: Record<string, THeldRouteOutcome[]>) => {
     const tries: string[] = [];
     const typed: ISent[] = [];
-    const route = async (to: IHeldTarget, text: string): Promise<THeldRouteOutcome> => {
+    const route = async (to: IHeldTarget, text: string, _seats?: readonly IHeldSeat[]): Promise<THeldRouteOutcome> => {
       tries.push(to.tabId);
       const next = outcomes[to.tabId]?.shift() ?? 'typed';
       if (next === 'typed') typed.push({ to: to.tabId, text });
@@ -143,42 +146,60 @@ describe('a target that is not ready is tried again, never typed into', () => {
     return { tries, typed, route };
   };
 
-  it('a lead not ready for 3 min is told when it is ready; T2 counts from that line', async () => {
+  // #232 r1 (2): retries back off as the inbox does: 30 s, then 2 min, then every 5 min. With a tick a minute, the tries
+  // after T1 (5 min) fall at 5, 6, 8, 13, 18 … min.
+  it('a lead not ready is tried again, backing off; it is told when ready, and T2 counts from that line', async () => {
     const s = scripted({ 'tab-lead': ['not-ready', 'not-ready', 'not-ready'] });
-    const { run } = world({ route: s.route });
-    await run(T0, 8);
+    const at: number[] = [];
+    const { clock, run } = world({ route: async (to, text, seats) => { at.push((clock.now - T0) / MIN); return s.route(to, text, seats); } });
+    await run(T0, 13);
+    expect(at).toEqual([5, 6, 8, 13]);
     expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
-    expect(s.typed[0].text).toContain('has waited 8 min');
-    await run(T0 + 9 * MIN, 18);
+    expect(s.typed[0].text).toContain('has waited 13 min');
+    await run(T0 + 14 * MIN, 18);
     expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
-    await run(T0 + 28 * MIN, 0);
+    await run(T0 + 33 * MIN, 0);
     expect(s.typed.map((x) => x.to)).toEqual(['tab-lead', 'tab-sm']);
     expect(s.typed[1].text).toContain('was told 20 min ago (typed)');
   });
 
-  it('a lead not ready for 10 min: the Scrum Master is told that the lead could not be told', async () => {
+  it('a lead never ready for 10 min: the Scrum Master is told, in that tick, that the lead could not be told', async () => {
     const s = scripted({ 'tab-lead': Array.from({ length: 50 }, (): THeldRouteOutcome => 'not-ready') });
     const { run } = world({ route: s.route });
-    await run(T0, 16);
+    await run(T0, 14);
+    expect(s.typed).toEqual([]);
+    await run(T0 + 15 * MIN, 0);
     expect(s.typed.map((x) => x.to)).toEqual(['tab-sm']);
     expect(s.typed[0].text).toContain('Its lead delta-lead (ws-d/tab-lead) could not be told for 10 min: it was not at an empty composer.');
-    // Tried once a tick from T1 for 10 min, then no more.
-    expect(s.tries.filter((t) => t === 'tab-lead')).toHaveLength(11);
+    expect(s.tries.filter((t) => t === 'tab-lead')).toHaveLength(4);
   });
 
-  it('a Scrum Master that is not ready is tried again each tick; the owner push is not its fallback', async () => {
-    const s = scripted({ 'tab-sm': ['not-ready', 'not-ready', 'not-ready', 'not-ready', 'not-ready'] });
+  it('a Scrum Master that is not ready, or whose line was not typed, is tried again backing off; no owner push before 30 min', async () => {
+    const s = scripted({ 'tab-sm': ['not-ready', 'not-typed', 'not-ready', 'not-typed', 'not-ready'] });
     const { pushed, run } = world({ route: s.route });
-    await run(T0, 30);
+    await run(T0, 45);
+    // Due at 25; tries at 25, 26, 28, 33, 38, then typed at 43.
     expect(s.typed.map((x) => x.to)).toEqual(['tab-lead', 'tab-sm']);
     expect(s.tries.filter((t) => t === 'tab-sm')).toHaveLength(6);
     expect(pushed).toEqual([]);
   });
 
-  // #232 lead question: the Scrum Master held at a dialog of its own. The seat's line keeps trying it (one try a tick,
-  // until the seat's episode ends or the Scrum Master is ready); the Scrum Master's own hold is its own episode, and a
-  // Scrum Master with no lead is told past itself: the owner push, at T1.
-  it('a Scrum Master held at its own dialog: the seat keeps trying it, and its own hold reaches the owner push at T1', async () => {
+  // #232 r1 (2), probe B: a Scrum Master never told for 30 min. The owner push goes out once and says so.
+  it('no Scrum Master line typed for 30 min: the owner push, once, saying the Scrum Master could not be told', async () => {
+    const s = scripted({ 'tab-sm': Array.from({ length: 200 }, (): THeldRouteOutcome => 'not-typed') });
+    const { pushed, run } = world({ route: s.route });
+    await run(T0, 54);
+    expect(pushed).toEqual([]);
+    await run(T0 + 55 * MIN, 120);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toContain('The Scrum Master scrum-master (ws-sm/tab-sm) could not be told for 30 min.');
+    // No try at the Scrum Master after the push.
+    expect(s.tries.filter((t) => t === 'tab-sm')).toHaveLength(8);
+  });
+
+  // #232 lead question: the Scrum Master held at a dialog of its own. The seat's line keeps trying it, backing off; the
+  // Scrum Master's own hold is its own episode, and a Scrum Master with no lead is told past itself: the owner push, at T1.
+  it('a Scrum Master held at its own dialog: its own hold reaches the owner push at T1; the seat\'s gives up to the owner at 30 min', async () => {
     const SM_SEAT: IHeldSeat = { workspaceId: 'ws-sm', tabId: 'tab-sm', tabName: 'scrum-master' };
     const s = scripted({ 'tab-sm': Array.from({ length: 200 }, (): THeldRouteOutcome => 'not-ready') });
     const { clock, pushed, watch } = world({
@@ -193,10 +214,12 @@ describe('a target that is not ready is tried again, never typed into', () => {
       await watch.tick();
     }
     expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
-    // The seat tried the Scrum Master once a tick from T1 + T2 (25 min) to the end: no line was typed into its dialog.
-    expect(s.tries.filter((x) => x === 'tab-sm')).toHaveLength(36);
-    expect(pushed).toHaveLength(1);
+    // Nothing was typed into the Scrum Master's dialog: 8 tries from 25 to 53 min, then the give-up at 55.
+    expect(s.tries.filter((x) => x === 'tab-sm')).toHaveLength(8);
+    expect(pushed).toHaveLength(2);
     expect(pushed[0]).toContain('scrum-master (ws-sm/tab-sm) has waited 5 min at an option list: "1. Yes". It has no lead to tell.');
+    expect(pushed[1]).toContain('design-desk (ws-d/tab-seat) has waited 55 min');
+    expect(pushed[1]).toContain('could not be told for 30 min.');
   });
 
   it('no lead and a Scrum Master not ready: tried again until it is typed, once', async () => {
@@ -439,5 +462,94 @@ describe('stateReadingOf: a tab\'s state as a reading', () => {
   it('busy is not held and says so; any other state is not held', () => {
     expect(stateReadingOf({ cliState: 'busy' })).toEqual({ held: false, busy: true });
     expect(stateReadingOf({ cliState: 'idle' })).toEqual({ held: false, busy: false });
+  });
+});
+
+// #232 r1 (3): correlated holds (a restart, an outage) open many episodes at once. A target gets at most one line a tick,
+// naming up to five seats and counting the rest.
+describe('correlated holds: one line per target per tick', () => {
+  it('names the limits: 5 names, retries 30 s / 2 min / 5 min, the owner push after 30 min', () => {
+    expect(HELD_INPUT_NAMES_MAX).toBe(5);
+    expect(HELD_INPUT_RETRY_MS).toEqual([30_000, 2 * MIN, 5 * MIN]);
+    expect(HELD_INPUT_SCRUM_MASTER_GIVE_UP_MS).toBe(30 * MIN);
+  });
+
+  it('60 seats held at once: one line to the lead at T1 naming 5 and counting 55, one to the Scrum Master at T1 + T2', async () => {
+    const { clock, sent, watch } = world();
+    const seats = Array.from({ length: 60 }, (_, i): IHeldSeat => ({ workspaceId: 'ws-d', tabId: `tab-${i}`, tabName: `s${i}` }));
+    const perTick: number[] = [];
+    for (let m = 0; m <= 60; m += 1) {
+      clock.now = T0 + m * MIN;
+      for (const seat of seats) watch.observeState(seat, QUESTION);
+      const before = sent.length;
+      await watch.tick();
+      perTick.push(sent.length - before);
+    }
+    expect(sent.map((s) => s.to)).toEqual(['tab-lead', 'tab-sm']);
+    expect(Math.max(...perTick)).toBe(1);
+    expect(sent[0].text.startsWith('[purplemux held-input] 60 seats are held. (1) s0 (ws-d/tab-0) has waited 5 min at a question')).toBe(true);
+    expect(sent[0].text).toContain('(5) s4 (ws-d/tab-4) has waited 5 min');
+    expect(sent[0].text).not.toContain('(6)');
+    expect(sent[0].text).toContain("And 55 more held seats: purplemux tab list -w WS shows each one's state.");
+    expect(sent[1].text).toContain('Its lead delta-lead (ws-d/tab-lead) was told 20 min ago (typed).');
+  });
+
+  it('seats of two leads in one tick: one line to each lead', async () => {
+    const other: IHeldTarget = { workspaceId: 'ws-d', tabId: 'tab-lead-2', tabName: 'lead-2' };
+    const { clock, sent, watch } = world({ leadOf: async (seat) => (seat.tabId.endsWith('b') ? other : LEAD) });
+    for (let m = 0; m <= 5; m += 1) {
+      clock.now = T0 + m * MIN;
+      for (const tabId of ['tab-1a', 'tab-2a', 'tab-1b', 'tab-2b']) watch.observeState({ workspaceId: 'ws-d', tabId, tabName: tabId }, QUESTION);
+      await watch.tick();
+    }
+    expect(sent.map((s) => s.to).sort()).toEqual(['tab-lead', 'tab-lead-2']);
+    expect(sent.every((s) => s.text.startsWith('[purplemux held-input] 2 seats are held.'))).toBe(true);
+  });
+});
+
+describe('the boot window (#232 r1 lows)', () => {
+  it('a tab that did not exist at the boot is never told as held across the restart', async () => {
+    const { clock, sent, watch } = world({ bootAt: T0, existedAtBoot: (tabId) => tabId !== 'tab-seat' });
+    clock.now = T0 + MIN;
+    watch.observeState(SEAT, QUESTION);
+    clock.now = T0 + 6 * MIN;
+    await watch.tick();
+    expect(sent[0].text).not.toContain('restart');
+  });
+
+  it('boot-pass ids not taken by an episode in the boot window are dropped: a later hold never names them', async () => {
+    const { clock, sent, watch } = world({ bootAt: T0 });
+    watch.noteUncertain('tab-seat', ['i-old']);
+    clock.now = T0 + 6 * MIN;
+    await watch.tick();
+    clock.now = T0 + 7 * MIN;
+    watch.observeState(SEAT, QUESTION);
+    clock.now = T0 + 12 * MIN;
+    await watch.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).not.toContain('i-old');
+  });
+
+  it('ids that arrive after the episode opened are named in it', async () => {
+    const { clock, sent, watch } = world({ bootAt: T0 });
+    clock.now = T0 + MIN;
+    watch.observeState(SEAT, QUESTION);
+    watch.noteUncertain('tab-seat', ['i-late']);
+    clock.now = T0 + 6 * MIN;
+    await watch.tick();
+    expect(sent[0].text).toContain('(i-late)');
+  });
+
+  it('a closed tab\'s first readings are forgotten: the same id opened again later is a new tab, not a restart hold', async () => {
+    const { clock, sent, watch } = world({ bootAt: T0 });
+    clock.now = T0 + MIN;
+    watch.observeState(SEAT, CLEAR);
+    watch.forgetAllBut(new Set());
+    clock.now = T0 + 2 * MIN;
+    // Seen again inside the boot window as if new: its first reading counts again (pruned with the tab).
+    watch.observeState(SEAT, QUESTION);
+    clock.now = T0 + 7 * MIN;
+    await watch.tick();
+    expect(sent[0].text).toContain('held when the server started again');
   });
 });

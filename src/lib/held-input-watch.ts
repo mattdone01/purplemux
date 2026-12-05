@@ -7,8 +7,9 @@ import type { TPanelType } from '@/types/terminal';
 // A seat at a dialog, or behind a held composer, waited 1.5 to 5 hours: its needs-input nudge reached the lead once, as
 // a digest behind the coordinator window, and nothing repeated it or went past the lead. This watch keeps one episode
 // per tab while the tab is held, and sends ONE line to its lead at T1 and ONE line to the selected Scrum Master T2 later
-// (the owner's push only when no Scrum Master is selected or its tab is gone). purplemux never answers, dismisses or
-// sends anything in the held tab (lead ruling 4: not even its own line typed before a restart).
+// (the owner's push only when no Scrum Master is selected or its tab is gone, or none could be told for 30 min). A
+// target gets at most one line per tick, listing every seat due for it (#232 r1 (3)). purplemux never answers,
+// dismisses or sends anything in the held tab (lead ruling 4: not even its own line typed before a restart).
 
 const log = createLogger('held-input');
 
@@ -18,9 +19,15 @@ export const HELD_INPUT_LEAD_MS = 5 * 60_000;
 export const HELD_INPUT_ESCALATE_MS = 20 * 60_000;
 /**
  * A lead line that was not typed (a held or failed paste) escalates this long after it, not T2; a lead that was not ready
- * to be typed into is tried again each tick for this long.
+ * to be typed into is tried again, backing off, for this long.
  */
 export const HELD_INPUT_UNDELIVERED_MS = 10 * 60_000;
+/** #232 r1 (2): the waits after the 1st, 2nd and 3rd and later failed tries at a target (as the inbox backs off, up to 5 min). */
+export const HELD_INPUT_RETRY_MS: readonly number[] = [30_000, 2 * 60_000, 5 * 60_000];
+/** #232 r1 (2): with no Scrum Master line typed this long after the first try, the owner push goes out once. */
+export const HELD_INPUT_SCRUM_MASTER_GIVE_UP_MS = 30 * 60_000;
+/** #232 r1 (3): a line for several seats names this many, then counts the rest. */
+export const HELD_INPUT_NAMES_MAX = 5;
 /** The scan reads a tab's pane at most this often (lead ruling: at most every 5 min). */
 export const HELD_INPUT_SCAN_MS = 5 * 60_000;
 /**
@@ -55,16 +62,28 @@ export interface IHeldInputDeps {
   /** The selected Scrum Master's tab for the seat's workspace, while that tab is live; null when none. */
   scrumMaster: (seat: IHeldSeat) => Promise<IHeldTarget | null>;
   /**
-   * One urgent `held-input` line to `to`. `typed`: it went into the composer. `not-typed`: it was logged and the paste
-   * failed or was held. `not-ready`: the target is not at an empty composer (a dialog of its own, a permission prompt,
-   * typed text), so nothing was typed or logged, and the step tries again at the next tick. A throw is the same.
+   * One urgent `held-input` line to `to`, for `seats` (one or more). `typed`: it went into the composer. `not-typed`:
+   * the paste failed. `not-ready`: the target is not at an empty composer (a dialog of its own, a permission prompt,
+   * typed text), so nothing was typed or logged. Either failure, or a throw, is tried again, backing off.
    */
-  route: (to: IHeldTarget, text: string, seat: IHeldSeat) => Promise<THeldRouteOutcome>;
-  /** The owner's push route (SO-6's no-orchestrator route, as G2 used). */
-  push: (seat: IHeldSeat, text: string) => Promise<void>;
+  route: (to: IHeldTarget, text: string, seats: readonly IHeldSeat[]) => Promise<THeldRouteOutcome>;
+  /** The owner's push route (SO-6's no-orchestrator route, as G2 used), for `seats` (one or more). */
+  push: (seats: readonly IHeldSeat[], text: string) => Promise<void>;
   /** How many inbox lines wait for the seat; null when unknown. */
   stranded?: (seat: IHeldSeat) => Promise<number | null>;
+  /** Whether the tab existed when the server started; only such a tab's hold is told as held across the restart. */
+  existedAtBoot?: (tabId: string) => boolean;
 }
+
+interface ITries {
+  /** The first try. */
+  first: number;
+  tries: number;
+  /** No try before this. */
+  next: number;
+}
+
+type TPushReason = 'no-scrum-master' | 'scrum-master-not-told';
 
 interface IEpisode {
   seat: IHeldSeat;
@@ -72,13 +91,25 @@ interface IEpisode {
   state: THeld | null;
   composer: { reading: THeld; at: number } | null;
   acrossRestart: boolean;
+  /** Lines the inbox's boot pass held for this tab (typed before the stop, maybe not sent). */
+  uncertain: string[];
   /** The lead line: when it was typed, or the first try and the last try when the lead was never ready. */
   lead: { to: IHeldTarget; at: number; typed: boolean; notReadyUntil?: number } | null;
-  /** The first try at a lead that was not ready, while the step still tries it. */
-  leadWaitSince: number | null;
-  /** The T1 step ran and found no lead: its one line went past the lead. */
+  leadTries: ITries | null;
+  /** The lead last tried while it was not ready. */
+  leadTarget: IHeldTarget | null;
+  /** The T1 step found no lead: the seat's one line goes past the lead. */
   noLead: boolean;
+  /** Tries at the Scrum Master (not ready, or not typed), and the last one tried. */
+  scrumMasterTries: ITries | null;
+  scrumMaster: IHeldTarget | null;
+  /** The Scrum Master line was typed, or the owner push went out. */
   escalated: boolean;
+}
+
+interface IGroup {
+  to: IHeldTarget;
+  episodes: IEpisode[];
 }
 
 const MIN = 60_000;
@@ -148,6 +179,7 @@ export class HeldInputWatch {
   private readonly episodes = new Map<string, IEpisode>();
   private readonly seenState = new Set<string>();
   private readonly seenComposer = new Set<string>();
+  /** Boot-pass ids not yet taken by an episode; cleared when the boot window ends. */
   private readonly uncertain = new Map<string, string[]>();
   private running = false;
 
@@ -184,13 +216,18 @@ export class HeldInputWatch {
   /** The inbox's boot pass: lines typed to the tab before the stop, which may or may not have been sent. */
   noteUncertain(tabId: string, ids: readonly string[]): void {
     if (ids.length === 0) return;
-    this.uncertain.set(tabId, [...(this.uncertain.get(tabId) ?? []), ...ids]);
+    const episode = this.episodes.get(tabId);
+    if (episode) episode.uncertain.push(...ids);
+    else this.uncertain.set(tabId, [...(this.uncertain.get(tabId) ?? []), ...ids]);
   }
 
-  /** Forget every tab not in `live`: a closed tab holds nothing. */
+  /** Forget every tab not in `live`: a closed tab holds nothing, and its first readings are forgotten with it. */
   forgetAllBut(live: ReadonlySet<string>): void {
-    for (const tabId of [...this.episodes.keys()]) {
-      if (!live.has(tabId)) this.episodes.delete(tabId);
+    for (const map of [this.episodes, this.uncertain]) {
+      for (const tabId of [...map.keys()]) if (!live.has(tabId)) map.delete(tabId);
+    }
+    for (const seen of [this.seenState, this.seenComposer]) {
+      for (const tabId of [...seen]) if (!live.has(tabId)) seen.delete(tabId);
     }
   }
 
@@ -198,23 +235,33 @@ export class HeldInputWatch {
     return this.episodes.size;
   }
 
-  /** One step per open episode: close the ones no longer held, send what is due. One tick at a time. */
+  /**
+   * One tick: close the episodes nothing holds, plan what each one owes, then send at most one line per target, listing
+   * every seat due for it, and at most one owner push. One tick at a time.
+   */
   async tick(): Promise<void> {
     if (this.running) return;
     this.running = true;
     try {
+      const now = this.deps.now();
+      if (now - this.options.bootAt > HELD_INPUT_SCAN_MS) this.uncertain.clear();
+      const leads = new Map<string, IGroup>();
+      const scrumMasters = new Map<string, IGroup>();
+      const pushes: { episode: IEpisode; reason: TPushReason }[] = [];
       for (const episode of [...this.episodes.values()]) {
-        const reading = this.reading(episode);
-        if (!reading) {
+        if (!this.reading(episode)) {
           this.close(episode);
           continue;
         }
         try {
-          await this.step(episode, reading);
+          await this.plan(episode, now, leads, scrumMasters, pushes);
         } catch (err) {
-          log.warn({ tabId: episode.seat.tabId, err: err instanceof Error ? err.message : String(err) }, 'held-input line not sent; the next tick tries again');
+          log.warn({ tabId: episode.seat.tabId, err: err instanceof Error ? err.message : String(err) }, 'held-input step failed; the next tick tries again');
         }
       }
+      for (const group of leads.values()) await this.sendLead(group, now);
+      for (const group of scrumMasters.values()) await this.sendScrumMaster(group, now);
+      if (pushes.length > 0) await this.sendPush(pushes, now);
     } finally {
       this.running = false;
     }
@@ -223,7 +270,8 @@ export class HeldInputWatch {
   private firstAfterBoot(seen: Set<string>, seat: IHeldSeat, reading: THeldReading): boolean {
     if (seen.has(seat.tabId)) return false;
     seen.add(seat.tabId);
-    return reading.held && this.deps.now() - this.options.bootAt <= HELD_INPUT_SCAN_MS;
+    return reading.held && this.deps.now() - this.options.bootAt <= HELD_INPUT_SCAN_MS
+      && (this.deps.existedAtBoot?.(seat.tabId) ?? true);
   }
 
   private open(seat: IHeldSeat): IEpisode {
@@ -236,9 +284,11 @@ export class HeldInputWatch {
       known.seat = { ...seat, tabName: seat.tabName ?? known.seat.tabName };
       return known;
     }
+    const uncertain = this.uncertain.get(seat.tabId) ?? [];
+    this.uncertain.delete(seat.tabId);
     const episode: IEpisode = {
-      seat, since: this.deps.now(), state: null, composer: null, acrossRestart: false, lead: null, leadWaitSince: null, noLead: false,
-      escalated: false,
+      seat, since: this.deps.now(), state: null, composer: null, acrossRestart: false, uncertain, lead: null, leadTries: null,
+      leadTarget: null, noLead: false, scrumMasterTries: null, scrumMaster: null, escalated: false,
     };
     this.episodes.set(seat.tabId, episode);
     return episode;
@@ -247,7 +297,6 @@ export class HeldInputWatch {
   private close(episode: IEpisode): void {
     this.episodes.delete(episode.seat.tabId);
     if (episode.lead || episode.noLead) {
-      this.uncertain.delete(episode.seat.tabId);
       log.info({ tabId: episode.seat.tabId, heldMin: Math.round((this.deps.now() - episode.since) / MIN) }, 'held-input episode ended');
     }
   }
@@ -259,84 +308,171 @@ export class HeldInputWatch {
     return composer && this.deps.now() - composer.at <= HELD_INPUT_STALE_MS ? composer.reading : null;
   }
 
-  private async step(episode: IEpisode, reading: THeld): Promise<void> {
-    const now = this.deps.now();
+  /** What the episode owes at `now`: its lead line, its line past the lead, or nothing yet. */
+  private async plan(episode: IEpisode, now: number, leads: Map<string, IGroup>, scrumMasters: Map<string, IGroup>,
+    pushes: { episode: IEpisode; reason: TPushReason }[]): Promise<void> {
     if (!episode.lead && !episode.noLead) {
       if (now - episode.since < HELD_INPUT_LEAD_MS) return;
-      const lead = await this.deps.leadOf(episode.seat);
-      if (!lead) {
-        await this.escalate(episode, reading, now, true);
-        if (episode.escalated) episode.noLead = true;
-        return;
+      const tries = episode.leadTries;
+      if (tries && episode.leadTarget && now - tries.first >= HELD_INPUT_UNDELIVERED_MS) {
+        // Never ready to be typed into for the whole bound: the lead counts as not told, and the line goes past it.
+        episode.lead = { to: episode.leadTarget, at: tries.first, typed: false, notReadyUntil: now };
+        episode.leadTries = null;
+      } else {
+        if (tries && now < tries.next) return;
+        const lead = await this.deps.leadOf(episode.seat);
+        if (lead) {
+          add(leads, lead, episode);
+          return;
+        }
+        episode.noLead = true;
       }
-      const outcome = await this.deps.route(lead, await this.text(episode, reading, now, null, false), episode.seat);
-      if (outcome === 'not-ready') {
-        const waitSince = episode.leadWaitSince ?? now;
-        episode.leadWaitSince = waitSince;
-        if (now - waitSince < HELD_INPUT_UNDELIVERED_MS) return;
-        episode.lead = { to: lead, at: waitSince, typed: false, notReadyUntil: now };
-        log.warn({ tabId: episode.seat.tabId, lead: lead.tabId, what: reading.what }, 'held-input: the lead was never ready to be typed into');
-        return;
-      }
-      episode.lead = { to: lead, at: now, typed: outcome === 'typed' };
-      log.warn({ tabId: episode.seat.tabId, lead: lead.tabId, outcome, what: reading.what }, 'held-input: the lead is told');
+    }
+    if (episode.escalated) return;
+    const lead = episode.lead;
+    const due = episode.noLead
+      || (!!lead && (now - lead.at >= HELD_INPUT_ESCALATE_MS || (!lead.typed && now - lead.at >= HELD_INPUT_UNDELIVERED_MS)));
+    if (!due) return;
+    const tries = episode.scrumMasterTries;
+    if (tries && now - tries.first >= HELD_INPUT_SCRUM_MASTER_GIVE_UP_MS) {
+      pushes.push({ episode, reason: 'scrum-master-not-told' });
       return;
     }
-    if (episode.escalated || !episode.lead) return;
-    const since = now - episode.lead.at;
-    if (since >= HELD_INPUT_ESCALATE_MS || (!episode.lead.typed && since >= HELD_INPUT_UNDELIVERED_MS)) {
-      await this.escalate(episode, reading, now);
-    }
-  }
-
-  /** The line past the lead: to the selected Scrum Master, else the owner's push. `noLead`: the seat has no lead. */
-  private async escalate(episode: IEpisode, reading: THeld, now: number, noLead = false): Promise<void> {
-    const text = await this.text(episode, reading, now, episode.lead, noLead);
+    if (tries && now < tries.next) return;
     const scrumMaster = await this.deps.scrumMaster(episode.seat);
-    if (scrumMaster) {
-      const outcome = await this.deps.route(scrumMaster, text, episode.seat);
-      // A Scrum Master at a dialog of its own is tried again at the next tick; the owner push is not its fallback.
-      if (outcome === 'not-ready') return;
-      log.warn({ tabId: episode.seat.tabId, to: scrumMaster.tabId, outcome, what: reading.what }, 'held-input: the Scrum Master is told');
-    } else {
-      await this.deps.push(episode.seat, text);
-      log.warn({ tabId: episode.seat.tabId, what: reading.what }, 'held-input: no Scrum Master selected or its tab is gone; the owner push is sent');
-    }
-    episode.escalated = true;
+    if (scrumMaster) add(scrumMasters, scrumMaster, episode);
+    else pushes.push({ episode, reason: 'no-scrum-master' });
   }
 
-  private async text(episode: IEpisode, reading: THeld, now: number, lead: IEpisode['lead'], noLead: boolean): Promise<string> {
+  private async sendLead(group: IGroup, now: number): Promise<void> {
+    const outcome = await this.route(group, await this.text(group.episodes, now, 'lead'));
+    for (const episode of group.episodes) {
+      if (outcome === 'typed' || outcome === 'not-typed') {
+        episode.lead = { to: group.to, at: now, typed: outcome === 'typed' };
+        episode.leadTries = null;
+      } else {
+        episode.leadTries = retried(episode.leadTries, now);
+        episode.leadTarget = group.to;
+      }
+    }
+    log.warn({ to: group.to.tabId, seats: group.episodes.length, outcome }, 'held-input: lead line');
+  }
+
+  private async sendScrumMaster(group: IGroup, now: number): Promise<void> {
+    const outcome = await this.route(group, await this.text(group.episodes, now, 'past-lead'));
+    for (const episode of group.episodes) {
+      episode.scrumMaster = group.to;
+      if (outcome === 'typed') {
+        episode.escalated = true;
+        episode.scrumMasterTries = null;
+      } else {
+        // Not ready, or not typed: tried again, backing off; past the give-up bound the owner push goes out instead.
+        episode.scrumMasterTries = retried(episode.scrumMasterTries, now);
+      }
+    }
+    log.warn({ to: group.to.tabId, seats: group.episodes.length, outcome }, 'held-input: Scrum Master line');
+  }
+
+  private async sendPush(pushes: { episode: IEpisode; reason: TPushReason }[], now: number): Promise<void> {
+    const episodes = pushes.map((p) => p.episode);
+    try {
+      await this.deps.push(episodes.map((e) => e.seat), await this.text(episodes, now, 'past-lead', new Map(pushes.map((p) => [p.episode, p.reason]))));
+    } catch (err) {
+      log.warn({ seats: episodes.length, err: err instanceof Error ? err.message : String(err) }, 'held-input owner push failed; the next tick tries again');
+      return;
+    }
+    for (const episode of episodes) episode.escalated = true;
+    log.warn({ seats: episodes.length, reasons: pushes.map((p) => p.reason) }, 'held-input: owner push');
+  }
+
+  /** One route; a throw counts as not ready (tried again, backing off). */
+  private async route(group: IGroup, text: string): Promise<THeldRouteOutcome> {
+    try {
+      return await this.deps.route(group.to, text, group.episodes.map((e) => e.seat));
+    } catch (err) {
+      log.warn({ to: group.to.tabId, err: err instanceof Error ? err.message : String(err) }, 'held-input line not sent');
+      return 'not-ready';
+    }
+  }
+
+  /** One seat: the whole line. Several: one line naming up to HELD_INPUT_NAMES_MAX of them, and counting the rest. */
+  private async text(episodes: readonly IEpisode[], now: number, kind: 'lead' | 'past-lead', reasons?: ReadonlyMap<IEpisode, TPushReason>): Promise<string> {
+    const tail = 'purplemux does not answer, dismiss or send anything in it.';
+    if (episodes.length === 1) {
+      const [episode] = episodes;
+      const { seat } = episode;
+      return [
+        ...(await this.facts(episode, now, kind, reasons?.get(episode))),
+        `Read it with: purplemux tab result -w ${seat.workspaceId} ${seat.tabId}, then answer it in that tab or with tab send.`,
+        tail,
+      ].join(' ');
+    }
+    const shown = episodes.slice(0, HELD_INPUT_NAMES_MAX);
+    const clauses = await Promise.all(shown.map(async (e) => (await this.facts(e, now, kind, reasons?.get(e), true)).join(' ')));
+    const more = episodes.length - shown.length;
+    return [
+      `[purplemux held-input] ${episodes.length} seats are held.`,
+      clauses.map((c, i) => `(${i + 1}) ${c}`).join(' '),
+      ...(more > 0 ? [`And ${more} more held ${more === 1 ? 'seat' : 'seats'}: purplemux tab list -w WS shows each one's state.`] : []),
+      'Read each with: purplemux tab result -w WS TAB, then answer it in that tab or with tab send.',
+      'purplemux does not answer, dismiss or send anything in them.',
+    ].join(' ');
+  }
+
+  /** The sentences about one seat. `clause`: inside a line for several seats (no line prefix). */
+  private async facts(episode: IEpisode, now: number, kind: 'lead' | 'past-lead', reason: TPushReason | undefined, clause = false): Promise<string[]> {
     const { seat } = episode;
+    const reading = this.reading(episode);
     const minutes = Math.round((now - episode.since) / MIN);
-    const parts = [`[purplemux held-input] ${who(seat)} has waited ${minutes} min at ${heldPart(reading)}.`];
+    const head = `${who(seat)} has waited ${minutes} min at ${reading ? heldPart(reading) : 'a screen no longer read'}.`;
+    const parts = [clause ? head : `[purplemux held-input] ${head}`];
     if (episode.acrossRestart) parts.push('It was held when the server started again, so it may be from before the restart.');
-    const uncertain = this.uncertain.get(seat.tabId) ?? [];
-    if (uncertain.length > 0) {
-      const lines = uncertain.length === 1 ? '1 line' : `${uncertain.length} lines`;
-      parts.push(`purplemux typed ${lines} to it before the stop and cannot tell if they were sent (${uncertain.join(', ')}).`);
+    if (episode.uncertain.length > 0) {
+      const lines = episode.uncertain.length === 1 ? '1 line' : `${episode.uncertain.length} lines`;
+      parts.push(`purplemux typed ${lines} to it before the stop and cannot tell if they were sent (${episode.uncertain.join(', ')}).`);
     }
-    const stranded = await this.deps.stranded?.(seat).catch(() => null) ?? null;
-    if (stranded) parts.push(`${stranded === 1 ? '1 line waits' : `${stranded} lines wait`} behind it.`);
-    if (lead?.notReadyUntil !== undefined) {
-      const tried = Math.round((lead.notReadyUntil - lead.at) / MIN);
-      parts.push(`Its lead ${who(lead.to)} could not be told for ${tried} min: it was not at an empty composer.`);
-    } else if (lead) {
-      const ago = Math.round((now - lead.at) / MIN);
-      parts.push(`Its lead ${who(lead.to)} was told ${ago} min ago (${lead.typed ? 'typed' : 'not typed'}).`);
-    } else if (noLead) {
-      parts.push('It has no lead to tell.');
+    if (!clause) {
+      const stranded = await this.deps.stranded?.(seat).catch(() => null) ?? null;
+      if (stranded) parts.push(`${stranded === 1 ? '1 line waits' : `${stranded} lines wait`} behind it.`);
     }
-    parts.push(`Read it with: purplemux tab result -w ${seat.workspaceId} ${seat.tabId}, then answer it in that tab or with tab send.`);
-    parts.push('purplemux does not answer, dismiss or send anything in it.');
-    return parts.join(' ');
+    if (kind === 'past-lead') {
+      const lead = episode.lead;
+      if (lead?.notReadyUntil !== undefined) {
+        const tried = Math.round((lead.notReadyUntil - lead.at) / MIN);
+        parts.push(`Its lead ${who(lead.to)} could not be told for ${tried} min: it was not at an empty composer.`);
+      } else if (lead) {
+        parts.push(`Its lead ${who(lead.to)} was told ${Math.round((now - lead.at) / MIN)} min ago (${lead.typed ? 'typed' : 'not typed'}).`);
+      } else if (episode.noLead) {
+        parts.push('It has no lead to tell.');
+      }
+      if (reason === 'scrum-master-not-told' && episode.scrumMaster && episode.scrumMasterTries) {
+        const tried = Math.round((now - episode.scrumMasterTries.first) / MIN);
+        parts.push(`The Scrum Master ${who(episode.scrumMaster)} could not be told for ${tried} min.`);
+      }
+    }
+    return parts;
   }
 }
+
+const add = (groups: Map<string, IGroup>, to: IHeldTarget, episode: IEpisode): void => {
+  const group = groups.get(to.tabId) ?? { to, episodes: [] };
+  group.episodes.push(episode);
+  groups.set(to.tabId, group);
+};
+
+/** One more failed try: the next waits 30 s, then 2 min, then 5 min. */
+const retried = (tries: ITries | null, now: number): ITries => {
+  const count = (tries?.tries ?? 0) + 1;
+  return { first: tries?.first ?? now, tries: count, next: now + HELD_INPUT_RETRY_MS[Math.min(count, HELD_INPUT_RETRY_MS.length) - 1] };
+};
 
 /**
  * The owner's push route for a hold past the lead with no Scrum Master to tell: the notification dispatcher's
  * work-stalled alert carrying the line, as G2's composer-held alarm used (SO-6's no-orchestrator route).
  */
-export const defaultHeldInputPush = async (seat: IHeldSeat, text: string): Promise<void> => {
+export const defaultHeldInputPush = async (seats: readonly IHeldSeat[], text: string): Promise<void> => {
+  const [seat] = seats;
+  if (!seat) return;
   const [{ alertFor }, { getNotificationDispatcher }, { getWorkspaceById }] = await Promise.all([
     import('@/lib/alert-policy'),
     import('@/lib/notification-dispatcher'),

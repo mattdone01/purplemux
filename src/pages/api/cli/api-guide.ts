@@ -1026,14 +1026,22 @@ lead (its live reports-to tab, else the workspace's enabled orchestrator): "[pur
 min at <a question that waits for input | an option list | text typed in its composer | a permission prompt | a
 screen that is not an empty composer>: "<the last line on screen>". … Read it with: purplemux tab result -w WS TAB,
 then answer it in that tab or with tab send. purplemux does not answer, dismiss or send anything in it." It skips the
-coordinator window, and it is typed into a busy lead as any urgent line is. 20 minutes after that line (10 when it was
-not typed), ONE line goes to the selected Scrum Master (the saved selection, when it covers the workspace and its tab
-is live); with none, a push to the owner's devices. A seat with no lead (its own orchestrator) sends its one line past
-the lead at 5 minutes. A hold ENDS when the state leaves needs-input and no held screen was read in the last 10
-minutes: an empty composer, a delivery, a window deferral or an attempt refused with another
-composer-not-ready:<state> ends a held screen at once, and a busy state ends it too. The next hold counts again. A
-hold read in the first 5 minutes after the server starts is told as held across the restart, with the ids of the
-inbox lines its boot pass held (typed before the stop; they may or may not have been sent). purplemux never answers,
+coordinator window and does not move it. It is typed only into a target whose state is idle or ready-for-review, or a
+busy Claude tab (Claude queues text typed while it works), with no permission prompt; inside the target's dispatch lock
+its screen must read an empty composer with no option list or typed text, and its state is checked again just before
+the paste. The screen read never resizes the pane. A target that is not ready is typed nothing and logged nothing, and
+is tried again after 30 s, 2 min, then every 5 min. A target gets at most one such line a tick: several seats due for
+it share one line ("N seats are held."), which names five and counts the rest. A lead never ready for 10 minutes counts
+as not told. 20 minutes after the lead line (10 when it was not typed or never ready), ONE line goes to the selected
+Scrum Master (the saved selection, when it names the workspace and its tab is a live agent tab, not halted by a usage
+limit); a Scrum Master line that is not ready or not typed is tried again, backing off the same way. With no Scrum
+Master, or none told within 30 minutes of the first try, a push goes to the owner's devices, once; the second says the
+Scrum Master could not be told. A seat with no lead (its own orchestrator) sends its one line past the lead at 5
+minutes. A hold ENDS when the state leaves needs-input and no held screen was read in the last 10 minutes: an empty
+composer, a delivery, a window deferral or an attempt refused with another composer-not-ready:<state> ends a held
+screen at once, and a busy state ends it too. The next hold counts again. A hold of a tab that existed when the server
+started, read in the first 5 minutes after the start, is told as held across the restart, with the ids of the inbox
+lines its boot pass held (typed before the stop; they may or may not have been sent). purplemux never answers,
 dismisses or sends anything in the held tab, after a restart too. Text typed in the composer (a person's draft) is
 never copied into a line or a log: it reads "(text typed in the composer; not copied)".
 
