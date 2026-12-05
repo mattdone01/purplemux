@@ -37,7 +37,7 @@ interface IHelpers {
   waitingTabs: (input: IQuietInput) => IWaiting[];
   pickWorkspaceToken: (tabs: ITab[], tokens: Record<string, string>) => { workspaceId: string; token: string } | null;
   backupSqlite: (src: string, dst: string, modulePath: string) => Promise<void>;
-  fuseMounts: (text: string) => string[];
+  fuseMounts: (text: string) => Array<{ point: string; minor: string }>;
 }
 
 const requireFromTest = createRequire(import.meta.url);
@@ -249,26 +249,34 @@ describe('deploy-live helpers: SQLite backup', () => {
 });
 
 describe('fuseMounts (later_restart_hung_mount)', () => {
-  // One table with each of the kernel's four escapes (a space, a tab, a newline, a backslash), a mount listed twice, and
-  // types that are and are not FUSE.
-  const TABLE = [
-    '/dev/sda1 / ext4 rw,relatime 0 0',
-    'me@far:/srv /mnt/my\\040far fuse.sshfs rw,nosuid,nodev 0 0',
-    'me@far:/srv /mnt/tab\\011here fuse.sshfs rw 0 0',
-    'me@far:/srv /mnt/new\\012line fuse.sshfs rw 0 0',
-    '/dev/sdb1 /mnt/back\\134slash fuseblk rw 0 0',
-    'me@far:/srv /mnt/my\\040far fuse.sshfs rw 0 0',
-    'tmpfs /tmp tmpfs rw 0 0',
-    '',
-  ].join('\n');
+  // One mount table in both of the kernel's forms (mountinfo for the script, mounts for src/lib/mount-table.ts), with each
+  // of the four escapes (a space, a tab, a newline, a backslash), a mount listed twice, fusectl, and types that are not FUSE.
+  const MOUNTS: Array<[majorMinor: string, point: string, type: string]> = [
+    ['8:1', '/', 'ext4'],
+    ['0:61', '/mnt/my\\040far', 'fuse.sshfs'],
+    ['0:62', '/mnt/tab\\011here', 'fuse.sshfs'],
+    ['0:63', '/mnt/new\\012line', 'fuse'],
+    ['8:17', '/mnt/back\\134slash', 'fuseblk'],
+    ['0:61', '/mnt/my\\040far', 'fuse.sshfs'],
+    ['0:36', '/sys/fs/fuse/connections', 'fusectl'],
+    ['0:30', '/tmp', 'tmpfs'],
+  ];
+  const MOUNTINFO = MOUNTS.map(([dev, point, type], i) => `${30 + i} 1 ${dev} / ${point} rw,relatime shared:${i} - ${type} src rw`).join('\n');
+  const PROC_MOUNTS = MOUNTS.map(([, point, type]) => `src ${point} ${type} rw 0 0`).join('\n');
 
-  it('reads a mount table as src/lib/mount-table.ts does: the FUSE points, decoded the same, each once', () => {
-    const fromMountTable = [...new Set(parseMounts(TABLE).filter((m) => m.type.startsWith('fuse')).map((m) => m.point))];
-    expect(helpers.fuseMounts(TABLE)).toEqual(fromMountTable);
-    expect(helpers.fuseMounts(TABLE)).toEqual(['/mnt/my far', '/mnt/tab\there', '/mnt/new\nline', '/mnt/back\\slash']);
+  it('reads mountinfo as src/lib/mount-table.ts reads mounts: the FUSE points, decoded the same, each once, with the minor', () => {
+    const isFuse = (type: string) => type === 'fuse' || type === 'fuseblk' || type.startsWith('fuse.');
+    const fromMountTable = [...new Set(parseMounts(PROC_MOUNTS).filter((m) => isFuse(m.type)).map((m) => m.point))];
+    expect(helpers.fuseMounts(MOUNTINFO).map((m) => m.point)).toEqual(fromMountTable);
+    expect(helpers.fuseMounts(MOUNTINFO)).toEqual([
+      { point: '/mnt/my far', minor: '61' },
+      { point: '/mnt/tab\there', minor: '62' },
+      { point: '/mnt/new\nline', minor: '63' },
+      { point: '/mnt/back\\slash', minor: '17' },
+    ]);
   });
 
-  it('a table with no FUSE mount gives none', () => {
-    expect(helpers.fuseMounts('/dev/sda1 / ext4 rw 0 0\nproc /proc proc rw 0 0\n')).toEqual([]);
+  it('a table with no FUSE mount gives none; fusectl is the control file system, not a mount to probe', () => {
+    expect(helpers.fuseMounts('25 1 8:1 / / rw - ext4 /dev/sda1 rw\n34 25 0:36 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n')).toEqual([]);
   });
 });

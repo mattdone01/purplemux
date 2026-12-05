@@ -153,6 +153,8 @@ if grep -qxF -- "$point" "$FAKE_STATE/stat-hang" 2>/dev/null && ((n >= $(cat "$F
   echo "$$" >> "$FAKE_STATE/stat-hung.pids"
   exec sleep 600
 fi
+# stat-unlink: the probe answers, and the mount table is gone before the next read (the binding check reads none).
+if [[ -f "$FAKE_STATE/stat-unlink" ]]; then rm -f "$(cat "$FAKE_STATE/stat-unlink")"; fi
 if grep -qxF -- "$point" "$FAKE_STATE/stat-enoent" 2>/dev/null; then echo "stat: cannot statx: No such file or directory" >&2; exit 1; fi
 exit 0
 `,
@@ -238,8 +240,10 @@ const makeHarness = (options: { homeViaSymlink?: boolean } = {}): IHarness => {
   for (const dir of [state, bin, repo, path.join(liveDir, 'bin'), path.join(liveDir, '.next', 'standalone'), pmuxDir, path.dirname(dropIn), path.dirname(cliLink), path.join(proc, '100'), path.join(proc, 'self')]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  // The mount table the probe reads (DEPLOY_MOUNTS defaults to $DEPLOY_PROC_ROOT/self/mounts): no FUSE mount.
-  fs.writeFileSync(path.join(proc, 'self', 'mounts'), '/dev/sda1 / ext4 rw,relatime 0 0\nproc /proc proc rw 0 0\n');
+  // The mount table the probe reads (DEPLOY_MOUNTINFO defaults to $DEPLOY_PROC_ROOT/self/mountinfo): no FUSE mount. The
+  // FUSE connections folder is the harness's own, empty: never the host's.
+  fs.writeFileSync(path.join(proc, 'self', 'mountinfo'), '25 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n');
+  fs.mkdirSync(path.join(root, 'fuse-connections'));
   fs.writeFileSync(path.join(liveDir, '.next', 'standalone', 'server.js'), '');
   fs.writeFileSync(path.join(state, 'mainpid'), '100\n');
   fs.symlinkSync(liveDir, path.join(proc, '100', 'cwd'));
@@ -313,6 +317,7 @@ const makeHarness = (options: { homeViaSymlink?: boolean } = {}): IHarness => {
       DEPLOY_PROC_ROOT: proc,
       DEPLOY_STAT: path.join(bin, 'stat'),
       DEPLOY_MOUNT_PROBE_S: '1',
+      DEPLOY_FUSE_CONNECTIONS: path.join(root, 'fuse-connections'),
       DEPLOY_POLL_S: '0.05',
       DEPLOY_HEALTH_INTERVAL_S: '0.05',
       DEPLOY_HEALTH_TIMEOUT_S: '1',
@@ -1051,9 +1056,17 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
   });
 
   describe('a FUSE mount that does not answer a stat (later_restart_hung_mount)', () => {
+    const mountinfo = () => path.join(h.root, 'proc', 'self', 'mountinfo');
     const mounts = (...lines: string[]) =>
-      fs.writeFileSync(path.join(h.root, 'proc', 'self', 'mounts'), ['/dev/sda1 / ext4 rw 0 0', ...lines, ''].join('\n'));
-    const sshfs = (point: string) => `me@far:/srv ${point} fuse.sshfs rw,nosuid,nodev,user_id=1000 0 0`;
+      fs.writeFileSync(mountinfo(), ['25 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw', ...lines, ''].join('\n'));
+    const sshfs = (point: string, minor = 61) => `40 25 0:${minor} / ${point} rw,nosuid,nodev shared:9 - fuse.sshfs me@far:/srv rw,user_id=1000`;
+    /** A connection in the harness's fusectl folder; `waiting` null makes its count unreadable. */
+    const connection = (minor: number, waiting: number | null) => {
+      const dir = path.join(h.root, 'fuse-connections', String(minor));
+      fs.mkdirSync(dir, { recursive: true });
+      if (waiting === null) fs.mkdirSync(path.join(dir, 'waiting'));
+      else fs.writeFileSync(path.join(dir, 'waiting'), `${waiting}\n`);
+    };
     const hang = (point: string, from = 1) => {
       h.flag('stat-hang', `${point}\n`);
       h.flag('stat-hang-from', String(from));
@@ -1061,27 +1074,24 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     const hungPids = () => (fs.existsSync(path.join(h.state, 'stat-hung.pids'))
       ? fs.readFileSync(path.join(h.state, 'stat-hung.pids'), 'utf-8').trim().split('\n').map(Number) : []);
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    const timed = (args: string[], env?: TEnv) => {
-      const start = Date.now();
-      const result = h.run(args, env);
-      return { ...result, ms: Date.now() - start };
-    };
+    const abortPath = () => path.join(h.root, 'fuse-connections', '<connection>', 'abort');
 
     afterEach(() => {
       for (const pid of hungPids()) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
     });
 
     it('every FUSE mount answers: the deploy goes on, and each was probed under a name that never existed', () => {
-      mounts(sshfs('/mnt/a'), 'fuse /mnt/b fuseblk rw 0 0');
+      mounts(sshfs('/mnt/a'), '41 25 0:62 / /mnt/b rw - fuse me rw', '42 25 8:17 / /mnt/c rw - fuseblk /dev/sdb1 rw');
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(0);
       expect(field(out, 'VERDICT')).toBe('deployed');
-      expect(field(out, 'MOUNTS')).toBe('all 2 FUSE mount(s) answered');
+      expect(field(out, 'MOUNTS')).toBe('all 3 FUSE mount(s) answered');
       // The preflight check and the binding check: each mount twice.
-      expect(h.log('stat').trim().split('\n').sort()).toEqual(['/mnt/a', '/mnt/a', '/mnt/b', '/mnt/b']);
+      expect(h.log('stat').trim().split('\n').sort()).toEqual(['/mnt/a', '/mnt/a', '/mnt/b', '/mnt/b', '/mnt/c', '/mnt/c']);
     });
 
-    it('no FUSE mount: no probe runs', () => {
+    it('no FUSE mount, and fusectl is none: no probe runs', () => {
+      mounts('37 25 0:36 / /sys/fs/fuse/connections rw - fusectl fusectl rw');
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(0);
       expect(field(out, 'MOUNTS')).toBe('no FUSE mount');
@@ -1104,23 +1114,29 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
     });
 
     it('a mount that hangs at the start: refused with exit 3 within the bound, before any build, the probe pid named', () => {
-      mounts(sshfs('/mnt/a'), sshfs('/mnt/ok'));
+      mounts(sshfs('/mnt/a', 61), sshfs('/mnt/ok', 62));
       hang('/mnt/a');
-      const { status, out, ms } = timed([h.sha()]);
+      const start = Date.now();
+      const { status, out } = h.run([h.sha()]);
+      expect(Date.now() - start).toBeLessThan(15_000);
       expect(status, out).toBe(3);
       expect(out).toContain('REFUSED MOUNT-NOT-ANSWERING');
       const [pid] = hungPids();
-      expect(out).toContain(`measured: 1 s: /mnt/a (probe pid ${pid} left)`);
+      expect(out).toContain(`measured: 1 s: /mnt/a (probe pid ${pid} left; FUSE connection 61)`);
+      // The remedy in the order the lead ruled (#231 r1), never a lazy unmount.
       expect(out).toContain('First make the mount answer; or stop the sshfs that serves it');
-      expect(out).toContain('fusermount3 -u -z <point>');
+      expect(out).toContain(`as a last resort, abort its FUSE connection, echo 1 > ${abortPath()}`);
+      expect(out).toContain('affects every session that uses the mount');
+      expect(out).toContain('A lazy unmount does not free a stuck thread. Then deploy again.');
+      expect(out).not.toContain('fusermount3');
       expect(out).toContain('about 1 s) is not caught');
       expect(field(out, 'VERDICT')).toBe('refused (MOUNT-NOT-ANSWERING)');
-      expect(ms).toBeLessThan(15_000);
       expect(h.log('pnpm')).toBe('');
       expect(h.log('purplemux')).not.toContain('lease acquire');
-      // The stuck probe is left, not waited for; it ends when the mount answers. It holds neither the caller's pipe (the
-      // run returned) nor the deploy lock: once the mount answers, the next deploy runs.
+      // The stuck probe is left, not waited for, in / (no folder of the script's is held); it ends when the mount
+      // answers. It holds neither the caller's pipe (the run returned) nor the deploy lock: the next deploy runs.
       expect(alive(pid)).toBe(true);
+      expect(fs.readlinkSync(`/proc/${pid}/cwd`)).toBe('/');
       fs.rmSync(path.join(h.state, 'stat-hang'));
       const again = h.run([h.sha()]);
       expect(again.status, again.out).toBe(0);
@@ -1148,7 +1164,31 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(Date.now() - start).toBeLessThan(30_000);
     });
 
-    it('--rollback on demand refuses before its first link change', () => {
+    it('a FUSE connection with no mount and a request waiting (a lazy unmount by hand) refuses the same way', () => {
+      connection(77, 2);
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(3);
+      expect(out).toContain('measured: 1 s: FUSE connection 77 with no mount (2 request(s) waiting)');
+      expect(h.log('pnpm')).toBe('');
+    });
+
+    it('a connection with no mount and nothing waiting passes; one whose count cannot be read is named and not judged', () => {
+      connection(77, 0);
+      connection(78, null);
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(0);
+      expect(field(out, 'MOUNTS')).toBe('no FUSE mount (FUSE connection 78 with no mount: waiting unreadable, not judged)');
+    });
+
+    it('a connection that has its mount is judged by the probe, not by its count', () => {
+      mounts(sshfs('/mnt/a', 61));
+      connection(61, 3);
+      const { status, out } = h.run([h.sha()]);
+      expect(status, out).toBe(0);
+      expect(field(out, 'MOUNTS')).toBe('all 1 FUSE mount(s) answered');
+    });
+
+    it('--rollback on demand refuses before its first link change, and says to roll back again', () => {
       const first = h.sha();
       expect(h.run([first]).status).toBe(0);
       const second = h.commit('second');
@@ -1158,6 +1198,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       const { status, out } = h.run(['--rollback']);
       expect(status, out).toBe(3);
       expect(out).toContain('REFUSED MOUNT-NOT-ANSWERING');
+      expect(out).toContain('Then roll back again.');
       expect(link(path.join(h.releases, 'current'))).toBe(path.join(h.releases, second.slice(0, 12)));
       expect(restarts(h)).toBe(2);
     });
@@ -1168,7 +1209,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       const { status, out } = h.run([h.sha(), '--dry-run']);
       expect(status, out).toBe(0);
       expect(field(out, 'VERDICT')).toBe('dry-run');
-      expect(field(out, 'MOUNTS')).toMatch(/^dry run: not answering in 1 s: \/mnt\/a \(probe pid \d+ left\)$/);
+      expect(field(out, 'MOUNTS')).toMatch(/^dry run: not answering in 1 s: \/mnt\/a \(probe pid \d+ left; FUSE connection 61\)$/);
       expect(restarts(h)).toBe(0);
     });
 
@@ -1180,14 +1221,21 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(status, out).toBe(4);
       expect(field(out, 'VERDICT')).toBe('rolled-back');
       expect(field(out, 'ROLLBACK_HEALTH')).toBe('pass');
-      expect(out).toMatch(/^MOUNT=\/mnt\/a \(probe pid \d+ left\) not answering: the likely cause of a failed restart$/m);
+      expect(out).toMatch(/^MOUNT=\/mnt\/a \(probe pid \d+ left; FUSE connection 61\) not answering: the likely cause of a failed restart$/m);
     });
 
-    it('a mount table that cannot be read refuses with exit 2 before any build', () => {
-      const { status, out } = h.run([h.sha()], { DEPLOY_MOUNTS: path.join(h.root, 'no-such-mounts') });
-      expect(status, out).toBe(2);
-      expect(out).toContain('REFUSED MOUNTS-UNREADABLE');
+    it('a mount table that cannot be read refuses before any build with exit 2, and at the binding check with exit 1', () => {
+      const early = h.run([h.sha()], { DEPLOY_MOUNTINFO: path.join(h.root, 'no-such-mountinfo') });
+      expect(early.status, early.out).toBe(2);
+      expect(early.out).toContain('REFUSED MOUNTS-UNREADABLE');
       expect(h.log('pnpm')).toBe('');
+      // The preflight reads the table; the probe's stat removes it, so the binding check reads none.
+      mounts(sshfs('/mnt/a'));
+      h.flag('stat-unlink', mountinfo());
+      const late = h.run([h.sha()]);
+      expect(late.status, late.out).toBe(1);
+      expect(late.out).toContain('REFUSED MOUNTS-UNREADABLE');
+      expect(restarts(h)).toBe(0);
     });
   });
 
@@ -1971,8 +2019,12 @@ describe.skipIf(noStandIn !== null)(`scripts/deploy-live.sh beside a mount that 
     }
     throw new Error(`no ${what} in ${ms} ms`);
   };
-  const mounted = () => fs.readFileSync('/proc/self/mounts', 'utf-8').split('\n').find((line) => line.split(' ')[1] === mnt);
+  const mounted = () => fs.readFileSync('/proc/self/mountinfo', 'utf-8').split('\n').find((line) => line.split(' ')[4] === mnt);
+  const minor = () => /^\d+:(\d+)$/.exec(mounted()?.split(' ')[2] ?? '')?.[1] ?? '';
+  const waiting = (m: string) => { try { return Number(fs.readFileSync(path.join('/sys/fs/fuse/connections', m, 'waiting'), 'utf-8')); } catch { return -1; } };
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  /** The real stat by its path: the harness's PATH starts with the fake one. */
+  const realStat = () => spawnSync('sh', ['-c', 'command -v stat'], { encoding: 'utf-8' }).stdout.trim();
 
   beforeEach(async () => {
     h = makeHarness();
@@ -1983,8 +2035,9 @@ describe.skipIf(noStandIn !== null)(`scripts/deploy-live.sh beside a mount that 
     sftp = spawn(SFTP_SERVER, [], { stdio: ['pipe', 'pipe', 'ignore'] });
     sshfs = spawn('sshfs', ['-f', '-o', 'passive', `:${src}`, mnt], { stdio: [sftp.stdout!, sftp.stdin!, 'ignore'] });
     await waitFor(() => mounted() !== undefined, 5_000, 'mount');
-    // The kernel's own line for this mount, and no other: the host's other mounts are not this test's.
-    fs.writeFileSync(path.join(h.root, 'proc', 'self', 'mounts'), `${mounted()}\n`);
+    // The kernel's own line for this mount, and its own connection, and no other: the host's others are not this test's.
+    fs.writeFileSync(path.join(h.root, 'proc', 'self', 'mountinfo'), `${mounted()}\n`);
+    fs.symlinkSync(path.join('/sys/fs/fuse/connections', minor()), path.join(h.root, 'fuse-connections', minor()));
   });
 
   afterEach(() => {
@@ -1997,17 +2050,15 @@ describe.skipIf(noStandIn !== null)(`scripts/deploy-live.sh beside a mount that 
   });
 
   it('refuses within the bound while the far end is stopped, leaves the probe, and deploys once the mount answers', async () => {
-    // The real stat by its path: the harness's PATH starts with the fake one.
-    const realStat = spawnSync('sh', ['-c', 'command -v stat'], { encoding: 'utf-8' }).stdout.trim();
-    expect(path.isAbsolute(realStat)).toBe(true);
-    const env = { DEPLOY_STAT: realStat, DEPLOY_MOUNT_PROBE_S: '1' };
+    expect(path.isAbsolute(realStat())).toBe(true);
+    const env = { DEPLOY_STAT: realStat(), DEPLOY_MOUNT_PROBE_S: '1' };
     sftp!.kill('SIGSTOP');
     const start = Date.now();
     const refused = h.run([h.sha()], env);
     const ms = Date.now() - start;
     expect(refused.status, refused.out).toBe(3);
     expect(refused.out).toContain('REFUSED MOUNT-NOT-ANSWERING');
-    const pid = Number(new RegExp(`${mnt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(probe pid (\\d+) left\\)`).exec(refused.out)?.[1]);
+    const pid = Number(new RegExp(`${mnt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(probe pid (\\d+) left; FUSE connection ${minor()}\\)`).exec(refused.out)?.[1]);
     expect(pid).toBeGreaterThan(1);
     expect(ms).toBeLessThan(10_000);
     expect(h.log('pnpm')).toBe('');
@@ -2018,5 +2069,26 @@ describe.skipIf(noStandIn !== null)(`scripts/deploy-live.sh beside a mount that 
     const deployed = h.run([h.sha()], env);
     expect(deployed.status, deployed.out).toBe(0);
     expect(field(deployed.out, 'MOUNTS')).toBe('all 1 FUSE mount(s) answered');
+  });
+
+  it('a lazy unmount leaves the stuck request: the detached connection refuses, and an abort of it ends the request', async () => {
+    const env = { DEPLOY_STAT: realStat(), DEPLOY_MOUNT_PROBE_S: '1' };
+    const conn = minor();
+    sftp!.kill('SIGSTOP');
+    const first = h.run([h.sha()], env);
+    expect(first.status, first.out).toBe(3);
+    // A lazy unmount by hand: the mount leaves the table, the stuck request stays (#231 r1, measured on kernel 7.0).
+    spawnSync('fusermount3', ['-u', '-z', mnt], { stdio: 'ignore' });
+    await waitFor(() => mounted() === undefined, 5_000, 'unmount');
+    fs.writeFileSync(path.join(h.root, 'proc', 'self', 'mountinfo'), '');
+    expect(waiting(conn)).toBeGreaterThan(0);
+    const detached = h.run([h.sha()], env);
+    expect(detached.status, detached.out).toBe(3);
+    expect(detached.out).toMatch(new RegExp(`measured: 1 s: FUSE connection ${conn} with no mount \\(\\d+ request\\(s\\) waiting\\)`));
+    // The last resort the remedy names: the abort ends every waiting request.
+    fs.writeFileSync(path.join('/sys/fs/fuse/connections', conn, 'abort'), '1');
+    await waitFor(() => waiting(conn) <= 0, 10_000, 'abort');
+    const deployed = h.run([h.sha()], env);
+    expect(deployed.status, deployed.out).toBe(0);
   });
 });
