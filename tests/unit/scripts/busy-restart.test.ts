@@ -191,7 +191,7 @@ describe('busy-restart report.cjs', () => {
 
   it('counts each post-tool event once, by where it went, and passes a clean run with both desk cases held', () => {
     const r = report(ledger({ forwards: 1, wakes: 1 }));
-    expect(r.stdout).toContain('RESULT PASS  post-tool events by sequence: 4 sent: 2 delivered live, 1 spooled and replayed, 1 cut at the stop, 0 answered 401/403 and so never replayed, 0 lost otherwise, 0 both live and spooled');
+    expect(r.stdout).toContain('RESULT PASS  post-tool events by sequence: 4 sent: 2 delivered live, 1 spooled and replayed, 1 cut at the stop, 0 answered 401/403 and so never replayed, 0 timed out after the connect (outcome unknown, not spooled by design), 0 lost otherwise, 0 both live and spooled');
     expect(r.stdout).toContain('RESULT PASS  queued messages: 4/4 typed exactly once');
     expect(r.stdout).toContain('RESULT PASS  cut turn end forwarded: the cut tab\'s DONE stop was cut by the tap 1x (curl exit 52, never sent); its end line reached the orchestrator 1x (want 1)');
     expect(r.stdout).toContain('RESULT PASS  waiting tab woken');
@@ -208,6 +208,14 @@ describe('busy-restart report.cjs', () => {
       expect(r.stdout).toMatch(/^VERDICT PASS \(0 failed, 2 known limits\)$/m);
       fs.rmSync(path.join(dir, 'scratch'), { recursive: true });
     }
+  });
+
+  it('a curl 28 after the connect is counted as outcome unknown, neither lost nor delivered', () => {
+    const s = ledger({ forwards: 1, wakes: 1, lost: true });
+    fs.appendFileSync(path.join(s, 'ledger', 'tap.log'), '70 tab-b1 pmux-seq tab-b1 4 rc=28 out=000 0.000343\n');
+    const r = report(s);
+    expect(r.stdout).toContain('1 timed out after the connect (outcome unknown, not spooled by design), 0 lost otherwise');
+    expect(r.status).toBe(0);
   });
 
   it('an event answered 403 and spooled is lost, not replayed: the drain never replays a 401 or 403', () => {

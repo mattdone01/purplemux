@@ -359,5 +359,13 @@ tabs_json >"$S/ledger/tabs-after.json"
 
 kill "$WATCHER" "$SAMPLER" 2>/dev/null
 wait "$WATCHER" "$SAMPLER" 2>/dev/null
+# A hook that fired as the turns ended may spool after the wait above: the report reads the spool once it is empty.
+for _ in $(seq 1 30); do
+  shopt -s nullglob
+  left=("$PH"/hook-spool/*.json)
+  shopt -u nullglob
+  ((${#left[@]} == 0)) && break
+  sleep 1
+done
 echo "$(df -Pi "$PARENT" | awk 'NR==2 { print $3 }')" >"$S/ledger/inode-end"
 node "$KIT/report.cjs" report "$S" "$BUSY" "$base_used"
