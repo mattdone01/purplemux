@@ -49,10 +49,18 @@ const STARTS: Record<string, { how: string; passes: (text: string) => boolean }>
     how: "the LaunchAgent's process: its environment is the plist's (electron/main.ts)",
     passes: (text) => text.includes("require(path.join(appDir, 'dist', 'server.js'))"),
   },
+  'scripts/acceptance/busy-restart/fake-systemctl.sh': {
+    how: "busy-restart's stand-in for systemctl: a start passes the loaded unit's Environment= values to the server, as "
+      + 'systemd does, so the key is the one deploy-live.sh writes into the scratch drop-in',
+    passes: (text) => text.includes("loaded_env() { sed -n 's/^Environment=//p' \"$LOADED\"")
+      && text.includes('for kv in $(loaded_env); do'),
+  },
 };
 
 /** The files that name the entry and start no server. */
 const NAMES_ONLY: Record<string, string> = {
+  'scripts/acceptance/busy-restart.sh': "writes the scratch unit and drop-in text; deploy-live.sh adds the key, and the "
+    + 'fake systemctl starts the server',
   'scripts/no-spawn-scan.cjs': 'scans the built dist/server.js as text',
   'scripts/standalone-trace-check.cjs': 'a comment on the standalone trace',
   'tests/unit/build/no-spawn.test.ts': 'writes and reads a fake dist/server.js',
