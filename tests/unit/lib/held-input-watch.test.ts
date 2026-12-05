@@ -13,6 +13,7 @@ import {
   type IHeldSeat,
   type IHeldTarget,
   type THeldReading,
+  type THeldRouteOutcome,
 } from '@/lib/held-input-watch';
 import { TYPED_COMPOSER_TEXT } from '@/lib/composer-hold-alarm';
 
@@ -30,7 +31,7 @@ const CLEAR: THeldReading = { held: false };
 
 interface ISent { to: string; text: string }
 
-const world = (over: Partial<IHeldInputDeps> & { lead?: IHeldTarget | null; sm?: IHeldTarget | null; delivered?: boolean; bootAt?: number } = {}) => {
+const world = (over: Partial<IHeldInputDeps> & { lead?: IHeldTarget | null; sm?: IHeldTarget | null; outcome?: THeldRouteOutcome; bootAt?: number } = {}) => {
   const clock = { now: over.bootAt ?? T0 - 60 * MIN };
   const sent: ISent[] = [];
   const pushed: string[] = [];
@@ -38,7 +39,7 @@ const world = (over: Partial<IHeldInputDeps> & { lead?: IHeldTarget | null; sm?:
     now: () => clock.now,
     leadOf: async () => (over.lead === undefined ? LEAD : over.lead),
     scrumMaster: async () => (over.sm === undefined ? SM : over.sm),
-    route: async (to, text) => { sent.push({ to: to.tabId, text }); return over.delivered ?? true; },
+    route: async (to, text) => { sent.push({ to: to.tabId, text }); return over.outcome ?? 'typed'; },
     push: async (_seat, text) => { pushed.push(text); },
     ...over,
   };
@@ -99,7 +100,7 @@ describe('the episode: lead at T1, Scrum Master T2 later', () => {
   });
 
   it('a lead line that was not typed escalates 10 min after it, not 20', async () => {
-    const { sent, run } = world({ delivered: false });
+    const { sent, run } = world({ outcome: 'not-typed' });
     await run(T0, 14);
     expect(sent.map((s) => s.to)).toEqual(['tab-lead']);
     await run(T0 + 15 * MIN, 0);
@@ -124,6 +125,86 @@ describe('the episode: lead at T1, Scrum Master T2 later', () => {
     const { sent, run } = world();
     await run(T0, 240, (at) => (Math.floor((at - T0) / MIN) % 5 < 4 ? QUESTION : CLEAR));
     expect(sent).toEqual([]);
+  });
+});
+
+// #232 review prep: a line is typed only into a target at an empty composer (or a busy Claude, which queues it). A target
+// at a dialog of its own is `not-ready`: nothing is typed or logged, and the step tries again at the next tick.
+describe('a target that is not ready is tried again, never typed into', () => {
+  const scripted = (outcomes: Record<string, THeldRouteOutcome[]>) => {
+    const tries: string[] = [];
+    const typed: ISent[] = [];
+    const route = async (to: IHeldTarget, text: string): Promise<THeldRouteOutcome> => {
+      tries.push(to.tabId);
+      const next = outcomes[to.tabId]?.shift() ?? 'typed';
+      if (next === 'typed') typed.push({ to: to.tabId, text });
+      return next;
+    };
+    return { tries, typed, route };
+  };
+
+  it('a lead not ready for 3 min is told when it is ready; T2 counts from that line', async () => {
+    const s = scripted({ 'tab-lead': ['not-ready', 'not-ready', 'not-ready'] });
+    const { run } = world({ route: s.route });
+    await run(T0, 8);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
+    expect(s.typed[0].text).toContain('has waited 8 min');
+    await run(T0 + 9 * MIN, 18);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
+    await run(T0 + 28 * MIN, 0);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-lead', 'tab-sm']);
+    expect(s.typed[1].text).toContain('was told 20 min ago (typed)');
+  });
+
+  it('a lead not ready for 10 min: the Scrum Master is told that the lead could not be told', async () => {
+    const s = scripted({ 'tab-lead': Array.from({ length: 50 }, (): THeldRouteOutcome => 'not-ready') });
+    const { run } = world({ route: s.route });
+    await run(T0, 16);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-sm']);
+    expect(s.typed[0].text).toContain('Its lead delta-lead (ws-d/tab-lead) could not be told for 10 min: it was not at an empty composer.');
+    // Tried once a tick from T1 for 10 min, then no more.
+    expect(s.tries.filter((t) => t === 'tab-lead')).toHaveLength(11);
+  });
+
+  it('a Scrum Master that is not ready is tried again each tick; the owner push is not its fallback', async () => {
+    const s = scripted({ 'tab-sm': ['not-ready', 'not-ready', 'not-ready', 'not-ready', 'not-ready'] });
+    const { pushed, run } = world({ route: s.route });
+    await run(T0, 30);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-lead', 'tab-sm']);
+    expect(s.tries.filter((t) => t === 'tab-sm')).toHaveLength(6);
+    expect(pushed).toEqual([]);
+  });
+
+  // #232 lead question: the Scrum Master held at a dialog of its own. The seat's line keeps trying it (one try a tick,
+  // until the seat's episode ends or the Scrum Master is ready); the Scrum Master's own hold is its own episode, and a
+  // Scrum Master with no lead is told past itself: the owner push, at T1.
+  it('a Scrum Master held at its own dialog: the seat keeps trying it, and its own hold reaches the owner push at T1', async () => {
+    const SM_SEAT: IHeldSeat = { workspaceId: 'ws-sm', tabId: 'tab-sm', tabName: 'scrum-master' };
+    const s = scripted({ 'tab-sm': Array.from({ length: 200 }, (): THeldRouteOutcome => 'not-ready') });
+    const { clock, pushed, watch } = world({
+      route: s.route,
+      leadOf: async (seat) => (seat.tabId === 'tab-sm' ? null : LEAD),
+      scrumMaster: async (seat) => (seat.tabId === 'tab-sm' ? null : SM),
+    });
+    for (let m = 0; m <= 60; m += 1) {
+      clock.now = T0 + m * MIN;
+      watch.observeState(SEAT, QUESTION);
+      if (m >= 20) watch.observeState(SM_SEAT, { held: true, what: 'option-list', prompt: '1. Yes' });
+      await watch.tick();
+    }
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-lead']);
+    // The seat tried the Scrum Master once a tick from T1 + T2 (25 min) to the end: no line was typed into its dialog.
+    expect(s.tries.filter((x) => x === 'tab-sm')).toHaveLength(36);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toContain('scrum-master (ws-sm/tab-sm) has waited 5 min at an option list: "1. Yes". It has no lead to tell.');
+  });
+
+  it('no lead and a Scrum Master not ready: tried again until it is typed, once', async () => {
+    const s = scripted({ 'tab-sm': ['not-ready', 'not-ready'] });
+    const { run } = world({ lead: null, route: s.route });
+    await run(T0, 60);
+    expect(s.typed.map((x) => x.to)).toEqual(['tab-sm']);
+    expect(s.typed[0].text).toContain('It has no lead to tell.');
   });
 });
 
@@ -153,7 +234,7 @@ describe('where the lines go when there is no lead or no Scrum Master', () => {
 
   it('a route that throws is tried again at the next tick, never counted as sent', async () => {
     let fail = true;
-    const { sent, run } = world({ route: async (to) => { if (fail) throw new Error('ledger busy'); sent.push({ to: to.tabId, text: '' }); return true; } });
+    const { sent, run } = world({ route: async (to) => { if (fail) throw new Error('ledger busy'); sent.push({ to: to.tabId, text: '' }); return 'typed'; } });
     await run(T0, 5);
     expect(sent).toEqual([]);
     fail = false;

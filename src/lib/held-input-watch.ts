@@ -16,7 +16,10 @@ const log = createLogger('held-input');
 export const HELD_INPUT_LEAD_MS = 5 * 60_000;
 /** T2 (lead ruling 2): the selected Scrum Master hears of a hold still open this long after the lead line. */
 export const HELD_INPUT_ESCALATE_MS = 20 * 60_000;
-/** A lead line that was not typed (a held or failed paste) escalates this long after it, not T2. */
+/**
+ * A lead line that was not typed (a held or failed paste) escalates this long after it, not T2; a lead that was not ready
+ * to be typed into is tried again each tick for this long.
+ */
 export const HELD_INPUT_UNDELIVERED_MS = 10 * 60_000;
 /** The scan reads a tab's pane at most this often (lead ruling: at most every 5 min). */
 export const HELD_INPUT_SCAN_MS = 5 * 60_000;
@@ -43,14 +46,20 @@ export interface IHeldSeat {
 
 export type IHeldTarget = IHeldSeat;
 
+export type THeldRouteOutcome = 'typed' | 'not-typed' | 'not-ready';
+
 export interface IHeldInputDeps {
   now: () => number;
   /** The seat's lead: its live `reportsTo`, else another enabled orchestrator; null when it has none. */
   leadOf: (seat: IHeldSeat) => Promise<IHeldTarget | null>;
   /** The selected Scrum Master's tab for the seat's workspace, while that tab is live; null when none. */
   scrumMaster: (seat: IHeldSeat) => Promise<IHeldTarget | null>;
-  /** One urgent `held-input` line to `to`; true when it was typed. A throw sends nothing, and the step runs again. */
-  route: (to: IHeldTarget, text: string, seat: IHeldSeat) => Promise<boolean>;
+  /**
+   * One urgent `held-input` line to `to`. `typed`: it went into the composer. `not-typed`: it was logged and the paste
+   * failed or was held. `not-ready`: the target is not at an empty composer (a dialog of its own, a permission prompt,
+   * typed text), so nothing was typed or logged, and the step tries again at the next tick. A throw is the same.
+   */
+  route: (to: IHeldTarget, text: string, seat: IHeldSeat) => Promise<THeldRouteOutcome>;
   /** The owner's push route (SO-6's no-orchestrator route, as G2 used). */
   push: (seat: IHeldSeat, text: string) => Promise<void>;
   /** How many inbox lines wait for the seat; null when unknown. */
@@ -63,7 +72,10 @@ interface IEpisode {
   state: THeld | null;
   composer: { reading: THeld; at: number } | null;
   acrossRestart: boolean;
-  lead: { to: IHeldTarget; at: number; typed: boolean } | null;
+  /** The lead line: when it was typed, or the first try and the last try when the lead was never ready. */
+  lead: { to: IHeldTarget; at: number; typed: boolean; notReadyUntil?: number } | null;
+  /** The first try at a lead that was not ready, while the step still tries it. */
+  leadWaitSince: number | null;
   /** The T1 step ran and found no lead: its one line went past the lead. */
   noLead: boolean;
   escalated: boolean;
@@ -225,7 +237,8 @@ export class HeldInputWatch {
       return known;
     }
     const episode: IEpisode = {
-      seat, since: this.deps.now(), state: null, composer: null, acrossRestart: false, lead: null, noLead: false, escalated: false,
+      seat, since: this.deps.now(), state: null, composer: null, acrossRestart: false, lead: null, leadWaitSince: null, noLead: false,
+      escalated: false,
     };
     this.episodes.set(seat.tabId, episode);
     return episode;
@@ -253,12 +266,20 @@ export class HeldInputWatch {
       const lead = await this.deps.leadOf(episode.seat);
       if (!lead) {
         await this.escalate(episode, reading, now, true);
-        episode.noLead = true;
+        if (episode.escalated) episode.noLead = true;
         return;
       }
-      const typed = await this.deps.route(lead, await this.text(episode, reading, now, null, false), episode.seat);
-      episode.lead = { to: lead, at: now, typed };
-      log.warn({ tabId: episode.seat.tabId, lead: lead.tabId, typed, what: reading.what }, 'held-input: the lead is told');
+      const outcome = await this.deps.route(lead, await this.text(episode, reading, now, null, false), episode.seat);
+      if (outcome === 'not-ready') {
+        const waitSince = episode.leadWaitSince ?? now;
+        episode.leadWaitSince = waitSince;
+        if (now - waitSince < HELD_INPUT_UNDELIVERED_MS) return;
+        episode.lead = { to: lead, at: waitSince, typed: false, notReadyUntil: now };
+        log.warn({ tabId: episode.seat.tabId, lead: lead.tabId, what: reading.what }, 'held-input: the lead was never ready to be typed into');
+        return;
+      }
+      episode.lead = { to: lead, at: now, typed: outcome === 'typed' };
+      log.warn({ tabId: episode.seat.tabId, lead: lead.tabId, outcome, what: reading.what }, 'held-input: the lead is told');
       return;
     }
     if (episode.escalated || !episode.lead) return;
@@ -273,8 +294,10 @@ export class HeldInputWatch {
     const text = await this.text(episode, reading, now, episode.lead, noLead);
     const scrumMaster = await this.deps.scrumMaster(episode.seat);
     if (scrumMaster) {
-      const typed = await this.deps.route(scrumMaster, text, episode.seat);
-      log.warn({ tabId: episode.seat.tabId, to: scrumMaster.tabId, typed, what: reading.what }, 'held-input: the Scrum Master is told');
+      const outcome = await this.deps.route(scrumMaster, text, episode.seat);
+      // A Scrum Master at a dialog of its own is tried again at the next tick; the owner push is not its fallback.
+      if (outcome === 'not-ready') return;
+      log.warn({ tabId: episode.seat.tabId, to: scrumMaster.tabId, outcome, what: reading.what }, 'held-input: the Scrum Master is told');
     } else {
       await this.deps.push(episode.seat, text);
       log.warn({ tabId: episode.seat.tabId, what: reading.what }, 'held-input: no Scrum Master selected or its tab is gone; the owner push is sent');
@@ -294,7 +317,10 @@ export class HeldInputWatch {
     }
     const stranded = await this.deps.stranded?.(seat).catch(() => null) ?? null;
     if (stranded) parts.push(`${stranded === 1 ? '1 line waits' : `${stranded} lines wait`} behind it.`);
-    if (lead) {
+    if (lead?.notReadyUntil !== undefined) {
+      const tried = Math.round((lead.notReadyUntil - lead.at) / MIN);
+      parts.push(`Its lead ${who(lead.to)} could not be told for ${tried} min: it was not at an empty composer.`);
+    } else if (lead) {
       const ago = Math.round((now - lead.at) / MIN);
       parts.push(`Its lead ${who(lead.to)} was told ${ago} min ago (${lead.typed ? 'typed' : 'not typed'}).`);
     } else if (noLead) {

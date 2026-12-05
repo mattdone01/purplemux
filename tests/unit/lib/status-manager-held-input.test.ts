@@ -15,7 +15,11 @@ const DRAFT_PANE = `out\n${RULE}\n❯ my private draft\n${RULE}\n`;
 const EMPTY_PANE = `out\n${RULE}\n❯ \n${RULE}\n`;
 
 const workspaceStore = vi.hoisted(() => ({ getWorkspaceByIdCached: vi.fn(), getWorkspacesCached: vi.fn() }));
-const panes = vi.hoisted(() => ({ capture: vi.fn(async (_session: string, _opts?: unknown): Promise<string | null> => null) }));
+const panes = vi.hoisted(() => ({
+  capture: vi.fn(async (_session: string, _opts?: unknown): Promise<string | null> => null),
+  /** The target's screen before a held-input line is typed, by session. */
+  target: vi.fn(async (_session: string, _cols?: number, _rows?: number, _opts?: unknown): Promise<string | null> => null),
+}));
 const sm = vi.hoisted(() => ({ selection: vi.fn((): unknown => null) }));
 const push = vi.hoisted(() => vi.fn(async (_seat: unknown, _text: string) => {}));
 
@@ -30,6 +34,7 @@ vi.mock('@/lib/tmux', async (importOriginal) => ({
   getAllPanesInfo: vi.fn(async () => new Map()),
   capturePaneContent: panes.capture,
 }));
+vi.mock('@/lib/capture-at-width', () => ({ capturePaneAtWidth: panes.target }));
 vi.mock('@/lib/scrum-master-access', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/scrum-master-access')>()),
   currentScrumMasterSelection: sm.selection,
@@ -87,6 +92,7 @@ describe('the held-input pass of the status manager', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(T0);
     panes.capture.mockImplementation(async () => EMPTY_PANE);
+    panes.target.mockImplementation(async () => EMPTY_PANE);
     sm.selection.mockReturnValue(null);
   });
   afterEach(() => vi.useRealTimers());
@@ -211,5 +217,42 @@ describe('the held-input pass of the status manager', () => {
     await manager.poll();
     expect(started).toHaveBeenCalledTimes(1);
     release();
+  });
+
+  // #232 review prep: a held-input line is typed only into a lead at an empty composer, or a busy Claude lead (which
+  // queues typed text, ADR-0050 RS-1). Never into a lead at its own dialog: an Enter there could choose an option.
+  const OPTIONS_PANE = 'output\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n';
+
+  it.each([
+    ['waits for input', { cliState: 'needs-input' as const }, EMPTY_PANE],
+    ['shows a permission prompt', { cliState: 'busy' as const, permissionRequest: { toolName: 'Bash' } as never }, EMPTY_PANE],
+    ['is idle at an option list', { cliState: 'idle' as const }, OPTIONS_PANE],
+    ['holds typed text', { cliState: 'idle' as const }, DRAFT_PANE],
+    ['is a busy Codex (typed text is not queued there)', { cliState: 'busy' as const, panelType: 'codex-cli' as const }, 'out\n\n› \n'],
+  ])('a lead that %s is not typed into: nothing is logged, and it is tried again until it is ready', async (_label, lead, screen) => {
+    const { manager, held, pass, paste } = await setup();
+    manager.registerTab('lead', entry('lead', lead));
+    manager.registerTab('a', entry('a', { cliState: 'needs-input' }));
+    panes.target.mockImplementation(async () => screen);
+    for (let m = 0; m <= 8; m += 1) await pass(T0 + m * MIN);
+    expect(held()).toEqual([]);
+    expect(paste).not.toHaveBeenCalled();
+    // The lead is answered: idle at an empty composer. The next tick types the line.
+    const codex = 'panelType' in lead && lead.panelType === 'codex-cli';
+    manager.registerTab('lead', entry('lead', codex ? { panelType: 'codex-cli' } : {}));
+    panes.target.mockImplementation(async () => (codex ? 'out\n\n› \n' : EMPTY_PANE));
+    await pass(T0 + 9 * MIN);
+    expect(held().map((h) => h.to)).toEqual(['lead']);
+    expect(held()[0].text).toContain('has waited 9 min');
+  });
+
+  it('a busy Claude lead at an empty composer is typed into: Claude queues it for the next tool call', async () => {
+    const { manager, held, pass, paste } = await setup();
+    manager.registerTab('lead', entry('lead', { cliState: 'busy' }));
+    manager.registerTab('a', entry('a', { cliState: 'needs-input' }));
+    for (let m = 0; m <= 5; m += 1) await pass(T0 + m * MIN);
+    expect(held().map((h) => h.to)).toEqual(['lead']);
+    expect(paste).toHaveBeenCalledTimes(1);
+    expect(panes.target).toHaveBeenCalledWith('tmux-lead', 120, 50, { escapes: true });
   });
 });

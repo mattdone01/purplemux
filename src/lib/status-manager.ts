@@ -23,7 +23,7 @@ import type { IAgentWatch } from '@/lib/agent-side/types';
 import { createClaudeUsagePoller } from '@/lib/claude-usage-poller';
 import { createLogger } from '@/lib/logger';
 import { capturePaneAtWidth } from '@/lib/capture-at-width';
-import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt } from '@/lib/composer-readiness';
+import { paneShowsEmptyComposer, paneShowsIdleClaudePrompt, paneStartupPrompt, readComposerScreen } from '@/lib/composer-readiness';
 import { isCodexTuiReadyContent } from '@/lib/codex-tui-ready-detector';
 import { CODEX_PROVIDER_ID } from '@/lib/providers/codex';
 import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
@@ -726,10 +726,14 @@ export class StatusManager {
       now: () => Date.now(),
       leadOf: (seat) => this.heldInputLead(seat),
       scrumMaster: (seat) => this.heldInputScrumMaster(seat),
-      route: async (to, text, seat) => (await this.routeTabEvent({
-        workspaceId: to.workspaceId, tabId: to.tabId, kind: 'held-input', text, class: classifyWake('held-input'),
-        sourceTabId: seat.tabId, sourceTabName: seat.tabName,
-      })).delivered,
+      route: async (to, text, seat) => {
+        if (!(await this.heldInputTargetReady(to.tabId))) return 'not-ready';
+        const result = await this.routeTabEvent({
+          workspaceId: to.workspaceId, tabId: to.tabId, kind: 'held-input', text, class: classifyWake('held-input'),
+          sourceTabId: seat.tabId, sourceTabName: seat.tabName,
+        });
+        return result.delivered ? 'typed' : 'not-typed';
+      },
       push: defaultHeldInputPush,
       stranded: async (seat) => {
         const [{ readInboxState, awaitsDelivery }] = await Promise.all([import('@/lib/inbox-store')]);
@@ -2040,6 +2044,22 @@ export class StatusManager {
     const byTab = new Map<string, string[]>();
     for (const item of items) byTab.set(item.targetTabId, [...(byTab.get(item.targetTabId) ?? []), item.id]);
     for (const [tabId, ids] of byTab) this.heldInput.noteUncertain(tabId, ids);
+  }
+
+  /**
+   * Whether a held-input line may be typed into `tabId` now. An urgent paste types the text and presses Enter with no
+   * screen check, and an Enter at a dialog could choose one of its options. So the target must be idle or
+   * ready-for-review at an empty composer, or a busy Claude tab at an empty composer: Claude queues text typed while it
+   * works and reads it after the next tool call (ADR-0050, RS-1). Never a tab that waits for input, shows a permission
+   * prompt or an option list, or holds typed text. One pane read per try.
+   */
+  private async heldInputTargetReady(tabId: string): Promise<boolean> {
+    const entry = this.tabs.get(tabId);
+    if (!entry || entry.permissionRequest) return false;
+    const atPrompt = entry.cliState === 'idle' || entry.cliState === 'ready-for-review';
+    if (!atPrompt && !(entry.cliState === 'busy' && entry.panelType === 'claude-code')) return false;
+    const screen = await capturePaneAtWidth(entry.tmuxSession, 120, 50, { escapes: true }).catch(() => null);
+    return readComposerScreen(entry.panelType, screen).ok;
   }
 
   /** The seat's lead for a held-input line: the turn-end escalation target (ADR-0018), with its name. */

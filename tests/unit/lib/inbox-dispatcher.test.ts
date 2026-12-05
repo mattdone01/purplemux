@@ -610,7 +610,7 @@ describe('a composer held by a prompt (G2 fault a, through the held-input watch)
       now: () => ctx.world.clock,
       leadOf: async () => ({ workspaceId: 'ws-1', tabId: 'tab-orch', tabName: 'orch' }),
       scrumMaster: async () => null,
-      route: async (_to, text) => { lines.push(text); return true; },
+      route: async (_to, text) => { lines.push(text); return 'typed' as const; },
       push: async () => {},
       stranded: async (seat) => ctx.world.state.items
         .filter((i) => i.targetTabId === seat.tabId && awaitsDelivery(i, ctx.world.clock)).length,
