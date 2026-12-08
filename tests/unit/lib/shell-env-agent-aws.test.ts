@@ -15,7 +15,7 @@ vi.mock('@/lib/homes', async (importOriginal) => ({
 const { buildShellLaunchCommand, buildRemoteShellLaunchCommand, buildRemoteLoginShellCommand } = await import('@/lib/shell-env');
 
 const AGENT = {
-  AWS_CONFIG_FILE: '/home/u/.local/share/agent-cert/agent-config',
+  AWS_CONFIG_FILE: '/srv/agent-aws/config',
   AWS_SHARED_CREDENTIALS_FILE: '/dev/null',
   AWS_EC2_METADATA_DISABLED: 'true',
 };
