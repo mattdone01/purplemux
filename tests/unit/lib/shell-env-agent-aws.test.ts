@@ -84,3 +84,13 @@ describe('a pane takes the server\'s agent AWS keys', () => {
     expect(lines.filter((line) => line.startsWith('AWS_')).length).toBe(3);
   });
 });
+
+describe('the server\'s own AWS config read stays the home path', () => {
+  // The keys a pane takes name a config the server must not read: its sign-in state comes from the home config only.
+  it('awsConfigFile() ignores AWS_CONFIG_FILE in the server env and the pristine env', async () => {
+    Object.assign(SERVER_ENV, AGENT);
+    vi.stubEnv('AWS_CONFIG_FILE', AGENT.AWS_CONFIG_FILE);
+    const { awsConfigFile } = await import('@/lib/aws-sso-cache');
+    expect(awsConfigFile()).toBe('/home/agent/.aws/config');
+  });
+});
