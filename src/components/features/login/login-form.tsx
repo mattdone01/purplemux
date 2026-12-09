@@ -33,6 +33,7 @@ interface ILoginFormProps extends React.ComponentProps<'div'> {
 
 export const LoginForm = ({ className, onSuccess, ...props }: ILoginFormProps) => {
   const t = useTranslations('login');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -44,12 +45,13 @@ export const LoginForm = ({ className, onSuccess, ...props }: ILoginFormProps) =
     setIsLoading(true);
     setError('');
 
+    const trimmedUsername = username.trim();
     let res: Response;
     try {
       res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify(trimmedUsername ? { username: trimmedUsername, password } : { password }),
       });
     } catch {
       setError(t('loginFailed'));
@@ -73,6 +75,21 @@ export const LoginForm = ({ className, onSuccess, ...props }: ILoginFormProps) =
       <div className="flex flex-col gap-14">
         <AppLogo shimmer size="xl" className="justify-center" />
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="operator">Operator (optional — blank for owner)</Label>
+            <Input
+              id="operator"
+              type="text"
+              autoComplete="username"
+              placeholder="owner"
+              value={username}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                setError('');
+              }}
+              className="h-10 text-sm"
+            />
+          </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="password">{t('password')}</Label>
             <Input

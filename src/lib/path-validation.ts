@@ -23,6 +23,7 @@ const transcriptDirs = () => {
     claudeProjects: path.join(agent, '.claude', 'projects'),
     codexSessions: path.join(agent, '.codex', 'sessions'),
     grokSessions: path.join(agent, '.grok', 'sessions'),
+    agyBrain: path.join(agent, '.gemini', 'antigravity-cli', 'brain'),
     workspaces: path.join(agent, '.purplemux', 'workspaces'),
     // A remote tab's transcript is read from its local copy (remote-transcript.ts, ADR-0022).
     remote: remoteCopiesDir(),
@@ -54,7 +55,7 @@ const underRemoteCopies = (resolved: string): boolean => {
 /** The agent roots a transcript lies under (the remote copies are the server's own). */
 const agentTranscriptRoots = (): string[] => {
   const dirs = transcriptDirs();
-  return [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions];
+  return [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions, dirs.agyBrain];
 };
 
 /**
@@ -95,6 +96,11 @@ export const isCodexJsonlPath = (filePath: string): boolean => {
   return underRoot(resolved, transcriptDirs().codexSessions) && resolved.endsWith('.jsonl');
 };
 
+export const isAgyJsonlPath = (filePath: string): boolean => {
+  const resolved = path.resolve(filePath);
+  return path.basename(resolved) === 'transcript.jsonl' && underRoot(resolved, transcriptDirs().agyBrain);
+};
+
 export const isAllowedJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
   if (!resolved.endsWith('.jsonl')) return false;
@@ -105,7 +111,8 @@ export const isAllowedJsonlPath = (filePath: string): boolean => {
     underRoot(resolved, dirs.codexSessions) ||
     isWorkspaceClaudeJsonlPath(resolved) ||
     underRoot(resolved, dirs.grokSessions) ||
-    isWorkspaceGrokJsonlPath(resolved)
+    isWorkspaceGrokJsonlPath(resolved) ||
+    isAgyJsonlPath(resolved)
   );
 };
 
@@ -143,7 +150,7 @@ export const transcriptReadRule = (filePath: unknown): IAgentReadRule | null => 
   // reads with its own files.
   const fixed = underRemoteCopies(resolved)
     ? dirs.remote
-    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions].find((root) => underRoot(resolved, root));
+    : [dirs.claudeProjects, dirs.codexSessions, dirs.grokSessions, dirs.agyBrain].find((root) => underRoot(resolved, root));
   if (fixed) return { root: fixed, ...(user && fixed !== dirs.remote ? { home: agentHome() } : {}), ...refusals };
   if (!resolved.startsWith(dirs.workspaces + path.sep)) return null;
   const parts = path.relative(dirs.workspaces, resolved).split(path.sep);

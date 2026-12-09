@@ -28,7 +28,7 @@ const modelTokens: IOverviewResponse['modelTokens'] = {
 describe('createEmptyByProvider', () => {
   it('carries a zeroed bucket for every provider', () => {
     const empty = createEmptyByProvider();
-    expect(Object.keys(empty).sort()).toEqual(['claude', 'codex', 'grok']);
+    expect(Object.keys(empty).sort()).toEqual(['agy', 'claude', 'codex', 'grok']);
     for (const usage of Object.values(empty)) {
       expect(usage).toEqual({
         totalCost: 0,

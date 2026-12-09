@@ -20,6 +20,7 @@ export const createEmptyByProvider = (): TByProvider => ({
   claude: createEmptyProviderUsage(),
   codex: createEmptyProviderUsage(),
   grok: createEmptyProviderUsage(),
+  agy: createEmptyProviderUsage(),
 });
 
 /** Claude rows carry no `provider` tag — only the merged codex and grok rows do. */

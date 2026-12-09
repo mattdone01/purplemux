@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const AGENT_PANEL_TYPES = new Set(['claude-code', 'codex-cli', 'grok-cli']);
+const AGENT_PANEL_TYPES = new Set(['claude-code', 'codex-cli', 'grok-cli', 'agy-cli']);
 
 // b428f4d1 serves GET /api/cli/tabs without `cliState`; later servers always
 // carry the key (null when unknown).

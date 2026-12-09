@@ -2,6 +2,7 @@ import { listCodexSessionFiles, readCodexSessionHead } from '@/lib/codex-session
 import { entrySearchText, isSearchableEntry, type TSearchableEntryType, type TToolTextLookup } from '@/lib/entry-text';
 import { isAllowedJsonlPath, transcriptSource } from '@/lib/path-validation';
 import { listAllGrokSessions } from '@/lib/providers/grok/session-store';
+import { listAllAgySessions } from '@/lib/providers/agy/session-store';
 import { readSearchDocs, writeSearchDocs, type ISearchDoc } from '@/lib/search-cache';
 import { extractJsonlDocsFromContent, type TSearchProvider } from '@/lib/search-extract';
 import { buildSessionKey } from '@/lib/session-key';
@@ -17,7 +18,7 @@ import {
 } from '@/lib/session-scope';
 import type { ITimelineEntry } from '@/types/timeline';
 
-export const SEARCH_PROVIDERS = ['claude', 'codex', 'grok'] as const;
+export const SEARCH_PROVIDERS = ['claude', 'codex', 'grok', 'agy'] as const;
 
 export const MIN_QUERY_LENGTH = 2;
 export const MAX_QUERY_LENGTH = 200;
@@ -308,6 +309,37 @@ const grokSources = async (
   }));
 };
 
+const agySources = async (
+  scopes: ISessionScope[],
+  requestedScope: ISessionScope | null,
+): Promise<TSourceSlot[]> => {
+  const refs = await listAllAgySessions();
+
+  return Promise.all(refs.map(async (ref): Promise<TSourceSlot> => {
+    if (!isAllowedJsonlPath(ref.jsonlPath)) return null;
+    const stat = await statTranscript(ref.jsonlPath);
+    if (stat === null || stat === UNREADABLE) return stat;
+
+    const scope = scopeForCwd(scopes, ref.cwd) ?? globalScope();
+    if (requestedScope && scope.id !== requestedScope.id) return null;
+
+    return {
+      cacheId: ref.jsonlPath,
+      fingerprint: `${stat.mtimeMs}:${stat.size}`,
+      sizeBytes: stat.size,
+      sessionKey: buildSessionKey({
+        provider: 'agy',
+        workspaceId: sessionScopeFor({ provider: 'agy', scopes, cwd: ref.cwd }).workspaceId,
+        sessionId: ref.sessionId,
+      }),
+      workspaceId: scope.id,
+      workspaceName: scope.name,
+      lastActivityMs: stat.mtimeMs,
+      loader: { jsonlPath: ref.jsonlPath, provider: 'agy' },
+    };
+  }));
+};
+
 export interface ISearchSourceSummary {
   sessionKey: string;
   workspaceId: string;
@@ -333,13 +365,14 @@ const collectSources = async (request: ISearchRequest): Promise<{ sources: ISear
   const claudeScopes = requestedScope ? [requestedScope] : scopes;
   const wants = (provider: TSearchProvider) => request.provider === null || request.provider === provider;
 
-  const [claude, codex, grok] = await Promise.all([
+  const [claude, codex, grok, agy] = await Promise.all([
     wants('claude') ? claudeSources(claudeScopes) : Promise.resolve([]),
     wants('codex') ? codexSources(scopes, requestedScope) : Promise.resolve([]),
     wants('grok') ? grokSources(scopes, requestedScope) : Promise.resolve([]),
+    wants('agy') ? agySources(scopes, requestedScope) : Promise.resolve([]),
   ]);
 
-  const slots = [...claude, ...codex, ...grok];
+  const slots = [...claude, ...codex, ...grok, ...agy];
   const sources = slots.filter((slot): slot is ISearchSource => slot !== null && slot !== UNREADABLE);
   sources.sort((a, b) => (
     b.lastActivityMs - a.lastActivityMs

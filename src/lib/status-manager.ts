@@ -30,6 +30,8 @@ import { isCodexJsonlPath, transcriptPresence } from '@/lib/path-validation';
 import { GROK_PROVIDER_ID } from '@/lib/providers/grok';
 import { resolveGrokJsonlPath } from '@/lib/providers/grok/session-detection';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
+import { AGY_PROVIDER_ID } from '@/lib/providers/agy';
+import { resolveAgyJsonlPath } from '@/lib/providers/agy/session-detection';
 import { isAgentPanelType, toSessionHistoryProvider } from '@/lib/agent-panel-types';
 import { runtimeHandleFor, runtimeProviderId } from '@/lib/agent-runtime-handle';
 import { findCodexSessionById, findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
@@ -134,7 +136,7 @@ import {
 } from '@/lib/needs-decision-opener';
 
 const toAlertProvider = (providerId: string | undefined): TAlertProviderId =>
-  providerId === 'codex' || providerId === 'grok' ? providerId : 'claude';
+  providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : 'claude';
 
 /** Thrown inside a poll that a newer one superseded: it stops there and writes nothing more (review r3 C3). */
 class PollSuperseded extends Error {
@@ -152,7 +154,7 @@ interface IRemotePaneRead {
 }
 
 const remoteProofName = (providerId: string): TRemoteProofWant | null =>
-  providerId === 'claude' || providerId === 'codex' || providerId === 'grok' ? providerId : null;
+  providerId === 'claude' || providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : null;
 
 /**
  * The proof cache key: a new session, pane, foreground command or agent launch proves again. The launch stamp
@@ -1241,6 +1243,7 @@ export class StatusManager {
         try {
           if (provider.id === CODEX_PROVIDER_ID) storeJsonlPath = (await findCodexSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
           else if (provider.id === GROK_PROVIDER_ID) storeJsonlPath = (await findGrokSessionByIdOrFail(persistedSessionId))?.jsonlPath ?? null;
+          else if (provider.id === AGY_PROVIDER_ID) storeJsonlPath = await resolveAgyJsonlPath(persistedSessionId);
         } catch {
           return unknown; // a store the agent side could not read: the known transcript stays
         }
@@ -5321,6 +5324,8 @@ export class StatusManager {
         if (tab && tabProvider && tabSessionId) {
           if (tabProvider.id === GROK_PROVIDER_ID) {
             jsonlPath = await resolveGrokJsonlPath(tabSessionId);
+          } else if (tabProvider.id === AGY_PROVIDER_ID) {
+            jsonlPath = await resolveAgyJsonlPath(tabSessionId);
           } else if (tabProvider.id === CODEX_PROVIDER_ID) {
             jsonlPath = (await findCodexSessionById(tabSessionId))?.jsonlPath ?? null;
           } else {

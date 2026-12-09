@@ -177,5 +177,11 @@
   "programClipboardBlocked": "A program in a pane asked to copy text. Blocked. To be asked each time, turn on Settings › Terminal › Clipboard requests from programs.",
   "programClipboardTooLarge": "A program asked to copy more than {max, number} characters. Blocked.",
   "programClipboardFailed": "Could not copy to the clipboard",
-  "copySelectionMismatch": "Not copied: the copied text did not match the selection on screen."
+  "copySelectionMismatch": "Not copied: the copied text did not match the selection on screen.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

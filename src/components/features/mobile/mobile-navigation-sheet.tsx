@@ -14,6 +14,7 @@ import { useTranslations } from 'next-intl';
 import ClaudeCodeIcon from '@/components/icons/claude-code-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import { isAgentPanelType, providerIdForPanelType } from '@/lib/agent-panel-types';
 import { useRouter } from 'next/router';
 import useSidebarItems from '@/hooks/use-sidebar-items';
@@ -233,6 +234,8 @@ const MobileNavigationSheet = ({
               <OpenAIIcon size={16} className="text-foreground" />
             ) : panelType === 'grok-cli' ? (
               <GrokIcon size={16} className="text-foreground" />
+            ) : panelType === 'agy-cli' ? (
+              <AgyIcon size={16} className="text-foreground" />
             ) : panelType === 'web-browser' ? (
               <Globe size={14} className="text-muted-foreground" />
             ) : panelType === 'diff' ? (

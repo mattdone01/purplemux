@@ -948,7 +948,7 @@ export const hasSessionOrUnreachable = async (name: string): Promise<boolean> =>
  */
 export const observeRemoteProviderProcess = async (
   sessionName: string,
-  provider: 'claude' | 'codex' | 'grok',
+  provider: 'claude' | 'codex' | 'grok' | 'agy',
 ): Promise<TStrictRuntimeObservation> => {
   const host = await sessionHostOf(sessionName);
   if (!host) return { state: 'unknown', reason: 'not a remote session' };

@@ -16,6 +16,7 @@ import { createLogger } from '@/lib/logger';
 export const OWNER_GATE_MODE_KEY = 'mission.opener.mode';
 export const OWNER_CHAT_KEY = 'mission.opener.owner-chat';
 export const RECORDS_ROOT_KEY = 'mission.opener.records-root';
+export const ADVISOR_ROLE_KEY = 'mission.role.advisor';
 
 /** The identity of a sender the gate accepts as the owner's chat: only a `launch` credential proves the tab (ADR-0010). */
 export const OWNER_CHAT_IDENTITY = 'launch';
@@ -134,7 +135,7 @@ export const ownerGateValueRefusal = (key: string, value: string): string | null
       ? null
       : `${key} must be ${OWNER_GATE_MODES.join(', ')}, got ${JSON.stringify(value)}`;
   }
-  if (key === OWNER_CHAT_KEY) {
+  if (key === OWNER_CHAT_KEY || key === ADVISOR_ROLE_KEY) {
     return BINDING_RE.test(value.trim()) ? null : `${key} must be <workspaceId>/<tabId> (ws-.../tab-...), got ${JSON.stringify(value)}`;
   }
   return null;

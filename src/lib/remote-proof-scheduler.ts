@@ -15,7 +15,7 @@ import type { TStrictRuntimeObservation } from '@/lib/process-utils';
  *   dropped (the next poll asks again).
  */
 
-export type TRemoteProofWant = 'claude' | 'codex' | 'grok';
+export type TRemoteProofWant = 'claude' | 'codex' | 'grok' | 'agy';
 
 export interface IRemoteProofRequest {
   tabId: string;

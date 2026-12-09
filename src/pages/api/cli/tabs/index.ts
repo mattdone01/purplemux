@@ -47,7 +47,7 @@ import type { TRotateAt } from '@/types/context-lifecycle';
 
 const log = createLogger('api:cli:tabs');
 
-const VALID_PANEL_TYPES: TPanelType[] = ['terminal', 'claude-code', 'codex-cli', 'grok-cli', 'agent-sessions', 'web-browser', 'diff'];
+const VALID_PANEL_TYPES: TPanelType[] = ['terminal', 'claude-code', 'codex-cli', 'grok-cli', 'agy-cli', 'agent-sessions', 'web-browser', 'diff'];
 
 type TRemoteHostCheck = { ok: true; host: string } | { ok: false; status: number; body: Record<string, unknown> };
 
@@ -55,6 +55,7 @@ type TRemoteHostCheck = { ok: true; host: string } | { ok: false; status: number
 const REMOTE_TYPE_REFUSAL: Partial<Record<TPanelType, string>> = {
   'codex-cli': 'codex-cli cannot run on a remote host: its managed launch proves the Codex process on this host (ADR-0021, ADR-0022)',
   'grok-cli': 'grok-cli cannot run on a remote host yet: there is no remote hook for it (ADR-0022)',
+  'agy-cli': 'agy-cli cannot run on a remote host yet: there is no remote hook for it (ADR-0022)',
 };
 
 /** A remote tab (ADR-0022): a registered host, and a terminal or a claude-code tab. */

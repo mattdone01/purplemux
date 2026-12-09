@@ -26,7 +26,7 @@ const composerMarker = (panelType: TPanelType | undefined): string | null => (pa
   ? '›'
   : panelType === 'claude-code'
     ? '❯'
-    : panelType === 'grok-cli'
+    : panelType === 'grok-cli' || panelType === 'agy-cli'
       ? '[›❯>]'
       : null);
 

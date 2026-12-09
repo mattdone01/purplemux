@@ -238,6 +238,13 @@ export const ACTIONS = {
     defaultKey: `${mod}+shift+g`,
     display: { mac: '⌘⇧G', other: 'Ctrl+Shift+G' },
   },
+  'view.mode_agy': {
+    id: 'view.mode_agy',
+    label: 'Switch to Antigravity mode',
+    category: 'view',
+    defaultKey: `${mod}+shift+a`,
+    display: { mac: '⌘⇧A', other: 'Ctrl+Shift+A' },
+  },
   'view.mode_diff': {
     id: 'view.mode_diff',
     label: 'Toggle Git panel',

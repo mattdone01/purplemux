@@ -6,7 +6,7 @@ import type { TPanelType } from '@/types/terminal';
  * server registry (`@/lib/providers`) pulls in Node-only modules, so the UI
  * reads this table instead of importing a provider.
  */
-export const AGENT_PANEL_TYPES = ['claude-code', 'codex-cli', 'grok-cli'] as const;
+export const AGENT_PANEL_TYPES = ['claude-code', 'codex-cli', 'grok-cli', 'agy-cli'] as const;
 
 export type TAgentPanelType = Extract<TPanelType, typeof AGENT_PANEL_TYPES[number]>;
 
@@ -19,12 +19,14 @@ export const PROVIDER_ID_BY_PANEL_TYPE: Record<TAgentPanelType, string> = {
   'claude-code': 'claude',
   'codex-cli': 'codex',
   'grok-cli': 'grok',
+  'agy-cli': 'agy',
 };
 
 export const AGENT_DISPLAY_NAME: Record<TAgentPanelType, string> = {
   'claude-code': 'Claude',
   'codex-cli': 'Codex',
   'grok-cli': 'Grok',
+  'agy-cli': 'Antigravity',
 };
 
 export const providerIdForPanelType = (panelType: TPanelType | undefined): string | undefined =>
@@ -50,6 +52,7 @@ export const AGENT_PROCESS_NAMES: Record<TAgentPanelType, readonly string[]> = {
   'claude-code': ['claude'],
   'codex-cli': ['codex', 'node'],
   'grok-cli': ['grok', 'agent'],
+  'agy-cli': ['agy'],
 };
 
 export const processMatchesPanelType = (
@@ -65,4 +68,4 @@ export const processMatchesPanelType = (
 export const toSessionHistoryProvider = (
   providerId: string | undefined | null,
 ): TSessionHistoryProvider =>
-  providerId === 'codex' || providerId === 'grok' ? providerId : 'claude';
+  providerId === 'codex' || providerId === 'grok' || providerId === 'agy' ? providerId : 'claude';

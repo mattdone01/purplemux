@@ -10,6 +10,7 @@ import { claudeProvider } from '@/lib/providers/claude';
 import { runCodexPreflight, invalidateCodexPreflight } from '@/lib/providers/codex/preflight';
 import { checkGrokLogin, invalidateGrokPreflight, runGrokPreflight } from '@/lib/providers/grok/preflight';
 import { loginFields } from '@/types/preflight';
+import { checkAgyLogin, invalidateAgyPreflight, runAgyPreflight } from '@/lib/providers/agy/preflight';
 import { parseSemanticVersion } from '@/lib/process-utils';
 
 const execFile = promisify(execFileCb);
@@ -178,13 +179,15 @@ export const getCachedPreflightStatus = async (): Promise<IPreflightResult> => {
 
 export const getRuntimePreflightStatus = async (): Promise<IRuntimePreflightResult> => {
   shellPathCache = await resolveShellPathAsync();
-  const [tmux, git, claudeFull, codex, grok, grokLoggedIn] = await Promise.all([
+  const [tmux, git, claudeFull, codex, grok, grokLoggedIn, agy, agyLoggedIn] = await Promise.all([
     checkTool('tmux', ['-V'], parseSemanticVersion),
     checkTool('git', ['--version'], parseSemanticVersion),
     claudeProvider.preflight(),
     runCodexPreflight(),
     runGrokPreflight(),
     checkGrokLogin(),
+    runAgyPreflight(),
+    checkAgyLogin(),
   ]);
 
   return {
@@ -207,6 +210,12 @@ export const getRuntimePreflightStatus = async (): Promise<IRuntimePreflightResu
       version: grok.version,
       binaryPath: grok.binaryPath,
       ...loginFields(grokLoggedIn),
+    },
+    agy: {
+      installed: agy.installed,
+      version: agy.version,
+      binaryPath: agy.binaryPath,
+      loggedIn: agyLoggedIn,
     },
   };
 };
@@ -236,4 +245,5 @@ export const invalidateRuntimeCache = (): void => {
   inflightRequest = null;
   invalidateCodexPreflight();
   invalidateGrokPreflight();
+  invalidateAgyPreflight();
 };

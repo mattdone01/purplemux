@@ -428,6 +428,28 @@ export class NotesService {
         authorizedAt: now,
       };
     }
+    if (caller.verified && caller.workspaceId && caller.tabId && to.role === 'advisor') {
+      return {
+        mode: 'coordinator',
+        sender: { workspaceId: caller.workspaceId, tabId: caller.tabId },
+        authorizedAt: now,
+      };
+    }
+    if (caller.verified && caller.workspaceId && caller.tabId && this.deps.roles) {
+      const advisorHolder = await r.roleHolder('advisor', null).catch(() => null);
+      if (
+        advisorHolder
+        && !('status' in advisorHolder)
+        && advisorHolder.workspaceId === caller.workspaceId
+        && advisorHolder.tabId === caller.tabId
+      ) {
+        return {
+          mode: 'coordinator',
+          sender: { workspaceId: caller.workspaceId, tabId: caller.tabId },
+          authorizedAt: now,
+        };
+      }
+    }
     if (caller.workspaceId && targetWorkspaceId === caller.workspaceId) {
       return { mode: 'local', sender: { workspaceId: caller.workspaceId, tabId: caller.tabId }, authorizedAt: now };
     }

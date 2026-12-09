@@ -636,8 +636,8 @@ agentof() {
   a_argv0=\${a_argv%%"$nl"*}; a_entry=
   case "$a_argv" in *"$nl"*) a_entry=\${a_argv#*"$nl"} ;; esac
   a_exe=\${a_argv0##*/}
-  case "$a_exe" in claude|codex|grok) agent=1 ;; esac
-  case "$a_comm" in claude|codex|grok) agent=1 ;; esac
+  case "$a_exe" in claude|codex|grok|agy) agent=1 ;; esac
+  case "$a_comm" in claude|codex|grok|agy) agent=1 ;; esac
   case "$a_exe" in node|bun) case "$a_entry" in */claude.js|*/codex.js|*/grok.js|*/@anthropic-ai/claude-code/*|*/@openai/codex/*|*/grok-cli/*) agent=1 ;; esac ;; esac
 }
 marked=$(grep -Hz '^PMUX_TAB_ID=' /proc/[0-9]*/environ 2>/dev/null | tr '\\n\\0' '?\\n' \\

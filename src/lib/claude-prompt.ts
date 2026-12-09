@@ -27,7 +27,7 @@ It reads the port from \`~/.purplemux/port\` and this tab's own token from
 \`\`\`bash
 purplemux workspaces                                # list all workspaces
 purplemux tab list -w ${ws.id}                        # list tabs in this workspace
-purplemux tab create -w ${ws.id} [-n NAME] [-t TYPE]  # create a tab (type: terminal | claude-code | codex-cli | grok-cli | agent-sessions | web-browser | diff)
+purplemux tab create -w ${ws.id} [-n NAME] [-t TYPE]  # create a tab (type: terminal | claude-code | codex-cli | grok-cli | agy-cli | agent-sessions | web-browser | diff)
                     [--reports-to TAB_ID]              # its watchdog nudges go to TAB_ID, not the workspace orchestrator
                     [--report-on MARKERS]              # forward only these end lines, e.g. DONE,BLOCKED,NEEDS-DECISION (default: all five)
 purplemux tab send -w ${ws.id} TAB_ID CONTENT...      # send input to a tab
@@ -82,7 +82,7 @@ purplemux api-guide
   value, not a sign the tab is dead. Do not gate actions on \`alive\`. Use the
   browser-specific HTTP endpoints (\`/browser/url\`, \`/browser/screenshot\`, …;
   see \`purplemux api-guide\`) directly.
-- **\`terminal\` / \`claude-code\` / \`codex-cli\` / \`grok-cli\` tabs**: run inside tmux, so \`alive\` is a valid
+- **\`terminal\` / \`claude-code\` / \`codex-cli\` / \`grok-cli\` / \`agy-cli\` tabs**: run inside tmux, so \`alive\` is a valid
   liveness signal.
 ${standingOrders ? `\n${standingOrders}` : ''}`;
 };

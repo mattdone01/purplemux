@@ -204,7 +204,7 @@ export const dispatchAttentionOpenedAlerts = async (
 };
 
 const toAlertProvider = (id: string | undefined): TAlertProviderId =>
-  id === 'codex' || id === 'grok' ? id : 'claude';
+  id === 'codex' || id === 'grok' || id === 'agy' ? id : 'claude';
 
 /** The server's own lookups and its alert and push path; `mission-reply` alerts use them too. */
 export const attentionAlertDeps = (): IAttentionAlertDeps => ({

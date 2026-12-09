@@ -188,7 +188,7 @@ echo "$dir | restarts=$(cat "$FAKE_STATE/restarts" 2>/dev/null || echo 0) fd9=$f
 ls -A "$dir/hook-spool" 2>/dev/null > "$FAKE_STATE/spool-at-install"
 [[ -e "$FAKE_STATE/hook-install-fail" ]] && { echo "render exploded" >&2; exit 1; }
 mkdir -p "$dir"
-for name in status-hook.sh statusline.sh codex-hook.sh grok-hook.sh; do
+for name in status-hook.sh statusline.sh codex-hook.sh grok-hook.sh agy-hook.sh; do
   echo "# release $name" > "$dir/$name"
   echo "WROTE $dir/$name"
 done
@@ -1567,7 +1567,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       expect(order.indexOf('restart 1')).toBeGreaterThan(install);
       expect(h.log('hook-install')).toBe(`${pmux()} | restarts=0 fd9=closed\n`);
       expect(fs.readFileSync(path.join(pmux(), 'status-hook.sh'), 'utf-8')).toBe('# release status-hook.sh\n');
-      expect(field(out, 'HOOKS')).toBe(`pre-installed 4 scripts (4 changed) from ${h.env.DEPLOY_HOOK_INSTALL}`);
+      expect(field(out, 'HOOKS')).toBe(`pre-installed 5 scripts (5 changed) from ${h.env.DEPLOY_HOOK_INSTALL}`);
     });
 
     it('a failed pre-install refuses with exit 1 before the swap or any restart, and releases the lease', () => {
@@ -1596,7 +1596,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       const { status, out } = h.run([h.sha(), '--dry-run']);
       expect(status, out).toBe(0);
       expect(field(out, 'VERDICT')).toBe('dry-run');
-      expect(field(out, 'HOOKS')).toBe(`dry run: the release rendered 4 scripts (4 changed) into a scratch directory; ${pmux()} untouched`);
+      expect(field(out, 'HOOKS')).toBe(`dry run: the release rendered 5 scripts (5 changed) into a scratch directory; ${pmux()} untouched`);
       expect(h.log('hook-install')).not.toContain(`${pmux()} |`);
       expect(fs.existsSync(path.join(pmux(), 'status-hook.sh'))).toBe(false);
       expect(restarts(h)).toBe(0);
@@ -1640,7 +1640,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(4);
       expect(field(out, 'VERDICT')).toBe('rolled-back');
-      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 4 scripts \(4 changed\) from .*; 1 spooled event\(s\) set aside in hook-spool\/bad\/rollback-/);
+      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 5 scripts \(5 changed\) from .*; 1 spooled event\(s\) set aside in hook-spool\/bad\/rollback-/);
       expect(setAside().map((f) => f.split('/')[1])).toEqual(['1000-1-aa.json']);
     });
 
@@ -1666,7 +1666,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       const { status, out } = h.run([h.sha()]);
       expect(status, out).toBe(4);
       expect(field(out, 'VERDICT')).toBe('rollback-failed');
-      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 4 scripts \(4 changed\) from .*; rollback-unhealthy; spool kept$/);
+      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 5 scripts \(5 changed\) from .*; rollback-unhealthy; spool kept$/);
       expect(setAside()).toEqual([]);
       expect(fs.readdirSync(spool())).toEqual(['1000-1-aa.json']);
     });
@@ -1718,7 +1718,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       seedSpool(['1000-1-aa.json', '2000-1-bb.json', '.floors.json']);
       const { status, out } = h.run([h.commit('second')]);
       expect(status, out).toBe(0);
-      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 4 scripts \(4 changed\) from .*; 2 stale spooled event\(s\) set aside in hook-spool\/bad\/stale-\d{8}T\d{6}Z \(the running server does not drain the spool\)$/);
+      expect(field(out, 'HOOKS')).toMatch(/^pre-installed 5 scripts \(5 changed\) from .*; 2 stale spooled event\(s\) set aside in hook-spool\/bad\/stale-\d{8}T\d{6}Z \(the running server does not drain the spool\)$/);
       expect(setAside('stale-').map((f) => f.split('/')[1]).sort()).toEqual(['1000-1-aa.json', '2000-1-bb.json']);
       // Already gone when the new scripts went in; the floors file is not an event.
       expect(fs.readFileSync(path.join(h.state, 'spool-at-install'), 'utf-8').split('\n').filter(Boolean).sort()).toEqual(['.floors.json', 'bad']);
@@ -1742,7 +1742,7 @@ describe('scripts/deploy-live.sh', { timeout: 60_000 }, () => {
       seedSpool(['1000-1-aa.json']);
       const { status, out } = h.run([h.commit('second')]);
       expect(status, out).toBe(0);
-      expect(field(out, 'HOOKS')).toBe(`pre-installed 4 scripts (4 changed) from ${h.env.DEPLOY_HOOK_INSTALL}`);
+      expect(field(out, 'HOOKS')).toBe(`pre-installed 5 scripts (5 changed) from ${h.env.DEPLOY_HOOK_INSTALL}`);
       expect(setAside('stale-')).toEqual([]);
       expect(fs.readdirSync(spool())).toEqual(['1000-1-aa.json']);
     });

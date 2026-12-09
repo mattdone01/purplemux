@@ -7,6 +7,7 @@ import { useTranslations } from 'next-intl';
 import ClaudeCodeIcon from '@/components/icons/claude-code-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import { isAgentPanelType } from '@/lib/agent-panel-types';
 import ProcessIcon from '@/components/icons/process-icon';
 import { cn } from '@/lib/utils';
@@ -187,6 +188,8 @@ const PaneTabItem = ({
             <OpenAIIcon className="mx-0.5 h-3 w-3 shrink-0 text-foreground" aria-label="Codex" />
           ) : tab.panelType === 'grok-cli' ? (
             <GrokIcon className="mx-0.5 h-3 w-3 shrink-0 text-foreground" aria-label="Grok" />
+          ) : tab.panelType === 'agy-cli' ? (
+            <AgyIcon className="mx-0.5 h-3 w-3 shrink-0 text-foreground" aria-label="Antigravity" />
           ) : tab.panelType === 'web-browser' ? (
             <Globe className="mx-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
           ) : tab.panelType === 'diff' ? (

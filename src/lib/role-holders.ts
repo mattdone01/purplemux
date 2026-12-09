@@ -1,5 +1,5 @@
 import { createLogger } from '@/lib/logger';
-import { OWNER_CHAT_KEY, parseOwnerChat } from '@/lib/mission-owner-gate';
+import { ADVISOR_ROLE_KEY, OWNER_CHAT_KEY, parseOwnerChat } from '@/lib/mission-owner-gate';
 import { DEPLOYER_KEY, parseDeployer } from '@/lib/token-scope-config';
 
 // Role addressing (mc-receipts R2, design §2 "Addressing a role"). A name is a label, never an address (M11): a
@@ -12,7 +12,7 @@ import { DEPLOYER_KEY, parseDeployer } from '@/lib/token-scope-config';
 
 const log = createLogger('role-holders');
 
-export const ROLES = ['owner-chat', 'scrum-master', 'orchestrator', 'deployer'] as const;
+export const ROLES = ['owner-chat', 'scrum-master', 'orchestrator', 'advisor', 'deployer'] as const;
 export type TRole = (typeof ROLES)[number];
 
 export const isRole = (value: unknown): value is TRole =>
@@ -23,6 +23,7 @@ export const ROLE_SOURCES: Record<TRole, string> = {
   'owner-chat': `fleet-config:${OWNER_CHAT_KEY}`,
   'scrum-master': 'portfolio-selection',
   orchestrator: 'workspace-orchestration',
+  advisor: `fleet-config:${ADVISOR_ROLE_KEY}`,
   deployer: `fleet-config:${DEPLOYER_KEY}`,
 };
 
@@ -30,6 +31,8 @@ export const ROLE_SOURCES: Record<TRole, string> = {
 export const ROLE_UNHELD_REASONS = {
   'owner-chat-unset': `the fleet key ${OWNER_CHAT_KEY} is not set`,
   'owner-chat-invalid': `the fleet key ${OWNER_CHAT_KEY} is not <workspaceId>/<tabId>`,
+  'advisor-unset': `the fleet key ${ADVISOR_ROLE_KEY} is not set`,
+  'advisor-invalid': `the fleet key ${ADVISOR_ROLE_KEY} is not <workspaceId>/<tabId>`,
   'deployer-unset': `the fleet key ${DEPLOYER_KEY} is not set`,
   'deployer-invalid': `the fleet key ${DEPLOYER_KEY} is not <workspaceId>/<tabId>`,
   'no-portfolio-selection': 'no portfolio selection names a Scrum Master tab',
@@ -58,6 +61,8 @@ export interface IRoleHolderDeps {
   ownerChatValue: () => Promise<string | null>;
   /** The raw value of `deploy.deployer`, or null when unset. Absent: the role is unset. Throws when unreadable. */
   deployerValue?: () => Promise<string | null>;
+  /** The raw value of `mission.role.advisor`, or null when unset. Optional so existing fakes keep compiling. */
+  advisorValue?: () => Promise<string | null>;
   /** The current portfolio selection's manager tab, or null. */
   scrumMasterSeat: () => Promise<{ workspaceId: string; tabId: string } | null>;
   /** The workspace's enabled orchestrator tab (`orchestratorTabId` while `enabled`), or null; `exists` false: no workspace. */
@@ -97,7 +102,7 @@ export const describeHolder = async (deps: IRoleHolderDeps, workspaceId: string,
 
 /** The tab only (no names, no liveness): what routing needs. */
 export const roleHolderTab = async (
-  deps: Pick<IRoleHolderDeps, 'ownerChatValue' | 'deployerValue' | 'scrumMasterSeat' | 'orchestration'>, role: TRole, workspaceId?: string | null,
+  deps: Pick<IRoleHolderDeps, 'ownerChatValue' | 'deployerValue' | 'advisorValue' | 'scrumMasterSeat' | 'orchestration'>, role: TRole, workspaceId?: string | null,
 ): Promise<{ workspaceId: string; tabId: string } | TRoleUnheld> => {
   const ws = workspaceId ?? null;
   try {
@@ -114,6 +119,13 @@ export const roleHolderTab = async (
       const { deployer } = parseDeployer(raw);
       if (!deployer) return unheld(role, 'deployer-invalid', ws, JSON.stringify(raw));
       return deployer;
+    }
+    if (role === 'advisor') {
+      const raw = deps.advisorValue ? await deps.advisorValue() : null;
+      if (raw === null) return unheld(role, 'advisor-unset', ws);
+      const { ownerChat } = parseOwnerChat(raw);
+      if (!ownerChat) return unheld(role, 'advisor-invalid', ws, JSON.stringify(raw));
+      return ownerChat;
     }
     if (role === 'scrum-master') {
       const seat = await deps.scrumMasterSeat();
@@ -177,7 +189,12 @@ export const roleNameModeRefusal = (key: string, value: string): string | null =
 const fold = (text: string): string => text.toLowerCase().replace(/[\s_-]+/g, '');
 
 /** The words of a workspace name that look like a role, in the order of ROLES. */
-const ROLE_WORDS: Partial<Record<TRole, string>> = { 'owner-chat': 'owner', 'scrum-master': 'scrummaster', orchestrator: 'orchestrator' };
+const ROLE_WORDS: Partial<Record<TRole, string>> = {
+  'owner-chat': 'owner',
+  'scrum-master': 'scrummaster',
+  orchestrator: 'orchestrator',
+  advisor: 'advisor',
+};
 
 /** The roles a workspace name claims by its words. */
 export const rolesNamedBy = (name: string): TRole[] => {
@@ -234,6 +251,7 @@ export const defaultRoleHolderDeps = async (): Promise<IRoleHolderDeps> => {
   return {
     ownerChatValue: async () => fleetConfig.valueOf(await fleetConfig.readFleetConfig(), OWNER_CHAT_KEY)?.value ?? null,
     deployerValue: async () => fleetConfig.valueOf(await fleetConfig.readFleetConfig(), DEPLOYER_KEY)?.value ?? null,
+    advisorValue: async () => fleetConfig.valueOf(await fleetConfig.readFleetConfig(), ADVISOR_ROLE_KEY)?.value ?? null,
     scrumMasterSeat: async () => {
       const seat = getPortfolioStore().currentSelection()?.selection;
       return seat?.managerWorkspaceId && seat.managerTabId ? { workspaceId: seat.managerWorkspaceId, tabId: seat.managerTabId } : null;

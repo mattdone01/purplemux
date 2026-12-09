@@ -100,7 +100,7 @@ describe('grok tab agent state', () => {
 
 describe('agent panel type table', () => {
   it('carries all three agents and maps both directions', () => {
-    expect(AGENT_PANEL_TYPES).toEqual(['claude-code', 'codex-cli', 'grok-cli']);
+    expect(AGENT_PANEL_TYPES).toEqual(['claude-code', 'codex-cli', 'grok-cli', 'agy-cli']);
     for (const panelType of AGENT_PANEL_TYPES) {
       const providerId = providerIdForPanelType(panelType);
       expect(providerId).toBeDefined();

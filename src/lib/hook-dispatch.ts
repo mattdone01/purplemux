@@ -13,6 +13,10 @@ import { grokHookEvent, parseGrokToolActivity } from '@/lib/providers/grok/hook-
 import { grokHookEvents } from '@/lib/providers/grok/hook-events';
 import type { IAgentHookMetaPatch } from '@/lib/providers/types';
 import { isCodexJsonlPath, refreshCodexRootReal } from '@/lib/path-validation';
+import { processAgyHookPayload, shouldEmitAgyHookEvent } from '@/lib/providers/agy/hook-handler';
+import { agyHookEvent, parseAgyToolActivity } from '@/lib/providers/agy/hook-payload';
+import { agyHookEvents } from '@/lib/providers/agy/hook-events';
+import { isAgySubagentConversation } from '@/lib/providers/agy/session-store';
 import { handleRemoteClaudeHook } from '@/lib/remote-hook';
 import { registerAddress } from '@/lib/messaging-directory';
 import {
@@ -332,6 +336,59 @@ const handleGrokHook = ({ query, body, replayedAt, occurredAt }: IHookDelivery):
   return NO_CONTENT;
 };
 
+const handleAgyHook = ({ query, body, replayedAt, occurredAt }: IHookDelivery): IHookOutcome => {
+  const payload = bodyRecord(body);
+  const tmuxSession = queryString(query, 'tmuxSession');
+  if (!tmuxSession) {
+    log.warn({ event: payload.hookEventName }, 'agy hook missing tmuxSession');
+    return { status: 400, error: 'missing tmuxSession' };
+  }
+  const event = agyHookEvent(payload.hookEventName);
+  log.debug(
+    { tmuxSession, event: payload.hookEventName, replayedAt },
+    `agy ${payload.hookEventName ?? 'unknown'}`,
+  );
+
+  const statusManager = getStatusManager();
+  const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : null;
+  if (conversationId && isAgySubagentConversation(conversationId)) {
+    log.debug(
+      { tmuxSession, event: payload.hookEventName, conversationId, replayedAt },
+      'agy subagent hook ignored: it does not describe the tab',
+    );
+    return NO_CONTENT;
+  }
+
+  const { result, translation } = processAgyHookPayload(payload);
+  const applied = translation.meta
+    ? statusManager.applyAgentHookMeta('agy', tmuxSession, translation.meta, replayedAt ?? occurredAt)
+    : null;
+  if (!applied) {
+    log.debug({ tmuxSession, event: payload.hookEventName, reason: 'unknown-session' }, 'agy hook skipped');
+    return NO_CONTENT;
+  }
+
+  if (translation.sessionInfo && !applied.stale) {
+    agyHookEvents.emit('session-info', tmuxSession, translation.sessionInfo);
+  }
+
+  if (event === 'post_tool_use') {
+    const activity = parseAgyToolActivity(payload);
+    if (activity) statusManager.handleToolActivity('agy', tmuxSession, activity, replayedAt);
+    if (applied.cliState === 'needs-input') {
+      statusManager.handleProviderEvent('agy', tmuxSession, { kind: 'prompt-submit' }, replayedAt);
+    }
+  }
+
+  if (!result.ok) {
+    log.debug({ tmuxSession, event: payload.hookEventName, reason: result.reason }, 'agy hook skipped');
+  }
+  if (translation.event && shouldEmitAgyHookEvent(payload, applied.cliState)) {
+    statusManager.handleProviderEvent('agy', tmuxSession, translation.event, replayedAt ?? occurredAt, { replayed: replayedAt !== undefined });
+  }
+  return NO_CONTENT;
+};
+
 /**
  * The hook route's handler without the HTTP layer: the route calls it for a
  * live POST, the spool drain for a replayed one (ADR-0020), so both apply an
@@ -346,6 +403,7 @@ export const dispatchHook = async (delivery: IHookDelivery): Promise<IHookOutcom
   switch (localHookHandler(delivery.query)) {
     case 'codex': return handleCodexHook(delivery);
     case 'grok': return handleGrokHook(delivery);
+    case 'agy': return handleAgyHook(delivery);
     case 'claude-tool': return handleClaudeToolHook(delivery);
     case 'claude-stop': return handleClaudeStopHook(delivery);
     default: return handleClaudeHook(delivery);

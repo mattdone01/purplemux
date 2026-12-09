@@ -14,7 +14,7 @@ export const LATE_TOOL_MS = 3_000;
  * The providers whose hooks report each tool call: Claude PostToolUse (matched to Edit|Write|MultiEdit|NotebookEdit|
  * Bash, `hook-settings.ts`), Grok `post_tool_use`, Codex PostToolUse. A turn of any other provider counts no tools.
  */
-export const TOOL_FEED_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'grok']);
+export const TOOL_FEED_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'grok', 'agy']);
 
 /**
  * An acting call: an edit, a write or a shell command, the class Claude's matcher already sends. Grok and Codex

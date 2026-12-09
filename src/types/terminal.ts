@@ -12,7 +12,7 @@ export type TDisconnectReason = 'max-connections' | 'pty-error' | 'session-not-f
 /** Why a run of lost attaches (4001 with no frame between) goes on: the served reason, through the hook's label map. */
 export type TLostAttachReason = 'runner-unavailable' | 'tmux-unanswered' | 'tmux-missing' | 'remote-unreachable' | 'attach-lost' | 'unknown';
 
-export type TPanelType = 'terminal' | 'claude-code' | 'codex-cli' | 'grok-cli' | 'agent-sessions' | 'web-browser' | 'diff';
+export type TPanelType = 'terminal' | 'claude-code' | 'codex-cli' | 'grok-cli' | 'agy-cli' | 'agent-sessions' | 'web-browser' | 'diff';
 /** A claude-code tab's fixed tool configuration (ADR-0040). */
 export type TTabRole = 'evaluator';
 export type TDiffViewMode = 'split' | 'unified';

@@ -33,7 +33,7 @@ export type TSubmitResult =
  * an empty composer as proof: on the others an empty composer is also what keys lost during a boot leave.
  */
 export const hasPromptSubmitHook = (panelType: TPanelType | undefined, remote: boolean): boolean =>
-  panelType === 'claude-code' || (!remote && (panelType === 'codex-cli' || panelType === 'grok-cli'));
+  panelType === 'claude-code' || (!remote && (panelType === 'codex-cli' || panelType === 'grok-cli' || panelType === 'agy-cli'));
 
 /** A turn-starting submit after the baseline, or `busy` from a state that was not, unless a Codex tool event set it. */
 export const hasSubmitProof = (baseline: ISubmitEvidence, current: ISubmitEvidence | null): boolean => {

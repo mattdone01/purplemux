@@ -177,5 +177,11 @@
   "programClipboardBlocked": "Bir bölmedeki program metin kopyalamak istedi. Engellendi. Her seferinde sorulması için Ayarlar › Terminal › Programlardan pano istekleri seçeneğini açın.",
   "programClipboardTooLarge": "Bir program {max, number} karakterden fazla metin kopyalamak istedi. Engellendi.",
   "programClipboardFailed": "Panoya kopyalanamadı",
-  "copySelectionMismatch": "Kopyalanmadı: kopyalanan metin ekrandaki seçimle eşleşmedi."
+  "copySelectionMismatch": "Kopyalanmadı: kopyalanan metin ekrandaki seçimle eşleşmedi.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

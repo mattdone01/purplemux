@@ -5,6 +5,7 @@ import Spinner from '@/components/ui/spinner';
 import ClaudeCodeIcon from '@/components/icons/claude-code-icon';
 import OpenAIIcon from '@/components/icons/openai-icon';
 import GrokIcon from '@/components/icons/grok-icon';
+import AgyIcon from '@/components/icons/agy-icon';
 import ProcessIcon from '@/components/icons/process-icon';
 import { cn } from '@/lib/utils';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -16,6 +17,7 @@ import useIsMac from '@/hooks/use-is-mac';
 import { buildClaudeLaunchCommand } from '@/lib/providers/claude/client';
 import { fetchCodexLaunchCommand } from '@/lib/providers/codex/client';
 import { fetchGrokLaunchCommand } from '@/lib/providers/grok/client';
+import { fetchAgyLaunchCommand } from '@/lib/providers/agy/client';
 import { toast } from 'sonner';
 import { notifyCodexLaunchFailed } from '@/lib/codex-notifications';
 import useConfigStore from '@/hooks/use-config-store';
@@ -51,6 +53,7 @@ const defaultKeyForPanelType = (panelType?: TPanelType): string => {
     case 'web-browser': return 'web-browser';
     case 'codex-cli': return 'codex';
     case 'grok-cli': return 'grok';
+    case 'agy-cli': return 'agy';
     case 'agent-sessions': return 'agent-sessions';
     case 'diff':
     case 'claude-code':
@@ -75,6 +78,7 @@ const PaneNewTabMenu = ({ paneId, isCreating, activePanelType, onCreateTab }: IP
       { key: 'claude', type: 'claude-code' as const, icon: <ClaudeCodeIcon className="h-3.5 w-3.5" />, label: t('claudeNewConversation'), startAgent: 'claude' as const },
       { key: 'codex', type: 'codex-cli' as const, icon: <OpenAIIcon className="h-3.5 w-3.5" />, label: t('codexNewConversation'), startAgent: 'codex' as const },
       { key: 'grok', type: 'grok-cli' as const, icon: <GrokIcon className="h-3.5 w-3.5" />, label: t('grokNewConversation'), startAgent: 'grok' as const },
+      { key: 'agy', type: 'agy-cli' as const, icon: <AgyIcon className="h-3.5 w-3.5" />, label: t('agyNewConversation'), startAgent: 'agy' as const },
       { key: 'orchestrate', type: 'claude-code' as const, icon: <Crown className="h-3.5 w-3.5 text-ui-amber" />, label: to('startOrchestration') },
       { key: 'agent-sessions', type: 'agent-sessions' as const, icon: <History className="h-3.5 w-3.5 text-muted-foreground" />, label: t('sessionList') },
       { key: 'terminal', type: 'terminal' as const, icon: <ProcessIcon className="h-3.5 w-3.5 text-muted-foreground" />, label: 'Terminal' },
@@ -132,10 +136,23 @@ const PaneNewTabMenu = ({ paneId, isCreating, activePanelType, onCreateTab }: IP
     }
   }, [ensureAgentInstalled, onCreateTab, t]);
 
+  const launchAgyNewConversation = useCallback(async () => {
+    if (!await ensureAgentInstalled('agy')) return;
+    try {
+      onCreateTab('agy-cli', { command: await fetchAgyLaunchCommand() });
+    } catch {
+      toast.error(t('agyLaunchFailed'));
+    }
+  }, [ensureAgentInstalled, onCreateTab, t]);
+
   const handleStartAgent = useCallback(async (agent: TAgentInstallProvider) => {
     setOpen(false);
     if (agent === 'grok') {
       void launchGrokNewConversation();
+      return;
+    }
+    if (agent === 'agy') {
+      void launchAgyNewConversation();
       return;
     }
     if (agent === 'claude') {
@@ -148,7 +165,7 @@ const PaneNewTabMenu = ({ paneId, isCreating, activePanelType, onCreateTab }: IP
       return;
     }
     void launchCodexNewConversation();
-  }, [ensureAgentInstalled, launchCodexNewConversation, launchGrokNewConversation, onCreateTab, wsId]);
+  }, [ensureAgentInstalled, launchAgyNewConversation, launchCodexNewConversation, launchGrokNewConversation, onCreateTab, wsId]);
 
   const handleOpenList = (item: typeof menuItems[number]) => {
     setOpen(false);

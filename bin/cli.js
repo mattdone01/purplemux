@@ -2170,8 +2170,8 @@ const NOTE_USAGE = 'usage: note send (--to-epic SLUG | --to-workspace WS | --to-
 const NOTE_VALUE_FLAGS = ['--to-epic', '--to-workspace', '--to-role', '-w', '--workspace', '--subject', '--file', '-f', '--from-epic', '--epic',
   '--comment', '--supersede'];
 // mc-receipts R2: a role is resolved by the server from its one source, never from a workspace name.
-const ROLES = ['owner-chat', 'scrum-master', 'orchestrator'];
-// `role show` also answers the deployer role (token scoping); a note goes to the three above only.
+const ROLES = ['owner-chat', 'scrum-master', 'orchestrator', 'advisor'];
+// `role show` also answers the deployer role (token scoping); a note goes to the four above only.
 const SHOW_ROLES = [...ROLES, 'deployer'];
 // ADR-0050: a newer note or message of the same sender, target and key replaces an older one not yet read.
 const SUPERSEDE_KEY = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -2323,7 +2323,7 @@ const cmdNote = async (args) => {
 };
 
 // mc-receipts R2 (design §2): who holds each role and where that was read. A name is a label, never an address.
-const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator|deployer] [-w WS] [--json]'
+const ROLE_USAGE = 'usage: role show [owner-chat|scrum-master|orchestrator|advisor|deployer] [-w WS] [--json]'
   + ' | role grant owner-chat|deployer (--value WS/TAB | --unset) [--json]';
 // mc-receipts R7: the roles a grant may set, and the fleet key each one is.
 const GRANT_KEYS = { 'owner-chat': 'mission.opener.owner-chat', deployer: 'deploy.deployer' };
@@ -4642,7 +4642,7 @@ Commands:
   workspace peers set -w WS [PEER...]      Removed: manage read grants through authenticated human controls
   tab list [-w WS]                         List tabs (only those your token may act on)
   tab create -w WS [-n NAME] [-t TYPE] [--scope GLOBS]
-                                           Create a tab in workspace (type: terminal | claude-code | codex-cli | grok-cli | agent-sessions | web-browser | diff)
+                                           Create a tab in workspace (type: terminal | claude-code | codex-cli | grok-cli | agy-cli | agent-sessions | web-browser | diff)
                                            --scope takes comma-separated path globs the tab should edit, e.g. --scope 'src/**,tests/**'
              [--reports-to TAB_ID]         Send this tab's watchdog nudges to TAB_ID (a live tab of the SAME
                                            workspace) instead of the workspace orchestrator; exit 2 otherwise
@@ -4694,6 +4694,7 @@ Commands:
              [--no-launch]                 reasoning effort — claude-code: low|medium|high|xhigh|max (claude --effort;
                                            omitted = the user's global default, so orchestrators should ALWAYS pin it);
                                            grok-cli: none|minimal|low|medium|high|xhigh|max (grok --effort);
+                                           agy-cli: none|low|medium|high|xhigh|max (agy --effort);
                                            codex: minimal|low|medium|high. --no-launch keeps the old bare-shell behavior.
              [--handoff PATH [--rotate-at N|off]]
                                            A seat (ADR-0036): at its context threshold (fleet config
@@ -4706,7 +4707,7 @@ Commands:
                                            orchestrator tab passes it, with a reason (1-500 characters, else exit 2)
                                            that is audited; any other caller exits 3 forbidden. The answer's
                                            "wip" is { count, cap, overCap } after the create
-  tab count -w WS [--json]                 Print "<count> <cap>": WS's agent tabs (claude-code, codex-cli, grok-cli)
+  tab count -w WS [--json]                 Print "<count> <cap>": WS's agent tabs (claude-code, codex-cli, grok-cli, agy-cli)
                                            and the WIP cap (tabs.cap-per-workspace.<WS> wins over the fleet value);
                                            --json adds workspaceId, capSource, overCap. Hooks use it
                                            instead of counting tmux sessions
@@ -4728,7 +4729,7 @@ Commands:
                                            queues, or a note between workspaces. A tab with an allow-list answers
                                            no address in block mode (allow-list-refused): a socket would skip it
   tab steer -w WS TAB_ID CONTENT...        Send CONTENT as a mid-turn correction. From an agent tab (claude-code,
-           [--interrupt --reason TEXT]     codex-cli, grok-cli) the default does NOT interrupt: the text waits for
+           [--interrupt --reason TEXT]     codex-cli, grok-cli, agy-cli) the default does NOT interrupt: the text waits for
            [--no-interrupt] [--raw]        the turn to end. --interrupt --reason TEXT stops the turn first (Escape);
            [-f FILE | -f -]                --interrupt without --reason exits 2. From any other caller, or one that
                                            names no tab, the default interrupts, as before. --no-interrupt is
@@ -5114,7 +5115,7 @@ Commands:
   note send (--to-epic SLUG | --to-workspace WS | --to-role ROLE [-w WS]) --subject TEXT (-f FILE | -f -)
            [--from-epic SLUG] [--owner-item]
            [--supersede KEY]               Refuse your older unacked note to the same route with the same KEY (ADR-0050)
-                                           --to-role owner-chat | scrum-master | orchestrator [-w WS] (mc-receipts):
+                                           --to-role owner-chat | scrum-master | orchestrator [-w WS] | advisor (mc-receipts):
                                            the server reads the holder from the role's one source (role show) at each
                                            routing and paste, never from a name; stderr names the holder and source,
                                            or "nobody holds it" (the note bounces target-role-unheld and waits).

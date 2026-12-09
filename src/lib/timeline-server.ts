@@ -16,7 +16,10 @@ import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
 import { grokHomeFromJsonlPath } from '@/lib/providers/grok/paths';
 import { workspaceIdForGrokHome } from '@/lib/grok-home';
 import { GrokParser, createGrokParser, readTailGrokEntries } from './session-parser-grok';
-import { isCodexJsonlPath, isGrokJsonlPath } from './path-validation';
+import { AGY_PROVIDER_ID } from '@/lib/providers/agy';
+import { findAgySessionById } from '@/lib/providers/agy/session-store';
+import { AgyParser, createAgyParser, readTailAgyEntries } from './session-parser-agy';
+import { isAgyJsonlPath, isCodexJsonlPath, isGrokJsonlPath } from './path-validation';
 import { isSafeSegment } from './confine';
 import { getSessionPanePid, checkTerminalProcess, sendKeys, getSessionCwd, getPaneTitle } from './tmux';
 import { sessionHostOf } from './session-host';
@@ -112,9 +115,10 @@ interface IFileWatcher {
    * state across reads: Codex correlates calls to results, grok counts update
    * ordinals and coalesces streamed chunks.
    */
-  streamParser: CodexParser | GrokParser | null;
+  streamParser: CodexParser | GrokParser | AgyParser | null;
   isCodex: boolean;
   isGrok: boolean;
+  isAgy: boolean;
   /**
    * The transcript, read only through the agent side (S5b2-2a): every read is a tail judged on its opened descriptor and
    * checked against the source's pin. A client's watch is pinned to the file checked at subscribe; the server's own
@@ -340,7 +344,9 @@ const readInitEntries = async (
   if (isNewWatcher) return parser.parseTail(maxEntries);
   return fw.isCodex
     ? readTailCodexEntries(source, maxEntries)
-    : readTailGrokEntries(source, maxEntries);
+    : fw.isAgy
+      ? readTailAgyEntries(source, maxEntries)
+      : readTailGrokEntries(source, maxEntries);
 };
 
 /**
@@ -419,7 +425,7 @@ const processFileChange = async (fw: IFileWatcher) => {
         // mid-stream cannot be served a byte window. It gets the whole batch and
         // upserts by (sessionKey, seq) — which is the contract, and which makes
         // a repeat of an entry it already holds a no-op.
-        if (initOffset !== undefined && !fw.isGrok) {
+        if (initOffset !== undefined && !fw.isGrok && !fw.isAgy) {
           if (newOffset <= initOffset) {
             continue;
           }
@@ -592,13 +598,17 @@ const sendInit = async (
       provider: provider.id,
       workspaceId: sessionScopeFor({
         provider: provider.id,
-        scopes: fw.isCodex ? await listSessionScopes() : [],
+        scopes: fw.isCodex || fw.isAgy ? await listSessionScopes() : [],
         // grok isolates by GROK_HOME, and the transcript sits inside it, so the
         // owning workspace is read off the path rather than from the tmux name.
         workspaceId: provider.id === GROK_PROVIDER_ID
           ? workspaceIdForGrokHome(grokHomeFromJsonlPath(jsonlPath))
           : workspaceIdFromSessionName(sessionName),
-        cwd: fw.isCodex ? (await readCodexSessionHead(jsonlPath)).cwd : null,
+        cwd: fw.isCodex
+          ? (await readCodexSessionHead(jsonlPath)).cwd
+          : fw.isAgy
+            ? (await findAgySessionById(resolvedSessionId))?.cwd ?? null
+            : null,
       }).workspaceId,
       sessionId: resolvedSessionId,
     })
@@ -678,6 +688,7 @@ const joinFileWatch = async (
     }
     const isCodex = provider.id === CODEX_PROVIDER_ID || isCodexJsonlPath(jsonlPath);
     const isGrok = provider.id === GROK_PROVIDER_ID || isGrokJsonlPath(jsonlPath);
+    const isAgy = provider.id === AGY_PROVIDER_ID || isAgyJsonlPath(jsonlPath);
     const source = transcriptSource(jsonlPath, pin ?? null);
     let settleFirstRead: () => void = () => {};
     const firstRead = new Promise<void>((resolve) => { settleFirstRead = resolve; });
@@ -695,9 +706,16 @@ const joinFileWatch = async (
       processing: false,
       pendingChange: false,
       initOffsets: new Map(),
-      streamParser: isCodex ? createCodexParser(source) : isGrok ? createGrokParser(source) : null,
+      streamParser: isCodex
+        ? createCodexParser(source)
+        : isGrok
+          ? createGrokParser(source)
+          : isAgy
+            ? createAgyParser(source)
+            : null,
       isCodex,
       isGrok,
+      isAgy,
       source,
       clientPinned: Boolean(pin),
       reinitPending: false,
@@ -999,6 +1017,9 @@ const resolveJsonlPath = async (
     if (provider.id === GROK_PROVIDER_ID) return found((await findGrokSessionByIdOrFail(sessionId))?.jsonlPath);
   } catch (err) {
     return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
+  }
+  if (provider.id === AGY_PROVIDER_ID) {
+    return (await findAgySessionById(sessionId))?.jsonlPath ?? null;
   }
 
   const cwd = await getSessionCwd(tmuxSession);
@@ -1553,6 +1574,7 @@ export const handleTimelineConnection = async (ws: WebSocket, request: IncomingM
   // Not for a session that the re-read above replaced: its file appearing would move the clients back (#221 r2 (3)).
   if (
     provider.id !== GROK_PROVIDER_ID
+    && provider.id !== AGY_PROVIDER_ID
     && !movedByHook
     && sessionInfo.status === 'running'
     && !sessionInfo.jsonlPath

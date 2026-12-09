@@ -6,9 +6,11 @@ import { parseGrokContent, parseGrokUpdateLine } from '@/lib/session-parser-grok
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import { transcriptSource } from '@/lib/path-validation';
 import { transcriptText } from '@/lib/transcript-source';
+import { agyToolUseId, parseAgyContent, parseAgyStepLine } from '@/lib/session-parser-agy';
+import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import type { ITimelineEntry } from '@/types/timeline';
 
-export type TSearchProvider = 'claude' | 'codex' | 'grok';
+export type TSearchProvider = 'claude' | 'codex' | 'grok' | 'agy';
 
 type TToolTextMap = Map<string, IToolRecordText>;
 
@@ -93,6 +95,8 @@ const TOOL_RECORD_MARKERS = [
   '"local_shell_call"',
   '"tool_call"',
   '"tool_call_update"',
+  '"tool_calls"',
+  '"GENERIC"',
 ];
 
 /**
@@ -112,6 +116,18 @@ const readGrokToolText = (record: Record<string, unknown>, map: TToolTextMap, or
   }
 };
 
+const readAgyToolText = (line: string, map: TToolTextMap, sessionId: string): void => {
+  const step = parseAgyStepLine(line);
+  if (!step) return;
+  if (step.type === 'PLANNER_RESPONSE' && step.toolCalls.length > 0) {
+    step.toolCalls.forEach((tc, idx) => {
+      setToolText(map, agyToolUseId(sessionId, step.stepIndex + 1 + idx), { input: JSON.stringify(tc.args) });
+    });
+  } else if (step.type === 'GENERIC' && (step.status === 'DONE' || step.status === 'ERROR') && step.content) {
+    setToolText(map, agyToolUseId(sessionId, step.stepIndex), { output: step.content });
+  }
+};
+
 /**
  * Tool input and tool output as the transcript records them.
  *
@@ -121,7 +137,7 @@ const readGrokToolText = (record: Record<string, unknown>, map: TToolTextMap, or
  * fields only, correlated back to the entry by `toolUseId`, which both parsers
  * carry.
  */
-export const extractToolText = (content: string, provider: TSearchProvider): TToolTextMap => {
+export const extractToolText = (content: string, provider: TSearchProvider, sessionId = ''): TToolTextMap => {
   const map: TToolTextMap = new Map();
 
   content.split('\n').forEach((line, ordinal) => {
@@ -130,6 +146,7 @@ export const extractToolText = (content: string, provider: TSearchProvider): TTo
     if (!isRecord(record)) return;
     if (provider === 'codex') readCodexToolText(record, map);
     else if (provider === 'grok') readGrokToolText(record, map, ordinal);
+    else if (provider === 'agy') readAgyToolText(line, map, sessionId);
     else readClaudeToolText(record, map);
   });
 
@@ -157,15 +174,19 @@ export const extractJsonlDocsFromContent = (
   provider: TSearchProvider,
 ): ISearchDoc[] => {
   let entries: ITimelineEntry[];
+  let sessionId = '';
   if (provider === 'codex') {
     entries = parseCodexContent(content, 0, codexSessionIdFromJsonlPath(jsonlPath));
   } else if (provider === 'grok') {
     entries = parseGrokContent(content, grokSessionIdFromJsonlPath(jsonlPath) ?? '');
+  } else if (provider === 'agy') {
+    sessionId = agySessionIdFromJsonlPath(jsonlPath) ?? '';
+    entries = parseAgyContent(content, sessionId);
   } else {
     entries = parseJsonlContent(content, 0);
   }
 
-  return toDocs(entries, extractToolText(content, provider));
+  return toDocs(entries, extractToolText(content, provider, sessionId));
 };
 
 /**

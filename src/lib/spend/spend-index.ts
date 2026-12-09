@@ -6,6 +6,9 @@ import { collectJsonlFiles } from '@/lib/stats/stats-cache';
 import { listAllCodexJsonlFiles, readCodexSessionStats } from '@/lib/stats/jsonl-parser-codex';
 import { readGrokTurnTotals } from '@/lib/stats/grok-usage';
 import { listAllGrokSessions, readGrokSummary } from '@/lib/providers/grok/session-store';
+import { readAgyTurnTotals } from '@/lib/stats/agy-usage';
+import { listAllAgySessions, readAgySummary } from '@/lib/providers/agy/session-store';
+import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import { GROK_COST_TICKS_PER_USD } from '@/lib/session-parser-grok';
 import { listClaudeProjectsDirs } from '@/lib/workspace-home';
 import { GLOBAL_WORKSPACE_KEY, SPEND_SLOT_MS, spendFloor, utcDay } from '@/lib/spend/spend-model';
@@ -72,7 +75,7 @@ interface IClaudeFileEntry {
 }
 
 interface ISessionFileEntry {
-  kind: 'codex' | 'grok';
+  kind: 'codex' | 'grok' | 'agy';
   size: number;
   mtimeMs: number;
   ino: number;
@@ -117,7 +120,7 @@ const isPin = (value: unknown): value is IAgentFilePin => {
 
 interface ISpendFileRef {
   path: string;
-  kind: 'claude' | 'codex' | 'grok';
+  kind: 'claude' | 'codex' | 'grok' | 'agy';
   workspaceId: string | null;
   sidechain: boolean;
   sessionDir?: string;
@@ -185,7 +188,7 @@ const isEntry = (value: unknown): value is TIndexEntry => {
     return typeof e.workspaceId === 'string' && typeof e.sidechain === 'boolean' && isFiniteNumber(e.offset)
       && Array.isArray(e.recentIds) && Array.isArray(e.buckets);
   }
-  return (e.kind === 'codex' || e.kind === 'grok') && (e.usage === null || typeof e.usage === 'object');
+  return (e.kind === 'codex' || e.kind === 'grok' || e.kind === 'agy') && (e.usage === null || typeof e.usage === 'object');
 };
 
 const parseIndex = (raw: string): ISpendIndexFile | null => {
@@ -320,14 +323,15 @@ export const collectClaudeSubagentFiles = async (): Promise<string[]> => {
 };
 
 const listSpendFiles = async (): Promise<ISpendFileRef[]> => {
-  const [main, subagents, codex, grok] = await Promise.all([
-    collectJsonlFiles(), collectClaudeSubagentFiles(), listAllCodexJsonlFiles(), listAllGrokSessions(),
+  const [main, subagents, codex, grok, agy] = await Promise.all([
+    collectJsonlFiles(), collectClaudeSubagentFiles(), listAllCodexJsonlFiles(), listAllGrokSessions(), listAllAgySessions(),
   ]);
   return [
     ...main.map((file) => ({ path: file, kind: 'claude' as const, workspaceId: workspaceOfTranscript(file), sidechain: false })),
     ...subagents.map((file) => ({ path: file, kind: 'claude' as const, workspaceId: workspaceOfTranscript(file), sidechain: true })),
     ...codex.map((file) => ({ path: file, kind: 'codex' as const, workspaceId: null, sidechain: false })),
     ...grok.map((ref) => ({ path: ref.jsonlPath, kind: 'grok' as const, workspaceId: ref.workspaceId, sidechain: false, sessionDir: ref.sessionDir })),
+    ...agy.map((ref) => ({ path: ref.jsonlPath, kind: 'agy' as const, workspaceId: null, sidechain: false })),
   ];
 };
 
@@ -469,6 +473,30 @@ const indexGrokFile = async (ref: ISpendFileRef, mtimeMs: number, source: ITrans
   };
 };
 
+const indexAgyFile = async (ref: ISpendFileRef, mtimeMs: number, source: ITranscriptSource): Promise<ISpendUsage | null> => {
+  const content = await transcriptText(source);
+  const totals = readAgyTurnTotals(content);
+  const sessionId = agySessionIdFromJsonlPath(ref.path) ?? path.basename(path.dirname(ref.path));
+  const summary = await readAgySummary(sessionId);
+  const rawStarted = totals.firstStepAt ?? summary?.createdAt ?? null;
+  const startedAt = rawStarted ? Date.parse(rawStarted) : NaN;
+  return {
+    providerId: 'agy',
+    workspaceId: null,
+    sessionId,
+    day: utcDay(Number.isFinite(startedAt) ? startedAt : mtimeMs),
+    model: totals.model ?? summary?.model ?? 'unknown',
+    sidechain: false,
+    input: totals.inputTokens,
+    output: totals.outputTokens,
+    cacheRead: totals.cacheReadTokens,
+    cacheCreation: 0,
+    cacheCreation5m: 0,
+    cacheCreation1h: 0,
+    costUsd: totals.costUsd,
+  };
+};
+
 const indexFile = async (
   ref: ISpendFileRef, previous: TIndexEntry | undefined, stat: IFileStat, source: ITranscriptSource,
 ): Promise<TIndexEntry> => {
@@ -476,7 +504,11 @@ const indexFile = async (
   if (ref.kind === 'claude') {
     return indexClaudeFile(ref, previous?.kind === 'claude' ? previous : null, stat, source);
   }
-  const usage = ref.kind === 'codex' ? await indexCodexFile(ref) : await indexGrokFile(ref, stat.mtimeMs, source);
+  const usage = ref.kind === 'codex'
+    ? await indexCodexFile(ref)
+    : ref.kind === 'agy'
+      ? await indexAgyFile(ref, stat.mtimeMs, source)
+      : await indexGrokFile(ref, stat.mtimeMs, source);
   return { kind: ref.kind, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, pin: stat.pin, usage };
 };
 

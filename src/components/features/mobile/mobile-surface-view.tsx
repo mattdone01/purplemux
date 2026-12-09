@@ -16,6 +16,8 @@ import MobileClaudeCodePanel from '@/components/features/mobile/mobile-claude-co
 import MobileCodexPanel from '@/components/features/mobile/mobile-codex-panel';
 import MobileGrokPanel from '@/components/features/mobile/mobile-grok-panel';
 import { fetchGrokLaunchCommand } from '@/lib/providers/grok/client';
+import MobileAgyPanel from '@/components/features/mobile/mobile-agy-panel';
+import { fetchAgyLaunchCommand } from '@/lib/providers/agy/client';
 import { panelTypeForProviderId } from '@/lib/agent-panel-types';
 import AgentSessionsPanel from '@/components/features/workspace/agent-sessions-panel';
 import MobileTerminalToolbar from '@/components/features/mobile/mobile-terminal-toolbar';
@@ -138,6 +140,7 @@ const MobileSurfaceView = ({
   const isClaudeCode = panelType === 'claude-code';
   const isCodex = panelType === 'codex-cli';
   const isGrok = panelType === 'grok-cli';
+  const isAgy = panelType === 'agy-cli';
   const isAgentSessionList = panelType === 'agent-sessions';
   const isAgentPanel = isAgentPanelType(panelType);
   const usesHiddenTerminal = isAgentPanel || isAgentSessionList;
@@ -504,7 +507,7 @@ const MobileSurfaceView = ({
     }
   }, [layoutWsId, tt]);
 
-  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' }) => {
+  const markAgentLaunch = useCallback(async (tabId: string, options?: { resetAgentSession?: boolean; panelType?: 'claude-code' | 'grok-cli' | 'agy-cli' }) => {
     return fetch('/api/status/agent-launch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -616,6 +619,23 @@ const MobileSurfaceView = ({
     void handleNewCodexSession();
   }, [activeTabId, ensureAgentInstalled, handleNewCodexSession, onUpdateTabPanelType, paneId]);
 
+  const handleNewAgySession = useCallback(async () => {
+    if (status !== 'connected' || !activeTabId) return;
+    if (!await ensureAgentInstalled('agy')) return;
+    let command: string;
+    try {
+      command = await fetchAgyLaunchCommand();
+    } catch {
+      toast.error(tt('agyLaunchFailed'));
+      return;
+    }
+    const sessionName = connectedSessionRef.current;
+    if (!await markAgentLaunch(activeTabId, { resetAgentSession: true, panelType: 'agy-cli' })) return;
+    if (activeTabIdRef.current !== activeTabId || connectedSessionRef.current !== sessionName) return;
+    useTabStore.getState().setSessionView(activeTabId, 'timeline');
+    sendStdin(`${command}\r`);
+  }, [status, sendStdin, activeTabId, ensureAgentInstalled, markAgentLaunch, tt]);
+
   const handleSelectAgentSession = useCallback(async (session: IAgentSessionEntry) => {
     if (status !== 'connected' || !activeTabId) return;
     const target = readPane();
@@ -688,13 +708,17 @@ const MobileSurfaceView = ({
           void handleNewGrokSession();
           return;
         }
+        if (provider === 'agy') {
+          void handleNewAgySession();
+          return;
+        }
         if (status === 'connected') void startClaude(target, null, claudeActions);
       })();
     };
 
     window.addEventListener('purplemux-start-agent', handleStartAgentRequest);
     return () => window.removeEventListener('purplemux-start-agent', handleStartAgentRequest);
-  }, [activeTabId, claudeActions, ensureAgentInstalled, handleNewCodexSession, handleNewGrokSession, onUpdateTabPanelType, paneId, readPane, status]);
+  }, [activeTabId, claudeActions, ensureAgentInstalled, handleNewAgySession, handleNewCodexSession, handleNewGrokSession, onUpdateTabPanelType, paneId, readPane, status]);
 
   useEffect(() => {
     if (agentProcess === true || status !== 'connected' || !isShellProcess(lastTitleRef.current)) return;
@@ -919,6 +943,20 @@ const MobileSurfaceView = ({
           focusInputRef={focusInputRef}
           setInputValueRef={setInputValueRef}
           onNewSession={handleNewGrokSession}
+        />
+      )}
+
+      {isAgy && activeTab && (
+        <MobileAgyPanel
+          tabId={activeTabId ?? undefined}
+          wsId={layoutWsId ?? undefined}
+          sessionName={activeTab.sessionName}
+          sendStdin={sendWebStdin}
+          terminalWsConnected={status === 'connected'}
+          focusTerminal={focus}
+          focusInputRef={focusInputRef}
+          setInputValueRef={setInputValueRef}
+          onNewSession={handleNewAgySession}
         />
       )}
 

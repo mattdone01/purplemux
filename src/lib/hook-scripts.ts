@@ -402,6 +402,32 @@ exit 0
 `;
 
 /**
+ * Antigravity CLI parses hook stdout strictly as protojson (`hooks.md`).
+ * `Stop` expects `{"decision": "..."}` (anything other than `"continue"` allows
+ * stopping); other events accept `{}`. The POST runs detached so hooks never
+ * stall the agent turn.
+ */
+export const AGY_HOOK_SCRIPT_CONTENT = `#!/bin/sh
+${PROLOGUE}
+if [ -z "$SESSION" ]; then
+  printf '{}\\n'
+  exit 0
+fi
+
+${SPOOL_FUNCTIONS}
+
+BODY=$(cat)
+[ -z "$BODY" ] && BODY='{}'
+
+( exec </dev/null >/dev/null 2>&1; post_hook "/api/status/hook?provider=agy&tmuxSession=\${SESSION}" "$BODY" ) &
+case "$BODY" in
+  *'"hookEventName"'*'"Stop"'*) printf '{"decision":"allow"}\\n' ;;
+  *) printf '{}\\n' ;;
+esac
+exit 0
+`;
+
+/**
  * The Claude hook of a REMOTE tab (ADR-0022, slice b), installed on the remote
  * host beside the hooks.json that names it. It posts the raw hook JSON to this
  * server's callback URL with the tab's own token (`PMUX_TAB_TOKEN`, from the
@@ -465,6 +491,7 @@ export const HOOK_SCRIPT_FILES: readonly IHookScriptFile[] = [
   { name: 'statusline.sh', content: STATUSLINE_SCRIPT_CONTENT, mode: 0o755 },
   { name: 'codex-hook.sh', content: CODEX_HOOK_SCRIPT_CONTENT, mode: 0o700 },
   { name: 'grok-hook.sh', content: GROK_HOOK_SCRIPT_CONTENT, mode: 0o700 },
+  { name: 'agy-hook.sh', content: AGY_HOOK_SCRIPT_CONTENT, mode: 0o700 },
 ];
 
 /**

@@ -4,7 +4,7 @@ import type { INoteEventRecord } from '@/types/worker-event';
 import type { TDeliveryState } from '@/types/inbox';
 
 /** A role a note may be addressed to (mc-receipts R2): `role-holders.ts` reads its holder from its one source. */
-export type TNoteRole = 'owner-chat' | 'scrum-master' | 'orchestrator';
+export type TNoteRole = 'owner-chat' | 'scrum-master' | 'orchestrator' | 'advisor';
 
 // Notes with acknowledgement (ADR-0013): a body the recipient pulls. Only the
 // inbox's fixed one-line notice is ever typed into the recipient's tab.

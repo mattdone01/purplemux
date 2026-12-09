@@ -20,7 +20,7 @@ export const tierLabel = (tier: string | null): string => (tier === null ? 'No t
 const ROLES: Readonly<Record<string, string>> = { dense: 'Tests and small jobs', queue: 'Merge queue', mixed: 'Mixed' };
 export const roleLabel = (role: string | null): string => (role === null ? 'No role tag' : own(ROLES, role) ?? 'Role not in the label map');
 
-const PROVIDERS: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex', grok: 'Grok' };
+const PROVIDERS: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex', grok: 'Grok', agy: 'Antigravity' };
 export const providerLabel = (providerId: string | null): string =>
   (providerId === null ? 'Agent not known' : own(PROVIDERS, providerId) ?? 'Other agent');
 

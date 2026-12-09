@@ -124,9 +124,9 @@ export type TStrictRuntimeObservation =
   | { state: 'absent'; reason: string }
   | { state: 'unknown'; reason: string; /** A remote proof: ssh itself failed or timed out, not an on-host doubt (ADR-0049 §6). */ sshFailed?: true };
 
-export type TAgentProvider = 'claude' | 'codex' | 'grok';
+export type TAgentProvider = 'claude' | 'codex' | 'grok' | 'agy';
 
-const AGENT_PROVIDERS: readonly TAgentProvider[] = ['claude', 'codex', 'grok'];
+const AGENT_PROVIDERS: readonly TAgentProvider[] = ['claude', 'codex', 'grok', 'agy'];
 
 /** A provider's executable or `comm`, or its node/bun entrypoint (ADR-0021 strict identity). */
 export const matchesProviderProcess = (provider: TAgentProvider, argv: readonly string[], comm: string): boolean => {

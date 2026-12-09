@@ -294,7 +294,7 @@ export interface IOrchestrationNudgeMessage {
 
 export type TAlertKind = 'needs-input' | 'review' | 'standup-needs-human' | 'orchestrator-stalled' | 'orchestrator-missing' | 'work-stalled' | 'bg-job-died' | 'bg-job-unknown' | 'bg-host-unreachable' | 'flag' | 'attention-opened' | 'needs-decision' | 'mission-reply' | 'mission-unreceived';
 
-export type TAlertProviderId = 'claude' | 'codex' | 'grok';
+export type TAlertProviderId = 'claude' | 'codex' | 'grok' | 'agy';
 
 export interface IAlert {
   id: string;

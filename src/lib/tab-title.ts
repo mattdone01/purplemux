@@ -27,7 +27,7 @@ export const isShellProcess = (raw: string): boolean => {
 // binary is also linked as `agent`, so the tab shows the agent's display name
 // instead. Claude's process name is already what the tab has always displayed,
 // and is left alone.
-const RUNTIME_NAMED_PANEL_TYPES = new Set<TPanelType>(['codex-cli', 'grok-cli']);
+const RUNTIME_NAMED_PANEL_TYPES = new Set<TPanelType>(['codex-cli', 'grok-cli', 'agy-cli']);
 
 const normalizeProcessTitle = (title: string, panelType?: TPanelType): string => (
   panelType && RUNTIME_NAMED_PANEL_TYPES.has(panelType) && processMatchesPanelType(panelType, title)

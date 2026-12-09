@@ -177,5 +177,11 @@
   "programClipboardBlocked": "Программа в панели запросила копирование текста. Заблокировано. Чтобы получать запрос каждый раз, включите Настройки › Терминал › Запросы программ к буферу обмена.",
   "programClipboardTooLarge": "Программа запросила копирование более {max, number} символов. Заблокировано.",
   "programClipboardFailed": "Не удалось скопировать в буфер обмена",
-  "copySelectionMismatch": "Не скопировано: скопированный текст не совпал с выделением на экране."
+  "copySelectionMismatch": "Не скопировано: скопированный текст не совпал с выделением на экране.",
+  "agyHookInstallFailed": "Antigravity hook installation failed. State detection may be inaccurate.",
+  "agyNewConversation": "Antigravity",
+  "agyLaunchFailed": "Failed to start Antigravity.",
+  "agyNotInstalled": "Antigravity CLI (agy) is not installed on this host.",
+  "agyInactiveMessage": "Antigravity session is not running",
+  "agyStartSession": "Start Antigravity"
 }

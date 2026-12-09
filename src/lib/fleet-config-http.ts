@@ -322,6 +322,19 @@ const checkTokenScopeValue = (key: string, value: string): void => {
   if (refusal) throw new FleetConfigError('config-invalid', refusal);
 };
 
+const WORKSPACE_MILESTONE_KEY_RE = /^workspace\.milestone\.([A-Za-z0-9_-]+)$/;
+const MILESTONE_REF_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/;
+
+const checkWorkspaceMilestoneValue = (key: string, value: string): void => {
+  if (!key.startsWith('workspace.milestone')) return;
+  if (!WORKSPACE_MILESTONE_KEY_RE.test(key)) {
+    throw new FleetConfigError('config-invalid', `${key} names no workspace: workspace.milestone.<workspaceId>`);
+  }
+  if (!MILESTONE_REF_RE.test(value.trim())) {
+    throw new FleetConfigError('config-invalid', `${key} must be <owner>/<repo>#<milestoneNumber>, got ${JSON.stringify(value)}`);
+  }
+};
+
 /** The GitHub board's keys (MC-1): a list of owner/name, and a GitHub login. */
 const checkGithubValue = (key: string, value: string): void => {
   try {
@@ -548,6 +561,7 @@ const setChecked = async (
     checkOwnerGateValue(key, value);
     checkNoteValue(key, value);
     checkTokenScopeValue(key, value);
+    checkWorkspaceMilestoneValue(key, value);
     return setValue(s, { key, value, expectedVersion, ...(writer.reason ? { reason: writer.reason } : {}) }, writer.setter, authority.now());
   });
   const stored = valueOf(state, key)!;

@@ -3,11 +3,12 @@ import { agentDirEntries, agentStat, isAllowedJsonlPathReal } from '@/lib/path-v
 import { failureCode } from '@/lib/transcript-source';
 import { findCodexSessionByIdOrFail } from '@/lib/providers/codex/session-detection';
 import { findGrokSessionByIdOrFail } from '@/lib/providers/grok/session-store';
+import { findAgySessionById } from '@/lib/providers/agy/session-store';
 import { parseSessionKey } from '@/lib/session-key';
 import { workspaceHomeDir } from '@/lib/workspace-home';
 import { agentHome } from '@/lib/homes';
 
-export const SESSION_PROVIDERS = ['claude', 'codex', 'grok'] as const;
+export const SESSION_PROVIDERS = ['claude', 'codex', 'grok', 'agy'] as const;
 export type TSessionProvider = (typeof SESSION_PROVIDERS)[number];
 
 export type TSessionResolveError = 'bad-session-key' | 'session-not-found' | 'forbidden-path' | 'session-unreadable';
@@ -108,6 +109,8 @@ export const resolveSessionKey = async (sessionKey: string): Promise<TSessionRes
       jsonlPath = (await findCodexSessionByIdOrFail(sessionId))?.jsonlPath ?? null;
     } else if (provider === 'grok') {
       jsonlPath = (await findGrokSessionByIdOrFail(sessionId))?.jsonlPath ?? null;
+    } else if (provider === 'agy') {
+      jsonlPath = (await findAgySessionById(sessionId))?.jsonlPath ?? null;
     } else {
       jsonlPath = await findClaudeTranscript(workspaceId, sessionId);
     }

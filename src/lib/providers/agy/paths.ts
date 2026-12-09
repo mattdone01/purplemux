@@ -1,0 +1,35 @@
+import os from 'os';
+import path from 'path';
+
+export const GEMINI_DIR = path.join(os.homedir(), '.gemini');
+export const AGY_APP_DATA_DIR = path.join(GEMINI_DIR, 'antigravity-cli');
+export const AGY_GLOBAL_CONFIG_DIR = path.join(GEMINI_DIR, 'config');
+export const AGY_HOOKS_CONFIG_PATH = path.join(AGY_GLOBAL_CONFIG_DIR, 'hooks.json');
+
+export const AGY_AUTH_TOKEN_PATH = path.join(AGY_APP_DATA_DIR, 'antigravity-oauth-token');
+export const AGY_SUMMARIES_DB_PATH = path.join(AGY_APP_DATA_DIR, 'conversation_summaries.db');
+export const AGY_BRAIN_DIR = path.join(AGY_APP_DATA_DIR, 'brain');
+export const AGY_PRESENCE_DIR = path.join(AGY_APP_DATA_DIR, 'presence');
+
+export const AGY_LOCAL_BIN_DIR = path.join(os.homedir(), '.local', 'bin');
+export const AGY_LOCAL_BIN_PATH = path.join(AGY_LOCAL_BIN_DIR, 'agy');
+
+export const AGY_TRANSCRIPT_FILENAME = 'transcript.jsonl';
+
+export const AGY_HOOK_SCRIPT_PATH = path.join(os.homedir(), '.purplemux', 'agy-hook.sh');
+
+export const agyTranscriptPath = (sessionId: string, brainDir: string = AGY_BRAIN_DIR): string =>
+  path.join(brainDir, sessionId, '.system_generated', 'logs', AGY_TRANSCRIPT_FILENAME);
+
+/** Extract `<uuid>` from `.../brain/<uuid>/.system_generated/logs/transcript.jsonl`. */
+export const agySessionIdFromJsonlPath = (jsonlPath: string | null | undefined): string | null => {
+  if (!jsonlPath) return null;
+  const normalized = path.normalize(jsonlPath);
+  const parts = normalized.split(path.sep);
+  const logsIdx = parts.lastIndexOf('logs');
+  if (logsIdx >= 2 && parts[logsIdx - 1] === '.system_generated') {
+    const candidate = parts[logsIdx - 2];
+    return candidate || null;
+  }
+  return null;
+};

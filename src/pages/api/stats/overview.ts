@@ -4,6 +4,7 @@ import { getStatsCache } from '@/lib/stats/stats-cache';
 import { buildOverview } from '@/lib/stats/stats-cache-parser';
 import { parseCodexHistory, parseCodexJsonl, parseCodexSessions } from '@/lib/stats/jsonl-parser-codex';
 import { readGrokUsage, type IGrokUsageSummary } from '@/lib/stats/grok-usage';
+import { readAgyUsage, type IAgyUsageSummary } from '@/lib/stats/agy-usage';
 import { parsePeriod } from '@/lib/stats/period-filter';
 import { getCached, setCached } from '@/lib/stats/cache';
 import { addProviderUsage, sumProviderModelTokens } from '@/lib/stats/provider-usage';
@@ -26,6 +27,8 @@ const mergeDailyActivity = (
       codexSessionCount: day.codexSessionCount ?? 0,
       grokMessageCount: day.grokMessageCount ?? 0,
       grokSessionCount: day.grokSessionCount ?? 0,
+      agyMessageCount: day.agyMessageCount ?? 0,
+      agySessionCount: day.agySessionCount ?? 0,
     });
   }
   for (const day of additions) {
@@ -40,6 +43,8 @@ const mergeDailyActivity = (
       existing.codexSessionCount = (existing.codexSessionCount ?? 0) + (day.codexSessionCount ?? day.sessionCount);
       existing.grokMessageCount = (existing.grokMessageCount ?? 0) + (day.grokMessageCount ?? 0);
       existing.grokSessionCount = (existing.grokSessionCount ?? 0) + (day.grokSessionCount ?? 0);
+      existing.agyMessageCount = (existing.agyMessageCount ?? 0) + (day.agyMessageCount ?? 0);
+      existing.agySessionCount = (existing.agySessionCount ?? 0) + (day.agySessionCount ?? 0);
     } else {
       map.set(day.date, {
         ...day,
@@ -49,6 +54,8 @@ const mergeDailyActivity = (
         codexSessionCount: day.codexSessionCount ?? day.sessionCount,
         grokMessageCount: day.grokMessageCount ?? 0,
         grokSessionCount: day.grokSessionCount ?? 0,
+        agyMessageCount: day.agyMessageCount ?? 0,
+        agySessionCount: day.agySessionCount ?? 0,
       });
     }
   }
@@ -468,6 +475,185 @@ const mergeGrokOverview = async (
   };
 };
 
+const mergeAgyDailyActivity = (
+  base: IStatsCacheDailyActivity[],
+  additions: IStatsCacheDailyActivity[],
+): IStatsCacheDailyActivity[] => {
+  const map = new Map<string, IStatsCacheDailyActivity>();
+  for (const day of base) map.set(day.date, { ...day });
+  for (const day of additions) {
+    const existing = map.get(day.date);
+    if (existing) {
+      existing.messageCount += day.messageCount;
+      existing.sessionCount += day.sessionCount;
+      existing.toolCallCount += day.toolCallCount;
+      existing.agyMessageCount = (existing.agyMessageCount ?? 0) + (day.agyMessageCount ?? 0);
+      existing.agySessionCount = (existing.agySessionCount ?? 0) + (day.agySessionCount ?? 0);
+    } else {
+      map.set(day.date, { ...day });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+};
+
+const getAgyDailyActivity = (usage: IAgyUsageSummary): IStatsCacheDailyActivity[] => {
+  const map = new Map<string, IStatsCacheDailyActivity>();
+  const dayFor = (date: string): IStatsCacheDailyActivity => {
+    const day = map.get(date) ?? {
+      date,
+      messageCount: 0,
+      sessionCount: 0,
+      toolCallCount: 0,
+      claudeMessageCount: 0,
+      codexMessageCount: 0,
+      grokMessageCount: 0,
+      agyMessageCount: 0,
+      claudeSessionCount: 0,
+      codexSessionCount: 0,
+      grokSessionCount: 0,
+      agySessionCount: 0,
+    };
+    map.set(date, day);
+    return day;
+  };
+
+  for (const session of usage.sessions) {
+    const day = dayFor(session.startedAt.slice(0, 10));
+    day.sessionCount += 1;
+    day.agySessionCount = (day.agySessionCount ?? 0) + 1;
+  }
+  for (const timestamp of usage.messageTimestamps) {
+    const day = dayFor(dayjs(timestamp).format('YYYY-MM-DD'));
+    day.messageCount += 1;
+    day.agyMessageCount = (day.agyMessageCount ?? 0) + 1;
+  }
+  return Array.from(map.values());
+};
+
+const getAgyTokenBreakdown = (usage: IAgyUsageSummary): {
+  modelTokens: IOverviewResponse['modelTokens'];
+  dailyTokens: IOverviewResponse['dailyTokens'];
+} => {
+  const modelTokens: IOverviewResponse['modelTokens'] = {};
+  const dailyMap = new Map<string, TOverviewDailyTokens>();
+
+  for (const session of usage.sessions) {
+    const model = session.model ?? null;
+    const key = `agy:${model ?? 'unknown'}`;
+    if (!modelTokens[key]) {
+      modelTokens[key] = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheCreation: 0,
+        cacheCreation5m: 0,
+        cacheCreation1h: 0,
+        cost: 0,
+        provider: 'agy',
+        model,
+      };
+    }
+    const entry = modelTokens[key] as TOverviewModelTokens;
+    entry.input += session.inputTokens;
+    entry.output += session.outputTokens;
+    entry.cacheRead += session.cacheReadTokens;
+    entry.cacheCreation += session.cacheCreationTokens;
+    entry.cost += session.cost;
+
+    const date = dayjs(session.startedAt).format('YYYY-MM-DD');
+    const day = dailyMap.get(date) ?? { date, input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+    day.input += session.inputTokens;
+    day.output += session.outputTokens;
+    day.cacheRead += session.cacheReadTokens;
+    day.cacheCreation += session.cacheCreationTokens;
+    dailyMap.set(date, day);
+  }
+
+  return {
+    modelTokens,
+    dailyTokens: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+  };
+};
+
+const getAgyHourCounts = (usage: IAgyUsageSummary) => {
+  const hourCounts: Record<string, number> = {};
+  const dayHourCounts: Record<string, number> = {};
+  for (const timestamp of usage.messageTimestamps) {
+    const d = dayjs(timestamp);
+    const hour = String(d.hour());
+    hourCounts[hour] = (hourCounts[hour] ?? 0) + 1;
+    dayHourCounts[`${d.day()}-${hour}`] = (dayHourCounts[`${d.day()}-${hour}`] ?? 0) + 1;
+  }
+  return { hourCounts, dayHourCounts };
+};
+
+const mergeAgyOverview = async (
+  overview: IOverviewResponse,
+  period: TPeriod,
+): Promise<IOverviewResponse> => {
+  const usage = await readAgyUsage(period);
+  if (usage.sessions.length === 0 && usage.messageTimestamps.length === 0) return overview;
+
+  const needsPrevious = period === '7d' || period === '30d';
+  const allUsage = needsPrevious || period !== 'all' ? await readAgyUsage('all') : usage;
+  const tokens = getAgyTokenBreakdown(usage);
+  const { hourCounts, dayHourCounts } = getAgyHourCounts(usage);
+  const today = dayjs().format('YYYY-MM-DD');
+  const monthStart = dayjs().startOf('month');
+
+  const cost = usage.sessions.reduce((sum, session) => sum + session.cost, 0);
+  const todayCost = allUsage.sessions
+    .filter((session) => dayjs(session.startedAt).format('YYYY-MM-DD') === today)
+    .reduce((sum, session) => sum + session.cost, 0);
+  const thisMonthCost = allUsage.sessions
+    .filter((session) => !dayjs(session.startedAt).isBefore(monthStart))
+    .reduce((sum, session) => sum + session.cost, 0);
+  const todayMessages = allUsage.messageTimestamps
+    .filter((timestamp) => dayjs(timestamp).format('YYYY-MM-DD') === today).length;
+  const thisMonthMessages = allUsage.messageTimestamps
+    .filter((timestamp) => !dayjs(timestamp).isBefore(monthStart)).length;
+
+  const previousSessions = needsPrevious
+    ? allUsage.sessions.filter((session) => isInPreviousPeriod(session.startedAt, period)).length
+    : 0;
+  const previousMessages = needsPrevious
+    ? allUsage.messageTimestamps.filter((timestamp) => isInPreviousPeriod(timestamp, period)).length
+    : 0;
+  const previousCost = needsPrevious
+    ? allUsage.sessions
+      .filter((session) => isInPreviousPeriod(session.startedAt, period))
+      .reduce((sum, session) => sum + session.cost, 0)
+    : 0;
+
+  const agyFirstSessionDate = usage.sessions.map((session) => session.startedAt.slice(0, 10)).sort()[0] ?? '';
+
+  return {
+    ...overview,
+    byProvider: addProviderUsage(overview.byProvider, 'agy', {
+      ...sumProviderModelTokens(tokens.modelTokens, 'agy'),
+      totalCost: cost,
+      sessions: usage.sessions.length,
+      messages: usage.messageTimestamps.length,
+    }),
+    totalSessions: overview.totalSessions + usage.sessions.length,
+    totalMessages: overview.totalMessages + usage.messageTimestamps.length,
+    previousSessions: overview.previousSessions + previousSessions,
+    previousMessages: overview.previousMessages + previousMessages,
+    dailyActivity: mergeAgyDailyActivity(overview.dailyActivity, getAgyDailyActivity(usage)),
+    modelTokens: mergeModelTokens(overview.modelTokens, tokens.modelTokens),
+    dailyTokens: mergeDailyTokens(overview.dailyTokens, tokens.dailyTokens),
+    hourlyDistribution: mergeCounts(overview.hourlyDistribution, hourCounts),
+    dayHourDistribution: mergeCounts(overview.dayHourDistribution, dayHourCounts),
+    todayMessages: overview.todayMessages + todayMessages,
+    thisMonthMessages: overview.thisMonthMessages + thisMonthMessages,
+    totalCost: overview.totalCost + cost,
+    todayCost: overview.todayCost + todayCost,
+    thisMonthCost: overview.thisMonthCost + thisMonthCost,
+    previousCost: overview.previousCost + previousCost,
+    firstSessionDate: [overview.firstSessionDate, agyFirstSessionDate].filter(Boolean).sort()[0] ?? '',
+  };
+};
+
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (req.method !== 'GET') {
     res.setHeader('Allow', 'GET');
@@ -481,8 +667,11 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (cached) return res.status(200).json(cached);
 
   const statsCache = await getStatsCache();
-  const overview = await mergeGrokOverview(
-    await mergeCodexOverview(buildOverview(statsCache, period), period),
+  const overview = await mergeAgyOverview(
+    await mergeGrokOverview(
+      await mergeCodexOverview(buildOverview(statsCache, period), period),
+      period,
+    ),
     period,
   );
 
