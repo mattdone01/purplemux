@@ -10,8 +10,14 @@ import { buildAgyHookSpec, ensureAgyHookFile } from '@/lib/providers/agy/hook-co
 import { processAgyHookPayload } from '@/lib/providers/agy/hook-handler';
 import { parseAgyToolActivity, translateAgyHookEvent } from '@/lib/providers/agy/hook-payload';
 import { summarizeAgyEntries } from '@/lib/providers/agy/runtime-snapshot';
+import { hasEmptyAgentComposer } from '@/lib/composer-readiness';
 import { extractAgySessionId, matchesAgyArgs } from '@/lib/providers/agy/session-detection';
-import { findAgySessionByPid, isValidAgySessionId } from '@/lib/providers/agy/session-store';
+import {
+  findAgySessionByPid,
+  isAgyNotFullyIdle,
+  isValidAgySessionId,
+  recordAgyStopFullyIdle,
+} from '@/lib/providers/agy/session-store';
 import { resolveRole, rolesNamedBy, type IRoleHolderDeps } from '@/lib/role-holders';
 import { parseAgyContent } from '@/lib/session-parser-agy';
 import { estimateAgyStepCostUsd, readAgyTurnTotals } from '@/lib/stats/agy-usage';
@@ -229,5 +235,52 @@ describe('cross-vendor advisor role and named operator JWT identity', () => {
     expect(opPayload?.operator).toBe('josh');
     expect(sessionActorFromPayload(opPayload)).toBe('operator:josh');
     vi.unstubAllEnvs();
+  });
+
+  it('recognizes framed agy-cli empty composers while rejecting unframed > lines', () => {
+    const framedEmpty = [
+      '  PurpleMux fleet advisor active. DONE: advisor ready',
+      '',
+      '─'.repeat(80),
+      '>',
+      '─'.repeat(80),
+      '? for shortcuts                                            Gemini 4 Neon · xhigh',
+    ].join('\n');
+    expect(hasEmptyAgentComposer('agy-cli', framedEmpty)).toBe(true);
+
+    const framedWithText = [
+      '─'.repeat(80),
+      '> draft prompt still in composer',
+      '─'.repeat(80),
+    ].join('\n');
+    expect(hasEmptyAgentComposer('agy-cli', framedWithText)).toBe(false);
+
+    const unframed = [
+      '> quoted line in markdown output',
+      'plain shell text',
+    ].join('\n');
+    expect(hasEmptyAgentComposer('agy-cli', unframed)).toBe(false);
+  });
+
+  it('tracks Stop hook fullyIdle override before SQLite status flips from RUNNING to IDLE', () => {
+    const missingDb = '/tmp/nonexistent-agy-summaries-db.sqlite';
+    recordAgyStopFullyIdle(SESSION_ID, null);
+    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
+
+    processAgyHookPayload({
+      hookEventName: 'Stop',
+      conversationId: SESSION_ID,
+      fullyIdle: false,
+    });
+    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(true);
+
+    processAgyHookPayload({
+      hookEventName: 'Stop',
+      conversationId: SESSION_ID,
+      fullyIdle: true,
+    });
+    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
+
+    recordAgyStopFullyIdle(SESSION_ID, null);
   });
 });

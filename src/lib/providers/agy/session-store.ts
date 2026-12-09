@@ -11,6 +11,17 @@ import {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PRESENCE_LOCK_RE = /\/presence\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
 
+const gAgyIdle = globalThis as unknown as { __ptAgyStopFullyIdle?: Map<string, boolean> };
+if (!gAgyIdle.__ptAgyStopFullyIdle) gAgyIdle.__ptAgyStopFullyIdle = new Map();
+const stopFullyIdleMap = gAgyIdle.__ptAgyStopFullyIdle;
+
+export const recordAgyStopFullyIdle = (sessionId: string | null | undefined, fullyIdle: boolean | null): void => {
+  if (!sessionId || !isValidAgySessionId(sessionId)) return;
+  const key = sessionId.toLowerCase();
+  if (fullyIdle === null) stopFullyIdleMap.delete(key);
+  else stopFullyIdleMap.set(key, fullyIdle);
+};
+
 export const isValidAgySessionId = (id: unknown): id is string =>
   typeof id === 'string' && UUID_RE.test(id);
 
@@ -106,13 +117,22 @@ export const isAgyNotFullyIdle = (
   dbPath: string = AGY_SUMMARIES_DB_PATH,
 ): boolean => {
   if (!isValidAgySessionId(sessionId)) return false;
+  const key = sessionId.toLowerCase();
+  const hookOverride = stopFullyIdleMap.get(key);
   const result = querySummariesDb(dbPath, (db) => {
     const row = db
-      .prepare('SELECT not_fully_idle FROM conversation_summaries WHERE conversation_id = ?')
-      .get(sessionId) as { not_fully_idle?: number | boolean } | undefined;
-    return Boolean(row?.not_fully_idle);
+      .prepare('SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?')
+      .get(sessionId) as { status?: string; not_fully_idle?: number | boolean } | undefined;
+    if (!row) return hookOverride === undefined ? false : !hookOverride;
+    // During the Stop hook callback, agy has not yet flipped status from RUNNING to IDLE in SQLite,
+    // so the Stop hook's own `fullyIdle` boolean is authoritative for that transition.
+    if (row.status === 'CASCADE_RUN_STATUS_RUNNING' && hookOverride !== undefined) {
+      return !hookOverride;
+    }
+    return Boolean(row.not_fully_idle);
   });
-  return result ?? false;
+  if (result !== null) return result;
+  return hookOverride === undefined ? false : !hookOverride;
 };
 
 export const readAgySummary = async (

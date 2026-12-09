@@ -314,7 +314,7 @@ const ORPHAN_LINE_NAMES = 5;
 export const READINESS_PROBE_AFTER_MS = 8_000;
 // Claude only. grok-cli joins once a real grok pane is pinned as a fixture
 // (story 30 F8): its `[›❯>]` marker also matches a bare `>` line.
-const PANE_PROBE_PANELS: ReadonlySet<TPanelType> = new Set<TPanelType>(['claude-code']);
+const PANE_PROBE_PANELS: ReadonlySet<TPanelType> = new Set<TPanelType>(['claude-code', 'agy-cli']);
 /**
  * A persisted state as a restart reads it: `busy` is unknown until a hook speaks, and `startup-prompt` (runtime
  * only, D14) is `inactive` until the pane probe reads the dialog again.

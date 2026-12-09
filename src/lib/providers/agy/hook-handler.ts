@@ -5,6 +5,7 @@ import {
   translateAgyHookEvent,
   type IAgyHookPayload,
 } from '@/lib/providers/agy/hook-payload';
+import { recordAgyStopFullyIdle } from '@/lib/providers/agy/session-store';
 import type { IAgentHookTranslation } from '@/lib/providers/types';
 import type { TCliState } from '@/types/timeline';
 
@@ -28,6 +29,11 @@ export const processAgyHookPayload = (
   };
 
   const event = agyHookEvent(payload.hookEventName);
+  if (event === 'stop' && typeof payload.fullyIdle === 'boolean') {
+    recordAgyStopFullyIdle(payload.conversationId, payload.fullyIdle);
+  } else if (event === 'pre_invocation' || event === 'session_start') {
+    recordAgyStopFullyIdle(payload.conversationId, null);
+  }
   const prompt = event === 'pre_invocation' && (payload.invocationNum ?? 0) === 0
     ? agyPromptText(payload)
     : null;
