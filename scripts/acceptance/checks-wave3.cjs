@@ -324,9 +324,11 @@ const checks = async (inst, { parseJson, within, sleep, brief, shellQuote }, res
   };
   // The only tmux call here that destroys anything: the isolated socket only, as startStandIn checks.
   const killSession = (w) => new Promise((resolve, reject) => {
-    const tmuxDir = inst.state.tmuxTmpdir;
-    if (!tmuxDir.startsWith(`${inst.state.scratch}/`)) {
-      reject(new Error(`tmux dir ${tmuxDir} is not under the scratch directory`));
+    let tmuxDir;
+    try {
+      tmuxDir = inst.assertIsolatedTmuxDir();
+    } catch (err) {
+      reject(err);
       return;
     }
     const child = spawn('tmux', ['-L', 'purple', 'kill-session', '-t', w.sessionName], { env: { PATH: '/usr/bin:/bin', TMUX_TMPDIR: tmuxDir }, stdio: 'ignore' });
