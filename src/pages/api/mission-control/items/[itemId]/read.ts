@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { broadcastMissionUpdate } from '@/lib/mission-control-broadcast';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { requireMissionHumanMutation, sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 import { getMissionControlStore } from '@/lib/mission-control-store';
@@ -28,7 +29,9 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     if (!store.attentionItem(itemId)) throw new MissionControlError(404, 'not-found', `attention item ${itemId} not found`);
     // A read mark is never in the future: a client clock ahead of the server would hide later replies.
     const at = Math.min(typeof body.at === 'number' ? body.at : now, now);
-    return res.status(200).json({ readAt: store.thread.markRead(itemId, at) });
+    const readAt = store.thread.markRead(itemId, at);
+    broadcastMissionUpdate({ itemId });
+    return res.status(200).json({ readAt });
   } catch (error) {
     sendMissionError(res, error);
   }

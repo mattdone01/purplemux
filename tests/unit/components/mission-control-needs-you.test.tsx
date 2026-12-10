@@ -209,6 +209,8 @@ describe('Needs you on the Mission Control answers view', () => {
 
     expect(html).toContain('Live refresh failed: connection reset. Showing the last confirmed snapshot.');
     expect(html).toContain('Choose a release path');
+    expect(html).toContain('data-mission-refresh');
+    expect(html).toContain('data-mission-synced-at');
   });
 
   it('stacks into one column at phone width', () => {

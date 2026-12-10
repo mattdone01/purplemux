@@ -10,6 +10,7 @@ import { getProviderByPanelType } from '@/lib/providers/registry';
 import { CODEX_PROCESS_UNREAD, isCurrentCodexRuntime, verifyCodexActiveRuntime } from '@/lib/providers/codex/launch-lifecycle';
 import { readStandups } from '@/lib/standup-store';
 import { getStatusManager } from '@/lib/status-manager';
+import { broadcastMissionUpdate, readCachedWorkspaceViews } from '@/lib/mission-control-broadcast';
 import { MissionCommentDelivery, isCommentNotice } from '@/lib/mission-comment-delivery';
 import { applyCloseFiles, defaultCloseFileDeps } from '@/lib/mission-close-files';
 import { isReceiptNotice } from '@/lib/mission-receipt-watchdog';
@@ -537,7 +538,7 @@ const defaultDeps: IMissionRuntimeDeps = {
   getStore: getMissionControlStore,
   now: () => Date.now(),
   discover,
-  workspaceViews,
+  workspaceViews: () => readCachedWorkspaceViews(workspaceViews),
   resolveIdentity: resolveMissionTargetIdentity,
   observeTarget: observeMissionTarget,
   orchestratorTarget: resolveMissionOrchestratorTarget,
@@ -658,6 +659,7 @@ export class MissionControlRuntime {
     const boundarySeq = store.snapshot().cursor;
     const discovery = await this.deps.discover(input.bootstrapId, input.reconcile, boundarySeq);
     const result = store.reconcileDiscovery(discovery);
+    broadcastMissionUpdate({ workspaces: true });
     void this.tick().catch((error) => {
       log.error({ err: error }, 'Mission Control post-bootstrap worker pass failed');
     });
@@ -702,6 +704,7 @@ export class MissionControlRuntime {
       }
     }
     log.info({ workspaceId, cause, runIds: events.map((event) => event.runId) }, 'Mission Control runs rebound to the orchestrator');
+    broadcastMissionUpdate({ workspaceId });
   }
 
   /**
@@ -957,10 +960,12 @@ export class MissionControlRuntime {
     }
 
     // Pastes the preflight allowed: settle once the inbox recorded the outcome.
+    let settledAny = false;
     for (const [itemId, claim] of [...this.claims]) {
       const item = items.get(itemId);
       if (item?.state === 'queued') continue; // the paste is still in flight
       this.claims.delete(itemId);
+      settledAny = true;
       const held = heldFromItem(item);
       if (claim.type === 'delivery') {
         store.finalizeDeliveryAttempt(claim.id, claim.updatedAt, claim.binding, held === null
@@ -972,6 +977,7 @@ export class MissionControlRuntime {
           : { state: 'held', reason: held });
       }
     }
+    if (settledAny) broadcastMissionUpdate();
 
     // Rows still waiting whose item ended without a paste: held, with the inbox's reason.
     for (const row of handoffs.deliveries) {

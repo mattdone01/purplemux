@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { broadcastMissionUpdate } from '@/lib/mission-control-broadcast';
 import { MissionControlError } from '@/lib/mission-control-errors';
 import { requireMissionHumanMutation, sendMissionError, setMissionHeaders } from '@/lib/mission-control-http';
 import { getMissionControlStore } from '@/lib/mission-control-store';
@@ -25,7 +26,10 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     const itemId = queryString(req.query.itemId);
     if (!itemId) throw new MissionControlError(400, 'invalid-request', 'itemId is required');
     const result = getMissionControlStore().addComment(itemId, parseMissionComment(req.body), 'owner', actor);
-    if (!result.replayed) void getMissionControlRuntime().tick().catch(() => undefined);
+    if (!result.replayed) {
+      broadcastMissionUpdate({ itemId });
+      void getMissionControlRuntime().tick().catch(() => undefined);
+    }
     return res.status(result.replayed ? 200 : 201).json(result);
   } catch (error) {
     sendMissionError(res, error);

@@ -356,7 +356,15 @@ export interface INotificationAlertMessage {
   alert: IAlert;
 }
 
-export type TStatusServerMessage = IStatusSyncMessage | IStatusUpdateMessage | IRateLimitsUpdateMessage | ISessionHistorySyncMessage | ISessionHistoryUpdateMessage | IStatusHookEventMessage | IOrchestrationNudgeMessage | IStandupUpdateMessage | INotificationAlertMessage;
+export interface IMissionUpdatedMessage {
+  type: 'mission:updated';
+  cursor?: number;
+  workspaceId?: string;
+  itemId?: string;
+  at: number;
+}
+
+export type TStatusServerMessage = IStatusSyncMessage | IStatusUpdateMessage | IRateLimitsUpdateMessage | ISessionHistorySyncMessage | ISessionHistoryUpdateMessage | IStatusHookEventMessage | IOrchestrationNudgeMessage | IStandupUpdateMessage | INotificationAlertMessage | IMissionUpdatedMessage;
 
 export interface IStatusTabDismissedMessage {
   type: 'status:tab-dismissed';

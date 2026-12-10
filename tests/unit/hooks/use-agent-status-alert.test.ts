@@ -9,12 +9,14 @@ vi.mock('sonner', () => ({ toast: { warning, info } }));
 vi.mock('next/router', () => ({ default: { push } }));
 
 import { showNotificationAlert } from '@/hooks/use-agent-status';
+import { resetMissionCacheForTests, subscribeMissionUpdates } from '@/lib/mission-control-cache';
 
 describe('status socket alerts', () => {
   beforeEach(() => {
     warning.mockReset();
     info.mockReset();
     push.mockClear();
+    resetMissionCacheForTests();
   });
 
   it('ignores completion alerts owned by the configured subscriber and presents only missing coverage', () => {
@@ -121,5 +123,27 @@ describe('status socket alerts', () => {
     const options = info.mock.calls[0][1] as { action: { onClick: () => void } };
     options.action.onClick();
     expect(push).toHaveBeenCalledWith('/mission-control?view=answers&item=item%20a');
+  });
+
+  it('emits a Mission Control refresh signal on attention-opened, mission-reply, and mission-unreceived alerts only', () => {
+    const signals: unknown[] = [];
+    const unsubscribe = subscribeMissionUpdates((signal) => { signals.push(signal); });
+    const base = {
+      id: 'a', seq: 1, tabId: 't', workspaceId: 'ws-1', workspaceName: 'Payments', tabName: 't',
+      providerId: 'claude' as const, isOrchestrator: true, title: 'T', body: 'B', at: 100, itemId: 'q-1',
+    };
+    try {
+      showNotificationAlert({ type: 'notification:alert', alert: { ...base, kind: 'flag' } });
+      showNotificationAlert({ type: 'notification:alert', alert: { ...base, kind: 'attention-opened' } });
+      showNotificationAlert({ type: 'notification:alert', alert: { ...base, kind: 'mission-reply' } });
+      showNotificationAlert({ type: 'notification:alert', alert: { ...base, kind: 'mission-unreceived' } });
+    } finally {
+      unsubscribe();
+    }
+    expect(signals).toEqual([
+      { source: 'alert', workspaceId: 'ws-1', itemId: 'q-1', at: 100 },
+      { source: 'alert', workspaceId: 'ws-1', itemId: 'q-1', at: 100 },
+      { source: 'alert', workspaceId: 'ws-1', itemId: 'q-1', at: 100 },
+    ]);
   });
 });
