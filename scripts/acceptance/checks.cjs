@@ -375,6 +375,19 @@ class Instance {
     });
   }
 
+  assertIsolatedTmuxDir() {
+    const tmuxDir = this.state.tmuxTmpdir;
+    const resolved = path.resolve(tmuxDir);
+    const liveDir = path.resolve(process.env.ACCEPT_LIVE_TMUX_TMPDIR || process.env.TMUX_TMPDIR || '/tmp');
+    const tmuxParent = path.resolve(process.env.ACCEPT_TMUX_PARENT || '/tmp');
+    const underScratch = resolved.startsWith(`${path.resolve(this.state.scratch)}/`);
+    const isolatedSocketDir = path.dirname(resolved) === tmuxParent && /^pmxt\.[A-Za-z0-9]{6}$/.test(path.basename(resolved));
+    if (resolved !== tmuxDir || resolved === liveDir || (!underScratch && !isolatedSocketDir)) {
+      throw new Error(`tmux dir ${tmuxDir} is not an isolated scratch or pmxt.* directory`);
+    }
+    return tmuxDir;
+  }
+
   /**
    * Start a scratch `claude` stand-in in an agent tab's pane, over the ISOLATED tmux socket only.
    * `transcript` is the last assistant text, or the transcript's entries as objects. `workspaceDir`
@@ -388,8 +401,7 @@ class Instance {
     workspaceDir = 'b', composer = false, inputFile = null, subagents = null,
     standInPath = null, background = false, verifiedShell = false,
   } = {}) {
-    const tmuxDir = this.state.tmuxTmpdir;
-    if (!tmuxDir.startsWith(`${this.state.scratch}/`)) throw new Error(`tmux dir ${tmuxDir} is not under the scratch directory`);
+    const tmuxDir = this.assertIsolatedTmuxDir();
     const uuid = crypto.randomUUID();
     const cwd = path.join(this.state.scratch, 'work', workspaceDir);
     const project = path.join(this.state.home, '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
@@ -465,23 +477,20 @@ class Instance {
 
   /** Type keys into a pane over the ISOLATED tmux socket (for a pane whose shell `tab send` refuses). */
   keys(session, line, { clearPending = false } = {}) {
-    const tmuxDir = this.state.tmuxTmpdir;
-    if (!tmuxDir.startsWith(`${this.state.scratch}/`)) throw new Error(`tmux dir ${tmuxDir} is not under the scratch directory`);
+    const tmuxDir = this.assertIsolatedTmuxDir();
     const keys = clearPending ? ['C-u', line, 'Enter'] : [line, 'Enter'];
     return run('tmux', ['-L', 'purple', 'send-keys', '-t', session, ...keys], { env: { PATH: '/usr/bin:/bin', TMUX_TMPDIR: tmuxDir }, timeoutMs: 10000 });
   }
 
   /** Put literal text on an isolated shell's pending Readline buffer without executing it. */
   preloadPendingInput(session, text) {
-    const tmuxDir = this.state.tmuxTmpdir;
-    if (!tmuxDir.startsWith(`${this.state.scratch}/`)) throw new Error(`tmux dir ${tmuxDir} is not under the scratch directory`);
+    const tmuxDir = this.assertIsolatedTmuxDir();
     return run('tmux', ['-L', 'purple', 'send-keys', '-l', '-t', session, text], { env: { PATH: '/usr/bin:/bin', TMUX_TMPDIR: tmuxDir }, timeoutMs: 10000 });
   }
 
   /** Exact probes and lifecycle operations against only this fixture's isolated tmux server. */
   isolatedTmux(args) {
-    const tmuxDir = this.state.tmuxTmpdir;
-    if (!tmuxDir.startsWith(`${this.state.scratch}/`)) throw new Error(`tmux dir ${tmuxDir} is not under the scratch directory`);
+    const tmuxDir = this.assertIsolatedTmuxDir();
     return run('tmux', ['-L', 'purple', ...args], { env: { PATH: '/usr/bin:/bin', TMUX_TMPDIR: tmuxDir }, timeoutMs: 10000 });
   }
 
