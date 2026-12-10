@@ -3,7 +3,9 @@ import type { IMissionSnapshot, IMissionWorkspaceView } from '@/types/mission-co
 import type { IMissionUpdatedMessage } from '@/types/status';
 
 export const OWNER_SNAPSHOT_CACHE_MS = 2_000;
+export const CLI_SNAPSHOT_CACHE_MS = 10_000;
 export const WORKSPACE_VIEWS_CACHE_MS = 10_000;
+const MAX_CLI_SNAPSHOT_CACHE = 16;
 
 export interface ICachedOwnerSnapshot {
   snapshot: IMissionSnapshot;
@@ -11,10 +13,20 @@ export interface ICachedOwnerSnapshot {
   cachedAt: number;
 }
 
+export interface ICachedCliSnapshot<T = unknown> {
+  payload: T;
+  jsonBuffer: Buffer;
+  etag: string;
+  stamp: string;
+  cachedAt: number;
+}
+
 interface IMissionSnapshotCacheState {
   mutationEpoch: number;
   ownerCache: ICachedOwnerSnapshot | null;
   ownerInflight: { epoch: number; promise: Promise<ICachedOwnerSnapshot> } | null;
+  cliSnapshots: Map<string, ICachedCliSnapshot>;
+  cliInflight: Map<string, { epoch: number; stamp: string; promise: Promise<ICachedCliSnapshot> }>;
   workspaceViews: { views: IMissionWorkspaceView[]; cachedAt: number } | null;
   workspaceViewsInflight: Promise<IMissionWorkspaceView[]> | null;
 }
@@ -30,6 +42,8 @@ const cacheState = (): IMissionSnapshotCacheState => {
       mutationEpoch: 0,
       ownerCache: null,
       ownerInflight: null,
+      cliSnapshots: new Map(),
+      cliInflight: new Map(),
       workspaceViews: null,
       workspaceViewsInflight: null,
     };
@@ -59,10 +73,37 @@ export const ownerSnapshotEtag = (snapshot: IMissionSnapshot): string => {
   return `W/"${digest}"`;
 };
 
+/** Weak ETag for a CLI mission-control snapshot excluding volatile wall-clock observation timestamps. */
+export const cliSnapshotEtag = (payload: unknown): string => {
+  if (payload && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    const { generatedAt: _generatedAt, workspaces, ...rest } = record;
+    void _generatedAt;
+    const stableWorkspaces = Array.isArray(workspaces)
+      ? workspaces.map((workspace) => {
+          if (!workspace || typeof workspace !== 'object') return workspace;
+          const w = workspace as Record<string, unknown>;
+          const ev = w.evidence && typeof w.evidence === 'object' ? w.evidence as Record<string, unknown> : null;
+          return ev
+            ? { ...w, evidence: { source: ev.source, sourceId: ev.sourceId, confidence: ev.confidence } }
+            : w;
+        })
+      : workspaces;
+    const digest = createHash('sha256')
+      .update(JSON.stringify(workspaces === undefined ? rest : { ...rest, workspaces: stableWorkspaces }))
+      .digest('hex')
+      .slice(0, 24);
+    return `W/"${digest}"`;
+  }
+  const digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
+  return `W/"${digest}"`;
+};
+
 export const invalidateMissionSnapshotCache = (options: { workspaces?: boolean } = {}): void => {
   const state = cacheState();
   state.mutationEpoch += 1;
   state.ownerCache = null;
+  state.cliSnapshots.clear();
   if (options.workspaces) {
     state.workspaceViews = null;
     state.workspaceViewsInflight = null;
@@ -122,6 +163,58 @@ export const readCachedOwnerSnapshot = async (
   });
 
   state.ownerInflight = { epoch, promise };
+  return promise;
+};
+
+export const readCachedCliSnapshot = async <T>(
+  key: string,
+  stamp: string,
+  load: () => Promise<T>,
+  options: { ttlMs?: number; now?: () => number; shouldCache?: (payload: T) => boolean } = {},
+): Promise<ICachedCliSnapshot<T>> => {
+  const ttlMs = options.ttlMs ?? CLI_SNAPSHOT_CACHE_MS;
+  const now = options.now ?? Date.now;
+  const state = cacheState();
+  const currentNow = now();
+
+  const existing = state.cliSnapshots.get(key);
+  if (ttlMs > 0 && existing && existing.stamp === stamp && currentNow - existing.cachedAt < ttlMs) {
+    state.cliSnapshots.delete(key);
+    state.cliSnapshots.set(key, existing);
+    return existing as ICachedCliSnapshot<T>;
+  }
+
+  const epoch = state.mutationEpoch;
+  const inflight = state.cliInflight.get(key);
+  if (inflight && inflight.epoch === epoch && inflight.stamp === stamp) {
+    return inflight.promise as Promise<ICachedCliSnapshot<T>>;
+  }
+
+  const promise: Promise<ICachedCliSnapshot<T>> = load().then((payload): ICachedCliSnapshot<T> => {
+    const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf-8');
+    const entry: ICachedCliSnapshot<T> = {
+      payload,
+      jsonBuffer,
+      etag: cliSnapshotEtag(payload),
+      stamp,
+      cachedAt: now(),
+    };
+    const cacheAllowed = options.shouldCache ? options.shouldCache(payload) : true;
+    if (ttlMs > 0 && cacheAllowed && state.mutationEpoch === epoch) {
+      state.cliSnapshots.delete(key);
+      state.cliSnapshots.set(key, entry);
+      while (state.cliSnapshots.size > MAX_CLI_SNAPSHOT_CACHE) {
+        state.cliSnapshots.delete(state.cliSnapshots.keys().next().value!);
+      }
+    }
+    return entry;
+  }).finally(() => {
+    if (state.cliInflight.get(key)?.promise === promise) {
+      state.cliInflight.delete(key);
+    }
+  });
+
+  state.cliInflight.set(key, { epoch, stamp, promise });
   return promise;
 };
 

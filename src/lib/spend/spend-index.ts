@@ -635,8 +635,9 @@ const runPass = async (): Promise<IPassResult> => {
     await writeIndex();
     return result;
   }
+  const firstPass = index.indexedThrough === null;
   index.indexedThrough = startedAt;
-  state.dirty = true;
+  if (firstPass) state.dirty = true;
   state.passCompletedThisBoot = true;
   state.warning = null;
   await writeIndex();

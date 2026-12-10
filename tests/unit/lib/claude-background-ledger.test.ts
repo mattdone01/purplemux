@@ -495,4 +495,34 @@ describe('readBackgroundLedger — reads through the agent side (S5b2-2c)', () =
     const ledger = await readBackgroundLedger(file);
     expect(openBackgroundTasks(ledger, at('2026-09-26T01:05:00.000Z')).map((t) => t.id)).toEqual(['bws']);
   });
+
+  it('streams multi-chunk transcripts across 512 KiB boundaries and serializes concurrent reads', async () => {
+    const dir = await projectsTmp();
+    dirs.push(dir);
+    const file = path.join(dir, 'large-stream.jsonl');
+    // Put a background start line straddling the 512 KiB chunk boundary, followed by >1 MiB of filler lines.
+    const padLine = JSON.stringify({ type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'a'.repeat(512 * 1024 - 120) }] } });
+    const startLine = toolResult({ backgroundTaskId: 'bchunk1' });
+    const trailerLine = JSON.stringify({ type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'b'.repeat(600 * 1024) }] } });
+    await fs.writeFile(file, `${padLine}\n${startLine}\n${trailerLine}\n`);
+
+    // Launch multiple concurrent reads against the same uncached file; all must see the exact open task without duplicating work.
+    const results = await Promise.all([
+      readBackgroundLedger(file),
+      readBackgroundLedger(file),
+      readBackgroundLedger(file),
+    ]);
+    for (const ledger of results) {
+      expect(openBackgroundTasks(ledger, Date.now()).map((t) => t.id)).toEqual(['bchunk1']);
+    }
+
+    // Incremental append closes the task without re-reading the file from 0.
+    const done = JSON.stringify({
+      type: 'queue-operation',
+      operation: 'enqueue',
+      content: '<task-notification><task-id>bchunk1</task-id><status>completed</status></task-notification>',
+    });
+    await fs.appendFile(file, `${done}\n`);
+    expect(openBackgroundTasks(await readBackgroundLedger(file), Date.now())).toEqual([]);
+  });
 });

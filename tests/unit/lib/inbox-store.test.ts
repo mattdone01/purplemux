@@ -684,3 +684,58 @@ describe('inbox store — a notice claimed for its typing (later_notice_claim)',
     expect(retryInState(ended, budget.item.id, T0 + 43).item).toMatchObject({ state: 'queued', noticeMayShow: true });
   });
 });
+
+describe('inbox store — stat-validated cache & deferred retention pruning', () => {
+  beforeEach(async () => {
+    seq = 0;
+    mockHome.value = await fs.mkdtemp(path.join(os.tmpdir(), 'pmux-inbox-cache-'));
+  });
+
+  afterEach(async () => {
+    delete (globalThis as Record<string, unknown>).__ptInboxCache;
+    await fs.rm(mockHome.value, { recursive: true, force: true });
+  });
+
+  it('skips 7-day retention pruning when sweepInState is called with { prune: false } while still dropping stale items', async () => {
+    const { enqueueInState, deliverInState, sweepInState, INBOX_RETENTION_MS } = await load();
+    let state: IInboxState = { items: [] };
+    const old = enqueueInState(state, req({ dedupeKey: 'old' }), T0, ids);
+    state = deliverInState(old.state, old.item.id, T0);
+    const stale = enqueueInState(state, { ...req({ dedupeKey: 'stale' }), staleAt: T0 + INBOX_RETENTION_MS - 10 }, T0 + INBOX_RETENTION_MS - 20, ids);
+    state = stale.state;
+
+    const noPrune = sweepInState(state, T0 + INBOX_RETENTION_MS, { prune: false });
+    expect(noPrune.items.map((i) => [i.dedupeKey, i.state])).toEqual([['old', 'delivered'], ['stale', 'dropped']]);
+
+    const pruned = sweepInState(noPrune, T0 + INBOX_RETENTION_MS, { prune: true });
+    expect(pruned.items.map((i) => i.dedupeKey)).toEqual(['stale']);
+  });
+
+  it('caches unchanged reads, isolates caller mutations, and invalidates on external disk edits or removal', async () => {
+    const { enqueueNotice, readInboxState, inboxFile } = await load();
+    await enqueueNotice(req({ dedupeKey: 'cached-1' }));
+
+    const readSpy = vi.spyOn(fs, 'readFile');
+    try {
+      const first = await readInboxState();
+      expect(first.items).toHaveLength(1);
+      // Already warmed by writeInboxState: zero disk reads.
+      expect(readSpy).toHaveBeenCalledTimes(0);
+      // Caller mutating returned array must not corrupt cache.
+      first.items.pop();
+      expect((await readInboxState()).items).toHaveLength(1);
+      expect(readSpy).toHaveBeenCalledTimes(0);
+
+      // External malformed write invalidates cache immediately.
+      await fs.writeFile(inboxFile(), JSON.stringify({ items: [{ id: 'bad' }] }));
+      await expect(readInboxState()).rejects.toThrow(/malformed/);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      // Removing the file returns empty and clears cache.
+      await fs.unlink(inboxFile());
+      expect(await readInboxState()).toEqual({ items: [] });
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+});

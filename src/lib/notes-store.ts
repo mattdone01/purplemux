@@ -336,7 +336,17 @@ export const noteDelivery = (state: TNoteViewState): TDeliveryState => {
 
 // ─── the file store ───────────────────────────────────────────────────────
 
-const g = globalThis as unknown as { __ptNotesLock?: Promise<void> };
+interface INotesFileCache {
+  file: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  state: INotesState;
+}
+
+const g = globalThis as unknown as { __ptNotesLock?: Promise<void>; __ptNotesCache?: INotesFileCache | null };
 if (!g.__ptNotesLock) g.__ptNotesLock = Promise.resolve();
 
 export const notesFile = (): string => path.join(serverHome(), '.purplemux', 'notes.json');
@@ -361,22 +371,65 @@ const isNote = (value: unknown): value is INote => {
     && !!n.from && typeof n.from === 'object' && !!n.to && typeof n.to === 'object';
 };
 
+const sameNotesStat = (cached: INotesFileCache, file: string, st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): boolean =>
+  cached.file === file
+  && cached.dev === st.dev
+  && cached.ino === st.ino
+  && cached.size === st.size
+  && cached.mtimeNs === st.mtimeNs
+  && cached.ctimeNs === st.ctimeNs;
+
 /** Absent file = no notes; a file that is not `{ notes: [...] }` is refused, not read as empty. */
 export const readNotesState = async (): Promise<INotesState> => {
   const file = notesFile();
+  let st;
+  try {
+    st = await fs.stat(file, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      g.__ptNotesCache = null;
+      return { notes: [] };
+    }
+    throw err;
+  }
+  const cached = g.__ptNotesCache;
+  if (cached && sameNotesStat(cached, file, st)) {
+    return { notes: cached.state.notes.slice() };
+  }
   let raw: string;
   try {
     raw = await fs.readFile(file, 'utf-8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { notes: [] };
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      g.__ptNotesCache = null;
+      return { notes: [] };
+    }
     throw err;
   }
-  const notes = (JSON.parse(raw) as { notes?: unknown } | null)?.notes;
-  if (!Array.isArray(notes)) throw new Error(`${file} has no "notes" array; notes are refused until it is repaired or moved aside`);
+  let notes: unknown;
+  try {
+    notes = (JSON.parse(raw) as { notes?: unknown } | null)?.notes;
+  } catch (err) {
+    g.__ptNotesCache = null;
+    throw err;
+  }
+  if (!Array.isArray(notes)) {
+    g.__ptNotesCache = null;
+    throw new Error(`${file} has no "notes" array; notes are refused until it is repaired or moved aside`);
+  }
   // A malformed entry is refused, not skipped: the next write would erase it for good.
   const bad = notes.findIndex((n) => !isNote(n));
-  if (bad !== -1) throw new Error(`${file} note ${bad} is malformed; notes are refused until it is repaired or moved aside`);
-  return { notes: notes as INote[] };
+  if (bad !== -1) {
+    g.__ptNotesCache = null;
+    throw new Error(`${file} note ${bad} is malformed; notes are refused until it is repaired or moved aside`);
+  }
+  const state: INotesState = { notes: notes as INote[] };
+  const after = await fs.stat(file, { bigint: true }).catch(() => null);
+  g.__ptNotesCache = after && after.dev === st.dev && after.ino === st.ino && after.size === st.size
+    && after.mtimeNs === st.mtimeNs && after.ctimeNs === st.ctimeNs
+    ? { file, dev: after.dev, ino: after.ino, size: after.size, mtimeNs: after.mtimeNs, ctimeNs: after.ctimeNs, state }
+    : null;
+  return { notes: state.notes.slice() };
 };
 
 const writeNotesState = async (state: INotesState): Promise<void> => {
@@ -384,9 +437,14 @@ const writeNotesState = async (state: INotesState): Promise<void> => {
   const tmp = `${file}.tmp`;
   await fs.mkdir(path.dirname(file), { recursive: true });
   try {
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await fs.writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
     await fs.rename(tmp, file);
+    const st = await fs.stat(file, { bigint: true }).catch(() => null);
+    g.__ptNotesCache = st
+      ? { file, dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, state: { notes: state.notes.slice() } }
+      : null;
   } catch (err) {
+    g.__ptNotesCache = null;
     await fs.unlink(tmp).catch(() => {});
     throw err;
   }

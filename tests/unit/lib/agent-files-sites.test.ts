@@ -257,7 +257,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
       'readFile(\'/proc/meminfo\')', 'stat(p)', 'statfs(p)'],
   ],
   'src/lib/host-signals.ts': [['given', 'the config file', 'readFile(configFile)']],
-  'src/lib/inbox-store.ts': [['server', 'the inbox store', 'readFile(file)']],
+  'src/lib/inbox-store.ts': [['server', 'the inbox store', 'readFile(file)', 'stat(file) ×3']],
   'src/lib/job-file-policy.ts': [
     ['server', 'the host\'s user table', 'readFile(\'/etc/passwd\')'],
     ['given', 'the denied folders a caller gives (deniedReason)', 'realpath(root)'],
@@ -288,7 +288,7 @@ const FS_READS: Record<string, readonly TReadEntry[]> = {
     ['server', 'the host\'s mount table, from the kernel, never from a mount; in the runner, the same table read as the agents\' user',
       'readFileSync(\'/proc/self/mounts\')'],
   ],
-  'src/lib/notes-store.ts': [['server', 'the notes store', 'readFile(file)']],
+  'src/lib/notes-store.ts': [['server', 'the notes store', 'readFile(file)', 'stat(file) ×3']],
   'src/lib/orchestrator-presence-store.ts': [['server', 'its JSON under .purplemux', 'readFile(file)']],
   'src/lib/portfolio-store.ts': [['server', 'mission-control.sqlite', 'new Database(databasePath)']],
   'src/lib/providers/codex/index.ts': [['server', 'workspaces/<ws>/codex-prompt.md', 'readFile(promptPath)']],

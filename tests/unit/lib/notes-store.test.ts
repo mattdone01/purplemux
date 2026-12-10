@@ -87,4 +87,25 @@ describe('notes store (ADR-0013)', () => {
     await fs.writeFile(notesFile(), '{"nope":1}');
     await expect(readNotesState()).rejects.toThrow(/no "notes" array/);
   });
+
+  it('reuses its stat-validated cache when notes.json is unchanged and invalidates on disk edits', async () => {
+    const { mutateNotes, readNotesState, notesFile, createNote } = await load();
+    const note = createNote({ from: party, to: { epic: 'ddh', workspaceId: null }, subject: 's', body: 'b', admission }, T0, 'n-cache1');
+    await mutateNotes((state) => ({ state: { notes: [...state.notes, note] }, value: undefined }));
+
+    const readSpy = vi.spyOn(fs, 'readFile');
+    try {
+      const first = await readNotesState();
+      expect(first.notes).toHaveLength(1);
+      expect(readSpy).toHaveBeenCalledTimes(0);
+      first.notes.pop();
+      expect((await readNotesState()).notes).toHaveLength(1);
+      expect(readSpy).toHaveBeenCalledTimes(0);
+
+      await fs.unlink(notesFile());
+      expect(await readNotesState()).toEqual({ notes: [] });
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
 });

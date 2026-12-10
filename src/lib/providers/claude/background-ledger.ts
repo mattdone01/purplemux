@@ -81,6 +81,9 @@ export type TLedgerSource = 'main' | 'subagent';
 export const MONITOR_EXPIRY_GRACE_MS = 2 * 60 * 1000;
 
 const LINE_HINTS = ['backgroundTaskId', '"isAsync"', '"taskId"', 'resumedAgentId', 'task-notification', '"task_id"'];
+const LINE_HINT_BUFFERS = LINE_HINTS.map((hint) => Buffer.from(hint, 'utf-8'));
+/** Cap per-line buffering well below V8's ~512 MiB string limit so an oversized JSONL line never throws ERR_STRING_TOO_LONG. */
+const MAX_LINE_DECODE_BYTES = 64 * 1024 * 1024;
 const NOTIFICATION_PATTERN = /<task-notification>([\s\S]*?)<\/task-notification>/g;
 const TASK_ID_PATTERN = /<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/;
 const STATUS_PATTERN = /<status>\s*([a-z_]+)\s*<\/status>/;
@@ -251,12 +254,20 @@ export const openBackgroundTasks = (ledger: IBackgroundLedger, now: number, sinc
     (task.expiresAt === null || now <= task.expiresAt + MONITOR_EXPIRY_GRACE_MS)
     && (since == null || task.startedAt === null || task.startedAt >= since));
 
+const applyBackgroundLineBuffer = (ledger: IBackgroundLedger, lineBuf: Buffer, source: TLedgerSource): void => {
+  if (lineBuf.length === 0 || lineBuf.length > MAX_LINE_DECODE_BYTES) return;
+  if (!LINE_HINT_BUFFERS.some((hint) => lineBuf.includes(hint))) return;
+  applyBackgroundLine(ledger, lineBuf.toString('utf-8'), source);
+};
+
 interface ILedgerFileState {
   /** The file's source: its pin names the file the ledger read, and its mark finds a rewrite (S5b2-2c). */
   source: ITranscriptSource;
   /** The end of the bytes read; `carry` holds the partial last line read so far. */
   offset: number;
   carry: Buffer;
+  /** True when the current partial line already exceeded MAX_LINE_DECODE_BYTES and is being skipped until LF. */
+  skipLine: boolean;
   ledger: IBackgroundLedger;
 }
 
@@ -264,21 +275,93 @@ interface ILedgerFileState {
 // Measured 2026-09-26: 151 subagent files over all sessions, at most 29 in one.
 const MAX_LEDGER_FILES = 4096;
 
-const g = globalThis as unknown as { __ptClaudeBackgroundLedgers?: Map<string, ILedgerFileState> };
+const g = globalThis as unknown as {
+  __ptClaudeBackgroundLedgers?: Map<string, ILedgerFileState>;
+  __ptClaudeBackgroundLedgerLocks?: Map<string, Promise<unknown>>;
+  __ptClaudeBackgroundLedgerQueued?: Map<string, Promise<IBackgroundLedger>>;
+};
 if (!g.__ptClaudeBackgroundLedgers) g.__ptClaudeBackgroundLedgers = new Map();
+if (!g.__ptClaudeBackgroundLedgerLocks) g.__ptClaudeBackgroundLedgerLocks = new Map();
+if (!g.__ptClaudeBackgroundLedgerQueued) g.__ptClaudeBackgroundLedgerQueued = new Map();
 const ledgers = g.__ptClaudeBackgroundLedgers;
+const locks = g.__ptClaudeBackgroundLedgerLocks;
+const queued = g.__ptClaudeBackgroundLedgerQueued;
 
 const freshState = (source: ITranscriptSource): ILedgerFileState =>
-  ({ source, offset: 0, carry: Buffer.alloc(0), ledger: createBackgroundLedger() });
+  ({ source, offset: 0, carry: Buffer.alloc(0), skipLine: false, ledger: createBackgroundLedger() });
 
-/**
- * The ledger of one transcript file, brought up to date with the bytes
- * appended since the last read, through the agent side (S5b2-2c). A file
- * rewritten in place (shorter, or other bytes before the offset) or replaced
- * by another file (the source refuses it) is read again from the start. Only
- * complete lines are consumed; a partial last line waits for the next read.
- */
-const readFileLedger = async (
+const scanIntoState = async (
+  state: ILedgerFileState,
+  kind: TLedgerSource,
+): Promise<{ rewritten: boolean; mutated: boolean }> => {
+  let carryParts: Buffer[] = state.carry.length > 0 ? [state.carry] : [];
+  let carryBytes = state.carry.length;
+  let skipLine = state.skipLine;
+  let mutated = false;
+
+  let read;
+  try {
+    read = await state.source.nextChunks(state.offset, (chunk) => {
+      mutated = true;
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) {
+          const tail = chunk.subarray(start);
+          if (!skipLine) {
+            if (carryBytes + tail.length > MAX_LINE_DECODE_BYTES) {
+              carryParts = [];
+              carryBytes = 0;
+              skipLine = true;
+            } else if (tail.length > 0) {
+              carryParts.push(Buffer.from(tail));
+              carryBytes += tail.length;
+            }
+          }
+          break;
+        }
+        const segment = chunk.subarray(start, nl);
+        if (skipLine) {
+          skipLine = false;
+          carryParts = [];
+          carryBytes = 0;
+        } else if (carryBytes > 0) {
+          if (carryBytes + segment.length <= MAX_LINE_DECODE_BYTES) {
+            if (segment.length > 0) carryParts.push(segment);
+            applyBackgroundLineBuffer(state.ledger, Buffer.concat(carryParts, carryBytes + segment.length), kind);
+          }
+          carryParts = [];
+          carryBytes = 0;
+        } else if (segment.length > 0) {
+          applyBackgroundLineBuffer(state.ledger, segment, kind);
+        }
+        start = nl + 1;
+      }
+    });
+  } catch (error) {
+    if (mutated && !state.source.refused) {
+      // Mid-stream I/O error after mutating state.ledger: reset so the next read rescans cleanly from 0.
+      state.source.repin();
+      state.offset = 0;
+      state.carry = Buffer.alloc(0);
+      state.skipLine = false;
+      state.ledger = createBackgroundLedger();
+    }
+    throw error;
+  }
+
+  if (read.rewritten) return { rewritten: true, mutated: false };
+  state.carry = skipLine || carryParts.length === 0
+    ? Buffer.alloc(0)
+    : carryParts.length === 1
+      ? carryParts[0]
+      : Buffer.concat(carryParts, carryBytes);
+  state.skipLine = skipLine;
+  state.offset = read.end;
+  return { rewritten: false, mutated };
+};
+
+const readFileLedgerOnce = async (
   jsonlPath: string,
   kind: TLedgerSource,
   open: () => ITranscriptSource,
@@ -293,31 +376,58 @@ const readFileLedger = async (
 
   let read;
   try {
-    read = await state.source.next(state.offset);
+    read = await scanIntoState(state, kind);
   } catch (error) {
     // Another file at the path: start over on the file it names now. Any other failure is the caller's.
     if (!state.source.refused) throw error;
     state = freshState(open());
     keep(state);
-    read = await state.source.next(0);
+    read = await scanIntoState(state, kind);
   }
   if (read.rewritten) {
     state = freshState(open());
     keep(state);
-    read = await state.source.next(0);
+    read = await scanIntoState(state, kind);
   }
-  if (read.rewritten) return state.ledger;
-
-  const data = state.carry.length ? Buffer.concat([state.carry, read.data]) : read.data;
-  const lastNewline = data.lastIndexOf(0x0a);
-  if (lastNewline !== -1) {
-    for (const line of data.subarray(0, lastNewline).toString('utf-8').split('\n')) {
-      if (line.trim()) applyBackgroundLine(state.ledger, line, kind);
-    }
-  }
-  state.carry = Buffer.from(data.subarray(lastNewline + 1));
-  state.offset = read.end;
   return state.ledger;
+};
+
+/**
+ * The ledger of one transcript file, brought up to date with the bytes
+ * appended since the last read, through the agent side (S5b2-2c). A file
+ * rewritten in place (shorter, or other bytes before the offset) or replaced
+ * by another file (the source refuses it) is read again from the start. Only
+ * complete lines are consumed; a partial last line waits for the next read.
+ *
+ * Reads are streamed in bounded tails (no whole-file Buffer.concat or V8 string
+ * limit crash on >512 MiB transcripts) and serialized/coalesced per path so
+ * concurrent status polls never kick off overlapping multi-GB scans.
+ */
+const readFileLedger = (
+  jsonlPath: string,
+  kind: TLedgerSource,
+  open: () => ITranscriptSource,
+): Promise<IBackgroundLedger> => {
+  const waiting = queued.get(jsonlPath);
+  if (waiting) return waiting;
+  const prior = locks.get(jsonlPath);
+  if (!prior) {
+    const run = readFileLedgerOnce(jsonlPath, kind, open);
+    locks.set(jsonlPath, run);
+    return run.finally(() => {
+      if (locks.get(jsonlPath) === run) locks.delete(jsonlPath);
+    });
+  }
+  const next = prior.catch(() => undefined).then(() => {
+    if (queued.get(jsonlPath) === next) queued.delete(jsonlPath);
+    return readFileLedgerOnce(jsonlPath, kind, open);
+  });
+  locks.set(jsonlPath, next);
+  queued.set(jsonlPath, next);
+  return next.finally(() => {
+    if (locks.get(jsonlPath) === next) locks.delete(jsonlPath);
+    if (queued.get(jsonlPath) === next) queued.delete(jsonlPath);
+  });
 };
 
 const subagentsDirOf = (jsonlPath: string): string => path.join(jsonlPath.replace(/\.jsonl$/, ''), 'subagents');

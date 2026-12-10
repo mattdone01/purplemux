@@ -252,4 +252,33 @@ describe('chunks and lines', () => {
     for await (const chunk of sourceOf(file).chunks()) chunks.push(chunk);
     expect(chunks).toEqual([]);
   });
+
+  it('nextChunks streams multi-tail files without buffering the whole delta and detects same-inode rewrites', async () => {
+    const body = Buffer.alloc(AGENT_TAIL_MAX_BYTES * 2 + 123);
+    for (let i = 0; i < body.length; i += 1) body[i] = (i * 7 + 3) % 251;
+    const file = await put('stream.jsonl', body);
+    const { calls, files } = recorded();
+    const source = transcriptSourceWith(file, { root: dir }, files);
+    const received: Buffer[] = [];
+    const first = await source.nextChunks(0, (chunk) => { received.push(Buffer.from(chunk)); });
+    expect(first).toEqual({ rewritten: false, end: body.length, size: body.length });
+    expect(calls.length).toBe(3);
+    expect(calls.every((call) => call.maxBytes <= AGENT_TAIL_MAX_BYTES)).toBe(true);
+    expect(Buffer.concat(received).equals(body)).toBe(true);
+
+    // Appending bytes streams only the new delta and advances the rewrite mark.
+    await fs.appendFile(file, 'tail-append\n');
+    const appended: Buffer[] = [];
+    const second = await source.nextChunks(body.length, (chunk) => { appended.push(Buffer.from(chunk)); });
+    expect(second).toEqual({ rewritten: false, end: body.length + 12, size: body.length + 12 });
+    expect(Buffer.concat(appended).toString('utf-8')).toBe('tail-append\n');
+
+    // A same-inode rewrite that alters bytes inside the REWRITE_CHECK_BYTES tail window is detected before any chunk callback.
+    const modified = Buffer.concat([body, Buffer.from('TAIL-APPEND\nextra\n')]);
+    await fs.writeFile(file, modified);
+    let called = false;
+    const rewritten = await source.nextChunks(body.length + 12, () => { called = true; });
+    expect(rewritten).toEqual({ rewritten: true, size: modified.length });
+    expect(called).toBe(false);
+  });
 });

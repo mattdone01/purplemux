@@ -296,11 +296,12 @@ export const dropForTabInState = (
  * past 24 h become held; terminal items 7 days after their last transition are pruned. The same state
  * object comes back when nothing changed, so a quiet tick writes nothing.
  */
-export const sweepInState = (state: IInboxState, now: number): IInboxState => {
+export const sweepInState = (state: IInboxState, now: number, options: { prune?: boolean } = {}): IInboxState => {
+  const shouldPrune = options.prune !== false;
   let changed = false;
   const items: IInboxItem[] = [];
   for (const item of state.items) {
-    if (item.state !== 'queued' && now - item.transitionAt >= INBOX_RETENTION_MS) {
+    if (shouldPrune && item.state !== 'queued' && now - item.transitionAt >= INBOX_RETENTION_MS) {
       changed = true;
       continue;
     }
@@ -457,7 +458,21 @@ export const windowHeads = (state: IInboxState, now: number): Map<string, number
 
 type TInboxHeldListener = (item: IInboxItem) => void;
 
-const g = globalThis as unknown as { __ptInboxLock?: Promise<void>; __ptInboxHeldListeners?: Set<TInboxHeldListener> };
+interface IInboxFileCache {
+  file: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  state: IInboxState;
+}
+
+const g = globalThis as unknown as {
+  __ptInboxLock?: Promise<void>;
+  __ptInboxHeldListeners?: Set<TInboxHeldListener>;
+  __ptInboxCache?: IInboxFileCache | null;
+};
 if (!g.__ptInboxLock) g.__ptInboxLock = Promise.resolve();
 if (!g.__ptInboxHeldListeners) g.__ptInboxHeldListeners = new Set();
 
@@ -506,22 +521,65 @@ const isItem = (value: unknown): value is IInboxItem => {
     && typeof i.targetWorkspaceId === 'string' && typeof i.targetTabId === 'string' && typeof i.state === 'string';
 };
 
+const sameStat = (cached: IInboxFileCache, file: string, st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): boolean =>
+  cached.file === file
+  && cached.dev === st.dev
+  && cached.ino === st.ino
+  && cached.size === st.size
+  && cached.mtimeNs === st.mtimeNs
+  && cached.ctimeNs === st.ctimeNs;
+
 /** Absent file = empty inbox; a file that is not `{ items: [...] }` is refused, not read as empty. */
 export const readInboxState = async (): Promise<IInboxState> => {
   const file = inboxFile();
+  let st;
+  try {
+    st = await fs.stat(file, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      g.__ptInboxCache = null;
+      return { items: [] };
+    }
+    throw err;
+  }
+  const cached = g.__ptInboxCache;
+  if (cached && sameStat(cached, file, st)) {
+    return { items: cached.state.items.slice() };
+  }
   let raw: string;
   try {
     raw = await fs.readFile(file, 'utf-8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { items: [] };
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      g.__ptInboxCache = null;
+      return { items: [] };
+    }
     throw err;
   }
-  const items = (JSON.parse(raw) as { items?: unknown } | null)?.items;
-  if (!Array.isArray(items)) throw new Error(`${file} has no "items" array; the inbox is refused until it is repaired or moved aside`);
+  let items: unknown;
+  try {
+    items = (JSON.parse(raw) as { items?: unknown } | null)?.items;
+  } catch (err) {
+    g.__ptInboxCache = null;
+    throw err;
+  }
+  if (!Array.isArray(items)) {
+    g.__ptInboxCache = null;
+    throw new Error(`${file} has no "items" array; the inbox is refused until it is repaired or moved aside`);
+  }
   // A malformed entry is refused, not skipped: the next write would erase it for good.
   const bad = items.findIndex((item) => !isItem(item));
-  if (bad !== -1) throw new Error(`${file} item ${bad} is malformed; the inbox is refused until it is repaired or moved aside`);
-  return { items: items as IInboxItem[] };
+  if (bad !== -1) {
+    g.__ptInboxCache = null;
+    throw new Error(`${file} item ${bad} is malformed; the inbox is refused until it is repaired or moved aside`);
+  }
+  const state: IInboxState = { items: items as IInboxItem[] };
+  const after = await fs.stat(file, { bigint: true }).catch(() => null);
+  g.__ptInboxCache = after && after.dev === st.dev && after.ino === st.ino && after.size === st.size
+    && after.mtimeNs === st.mtimeNs && after.ctimeNs === st.ctimeNs
+    ? { file, dev: after.dev, ino: after.ino, size: after.size, mtimeNs: after.mtimeNs, ctimeNs: after.ctimeNs, state }
+    : null;
+  return { items: state.items.slice() };
 };
 
 const writeInboxState = async (state: IInboxState): Promise<void> => {
@@ -529,9 +587,14 @@ const writeInboxState = async (state: IInboxState): Promise<void> => {
   const tmp = `${file}.tmp`;
   await fs.mkdir(path.dirname(file), { recursive: true });
   try {
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await fs.writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
     await fs.rename(tmp, file);
+    const st = await fs.stat(file, { bigint: true }).catch(() => null);
+    g.__ptInboxCache = st
+      ? { file, dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, state: { items: state.items.slice() } }
+      : null;
   } catch (err) {
+    g.__ptInboxCache = null;
     await fs.unlink(tmp).catch(() => {});
     throw err;
   }
