@@ -1,7 +1,7 @@
-import os from 'os';
 import path from 'path';
+import { agentHome } from '@/lib/homes';
 
-export const GEMINI_DIR = path.join(os.homedir(), '.gemini');
+export const GEMINI_DIR = path.join(agentHome(), '.gemini');
 export const AGY_APP_DATA_DIR = path.join(GEMINI_DIR, 'antigravity-cli');
 export const AGY_GLOBAL_CONFIG_DIR = path.join(GEMINI_DIR, 'config');
 export const AGY_HOOKS_CONFIG_PATH = path.join(AGY_GLOBAL_CONFIG_DIR, 'hooks.json');
@@ -11,12 +11,12 @@ export const AGY_SUMMARIES_DB_PATH = path.join(AGY_APP_DATA_DIR, 'conversation_s
 export const AGY_BRAIN_DIR = path.join(AGY_APP_DATA_DIR, 'brain');
 export const AGY_PRESENCE_DIR = path.join(AGY_APP_DATA_DIR, 'presence');
 
-export const AGY_LOCAL_BIN_DIR = path.join(os.homedir(), '.local', 'bin');
+export const AGY_LOCAL_BIN_DIR = path.join(agentHome(), '.local', 'bin');
 export const AGY_LOCAL_BIN_PATH = path.join(AGY_LOCAL_BIN_DIR, 'agy');
 
 export const AGY_TRANSCRIPT_FILENAME = 'transcript.jsonl';
 
-export const AGY_HOOK_SCRIPT_PATH = path.join(os.homedir(), '.purplemux', 'agy-hook.sh');
+export const AGY_HOOK_SCRIPT_PATH = path.join(agentHome(), '.purplemux', 'agy-hook.sh');
 
 export const agyTranscriptPath = (sessionId: string, brainDir: string = AGY_BRAIN_DIR): string =>
   path.join(brainDir, sessionId, '.system_generated', 'logs', AGY_TRANSCRIPT_FILENAME);

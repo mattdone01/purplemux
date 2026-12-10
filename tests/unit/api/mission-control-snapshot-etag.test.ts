@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { signSessionToken } from '@/lib/auth';
+import { clearAuthCredentials, setAuthCredentials } from '@/lib/auth-secret-holder';
 import { broadcastMissionUpdate, resetMissionSnapshotCacheForTests } from '@/lib/mission-control-broadcast';
 import type { IMissionSnapshot } from '@/types/mission-control';
 
@@ -38,10 +39,11 @@ describe('GET /api/mission-control ETag and conditional 304', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetMissionSnapshotCacheForTests();
-    process.env.NEXTAUTH_SECRET = 'mission-control-etag-test-secret-at-least-32-bytes';
+    setAuthCredentials({ passwordHash: 'hash', secret: 'mission-control-etag-test-secret-at-least-32-bytes' });
   });
 
   afterEach(() => {
+    clearAuthCredentials();
     resetMissionSnapshotCacheForTests();
   });
 

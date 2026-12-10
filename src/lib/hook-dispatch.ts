@@ -336,7 +336,7 @@ const handleGrokHook = ({ query, body, replayedAt, occurredAt }: IHookDelivery):
   return NO_CONTENT;
 };
 
-const handleAgyHook = ({ query, body, replayedAt, occurredAt }: IHookDelivery): IHookOutcome => {
+const handleAgyHook = async ({ query, body, replayedAt, occurredAt }: IHookDelivery): Promise<IHookOutcome> => {
   const payload = bodyRecord(body);
   const tmuxSession = queryString(query, 'tmuxSession');
   if (!tmuxSession) {
@@ -351,7 +351,7 @@ const handleAgyHook = ({ query, body, replayedAt, occurredAt }: IHookDelivery): 
 
   const statusManager = getStatusManager();
   const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : null;
-  if (conversationId && isAgySubagentConversation(conversationId)) {
+  if (conversationId && await isAgySubagentConversation(conversationId)) {
     log.debug(
       { tmuxSession, event: payload.hookEventName, conversationId, replayedAt },
       'agy subagent hook ignored: it does not describe the tab',

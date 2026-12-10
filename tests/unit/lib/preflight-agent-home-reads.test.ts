@@ -195,7 +195,7 @@ describe('the install check blocker (agent-install-blocker, read by use-agent-in
   const tool = { installed: true, version: '1', binaryPath: null };
   const status = (over: Partial<IRuntimePreflightResult>): IRuntimePreflightResult => ({
     tmux: { installed: true, version: '3', compatible: true }, git: { installed: true, version: '2' },
-    claude: tool, codex: tool, grok: { ...tool, loggedIn: true }, ...over,
+    claude: tool, codex: tool, grok: { ...tool, loggedIn: true }, agy: { ...tool, loggedIn: true }, ...over,
   });
 
   it('an unread check is a failed preflight, never the log-in, install or PATH prompt', async () => {

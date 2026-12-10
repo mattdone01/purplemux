@@ -56,7 +56,7 @@ export const isOpenNote = (note: Pick<INote, 'state' | 'supersededBy'>): boolean
 /** Open notes one sender may have at a time (queued, delivered or undeliverable). */
 export const NOTE_OPEN_PER_SENDER = 50;
 const WORKSPACE_ID = /^ws-[A-Za-z0-9_-]{1,32}$/;
-const NOTE_ROLES: readonly TNoteRole[] = ['owner-chat', 'scrum-master', 'orchestrator'];
+const NOTE_ROLES: readonly TNoteRole[] = ['owner-chat', 'scrum-master', 'orchestrator', 'advisor'];
 const NOTE_ID = /^n-[A-Za-z0-9_-]{4,32}$/;
 
 export const isNoteId = (value: unknown): value is string => typeof value === 'string' && NOTE_ID.test(value);

@@ -12,12 +12,8 @@ import {
   isValidAgySessionId,
   type IAgySessionRef,
 } from '@/lib/providers/agy/session-store';
-import {
-  getChildPids,
-  getProcessArgs,
-  getProcessCwd,
-  isProcessRunning,
-} from '@/lib/process-utils';
+import { getProcessCwd, processState } from '@/lib/process-utils';
+import { agentRunState, findAgentProcess, paneProcesses, type TAgentRunState } from '@/lib/agent-run-state';
 
 const PID_POLL_INTERVAL = 10_000;
 
@@ -35,28 +31,12 @@ const NOT_RUNNING: ISessionInfo = {
   cwd: null,
 };
 
+const UNKNOWN: ISessionInfo = { ...NOT_RUNNING, status: 'unknown' };
+
 export const matchesAgyArgs = (args: string): boolean => /(^|\/|\s)agy(\s|$)/.test(args);
 
 export const extractAgySessionId = (args: string): string | null =>
   args.match(SESSION_ARG_RE)?.[1]?.toLowerCase() ?? null;
-
-const collectDescendants = async (panePid: number, preloaded?: number[]): Promise<number[]> => {
-  const direct = preloaded ?? await getChildPids(panePid);
-  if (direct.length === 0) return [];
-  const grand = (await Promise.all(direct.map(getChildPids))).flat();
-  return [...direct, ...grand];
-};
-
-const findAgyProcess = async (
-  pids: number[],
-): Promise<{ pid: number; cwd: string | null; args: string } | null> => {
-  for (const pid of pids) {
-    const args = await getProcessArgs(pid);
-    if (!args || !matchesAgyArgs(args)) continue;
-    return { pid, cwd: await getProcessCwd(pid), args };
-  }
-  return null;
-};
 
 const toSessionInfo = (
   found: { pid: number; cwd: string | null },
@@ -70,32 +50,28 @@ const toSessionInfo = (
   cwd: ref?.cwd ?? found.cwd,
 });
 
-export const isAgyRunning = async (
+export const agyRunState = async (
   panePid: number,
   preloadedChildPids?: number[],
-): Promise<boolean> => {
-  for (const pid of await collectDescendants(panePid, preloadedChildPids)) {
-    const args = await getProcessArgs(pid);
-    if (args && matchesAgyArgs(args)) return true;
-  }
-  return false;
-};
+): Promise<TAgentRunState> => agentRunState(await paneProcesses(panePid, preloadedChildPids), matchesAgyArgs);
 
 export const detectActiveSession = async (
   panePid: number,
   preloadedChildPids?: number[],
   _options: IAgentSessionDetectionOptions = {},
 ): Promise<ISessionInfo> => {
-  const all = await collectDescendants(panePid, preloadedChildPids);
-  if (all.length === 0) {
+  const processes = await paneProcesses(panePid, preloadedChildPids);
+  const match = await findAgentProcess(processes, matchesAgyArgs);
+  if (match === 'unknown') return UNKNOWN;
+  if (processes.pids.length === 0) {
     const { installed } = await runAgyPreflight();
     return installed
       ? NOT_RUNNING
       : { status: 'not-installed', sessionId: null, jsonlPath: null, pid: null, startedAt: null, cwd: null };
   }
 
-  const found = await findAgyProcess(all);
-  if (!found) return NOT_RUNNING;
+  if (!match) return NOT_RUNNING;
+  const found = { ...match, cwd: await getProcessCwd(match.pid) };
 
   const stub = (sessionId: string): IAgySessionRef => ({
     sessionId,
@@ -154,8 +130,9 @@ export const watchSessions = (
       if (info.sessionId) onChange(info);
       return;
     }
-    if (!await isProcessRunning(currentPid)) {
-      if (stopped) return;
+    const state = await processState(currentPid);
+    if (stopped || state === 'unknown') return;
+    if (state === 'gone') {
       currentPid = null;
       const info = await detectActiveSession(panePid, undefined, { tmuxSession: watchedSession });
       rememberInfo(info);

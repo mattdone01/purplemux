@@ -1,4 +1,5 @@
-import fs from 'fs/promises';
+import { transcriptSource } from '@/lib/path-validation';
+import { readTranscript, transcriptText } from '@/lib/transcript-source';
 import { parseAgyContent, parseAgyStepLine } from '@/lib/session-parser-agy';
 import { listAllAgySessions, readAgySummary } from '@/lib/providers/agy/session-store';
 import { isWithinPeriod } from '@/lib/stats/period-filter';
@@ -125,7 +126,8 @@ export const readAgyUsage = async (period: TPeriod): Promise<IAgyUsageSummary> =
   const messageTimestamps: number[] = [];
 
   for (const ref of refs) {
-    const content = await fs.readFile(ref.jsonlPath, 'utf-8').catch(() => '');
+    const read = await readTranscript(transcriptSource(ref.jsonlPath), transcriptText);
+    const content = read.kind === 'read' ? read.value : '';
     const totals = readAgyTurnTotals(content);
     const summary = await readAgySummary(ref.sessionId);
     const startedAt = totals.firstStepAt ?? summary?.createdAt ?? new Date(ref.lastActivityMs).toISOString();

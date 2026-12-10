@@ -1015,11 +1015,9 @@ const resolveJsonlPath = async (
   try {
     if (provider.id === CODEX_PROVIDER_ID) return found((await findCodexSessionByIdOrFail(sessionId))?.jsonlPath);
     if (provider.id === GROK_PROVIDER_ID) return found((await findGrokSessionByIdOrFail(sessionId))?.jsonlPath);
+    if (provider.id === AGY_PROVIDER_ID) return found((await findAgySessionById(sessionId))?.jsonlPath);
   } catch (err) {
     return { kind: 'failed', message: readFailedMessage(failureCode(err)) };
-  }
-  if (provider.id === AGY_PROVIDER_ID) {
-    return (await findAgySessionById(sessionId))?.jsonlPath ?? null;
   }
 
   const cwd = await getSessionCwd(tmuxSession);

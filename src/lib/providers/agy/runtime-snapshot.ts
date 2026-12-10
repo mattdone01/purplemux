@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { parseAgyContent } from '@/lib/session-parser-agy';
 import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
@@ -6,6 +5,7 @@ import { isAgyNotFullyIdle } from '@/lib/providers/agy/session-store';
 import type { IAgentRuntimeSnapshot, IAgentSessionHistoryStats, IRuntimeSnapshotOptions } from '@/lib/providers/types';
 import type { ICurrentAction } from '@/types/status';
 import { TURN_TAIL_CHARS } from '@/lib/turn-end';
+import type { ITranscriptSource } from '@/lib/transcript-source';
 import type { ITimelineEntry } from '@/types/timeline';
 
 const MAX_SNIPPET_LENGTH = 200;
@@ -37,10 +37,11 @@ export const emptyAgySnapshot = (): IAgentRuntimeSnapshot => ({
   interrupted: false,
 });
 
-const readEntries = async (jsonlPath: string): Promise<ITimelineEntry[] | null> => {
+const readEntries = async (source: ITranscriptSource): Promise<ITimelineEntry[] | null> => {
+  const jsonlPath = source.path;
   let mtimeMs: number;
   try {
-    mtimeMs = (await fs.stat(jsonlPath)).mtimeMs;
+    mtimeMs = (await source.tail(0, 0)).mtimeMs;
   } catch {
     return null;
   }
@@ -50,7 +51,7 @@ const readEntries = async (jsonlPath: string): Promise<ITimelineEntry[] | null> 
 
   let content: string;
   try {
-    content = await fs.readFile(jsonlPath, 'utf-8');
+    content = (await source.range(0)).data.toString('utf-8');
   } catch {
     return null;
   }
@@ -115,16 +116,16 @@ export const summarizeAgyEntries = (
 };
 
 export const readAgyRuntimeSnapshot = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
   options?: IRuntimeSnapshotOptions,
 ): Promise<IAgentRuntimeSnapshot> => {
-  const entries = await readEntries(jsonlPath);
+  const entries = await readEntries(source);
   if (entries === null) return { ...emptyAgySnapshot(), transcriptRead: false };
   const snapshot = summarizeAgyEntries(entries, Date.now());
   if (!options?.withBackground) return snapshot;
 
-  const sessionId = agySessionIdFromJsonlPath(jsonlPath);
-  const notFullyIdle = sessionId ? isAgyNotFullyIdle(sessionId) : false;
+  const sessionId = agySessionIdFromJsonlPath(source.path);
+  const notFullyIdle = sessionId ? await isAgyNotFullyIdle(sessionId) : false;
   return {
     ...snapshot,
     openBackgroundTasks: notFullyIdle ? 1 : 0,
@@ -145,9 +146,9 @@ const EMPTY_STATS: IAgentSessionHistoryStats = {
 const PATH_IN_SUMMARY = /(?:^|\s)((?:\/|\.{0,2}\/)?[\w.@/-]+\.[\w]+)(?=\s|$|\))/;
 
 export const readAgySessionHistoryStats = async (
-  jsonlPath: string,
+  source: ITranscriptSource,
 ): Promise<IAgentSessionHistoryStats> => {
-  const entries = await readEntries(jsonlPath);
+  const entries = await readEntries(source);
   if (!entries || entries.length === 0) return EMPTY_STATS;
 
   const toolUsage: Record<string, number> = {};

@@ -1,8 +1,9 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { sessionActorFromPayload, signSessionToken, verifySessionToken } from '@/lib/auth';
+import { clearAuthCredentials, setAuthCredentials } from '@/lib/auth-secret-holder';
 import { agentDisplayName, panelTypeForProviderId, providerIdForPanelType } from '@/lib/agent-panel-types';
 import { isValidAgyEffort } from '@/lib/agent-effort';
 import { agySessionIdFromJsonlPath, agyTranscriptPath } from '@/lib/providers/agy/paths';
@@ -223,18 +224,21 @@ describe('cross-vendor advisor role and named operator JWT identity', () => {
   });
 
   it('mints and verifies operator JWTs while keeping owner sub === "user"', async () => {
-    vi.stubEnv('NEXTAUTH_SECRET', 'unit-test-secret-key-at-least-32-chars');
-    const ownerJwt = await signSessionToken();
-    const ownerPayload = await verifySessionToken(ownerJwt);
-    expect(ownerPayload?.sub).toBe('user');
-    expect(sessionActorFromPayload(ownerPayload)).toBe('user');
+    setAuthCredentials({ passwordHash: 'hash', secret: 'unit-test-secret-key-at-least-32-chars' });
+    try {
+      const ownerJwt = await signSessionToken();
+      const ownerPayload = await verifySessionToken(ownerJwt);
+      expect(ownerPayload?.sub).toBe('user');
+      expect(sessionActorFromPayload(ownerPayload)).toBe('user');
 
-    const opJwt = await signSessionToken('josh');
-    const opPayload = await verifySessionToken(opJwt);
-    expect(opPayload?.sub).toBe('user');
-    expect(opPayload?.operator).toBe('josh');
-    expect(sessionActorFromPayload(opPayload)).toBe('operator:josh');
-    vi.unstubAllEnvs();
+      const opJwt = await signSessionToken(undefined, 'josh');
+      const opPayload = await verifySessionToken(opJwt);
+      expect(opPayload?.sub).toBe('user');
+      expect(opPayload?.operator).toBe('josh');
+      expect(sessionActorFromPayload(opPayload)).toBe('operator:josh');
+    } finally {
+      clearAuthCredentials();
+    }
   });
 
   it('recognizes framed agy-cli empty composers while rejecting unframed > lines', () => {
@@ -262,24 +266,24 @@ describe('cross-vendor advisor role and named operator JWT identity', () => {
     expect(hasEmptyAgentComposer('agy-cli', unframed)).toBe(false);
   });
 
-  it('tracks Stop hook fullyIdle override before SQLite status flips from RUNNING to IDLE', () => {
+  it('tracks Stop hook fullyIdle override before SQLite status flips from RUNNING to IDLE', async () => {
     const missingDb = '/tmp/nonexistent-agy-summaries-db.sqlite';
     recordAgyStopFullyIdle(SESSION_ID, null);
-    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
+    expect(await isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
 
     processAgyHookPayload({
       hookEventName: 'Stop',
       conversationId: SESSION_ID,
       fullyIdle: false,
     });
-    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(true);
+    expect(await isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(true);
 
     processAgyHookPayload({
       hookEventName: 'Stop',
       conversationId: SESSION_ID,
       fullyIdle: true,
     });
-    expect(isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
+    expect(await isAgyNotFullyIdle(SESSION_ID, missingDb)).toBe(false);
 
     recordAgyStopFullyIdle(SESSION_ID, null);
   });

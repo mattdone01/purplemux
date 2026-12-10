@@ -215,7 +215,7 @@ export const getRuntimePreflightStatus = async (): Promise<IRuntimePreflightResu
       installed: agy.installed,
       version: agy.version,
       binaryPath: agy.binaryPath,
-      loggedIn: agyLoggedIn,
+      ...loginFields(agyLoggedIn),
     },
   };
 };

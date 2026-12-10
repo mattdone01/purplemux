@@ -3,10 +3,12 @@ import { isValidModelName } from '@/lib/claude-command-shared';
 import { getDangerouslySkipPermissions } from '@/lib/config-store';
 import { AGY_LOCAL_BIN_PATH, agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import { checkAgyLogin, runAgyPreflight } from '@/lib/providers/agy/preflight';
+import { loginFields } from '@/types/preflight';
 import { readAgyRuntimeSnapshot, readAgySessionHistoryStats } from '@/lib/providers/agy/runtime-snapshot';
+import { transcriptSource } from '@/lib/path-validation';
 import {
+  agyRunState,
   detectActiveSession as detectAgySession,
-  isAgyRunning,
   watchSessions as watchAgySessions,
 } from '@/lib/providers/agy/session-detection';
 import { isValidAgySessionId } from '@/lib/providers/agy/session-store';
@@ -75,7 +77,7 @@ const agyAgentPreflight = async (): Promise<IAgentPreflight> => {
     installed: status.installed,
     version: status.version,
     binaryPath: status.binaryPath,
-    loggedIn: status.installed ? await checkAgyLogin() : false,
+    ...(status.installed ? loginFields(await checkAgyLogin()) : { loggedIn: false }),
   };
 };
 
@@ -91,7 +93,7 @@ export const agyProvider: IAgentProvider = {
   isValidSessionId: isValidAgySessionId,
 
   detectActiveSession: (panePid, childPids, options) => detectAgySession(panePid, childPids, options),
-  isAgentRunning: (panePid, childPids) => isAgyRunning(panePid, childPids),
+  agentRunState: (panePid, childPids) => agyRunState(panePid, childPids),
   watchSessions: (panePid, onChange, options) => watchAgySessions(panePid, onChange, options),
 
   buildLaunchCommand: ({ model, effort } = {}) => composeAgyLaunchCommand(undefined, { model, effort }),
@@ -111,7 +113,7 @@ export const agyProvider: IAgentProvider = {
 
   parsePaneTitle: () => null,
   sessionIdFromJsonlPath: agySessionIdFromJsonlPath,
-  readRuntimeSnapshot: (jsonlPath, options) => readAgyRuntimeSnapshot(jsonlPath, options),
-  readSessionHistoryStats: (jsonlPath) => readAgySessionHistoryStats(jsonlPath),
+  readRuntimeSnapshot: (jsonlPath, options) => readAgyRuntimeSnapshot(transcriptSource(jsonlPath), options),
+  readSessionHistoryStats: (jsonlPath) => readAgySessionHistoryStats(transcriptSource(jsonlPath)),
   preflight: agyAgentPreflight,
 };

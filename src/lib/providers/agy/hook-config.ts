@@ -1,5 +1,5 @@
-import fs from 'fs/promises';
 import path from 'path';
+import { agentSide } from '@/lib/agent-side';
 import { createLogger } from '@/lib/logger';
 import { AGY_HOOKS_CONFIG_PATH } from '@/lib/providers/agy/paths';
 
@@ -57,10 +57,11 @@ export const ensureAgyHookFile = async (
   scriptPath: string,
   configPath: string = AGY_HOOKS_CONFIG_PATH,
 ): Promise<boolean> => {
+  const files = agentSide().files;
   const dir = path.dirname(configPath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await files.mkdir(dir, { recursive: true, mode: 0o700 });
 
-  const raw = await fs.readFile(configPath, 'utf-8').catch(() => null);
+  const raw = await files.read(configPath).catch(() => null);
   let base: Record<string, unknown> = {};
   if (raw !== null && raw.trim()) {
     try {
@@ -75,13 +76,6 @@ export const ensureAgyHookFile = async (
   const content = `${JSON.stringify(base, null, 2)}\n`;
   if (raw === content) return false;
 
-  const tmp = path.join(dir, `.hooks.json.${process.pid}.tmp`);
-  try {
-    await fs.writeFile(tmp, content, { mode: 0o600 });
-    await fs.rename(tmp, configPath);
-  } catch (err) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
+  await files.write(configPath, content, { mode: 0o600, atomic: true });
   return true;
 };

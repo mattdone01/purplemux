@@ -1,7 +1,8 @@
-import { execFile as execFileCb } from 'child_process';
-import fs from 'fs/promises';
+import { execFile as execFileCb } from '@/lib/child-process';
 import { promisify } from 'util';
+import { getShellPath } from '@/lib/preflight';
 import { createLogger } from '@/lib/logger';
+import { agentPresence } from '@/lib/path-validation';
 import { parseSemanticVersion } from '@/lib/process-utils';
 import { AGY_AUTH_TOKEN_PATH, AGY_LOCAL_BIN_DIR, AGY_LOCAL_BIN_PATH } from '@/lib/providers/agy/paths';
 import type { IAgyStatus } from '@/types/preflight';
@@ -18,15 +19,11 @@ const g = globalThis as unknown as {
   __ptAgyPreflight?: { result: IAgyStatus; checkedAt: number };
 };
 
-const withAgyBin = (shellPath: string): string =>
-  shellPath.split(':').includes(AGY_LOCAL_BIN_DIR) ? shellPath : `${AGY_LOCAL_BIN_DIR}:${shellPath}`;
-
-const exists = async (target: string): Promise<boolean> =>
-  fs.access(target).then(() => true).catch(() => false);
+export const withAgyBin = (shellPath: string): string =>
+  [AGY_LOCAL_BIN_DIR, ...shellPath.split(':').filter((dir) => dir !== AGY_LOCAL_BIN_DIR)].join(':');
 
 const probe = async (): Promise<IAgyStatus> => {
-  const { getShellPath } = await import('@/lib/preflight');
-  const env = { ...process.env, PATH: withAgyBin(await getShellPath()) };
+  const env = { PATH: withAgyBin(await getShellPath()) };
 
   let version: string | null = null;
   try {
@@ -36,8 +33,6 @@ const probe = async (): Promise<IAgyStatus> => {
     log.debug({ err: err instanceof Error ? err.message : err }, 'agy --version failed');
     return { installed: false, version: null, binaryPath: null };
   }
-
-  if (await exists(AGY_LOCAL_BIN_PATH)) return { installed: true, version, binaryPath: AGY_LOCAL_BIN_PATH };
 
   let binaryPath: string | null = null;
   try {
@@ -63,7 +58,7 @@ export const invalidateAgyPreflight = (): void => {
   g.__ptAgyPreflight = undefined;
 };
 
-export const checkAgyLogin = async (authPath: string = AGY_AUTH_TOKEN_PATH): Promise<boolean> => {
+export const checkAgyLogin = async (authPath: string = AGY_AUTH_TOKEN_PATH): Promise<boolean | { code: string }> => {
   if (process.env.GEMINI_API_KEY) return true;
-  return exists(authPath);
+  return agentPresence(authPath);
 };
