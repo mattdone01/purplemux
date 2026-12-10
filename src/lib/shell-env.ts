@@ -73,6 +73,29 @@ const nodeCompileCacheEnv = (inherit: boolean): Record<string, string> => {
   }
 };
 
+/**
+ * The AWS keys a pane takes from the server's own environment: on a host where the panes run
+ * as the person's own Unix user, that user's AWS config can hold the person's SSO profile as `[default]`, so a pane
+ * that names no profile would reach the person's sign-in. The operator sets these three on the server (a systemd
+ * user environment.d file), naming an agent-only config file; each pane then resolves only the profiles it names, and
+ * a call that names none gets no credentials. Only a key the server sets is passed, so a server that sets none starts
+ * byte-for-byte the panes it did before. `AWS_PROFILE` and every other AWS key stay out: a profile is the step's choice.
+ * The values are this host's paths; a remote pane gets them too, which is right only where the remote account keeps the
+ * file at the same path (the operator's fact, not checked here). A service-user pane takes none: no value of the
+ * server's env reaches it, and the agents' own user is not the person, so its own AWS config is the agents'.
+ * The keys are merged after the tab's own env, so a tab request cannot point a pane back at another config.
+ */
+const AGENT_AWS_KEYS = ['AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE', 'AWS_EC2_METADATA_DISABLED'] as const;
+
+const agentAwsEnv = (): Record<string, string> => {
+  const env: Record<string, string> = {};
+  for (const key of AGENT_AWS_KEYS) {
+    const value = PRISTINE_ENV[key];
+    if (value) env[key] = value;
+  }
+  return env;
+};
+
 export const buildShellEnv = (): NodeJS.ProcessEnv => collectShellEnv() as NodeJS.ProcessEnv;
 
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -132,7 +155,7 @@ export const defaultShell = (): string =>
 // 상속해 순서 문제가 재발한다.
 export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, envFile?: string): string => {
   if (serviceUserMode()) return buildAgentUserLaunchCommand(extraEnv, envFile);
-  const env = { ...collectShellEnv(), PATH: LOGIN_SHELL_BASE_PATH, ...nodeCompileCacheEnv(true), ...extraEnv };
+  const env = { ...collectShellEnv(), PATH: LOGIN_SHELL_BASE_PATH, ...nodeCompileCacheEnv(true), ...extraEnv, ...agentAwsEnv() };
   const envArgs = Object.entries(env)
     .map(([k, v]) => `${k}=${shQuote(v)}`)
     .join(' ');
@@ -151,7 +174,8 @@ export const buildShellLaunchCommand = (extraEnv: Record<string, string> = {}, e
  */
 export const buildRemoteLoginShellCommand = (command: string): string => {
   const inherited = REMOTE_INHERITED_KEYS.map((k) => `${k}="$${k}"`).join(' ');
-  return `env -i ${inherited} PATH=${shQuote(LOGIN_SHELL_BASE_PATH)} "\${SHELL:-/bin/sh}" -ilc ${shQuote(command)} </dev/null`;
+  const aws = Object.entries(agentAwsEnv()).map(([k, v]) => ` ${k}=${shQuote(v)}`).join('');
+  return `env -i ${inherited} PATH=${shQuote(LOGIN_SHELL_BASE_PATH)}${aws} "\${SHELL:-/bin/sh}" -ilc ${shQuote(command)} </dev/null`;
 };
 
 /**
@@ -161,7 +185,7 @@ export const buildRemoteLoginShellCommand = (command: string): string => {
  */
 export const buildRemoteShellLaunchCommand = (extraEnv: Record<string, string> = {}, envFile?: string): string => {
   const inherited = REMOTE_INHERITED_KEYS.map((k) => `${k}="$${k}"`).join(' ');
-  const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...extraEnv };
+  const fixed = { PATH: LOGIN_SHELL_BASE_PATH, ...FORCED_OVERRIDES, ...extraEnv, ...agentAwsEnv() };
   const envArgs = Object.entries(fixed).map(([k, v]) => `${k}=${shQuote(v)}`).join(' ');
   const head = `env -i TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" ${inherited} ${envArgs}`;
   if (!envFile) return `${head} "\${SHELL:-/bin/sh}" -l`;
