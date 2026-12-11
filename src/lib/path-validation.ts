@@ -281,6 +281,43 @@ export interface IAgentFileReadOptions {
 export const agentTreeReadRule = (root: string): IAgentReadRule => ({ root: path.resolve(root), ...agentReadLimits() });
 
 /**
+ * Like `agentTreeReadRule`, and in a single-user install also exempts an admin-configured root strictly inside
+ * `serverStateDir()` (such as `~/.purplemux/party-records`) once the agent side confirms every directory segment below
+ * `serverStateDir()` down to `root` is a real directory, never a symbolic link (mirroring `uploadSource` and
+ * `handoff-path.ts` `exemptSeats`).
+ */
+export const agentTreeReadRuleFor = async (
+  root: string,
+  io: Pick<IAgentFiles, 'stat'>,
+): Promise<IAgentReadRule> => {
+  const resolvedRoot = path.resolve(root);
+  const limits = agentReadLimits();
+  if (agentUser() === undefined) {
+    const state = path.resolve(serverStateDir());
+    if (resolvedRoot !== state && resolvedRoot.startsWith(state + path.sep)) {
+      let current = state;
+      let allDirs = true;
+      for (const part of path.relative(state, resolvedRoot).split(path.sep)) {
+        current = path.join(/* turbopackIgnore: true */ current, part);
+        const st = await io.stat(current, { follow: false }).catch(() => null);
+        if (!st || st.kind !== 'dir') {
+          allDirs = false;
+          break;
+        }
+      }
+      if (allDirs) {
+        return {
+          root: resolvedRoot,
+          denied: limits.denied,
+          allowed: [...(limits.allowed ?? []), resolvedRoot],
+        };
+      }
+    }
+  }
+  return { root: resolvedRoot, ...limits };
+};
+
+/**
  * The source that reads one agent-home file that is not a transcript (S5b2-2c), through the agent side's tail under
  * `agentFileReadRule`: bounded reads, each judged on the opened descriptor and checked against the source's pin.
  */

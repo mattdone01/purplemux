@@ -2,7 +2,7 @@ import path from 'path';
 import { agentSide } from '@/lib/agent-side';
 import { AGENT_TAIL_MAX_BYTES, type IAgentFiles } from '@/lib/agent-side/types';
 import { isPathConfinementError } from '@/lib/confine';
-import { agentTreeReadRule } from '@/lib/path-validation';
+import { agentTreeReadRuleFor } from '@/lib/path-validation';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
 import { createLogger } from '@/lib/logger';
 
@@ -331,7 +331,7 @@ const inside = (root: string, file: string): boolean => file.startsWith(`${root}
 class RecordChangedError extends Error {}
 
 const readRecordBytes = async (record: string, recordsRoot: string, io: IPartyRecordIo): Promise<Buffer | null> => {
-  const rule = agentTreeReadRule(recordsRoot);
+  const rule = await agentTreeReadRuleFor(recordsRoot, io);
   const first = await io.tail(record, { offset: 0, maxBytes: AGENT_TAIL_MAX_BYTES, rule });
   if (first.size > PARTY_RECORD_MAX_BYTES) return null;
   const parts = [first.data];
