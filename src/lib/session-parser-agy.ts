@@ -1,14 +1,17 @@
+import { AGENT_TAIL_MAX_BYTES } from '@/lib/agent-side/types';
 import { EMPTY_PENDING, splitCompleteLines } from '@/lib/buffer-lines';
 import { createLogger } from '@/lib/logger';
+import { isAgyJsonlPath, transcriptSource } from '@/lib/path-validation';
 import { summarizeToolCall, summarizeToolResult } from '@/lib/session-parser';
-import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
-import type { ITranscriptSource } from '@/lib/transcript-source';
+import { agyFullTranscriptPathFor, agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
+import { transcriptLines, type ITranscriptSource } from '@/lib/transcript-source';
 import type {
   IChunkReadResult,
   IIncrementalResult,
   ITimelineAssistantMessage,
   ITimelineEntry,
   ITimelineToolCall,
+  ITimelineUserMessage,
   TToolName,
 } from '@/types/timeline';
 
@@ -62,6 +65,7 @@ export interface IAgyStep {
   outputTokens: number;
   thinking: string;
   content: string;
+  contentTruncated: boolean;
   toolCalls: IAgyToolCallRecord[];
 }
 
@@ -137,6 +141,9 @@ export const parseAgyStepLine = (line: string): IAgyStep | null => {
     }
   }
 
+  const contentTruncated = Array.isArray(parsed.truncated_fields)
+    && parsed.truncated_fields.includes('content');
+
   return {
     stepIndex,
     timestamp,
@@ -150,6 +157,7 @@ export const parseAgyStepLine = (line: string): IAgyStep | null => {
     outputTokens: asNumber(parsed.output_tokens) ?? 0,
     thinking: asString(parsed.thinking),
     content: asString(parsed.content),
+    contentTruncated,
     toolCalls,
   };
 };
@@ -177,11 +185,222 @@ export interface IAgyParseOutcome {
   errorCount: number;
 }
 
-export const parseAgyLines = (
+interface IAgyTruncatedTarget {
+  stepIndex: number;
+  stepType: 'PLANNER_RESPONSE' | 'USER_INPUT';
+  entry: ITimelineAssistantMessage | ITimelineUserMessage;
+}
+
+interface IAgyParseOutcomeWithTruncated extends IAgyParseOutcome {
+  truncated: IAgyTruncatedTarget[];
+}
+
+const STEP_INDEX_HEAD_RE = /"step_index"\s*:\s*(\d+)\b/;
+const FULL_TAIL_WINDOW_BYTES = AGENT_TAIL_MAX_BYTES;
+const INCREMENTAL_RETRY_DELAYS_MS = [40, 80] as const;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const resolveFullSource = (
+  compactSource: ITranscriptSource,
+  override?: ITranscriptSource | null,
+): ITranscriptSource | null => {
+  if (override !== undefined) return override;
+  const fullPath = agyFullTranscriptPathFor(compactSource.path);
+  if (!fullPath || !isAgyJsonlPath(fullPath)) return null;
+  return transcriptSource(fullPath);
+};
+
+const extractStepIndexFast = (line: string): number | null => {
+  const match = line.slice(0, 64).match(STEP_INDEX_HEAD_RE);
+  if (match) return Number(match[1]);
+  if (!line.includes('"step_index"')) return null;
+  const parsed = tryParse(line);
+  return isRecord(parsed) ? asNumber(parsed.step_index) : null;
+};
+
+const tryCaptureFullLine = (
+  line: string,
+  idx: number,
+  wanted: Map<number, IAgyTruncatedTarget[]>,
+  found: Map<number, string>,
+): void => {
+  const expected = wanted.get(idx);
+  if (!expected || found.has(idx)) return;
+  const parsed = tryParse(line);
+  if (!isRecord(parsed)) return;
+  if (asNumber(parsed.step_index) !== idx) return;
+  const type = asString(parsed.type);
+  if (!expected.some((target) => target.stepType === type)) return;
+  const content = asString(parsed.content);
+  if (content) found.set(idx, content);
+};
+
+interface ITailScanRange {
+  offset: number;
+  minStep: number | null;
+  maxStep: number | null;
+}
+
+const scanFullTail = async (
+  source: ITranscriptSource,
+  wanted: Map<number, IAgyTruncatedTarget[]>,
+  found: Map<number, string>,
+): Promise<ITailScanRange> => {
+  const tail = await source.tail('end', FULL_TAIL_WINDOW_BYTES);
+  let text = tail.data.toString('utf-8');
+  if (tail.offset > 0) {
+    const firstNewline = text.indexOf('\n');
+    if (firstNewline === -1) return { offset: tail.offset, minStep: null, maxStep: null };
+    text = text.slice(firstNewline + 1);
+  }
+  let minStep: number | null = null;
+  let maxStep: number | null = null;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line) continue;
+    const idx = extractStepIndexFast(line);
+    if (idx === null) continue;
+    if (minStep === null || idx < minStep) minStep = idx;
+    if (maxStep === null || idx > maxStep) maxStep = idx;
+    tryCaptureFullLine(line, idx, wanted, found);
+  }
+  return { offset: tail.offset, minStep, maxStep };
+};
+
+const scanFullStream = async (
+  source: ITranscriptSource,
+  wanted: Map<number, IAgyTruncatedTarget[]>,
+  found: Map<number, string>,
+): Promise<void> => {
+  for await (const line of transcriptLines(source, 0)) {
+    if (found.size >= wanted.size) break;
+    if (!line) continue;
+    const idx = extractStepIndexFast(line);
+    if (idx === null) continue;
+    tryCaptureFullLine(line, idx, wanted, found);
+  }
+};
+
+export interface IAgyHydrateOptions {
+  fullSource?: ITranscriptSource | null;
+  preferTail?: boolean;
+  retryOnMiss?: boolean;
+  onlyLatestPerKind?: boolean;
+}
+
+const applyHydratedContent = (targets: IAgyTruncatedTarget[], found: Map<number, string>): void => {
+  for (const target of targets) {
+    const full = found.get(target.stepIndex);
+    if (!full) continue;
+    if (target.stepType === 'PLANNER_RESPONSE' && target.entry.type === 'assistant-message') {
+      const trimmed = full.trim();
+      if (trimmed) target.entry.markdown = trimmed;
+    } else if (target.stepType === 'USER_INPUT' && target.entry.type === 'user-message') {
+      const extracted = extractUserRequestText(full);
+      if (extracted) target.entry.text = extracted;
+    }
+  }
+};
+
+/**
+ * Hydrates only truncated `PLANNER_RESPONSE` (assistant output) and `USER_INPUT` entries from sibling
+ * `transcript_full.jsonl`, leaving tool results (`GENERIC`), checkpoints, and system messages compact.
+ * Fails open to compact text if `transcript_full.jsonl` is absent or unreadable.
+ */
+const hydrateAgyTruncated = async (
+  targets: IAgyTruncatedTarget[],
+  compactSource: ITranscriptSource,
+  options: IAgyHydrateOptions = {},
+): Promise<void> => {
+  if (targets.length === 0) return;
+  const resolved = resolveFullSource(compactSource, options.fullSource);
+  if (!resolved) return;
+
+  const wanted = new Map<number, IAgyTruncatedTarget[]>();
+  for (const target of targets) {
+    const list = wanted.get(target.stepIndex);
+    if (list) list.push(target);
+    else wanted.set(target.stepIndex, [target]);
+  }
+
+  const found = new Map<number, string>();
+  const preferTail = options.preferTail ?? true;
+  const retryOnMiss = options.retryOnMiss ?? false;
+  const readSource = options.fullSource !== undefined ? resolved.fork() : resolved;
+
+  try {
+    if (!preferTail) {
+      await scanFullStream(readSource, wanted, found);
+    } else {
+      const tryTail = async (): Promise<ITailScanRange | null> => {
+        try {
+          return await scanFullTail(readSource, wanted, found);
+        } catch (err) {
+          if (retryOnMiss && (err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+            return null;
+          }
+          throw err;
+        }
+      };
+
+      let range = await tryTail();
+      let missing = [...wanted.keys()].filter((idx) => !found.has(idx));
+
+      if (
+        missing.length > 0
+        && retryOnMiss
+        && (range === null || range.maxStep === null || missing.some((idx) => idx >= range!.maxStep!))
+      ) {
+        for (const delayMs of INCREMENTAL_RETRY_DELAYS_MS) {
+          await sleep(delayMs);
+          range = await tryTail();
+          missing = [...wanted.keys()].filter((idx) => !found.has(idx));
+          if (missing.length === 0) break;
+        }
+      }
+
+      if (
+        missing.length > 0
+        && range !== null
+        && range.offset > 0
+        && (range.minStep === null || missing.some((idx) => idx <= range.minStep!))
+      ) {
+        await scanFullStream(readSource, wanted, found);
+      }
+    }
+  } catch (err) {
+    log.debug(
+      { err: err instanceof Error ? err.message : err, path: readSource.path },
+      'agy full transcript hydration fell back to compact content',
+    );
+  }
+
+  applyHydratedContent(targets, found);
+};
+
+const filterLatestPerKind = (
+  entries: ITimelineEntry[],
+  truncated: IAgyTruncatedTarget[],
+): IAgyTruncatedTarget[] => {
+  if (truncated.length === 0) return [];
+  let latestAssistant: ITimelineEntry | null = null;
+  let latestUser: ITimelineEntry | null = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!latestAssistant && entry.type === 'assistant-message') latestAssistant = entry;
+    if (!latestUser && entry.type === 'user-message') latestUser = entry;
+    if (latestAssistant && latestUser) break;
+  }
+  return truncated.filter((target) => target.entry === latestAssistant || target.entry === latestUser);
+};
+
+const parseAgyLinesWithTruncated = (
   lines: string[],
   state: IAgyParseState,
-): IAgyParseOutcome => {
+): IAgyParseOutcomeWithTruncated => {
   const entries: ITimelineEntry[] = [];
+  const truncated: IAgyTruncatedTarget[] = [];
   let errorCount = 0;
 
   const allocSeq = (): number => {
@@ -202,13 +421,17 @@ export const parseAgyLines = (
       const text = extractUserRequestText(step.content);
       if (!text) continue;
       const seq = allocSeq();
-      entries.push({
+      const userEntry: ITimelineUserMessage = {
         type: 'user-message',
         id: agyEntryId(state.sessionId, seq),
         seq,
         timestamp: step.timestamp,
         text,
-      });
+      };
+      entries.push(userEntry);
+      if (step.contentTruncated) {
+        truncated.push({ stepIndex: step.stepIndex, stepType: 'USER_INPUT', entry: userEntry });
+      }
       continue;
     }
 
@@ -252,6 +475,9 @@ export const parseAgyLines = (
           },
         };
         entries.push(assistant);
+        if (step.contentTruncated) {
+          truncated.push({ stepIndex: step.stepIndex, stepType: 'PLANNER_RESPONSE', entry: assistant });
+        }
       }
 
       step.toolCalls.forEach((tc, idx) => {
@@ -295,12 +521,39 @@ export const parseAgyLines = (
     }
   }
 
+  return { entries, errorCount, truncated };
+};
+
+export const parseAgyLines = (
+  lines: string[],
+  state: IAgyParseState,
+): IAgyParseOutcome => {
+  const { entries, errorCount } = parseAgyLinesWithTruncated(lines, state);
   return { entries, errorCount };
 };
 
 export const parseAgyContent = (content: string, sessionId = ''): ITimelineEntry[] => {
   const state = createAgyParseState(sessionId);
-  return parseAgyLines(content.split('\n'), state).entries;
+  return parseAgyLinesWithTruncated(content.split('\n'), state).entries;
+};
+
+/**
+ * Parses compact `transcript.jsonl` content and selectively hydrates truncated user/assistant messages from
+ * sibling `transcript_full.jsonl` via `source`.
+ */
+export const parseAgyContentHydrated = async (
+  content: string,
+  source: ITranscriptSource,
+  options: IAgyHydrateOptions = {},
+): Promise<ITimelineEntry[]> => {
+  const state = createAgyParseState(agySessionIdFromJsonlPath(source.path) ?? '');
+  const { entries, truncated } = parseAgyLinesWithTruncated(content.split('\n'), state);
+  const targets = options.onlyLatestPerKind ? filterLatestPerKind(entries, truncated) : truncated;
+  await hydrateAgyTruncated(targets, source, {
+    ...options,
+    preferTail: options.preferTail ?? Boolean(options.onlyLatestPerKind),
+  });
+  return entries;
 };
 
 const emptyChunk = (): IChunkReadResult => ({
@@ -313,13 +566,15 @@ const emptyChunk = (): IChunkReadResult => ({
 
 export class AgyParser {
   private readonly source: ITranscriptSource;
+  private readonly fullSourceOverride?: ITranscriptSource | null;
   private readonly sessionId: string;
   private lastOffset = 0;
   private pendingBuffer: Buffer = EMPTY_PENDING;
   private state: IAgyParseState;
 
-  constructor(source: ITranscriptSource) {
+  constructor(source: ITranscriptSource, fullSourceOverride?: ITranscriptSource | null) {
     this.source = source;
+    this.fullSourceOverride = fullSourceOverride;
     this.sessionId = agySessionIdFromJsonlPath(source.path) ?? '';
     this.state = createAgyParseState(this.sessionId);
   }
@@ -354,13 +609,21 @@ export class AgyParser {
 
     const fileSize = bytes.length;
     const complete = splitCompleteLines(bytes, (line) => tryParse(line) !== undefined);
-    const { entries, errorCount } = parseAgyLines(complete.content.split('\n'), this.state);
+    const { entries, errorCount, truncated } = parseAgyLinesWithTruncated(complete.content.split('\n'), this.state);
 
     this.lastOffset = fileSize;
     this.pendingBuffer = complete.pending;
 
     const hasMore = entries.length > maxEntries;
     const delivered = hasMore ? entries.slice(-maxEntries) : entries;
+    if (truncated.length > 0) {
+      const deliveredSet = new Set<ITimelineEntry>(delivered);
+      const visibleTruncated = truncated.filter((target) => deliveredSet.has(target.entry));
+      await hydrateAgyTruncated(visibleTruncated, this.source, {
+        fullSource: this.fullSourceOverride,
+        preferTail: true,
+      });
+    }
     return {
       entries: delivered,
       startByteOffset: hasMore ? delivered[0]?.seq ?? 0 : 0,
@@ -383,7 +646,12 @@ export class AgyParser {
       const bytes = this.pendingBuffer.length > 0 ? Buffer.concat([this.pendingBuffer, next.data]) : next.data;
       const { content, pending } = splitCompleteLines(bytes, (line) => tryParse(line) !== undefined);
 
-      const { entries } = parseAgyLines(content.split('\n'), this.state);
+      const { entries, truncated } = parseAgyLinesWithTruncated(content.split('\n'), this.state);
+      await hydrateAgyTruncated(truncated, this.source, {
+        fullSource: this.fullSourceOverride,
+        preferTail: true,
+        retryOnMiss: true,
+      });
       this.lastOffset = next.end;
       this.pendingBuffer = pending;
       return { newEntries: entries, newOffset: next.end, pendingBuffer: pending };
@@ -394,17 +662,22 @@ export class AgyParser {
   }
 }
 
-export const createAgyParser = (source: ITranscriptSource): AgyParser => new AgyParser(source);
+export const createAgyParser = (
+  source: ITranscriptSource,
+  fullSourceOverride?: ITranscriptSource | null,
+): AgyParser => new AgyParser(source, fullSourceOverride);
 
 export const readTailAgyEntries = async (
   source: ITranscriptSource,
   maxEntries: number,
-): Promise<IChunkReadResult> => createAgyParser(source).parseTail(maxEntries);
+  fullSourceOverride?: ITranscriptSource | null,
+): Promise<IChunkReadResult> => createAgyParser(source, fullSourceOverride).parseTail(maxEntries);
 
 export const readAgyEntriesBefore = async (
   source: ITranscriptSource,
   beforeSeq: number,
   maxEntries: number,
+  fullSourceOverride?: ITranscriptSource | null,
 ): Promise<IChunkReadResult> => {
   let bytes: Buffer;
   try {
@@ -413,9 +686,18 @@ export const readAgyEntriesBefore = async (
     return emptyChunk();
   }
   const { content } = splitCompleteLines(bytes, (line) => tryParse(line) !== undefined);
-  const all = parseAgyContent(content, agySessionIdFromJsonlPath(source.path) ?? '');
+  const state = createAgyParseState(agySessionIdFromJsonlPath(source.path) ?? '');
+  const { entries: all, truncated } = parseAgyLinesWithTruncated(content.split('\n'), state);
   const older = all.filter((entry) => (entry.seq ?? 0) < beforeSeq);
   const entries = older.slice(-maxEntries);
+  if (truncated.length > 0) {
+    const pageSet = new Set<ITimelineEntry>(entries);
+    const pageTruncated = truncated.filter((target) => pageSet.has(target.entry));
+    await hydrateAgyTruncated(pageTruncated, source, {
+      fullSource: fullSourceOverride,
+      preferTail: true,
+    });
+  }
   return {
     entries,
     startByteOffset: entries.length > 0 ? entries[0].seq ?? 0 : 0,

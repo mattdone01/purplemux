@@ -6,7 +6,7 @@ import { parseGrokContent, parseGrokUpdateLine } from '@/lib/session-parser-grok
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import { transcriptSource } from '@/lib/path-validation';
 import { transcriptText } from '@/lib/transcript-source';
-import { agyToolUseId, parseAgyContent, parseAgyStepLine } from '@/lib/session-parser-agy';
+import { agyToolUseId, parseAgyContent, parseAgyContentHydrated, parseAgyStepLine } from '@/lib/session-parser-agy';
 import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import type { ITimelineEntry } from '@/types/timeline';
 
@@ -196,5 +196,13 @@ export const extractJsonlDocsFromContent = (
 export const extractJsonlDocs = async (
   jsonlPath: string,
   provider: TSearchProvider,
-): Promise<ISearchDoc[]> =>
-  extractJsonlDocsFromContent(await transcriptText(transcriptSource(jsonlPath)), jsonlPath, provider);
+): Promise<ISearchDoc[]> => {
+  const source = transcriptSource(jsonlPath);
+  const content = await transcriptText(source);
+  if (provider === 'agy') {
+    const sessionId = agySessionIdFromJsonlPath(jsonlPath) ?? '';
+    const entries = await parseAgyContentHydrated(content, source);
+    return toDocs(entries, extractToolText(content, provider, sessionId));
+  }
+  return extractJsonlDocsFromContent(content, jsonlPath, provider);
+};

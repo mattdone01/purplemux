@@ -98,7 +98,9 @@ export const isCodexJsonlPath = (filePath: string): boolean => {
 
 export const isAgyJsonlPath = (filePath: string): boolean => {
   const resolved = path.resolve(filePath);
-  return path.basename(resolved) === 'transcript.jsonl' && underRoot(resolved, transcriptDirs().agyBrain);
+  const base = path.basename(resolved);
+  return (base === 'transcript.jsonl' || base === 'transcript_full.jsonl')
+    && underRoot(resolved, transcriptDirs().agyBrain);
 };
 
 export const isAllowedJsonlPath = (filePath: string): boolean => {

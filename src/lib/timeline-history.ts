@@ -6,7 +6,7 @@ import { parseGrokContent } from '@/lib/session-parser-grok';
 import { grokSessionIdFromJsonlPath } from '@/lib/providers/grok/paths';
 import { transcriptSource } from '@/lib/path-validation';
 import { isAbsentRead, transcriptText, type ITranscriptSource } from '@/lib/transcript-source';
-import { parseAgyContent } from '@/lib/session-parser-agy';
+import { parseAgyContent, parseAgyContentHydrated } from '@/lib/session-parser-agy';
 import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import type { TSessionProvider } from '@/lib/session-resolver';
 import type { ITimelineEntry } from '@/types/timeline';
@@ -177,10 +177,13 @@ const readSnapshot = async (
   if (cached && cached.fingerprint === fingerprint) return cached;
 
   const content = await transcriptText(source);
+  const entries = provider === 'agy'
+    ? await parseAgyContentHydrated(content, source)
+    : parseEntries(content, 0, provider, jsonlPath);
   const snapshot: ISnapshot = {
     fingerprint,
     revision,
-    entries: parseEntries(content, 0, provider, jsonlPath),
+    entries,
   };
   store.set(jsonlPath, snapshot);
   evict(store);

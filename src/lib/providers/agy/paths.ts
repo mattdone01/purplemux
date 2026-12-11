@@ -15,13 +15,22 @@ export const AGY_LOCAL_BIN_DIR = path.join(agentHome(), '.local', 'bin');
 export const AGY_LOCAL_BIN_PATH = path.join(AGY_LOCAL_BIN_DIR, 'agy');
 
 export const AGY_TRANSCRIPT_FILENAME = 'transcript.jsonl';
+export const AGY_FULL_TRANSCRIPT_FILENAME = 'transcript_full.jsonl';
 
 export const AGY_HOOK_SCRIPT_PATH = path.join(agentHome(), '.purplemux', 'agy-hook.sh');
 
 export const agyTranscriptPath = (sessionId: string, brainDir: string = AGY_BRAIN_DIR): string =>
   path.join(brainDir, sessionId, '.system_generated', 'logs', AGY_TRANSCRIPT_FILENAME);
 
-/** Extract `<uuid>` from `.../brain/<uuid>/.system_generated/logs/transcript.jsonl`. */
+/** Sibling `transcript_full.jsonl` for a compact `transcript.jsonl` path, or null for any other path. */
+export const agyFullTranscriptPathFor = (jsonlPath: string | null | undefined): string | null => {
+  if (!jsonlPath) return null;
+  const normalized = path.normalize(jsonlPath);
+  if (path.basename(normalized) !== AGY_TRANSCRIPT_FILENAME) return null;
+  return path.join(path.dirname(normalized), AGY_FULL_TRANSCRIPT_FILENAME);
+};
+
+/** Extract `<uuid>` from `.../brain/<uuid>/.system_generated/logs/transcript[_full].jsonl`. */
 export const agySessionIdFromJsonlPath = (jsonlPath: string | null | undefined): string | null => {
   if (!jsonlPath) return null;
   const normalized = path.normalize(jsonlPath);

@@ -1,5 +1,5 @@
 import path from 'path';
-import { parseAgyContent } from '@/lib/session-parser-agy';
+import { parseAgyContentHydrated } from '@/lib/session-parser-agy';
 import { agySessionIdFromJsonlPath } from '@/lib/providers/agy/paths';
 import { isAgyNotFullyIdle } from '@/lib/providers/agy/session-store';
 import type { IAgentRuntimeSnapshot, IAgentSessionHistoryStats, IRuntimeSnapshotOptions } from '@/lib/providers/types';
@@ -56,7 +56,7 @@ const readEntries = async (source: ITranscriptSource): Promise<ITimelineEntry[] 
     return null;
   }
 
-  const entries = parseAgyContent(content, agySessionIdFromJsonlPath(jsonlPath) ?? '');
+  const entries = await parseAgyContentHydrated(content, source, { onlyLatestPerKind: true });
   cache.set(jsonlPath, { mtimeMs, entries });
   while (cache.size > MAX_CACHE) {
     const oldest = cache.keys().next().value;
