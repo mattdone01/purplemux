@@ -65,6 +65,7 @@ import {
 import { NudgeDeduper } from '@/lib/nudge-dedupe';
 import { readWatches } from '@/lib/watch-store';
 import { readFleetConfig, valueOf } from '@/lib/fleet-config-store';
+import { ADVISOR_ROLE_KEY } from '@/lib/mission-owner-gate';
 import { enqueueNotice, onInboxHeld, withdrawNotice } from '@/lib/inbox-store';
 import type { IInboxItem } from '@/types/inbox';
 import { getLivenessManager } from '@/lib/liveness-manager';
@@ -265,6 +266,22 @@ const UNKNOWN_COUNT_REREAD_MS = 60 * 1000;
  */
 const UNKNOWN_COUNT_FALLBACK_MS = 15 * 60 * 1000;
 const UNKNOWN_COUNT_STUCK_DETAIL = 'It ended its turn with no end line, and its count of open background tasks could not be read.';
+
+const IDLE_NUDGE_IGNORE_CONFIG_KEY = 'watchdog.idle-no-end-line.ignore';
+
+/** Tabs registered as peer advisor or listed in `watchdog.idle-no-end-line.ignore` skip `idle-no-end-line` nudges. */
+const isIdleNudgeExempt = (
+  workspaceId: string,
+  tabId: string,
+  fleet: Awaited<ReturnType<typeof readFleetConfig>> | null,
+): boolean => {
+  if (!fleet) return false;
+  const seat = `${workspaceId}/${tabId}`;
+  if (valueOf(fleet, ADVISOR_ROLE_KEY)?.value?.trim() === seat) return true;
+  const raw = valueOf(fleet, IDLE_NUDGE_IGNORE_CONFIG_KEY)?.value?.trim();
+  if (!raw) return false;
+  return raw.split(/[\s,]+/).some((token) => token === seat || token === tabId);
+};
 
 /** The tab is busy on a WAITING stop whose only reason is a background count that could not be read. */
 const waitsOnUnknownCount = (entry: ITabStatusEntry): boolean => {
@@ -3820,19 +3837,28 @@ export class StatusManager {
       if (this.isRetired(tabId)) continue;
       if (waitsOnUnknownCount(entry)) await this.recheckUnknownCount(tabId, entry, now);
       if (idleNudgeDue(entry.turnEnd, entry.lastEvent, entry.cliState, idleMs, now)) {
-        await this.fireIdleNudge(tabId, entry, now);
+        await this.fireIdleNudge(tabId, entry, now, fleet);
       } else if (longWaitDue(entry.turnEnd, entry.lastEvent, entry.cliState, waitMs, now)) {
         await this.fireLongWait(tabId, entry, now);
       }
     }
   }
 
-  private async fireIdleNudge(tabId: string, entry: ITabStatusEntry, now: number): Promise<void> {
+  private async fireIdleNudge(
+    tabId: string,
+    entry: ITabStatusEntry,
+    now: number,
+    fleet: Awaited<ReturnType<typeof readFleetConfig>> | null,
+  ): Promise<void> {
     const record = entry.turnEnd!;
     const seq = record.seq!;
     // Marked before any await: a concurrent pass cannot send it twice.
     entry.turnEnd = { ...record, idleNudgeSentSeq: seq };
     this.persistTurnEnd(entry);
+    if (isIdleNudgeExempt(entry.workspaceId, tabId, fleet)) {
+      hookLog.debug({ tabId, workspaceId: entry.workspaceId }, 'idle nudge skipped: tab is exempt from idle-no-end-line');
+      return;
+    }
     const jobs = await this.liveRegisteredJobs(tabId);
     const watches = await this.armedWatches(entry.workspaceId, tabId);
     if (this.tabs.get(tabId) !== entry || entry.lastEvent?.seq !== seq || this.isRetired(tabId)) return;
@@ -4533,14 +4559,17 @@ export class StatusManager {
       && (decision.target !== undefined || await this.hasEscalationTarget(tabId, entry));
     if (this.tabs.get(tabId) !== entry || entry.lastEvent?.name !== 'stop' || entry.lastEvent.seq !== stopSeq) return;
     // A tab already ready-for-review that ends on the same marker again sends no second nudge: the repeat filter.
-    const repeat = entry.cliState === 'ready-for-review' && previous?.kind === 'turn-marker' && turnEnd.kind === 'turn-marker'
-      && previous.marker?.join('\n') === turnEnd.lines.join('\n');
+    // An identical consecutive BLOCKED marker across turns (e.g. a human-blocked worker woken by a note and ending on
+    // the same BLOCKED line again) also sends no duplicate nudge until its turn end changes.
+    const repeat = previous?.kind === 'turn-marker' && turnEnd.kind === 'turn-marker'
+      && previous.marker?.join('\n') === turnEnd.lines.join('\n')
+      && (entry.cliState === 'ready-for-review' || lastTurnMarker(turnEnd.lines) === 'BLOCKED');
     const sent = repeat ? null : nudge;
     // The note reached a tab only if the nudge that survives the repeat filter goes out to a target (review r1,
     // finding 4; #521): a held-back repeat carries no note, so the asker hears it itself.
     const askerHeard = toTarget && sent !== null;
     if (entry.cliState !== 'ready-for-review') {
-      this.applyCliState(tabId, entry, 'ready-for-review', { nudge });
+      this.applyCliState(tabId, entry, 'ready-for-review', { nudge: sent });
       this.persistToLayout(entry);
     } else if (sent) {
       this.nudgeOrchestrator(tabId, entry, sent.kind, sent.detail, undefined, decision.target).catch((err) => {
