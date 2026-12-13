@@ -26,6 +26,8 @@ interface IStep {
   shellOverUnreadAgent?: true;
   /** What the screen half of the gate reads at this poll; absent means the caller passes no screen reader. */
   screen?: TComposerScreen | 'throws';
+  /** What the typed-text read of a `needs-input` tab answers at this poll; absent means no such reader. */
+  typed?: boolean | 'throws';
 }
 
 /**
@@ -36,13 +38,15 @@ const runReadiness = async (
   steps: (IStep | null)[],
   timeoutMs: number,
   gate: TSendGate = 'composer-ready',
-): Promise<{ result: TSendReadiness; sleeps: number[]; polls: number; screenReads: string[] }> => {
+): Promise<{ result: TSendReadiness; sleeps: number[]; polls: number; screenReads: string[]; typedReads: number }> => {
   const sleeps: number[] = [];
   let clock = 0;
   let polls = 0;
   let current: IStep | null = null;
   const screened = steps.some((step) => step?.screen !== undefined);
   const screenReads: string[] = [];
+  const typedRead = steps.some((step) => step?.typed !== undefined);
+  let typedReads = 0;
 
   const result = await awaitSendReadiness(
     {
@@ -65,6 +69,13 @@ const runReadiness = async (
           return screen;
         },
       } : {}),
+      ...(typedRead ? {
+        readTypedText: async (): Promise<boolean> => {
+          typedReads += 1;
+          if (current?.typed === 'throws') throw new Error('capture failed');
+          return current?.typed === true;
+        },
+      } : {}),
       now: () => clock,
       sleep: async (ms: number) => {
         sleeps.push(ms);
@@ -74,7 +85,7 @@ const runReadiness = async (
     { workspaceId: 'ws', tabId: 'tab-1', timeoutMs, gate },
   );
 
-  return { result, sleeps, polls, screenReads };
+  return { result, sleeps, polls, screenReads, typedReads };
 };
 
 const agent = (cliState: TCliState | null, alive = true): IStep => ({
@@ -382,6 +393,34 @@ describe('awaitSendReadiness reads the screen on the composer-ready gate (vel-RE
     expect(screenReads).toEqual([]);
   });
 
+  it('passes a needs-input tab whose box holds no draft at once, so an option list stays answerable', async () => {
+    const { result, screenReads, typedReads } = await runReadiness([{ ...agent('needs-input'), typed: false }], 5_000);
+
+    expect(result).toMatchObject({ ok: true, screenEmpty: false });
+    expect(screenReads).toEqual([]);
+    expect(typedReads).toBe(1);
+  });
+
+  it('holds a needs-input tab whose box holds a draft, and refuses at the deadline with nothing typed', async () => {
+    const { result, typedReads } = await runReadiness([{ ...agent('needs-input'), typed: true }], 1_000);
+
+    expect(result).toMatchObject({ ok: false, reason: 'readiness-timeout', cliState: 'needs-input', screen: 'composer-not-empty' });
+    expect(typedReads).toBeGreaterThan(1);
+  });
+
+  it('sends to a needs-input tab once its draft is gone', async () => {
+    const draft = { ...agent('needs-input'), typed: true };
+    const { result } = await runReadiness([draft, draft, { ...agent('needs-input'), typed: false }], 5_000);
+
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it('counts a typed-text read that fails as a draft', async () => {
+    const { result } = await runReadiness([{ ...agent('needs-input'), typed: 'throws' }], 1_000);
+
+    expect(result).toMatchObject({ ok: false, reason: 'readiness-timeout', screen: 'composer-not-empty' });
+  });
+
   it('never reads the screen of a terminal tab or on the live-session gate', async () => {
     const terminal = await runReadiness([{ cliState: null, panelType: 'terminal', screen: typed }], 0);
     const live = await runReadiness([{ ...agent('idle'), screen: typed }], 0, 'live-session');
@@ -408,13 +447,15 @@ const runRemote = async (opts: {
   timeoutMs: number;
   host?: string;
   remoteTimeoutMs?: number | 'throws';
+  /** A `needs-input` tab: each typed-text read in turn (the last one repeats); null is a read that failed. */
+  typed?: (boolean | null)[];
 }) => {
   let clock = 0;
   let captures = 0;
   const at = <T,>(list: T[], index: number): T => list[Math.min(index, list.length - 1)];
   const result = await awaitSendReadiness(
     {
-      findTarget: async () => ({ sessionName: SESSION, cliState: 'idle', panelType: 'claude-code', ...(opts.host === undefined ? { host: 'host-a' } : opts.host ? { host: opts.host } : {}) }),
+      findTarget: async () => ({ sessionName: SESSION, cliState: opts.typed ? 'needs-input' : 'idle', panelType: 'claude-code', ...(opts.host === undefined ? { host: 'host-a' } : opts.host ? { host: opts.host } : {}) }),
       hasSession: async () => true,
       readScreen: async () => {
         const index = captures++;
@@ -422,6 +463,15 @@ const runRemote = async (opts: {
         const read = at(opts.reads, index);
         return read ?? { ok: false, reason: 'composer-unreadable' };
       },
+      ...(opts.typed ? {
+        readTypedText: async () => {
+          const index = captures++;
+          clock += at(opts.captureMs, index);
+          const typed = at(opts.typed!, index);
+          if (typed === null) throw new Error('ssh timeout');
+          return typed;
+        },
+      } : {}),
       ...(opts.remoteTimeoutMs === undefined ? {} : {
         remoteTimeoutMs: async () => {
           if (opts.remoteTimeoutMs === 'throws') throw new Error('fleet config unreadable');
@@ -490,6 +540,15 @@ describe('the composer-ready gate over a slow remote capture (review r1 F2)', ()
     const { elapsed } = await runRemote({ captureMs: [1_000], reads: [null], timeoutMs: 1_000, remoteTimeoutMs: 'throws' });
 
     expect(elapsed).toBeGreaterThanOrEqual(2 * REMOTE_CALL_DEFAULT_MS);
+  });
+
+  it('gives a needs-input typed-text read the same two budgets: a 30 s failed read is not the answer', async () => {
+    const { result, captures } = await runRemote({
+      captureMs: [30_000, 200], reads: [null], typed: [null, false], timeoutMs: 10_000, remoteTimeoutMs: 30_000,
+    });
+
+    expect(result).toMatchObject({ ok: true, screenEmpty: false });
+    expect(captures).toBe(2);
   });
 
   it('does not stretch the wait of a local tab', async () => {

@@ -42,9 +42,10 @@ describe('captures that read a composer keep the escapes (story 17)', () => {
     ]);
   });
 
-  it('the inbox dispatcher captures with escapes', async () => {
+  it('the inbox dispatcher captures the pane as it stands, with escapes, and never resizes it', async () => {
     const { defaultInboxDeps } = await import('@/lib/inbox-dispatcher');
     await (await defaultInboxDeps()).capture('s-1');
-    expect(capture).toHaveBeenCalledWith('s-1', 120, 50, { escapes: true });
+    expect(calls.args).toEqual([['-L', 'purple', 'capture-pane', '-p', '-e', '-t', 's-1']]);
+    expect(capture).not.toHaveBeenCalled();
   });
 });

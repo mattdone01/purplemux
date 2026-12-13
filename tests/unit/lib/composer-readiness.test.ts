@@ -5,8 +5,11 @@ import {
   SENT_TEXT_MIN_MATCH,
   checkComposerReady,
   composerHoldsSentText,
+  composerHoldsTypedText,
   paneShowsEmptyComposer,
   paneStartupPrompt,
+  readComposer,
+  readComposerScreen,
   showsSubmittableComposer,
 } from '@/lib/composer-readiness';
 import type { TCliState } from '@/types/timeline';
@@ -279,5 +282,47 @@ describe('composerHoldsSentText (PMUX-SEND-R3)', () => {
     expect(composerHoldsSentText('claude-code', [RULE, 'not the composer', BRIEF, RULE].join('\n'), BRIEF)).toBe(false);
     expect(composerHoldsSentText('codex-cli', framed(`❯ ${BRIEF}`), BRIEF)).toBe(false);
     expect(composerHoldsSentText('claude-code', null, BRIEF)).toBe(false);
+  });
+});
+
+describe('a wide agy pane read as it stands, and mid-redraw', () => {
+  const fixture = (name: string): string => fs.readFileSync(path.resolve('tests/fixtures/panes', name), 'utf-8');
+
+  it('reads the settled 244x40 pane as an empty composer', () => {
+    const settled = fixture('agy-wide-settled-244x40.ansi');
+    expect(readComposerScreen('agy-cli', settled)).toEqual({ ok: true });
+    expect(readComposer('agy-cli', settled)).toBe('empty');
+  });
+
+  it('reads the frame captured mid-redraw after a height-only grow as no empty composer, which is why the inbox never resizes', () => {
+    expect(readComposerScreen('agy-cli', fixture('agy-wide-mid-redraw-244x50.ansi'))).toEqual({ ok: false, reason: 'composer-not-empty' });
+  });
+});
+
+describe('composerHoldsTypedText', () => {
+  const fixture = (name: string): string => fs.readFileSync(path.resolve('tests/fixtures/panes', name), 'utf-8');
+
+  it.each(['claude-composer-wrapped-80x24.ansi', 'claude-composer-numbered-80x24.ansi', 'claude-composer-numbered-240x16.ansi'])(
+    'reads a draft in the input box as typed text (%s)',
+    (name) => {
+      expect(composerHoldsTypedText('claude-code', fixture(name))).toBe(true);
+    },
+  );
+
+  it.each(['claude-empty-composer.ansi', 'claude-dim-suggestion.ansi', 'claude-trust-prompt.ansi', 'claude-external-imports-prompt.ansi'])(
+    'reads an empty box, a dim suggestion or an option list as no typed text (%s)',
+    (name) => {
+      expect(composerHoldsTypedText('claude-code', fixture(name))).toBe(false);
+    },
+  );
+
+  it('reads the agy composer: empty is not typed text, a line in its frame is', () => {
+    const settled = fixture('agy-wide-settled-244x40.ansi');
+    expect(composerHoldsTypedText('agy-cli', settled)).toBe(false);
+    expect(composerHoldsTypedText('agy-cli', settled.replace(/>\x1b\[39m/, '> a draft the person typed\x1b[39m'))).toBe(true);
+  });
+
+  it('counts a capture that could not be read as typed text', () => {
+    expect(composerHoldsTypedText('agy-cli', null)).toBe(true);
   });
 });
